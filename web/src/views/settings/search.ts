@@ -1,4 +1,5 @@
 import { agentApprovalModeTitle, CODING_AGENT_PERMISSION_ANCHOR, ROLE_PERMISSIONS_ANCHOR } from "../../lib/agent-permission-copy";
+import { isDesktopApp } from "../../lib/desktop-runtime";
 import { mailReading } from "../../lib/mail";
 import { MEMORY_QUALITY_KEYS } from "../../lib/memory-quality";
 import { REPLY_HIGHLIGHTS } from "../../ui/look";
@@ -46,7 +47,7 @@ const AGENT_SETTINGS: { name: string; anchor: string; keys: string[] }[] = [
 ];
 
 /** Builds the curated static index in the active language so dynamic language switches refresh every label and hint. */
-function buildSharedIndex(): SearchGroup[] {
+function buildSharedIndex(desktop: boolean): SearchGroup[] {
   return [
   // General
   { tab: "general", group: t("settings-nav.tab_general"), anchor: "general-basics" },
@@ -139,13 +140,13 @@ function buildSharedIndex(): SearchGroup[] {
   { tab: "agents", group: t("settings-agents.sidebar_shell"), hint: words(t("settings-agents.sidebar_shell_hint"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint")), anchor: "sidebar-shell" },
   { tab: "agents", group: t("settings.put_in_terminal"), hint: t("settings.put_in_terminal_hint"), anchor: "put-in-terminal" },
   { tab: "general", group: t("context.details"), hint: t("context.details_hint"), anchor: "agent-details" },
-  // Legacy General bookmarks for linked hubs and browser settings resolve to Hub and Devices.
+  // Legacy General bookmarks for linked hubs and client connection settings resolve to Hub and Devices.
   { tab: "general", group: t("hubs.group_title"), hint: t("hubs.add_hub"), anchor: "hubs" },
-  { tab: "general", group: t("settings.this_browser"), hint: words(t("settings.hub"), t("settings.linked_hubs")), anchor: "this-browser" },
+  { tab: "general", group: t(desktop ? "settings.this_app" : "settings.this_browser"), hint: words(t("settings.hub"), t("settings.linked_hubs")), anchor: "this-browser" },
   { tab: "general", group: t("settings.hub_address"), anchor: "hub-address" },
   { tab: "general", group: t("settings.computers"), anchor: "computers" },
-  { tab: "general", group: t("settings.install_app"), anchor: "install-app" },
-  { tab: "general", group: t("settings.disconnect_browser"), hint: t("disconnect.sign_out"), anchor: "disconnect" },
+  ...(desktop ? [] : [{ tab: "general" as const, group: t("settings.install_app"), anchor: "install-app" }]),
+  { tab: "general", group: t(desktop ? "settings.disconnect_app" : "settings.disconnect_browser"), hint: t("disconnect.sign_out"), anchor: "disconnect" },
   // General owns About Persona and its source link.
   { tab: "general", group: t("settings.source_code"), hint: t("settings.about_persona"), anchor: "about-persona" },
   // Advanced
@@ -303,15 +304,17 @@ function buildSharedIndex(): SearchGroup[] {
     anchor: "orchestration-policy",
   },
   ...([
-    ["prompt_runtime_slim", "prompt-runtime-slim"],
-    ["prompt_context_dedup", "prompt-context-dedup"],
-    ["prompt_worker_slim", "prompt-worker-slim"],
-    ["schedule_conclusion_relay", "schedule-conclusion-relay"],
-    ["schedule_launcher_fallback", "schedule-launcher-fallback"],
-  ] as const).map(([key, anchor]): SearchGroup => ({
+    ["prompt_runtime_slim", "prompt-runtime-slim", false],
+    ["prompt_context_dedup", "prompt-context-dedup", false],
+    ["prompt_worker_slim", "prompt-worker-slim", false],
+    ["schedule_conclusion_relay", "schedule-conclusion-relay", true],
+    ["schedule_launcher_fallback", "schedule-launcher-fallback", true],
+  ] as const).map(([key, anchor, tiedToAutonomous]): SearchGroup => ({
     tab: "persona",
     group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)),
-    hint: words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous")),
+    hint: tiedToAutonomous
+      ? words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous"))
+      : t(`settings-assistantsettings.${key}_hint`),
     anchor,
   })),
   { tab: "persona", group: t("settings-agent-permissions.manual_title"), hint: words(agentApprovalModeTitle("default"), agentApprovalModeTitle("auto"), agentApprovalModeTitle("bypassPermissions")), anchor: CODING_AGENT_PERMISSION_ANCHOR },
@@ -452,7 +455,6 @@ function buildSharedIndex(): SearchGroup[] {
   // Labs: each module's settings by their names and choices (Labs.tsx; the form marks a field's row
   // configuration-<document>-<field>)
   { tab: "labs", group: t("settings-nav.tab_labs"), hint: t("settings-labs.trial"), anchor: "labs" },
-  { tab: "labs", group: path(t("settings-labs.health_workspace_area"), t("settings-labs.health_main_chat_title")), hint: t("settings-labs.health_main_chat_hint"), anchor: "health-main-chat-lab" },
   { tab: "labs", group: path(t("tasks-core.title"), t("settings-labs.task_tabs_title")), hint: t("settings-labs.task_tabs_hint"), anchor: "task-detail-tabs-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.verify_drawer_title")), anchor: "verify-drawer-lab" },
   { tab: "labs", group: path(t("settings-labs.area_task_reviews"), t("settings-labs.review_report_title")), anchor: "review-report-lab" },
@@ -521,12 +523,13 @@ function buildSharedIndex(): SearchGroup[] {
 let cachedIndexKey = "";
 let cachedIndex: SearchGroup[] = [];
 
-/** Live curated Settings index cached per active language and catalog snapshot. */
+/** Live curated Settings index cached per active language, catalog snapshot, and runtime surface. */
 export function getSearchIndex(): SearchGroup[] {
-  const key = `${currentLanguage()}:${catalogSnapshot()}`;
+  const desktop = isDesktopApp();
+  const key = `${currentLanguage()}:${catalogSnapshot()}:${desktop ? "desktop" : "browser"}`;
   if (key !== cachedIndexKey) {
     cachedIndexKey = key;
-    cachedIndex = [...buildSharedIndex(), ...integrationSearchGroups()];
+    cachedIndex = [...buildSharedIndex(desktop), ...integrationSearchGroups()];
   }
   return cachedIndex;
 }

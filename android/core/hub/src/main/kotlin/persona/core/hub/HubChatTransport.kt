@@ -370,6 +370,7 @@ class HubChatTransport internal constructor(
                     query.history?.let { add("history" to it) }
                     // Expanding a server background fold asks the hub to keep inner work folded (#35466).
                     if (query.foldWork) add("fold_work" to "1")
+                    if (query.includeBeforeClear) add("include_before_clear" to "1")
                 }
                 else -> {
                     add("turns" to "2")
@@ -381,6 +382,7 @@ class HubChatTransport internal constructor(
                             add("fold_classes" to foldClasses.map { it.raw }.sorted().joinToString(","))
                         foldClasses == null && query.foldBackground -> add("fold_background" to "1")
                     }
+                    if (query.includeBeforeClear) add("include_before_clear" to "1")
                     query.beforeSeq?.let { add("before_seq" to it.toString()) }
                 }
             }

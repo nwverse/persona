@@ -35,6 +35,9 @@ import (
 
 const triageConcurrency = 4
 
+// Each pass shares only the source batch. Selection and visibility remain per item.
+type triageMemoryKey struct{}
+
 // inboxTriageRev is the revision of the tier criteria (prompts/inbox/tiers.md). Every tiering stamps it on the item
 // (TriageRev), the model's or the rules'. Raise it when the criteria change in a way that should reach items already
 // sorted: each open "Needs you" item tiered under an older revision is sorted again once by the model (assist.Sorter),
@@ -73,6 +76,7 @@ func (s *Service) triageInbox(ctx context.Context) {
 	ctx = context.WithoutCancel(ctx)
 	go func() {
 		defer b.triaging.Unlock()
+		triageCtx := context.WithValue(ctx, triageMemoryKey{}, s.extensionMemoryBatch(ctx))
 		sem := make(chan struct{}, triageConcurrency)
 		var wg sync.WaitGroup
 		for _, r := range todo {
@@ -81,10 +85,12 @@ func (s *Service) triageInbox(ctx context.Context) {
 			go func(r ledger.Ref) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				if w := s.triage(ctx, r); w != nil {
+				if w := s.triage(triageCtx, r); w != nil {
 					// Undone, the item is untriaged again: the next pass asks the model again.
 					if failed := s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its triage"); !failed[r.ID()] {
-						s.reconcileItemExternalEntityState(ctx, r)
+						if s.inbox.sources.ReconcileExternalEntityState(ctx, r) {
+							s.handInbox(ctx)
+						}
 					}
 				}
 			}(r)
@@ -139,7 +145,7 @@ func (s *Service) askTriage(ctx context.Context, r ledger.Ref, timeout time.Dura
 	if len(onlyLast) > 0 && now.Last != onlyLast[0] {
 		return now.Last, v
 	}
-	input := prompts.RenderInboxItem(b.triagePromptItem(&now, answerLanguage(hello.Locale)))
+	input := prompts.RenderInboxItem(b.sorter.TriagePromptItem(&now, answerLanguage(hello.Locale)))
 	return now.Last, s.triageModelIn(ctx, input, strings.TrimSpace(now.Rules), timeout, hello).Shown(triagepace.Saw(now.Context, now.Lark))
 }
 
@@ -174,31 +180,6 @@ func (s *Service) triageModelIn(ctx context.Context, input, rules string, timeou
 		response = inboxautoagent.NormalizeResponseTier(out.ResponseTier)
 	}
 	return assist.NewVerdict(tier, summary, reason, urgent, response).Called(false)
-}
-
-// triagePromptItem separates the newest message from the older conversation
-// context the triage model sees. The larkcli DM path keeps its established
-// bare-preview boundary (#9124, pinned by goldens); other connector chat items
-// (the larkx chat connector, iMessage, …) bundle earlier history in Context while
-// Preview/Sender name only the newest message, so they get the same Latest
-// boundary with the newest sender prefixed (#25957). Non-chat kinds (bot, doc,
-// moment) and items without a bundled history keep the flat rendering.
-func (b *inboxBook) triagePromptItem(it *record.InboxItem, language string) prompts.InboxItem {
-	p := b.promptItemIn(it, language)
-	if it.Connector == nil {
-		return p
-	}
-	switch {
-	case it.Source == "larkcli" && it.Kind == KindDM:
-		p.Latest = it.Preview
-	case it.Source != "larkcli" && inboxreconcile.IsConnectorChatKind(it.Kind) && strings.TrimSpace(it.Context) != "":
-		p.Latest = inboxreconcile.TriageConnectorLatestLine(it.Preview, it.Sender, oneLine, clipRunesTo)
-	}
-	return p
-}
-
-func (b *inboxBook) promptItem(it *record.InboxItem) prompts.InboxItem {
-	return b.promptItemIn(it, answerLanguage(string(b.UserLang())))
 }
 
 var errDraftUngrounded = i18n.Err("assistant-inbox_triage.draft_ungrounded")
@@ -311,7 +292,7 @@ func (s *Service) draftReplyVersionMode(ctx context.Context, id, instruction str
 			}
 		}
 	}
-	item = b.promptItemIn(it, language)
+	item = b.sorter.PromptItemIn(it, language)
 	styleTarget = b.ownerStyleTargetLocked(it)
 	styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, instruction)
 	draftSnap = b.richContextSnapshotLocked(it, styleTarget.KbChat)
@@ -956,7 +937,7 @@ func (s *Service) InboxTriagePreview(ctx context.Context, p assistantwire.InboxT
 			out[i] = assistantwire.InboxTriageVerdict{State: "error", Why: why}
 			continue
 		}
-		item := b.triagePromptItem(it, language)
+		item := b.sorter.TriagePromptItem(it, language)
 		if item.Described == "" {
 			item.Described = p.Kinds[it.Kind]
 		}

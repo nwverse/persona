@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
@@ -133,7 +135,13 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 		if leader {
 			projectSlug, _ = s.leaderBoundProject(ctx, p.SessionID)
 		}
-		for _, entry := range s.scopedLedgerUserDecisions(ctx, p.MachineID, p.SessionID, main, projectSlug, leaderDecisionsMax) {
+		ledger := s.visibleLedgerUserDecisions(ctx, p.MachineID, p.SessionID, main, projectSlug)
+		if main && loadErr == nil && s.mainStateAllowed(ctx, p.MachineID, p.SessionID) {
+			state := mainchat.NewRollingState(p.MachineID, p.SessionID, time.Now().In(s.location(ctx)), todos)
+			state.Decisions(decisions)
+			out.MainState = s.mainState(ctx, p.MachineID, p.SessionID, state, ledger)
+		}
+		for _, entry := range formatLedgerDecisions(ledger.Entries, leaderDecisionsMax) {
 			if norm := normalizeMemoryLine(entry.Text); norm != "" && !seenDecisions[norm] {
 				seenDecisions[norm] = true
 				out.Decisions = append(out.Decisions, entry)
@@ -222,6 +230,8 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	}
 	if !cached {
 		data = s.compactRecoverySource(ctx, p)
+	} else if data.MainState != "" && !s.mainStateAllowed(ctx, p.MachineID, p.SessionID) {
+		data.MainState = ""
 	}
 	if p.RecoveryOnly {
 		if entry, ok := s.topics().RecoveryEntry(ctx, p); ok {
@@ -236,7 +246,7 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 	}
 	data.Evidence = compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p))
 	cfg := s.settings(ctx)
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, cfg.Prompt.ContextDedup(cfg.Permissions.SavedAutonomous()))}
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, cfg.Prompt.ContextDedup())}
 }
 
 type waitHost struct {
@@ -263,9 +273,9 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	if lists == nil {
 		lists = machineSessions{}
 	}
-	refs := map[a2aRef][]string{}
+	refs := map[a2ahop.Ref][]string{}
 	if h.machine != "" && h.sid != "" {
-		refs[a2aRef{h.machine, h.sid}] = []string{h.sid}
+		refs[a2ahop.Ref{h.machine, h.sid}] = []string{h.sid}
 	}
 	cfg := s.settings(ctx)
 	if !s.accept.Ready(ctx) {
@@ -306,7 +316,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		for _, a := range t.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				ref := a2aRef{a.MachineID, a.SessionID}
+				ref := a2ahop.Ref{a.MachineID, a.SessionID}
 				refs[ref] = append(refs[ref], t.ID)
 			}
 		}
@@ -324,7 +334,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return ok && t.DoneAt == nil && t.CancelledAt == nil
 	}
 	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), open, func(askTodo) bool { return false }) {
-		related := refs[a2aRef{a.AskerMachine, a.Asker}]
+		related := refs[a2ahop.Ref{a.AskerMachine, a.Asker}]
 		if !h.hidden[a.Asker] && (len(related) > 0 || h.sid == main && h.machine == cfg.mainRouteMachine()) {
 			p.Ask(a.TodoID, related...)
 		}
@@ -350,12 +360,12 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return
 	}
 	if batch, ok := s.store().(truth.ParticipantReader); ok {
-		truth.ReadParticipants(ctx, p, batch, refs, func(r a2aRef) db.A2AParticipant {
+		truth.ReadParticipants(ctx, p, batch, refs, func(r a2ahop.Ref) db.A2AParticipant {
 			return db.A2AParticipant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
 		})
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		p.Missing("a2a")
 		return
@@ -372,4 +382,49 @@ func (s *Service) recoveryTodos(ctx context.Context, sid string, main bool, work
 		return hidden[t.Origin] || hidden[t.DirectionID] || hidden[t.ConversationID] || t.Supervision != nil && hidden[t.Supervision.Supervisor]
 	})
 	return todos, hidden
+}
+
+// RollingState reads the old main conversation while it is still selected.
+// Unlike the owner's general recovery view, this crosses a conversation boundary.
+func (h mainChatHost) RollingState(ctx context.Context, machine, sid string) string {
+	s := h.s
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if !s.mainStateAllowed(ctx, machine, sid) || s.ensureTodosLoaded(ctx) != nil {
+		return ""
+	}
+	hidden := s.privateSeats(ctx, sid)
+	if hidden == nil {
+		return ""
+	}
+	state := mainchat.NewRollingState(machine, sid, time.Now().In(s.location(ctx)), s.todos.segmentTasks(sid, hidden))
+	state.ReadDecisions(ctx, s.todoDB())
+	return s.mainState(ctx, machine, sid, state, s.visibleLedgerUserDecisions(ctx, machine, sid, true, ""))
+}
+
+func (s *Service) mainStateAllowed(ctx context.Context, machine, sid string) bool {
+	cfg, ok := s.savedSettings(ctx)
+	if !ok || sid == "" || sid != cfg.Main || machine != s.effective(ctx, cfg).mainRouteMachine() || !s.canReadPersonalMemory(ctx, machine, sid) {
+		return false
+	}
+	if other, known := s.notOwnerSession(ctx, machine, sid); !known || other {
+		return false
+	}
+	space, known := s.conversationSpace(ctx, sid)
+	return known && space == "" && !s.supervisionRoleOf(ctx, sid).IsLeader()
+}
+
+func (s *Service) mainState(ctx context.Context, machine, sid string, state *mainchat.RollingState, ledger assembled) string {
+	state.Ledger(ledger.Entries, ledger.Sensitive)
+	if row, ok := s.session(ctx, machine, sid); ok && row.Assistant && runSpace(row) == "" {
+		state.Workflows(row.Workflows)
+	}
+	if sc, err := s.schedule().LockedSchedule(ctx); err == nil {
+		state.Followups(sc.Tasks)
+		sc.Mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	return state.Summary()
 }

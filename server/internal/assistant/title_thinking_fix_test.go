@@ -43,11 +43,11 @@ func TestShortTitleSitesDropThinkingLeaks(t *testing.T) {
 	f := newFakeHub()
 	f.tabReply = "We need answer title"
 	s := newTestService(t, f)
-	if got := s.tabNameWithTimeout(ctx, "fix the login crash", time.Second); got != "" {
+	if got := s.agentNaming().TabName(ctx, "fix the login crash", time.Second); got != "" {
 		t.Fatalf("leaked tab name = %q, want empty", got)
 	}
 	f.tabReply = "Fix Login Crash"
-	if got := s.tabNameWithTimeout(ctx, "fix the login crash", time.Second); got != "Fix Login Crash" {
+	if got := s.agentNaming().TabName(ctx, "fix the login crash", time.Second); got != "Fix Login Crash" {
 		t.Fatalf("normal tab name = %q, want Fix Login Crash", got)
 	}
 
@@ -123,7 +123,7 @@ func TestShortTitleRequestsDisableThinkingWire(t *testing.T) {
 
 	t.Run("agent.title", func(t *testing.T) {
 		s, bodies, mu := titleCaptureService(t)
-		_ = s.tabNameWithTimeout(ctx, "fix the login crash", 5*time.Second)
+		_ = s.agentNaming().TabName(ctx, "fix the login crash", 5*time.Second)
 		mu.Lock()
 		defer mu.Unlock()
 		if len(*bodies) == 0 {

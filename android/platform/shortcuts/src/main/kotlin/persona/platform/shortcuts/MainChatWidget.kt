@@ -126,7 +126,8 @@ class MainChatWidget : GlanceAppWidget() {
                 interactions = pendingList,
             )
             val persisted = remember(paired, activePairing, conversationKey, liveSettled) {
-                if (paired && !liveSettled) MainChatWidgetStore.read(context, activePairing, conversationKey) else null
+                if (paired && !liveSettled) MainChatWidgetStore.read(context, activePairing, conversationKey)
+                    ?.let { MainChatWidgetState.withoutOthersWords(it, context.resources) } else null
             }
             val snapshot = MainChatWidgetState.selectSnapshot(
                 live = live,

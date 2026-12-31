@@ -11,22 +11,30 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger/ledgertest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+type orderCore struct{}
+
+func (orderCore) Store() platform.Store { return nil }
+func (orderCore) Now() time.Time        { return time.Now() }
+func (orderCore) Lang() i18n.Lang       { return i18n.En }
+func (orderCore) Logf(string, ...any)   {}
+
 type orderHost struct {
-	ledger.Core
-	Host
+	*platformtest.FakeBase
 }
 
-func (orderHost) Lang() i18n.Lang                          { return i18n.En }
-func (orderHost) Now() time.Time                           { return time.Now() }
 func (orderHost) OwnerActive(string, time.Time, time.Time) {}
+func (orderHost) Claim(string) string                      { return "" }
 
 func orderDesk() *Desk {
-	return NewDesk(ledger.New(orderHost{}, nil, nil, nil, nil, nil, nil), orderHost{})
+	return NewDesk(ledger.New(orderCore{}, nil, nil, nil, nil, nil, nil),
+		orderHost{FakeBase: &platformtest.FakeBase{}}, nil)
 }
 
 func orderMove(last string, at time.Time) connector.InboxThing {

@@ -17,7 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
+	"github.com/nwverse/persona/server/internal/testkit/voicetest"
 )
 
 // trLiveProxy wraps a voicetest.Live stand-in so a test can hold or reject specific /v1/live handshakes.

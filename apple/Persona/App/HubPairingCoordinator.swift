@@ -150,6 +150,9 @@ final class HubPairingCoordinator {
         model.restoreSaved()
         start(in: model)
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
     }
 
     /// What `StreamingText` asks for, prepared off the main thread as events arrive.
@@ -419,7 +422,10 @@ final class HubPairingCoordinator {
         }
         if let ssh, ssh.isUsable {
             let direct = ssh.always ? false : await HubRoute.healthProbe(.init(config: new))
-            if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url) }
+            if !direct {
+                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url)
+                new = new.scoped(to: SSHTunnels.pairingID)
+            }
         }
         let client = pairingClient(for: new)
         let pairedMachines: [Machine]
@@ -496,6 +502,9 @@ final class HubPairingCoordinator {
         link.live.connect(registry.primary(group)?.config ?? new)
         model.pushWatchConfigs()
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
         #if DEBUG
         if saveRegistryForTests != nil { return }
         #endif
@@ -552,7 +561,8 @@ final class HubPairingCoordinator {
         var tried: [HubRoute.Tried] = []
         if let ssh, ssh.isUsable, ssh.always {
             try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-            let first = candidates[0]
+            var first = candidates[0]
+            first.config = first.config.scoped(to: SSHTunnels.pairingID)
             let res = await inspectTunneled(first)
             tried = [.init(candidate: first, outcome: res.outcome, at: Date())]
             if res.outcome == .answers {
@@ -566,7 +576,8 @@ final class HubPairingCoordinator {
             tried = probe.tried
             if winner == nil, let ssh, ssh.isUsable {
                 try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-                let first = candidates[0]
+                var first = candidates[0]
+                first.config = first.config.scoped(to: SSHTunnels.pairingID)
                 let res = await inspectTunneled(first)
                 tried.append(.init(candidate: first, outcome: res.outcome, at: Date()))
                 if res.outcome == .answers {
@@ -755,6 +766,9 @@ final class HubPairingCoordinator {
         hubLink.live.connect(registry.primary(group)?.config ?? savedConfig)
         model.pushWatchConfigs()
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
         let recordedDeviceID = didTradeToken ? resolvedDeviceID : nil
         if !isolatedKeychain {
             Task {
@@ -908,6 +922,9 @@ final class HubPairingCoordinator {
         PortForwarder.shared.closeAll() // no hub left for a forwarded port to reach
         LoopbackCertificateTrustStore.shared.reset()
         LiveActivityController.shared.endAll() // its buttons would talk to a hub we no longer know
+        #if os(iOS)
+        LiveActivityController.shared.forgetHubReports()
+        #endif
         // No key may open a push any more: the notification extension tries every key left (PushCrypto.allKeys).
         for g in Set(registry.groups).union(PushCrypto.allKeys().map(\.group)) { PushCrypto.removeKey(group: g) }
         links = []
@@ -1080,6 +1097,7 @@ final class HubPairingCoordinator {
             if removalRevision == model.machineRemovalRevision[group] { replaceMachines(group, machines, in: model) }
             // refresh() already reconciles the loaded paging window and its counts.
             model.replaceInteractions(group, ixs, askedAt: asked)
+            model.summariesChanged() // the watch and the widgets keep no title a card no longer has
             link.live.ensureConnected()
         } catch {
             // The title says Waiting for Network / Connecting…; with several groups one unreachable is not an error to show.

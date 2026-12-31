@@ -86,6 +86,25 @@ func (s *Service) send(ctx context.Context, p wire.ChannelSendParams) (wire.Chan
 		// The host requires a non-empty ref; reject before deriving the receipt key or touching storage.
 		return wire.ChannelSendResult{}, &ext.Error{Code: "invalid_params", Message: "channel.send requires a ref"}
 	}
+	who, err := s.cfg.identity(ctx, "")
+	if err != nil {
+		return wire.ChannelSendResult{}, err
+	}
+	if p.ReplyTo == "" && who.Owner == "" {
+		return wire.ChannelSendResult{}, errNoOwner
+	}
+	if strings.HasPrefix(p.Ref, "bg:") {
+		v, err := s.visitor(ctx, p.ReplyTo)
+		if err != nil {
+			return wire.ChannelSendResult{}, err
+		}
+		if v.Message == "" || v.Message != p.ReplyTo || !who.Visitors[v.Chat] || v.Pair != who.Pair || who.Generation != v.Generation || p.Ask != nil || len(p.Images) > 0 || who.Owner == "" {
+			return wire.ChannelSendResult{}, ext.CannotSend("visitor reply outside its original conversation")
+		}
+	}
+	if p.Ask != nil && p.ReplyTo != "" {
+		return wire.ChannelSendResult{}, ext.CannotSend("buttons require a private chat")
+	}
 	key := receiptKeyOf(p.Ref)
 
 	s.sendMu.Lock()
@@ -109,11 +128,11 @@ func (s *Service) send(ctx context.Context, p wire.ChannelSendParams) (wire.Chan
 		close(call.done)
 	}()
 
-	call.result, call.err = s.sendOnce(ctx, p, key)
+	call.result, call.err = s.sendOnce(ctx, p, key, who)
 	return call.result, call.err
 }
 
-func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key string) (wire.ChannelSendResult, error) {
+func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key string, who policy) (wire.ChannelSendResult, error) {
 	// Plan and encode before touching storage or the platform: an encoding failure leaves no receipt.
 	plans, err := s.planSegments(p)
 	if err != nil {
@@ -136,6 +155,12 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		if doc.Fingerprint != fp {
 			return wire.ChannelSendResult{}, errFingerprintConflict
 		}
+		if doc.Pair != who.Pair || doc.Generation != who.Generation {
+			if p.ReplyTo != "" || !doc.failedBeforePairing() {
+				return wire.ChannelSendResult{}, errFingerprintConflict
+			}
+			doc.Pair, doc.Generation = who.Pair, who.Generation
+		}
 		if len(doc.Segments) != len(plans) {
 			return wire.ChannelSendResult{}, errors.New("send receipt segment plan differs from payload")
 		}
@@ -152,7 +177,7 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		segs = newSegmentDocs(plans)
 		doc = &receiptDoc{
 			Ref: p.Ref, Fingerprint: fp, State: segSending, Segments: segs, At: s.cfg.now(),
-			CardText: storedCardText(p),
+			CardText: storedCardText(p), Pair: who.Pair, Generation: who.Generation,
 		}
 		if err := s.putReceipt(ctx, key, 0, doc); err != nil {
 			return wire.ChannelSendResult{}, err
@@ -182,14 +207,6 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		}
 		rev++
 		return nil
-	}
-
-	// The owner is required for proactive sends; reply anchors need no owner id.
-	if p.ReplyTo == "" && s.cfg.identity.OwnerOpenID() == "" {
-		s.markAllFailed(doc, segs)
-		doc.State = segFailed
-		_ = persist()
-		return wire.ChannelSendResult{}, errNoOwner
 	}
 
 	// Phase 1: upload every media segment before sending the first message, so a later upload failure
@@ -240,7 +257,7 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 			}
 		}
 
-		mid, err := s.dispatchSegment(ctx, p, pl, content)
+		mid, err := s.dispatchSegment(ctx, p, pl, content, who.Owner)
 		if err != nil {
 			state, reason := classifySendError(err)
 			segs[i].State = state
@@ -262,6 +279,7 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		segs[i].MessageID = mid
 		if primaryID == "" {
 			// Receipt and reverse index commit together so a crash cannot leave edit without a kind.
+			doc.MessageID = mid
 			if err := s.commitReceiptAndIndex(ctx, key, rev, doc, mid); err != nil {
 				s.cfg.logf("lark bot: record receipt with index: %v", err)
 			} else {
@@ -281,7 +299,20 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 	return wire.ChannelSendResult{MessageID: primaryID}, nil
 }
 
-func (s *Service) dispatchSegment(ctx context.Context, p wire.ChannelSendParams, pl plannedSegment, content string) (string, error) {
+// Older senders claimed the ref before checking for an owner. A failed batch can still contain sent segments.
+func (d *receiptDoc) failedBeforePairing() bool {
+	if d.Pair != "" || d.State != segFailed || d.MessageID != "" {
+		return false
+	}
+	for _, seg := range d.Segments {
+		if seg.State != segFailed || seg.MessageID != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) dispatchSegment(ctx context.Context, p wire.ChannelSendParams, pl plannedSegment, content, owner string) (string, error) {
 	api := s.api()
 	if p.ReplyTo != "" {
 		// Do not set reply_in_thread: when the anchor is already a topic message, Feishu replies in
@@ -289,7 +320,7 @@ func (s *Service) dispatchSegment(ctx context.Context, p wire.ChannelSendParams,
 		// verified against the official reply API documentation, not against a live tenant.
 		return api.replyMessage(ctx, p.ReplyTo, pl.msgType, content, pl.uuid)
 	}
-	owner := s.cfg.identity.OwnerOpenID()
+
 	return api.sendMessage(ctx, "open_id", owner, pl.msgType, content, pl.uuid)
 }
 
@@ -382,13 +413,14 @@ func classifySendError(err error) (string, string) {
 	var pe *platformError
 	if errors.As(err, &pe) {
 		switch {
-		case pe.status >= 500:
+		case pe.transport:
 			return segUnknown, pe.Error()
-		case pe.code == codeMessageBeingSent:
+		case pe.status >= 500 || pe.code == codeMessageBeingSent || pe.code == codePlatformInternalError:
 			return segUnknown, pe.Error()
-		case pe.status == http.StatusTooManyRequests || pe.code == 99991400 || pe.code == 230020:
-			return segFailed, pe.Error()
-		case pe.status >= 400:
+		case pe.status == http.StatusTooManyRequests ||
+			pe.code == 99991400 || pe.code == 230020 || pe.code == codeOpRateLimited ||
+			pe.status >= 400 ||
+			(pe.status >= 200 && pe.status < 300 && pe.code != 0):
 			return segFailed, pe.Error()
 		}
 	}
@@ -409,7 +441,11 @@ func (e *platformError) Error() string {
 	return fmt.Sprintf("lark bot: HTTP %d code %d: %s", e.status, e.code, e.msg)
 }
 
-const codeMessageBeingSent = 230049
+const (
+	codeMessageBeingSent      = 230049
+	codeOpRateLimited         = 230429
+	codePlatformInternalError = 99991500
+)
 
 type feishuAPI struct {
 	domain   string
@@ -525,8 +561,8 @@ func (a *feishuAPI) updateCardMessage(ctx context.Context, messageID, cardJSON s
 }
 
 func clip(s string, n int) string {
-	if len(s) <= n {
-		return s
+	if n <= 0 {
+		return ""
 	}
-	return s[:n]
+	return truncateUTF8Bytes(s, n)
 }

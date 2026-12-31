@@ -4,7 +4,9 @@
 import { memo, useMemo } from "react";
 import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
 import type { Element, Root } from "hast";
-import type { PluggableList } from "unified";
+import type { Pluggable, PluggableList } from "unified";
+import { rehypeChunkPathLinks, samePathLinks, type ChunkPathLinks } from "./chunk-path-links";
+import { rehypePersonPills } from "../markdown-rehype";
 import { FadeListItem, FadeSpan } from "./FadeSpan";
 import { chunkState, rehypeStreamWordFade, type WordFadeState } from "./wordFade";
 
@@ -12,7 +14,13 @@ type StreamChunkProps = {
   start: number;
   content: string;
   remarkPlugins: PluggableList;
-  rehypePlugins: PluggableList;
+  /** The rehype plugins, with the path-link step (if any) in its place. Any other step that reads path answers would
+   *  leave sealed chunks stale: they are compared by `links` alone. */
+  rehypePlugins: (pathLinks: Pluggable[]) => PluggableList;
+  /** What is known of the paths by now, or null when none is linked. */
+  links: ChunkPathLinks | null;
+  /** Resolved person queries across the reply (empty when none matched). Only chunks containing a resolved query reparse. */
+  people?: readonly string[];
   components: Components;
   urlTransform: UrlTransform;
   fade: WordFadeState | null;
@@ -46,6 +54,15 @@ function rehypePendingAssistantCard(language: string) {
   };
 }
 
+function chunkPeopleSignature(people: readonly string[] | undefined, content: string): string {
+  if (!people?.length) return "";
+  let sig = "";
+  for (const q of people) {
+    if (content.includes(q)) sig += q + "\0";
+  }
+  return sig;
+}
+
 function sameStreamChunk(previous: StreamChunkProps, next: StreamChunkProps): boolean {
   // Only a sealed block's fade object may disappear at settlement without a reparse. Its existing DOM finishes the
   // animation naturally. The growing tail, a mid-stream motion change and a one-shot fade still parse again.
@@ -54,6 +71,8 @@ function sameStreamChunk(previous: StreamChunkProps, next: StreamChunkProps): bo
     && previous.content === next.content
     && previous.remarkPlugins === next.remarkPlugins
     && previous.rehypePlugins === next.rehypePlugins
+    && samePathLinks(previous.links, next.links, next.start, next.content)
+    && chunkPeopleSignature(previous.people, previous.content) === chunkPeopleSignature(next.people, next.content)
     && previous.components === next.components
     && previous.urlTransform === next.urlTransform
     && previous.plain === next.plain
@@ -67,6 +86,8 @@ export const StreamChunk = memo(function StreamChunk({
   content,
   remarkPlugins,
   rehypePlugins,
+  links,
+  people,
   components,
   urlTransform,
   fade,
@@ -76,11 +97,17 @@ export const StreamChunk = memo(function StreamChunk({
 }: StreamChunkProps) {
   const state = fade ? chunkState(fade, String(start), wholeDocument) : null;
   const plugins = useMemo<PluggableList>(() => {
-    const all = [...rehypePlugins];
+    const chunkPlugins: Pluggable[] = [];
+    if (links) chunkPlugins.push(rehypeChunkPathLinks(links, start, content));
+    if (people?.length) {
+      const matched = new Set(people);
+      chunkPlugins.push(rehypePersonPills((q) => matched.has(q)));
+    }
+    const all = rehypePlugins(chunkPlugins);
     if (pendingCard) all.push([rehypePendingAssistantCard, pendingCard]);
     if (state) all.push([rehypeStreamWordFade, state, plain]);
     return all;
-  }, [rehypePlugins, state, plain, pendingCard]);
+  }, [rehypePlugins, links, people, start, content, state, plain, pendingCard]);
   const fadeComponents = useMemo<Components>(
     () =>
       state

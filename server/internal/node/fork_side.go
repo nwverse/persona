@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +19,7 @@ import (
 // Side chats (#19005; docs/protocol/protocol.md "Side chats"): a question asked beside an Agent session, the way the
 // Claude app's side chat works. The side knows the session's conversation, works in its folder with its agent,
 // launcher, model and permission mode, and never writes to it: the session's own transcript and a turn it is running
-// are left alone. The side is a session of its own, linked to the session it was opened from (sessionState.SideOf),
+// are left alone. The side is a session of its own, linked to the session it was opened from (record.View.SideOf),
 // which the list names as its parent_agent_id, so the managers fold it under that session as a side (folded_as "side")
 // and the clients' Side sessions panels show it.
 //
@@ -61,10 +62,10 @@ func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID strin
 	if !ok {
 		return sideResult{}, refusal("side_unsupported", "This session is not on this computer's list", nil)
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(parent.SessionID, parent.Cwd); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(parent.SessionID, parent.Cwd); isGuest {
 		return sideResult{}, refusal("side_unsupported", "A guest conversation cannot have a side chat", nil)
 	}
-	if n.isVisitorSession(parent.SessionID) {
+	if n.sessionFlags().Visitor(parent.SessionID) {
 		return sideResult{}, refusal("side_unsupported", "A visitor session cannot have a side chat", nil)
 	}
 	if reason := nodekit.SideRefusal(parent, n.isAssistantSession(parent.SessionID), subagentSep); reason != "" {
@@ -119,11 +120,11 @@ func (n *Node) markSide(id, parent string) {
 		return
 	}
 	cwd := ""
-	if _, ok := n.state.get(id); !ok {
+	if _, ok := n.state.Get(id); !ok {
 		cwd = n.sessionCwd(id)
 	}
 	ro, bc := n.isDispatchReadonly(parent), n.sessionBoundaryConstraints(parent)
-	n.state.linkSide(id, parent, cwd, ro, bc, time.Now().UTC())
+	n.state.LinkSide(id, parent, cwd, ro, bc, time.Now().UTC())
 	n.notifySessions()
 }
 
@@ -160,11 +161,11 @@ func firstValidEffort(launcher string, candidates ...string) string {
 }
 
 func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string, images []proto.Image) map[string]any {
-	st, _ := n.state.get(parent.SessionID)
-	_, owned := n.state.personaStart(parent.SessionID)
-	cwd, launcher := firstNonEmpty(parent.Cwd, st.Cwd), firstNonEmpty(parent.Launcher, st.Launcher)
+	st, _ := n.state.Get(parent.SessionID)
+	_, owned := n.state.PersonaStart(parent.SessionID)
+	cwd, launcher := firstNonEmpty(parent.Cwd, st.Cwd()), firstNonEmpty(parent.Launcher, st.Launcher())
 	modeLauncher := firstNonEmpty(parent.Agent, launcher, "claude")
-	model := modelswitch.InheritedModelForAgent(parent.Agent, parent.SourceKind, parent.RequestedModel, firstNonEmpty(n.pickedModel(parent.SessionID), st.Model), parent.Model, owned)
+	model := modelswitch.InheritedModelForAgent(parent.Agent, parent.SourceKind, parent.RequestedModel, firstNonEmpty(n.pickedModel(parent.SessionID), st.Model()), parent.Model, owned)
 	params := map[string]any{"cwd": cwd, "prompt": prompt, "name_hint": parent.Title}
 	if len(images) > 0 {
 		params["images"] = images
@@ -181,23 +182,20 @@ func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string,
 	if mode := firstValidMode(modeLauncher, parent.PermissionMode); mode != "" {
 		params["permission_mode"] = mode
 	}
-	modelEffort := modelswitch.InheritedModelEffort(model, st.Model, st.ModelEffort, agySameModel)
+	modelEffort := modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
 	n.mu.Lock()
-	m := n.modes[parent.SessionID]
+	m, _ := n.settings.View(parent.SessionID)
 	n.mu.Unlock()
-	notedEffort := ""
-	if m.Effort != "" && (m.agyEffortModel == "" || model == "" || agySameModel(model, m.agyEffortModel)) {
-		notedEffort = m.Effort
-	}
+	notedEffort := m.EffortFor(model)
 	if !proto.IsOrchestratorModelID(model) {
-		if effort := firstValidEffort(modeLauncher, parent.Effort, notedEffort, st.AppEffort, modelEffort); effort != "" {
+		if effort := firstValidEffort(modeLauncher, parent.Effort, notedEffort, st.AppEffort(), modelEffort); effort != "" {
 			params["effort"] = effort
 		}
 	}
 	if parent.Host != "" && n.checkStartHost(parent.Host) == nil {
 		params["host"] = parent.Host
 	}
-	if st.DispatchReadonly {
+	if st.DispatchReadonly() {
 		params["enforce_readonly"] = true
 	}
 	if clientMsgID != "" {
@@ -234,7 +232,7 @@ func (n *Node) sideRecord(ctx context.Context, parent proto.Session) string {
 	if agent == "" {
 		agent = "claude"
 	}
-	if agent == "claude" || agent == "codex" || agent == agyAgent {
+	if _, ok := n.cli(agent).(switchflow.Source); ok {
 		note, err := n.handoffNoteFor([]modelswitch.HandoffSpan{{SessionID: parent.SessionID, Agent: agent}}, modelswitch.HandoffNote{From: agent, To: agent, Side: true})
 		if err == nil && len(note.Items) > 0 {
 			return modelswitch.BuildHandoff(note)

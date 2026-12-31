@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,8 +9,13 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -67,15 +73,15 @@ func (ts *taskSpace) reply() map[string]any {
 }
 
 func withTaskSpaceReply(res any, ts *taskSpace) any {
-	m, ok := res.(map[string]any)
-	if !ok {
-		return res
-	}
-	if workspace := ts.reply(); workspace != nil {
-		m["task_workspace"] = workspace
+	if m, ok := res.(map[string]any); ok {
+		if workspace := ts.reply(); workspace != nil {
+			m["task_workspace"] = workspace
+		}
 	}
 	return res
 }
+
+func (ts *taskSpace) taskID() assistantwire.TaskID { return assistantwire.TaskID(ts.task) }
 
 func (ts *taskSpace) current() string {
 	if ts == nil {
@@ -83,19 +89,20 @@ func (ts *taskSpace) current() string {
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.got != "" {
-		return ts.got
-	}
-	return ts.id
+	return cmp.Or(ts.got, ts.id)
 }
 
 // startPlaceOf is what launch proves of the pane a start put session id in. In Orca it claims the tab for the session.
-func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) startPlace {
-	at := startPlace{pane: pane, task: taskSpaceIn(ctx, launch), adopted: adoptedPane(ctx) != nil, cleared: clearingSession(ctx), retry: retryStartFrom(ctx)}
-	if h, ok := launch.(*orcaHost); ok {
-		at.taskHost, at.owner, at.backend = host.Orca, h.claimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
+func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) record.StartPlace {
+	at := recordwire.StartHost{Pane: pane, Adopted: adoptedPane(ctx) != nil, Tabbed: host.ParsePane(pane).Kind == host.Herdr}
+	if ts := taskSpaceIn(ctx, launch); ts != nil {
+		at.Task = &recordwire.StartTask{ID: ts.taskID(), Label: ts.label, Adopted: ts.adopted, Workspace: ts.current}
 	}
-	return at
+	if h, ok := launch.(*orcaHost); ok {
+		at.TaskHost, at.Owner, at.Backend = host.Orca, h.ClaimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
+	}
+	at.Legs, at.SwitchedFrom = switchflow.EngineHistoryOf(ctx)
+	return record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx))
 }
 
 // tabSpace keeps ordinary directory placement unless a classic herdr or Orca task supplies its placement. A recorded task workspace
@@ -182,7 +189,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 	if err != nil {
 		return nil, err
 	}
-	created := fromHerdrCreated(target.SessionName(), c)
+	created := classic.FromHerdrCreated(target.SessionName(), c)
 	if created.SlotID != "" {
 		_ = renameSlot(ctx, h, created.SlotID, tabLabel(tabName, nil))
 	}
@@ -204,7 +211,7 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	if session, _ := herdr.SplitID(id); !ok || session != "" {
 		return nil, refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
 	}
-	if !n.state.ownsTaskSpace(task, id) {
+	if !n.state.OwnsTaskSpace(task, id) {
 		return nil, refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
 	}
 	layout, err := h.Snapshot(ctx)

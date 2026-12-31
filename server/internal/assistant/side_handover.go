@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -294,7 +295,7 @@ func (s *Service) sideHandoverNotice(ctx context.Context, t Todo, side, to, reas
 	if !fresh {
 		return
 	}
-	if _, ok := s.keepRelayLater(to, relayMsg{
+	if _, ok := s.keepRelayLater(to, relay.Message{
 		From:      "side_handover",
 		FromTitle: title,
 		Tool:      "side_handover",
@@ -327,7 +328,7 @@ func (s *Service) handOverReview(ctx context.Context, t Todo, side, to string, n
 // ensuring digestEntry verifies that to still supervises the task; clearing any matching early sent entry lets a
 // same-key handover (such as an external-PR wake or same-microsecond update) pass admission.
 func (s *Service) signalHandedOverReview(todoID, to, key, detail string) {
-	g := superviseSignal{Todo: todoID, Kind: supervisequeue.SigReview, Key: key, Recipient: to, Detail: detail}
+	g := supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigReview, Key: key, Recipient: to, Detail: detail}
 	s.supervise.mu.Lock()
 	s.supervise.forgetToldLocked(g)
 	s.supervise.mu.Unlock()

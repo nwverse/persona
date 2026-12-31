@@ -9,12 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
@@ -52,7 +54,6 @@ const (
 	todoForwardMatchLink  = inboxlink.MatchLink
 	todoForwardMatchChat  = inboxlink.MatchChat
 	todoForwardMatchJudge = inboxlink.MatchJudge
-	inboxForwardFailure   = "todo_forward_failed"
 )
 
 func (s *Service) fallbackOrKeepVisible(ctx context.Context, it *record.InboxItem, t Todo, u, envelope, reason string, wait bool, check func() bool, pending *inboxTodoForwardRecord) todoForwardDelivery {
@@ -93,10 +94,6 @@ func (s *Service) forwardInboxSoon(ctx context.Context) {
 			}
 		}
 	}()
-}
-
-func extractInboxTaskURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
-	return inboxlink.SubjectOf(it).TaskURLs(false)
 }
 
 // inboxForwardTodoIndex is the forward index of the open to-dos, with the to-dos it was built from.
@@ -329,7 +326,7 @@ func (s *Service) forwardStillCurrent(ctx context.Context, f inboxlink.Forward, 
 	if !ok {
 		return false
 	}
-	matches := idx.forwardMatches(inboxlink.SubjectOf(&live))
+	matches := idx.forwardMatches(s.inboxLinks().Subject(&live))
 	if !slices.ContainsFunc(matches, func(current todoForwardMatch) bool {
 		return current.todo.ID == t.ID && (m.peers == nil || s.inbox.forwards.StillAssigned(it.ID, t.ID, it.Last, current.peers)) && current.canonicalURL == m.canonicalURL && current.wait == m.wait && current.matchKind == m.matchKind
 	}) {
@@ -422,7 +419,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 		return
 	}
 	undo, won, err := s.inbox.forwards.Reserve(snap.ID, curTodo.ID, snap.Last, func(owner string) (func(context.Context) error, bool, error) {
-		return s.reserveLegacyExternalInbox(ctx, snap, owner)
+		return s.inbox.sources.ReserveLegacyExternalInbox(ctx, snap, owner)
 	})
 	if !won || err != nil {
 		if err != nil {
@@ -449,7 +446,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 		return
 	}
 	if res.status == TodoForwardFailed && curTodo.Supervision != nil && !s.reporterStopped(ctx, curTodo.Origin) {
-		g := superviseSignal{Todo: curTodo.ID, Kind: sigInbox, Report: inboxForwardFailure, Key: snap.ID + "@" + snap.Last,
+		g := supervisequeue.Signal{Todo: curTodo.ID, Kind: supervisequeue.SigInbox, Report: supervisequeue.InboxForwardFailure, Key: snap.ID + "@" + snap.Last,
 			Detail: "The Inbox event could not reach the task's Agent. Review the linked event and decide the next step.",
 			Inbox: &prompts.SuperviseInbox{Item: snap.ID, URL: m.canonicalURL, PRs: prs,
 				Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40), Count: 1}}
@@ -467,7 +464,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 
 	rec := inboxTodoForwardRecord{
 		InboxItemID: wireids.InboxItemID(snap.ID), TodoID: wireids.TodoID(curTodo.ID), Last: snap.Last, CanonicalURL: m.canonicalURL,
-		Status: res.status, MachineID: wireids.MachineID(res.machineID), SessionID: wireids.SessionID(res.sessionID),
+		Status: inboxlink.ForwardStatusOf(res.status), MachineID: wireids.MachineID(res.machineID), SessionID: wireids.SessionID(res.sessionID),
 		ClientMsgID: wireids.ClientMsgID(res.clientMsgID), WasResume: res.wasResume, Reason: res.reason, ForwardedAt: now,
 	}
 	if res.uncertain {
@@ -537,7 +534,7 @@ func (s *Service) emitForwardNeedsUserInfo(ctx context.Context, curTodo Todo, sn
 	}
 }
 
-func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+func (s *Service) inboxForwardWakeEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok || !taskOpen(t) || t.Supervision == nil {
 		return prompts.SuperviseEntry{}, false, false
@@ -557,7 +554,7 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 	if allowed, err := s.inboxItemModelAllowed(ctx, it.ID); !allowed || err != nil {
 		return prompts.SuperviseEntry{}, false, err != nil
 	}
-	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: sigInbox, Detail: g.Detail,
+	e := prompts.SuperviseEntry{ID: t.ID, Title: t.Title, Kind: supervisequeue.SigInbox, Detail: g.Detail,
 		Link: todoLink(web, t.ID), Quiet: t.Quiet, Inbox: g.Inbox}
 	s.setEntryTaskContext(ctx, t, web, &e)
 	return e, true, false
@@ -828,9 +825,9 @@ func (s *Service) resolveFallbackSupervisorConversation(ctx context.Context, t T
 	return "", ""
 }
 
-func (s *Service) deliverFallbackRelay(ctx context.Context, machineID, convID string, msg relayMsg, check func() bool) (accepted bool, failReason string, ambiguous bool) {
+func (s *Service) deliverFallbackRelay(ctx context.Context, machineID, convID string, msg relay.Message, check func() bool) (accepted bool, failReason string, ambiguous bool) {
 	c, ok := s.session(ctx, machineID, convID)
-	queue := !ok || c.Starting || s.relayReplacing(convID) || c.Status == proto.StatusWorking || s.relayWaits(convID, msg)
+	queue := !ok || c.Starting || s.relays.IsReserved(convID) || c.Status == proto.StatusWorking || s.relays.Waits(convID, msg, false)
 	if !check() {
 		return false, "", false
 	}
@@ -914,9 +911,9 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *reco
 }
 
 func (s *Service) relayFallbackNotice(ctx context.Context, t Todo, machineID, convID, onceID, url, reason, body string, check func() bool) (accepted bool, failReason string, ambiguous bool) {
-	return s.deliverFallbackRelay(ctx, machineID, convID, relayMsg{
+	return s.deliverFallbackRelay(ctx, machineID, convID, relay.Message{
 		From: t.ID, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.task_notice_source", i18n.Args{"title": clip(oneLine(t.Title), 60)}),
-		Tool: noticeTool, Text: inboxcontext.ForwardFallbackNotice(t.Title, t.ID, url, reason, body), OnceID: onceID, At: time.Now().UTC(),
+		Tool: relay.NoticeTool, Text: inboxcontext.ForwardFallbackNotice(t.Title, t.ID, url, reason, body), OnceID: onceID, At: time.Now().UTC(),
 	}, check)
 }
 

@@ -80,6 +80,21 @@ internal fun ToDecideEntry(ids: List<String>, state: ToDecideState, showing: Boo
         hint = stringResource(R.string.chat_tray_hint_to_decide))
 }
 
+/** A card of which nothing says yet whether it belongs here ([ToDecideCard.withheld]): its kind, and the way to the rest of it. */
+@Composable
+@OptIn(ExperimentalLayoutApi::class)
+internal fun ToDecideWithheld(card: ToDecideCard, ids: List<String>, index: Int, state: ToDecideState, onOpen: () -> Unit) {
+    Column(Modifier.testTag("to-decide-withheld")) {
+        if (ids.size > 1) ToDecidePosition(ids.size, index, { state.select(ids, index + it) }, Modifier.padding(horizontal = Tokens.Space.m))
+        DecisionDock(card.request.toDecisionKind(), card.request.headline.text(), kicker = stringResource(R.string.chat_tray_other_conversation)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
+                JTextButton(stringResource(R.string.chat_tray_review), onOpen, modifier = Modifier.testTag("to-decide-withheld-open"))
+                JTextButton(stringResource(persona.core.designsystem.R.string.designsystem_collapse), { state.collapse(ids) })
+            }
+        }
+    }
+}
+
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
 internal fun ToDecidePanel(
@@ -110,13 +125,15 @@ internal fun ToDecidePanel(
     val canAnswer = requestBlock == null && !busy && !request.answerLocked && !request.isSupervisorHeld && !terminalOnly &&
         (!uncertain || request.answerDeliveryState != null) && !linkVisible && !RequestExpiry.expired(request.expiresAt, now)
     val skip = if (canAnswer && noSkip == null) AnswerBuilder.build(request, AnswerAction.CancelQuestion, AnswerDraft()).resolution else null
+    val cancel: () -> Unit = { skip?.let(currentAnswer) }
+    QuestionCancellationConfirmation(cancellationGuard, skip != null, request.headline.text(), cancel)
     val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
     val actions: @Composable (Boolean, () -> Unit) -> Unit = { fullPage, collapse ->
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             if (onViewSource != null) JTextButton(stringResource(R.string.chat_to_decide_view_source), onViewSource)
             if (!terminalOnly && (skip != null || noSkip != null || request.canCancel == true)) JTextButton(
-                stringResource(R.string.chat_to_decide_skip), { skip?.let(currentAnswer) },
-                modifier = Modifier.questionCancellationTapGuard(cancellationGuard), enabled = skip != null,
+                stringResource(R.string.chat_to_decide_skip), cancel,
+                modifier = Modifier.questionCancellationTapGuard(cancellationGuard, skip != null, cancel), enabled = skip != null,
             )
             if (onDiscardLocal != null && !request.isSupervisorHeld && !terminalOnly && request.isLocalDiscard(requestBlock)) JTextButton(
                 stringResource(R.string.chat_card_discard_local), onDiscardLocal, enabled = !busy && !linkVisible && !request.answerLocked,

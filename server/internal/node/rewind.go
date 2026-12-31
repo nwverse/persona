@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	claudeexec "github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -64,6 +65,12 @@ type rewindOpts struct {
 	ReportCut bool `json:"report_cut,omitempty"`
 }
 
+func (o rewindOpts) request() nodeassistant.RewindRequest {
+	return nodeassistant.RewindTo(o.TargetItemID, o.Prompt, o.Occurrence, o.PromptsAfter).
+		Expect(o.ExpectedHistory, o.ExpectedBoundary).
+		Confirm(o.Restore, o.Reason, o.Stop, o.ReportCut)
+}
+
 // runtimeParams is o as a runtime connection takes it.
 func (o rewindOpts) runtimeParams(id, restore string) map[string]any {
 	params := map[string]any{"session_id": id, "restore": restore}
@@ -97,7 +104,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if !o.Reason.Valid() {
 		return nil, fmt.Errorf("bad params: invalid rewind reason %q", o.Reason)
 	}
-	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
+	if err := n.switching().Refusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return nil, err
 	}
 	if o.Stop && n.isAssistantSession(id) {
@@ -108,7 +115,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 		return nil, rewindError(rewindUnsupported, "Guest conversations cannot be rewound.")
 	}
 	if n.isAssistantSession(id) {
@@ -118,17 +125,8 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		h.mu.Lock()
 		supported := h.hello.Caps.Rewind
 		h.mu.Unlock()
-		// Files only where the row offers them (capabilities.rewind_code, from what the runtime's agent can do).
-		code := s.Capabilities != nil && s.Capabilities.RewindCode != nil && *s.Capabilities.RewindCode
-		if !supported || s.IsSubagent || strings.Contains(id, subagentSep) || o.Restore != RestoreConversation && !code ||
-			s.Capabilities != nil && s.Capabilities.Rewind != nil && !*s.Capabilities.Rewind {
-			return nil, rewindError(rewindUnsupported, "This session does not support the requested rewind.")
-		}
-		if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked || s.Status == proto.StatusOffline {
-			return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
-		}
-		if n.runtimes.activeCompaction(id) != nil {
-			return nil, rewindError(rewindBusy, "Wait for compaction to finish before rewinding.")
+		if err := o.request().CheckRuntime(s, false, supported, strings.Contains(id, subagentSep), n.runtimes.activeCompaction(id) != nil); err != nil {
+			return nil, err
 		}
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
@@ -142,8 +140,8 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		}
 		launcher := ""
 		if n.state != nil {
-			if st, ok := n.state.get(id); ok {
-				launcher = st.Launcher
+			if st, ok := n.state.Get(id); ok {
+				launcher = st.Launcher()
 			}
 		}
 		params := o.runtimeParams(id, o.Restore)
@@ -154,18 +152,9 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		} else if err := n.limitTurnParams(cctx, h, id, launcher, params, false, true); err != nil {
 			return nil, err
 		}
-		n.invalidateRuntimeReadFlights(id)
-		defer n.invalidateRuntimeReadFlights(id)
-		if _, lateErr := n.readonlyActionGate(cctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); lateErr != nil {
-			return nil, lateErr
-		}
-		var res map[string]any
-		finishAgy := n.runtimes.agyWorkBegin(h, "session.rewind", id)
-		err := h.peer.Call(cctx, "session.rewind", params, &res)
-		finishAgy(err, false)
-		return res, err
+		return n.callRuntimeRewind(cctx, h, id, params, roGen, roCapGen, rewindRO, launcher)
 	}
-	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(nil, n.readonlySessionIDs(nil, id)...) {
+	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
 		return nil, readonlyStartUnsupported()
 	}
 	if _, known := n.codexSource(id); known {
@@ -318,4 +307,19 @@ func (n *Node) applyRewound(id string, f *transcript.File, span transcript.Span)
 	if watched {
 		n.pushItems(id, nil, span)
 	}
+}
+
+// callRuntimeRewind checks the exact profile and capability generations again
+// just before handing the mutation to the runtime.
+func (n *Node) callRuntimeRewind(ctx context.Context, h *runtimeConn, id string, params map[string]any, roGen, roCapGen uint64, rewindRO bool, launcher string) (map[string]any, error) {
+	n.invalidateRuntimeReadFlights(id)
+	defer n.invalidateRuntimeReadFlights(id)
+	if _, err := n.readonlyActionGate(ctx, h, id, roGen, roCapGen, rewindRO, true, nil, launcher, false); err != nil {
+		return nil, err
+	}
+	var res map[string]any
+	finish := n.runtimes.agyWorkBegin(h, "session.rewind", id)
+	err := h.peer.Call(ctx, "session.rewind", params, &res)
+	finish(err, false)
+	return res, err
 }

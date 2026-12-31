@@ -19,7 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -225,11 +227,9 @@ func sameAgyIdleThresholds(n *Node) {
 	})
 }
 
-// agyIdleReadyNow is IdleCompactor.Ready with the thresholds the node holds row's session to.
+// agyIdleReadyNow is a sweep's look at row with the thresholds the node holds its session to.
 func agyIdleReadyNow(n *Node, h *runtimeConn, row proto.Session, now time.Time) (time.Duration, bool) {
-	host := agyIdleHost{n: n, IdleRecords: n.state}
-	limits := n.agyIdle.Limits(host, n.agyIdleCompactionPolicy(), row.SessionID, false)
-	match := n.agyIdle.Ready(host, idleCompactHostOf(h), row, limits, now, true)
+	match := n.agyIdleReady(h, row, n.agyIdleLimits(row.SessionID), now, true)
 	return match.IdleFor(), match.Threshold() != 0
 }
 
@@ -308,7 +308,7 @@ func dialAgyCompanionForStoppedTest(t *testing.T, n *Node, convRow string, updat
 }
 
 func builtinAgyRemoteRow() proto.Launcher {
-	return proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true}
+	return proto.Launcher{Name: launchers.AgyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: launchers.AgyRemoteCLIDisplayName, RemoteAgent: true}
 }
 
 // agyNoticeScreen is agy's input box under its start notice, which swallows typed input until Esc (#11437).
@@ -436,8 +436,7 @@ func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixt
 	writeFile(t, filepath.Join(realAgy, "antigravity-oauth-token"), "tok-v1")
 	writeFile(t, filepath.Join(realAgy, "settings.json"), `{"modelProvider":"oauth"}`)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	n.agyRuns().keychain = func(context.Context) string { return "keychain:none" }
-	t.Cleanup(n.agyRuns().close)
+	t.Cleanup(n.adapters.agy.Close)
 	return &fakeAgyWarmFixture{
 		home:      home,
 		realAgy:   realAgy,
@@ -453,17 +452,6 @@ type fakeAgyWarmFixture struct {
 	tracePath string
 	node      *Node
 	exePath   string
-}
-
-// workerPIDs is the PID of each process key's worker, by launcher key.
-func (p *agyModelRunPool) workerPIDs() map[string]int {
-	out := map[string]int{}
-	for launcherKey, w := range p.WorkersByLauncher() {
-		if aw := agyWarmWorkerFromMP(w); aw != nil {
-			out[launcherKey] = aw.PID()
-		}
-	}
-	return out
 }
 
 func mustAgyWarmRun(t *testing.T, n *Node, p proto.ModelRunParams) proto.ModelRunAnswer {
@@ -531,7 +519,7 @@ func clearAgyNode(t *testing.T) (*Node, *fakeHerdr, string, string) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	withAgyLauncher(t)
 	id := otherSession(host.Agent{Agent: agyAgent, PaneID: clearPaneID})
-	n.state.put(id, sessionState{Pane: clearPaneID, Launcher: agyAgent, Cwd: cwd, Model: "gemini-4-neon-high", ModelEffort: "high", AppMode: proto.ModePlan})
+	recordtest.Put(n.state, id, recordtest.Row{Pane: clearPaneID, Launcher: agyAgent, Cwd: cwd, Model: "gemini-4-neon-high", ModelEffort: "high", AppMode: proto.ModePlan})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyAgentRow(proto.StatusIdle, clearPaneID, "w1:t1", "w1", cwd, agySwitchConv)}, nil))
 	f.setScreens(clearPaneID, "? for shortcuts\n", "? for shortcuts\n")
 	listSessions(t, n)

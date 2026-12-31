@@ -1,14 +1,14 @@
 // Governed global overlay for cross-machine link routing. Business hosts (ChatView and TerminalPanel) mount one
 // host; click paths publish a request through link-routing-picker-state. All optional controls are credited through
 // the hidden-by-default placement projection in link-routing-placements.ts.
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactElement } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react";
 import { Dialog, toast } from "../../ui/atoms";
 import { t } from "../../i18n";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { getState, useStore } from "../../lib/store";
 import type { Machine } from "../../lib/types";
 import { linkRoutingBrowserID, linkRoutingProfileID, type BrowserInfo } from "../../lib/link-routing-wire";
-import { fetchMachineBrowsers, openRemoteLinkDetailed } from "../../lib/link-routing-execution";
+import { desktopPortTunnelAvailable, fetchMachineBrowsers, openLinkInAppOrTunnel, openRemoteLinkDetailed, tunnelPortForURL } from "../../lib/link-routing-execution";
 import { rememberLinkRoutingRule } from "../../lib/link-routing-store";
 import { classifyLinkURL, defaultTargetSelection, isLoopbackLinkURL, type LinkRoutingContext } from "../../lib/link-routing-engine";
 import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
@@ -72,7 +72,7 @@ function targetRowsForMachine(machine: Machine, browsers: BrowserInfo[]): Target
 }
 
 export function LinkRoutingPickerHost(
-  _props: { "data-ui-placement"?: string; formFactor?: UIPlacementFormFactor } = {},
+  _props: { "data-ui-placement"?: string; formFactor?: UIPlacementFormFactor; onClose?: () => void } = {},
 ): ReactElement | null {
   const formFactor = _props.formFactor ?? "regular";
   const request = useSyncExternalStore(subscribeLinkRoutingRequest, getLinkRoutingRequest, getLinkRoutingRequest);
@@ -99,13 +99,21 @@ export function LinkRoutingPickerHost(
   const [browsers, setBrowsers] = useState<Record<string, BrowserInfo[]>>({});
   const [selected, setSelected] = useState("");
   const [remember, setRemember] = useState(false);
+  const [inApp, setInApp] = useState(false);
   const [privateConfirmed, setPrivateConfirmed] = useState(false);
   const [scopeLabel, setScopeLabel] = useState("");
+  // Synchronous fence for double-click / repeated activations: the ref closes the gap before React re-renders,
+  // while `opening` disables the button for the duration of the request.
+  const openingRef = useRef(false);
+  const [opening, setOpening] = useState(false);
 
   // Depend on the request identity only: a machines refresh must not reset the chosen machine/browser/profile.
   useEffect(() => {
     if (!request) return;
+    openingRef.current = false;
+    setOpening(false);
     setRemember(false);
+    setInApp(false);
     setPrivateConfirmed(false);
     setSelected("");
     setScopeLabel(scopeFields(request.url, request.context)?.label ?? "");
@@ -137,46 +145,68 @@ export function LinkRoutingPickerHost(
   const blocked = classification === "metadata" || classification === "invalid";
   const onlineMachines = machines.filter((machine) => machine.online);
   const [machineId, browserId, profileId] = selected.split("::");
-  const selectedMachineOnline = onlineMachines.some((machine) => machine.id === machineId);
-  const canOpen = Boolean(machineId) && selectedMachineOnline && !blocked && onlineMachines.length > 0;
+  const selectedMachine = onlineMachines.find((machine) => machine.id === machineId);
+  const selectedMachineOnline = Boolean(selectedMachine);
+  const inAppSupported = selectedMachine?.preview_url === true;
+  const tunnelHint = desktopPortTunnelAvailable() && tunnelPortForURL(request.url) !== undefined;
+  const canOpen = Boolean(machineId) && selectedMachineOnline && !blocked && onlineMachines.length > 0 && (!inApp || inAppSupported);
 
   const open = async () => {
-    if (!canOpen) return;
-    const target = {
-      machineId,
-      browserId: browserId || undefined,
-      profileId: profileId || undefined,
-    };
-    // The Open gesture is the explicit one-shot confirmation; private/link-local targets and a DNS name the hub
-    // resolves to a private address carry the allowance after the owner confirms the warning in this dialog.
-    const allowPrivate = classification === "private" || privateConfirmed;
-    const result = await openRemoteLinkDetailed({
-      machineId: target.machineId,
-      url: request.url,
-      browserId: target.browserId,
-      profileId: target.profileId,
-      ...(allowPrivate ? { allowPrivateNetwork: true } : {}),
-    });
-    if (!result.ok) {
-      // A public-looking DNS name can resolve privately server-side. Keep the dialog open and surface the same
-      // one-shot confirmation; the next explicit click carries the allowance.
-      if (result.code === "link_private_network_blocked") setPrivateConfirmed(true);
-      return;
-    }
-    if (remember && !loopback) {
-      const scope = scopeFields(request.url, request.context);
-      if (scope) {
-        const saved = await rememberLinkRoutingRule({
-          ...scope.fields,
-          targetMachineId: target.machineId,
-          ...(target.browserId ? { browserId: target.browserId } : {}),
-          ...(target.profileId ? { profileId: target.profileId } : {}),
+    if (!canOpen || openingRef.current) return;
+    openingRef.current = true;
+    setOpening(true);
+    try {
+      const target = {
+        machineId,
+        browserId: browserId || undefined,
+        profileId: profileId || undefined,
+      };
+      // The Open gesture is the explicit one-shot confirmation; private/link-local targets and a DNS name the hub
+      // resolves to a private address carry the allowance after the owner confirms the warning in this dialog.
+      const allowPrivate = classification === "private" || privateConfirmed;
+      if (inApp) {
+        if (!inAppSupported) return;
+        await openLinkInAppOrTunnel({
+          machineId: target.machineId,
+          sourceMachineId: request.context.sourceMachineId || request.context.originMachineId,
+          sourceSessionId: request.context.sessionId,
+          url: request.url,
           ...(allowPrivate ? { allowPrivateNetwork: true } : {}),
         });
-        if (saved.saved) toast(t("link-routing.remembered"), "ok");
+      } else {
+        const result = await openRemoteLinkDetailed({
+          machineId: target.machineId,
+          url: request.url,
+          browserId: target.browserId,
+          profileId: target.profileId,
+          ...(allowPrivate ? { allowPrivateNetwork: true } : {}),
+        });
+        if (!result.ok) {
+          // A public-looking DNS name can resolve privately server-side. Keep the dialog open and surface the same
+          // one-shot confirmation; the next explicit click carries the allowance.
+          if (result.code === "link_private_network_blocked") setPrivateConfirmed(true);
+          return;
+        }
       }
+      if (remember && !loopback) {
+        const scope = scopeFields(request.url, request.context);
+        if (scope) {
+          const saved = await rememberLinkRoutingRule({
+            ...scope.fields,
+            ...(inApp ? { openMode: "in_app" as const } : {}),
+            targetMachineId: target.machineId,
+            ...(!inApp && target.browserId ? { browserId: target.browserId } : {}),
+            ...(!inApp && target.profileId ? { profileId: target.profileId } : {}),
+            ...(allowPrivate ? { allowPrivateNetwork: true } : {}),
+          });
+          if (saved.saved) toast(t("link-routing.remembered"), "ok");
+        }
+      }
+      closeLinkRoutingRequest();
+    } finally {
+      openingRef.current = false;
+      setOpening(false);
     }
-    closeLinkRoutingRequest();
   };
 
   const targetSelect = projection.showChooseMachine && (
@@ -211,15 +241,36 @@ export function LinkRoutingPickerHost(
           <p className="rounded-md bg-orange/10 px-2.5 py-2 text-meta text-orange">{t("link-routing.private_warning")}</p>
         ) : null}
         {classification === "metadata" ? (
-          <p className="rounded-md bg-danger/10 px-2.5 py-2 text-meta text-danger">{t("link-routing.metadata_blocked")}</p>
+          <p className="rounded-md bg-red-tint px-2.5 py-2 text-meta text-red">{t("link-routing.metadata_blocked")}</p>
         ) : null}
         {classification === "invalid" ? (
-          <p className="rounded-md bg-danger/10 px-2.5 py-2 text-meta text-danger">{t("link-routing.invalid_url")}</p>
+          <p className="rounded-md bg-red-tint px-2.5 py-2 text-meta text-red">{t("link-routing.invalid_url")}</p>
         ) : null}
         {onlineMachines.length === 0 ? (
           <p className="text-meta text-ink-3">{t("link-routing.no_machines")}</p>
         ) : null}
         {targetSelect}
+        {projection.showChooseMachine && (
+          <div className="flex flex-col gap-1">
+            <label className="flex items-center gap-2 text-sm text-ink">
+              <input
+                type="checkbox"
+                data-ui-placement={LINK_ROUTING_CHOOSE_MACHINE}
+                checked={inApp}
+                disabled={!machineId}
+                onChange={(event) => setInApp(event.target.checked)}
+              />
+              {t("link-routing.open_in_app")}
+            </label>
+            {inApp && selectedMachine && !inAppSupported ? (
+              <p className="text-xs text-orange">{t("link-routing.open_in_app_unavailable", { machine: selectedMachine.name })}</p>
+            ) : inApp ? (
+              <p className="text-xs text-ink-3">
+                {t(tunnelHint ? "link-routing.open_in_app_tunnel_hint" : "link-routing.open_in_app_hint", { machine: selectedMachine?.name ?? "" })}
+              </p>
+            ) : null}
+          </div>
+        )}
         {projection.showRememberRule && (
           <div className="flex flex-col gap-1">
             <label
@@ -258,7 +309,8 @@ export function LinkRoutingPickerHost(
               type="button"
               data-ui-placement={LINK_ROUTING_CHOOSE_MACHINE}
               onClick={() => void open()}
-              disabled={!canOpen}
+              disabled={!canOpen || opening}
+              aria-busy={opening}
               className="rounded-md bg-accent px-4 py-2 text-sm text-white disabled:opacity-50"
             >
               {t("link-routing.open_elsewhere")}

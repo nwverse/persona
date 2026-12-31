@@ -97,7 +97,7 @@ func (s *Service) confirmationArchiveFenceAt(ctx context.Context, row proto.Sess
 		return changedAt, nil
 	}
 	next := maps.Clone(b.records)
-	next[key] = rec
+	next[key] = rec.Continues(row.MachineID, row, b.records)
 	if err := s.saveAgentArchivesLocked(ctx, next); err != nil {
 		return time.Time{}, err
 	}

@@ -52,7 +52,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds)
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds, p.s.tasks.starts.InFlight)
 }
 func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
 	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {
@@ -125,6 +125,8 @@ type receivePorts struct {
 	delivery *channelbook.Delivery
 }
 
+func (p receivePorts) SetProgressNotes(on bool) { p.delivery.SetProgressNotes(on) }
+
 func (p receivePorts) AnswerAsk(ctx context.Context, r channelpace.Binding, m channel.Message, text, action string, reply func(string)) (bool, error) {
 	return p.s.channels().Answer(ctx, p.channelPorts, r, p.delivery, m, text, action, reply)
 }
@@ -132,20 +134,14 @@ func (p receivePorts) AnswerAsk(ctx context.Context, r channelpace.Binding, m ch
 // channelReceiveHooks builds the delivery-bound callbacks the receive and command stages share; channelpace owns only
 // the ordering. A command that moves the route moves binding too, for what the later callbacks do.
 func (s *Service) channelReceiveHooks(ctx context.Context, binding *channelpace.Binding, messageID string, delivery *channelbook.Delivery) channelpace.ReceiveHooks {
-	reply := func(t string) {
-		if delivery == nil {
-			_ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote)
-		} else {
-			delivery.Tell(t)
-		}
+	tell := func(t string) { _ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote) }
+	reply, only := tell, tell
+	if delivery != nil {
+		reply, only = delivery.Tell, delivery.TellOnly
 	}
 	commandReply := func(t string) {
 		if s.channels().Current(*binding) {
-			if delivery != nil {
-				delivery.TellOnly(t)
-			} else {
-				_ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote)
-			}
+			only(t)
 		}
 	}
 	applyRoute := func(target channel.Target) (_ channelpace.Binding, err error) {
@@ -302,27 +298,10 @@ func (s *Service) channelDrives(ctx context.Context, id, machine, session string
 	return err == nil && !rt.isNew && rt.machine == machine && rt.session.SessionID == session
 }
 
-// channelInteraction: a new card (interaction.announced): sent as text to the plugin channels that drive its
-// conversation (or take every agent's).
-func (s *Service) channelInteraction(ix proto.Interaction) {
-	channelpace.InteractionFanout(context.Background(), channelPorts{s}, ix)
-}
-
-func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interaction) {
-	s.channels().Ask(ctx, channelPorts{s}, id, ix)
-}
-
-// channelInteractionEnded handles a card being over (answered anywhere, withdrawn, expired). What was sent as text
-// cannot be taken back: it only stops waiting, and a reply just after is told so (AnswerAsk). inChat means the card was
-// taken back because the user wrote in the conversation, so their next words are no late answer to it.
-func (s *Service) channelInteractionEnded(ix proto.Interaction, how string, inChat bool) {
-	s.channels().CardEnded(context.Background(), channelPorts{s}, ix, how, inChat)
-}
-
 // channelInteractionBack: a card that went is back as the same question: the chats that asked it take its answer again.
 func (s *Service) channelInteractionBack(ix proto.Interaction) {
 	s.channels().CardBack(context.Background(), channelPorts{s}, ix)
-	s.larkModule().AskBack(ix)
+	s.nativeAsks(context.Background()).AskBack(ix)
 }
 
 // resolveInteractionAt answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
@@ -357,10 +336,7 @@ func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, client
 // --- pushes and the sync mirror ---
 // channelPush sends what notify_user pushed to the phone to the plugin channels with pushes on too.
 func (s *Service) channelPush(machine, session, title, body string) {
-	_, _ = s.channelPushTo(context.Background(), machine, session, title, body, "", nil)
-}
-func (s *Service) channelsCopied(machine, session, title, body string) *pushgrade.CopyReport {
-	return s.channelsCopiedFor("", machine, session, title, body)
+	_, _ = channelpace.PushTold(context.Background(), channelPorts{s}, machine, session, title, body, "", nil, nil)
 }
 func (s *Service) channelsCopiedFor(notifID, machine, session, title, body string) *pushgrade.CopyReport {
 	report := pushgrade.NewCopyReport(2)
@@ -369,24 +345,13 @@ func (s *Service) channelsCopiedFor(notifID, machine, session, title, body strin
 		defer cancel()
 		_ = s.feishuPushToldFor(ctx, notifID, machine, session, title, body, "", report)
 	}()
-	go func() { _, _ = s.channelPushTold(context.Background(), machine, session, title, body, "", nil, report) }()
+	go func() {
+		results, _ := channelpace.PushTold(context.Background(), channelPorts{s}, machine, session, title, body, "", nil, report)
+		if err, sent := results[channel.Feishu]; sent && err == nil {
+			s.markNotificationFeishuCopied(notifID)
+		}
+	}()
 	return report
-}
-
-// channelPushTo is channelPush, each channel's send with its own channelSendTimeout from parent, for a push that may
-// be sent again when ref is set: it goes to every channel with ref and the channel's id (ref:id, which that channel
-// takes once: a program of several channels tells their copies apart), and to none that took is true of. It returns
-// each channel's result, by id; the error is the list's when it could not be read while the hub is away (nothing was
-// sent then).
-func (s *Service) channelPushTo(parent context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error) {
-	return s.channelPushTold(parent, machine, session, title, body, ref, took, nil)
-}
-
-// channelPushTold is channelPushTo telling r which channels the push goes to and how each send went (notify_user's
-// answer, pushgrade/copies.go).
-func (s *Service) channelPushTold(parent context.Context, machine, session, title, body, ref string, took func(id string) bool,
-	r *pushgrade.CopyReport) (map[string]error, error) {
-	return channelpace.PushTold(parent, channelPorts{s}, machine, session, title, body, ref, took, r)
 }
 
 // extensionMirror sends a turn that ended without being asked for in a channel: the main conversation's to those
@@ -441,8 +406,12 @@ func (p channelPorts) RepliedLately(ch, m, sid string) bool {
 	return p.s.channels().RepliedLately(ch, p.s.canonical(m), sid)
 }
 func (p channelPorts) IsMainOn(c context.Context, m, s string) bool { return p.s.isMainOn(c, m, s) }
-func (p channelPorts) TaskOfConversation(ctx context.Context, machine, session string) string {
-	return p.s.taskOfConversation(ctx, machine, session)
+func (p channelPorts) TaskOfConversation(ctx context.Context, machine, session string) (string, string) {
+	label, d := p.s.schedule().TaskDeliveryForConversation(ctx, machine, session)
+	if d != nil && d.ChatID != "" {
+		return label, string(d.Channel)
+	}
+	return label, ""
 }
 func (p channelPorts) QuietTaskTurn(ctx context.Context, machine, session string) bool {
 	return p.s.quietTaskTurn(ctx, machine, session)
@@ -477,7 +446,7 @@ func (p channelPorts) Drives(ctx context.Context, id, machine, session string) b
 	return p.s.channelDrives(ctx, id, machine, session)
 }
 func (p channelPorts) AskInChannel(ctx context.Context, id string, ix proto.Interaction) {
-	p.s.askInChannel(ctx, id, ix)
+	p.s.channels().Ask(ctx, p, id, ix)
 }
 func (p channelPorts) Logf(format string, args ...any) { p.s.logf(format, args...) }
 func (p channelPorts) PrefTarget(ctx context.Context, id string) (channel.Target, bool) {

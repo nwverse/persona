@@ -7,15 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
 )
 
 // quietSweepStore is the hub's store for the history sweep's quiet tests: in memory, with a durable deletion ledger as
@@ -352,13 +351,14 @@ func TestHistorySweepStillSynchronizesWhatChanged(t *testing.T) {
 	if _, sources := q.sweep(); sources["a-chat"] != 0 {
 		t.Fatal("read a quiet conversation's runtime before its probe was due")
 	}
-	q.advance(historyProbeInterval)
+	q.advance(durablehistory.MaxIdleProbeInterval)
 	reads, _ = q.sweep()
+	reads2, _ := q.sweep()
 	if tail, _ := q.stored("a-chat"); tail != 3 {
 		t.Fatalf("the probe did not find the same-revision rewrite: tail %d", tail)
 	}
-	if reads.logical != 3 {
-		t.Fatalf("with every probe due the sweep made %d logical lookup(s); want one for each of the 3", reads.logical)
+	if reads.logical > 2 || reads.logical+reads2.logical != 3 {
+		t.Fatalf("with every probe due the sweeps made %d+%d logical lookup(s); want <=2 then remainder totaling 3", reads.logical, reads2.logical)
 	}
 }
 
@@ -413,7 +413,7 @@ func TestHistorySweepDoesNotBringBackADeletedConversation(t *testing.T) {
 	if reads.logical != 1 {
 		t.Fatalf("c-chat's revision moved: %d logical lookup(s); want it checked again", reads.logical)
 	}
-	q.advance(historyProbeInterval)
+	q.advance(durablehistory.MaxIdleProbeInterval)
 	reads, sources = q.sweep()
 	notBack("probe due", sources)
 	if reads.logical != 3 {
@@ -541,7 +541,7 @@ func newPendingSweep(t *testing.T, n int, pending ...string) (*Service, *pending
 func TestLogicalSweepAsksOnceWhichConversationsHaveInput(t *testing.T) {
 	s, st := newPendingSweep(t, 6, "chat-3")
 	st.rows[5].Switch = &db.ConversationSwitch{OperationID: "op-5", ExpectedEpoch: 1, Phase: "preparing", CreatedAt: time.Now()}
-	s.logicalSweep(t.Context())
+	s.logicalHistory().LogicalSweep(t.Context())
 	want := map[[2]string]bool{{"server", "chat-3"}: true, {"server", "chat-5"}: true}
 	for len(want) > 0 {
 		select {
@@ -573,7 +573,7 @@ func TestLogicalSweepAdvancesNothingWhenTheInputReadFails(t *testing.T) {
 	s, st := newPendingSweep(t, 3, "chat-1")
 	st.rows[2].Switch = &db.ConversationSwitch{OperationID: "op-2", ExpectedEpoch: 1, Phase: "preparing", CreatedAt: time.Now()}
 	st.batchErr = errors.New("database unavailable")
-	s.logicalSweep(t.Context())
+	s.logicalHistory().LogicalSweep(t.Context())
 	select {
 	case got := <-st.advanced:
 		t.Fatalf("advanced %v without knowing which conversations have input", got)

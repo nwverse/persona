@@ -21,12 +21,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/device/relay"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
-	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
@@ -38,7 +43,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/update"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type Hub struct {
@@ -83,24 +87,16 @@ type Hub struct {
 	quiesce       writeQuiescer
 	assistantProc updateprogram.AssistantGate
 	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578)
-	// deviceFinishes: device sessions that ended while a snapshot paused
-	// writes, written on resume (devicesessions.go).
-	deviceFinishesMu      sync.Mutex
-	deviceFinishesFlushMu sync.Mutex
-	deviceFinishes        []deviceSessionFinish
-	deviceFinishesRunning bool
-	testAfterFinishAppend func()
-	testAfterFinishRefuse func()
-	clientOps             clientOpsWake
-	codexPendingMu        sync.Mutex
-	codexPending          map[string]*codexSaveEntry
-	looksGoneMu           sync.Mutex
-	looksGonePending      []string
-	assistantProfileSave  assistantProfileSaveState
-	logger                *log.Logger
-	traffic               trafficLog // privacy-safe minute counters, flushed to the journal
-	machines              []*Machine
-	byID                  map[string]*Machine
+	// deviceFinishes: device session ends waiting for a snapshot pause to lift.
+	deviceFinishes       httpauth.DeviceSessionFinishQueue
+	clientOps            clientOpsWake
+	codexQueue           codexinventory.Queue
+	looksGoneState       personas.LooksGone[lookView]
+	assistantProfileSave assistantProfileSaveState
+	logger               *log.Logger
+	traffic              trafficLog // privacy-safe minute counters, flushed to the journal
+	machines             []*Machine
+	byID                 map[string]*Machine
 	// fs.watch: generation fences stale node writes, and forced replays survive machine-ID recreation.
 	fsWatchGenMu         sync.Mutex
 	fsWatchGen           map[string]uint64
@@ -108,8 +104,7 @@ type Hub struct {
 	fsWatchEpochDeferred atomic.Bool
 	fsWatchForceMu       sync.Mutex
 	fsWatchForceByID     map[string]bool
-	push                 *Pusher
-	gradingReconcile     pushGradingLayerReconciler
+	push                 *push.Pusher
 	agentWork            agentWork    // whether the manager is there to ask (agents_link.go)
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
@@ -137,12 +132,7 @@ type Hub struct {
 	pins        *Pins      // pinned spaces / agents; loaded from settings on first use
 	deletedSend sync.Mutex // one send of the hub's deleted-session notes to the managers at a time (fleet_link.go)
 
-	todoOwnersMu sync.RWMutex
-	todoOwners   map[string]string // todo id -> manager id
-	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
-
-	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
-	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
+	listReads lists.State // manager-stamped reads and their learned to-do owners
 	// handoffRecorded: the refused approvals of hand-off cards recorded lately (secret_handoff.go).
 	handoffRecorded handoffRecorded
 
@@ -177,19 +167,16 @@ type Hub struct {
 	slot *hubedge.Slot
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
-	deltas              map[[2]string]string
-	deltaItems          map[[2]string]string
-	ttft                hubttft.Tracker
-	sessionCache        sessioncache.Cache
-	phoneTools          map[string]db.PhoneToolRegistration
-	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
-	phoneReplies        socketflow.PhoneReplies
-	deviceRelayCalls    map[string]*deviceRelayPending
-	deviceRelaySeen     map[wireids.DeviceID]bool
-	deviceRelayByExt    map[string]int
-	deviceRelayByDevice map[wireids.DeviceID]int
-	wokeAt              map[string]time.Time // device -> last silent push to wake it for a tool call
-	live                *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
+	deltas       map[[2]string]string
+	deltaItems   map[[2]string]string
+	ttft         hubttft.Tracker
+	sessionCache sessioncache.Cache
+	phoneTools   map[string]db.PhoneToolRegistration
+	clientOS     map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
+	phoneReplies socketflow.PhoneReplies
+	deviceRelay  relay.Registry       // channel registrations and in-flight device calls; own lock
+	wokeAt       map[string]time.Time // device -> last silent push to wake it for a tool call
+	live         *liveActivities      // the lock screen / Dynamic Island activity (liveactivity.go)
 	// primaryPhone: the device the owner chose to take phone calls first (phone_primary.go); the zero value is
 	// Automatic. Under mu; primaryPhoneMu keeps one choice written at a time.
 	primaryPhone   phonePrimary
@@ -206,8 +193,8 @@ type Hub struct {
 
 	// askVia replaces fleet.ask in tests that play the manager (waitInteraction).
 	askVia func(context.Context, proto.Interaction) (proto.Resolution, error)
-	// prepared owns hub-side retained settings handles (prepared_settings.go).
-	prepared preparedSettings
+	// prepared owns hub-side retained settings handles (httpauth/prepared_settings.go).
+	prepared httpauth.PreparedSettings
 	// reported is what the manager told of the nodes' interactions and the fleet (fleet_link.go).
 	reported fleetCache
 
@@ -221,19 +208,20 @@ type Hub struct {
 	// userLocale: the user's language, an i18n.Lang; langs: each device's language that decides it (locale.go)
 	userLocale atomic.Value
 	langs      userLangs
-	apps       clientApps  // the apps' versions as they last said (client_apps.go)
-	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
+	apps       clientApps                // the apps' versions as they last said (client_apps.go)
+	deleted    sessioncache.DeletionBook // conversations taken out of the apps' lists (sessioncache/deleted_sessions.go)
 
-	secret         secretState                         // secretkey.go
-	devtok         devTokens                           // device token lookups (devicetokens.go)
-	readonlyMu     sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks      viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
-	sharingService atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
-	review         reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
-	artifacts      artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
-	public         publicState                         // TLS identity, listener and advertised addresses (public.go)
-	sends          sendLog                             // messages being / just sent, by client_msg_id (send.go)
-	fresh          freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret          secretState                         // secretkey.go
+	devtok          devTokens                           // device token lookups (devicetokens.go)
+	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
+	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
+	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
+	artifactService *artifactowner.Service
+	artifactOnce    sync.Once   // published artifact owner and runtime state (hub/artifacts)
+	public          publicState // TLS identity, listener and advertised addresses (public.go)
+	sends           sendLog     // messages being / just sent, by client_msg_id (send.go)
+	fresh           freshStarts // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
@@ -377,7 +365,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
 		return err // before anything starts that could reach past the private network
 	}
-	if err := cfg.checkArtifacts(); err != nil {
+	if err := artifactowner.ValidateConfig(cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
 	h.upd = newUpdater(h)
@@ -447,36 +435,15 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.loadUserLang(ctx)
 	h.loadPhoneTools()
 	h.loadPhonePrimary(ctx)
+	h.push = push.NewPusher(h.pushConfig(database)) // before the loops below, which read it
 	if err := h.startPhoneWrites(ctx); err != nil {
 		return err
 	}
-	h.push = newPusher(cfg.dir, h.store, h.logf)
-	h.push.quiesce = &h.quiesce
-	h.push.cardWrites = pushapp.NewCardWriter(database, h.push.writeGate(), h.logf)
-	h.push.revoked = h.devtok.devices.Revoked
-	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
-	h.push.web.quiesce = &h.quiesce
-	h.push.web.revoked = h.devtok.devices.Revoked
-	h.push.web.drQuarantined = h.admin.dr.Quarantined
-	h.push.traffic = h.recordTraffic
-	h.push.desktopOnline = h.desktopOnline
-	h.push.desktopOpen = h.desktopOpen
-	h.push.hubID = h.hubID
-	h.push.userLang = h.userLang
-	h.push.userLoc = h.userLocation
 	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
-	h.push.attention = h.attentionMode
-	h.push.privateOnly = cfg.Security.PrivateNetworkOnly // own APNs key only, sealed (push.go relayed, push_send.go)
-	h.push.devicesChanged = func() {
-		go h.fleetClientsChanged()
-		h.phoneToolsChanged()
-	} // a phone that takes MCP forms by push (fleet_link.go)
-	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
-	h.push.drQuarantined = h.admin.dr.Quarantined
 	go h.projectReviewOwnerLoop(ctx)
-	go h.push.maintenanceLoop(ctx)
-	h.loadArtifactPause(ctx)
-	go h.artifactsMaintenanceLoop(ctx)
+	go h.push.MaintenanceLoop(ctx)
+	h.artifactOwner().LoadPause(ctx)
+	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
 	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)
@@ -540,10 +507,10 @@ func (h *Hub) closeDatabaseAfterWorkers(cancel context.CancelFunc, closeDatabase
 		if h.quiesce.switching.Load() {
 			ctx = withQuiesceHeld(ctx)
 		}
-		return h.push.mirrorSent(ctx)
+		return h.push.MirrorSent(ctx)
 	})
-	if h.push != nil && h.push.cardWrites != nil {
-		_ = h.shutdown.step(h, "card delivery attempts", h.push.cardWrites.Close)
+	if h.push != nil {
+		_ = h.shutdown.step(h, "card delivery attempts", h.push.CloseCardWrites)
 	}
 	closed := h.shutdown.step(h, "close database", closeDatabase)
 	return errors.Join(hello, nodes, handover, push, closed)
@@ -942,7 +909,7 @@ func (h *Hub) connectedPhoneIDsLocked() map[string]bool {
 // requestPhoneWake selects a provider and asks iOS to wake it without waiting for a connection.
 // It reports whether a provider can be woken, including when a recent request throttles this push.
 func (h *Hub) requestPhoneWake(name string) bool {
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		return false
 	}
 	hints := h.phoneDeviceHints()
@@ -1007,7 +974,7 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		return false
 	}
 	if len(wakeIDs) > 0 {
-		h.push.wakeDevices("tool", wakeIDs)
+		h.push.WakeDevices("tool", wakeIDs)
 	}
 	return true
 }

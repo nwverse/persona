@@ -18,6 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -60,6 +63,9 @@ var (
 func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, string, *[]string) {
 	t.Helper()
 	ensureTestShellLaunchers(t)
+	poll, pause := codexStartPoll, codexDialogPause
+	codexStartPoll, codexDialogPause = 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { codexStartPoll, codexDialogPause = poll, pause }) // before herdrNode's: its starts end first
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
@@ -171,7 +177,7 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
 	n, f, cwd, _ := codexStartHerdr(t, time.Second)
 	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
-	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
+	recordtest.Put(n.state, older, recordtest.Row{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
 	n.mu.Lock()
 	seedManualWait(n, "w1:p2")                   // a Codex waited there too
 	n.panes.Bind(n.paneGrants(), "w1:p2", older) // as the hub's stored bindings come back (fetchState)
@@ -210,7 +216,7 @@ func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
 			t.Errorf("after the start, the older session is listed as the new tab's: %+v", s)
 		}
 	}
-	if st, _ := n.state.get(older); st.Pane != "" || n.codexWaitOf("w1:p2") != nil {
+	if st, _ := recordtest.Get(n.state, older); st.Pane != "" || n.codexWaitOf("w1:p2") != nil {
 		t.Errorf("the older session's record %+v still names the pane, or the row that waited there stays: %v", st, n.codexWaitOf("w1:p2"))
 	}
 }
@@ -1031,7 +1037,7 @@ alias codex='codex --alias-already-expanded'
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$")
 			env := os.Environ()
 			if tc.noPWD {
-				env = withoutEnv(env, []string{"PWD"})
+				env = modelswitch.WithoutEnv(env, []string{"PWD"})
 			}
 			cmd.Env = append(env, "HOME="+home, "ZDOTDIR="+home, "SHELL="+shell,
 				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "OUT="+out,
@@ -1068,7 +1074,7 @@ func TestCodexStartExecKeepsExplicitAssignmentsOutOfArgv(t *testing.T) {
 	t.Setenv("PERSONA_AGENT_SANDBOX", "off")
 	secretValue := "private value with spaces"
 	secretAssignment := "CODEX_HOME=" + secretValue
-	_, argv, env, _ := codexStartExec("/opt/bin/codex", []string{"codex", "--flag"}, nil, []string{secretAssignment})
+	_, argv, env, _ := codexstart.Exec("/opt/bin/codex", []string{"codex", "--flag"}, nil, []string{secretAssignment}, codexLoginShell(), codexBoundary{})
 	joinedArgv := strings.Join(argv, "\x00")
 	if strings.Contains(joinedArgv, secretAssignment) || strings.Contains(joinedArgv, secretValue) {
 		t.Fatalf("explicit launcher secret appeared in helper argv: %q", argv)
@@ -1140,8 +1146,8 @@ alias cxr="CODEX_HOME=/tmp/codex-two codex --remote unix:///tmp/s.sock"
 alias cxe='export OPENAI_BASE_URL=http://127.0.0.1:9; codex -c model="gpt-6-mini"'
 alias cdcx='cd /tmp && codex'
 alias dmcc='ANTHROPIC_BASE_URL=http://127.0.0.1:8 claude'
-`, launcherScript)
-	list, codex, _, _ := mergeLaunchers(out)
+`, launchers.ListScript)
+	list, codex, _, _ := localShell.Merge(out)
 	got := map[string]proto.Launcher{}
 	for _, l := range list {
 		got[l.Name] = l
@@ -1166,7 +1172,7 @@ alias dmcc='ANTHROPIC_BASE_URL=http://127.0.0.1:8 claude'
 		t.Errorf("own process: %q %q", codexstart.OwnProcess(codex["cx"]), codexstart.OwnProcess(codex["cxr"]))
 	}
 	// Plain codex on the PATH is a launcher of its own.
-	list, codex, _, _ = mergeLaunchers(launcherBegin + "\x1d\x1d/usr/local/bin/codex\n" + launcherEnd)
+	list, codex, _, _ = localShell.Merge(launchers.ListBegin + "\x1d\x1d/usr/local/bin/codex\n" + launchers.ListEnd)
 	if len(list) != 1 || list[0].Name != "codex" || list[0].Agent != "codex" || len(codex["codex"]) != 1 {
 		t.Errorf("plain codex: %+v %v", list, codex)
 	}
@@ -1259,7 +1265,7 @@ for arg do printf 'arg=%s\n' "$arg"; done
 				args, _ := json.Marshal([]string{startFile})
 				cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$")
 				cmd.Dir = root
-				env := withoutEnv(os.Environ(), []string{"HOME", "ZDOTDIR", "SHELL", "PATH", "PWD", "OUT", "CODEX_HOME", "HERDR_AGENT", "PERSONA_TEST_LITERAL", "PERSONA_TEST_FUNCTION", "PERSONA_HOME", "PERSONA_AGENT_SANDBOX", "PERSONA_CODEX_START_HELPER", "PERSONA_CODEX_START_ARGS"})
+				env := modelswitch.WithoutEnv(os.Environ(), []string{"HOME", "ZDOTDIR", "SHELL", "PATH", "PWD", "OUT", "CODEX_HOME", "HERDR_AGENT", "PERSONA_TEST_LITERAL", "PERSONA_TEST_FUNCTION", "PERSONA_HOME", "PERSONA_AGENT_SANDBOX", "PERSONA_CODEX_START_HELPER", "PERSONA_CODEX_START_ARGS"})
 				cmd.Env = append(env, "HOME="+home, "ZDOTDIR="+home, "SHELL="+filepath.Join(traps, userShell), "PATH="+bin, "PWD="+root,
 					"OUT="+out, "CODEX_HOME=outer", "HERDR_AGENT=inherited", "PERSONA_TEST_LITERAL=outer", "PERSONA_HOME="+filepath.Join(root, "persona-home"),
 					"PERSONA_AGENT_SANDBOX=off", "PERSONA_CODEX_START_HELPER=1", "PERSONA_CODEX_START_ARGS="+string(args))
@@ -1350,7 +1356,7 @@ func TestVisitorCodexAgentBindsBeforeFirstInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := decodeSessions(t, []any{res["session"]})[0]
-	if s.SessionID != startThread || !n.isVisitorSession(startThread) {
+	if s.SessionID != startThread || !n.sessionFlags().Visitor(startThread) {
 		t.Fatalf("unmarked thread: %q", s.SessionID)
 	}
 	args := strings.Join(ran, " ")

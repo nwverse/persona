@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -23,6 +24,9 @@ import (
 // noTranscript is file's error for a session id this machine has no transcript for: an unknown id (a stale link, a
 // client that sent the wrong field) or a file that is gone. Its text is the one the node has always given.
 type noTranscript struct{ id string }
+
+// subagentSep separates a session id from a subagent id in protocol ids and file names.
+const subagentSep = "@"
 
 func (e noTranscript) Error() string { return fmt.Sprintf("transcript for session %s not found", e.id) }
 
@@ -51,15 +55,15 @@ func (n *Node) readErr(id string, err error) error {
 // Agent runtime runs: registered ownership, a transcript the runtime names, or a runtime assistant conversation. The
 // runtime-shaped id test is only a fallback for an unrecorded id: the node's own record can use that shape too (#11470).
 func (n *Node) readReason(id, missing string) string {
-	if parent, _, ok := splitSubagent(id); ok && parent == missing {
+	if parent, _, ok := subagentlife.SplitID(id); ok && parent == missing {
 		id = parent
 	}
 	session, _, _ := strings.Cut(id, subagentSep)
 	_, _, runtimeOwned := n.runtimes.belongs(session)
-	if id != missing || runtimeOwned || n.runtimeAssistant(session) || n.runtimes.transcriptOf(id) != "" {
+	if id != missing || runtimeOwned || n.runtimeAssistant(session) || n.runtimes.TranscriptOf(id) != "" {
 		return ""
 	}
-	if n.knownSession(id) || n.startingSession(id) {
+	if n.knownSession(id) || n.StartingSession(id) {
 		return proto.NotFoundNoTranscript
 	}
 	if runtimeSessionID(session) || !n.recordsLoaded() {
@@ -77,7 +81,7 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	var history *proto.Session
 	var missing bool
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
-		st, saved := n.state.get(id)
+		st, saved := n.state.Get(id)
 		path := n.transcriptPath(id)
 		src, registered := n.codexSource(id)
 		if !registered {
@@ -91,19 +95,19 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 			if rolloutID(path) == "" || rolloutThreadID(src.home, path) != src.thread {
 				return false
 			}
-		} else if _, codex := n.codexArgv(st.Launcher); !missing && (st.StartedAt.IsZero() || !codex) {
+		} else if _, codex := n.codexArgv(st.Launcher()); !missing && (st.StartedAt().IsZero() || !codex) {
 			return false
 		}
 		archived := path != "" && codexPathArchived(src.home, path, nil)
 		if !n.stopInventoryClear(ctx, id, archived) {
 			return false
 		}
-		if n.refreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
+		if n.RefreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
 			return false
 		}
-		history = nodekit.StoppedHistory(id, path, st.StopCause, st.IsSubagent)
-		now, ok := n.state.get(id)
-		return saved == ok && now.StartedAt.Equal(st.StartedAt) && now.StopCauseAt == st.StopCauseAt && n.stopInventoryClear(ctx, id, archived)
+		history = nodekit.StoppedHistory(id, path, st.StopCause(), st.IsSubagent())
+		now, ok := n.state.Get(id)
+		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() && n.stopInventoryClear(ctx, id, archived)
 	}) {
 		return out, nil
 	}
@@ -117,10 +121,10 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 // stopBaseClear checks the non-list guards shared by stopInventoryClear and workspace release.
 func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bool) bool {
 	if !n.recordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
-		n.restarting(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
+		n.switching().UnderWay(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
 		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
-		n.runtimes.transcriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
+		n.runtimes.TranscriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
 		return false
 	}
 	_, _, known := n.runtimes.belongs(id)
@@ -144,11 +148,7 @@ func (n *Node) resumePending(id string) bool {
 	if at, ok := codexResumes.Load(id); ok && time.Since(at.(time.Time)) < codexResumeHold {
 		return true
 	}
-	share := n.switches()
-	share.mu.Lock()
-	resuming := share.resumes[id] > 0
-	share.mu.Unlock()
-	return resuming || n.panes.View().Claimed(id)
+	return n.books().Switches().Resumed(id) || n.panes.View().Claimed(id)
 }
 
 // knownSession reports whether the node knows session id, including headless, live, registered, and Persona sessions.
@@ -162,13 +162,13 @@ func (n *Node) knownSession(id string) bool {
 	if _, known := n.codexSource(id); known {
 		return true
 	}
-	_, known := n.state.get(id)
+	_, known := n.state.Get(id)
 	return known
 }
 
 // A missing transcript reads as empty during a live start, a first-message wait,
 // a recent failure's display window or the initial start window (#11388, #11450).
-func (n *Node) startingSession(id string) bool {
+func (n *Node) StartingSession(id string) bool {
 	return n.startingSessionHoldAfter(id, 0) || n.codexLoaded(id) || n.withinStartWindowAfter(id, 0)
 }
 
@@ -181,7 +181,7 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 		n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
 		return true
 	}
-	if st, ok := n.state.get(id); ok && (st.AwaitingFirstMessage || isCodexWaitID(id) && st.Pane != "") {
+	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || isCodexWaitID(id) && st.Pane() != "") {
 		return true
 	}
 	_, live := n.outsideClaude(id)
@@ -189,13 +189,13 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 }
 
 func (n *Node) withinStartWindowAfter(id string, stoppedAt int64) bool {
-	st, ok := n.state.get(id)
-	return ok && !st.StartedAt.IsZero() && st.StartedAt.UnixNano() >= stoppedAt && time.Since(st.StartedAt) < n.startWait()
+	st, ok := n.state.Get(id)
+	return ok && !st.StartedAt().IsZero() && st.StartedAt().UnixNano() >= stoppedAt && time.Since(st.StartedAt()) < n.startWait()
 }
 
 // startsBegun is when the latest start of each session that startLog does not hold began: a synchronous start, and a
 // conversation started again once healClaudeRefusalTranscript removed its only, refused, turn with its file. Until its
-// process is listed it has no transcript, and the record's start time can be long past (startingSession).
+// process is listed it has no transcript, and the record's start time can be long past (StartingSession).
 type startsBegun struct{ sessionexec.RecentStarts }
 
 func (b *startsBegun) begin(id string, keep time.Duration) func() {
@@ -219,7 +219,7 @@ func (n *Node) codexLoaded(id string) bool {
 // a load that failed and is tried again (reloadState) with none of them. A node outside Serve (a test, a command) has
 // them once it is not loading.
 func (n *Node) recordsLoaded() bool {
-	if n.state.isLoading() {
+	if n.state.IsLoading() {
 		return false
 	}
 	if n.stateReady == nil {
@@ -260,7 +260,7 @@ func (n *Node) ownTranscriptPath(id string) string {
 
 func (n *Node) findTranscriptPath(id string, pass *listRound) string {
 	// A runtime's session whose conversation is a Claude transcript (runtimetranscript.go): that one's file.
-	if t := n.runtimes.transcriptOf(id); t != "" {
+	if t := n.runtimes.TranscriptOf(id); t != "" {
 		id = t
 	}
 	return n.findOwnTranscriptPath(id, pass)
@@ -434,15 +434,15 @@ func (n *Node) transcriptFile(id string) (*transcript.File, error) {
 		n.followCopy(id, f)
 		return f, nil
 	}
-	if _, _, sub := splitSubagent(id); sub {
+	if _, _, sub := subagentlife.SplitID(id); sub {
 		var err error
 		if f, err = n.subagentFile(id); err != nil {
 			return nil, err
 		}
-	} else if parent, agent, ok := strings.Cut(id, subagentSep); ok && n.runtimes.transcriptOf(parent) != "" {
+	} else if parent, agent, ok := strings.Cut(id, subagentSep); ok && n.runtimes.TranscriptOf(parent) != "" {
 		// A subagent of a runtime's session whose conversation is a Claude transcript: that transcript's subagent.
 		var err error
-		if f, err = n.subagentFile(n.runtimes.transcriptOf(parent) + subagentSep + agent); err != nil {
+		if f, err = n.subagentFile(n.runtimes.TranscriptOf(parent) + subagentSep + agent); err != nil {
 			return nil, err
 		}
 	} else {

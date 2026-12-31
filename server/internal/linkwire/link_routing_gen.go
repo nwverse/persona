@@ -29,8 +29,9 @@ func (v LinkRoutingDefaultChoice) Valid() bool {
 	return false
 }
 
-// LinkRoutingRuleKind: the action one rule takes. open_machine requires target_machine_id; open_local opens on the
-// current device; ask prompts the owner.
+// LinkRoutingRuleKind: the action one rule takes. open_machine opens the URL on the target machine (its own browser,
+// or Persona's in-app remote browser when open_mode is in_app) and requires target_machine_id. open_local opens on
+// the current device; ask prompts the owner.
 // A value this side does not know keeps its raw string and is not Valid.
 type LinkRoutingRuleKind string
 
@@ -47,6 +48,29 @@ var LinkRoutingRuleKinds = []LinkRoutingRuleKind{LinkRoutingRuleKindOpenMachine,
 func (v LinkRoutingRuleKind) Valid() bool {
 	switch v {
 	case LinkRoutingRuleKindOpenMachine, LinkRoutingRuleKindOpenLocal, LinkRoutingRuleKindAsk:
+		return true
+	}
+	return false
+}
+
+// LinkRoutingOpenMode: how an open_machine rule opens the link on the target machine. browser uses the computer's own
+// browser; in_app uses Persona's in-app remote browser there. Omitted means browser. Only allowed with action
+// open_machine and a target_machine_id.
+// A value this side does not know keeps its raw string and is not Valid.
+type LinkRoutingOpenMode string
+
+const (
+	LinkRoutingOpenModeBrowser LinkRoutingOpenMode = "browser"
+	LinkRoutingOpenModeInApp   LinkRoutingOpenMode = "in_app"
+)
+
+// LinkRoutingOpenModes are the values of LinkRoutingOpenMode, in order.
+var LinkRoutingOpenModes = []LinkRoutingOpenMode{LinkRoutingOpenModeBrowser, LinkRoutingOpenModeInApp}
+
+// Valid reports whether v is one of LinkRoutingOpenModes.
+func (v LinkRoutingOpenMode) Valid() bool {
+	switch v {
+	case LinkRoutingOpenModeBrowser, LinkRoutingOpenModeInApp:
 		return true
 	}
 	return false
@@ -93,9 +117,11 @@ type LinkRoutingRule struct {
 	Port   int                 `json:"port,omitempty"`
 	Action LinkRoutingRuleKind `json:"action"`
 	// The machine that opens the URL for open_machine rules.
-	TargetMachineID wireids.MachineID    `json:"target_machine_id,omitempty"`
-	BrowserID       LinkRoutingBrowserID `json:"browser_id,omitempty"`
-	ProfileID       LinkRoutingProfileID `json:"profile_id,omitempty"`
+	TargetMachineID wireids.MachineID `json:"target_machine_id,omitempty"`
+	// Optional mode for open_machine rules; omitted means browser.
+	OpenMode  LinkRoutingOpenMode  `json:"open_mode,omitempty"`
+	BrowserID LinkRoutingBrowserID `json:"browser_id,omitempty"`
+	ProfileID LinkRoutingProfileID `json:"profile_id,omitempty"`
 	// Explicit opt-in for private/link-local destinations on this targeted rule. Cloud metadata addresses are always
 	// blocked regardless.
 	AllowPrivateNetwork bool `json:"allow_private_network,omitempty"`
@@ -135,9 +161,11 @@ type LinkRoutingRuleInput struct {
 	Port   int                 `json:"port,omitempty"`
 	Action LinkRoutingRuleKind `json:"action"`
 	// The machine that opens the URL for open_machine rules.
-	TargetMachineID wireids.MachineID    `json:"target_machine_id,omitempty"`
-	BrowserID       LinkRoutingBrowserID `json:"browser_id,omitempty"`
-	ProfileID       LinkRoutingProfileID `json:"profile_id,omitempty"`
+	TargetMachineID wireids.MachineID `json:"target_machine_id,omitempty"`
+	// Optional mode for open_machine rules; omitted means browser.
+	OpenMode  LinkRoutingOpenMode  `json:"open_mode,omitempty"`
+	BrowserID LinkRoutingBrowserID `json:"browser_id,omitempty"`
+	ProfileID LinkRoutingProfileID `json:"profile_id,omitempty"`
 	// Explicit opt-in for private/link-local destinations on this targeted rule. Cloud metadata addresses are always
 	// blocked regardless.
 	AllowPrivateNetwork bool `json:"allow_private_network,omitempty"`

@@ -115,7 +115,7 @@ func (s *Service) applyParkReply(ctx context.Context, t Todo, o connectorwire.La
 		return err
 	}
 	if changed {
-		s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true,
 			Detail: fmt.Sprintf("The named person replied in the bound Lark topic: %s (message %s). This is a source reply, not an owner decision or Agent delivery.",
 				held.Evidence.Contact.URL, o.Reply.ID)})
 	}
@@ -162,6 +162,6 @@ func (s *Service) applyParkWakeOn(ctx context.Context, todoID string, parkedAt t
 		return
 	}
 	if changed {
-		s.signal(superviseSignal{Todo: todoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true, Detail: detail})
+		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true, Detail: detail})
 	}
 }

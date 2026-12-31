@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -42,7 +43,7 @@ import (
 // message into the leader agent's session instead (deliverToLeaderAgent, called from sendDigest), and the leader closes
 // its workers with a task_review of its own that reaches its direct workers only (leaderTaskReview). None of it goes
 // through digestTo, which would send a session that is no conversation to the main chat. What a leader needs the user
-// for goes up to the conversation that handed it its task (sigDecide).
+// for goes up to the conversation that handed it its task (supervisequeue.SigDecide).
 
 const (
 	roleLeader = "leader"
@@ -437,21 +438,21 @@ func (s *Service) supervisorAboveTask(ctx context.Context, t Todo) (up, leaderSe
 }
 
 // Escalate to the conversation above the leader. An empty Todo means retry.
-func (s *Service) escalateLeaderSignal(ctx context.Context, g superviseSignal) superviseSignal {
+func (s *Service) escalateLeaderSignal(ctx context.Context, g supervisequeue.Signal) supervisequeue.Signal {
 	return s.escalateLeaderSignalAs(ctx, g, false)
 }
 
 // escalateLeaderSignalAs is escalateLeaderSignal; uncertain says the leader's computer took the message but its session
 // was not seen taking it (held for approval there, dropped, typed part way), rather than that the leader was not reached.
-func (s *Service) escalateLeaderSignalAs(ctx context.Context, g superviseSignal, uncertain bool) superviseSignal {
+func (s *Service) escalateLeaderSignalAs(ctx context.Context, g supervisequeue.Signal, uncertain bool) supervisequeue.Signal {
 	t, ok := s.todoNow(g.Todo)
 	if !ok {
-		return superviseSignal{}
+		return supervisequeue.Signal{}
 	}
 	up, sid := s.supervisorAboveTask(ctx, t)
 	if up == "" {
 		s.logf("supervise: %s of task %s: its task leader %s is unreachable and nothing is above it; trying again later", g.Kind, g.Todo, short(sid))
-		return superviseSignal{}
+		return supervisequeue.Signal{}
 	}
 	why, key := fmt.Sprintf("Its task leader %s cannot be reached, so what its worker reported could not be delivered (%s: %s).",
 		short(sid), g.Kind, clip(oneLine(g.Detail), 300)), "leader-unreachable@"
@@ -460,14 +461,14 @@ func (s *Service) escalateLeaderSignalAs(ctx context.Context, g superviseSignal,
 			"the session was not seen taking it (it may wait for approval there, or have been dropped) (%s: %s).",
 			short(sid), g.Kind, clip(oneLine(g.Detail), 300)), "leader-unconfirmed@"
 	}
-	return superviseSignal{Todo: g.Todo, Kind: sigDecide, To: up, Key: key + g.Todo + "@" + g.Kind + "@" + g.Key,
+	return supervisequeue.Signal{Todo: g.Todo, Kind: supervisequeue.SigDecide, To: up, Key: key + g.Todo + "@" + g.Kind + "@" + g.Key,
 		Detail: why, At: g.At, Unreachable: true, Rewound: g.Rewound, Untold: g.Untold, DecisionImageAskKey: g.DecisionImageAskKey}
 }
 
 // Route restored stops through the current leader. Explicit conversation
 // destinations stay with digestTo. An offline leader remains responsible.
-func (s *Service) leaderRoute(g superviseSignal) (lead TodoAgent, handled, reachable bool) {
-	if g.To != "" && !(isStop(g) && s.isLeaderRef(g.To)) {
+func (s *Service) leaderRoute(g supervisequeue.Signal) (lead TodoAgent, handled, reachable bool) {
+	if g.To != "" && !(g.IsStop() && s.isLeaderRef(g.To)) {
 		return TodoAgent{}, false, false
 	}
 	t, ok := s.todoNow(g.Todo)
@@ -478,7 +479,7 @@ func (s *Service) leaderRoute(g superviseSignal) (lead TodoAgent, handled, reach
 }
 
 // Deliver one worker digest to the leader. An offline resume completes asynchronously.
-func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list []superviseSignal, web string, now, prev time.Time) bool {
+func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list []supervisequeue.Signal, web string, now, prev time.Time) bool {
 	entries, kept, moot := s.selectDigestEntries(ctx, list, web, now, prev, true)
 	if len(entries) > 0 {
 		entries, kept = s.screenModelSupervision(ctx, leaderRef(lead.MachineID, lead.SessionID), entries, kept, now, prev)
@@ -507,11 +508,11 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 	batch := append(moot, holds...)
 	for i, g := range kept {
 		task, ok := s.todoNow(g.Todo)
-		kept[i].retryBound = ok && s.agentSupervised(task)
+		kept[i].RetryBound = ok && s.agentSupervised(task)
 	}
-	for _, group := range [][]superviseSignal{batch, kept, holds} {
+	for _, group := range [][]supervisequeue.Signal{batch, kept, holds} {
 		for i, g := range group {
-			group[i].retryEpoch = s.supervise.dedup[supervisequeue.AssignmentSlot(g.Todo)].At
+			group[i].RetryEpoch = s.supervise.dedup[supervisequeue.AssignmentSlot(g.Todo)].At
 		}
 	}
 	if err != nil {
@@ -533,7 +534,7 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		s.leaderDelivered(ctx, lead, entries, batch, kept, holds)
 	}
 	// Sort a copy for rendering so the retry still pairs each fingerprint with its original signal.
-	text := prompts.RenderWorkerSupervise(sortEntries(slices.Clone(entries)))
+	text := supervisequeue.RenderWorkerSupervise(sortEntries(slices.Clone(entries)), eventSupervisionBytes)
 	if delivery == leaderResumeDelivery {
 		s.resumeLeaderForSupervision(lead, text, batch, kept, holds, func(ctx context.Context, err error) {
 			s.supervise.dedupMu.Lock()
@@ -575,7 +576,7 @@ func (e leaderEscalated) Error() string { return e.err.Error() }
 func (e leaderEscalated) Unwrap() error { return e.err }
 
 // Only sent contributes text and permission evidence. On success the entire eligible batch settles (#5732).
-func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string, all, sent, receipts []superviseSignal, delivered func(context.Context)) error {
+func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string, all, sent, receipts []supervisequeue.Signal, delivered func(context.Context)) error {
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
 		return errSupervisionSuppressed // the last look before the send (supervise_switch.go)
 	}
@@ -596,7 +597,7 @@ func (s *Service) sendToLeader(ctx context.Context, lead TodoAgent, text string,
 }
 
 // Finish the offline attempt before handing a failure to the retry loop.
-func (s *Service) resumeLeaderForSupervision(lead TodoAgent, text string, all, sent, receipts []superviseSignal, completed func(context.Context, error), delivered func(context.Context)) {
+func (s *Service) resumeLeaderForSupervision(lead TodoAgent, text string, all, sent, receipts []supervisequeue.Signal, completed func(context.Context, error), delivered func(context.Context)) {
 	go func() {
 		ctx := context.Background()
 		attempted := time.Now()
@@ -613,14 +614,14 @@ func (s *Service) resumeLeaderForSupervision(lead TodoAgent, text string, all, s
 }
 
 // Under dedupMu, a late callback can confirm only the generation it originally sent.
-func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries []prompts.SuperviseEntry, all, sent, receipts []superviseSignal) {
+func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries []prompts.SuperviseEntry, all, sent, receipts []supervisequeue.Signal) {
 	entries, sent, all, receipts = supervisequeue.CurrentBatch(entries, sent, all, receipts, s.supervise.currentAssignment)
 	if len(sent) == 0 {
 		return
 	}
 	// Only non-stop signals need a replacement reservation. A stop
 	// receipt is permanently bound to the original generation.
-	ordinary, others, _, _ := supervisequeue.CurrentBatch(entries, sent, nil, nil, func(g superviseSignal) bool { return !isStop(g) })
+	ordinary, others, _, _ := supervisequeue.CurrentBatch(entries, sent, nil, nil, func(g supervisequeue.Signal) bool { return !g.IsStop() })
 	if len(others) > 0 {
 		if _, _, _, err := s.reserveSupervision(ctx, ordinary, others, time.Now()); err != nil {
 			s.logf("supervise: task leader %s took the message; deduplication not recorded: %v", short(lead.SessionID), err)
@@ -630,27 +631,27 @@ func (s *Service) leaderDelivered(ctx context.Context, lead TodoAgent, entries [
 	s.logf("supervise: %d signal(s) to task leader %s after confirmation", len(sent), short(lead.SessionID))
 }
 
-func (b *superviseBook) currentAssignment(g superviseSignal) bool {
-	if !b.dedup[supervisequeue.AssignmentSlot(g.Todo)].At.Equal(g.retryEpoch) {
+func (b *superviseBook) currentAssignment(g supervisequeue.Signal) bool {
+	if !b.dedup[supervisequeue.AssignmentSlot(g.Todo)].At.Equal(g.RetryEpoch) {
 		return false
 	}
-	if !isStop(g) {
+	if !g.IsStop() {
 		return true
 	}
 	slot, _ := supervisequeue.StopFingerprint(g.Todo, g.To, g.Key)
 	return !g.Generation.IsZero() && !b.dedup[slot].At.After(g.Generation) && !b.dedup[supervisequeue.ReceiptSlot(g.Todo, g.Recipient)].At.After(g.Generation)
 }
 
-func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts []superviseSignal) {
+func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts []supervisequeue.Signal) {
 	for _, g := range sent {
-		if isStop(g) {
-			g.leaderReceipt = true
+		if g.IsStop() {
+			g.LeaderReceipt = true
 			all = append(all, g)
 		}
 	}
 	s.ackSupervisePending(all)
 	s.ackLeaderSourceDedup(ctx, sent)
-	if slices.ContainsFunc(sent, isStop) {
+	if slices.ContainsFunc(sent, supervisequeue.Signal.IsStop) {
 		s.retrySupervisionSoon()
 	}
 	s.topicFollowupsTold(ctx, receipts)
@@ -663,7 +664,7 @@ func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts 
 	s.tasks.turns.RememberTold(ctx, turnReceipts(receipts))
 }
 
-func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text string, kept []superviseSignal) error {
+func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text string, kept []supervisequeue.Signal) error {
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), kept) {
 		return errSupervisionSuppressed // also a retry or resume that was already running
 	}
@@ -673,10 +674,10 @@ func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text stri
 	return s.sendLeaderSupervision(sctx, lead, text, kept)
 }
 
-func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, text string, list []superviseSignal) error {
+func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, text string, list []supervisequeue.Signal) error {
 	if len(text) > eventSupervisionBytes {
 		header, _, _ := strings.Cut(text, "\n")
-		msg := relayMsg{Tool: superviseTool, Text: text, Signals: encodeDigestSignals(list)}
+		msg := relay.Message{Tool: relay.SuperviseTool, Text: text, Signals: supervisequeue.EncodeSignals(list)}
 		inline, _, err := s.budgetSupervisionEvent(ctx, lead.MachineID, lead.SessionID, "task leader supervision", msg, text, header)
 		if err != nil {
 			return beforeNodeWrite(DeviceSessionSend, err)
@@ -688,25 +689,25 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 		return beforeNodeWrite(DeviceSessionSend, err)
 	}
 	params := sendParams(lead.SessionID, text, false)
-	if err := s.tasks.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, taskapp.EncodeSignalImageRefs(list, func(g superviseSignal) (string, string) { return g.Todo, g.DecisionImageAskKey })); err != nil {
+	if err := s.tasks.replyImages.LoadSignalImagesToParams(ctx, s.store(), params, taskapp.EncodeSignalImageRefs(list, func(g supervisequeue.Signal) (string, string) { return g.Todo, g.DecisionImageAskKey })); err != nil {
 		return beforeNodeWrite(DeviceSessionSend, err)
 	}
 	var reply todoNodeReceipt
 	address := leaderRef(lead.MachineID, lead.SessionID)
 	method := DeviceSessionSend
-	if slices.ContainsFunc(list, isStop) {
+	if slices.ContainsFunc(list, supervisequeue.Signal.IsStop) {
 		method = DeviceSessionSendOnce
 	}
 	if id == "" && method == DeviceSessionSendOnce {
-		id = proto.SegmentOnceIDPrefix + namedClientID(address+"\x00"+encodeDigestSignals(list))
+		id = proto.SegmentOnceIDPrefix + namedClientID(address+"\x00"+supervisequeue.EncodeSignals(list))
 	}
 	if id != "" {
 		params["client_msg_id"] = id
 		for i := range list {
-			list[i].leaderAttempt = id
+			list[i].LeaderAttempt = id
 		}
 	}
-	err = supervisequeue.JournalLeader(ctx, s.legacyBackgroundTold(), list, leaderEvent, address, id, time.Now(),
+	err = supervisequeue.JournalLeader(ctx, s.relays.Receipts(), list, supervisequeue.LeaderEvent, address, id, time.Now(),
 		func() error { return s.call(ctx, lead.MachineID, method, params, &reply) },
 		func(err error) error { return beforeNodeWrite(method, err) }, s.logf, params)
 	if err != nil {
@@ -719,7 +720,7 @@ func (s *Service) sendLeaderSupervision(ctx context.Context, lead TodoAgent, tex
 }
 
 // Escalate only rendered entries. Probe uncertain stops at their original address and revalidate retries (#9607).
-func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []superviseSignal, text string, uncertain bool, delivered func(context.Context), started ...time.Time) {
+func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []supervisequeue.Signal, text string, uncertain bool, delivered func(context.Context), started ...time.Time) {
 	ctx := context.Background()
 	if !supervisionSignalsAllowed(s.supervisionMode(ctx), sent) {
 		return // the mode drops it (off, or only routine checks under outcomes): no escalation and no retry loop
@@ -727,7 +728,7 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 	for _, g := range sent {
 		if w, ok := s.todoNow(g.Todo); ok {
 			if esc := s.escalateLeaderSignalAs(ctx, g, uncertain); esc.Todo != "" {
-				if isStop(g) {
+				if g.IsStop() {
 					s.signal(esc) // retain the source until the leader actually accepts it
 				} else {
 					s.signalReplacing(&g, esc)
@@ -737,14 +738,14 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 			}
 		}
 	}
-	checkHistory := slices.ContainsFunc(sent, isStop)
-	recheck := checkHistory || slices.ContainsFunc(sent, func(g superviseSignal) bool { return g.retryBound })
+	checkHistory := slices.ContainsFunc(sent, supervisequeue.Signal.IsStop)
+	recheck := checkHistory || slices.ContainsFunc(sent, func(g supervisequeue.Signal) bool { return g.RetryBound })
 	var entries []prompts.SuperviseEntry
 	go supervisequeue.RetryLeader(s.runCtx(), s.leaderResumeTime(), started, checkHistory, uncertain,
 		func() bool { _, ok := s.taskOfAny(ctx, lead.MachineID, lead.SessionID); return ok },
 		func(at time.Time, cursor *[2]int) bool {
-			probe := relayMsg{From: superviseTool, Tool: superviseTool, Text: text, OnceID: strings.TrimPrefix(sent[0].leaderAttempt, proto.SegmentOnceIDPrefix), TriedAt: at, ScanFrom: cursor[0], ScanThrough: cursor[1]}
-			found, err := s.scanRelayWithin(s.runCtx(), lead.MachineID, lead.SessionID, &probe, sent[0].leaderAttempt)
+			probe := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: text, OnceID: strings.TrimPrefix(sent[0].LeaderAttempt, proto.SegmentOnceIDPrefix), TriedAt: at, ScanFrom: cursor[0], ScanThrough: cursor[1]}
+			found, err := s.scanRelayWithin(s.runCtx(), lead.MachineID, lead.SessionID, &probe, sent[0].LeaderAttempt)
 			cursor[0], cursor[1] = probe.ScanFrom, probe.ScanThrough
 			return err == nil && found
 		},
@@ -756,7 +757,7 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 				if len(sent) == 0 {
 					return false, false, nil
 				}
-				text = prompts.RenderWorkerSupervise(sortEntries(slices.Clone(entries)))
+				text = supervisequeue.RenderWorkerSupervise(sortEntries(slices.Clone(entries)), eventSupervisionBytes)
 			}
 			err := s.sendToLeaderNow(ctx, lead, text, sent)
 			return !relaySuppressed(err), err != nil && supervisequeue.LeaderMayHaveTaken(err), err
@@ -779,8 +780,8 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 
 // An open leader can lose just one worker. Return that worker to normal
 // routing and keep only the original assignment in the retry message.
-func (s *Service) refreshLeaderRetry(ctx context.Context, lead TodoAgent, sent []superviseSignal) ([]prompts.SuperviseEntry, []superviseSignal) {
-	var owned, moved []superviseSignal
+func (s *Service) refreshLeaderRetry(ctx context.Context, lead TodoAgent, sent []supervisequeue.Signal) ([]prompts.SuperviseEntry, []supervisequeue.Signal) {
+	var owned, moved []supervisequeue.Signal
 	b := &s.supervise
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
@@ -1106,7 +1107,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	b.mu.Lock()
 	b.init()
 	var keys []string
-	for _, k := range []string{supervisequeue.SigReview, sigIdle, supervisequeue.SigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigOrphaned, sigRecovered, sigEstimateDue, sigFailed, sigStuck, sigStuckEscalated} {
+	for _, k := range []string{supervisequeue.SigReview, supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigOutageRecovery, supervisequeue.SigNeedsYou, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigTimedOut, supervisequeue.SigOrphaned, supervisequeue.SigRecovered, supervisequeue.SigEstimateDue, supervisequeue.SigFailed, supervisequeue.SigStuck, supervisequeue.SigStuckEscalated} {
 		keys = append(keys, t.ID+"|"+k)
 	}
 	forgetPendingLocked(s, keys...)
@@ -1147,7 +1148,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		if over && a.Reason == "" {
 			why = fmt.Sprintf("sent back %d times already, still short: %s", n, clip(oneLine(note), 160))
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigDecide, To: up, Key: fmt.Sprintf("decide@%d@%s", v.Round, time.Now().UTC().Format(time.RFC3339Nano)),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigDecide, To: up, Key: fmt.Sprintf("decide@%d@%s", v.Round, time.Now().UTC().Format(time.RFC3339Nano)),
 			Detail: why, Ask: clip(oneLine(a.Recommend), 200)})
 		if over {
 			if overSafetyCap {

@@ -30,6 +30,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -68,13 +69,13 @@ type runtimeAgent interface {
 	// the start names or continues).
 	startOptions(ctx context.Context, n *Node, h *runtimeConn, p runtimeStartParams, session string, readonly bool, params map[string]any) (startAccount, error)
 	// recordStart keeps what the agent itself forgets of a session it started.
-	recordStart(n *Node, h *runtimeConn, s *proto.Session, p runtimeStartParams, start acceptedStart)
+	recordStart(n *Node, h *runtimeConn, s *proto.Session, p runtimeStartParams, start recordwire.AcceptedStart)
 	// limitTurn adds to req the account a session runs on and what keeps it from writing.
 	limitTurn(ctx context.Context, n *Node, h *runtimeConn, session, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) error
 	// compose adds to a message what the agent has to be told of the session with each one. model: the one picked for it.
 	compose(n *Node, h *runtimeConn, session, model string, req *agentexec.SendRequest)
 	// describe adds to a session's info what its row, or the node, knows beside the runtime protocol.
-	describe(n *Node, row *proto.Session, info map[string]any)
+	describe(n *Node, h *runtimeConn, id string, row *proto.Session, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any)
 	// refusedAuto: err says that the agent has no auto mode here.
 	refusedAuto(err error) bool
 	// keepsText: a session's live text does not go to the hub now.
@@ -162,10 +163,11 @@ func (plainRuntime) readonlyOffer(*Node) ([]string, bool)                       
 func (plainRuntime) callError(err error, _ string) error                                 { return err }
 func (plainRuntime) listed(*Node, *runtimeConn, []proto.Session)                         {}
 func (plainRuntime) compose(*Node, *runtimeConn, string, string, *agentexec.SendRequest) {}
-func (plainRuntime) describe(*Node, *proto.Session, map[string]any)                      {}
-func (plainRuntime) refusedAuto(error) bool                                              { return false }
-func (plainRuntime) keepsText(*Node, *runtimeConn, string) bool                          { return false }
-func (plainRuntime) recordStart(*Node, *runtimeConn, *proto.Session, runtimeStartParams, acceptedStart) {
+func (plainRuntime) describe(*Node, *runtimeConn, string, *proto.Session, string, string, *proto.SwarmSummary, map[string]any) {
+}
+func (plainRuntime) refusedAuto(error) bool                     { return false }
+func (plainRuntime) keepsText(*Node, *runtimeConn, string) bool { return false }
+func (plainRuntime) recordStart(*Node, *runtimeConn, *proto.Session, runtimeStartParams, recordwire.AcceptedStart) {
 }
 
 func (plainRuntime) startOptions(_ context.Context, _ *Node, h *runtimeConn, p runtimeStartParams, _ string, _ bool, _ map[string]any) (startAccount, error) {
@@ -349,7 +351,7 @@ type runtimeConn struct {
 	// (background_held: a T3 Code thread after Stop, #31310; runtimetranscript.go).
 	held map[string][]string
 	// stopCauses are stop causes observed for runtime-owned sessions Persona did not start. They stay on this
-	// connection: such sessions have no node session record (see stateFile), and a reconnect loses this observation.
+	// connection: such sessions have no node session record (see record.Store), and a reconnect loses this observation.
 	stopCauses map[string]proto.StopCause
 	// closed tracks sessions whose session.close RPC already succeeded on this connection until a post-close
 	// runtime.sessions snapshot removes or marks them offline/archived (bridging debounced or in-flight pre-close lists).
@@ -384,10 +386,10 @@ type runtimeConn struct {
 	localAgy bool
 	// updateOnly is true when an outdated external agy companion advertising a self-updatable package completed an
 	// update-only hello without registering: it may fetch updatePackage via runtime.package while events are ignored and other RPCs refused.
-	updateOnly     bool
-	updatePackage  string
-	updateRuntime  string
-	writeSandboxed sync.Map
+	updateOnly    bool
+	updatePackage string
+	updateRuntime string
+	writes        nodeassistant.RuntimeWrites
 	// pid is the process at the other end of the socket; 0 when unknown (daemon link, Orca bridge, non-disclosing system).
 	// An assistant runtime vouches for descendants' MCP servers (mcpAssistantOf); hostPIDs records verified sibling desktop PIDs.
 	pid            int
@@ -596,12 +598,12 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 	}
 	if n.state != nil {
 		for _, candidate := range []string{id, session} {
-			if st, ok := n.state.get(candidate); ok {
-				if st.RemoteAgent {
+			if st, ok := n.state.Get(candidate); ok {
+				if st.RemoteAgent() {
 					return true
 				}
-				if st.Launcher != "" {
-					if h := n.assistantRuntime(st.Launcher); h != nil && h.remoteAgent() {
+				if st.Launcher() != "" {
+					if h := n.assistantRuntime(st.Launcher()); h != nil && h.remoteAgent() {
 						return true
 					}
 				}
@@ -614,7 +616,7 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 	if n.runtimes != nil && n.runtimes.isRemoteSession(session) {
 		return true
 	}
-	if n.state != nil && n.state.isLoading() && runtimeSessionID(id) {
+	if n.state != nil && n.state.IsLoading() && runtimeSessionID(id) {
 		return true
 	}
 	return false

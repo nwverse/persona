@@ -40,8 +40,7 @@ var (
 	// orcaBridgePoll is how often the bridge reads worktree.ps (unchanged answers are a few bytes) and, for sessions
 	// waiting for an answer, their pending requests. Kept swappable for hostorca_update_test.go.
 	orcaBridgePoll = 1500 * time.Millisecond
-	// orcaBotsPoll is how often the bridge reads the bots: an item is answered by a person, so seconds do not matter.
-	// Kept swappable for hostorca_live_test.go.
+	// orcaBotsPoll is how often the bridge reads the bots: a person answers an item, so slowly. Swappable for hostorca_live_test.go.
 	orcaBotsPoll = 20 * time.Second
 	// orcaBookPath is the book's file; "" keeps it in memory only. Kept swappable for hostorca_test.go TestMain.
 	orcaBookPath = orca.BookPath
@@ -167,28 +166,11 @@ func (local orcaBridgeLocal) NoteChat(entry orcawire.BookEntry, now time.Time) o
 
 func (local orcaBridgeLocal) NameChat(orcaID, name string) { local.Book.Name(orcaID, name) }
 
-func (local orcaBridgeLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bool, taken map[string]string, closed map[string]bool, now time.Time) []*orcawire.SessionRow {
-	for _, entry := range local.Book.Closed(open, taken, now) {
-		rows = append(rows, orca.ClosedRow(entry))
-		taken[entry.Persona] = entry.Orca
-		closed[entry.Persona] = true
-	}
-	local.Book.Flush(now, false)
-	return rows
-}
-
-func (local orcaBridgeLocal) ChatAgent(orcaID string) string {
-	if entry, ok := local.Book.Entry(orcaID); ok {
-		return entry.Agent
-	}
-	return "claude"
-}
-
 func (local orcaBridgeLocal) Flush()                               { local.Book.Flush(time.Now(), true) }
 func (local orcaBridgeLocal) ForgetChat(orcaID string)             { local.Book.Forget(orcaID) }
 func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runtime.setOrcaChats(chats) }
 func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
-func (local orcaBridgeLocal) BotsChanged()                         { local.runtime.tellOrcaBots() }
+func (l orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef)    { l.OfBots(c, l.runtime.tellOrcaBots) }
 func (local orcaBridgeLocal) Watched(id string) bool {
 	_, ok := local.runtime.reg.watches.Load().Watched(id)
 	return ok
@@ -210,13 +192,19 @@ func (orcaBridgeLocal) StartID(requested string) string {
 	return orca.StartID(requested, func() string { return strings.ReplaceAll(newUUID(), "-", "") })
 }
 
-func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+// orcaBotCall answers a call about the computer's bots or whose chats are theirs, and refuses one about a chat of a bot in a blocked folder, whoever has it.
+func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
+	dirs := n.claudeDirsOwner()
+	if !strings.HasPrefix(method, "agentbot.") {
+		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
+	}
 	bots := new(orcahost.NodeBots)
 	if n.runtimeHost != nil {
 		bots = &n.runtimeHost.orca().bots
 	}
-	return bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
-		orcahost.BlocksChats(n.sessionBlocked, n.sessionCwd, n.claudeDirsOwner().BlocksAgents))
+	answer, err := bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
+		orcahost.BlocksChats(n.sessionBlocked, n.sessionCwd, dirs.BlocksAgents))
+	return answer, err, true
 }
 
 // tellOrcaBots has the manager read this computer's bots again (agentbot.roster): what it answers changed.

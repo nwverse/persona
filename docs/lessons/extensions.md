@@ -1,5 +1,15 @@
 # Lessons: extension settings lifecycle
 
+- An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
+
+- A historical package can match its signed checksum and still report the wrong version
+  at initialization (#51114). Exercise the published package selected by the released Hub.
+  A source build with an overlaid manifest only tests the code being built today.
+
+- A signed package that took over a built-in keeps its installation on an in-place update (#51145). Check
+  for the same market provider and a strictly newer version. Use the data compatibility check when reconnecting
+  data kept after uninstall, where the previous version still limits what can attach it.
+
 - An extension can write data or create a managed key on its first run
   (#50017). Ask which saved copy to reconnect before committing the install.
   Exercise the first render and a real write. A later restore test alone
@@ -354,6 +364,10 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- The largest daily total can belong to a different model than the leader
+  over several dates (#51338). Aggregate all matching records before ranking.
+  Test both endpoints with larger counts just outside the requested dates.
+
 - The busiest model on a peak day may have used exactly as much the day
   before (#50794). Compare adjacent periods ending on the selected date.
   Test a flat leader and a smaller model that accounts for the entire increase.
@@ -366,6 +380,10 @@
 - A stable sort can hide a tie when the user asks for a short ranking
   (#49987). Count the omitted entries tied with the last visible row before
   truncating. Test both a shared lead and a tie below a unique leader.
+
+- A change ranking keeps only the requested rows as it reads groups in
+  arbitrary order (#51798). Count a displaced row if it still ties with
+  the last row. Clear the count when a larger change moves the cutoff.
 
 - A rolling seven-day leader can have no usage since Monday's budget reset
   (#49235). Share the start of the week with the budget and check the total

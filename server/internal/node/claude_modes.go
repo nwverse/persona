@@ -100,9 +100,9 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
 
 // modeSite is the run of session id in pane as this connection knows it now.
 func (n *Node) modeSite(id, pane string) modelpool.ModeSite {
-	st, _ := n.state.get(id)
+	st, _ := n.state.Get(id)
 	pid, process := n.hooks.Process(id)
-	return modelpool.NewModeSite(id, pane, n.logical.Generation(), st.paneRun, st.StartedAt, st.Incarnation, pid, process)
+	return modelpool.NewModeSite(id, pane, n.logical.Generation(), st.PaneRun(), st.StartedAt(), st.Incarnation(), pid, process)
 }
 
 // modeHeld says that mode would let a session write that may not: a read-only one, a guest's, a visitor's or a router's.
@@ -110,8 +110,8 @@ func (n *Node) modeHeld(id, mode string) bool {
 	if runtimeextras.ClearWritableMode(mode) == mode {
 		return false
 	}
-	guest, _, _, _, _ := n.guestSessionInfo(id, "")
-	return guest || n.isReadonlyProtected(nil, id) || n.isVisitorSession(id) || n.isRouterSession(id)
+	guest, _, _, _, _ := n.guests(nil).Resolve(id, "")
+	return guest || n.isReadonlyProtected(nil, id) || n.sessionFlags().Visitor(id) || n.sessionFlags().Router(id)
 }
 
 // drivePermission presses session id's Claude in pane over to mode; the caller holds its modesInput. After a failure
@@ -123,7 +123,7 @@ func (n *Node) drivePermission(ctx context.Context, id, pane, mode string) (bool
 	if changed && err != nil {
 		n.noteModes(id, shown, "")
 	}
-	n.switches().FinishDrive(site, shown, changed, err)
+	n.books().Picks().FinishDrive(site, shown, changed, err)
 	return changed, err
 }
 
@@ -134,7 +134,7 @@ func (n *Node) correctMode(pane string, r modelpool.ModeRead, text string) {
 	if id == "" || n.modeHeld(id, mode) {
 		return
 	}
-	unlock, ok := n.switches().modesInput.TryTake(id)
+	unlock, ok := n.books().Picks().Input().TryTake(id)
 	if !ok {
 		return // a change is under way, and says itself what it left
 	}
@@ -144,7 +144,7 @@ func (n *Node) correctMode(pane string, r modelpool.ModeRead, text string) {
 	panes := n.panes.View()
 	bound := panes.Session(pane)
 	settled := panes.Agent(id).PaneID == pane && (bound == "" || bound == id) &&
-		(n.logical == nil || n.logical.Current()) && n.switches().Consume(r, n.modeSite(id, pane))
+		(n.logical == nil || n.logical.Current()) && n.books().Picks().Consume(r, n.modeSite(id, pane))
 	if settled {
 		n.noteModesLocked(id, mode, "")
 	}
@@ -181,7 +181,7 @@ func (n *Node) watchPlan(id string, watch, every time.Duration, decidedHere func
 // lookAtPlan is one look of watchPlan, which is over once it says so. It reads, decides and presses in one turn of the
 // session's modesInput: a change from the app comes whole before the read or whole after the keys.
 func (n *Node) lookAtPlan(ctx context.Context, id, want string, run modelpool.ModeSite, decidedHere func()) (over bool) {
-	unlock, err := n.switches().modesInput.Enter(ctx, id)
+	unlock, err := n.books().Picks().Input().Enter(ctx, id)
 	if err != nil {
 		return true
 	}

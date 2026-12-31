@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // signInCLI is resumeCLI that also answers `claude auth status`: signed in only in the user's own setup (no
@@ -63,7 +65,7 @@ func TestAssistantSwitchResumesWhereTheLauncherIsSignedIn(t *testing.T) {
 			t.Fatalf("%s missing", p)
 		}
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != "default" || st.Launcher != "claude" {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != "default" || st.Launcher != "claude" {
 		t.Fatalf("recorded %q on %q, want default on claude", st.ConfigDir, st.Launcher)
 	}
 }
@@ -87,7 +89,7 @@ func TestAssistantSignedInResumeTriesPersonasOwnProfileFirst(t *testing.T) {
 				writeFile(t, filepath.Join(os.Getenv("CLI_FAKE_DIR"), "auth-dir"), own)
 				want, at = own, own
 			}
-			got, err := f.n.assistantProfileSelection(context.Background(), id, "claude", "", true)
+			got, err := f.n.selectProfile(context.Background(), id, "claude", "", true)
 			if err != nil || got != want {
 				t.Fatalf("got %q %v, want %q", got, err, want)
 			}
@@ -106,7 +108,7 @@ func TestAssistantSignedInResumeTriesPersonasOwnProfileFirst(t *testing.T) {
 func TestAssistantSignedInResumeBoundaries(t *testing.T) {
 	selection := func(t *testing.T, n *Node, id, launcher string) string {
 		t.Helper()
-		got, err := n.assistantProfileSelection(context.Background(), id, launcher, "", true)
+		got, err := n.selectProfile(context.Background(), id, launcher, "", true)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -295,7 +296,7 @@ func TestInboxVisibilityGroupToolRechecksFreshBoundary(t *testing.T) {
 	g := &groupLark{placed: map[string]bool{}}
 	h, _ := groupHub(t, g, nil)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
-	result := h.Service.groupTool(t.Context(), "lark", "chat:synthetic-private", connector.GroupMessagesAround, json.RawMessage(`{"message":"m1"}`), map[string]groupEvent{})
+	result := h.Service.groupTool(t.Context(), "lark", "chat:synthetic-private", connector.GroupMessagesAround, json.RawMessage(`{"message":"m1"}`), map[string]source.GroupEvent{})
 	if !strings.Contains(result, "excluded") {
 		t.Fatalf("excluded group tool result = %s", result)
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -85,7 +86,7 @@ func TestTaskDecidedVerifiedTerminationRetiresQueuedIdle(t *testing.T) {
 	}
 	reviewTask(t, s, todo.ID, args)
 	waitFor(t, "the decision card", func() bool { return listedAsk(t, s, todo.ID) != nil })
-	g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "old-idle"}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "old-idle"}
 	s.queueSignal(g)
 	before := len(sentToAgent(f))
 	input := map[string]any{"todo_id": todo.ID, "option": "终止", "said": "终止，不再跟进"}

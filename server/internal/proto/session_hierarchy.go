@@ -126,6 +126,14 @@ type SessionHierarchy struct {
 	// QueuedUnconfirmed lists zero-based positions in Queued that may already have been delivered.
 	// These inputs are available for review and withdrawal, never for automatic replay.
 	QueuedUnconfirmed []int `json:"queued_unconfirmed,omitempty"`
+	// QueuedInternal is the number of this runtime's own waiting inputs omitted from Queued because
+	// Persona created them for internal delivery. They remain real queued work for delivery,
+	// cancellation, settlement and restart guards, but have no composer index and their text is
+	// never sent to clients. Manager-held relays are counted by QueuedRelayed instead.
+	QueuedInternal uint16 `json:"queued_internal,omitempty"`
+	// QueuedInternalUnconfirmed counts hidden entries whose delivery outcome is unknown. They remain
+	// real work for review but do not hold automatic settlement/ready guards, like visible unconfirmed entries.
+	QueuedInternalUnconfirmed uint16 `json:"queued_internal_unconfirmed,omitempty"`
 	// WithdrawnQueuedIDs lists recent client_msg_ids of messages that entered a session's native queue and were later
 	// removed without entering the transcript (for example deleted from Codex's queue outside Persona or via
 	// session.queue.edit, #32509). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size
@@ -261,12 +269,14 @@ type BotID string
 // Home is true for the bot's open Home Chat and false for its side chats, runs, and earlier Home Chats. Untitled says that
 // nobody has named the chat: the session's title is then the placeholder of the app the bot runs in ("Home" on an earlier
 // Home Chat, "<Agent> Chat" on a new one), and a client shows words of its own. A chat somebody named like that is not
-// Untitled.
+// Untitled. Blocked: a rule of the computer's blocks the bot's folder, so nothing can be read, sent or answered here
+// (CodeBotBlocked).
 type BotRef struct {
 	ID       BotID  `json:"id"`
 	Name     string `json:"name"`
 	Home     bool   `json:"home"`
 	Untitled bool   `json:"untitled,omitempty"`
+	Blocked  bool   `json:"blocked,omitempty"`
 }
 
 // Clone returns an independent copy of b, or nil when b is nil.
@@ -296,7 +306,7 @@ func (b *BotRef) Sanitized() *BotRef {
 	if id == "" && name == "" {
 		return nil
 	}
-	return &BotRef{ID: id, Name: name, Home: b.Home, Untitled: b.Untitled}
+	return &BotRef{ID: id, Name: name, Home: b.Home, Untitled: b.Untitled, Blocked: b.Blocked}
 }
 
 // ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
@@ -443,7 +453,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && h.QueuedInternal == 0 && h.QueuedInternalUnconfirmed == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
 		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && !h.QuietEnd && h.SaidAt.IsZero() && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == "" &&
@@ -1313,6 +1323,17 @@ func (s *Session) Bot() *BotRef {
 
 // IsBot reports whether s belongs to a bot (Session.Bot() != nil).
 func (s *Session) IsBot() bool { return s.Bot() != nil }
+
+// FromOrca reports whether the row is of a session that ran in Orca.
+func (s *Session) FromOrca() bool {
+	return s.SourceKind == SourceRuntime && s.SourceInstanceID == EngineOrca
+}
+
+// NamesItsApp reports whether a source_kind is of a session that an app lists as its own. Any other is of one that is listed from what its
+// agent keeps, and says at most how it runs now.
+func NamesItsApp(sourceKind string) bool {
+	return sourceKind == SourceRuntime || sourceKind == SourceClaudeDesktop
+}
 
 // IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
 func (s *Session) IsBotHome() bool {

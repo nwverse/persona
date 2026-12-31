@@ -125,6 +125,7 @@ func (m *Machine) editHiddenAgentDirs(ctx context.Context, edit func([]proto.Hid
 	m.d.logf("[%s] agent folder rules: %v", m.cfg.ID, next)
 	// The node keeps blocked folders out itself: it is told, and lists again without them (or with them, unblocked).
 	if !slices.Equal(blockedBefore, proto.BlockedAgentDirPatterns(next)) {
+		m.d.heldBlock(ctx, m) // before anybody hears of the rule: none of them goes once it is lifted
 		go func() {
 			m.reconfigureClaudeDirs(ctx)
 			if f := m.d.opts.OnEvent; f != nil {
@@ -199,10 +200,7 @@ func (d *Devices) BlocksAgentSession(id, session, dir string) bool {
 			return false
 		}
 	}
-	m.mu.Lock()
-	home, real := m.info.Home, m.info.HomeReal
-	m.mu.Unlock()
-	return err != nil || dir == "" || proto.DirPatternMatchedOn(dir, home, real, patterns) != ""
+	return err != nil || dir == "" || m.folderMatches(dir, patterns)
 }
 
 // blockedAgentDirsParam is node.configure's agent_dirs_blocked: the patterns of the rules that block ([] when none

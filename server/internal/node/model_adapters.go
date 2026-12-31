@@ -6,20 +6,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
-	"slices"
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agymodels"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/omp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretref"
@@ -32,7 +36,7 @@ import (
 type modelAdapters struct {
 	once  sync.Once
 	table agentexec.Registry
-	agy   *agyModelRuns
+	agy   *agymodels.Runs
 }
 
 func (n *Node) modelAdapterTable() *agentexec.Registry {
@@ -50,7 +54,10 @@ func (n *Node) modelAdapterTable() *agentexec.Registry {
 				panic("node model adapters: " + err.Error())
 			}
 		}
-		n.adapters.agy = newAgyModelRuns(n)
+		if n.adapters.agy == nil {
+			wire := agyModelRunWire{n: n}
+			n.adapters.agy = agymodels.New(wire, wire, agy.ConfirmedKeychainStamp, agyModelRunSanitizer{}, n.bin)
+		}
 		for family, invoker := range map[agentexec.Family]agentexec.ModelInvoker{
 			agentexec.FamilyClaude: claudemodels.NewInvoker(claudeRunHost{n}),
 			agentexec.FamilyCodex:  codexmodels.NewInvoker(n.codexRunDeps()),
@@ -73,7 +80,9 @@ type catalogShell struct{ n *Node }
 
 func (s catalogShell) Launcher(name string) string { return s.n.launcherForScript(name) }
 
-func (s catalogShell) Direct(program string) bool { return canProbeManagedDirectly(program) }
+func (s catalogShell) Direct(program string) bool {
+	return agentPrograms.Direct(program, bundledCodexCLI)
+}
 
 func (s catalogShell) ErrorDetail(parts ...string) string {
 	var nonEmpty []string
@@ -89,27 +98,17 @@ func (s catalogShell) ErrorDetail(parts ...string) string {
 }
 
 func (s catalogShell) Command(ctx context.Context, c agentexec.CatalogCommand) (*exec.Cmd, error) {
-	var cmd *exec.Cmd
-	env := c.Env
-	if c.Managed != "" {
-		cmd = exec.CommandContext(ctx, s.n.bin, append([]string{"launch", c.Managed}, c.Args...)...)
-		env = append(slices.Clone(env), managedModelProbeEnv+"=1")
-	} else {
-		shell, err := interactiveShell()
+	var shell, flag string
+	if c.Managed == "" {
+		var err error
+		shell, err = interactiveShell()
 		if err != nil {
 			return nil, err
 		}
-		if runtime.GOOS == "windows" {
-			cmd = shellCLICommand(ctx, shell, c.Script, c.Args)
-		} else {
-			cmd = exec.CommandContext(ctx, shell, append([]string{shellFlag(shell), c.Script, "persona"}, c.Args...)...)
-		}
+		flag = shellFlag(shell)
 	}
-	cmd.Dir = c.Dir
-	if len(env) > 0 {
-		cmd.Env = append(withoutEnv(cmd.Environ(), envNames(env)), env...)
-	}
-	killGroupOnCancel(cmd)
+	cmd := s.n.launcherConfig().CatalogCommand(ctx, c, shell, flag)
+	prepareDesktopChild(cmd)
 	return cmd, nil
 }
 
@@ -132,14 +131,11 @@ func (f launcherFacts) PassesModel(ctx context.Context, name string) error {
 
 func (f launcherFacts) Run(ctx context.Context, name string, fresh bool) (agentexec.LauncherRun, bool) {
 	if m, ok := f.n.managed.Launcher(name); ok {
-		env := managedEnv(m)
-		argv := launchArgv(m.AgentType(), nil, m.Args, "", m.Model, env, "")
-		return agentexec.LauncherRun{Agent: m.AgentType(), Args: argv[1:], Env: envListToMap(env),
-			Shell: envListToMap(withoutEnv(os.Environ(), envClearFor(m)))}, true
+		return launchers.ManagedRun(m), true
 	}
 	probe := f.n.keptProbe
 	if fresh {
-		probe = f.n.launcherProbe
+		probe = f.n.launcherConfig().Probe
 	}
 	p, err := probe(ctx, name)
 	if err != nil {
@@ -160,32 +156,32 @@ func (f launcherFacts) Run(ctx context.Context, name string, fresh bool) (agente
 type claudeModelsHost struct{ n *Node }
 
 func (h claudeModelsHost) StartSettings(ctx context.Context, launcher, ours, cwd string, configDirs ...string) string {
-	return h.n.claudeSettings(ctx, launcher, ours, cwd, configDirs...)
+	return h.n.launcherConfig(ctx).ClaudeSettings(ctx, launcher, ours, cwd, configDirs...)
 }
 
 func (h claudeModelsHost) OwnSettings(ctx context.Context, launcher string) (arg, shown string, known bool) {
 	if nativeHerdrCoreHost(h.n.startKind(ctx)) {
 		return "", "", false // PowerShell profile functions are not POSIX launcher aliases
 	}
-	if arg = h.n.launcherOwnSettings(ctx, launcher); arg != "" {
-		shown = scriptShown(shellPath(strings.TrimSpace(arg), h.n.home), h.n.home)
+	if arg = h.n.launcherConfig(ctx).LauncherOwnSettings(ctx, launcher); arg != "" {
+		shown = codexwrapper.ScriptShown(launchers.ShellPath(strings.TrimSpace(arg), h.n.home), h.n.home)
 	}
 	return arg, shown, true
 }
 
 func (h claudeModelsHost) SettingsFile(arg, cwd string) ([]byte, error) {
-	return launcherSettingsBytes(arg, cwd, h.n.home)
+	return launchers.SettingsBytes(arg, cwd, h.n.home)
 }
 
 func (h claudeModelsHost) UserChoice() (model, effort string) {
-	raw, _ := h.n.readClaudeSettings()
+	raw, _ := launchers.ReadSettingsFile(claude.ResolveSettingsFile(h.n.claudeDirsOwner().PrimaryDir()))
 	model, _ = raw["model"].(string)
 	effort, _ = raw["effortLevel"].(string)
 	return model, effort
 }
 
 func (h claudeModelsHost) GatewayModels(ctx context.Context, m proto.ManagedLauncher) []proto.AgentModel {
-	return h.n.gatewayModels(ctx, m)
+	return h.n.launcherConfig().GatewayModels(ctx, m)
 }
 
 func (h claudeModelsHost) Home() string { return h.n.home }
@@ -202,12 +198,14 @@ func (h claudeRunHost) LoginShell(ctx context.Context, script string) *exec.Cmd 
 }
 
 func (h claudeRunHost) RunSettings(ctx context.Context, launcher, ours, dir, purpose string) (string, error) {
-	return h.n.sourceClaudeSettings(ctx, launcher, dir, h.n.claudeSettings(ctx, launcher, ours, dir), "", modelRunSource(purpose))
+	return h.n.sourceClaudeSettings(ctx, launcher, dir, h.n.launcherConfig(ctx).ClaudeSettings(ctx, launcher, ours, dir), "", modelRunSource(purpose))
 }
 
-func (h claudeRunHost) Forget(dir string)            { h.n.removeCheckProject(dir) }
-func (h claudeRunHost) Summary(output string) string { return checkOutput(output) }
-func (h claudeRunHost) Clip(text string) string      { return textfmt.ClipText(redactCheck(text), 400) }
+func (h claudeRunHost) Forget(dir string)            { launchers.RemoveCheckProject(dir, h.n.projectDirs()) }
+func (h claudeRunHost) Summary(output string) string { return launchers.CheckOutput(output) }
+func (h claudeRunHost) Clip(text string) string {
+	return textfmt.ClipText(launchers.RedactCheck(text), 400)
+}
 
 type codexModelsHost struct{ n *Node }
 
@@ -235,7 +233,7 @@ func (h ompModelsHost) UserChoice() (model, effort string) {
 type agyModelsHost struct{ launcherFacts }
 
 func (h agyModelsHost) CompanionOnly(ctx context.Context) bool {
-	return assistantLauncherPurpose(ctx) || h.n.startKind(ctx) == agyAgent
+	return launchers.AssistantPurpose(ctx) || h.n.startKind(ctx) == agyAgent
 }
 
 func (h agyModelsHost) DataRoot() string { return h.n.agyDataRoot() }
@@ -253,18 +251,18 @@ func (h agyModelsHost) PaneLive() bool { return h.n.hasLiveAgyPane() }
 type nativeAgyAccount struct{ n *Node }
 
 func (a nativeAgyAccount) LauncherVerified(ctx context.Context, refresh bool) bool {
-	rc := launcherRCStamp()
+	rc := launchers.RCStamp()
 	force := mprobe.DefaultDiscovery.NeedsRefresh(rc, refresh)
-	if _, err := a.n.shellLaunchers(ctx, force); err != nil {
+	if _, err := localShell.List(ctx, force); err != nil {
 		return false
 	}
-	return a.snapshotVerified(launcherRCStamp())
+	return a.snapshotVerified(launchers.RCStamp())
 }
 
-func (nativeAgyAccount) LauncherStamp() string { return launcherRCStamp() }
+func (nativeAgyAccount) LauncherStamp() string { return launchers.RCStamp() }
 
 func (a nativeAgyAccount) LauncherUnchanged(stamp string) bool {
-	rc := launcherRCStamp()
+	rc := launchers.RCStamp()
 	return rc == stamp && a.snapshotVerified(rc)
 }
 
@@ -314,7 +312,7 @@ func (c nativeAgyCompanion) Models(ctx context.Context, refresh bool) (proto.Lau
 	defer cancel()
 	var res proto.LauncherModels
 	err := c.h.peer.Call(ctx, "launchers.models", map[string]any{"launcher": agyAgent, "refresh": refresh}, &res)
-	res.Models = cleanLauncherModels(res.Models)
+	res.Models = runtimeextras.CleanLauncherModels(res.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
 	return res, err
 }
 
@@ -323,4 +321,117 @@ func (c nativeAgyCompanion) Same() bool {
 	dir := c.h.agyDataDir()
 	return err == nil && (c.n.isBuiltinAgyRuntime(c.h) || c.h.localAgyRuntime()) &&
 		filepath.IsAbs(dir) && sameDir(dir, c.root) && sameDir(dir, c.n.agyDataRoot())
+}
+
+// agyModelRunWire resolves the node facts the Antigravity model.run owner asks for. It holds no run state: one
+// Resolve gathers the launcher channel, executable and shell facts that the execution package reads by value.
+type agyModelRunWire struct{ n *Node }
+
+func (w agyModelRunWire) Resolve(ctx context.Context, p proto.ModelRunParams, builtinBacked bool) (context.Context, agymodels.Facts, func()) {
+	n := w.n
+	id, isProfile := strings.CutPrefix(p.Launcher, agyProfilePrefix)
+	var done func()
+	finish := func() {}
+	if isProfile {
+		ctx, done = n.trackAgyProfileCall(ctx, id)
+		finish = func() {
+			n.quotaWindows().NoteProfileUse(p.Launcher) // its quota is read again shortly
+			done()
+		}
+	} else if n.launcherConfig().LauncherRemoteAgent(p.Launcher) {
+		return ctx, agymodels.NewFacts(agymodels.WithRemoteAgentOnly(true)), nil
+	}
+
+	home, dataRoot := n.home, n.agyDataRoot()
+	var builtinBin string
+	if isProfile || builtinBacked {
+		builtinBin = n.builtinAgyExecutable()
+	}
+	l, env, provider, channelReady := n.agyManagedChannel(ctx, p.Launcher)
+	_, channelRegistered := n.managed.Launcher(p.Launcher)
+	launcherCommand := ""
+	shell, shellFlagValue := "", ""
+	if !isProfile {
+		launcherCommand = n.launcherForScript(p.Launcher)
+		shell = loginShellProgram()
+		shellFlagValue = shellFlag(shell)
+	}
+	var warmProxy *sourceproxy.Lazy
+	if channelReady {
+		warmProxy = n.sourceProxyLazy()
+	}
+	facts := agymodels.NewFacts(
+		agymodels.WithLocations(home, dataRoot),
+		agymodels.WithBuiltinExecutable(builtinBin),
+		agymodels.WithLauncherCommand(launcherCommand),
+		agymodels.WithChannel(l, env, provider, channelRegistered, channelReady),
+		agymodels.WithWarmProxy(warmProxy),
+		agymodels.WithShell(shell, shellFlagValue),
+		agymodels.WithBinary(func(ctx context.Context, managed bool, launcher string) (string, error) {
+			if managed {
+				return agentPrograms.Lookup("agy", localShell, bundledCodexCLI)
+			}
+			path, _ := localShell.AgentPath(ctx, launcher)
+			return path, nil
+		}),
+	)
+	if !isProfile {
+		return ctx, facts, nil
+	}
+	return ctx, facts, finish
+}
+
+func (w agyModelRunWire) ColdSourceProxy() *sourceproxy.Lazy {
+	n := w.n
+	if n == nil {
+		return nil
+	}
+	return n.sourceProxyLazy()
+}
+
+func (w agyModelRunWire) OrchestratorCatalog(ctx context.Context, name string) []proto.AgentModel {
+	n := w.n
+	if c, err := n.launcherModels(ctx, name, agyAgent, false); err == nil {
+		return c.Models
+	}
+	if c, ok := n.agyRuntimeModels(); ok {
+		return c.Models
+	}
+	return nil
+}
+
+func (w agyModelRunWire) Runtime(name string) (managed, hasRuntime, builtin bool, label, quotaScope string) {
+	n := w.n
+	_, managed = n.managed.Launcher(name)
+	rt := n.runtimeOf(name)
+	if rt == nil {
+		return managed, false, false, "", ""
+	}
+	if !n.isBuiltinAgyRuntime(rt) {
+		return managed, true, false, rt.label(), ""
+	}
+	rt.mu.Lock()
+	runtimeName := rt.hello.Runtime
+	rt.mu.Unlock()
+	return managed, true, true, "", n.runtimeQuotaScope(runtimeName, name)
+}
+
+func (w agyModelRunWire) QuotaScope(name string) string {
+	for _, l := range usagequota.LauncherQuotaScopes(w.n.cachedLaunchers(), realPath) {
+		if l.Name == name {
+			return l.QuotaScope
+		}
+	}
+	return ""
+}
+
+// agyModelRunSanitizer adapts checkOutput/redactCheck/clipText to the warm worker output port.
+type agyModelRunSanitizer struct{}
+
+func (agyModelRunSanitizer) SummarizeOutput(s string) string {
+	return textfmt.LauncherErrorSummary(launchers.RedactCheck(textfmt.StripTerminalEscapes(s)), 400)
+}
+
+func (agyModelRunSanitizer) RedactAndClip(s string, n int) string {
+	return textfmt.ClipText(launchers.RedactCheck(s), n)
 }

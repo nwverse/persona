@@ -127,13 +127,13 @@ func TestAssistantSendWithAOnceIDGoesOnce(t *testing.T) {
 	if got := strings.Count(interjectLog(t), "relayed once"); got != 1 {
 		t.Fatalf("a message sent three times under one id was written %d times, want once", got)
 	}
-	if n.echoes.known(id) {
+	if n.echoes.Known(id) {
 		t.Fatal("a once_id was recorded to tie a line to: the relayed line would read as the owner's")
 	}
 	joined := "\n" + `{"session_id":"` + id + `","once_id":"relay-1","process":"P","turn":1,"joined":true}`
 	joined += strings.ReplaceAll(joined, "relay-1", "relay-2") // the relays, each once
 	cliWait(t, "the relays' reports", func() bool { return turns() == opened+joined })
-	p, _ := n.assistantQueueProc(id) // its result, as its stdout would say it, ends the turn
+	p := n.localSessionProc(id) // its result, as its stdout would say it, ends the turn
 	n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success","result":"done"}`+"\n"))
 	cliWait(t, "its end", func() bool {
 		return turns() == opened+joined+"\n"+`{"session_id":"`+id+`","process":"P","turn":1,"ended":true}`

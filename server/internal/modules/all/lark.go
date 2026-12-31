@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	larkext "github.com/nwverse/persona/server/extensions/lark"
+	"github.com/nwverse/persona/server/extensions/lark/inboxjob"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
@@ -72,6 +73,13 @@ func init() {
 			ExtensionID:    successorExtensionID,
 			ContributionID: capabilitywire.ContributionID(larksyncwire.ConnectorID),
 		},
+		InboxSuccessor: capabilitywire.SuccessorDecl{
+			Capability:     larksyncwire.CapabilityInbox,
+			Point:          "connectors",
+			ExtensionID:    successorExtensionID,
+			ContributionID: inboxjob.ConnectorID,
+			Feeds:          cliwire.ConnectorID,
+		},
 		BotSuccessor: capabilitywire.SuccessorDecl{
 			Capability:     larksyncwire.CapabilityBot,
 			Point:          "channel",
@@ -90,7 +98,7 @@ func init() {
 		return lark.New(h, lark.Start(given))
 	})
 	cliport.Provide(lark.Module{}.Info().ID, cliport.Provider{
-		NewRunner:    func(cfg cliwire.Config) cliport.Runner { return larkcli.New(cfg) },
+		NewRunner:    func(cfg cliwire.Config) cliport.Runner { return larkcli.NewPort(cfg) },
 		NewConnector: func(cfg cliwire.Config) cliport.Connector { return larkconnector.New(cfg) },
 	})
 }

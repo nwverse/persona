@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/echomatch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -52,11 +53,11 @@ func (c claudeSend) send(ctx context.Context, pane string) error {
 	}
 	switched := false
 	if ps != nil {
-		// The user's own message carries out the switch to another launcher they picked (launcher_switch.go): the
+		// The user's own message carries out the switch to another launcher they picked (sessionexec/switchflow/launcher.go): the
 		// agent is quit and resumed there, in the same terminal, and the message goes to it. While the agent is busy
 		// the message goes on the launcher it runs on and the switch waits; a failed switch is dropped with nothing
 		// typed. The assistant's (switch_now) is refused then instead, and dropped.
-		if pane, switched, err = n.applySwitch(ctx, id, pane, *ps, opts.SwitchNow); err != nil {
+		if pane, switched, err = n.switching().Apply(ctx, id, pane, *ps, opts.SwitchNow); err != nil {
 			return err
 		}
 	}
@@ -80,8 +81,8 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 	n, id := c.n, c.id
 	// A first send after reconnect must see the recorded pick. A busy Claude
 	// still gets the message through its own input queue.
-	if n.modelQueuePane(id, pane, "claude") && n.state.loaded(ctx) == nil {
-		if modelErr := n.applyQueuedModelLocked(ctx, id); modelErr != nil {
+	if n.modelQueuePane(id, pane, "claude") && n.state.Loaded(ctx) == nil {
+		if modelErr := n.terminalEdits().ApplyQueuedModelLocked(ctx, id); modelErr != nil {
 			// A command whose delivery was uncertain may still be in the box.
 			if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
 				return err
@@ -92,27 +93,27 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 		}
 	}
 	// A queued ultracode switch goes in before this message while Claude rests; at work, the message joins Claude's
-	// own queue and the switch waits for the turn to end (ultracode.go). Whatever becomes of the switch (its
+	// own queue and the switch waits for the turn to end (agentexec/claude/ultracode). Whatever becomes of the switch (its
 	// ultracode_note says), the message is sent: only a command that may still sit in the input box is not typed
 	// over.
-	if typed, err := n.applyUltracode(ctx, id, pane); typed && err != nil {
-		if err := n.ultracodeBoxClear(ctx, pane); err != nil {
+	if typed, err := n.ultraSwitches().Apply(ctx, id, pane); typed && err != nil {
+		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
 			return err
 		}
 	}
-	// A switch to Claude Code whose first message a dialog held back (engine_switch.go): its handoff goes in front of
+	// A switch to Claude Code whose first message a dialog held back (sessionexec/switchflow/move.go): its handoff goes in front of
 	// this message, whoever sends it, and is cleared once the message is in. One the session got a message since (typed
 	// at the computer, or one sent with it whose arrival was not confirmed) or that it works without is dropped instead:
 	// put in front again, it would come twice or after the conversation went on.
 	text := c.msg.Text
 	var handoff recordwire.Handoff
-	var handoffClaim handoffClaim
+	var handoffClaim record.HandoffClaim
 	hasHandoff := false
-	if held, claim, ok := n.state.pendingHandoff(id); ok {
+	if held, claim, ok := n.state.PendingHandoff(id); ok {
 		handoff, handoffClaim, hasHandoff = held, claim, true
 		if a, _ := n.agent(id); a.AgentStatus == proto.StatusWorking || n.promptedSince(id, handoff.At) {
 			n.logf("session %s: its pending handoff is dropped: the session got a message since", id)
-			n.state.consumeHandoff(id, &handoffClaim)
+			n.state.ConsumeHandoff(id, &handoffClaim)
 			hasHandoff = false
 		} else {
 			text = modelswitch.HandoffMessage(handoff.Text, handoff.From, handoff.To, handoff.Model, handoff.Resumed, text)
@@ -147,7 +148,7 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 		}
 	}
 	if hasHandoff && err == nil {
-		n.state.consumeHandoff(id, &handoffClaim) // in with this message (not when that is not known: promptedSince tells then)
+		n.state.ConsumeHandoff(id, &handoffClaim) // in with this message (not when that is not known: promptedSince tells then)
 	}
 	telemetry.NodeSendOf(ctx).Confirmed(confirmed, err)
 	return err

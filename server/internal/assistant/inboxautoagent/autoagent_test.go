@@ -141,6 +141,41 @@ func TestWrapAndStripPromptGuardrail(t *testing.T) {
 	}
 }
 
+func TestGuardrailDerivedOnlyMatchesTheFixedWrapper(t *testing.T) {
+	for _, want := range []string{
+		"This Agent was start",                     // title cleaning cut at 20 runes
+		"This Agent was started automatically fro", // title cleaning cut at 40 runes
+		"This Agent was started automatically from an Inbox suggestion without prior manual confirmation.",
+		"[Auto-started Inbox Agent Guardrails]",
+		"Auto-started Inbox Agent Guardrails",
+	} {
+		if !GuardrailDerived(want) {
+			t.Errorf("GuardrailDerived(%q) = false, want true", want)
+		}
+	}
+	for _, plain := range []string{
+		"Query Q4 revenue metrics and produce a local markdown summary table",
+		"Fix the auto-started Inbox Agent guardrail title leak",
+		"Summarize your findings",
+		"NEVER delete user data",
+		"Limit your work strictly to read-only investigation",
+		"This",
+		"",
+	} {
+		if GuardrailDerived(plain) {
+			t.Errorf("GuardrailDerived(%q) = true, want false", plain)
+		}
+	}
+	// The wrapped prompt's own guardrail is detected; its instruction body is not.
+	wrapped := WrapPrompt("Inspect the weekly metrics query and prepare a summary table.")
+	if !GuardrailDerived(wrapped) {
+		t.Error("GuardrailDerived(wrapped) = false, want true")
+	}
+	if GuardrailDerived(StripPromptGuardrail(wrapped)) {
+		t.Error("GuardrailDerived(stripped instruction) = true, want false")
+	}
+}
+
 func TestNotificationsInAllLanguages(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		ready := BuildReadyNotification(lang, "item-1", "Weekly metrics request", "Draft reply with updated numbers", "", "box-1", "sess-1", 4)

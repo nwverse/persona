@@ -59,6 +59,7 @@ type rpcBridge struct {
 	resolve   func(proto.Interaction) proto.Resolution
 	homes     atomic.Pointer[orcahost.BotHomes]
 	seen      func([]proto.Session) // onRows
+	local     *rpcBridgeLocal
 }
 
 // folded are the rows last pushed as the node lists them: a bot's runs under its Home Chat.
@@ -71,7 +72,7 @@ func (h *rpcBridge) folded() []proto.Session {
 func (h *rpcBridge) foldedLocked() []proto.Session {
 	list := make([]proto.Session, 0, len(h.rows))
 	for _, row := range h.rows {
-		s := proto.Session{SessionID: string(row.SessionID), Title: row.Title, Cwd: row.Cwd, Status: row.Status, Host: proto.EngineOrca, UpdatedAt: row.UpdatedAt}
+		s := proto.Session{SessionID: string(row.SessionID), Title: row.Title, Cwd: row.Cwd, Status: string(row.Status), Host: proto.EngineOrca, UpdatedAt: row.UpdatedAt}
 		if row.Bot != nil {
 			s.SetBot(&proto.BotRef{ID: proto.BotID(row.Bot.ID), Name: row.Bot.Name, Home: row.Bot.Home, Untitled: row.Bot.Untitled})
 		}
@@ -176,7 +177,7 @@ func startRPCBridge(t *testing.T, client *orcart.Client, bookPath string, poll, 
 	go func() { nodeDone <- h.peer.Serve(ctx, nodeEnd) }()
 	local := &rpcBridgeLocal{bookBridgeLocal: bookBridgeLocal{book: orca.OpenBook(bookPath)}, h: h}
 	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
-	h.bridge = bridge
+	h.bridge, h.local = bridge, local
 	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", poll, tabs, bots) }()
 	t.Cleanup(func() {
 		close(release)

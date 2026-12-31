@@ -4,7 +4,6 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/pelletier/go-toml/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,9 +11,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pelletier/go-toml/v2"
+
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The pure Codex source-rule suites now live in node/agentexec/modelswitch
@@ -44,7 +46,7 @@ func TestModelSourceLaunchKeepsCodexGuard(t *testing.T) {
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestModelSourceLaunchKeepsCodexGuard$")
 	cmd.Dir = cwd
-	cmd.Env = append(withoutEnv(os.Environ(), []string{"HOME", "USERPROFILE", "CODEX_HOME", "PATH", childEnv, modelhttp.SourceHostsEnv, modelSourceEnv, modelswitch.ModelSourceBinEnv}),
+	cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{"HOME", "USERPROFILE", "CODEX_HOME", "PATH", childEnv, modelhttp.SourceHostsEnv, modelSourceEnv, modelswitch.ModelSourceBinEnv}),
 		"HOME="+home, "USERPROFILE="+home, "CODEX_HOME="+filepath.Join(home, ".codex"), "PATH="+bin,
 		childEnv+"=1", modelhttp.SourceHostsEnv+"=*.example.com")
 	cmd.Env = append(cmd.Env, sourceEnv...)
@@ -72,7 +74,7 @@ func TestCodexStartPassesTheNodesHosts(t *testing.T) {
 			}
 			args, _ := json.Marshal([]string{file})
 			cmd := exec.Command(os.Args[0], "-test.run=^TestCodexStartHelper$")
-			cmd.Env = append(withoutEnv(os.Environ(), []string{modelhttp.SourceHostsEnv}), "PERSONA_CODEX_START_HELPER=1", "PERSONA_CODEX_START_ARGS="+string(args))
+			cmd.Env = append(modelswitch.WithoutEnv(os.Environ(), []string{modelhttp.SourceHostsEnv}), "PERSONA_CODEX_START_HELPER=1", "PERSONA_CODEX_START_ARGS="+string(args))
 			out, err := cmd.Output()
 			if err != nil {
 				t.Fatalf("%v: %s", err, out)
@@ -137,7 +139,7 @@ func TestCodexModelSourceKeepsTheLaunchersProviderNamed(t *testing.T) {
 	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
 	home, cwd, env := sourceCodexFixture(t, "")
 	launcher := []string{"OPENAI_BASE_URL=https://gw.example.com/v1", "OPENAI_API_KEY=example"}
-	input := append([]string{"codex"}, codexstart.ManagedProviderArgs(nil, launcher, "")...)
+	input := append([]string{"codex"}, codexstart.ManagedProviderArgs(nil, launcher, "", proto.CodexProviderOptions{})...)
 	input = append(input, "-m", "example-model", "--", "prompt")
 	argv, outEnv := modelswitch.CodexModelSource(input, append(env, launcher...), cwd, home)
 	if reflect.DeepEqual(argv, input) {

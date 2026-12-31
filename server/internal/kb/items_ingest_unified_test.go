@@ -79,7 +79,7 @@ func TestIngestItemsUnifiedWithCollectItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("push IngestItems: %v", err)
 	}
-	if res != (ingestItemsResult{Written: 3}) {
+	if !sameItemWriteAck(res, ingestItemsResult{Written: 3}) {
 		t.Fatalf("first push counts = %+v, want {Written:3}", res)
 	}
 
@@ -118,7 +118,7 @@ func TestIngestItemsUnifiedWithCollectItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent re-push: %v", err)
 	}
-	if resAgain != (ingestItemsResult{Skipped: 3}) {
+	if !sameItemWriteAck(resAgain, ingestItemsResult{Skipped: 3}) {
 		t.Fatalf("idempotent re-push counts = %+v, want {Skipped:3}", resAgain)
 	}
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -25,7 +26,7 @@ import (
 //   - the supervision watch loads the budget document once per tick and only touches tasks that have an episode, so
 //     the hot 30s path issues no per-task settings read;
 //   - each nudge is sent through the supervised-task native send path (sendToTask, which resumes a stopped agent);
-//   - when the budget is exhausted by another sentinel/abnormal stop, the existing user-level sigInterrupted signal
+//   - when the budget is exhausted by another sentinel/abnormal stop, the existing user-level supervisequeue.SigInterrupted signal
 //     tells the owner with a sanitized cause (no new signal kind, so the shared routing/digest contracts are untouched).
 //
 // All read-modify-write of the shared budget document is serialized by superviseBook.sentinelMu and reloaded inside the
@@ -72,7 +73,7 @@ type sentinelEpisode struct {
 	LastMsgID string `json:"last_msg_id,omitempty"`
 	// NotReady is the number of consecutive planner sweeps on which the armed target could not be read or had not
 	// settled (offline machine, session-list error, busy/unsettled agents). Unlike Attempts it advances without a
-	// delivery; reaching sentinelNotReadyMost converges to the same one-time sigInterrupted escalation so an
+	// delivery; reaching sentinelNotReadyMost converges to the same one-time supervisequeue.SigInterrupted escalation so an
 	// unreachable worker does not strand the task silently after the ordinary stop signal was suppressed
 	// (#19627 ARK R8 P2). Any sweep that reaches the nudge dispatch path resets it to zero.
 	NotReady int `json:"not_ready,omitempty"`
@@ -378,7 +379,7 @@ func (s *Service) maybeSentinelRecoveryDoc(ctx context.Context, t Todo, agents [
 	})
 }
 
-// escalateSentinelRecovery emits the one-time user-level sigInterrupted escalation for an exhausted or
+// escalateSentinelRecovery emits the one-time user-level supervisequeue.SigInterrupted escalation for an exhausted or
 // unprogressable episode and persists the durable Escalated flag. It is the single escalation seam shared by the
 // nudge-attempt cap and the consecutive-not-ready bound; the signal key is the episode key so turn-signal dedupe
 // and the existing exactly-once tests apply to both paths.
@@ -389,9 +390,9 @@ func (s *Service) escalateSentinelRecovery(ctx context.Context, t Todo, agents [
 	if s.reporterStopped(ctx, t.Origin) {
 		return
 	}
-	s.signal(superviseSignal{
+	s.signal(supervisequeue.Signal{
 		Todo:    t.ID,
-		Kind:    sigInterrupted,
+		Kind:    supervisequeue.SigInterrupted,
 		Key:     "sentinel-recovery-exhausted@" + ep.EpisodeKey,
 		Detail:  detail,
 		Machine: firstAgentMachine(agents),
@@ -616,7 +617,7 @@ func sentinelReadyTarget(t Todo, agents []proto.Session, lists machineSessions) 
 	var haveTarget bool
 	for _, c := range agents {
 		if c.State == proto.StateWorking || strings.EqualFold(strings.TrimSpace(c.Status), proto.StatusWorking) ||
-			c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || len(c.Queued) > 0 || c.Starting {
+			c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || proto.HasQueuedInput(c) || c.Starting {
 			return proto.Session{}, false
 		}
 		if !haveTarget || c.UpdatedAt.After(target.UpdatedAt) {

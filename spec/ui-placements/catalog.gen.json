@@ -164,7 +164,8 @@
               "core/conversation.knowledge",
               "core/conversation.find",
               "core/conversation.context-details",
-              "core/conversation.run-history"
+              "core/conversation.run-history",
+              "core/conversation.bot-chats"
             ]
           },
           "recommended": {
@@ -180,7 +181,8 @@
               "core/conversation.knowledge",
               "core/conversation.run-history",
               "core/conversation.rename",
-              "core/conversation.terminal"
+              "core/conversation.terminal",
+              "core/conversation.bot-chats"
             ]
           }
         },
@@ -195,7 +197,8 @@
               "core/conversation.terminal",
               "core/conversation.knowledge",
               "core/conversation.find",
-              "core/conversation.context-details"
+              "core/conversation.context-details",
+              "core/conversation.bot-chats"
             ]
           },
           "recommended": {
@@ -209,7 +212,8 @@
               "core/conversation.context-details",
               "core/conversation.knowledge",
               "core/conversation.rename",
-              "core/conversation.terminal"
+              "core/conversation.terminal",
+              "core/conversation.bot-chats"
             ]
           }
         },
@@ -261,6 +265,7 @@
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
               "core/conversation.rewind-list",
+              "core/conversation.extension-panels",
               "core/conversation.bot-chats"
             ]
           },
@@ -297,6 +302,7 @@
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
               "core/conversation.rewind-list",
+              "core/conversation.extension-panels",
               "core/conversation.bot-chats"
             ]
           }
@@ -334,6 +340,7 @@
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
               "core/conversation.rewind-list",
+              "core/conversation.extension-panels",
               "core/conversation.chat-width",
               "core/conversation.bot-chats"
             ]
@@ -371,6 +378,7 @@
               "core/conversation.background-activity",
               "core/conversation.direction-handoff",
               "core/conversation.rewind-list",
+              "core/conversation.extension-panels",
               "core/conversation.chat-width",
               "core/conversation.bot-chats"
             ]
@@ -1626,6 +1634,27 @@
           }
         },
         {
+          "id": "core/conversation.extension-panels",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
           "id": "core/conversation.chat-width",
           "scopes": {
             "web:regular": {
@@ -1650,6 +1679,22 @@
               }
             },
             "android:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "ios:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "ios:regular": {
               "released": {
                 "visibility": "hidden"
               },
@@ -22226,15 +22271,13 @@
           "released": {
             "count_rule": "none",
             "order": [
-              "module/task-workspace/direction-okr",
-              "module/task-workspace/direction-okr-collection"
+              "module/task-workspace/direction-okr"
             ]
           },
           "recommended": {
             "count_rule": "none",
             "order": [
-              "module/task-workspace/direction-okr",
-              "module/task-workspace/direction-okr-collection"
+              "module/task-workspace/direction-okr"
             ]
           }
         },
@@ -22242,15 +22285,13 @@
           "released": {
             "count_rule": "none",
             "order": [
-              "module/task-workspace/direction-okr",
-              "module/task-workspace/direction-okr-collection"
+              "module/task-workspace/direction-okr"
             ]
           },
           "recommended": {
             "count_rule": "none",
             "order": [
-              "module/task-workspace/direction-okr",
-              "module/task-workspace/direction-okr-collection"
+              "module/task-workspace/direction-okr"
             ]
           }
         }
@@ -22273,27 +22314,6 @@
               },
               "recommended": {
                 "visibility": "pinned"
-              }
-            }
-          }
-        },
-        {
-          "id": "module/task-workspace/direction-okr-collection",
-          "scopes": {
-            "web:compact": {
-              "released": {
-                "visibility": "hidden"
-              },
-              "recommended": {
-                "visibility": "hidden"
-              }
-            },
-            "web:regular": {
-              "released": {
-                "visibility": "hidden"
-              },
-              "recommended": {
-                "visibility": "hidden"
               }
             }
           }
@@ -24249,7 +24269,8 @@
               "core/devices.copy-setup",
               "core/devices.share-setup",
               "core/devices.connection-details",
-              "core/devices.paired-devices"
+              "core/devices.paired-devices",
+              "core/devices.work-dir"
             ]
           },
           "recommended": {
@@ -24261,7 +24282,8 @@
               "core/devices.copy-setup",
               "core/devices.share-setup",
               "core/devices.connection-details",
-              "core/devices.paired-devices"
+              "core/devices.paired-devices",
+              "core/devices.work-dir"
             ]
           }
         },
@@ -24275,7 +24297,8 @@
               "core/devices.copy-setup",
               "core/devices.share-setup",
               "core/devices.connection-details",
-              "core/devices.paired-devices"
+              "core/devices.paired-devices",
+              "core/devices.work-dir"
             ]
           },
           "recommended": {
@@ -24287,7 +24310,8 @@
               "core/devices.copy-setup",
               "core/devices.share-setup",
               "core/devices.connection-details",
-              "core/devices.paired-devices"
+              "core/devices.paired-devices",
+              "core/devices.work-dir"
             ]
           }
         }
@@ -24436,6 +24460,27 @@
               },
               "recommended": {
                 "visibility": "pinned"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/devices.work-dir",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
               }
             }
           }

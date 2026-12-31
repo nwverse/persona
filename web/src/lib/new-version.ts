@@ -315,6 +315,12 @@ export function webReloadPending(): boolean {
   return webVersion?.waiting() === true || compatReload?.pending() === true;
 }
 
+/** Reloads for a new build via reloadClearingShell (bounded SW update + stale shell clear). */
+export function reloadForNewVersion(running: string, reload?: () => void): void {
+  recordReloadReason("new-build-ready", `entry=${running}`);
+  reloadClearingShell(reload, "new-build-ready");
+}
+
 function begin(notify: (reloadNow: () => void, held?: string) => void) {
   if (!import.meta.env.PROD || typeof document === "undefined") return;
   const running = runningEntry(document);
@@ -331,10 +337,7 @@ function begin(notify: (reloadNow: () => void, held?: string) => void) {
     prepare: prepareShell,
     gate: readinessGate,
     calm: pageCalm,
-    reload: () => {
-      recordReloadReason("new-build-ready", `entry=${running}`);
-      location.reload();
-    },
+    reload: () => reloadForNewVersion(running),
     notify,
     now: () => Date.now(),
   });

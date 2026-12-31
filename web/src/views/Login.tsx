@@ -1,8 +1,10 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { ApiError, errorText } from "../lib/api";
 import { pair } from "../lib/auth";
+import { isDesktopApp } from "../lib/desktop-runtime";
 import { checkSignInInput } from "../lib/login-link";
 import { here, rememberHub } from "../lib/hubs";
+import { hubToRemember } from "../lib/desktop-hub-rosters";
 import { Button, cx, Spinner } from "../ui/atoms";
 import { DisclosureSection } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
@@ -57,7 +59,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
         const name = s.hub_name?.trim().slice(0, 64) ?? "";
         if (name) {
           setHubName(name);
-          void rememberHub(here(), name);
+          void rememberHub(hubToRemember(), name);
         }
       })
       .catch(() => {});
@@ -65,7 +67,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
       live = false;
     };
   }, []);
-  useEffect(() => void rememberHub(here()), []);
+  useEffect(() => void rememberHub(hubToRemember()), []);
 
   const [link, setLink] = useState("");
   const [master, setMaster] = useState("");
@@ -122,6 +124,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
     }
   };
 
+  const desktop = isDesktopApp();
   const field = "flex min-h-11 items-center gap-2 rounded-control bg-inset px-3 shadow-hairline focus-within:shadow-[0_0_0_1px_var(--line-strong)]";
   // Sans for the pasted link/key: the value and the placeholder use one typeface (UX review G3 noted the mono/sans mix).
   const input = "min-w-0 flex-1 bg-transparent text-meta text-ink outline-none placeholder:text-ink-3";
@@ -232,7 +235,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
 
             <div id="login-help" hidden={panel !== "help"} className="mt-4 rounded-card bg-surface p-4 text-meta text-ink-2 shadow-card">
               <h2 className="mb-2 font-semibold text-ink">{t("login.get_link")}</h2>
-              <p className="leading-relaxed">{t("login.help_intro")}</p>
+              <p className="leading-relaxed">{t(desktop ? "login.help_intro_app" : "login.help_intro")}</p>
               <ol className="mt-2 list-decimal space-y-2 pl-5 leading-relaxed">
                 <li>
                   {t("login.help_step1")}
@@ -245,17 +248,17 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
                     ))}
                   </div>
                 </li>
-                <li>{t("login.help_step2")}</li>
+                <li>{t(desktop ? "login.help_step2_app" : "login.help_step2")}</li>
               </ol>
               <p className="mt-2 leading-relaxed">{t("login.help_scan")}</p>
-              <p className="mb-3 mt-3">{t("login.credential_note")}</p>
+              <p className="mb-3 mt-3">{t(desktop ? "login.credential_note_app" : "login.credential_note")}</p>
               <DisclosureSection
                 headerClassName="flex w-full min-w-0 items-center gap-2 py-2"
                 bodyClassName="space-y-1.5 px-3 pb-2 text-label leading-relaxed text-ink-2"
                 header={t("login.no_hub")}
               >
                 <p>{t("login.no_hub_what")}</p>
-                <p>{t("login.no_hub_yours")}</p>
+                <p>{t(desktop ? "login.no_hub_yours_app" : "login.no_hub_yours")}</p>
                 <p>{t("login.no_hub_others")}</p>
               </DisclosureSection>
             </div>
@@ -264,7 +267,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
               <form onSubmit={submitMaster} aria-label={t("login.connect")}>
                 <p className="flex items-start gap-1.5 text-label leading-relaxed text-ink-2">
                   <Icon name="warning" size={13} className="mt-0.5 shrink-0 text-orange" />
-                  <span>{t("login.master_warning")}</span>
+                  <span>{t(desktop ? "login.master_warning_app" : "login.master_warning")}</span>
                 </p>
                 <p className="mt-2 text-label leading-relaxed text-ink-2">{t("login.master_how")}</p>
                 <button

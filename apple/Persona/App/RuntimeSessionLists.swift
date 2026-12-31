@@ -48,10 +48,19 @@ private extension HubLink {
     /// before the separate counts request finishes (#13524).
     @ObservationIgnored private var unreadAtCounts: [String: (generation: UInt64, revision: String?, parents: [SessionKey: Session])] = [:]
     private var hintWindowLength: Duration { inSight.isEmpty ? HintWindow.length : HintWindow.inSight }
+    /// How far apart the sections' and the headings' counts read for hints while no Agents list is in sight. Only that
+    /// list shows them; the hub's list itself, which the Persona page's conversations and dock come from, keeps
+    /// `HintWindow.length`. With every expanded section and heading reading once a two-second window, a busy fleet's
+    /// hints kept the session requests going while the owner stayed on the Persona page. Coming into sight releases
+    /// them at once (`listInSight`).
+    nonisolated static let agentsOnlyOutOfSight: Duration = .seconds(10)
+    private var agentsOnlyWindowLength: Duration { inSight.isEmpty ? Self.agentsOnlyOutOfSight : HintWindow.inSight }
     /// Builds the hint windows of the lists, sections and counts here; a unit test builds them on a clock it moves.
     @ObservationIgnored var makeHintWindow: @MainActor (_ length: @escaping @MainActor () -> Duration) -> HintWindow = { HintWindow(length: $0) }
     /// A hint window whose length follows whether an Agents list is in sight.
     func hintWindow() -> HintWindow { makeHintWindow { [weak self] in self?.hintWindowLength ?? .zero } }
+    /// The hint window of what only the Agents list shows (its sections, its headings' counts).
+    func agentsOnlyHintWindow() -> HintWindow { makeHintWindow { [weak self] in self?.agentsOnlyWindowLength ?? .zero } }
 
     /// An Agents list came into sight or went out of it. Coming in, the reads waiting for their windows go at once: a
     /// page out of sight lands what came as soon as it is seen (docs/apple/ios-state.md "Timely").
@@ -114,8 +123,8 @@ private extension HubLink {
         if let list = lists[link.group] { return list }
         let group = link.group
         let list = SessionListModel<Session>(id: { $0.id }, removalID: { SessionListIdentity.runtime($0, group: group)?.path },
-            fetch: { [weak link] query, cursor, since in
-                guard let link else { throw CancellationError() }
+            fetch: { [weak link, weak model] query, cursor, since in
+                guard let link, let model else { throw CancellationError() }
                 if cursor == nil { try await link.waitForSessionListHello() }
                 var api = link.api
                 // A filtered root still needs every quick-filter count, not only the selected state's membership.
@@ -123,7 +132,7 @@ private extension HubLink {
                 api.sessionsPageCounts = api.sessionsPageCounts && query.state.isEmpty
                 // The Agents list draws its spaces in the hub's order (#19150); a section's pages need none.
                 api.sessionsSpaceOrder = link.features.contains(SpaceOrder.feature)
-                return try await api.sessionListPage(query, cursor: cursor, since: since)
+                return try await model.sessionPage(query, cursor: cursor, since: since, of: api)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 var query = query
@@ -346,14 +355,14 @@ private extension HubLink {
         // Bounded independently of the hub's cursor retention.
         if sections.count >= 24 { return }
         let page = SessionListModel<Session>(id: { $0.id }, removalID: { SessionListIdentity.runtime($0, group: scope.hub)?.path },
-            fetch: { [weak link] query, cursor, since in
-                guard let link else { throw CancellationError() }
+            fetch: { [weak link, weak model] query, cursor, since in
+                guard let link, let model else { throw CancellationError() }
                 if cursor == nil { try await link.waitForSessionListHello() }
-                return try await link.api.sessionListPage(query, cursor: cursor, since: since)
+                return try await model.sessionPage(query, cursor: cursor, since: since, of: link.api)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 return try await link.api.sessionListCounts(query)
-            }, hintWindow: hintWindow())
+            }, hintWindow: agentsOnlyHintWindow())
         page.changed = { [weak model, weak page] rows in
             guard let model, let page else { return }
             model.landSessionSummaries(rows, group: scope.hub)
@@ -407,7 +416,7 @@ private extension HubLink {
         if let held = countsHints[group] { countsHints[group] = held == nil || revision == nil ? .some(nil) : revision }
         else { countsHints[group] = .some(revision) }
         guard countsReads[group] == nil else { return }
-        let window = countsWindows[group] ?? hintWindow()
+        let window = countsWindows[group] ?? agentsOnlyHintWindow()
         countsWindows[group] = window
         countsReads[group] = Task { [weak self] in
             do { try await window.enter() } catch { return }
@@ -443,6 +452,7 @@ extension AppModel {
     /// equal, so nothing that reads the sessions redraws (#4683).
     func landSessionSummaries(_ rows: [Session], group: String) {
         let rows = keepingUndeletedConversations(rows)
+        botBlocks.know(sessions: rows, group: group)
         // Merge against the raw unfolded rows in `sessionsByMachine`, not folded `allSessions`: otherwise a folded
         // `.unread` state from a side session would overwrite the parent's own raw state on a later page landing (#13524).
         // Only the computers the rows are of: the others' lists are left as they are, not copied and compared (#50715).

@@ -97,8 +97,23 @@ struct DispatchHandoffCard: View {
         let superseded = todo.flatMap { store.supersededInfo(for: $0) }
         let shown = enriched(session: session, superseded: superseded)
         let meta = meta(entry: shown, todo: todo, session: session, superseded: superseded)
+        let roleName = resolvedRoleName(shown)
         let binding = Self.bindingLine(entry: shown, session: session, showsRoles: showsRoles,
-                                       roleName: resolvedRoleName(shown))
+                                       roleName: roleName)
+        let machineID = session?.effectiveMachineID ?? shown.machineID ?? shown.plannedMachine
+        let machine = machineID.flatMap { id -> Machine? in
+            guard !id.isEmpty, id.lowercased() != "auto" else { return nil }
+            let model = AppModel.shared
+            return model.machine(model.hubRef(id))
+        }
+        let agentMeta = Self.resolveAgentMeta(
+            entry: shown,
+            meta: meta,
+            session: session,
+            showsRoles: showsRoles,
+            roleName: roleName,
+            machine: machine
+        )
         // An earlier plan's card is its own Agent only: the pipeline is the running plan's.
         let pipeline = showsRoles && entry.successor == nil ? todo?.rolePipeline : nil
         let pipelineStopped: RolePipelineStop? = {
@@ -114,8 +129,9 @@ struct DispatchHandoffCard: View {
             return RolePipelineDockLogic.stoppedState(summary: pipeline, taskStatus: status)
         }()
         let missingTodoID = todo == nil ? entry.todoID : nil
-        DispatchHandoffCardBody(entry: shown, meta: meta, binding: binding, disambiguate: disambiguate,
-                                showsRoles: showsRoles, rolePipeline: pipeline, pipelineStopped: pipelineStopped).equatable()
+        DispatchHandoffCardBody(entry: shown, meta: meta, binding: binding, agentMeta: agentMeta,
+                                disambiguate: disambiguate, showsRoles: showsRoles,
+                                rolePipeline: pipeline, pipelineStopped: pipelineStopped).equatable()
             .task(id: missingTodoID) {
                 if let missingTodoID { todoStore.ensureTodo(missingTodoID, writeSeq: entry.todoWriteSeq) }
             }
@@ -123,6 +139,52 @@ struct DispatchHandoffCard: View {
                 // The owning Assistant's catalog names a role the dispatch recorded only by its handle.
                 if showsRoles, AppModel.shared.modelRoles.catalog == nil { await AppModel.shared.modelRoles.load() }
             }
+    }
+
+    /// Resolves the Web-aligned `ProgressAgentMeta` for a handoff card (avatar, engine/role chip, device, active time),
+    /// suppressing Agent identity on covered, deleted, or closed-before-start cards.
+    nonisolated static func resolveAgentMeta(
+        entry: DispatchedTasks.Entry,
+        meta: Meta,
+        session: Session?,
+        showsRoles: Bool,
+        roleName: String? = nil,
+        machine: Machine? = nil
+    ) -> ProgressAgentMeta {
+        let suppressed: Bool = {
+            switch meta {
+            case .covered, .gone, .closedEarly, .closed: return true
+            default: return entry.covered
+            }
+        }()
+        let activeAt: Date? = {
+            switch meta {
+            case .agent(let at, _, _, _): return at
+            case .interrupted(let at, _): return at
+            default: return nil
+            }
+        }()
+        let hasAgent: Bool = {
+            switch meta {
+            case .agent, .interrupted: return true
+            default: return false
+            }
+        }()
+        let role = showsRoles ? (roleName ?? entry.role.map { "@\($0)" }) : nil
+        let machineID = session?.effectiveMachineID ?? entry.machineID ?? entry.plannedMachine
+        return ProgressAgentMeta.resolve(
+            session: session,
+            agent: entry.agent,
+            launcher: entry.launcher,
+            roleLabel: role,
+            showsRoles: showsRoles,
+            machineID: machineID,
+            machineName: machine?.title,
+            machineOnline: machine?.online,
+            activeAt: activeAt,
+            hasAgent: hasAgent,
+            suppressed: suppressed
+        )
     }
 
     /// The role's label in the fallback order Web uses: the name recorded on the dispatch, then the Assistant's
@@ -355,6 +417,7 @@ struct DispatchHandoffCardBody: View, Equatable {
     var entry: DispatchedTasks.Entry
     var meta: DispatchHandoffCard.Meta
     var binding: String?
+    var agentMeta: ProgressAgentMeta? = nil
     var disambiguate = false
     var showsRoles = false
     var rolePipeline: RolePipelineSummary? = nil
@@ -374,28 +437,116 @@ struct DispatchHandoffCardBody: View, Equatable {
         return relative.localizedString(for: at, relativeTo: now)
     }
 
+    /// Maps the card's state into the top-trailing corner `StatusDot` on `CodingAgentAvatar` (Web's `avatarStatus`).
+    nonisolated static func avatarStatus(for meta: DispatchHandoffCard.Meta) -> CodingAgentAvatar.Status? {
+        switch meta {
+        case .agent(_, let state, let limit, _):
+            if limit {
+                return .init(state: .working, size: Theme.Size.dot, waiting: true, justFinished: false)
+            }
+            switch state {
+            case .needsYou:
+                return .init(state: .needsYou, size: Theme.Size.dot, waiting: false, justFinished: false)
+            case .working:
+                return .init(state: .working, size: Theme.Size.dot, waiting: false, justFinished: false)
+            case .waiting:
+                return .init(state: .working, size: Theme.Size.dot, waiting: true, justFinished: false)
+            case .notStarted:
+                return .init(state: .working, size: Theme.Size.dot, waiting: false, justFinished: false)
+            case .unread:
+                return .init(state: .unread, size: Theme.Size.dot, waiting: false, justFinished: true)
+            case .done:
+                return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: true)
+            case .failed:
+                return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: false, error: true)
+            case .followup:
+                return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: false)
+            }
+        case .interrupted, .failed:
+            return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: false, error: true)
+        case .starting, .waitingPrerequisites, .placementWait:
+            return .init(state: .working, size: Theme.Size.dot, waiting: false, justFinished: false)
+        case .covered, .gone, .closed, .closedEarly:
+            return nil
+        }
+    }
+
+    /// Whether the 28pt `CodingAgentAvatar` should replace the fallback status mark on this card.
+    nonisolated static func showsAvatar(for meta: DispatchHandoffCard.Meta, agentMeta: ProgressAgentMeta) -> Bool {
+        guard agentMeta.avatarModel != nil else { return false }
+        switch meta {
+        case .covered, .gone, .closed, .closedEarly:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private var resolvedAgentMeta: ProgressAgentMeta {
+        if let agentMeta { return agentMeta }
+        var fallback = DispatchHandoffCard.resolveAgentMeta(
+            entry: entry, meta: meta, session: nil, showsRoles: showsRoles
+        )
+        if fallback.chip == nil, let binding {
+            fallback.chip = binding
+        }
+        return fallback
+    }
+
+    private var trailingStatus: (text: String, tone: Color, strong: Bool, id: String?)? {
+        switch meta {
+        case .agent(_, let state, let limit, _):
+            if limit {
+                return (String(localized: "Usage Limit"), Theme.cautionText, true, "dispatch.limit-mark")
+            }
+            if state == .needsYou {
+                return (state.label, state.labelColor, true, nil)
+            }
+            if state == .failed {
+                return (state.label, Theme.danger, true, nil)
+            }
+            return (state.label, .secondary, false, nil)
+        case .interrupted:
+            return (String(localized: "Interrupted [Chat Layout]"), Theme.danger, true, nil)
+        case .failed:
+            return (TaskState.failed.label, Theme.danger, true, nil)
+        case .covered:
+            return entry.skipped ? (String(localized: "Skipped"), .secondary, false, nil) : nil
+        case .gone, .closed, .closedEarly:
+            return nil
+        case .starting:
+            return (String(localized: "Starting [Task Views d14c3a]"), .secondary, false, nil)
+        case .placementWait:
+            return (StateName.taskWaiting.text, .secondary, false, nil)
+        case .waitingPrerequisites:
+            return (StateName.taskWaiting.text, .secondary, false, nil)
+        }
+    }
+
+    private var isFinishedAgent: Bool {
+        if case .agent(_, .done, false, _) = meta { return true }
+        return false
+    }
+
     var body: some View {
         let isCovered: Bool = {
             if case .covered = meta { return true }
             return false
         }()
+        let resolvedMeta = resolvedAgentMeta
         let showsBadge = Self.showsWakeBadge(for: meta)
         let canOpen = entry.detailTodoID != nil || (isCovered && entry.coveredTodoURL != nil)
         let card = HStack(spacing: Theme.Space.m) {
-            ThemedIcon(Theme.Icon.followOn).font(Theme.Font.bodyStrong)
-                .scaledFrame(width: Theme.Size.well, height: Theme.Size.well)
-                .background(Theme.Fill.well, in: .circle)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            leadingMarkView
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.s) {
                     Text(entry.title).font(Theme.Font.bodyStrong).lineLimit(1)
                     if showsBadge { badge }
                 }
-                if let binding {
-                    Text(binding).font(Theme.Font.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                if !resolvedMeta.isEmpty {
+                    ProgressAgentMetaLine(meta: resolvedMeta, idPrefix: "dispatch")
                 }
-                metaLine
+                detailLine
                 if let rolePipeline {
                     RolePipelineLaunchReceipt(summary: rolePipeline, stopped: pipelineStopped).equatable()
                 }
@@ -404,10 +555,7 @@ struct DispatchHandoffCardBody: View, Equatable {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if canOpen {
-                ThemedIcon(Theme.Icon.open).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
+            trailingSlot(canOpen: canOpen)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card(padding: Theme.Space.m)
@@ -427,6 +575,75 @@ struct DispatchHandoffCardBody: View, Equatable {
             card
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier(isCovered ? "dispatch.covered" : "dispatch.unstarted")
+        }
+    }
+
+    @ViewBuilder private var leadingMarkView: some View {
+        let resolvedMeta = resolvedAgentMeta
+        if Self.showsAvatar(for: meta, agentMeta: resolvedMeta), let avatarModel = resolvedMeta.avatarModel {
+            let cardRing = StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card
+            CodingAgentAvatar(
+                model: avatarModel,
+                side: Theme.Size.wellXS,
+                ringColor: cardRing,
+                status: Self.avatarStatus(for: meta),
+                decorative: true
+            )
+            .opacity(resolvedMeta.avatarDimmed ? 0.75 : 1)
+            .accessibilityHidden(true)
+            .accessibilityIdentifier("dispatch.avatar")
+        } else {
+            fallbackMark
+                .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
+                .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder private var fallbackMark: some View {
+        switch meta {
+        case .failed, .interrupted:
+            ThemedIcon(Theme.Icon.errorFilled).font(Theme.Font.labelStrong).foregroundStyle(Theme.danger)
+        case .covered:
+            ThemedIcon(Theme.Icon.done).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
+        case .gone, .closed, .closedEarly:
+            StatusDot(state: .idle, size: Theme.Size.dotL)
+        case .agent(_, let state, let limit, _):
+            if limit {
+                ThemedIcon(Theme.Icon.backgroundWaiting).font(Theme.Font.labelStrong).foregroundStyle(Theme.caution)
+            } else {
+                TaskMark(state: state)
+            }
+        case .starting, .placementWait, .waitingPrerequisites:
+            StatusDot(state: .working, size: Theme.Size.dotL)
+        }
+    }
+
+    @ViewBuilder private func trailingSlot(canOpen: Bool) -> some View {
+        if trailingStatus != nil || canOpen {
+            HStack(spacing: Theme.Space.xs) {
+                if let status = trailingStatus {
+                    if let statusID = status.id {
+                        Text(status.text)
+                            .font(status.strong ? Theme.Font.captionMedium : Theme.Font.caption)
+                            .foregroundStyle(status.tone)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .accessibilityIdentifier(statusID)
+                    } else {
+                        Text(status.text)
+                            .font(status.strong ? Theme.Font.captionMedium : Theme.Font.caption)
+                            .foregroundStyle(status.tone)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                }
+                if canOpen {
+                    ThemedIcon(isFinishedAgent ? Theme.Icon.done : Theme.Icon.disclosure)
+                        .font(Theme.Font.labelStrong)
+                        .foregroundStyle(isFinishedAgent ? AnyShapeStyle(Theme.positive) : AnyShapeStyle(.tertiary))
+                        .accessibilityHidden(true)
+                }
+            }
         }
     }
 
@@ -455,39 +672,12 @@ struct DispatchHandoffCardBody: View, Equatable {
         }
     }
 
-    @ViewBuilder private var metaLine: some View {
+    @ViewBuilder private var detailLine: some View {
         switch meta {
-        case .agent(let at, let state, let limit, _):
-            HStack(spacing: Theme.Space.xs) {
-                if let at {
-                    ThemedIcon(Theme.Icon.recent).font(Theme.Font.label).foregroundStyle(.secondary)
-                    VisibleTimelineView(interval: 60) { now in
-                        Text(Self.activityTime(at, now: now)).lineLimit(1)
-                    }
-                } else {
-                    Text("No activity yet").lineLimit(1).foregroundStyle(.secondary)
-                }
-                Text(verbatim: "·").foregroundStyle(.tertiary)
-                if limit {
-                    ThemedIcon(Theme.Icon.backgroundWaiting).foregroundStyle(Theme.caution).scaledFrame(width: Theme.Size.markM)
-                        .accessibilityIdentifier("dispatch.limit-mark")
-                    Text("Usage Limit").lineLimit(1).foregroundStyle(Theme.cautionText)
-                } else {
-                    TaskMark(state: state).scaledFrame(width: Theme.Size.markM)
-                    Text(state.label).lineLimit(1).foregroundStyle(state == .needsYou ? AnyShapeStyle(state.labelColor) : AnyShapeStyle(.secondary))
-                }
-            }
-            .font(Theme.Font.caption)
-            .foregroundStyle(.secondary)
-        case .interrupted(let at, let reason):
+        case .agent:
+            EmptyView()
+        case .interrupted(_, let reason):
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                if let at {
-                    ThemedIcon(Theme.Icon.recent).font(Theme.Font.label).foregroundStyle(.secondary)
-                    VisibleTimelineView(interval: 60) { now in
-                        Text(Self.activityTime(at, now: now)).lineLimit(1).foregroundStyle(.secondary)
-                    }
-                    Text(verbatim: "·").foregroundStyle(.tertiary)
-                }
                 ThemedIcon(Theme.Icon.infoFilled).foregroundStyle(Theme.danger).scaledFrame(width: Theme.Size.markM)
                     .accessibilityHidden(true)
                 Text(Self.interruptedLine(reason)).foregroundStyle(Theme.danger).lineLimit(2)
@@ -578,10 +768,13 @@ struct DispatchHandoffCardBody: View, Equatable {
             return
         }
         let agent: SessionKey? = {
+            if let todo = store.todos[id], todo.reviewState == .userCheck {
+                return nil
+            }
             if let mid = entry.machineID, let sid = entry.sessionID, !mid.isEmpty, !sid.isEmpty {
                 return SessionKey(group: AppModel.shared.hub?.group ?? "", machineID: mid, sessionID: sid)
             }
-            return store.todos[id].flatMap { store.leadSession($0)?.key }
+            return store.todos[id].flatMap { store.directAgentKey(for: $0) }
         }()
         #if os(iOS)
         TaskNavigationRouter.shared.openDispatchedTask(id, agent: agent, pushAgent: true)

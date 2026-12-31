@@ -259,8 +259,11 @@
         function mayAutoReload() {
           var now = Date.now();
           try {
-            var prev = Number(sessionStorage.getItem(RELOAD_KEY));
-            return !(Number.isFinite(prev) && prev > 0 && now - prev <= RELOAD_WINDOW_MS);
+            var p = (sessionStorage.getItem(RELOAD_KEY) || "").split("|");
+            var prev = Number(p[0]);
+            if (!(Number.isFinite(prev) && prev > 0 && now - prev <= RELOAD_WINDOW_MS)) return true;
+            var cur = detectVersion();
+            return Boolean(p[1] && cur !== "unknown" && p[1] !== "/assets/" + cur);
           } catch (_) {
             try {
               if (new URLSearchParams(location.search).has("_boot_r")) return false;
@@ -273,7 +276,8 @@
 
         function markAutoReload() {
           try {
-            sessionStorage.setItem(RELOAD_KEY, String(Date.now()));
+            var cur = detectVersion();
+            sessionStorage.setItem(RELOAD_KEY, cur !== "unknown" ? Date.now() + "|/assets/" + cur : String(Date.now()));
           } catch (_) {}
         }
 
@@ -663,8 +667,8 @@
           catch (e) { fonts = null; }
           var presets = { sans: { inter: "Inter", jetbrains: "JetBrains Mono", system: "system-ui", georgia: "Georgia", sourceHan: "Source Han Serif SC" }, mono: { jetbrains: "JetBrains Mono", system: "ui-monospace", sfMono: "SF Mono", fira: "Fira Code", cascadia: "Cascadia Code", menlo: "Menlo", consolas: "Consolas" } };
           var fallbacks = {
-            sans: 'Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif',
-            mono: '"JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace'
+            sans: 'Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", ui-sans-serif, system-ui, sans-serif',
+            mono: '"JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace'
           };
           var serifRange = "U+20-7E,U+A0-FF,U+131,U+152-153,U+1D5-1D8,U+1DB-1DC,U+2BB-2BC,U+2C6,U+2DA,U+2DC,U+300-304,U+308-309,U+323,U+329,U+1EA0-1EA1,U+1EA4-1EAD,U+1EB8-1EB9,U+1EBE-1EC7,U+1ECC-1ECD,U+1ED0-1ED9,U+2002,U+2009,U+200B,U+2013-2014,U+2018-201A,U+201C-201E,U+2022,U+2026,U+2032-2033,U+2039-203A,U+2044,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215";
           var serifStack = '"Source Serif 4 Variable", "Source Serif 4 Fallback", "Source Serif 4 Fallback Times", "Source Serif 4 Fallback DejaVu", Georgia, "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Source Han Serif SC", serif';

@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/afterwake"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -26,16 +27,10 @@ import (
 
 func (s *Service) observeWorkspaceMerge(ctx context.Context, todo string, status stages.TodoPRStatus) {
 	proof := status.MergeProof
-	if status.State != "merged" || proof == nil || (status.URL != proof.PRURL && !(todobook.CiPRURL.MatchString(status.URL) && taskapp.NormalizePRURL(status.URL) == proof.PRURL)) {
+	if status.State != "merged" || proof == nil || !todobook.MergeProofURLMatches(status.URL, proof.PRURL) {
 		return
 	}
-	store, _ := s.store().(schedule.MergeProofStore)
-	schedule.NewMergeManager(s.managerIdentity, store, s.mergeDirection, workspaceConfigPort{s: s}, &s.moduleRuntime, s.runCtx, s.todos.reclaimWake.Notify, s.logf).Observe(ctx, todo, *proof)
-}
-func (s *Service) mergeDirection(ctx context.Context, todoID string) (string, bool) {
-	todo, _ := s.todoNow(todoID)
-	directionID, _, ok := s.directionForTodo(ctx, todo)
-	return directionID, ok && directionID != ""
+	managedworkspace.SaveWorkspaceDeliveryMerge(ctx, s.store(), s.managerIdentity(), todo, *proof, &s.todos.reclaimWake, s.logf)
 }
 
 // prExclusions combines explicit non-delivery roles with removal receipts. Receipts and saved URLs use the same
@@ -338,16 +333,16 @@ func timeOrZero(t *time.Time) time.Time {
 	return *t
 }
 
-// clearSentTodoReady removes in-memory sent markers for sigTodoReady signals that were dropped before delivery, so a
+// clearSentTodoReady removes in-memory sent markers for supervisequeue.SigTodoReady signals that were dropped before delivery, so a
 // later recovery or re-completion is never permanently suppressed until restart. Delivered wakes remain deduplicated
 // by assistant.todo_ready_wakes and assistant.supervision_dedup.
-func (s *Service) clearSentTodoReady(list []superviseSignal) {
+func (s *Service) clearSentTodoReady(list []supervisequeue.Signal) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range list {
-		if g.Kind == sigTodoReady && b.sent[g.id()] == g.Key {
-			delete(b.sent, g.id())
+		if g.Kind == supervisequeue.SigTodoReady && b.sent[g.ID()] == g.Key {
+			delete(b.sent, g.ID())
 		}
 	}
 }
@@ -360,7 +355,7 @@ func (s *Service) resetTodoReadyWake(ctx context.Context, todoID string) {
 	if todoID == "" {
 		return
 	}
-	sigID := superviseSignal{Todo: todoID, Kind: sigTodoReady}.id()
+	sigID := supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigTodoReady}.ID()
 	b := &s.supervise
 	b.mu.Lock()
 	delete(b.pending, sigID)
@@ -429,7 +424,7 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 
 // End only the wait that was current when the supervisor was notified.
 // A newer report, a new park or a decision-only advisory must survive replay.
-func (s *Service) releaseAfterWait(ctx context.Context, g superviseSignal, predates func(time.Time) bool) error {
+func (s *Service) releaseAfterWait(ctx context.Context, g supervisequeue.Signal, predates func(time.Time) bool) error {
 	t, ok := s.todoNow(g.Todo)
 	if !ok || (!t.WaitingAfter() && !t.ParkedAfter() && !(t.WaitingKind == db.WaitingKindExternal && len(t.After) > 0)) {
 		return nil
@@ -450,7 +445,7 @@ func (s *Service) releaseAfterWait(ctx context.Context, g superviseSignal, preda
 			return true
 		})
 		if err == nil && changed {
-			s.dropPendingSignals(t.ID, sigParkedDue)
+			s.dropPendingSignals(t.ID, supervisequeue.SigParkedDue)
 			s.logf("task %s: prerequisites satisfied, dependency park ended", t.ID)
 		}
 	}
@@ -465,18 +460,18 @@ func (s *Service) releaseAfterWait(ctx context.Context, g superviseSignal, preda
 	return err
 }
 
-// todoReadyTold persists idempotent wake markers for every sigTodoReady signal that was delivered or durably queued,
+// todoReadyTold persists idempotent wake markers for every supervisequeue.SigTodoReady signal that was delivered or durably queued,
 // so restarts and repeated sweeps never re-emit duplicate wakes.
-func (s *Service) todoReadyTold(ctx context.Context, list []superviseSignal) {
-	var ready []superviseSignal
+func (s *Service) todoReadyTold(ctx context.Context, list []supervisequeue.Signal) {
+	var ready []supervisequeue.Signal
 	for _, g := range list {
-		if g.Kind != sigTodoReady || g.Todo == "" || g.Key == "" {
+		if g.Kind != supervisequeue.SigTodoReady || g.Todo == "" || g.Key == "" {
 			continue
 		}
 		if err := s.releaseAfterWait(ctx, g, g.At.Before); err != nil {
 			s.logf("todo_ready: release wait for %s: %v", g.Todo, err)
 		}
-		if !hasTodoDelivery(g) {
+		if !g.HasTodoDelivery() {
 			ready = append(ready, g)
 		}
 	}
@@ -505,10 +500,10 @@ func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
 	}
 }
 
-func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (superviseSignal, bool, error) {
+func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervisequeue.Signal, bool, error) {
 	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
 	if err != nil {
-		return superviseSignal{}, false, err
+		return supervisequeue.Signal{}, false, err
 	}
 	if key == "" {
 		// Strict satisfaction is absent. Offer the narrower delivered advisory for ordinary after edges whose
@@ -516,27 +511,27 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 		// feeds dispatch; the key namespace keeps it distinct from the strict round.
 		prereqs, key, err = s.checkTodoDeliveredRound(ctx, candidate)
 		if err != nil || key == "" {
-			return superviseSignal{}, false, err
+			return supervisequeue.Signal{}, false, err
 		}
 	}
 	if recorded, err := s.todos.markers.ReadyRecorded(ctx, candidate.ID, key); recorded || err != nil {
-		return superviseSignal{}, recorded, err
+		return supervisequeue.Signal{}, recorded, err
 	}
 	// The sweep takes a snapshot before reading the plans and prerequisites. A workspace waiter can
 	// finish its automatic dispatch in the meantime. Its cleared queue is no longer a request to start it.
 	if s.tasks.workspaces.Dispatching(candidate.ID) {
-		return superviseSignal{}, false, nil
+		return supervisequeue.Signal{}, false, nil
 	}
 	current, ok := s.todoNow(candidate.ID)
 	if !ok || current.DoneAt != nil || current.Cancelled() || current.StartError != "" || current.BusyForAfter() ||
 		!slices.Equal(current.After, candidate.After) || current.DirectionID != candidate.DirectionID ||
 		current.PlanID != candidate.PlanID || current.Origin != candidate.Origin ||
 		!topology.SameCompletion(todoRowOf(current), todoRowOf(candidate)) {
-		return superviseSignal{}, false, nil
+		return supervisequeue.Signal{}, false, nil
 	}
-	return superviseSignal{
+	return supervisequeue.Signal{
 		Todo:   candidate.ID,
-		Kind:   sigTodoReady,
+		Kind:   supervisequeue.SigTodoReady,
 		Key:    key,
 		To:     s.todoReadySupervisor(ctx, s.settings(ctx), candidate),
 		Detail: s.todoReadyDetail(ctx, current, prereqs),

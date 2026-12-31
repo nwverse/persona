@@ -323,6 +323,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.background-activity",
         "core/conversation.direction-handoff",
         "core/conversation.rewind-list",
+        "core/conversation.extension-panels",
         "core/conversation.chat-width",
         "core/conversation.bot-chats",
       ),
@@ -435,11 +436,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/devices.actions", "core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer",
         "core/devices.copy-setup", "core/devices.share-setup", "core/devices.connection-details",
-        managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" })),
+        managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" }),
+        "core/devices.work-dir"),
       migratedHosts: [
         "web/src/views/Machines.tsx",
         "web/src/views/machines/AddComputer.tsx",
         "web/src/views/machines/AddComputerEntry.tsx",
+        "web/src/views/machines/MachineDetail.tsx",
         "web/src/views/settings/Devices.tsx",
         "web/src/views/ConnectionPill.tsx",
       ],
@@ -905,8 +908,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     {
-      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr",
-        "module/task-workspace/direction-okr-collection"),
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
       migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),

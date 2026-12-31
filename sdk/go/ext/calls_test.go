@@ -363,7 +363,7 @@ func TestHubTypedRPCCallsContract(t *testing.T) {
 			},
 			verify: func(t *testing.T, got any) {
 				r := got.(wire.ConnectorItemsPut)
-				if r != (wire.ConnectorItemsPut{Written: 2, Updated: 1, Skipped: 3}) {
+				if r.Written != 2 || r.Updated != 1 || r.Skipped != 3 || len(r.Conflicts) != 0 || len(r.Rejected) != 0 {
 					t.Fatalf("got %+v", r)
 				}
 			},

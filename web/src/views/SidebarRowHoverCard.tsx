@@ -7,7 +7,8 @@ const sourceLabel = () => t("sidebar-row-hover.source");
 import { agentId, agentName } from "../lib/agent-kind";
 import { awaitsReply, justFinished, replyAsk, sessionSource, sourceName } from "../lib/agent-groups";
 import { agentRoute } from "../lib/agent-bot";
-import { botLine, botStateName, type BotState, personalLines } from "../lib/bot-rows";
+import { shut, useShut } from "../lib/bot-shut";
+import { botLine, botStateName, type BotState, handledInApp, personalLines, useBotKept } from "../lib/bot-rows";
 import { providerLabel, type AgentSession, useAgentRows } from "../lib/agents";
 import { listOf } from "../lib/drawn-list";
 import { fetchMessages, mergeMessages, personalAgentDraftKey } from "../lib/agent-more";
@@ -23,6 +24,8 @@ import { plainMarkdown } from "../lib/plain-markdown";
 import { launcherTitle, useProviderNames } from "../lib/provider-names";
 import { exactTime, relativeTime } from "../lib/relative-time";
 import { draftLine, rowLine } from "../lib/row-line";
+import { resolveSessionWaitSummary } from "../lib/background-wait-detail";
+import { formatBackgroundWhat } from "./chat/background-what";
 import { modelLabel } from "../lib/session-models";
 import { stateName } from "../lib/state-labels";
 import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
@@ -229,18 +232,33 @@ function Launcher({ session, launcher, tool }: { session: Session; launcher: str
 
 function SessionDetails({ detail, row, placement }: { detail: Extract<RowHoverDetail, { session: Session }>; row: HTMLElement; placement: ProjectedSidebarHoverCard }) {
   const { session: s } = detail;
-  const { machine, ix, awaiting, finished } = useStore((store) => {
+  const { machine, ix, awaiting, finished, todos } = useStore((store) => {
     const runningMachineId = executionMachineId(s);
     const machine = runningMachineId ? machineWithHub(runningMachineId, store.machines) : "";
     const { ix: rowAsk } = rowCards(store.interactions, s.machine_id, s.session_id);
     const ix = detail.directionId && (rowAsk?.session_id !== s.session_id || rowAsk?.machine_id !== s.machine_id || rowAsk.mirror_of) ? undefined : rowAsk;
-    return { machine, ix, awaiting: awaitsReply(s, store.mutes), finished: justFinished(s, store.mutes) };
+    return { machine, ix, awaiting: awaitsReply(s, store.mutes), finished: justFinished(s, store.mutes), todos: backgroundWaiting(s) ? store.todos : undefined };
   });
   const state = s.view ? stateOf(s) : ix ? "needs_you" : !detail.directionId && detail.working ? "working" : stateOf(s);
   const waiting = backgroundWaiting(s);
   const status = state === "idle" && awaiting ? "awaits_reply" : state === "idle" && finished ? "just_finished" : state === "working" && waiting ? "bg_waiting" : state;
+  const waitDetail = useMemo(
+    () => (state === "working" && waiting ? resolveSessionWaitSummary(s, todos ?? []) : null),
+    [state, waiting, s, todos],
+  );
+  const waitText = waitDetail?.what
+    ? (waitDetail.supervised
+      ? waitDetail.text
+      : waitDetail.more > 0
+        ? t("lib-workflows.line_more", { line: formatBackgroundWhat(waitDetail.what).trim(), count: waitDetail.more + 1 })
+        : formatBackgroundWhat(waitDetail.what).trim())
+    : "";
   const draft = detail.draft ?? draftLine({ text: storedPageDraft(`${s.machine_id}/${s.session_id}`), quoted: false });
-  const line = draft ?? (s.view ? rowLine(s, ix) : ix && rowLine({ ...s, state: "needs_you" }, ix));
+  const rawLine = draft ?? (s.view ? rowLine(s, ix) : ix && rowLine({ ...s, state: "needs_you" }, ix));
+  const waitFallback = state === "working" && waiting ? (waitText || stateName("bg_waiting")) : "";
+  const line = !draft && waitFallback && (!rawLine || (s.view?.reason?.kind === "background" && s.view.reason.waiting))
+    ? { text: waitFallback }
+    : rawLine;
   const question = state === "needs_you" || awaiting ? replyAsk(s) : "";
   const preview = line ? `${line.lead ?? ""}${line.text}` : plainMarkdown(question || sessionPreview(s));
   const tool = s.agent || s.agent_label || s.agent_name || s.source_kind?.startsWith("codex_") ? sessionHarnessLabel(s) : "";
@@ -306,7 +324,12 @@ function PersonalDetails({ title, agent: opened, row, onClose, placement }: { ti
   useEffect(() => { if (!line && (list || !row.isConnected)) onClose(); }, [line, list, row, onClose]);
   const bot = agent.bot;
   const to = agentRoute(agent);
-  const draft = draftLine({ text: storedPageDraft(to.name === "session" ? `${to.mid}/${to.sid}` : personalAgentDraftKey(agent.id)), quoted: false });
+  // the bot, or the chat that asks, can be known as kept to Orca before the row comes anew: what this one asks is from before that. One
+  // chat says nothing of its bot
+  const kept = useBotKept(bot);
+  const asks = agent.question ?? bot?.waiting?.find((w) => w.ask && w.ask === bot.ask);
+  const closed = useShut(() => shut.has(`${bot?.machineId}/${asks?.sessionId}`));
+  const draft = kept || (to.name === "session" && shut.has(`${to.mid}/${to.sid}`)) ? undefined : draftLine({ text: storedPageDraft(to.name === "session" ? `${to.mid}/${to.sid}` : personalAgentDraftKey(agent.id)), quoted: false });
   // a bot's row came with its newest words (#41197); any other agent's are read when its card opens
   const known = Boolean(draft || bot);
   const [latest, setLatest] = useState("");
@@ -326,7 +349,7 @@ function PersonalDetails({ title, agent: opened, row, onClose, placement }: { ti
   const atIso = agent.rankTimeMs > 0 && Number.isFinite(at.getTime()) ? at.toISOString() : undefined;
   const hasActivity = Boolean(atIso && exactTime(atIso).slice(0, -3));
   const { state } = botLine(agent);
-  const said = bot ? (state === "needs_you" && bot.ask) || agent.previewText : latest;
+  const said = kept || (closed && agent.question) ? handledInApp() : closed ? botStateName(state) : bot ? (state === "needs_you" && bot.ask) || agent.previewText : latest;
   const chips = bot ? <>
     <span className="flex items-center gap-1.5 rounded-full bg-hover px-2 py-0.5 text-ink-2">
       <span className="sr-only">{statusLabel()}</span>

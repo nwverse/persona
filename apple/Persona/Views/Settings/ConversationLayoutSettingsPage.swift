@@ -731,6 +731,7 @@ extension ConversationHeaderPlacement {
         case .find: "Find in Chat"
         case .contextDetails: "Context Details [Context Inspector]"
         case .runHistory: "Run History"
+        case .botChats: "Bot Chats"
         }
     }
 }

@@ -309,14 +309,12 @@ func TestSessionsSearchFindsHitsInACodexAppChatWithNoRollout(t *testing.T) {
 		t.Fatal(err)
 	}
 	sess := findSearchSession(reply, appChat)
-	if sess == nil {
+	if sess == nil || sess.Harness != "codex_app" || len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
 		t.Fatalf("no hit in the Codex App chat with no rollout: %+v", reply)
 	}
-	if sess.Harness != "codex_app" {
-		t.Fatalf("Harness = %q, want codex_app", sess.Harness)
-	}
-	if len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
-		t.Fatalf("hits = %+v", sess.Hits)
+	testSetBlockedAgent(n, []string{project})
+	if reply, err = n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"}); err != nil || len(reply.Sessions) != 0 {
+		t.Fatalf("its folder is blocked: %+v, %v", reply, err)
 	}
 }
 
@@ -426,9 +424,7 @@ func TestSessionsSearchNewCallSupersedesOldOne(t *testing.T) {
 	}()
 
 	waitFor(t, "the first search to become the node's active one", func() bool {
-		n.searchMu.Lock()
-		defer n.searchMu.Unlock()
-		return n.searchActive != nil
+		return n.searchBook.Active() != nil
 	})
 
 	if _, err := n.sessionsSearch(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary"}); err != nil {

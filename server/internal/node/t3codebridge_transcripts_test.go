@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -290,7 +291,7 @@ func t3codeCallerNode(t *testing.T, mode string) (n *Node, ask func(map[string]a
 		"caps": map[string]any{"send": true, "start": true}})
 	_ = bridge.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": t3codeCallerThread, "transcript": t3codeCallerClaude, "agent": "claude", "cwd": "/w/app", "status": "idle"}}})
-	waitFor(t, "the thread's row names its transcript", func() bool { return n.runtimes.transcriptOf(t3codeCallerThread) == t3codeCallerClaude })
+	waitFor(t, "the thread's row names its transcript", func() bool { return n.runtimes.TranscriptOf(t3codeCallerThread) == t3codeCallerClaude })
 	ask, refused = mcpRelayChecked(t, n, hub)
 	return n, ask, refused, server
 }
@@ -450,7 +451,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 		}
 	}
 	assertBound("live", "", false)
-	n.state.put(t3Thread, sessionState{TodoCreationID: "todo-1"})
+	recordtest.Put(n.state, t3Thread, recordtest.Row{TodoCreationID: "todo-1"})
 	h := n.runtimes.owner[t3Thread]
 	h.setCodexThreads(map[string]string{})
 	assertBound("exited with todo", "todo-1", false)
@@ -549,9 +550,9 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	setExtraRow("t3code-dup", map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
 	assertReplayRefused("ambiguous T3", queued)
 	setExtraRow("", map[string]string{t3Thread: codexThread})
-	n.state.put(t3Thread, sessionState{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
+	recordtest.Put(n.state, t3Thread, recordtest.Row{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
 	assertReplayRefused("assistant T3 row", queued)
-	n.state.abandonStart(t3Thread)
+	n.state.AbandonStart(t3Thread)
 	n.processes.Register("asst", "", testProc(agentexec.ProcessStart{ID: "asst", Cmd: &exec.Cmd{Process: &os.Process{Pid: self}}, PIDStart: procStartMark(self)}))
 	assertReplayRefused("assistant lineage", queued)
 	n.processes.Forget("asst", "", n.processes.Session("asst"))
@@ -578,9 +579,9 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	assertRefused("ambiguous todo_decisions", cliReq("todo_decisions", codexThread))
 	assertRefused("ambiguous a2a_get", cliReq("a2a_get", codexThread))
 	setExtraRow("", map[string]string{t3Thread: codexThread})
-	n.state.put(t3Thread, sessionState{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
+	recordtest.Put(n.state, t3Thread, recordtest.Row{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
 	assertRefused("assistant T3 row", cliReq("a2a_get", codexThread))
-	n.state.abandonStart(t3Thread)
+	n.state.AbandonStart(t3Thread)
 
 	// 4. Lineage matrix: Linux __process-launcher, child env override, daemon/superseded bridge, non-Codex T3 children, external process.
 	srv := os.Getpid()

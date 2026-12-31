@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -104,8 +105,9 @@ type BridgeLocal interface {
 	KeepBotQuestions([]orcawire.BotQuestion)
 	PublishChats(map[string]string)
 	PublishBotHomes(*BotHomes)
-	// BotsChanged tells the manager that what BotRoster answers changed.
-	BotsChanged()
+	// BotsChanged tells the manager that what BotRoster answers changed, or whose a chat is. With ofBots, the chats that Orca lists of its
+	// bots, by its session ids, it does so only when the book had one of them, open or closed, as nobody's. It has it as the bot's then.
+	BotsChanged(ofBots map[string]proto.BotRef)
 	Watched(session string) bool // whether the hub watches the session
 	Preview(string) string
 	Images([]proto.Image) ([]string, error)
@@ -184,7 +186,10 @@ type Bridge struct {
 	left map[string]bool      // the ones everybody has left since
 
 	bots orcaBotsState
-	told botsTold // what the manager was told of the bots (roster.go)
+	// of is the node's part of the bots' calls and began when the bridge was made (bots_only_orca.go).
+	of    atomic.Pointer[NodeBots]
+	began time.Time
+	told  botsTold // what the manager was told of the bots (roster.go)
 }
 
 // orcaHead is what the bridge knows of one Orca session beyond its worktree.ps row.
@@ -220,7 +225,7 @@ type orcaAsk struct {
 }
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
-	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, orcaOf: map[string]string{}, closed: map[string]bool{},
+	return &Bridge{c: c, conn: conn, logf: logf, local: local, now: time.Now, began: time.Now(), orcaOf: map[string]string{}, closed: map[string]bool{},
 		heads: map[string]*orcaHead{}, rests: map[string]restEnd{}, asks: map[string]*orcaAsk{}, sends: map[string]orcaSend{}, queues: map[string]*orcaQueue{},
 		queueGone: map[string]time.Time{}, wake: make(chan struct{}, 1), readChanged: make(chan struct{}, 1)}
 }
@@ -311,7 +316,8 @@ func (b *Bridge) refresh(ctx context.Context) {
 	if running {
 		b.recheckBots(ctx, chats)
 	}
-	names := chatNames(chats, tabTitles, tabCustomTitles, b.bots.botMeta())
+	meta := b.bots.botMeta()
+	names := chatNames(chats, tabTitles, tabCustomTitles, meta)
 	var st *orcart.Status
 	var agents []string // the agents Orca found installed and runs as chats (bridge_start.go)
 	if running {
@@ -336,6 +342,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	orcaOf := map[string]string{}
 	waiting := map[string]waitingChat{}    // by Orca session id, sessions with a prompt pending
 	open := map[string]bool{}              // Orca session ids of the chats open in Orca
+	nobodys := map[string]bool{}           // by Persona session, whether an open chat was seen to be no bot's
 	opts := map[string][]*orcart.Options{} // the open chats' options, by provider: their launchers' models
 	for _, c := range chats {
 		open[c.orca] = true
@@ -346,8 +353,13 @@ func (b *Bridge) refresh(ctx context.Context) {
 		}
 		entry, name := bookEntry(c.orca, c.agent, h.provider, c.tree, c.rev), names[c.orca]
 		entry.Title, entry.Named, entry.BotID, entry.Bot, entry.Home, entry.Untitled = name.title, name.named, name.botID, name.bot, name.home, name.untitled
+		entry.Nobodys = name.nobodys
+		if meta != nil {
+			_, entry.OwnershipChecked = meta.nobodys[c.orca]
+		}
 		entry = b.local.NoteChat(entry, now)
 		persona := entry.Persona
+		nobodys[persona] = entry.Nobodys
 		if orcaOf[persona] != "" {
 			continue // two chats on one conversation (Orca opened it again): the first listed
 		}
@@ -431,6 +443,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.prompts(ctx, waiting, takes)
 	b.tellBots(chats, orcaOf)
+	b.tellNobodys(nobodys)
 	b.botsTick(ctx, chats, orcaOf, closed)
 }
 
@@ -647,7 +660,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 		rev = e.Updated // a chat with no turn yet: when the bridge first saw it
 	}
 	updated := time.UnixMilli(rev).UTC()
-	status := proto.StatusIdle
+	status := orcawire.SessionStatus(proto.StatusIdle)
 	if c.row != nil {
 		status = orcaChatStatus(*c.row)
 	}
@@ -689,7 +702,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 
 // orcaChatStatus is a chat's status from its row (AgentRow.PaneState): its main agent's own state (the row's folds in
 // its subagents), blocked while one of its subagents waits on the user.
-func orcaChatStatus(a orcart.AgentRow) string {
+func orcaChatStatus(a orcart.AgentRow) orcawire.SessionStatus {
 	switch a.PaneState() {
 	case "working":
 		return proto.StatusWorking
@@ -843,7 +856,7 @@ func (b *Bridge) ask(ctx context.Context, mine *orcaAsk, persona string, prompt 
 			again(func(a *orcaAsk) { a.retryAt = b.now().Add(orcaAskRetry) })
 			return
 		}
-		if res.Dismiss || toRead {
+		if res.Dismiss || toRead || b.refusesChat(orca) { // a folder blocked meanwhile: the answer is left to Orca
 			if toRead { // nobody can answer or hand it back: it ran out, or the hub did not put it up
 				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
 				again(func(a *orcaAsk) { a.readAgain(b.now().Sub(up), b.now()) })

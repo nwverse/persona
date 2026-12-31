@@ -46,8 +46,7 @@ func (s *Service) modulePorts() modapi.Ports {
 		Todos:           briefTodoPort{s: s},
 		Prompts:         briefPromptPort{},
 		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}, ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
-		Records:         schedule.NewOwnedRecordBackend(schedule.NewOwnedServices(s.schedule, &s.moduleRuntime, workspaceConfigPort{s: s}), kernel.NewRecordBackend(s.managerIdentity(), s.currentStore)),
-		Schedules:       schedule.NewOwnedScheduleBackend(schedule.NewOwnedServices(s.schedule, &s.moduleRuntime, workspaceConfigPort{s: s})),
+		Records:         kernel.NewRecordBackend(s.managerIdentity(), s.currentStore),
 	}
 }
 func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runner {
@@ -60,7 +59,7 @@ func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runn
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
 	out := make([]modapi.BriefBoardRow, len(rows))
 	for i, r := range rows {
-		out[i] = modapi.BriefBoardRow{Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
+		out[i] = modapi.BriefBoardRow{Depth: r.depth, Urgent: r.urgent, LinkedTodo: r.linkedTodo, Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
 	}
 	return out
 }
@@ -105,7 +104,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 	return modapi.BriefAsk{
 		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
-		RecommendText: recommendText(l, &a), Decide: a.IsDecision(),
+		RecommendText: recommendText(l, &a), Decide: a.IsDecision(), RecommendInApp: grantsByPress(a.Options, a.Recommend),
 	}, true
 }
 
@@ -157,7 +156,7 @@ func (p briefTaskPort) Confirmations(ctx context.Context, now time.Time, loc *ti
 		}
 	}
 	lines := p.s.confirmationLines(l, c)
-	if extra := p.s.selfCheckBriefLines(ctx, l, now, loc); len(extra) > 0 {
+	if extra := p.s.selfCheck().BriefLines(ctx, l, now, loc); len(extra) > 0 {
 		lines = append(lines, extra...)
 	}
 	return modapi.BriefConfirmations{
@@ -217,9 +216,11 @@ type briefTodoPort struct{ s *Service }
 func (p briefTodoPort) InventoryLoaded() bool             { return p.s.todosLoaded() }
 func (p briefTodoPort) Personal() modapi.PersonalTodoPort { return personalTodoPort{s: p.s} }
 func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
-	authority := kernel.NewWorkspaceLeadAuthority(workspaceConfigPort{s: p.s}, p.s.sameMachine)
-	store, _ := p.s.store().(schedule.MergeProofStore)
-	return schedule.NewMergeConfig(authority, store, p.s.mergeDirection)
+	return kernel.NewWorkspaceLeadAuthority(workspaceConfigPort{s: p.s}, p.s.sameMachine)
+}
+
+func (p briefTodoPort) Attention(ctx context.Context) assistantwire.Attention {
+	return p.s.attentionNow(ctx)
 }
 
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
@@ -228,7 +229,7 @@ func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodo
 	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
-			ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
+			Depth: t.Depth, ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
 		})
 	}
@@ -726,7 +727,7 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 	h.s.ensureLegacySubagentsLoaded(ctx)
 	idx := &h.s.fleet.subagents
 	if h.s.store() != nil {
-		if st, err := h.s.a2aStore(); err == nil {
+		if st, err := h.s.a2aHop.A2AStore(); err == nil {
 			if len(idx.MissingChecked(canon, []string{session})) > 0 {
 				rows, err := st.A2ALaunchesForTargets(ctx, canon, []string{session})
 				if err != nil {

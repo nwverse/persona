@@ -347,6 +347,11 @@ func (s *Moves) moveMessagesChecked(ctx context.Context, accountID string, req B
 				break
 			}
 			step = ""
+			if isResponseBudgetFailure(err) {
+				s.imap.Discard(a.ID.String(), connClient)
+				stepCancel()
+				return BatchMoveResult{}, &ResponseTooLargeError{}
+			}
 			if !errors.Is(err, ErrTimedOut) && ctx.Err() == nil && ConnEnded(connClient, err) {
 				why = s.imap.Discard(a.ID.String(), connClient)
 				lost, retryable = true, true
@@ -474,6 +479,10 @@ func (s *Moves) moveMessagesChecked(ctx context.Context, accountID string, req B
 			return ferr
 		})
 		if err != nil {
+			if isResponseBudgetFailure(err) {
+				s.imap.Discard(a.ID.String(), newClient)
+				return &ResponseTooLargeError{}
+			}
 			if !errors.Is(err, ErrTimedOut) && ctx.Err() == nil && ConnEnded(newClient, err) {
 				s.imap.Discard(a.ID.String(), newClient)
 				return &UnreachableError{account: a.ID, err: err}
@@ -505,7 +514,14 @@ func (s *Moves) moveMessagesChecked(ctx context.Context, accountID string, req B
 
 		// Pre-write disconnect check: reconnect at most once and re-verify LIST + SELECT + UIDVALIDITY.
 		if Ended(c) {
-			s.imap.Discard(a.ID.String(), c)
+			why := s.imap.Discard(a.ID.String(), c)
+			if isResponseBudgetError(errors.New(why)) {
+				if start == 0 {
+					return BatchMoveResult{}, &ResponseTooLargeError{}
+				}
+				markSkipped(remaining, moveResponseTooLarge)
+				break
+			}
 			if err := reconnectBeforeChunk(); err != nil {
 				if start == 0 {
 					return BatchMoveResult{}, err
@@ -568,13 +584,15 @@ func (s *Moves) moveMessagesChecked(ctx context.Context, accountID string, req B
 
 		// Seal this chunk immediately so a late goroutine step cannot issue STORE/EXPUNGE after timeout/cancel.
 		prev := chunkPhase.Swap(moveStopped)
+		why := ""
 		if timed || ConnEnded(c, chunkErr) {
-			s.imap.Discard(a.ID.String(), c)
+			why = s.imap.Discard(a.ID.String(), c)
 		}
 		var lateRes chunkOutcome
 		if timed {
 			lateRes = <-done
 		}
+		budgetFailure := isResponseBudgetFailure(chunkErr) || isResponseBudgetError(errors.New(why))
 		final := finalizeChunkFailure(prev, timed, lateRes.err == nil, lateRes.mapping, chunkErr, copyDataPtr.Load(), chunk)
 		if final.completed {
 			for _, uid := range chunk {
@@ -586,18 +604,30 @@ func (s *Moves) moveMessagesChecked(ctx context.Context, accountID string, req B
 				result.Results[uidIndex[uid]] = item
 				result.Moved++
 			}
-			markSkipped(rest, MoveResponseError(chunkErr))
+			restFailure := MoveResponseError(chunkErr)
+			if budgetFailure {
+				restFailure = moveResponseTooLarge
+			}
+			markSkipped(rest, restFailure)
 			break
 		}
 		if final.unwritten {
 			if start == 0 {
 				return BatchMoveResult{}, chunkErr
 			}
-			markSkipped(remaining, MoveResponseError(chunkErr))
+			failure := MoveResponseError(chunkErr)
+			if budgetFailure {
+				failure = moveResponseTooLarge
+			}
+			markSkipped(remaining, failure)
 			break
 		}
 		markChunkError(chunk, final.status, final.failure, final.mapping)
-		markSkipped(rest, MoveError{})
+		restFailure := MoveError{}
+		if budgetFailure {
+			restFailure = moveResponseTooLarge
+		}
+		markSkipped(rest, restFailure)
 		break
 	}
 	return result, nil

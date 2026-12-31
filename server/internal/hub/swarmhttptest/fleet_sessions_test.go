@@ -154,6 +154,30 @@ func TestFleetExactLookupVisibility(t *testing.T) {
 	f.wantResyncs(t, 1)
 }
 
+// The exact page is the same, empty and 200, when the session is gone and when the hub could not ask. A client that has to know reads
+// the session's info: only its computer's own not_found says that it is gone (web lib/bot-blocked.ts isGone).
+func TestEmptyExactPageIsNoProof(t *testing.T) {
+	f := newFleetFixture(t)
+	for _, tc := range []struct {
+		id, code, reason string
+		status           int
+	}{
+		{"gone", proto.CodeNotFound, proto.NotFoundUnknownSession, http.StatusNotFound},
+		{"unread", "node_unreachable", "", http.StatusBadGateway},
+	} {
+		before := f.lookups.Load()
+		f.page(t, fleetOwner, "summary=1&session_id="+tc.id, 0)
+		if f.lookups.Load() != before+1 {
+			t.Fatalf("%s: the manager was not asked", tc.id)
+		}
+		var info struct{ Code, Reason string }
+		raw := f.request(t.Context(), t, fleetOwner, http.MethodGet, "/api/v1/sessions/box/"+tc.id+"/info", tc.status)
+		if err := json.Unmarshal(raw, &info); err != nil || info.Code != tc.code || info.Reason != tc.reason {
+			t.Fatalf("%s: got %s", tc.id, raw)
+		}
+	}
+}
+
 func TestFailedWholeFleetListResync(t *testing.T) {
 	f := newFleetFixture(t)
 	whole := assistantwire.FleetSessions{

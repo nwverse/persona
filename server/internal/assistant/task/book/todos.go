@@ -163,6 +163,7 @@ type Todo struct {
 	DueDate               string     `json:"due_date,omitempty"`
 	RemindAt              *time.Time `json:"remind_at,omitempty"`
 	RemindedAt            *time.Time `json:"reminded_at,omitempty"`
+	Depth                 string     `json:"depth,omitempty"`
 	Priority              string     `json:"priority,omitempty"`
 	OwnerRequested        bool       `json:"owner_requested,omitempty"`
 	OwnerPriorityOverride bool       `json:"owner_priority_override,omitempty"`
@@ -342,6 +343,7 @@ func (t *Todo) SetPlan(row db.TodoRow) {
 	if row.DueDate != nil {
 		t.DueDate = row.DueDate.UTC().Format(DayLayout)
 	}
+	t.Depth = row.Depth
 	t.RemindAt, t.RemindedAt, t.Priority = row.RemindAt, row.RemindedAt, row.Priority
 	t.OwnerRequested, t.OwnerPriorityOverride = row.OwnerRequested, row.OwnerPriorityOverride
 	t.Project = row.Project
@@ -371,6 +373,7 @@ func (t *Todo) KeepPlan(row *db.TodoRow) {
 	if d, err := time.Parse(DayLayout, t.DueDate); err == nil {
 		row.DueDate = &d
 	}
+	row.Depth = t.Depth
 	row.RemindAt, row.RemindedAt, row.Priority = t.RemindAt, t.RemindedAt, t.Priority
 	row.OwnerRequested, row.OwnerPriorityOverride = t.OwnerRequested, t.OwnerPriorityOverride
 	row.Project = t.Project
@@ -419,4 +422,35 @@ func (t Todo) DueText(loc *time.Location) string {
 		return d.Format("01-02")
 	}
 	return ""
+}
+
+// ScheduledAgent is the task Agent a scheduled check names: the latest still working on the to-do, else the latest
+// primary agent binding.
+func ScheduledAgent(t Todo) TodoAgent {
+	for i := len(t.Agents) - 1; i >= 0; i-- {
+		if a := t.Agents[i]; a.ReleasedAt == nil && a.DismissedAt == nil {
+			return a
+		}
+	}
+	return LastAgent(t)
+}
+
+// LastAgent is the primary agent that worked on t last, falling back to the last spawned binding only when no primary
+// agent is attached (none: zero).
+func LastAgent(t Todo) TodoAgent {
+	if len(t.Agents) == 0 {
+		return TodoAgent{}
+	}
+	for i := len(t.Agents) - 1; i >= 0; i-- {
+		a := t.Agents[i]
+		if a.Source != sourceSpawned && a.ReleasedAt == nil && a.DismissedAt == nil {
+			return a
+		}
+	}
+	for i := len(t.Agents) - 1; i >= 0; i-- {
+		if t.Agents[i].Source != sourceSpawned {
+			return t.Agents[i]
+		}
+	}
+	return t.Agents[len(t.Agents)-1]
 }

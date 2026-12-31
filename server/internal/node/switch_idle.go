@@ -13,7 +13,7 @@ import (
 )
 
 func (n *Node) switchSourcesQuiet() bool {
-	if n.codices == nil || n.runtimes == nil || n.state == nil || n.state.isLoading() || n.sessionScope != nil ||
+	if n.codices == nil || n.runtimes == nil || n.state == nil || n.state.IsLoading() || n.sessionScope != nil ||
 		n.inventory.Incomplete() || !n.canPublishSessionList() || AssistantsBusy() {
 		return false
 	}
@@ -91,7 +91,7 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		if c == nil || c.spec != spec || ctx.Err() != nil {
 			return false
 		}
-		facts, err := c.observeUpdateThreads(ctx)
+		facts, err := c.ObserveUpdateThreads(ctx)
 		if err != nil {
 			return false
 		}

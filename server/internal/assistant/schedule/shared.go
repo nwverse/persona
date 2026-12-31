@@ -124,7 +124,7 @@ func skillReferenceError() error {
 		Data: []byte(`{"delivered":"none","retryable":false}`)}
 }
 
-// maxSettingCASAttempts is how many times a settings compare-and-swap is replayed. The root's state_cas.go.
+// maxSettingCASAttempts is how many times a settings compare-and-swap is replayed. As conversation/relay's casAttempts.
 const maxSettingCASAttempts = 16
 
 // meetingProfile is the profile a meeting's conversation starts with. The root's start_profile.go.

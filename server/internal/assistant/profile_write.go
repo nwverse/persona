@@ -171,7 +171,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, modulevalues.Unavailable("health_strength_atlas"))
 		return
 	}
-	if !settings.AcceptGraduatedLabs(w, in.TasksKernel, in.ExpectedTasksKernel) || !featurechoice.AcceptEdit(w, fields.Has, in.FeatureEdit, s.healthOn()) {
+	if !settings.AcceptGraduatedLabs(w, in.TasksKernel, in.ExpectedTasksKernel) || !featurechoice.AcceptEdit(w, fields.Has, in.FeatureEdit) {
 		return
 	}
 	if menu := fields.OnlyMenu(uiLabs, in.ExpectedUILabs, resets); menu != nil {
@@ -604,8 +604,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v := in.WorkspaceCleanupRetention
 			patch.Retention = &v
 		}
-		patch.ReclaimOnPRMerged = in.WorkspaceReclaimOnPRMerged
-		patch.ReclaimOnArchive = in.WorkspaceReclaimOnArchive
+		patch.ReclaimOnPRMerged = assistantwire.LabChoiceOf(in.WorkspaceReclaimOnPRMerged)
+		patch.ReclaimOnArchive = assistantwire.LabChoiceOf(in.WorkspaceReclaimOnArchive)
 		save = s.workspacePolicyWriter(patch, in.TodosV2DigestWindowMinutes != nil)
 	}
 	saved, err := s.updateProfile(ctx, func(v *Settings, write settings.ProfileEdit) error {

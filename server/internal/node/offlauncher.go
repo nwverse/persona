@@ -14,7 +14,7 @@ import (
 // So the record is checked against the process. The scan of running claudes (claudedirs.go) keeps each one's
 // --mcp-config values; a Persona-started Claude whose claude was started without Persona's is off its launcher
 // (Session.OffLauncher). A launcher switch to the launcher it was started on is then a switch like any other
-// (launcherModes, applySwitch): carried out with the next message, it quits the agent and resumes it there with
+// (switchflow.Flow.Pick, Apply): carried out with the next message, it quits the agent and resumes it there with
 // Persona's command, after which it is on its launcher again.
 
 // offLauncher: session id was started by Persona on a launcher (its record names one), and the live claude running it,
@@ -22,7 +22,7 @@ import (
 // live claude of it (stopped, gone since, two claudes on it, a system whose command lines the scan does not read), and
 // for an assistant conversation, which runs with an MCP config of its own.
 func (n *Node) offLauncher(id string) bool {
-	if st, ok := n.state.get(id); !ok || st.Launcher == "" {
+	if st, ok := n.state.Get(id); !ok || st.Launcher() == "" {
 		return false
 	}
 	r, ok := n.claudeDirsOwner().SessionRun(id)

@@ -1,0 +1,319 @@
+//! No expected data crosses the projection boundary. The ordered manifest is shared with the three host readers,
+//! outside the directory scanned for top-level Android fixtures. `tray/cases.json` specifies only the web tray.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use persona_core::entries::{Input, project};
+use serde_json::{Value, json};
+
+fn read(file: &str) -> Value {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../spec/fixtures/entries");
+    serde_json::from_slice(&fs::read(dir.join(file)).unwrap()).unwrap()
+}
+
+fn result(input: &Value) -> Result<Value, String> {
+    let snapshot: Input = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(project(&snapshot)?).unwrap())
+}
+
+fn case(name: &str) -> Value {
+    read("cases.json")["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+fn assert_unique(actual: &Value) {
+    for lists in [Some(actual), actual.get("android")].into_iter().flatten() {
+        let mut keys = HashSet::new();
+        for source in [
+            &lists["needs_you"],
+            &lists["running"],
+            &actual["shelved"],
+            &actual["finished"],
+        ] {
+            for key in source.as_array().into_iter().flatten() {
+                assert!(keys.insert(key.as_str().unwrap()), "duplicate {key} in {actual}");
+            }
+        }
+    }
+    let mut listed = HashSet::new();
+    for (name, entry) in actual["tray"].as_object().unwrap() {
+        let rows: Vec<_> = entry["rows"].as_array().into_iter().flatten().collect();
+        let keys: HashSet<_> = rows
+            .iter()
+            .copied()
+            .chain(entry["shelved"].as_array().into_iter().flatten())
+            .map(|r| r["key"].as_str().unwrap())
+            .inspect(|key| assert!(listed.insert(*key), "duplicate tray row {key}"))
+            .collect();
+        let mut groups = HashSet::new();
+        for row in rows {
+            let root = row.get("root").unwrap_or(&row["key"]).as_str().unwrap();
+            assert!(keys.contains(root), "unknown root {root}");
+            if row["uncounted"] != true && (name != "finished" || row["fresh"] == true) {
+                groups.insert(root);
+            }
+        }
+        assert_eq!(entry["n"], groups.len(), "{name}: {entry}");
+    }
+}
+
+#[test]
+fn exact_manifest_and_complete_entries() {
+    let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
+    assert_eq!(manifest.as_object().unwrap().len(), 2);
+    let mut names = HashSet::new();
+    for (file, count) in [("cases.json", 52), ("tray/cases.json", 10)] {
+        let doc = read(file);
+        assert_eq!(doc["version"], 1);
+        let cases = doc["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), count);
+        assert_eq!(
+            manifest[file],
+            Value::Array(cases.iter().map(|c| c["name"].clone()).collect())
+        );
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            assert!(names.insert(name.to_owned()), "duplicate case {name}");
+            let actual = result(&c["input"]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_unique(&actual);
+            let got = if file == "cases.json" {
+                actual
+            } else {
+                json!({ "tray": actual["tray"] })
+            };
+            assert_eq!(got, c["expected"], "{file}/{name}");
+        }
+    }
+    assert_eq!(names.len(), 62);
+}
+
+#[test]
+fn wrong_order_platform_review_activity_count_and_extra_fields_are_not_equal() {
+    for (name, pointer, wrong) in [
+        (
+            "supervisor_review_with_open_pr",
+            "/android/running",
+            json!(["task:t-overdue-pr", "task:t-review-pr"]),
+        ),
+        ("supervisor_review_with_open_pr", "/web_review", json!([])),
+        ("supervisor_review_with_open_pr", "/tray/review/n", json!(1)),
+        (
+            "workflow_summary_in_progress_keeps_phase_and_progress",
+            "/activity/task:activity-task/progress",
+            json!("5/6"),
+        ),
+        (
+            "external_wait_without_background_keeps_clock",
+            "/activity/task:activity-task",
+            json!({}),
+        ),
+        (
+            "finished_lists_the_last_day_seen_or_not",
+            "/tray/finished/rows/0/fresh",
+            json!(false),
+        ),
+    ] {
+        let c = case(name);
+        let actual = result(&c["input"]).unwrap();
+        let mut expected = c["expected"].clone();
+        assert_eq!(actual, expected);
+        *expected.pointer_mut(pointer).unwrap() = wrong;
+        assert_ne!(actual, expected, "{name}: {pointer}");
+        let mut extra = c["expected"].clone();
+        extra["other"] = json!([]);
+        assert_ne!(actual, extra);
+    }
+}
+
+#[test]
+fn rejects_missing_time_wrong_types_and_ambiguous_snapshots() {
+    let input = &case("shared_agent_asks_under_its_tied_task")["input"];
+    for key in [
+        "now",
+        "main",
+        "conversation",
+        "sessions",
+        "todos",
+        "interactions",
+        "feed",
+        "plans",
+    ] {
+        let mut invalid = input.clone();
+        invalid.as_object_mut().unwrap().remove(key);
+        assert!(result(&invalid).is_err(), "missing {key}");
+    }
+    for (pointer, wrong) in [
+        ("/now", json!(0)),
+        ("/now", json!("2026-02-29T12:00:00Z")),
+        ("/now", json!("2026-01-01T11:00:00+25:00")),
+        ("/now", json!("not a date")),
+        ("/conversation", json!("  ")),
+        ("/todos/1/id", input["todos"][0]["id"].clone()),
+        ("/todos/0/agents/0/machine_id", json!("")),
+        ("/sessions/0/state", json!(1)),
+        ("/sessions/0/session_id", json!("")),
+        ("/sessions/0/updated_at", json!("never")),
+        ("/sessions/0/todo", json!(false)),
+        ("/interactions/0/created_at", json!(false)),
+        ("/plans", json!([])),
+        ("/feed", json!({})),
+        ("/sessions", json!([input["sessions"][0], input["sessions"][0]])),
+    ] {
+        let mut invalid = input.clone();
+        *invalid.pointer_mut(pointer).unwrap() = wrong;
+        assert!(result(&invalid).is_err(), "invalid {pointer}");
+    }
+    let mut injected = input.clone();
+    injected["expected"] = json!({});
+    assert!(result(&injected).is_err());
+    assert!(serde_json::from_str::<Input>("not JSON").is_err());
+}
+
+#[test]
+fn caller_time_controls_inclusive_review_shelving_and_exclusive_finished_boundaries() {
+    let mut review = case("supervisor_review_in_progress")["input"].clone();
+    review["now"] = json!("2026-11-10T10:00:00.999999999+01:00");
+    assert_eq!(result(&review).unwrap()["needs_you"], json!([]));
+    review["now"] = json!("2026-11-10T09:00:01Z");
+    assert_eq!(result(&review).unwrap()["needs_you"], json!(["task:t-almost"]));
+    let mut stale = case("stale_task_folded_not_counted")["input"].clone();
+    stale["now"] = json!("2026-11-12T08:00:00Z");
+    assert_eq!(
+        result(&stale).unwrap()["shelved"],
+        json!(["task:t-stopped", "task:t-stale"])
+    );
+    let mut finished = case("finished_tasks_in_neither")["input"].clone();
+    finished["now"] = json!("2026-11-11T08:00:00Z");
+    let got = result(&finished).unwrap();
+    assert!(got.get("finished").is_none());
+    assert_eq!(got["tray"]["finished"], json!({"n":0}));
+}
+
+#[test]
+fn single_home_survives_every_binding_subset_tie_and_inventory_order() {
+    let base = &case("shared_agent_asks_under_its_tied_task")["input"];
+    for mask in 0..8 {
+        for tie in [None, Some(0), Some(1), Some(2)] {
+            for reverse in [false, true] {
+                let mut input = base.clone();
+                let bound = |i: usize| mask & (1 << i) != 0;
+                let expected = match tie.filter(|&i| bound(i)).or_else(|| (0..3).find(|&i| bound(i))) {
+                    Some(i) => json!([format!("task:{}", base["todos"][i]["id"].as_str().unwrap())]),
+                    None if tie.is_none() => json!(["agent:mac/w-shared"]),
+                    // The dock suppresses sessions the hub still tags as dispatched (DockAgent.shown).
+                    None => json!([]),
+                };
+                input["sessions"][0]["todo"] = tie.map_or(Value::Null, |i| json!({"id":base["todos"][i]["id"]}));
+                for i in 0..3 {
+                    if !bound(i) {
+                        input["todos"][i]["agents"][0]["released_at"] = json!("2026-11-10T08:40:00Z");
+                    }
+                }
+                if reverse {
+                    input["todos"].as_array_mut().unwrap().reverse();
+                }
+                let actual = result(&input).unwrap();
+                assert_unique(&actual);
+                assert_eq!(actual["needs_you"], expected);
+                assert_eq!(
+                    actual["running"].as_array().unwrap().len(),
+                    if mask == 0 { 3 } else { 2 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn supervisor_hold_remains_visible_but_only_open_work_counts() {
+    let mut input = case("supervised_delivery_hold_with_its_supervisor")["input"].clone();
+    input["now"] = json!("2026-11-12T08:40:00Z");
+    let got = result(&input).unwrap();
+    assert_eq!(got["supervisor_review"], json!(["task:t-held"]));
+    assert_eq!(
+        got["tray"]["review"],
+        json!({"n":0,"rows":[{"key":"task:t-held","uncounted":true}]})
+    );
+    assert_unique(&got);
+    input["todos"][0]["supervision"]["state"] = json!("pending_review");
+    assert_eq!(result(&input).unwrap()["tray"]["review"]["n"], 1);
+}
+
+#[test]
+fn held_cards_and_duplicate_links_do_not_create_asks_or_fake_replacements() {
+    let mut input = case("task_agent_question_only_in_needs_you")["input"].clone();
+    input["interactions"][0]["delegating"] = json!(true);
+    input["todos"][0]["supervision"] = json!({"supervisor":"main-chat"});
+    let got = result(&input).unwrap();
+    assert_eq!(got["needs_you"], json!([]));
+    assert_eq!(got["running"], json!(["task:t-ask"]));
+    input["interactions"][0]["delegating"] = json!(false);
+    assert_eq!(result(&input).unwrap()["needs_you"], json!(["task:t-ask"]));
+
+    let mut input = case("interrupted_and_failed_tasks_need_you")["input"].clone();
+    let link = input["todos"][0]["agents"][0].clone();
+    input["todos"][0]["agents"] = json!([link, link]);
+    input["sessions"][0]["waiting"] = json!(true);
+    assert_eq!(
+        result(&input).unwrap()["needs_you"],
+        json!(["task:t-cut", "task:t-fail"])
+    );
+}
+
+#[test]
+fn plans_and_messages_are_scoped_and_ordered_between_cards_and_decisions() {
+    let mut input = case("plan_and_message_wait_for_the_user")["input"].clone();
+    let mixed = case("owner_decisions_stay_in_needs_you_during_a_fresh_review");
+    for field in ["todos", "sessions", "interactions"] {
+        input[field] = mixed["input"][field].clone();
+    }
+    let mut other = input["plans"]["p-open"].clone();
+    other["conversation"] = json!("side-chat");
+    other["id"] = json!("p-side");
+    input["plans"]["p-side"] = other;
+    input["feed"][1]["body"] = json!({"filed_at":"2026-11-10T08:40:00Z"});
+    let got = result(&input).unwrap();
+    assert_eq!(
+        got["needs_you"],
+        json!([
+            "task:t-asks",
+            "plan:p-open",
+            "plan:p-side",
+            "task:t-user",
+            "task:t-verify",
+            "message:msg-1"
+        ])
+    );
+    assert_eq!(
+        got["android"]["needs_you"],
+        json!([
+            "task:t-asks",
+            "plan:p-open",
+            "task:t-user",
+            "task:t-verify",
+            "message:msg-1"
+        ])
+    );
+    input["conversation"] = json!("side-chat");
+    assert_eq!(result(&input).unwrap()["needs_you"], json!(["plan:p-side"]));
+}
+
+#[test]
+fn active_sibling_only_supersedes_on_work_identity() {
+    let mut input = case("superseded_failed_start_in_neither")["input"].clone();
+    input["todos"][1]["done_at"] = Value::Null;
+    input["todos"][1]["done_by"] = Value::Null;
+    assert_eq!(
+        result(&input).unwrap()["needs_you"],
+        json!(["task:t-fail", "task:t-retry"])
+    );
+    input["todos"][1]["title"] = json!("Deploy THE panel!");
+    assert_eq!(result(&input).unwrap()["needs_you"], json!(["task:t-retry"]));
+}

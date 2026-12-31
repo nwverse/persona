@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/inboxdelta/deltatest"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -82,7 +84,7 @@ func TestInboxListsLocalizedAsWhole(t *testing.T) {
 	h := newTestHub(t)
 	manager, _ := connectInboxManager(t, h)
 	bodies := map[string][]byte{
-		"/api/v1/inbox":      inboxBody(t, 40),
+		"/api/v1/inbox":      deltatest.InboxBody(t, "../../..", 40),
 		"/api/v1/inbox/done": []byte(`{"items":[{"id":"mail:1","source":"mail","kind":"mail","done_at":"t","agent":{"error":"no such inbox item"}}],"next":"c1"}` + "\n"),
 	}
 	manager.mu.Lock()
@@ -93,22 +95,38 @@ func TestInboxListsLocalizedAsWhole(t *testing.T) {
 	routes := h.routes()
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		for path, body := range bodies {
-			want := legacyInboxMerge(lang, "items", []listAnswer{{id: assistantwire.AssistantID, status: 200, header: http.Header{}, body: body}})
+			// Independently localize the whole reply, then stamp each item.
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal(i18n.InboxJSON(lang, body), &doc); err != nil {
+				t.Fatal(err)
+			}
+			var items []json.RawMessage
+			if err := json.Unmarshal(doc["items"], &items); err != nil {
+				t.Fatal(err)
+			}
+			for i, item := range items {
+				items[i] = append([]byte(`{"manager":"`+assistantwire.AssistantID+`",`), item[1:]...)
+			}
+			doc["items"], _ = json.Marshal(items)
+			var want bytes.Buffer
+			enc := json.NewEncoder(&want)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(doc); err != nil {
+				t.Fatal(err)
+			}
 			for range 2 {
 				req := localRequest("GET", path+"?sources=all")
 				req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Accept-Language": {string(lang)}}
 				rec := httptest.NewRecorder()
 				routes.ServeHTTP(rec, req)
-				if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" || rec.Body.String() != want.Body.String() {
-					t.Fatalf("%s %s: %d %v\n got %.300s\nwant %.300s", lang, path, rec.Code, rec.Header(), rec.Body, want.Body)
+				if rec.Code != 200 || rec.Header().Get("Content-Type") != "application/json" || rec.Body.String() != want.String() {
+					t.Fatalf("%s %s: %d %v\n got %.300s\nwant %.300s", lang, path, rec.Code, rec.Header(), rec.Body, &want)
 				}
 			}
 		}
 	}
 	// Equal bytes do not show the items were localized one by one: the whole answer gives them too.
-	h.inboxForms.mu.Lock()
-	slots := len(h.inboxForms.slots)
-	h.inboxForms.mu.Unlock()
+	slots := h.listReads.LocalizedLists()
 	if slots != 6 {
 		t.Fatalf("%d slots kept, want 6 (2 lists x 3 languages)", slots)
 	}

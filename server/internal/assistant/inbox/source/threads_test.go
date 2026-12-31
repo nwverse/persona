@@ -2,6 +2,8 @@ package source
 
 import (
 	"encoding/json"
+	"fmt"
+	"runtime"
 	"testing"
 	"time"
 
@@ -134,4 +136,40 @@ func TestApplyFindsThreads(t *testing.T) {
 			t.Fatalf("%d items, want x and a new one for chat:old", len(b.items()))
 		}
 	})
+}
+
+// A collection looks each thing's thread up in an index of the inbox, not by going over the whole inbox for each:
+// a Feishu collection of a few hundred chats against a week's inbox made a thread name of every item for every chat.
+func TestApplyMigratedCost(t *testing.T) {
+	now := time.Now()
+	b := newThreadBook()
+	done := now.Add(-time.Hour)
+	for i := range 2000 {
+		at := now.Add(-time.Duration(i) * time.Minute)
+		chat := &record.InboxItem{ID: fmt.Sprintf("lark:%d", i), Source: "lark", UpdatedAt: at, Last: "m1",
+			Lark: &assistantwire.InboxLark{AccountID: 1 + i%2, FeedID: fmt.Sprintf("feed%d", i%500)}}
+		thing := &record.InboxItem{ID: fmt.Sprintf("github:%d", i), Source: "github", UpdatedAt: at, Last: "m1",
+			Connector: &assistantwire.InboxConnector{Thread: fmt.Sprintf("thread%d", i%500)}}
+		if i >= 500 {
+			chat.DoneAt, thing.DoneAt = &done, &done
+		}
+		b.items()[chat.ID], b.items()[thing.ID] = chat, thing
+	}
+	var chats []connector.InboxThing
+	for i := range 300 {
+		block, _ := json.Marshal(assistantwire.InboxLark{AccountID: 2, FeedID: fmt.Sprintf("feed%d", i)})
+		chats = append(chats, connector.InboxThing{Thread: fmt.Sprintf("chat:2:feed%d", i), Last: "m1", At: now,
+			Extra: &connector.ThingExtra{Lark: block}})
+	}
+	b.step().ApplyMigrated("lark", chats, now) // warm
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	b.step().ApplyMigrated("lark", chats, now)
+	runtime.ReadMemStats(&after)
+	// A name for each item once, and each chat's own work (its blocks compared): linear, not items × chats.
+	items, most := len(b.items()), uint64(4*len(b.items())+100*len(chats))
+	if allocs := after.Mallocs - before.Mallocs; allocs > most {
+		t.Fatalf("a collection of %d chats against %d items allocates %d times, want at most %d", len(chats), items, allocs, most)
+	}
 }

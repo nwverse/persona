@@ -1,6 +1,8 @@
 package orcahost
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -14,8 +16,7 @@ import (
 
 // What the bots' calls say of chats that run in a blocked Agent folder (docs/protocol/protocol.md "Agent directory
 // visibility"): a call that lists bots or chats says nothing of them (agents.WithoutBlockedChats has what stays of the
-// bot). A call somebody makes for one bot is answered as before: its history, its items, a message to it, and opening or
-// starting a chat.
+// bot). A call somebody makes for one bot in a blocked folder is refused (bots_only_orca.go).
 
 // BlocksChat: the Agent folder rules keep out session, a Persona session of a bot's chat, which runs in folder. Either is
 // "" while it is not known.
@@ -42,9 +43,12 @@ type boundChats struct {
 }
 
 // managerBinds learns which chats an older manager binds, which does not say so: it reads each of them by its id every minute.
+// What is learned is of the manager that asks now, and of no other. Its epoch alone does not tell it: a manager before v0.25.0
+// says none, and one that goes on with a database put back may say a lower one, or the last one's again.
 type managerBinds struct {
 	mu    sync.Mutex
-	epoch int64           // of the manager that asked last, a higher one each time a manager starts; 0: it says none
+	epoch int64           // of the manager that asks; 0: it says none
+	says  bool            // it says what it binds with each roster
 	since time.Time       // its first call
 	named []proto.OrcaRef // the sessions it has asked for by their id
 }
@@ -53,8 +57,9 @@ type managerBinds struct {
 // reads before them.
 const olderManagerNames = 2 * time.Minute
 
-// asked notes a call of the manager's, and answers what it binds.
-func (m *managerBinds) asked(epoch int64, raw json.RawMessage, now time.Time) boundChats {
+// asked notes a call of the manager's, and answers what it binds. One whose connection is over notes nothing: a node lets go of a
+// connection before it serves the next (node.AttachWithTransport), so another manager may be asking by now.
+func (m *managerBinds) asked(ctx context.Context, epoch int64, method string, raw json.RawMessage, now time.Time) boundChats {
 	var req struct {
 		proto.OrcaBotRosterRequest
 		SessionID proto.OrcaRef `json:"session_id"`
@@ -63,8 +68,11 @@ func (m *managerBinds) asked(epoch int64, raw json.RawMessage, now time.Time) bo
 	_ = json.Unmarshal(raw, &req) // a call that cannot be read names nothing
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if epoch > m.epoch || req.Bound != nil { // an older one after it is another manager
-		m.epoch, m.since, m.named = epoch, time.Time{}, nil
+	if ctx.Err() != nil {
+		return boundChats{}
+	}
+	if says := req.Bound != nil; says || epoch != m.epoch || m.says && method == "agentbot.roster" {
+		m.epoch, m.says, m.since, m.named = epoch, says, time.Time{}, nil
 	}
 	if req.Bound != nil {
 		return boundChats{chats: req.Bound, said: true}
@@ -102,6 +110,7 @@ func (n *NodeBots) withoutBlocked(method string, raw json.RawMessage, answer any
 	case *proto.OrcaBotRoster:
 		bots := make([]proto.OrcaBot, 0, len(got.Bots))
 		for _, b := range got.Bots {
+			b.Blocked = blocked.bot(n.roster.folder(b.BotID))
 			without := agents.WithoutBlockedChats(b, n.roster.folder(b.BotID), func(session wireids.SessionID, folder string) bool { return blocked(session.String(), folder) })
 			if told, ok := bound.tell(b, without); ok {
 				bots = append(bots, told)
@@ -122,12 +131,20 @@ func (n *NodeBots) withoutBlocked(method string, raw json.RawMessage, answer any
 		}
 		got.Chats = chats
 	case *agentBotPageWithFence:
-		if method != "agentbot.describe" || !blocked(sessions[got.SessionID], got.folder) {
+		if method != "agentbot.describe" {
 			break
 		}
-		got.Messages = []agents.Message{}
 		var req agents.BotHistoryRequest
-		if _ = json.Unmarshal(raw, &req); req.Row {
+		_ = json.Unmarshal(raw, &req) // it has been answered
+		bot := cmp.Or(proto.OrcaRef(req.BotID), n.owner(got.SessionID))
+		if got.Blocked = blocked.bot(got.folder); blocked.bot(n.roster.folder(bot)) {
+			got.Blocked, got.BotID = true, bot // the bot is, with all its chats; else only this one, which works elsewhere
+		}
+		if !got.Blocked && !blocked(sessions[got.SessionID], got.folder) {
+			break
+		}
+		got.Messages, got.CanSend = []agents.Message{}, got.CanSend && !got.Blocked
+		if req.Row || got.Blocked {
 			got.SessionID = "" // else a send goes to it
 		}
 	}

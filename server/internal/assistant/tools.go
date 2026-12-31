@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -358,26 +360,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
-		if norm, err := reqbody.FoldIDAlias(args, "todo_id", "id"); err == nil {
-			args = norm
+		var outcome todobook.ReviewOutcome
+		res, err := s.toolTaskReview(ctx, self, args, &outcome)
+		if err != nil {
+			return res, err
 		}
-		res, err := s.toolTaskReview(ctx, self, args) // supervise_review.go
-		if err == nil {
-			var a struct {
-				TodoID    string `json:"todo_id"`
-				Verdict   string `json:"verdict"`
-				UserCheck bool   `json:"user_check"`
-			}
-			if json.Unmarshal(args, &a) == nil {
-				if a.Verdict == todobook.ReviewAccepted && s.quietInternalAcceptedReview(ctx, a.TodoID, a.UserCheck) {
-					message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
-					body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
-					return string(body), marshalErr
-				}
-				if a.Verdict == todobook.ReviewAccepted || a.Verdict == todobook.ReviewNeedsUser {
-					err = s.promoteSupervision(self)
-				}
-			}
+		quiet, promote := outcome.Visibility(ctx, s.quietInternalAcceptedReview)
+		if quiet {
+			message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
+			body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
+			return string(body), marshalErr
+		}
+		if promote {
+			err = s.promoteSupervision(self)
 		}
 		return res, err
 	case "todo_workspace":
@@ -422,8 +417,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
+		// KB writes use the separate, more generous infoTagKBWriteBudget (#38389).
 		ctx = kbtools.WithWriteInspect(ctx, func(text string) ([]string, error) {
-			cats, known, tagErr := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
+			cats, known, tagErr := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagKBWriteBudget(ctx), !s.noInfoTag)
 			info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
 			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text), tagErr)
 		})
@@ -1229,7 +1225,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", errors.New("invalid agent_start arguments; no agent was started")
 		}
-		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes)
+		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes.Raw())
 		if err != nil {
 			return "", err
 		}
@@ -1762,7 +1758,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), res.Session.SessionID, startTaint, time.Now())
 		s.nameStartedAgent(sctx, am.ID, res.Session, title)
-		s.nameAgentTabLater(agentTabNameStart(am.ID, res.Session, title, a.Prompt))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, res.Session, title, a.Prompt))
 		s.models().RecordStartSuccess(ctx, am.ID, models.RanLauncher(launcher, res.Instead, res.Session))
 		resolved.Todo, resolved.Workdir = task.ID, finalCwd
 		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
@@ -1952,7 +1948,7 @@ func (e *completedNodeWriteError) Unwrap() error             { return e.error }
 func (*completedNodeWriteError) SessionWriteCompleted() bool { return true }
 
 func tracksNodeWrite(method string) bool {
-	return assistantwire.TracksSessionWrite(method) || a2aDeliveryMethod(method)
+	return assistantwire.TracksSessionWrite(method) || a2ahop.DeliveryMethod(method)
 }
 
 func beforeNodeWrite(method string, err error) error {
@@ -1989,7 +1985,7 @@ func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement,
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(m.ID), sess.SessionID, autonomy.ContentTaintFromContext(ctx), time.Now())
 		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
-		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
 		return fmt.Sprintf("Started on %s in %s: session %s (the start took longer than the wait; the session was "+
 			"confirmed %s), a task of this conversation (its card is in the conversation; %s).%s",
@@ -2012,7 +2008,7 @@ func (s *Service) pendingAgentStart(ctx context.Context, task Todo, m Device, cw
 	current, ok := s.todoNow(task.ID)
 	closed := ok && current.DoneAt != nil
 	if !closed {
-		s.signal(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: startUnknownDetail})
+		s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: relay.StartUnknownDetail})
 	}
 	return startfailure.PendingAgentStart(m.Name, cwd, task.ID, note, closed)
 }
@@ -2133,10 +2129,12 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}); err != nil {
 		return "", err
 	}
-	if a.DecisionScope == "internal" && s.meetingHooks().JustMeNow(machine, sessionID) {
+	private := s.meetingHooks().JustMeNow(machine, sessionID)
+	if a.DecisionScope == "internal" && private {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
-	if a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID) {
+	ownerTurn := a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID)
+	if ownerTurn {
 		a = askvalidation.ForOwner(a)
 	}
 	args, expires, err := askvalidation.StoredInput(args, a, deadline, now, askUserWait)
@@ -2154,6 +2152,11 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	sessionRow, hasSessionRow := s.session(ctx, machine, sessionID)
 	if hasSessionRow {
 		ix.Cwd = sessionRow.Cwd
+		if sessionRow.Assistant && !private && !ownerTurn && sessionID != s.settings(ctx).Main && cardpolicy.OwnersOwnCard(ix, "") {
+			if turn := s.permissionTurnInput(ctx, ix); turn.err == nil && !turn.owner {
+				ix.Delegate = cardpolicy.WithOwnerReason(ix.Delegate, i18n.T(s.lang(ctx), "assistant-supervisors.owner_decision"))
+			}
+		}
 	}
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	if decisionbrief.AskUserRequired(a.DecisionScope, a.OwnerAction) {
@@ -2178,7 +2181,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	asked := prompts.QuestionAskedLater{ID: ix.ID, Internal: cardpolicy.InternalQuestion(ix), Until: ix.ExpiresAt.In(s.location(ctx)).Format("01-02 15:04")}
 	asked.ScopeOmitted = asked.Internal && a.ScopeOmitted // the caller is told how it was read, and can say otherwise
-	if a.Wait != nil && !*a.Wait {
+	if a.Wait == proto.BoolFalse {
 		text, err := s.askLaterStart(ctx, ix)
 		if err == nil && asked.ScopeOmitted {
 			text = prompts.RenderQuestionAskedLater(asked)

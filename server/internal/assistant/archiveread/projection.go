@@ -24,6 +24,7 @@ func RowOf(machine, sid string, records map[string]Record) (proto.Session, bool)
 // read-only closed overlay settled onto it.
 func Row(rec Record) proto.Session {
 	s := rec.Session.Expand()
+	s.SetBot(keptBot(s)) // an earlier version kept more of it
 	s.Archived = rec.Archived
 	s.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
 	if rec.Archived {
@@ -129,7 +130,7 @@ func PlanRestores(machine string, list []proto.Session, records map[string]Recor
 					if next == nil {
 						next = maps.Clone(records)
 					}
-					next[key] = restored
+					next[key] = restored.Continues(machine, list[i], records)
 					continue
 				}
 			}

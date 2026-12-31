@@ -2,6 +2,13 @@
 
 Pitfalls, unusual behavior, and the trade-offs made at the time (originally in "Lessons" in `CLAUDE.md`; see the index in `docs/lessons/README.md`). Add new lessons to the relevant section, or start a section if none fits.
 
+## A pending cache write needs the last verified page (#51760)
+
+A complete page and a gapped push can arrive in one worker batch. Saving the final visible list persists a gap;
+skipping the whole batch loses the complete page. Coalesce against the last verified cursor and freeze the published
+item references before an incomplete update replaces them. A commit watermark can also advance with **no** list
+operation: save it without waking the UI. The runtime tests cover both sequences without sleeps.
+
 ## A history token must not depend on how much of the file was read
 
 A big Claude transcript is opened by its end, and the token names its branches and its latest withdrawn message. With
@@ -177,7 +184,7 @@ and the item-cache version bump separately.
 
 Behind a gateway the switch itself was the failure (#7319): Claude Code picks the fallback model's ID on its own, so a
 gateway without it answers 404 after two requests that cannot succeed. A gateway-shaped managed provider whose model
-list lacks one of Claude Code's fallback models (`refusalFallbackModels`, `node/launcherenv.go`) now launches with
+list lacks one of Claude Code's fallback models (`refusalFallbackModels`, `node/machineops/launchers/launcherenv.go`) now launches with
 `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`, and the refusal ends the turn instead: a `system/model_refusal_no_fallback`
 row and a synthetic `stop_reason: "refusal"` reply. Keep both endings tested: the no-fallback one must stay a
 safeguards refusal for the assistant's recovery whether the reply carries `isApiErrorMessage`, an error code or neither,

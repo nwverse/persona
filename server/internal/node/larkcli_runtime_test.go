@@ -17,6 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -166,7 +168,7 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	run("--version", false)
 	hookPeerPID = old
 	const id = "agy-socket-worker"
-	n.state.put(id, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: guestMeeting})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting})
 	h := n.runtimes.add(nil)
 	h.ready, h.pid, h.procID = true, os.Getppid(), osproc.Identify(os.Getppid())
 	h.hello.Runtime, h.hello.Agent, h.hello.Caps.Assistant, h.hello.Caps.GuestIsolation = agyRuntimeID, agyAgent, true, true
@@ -174,7 +176,7 @@ func TestLarkCLIReadonlySocket(t *testing.T) {
 	h.attestedPIDs = map[string]attestedWorker{id: {pid: os.Getpid(), procID: osproc.Identify(os.Getpid())}}
 	h.assistantPIDs = map[string]int{id: os.Getpid()}
 	run("--version", false)
-	n.state.put(id, sessionState{Launcher: agyAgent, RuntimeAssistant: true})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
 	n.runtimes.demoteAttestedWorker(h, id)
 	run("--version", false)
 }

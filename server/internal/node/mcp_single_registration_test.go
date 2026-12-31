@@ -13,12 +13,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func (n *Node) claudeAssistantMCPAndTools(id, cwd string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(cwd), false)
 	return flags
 }
 
@@ -118,7 +120,7 @@ func TestAgentAllowedToolsMatchRegistration(t *testing.T) {
 // still off the launcher.
 func TestSingleNamespaceKeepsOffLauncherDetection(t *testing.T) {
 	n, _, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.put(sidA, sessionState{Launcher: "work", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "work", Cwd: cwd})
 
 	if err := n.writeAgentMCPConfig(); err != nil {
 		t.Fatal(err)
@@ -241,4 +243,15 @@ func TestHerdrResumeCommandUsesSingleMCPRegistration(t *testing.T) {
 			t.Errorf("resume command must not carry legacy namespace rules:\n%s", cmd)
 		}
 	}
+}
+
+func writeFakeMCPBin(t *testing.T, dir, name, helpOut string) string {
+	t.Helper()
+	return fakeexe.Write(t, filepath.Join(dir, name), "#!/bin/sh\necho "+shellQuote(helpOut)+"\n")
+}
+
+func exampleMCP() proto.AssistantMCPServer {
+	return proto.AssistantMCPServer{Plugin: "example", ID: "example", Command: "example-agent", Env: "PERSONA_EXAMPLE_AGENT",
+		Args: []string{"mcp-server", "--control"}, Requires: []string{"mcp-server", "--control"},
+		Allow: []string{"hub_agents", "agent_sessions"}, Deny: []string{"approval_decide", "herdr_prompt"}}
 }

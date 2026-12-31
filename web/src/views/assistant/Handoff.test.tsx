@@ -1227,6 +1227,41 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
     expect(cards()[0]!.getAttribute("data-handoff-card")).toBe(`example-computer/${agent.session_id}`);
   });
 
+  it("keeps consecutive started plans and the task rows they wrote in one collapsed group", async () => {
+    const sessions = ["c1", "c2", "c3", "c4", "c5"].map((id, i) => mkSession(id, `Agent ${i + 1}`, "working"));
+    const planOf = (id: string, todos: string[]): TaskPlan => ({
+      id, conversation, state: "started", created_at: at,
+      tasks: todos.map((todo, i) => ({ title: `Task ${todo}`, prompt: `p${i}`, cwd: "/example", machine: "example-computer", todo_id: todo })),
+    });
+    const plans = [planOf("plan-a", ["c1", "c2"]), planOf("plan-b", ["c3", "c4"]), planOf("plan-c", ["c5"])];
+    // a new plans object, as the feed store writes one: plannedTaskItem caches its answer per plans object
+    Object.assign(getFeedState(), { plans: { ...getFeedState().plans, ...Object.fromEntries(plans.map((plan) => [plan.id, plan])) } });
+    served = sessions.map((s) => linked(s.session_id, `Task ${s.session_id}`, [s]));
+    await act(async () => {
+      applyCompleteSessions(sessions);
+      await refreshTodos();
+    });
+    // each plan line is followed by the task lines its dispatch wrote; those own no card of their own
+    const runItems: FeedItem[] = plans.flatMap((plan) => [
+      { id: `${plan.id}-ev`, conversation, at, kind: "plan", ref: plan.id } as FeedItem,
+      ...plan.tasks.map((task) => ({ id: `${task.todo_id}-ev`, conversation, at, kind: "task", ref: task.todo_id } as FeedItem)),
+    ]);
+    const others: string[] = [];
+    act(() => {
+      root.render(
+        <StrictMode>
+          <HandoffFeedRun items={runItems} renderOther={(it) => { others.push(it.id); return <FeedLineView item={it} simplified />; }} />
+        </StrictMode>,
+      );
+    });
+    await settle();
+    expect(host.querySelectorAll("[data-handoff-group]")).toHaveLength(1);
+    expect(summaryEl()!.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 5));
+    expect(others).toEqual([]);
+    act(() => toggleBtn()!.click());
+    expect(cards()).toHaveLength(5);
+  });
+
   it("reads off-page running sessions from store.taskRows in both HandoffCard and HandoffGroup, and falls back to todo timestamps when updated_at is absent", async () => {
     const offPageWithTime: Session = { ...agent, session_id: "task-row-1", title: "Off-page Agent 1", state: "working", status: "working", updated_at: at } as Session;
     const offPageNoTime: Session = { machine_id: "example-computer", session_id: "task-row-2", title: "Off-page Agent 2", cwd: "/example", state: "working", status: "working" } as Session;
@@ -1626,7 +1661,10 @@ describe("covered and superseded hand-offs (#21809)", () => {
       const failedCard = cards()[0]!;
       expect(failedCard.querySelector("[data-handoff-failure]")).toBeNull();
       expect(failedCard.querySelector('[data-handoff-state="covered"]')?.textContent).toContain(
-        t("assistant-tasks.handoff_covered_by", { title: "热上线 8795 并注册 ArkConn 节点。" }),
+        t("assistant-tasks.handoff_covered_retry"),
+      );
+      expect(failedCard.querySelector('[data-handoff-state="idle"]')?.textContent).toBe(
+        t("assistant-tasks.handoff_covered_status"),
       );
       act(() => failedCard.click());
       expect(getPanel()).toEqual({ kind: "task", todo: "t-retry" });
@@ -1851,6 +1889,33 @@ describe("covered and superseded hand-offs (#21809)", () => {
     act(() => host.querySelector<HTMLButtonElement>("[data-handoff-group-toggle]")!.click());
     expect(cards()[2]!.textContent).toContain(t("assistant-tasks.starting_agent"));
     expect(cards()[2]!.querySelector("[data-handoff-prerequisites]")).toBeNull();
+  });
+
+  it.each([false, true])("follows the running summary after startup (completed prerequisite: %s)", async (after) => {
+    const id = "todo_build";
+    const title = "Build the example";
+    const plan: TaskPlan = { id: "plan-build", state: "started", created_at: at, conversation, tasks: [{
+      title, prompt: "Build", machine: agent.machine_id, cwd: agent.cwd, todo_id: id,
+      ...(after ? { after: ["todo_prepare"], prerequisites: [{ todo_id: "todo_prepare", title: "Prepare", done: true }] } : {}),
+    }] };
+    getFeedState().plans[plan.id] = plan;
+    const row = (running: boolean): Todo => ({
+      id, title, origin: conversation, plan_id: plan.id, created_at: at,
+      updated_at: running ? "2026-11-10T08:00:05Z" : at,
+      phase: "working",
+      ...(after ? { prerequisites: [{ todo_id: "todo_prepare", title: "Prepare", done: true }] } : {}),
+      working: running ? { reason: "running" } : { reason: "starting", since: at },
+    });
+    const item: FeedItem = { id: "ev-build", conversation, at, kind: "plan", ref: plan.id };
+    await show(item, [row(false)], []);
+    expect(getState().todos.find((r) => r.id === id)?.working?.reason).toBe("starting");
+    expect(cards()[0]?.textContent).toContain(t("assistant-tasks.starting_agent"));
+    await show(item, [row(true)], []);
+    const updated = getState().todos.find((r) => r.id === id);
+    expect(updated?.working?.reason).toBe("running");
+    expect(updated?.agents).toBeUndefined();
+    expect(cards()[0]?.textContent).not.toContain(t("assistant-tasks.starting_agent"));
+    expect(cards()[0]?.querySelector('[data-handoff-state="working"]')).not.toBeNull();
   });
 
   it("renders waiting on prerequisites from plan data before todos load and truncates 4+ prerequisite titles with a full tooltip", async () => {
@@ -2183,7 +2248,8 @@ describe("hand-off card avatar, device and hover preview", () => {
     await show({ id: "plan-covered-ev", conversation, at, kind: "plan", ref: covered.id }, [], []);
     const [coveredCard] = cards();
     expect(coveredCard!.querySelector("[data-coding-agent-avatar]")).toBeNull();
-    expect(coveredCard!.querySelector('[data-handoff-mark] .status-mark[data-state="done"]')).not.toBeNull();
+    expect(coveredCard!.querySelector('[data-handoff-mark] .status-mark[data-state="idle"]')).not.toBeNull();
+    expect(coveredCard!.querySelector('[data-handoff-state="idle"]')?.textContent).toBe(t("assistant-tasks.handoff_skipped"));
   });
 
   it("resolves the device from the session execution machine and marks an offline device gently", async () => {
@@ -2351,7 +2417,8 @@ describe("hand-off card avatar, device and hover preview", () => {
       linked("seq-retry-todo", "Sequence task", []),
     ], []);
     const [covered] = cards();
-    expect(accessibleText(covered!)).toContain(t("assistant-tasks.handoff_covered_by", { title: "Sequence task" }));
+    expect(accessibleText(covered!)).toContain(t("assistant-tasks.handoff_covered_retry"));
+    expect(accessibleText(covered!)).toContain(t("assistant-tasks.handoff_covered_status"));
     expect(accessibleText(covered!)).not.toContain(failureLine);
   });
 

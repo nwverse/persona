@@ -57,7 +57,7 @@ func (s *Service) workouts() *workouts.Component {
 		HealthWorkoutReport:   s.healthTell().WorkoutReport,
 		HealthClaimed:         s.healthClaimed,
 		HealthWorkoutsBlocked: func(ctx context.Context) bool { return healthhost.WorkoutsBlocked(s.healthProjection(ctx, false)) },
-		HealthExtensions:      func() any { return healthhost.NewClaimedWorkouts(s.ext) },
+		HealthExtensions:      func() any { return healthhost.NewClaimedWorkouts(s.ext, s.workouts(), s.schedule()) },
 		LockedSchedule:        func(ctx context.Context) (*schedule.Schedule, error) { return s.schedule().LockedSchedule(ctx) },
 		SaveLocked:            func(sc *schedule.Schedule, tasks []schedule.Task) error { return s.schedule().SaveLocked(sc, tasks) },
 	})
@@ -67,7 +67,11 @@ func (s *Service) workouts() *workouts.Component {
 func (s *Service) healthBridge() *healthtell.Bridge {
 	return healthtell.NewBridge(s.healthTell(), s.workouts(), func(ctx context.Context) assistantwire.HealthStateResult {
 		hello := s.hello(ctx)
-		return assistantwire.HealthStateResult{Enabled: s.healthOn(), Claimed: s.healthClaimed(ctx), Standby: hello.Assistant.Standby, Quiet: hello.QuietPush, Timezone: s.settings(ctx).Zone.Name()}
+		return assistantwire.HealthStateResult{
+			Enabled: s.healthOn(), Claimed: s.healthClaimed(ctx), Standby: hello.Assistant.Standby,
+			Quiet: hello.QuietPush, Timezone: s.settings(ctx).Zone.Name(),
+			LegacyOngoingChat: s.healthTell().LegacyOngoingChat(ctx),
+		}
 	})
 }
 

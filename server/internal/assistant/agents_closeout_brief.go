@@ -64,7 +64,7 @@ func (s *Service) closeoutStart(ctx context.Context, machine string, p assistant
 
 func (s *Service) skipSupervisedCloseoutStart(ctx context.Context, machine, sid string) bool {
 	cfg := s.settings(ctx)
-	if !cfg.Prompt.WorkerSlim(cfg.Permissions.SavedAutonomous()) {
+	if !cfg.Prompt.WorkerSlim() {
 		return false
 	}
 	canon := s.canonical(machine)
@@ -107,13 +107,6 @@ func unfinished(w *proto.WorkState, lang i18n.Lang) *proto.WorkState {
 		w.Line = closeout.Line(*w.Closeout, lang)
 	}
 	return w
-}
-
-// workShown: a stored work state the lists are told of. One with a phase, and one without that has a closeout: the
-// turn stays Unread (fleet_work.go fleetstate.WorkState goes by the phase) and its row says why nobody calls it finished. An
-// empty phase is what every client already draws as a plain line, where a new phase value would be unknown to them.
-func workShown(w *proto.WorkState) bool {
-	return w.Phase != "" || w.Closeout != nil
 }
 
 // snapshotCloseout is the tail of an agent's line in the live snapshot.

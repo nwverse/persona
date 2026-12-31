@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +40,7 @@ func TestCloseAfterExitKeepsPaneWhenTailCannotBeSaved(t *testing.T) {
 func closeAfterExitFixture(t *testing.T) (*Node, *fakeHerdr, string) {
 	t.Helper()
 	n, f, cwd := keptAgent(t)
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "w1:p1"})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, Pane: "w1:p1"})
 	return n, f, cwd
 }
 
@@ -81,7 +83,7 @@ func TestExplicitCloseAfterExitRefusesUnsafeTarget(t *testing.T) {
 			case "missing token":
 				delete(p, "tokens")
 			case "changed token":
-				p["tokens"] = map[string]any{personaTabToken: sidB}
+				p["tokens"] = map[string]any{reclaim.TabToken: sidB}
 			case "detected agent":
 				p["agent"] = "claude"
 			case "agent inventory":
@@ -214,7 +216,7 @@ func TestExplicitCloseAfterExitAlreadyGoneAndCloseFailure(t *testing.T) {
 	})
 	t.Run("cached mark supplies missing saved pane", func(t *testing.T) {
 		n, f, cwd := closeAfterExitFixture(t)
-		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd})
+		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd})
 		if _, err := request(t, n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +226,7 @@ func TestExplicitCloseAfterExitAlreadyGoneAndCloseFailure(t *testing.T) {
 	})
 	t.Run("legacy state without a terminal stays idempotent", func(t *testing.T) {
 		n, f, _ := closeAfterExitFixture(t)
-		n.state.put(sidA, sessionState{Launcher: "claude"})
+		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude"})
 		n.panes.RemoveHosts(seedGrants{n.paneGrants()}, []string{host.Herdr})
 		if _, err := request(t, n, "session.close", map[string]any{"session_id": sidA}); err != nil {
 			t.Fatal(err)
@@ -241,7 +243,7 @@ func TestExplicitCloseAfterExitUsesNamedSessionDirectly(t *testing.T) {
 			n, own, cwd := closeAfterExitFixture(t)
 			h, fs := namedHerdr(t, own)
 			n.hosts = host.NewRegistry(h)
-			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: "@build:w1:p1"})
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, Pane: "@build:w1:p1"})
 			good := snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)})
 			fs.build.reply("session.snapshot", good)
 			// Prime the named session's fallback display cache with the old owner.

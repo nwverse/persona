@@ -204,8 +204,13 @@ export interface ExportedPoint {
   version: number;
   description?: string;
   /**
+   * When true, a contribution may name its own HTTP endpoint with invoke_path and the point owner can POST to it
+   * through /api/v1/extensions/<contributor>/<invoke_path>. Default false; other points are unchanged.
+   */
+  invoke_http?: boolean;
+  /**
    * Each contribution's JSON Schema, in the configuration's subset (docs "Configuration: the form subset"); id is
-   * always there and required.
+   * always there and required. When invoke_http is true, require invoke_path as well.
    */
   schema?: unknown;
 }
@@ -455,6 +460,7 @@ export interface Contributes {
   repository_providers?: RepositoryProviderItem[];
   deployment_verifiers?: DeploymentVerifierItem[];
   text_lookup?: TextLookupItem[];
+  people_lookup?: PeopleLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
   web_shells?: WebShellItem[];
@@ -927,6 +933,30 @@ export interface TextLookupItem {
 }
 
 /**
+ * Identifies one people_lookup provider within its extension.
+ */
+export type PeopleLookupContributionID = string & { readonly __brand: "PeopleLookupContributionID" };
+/** A PeopleLookupContributionID from its raw string. */
+export function peopleLookupContributionID(raw: string): PeopleLookupContributionID {
+  return raw as PeopleLookupContributionID;
+}
+
+/**
+ * A provider that resolves exact, unambiguous person identifiers in message text into inline person pills and profile
+ * cards (people_lookup.resolve, people_lookup.card; people_lookup.schema.json). Needs the program to speak the
+ * protocol.
+ */
+export interface PeopleLookupItem {
+  id: PeopleLookupContributionID;
+  /** Short display label for this people source, shown on profile cards. */
+  name?: string;
+  /**
+   * Optional explicit source prefixes (for example github, lark) matched by persona://person/<prefix>/<id> links.
+   */
+  prefixes?: string[];
+}
+
+/**
  * Identifies one code_intelligence provider within its extension.
  */
 export type CodeIntelligenceContributionID = string & { readonly __brand: "CodeIntelligenceContributionID" };
@@ -1086,13 +1116,22 @@ export interface TerminalSessionItem {
 }
 
 /**
+ * Identifies one outbound hook contribution within its extension.
+ */
+export type OutboundContributionID = string & { readonly __brand: "OutboundContributionID" };
+/** A OutboundContributionID from its raw string. */
+export function outboundContributionID(raw: string): OutboundContributionID {
+  return raw as OutboundContributionID;
+}
+
+/**
  * A domain-neutral outbound hook (outbound.prepare, outbound.observe; outbound.schema.json). The hub asks the program
  * to prepare candidate outbound text for the surfaces this item declares and to observe delivery. The hook never
  * sends or blocks: the hub keeps the visible-write airlock and fails open when the extension is absent, times out or
  * returns invalid output. No permission scope is added; the owner installs and enables the extension as usual.
  */
 export interface OutboundItem {
-  id: string;
+  id: OutboundContributionID;
   /** Optional display name for the contribution; the extension id when absent. */
   name?: string;
   /**
@@ -1737,7 +1776,7 @@ export interface UIItem {
   fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
-  /** nav_page only. */
+  /** A nav_page, or a side_panel opened from a conversation (conversation). */
   icon?: NavIcon;
   /**
    * nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
@@ -1761,6 +1800,12 @@ export interface UIItem {
   web_bundle?: WebBundle;
   /** Full pages and side panels only: the files a button of this page (action.upload) may take from the user. */
   upload?: UIUpload;
+  /**
+   * Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which
+   * conversation is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for
+   * Agent sessions.
+   */
+  conversation?: boolean;
 }
 
 /**
@@ -1955,11 +2000,41 @@ export interface QuickActionSpec {
   requires_occurrence?: boolean;
 }
 
-export type QuickInputKind = "none" | "option" | "integer" | "text" | (string & {});
-export const QUICK_INPUT_KINDS = ["none", "option", "integer", "text"] as const;
+export type QuickInputKind = "none" | "option" | "integer" | "text";
+export const QUICK_INPUT_KINDS: readonly QuickInputKind[] = ["none", "option", "integer", "text"];
 
-export type QuickAudience = "full" | "answer" | (string & {});
-export const QUICK_AUDIENCES = ["full", "answer"] as const;
+/** A QuickInputKind this app does not know, kept as it came. */
+export interface UnknownQuickInputKind {
+  unknown: string;
+}
+
+/** A raw QuickInputKind: one this app knows, or UnknownQuickInputKind with the raw value. */
+export function parseQuickInputKind(raw: string): QuickInputKind | UnknownQuickInputKind {
+  const known = QUICK_INPUT_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownQuickInputKind = { unknown: raw };
+  return unknown;
+}
+
+export type QuickAudience = "full" | "answer";
+export const QUICK_AUDIENCES: readonly QuickAudience[] = ["full", "answer"];
+
+/** A QuickAudience this app does not know, kept as it came. */
+export interface UnknownQuickAudience {
+  unknown: string;
+}
+
+/** A raw QuickAudience: one this app knows, or UnknownQuickAudience with the raw value. */
+export function parseQuickAudience(raw: string): QuickAudience | UnknownQuickAudience {
+  const known = QUICK_AUDIENCES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownQuickAudience = { unknown: raw };
+  return unknown;
+}
 
 export type QuickSource = "watch" | "shortcut" | "notification" | (string & {});
 export const QUICK_SOURCES = ["watch", "shortcut", "notification"] as const;
@@ -2251,6 +2326,61 @@ export interface UIParams {
   item?: UIInboxItem;
   /** ui.action only, for an action with upload: the files the user picked, in the order picked. */
   files?: UIFile[];
+  /**
+   * Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+   * kind.
+   */
+  conversation?: UIConversation;
+}
+
+/**
+ * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+ */
+export type UIConversationKind = "assistant" | "agent";
+export const UICONVERSATION_KINDS: readonly UIConversationKind[] = ["assistant", "agent"];
+
+/** A UIConversationKind this app does not know, kept as it came. */
+export interface UnknownUIConversationKind {
+  unknown: string;
+}
+
+/** A raw UIConversationKind: one this app knows, or UnknownUIConversationKind with the raw value. */
+export function parseUIConversationKind(raw: string): UIConversationKind | UnknownUIConversationKind {
+  const known = UICONVERSATION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIConversationKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A conversation's id (assistant.conversations), or an Agent session's.
+ */
+export type UIConversationID = string & { readonly __brand: "UIConversationID" };
+/** A UIConversationID from its raw string. */
+export function uIConversationID(raw: string): UIConversationID {
+  return raw as UIConversationID;
+}
+
+/**
+ * The computer an Agent session is on.
+ */
+export type UIConversationMachineID = string & { readonly __brand: "UIConversationMachineID" };
+/** A UIConversationMachineID from its raw string. */
+export function uIConversationMachineID(raw: string): UIConversationMachineID {
+  return raw as UIConversationMachineID;
+}
+
+/**
+ * The conversation a side panel is shown beside (docs "Opened from a conversation"): only what names it, never its
+ * title or messages.
+ */
+export interface UIConversation {
+  kind: UIConversationKind;
+  id: UIConversationID;
+  /** agent only. */
+  machine_id?: UIConversationMachineID;
 }
 
 /**
@@ -2573,11 +2703,47 @@ export type QuickMode = "snapshot" | "prepare" | "execute" | "receipt" | (string
 export const QUICK_MODES = ["snapshot", "prepare", "execute", "receipt"] as const;
 
 /**
+ * Stable identifier for one selectable quick-action option.
+ */
+export type QuickOptionID = string & { readonly __brand: "QuickOptionID" };
+/** A QuickOptionID from its raw string. */
+export function quickOptionID(raw: string): QuickOptionID {
+  return raw as QuickOptionID;
+}
+
+/**
+ * Authenticated device identity filled by the manager for a quick action.
+ */
+export type QuickDeviceID = string & { readonly __brand: "QuickDeviceID" };
+/** A QuickDeviceID from its raw string. */
+export function quickDeviceID(raw: string): QuickDeviceID {
+  return raw as QuickDeviceID;
+}
+
+/**
+ * Stable identifier for one quick-action snapshot metric.
+ */
+export type QuickMetricID = string & { readonly __brand: "QuickMetricID" };
+/** A QuickMetricID from its raw string. */
+export function quickMetricID(raw: string): QuickMetricID {
+  return raw as QuickMetricID;
+}
+
+/**
+ * Durable receipt identifier for a quick-action operation.
+ */
+export type QuickReceiptID = string & { readonly __brand: "QuickReceiptID" };
+/** A QuickReceiptID from its raw string. */
+export function quickReceiptID(raw: string): QuickReceiptID {
+  return raw as QuickReceiptID;
+}
+
+/**
  * Exactly one value, matching the declaration's input_kind: option_id for `option`, integer for `integer`, text for
  * `text`; none sends no input.
  */
 export interface QuickInput {
-  option_id?: string;
+  option_id?: QuickOptionID;
   integer?: number;
   text?: string;
 }
@@ -2588,7 +2754,7 @@ export interface QuickInput {
  * space or manager.
  */
 export interface QuickCaller {
-  device_id: string;
+  device_id: QuickDeviceID;
   role: QuickAudience;
   source: QuickSource;
   /** Opaque current extension installation generation resolved by the manager; a reinstall changes it. */
@@ -2611,7 +2777,7 @@ export interface QuickSnapshot {
 }
 
 export interface QuickMetric {
-  id: string;
+  id: QuickMetricID;
   value: number;
   scale: number;
   goal?: number;
@@ -2619,7 +2785,7 @@ export interface QuickMetric {
 }
 
 export interface QuickOption {
-  id: string;
+  id: QuickOptionID;
   label: string;
 }
 
@@ -2639,15 +2805,30 @@ export interface QuickTicket {
  */
 export interface QuickReceipt {
   operation_id: QuickOperationID;
-  receipt_id: string;
+  receipt_id: QuickReceiptID;
   status: QuickReceiptStatus;
   duplicate: boolean;
   confirmed_at: string;
   message?: string;
 }
 
-export type QuickReceiptStatus = "received" | "committed" | "delivered" | "executed" | (string & {});
-export const QUICK_RECEIPT_STATUSES = ["received", "committed", "delivered", "executed"] as const;
+export type QuickReceiptStatus = "received" | "committed" | "delivered" | "executed";
+export const QUICK_RECEIPT_STATUSES: readonly QuickReceiptStatus[] = ["received", "committed", "delivered", "executed"];
+
+/** A QuickReceiptStatus this app does not know, kept as it came. */
+export interface UnknownQuickReceiptStatus {
+  unknown: string;
+}
+
+/** A raw QuickReceiptStatus: one this app knows, or UnknownQuickReceiptStatus with the raw value. */
+export function parseQuickReceiptStatus(raw: string): QuickReceiptStatus | UnknownQuickReceiptStatus {
+  const known = QUICK_RECEIPT_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownQuickReceiptStatus = { unknown: raw };
+  return unknown;
+}
 
 /**
  * Exactly the field for the requested mode: snapshot for snapshot, ticket for prepare, receipt for execute/receipt.
@@ -4798,8 +4979,9 @@ export interface Action {
   reply?: string;
   /**
    * Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-   * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https
-   * URL or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+   * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a side
+   * panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated persona
+   * session, task, terminal, ext-terminal, kb or file target, opened inside the app.
    */
   open?: string;
   /** Assistant only: return one page within the card. */

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
 func (n *Node) taskInstructionFile(text string) (string, error) {
@@ -18,7 +19,7 @@ func (n *Node) taskInstructionFile(text string) (string, error) {
 // keep the same rules in their first message; unknown support must never silently drop them.
 func (n *Node) taskClaudeChannel(ctx context.Context, launcher string) bool {
 	const marker = "persona-task-instruction-file"
-	probe, err := n.launcherProbe(ctx, launcher, "--append-system-prompt-file", marker)
+	probe, err := n.launcherConfig().Probe(ctx, launcher, "--append-system-prompt-file", marker)
 	if err != nil {
 		return nativeClaudeFile(launcher, probe.File)
 	}
@@ -54,9 +55,9 @@ func codexTaskArgs(argv []string, instructions string) []string {
 	return codexstart.InsertBeforeDashDash(argv, []string{"-c", codexTaskConfig(instructions)})
 }
 
-func codexKeptTaskInstructions(st sessionState) string {
-	if st.TaskInstructionChannel == "codex" {
-		return st.TaskInstructions
+func codexKeptTaskInstructions(st record.View) string {
+	if st.TaskInstructionChannel() == "codex" {
+		return st.TaskInstructions()
 	}
 	return ""
 }

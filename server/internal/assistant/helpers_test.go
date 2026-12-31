@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -108,7 +109,7 @@ func (b *inboxBook) inboxAgentPrompt(it *record.InboxItem, owner string, kbc *pr
 // larkDefault is lark.account: the Feishu account lark_messages reads unless the prompt names another.
 // loc: the user's time zone, which the chain's times are read in.
 func (b *inboxBook) inboxAgentPromptFor(it *record.InboxItem, owner string, kbc *prompts.KBContext, linked *prompts.InboxTask, larkDefault int, loc *time.Location) string {
-	a := b.inboxAgentFor(it, owner, linked, larkDefault, loc)
+	a := b.sorter.AgentFor(it, owner, linked, larkDefault, loc, answerLanguage(string(b.UserLang())))
 	a.KB = kbc
 	return prompts.RenderInboxAgent(a)
 }
@@ -121,6 +122,9 @@ func (s *Service) waitWorkEvents() { s.work.eventWrites.Wait() }
 // withKnowledge gives s, a Service a test built as a literal, the knowledge component and the Inbox's book New gives
 // every Service, with no knowledge base: a literal's knowledge field is nil.
 func withKnowledge(s *Service) *Service {
+	if s.relays == nil {
+		s.relays = relay.New(relayHosts(s), &s.sendFanout.Woken, nil, nil)
+	}
 	s.inbox.assemble(inboxHost{s})
 	s.knowledge = newKnowledge(s, nil)
 	return s

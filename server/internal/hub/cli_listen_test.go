@@ -81,7 +81,7 @@ func TestCLIDialsTheListenAddress(t *testing.T) {
 	if !e.hubAnswers(ctx, c) {
 		t.Error("setup: the hub does not answer")
 	}
-	if !e.builtinOnline(ctx, c) {
+	if !e.setupManager().BuiltinOnline(ctx, setupManagerConfig(c)) {
 		t.Error("setup: the built-in manager is not online")
 	}
 	port, _ := doctorPort(c.Listen)

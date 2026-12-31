@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
@@ -29,7 +31,7 @@ func forgetUntold(s *Service) {
 		b.timer.Stop()
 		b.timer, b.timerAt = nil, time.Time{}
 	}
-	b.pending, b.sent = map[string]superviseSignal{}, map[string]string{}
+	b.pending, b.sent = map[string]supervisequeue.Signal{}, map[string]string{}
 }
 
 func TestParkedIsRefusedWithoutEachRequiredField(t *testing.T) {
@@ -164,7 +166,7 @@ func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	f.judge = `{"verdict":"waiting","reason":"waits for the design team"}`
 	agentTurn(s, f, proto.StatusDone, "Blocked until the design team picks the icon set.", 0)
-	waitFor(t, "the stop's signal", func() bool { return signalled(s, f, todo.ID, sigIdle, "Agent 停下了，但没做完") })
+	waitFor(t, "the stop's signal", func() bool { return signalled(s, f, todo.ID, supervisequeue.SigIdle, "Agent 停下了，但没做完") })
 	forgetSignals(t, s)
 	pushes := len(f.pushed())
 	start := time.Now()
@@ -207,7 +209,7 @@ func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
 	// Contact follow-up is actionable after three days. Routine stopped-work signals still stay suppressed.
 	later := time.Now().Add(3 * 24 * time.Hour)
 	stale := proto.Session{SessionID: "s1", MachineID: "box", State: proto.StateWorking, Status: proto.StatusWorking, UpdatedAt: time.Now().Add(-6 * time.Hour)}
-	if sigs := watchSignals(cur, []proto.Session{stale}, later); len(sigs) != 1 || sigs[0].Kind != sigParkContactDue {
+	if sigs := watchSignals(cur, []proto.Session{stale}, later); len(sigs) != 1 || sigs[0].Kind != supervisequeue.SigParkContactDue {
 		t.Fatalf("signals while parked: %+v", sigs)
 	}
 	if o, ok := taskOrphan(cur, []orphanAgent{{machine: "box", session: "s1", reachable: true}}, later); ok {
@@ -215,7 +217,7 @@ func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
 	}
 	s.superviseWatch(ctx, later)
 	s.superviseJudged(ctx, cur, time.Now(), turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "not finished"}, nil)
-	if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(kind string) bool { return kind != sigParkContactDue }) {
+	if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(kind string) bool { return kind != supervisequeue.SigParkContactDue }) {
 		t.Fatalf("signals while parked: %v", got)
 	}
 	if b, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || !later.After(b.DueAt) || b.Overdue != nil {
@@ -224,7 +226,7 @@ func TestParkedTaskIsNotInNeedsYouAndSuppressesRoutineSignals(t *testing.T) {
 	open := cur
 	open.Supervision = v.Clone()
 	open.Supervision.State = ""
-	if sigs := watchSignals(open, []proto.Session{stale}, later); len(sigs) != 1 || sigs[0].Kind != sigStalled {
+	if sigs := watchSignals(open, []proto.Session{stale}, later); len(sigs) != 1 || sigs[0].Kind != supervisequeue.SigStalled {
 		t.Fatalf("signals of the task when it is not parked: %+v", sigs)
 	}
 	if _, ok := taskOrphan(open, []orphanAgent{{machine: "box", session: "s1", reachable: true}}, later); !ok {
@@ -249,7 +251,7 @@ func TestParkedTaskDoesNotReplayAnUntoldTurnSignal(t *testing.T) {
 		t.Run(map[bool]string{false: "unparked control", true: "parked before ledger replay"}[parked], func(t *testing.T) {
 			s, _, todo := newSupervisedService(t)
 			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-			g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "stop-before-park", Detail: "在等别人或别的事：旧决定"}
+			g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "stop-before-park", Detail: "在等别人或别的事：旧决定"}
 			markLeaderTurnSignalled(t, s, g)
 			last := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC()}
 			if parked {
@@ -277,7 +279,7 @@ func TestParkedTaskDoesNotReplayAnUntoldTurnSignal(t *testing.T) {
 					t.Fatal("the obsolete turn signal was left for every later sweep")
 				}
 			} else {
-				if !slices.Contains(got, sigIdle) || e.Signal.Told != nil {
+				if !slices.Contains(got, supervisequeue.SigIdle) || e.Signal.Told != nil {
 					t.Fatalf("the untold control did not replay: signals=%v turn=%+v", got, e.Signal)
 				}
 			}
@@ -306,7 +308,7 @@ func TestParkedDueComesOnceAtItsTimeAndAfterARestart(t *testing.T) {
 	s.supervise.mu.Unlock()
 	due := now.Add(3 * time.Hour)
 	s.superviseWatch(ctx, due)
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkedDue}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkedDue}) {
 		t.Fatalf("signals at its time: %v", got)
 	}
 	if r := todoNow(s, todo.ID).Supervision.Parking(); r == nil || !r.DueAt.IsZero() {
@@ -356,7 +358,7 @@ func TestParkedDueComesOnceAtItsTimeAndAfterARestart(t *testing.T) {
 		t.Fatalf("signals before the new time: %v", got)
 	}
 	s.superviseWatch(ctx, time.Now().Add(2*time.Hour))
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkedDue}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkedDue}) {
 		t.Fatalf("signals at the new time: %v", got)
 	}
 }
@@ -408,7 +410,7 @@ func TestUnansweredParkedDueIsResentAndCapped(t *testing.T) {
 	for _, d := range []time.Duration{2 * parkedDueResendAfter, 24 * time.Hour, 20 * 24 * time.Hour} {
 		s.superviseWatch(ctx, told.Add(d))
 	}
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigParkedDue) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigParkedDue) {
 		t.Fatalf("resent past the cap: %v", got)
 	}
 	forgetSignals(t, s) // an independent contact-age signal from the long clock advance is irrelevant to this timer
@@ -463,7 +465,7 @@ func TestParkedTaskLeavesParkedWhenItsAgentWorksAgain(t *testing.T) {
 	s.supervise.last = time.Now()
 	s.supervise.mu.Unlock()
 	s.superviseWatch(ctx, time.Now().Add(3*time.Hour))
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkedDue}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkedDue}) {
 		t.Fatalf("signals at its time: %v", got)
 	}
 	if !s.todos.parkedSession("box", "s1") {
@@ -477,7 +479,7 @@ func TestParkedTaskLeavesParkedWhenItsAgentWorksAgain(t *testing.T) {
 	if sup, _ := listedTodos(t, s)[todo.ID]["supervision"].(map[string]any); sup["state"] != "" || sup["parked"] != nil {
 		t.Fatalf("supervision = %v", sup)
 	}
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigParkedDue) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigParkedDue) {
 		t.Fatalf("its parked_due still waits: %v", got)
 	}
 	if s.todos.parkedSession("box", "s1") {
@@ -485,7 +487,7 @@ func TestParkedTaskLeavesParkedWhenItsAgentWorksAgain(t *testing.T) {
 	}
 	f.judge = `{"verdict":"not_done","reason":"half way"}`
 	agentTurn(s, f, proto.StatusDone, "Half of it is in.", 0)
-	waitFor(t, "the stop's signal", func() bool { return signalled(s, f, todo.ID, sigIdle, "Agent 停下了，但没做完") })
+	waitFor(t, "the stop's signal", func() bool { return signalled(s, f, todo.ID, supervisequeue.SigIdle, "Agent 停下了，但没做完") })
 	if sigs := watchSignals(todoNow(s, todo.ID), nil, time.Now().Add(30*24*time.Hour)); len(sigs) != 0 {
 		t.Fatalf("its old time still brings it up: %+v", sigs)
 	}
@@ -547,10 +549,10 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 	if !ok {
 		t.Fatal("missing due signal")
 	}
-	msg := relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{due})}
+	msg := relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{due})}
 	s.queueRelay("conv1", msg)
 	msg = queuedRelays(s, "conv1")[0]
-	s.parkedDueTold(ctx, []superviseSignal{due})
+	s.parkedDueTold(ctx, []supervisequeue.Signal{due})
 	if p := todoNow(s, todo.ID).Supervision.Parking(); p == nil || p.DueAt.IsZero() || !p.DueDeliveredAt.IsZero() {
 		t.Fatalf("expected queued but undelivered receipt: %+v", p)
 	}
@@ -582,14 +584,14 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 	if !ok {
 		t.Fatal("missing resend")
 	}
-	s.parkedDueTold(ctx, []superviseSignal{resend})
+	s.parkedDueTold(ctx, []supervisequeue.Signal{resend})
 	if _, stale, retry := s.recheckQueuedDigest(ctx, "conv1", msg); !stale || retry {
 		t.Fatalf("older admission remained valid: stale=%v retry=%v", stale, retry)
 	}
 	if entry, ok := s.digestEntry(ctx, resend, ""); !ok || entry.Parked.Resent != 1 {
 		t.Fatalf("resend number changed after admission: %+v, ok=%v", entry, ok)
 	}
-	msg.Signals = encodeDigestSignals([]superviseSignal{resend})
+	msg.Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{resend})
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = ""; return true }); err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +660,7 @@ func TestOwnersDecisionEndsAParkingThatWaitsForThem(t *testing.T) {
 	for _, d := range []time.Duration{time.Minute, time.Hour, 24 * time.Hour} {
 		s.superviseWatch(ctx, time.Now().Add(d))
 	}
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigParkDecided) || slices.Contains(got, sigParkedDue) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigParkDecided) || slices.Contains(got, supervisequeue.SigParkedDue) {
 		t.Fatalf("told a second time, or still due: %v", got)
 	}
 	// The count of parks in a row starts again, as after an agent's turn: the owner's answer is news.
@@ -678,7 +680,7 @@ func TestDecisionThatEndedAParkingIsToldAfterARestart(t *testing.T) {
 	ctx := context.Background()
 	parkFor(t, s, todo.ID, "Ada has to say which region goes first", "someone_else", "2h")
 	s.superviseWatch(ctx, time.Now().Add(3*time.Hour))
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkedDue}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkedDue}) {
 		t.Fatalf("signals at its time: %v", got)
 	}
 
@@ -688,7 +690,7 @@ func TestDecisionThatEndedAParkingIsToldAfterARestart(t *testing.T) {
 	if v := cur.Supervision; v.State != "" || v.Parked != nil {
 		t.Fatalf("still parked: %+v", v)
 	}
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkDecided}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("signals after the decision: %v", got)
 	}
 	if r := cur.Supervision.DecidedPark(); r == nil || !r.DecidedTold.IsZero() {
@@ -696,7 +698,7 @@ func TestDecisionThatEndedAParkingIsToldAfterARestart(t *testing.T) {
 	}
 	forgetUntold(s)
 	s.superviseWatch(ctx, time.Now())
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkDecided}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("signals after the restart: %v", got)
 	}
 	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "cancelled", "note": "Ada took it over"}); err != nil {
@@ -801,7 +803,7 @@ func TestDecisionStoredWhileTheLedgerFailsStillEndsTheParking(t *testing.T) {
 	if r := cur.Supervision.DecidedPark(); r == nil || r.Decided != stored[0].ID {
 		t.Fatalf("the park the decision ended = %+v, want decision %s", r, stored[0].ID)
 	}
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkDecided}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("signals: %v", got)
 	}
 	before := len(f.notices())
@@ -820,17 +822,17 @@ func TestDecisionReachesTheSupervisorThatParkedAgainBeforeItWasTold(t *testing.T
 	ctx := context.Background()
 	parkFor(t, s, todo.ID, "Whether this goes ahead of the billing work", "owner_priority", "3d")
 	writeDecision(t, s, todo.ID, "Do this now or after the billing work?", "After the billing work")
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkDecided}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("signals after the decision: %v", got)
 	}
 
 	parkFor(t, s, todo.ID, "The billing work lands first", "someone_else", "5d")
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkDecided}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("signals after parking again: %v", got)
 	}
 	forgetUntold(s) // a restart in between: the ledger still knows nobody was told
 	s.superviseWatch(ctx, time.Now())
-	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{sigParkDecided}) {
+	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkDecided}) {
 		t.Fatalf("signals after a restart: %v", got)
 	}
 	if cur := todoNow(s, todo.ID); cur.Supervision.StateOf(cur) != todobook.ReviewParked {
@@ -890,7 +892,7 @@ func exerciseParkRestoreTimeline(t *testing.T, s *Service, f *fakeHub, todo Todo
 	if !r.Until.Equal(original.Until) || r.Reason != original.Reason {
 		t.Fatalf("restore changed the original wait: %+v", r)
 	}
-	if due, ok := parkedDueSignal(cur, original.Until); !ok || due.Kind != sigParkedDue || due.Key != parkDueKey(original) {
+	if due, ok := parkedDueSignal(cur, original.Until); !ok || due.Kind != supervisequeue.SigParkedDue || due.Key != parkDueKey(original) {
 		t.Fatalf("original 22:40 reminder missing: %+v", due)
 	}
 }
@@ -923,12 +925,12 @@ func TestParkDiscardsUnattendedInFlight(t *testing.T) {
 	holdDigest(s)
 	f.setSessions("box", reviewWorker(proto.StatusIdle))
 	at := time.Now().UTC()
-	g := superviseSignal{Todo: todo.ID, Kind: truth.Unattended, At: at, Key: at.Format(time.RFC3339Nano), To: "conv1"}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: truth.Unattended, At: at, Key: at.Format(time.RFC3339Nano), To: "conv1"}
 	s.signal(g)
 	pending := func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		_, ok := s.supervise.pending[g.id()]
+		_, ok := s.supervise.pending[g.ID()]
 		return ok
 	}
 	if !pending() {
@@ -953,7 +955,7 @@ func TestParkAfterSettledReport(t *testing.T) {
 	row.Background = []proto.BackgroundTask{{ID: "shell", Kind: "shell", MovedFromForeground: true, StartedAt: at.Add(-time.Minute)}}
 	holdDigest(s)
 	f.setSessions("box", row)
-	if _, err := s.reportNow(t.Context(), todo, row.MachineID, row.SessionID, upReportDone, "Work delivered.", nil, 0, 0, at, true); err != nil {
+	if _, err := s.reportNow(t.Context(), todo, row.MachineID, row.SessionID, supervisequeue.UpReportDone, "Work delivered.", nil, 0, 0, at, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {

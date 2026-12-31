@@ -71,9 +71,9 @@ func (n *Node) sessionFromKnownProcessIn(pane string, liveByPID map[int]claudePr
 	return n.sessionOfPIDIn(pane, c.pid, liveByPID)
 }
 
-// sessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
+// SessionOfPID is the session the claude with pid runs, from its sessions/<pid>.json; with the file gone the pane's pid
 // is forgotten, and the next look at the pane finds it again.
-func (n *Node) sessionOfPID(pane string, pid int) string {
+func (n *Node) SessionOfPID(pane string, pid int) string {
 	return n.sessionOfPIDIn(pane, pid, nil)
 }
 
@@ -182,13 +182,11 @@ func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
 		return
 	}
 	var previous string
-	previous = n.state.recordBinding(id, pane, func(record func(time.Time)) string {
+	previous = n.state.RecordBinding(id, pane, func(record func(time.Time)) string {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		prev := n.panes.Bind(n.paneGrants(), pane, id)
-		if mark := n.agentTerms[pane]; prev != "" && prev != id && mark == prev && host.ParsePane(pane).Kind == host.Orca {
-			delete(n.agentTerms, pane)
-		}
+		n.terminals.Rebound(pane, prev, id)
 		if prev == id || n.processes.Has(id) {
 			record(time.Time{})
 		} else {
@@ -204,7 +202,7 @@ func (n *Node) bindPaneSeen(pane, id string, seen func() time.Time) {
 			}
 			h.mu.Unlock()
 		}
-		n.state.dropOrcaReceipt(previous, pane)
+		n.state.DropOrcaReceipt(previous, pane)
 	}
 }
 
@@ -216,7 +214,7 @@ func (n *Node) reissueReadonlyGrant(token, pane, session string, grace time.Dura
 		return false
 	}
 	granted := false
-	n.state.recordBinding(session, pane, func(record func(time.Time)) string {
+	n.state.RecordBinding(session, pane, func(record func(time.Time)) string {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		previous, ok := n.panes.BindGrantOnReissue(n.paneGrants(), token, pane, session, grace)
@@ -250,17 +248,17 @@ func (n *Node) observePlacement(pane, id string, seen func() time.Time, found fu
 }
 
 // forgetPane drops every binding of pane, a tab the engine just made: the node's, with a row that waited there, and the
-// pane an older session's record keeps, which the hub hands back on every connection (stateFile.panes). herdr numbers its
+// pane an older session's record keeps, which the hub hands back on every connection (record.Store.Panes). herdr numbers its
 // workspaces again after a restart: a Codex started there was listed as the older session, left as an extra row (#14682).
 func (n *Node) forgetPane(pane string) {
 	if pane == "" {
 		return
 	}
-	n.mu.Lock()                              // a binding under way writes its record first, for the look below to find (stateFile.recordBinding)
+	n.mu.Lock()                              // a binding under way writes its record first, for the look below to find (record.Store.RecordBinding)
 	n.panes.ForgetPane(n.paneGrants(), pane) // the row's record is among those below
 	n.mu.Unlock()
 	if n.state != nil {
-		n.state.forgetTab(pane)
+		n.state.ForgetTab(pane)
 	}
 }
 

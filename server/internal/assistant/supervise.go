@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -107,7 +108,7 @@ func (s *Service) bindExplicitAskTodo(ctx context.Context, machine, session, exp
 	return "", false
 }
 func parkedDueReminder(r *TaskReview, key string) (int, bool) {
-	if r == nil || key == parkKey(r)+wakeRefusalSuffix {
+	if r == nil || key == parkKey(r)+supervisequeue.WakeRefusalSuffix {
 		return 0, r != nil && r.AgentWait != nil && r.AgentWait.RefusalPending
 	}
 	return taskapp.ParkReminderReceipt(key, parkKey(r), !r.DueAt.IsZero(), r.DueResends)
@@ -227,7 +228,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 		return
 	}
 	if wasParked {
-		s.dropPendingSignals(id, sigParkedDue)
+		s.dropPendingSignals(id, supervisequeue.SigParkedDue)
 	}
 }
 
@@ -454,6 +455,10 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 			return Supervision{}, false, taskapp.TerminalEvent{}, err
 		}
 	}
+	var revision *int64
+	if pgLedger {
+		revision = records.SupervisionRevision(ctx, s.todoDB(), id)
+	}
 	s.todos.mu.Lock()
 	clearedFailedStart := false
 	if cur := s.todos.todos[id]; cur != nil {
@@ -475,18 +480,7 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 				return Supervision{}, false, taskapp.TerminalEvent{}, db.ErrTodoStateConflict
 			}
 		}
-		next := v.Clone()
-		if cur.Supervision != nil { // the progress is noteProgress's: a report that came meanwhile stays
-			next.Progress = todobook.OwnCopy(cur.Supervision.Progress)
-		}
-		if direction != nil && (!sg.DirectionIfEmpty || cur.DirectionID == "") {
-			cur.DirectionID, cur.DirectionStored = *direction, true
-		}
-		cur.Supervision = next
-		if sg.ExternalRun != nil {
-			cur.ExternalRun = cloneExternalRun(&sg.ExternalRun.Next)
-			cur.UpdatedAt = now.UTC()
-		}
+		cur.PublishSupervision(v, sg, direction, revision, now.UTC())
 	}
 	s.todos.unlockMutated(id)
 	s.todosChanged(ctx)
@@ -569,7 +563,7 @@ func (s *Service) clearDoneProgress(ctx context.Context, id string) {
 	s.todos.mu.Lock()
 	cur := s.todos.todos[id]
 	cleared := false
-	if cur != nil && cur.Supervision != nil && cur.Supervision.Progress != nil && cur.Supervision.Progress.Kind == upReportDone {
+	if cur != nil && cur.Supervision != nil && cur.Supervision.Progress != nil && cur.Supervision.Progress.Kind == supervisequeue.UpReportDone {
 		v := cur.Supervision.Clone()
 		v.Progress = nil
 		cur.Supervision = v

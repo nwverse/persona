@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -45,7 +46,7 @@ sleep 30
 			withFakeHub(t, n)
 
 			// Seed the local Claude settings profile with Fable so omitting --model would fall back to Fable.
-			profile := n.assistantConfigDir("claude", "")
+			profile := n.profiles().ConfigDir("claude", "")
 			if err := os.MkdirAll(profile, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -71,7 +72,7 @@ sleep 30
 			if i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != tc.model {
 				t.Fatalf("spawned args missing --model %q: %q", tc.model, nowOf(p).Cmd.Args)
 			}
-			st, ok := n.state.get(id)
+			st, ok := recordtest.Get(n.state, id)
 			if !ok || st.Model != tc.model {
 				t.Fatalf("persisted state model = %q (ok=%v), want %q", st.Model, ok, tc.model)
 			}
@@ -144,7 +145,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 	t.Run("follow launcher default on gateway succeeds without --model", func(t *testing.T) {
 		n, _ := setupNode(t, unmapped)
 		for _, def := range []string{"", "default", "inherit"} {
-			got, err := n.resolveClaudeModelArg(context.Background(), unmapped.Name, def)
+			got, err := n.launcherConfig().ResolveClaudeModelArg(context.Background(), unmapped.Name, def)
 			if err != nil || got != "" {
 				t.Fatalf("resolveClaudeModelArg(%q) = (%q, %v), want (\"\", nil)", def, got, err)
 			}
@@ -163,7 +164,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 	t.Run("managed gateway tier default accepts matching tier and refuses other unmapped tiers", func(t *testing.T) {
 		n, _ := setupNode(t, tierDefault)
 		for _, match := range []string{"opus", "Opus", "opus[1m]"} {
-			got, err := n.resolveClaudeModelArg(context.Background(), tierDefault.Name, match)
+			got, err := n.launcherConfig().ResolveClaudeModelArg(context.Background(), tierDefault.Name, match)
 			if err != nil || got != "" {
 				t.Fatalf("resolveClaudeModelArg(%q) = (%q, %v), want (\"\", nil)", match, got, err)
 			}

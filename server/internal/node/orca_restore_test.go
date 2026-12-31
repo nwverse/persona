@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"maps"
 	"path/filepath"
 	"strings"
@@ -11,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -36,7 +36,7 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	knownProbes(t, "work")
 	n.setManaged([]proto.ManagedLauncher{{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"}})
 	n.boot.node = time.Now()
-	n.state.put(sidA, sessionState{Pane: "orca:tab1:leaf1", Launcher: "work", Cwd: cwd,
+	recordtest.Put(n.state, sidA, recordtest.Row{Pane: "orca:tab1:leaf1", Launcher: "work", Cwd: cwd,
 		StartedAt: n.boot.node.Add(-2 * time.Hour).UTC(), RanAt: n.boot.node.Add(-time.Minute).Unix()})
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main"))
 
@@ -97,7 +97,7 @@ func TestOrcaAfterARebootAPersonaAgentIsShownAsItIs(t *testing.T) {
 	if err := pick(t, n, map[string]any{"launcher": "work", "from": "work"}); err != nil {
 		t.Fatalf("moving it back to its launcher: %v", err)
 	}
-	if ps := n.pendingSwitch(sidA); ps == nil || ps.Launcher != "work" {
+	if ps := n.switching().Pending(sidA); ps == nil || ps.Launcher != "work" {
 		t.Fatalf("no switch back to its launcher waits: %+v", ps)
 	}
 	writeClaudePID(t, home, oursPID, sidA) // read only while that pid runs

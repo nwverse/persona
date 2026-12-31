@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -100,7 +101,7 @@ func (n *Node) workerReportAllowed(session string) bool {
 	if session == "" || n.isAssistantSession(session) || n.assistantOrigin(session) != "" {
 		return false
 	}
-	guest, _, _, _, _ := n.guestSessionInfo(session, "")
+	guest, _, _, _, _ := n.guests(nil).Resolve(session, "")
 	return !guest
 }
 
@@ -108,8 +109,8 @@ func (n *Node) reportTodo(session string) string {
 	if n.state == nil {
 		return ""
 	}
-	st, _ := n.state.get(session)
-	return cmp.Or(st.TodoCreationID, legacyTodoCreationID(st.CreationID))
+	st, _ := n.state.Get(session)
+	return cmp.Or(st.TodoCreationID(), record.LegacyTodoCreationID(st.CreationID()))
 }
 
 // Legacy clients can also write the outbox. A node-owned record must prove

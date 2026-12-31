@@ -1290,6 +1290,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         hiddenInAgents = try c.decodeIfPresent(Bool.self, forKey: .hiddenInAgents)
         // A bot's identity (#42034): missing, null or unreadable values read as none and never drop the session.
         bot = c.decodeLossyIfPresent(SessionBot.self, forKey: .bot)
+        // A bot's Home Chat is nobody's side session. For a second or two after the bot got a new one, the hub still files it
+        // under the one before (#50238), where a tap on the new Home Chat would open it over the old.
+        if bot?.home == true { (foldedUnder, foldedUnderMachineID, foldedAs, foldedSide) = (nil, nil, nil, nil) }
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
@@ -1370,6 +1373,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         compaction = c.decodeLossyIfPresent(CompactionRun.self, forKey: .compaction) // an odd one never drops the session
         work = c.decodeLossyIfPresent(WorkState.self, forKey: .work) // an odd one never drops the session
         hubGroup = try c.decodeIfPresent(String.self, forKey: .hubGroup)
+        if isWithheld { withhold() }
     }
 
     /// A text key a newer hub added: another type reads as none, and so does an empty one.
@@ -1379,19 +1383,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// What Orca bot an Agent session belongs to (`Session.bot`, #42034): Orca's bot id, its name, and whether this
-/// session is the bot's open Home Chat (`home`). Absent on every other session and from older hubs.
+/// session is the bot's open Home Chat (`home`). Absent on every other session and from older hubs. `untitled` (#50238):
+/// nobody has named this chat, and its `title` is only the word Orca shows for one ("Home", "Grok Chat"). The hub alone
+/// tells: a chat its owner called "Home" is not untitled. `blocked` (#50237): its folder is blocked on its computer, and only
+/// Orca reads and answers it (`BotBlocked`); absent says nothing.
 /// A reference, so `Session` stays lean on Debug stacks (`MainPagesStackTests`).
 nonisolated final class SessionBot: Codable, Hashable, Sendable {
     let id: String
     let name: String
     let home: Bool
+    let untitled: Bool
+    let blocked: Bool
 
-    enum CodingKeys: String, CodingKey { case id, name, home }
+    enum CodingKeys: String, CodingKey { case id, name, home, untitled, blocked }
 
-    init(id: String = "", name: String = "", home: Bool = false) {
+    init(id: String = "", name: String = "", home: Bool = false, untitled: Bool = false, blocked: Bool = false) {
         self.id = id
         self.name = name
         self.home = home
+        self.untitled = untitled
+        self.blocked = blocked
     }
 
     convenience init(from decoder: Decoder) throws {
@@ -1399,10 +1410,11 @@ nonisolated final class SessionBot: Codable, Hashable, Sendable {
         let id = (try c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = (try c.decodeIfPresent(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let home = try c.decodeIfPresent(Bool.self, forKey: .home) ?? false
-        guard !id.isEmpty || !name.isEmpty || home else {
+        let blocked = c.decodeLossyIfPresent(Bool.self, forKey: .blocked) ?? false
+        guard !id.isEmpty || !name.isEmpty || home || blocked else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "empty session bot"))
         }
-        self.init(id: id, name: name, home: home)
+        self.init(id: id, name: name, home: home, untitled: c.decodeLossyIfPresent(Bool.self, forKey: .untitled) ?? false, blocked: blocked)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1410,16 +1422,21 @@ nonisolated final class SessionBot: Codable, Hashable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encode(home, forKey: .home)
+        if untitled { try c.encode(untitled, forKey: .untitled) }
+        if blocked { try c.encode(blocked, forKey: .blocked) }
     }
 
     static func == (lhs: SessionBot, rhs: SessionBot) -> Bool {
-        lhs === rhs || (lhs.id == rhs.id && lhs.name == rhs.name && lhs.home == rhs.home)
+        lhs === rhs || (lhs.id == rhs.id && lhs.name == rhs.name && lhs.home == rhs.home && lhs.untitled == rhs.untitled
+            && lhs.blocked == rhs.blocked)
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
         hasher.combine(name)
         hasher.combine(home)
+        hasher.combine(untitled)
+        hasher.combine(blocked)
     }
 }
 
@@ -2037,8 +2054,13 @@ nonisolated struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
     var expiresAt: Date? = nil
     /// A workflow's run: which of the session's `workflows` it is.
     var runID: String? = nil
+    /// A service it keeps running (a dev server, a watcher; the hub's `daemon`): it holds no queued message back and
+    /// no summary row counts it. Nil from older hubs.
+    var daemon: Bool? = nil
 
     var isAgent: Bool { kind == "agent" }
+    /// Holds queued messages back and counts in a summary row's background counts (the hub's `BlockingBackground`).
+    var isBlocking: Bool { daemon != true }
     /// A multi-agent workflow (`kind: workflow`; its progress is in the session's `workflows`).
     var isWorkflow: Bool { kind == "workflow" }
     /// The hub reports one stall for the session's background commands. Delegated agents and workflows keep their clocks.
@@ -2052,7 +2074,7 @@ nonisolated struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, kind, description, command
-        case outputFile = "output_file", startedAt = "started_at", expiresAt = "expires_at", runID = "run_id"
+        case outputFile = "output_file", startedAt = "started_at", expiresAt = "expires_at", runID = "run_id", daemon
     }
 }
 
@@ -2096,13 +2118,34 @@ nonisolated extension Session {
         return x
     }
 
+    /// The background tasks an earlier full row listed, as this summary row's counts leave them (#33727, the web's
+    /// `pruneSummaryBackground`): when they say no blocking task runs any more, the blocking entries have ended and
+    /// would pin a stale background wait; services (`daemon`) stay. With no running background command left, only
+    /// the delegated agents and workflows its other counts still cover stay. Other counts keep the list as it was.
+    func summaryPrunedBackground(_ background: [BackgroundTask]?) -> [BackgroundTask]? {
+        guard listWaiting != nil, let background, !background.isEmpty else { return background }
+        let noBlockingTasks = (listBackgroundCount ?? 0) == 0 && !backgroundWorking && !backgroundWaiting
+        let kept: [BackgroundTask]
+        if listBackgroundTasksCount == 0 && noBlockingTasks {
+            kept = background.filter { !$0.isBlocking }
+        } else if listBackgroundTasksCount == 0 {
+            kept = background.filter { !$0.isBlocking || $0.isWorkflow || $0.isAgent }
+        } else if listBackgroundCount == 0 && noBlockingTasks {
+            kept = background.filter { !$0.isBlocking }
+        } else {
+            return background
+        }
+        return kept.isEmpty ? nil : kept
+    }
+
     /// Row-only fields on a `summary=1` response are authoritative, while absent detail-only fields (embedded
     /// subagents, background tasks, workflows, queued messages, loop prompt, modes) stay intact from an earlier full
-    /// row instead of being wiped when a summary list or child-list refresh lands.
+    /// row instead of being wiped when a summary list or child-list refresh lands; background tasks the summary's counts
+    /// say have ended go (`summaryPrunedBackground`).
     func preservingDetails(from old: Session?) -> Session {
         guard listWaiting != nil, let old, !old.unlisted else { return self }
         var row = self
-        row.background = old.background
+        row.background = summaryPrunedBackground(old.background)
         row.subagents = old.subagents
         row.workflows = old.workflows
         if !row.assistant, row.undelivered == nil { row.undelivered = old.undelivered }
@@ -2175,7 +2218,7 @@ extension Session {
         return name
     }
 
-    nonisolated var displayTitle: String { title.isEmpty || title == "Claude Code" ? folderName : title }
+    nonisolated var displayTitle: String { untitledBotChat ?? (title.isEmpty || title == "Claude Code" ? folderName : title) }
     /// The line a list row shows under the title: why it waits for you when its host says so, what it concluded or
     /// waits for once the hub triaged its turn (`workLine`), else the last words; Awaiting Reply's question first unless
     /// it is muted (`replyLine`).

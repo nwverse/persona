@@ -73,6 +73,12 @@ packages:
   # Only the iOS and Vision hosts render extension fields and charts (#49264, #50042).
   PersonaSettings:
     path: Packages/PersonaSettings
+  # Only the iOS and Vision apps compile the chat composer host (#49348).
+  PersonaChat:
+    path: Packages/PersonaChat
+  # First-message completion decisions for the iOS and Vision apps and the iOS integration tests (#49349).
+  PersonaAssistant:
+    path: Packages/PersonaAssistant
   # The shared Rust core: the iOS app and its tests only. No Shared/ source imports it, so watch, widgets, Vision and
   # Persona Link never link the XCFramework.
   PersonaCore:
@@ -164,6 +170,8 @@ targets:
       - package: PersonaClientInfo
       - package: PersonaAppCore
       - package: PersonaSettings
+      - package: PersonaChat
+      - package: PersonaAssistant
       # The watch app and the share extension are in watch-and-share.yml, which a development build can leave out.
       - target: PersonaWidgets
       - target: PersonaNotify
@@ -226,9 +234,9 @@ targets:
         # The commit stamp below reads the repository's .git, which the script sandbox does not let it see.
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         # Without the sandbox, Xcode also turns this off by default, and every target that imports Persona (PersonaTests)
-        # waits for the whole app to compile, link and run these scripts before compiling a single file. The two scripts
-        # below only edit the built Info.plist after linking and make nothing another target compiles against, so the
-        # dependents may start as soon as Persona's module exists (#34374).
+        # waits for the whole app to compile, link and run these scripts before compiling a single file. The scripts
+        # below only copy a runtime bundle resource or edit the built Info.plist after linking and make nothing another
+        # target compiles against, so the dependents may start as soon as Persona's module exists (#34374).
         EAGER_COMPILATION_ALLOW_SCRIPTS: YES
         # The in-app tunnel core, device builds only and only when config.json app.tunnel_core names one
         # (scripts/persona_config.py, docs/operations/network.md「Connecting to hub through an in-app tunnel」); empty otherwise.
@@ -240,6 +248,13 @@ targets:
     # has no stamp (About shows Unknown) and an unchanged one redoes nothing; one that must name its commit (the README's
     # captures, scripts/assets/make_readme_assets.py) passes the build setting PERSONA_STAMP_COMMIT=YES.
     postBuildScripts:
+      - name: Extract shared Mermaid bundle
+        basedOnDependencyAnalysis: true
+        inputFiles: ["$(SRCROOT)/../spec/render/mermaid.min.js.gz"]
+        outputFiles: ["$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/mermaid.min.js"]
+        script: |
+          set -eu
+          /usr/bin/python3 -I "$SRCROOT/../scripts/assets/extract_mermaid.py" --source "$SCRIPT_INPUT_FILE_0" --output "$SCRIPT_OUTPUT_FILE_0"
       - name: Stamp the commit
         basedOnDependencyAnalysis: false
         # Its input, so it runs after the Info.plist is written (ran before it once, and the stamp was lost).
@@ -365,6 +380,8 @@ targets:
       - package: PersonaClientInfo
       - package: PersonaAppCore
       - package: PersonaSettings
+      - package: PersonaChat
+      - package: PersonaAssistant
       - target: PersonaVisionShare
       - target: PersonaVisionNotify
       - target: PersonaVisionWidgets
@@ -395,6 +412,13 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: NO
     # Release only, as the iPhone app's.
     postBuildScripts:
+      - name: Extract shared Mermaid bundle
+        basedOnDependencyAnalysis: true
+        inputFiles: ["$(SRCROOT)/../spec/render/mermaid.min.js.gz"]
+        outputFiles: ["$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/mermaid.min.js"]
+        script: |
+          set -eu
+          /usr/bin/python3 -I "$SRCROOT/../scripts/assets/extract_mermaid.py" --source "$SCRIPT_INPUT_FILE_0" --output "$SCRIPT_OUTPUT_FILE_0"
       - name: Stamp the commit
         basedOnDependencyAnalysis: false
         inputFiles: ["$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)"]
@@ -813,6 +837,7 @@ targets:
         product: PersonaExtensionWire
       - package: PersonaClientInfo
       - package: PersonaAppCore
+      - package: PersonaAssistant
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules
       - package: PersonaIntegrations

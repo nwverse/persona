@@ -692,10 +692,13 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setUrgentRelay},
 		s.offByDefaultBoolSetting("assistant.relay_no_interrupt_owner_turn", "assistant-settings_tool.change_relay_no_interrupt_owner_turn", getSet, func(v *Settings) **bool { return &v.RelayNoInterruptOwnerTurn }),
 		{Setting: settings.ManagerEntry(settings.RelayMaxHopsKey, getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).relayHopLimit()), nil },
+			get: func(ctx context.Context) (string, error) {
+				profile := s.settings(ctx)
+				return fmt.Sprint(autonomy.EffectiveRelayMaxHops(profile.Permissions.SavedPolicy(), profile.RelayMaxHops)), nil
+			},
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 				profile := s.settings(ctx)
-				prepared, err := settings.PrepareRelayMaxHops(raw, profile.RelayMaxHops, autonomy.RelayMaxHops(profile.Permissions.SavedPolicy(), relayMaxHops), s.store() != nil,
+				prepared, err := settings.PrepareRelayMaxHops(raw, profile.RelayMaxHops, autonomy.RelayMaxHops(profile.Permissions.SavedPolicy(), autonomy.DefaultRelayMaxHops), s.store() != nil,
 					func(profile *Settings) *int { return &profile.RelayMaxHops }, s.updatePreparedSetting, s.settingsChanged)
 				return s.preparedOwnChange(ctx, prepared), err
 			}},
@@ -1030,7 +1033,7 @@ func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 			return ctx, s.prefs.profile.PrepareBatchProfile(ctx, req, s.store, withProfileDigest, s.logf, errAssistantSettingsUnread)
 		},
 		func(ctx context.Context, action, key string, value json.RawMessage) error {
-			return s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: value})
+			return s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: assistantwire.RawPayload(value)})
 		},
 		func(ctx context.Context) (map[string]bool, map[string]settings.TrustHome, error) {
 			if s.store() == nil {
@@ -1164,7 +1167,7 @@ func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a perso
 		return fail(err)
 	}
 	if found {
-		text, err := s.ownSettingActionExact(ctx, call, setting, a.Action, a.Value, execution)
+		text, err := s.ownSettingActionExact(ctx, call, setting, a.Action, a.Value.Raw(), execution)
 		if err != nil {
 			return proto.TextResult(err.Error(), true), true
 		}
@@ -1341,7 +1344,7 @@ func (s *Service) setCapabilityPinning(ctx context.Context, raw json.RawMessage)
 	if before == after {
 		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-capabilities.pinning_unchanged")}, nil
 	}
-	undo := personaSettingsInput{Action: "set", Key: settings.CapabilityPinningKey, Value: reversibleSettingJSON(restore)}
+	undo := personaSettingsInput{Action: "set", Key: settings.CapabilityPinningKey, Value: assistantwire.RawPayload(reversibleSettingJSON(restore))}
 	apply := func(ctx context.Context) (string, error) {
 		p, err := s.fleet.telemetry.CommitPinEdit(ctx, edit, s.capabilitySensitivity, func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) })
 		if errors.Is(err, tooltelemetry.ErrPinsChanged) {
@@ -1768,15 +1771,35 @@ func (s *Service) approvalPlainExplainOn(ctx context.Context) bool {
 	return settings.BoolOn(s.settings(ctx).ApprovalPlainExplain)
 }
 
-// promptSetting binds one of promptprofile's switches that autonomous keeps on; set changes only the stored value.
+// promptSetting binds one of promptprofile's independent switches; get reports its effective value, source ("default"
+// or "setting") and stored value, and set changes only its stored value regardless of permission or orchestration tier.
 func (s *Service) promptSetting(member, changeKey string, actions []string) ownSetting {
-	return s.tieredSetting("assistant."+member, changeKey, actions,
-		func(v Settings) string { return v.Prompt.Status(member, v.Permissions.SavedAutonomous()) },
-		func(v Settings) bool { return v.Prompt.Stored(member) },
-		func(v Settings) any { return v.Prompt.Image(member) }, func(v *Settings, on bool) { v.Prompt.Turn(member, on) })
+	key := "assistant." + member
+	status := func(ctx context.Context) string { return s.settings(ctx).Prompt.Status(member) }
+	return ownSetting{
+		Setting: settings.ManagerEntry(key, actions),
+		get:     func(ctx context.Context) (string, error) { return status(ctx), nil },
+		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+				if member == promptprofile.WorkerSlimKey {
+					return nil, i18n.Err("assistant-settings_tool.bad_prompt_worker_slim")
+				}
+				return nil, errors.New("value must be true or false")
+			}
+			stored := func(ctx context.Context) bool { return s.settings(ctx).Prompt.Stored(member) }
+			unchanged := key + " is unchanged"
+			if member == promptprofile.WorkerSlimKey {
+				unchanged = i18n.T(s.lang(ctx), "assistant-settings_tool.prompt_worker_slim_unchanged")
+			}
+			unchanged += " (" + status(ctx) + ")"
+			return s.setBoolSettingWith(ctx, raw, stored, unchanged, func(l i18n.Lang, before, after string) string {
+				return i18n.T(l, changeKey, i18n.Args{"before": before, "after": after})
+			}, func(v Settings) any { return v.Prompt.Image(member) }, func(v *Settings, on bool) { v.Prompt.Turn(member, on) }, key+" is stored as %v.")
+		},
+	}
 }
 
-// scheduleSetting is promptSetting for the schedule switches that autonomous turns on.
+// scheduleSetting binds the schedule switches that autonomous turns on.
 func (s *Service) scheduleSetting(member, changeKey string, actions []string) ownSetting {
 	return s.tieredSetting("assistant."+member, changeKey, actions,
 		func(v Settings) string { return v.Schedules.Status(member, v.Permissions.SavedAutonomous()) },
@@ -1792,9 +1815,6 @@ func (s *Service) tieredSetting(key, changeKey string, actions []string, statusO
 		get:     func(ctx context.Context) (string, error) { return status(ctx), nil },
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-				if key == "assistant."+promptprofile.WorkerSlimKey {
-					return nil, i18n.Err("assistant-settings_tool.bad_prompt_worker_slim")
-				}
 				return nil, errors.New("value must be true or false")
 			}
 			stored := func(ctx context.Context) bool { return storedOf(s.settings(ctx)) }
@@ -1802,11 +1822,7 @@ func (s *Service) tieredSetting(key, changeKey string, actions []string, statusO
 			if autonomous {
 				applied += " It stays in effect (true) while " + permissions.OrchestrationPolicyKey + " is autonomous, and the stored value applies once it is guided again."
 			}
-			unchanged := key + " is unchanged"
-			if key == "assistant."+promptprofile.WorkerSlimKey {
-				unchanged = i18n.T(s.lang(ctx), "assistant-settings_tool.prompt_worker_slim_unchanged")
-			}
-			unchanged += " (" + status(ctx) + ")"
+			unchanged := key + " is unchanged (" + status(ctx) + ")"
 			return s.setBoolSettingWith(ctx, raw, stored, unchanged, func(l i18n.Lang, before, after string) string {
 				card := i18n.T(l, changeKey, i18n.Args{"before": before, "after": after})
 				if autonomous {
@@ -1818,32 +1834,10 @@ func (s *Service) tieredSetting(key, changeKey string, actions []string, statusO
 	}
 }
 
-// promptDirectSetting is assistant.prompt_direct (docs/assistant/assistant.md "Prompt profiles"): its effective value is
-// on under autonomous unless false is stored, and off under guided (promptprofile.Settings.Direct); get says which. set
-// works on the stored value, where unset reads as true, so storing false under guided is a real change that applies once
-// the tier is autonomous.
+// promptDirectSetting is assistant.prompt_direct (docs/assistant/assistant.md "Prompt profiles"): independent default
+// false, effective whenever stored true under any permission or orchestration tier.
 func (s *Service) promptDirectSetting(actions []string) ownSetting {
-	stored := func(ctx context.Context) bool { return s.settings(ctx).Prompt.Stored(promptprofile.DirectKey) }
-	status := func(ctx context.Context) string {
-		v := s.settings(ctx)
-		return v.Prompt.Status(promptprofile.DirectKey, v.Permissions.SavedAutonomous())
-	}
-	return ownSetting{
-		Setting: settings.ManagerEntry("assistant."+promptprofile.DirectKey, actions),
-		get:     func(ctx context.Context) (string, error) { return status(ctx), nil },
-		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-				return nil, errors.New("value must be true or false")
-			}
-			applied := "assistant." + promptprofile.DirectKey + " is stored as %v."
-			if !s.autonomousOrchestration(ctx) {
-				applied += " It has no effect until " + permissions.OrchestrationPolicyKey + " is autonomous."
-			}
-			return s.setBoolSettingWith(ctx, raw, stored, "assistant."+promptprofile.DirectKey+" is unchanged ("+status(ctx)+")",
-				settings.BoolChangeCard("change_prompt_direct"),
-				func(v Settings) any { return v.Prompt.Image(promptprofile.DirectKey) }, func(v *Settings, on bool) { v.Prompt.Turn(promptprofile.DirectKey, on) }, applied)
-		},
-	}
+	return s.promptSetting(promptprofile.DirectKey, "assistant-settings_tool.change_prompt_direct", actions)
 }
 
 func (s *Service) setApprovalMirrorMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {

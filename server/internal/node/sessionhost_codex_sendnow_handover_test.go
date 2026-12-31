@@ -75,7 +75,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	})
 	a.codexNotified(c, "turn/started", json.RawMessage(`{"threadId":"`+codexHandoverTestThread+`","turn":{"id":"turn-1"}}`))
 	c.RememberQueue(ctx, codexHandoverTestThread)
-	_, revision, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexQueueCacheTTL, func() {})
+	_, revision, _, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexQueueCacheTTL, func() {})
 	ctx = context.WithValue(ctx, queueRevisionKey{}, revision)
 
 	// First Send now steers qa; the scripted first delete fails, so delivery is uncertain.
@@ -129,9 +129,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	if !b.restoreRunner(ctx, runnerSessionHost{dataDir: dir}, entry, stream) {
 		t.Fatal("restoreRunner failed")
 	}
-	q, err := b.assistantQueueProc(codexHandoverTestThread)
-	if err != nil {
-		t.Fatal(err)
+	q := b.localSessionProc(codexHandoverTestThread)
+	if q == nil || !q.Alive() {
+		t.Fatal("no process was taken over")
 	}
 	t.Cleanup(func() {
 		q.Stop()

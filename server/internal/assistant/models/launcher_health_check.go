@@ -499,7 +499,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 					continue
 				}
 				if len(dropped) > 0 {
-					r.Endpoints = kept
+					r.replaceEndpoints(kept)
 					if len(r.TransientMisses) > 0 {
 						r.TransientMisses = maps.Clone(r.TransientMisses)
 					}
@@ -1244,7 +1244,7 @@ func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
 		v := UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
-			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason}
+			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason, QuotaRoute: l.QuotaRoute}
 		if notLoggedIn {
 			v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
 		}

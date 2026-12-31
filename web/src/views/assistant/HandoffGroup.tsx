@@ -225,7 +225,7 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       word = TODO_STATUS_INFO.interrupted.label;
       wordTone = "font-medium text-red";
       detail = cut.reason;
-      sub = <span data-handoff-interrupted className="min-w-0 truncate text-red">{cut.reason}</span>;
+      sub = <span data-handoff-interrupted className="min-w-0 truncate text-label text-red">{cut.reason}</span>;
     } else if (closed && todoItem && !superseded) {
       // a closed task says how it closed (Accepted, Cancelled…), as its row in the task list does, whatever its Agent does now
       mark = doneMark;
@@ -248,21 +248,26 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       wordState = "starting";
     }
   } else if (covered) {
+    const titleKey = workTitleKey(title);
+    const sameCoveredTitle = Boolean(coveredTargetTitle && titleKey && workTitleKey(coveredTargetTitle) === titleKey);
     detail = handoff.skipped && !coveredTargetId && !coveredTargetTitle
       ? t("assistant-tasks.handoff_skipped")
       : coveredTargetTitle
-        ? t("assistant-tasks.handoff_covered_by", { title: coveredTargetTitle })
+        ? sameCoveredTitle
+          ? t("assistant-tasks.handoff_covered_retry")
+          : t("assistant-tasks.handoff_covered_by", { title: coveredTargetTitle })
         : t("assistant-tasks.handoff_covered");
-    sub = <span data-handoff-state="covered" className="min-w-0 truncate">{detail}</span>;
-    mark = doneMark;
-    wordState = "done";
+    sub = <span data-handoff-state="covered" className="min-w-0 truncate text-label text-ink-2">{detail}</span>;
+    mark = quietMark;
+    word = handoff.skipped ? t("assistant-tasks.handoff_skipped") : t("assistant-tasks.handoff_covered_status");
+    wordState = "idle";
   } else if (failure) {
     mark = errorMark;
     word = stateName("failed");
     wordState = "failed";
     wordTone = "font-medium text-red";
     detail = startFailureCardLine(failure, interactive);
-    sub = <span data-handoff-failure className="min-w-0 break-words text-red">{detail}</span>;
+    sub = <span data-handoff-failure className="min-w-0 break-words text-label text-red">{detail}</span>;
   } else if (todoItem && failedToStart(todoItem)) {
     mark = errorMark;
     word = stateName("failed");
@@ -278,7 +283,7 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
       finished = true;
     } else {
       detail = todo ? t("assistant-tasks.handoff_closed") : t("assistant-tasks.handoff_gone");
-      sub = <span className="min-w-0 truncate text-ink-3">{detail}</span>;
+      sub = <span className="min-w-0 truncate text-label text-ink-3">{detail}</span>;
     }
   } else if (handoff.checking) {
     // its own read is on the way: no claim yet
@@ -287,18 +292,19 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
     wordState = "waiting_prerequisites";
     detail = handoff.waitingPrerequisiteLine;
     sub = handoff.waitingPrerequisiteLine ? (
-      <span data-handoff-prerequisites title={handoff.waitingPrerequisiteTitles} className="min-w-0 truncate">
+      <span data-handoff-prerequisites title={handoff.waitingPrerequisiteTitles} className="min-w-0 truncate text-label text-ink-2">
         {handoff.waitingPrerequisiteLine}
       </span>
     ) : null;
-  } else if (handoff.startingFromQueue && !placement) {
+  // A completed prerequisite stays on the plan after the task has started working.
+  } else if (handoff.startingFromQueue && !placement && !narrowPhase) {
     word = t("assistant-tasks.starting_agent");
     wordState = "starting";
   } else if (queued || placement) {
     word = queued ? stateName("queued") : undefined;
     wordState = queued ? "queued" : undefined;
     detail = placement;
-    sub = placement ? <span className="min-w-0 break-words">{placement}</span> : null;
+    sub = placement ? <span className="min-w-0 break-words text-label text-ink-2">{placement}</span> : null;
   } else if (narrowPhase) {
     mark = <StatusMark state={narrowPhase.mark} size="sm" label={false} />;
     word = narrowPhase.word;
@@ -335,10 +341,26 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   ) : (
     <span data-handoff-mark className="flex size-7 shrink-0 items-center justify-center">{mark}</span>
   );
+  const rerouteFrom = handoff.rerouteFrom?.trim() || "";
+  const rerouteTo = handoff.rerouteTo?.trim() || "";
+  const rerouted = Boolean(!carriedOver && !covered && rerouteFrom && rerouteTo && rerouteFrom !== rerouteTo);
+  const rerouteBadge = rerouted ? t("assistant-tasks.handoff_device_rerouted", { from: rerouteFrom }) : undefined;
+  const rerouteReason = rerouted ? (handoff.rerouteReason?.trim() || undefined) : undefined;
+  const deviceTooltip = [
+    deviceName,
+    rerouteReason ?? rerouteBadge,
+    deviceOffline ? t("assistant-tasks.handoff_device_offline") : undefined,
+  ].filter(Boolean).join(" · ");
   const deviceNode = deviceName ? (
-    <span data-handoff-device data-handoff-device-offline={deviceOffline || undefined} title={deviceOffline ? `${deviceName} · ${t("assistant-tasks.handoff_device_offline")}` : deviceName} className="inline-flex min-w-0 shrink items-center gap-1">
+    <span data-handoff-device data-handoff-device-offline={deviceOffline || undefined} data-handoff-device-rerouted={rerouted || undefined} title={deviceTooltip} className="inline-flex min-w-0 shrink items-center gap-1">
       <Icon name="monitor" size={12} stroke={2} className="shrink-0 text-ink-3" />
       <span className="min-w-0 truncate">{deviceName}</span>
+      {rerouteBadge && (
+        <>
+          <span aria-hidden className="shrink-0 text-ink-3">·</span>
+          <span data-handoff-reroute className="min-w-0 truncate text-ink-3">{rerouteBadge}</span>
+        </>
+      )}
       {deviceOffline && (
         <>
           <span aria-hidden className="shrink-0 text-ink-3">·</span>
@@ -397,7 +419,9 @@ export function HandoffCard({ handoff, row, carriedOver }: { handoff: Handoff; r
   const hoverData = {
     title, agentTitle: agentTitle || undefined, roleName: carriedOver || covered ? undefined : roleChip,
     agentName: carriedOver || covered ? undefined : executionAgent, deviceName: deviceName || undefined, deviceOffline,
-    word, state: statusState, avatarStatus, session, avatar: avatarSession, machine,
+    rerouteFrom: rerouted ? rerouteFrom : undefined,
+    rerouteReason,
+    word, state: statusState, avatarStatus, session, avatar: showAvatar ? avatarSession : undefined, machine,
     cwd: session?.current_cwd || session?.cwd || linkedAgent?.cwd || handoff.plannedCwd || "",
     detail, pipeline, opensAgent: Boolean(agent && !hasRolePipeline), interactive,
   };
@@ -438,7 +462,7 @@ export function handoffAgents(agents: TodoAgent[], since?: string, fallback = tr
 }
 
 type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName" | "manager" | "agentKind" | "launcher" |
-  "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue" | "plannedMachine" | "plannedCwd"> & {
+  "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue" | "plannedMachine" | "plannedCwd" | "rerouteFrom" | "rerouteTo" | "rerouteReason"> & {
   error?: string;
   todoId?: string;
   todoWriteSeq?: number;
@@ -469,7 +493,13 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
   // carried on out of this conversation, with no Agent of its own: the card stands for the task, as its newest Agent
   const shown = own.length === 0 && successor && successor !== "here" ? handoffAgents(linked) : own;
   const { preset, presetDisplayName, manager, agentKind, launcher } = planned ?? {};
-  const placement = planned?.plannedMachine ? { plannedMachine: planned.plannedMachine, plannedCwd: planned.plannedCwd } : {};
+  const reroute = planned?.rerouteFrom && planned?.rerouteTo && planned.rerouteFrom !== planned.rerouteTo
+    ? { rerouteFrom: planned.rerouteFrom, rerouteTo: planned.rerouteTo, rerouteReason: planned.rerouteReason }
+    : {};
+  const placement = {
+    ...(planned?.plannedMachine ? { plannedMachine: planned.plannedMachine, plannedCwd: planned.plannedCwd } : {}),
+    ...reroute,
+  };
   const placedAgent = !todo || todo.agents === undefined ? planned?.placedAgent : undefined;
   const superseded = successor && (own.length > 0 || placedAgent) ? true : undefined;
   if (todo && shown.length > 0) {
@@ -1064,6 +1094,10 @@ export function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, st
     const placedAgent = placedSid && placedMid && placedMid !== "auto" && task.placement?.status !== "failed"
       ? { mid: placedMid, sid: placedSid }
       : undefined;
+    const reroute = task.reroute ?? task.placement?.reroute;
+    const rerouteFrom = reroute?.from_machine?.trim() || undefined;
+    const rerouteTo = reroute?.to_machine?.trim() || undefined;
+    const rerouteReason = reroute?.reason?.trim() || undefined;
     return taskHandoffs(todo, {
       key: `${plan.id}/${i}`, title: task.title, error: task.error, todoId: id, successor: run?.successor, until: run?.until,
       todoWriteSeq: task.todo_write_seq,
@@ -1071,6 +1105,9 @@ export function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, st
       ...legacyRefetch(state, id),
       plannedMachine: task.machine,
       plannedCwd: task.cwd,
+      rerouteFrom,
+      rerouteTo,
+      rerouteReason,
       preset: task.resolved ? task.resolved.preset : task.dispatch?.tier || task.tier,
       presetDisplayName: task.resolved?.preset_display_name,
       manager,
@@ -1235,7 +1272,9 @@ function FeedHandoffsBatch({ groupKey, items, plans, renderOther }: {
       }));
       continue;
     }
-    if (item.kind === "notice" && consumedRouteNotices.has(item.id)) continue;
+    // Only an unmatched legacy route notice splits the batch. A planned task row, an empty started plan or a
+    // repeated carried-over task owns no card but is already represented by the batch, so it must not split it.
+    if (item.kind !== "notice" || consumedRouteNotices.has(item.id)) continue;
     flush(index);
     output.push(<Fragment key={item.id}>{renderOther?.(item)}</Fragment>);
   }

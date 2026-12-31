@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -178,6 +179,38 @@ func (c *Client) tenantToken(ctx context.Context, fresh bool) (string, error) {
 // refused, answered something unusable or is over its rate): a call stops at it instead of retrying with backoff.
 type finalTokenError interface{ FinalToken() bool }
 
+// isPermanentTokenError reports permanent tenant-token credential/app-status codes (excluding refreshable
+// token codes 99991661, 99991663, 99991664). Apply only in the token-fetch error path.
+func isPermanentTokenError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.Code {
+	case 10003, 10014, 20001, 99991660, 99991665:
+		return true
+	}
+	return false
+}
+
+// retryableTokenError reports whether a token-fetch error is transient and safe to retry in Resource.
+// Monthly quota exhaustion (99991403) is handled separately so it trips the quota pause immediately.
+func retryableTokenError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || isPermanentTokenError(err) {
+		return false
+	}
+	var final finalTokenError
+	if errors.As(err, &final) && final.FinalToken() {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		c := apiErr.Code
+		return c == 0 || c == codeRateLimited || c == codeOpRateLimited || c == http.StatusTooManyRequests || (c >= http.StatusInternalServerError && c < 600)
+	}
+	return true
+}
+
 // fetchTenantToken performs HTTP outside the cache lock using the refreshing caller's context.
 func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Time, error) {
 	if c.tokens != nil {
@@ -272,6 +305,7 @@ func (e *MissingRealtimeEndpointError) ResponseKeys() []string { return e.keys }
 
 const (
 	codeRateLimited      = botcodec.CodeRateLimited      // the open platform's rate-limit body code
+	codeOpRateLimited    = 230429                        // operation-level frequency-limit body code
 	codeChatRateLimited  = botcodec.CodeChatRateLimited  // 5 messages a second into one chat or to one user; also a message updated too often
 	codeMessageBeingSent = botcodec.CodeMessageBeingSent // message is still being sent; idempotent POST with uuid may retry
 	chatLimitWindow      = time.Second                   // 230020's window: a retry waits at least this long
@@ -337,6 +371,9 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 			var final finalTokenError
 			if errors.As(err, &final) && final.FinalToken() {
 				return err // asking the token source again in a moment cannot change its answer
+			}
+			if isPermanentTokenError(err) {
+				return err // permanent app credential or status failure; retrying cannot fix it
 			}
 			// Idempotent endpoint and unsent body: keep forcedFresh on failure so a forced fetch retries, never replays the stale token.
 			lastErr = err
@@ -411,7 +448,7 @@ func (c *Client) callBodyAs(ctx context.Context, token func(context.Context, boo
 					}
 					lastErr = &APIError{Op: op, Code: env.Code, Msg: env.Msg}
 					// Per-chat rate limits (230020) and in-flight sends (230049) retry only on an idempotent POST with a uuid.
-					retry = env.Code == codeRateLimited || (env.Code == codeChatRateLimited || env.Code == codeMessageBeingSent) && method == http.MethodPost
+					retry = env.Code == codeRateLimited || env.Code == codeOpRateLimited || (env.Code == codeChatRateLimited || env.Code == codeMessageBeingSent) && method == http.MethodPost
 				case resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices:
 					// A gateway's JSON may omit code or report zero despite rejecting the request.
 					// Keep its body out of the error and never decode it as a successful receipt.
@@ -516,14 +553,70 @@ func (c *Client) Reply(ctx context.Context, messageID, msgType, content, uuid st
 	return out.MessageID, err
 }
 
+const (
+	codeInvalidEmojiType = 231001 // Feishu IM reaction error: invalid emoji_type (case-sensitive, e.g. THUMBSUP)
+	maxEmojiTypeRunes    = 128
+)
+
 // React puts an emoji under a message (emoji_type: OK, DONE, OnIt…) and returns the reaction's id.
 func (c *Client) React(ctx context.Context, messageID, emoji string) (string, error) {
+	if strings.TrimSpace(emoji) == "" {
+		return "", &APIError{Op: "react", Code: codeInvalidEmojiType, Msg: "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"}
+	}
 	var out struct {
 		ReactionID string `json:"reaction_id"`
 	}
 	err := c.call(ctx, "react", http.MethodPost, "/open-apis/im/v1/messages/"+url.PathEscape(messageID)+"/reactions",
 		map[string]any{"reaction_type": map[string]string{"emoji_type": emoji}}, &out)
-	return out.ReactionID, err
+	if err != nil {
+		return "", classifyReactionError(emoji, err)
+	}
+	return out.ReactionID, nil
+}
+
+// sanitizeEmojiType strips control/line-separator runes, trims outer whitespace, and caps length to maxEmojiTypeRunes valid UTF-8 runes.
+func sanitizeEmojiType(raw string) string {
+	var b strings.Builder
+	n, started := 0, false
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		if !started {
+			if unicode.IsSpace(r) {
+				continue
+			}
+			started = true
+		}
+		if n >= maxEmojiTypeRunes {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// classifyReactionError enriches Feishu 231001 errors with sanitized emoji and case-sensitivity guidance.
+func classifyReactionError(emoji string, err error) error {
+	var apiErr *APIError
+	if err == nil || !errors.As(err, &apiErr) || apiErr.Code != codeInvalidEmojiType {
+		return err
+	}
+	op := apiErr.Op
+	if op == "" {
+		op = "react"
+	}
+	msg := "invalid emoji_type: empty (Feishu emoji_type values are required and case-sensitive, e.g. THUMBSUP)"
+	if safe := sanitizeEmojiType(emoji); safe != "" {
+		msg = fmt.Sprintf("invalid emoji_type %q (Feishu emoji_type values are case-sensitive, e.g. THUMBSUP)", safe)
+	}
+	classified := &APIError{Op: op, Code: apiErr.Code, Msg: msg}
+	var httpErr *HTTPStatusError
+	if errors.As(err, &httpErr) {
+		return NewHTTPStatusError(op, httpErr.HTTPStatus(), classified)
+	}
+	return classified
 }
 
 // Unreact takes a reaction away.
@@ -652,8 +745,21 @@ func (c *Client) Resource(ctx context.Context, messageID, key, kind string, limi
 		if err != nil {
 			if errorCode(err) == botcodec.CodeMonthlyQuotaExceeded {
 				c.recordQuotaRefusal()
+				return nil, "", err
 			}
-			return nil, "", err
+			if !retryableTokenError(ctx, err) {
+				return nil, "", err
+			}
+			// Keep forcedFresh on failure so a forced fetch retries instead of replaying a stale cached token.
+			lastErr = err
+			if !c.waitRetry(ctx, attempt, waits, 0) {
+				if e := ctx.Err(); e != nil {
+					return nil, "", e // a cancel during the wait wins over the stored error
+				}
+				return nil, "", lastErr
+			}
+			waits++
+			continue
 		}
 		forcedFresh = false
 		b, ct, retry, after, err := c.resourceOnce(ctx, u, tok, limit)
@@ -720,7 +826,7 @@ func (c *Client) resourceOnce(ctx context.Context, u, tok string, limit int64) (
 		if env.Code == codeResourceExternalGroup || env.Code == codeResourceRestricted {
 			return nil, "", false, 0, apiErr
 		}
-		retry = env.Code != botcodec.CodeMonthlyQuotaExceeded && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || env.Code == codeRateLimited)
+		retry = env.Code != botcodec.CodeMonthlyQuotaExceeded && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 || env.Code == codeRateLimited || env.Code == codeOpRateLimited)
 		after = botcodec.RetryWait(resp.Header, resp.StatusCode, env.Code, chatLimitWindow)
 		return nil, "", retry, after, apiErr
 	}

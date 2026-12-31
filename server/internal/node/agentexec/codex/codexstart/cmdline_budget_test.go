@@ -9,7 +9,6 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
 
@@ -125,7 +124,7 @@ func TestShouldDeferPromptAndPlanPromptDelivery(t *testing.T) {
 		t.Fatalf("normalized prompt did not scrub CRLF/controls: tail=%q", norm[len(norm)-40:])
 	}
 
-	// Non-Windows platforms never defer even for very large prompts.
+	// Elsewhere a prompt that fits one Linux argument stays on argv, unaltered, however long the whole line is.
 	for _, goos := range []string{"linux", "darwin"} {
 		normOther, fpOther, defOther := codexstart.PlanPromptDelivery(goos, []string{"codex"}, rawOversized, testInertControls)
 		if defOther || fpOther != rawOversized || normOther != rawOversized {
@@ -151,6 +150,37 @@ func TestShouldDeferPromptAndPlanPromptDelivery(t *testing.T) {
 	}
 }
 
+func TestLinuxPromptDeliveryAtTheArgumentLimit(t *testing.T) {
+	argv := []string{"CODEX_HOME=/home/u/.codex", "codex", "--sandbox", "read-only"}
+	fits := codexstart.LinuxArgLimit - 1 // the terminating NUL counts too
+	oversized := strings.Repeat("a", fits+1)
+	for _, tc := range []struct {
+		name, goos string
+		argv       []string
+		prompt     string
+		deferred   bool
+	}{
+		{"empty", "linux", argv, "", false},
+		{"short, with CRLF and controls", "linux", argv, "hello 中文 🧪\r\nline 2\x1b[31m", false},
+		{"longest that fits", "linux", argv, strings.Repeat("a", fits), false},
+		{"one byte over", "linux", argv, oversized, true},
+		{"counted in bytes, not characters", "linux", argv, strings.Repeat("中", fits/3+1), true},
+		{"launcher argument already over", "linux", []string{"codex", "-c", oversized}, oversized, false},
+		{"macOS has no limit for one argument", "darwin", argv, oversized, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt, filePrompt, deferred := codexstart.PlanPromptDelivery(tc.goos, tc.argv, tc.prompt, testInertControls)
+			want := tc.prompt
+			if tc.deferred {
+				want = ""
+			}
+			if deferred != tc.deferred || filePrompt != want || prompt != tc.prompt {
+				t.Fatalf("deferred=%v with %d bytes on argv, want %v with %d", deferred, len(filePrompt), tc.deferred, len(want))
+			}
+		})
+	}
+}
+
 func TestConfigHomeForArgv(t *testing.T) {
 	home, ok := codexstart.ConfigHomeForArgv([]string{"codex", "--model", "gpt-5"}, "/home/u", "/home/u/.codex")
 	if !ok || home != "/home/u/.codex" {
@@ -169,7 +199,7 @@ func TestConfigHomeForArgv(t *testing.T) {
 	}
 }
 
-func TestRunStartFileChecksCommandLineAfterHerdrFallback(t *testing.T) {
+func TestLaunchChecksCommandLineAfterHerdrFallback(t *testing.T) {
 	t.Setenv("PERSONA_HERDR_NATIVE", "1")
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -177,42 +207,23 @@ func TestRunStartFileChecksCommandLineAfterHerdrFallback(t *testing.T) {
 	if err := os.WriteFile(fakeExe, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	l, err := launchFile(codexstart.StartFile{Argv: []string{"codex"}, Prompt: strings.Repeat("a", 12000), Dir: dir}, fakeExe)
+	if err != nil {
+		t.Fatal(err)
+	}
 	checks := 0
-	execCalled := false
-	err := codexstart.RunStartFile(codexstart.StartFile{
-		Argv:   []string{"codex"},
-		Prompt: strings.Repeat("a", 12000),
-		Dir:    dir,
-	}, true, codexstart.RunnerPorts{
-		StartProgram:          func(p string, _ bool, env []string) (string, []string, error) { return p, env, nil },
-		ShellProgram:          func() string { return "" },
-		HerdrNativeExecutable: func(string) string { return fakeExe },
-		HerdrFallbackArgv: func(_ string, _ []string) ([]string, error) {
-			// Simulate PowerShell -EncodedCommand UTF-16LE base64 expansion past 32,767.
-			return []string{"pwsh.exe", "-NoLogo", "-EncodedCommand", strings.Repeat("A", codexstart.WindowsCommandLineLimit)}, nil
-		},
-		CommandLineCheck: func(argv []string) error {
-			checks++
-			return codexstart.CheckWindowsCommandLine(argv)
-		},
-		HookConfigured:     func([]string) bool { return false },
-		IdentityDataDir:    func(home string) string { return home },
-		InnerSandboxReason: func(_, _ []string, _, _ string) *sandbox.StatusReason { return nil },
-		WrapAgent: func(_, _, _, _ string, _ []string, _ func() *sandbox.StatusReason, argv, env []string, _ func(string, ...any)) ([]string, []string, sandbox.AgentStatus) {
-			return argv, env, sandbox.AgentStatus{State: sandbox.AgentOff}
-		},
-		Exec: func(string, []string, []string) error {
-			execCalled = true
-			return nil
-		},
+	fits := func(argv []string) error { checks++; return codexstart.CheckWindowsCommandLine(argv) }
+	path, _, _, err := l.Command(codexstart.LoginShell{}, &fakeBoundary{}, fits, func(string, []string) ([]string, error) {
+		// Simulate PowerShell -EncodedCommand UTF-16LE base64 expansion past 32,767.
+		return []string{"pwsh.exe", "-NoLogo", "-EncodedCommand", strings.Repeat("A", codexstart.WindowsCommandLineLimit)}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "32767") {
-		t.Fatalf("expected 32767 command-line refusal after HerdrFallbackArgv, got: %v", err)
+		t.Fatalf("expected 32767 command-line refusal after the native form, got: %v", err)
 	}
 	if checks != 2 {
-		t.Fatalf("CommandLineCheck calls = %d, want 2 (before and after HerdrFallbackArgv)", checks)
+		t.Fatalf("command line checks = %d, want 2 (before and after the native form)", checks)
 	}
-	if execCalled {
-		t.Fatal("Exec ran despite oversized HerdrFallbackArgv command line")
+	if path != "" {
+		t.Fatalf("%s would run despite an oversized native command line", path)
 	}
 }

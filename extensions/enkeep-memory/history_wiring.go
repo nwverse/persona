@@ -50,11 +50,12 @@ const historyDiscoverInterval = 10 * time.Minute
 // historyRunSeams are test overrides for the production ports. Nil fields fall back
 // to the real Hub/store adapters. Tests in package main set histSeams on a bare app.
 type historyRunSeams struct {
-	Caller     history.ContractCaller
-	Sink       history.HistorySink
-	Population history.SlotPopulationProvider
-	Now        func() time.Time
-	Sleep      history.SleepFunc
+	Caller        history.ContractCaller
+	Sink          history.HistorySink
+	Population    history.SlotPopulationProvider
+	DailyPipeline history.DailyPipeline
+	Now           func() time.Time
+	Sleep         history.SleepFunc
 	// MemorySample overrides the current-RSS memory sampler (tests inject a low
 	// fixed value so the yield never fires under -race instrumentation). When
 	// nil the engine's guard uses the live VmRSS sampler with the throttled GC
@@ -263,39 +264,59 @@ func (s *historyStateSink) observeExternalSaveLocked(st *store.Store) {
 	s.observedSaveGen = gen
 }
 
-func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitProjection, _ history.RunMode) error {
-	st, err := s.store()
-	if err != nil {
-		return err
-	}
-	st.Lock()
-	defer st.Unlock()
-	s.setLastCommitted(nil)
-	if p == nil {
-		return nil
-	}
-	s.observeExternalSaveLocked(st)
+// historyCommitPlan is the deterministic outcome of preparing one projected
+// history unit against store state (and an optional multi-unit overlay used by
+// history-replay so dry-run and pre-journal planning never mutate st.S.Entries).
+type historyCommitPlan struct {
+	ToWrite           []*entry.Entry
+	Sizes             []int64
+	AddedIDs          []string
+	MergedIDs         []string
+	SkippedProtected  int
+	SkippedUnchanged  int
+	SkippedNoEvidence int
+}
 
-	var pendingTombstones []entry.LineageTombstone
-	if snap := st.LiveDelta().Snapshot(); snap != nil {
-		pendingTombstones = snap.ActiveTombstones
+// planHistoryUnitCommit applies all history persistence invariants (tombstone
+// suppression, deleted/rejected/pinned/user-edited protection, cross-ID
+// conflict detection across hot and cold tiers, full lazy hydration before
+// merging onto an existing hot entry, and CommitWrite/CommitUnchanged/CommitSkip
+// classification). Callers must hold st.Lock().
+func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTombstones []entry.LineageTombstone, overlay map[string]*entry.Entry) (*historyCommitPlan, error) {
+	plan := &historyCommitPlan{}
+	if p == nil {
+		return plan, nil
+	}
+
+	lookupEntry := func(id string) (*entry.Entry, bool) {
+		if overlay != nil {
+			if e, ok := overlay[id]; ok {
+				return e, false
+			}
+		}
+		if ex := st.S.Entries[id]; ex != nil {
+			return ex, true
+		}
+		return nil, false
 	}
 
 	candidates := make([]*entry.Entry, 0, len(p.Entries))
 	candFacets := make(map[entry.Facet]bool, len(p.Entries))
 	for _, e := range p.Entries {
 		if e == nil || len(e.Evidence) == 0 {
+			plan.SkippedNoEvidence++
 			continue
 		}
 		if store.IsEntrySuppressedByTombstones(e, e.ID, st.S.WrongLineages) ||
 			store.IsEntrySuppressedByTombstones(e, e.ID, pendingTombstones) {
+			plan.SkippedProtected++
 			continue
 		}
 		candidates = append(candidates, e)
 		candFacets[e.Facet] = true
 	}
 	if len(candidates) == 0 {
-		return nil
+		return plan, nil
 	}
 
 	isProtected := func(cand *entry.Entry) bool {
@@ -316,18 +337,27 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 	existingEvByIdx := make([][]entry.Evidence, len(candidates))
 	existingHot := make([]bool, len(candidates))
 	for i, e := range candidates {
-		if ex := st.S.Entries[e.ID]; ex != nil {
+		if ex, fromHot := lookupEntry(e.ID); ex != nil {
 			if isProtected(ex) {
 				blocked[i] = true
+				plan.SkippedProtected++
 				continue
 			}
-			ev, evErr := st.S.EntryEvidenceStrict(ex)
+			var (
+				ev    []entry.Evidence
+				evErr error
+			)
+			if fromHot {
+				ev, evErr = st.S.EntryEvidenceStrict(ex)
+			} else {
+				ev = ex.Evidence
+			}
 			if evErr != nil {
-				return fmt.Errorf("read lazy evidence for history entry %s: %w", e.ID, evErr)
+				return nil, fmt.Errorf("read lazy evidence for history entry %s: %w", e.ID, evErr)
 			}
 			existingByIdx[i] = ex
 			existingEvByIdx[i] = ev
-			existingHot[i] = true
+			existingHot[i] = fromHot
 		}
 	}
 	for _, hot := range st.S.Entries {
@@ -336,7 +366,7 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 		}
 		hotEv, evErr := st.S.EntryEvidenceStrict(hot)
 		if evErr != nil {
-			return fmt.Errorf("read lazy evidence for protected entry %s: %w", hot.ID, evErr)
+			return nil, fmt.Errorf("read lazy evidence for protected entry %s: %w", hot.ID, evErr)
 		}
 		for i, e := range candidates {
 			if blocked[i] || hot.ID == e.ID {
@@ -344,6 +374,7 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 			}
 			if history.MatchesHistoryConflict(e, hot, e.Evidence, hotEv) {
 				blocked[i] = true
+				plan.SkippedProtected++
 			}
 		}
 	}
@@ -354,11 +385,12 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 			}
 			coldOld, ok, cerr := st.LookupColdOnly(e.ID)
 			if cerr != nil {
-				return fmt.Errorf("lookup cold history entry %s: %w", e.ID, cerr)
+				return nil, fmt.Errorf("lookup cold history entry %s: %w", e.ID, cerr)
 			}
 			if ok && coldOld != nil {
 				if isProtected(coldOld) {
 					blocked[i] = true
+					plan.SkippedProtected++
 					continue
 				}
 				existingByIdx[i] = coldOld
@@ -377,69 +409,259 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 					}
 					if history.MatchesHistoryConflict(e, cold, e.Evidence, coldEv) {
 						blocked[i] = true
+						plan.SkippedProtected++
 					}
 				}
 			}
 			return nil
 		}); serr != nil {
-			return fmt.Errorf("scan cold history entries for protected conflicts: %w", serr)
+			return nil, fmt.Errorf("scan cold history entries for protected conflicts: %w", serr)
 		}
 	}
 
-	var (
-		commit []*entry.Entry
-		sizes  []int64
-	)
+	// P1-3: accumulate multiple candidates in p.Entries sharing the same canonical
+	// ID sequentially instead of planning each against the pre-unit snapshot and
+	// overwriting earlier candidates' evidence in overlay/finalWrites.
+	inPlanByID := make(map[string]*entry.Entry, len(candidates))
+	inPlanEvByID := make(map[string][]entry.Evidence, len(candidates))
+	inPlanPosByID := make(map[string]int, len(candidates))
+
 	for i, e := range candidates {
 		if blocked[i] {
 			continue
 		}
-		merged, mergedEv, action := history.PrepareEntryForCommit(e, existingByIdx[i], e.Evidence, existingEvByIdx[i], st.S.Tombstones)
-		if action != history.CommitWrite {
+		preBase := existingByIdx[i]
+		preEv := existingEvByIdx[i]
+		needHydrate := existingHot[i]
+		if prevInPlan, ok := inPlanByID[e.ID]; ok {
+			preBase = prevInPlan
+			preEv = inPlanEvByID[e.ID]
+			needHydrate = false
+		}
+		// R4-P1-2 & R5-P1-2: align CLI/replay commit planning with runtime
+		// Curator.Observe overlap-twin merging strictly for DailyPipeline
+		// projections (p.ViaDailyPipeline == true), leaving legacy h3- archive
+		// exact-ID semantics unchanged.
+		if p.ViaDailyPipeline && preBase == nil && entry.ToolErrorKey(e) == "" {
+			var bestTwin *entry.Entry
+			var bestSrc string // "plan", "overlay", or "hot"
+			consider := func(t *entry.Entry, src string) {
+				if t == nil {
+					return
+				}
+				if bestTwin == nil || t.ID < bestTwin.ID {
+					bestTwin = t
+					bestSrc = src
+				} else if t.ID == bestTwin.ID {
+					// Prefer newer overlay/in-plan version for the same ID.
+					if src == "plan" || (src == "overlay" && bestSrc == "hot") {
+						bestTwin = t
+						bestSrc = src
+					}
+				}
+			}
+			consider(curate.FindOverlapTwin(st.S, inPlanByID, e), "plan")
+			if len(overlay) > 0 {
+				consider(curate.FindOverlapTwin(st.S, overlay, e), "overlay")
+			}
+			consider(curate.FindOverlapTwin(st.S, st.S.Entries, e), "hot")
+			if bestTwin != nil {
+				if isProtected(bestTwin) {
+					plan.SkippedProtected++
+					continue
+				}
+				// Always bind to the newest in-plan/overlay snapshot for bestTwin.ID if present.
+				if pTwin, ok := inPlanByID[bestTwin.ID]; ok {
+					preBase = pTwin
+					preEv = inPlanEvByID[bestTwin.ID]
+					needHydrate = false
+				} else if oTwin, ok := overlay[bestTwin.ID]; ok && oTwin != nil {
+					preBase = oTwin
+					preEv = oTwin.Evidence
+					needHydrate = false
+				} else {
+					hotEv, evErr := st.S.EntryEvidenceStrict(bestTwin)
+					if evErr != nil {
+						return nil, fmt.Errorf("read lazy evidence for overlap twin %s: %w", bestTwin.ID, evErr)
+					}
+					preBase = bestTwin
+					preEv = hotEv
+					needHydrate = true
+				}
+			}
+		}
+		merged, mergedEv, action := history.PrepareEntryForCommit(e, preBase, e.Evidence, preEv, st.S.Tombstones)
+		switch action {
+		case history.CommitSkip:
+			plan.SkippedProtected++
+			continue
+		case history.CommitUnchanged:
+			plan.SkippedUnchanged++
 			continue
 		}
-		if existingHot[i] {
+		if needHydrate {
 			// Hydrate all lazy dimensions (Evidence, MemberSummary, and serve-slimmed
 			// cold fields such as ActiveDays and Impact.Action) strictly before writing
 			// so PutNewEntry's lazy-key cleanup can never drop unloaded fields.
-			fullEx, herr := st.HydrateEntryFullStrictLocked(e.ID)
+			hydrateID := preBase.ID
+			fullEx, herr := st.HydrateEntryFullStrictLocked(hydrateID)
 			if herr != nil {
-				return fmt.Errorf("hydrate existing entry %s before history merge: %w", e.ID, herr)
+				return nil, fmt.Errorf("hydrate existing entry %s before history merge: %w", hydrateID, herr)
 			}
 			fullEv, evErr := st.S.EntryEvidenceStrict(fullEx)
 			if evErr != nil {
-				return fmt.Errorf("read hydrated evidence for entry %s: %w", e.ID, evErr)
+				return nil, fmt.Errorf("read hydrated evidence for entry %s: %w", hydrateID, evErr)
 			}
+			preBase = fullEx
+			preEv = fullEv
 			merged, mergedEv, action = history.PrepareEntryForCommit(e, fullEx, e.Evidence, fullEv, st.S.Tombstones)
-			if action != history.CommitWrite {
+			switch action {
+			case history.CommitSkip:
+				plan.SkippedProtected++
+				continue
+			case history.CommitUnchanged:
+				plan.SkippedUnchanged++
 				continue
 			}
 		}
 		merged.Evidence = mergedEv
+		// P1-12: only sync Claims coordinates + Seen when pre-merge Claims were
+		// already readable against pre-merge evidence (never re-bless previously
+		// mismatched/unreadable Claims, and preserve Rejected state). Fail closed
+		// if incremental claim build/merge fails so Claims+Evidence never diverge.
+		if preBase != nil && preBase.Claims != nil && !preBase.Claims.Rejected() {
+			if ok, _ := preBase.Claims.ReadableFor(preEv); ok {
+				deltaClaims, derr := entry.LegacyClaimsWithEvidence(e, e.Evidence, entry.ClaimBirthChannel(e))
+				if derr != nil {
+					return nil, fmt.Errorf("build incremental claims for entry %s: %w", e.ID, derr)
+				}
+				if deltaClaims == nil {
+					return nil, fmt.Errorf("build incremental claims for entry %s returned nil", e.ID)
+				}
+				combined, merr := entry.MergeClaims(preBase.Claims, deltaClaims)
+				if merr != nil {
+					return nil, fmt.Errorf("merge incremental claims for entry %s: %w", e.ID, merr)
+				}
+				if combined == nil {
+					return nil, fmt.Errorf("merge incremental claims for entry %s returned nil", e.ID)
+				}
+				combined.SetSeen(mergedEv)
+				merged.Claims = combined
+			}
+		}
 		b, merr := json.Marshal(merged)
 		if merr != nil {
-			return fmt.Errorf("marshal history entry for checkpoint accounting: %w", merr)
+			return nil, fmt.Errorf("marshal history entry for checkpoint accounting: %w", merr)
 		}
-		commit = append(commit, merged)
-		sizes = append(sizes, int64(len(b)))
+		if pos, exists := inPlanPosByID[merged.ID]; exists {
+			plan.ToWrite[pos] = merged
+			plan.Sizes[pos] = int64(len(b))
+		} else {
+			inPlanPosByID[merged.ID] = len(plan.ToWrite)
+			plan.ToWrite = append(plan.ToWrite, merged)
+			plan.Sizes = append(plan.Sizes, int64(len(b)))
+			if preBase == nil {
+				plan.AddedIDs = append(plan.AddedIDs, merged.ID)
+			} else {
+				plan.MergedIDs = append(plan.MergedIDs, merged.ID)
+			}
+		}
+		inPlanByID[merged.ID] = merged
+		inPlanEvByID[merged.ID] = mergedEv
 	}
-	if len(commit) == 0 {
+	return plan, nil
+}
+
+func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitProjection, _ history.RunMode) error {
+	st, err := s.store()
+	if err != nil {
+		return err
+	}
+	st.Lock()
+	defer st.Unlock()
+	s.setLastCommitted(nil)
+	if p == nil {
+		return nil
+	}
+	s.observeExternalSaveLocked(st)
+
+	// Entries produced through the shared daily pipeline port are pre-staged
+	// BEFORE Curator.Observe mutates st.S.Entries or events.jsonl (H06), so a
+	// staging failure leaves zero half-committed state or event-log mutations.
+	if p.ViaDailyPipeline && s.a != nil && s.a.c != nil {
+		runID := "history-" + strings.TrimSpace(p.Item.Day)
+		if runID == "history-" {
+			runID = "history"
+		}
+		var stagedSizes []int64
+		written, err := s.a.c.ObserveHistoryLockedWithPreStage(p.Entries, runID, func(staged []*entry.Entry) error {
+			sizes := make([]int64, len(staged))
+			for i, e := range staged {
+				b, merr := json.Marshal(e)
+				if merr != nil {
+					return fmt.Errorf("marshal observed history entry for checkpoint accounting: %w", merr)
+				}
+				sizes[i] = int64(len(b))
+			}
+			if serr := st.StageHistoryEntries(staged); serr != nil {
+				return fmt.Errorf("stage observed history entries: %w", serr)
+			}
+			stagedSizes = sizes
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if len(written) == 0 {
+			return nil
+		}
+		if len(stagedSizes) == 0 {
+			stagedSizes = make([]int64, len(written))
+			for i, e := range written {
+				b, merr := json.Marshal(e)
+				if merr != nil {
+					return fmt.Errorf("marshal observed history entry for checkpoint accounting: %w", merr)
+				}
+				stagedSizes[i] = int64(len(b))
+			}
+		}
+		for _, sz := range stagedSizes {
+			s.pendingBytes += sz
+			if s.flushing {
+				s.lateBytes += sz
+			}
+			s.needsPublish = true
+		}
+		s.setLastCommitted(written)
+		return nil
+	}
+
+	var pendingTombstones []entry.LineageTombstone
+	if snap := st.LiveDelta().Snapshot(); snap != nil {
+		pendingTombstones = snap.ActiveTombstones
+	}
+
+	plan, err := planHistoryUnitCommit(st, p, pendingTombstones, nil)
+	if err != nil {
+		return err
+	}
+	if len(plan.ToWrite) == 0 {
 		return nil
 	}
 	// Staged durably first (history/staged-entries.jsonl): a crash before the next checkpoint save does not lose
 	// the unit's entries, and the store adds them back on open.
-	if err := st.StageHistoryEntries(commit); err != nil {
+	if err := st.StageHistoryEntries(plan.ToWrite); err != nil {
 		return fmt.Errorf("stage history entries: %w", err)
 	}
-	for i, e := range commit {
+	for i, e := range plan.ToWrite {
 		st.PutNewEntry(e)
-		s.pendingBytes += sizes[i]
+		s.pendingBytes += plan.Sizes[i]
 		if s.flushing {
-			s.lateBytes += sizes[i]
+			s.lateBytes += plan.Sizes[i]
 		}
 		s.needsPublish = true
 	}
-	s.setLastCommitted(commit)
+	s.setLastCommitted(plan.ToWrite)
 	return nil
 }
 
@@ -694,6 +916,12 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 	} else {
 		population = historySlotPopulation{st: a.c.St}
 	}
+	var dailyPipeline history.DailyPipeline
+	if seams != nil && seams.DailyPipeline != nil {
+		dailyPipeline = seams.DailyPipeline
+	} else if a.c != nil {
+		dailyPipeline = a.c.HistoryDailyPipeline()
+	}
 	if seams != nil && seams.Now != nil {
 		now = seams.Now
 	}
@@ -742,6 +970,7 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 		Sink:            sink,
 		Population:      population,
 		Model:           caller,
+		DailyPipeline:   dailyPipeline,
 		Logf: func(format string, args ...any) {
 			log.Printf("enkeep-memory history: "+format, args...)
 		},

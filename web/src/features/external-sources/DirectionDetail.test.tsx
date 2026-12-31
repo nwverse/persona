@@ -577,6 +577,40 @@ describe("Direction detail", () => {
     expect(host.querySelector('[data-testid="direction-summary-decision"]')?.textContent).not.toContain("Nothing waiting for your decision right now.");
   });
 
+  it.each([false, true])("prioritizes active items over scheduled waits (active=%s)", async (active) => {
+    const waitingAgent = (id: string) => ({
+      machine_id: "m1", session_id: id, title: id, state: "working", background_waiting: true,
+    });
+    const read = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation((path, init) => path === TREE_READ
+      ? Promise.resolve({ directions: [{
+        id: "dir_core",
+        name: "Core Platform",
+        tasks: [
+          { id: "timer", title: "Wait for timer", state: "working", agents: [waitingAgent("timer-agent")] },
+          { id: "cron", title: "Wait for cron", state: "working", agents: [waitingAgent("cron-agent")] },
+          ...(active ? [{
+            id: "live", title: "Index new documents", state: "working",
+            agents: [{ ...waitingAgent("parent"), children: [{ ...waitingAgent("child"), background_waiting: false }] }],
+          }] : []),
+        ],
+        sessions: [
+          { ...waitingAgent("archived-timer"), title: "Archived timer", source: "owner" },
+          ...(active ? [{ ...waitingAgent("archived-live"), title: "Review import", source: "owner", background_waiting: false }] : []),
+        ],
+      }] })
+      : read(path, init));
+
+    await act(async () => root.render(<DirectionDetail id="dir_core" />));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+
+    const running = host.querySelector('[data-testid="direction-summary-running"]')!;
+    expect(Boolean(running.querySelector('[data-state="working"]'))).toBe(active);
+    expect(Array.from(running.querySelectorAll("li"), (row) => row.querySelector("span")?.textContent))
+      .toEqual(active ? ["Index new documents", "Review import"] : ["Wait for timer", "Wait for cron"]);
+  });
+
   it("blocks late direction-tree responses across default-manager switches and route remounts (P1-1)", async () => {
     setRoster({
       default: "mgr_a",

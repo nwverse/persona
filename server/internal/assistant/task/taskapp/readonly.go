@@ -44,13 +44,14 @@ func CheckReadonlyReuse(id, continuesWhy string, askedMode *string, capability s
 // OwnerReadonlyApproval returns the time of an explicit execute grant made after the read-only dispatch.
 // Ordinary owner engagement is not permission to widen a task: only a live decision row marked grants_execute can
 // authorize the supervisor's writable continuation. Scoped execution decisions are usable only through the matching
-// scope and target check.
-func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time) (time.Time, bool) {
+// scope and target check; a new task that takes over a closed read-only to-do may claim the owner's scoped grant
+// when includeScoped is true.
+func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time, includeScoped bool) (time.Time, bool) {
 	if readonlyAt.IsZero() {
 		return time.Time{}, false
 	}
 	for _, row := range rows {
-		if !row.GrantsExecute || row.ExecutionMode != "" || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
+		if !row.GrantsExecute || !includeScoped && row.ExecutionMode != "" || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
 			continue
 		}
 		return row.CreatedAt, true
@@ -237,6 +238,29 @@ func CheckPlanBrief(title string, goal, continuesWhy *string, continues bool, do
 // ReadonlyContinuationMode applies only to fresh dispatch. A running sandbox never changes mode.
 func ReadonlyContinuationMode(stopped, independent, supervisorWithinCeiling, trusted bool) bool {
 	return stopped && independent && supervisorWithinCeiling && trusted
+}
+
+// AllowReadonlyContinuation reports whether a read-only task may transition to a fresh writable
+// continuation without an owner Start card: either under a clean autonomous supervisor (which may
+// replace an idle predecessor on the same machine within its capability ceiling), or via guided
+// ReadonlyContinuationMode after confirming the predecessor is stopped.
+func AllowReadonlyContinuation(
+	autonomousAllowed, independent, supervisorWithinCeiling, hasActiveAgent bool,
+	stopPresence func() (proto.Session, bool, bool, error),
+	trusted func() bool,
+) bool {
+	if autonomousAllowed && independent && supervisorWithinCeiling {
+		return true
+	}
+	_, stopped, listed, err := stopPresence()
+	return ReadonlyContinuationMode(listed && stopped && err == nil && !hasActiveAgent, independent, supervisorWithinCeiling, trusted())
+}
+
+// ReadonlyPlanAutoStartAllowed reports whether a task_plan containing a read-only to writable scope
+// change may proceed to audited automatic start: either through guided fleet autonomy (eligible) or
+// through a clean autonomous supervisor whose read-only continuations are all approved (!hardGate && fresh).
+func ReadonlyPlanAutoStartAllowed(readonlyChange, eligible, hardGate, fresh, autonomousAllowed bool) bool {
+	return !readonlyChange || eligible || (!hardGate && fresh && autonomousAllowed)
 }
 
 type auditedStartKey struct{}

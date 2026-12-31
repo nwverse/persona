@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,7 +35,7 @@ func TestMainConversationAcceptsWithAnIdleViewer(t *testing.T) {
 	if after.DoneAt == nil || after.DoneBy != db.DoneByReview || after.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("acceptance did not close the task: %+v", after)
 	}
-	if after.Supervision.CardlessToldAt != nil || slices.Contains(pendingKinds(s, todo.ID), sigCardlessWait) {
+	if after.Supervision.CardlessToldAt != nil || slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigCardlessWait) {
 		t.Fatal("acceptance left a cardless_wait signal")
 	}
 	if a := askOf(s, todo.ID); a != nil && (!a.Conclusion || a.AcceptedAt.IsZero()) {

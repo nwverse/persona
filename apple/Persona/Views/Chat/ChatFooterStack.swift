@@ -93,6 +93,7 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
     #endif
     let findCardSources: () -> Void
     let openNext: (Session) -> Void
+    let openBotChat: (SessionKey) -> Void
     let requestMode: (String) -> Void
     let openTerminal: () -> Void
     let resumeHere: (() -> Void)?
@@ -157,6 +158,7 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
             takeoverCoordinator: takeoverCoordinator,
             findCardSources: findCardSources,
             openNext: openNext,
+            openBotChat: openBotChat,
             requestMode: requestMode,
             openTerminal: openTerminal,
             resumeHere: resumeHere,
@@ -197,6 +199,7 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
             planOpen: planOpen,
             findCardSources: findCardSources,
             openNext: openNext,
+            openBotChat: openBotChat,
             requestMode: requestMode,
             openTerminal: openTerminal,
             resumeHere: resumeHere,
@@ -289,6 +292,7 @@ private struct ChatMainFooterView<SourceReason: View>: View {
     #endif
     let findCardSources: () -> Void
     let openNext: (Session) -> Void
+    let openBotChat: (SessionKey) -> Void
     let requestMode: (String) -> Void
     let openTerminal: () -> Void
     let resumeHere: (() -> Void)?
@@ -350,6 +354,7 @@ private struct ChatMainFooterView<SourceReason: View>: View {
             offeredNext: $offeredNext,
             dismissPendingRecap: dismissPendingRecap
         ))
+        .modifier(BotAnswers(key: key, shown: style == .dev && viewing == nil, cards: pendingCards, open: openBotChat))
         #else
         ChatMainFooterContentView(
             key: key,
@@ -399,6 +404,7 @@ private struct ChatMainFooterView<SourceReason: View>: View {
             offeredNext: $offeredNext,
             dismissPendingRecap: dismissPendingRecap
         ))
+        .modifier(BotAnswers(key: key, shown: style == .dev && viewing == nil, cards: pendingCards, open: openBotChat))
         #endif
     }
 }
@@ -711,6 +717,7 @@ private struct ChatFooterCardsSectionView: View {
         if let answered = model.delegated(for: key).last {
             DelegatedCard(answer: answered)
         }
+        BotFooterNotice(key: key) // it was its bot's Home Chat until the bot got a new one (#50237)
         // The last card was answered: one low-key entry to the next conversation that needs you (#4348).
         if let next = nextNeedsYouSession {
             NextNeedsYouStrip(title: next.assistant ? (next.title.isEmpty ? model.assistantShownName : next.title) : next.displayTitle(preferTab: model.prefersHerdrTabName(for: next))) {
@@ -1095,6 +1102,7 @@ extension ChatView {
             takeoverCoordinator: takeoverCoordinator,
             findCardSources: findCardSources,
             openNext: openNext,
+            openBotChat: openBotChat,
             requestMode: requestMode,
             openTerminal: openTerminal,
             resumeHere: resumeHere,
@@ -1142,6 +1150,7 @@ extension ChatView {
             planOpen: $planOpen,
             findCardSources: findCardSources,
             openNext: openNext,
+            openBotChat: openBotChat,
             requestMode: requestMode,
             openTerminal: openTerminal,
             resumeHere: resumeHere,
@@ -1232,14 +1241,16 @@ extension ChatView {
     }
 
     /// "From Side Session · <its title>": the line a side session's card carries in its parent's chat (#7944).
+    /// A bot's says which of its chats asked (#50237).
     static func sideCardSource(_ side: SessionKey, _ ix: Interaction, _ model: AppModel) -> String {
-        let title = model.session(side)?.displayTitle ?? ix.sessionTitle ?? ""
+        if let place = ix.botPlace(model.session(ix.sessionKey)) { return place }
+        let title = ix.chatTitle(model.session(side))
         return String(localized: "From Side Session · \(title)")
     }
 
     /// "From conversation “<title>”": the line a cross-conversation card carries when folded under Main.
     static func conversationCardSource(_ ix: Interaction, _ model: AppModel) -> String? {
-        let title = (model.session(ix.sessionKey)?.displayTitle ?? ix.sessionTitle ?? "")
+        let title = ix.chatTitle(model.session(ix.sessionKey))
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return nil }
         return String(localized: "From conversation “\(title)” [Message Source]")
@@ -1294,7 +1305,7 @@ extension ChatView {
         var composer = Composer(key: key, status: status, placeholder: style == .assistant ? String(localized: "Ask \(model.assistantShownName)…") : String(localized: "Message \(session?.agentLabel ?? "Claude") [Chat View c6f021]"),
                                 covered: link != nil, assistantChrome: style == .assistant && viewing == nil, itemManager: itemManager,
                                 onCleared: { switchTo($0) }, onOpenSession: { switchTo($0) }, onFocus: { focused in
-                                    composerTyping = focused
+                                    if composerFocus.typing != focused { composerFocus.typing = focused }
                                     #if os(iOS)
                                     if !focused { settleCompactFloatingIfIdle() }
                                     #endif

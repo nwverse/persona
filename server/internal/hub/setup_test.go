@@ -961,21 +961,6 @@ func TestAdminFirstSetupCodeFromTheLAN(t *testing.T) {
 	}
 }
 
-func TestFillMissing(t *testing.T) {
-	dst, _ := parseJSONObject([]byte(`{"a":1,"admin":{"access":"lan"},"machines":[{"id":"x"}],"n":null}`))
-	src, _ := parseJSONObject([]byte(`{"a":2,"admin":{"access":"any","first_setup":"code"},"machines":[],"b":3,"n":{"x":1}}`))
-	if err := fillMissing(dst, src); err != nil {
-		t.Fatal(err)
-	}
-	got, _ := dst.Indented()
-	var v map[string]any
-	_ = json.Unmarshal(got, &v)
-	admin := v["admin"].(map[string]any)
-	if v["a"] != float64(1) || v["b"] != float64(3) || admin["access"] != "lan" || admin["first_setup"] != "code" || len(v["machines"].([]any)) != 1 || v["n"] != nil {
-		t.Fatalf("%s", got)
-	}
-}
-
 // A TLS address this machine does not have (the LAN address moved): the hub starts without TLS instead of not at all.
 func TestTLSAddressGone(t *testing.T) {
 	addr := net.JoinHostPort(ip4(192, 0, 2, 77), "0") // TEST-NET-1: never this machine's

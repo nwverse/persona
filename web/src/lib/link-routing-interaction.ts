@@ -1,4 +1,6 @@
 import { decideLinkRouting, type LinkRoutingContext } from "./link-routing-engine";
+import { toast } from "../ui/atoms";
+import { t } from "../i18n";
 import { getLinkRoutingConfig, loadLinkRoutingConfig } from "./link-routing-store";
 import { getState } from "./store";
 import { canShowLinkRoutingPicker, openLinkRoutingRequest } from "./link-routing-picker-state";
@@ -42,6 +44,35 @@ export async function handleLinkRoutingClick(request: LinkRoutingClickRequest): 
         allowPrivateNetwork: decision.allowPrivateNetwork,
       }),
     );
+    return true;
+  }
+  if (decision.kind === "app" && decision.targetMachineId) {
+    request.gesturePopup?.close();
+    const target = getState().machines.find((machine) => machine.id === decision.targetMachineId);
+    if (target?.online && target.preview_url) {
+      void import("./link-routing-execution").then((m) =>
+        m.openLinkInAppOrTunnel({
+          machineId: decision.targetMachineId!,
+          sourceMachineId: context.sourceMachineId,
+          sourceSessionId: context.sessionId,
+          url: request.url,
+          allowPrivateNetwork: decision.allowPrivateNetwork,
+        }),
+      );
+      return true;
+    }
+    // Degrade with a visible hint: an older node (no preview_url_v1) or an offline target keeps the link reachable
+    // through the native open path on that machine.
+    toast(t(target?.online ? "link-routing.open_in_app_unavailable" : "link-routing.node_offline", { machine: target?.name || decision.targetMachineId }), "error");
+    if (target?.online) {
+      void import("./link-routing-execution").then((m) =>
+        m.openRemoteLink({
+          machineId: decision.targetMachineId!,
+          url: request.url,
+          allowPrivateNetwork: decision.allowPrivateNetwork,
+        }),
+      );
+    }
     return true;
   }
   if (decision.kind === "ask") {

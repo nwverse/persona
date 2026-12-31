@@ -32,7 +32,7 @@ import { whenFirstMessages } from "../../lib/first-screen-gate";
 import {
   agentCatalogScope, assistantCatalogScope, assistantLaunchers, machineLauncherList, modelList, pendingView, pillView, readAgentLauncherNames, readAssistantLaunchers, readForPanel, readModels, readMainDefault, mainDefault, readSuperviseDefault, sessionModelHost, useRevisionReread, sessionSwitches, superviseDefault, useModelLists, currentModelRow, type PillSetup,
 } from "../../lib/session-models";
-import { turnErrorFix, type TurnFix } from "../../lib/readiness";
+import { TURN_FIX_CODES, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { launchModelForSession } from "../../lib/new-agent-open";
 import { speedId, startSpeedTier } from "../../lib/session-speed";
 import { LazyComposerQuotaRing } from "./LazyComposerQuotaRing";
@@ -43,6 +43,7 @@ import { cx, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ProviderMark } from "../../ui/model-panel/ProviderMark";
 import { SpeedMark } from "../../ui/model-panel/SpeedMark";
+import { turnErrorHelp } from "../after-paint";
 import { lazyOverlay } from "../LazyOverlay";
 import { UltraMark } from "./Ultracode";
 
@@ -395,7 +396,7 @@ export const AgentModelPill = memo(function AgentModelPill({ session }: { sessio
   const workflow = ultracodeOn(session) ? {} : view.engine === "codex" && session.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
-      {opens && <LazyComposerQuotaRing machineId={mid} selection={pending ?? view} />}
+      {opens && <LazyComposerQuotaRing machineId={mid} selection={pending ?? view} session={session} />}
       <ModelPill
         current={current}
         pending={pending}
@@ -432,7 +433,9 @@ export function useAssistantTurnFix(session: Session | undefined, on: boolean): 
   const assistant = useStore((s) => s.assistant);
   const kept = useStore((s) => hubHas(s.features, ASSISTANT_MODEL_PICK_FEATURE));
   // the hub has no code for a safeguards refusal: its words say it (#38992), over a code read off the rest of them (a 429)
-  const fix = on && !session?.unlisted ? turnErrorFix(safeguardsError(session?.turn_error) ? "safeguards" : session?.turn_error_code, session?.launcher) : null;
+  const code = on && !session?.unlisted ? (safeguardsError(session?.turn_error) ? "safeguards" : session?.turn_error_code) : undefined;
+  const help = turnErrorHelp.useModule(TURN_FIX_CODES.has(code ?? ""));
+  const fix = turnErrorFix(code, session?.launcher, help);
   if (!fix || !session || fix.action !== "pick_model") return fix;
   const { machine_id: mid, session_id: sid } = session;
   fix.onPickModel = () => requestModelPicker(assistantPickerKey(mid, sid));
@@ -635,21 +638,22 @@ export const AssistantModelPill = memo(function AssistantModelPill({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per opening
   }, [shown, mid, scope]);
   const preloadPanel = useCallback(() => {
-    void AssistantModelPanel.preload();
+    void AssistantModelPanel.preload().catch(() => {});
     if (mid) {
-      void import("../../lib/execution").then((m) => void m.readExecutionCatalog(mid, "assistant").catch(() => {}));
+      void import("../../lib/execution").then((m) => m.readExecutionCatalog(mid, "assistant")).catch(() => {});
     }
   }, [mid]);
   if (!mid) return null;
   if (hideForSetup) return null;
-  const view = assistantPillView(chat, setup, info, realCatalogLauncher ? (useDefaultManager ? modelList(mid, catalogLauncher, "assistant", modelHost, true) : modelList(mid, catalogLauncher, "assistant", modelHost)) : {});
+  const list = realCatalogLauncher ? (useDefaultManager ? modelList(mid, catalogLauncher, "assistant", modelHost, true) : modelList(mid, catalogLauncher, "assistant", modelHost)) : {};
+  const view = assistantPillView(chat, setup, info, list);
   const split = session && ["claude", "codex"].includes(view.engine);
   const actual = split && session.model_pick && (session.requested_model || session.model) ? pillView(session, modelList(mid, sessionLauncher(session), "assistant", modelHost)) : undefined;
   const waiting = actual && (actual.model !== view.model || actual.effort !== view.effort || actual.engine !== view.engine) ? view : undefined;
   const workflow = view.engine === "codex" && view.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
   return (
     <>
-      <LazyComposerQuotaRing machineId={mid} selection={pendingSwitch ?? { ...view, provider: catalogLauncher }} />
+      <LazyComposerQuotaRing machineId={mid} selection={pendingSwitch ?? { ...view, provider: catalogLauncher }} assistant={{ info, models: list.list?.models, model: pendingSwitch ? undefined : setup.model }} />
       <ModelPill current={waiting && actual ? actual : view} pending={pendingSwitch ?? waiting} loading={view.loading} failed={view.failed}
         open={Boolean(anchor)} onOpen={toggle} onPreload={preloadPanel} workflow={workflow} buttonRef={button}
         effortControl={split ? {} : undefined} />

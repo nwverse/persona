@@ -234,7 +234,7 @@ title and answered `ok`, the Agent read the empty title as "not synced yet", and
 session waited for the owner. A link whose id the computer never lists is a link no state reaches. Answer
 `agent_not_listed` with `Retry-After` when the computer is on and the live node confirms the id missing, so a session
 that has just started gets linked on a retry and a wrong id fails where the caller can see it. Confirm absence with
-`probeUnlistedSession` (or `sessionState`), never with the hub's cached read alone: that read also misses a session the
+`probeUnlistedSession` (or the session's record), never with the hub's cached read alone: that read also misses a session the
 node has during a reconnect or a slow list push, and refusing on it rejected valid links (#27139). Callers read ids
 from the session list; they never build them from another tool's ids.
 
@@ -301,7 +301,7 @@ machine whose launcher keeps its routing in `<config dir>/settings.json`'s `env`
 `NODE_EXTRA_CA_CERTS`, a placeholder credential) that probe therefore signed in on the default credential path: it
 answered no windows for a directory the person uses every day, and that fallback rewrote the credential store of a
 directory a live session was using, which then reported its login expired. Flag settings always load whatever the
-sources say, so the fix carries that vocabulary in the probe's own `--settings` — `guestSettingsKeys` of the directory's
+sources say, so the fix carries that vocabulary in the probe's own `--settings` — `Settings` of the directory's
 `settings.json` (its `env`, login keys and model) through `keepGuestSettings`, written 0600 inside the probe's own
 temporary directory and never inline in argv, since that `env` can hold a token — read from the real directory even where
 the child's `CLAUDE_CONFIG_DIR` stays unset to reach the default Keychain item. Whenever a probe limits the setting
@@ -961,7 +961,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - Claude Code's config directory isn't necessarily `~/.claude`: with a launcher's `CLAUDE_CONFIG_DIR` (multiple profiles), transcripts, `sessions/<pid>.json`, and `settings.json`
   all live there. Every 30 seconds, node scans running claude process environments (one in-process walk of the user's processes that the Codex scan shares: Linux `/proc`,
   macOS `kern.proc.uid` + `kern.procargs2`, #19113; only claude and codex processes' environments are read, and never logged), searches all directories together,
-  and records discovered directories in the database. Put rarely running profiles in `machines[].claude_config_dirs` in `hub.json` (`server/internal/node/claudedirs.go`).
+  and records discovered directories in the database. Put rarely running profiles in `machines[].claude_config_dirs` in `hub.json` (`server/internal/node/machineops/claude_dirs.go`).
   The old workaround symlinked `~/.claude/projects` and `sessions` to a profile; existing symlinks are fine (deduped by real path), but no more are needed.
   Symptoms of a missed directory: assistant resume says "Session ID … is already in use", transcript not found in the App, herdr Agents can't be mapped to sessions.
 - Auto memory follows the config directory too: a conversation given its own profile gets its own `projects/<encoded cwd>/memory`, with nothing
@@ -1317,7 +1317,7 @@ refused replies to a fallback model the gateway does not serve, but only in the 
 days, 71 such stops there ended without a switch, while all 4 switches in Persona conversations ended in 404. Those run
 in a private config directory (`<PERSONA_HOME>/profiles/<launcher>`, #4310), and Claude Code reads the user settings of
 the config directory it runs in, never `~/.claude`'s. Something that must hold wherever Persona runs claude goes into the
-managed launcher's environment (`providerEnv`, `node/launcherenv.go`): that reaches `personad launch` and the
+managed launcher's environment (`providerEnv`, `node/machineops/launchers/launcherenv.go`): that reaches `personad launch` and the
 generated `--settings` env, whatever profile the process uses. A rule Persona applies to every provider
 of a kind is code there (as #7319 is for gateways whose model list lacks a fallback model); a user's own choice is the
 provider's `env` field, where a value, an empty one too, overrides a Persona default. Check such a setting in the
@@ -1540,7 +1540,7 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
 - On many computers, `claude` itself isn't logged in; launchers (functions in `~/.zshrc`, or Persona-added launchers) supply the gateway and key.
   For exited sessions created outside Persona, if the launcher can't be inferred (different gateway URL spelling, `inferLauncher` doesn't match), a bare `claude --resume`
   yields only "Not logged in · Please run /login". If the user selected a working launcher in "New Agent", use it (hub passes it to node, which uses it only when neither of the first two choices exists).
-- Keep the session's original model on resume (`sessionState.Model`); switch to the "New Agent" model only when using the hub-selected launcher.
+- Keep the session's original model on resume (`record.View.Model`); switch to the "New Agent" model only when using the hub-selected launcher.
 
 ## `--resume` without `--model` brings back the session's last model (2026-11-09, #2487, 2.1.296)
 
@@ -1912,7 +1912,7 @@ Claiming a resolution and persisting it are separate operations. A timeout or di
 ## A node state record means "Persona started it": never write one for an observation (2026-11-06, #5510)
 
 `takesReport`, `close`, `decorate`'s `StartedByPersona` and `markInterrupted` all read "the session has a node state record" as "Persona started it and reports through its plugin". The first ultracode server (#3782) stored its process observations by `state.get` + `state.put` on any session: the first report-only `SessionStart` (`source` `startup` / `resume`) of a Claude the user started by hand created a record, and every later `UserPromptSubmit` / `Stop` / `Notification` of that session was dropped as a duplicate of the plugin's. Existing tests sent hook input without `source`, so they never got that far.
-Keep observations of sessions Persona did not start in node memory (or in a store of their own), and write a single field into a record that already exists (`stateFile.setUltracode`), never a whole `sessionState` read earlier: a copy read before `state.load` finished is nearly empty and would overwrite the launcher, directory and model in Postgres, and `merge` keeps a record the node already has. `loadState` runs in a goroutine next to lists and hooks, so anything that reads the stored state once and caches it has to wait for the load (`stateFile.loading`), not cache an empty result. An explicit request that changes the stored observation (dismissing the resume notice, a switch's verdict) waits for the load as well (`stateFile.loaded`): taken before it, it is overwritten when the stored record is read in, after the client was told it worked. Records #3782 already wrote for the user's sessions (no launcher, no directory, zero start time) are dropped when loaded (`observationOnly`): nothing writes them again, so keeping their observation would bring back a dismissed notice, or an old process's value, with every node restart.
+Keep observations of sessions Persona did not start in node memory (or in a store of their own), and write a single field into a record that already exists (`record.Store.SetUltracode`), never a whole record read earlier: a copy read before `state.load` finished is nearly empty and would overwrite the launcher, directory and model in Postgres, and `merge` keeps a record the node already has. `loadState` runs in a goroutine next to lists and hooks, so anything that reads the stored state once and caches it has to wait for the load (`record.Store.IsLoading`), not cache an empty result. An explicit request that changes the stored observation (dismissing the resume notice, a switch's verdict) waits for the load as well (`record.Store.loaded`): taken before it, it is overwritten when the stored record is read in, after the client was told it worked. Records #3782 already wrote for the user's sessions (no launcher, no directory, zero start time) are dropped when loaded (`observationOnly`): nothing writes them again, so keeping their observation would bring back a dismissed notice, or an old process's value, with every node restart.
 Test report-only hooks with real input: `SessionStart` always carries `source`.
 
 ## One SIGKILL to a process group can miss a child forked meanwhile (macOS, 2026-11-06, #5942)
@@ -2392,7 +2392,7 @@ refused as `dialog_open` with nothing on the phone to answer.
   same check that ignored allow honoured deny.
 - `--setting-sources project` does not keep a `--settings` file out: flag settings always load, hooks, plugins and output
   style included. A launcher alias's `--settings` is a user settings file, so a process that must carry none of the user's
-  setup (a guest conversation, `node/assistant_guest.go` `guestSettingsKeys`) copies only what it needs from it (env, login, model).
+  setup (a guest conversation, `node/assistant/guest/prepare.go` `Settings`) copies only what it needs from it (env, login, model).
 - A node's session state is stored by the hub's manager (`db.NodeSession`): a field it does not keep is gone after the next node
   restart. Persist what decides how a process runs (a guest's tools and kind), and fail closed when it is missing.
 
@@ -2519,7 +2519,7 @@ With `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` on, Claude Code caches the gat
 while that is the running gateway. Several providers on one computer overwrite each other's list, so a headless
 `initialize` answer is not a stable source for a provider's gateway models. Turning discovery off to hide entries is
 wrong too: it removes the gateway's list from every `/model` the user opens. Read the gateway itself
-(`node/launcher_gateway_models.go`) and compare lists from several computers before concluding a list is clean.
+(`node/machineops/launchers/launcher_gateway_models.go`) and compare lists from several computers before concluding a list is clean.
 
 ## A Claude session without Persona's hooks still asks with AskUserQuestion (#8515)
 
@@ -2588,7 +2588,7 @@ The assistant's profile check (#4310) ran the launcher probe before every messag
 shell sourcing the user's startup files, and some resume paths ran it twice. On one install every message to a running
 conversation waited about a second per probe, and in three days none reached it within a second. A check on the send
 path reuses its probe the way `launcherProbeCached` and `modelProbeCache` do: kept for a bounded time, and taken again at
-once when the files it depends on change (`shellStamp` in `server/internal/node/assistant_profile_probe.go`). A change the
+once when the files it depends on change (`ShellStampWithDiscovery` in `server/internal/node/assistant/profile_probe.go`). A change the
 stamp cannot see waits out the bound. In a test, count the shells a send starts with a launcher that appends to a file
 each time it runs, not only the send's result.
 
@@ -2760,6 +2760,9 @@ message would have gone to the companion's `agy acp` and forked it. What every a
 Count that as open, from agy processes outside the node's own tree only (the companion's `agy acp` opens brain
 directories too), and treat an unreadable process table as open: refuse rather than fork. Deliver into a terminal only
 when exactly one agy has the conversation open.
+The Antigravity companion reads the same ownership itself (`integrations/antigravity/src/cli-presence.ts`): a check that
+reads only the lock repeats both misses above (#51469). It also shares one inspect-only session between a native cut
+check and a tail read, so it closes that session only after its last reader is done.
 
 ## First tool discovery can precede the session list (#14855)
 
@@ -3062,7 +3065,7 @@ directory it starts on, although the quota needs none of them: at 1,800 conversa
 
 The launcher a session row shows for a Claude Code the user typed into a terminal (an alias or wrapper that sets
 `IS_SANDBOX`, a gateway, its own `CLAUDE_CONFIG_DIR`) is inferred from the running claude's environment
-(`inferLauncher`); `sessionState.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
+(`inferLauncher`); `record.View.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
 a resume) must ask `resumeLauncher`, not copy the record, and must ask while the original still runs: a branch made
 from the record alone resumed on plain `claude` in the default profile, and its first message failed ("No
 conversation found", a root account's bypass refused, another account). Carry the transcript's profile as well, but
@@ -3071,7 +3074,7 @@ Mac). When such a start fails, return a coded refusal with the reason: an uncode
 "the computer could not do it", and the reason is lost.
 - A mark the node keeps only in memory is gone after every node deploy. The branch's "nothing has started it yet"
   (`freshForks`) was one: a branch made before a deploy turned into a read-only stopped Agent (#23004). Anything a
-  later message depends on goes into `sessionState` and the hub's `node_sessions` (a new key in `PutNodeSession`'s
+  later message depends on goes into the session's record (`sessionexec/record`) and the hub's `node_sessions` (a new key in `PutNodeSession`'s
   JSON and in `nodeModel`), and is cleared where the node sees the session run (`recordRunning`), not only on the
   path that usually starts it.
 - Claude Code writes "No response requested." (model `<synthetic>`, zero usage) itself when a conversation it resumes
@@ -3275,3 +3278,27 @@ message by what it says and when, not by its place or number, and let one in dou
 - A counter that says "somebody learned more since I looked" must move for everybody who learns, not for all but one.
 - A field added to a type inside `Session` needs its line in `proto/session_wire.go` too. Without it every row silently
   takes the slow encoder. `go test ./internal/proto` says so, the tests of the package that sets the field do not.
+
+## A row says how a session is listed now, not where it came from (#51692)
+
+- A chat of Orca's is listed by the bridge at first and from its agent's transcript later, with the same id: Orca does not run, or
+  closed it a week ago. A rule that read the row's source and its bot mark let such a chat out of a blocked folder. Hold a rule about
+  a session against what is kept of its id (`devices.Withholds`), and use the row only for what is true of the row.
+- `keep_sessions` exempts a session from the folder rules in every list that a computer makes, its history and its full-text search
+  too. A new call that answers about several sessions has to go through the same rule on the manager.
+- An archive record is written anew from the row of now. What only the first record knew has to be carried over (`Record.Replaces`).
+  Records that lost it before cannot be mended from here, but look at what others still know by the same id. The computer answered
+  `unknown` for these chats, "Orca had it, I cannot say whose", and the server read it as no answer (#51904).
+- A sweep that finds nothing proves nothing about a source that the made-up data does not have. The stand-in agent wrote no
+  transcript, and a sandbox below the system's temporary folder has no Codex home for the node. Check first that each sample is told
+  while no rule is set.
+- What is kept of a file by its size and time may only be what the file says. The full-text search kept the decision whether a session may
+  be found as well, and that goes by the rules, the filters and the kept sessions too. So a chat first searched for under a rule stayed
+  lost after the lift, and one searched for before the rule stayed found (#51852). Try both orders, and touch no file in between.
+- One Codex thread has another session id in each Codex home. Take every id from where the lists take it (`codexhome.SourceID`), and
+  give the made-up computer more than one home.
+- A test that is skipped passes. The App chats' part of that search had a check that never ran, since it needs `sqlite3`, and that had
+  not even set the rule. Run new checks once with `-v`, look for `SKIP`, and see them fail without the fix (#51930). Where a tool may be
+  missing, test the decision by itself as well.
+- An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
+  knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.

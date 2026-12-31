@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,8 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -101,7 +104,7 @@ func TestAssistantSessionRouteMemoizedPerPass(t *testing.T) {
 	}
 
 	// State changes are observed by a fresh pass (nothing leaks across passes).
-	n.state.put(parentID, sessionState{RuntimeAssistant: true})
+	recordtest.Put(n.state, parentID, recordtest.Row{RuntimeAssistant: true})
 	if n.isAssistantSessionIn(parentID, pass) {
 		t.Fatal("same pass should return its memoized answer")
 	}
@@ -250,18 +253,10 @@ func TestCodexSessionsInEarlySkipsDBGuardians(t *testing.T) {
 	n.codices.threads[normalID] = codexSource{home: home, thread: normalID}
 	n.codices.mu.Unlock()
 
-	guardianRow := codexAppThread{ID: guardianID, Source: `{"subagent":{"other":"guardian"}}`, Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
-	guardianRow.parsedOrigin, guardianRow.originParsed = guardianRow.computeOrigin(), true
-	normalRow := codexAppThread{ID: normalID, Source: "vscode", Title: "normal-chat", Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
-	normalRow.parsedOrigin, normalRow.originParsed = normalRow.computeOrigin(), true
-	codexAppDBs.Lock()
-	codexAppDBs.byHome[home] = &codexAppDB{at: time.Now(), byID: map[string]codexAppThread{guardianID: guardianRow, normalID: normalRow}}
-	codexAppDBs.Unlock()
-	t.Cleanup(func() {
-		codexAppDBs.Lock()
-		delete(codexAppDBs.byHome, home)
-		codexAppDBs.Unlock()
-	})
+	guardianRow := appdb.Thread{ID: guardianID, Source: `{"subagent":{"other":"guardian"}}`, Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
+	normalRow := appdb.Thread{ID: normalID, Source: "vscode", Title: "normal-chat", Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
+	seedCodexAppRows(home, map[string]appdb.Thread{guardianID: guardianRow, normalID: normalRow}, nil, nil)
+	t.Cleanup(func() { appdb.StateRows.Invalidate(home) })
 
 	pass := newListRound()
 	pass.rollouts.paginated[home] = nil
@@ -310,11 +305,11 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 	n := remoteTestNode(t)
 	const offlineID = "11111111-1111-4111-8111-111111111111"
 	const storedID = "22222222-2222-4222-8222-222222222222"
-	n.state.Sessions[storedID] = sessionState{StartedAt: time.Now().UTC(), Ultracode: &ultracodeRecord{Since: time.Now().UTC(), Value: ultraBool(true)}}
+	recordtest.Set(n.state, storedID, recordtest.Row{StartedAt: time.Now().UTC(), Ultracode: &recordwire.Ultracode{Since: time.Now().UTC(), Value: new(recordwire.UltracodeSwitch(true))}})
 
 	pass := newListRound()
 	s1 := proto.Session{SessionID: offlineID, Agent: "claude", Status: proto.StatusOffline}
-	n.ultracodeRow(&s1, pass)
+	n.ultraSwitches().Row(&s1, ultracodePort{n, pass})
 	if _, checked := pass.assistantRoutes[offlineID]; checked {
 		t.Fatal("offline Claude session with no ultracode state probed isAssistantSessionIn")
 	}
@@ -323,7 +318,7 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 	}
 
 	s2 := proto.Session{SessionID: storedID, Agent: "claude", Status: proto.StatusOffline}
-	n.ultracodeRow(&s2, pass)
+	n.ultraSwitches().Row(&s2, ultracodePort{n, pass})
 	if s2.Ultracode == nil || !*s2.Ultracode {
 		t.Fatalf("stored offline ultracode state not restored: %+v", s2)
 	}
@@ -433,9 +428,7 @@ func TestSessionListPollArchiveStatCompressedRollouts(t *testing.T) {
 	}
 	n.codices.mu.Lock()
 	n.codices.liveRollouts = map[string]string{heldID: codexHolderCLI}
-	n.codices.index.mu.Lock()
-	n.codices.index.homes = map[string]*codexHomeScan{home: {fresh: at, ok: true}}
-	n.codices.index.mu.Unlock()
+	primeCodexHome(n.codices.index, home, true, false, time.Hour)
 	n.codices.mu.Unlock()
 
 	wantRows := n.sessionListIn(context.Background(), false, nil)
@@ -651,9 +644,7 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 	if err := os.Chtimes(lockDir, old, old); err != nil {
 		b.Fatal(err)
 	}
-	n.codices.index.mu.Lock()
-	n.codices.index.homes = map[string]*codexHomeScan{home: {fresh: at, ok: true}}
-	n.codices.index.mu.Unlock()
+	primeCodexHome(n.codices.index, home, true, false, time.Hour)
 
 	for _, mode := range []struct {
 		name string

@@ -20,8 +20,9 @@ import (
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -173,13 +174,10 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	kernel := resident.New(filepath.Join(config.DataDir, "run", "perm-occurrences.json"))
 	defer kernel.HandoverHold().Close()
 	share := newResidentShare()
-	// The directory and switch share are process-long singletons injected into every new Node.
-	directory := kernel.Directory()
-	switches := &switchShare{sessions: assistant.NewSessions(directory)}
 	carry := &connectionCarry{
-		bg:         &bgCarry{},
+		bg:         &transcriptindex.Carry[quickMeta, *bgScan]{},
 		finished:   &finishedCarry{},
-		ownerLines: newOwnerLineReport(filepath.Join(config.DataDir, ownerLinesFile), logf),
+		ownerLines: ownerlines.New(config.DataDir, logf),
 		readonly:   readonlyreport.OpenShared(filepath.Join(config.DataDir, "run", "readonly-report-grants.json"), logf),
 	}
 	defer carry.readonly.RevokeAll() // process exit ends every carried reporting grant
@@ -192,7 +190,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	// Finish the last periodic snapshot before the keeper transfers ownership.
 	wg.Go(func() { recordRunners(ctx) })
 	defer share.end() // after the last connection handed them over: this resident node is ending
-	defer carry.ownerLines.stop()
+	defer carry.ownerLines.Stop()
 	defer wg.Wait()
 	defer cancel() // cancel a served connection before waiting for it
 	// A new transport is served once its first line says what it is (attach_resume.go): read beside the loop, so one
@@ -322,8 +320,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 			cc := *carry // per-connection copy: unread is this replacement's one-shot DTO
 			cc.unread = unread
 			cc.adopt(n)
-			n.share.Store(switches)
-			n.resident = kernel // the shared process-long kernel (resident package)
+			n.resident, n.carriedBooks = kernel, kernel.Books() // the shared process-long kernel (resident package)
 			// W6-3b: Claude plugin permission ledger and session-level active-ask
 			// book outlive this Connection generation. Every Node of the process
 			// binds the same tables before serving plugin/hook requests.

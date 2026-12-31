@@ -950,13 +950,14 @@ private fun ChatPage(inputs: ChatPageInputs) {
     val decisionState = decisionBundle.state
     val decisionAutoShow = decisionBundle.autoShow
     val decisionIndex = decisionState.selected(decisionIds)
-    val showingDecision = decisionIndex != null && pageTrays.assistantTrays.expanded == null && !decisionState.isCollapsed(decisionIds)
+    val showingDecision = decisionIndex != null && pageTrays.assistantTrays.expanded == null && decisionState.isOpen(decisionIds, decisionBundle.withheld)
     val saveables = rememberChatPageSaveables(inputs)
-    LaunchedEffect(decisionIds, decisionAutoShow) { decisionAutoShow.onCards(decisionIds) }
+    LaunchedEffect(decisionIds, decisionBundle.withheld, decisionAutoShow) { decisionAutoShow.onCards(decisionIds, decisionBundle.withheld) }
     LaunchedEffect(decisionIds, decisionIndex) { decisionState.reconcile(decisionIds, decisionIndex) }
     LaunchedEffect(chrome.requestId, decisionIds) {
         val request = chrome.requestId ?: return@LaunchedEffect
         if (!saveables.requestOpened.value && request in decisionIds) {
+            pageRequests.open(request)
             decisionState.show(decisionIds, request)
             saveables.requestOpened.value = true
         }
@@ -2175,6 +2176,10 @@ private fun ChatPageActiveFooter(
     ) {
         if (showingDecision && decisionIndex != null) {
             val card = ctx.pageRequests.decisions[decisionIndex]
+            if (card.withheld) {
+                ToDecideWithheld(card, decisionIds, decisionIndex, decisionState, onOpen = { ctx.pageRequests.open(card.id) })
+                return@Box
+            }
             val request = card.request
             val raw = GroupKeys.rawKey(request.sessionKey)
             val sessionList = ctx.pageSources.sessionList.value
@@ -2258,9 +2263,10 @@ private fun ChatPageActiveFooter(
             onReview = { interaction ->
                 assistantTrays.expanded = null
                 val raw = GroupKeys.rawKey(interaction.sessionKey)
+                ctx.pageRequests.open(interaction.id)
                 if (interaction.id in decisionIds) decisionState.show(decisionIds, interaction.id)
                 else ctx.pageRequests.taskTodos.value.firstOrNull { todo -> todo.activeAgents.any { it.key == raw } }
-                    ?.let { todo -> openTask(host, todo) } ?: run { host.sheet.value = TaskSheet.Agent(raw) }
+                    ?.let { todo -> openTask(host, todo) } ?: openAgent(host, raw)
             },
             onSend = actions.onSendTray,
             onPlan = { pageTrays.trayPlan.value = it },
@@ -2284,8 +2290,13 @@ private fun ChatPageActiveFooter(
         readOnly = ctx.readOnly || ctx.rewindEdit.branchView.viewingHistory || !ctx.canCompose,
         assistantChat = assistantChat,
         hubScope = chrome.hubScope,
-        onReloadChat = {
-            inputs.repository.retryLatest(ctx.key)
+        onReloadChat = { receipt ->
+            val floor = receipt?.clearFloorSeq
+            if (receipt != null && receipt.history.isNotEmpty() && floor != null && floor >= 0) {
+                inputs.repository.applyDirectionClear(ctx.key, receipt.history, floor)
+            } else {
+                inputs.repository.retryLatest(ctx.key)
+            }
             inputs.sessions.refresh()
         },
         onNotice = actions.onNotice,

@@ -75,7 +75,7 @@ type hubL4 struct {
 	bases []*platformtest.FakeBase
 }
 
-// keptL4 is one notice the root's keepNoticeLater kept for conversation to (relay_later.go, wake: false).
+// keptL4 is one notice the root's keepNoticeLater kept for conversation to (quiet_messages.go, wake: false).
 type keptL4 struct{ to, src, title, text, onceID string }
 
 // newFakeHubL4 is the root's newFakeHub: no machine, nothing pushed.
@@ -211,7 +211,7 @@ func newServiceOnL4(t testing.TB, f *hubL4, st platform.Store) *Component {
 	f.bases = append(f.bases, b)
 	f.mu.Unlock()
 	host := &hostL4{FakeBase: b, f: f, models: models.New(&modelsTestHost{base: b})}
-	return NewWithFeatures(host, nil, nil, host.PushRoutine)
+	return NewWithFeatures(host, nil, nil, host.PushRoutine, WithTestPorts())
 }
 
 // newStorelessL4 is the root's newStorelessService (and New on a hub with no settings): no database.

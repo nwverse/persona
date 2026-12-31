@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/goalpause"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,17 +26,6 @@ const codexGoalSyncTimeout = 30 * time.Second
 
 // Codex 0.172 added status-only /goal pause and /goal resume to the TUI.
 var codexGoalPauseMinVersion = [3]int{0, 172, 0}
-
-// codexGoalPauseOwnership is the durable ledger needed after a node restart (goalpause). It stores no goal text.
-// Offset/Digest identify the exact rollout update that proved the guard's pause. Released says the guard holds no
-// pause on this goal, so a pause found now is the owner's own; an older node reads that as "not the guard's pause".
-type codexGoalPauseOwnership struct {
-	Turn       string `json:"turn,omitempty"`
-	Offset     int64  `json:"offset,omitempty"`
-	Digest     string `json:"digest,omitempty"`
-	Generation string `json:"generation,omitempty"`
-	Released   bool   `json:"released,omitempty"`
-}
 
 type codexGoalSyncState struct {
 	// attempted is the last wait generation tried, with its desired direction. A failure stays
@@ -101,13 +91,13 @@ func (n *Node) codexGoalSync(ctx context.Context, p assistantwire.GoalSyncParams
 			})
 		},
 		func(id string) (bool, bool) {
-			saved, _ := n.state.get(id)
-			stored := cmp.Or(saved.CodexGoalPause, &codexGoalPauseOwnership{})
+			saved, _ := n.state.Get(id)
+			stored := cmp.Or(saved.CodexGoalPause(), &recordwire.GoalPause{})
 			return stored.Generation != "" || stored.Digest != "", stored.Released
 		},
 		goalpause.LedgerOf,
 		func(id string, released bool, generation, digest string) {
-			n.state.noteCodexGoalPause(id, released, generation, digest)
+			n.state.NoteCodexGoalPause(id, released, generation, digest)
 		},
 		goalpause.Guard,
 		goalpause.Released,
@@ -136,16 +126,13 @@ func (n *Node) checkCodexGoalWakeInput(ctx context.Context, id string) error {
 	} else if !errors.Is(err, errCodexNoOwner) && !errors.Is(err, errCodexMultipleOwners) {
 		return err
 	}
-	pane := n.paneOf(id)
-	if pane == "" {
-		return nil // engine/screenless sessions use their own send path
-	}
-	unlock, ok := n.execution().Writes().TryTake(id)
-	if !ok {
-		return errors.New("another message is being typed; wake delivery was not confirmed")
-	}
-	defer unlock()
-	return n.checkPaneFor(ctx, pane, "codex", sendOpts{})
+	return codexhome.CheckTerminalWakeInput(ctx, id, codexhome.NewWakeInputPorts(
+		n.paneOf,
+		n.execution().Writes().Enter,
+		func(ctx context.Context, pane string) error {
+			return n.checkPaneFor(ctx, pane, "codex", sendOpts{})
+		},
+	))
 }
 
 // codexGoalErrorCode classifies a goal-sync failure into a stable wire code. The

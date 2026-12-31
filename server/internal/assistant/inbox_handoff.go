@@ -7,13 +7,13 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -151,7 +151,8 @@ func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (record
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return record.InboxItem{}, SessionRef{}, errTodosUnavailable
 		}
-		if s.ownerPromiseCovered(promise, start.Message(), id) {
+		requestItems, _ := s.inbox.sources.PromiseRequestItems(start.Source(), promise)
+		if s.ownerPromiseCovered(requestItems, promise, start.Message(), id) {
 			return record.InboxItem{}, SessionRef{}, i18n.Err("assistant-owner_promise.covered")
 		}
 	}
@@ -297,7 +298,7 @@ func handoffOp(it *record.InboxItem, op string) *InboxHandoff {
 
 // The connector already checked the sender and exact bot identity. Keep the
 // ordinary saved item and handoff ledger, but never make its receipt Needs You.
-func (s *Service) handoffLarkMentions(ctx context.Context, only ...string) {
+func (s *Service) handoffBotMentions(ctx context.Context, only ...string) {
 	b := &s.inbox
 	go func() {
 		// Wait in the worker: a scoped request must not be lost behind an older global snapshot.
@@ -305,27 +306,20 @@ func (s *Service) handoffLarkMentions(ctx context.Context, only ...string) {
 		defer b.botHandoff.Unlock()
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 110*time.Second)
 		defer cancel()
-		s.forwardLarkMentions(ctx, only...)
+		s.forwardBotMentions(ctx, only...)
 	}()
 }
 
-func (s *Service) forwardLarkMentions(ctx context.Context, only ...string) {
-	type pending struct{ id, text, op string }
-	var todo []pending
-	for _, it := range s.inbox.sources.BotMentions(only) {
-		op := namedClientID("lark bot handoff\n" + it.ID + "\n" + it.Last)
-		if handoffOp(&it, op) == nil {
-			todo = append(todo, pending{it.ID, prompts.RenderLarkBotHandoff(it.Context), op})
-		}
-	}
-	for _, p := range todo {
+func (s *Service) forwardBotMentions(ctx context.Context, only ...string) {
+	s.inbox.sources.HandOverBotMentions(only, namedClientID, func(id, text, op string) bool {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
-		if _, _, err := s.handOff(ctx, p.id, handoffReq{Text: p.text, ClientID: p.op}); err != nil {
-			s.logf("inbox: bot mention %s handoff failed; retained for the next round: %v", p.id, err)
+		if _, _, err := s.handOff(ctx, id, handoffReq{Text: text, ClientID: op}); err != nil {
+			s.logf("inbox: bot mention %s handoff failed; retained for the next round: %v", id, err)
 		}
-	}
+		return true
+	})
 }
 
 // renderHandoffNote is a handling note for a conversation the item was handed to, wrapped to name the item.
@@ -414,26 +408,6 @@ func (s *Service) confirmHandedAgent(ctx context.Context, r ledger.Ref, g *recor
 	return out, err
 }
 
-func (b *inboxBook) agentSourceRefLocked(it *record.InboxItem, larkDefault int) inboxcontext.AgentSourceRef {
-	switch {
-	case it.Lark != nil:
-		return inboxcontext.NewLarkAgentSourceRef(it.Lark.FeedID, it.LarkAccount(), larkDefault)
-	case it.Doc != nil:
-		return inboxcontext.NewDocAgentSourceRef(it.Doc.URL, len(it.Doc.Rows) > 0)
-	case it.Moment != nil:
-		return inboxcontext.NewMomentAgentSourceRef(it.Moment.PostID)
-	case it.Connector != nil:
-		var name, via, viaSource string
-		if v, ok := b.sources.Subscription(it.Source); ok {
-			name, via, viaSource = b.sources.Said(it.Source), v.Connector(), v.Source()
-		}
-		return inboxcontext.NewConnectorAgentSourceRef(it.Source, it.Connector.URL, it.Connector.ReplyTo, name, via, viaSource)
-	case it.Mail != nil && len(it.Mail.UIDs) > 0:
-		return inboxcontext.NewMailAgentSourceRef(it.Mail.AccountID, it.Mail.Mailbox, it.Mail.UIDs[len(it.Mail.UIDs)-1])
-	}
-	return inboxcontext.AgentSourceRef{}
-}
-
 // draftable is a copy of the item when a reply may be drafted for it, held to vis when checked.
 func (s *Service) draftable(id string, vis *assistantwire.InboxVisibilityConfig, checked bool) (*record.InboxItem, error) {
 	it, err := s.inbox.DraftableItem(id, vis, checked)
@@ -462,9 +436,9 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	if gateErr != nil {
 		return record.InboxItem{}, SessionRef{}, gateErr
 	}
-	item, source, title := b.promptItemIn(it, language), record.SuggestionReplyTarget(it), clip(oneLine(it.Title), 80)
+	item, source, title := b.sorter.PromptItemIn(it, language), record.SuggestionReplyTarget(it), clip(oneLine(it.Title), 80)
 	generation := it.ExternalReviewGen
-	ref, styleTarget := b.agentSourceRefLocked(it, b.larkDefault()), b.ownerStyleTargetLocked(it)
+	ref, styleTarget := b.sorter.AgentSourceRef(it, b.larkDefault()), b.ownerStyleTargetLocked(it)
 	styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, in.Instruction())
 	draftSnap, policyApplied := b.richContextSnapshotLocked(it, styleTarget.KbChat), policy.AppliesTo(it)
 	var policyItem record.ReplyPolicySubject
@@ -584,40 +558,9 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 const feedInboxSuggestion = "inbox_suggestion"
 
 // handoffCard is what the card shows: the suggestion and enough of the item to draw it without the item.
-type handoffCard struct {
-	Version  int                `json:"version"`
-	Kind     string             `json:"kind"`              // reply | conclusion
-	Outcome  string             `json:"outcome,omitempty"` // a conclusion's: fyi | done
-	Text     string             `json:"text"`
-	Mentions []InboxMention     `json:"mentions,omitempty"`
-	Note     string             `json:"note,omitempty"`
-	Recap    string             `json:"recap,omitempty"`
-	Title    string             `json:"title"`
-	Source   string             `json:"source"`
-	Account  string             `json:"account,omitempty"`
-	Sender   string             `json:"sender,omitempty"`
-	Card     *proto.PendingCard `json:"card,omitempty"` // what it asks (#24104); its buttons: the suggestion's offers
-}
-
-// handoffCardOf is the card for suggestion g handed in from a conversation the item was handed to, with a
-// conclusion's outcome; nil for one that gets none (an Agent to start, a handback: the item's page asks those).
-// Under b.mu.
-func handoffCardOf(it *record.InboxItem, g *record.InboxSuggestion, outcome string) *handoffCard {
-	switch {
-	case g == nil || g.Conversation == nil || g.Handback:
-		return nil
-	case g.Kind == record.SuggestReply:
-		outcome = ""
-	case g.Kind != SuggestConclusion:
-		return nil
-	}
-	return &handoffCard{Version: g.Version, Kind: g.Kind, Outcome: outcome, Text: g.Text, Mentions: slices.Clone(g.Mentions),
-		Note: g.Note, Recap: it.Recap, Title: clip(oneLine(it.Title), 200), Source: it.Source, Account: it.AccountName, Sender: it.Sender, Card: proto.WriteBackCard()}
-}
-
 // postHandoffCard puts the card for item itemID into the conversation it came from. A failure is only logged: the
 // suggestion is on the item either way.
-func (s *Service) postHandoffCard(ctx context.Context, to SessionRef, itemID string, card handoffCard) {
+func (s *Service) postHandoffCard(ctx context.Context, to SessionRef, itemID string, card assist.HandoffCard) {
 	if _, err := s.appendFeedAt(ctx, to.SessionID, feedInboxSuggestion, itemID, card, time.Now()); err != nil {
 		s.logf("inbox %s: card in %s: %v", itemID, short(to.SessionID), err)
 	}

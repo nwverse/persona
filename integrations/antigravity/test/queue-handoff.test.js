@@ -584,6 +584,44 @@ test('cold queue retains edits, equal text with distinct IDs and photo-only inpu
   assert.deepEqual(history.prompts(), ['Opening turn'])
 })
 
+test('mixed supervision and owner queue exposes only owner indexes for edit', async t => {
+  const { fx, call, queue } = await heldQueue(t)
+  const source = { message_source: { kind: 'supervision' } }
+  await queue('supervision 0', 'sup-0', source)
+  await queue('user A', 'user-a')
+  await queue('supervision 1', 'sup-1', source)
+  await queue('user B', 'user-b')
+  await until('mixed queue listed', () => fx.row()?.queued?.length === 2)
+  assert.deepEqual(fx.row().queued, ['user A', 'user B'])
+  assert.equal(fx.row().queued_internal, 2)
+  const edited = await call('session.queue.edit', { keep: [0], expected_queue: ['user A', 'user B'] })
+  assert.deepEqual(edited.queue, ['user A', 'user B'])
+  await until('user B removed from the projected queue', () => fx.row()?.queued?.length === 1)
+  assert.deepEqual(fx.row().queued, ['user A'])
+  assert.equal(fx.row().queued_internal, 2)
+  await fx.restart()
+  assert.deepEqual(fx.row().queued, ['user A'])
+  assert.equal(fx.row().queued_internal, 2)
+})
+
+test('restored supervision dispatch marker stays hidden but does not hold automatic waiting guards', async t => {
+  const { fx, call, queue, journal } = await heldQueue(t)
+  await queue('supervision uncertain', 'sup-dispatch', { message_source: { kind: 'supervision' } })
+  await until('supervision journal written', () => existsSync(journal()))
+  const path = journal()
+  const data = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(data.inputs.length, 1)
+  data.inputs[0].dispatch = { ordinal: 1, after: 0, at: Date.now() }
+  writeFileSync(path, JSON.stringify(data))
+  await fx.restart()
+  await until('restored hidden dispatch projected', () => fx.row()?.queued_internal === 1)
+  assert.deepEqual(fx.row().queued ?? [], [])
+  assert.equal(fx.row().queued_internal_unconfirmed, 1)
+  assert.deepEqual(await call('session.queue.edit', { keep: [] }), { queue: [] })
+  assert.equal(fx.row().queued_internal, 1)
+  assert.equal(fx.calls().filter(c => c.method === 'session/cancel').length, 0)
+})
+
 // Baseline JPEG with a quantization table, frame and scan.
 const jpeg = Buffer.from('ffd8ffdb0043' + '00'.repeat(65) + 'ffc0000b' + '00'.repeat(9) +
   'ffda000a' + '00'.repeat(8) + '12ff0034ffd9', 'hex')
@@ -4559,13 +4597,13 @@ test('interleaved historical review and keyless context queues drain when the No
   // (many produced by the Node's per-send context snapshot), interleaved in FIFO order.
   const envelope = kind => `<persona-context kind="message-source" title="">{"kind":"${kind}"}</persona-context>\n`
   const texts = [
-    envelope('supervision') + 'plain one',
-    envelope('supervision') + 'plain two',
+    envelope('conversation') + 'plain one',
+    envelope('conversation') + 'plain two',
     envelope('conversation') + 'plain three',
-    envelope('supervision') + 'review one',
+    envelope('conversation') + 'review one',
     envelope('conversation') + 'review two',
-    envelope('supervision') + 'plain four',
-    envelope('supervision') + 'review three',
+    envelope('conversation') + 'plain four',
+    envelope('conversation') + 'review three',
   ]
   for (let i = 0; i < texts.length; i++) await queue(texts[i], `mix-${i}`)
   await until('all queued before shutdown', () => fx.row()?.queued?.length === texts.length)
@@ -4590,14 +4628,15 @@ test('interleaved historical review and keyless context queues drain when the No
   writeFileSync(join(fx.dir, '.persona', 'write-boundary.json'),
     JSON.stringify({ manager_id: 'm', write_boundary: {} }), { mode: 0o600 })
   await call('session.queue.send_now')
-  for (let i = 0; i < texts.length; i++) {
+  const order = texts
+  for (let i = 0; i < order.length; i++) {
     await until(`mixed prompt ${i + 1} sent`, () => history.prompts().length === i + 2, SLOW)
-    history.input(texts[i])
+    history.input(order[i])
     history.reply(`mixed reply ${i}`)
     history.respond(i + 1)
   }
   await until('mixed queue drained', () => fx.runtime.idle(), SLOW)
-  assert.deepEqual(history.prompts(), ['Opening turn', ...texts])
+  assert.deepEqual(history.prompts(), ['Opening turn', ...order])
 })
 
 test('historical mixed queues recover from the persisted off write-boundary without a Node resume block', async t => {
@@ -4607,7 +4646,7 @@ test('historical mixed queues recover from the persisted off write-boundary with
   mkdirSync(personaDir, { recursive: true })
   const boundaryFile = join(personaDir, 'write-boundary.json')
   const envelope = kind => `<persona-context kind="message-source" title="">{"kind":"${kind}"}</persona-context>\n`
-  const texts = [envelope('supervision') + 'off one', envelope('conversation') + 'off two', envelope('supervision') + 'off three']
+  const texts = [envelope('conversation') + 'off one', envelope('conversation') + 'off two', envelope('conversation') + 'off three']
   for (let i = 0; i < texts.length; i++) await queue(texts[i], `off-${i}`)
   await until('queued', () => fx.row()?.queued?.length === texts.length)
   await fx.runtime.stop()
@@ -4619,16 +4658,18 @@ test('historical mixed queues recover from the persisted off write-boundary with
   // The live machine record is {"write_boundary":{}} (mode absent => off).
   writeFileSync(boundaryFile, JSON.stringify({ manager_id: 'm', write_boundary: {}, updated_at: new Date().toISOString() }), { mode: 0o600 })
   await fx.restart()
+  assert.deepEqual(fx.row().queued, texts)
   // No `resume` field is sent by an older/current Node path: the persisted record is the gate.
   await call('session.queue.send_now')
-  for (let i = 0; i < texts.length; i++) {
+  const order = texts
+  for (let i = 0; i < order.length; i++) {
     await until(`off prompt ${i + 1} sent`, () => history.prompts().length === i + 2, SLOW)
-    history.input(texts[i])
+    history.input(order[i])
     history.reply(`off reply ${i}`)
     history.respond(i + 1)
   }
   await until('off queue drained', () => fx.runtime.idle(), SLOW)
-  assert.deepEqual(history.prompts(), ['Opening turn', ...texts])
+  assert.deepEqual(history.prompts(), ['Opening turn', ...order])
 })
 
 test('a persisted enabled write boundary keeps historical review queues gated', async t => {
@@ -6018,11 +6059,12 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
   await first.runtime.stop()
 
   // Second runtime on the same agyDir with a controllable credential-stamp gate so we deterministically pause
-  // inside checkCredentials() before acpFor() runs.
+  // inside checkCredentials() before acpFor() runs. Disable periodic credentialCheckMs so background reapers
+  // cannot trip blockStamp concurrently with the explicit credGate1 call.
   mkdirSync(join(first.agyDir, 'brain', warmupRaw, '.system_generated', 'logs'), { recursive: true })
   let blockStamp = false
   let stampEnteredResolve
-  let releaseStamp
+  const stampReleases = []
   let stampEntered = new Promise((r) => { stampEnteredResolve = r })
   const n2 = await startFakeNode(t, { features: ['prefer_running', 'resume_argv', 'handover', 'input', 'session_live', 'assistant_pids', 'a2a_mcp'] })
   const rt2 = createAgyRuntime({
@@ -6032,10 +6074,11 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
     home: first.dir,
     socketPath: n2.path,
     exportPollMs: 50,
+    credentialCheckMs: 60_000,
     readCredentialStamp: async () => {
       if (!blockStamp) return 'stamp-1'
       stampEnteredResolve?.()
-      await new Promise((r) => { releaseStamp = r })
+      await new Promise((r) => { stampReleases.push(r) })
       return 'stamp-1'
     },
     log: () => {},
@@ -6055,6 +6098,9 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
   // Case 1: send #1 omits required channel and pauses in checkCredentials(); matching steer #2 supplies the channel
   // and is accepted into runner.pendingSteers before acpFor throws channel_required. Steer #2 must be requeued and
   // delivered exactly once instead of vanishing silently.
+  // Clear any background credential check before arming the gate so stampEntered is guaranteed to resolve from credGate1,
+  // and wait until send1 has entered activeTurns before issuing steer #2 so send #2 never races ahead of send1's setup.
+  await rt2._checkCredentials(false)
   blockStamp = true
   const credGate1 = rt2._checkCredentials(true)
   await stampEntered
@@ -6064,6 +6110,8 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
     assistant: true,
     client_msg_id: 'cmsg-acpfor-1',
   })
+  await until('send1 entered setup window', () =>
+    n2.last('runtime.sessions')?.sessions.find((s) => s.session_id === first.pid)?.status === 'working', SLOW)
   const steerRes = await n2.peer.call('session.send', {
     session_id: first.pid,
     text: 'steered before acpFor throws',
@@ -6075,7 +6123,7 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
   assert.equal(steerRes?.queued, undefined, 'setup-window steer must be accepted into pendingSteers')
 
   blockStamp = false
-  releaseStamp()
+  for (const r of stampReleases.splice(0)) r()
   await credGate1
   await assert.rejects(send1, (err) => err?.code === 'channel_required')
 
@@ -6094,7 +6142,7 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
   await rt2.stop()
   let blockStamp2 = false
   let stampEntered2Resolve
-  let releaseStamp2
+  const stampReleases2 = []
   const stampEntered2 = new Promise((r) => { stampEntered2Resolve = r })
   const n3 = await startFakeNode(t, { features: ['prefer_running', 'resume_argv', 'handover', 'input', 'session_live', 'assistant_pids', 'a2a_mcp'] })
   const rt3 = createAgyRuntime({
@@ -6104,10 +6152,11 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
     home: first.dir,
     socketPath: n3.path,
     exportPollMs: 50,
+    credentialCheckMs: 60_000,
     readCredentialStamp: async () => {
       if (!blockStamp2) return 'stamp-1'
       stampEntered2Resolve?.()
-      await new Promise((r) => { releaseStamp2 = r })
+      await new Promise((r) => { stampReleases2.push(r) })
       return 'stamp-1'
     },
     log: () => {},
@@ -6123,6 +6172,7 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
   first.pushUpdate({ sessionId: warmupRaw, end: true })
   await until('warmup 2 settled', () => n3.last('runtime.sessions')?.sessions.find((s) => s.session_id === warmupPid)?.status !== 'working', SLOW)
 
+  await rt3._checkCredentials(false)
   blockStamp2 = true
   const credGate2 = rt3._checkCredentials(true)
   await stampEntered2
@@ -6132,6 +6182,8 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
     assistant: true,
     client_msg_id: 'cmsg-acpfor-bad-1',
   })
+  await until('sendBad1 entered setup window', () =>
+    n3.last('runtime.sessions')?.sessions.find((s) => s.session_id === first.pid)?.status === 'working', SLOW)
   const steerBadRes = await n3.peer.call('session.send', {
     session_id: first.pid,
     text: 'bad steer also missing channel',
@@ -6142,7 +6194,7 @@ test('preserves accepted setup-window steer when acpFor throws before runTurn en
   assert.equal(steerBadRes?.queued, undefined)
 
   blockStamp2 = false
-  releaseStamp2()
+  for (const r of stampReleases2.splice(0)) r()
   await credGate2
   await assert.rejects(sendBad1, (err) => err?.code === 'channel_required')
   await until('requeued failing steer surfaces explicit turn_error', () => {
@@ -6360,7 +6412,10 @@ test('steered mid-turn USER_INPUT persists .persona-steered-inputs before brain 
     return r && r.status !== 'working' && String(r.last_text || '').includes('After steer.')
   }, SLOW)
 
-  const settledItems = (await fx.n.peer.call('session.items', { session_id: fx.pid })).items ?? []
+  const settledItems = await until('settled items include turn_duration', async () => {
+    const { items } = await fx.n.peer.call('session.items', { session_id: fx.pid })
+    return items?.some((it) => it.kind === 'turn_duration') ? items : false
+  }, SLOW)
   const settledUsers = settledItems.filter((it) => it.role === 'user')
   assert.deepEqual(settledUsers.map((u) => [u.text, u.queued === true]), [
     ['First turn', false],
@@ -6552,6 +6607,34 @@ test('session.queue.send_now steers head queued item without cancelling active t
     ['Queued second', false],
   ])
   assert.equal(items.filter((it) => it.kind === 'turn_duration').length, 2)
+})
+
+test('mixed AGY send-now refuses to bypass a leading internal entry before cancellation', async (t) => {
+  const fx = await startFixture(t)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Turn 1', assistant: true, client_msg_id: 'cmsg-1' })
+  await until('turn 1 prompt reached ACP', () => fx.calls().filter(c => c.method === 'session/prompt').length === 1, SLOW)
+  const source = { message_source: { kind: 'supervision' } }
+  await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'supervision 0', client_msg_id: 's0', ...source })
+  await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'user A', client_msg_id: 'u0' })
+  await until('mixed queue projected', () => fx.row()?.queued?.length === 1 && fx.row()?.queued_internal === 1, SLOW)
+  await assert.rejects(fx.n.peer.call('session.queue.send_now', { session_id: fx.pid }), { code: 'send_now_unsupported' })
+  assert.equal(fx.calls().filter(c => c.method === 'session/cancel').length, 0)
+  assert.equal(fx.calls().filter(c => c.method === 'session/prompt').length, 1)
+})
+
+test('mixed AGY send-now binds the visible head when it is also the real FIFO head', async (t) => {
+  const fx = await startFixture(t)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, prompt: 'Turn 1', assistant: true, client_msg_id: 'cmsg-1' })
+  await until('turn 1 prompt reached ACP', () => fx.calls().filter(c => c.method === 'session/prompt').length === 1, SLOW)
+  const source = { message_source: { kind: 'supervision' } }
+  await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'user A', client_msg_id: 'u0' })
+  await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'supervision 1', client_msg_id: 's1', ...source })
+  await fx.n.peer.call('session.send', { session_id: fx.pid, text: 'user B', client_msg_id: 'u1' })
+  await until('mixed queue projected', () => fx.row()?.queued?.length === 2 && fx.row()?.queued_internal === 1, SLOW)
+  await fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+  await until('A steers without cancelling', () => fx.calls().filter(c => c.method === 'session/prompt').length === 2, SLOW)
+  assert.equal(fx.calls().filter(c => c.method === 'session/cancel').length, 0)
+  await until('only A leaves the real queue', () => fx.row()?.queued?.length === 1 && fx.row()?.queued?.[0] === 'user B' && fx.row()?.queued_internal === 1, SLOW)
 })
 
 test('session.queue.send_now falls back to session/cancel on option change or open permission ask', async (t) => {

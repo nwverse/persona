@@ -23,7 +23,12 @@ jobs:
       cross_cutting: ${{ steps.paths.outputs.cross_cutting }}
       base: ${{ steps.paths.outputs.base }}
     steps:
+      # checkout@v4 writes non-cone patterns directly into .git/info, absent on minimal runners.
+      - name: Prepare Git's sparse checkout directory
+        run: mkdir -p "$RUNNER_TEMP/checkout-template/info"
       - uses: actions/checkout@v4
+        env:
+          GIT_TEMPLATE_DIR: ${{ runner.temp }}/checkout-template
         with:
           ref: ${{ github.sha }}
           fetch-depth: 2
@@ -394,17 +399,22 @@ jobs:
         with:
           go-version-file: server/go.mod
           cache: false
+      - name: Restore Go module cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/go/pkg/mod
+          key: server-go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}
+          restore-keys: |
+            server-go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
       - name: Restore server Go caches
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
+          path: ~/.cache/go-build
+          key: server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
-            server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
-            server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-core-other-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
-            server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+            server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-build-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
+            server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-core-other-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
+            server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
       - name: Compare failing cross-cutting guards with the first parent
         env:
           BASE: ${{ needs.static.outputs.base }}

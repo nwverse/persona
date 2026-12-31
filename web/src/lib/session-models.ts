@@ -21,7 +21,7 @@ import {
   defaultModel, effortOfModel, effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier,
 } from "./launcher-model-reads";
 import type { AgentModel, LauncherDefault, LauncherModels, UnavailableLauncher } from "./launcher-models";
-import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher, stoppedClaudeModes } from "./model-switch";
+import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sameLauncherModel, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
 import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
@@ -41,7 +41,7 @@ export interface ModelList {
 // ── what was read, kept for the page's life ──────────────────────────────────
 
 const lists = new Map<string, ModelList>();
-const machines = new Map<string, { launchers?: Launcher[]; loading?: boolean }>();
+const machines = new Map<string, { launchers?: Launcher[]; unavailable?: UnavailableLauncher[]; loading?: boolean }>();
 const reads = new Map<string, { promise: Promise<void>; hidden: Set<string> }>();
 const machineReads = new Map<string, Promise<void>>();
 // Typed IDs belong to the launcher across hosts and purposes. Each read keeps the deletions it overlapped even after they finish.
@@ -125,6 +125,8 @@ export const modelList = (mid: string, launcher: string, purpose?: "assistant", 
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
+/** The ones left out of that list, such as one whose quota is used up: a session may still run on it. */
+export const machineUnavailableLaunchers = (mid: string) => machines.get(machineKey(mid))?.unavailable;
 
 /** What a Persona chat's pill and panel read of its computer (`?purpose=assistant`, #5033): the launchers that can run
  *  assistant chats, the main chat's default (Model configuration › Main chat), and what can't run them, with why. */
@@ -337,11 +339,11 @@ function readLaunchers(mid: string): Promise<void> {
   const reading = machineReads.get(key);
   if (reading) return reading;
   const had = machines.get(key);
-  machines.set(key, { launchers: had?.launchers, loading: true });
+  machines.set(key, { ...had, loading: true });
   changed();
   const read = machineLaunchers(mid, { purpose: "agent.new", manager: scope.manager }).then(
-    (r) => void machines.set(key, { launchers: r.launchers ?? [] }),
-    () => void machines.set(key, { launchers: had?.launchers }),
+    (r) => void machines.set(key, { launchers: r.launchers ?? [], unavailable: r.unavailable }),
+    () => void machines.set(key, had ?? {}),
   ).finally(() => {
     machineReads.delete(key);
     changed();
@@ -402,6 +404,20 @@ export function currentModelRow(models: AgentModel[], model: string | undefined)
   const exact = models.filter((m) => rowModelIds(m).some((v) => v?.toLowerCase() === c));
   const hits = exact.length ? exact : models.filter((m) => isCurrentModel(m, model));
   return hits.find((m) => !m.default) ?? hits[0];
+}
+
+/** Whether `model` is one of `row`'s effort variants, read with the fold that picks the row (currentModelRow): a routed
+ *  echo or the other 1M spelling of an effort ID still names that effort. */
+const namesRowEffort = (row: Pick<AgentModel, "effort_models" | "effort_options">, model: string | undefined): boolean =>
+  [...(row.effort_options ?? []).map((o) => o.model), ...Object.values(row.effort_models ?? {})].some((id) => sameLauncherModel(model, id));
+
+/** The IDs of the row the catalog lists for the request, not its label or any effort variants folded into the picker:
+ *  the row's own ID alone when it declares no other. None for an ID the catalog does not list (typed or unknown). */
+export function replyAliases(models: AgentModel[] | undefined, asked: string | undefined): string[] | undefined {
+  if (!asked || !models) return undefined;
+  const row = currentModelRow(models, asked);
+  if (!row || row.default || row.custom || namesRowEffort(row, asked)) return undefined;
+  return rowModelIds(row).filter((id): id is string => Boolean(id) && !namesRowEffort(row, id));
 }
 
 /** A model ID by its name for people where no list names it (#26534, lib/model-display.ts): "Opus 5.5", "GPT-6.2 Sol",

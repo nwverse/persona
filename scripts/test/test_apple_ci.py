@@ -594,6 +594,26 @@ ci_run() {
                            if re.search(r'^\s*import\s+PersonaWire\b', f.read_text(encoding='utf-8'), re.M))
         self.assertEqual(importing, [], 'a file inside PersonaWire imports its own module, a warning (an error in CI)')
 
+    def test_persona_input_unit_tests_run_in_packages_lane(self):
+        # The PersonaInput regression tests live beside the PersonaInput release build in the packages lane and
+        # compile with warnings as errors, like the other package test steps.
+        script = SCRIPT.read_text()
+        packages = script.split('if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = packages ]; then\n', 1)[1].split('\nfi', 1)[0]
+        commands = [line.strip() for line in packages.splitlines() if "ci_run 'Persona Input unit tests'" in line]
+        self.assertEqual(commands, [
+            "ci_run 'Persona Input unit tests' 300 xcrun swift test "
+            '--package-path "$SOURCE/apple/PersonaLink/Input" '
+            '--scratch-path "$SPM/PersonaInput" -Xswiftc -warnings-as-errors'])
+        command = commands[0]
+        self.assertIn('apple/PersonaLink/Input', command)
+        self.assertIn('--scratch-path "$SPM/PersonaInput"', command)
+        self.assertIn("'Persona Input unit tests' 300 ", command)
+        self.assertTrue(command.endswith('-Xswiftc -warnings-as-errors'))
+        self.assertLess(script.index("ci_run 'PersonaModuleAPI unit tests'"),
+                        script.index("ci_run 'Persona Input unit tests'"))
+        self.assertLess(script.index("ci_run 'Persona Input unit tests'"),
+                        script.index("ci_run 'Persona Input build'"))
+
     def test_existing_integration_exclusions_use_exact_swift_testing_selectors(self):
         script = SCRIPT.read_text()
         block = script.split('IOS_EXCLUSIONS=(', 1)[1].split('\n  )', 1)[0]
@@ -906,6 +926,111 @@ class AppleFloorResultsTests(unittest.TestCase):
 
 
 class AppleFailureDiagnosticsTests(unittest.TestCase):
+    PHONE = '11111111-1111-4111-8111-111111111111'
+    TABLET = '22222222-2222-4222-8222-222222222222'
+
+    real_collect = staticmethod(apple_diagnostics.apple_simulator_logs.collect)
+
+    def setUp(self):
+        collector = patch.object(apple_diagnostics.apple_simulator_logs, 'collect')
+        self.simulator_logs = collector.start()
+        self.addCleanup(collector.stop)
+
+    def record(self, output, regular, udid):
+        launch = apple_diagnostics.apple_launch_diagnostics
+        (output / ('regular-simulator.log' if regular else 'simulator.log')).write_text(udid + '\n')
+        launch.record(output / ('regular-readiness-context.json' if regular else launch.CONTEXT), udid, launch.BUNDLE)
+
+    def test_contexts_survive_a_failed_launch_log_query_and_postmortem_logs_run_per_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, destination = Path(directory) / 'output', Path(directory) / 'artifacts'
+            output.mkdir()
+            self.record(output, False, self.PHONE)
+            self.record(output, True, self.TABLET)
+            launch = apple_diagnostics.apple_launch_diagnostics
+            with patch.object(launch.subprocess, 'Popen', side_effect=OSError('synthetic log failure')):
+                apple_diagnostics.collect(output, destination,
+                                          lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', ''))
+            # The launch log query failed, so its own context/evidence bundle is withheld...
+            self.assertFalse((destination / launch.CONTEXT).exists())
+            self.assertIn('log-command-failure', (destination / 'simulator-launch.status.txt').read_text())
+            # ...but each probe's validated input context is retained on its own.
+            archive = destination / 'readiness-context'
+            self.assertEqual(sorted(path.name for path in archive.iterdir()),
+                             ['regular-readiness-context.json', 'simulator-readiness-context.json'])
+            for name, udid in (('simulator-readiness-context.json', self.PHONE),
+                               ('regular-readiness-context.json', self.TABLET)):
+                context = json.loads((archive / name).read_text())
+                self.assertEqual(set(context), {'udid', 'bundle_id', 'started_at'})
+                self.assertEqual((context['udid'], context['bundle_id']), (udid, launch.BUNDLE))
+            self.assertEqual([(call.args, call.kwargs) for call in self.simulator_logs.call_args_list], [
+                ((output, destination / 'live-readiness'),
+                 {'regular': False, 'phase': 'postmortem', 'timeout': apple_diagnostics.POSTMORTEM_LOG_SECONDS}),
+                ((output, destination / 'live-regular-readiness'),
+                 {'regular': True, 'phase': 'postmortem', 'timeout': apple_diagnostics.POSTMORTEM_LOG_SECONDS}),
+            ])
+
+    def test_invalid_contexts_are_retained_only_as_fixed_reasons(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, destination = Path(directory) / 'output', Path(directory) / 'artifacts'
+            output.mkdir()
+            self.record(output, False, self.PHONE)
+            self.record(output, True, self.TABLET)
+            launch = apple_diagnostics.apple_launch_diagnostics
+            # The iPad context names the iPhone's simulator, and the iPhone context gained a field.
+            (output / 'regular-simulator.log').write_text(self.PHONE)
+            phone = output / launch.CONTEXT
+            phone.write_text(json.dumps({**json.loads(phone.read_text()), 'secret': 'do-not-export'}))
+            runner = lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', '')
+            with patch.object(launch, 'collect'):
+                apple_diagnostics.collect(output, destination, runner)
+            archive = destination / 'readiness-context'
+            self.assertEqual(json.loads((archive / launch.CONTEXT).read_text()),
+                             {'unavailable': 'iPhone probe did not publish an owned regular-file context'})
+            self.assertEqual(json.loads((archive / 'regular-readiness-context.json').read_text()),
+                             {'unavailable': 'regular iPad probe context failed validation (scope-owned-simulator)'})
+            self.assertNotIn('do-not-export', (archive / launch.CONTEXT).read_text())
+            # A context that starts after collection is not valid either.
+            self.record(output, True, self.TABLET)
+            started = json.loads((output / 'regular-readiness-context.json').read_text())['started_at']
+            from datetime import datetime, timedelta
+            with patch.object(launch, 'collect'):
+                apple_diagnostics.collect(output, destination, runner,
+                                          now=datetime.fromisoformat(started) - timedelta(seconds=1))
+            self.assertEqual(json.loads((archive / 'regular-readiness-context.json').read_text()),
+                             {'unavailable': 'regular iPad probe context failed validation (scope-context-time)'})
+
+    def test_log_only_probe_publishes_a_real_not_run_postmortem_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, destination = Path(directory) / 'output', Path(directory) / 'artifacts'
+            output.mkdir()
+            (output / 'regular-readiness.log').write_text('probe failed before context')
+            with patch.object(apple_diagnostics.apple_simulator_logs, 'collect',
+                              wraps=self.real_collect) as collect:
+                apple_diagnostics.collect(output, destination,
+                                          lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', ''))
+            collect.assert_called_once()
+            report = json.loads((destination / 'live-regular-readiness/simulator-log-postmortem.json').read_text())
+            self.assertEqual(report['query'], {'status': 'not-run', 'exit_code': None, 'reason': 'scope-context-fields'})
+            self.assertFalse((destination / 'live-readiness').exists())
+
+    def test_unstarted_probe_has_no_context_and_postmortem_failure_keeps_later_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, destination = Path(directory) / 'output', Path(directory) / 'artifacts'
+            output.mkdir()
+            self.record(output, False, self.PHONE)
+            self.simulator_logs.side_effect = OSError('synthetic publication failure')
+            calls = []
+            def runner(command, **kwargs):
+                calls.append(command[0])
+                return subprocess.CompletedProcess(command, 0, '', '')
+            with patch.object(apple_diagnostics.apple_launch_diagnostics, 'collect'):
+                apple_diagnostics.collect(output, destination, runner)
+            self.assertEqual([path.name for path in (destination / 'readiness-context').iterdir()],
+                             ['simulator-readiness-context.json'])
+            self.simulator_logs.assert_called_once()
+            self.assertEqual(calls, ['xcrun', 'df'])
+
     def test_only_diagnostics_leave_output_and_result_symlinks_are_not_followed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -945,8 +1070,15 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
                 'ios-unit.xcresult', 'simctl-list.json', 'simctl-list.stderr.txt', 'simctl-list.status.txt',
                 'live-readiness', 'live-regular-readiness',
                 'disk-space.txt', 'disk-space.stderr.txt', 'disk-space.status.txt',
-                'simulator-launch.status.txt',
+                'simulator-launch.status.txt', 'readiness-context',
             })
+            for name, device in (('simulator-readiness-context.json', 'iPhone'),
+                                 ('regular-readiness-context.json', 'regular iPad')):
+                self.assertEqual(json.loads((destination / 'readiness-context' / name).read_text()),
+                                 {'unavailable': f'{device} probe did not publish an owned regular-file context'})
+            # A probe that left only its readiness log still gets a postmortem not-run report.
+            self.assertEqual([call.args[1].name for call in self.simulator_logs.call_args_list],
+                             ['live-readiness', 'live-regular-readiness'])
             self.assertEqual((destination / 'ios-unit.xcresult/summary.json').read_text(), 'test results')
             self.assertEqual((destination / 'native-ssh-trace.log').read_text(), 'diagnostic fixture')
             self.assertFalse((destination / 'ios-unit.xcresult/external-key').exists())
@@ -967,18 +1099,26 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
                 observer = output / 'diagnostics' / name
                 observer.mkdir(parents=True)
                 (observer / 'observer.status.txt').write_text(name)
-            (output / 'regular-readiness-context.json').write_text('{"scope":"regular"}')
+            self.record(output, True, self.TABLET)
             (output / 'simulator-readiness-context.json').write_text('phone scope')
             (output / 'simulator.log').write_text('phone-device')
             apple_diagnostics.collect(output, destination, lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', ''), scope='regular')
             self.assertEqual({path.name for path in destination.iterdir()}, {
                 'regular-simulator.log', 'regular-simulator-boot.log', 'regular-readiness.log',
                 'ios-regular-readiness.xcresult', 'regular-readiness-context.json', 'live-regular-readiness',
+                'readiness-context',
                 'simctl-list.json', 'simctl-list.stderr.txt', 'simctl-list.status.txt',
                 'disk-space.txt', 'disk-space.stderr.txt', 'disk-space.status.txt',
             })
             self.assertEqual((destination / 'live-regular-readiness/observer.status.txt').read_text(), 'live-regular-readiness')
-            self.assertEqual(json.loads((destination / 'regular-readiness-context.json').read_text()), {'scope': 'regular'})
+            context = json.loads((destination / 'regular-readiness-context.json').read_text())
+            self.assertEqual(context['udid'], self.TABLET)
+            self.assertEqual(json.loads((destination / 'readiness-context/regular-readiness-context.json').read_text()), context)
+            self.assertEqual([path.name for path in (destination / 'readiness-context').iterdir()],
+                             ['regular-readiness-context.json'])
+            self.simulator_logs.assert_called_once_with(
+                output, destination / 'live-regular-readiness', regular=True, phase='postmortem',
+                timeout=apple_diagnostics.POSTMORTEM_LOG_SECONDS)
 
     def test_regular_diagnostic_scope_is_deterministic_before_context_publication(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1158,6 +1298,8 @@ class MacOSDeploymentFloorTests(unittest.TestCase):
     AFFECTED_PACKAGES = {
         "BeautifulUI": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaAppCore": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaAssistant": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaChat": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaClientInfo": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaCore": [".iOS(.v18)"],
         "PersonaKit": [".iOS(.v18)", ".visionOS(.v26)"],
@@ -1213,11 +1355,14 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         "PersonaClientInfo unit tests",
         "PersonaAppCore unit tests",
         "PersonaSettings unit tests",
+        "PersonaChat unit tests",
+        "PersonaAssistant unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
         "PersonaScreenKit unit tests",
         "PersonaInputKit unit tests",
         "PersonaModuleAPI unit tests",
+        "Persona Input unit tests",
         "Persona Input build",
         "Persona Screen build",
         "Stage isolation lint package",
@@ -1776,6 +1921,8 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
             "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
             "PersonaAppCore unit tests",
             "PersonaSettings unit tests",
+            "PersonaChat unit tests",
+            "PersonaAssistant unit tests",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",
@@ -1933,14 +2080,16 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                 elif lane == "packages":
                     self.assertIn("PersonaSSH native tunnel integration tests", labels)
                     self.assertIn("PersonaClientInfo unit tests", labels)
-                    self.assertIn("PersonaAppCore unit tests", labels)
-                    self.assertIn("PersonaSettings unit tests", labels)
-                    settings = steps[labels.index("PersonaSettings unit tests")]["command"]
-                    self.assertEqual(settings[:4], ["xcrun", "swift", "test", "--package-path"])
-                    self.assertTrue(settings[4].endswith("/source/apple/Packages/PersonaSettings"))
-                    self.assertEqual(settings[5], "--scratch-path")
-                    self.assertTrue(settings[6].endswith("/spm-cache/PersonaSettings"))
-                    self.assertEqual(settings[7:], ["-Xswiftc", "-warnings-as-errors"])
+                    for package in ("PersonaAppCore", "PersonaSettings", "PersonaChat", "PersonaAssistant"):
+                        with self.subTest(package=package):
+                            label = f"{package} unit tests"
+                            self.assertEqual(labels.count(label), 1)
+                            command = steps[labels.index(label)]["command"]
+                            self.assertEqual(command[:4], ["xcrun", "swift", "test", "--package-path"])
+                            self.assertTrue(command[4].endswith(f"/source/apple/Packages/{package}"))
+                            self.assertEqual(command[5], "--scratch-path")
+                            self.assertTrue(command[6].endswith(f"/spm-cache/{package}"))
+                            self.assertEqual(command[7:], ["-Xswiftc", "-warnings-as-errors"])
                     self.assertIn("PersonaKit unit tests", labels)
                     self.assertNotIn("Unsigned iOS and embedded watch/extensions build", labels)
 

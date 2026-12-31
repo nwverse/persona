@@ -39,8 +39,8 @@ func (c *codexRemote) refreshQueueLocked(t remoteThread) {
 	if !c.ready || c.wire == nil || t.id == "" || t.archived || t.queueClosed {
 		return
 	}
-	c.queues.RefreshRevision(t.publicID, c, func(cur *codexRemote, _ string) ([]string, []string, string, error) {
-		return codexqueue.NewThread(cur.wire.Call, t.id).Snapshot(cur.ctx)
+	c.queues.RefreshRevisionInternal(t.publicID, c, func(cur *codexRemote, _ string) ([]string, []string, string, int, error) {
+		return cur.n.codexWithdrawals.Snapshot(cur.ctx, t.publicID, codexqueue.NewThread(cur.wire.Call, t.id))
 	}, func(cur *codexRemote, ids []string, ok bool) { cur.queueChanged(t, ids, ok) })
 }
 
@@ -67,12 +67,13 @@ func (c *codexRemote) projectQueue(s *proto.Session, source remoteThread) {
 	// A native row without Send now needs no wire lookup to be displayed.
 	// A clickable row needs a persistent revision before it can be acted on.
 	sendNow := s.Capabilities.QueueSendNow
-	verify := len(s.Queued) > 0 && sendNow != nil && *sendNow
-	texts, revision, unknown := c.queues.Project(t.publicID, codexQueueCacheTTL, verify, func() ([]string, []string, string, error) {
-		return codexqueue.NewThread(c.wire.Call, t.id).Snapshot(c.ctx)
+	verify := (len(s.Queued) > 0 || s.QueuedInternal() > 0) && sendNow != nil && *sendNow
+	texts, revision, internal, unknown := c.queues.ProjectInternal(t.publicID, codexQueueCacheTTL, verify, func() ([]string, []string, string, int, error) {
+		return c.n.codexWithdrawals.Snapshot(c.ctx, t.publicID, codexqueue.NewThread(c.wire.Call, t.id))
 	}, func(ids []string, ok bool) { c.queueChanged(t, ids, ok) })
 	if texts != nil || unknown {
 		s.Queued = texts
+		s.SetQueuedInternal(internal)
 		caps := *s.Capabilities
 		caps.QueueRevision, caps.QueueUnverified = revision, unknown
 		s.Capabilities = &caps
@@ -118,14 +119,22 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 	}
 	want := displayedRevision(ctx)
 	queue := codexqueue.NewThread(c.wire.Call, t.id)
-	consumed := func(clientID string) { n.markCodexQueuedConsumed(id, clientID) }
+	// Only a mark of the entry's own says that it ran: the line its echo matched may be the same words typed elsewhere.
+	consumed := func(e codexqueue.Entry) bool {
+		rec, _ := n.echoes.Record(id, e.ClientMsgID())
+		return n.codexWithdrawals.Delivered(t.publicID, e) || e.ClientMsgID() != "" && !rec.Consumed.IsZero()
+	}
+	takeConsumed := func(e codexqueue.Entry) {
+		n.codexWithdrawals.NoteDelivered(t.publicID, e)
+		n.markCodexQueuedConsumed(id, e.ClientMsgID())
+	}
 	var left []codexqueue.Entry
 	switch turn, interrupted := c.sendNowTurn(ctx, t); {
 	case turn != "":
-		left, err = queue.Steer(ctx, want, turn, consumed)
+		left, err = queue.Steer(ctx, want, turn, consumed, takeConsumed)
 	case interrupted:
-		left, err = queue.Start(ctx, want, func(clientID, turn string) {
-			consumed(clientID)
+		left, err = queue.Start(ctx, want, consumed, func(e codexqueue.Entry, turn string) {
+			takeConsumed(e)
 			c.queueStarted(t, turn)
 		})
 	default:
@@ -184,9 +193,11 @@ func (n *Node) editCodexQueue(ctx context.Context, id string, keep []int, shown 
 		return nil, err
 	}
 	if err = queue.Delete(ctx, entry); err == nil {
+		left := edit.Remaining()
 		c.mu.Lock()
 		if cur, ok := c.threads[t.id]; ok && cur.queueEpoch == t.queueEpoch && !cur.queueClosed && !cur.archived {
-			c.queues.Remember(id, edit.Left(), time.Now())
+			texts, _, hidden := codexqueue.ProjectSnapshot(left)
+			c.queues.RememberRevision(id, texts, codexqueue.Revision(t.id, left), time.Now(), hidden)
 		}
 		c.mu.Unlock()
 		n.markCodexQueuedWithdrawn(id, entry.ClientMsgID(), nil)
@@ -211,6 +222,6 @@ func (c *codexRemote) updateQueue(t remoteThread, left []codexqueue.Entry, refre
 		c.refreshQueueLocked(cur)
 		return
 	}
-	texts, _ := codexqueue.ExtractSnapshot(left)
-	c.queues.RememberRevision(t.publicID, texts, codexqueue.Revision(t.id, left), time.Now())
+	texts, _, hidden := codexqueue.ProjectSnapshot(left)
+	c.queues.RememberRevision(t.publicID, texts, codexqueue.Revision(t.id, left), time.Now(), hidden)
 }

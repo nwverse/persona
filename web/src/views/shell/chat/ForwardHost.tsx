@@ -1,7 +1,7 @@
 // Mounted once, with the app shell (#3899): Forward to opens for whichever chat's message, or messages (#3838), asked
 // (lib/forward.ts openForward). The dialog is its own chunk, loaded on the first Forward (not at idle: IDLE_TIER_BUDGET).
 import { Suspense, useCallback, useEffect, useState } from "react";
-import { onOpenForward, type ForwardBatch } from "../../../lib/forward";
+import { onOpenForward, type ForwardBatch } from "../../../lib/forward-state";
 import { lazyPage } from "../../../lib/lazy-page";
 import { OverlayBoundary } from "../../LazyOverlay";
 

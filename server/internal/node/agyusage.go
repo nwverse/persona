@@ -13,6 +13,7 @@ import (
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -94,7 +95,7 @@ func lookupAgyModelWindow(model string) int {
 }
 
 func lookupAgyWindowMap(windows map[string]int, model string) int {
-	return transcriptindex.LookupAgyWindowMap(windows, model, isBracketedModel)
+	return transcriptindex.LookupAgyWindowMap(windows, model, transcriptindex.IsBracketedModel)
 }
 
 func agyModelCandidates(models ...string) []string {
@@ -102,7 +103,7 @@ func agyModelCandidates(models ...string) []string {
 }
 
 func agyContextWindow(l *proto.ManagedLauncher, model string, recorded, used int, catalogLookup func(string) int, fallbackModels ...string) int {
-	return transcriptindex.AgyContextWindow(l, model, recorded, used, launcherContextWindow, catalogLookup, contextWindowOf, fallbackModels...)
+	return transcriptindex.AgyContextWindow(l, model, recorded, used, transcriptindex.LauncherContextWindow, catalogLookup, transcriptindex.ContextWindowOf, fallbackModels...)
 }
 
 // usageMetaDeps binds the list pass, Node state and transcript-index rules
@@ -120,8 +121,8 @@ func (n *Node) usageMetaDeps(pass *agyRound) agy.UsageMetaDeps {
 			if n == nil || n.state == nil || sessionID == "" {
 				return ""
 			}
-			if st, ok := n.state.get(sessionID); ok {
-				return st.Model
+			if st, ok := n.state.Get(sessionID); ok {
+				return st.Model()
 			}
 			return ""
 		},
@@ -148,7 +149,18 @@ func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *agyRound) {
 	}
 	var conversation string
 	if s.SourceInstanceID != agyRemoteRuntimeID {
-		conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+		if h := n.runtimes.ownerOf(s.SessionID); h != nil {
+			if dir := h.agyDataDir(); dir != "" {
+				n.rememberAgyRoot(dir)
+			}
+			if conv, _, ok := n.agyRuntimeConversation(h, s.SessionID); ok {
+				conversation = conv
+			} else if !h.isDaemon() && !h.remoteAgent() {
+				conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+			}
+		} else {
+			conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+		}
 	}
 	n.resolveAgyContextIn(s, conversation, pass)
 }
@@ -202,14 +214,14 @@ func (p *agyRound) rememberAgyMeta(conversation string, meta agySessionMeta, rea
 }
 
 func (n *Node) agyTranscriptMetaAt(conversation string, now time.Time) (agySessionMeta, bool) {
-	if n == nil || conversation == "" || !uuidRe.MatchString(conversation) {
+	if n == nil || conversation == "" || !sessionassistant.UUIDPattern.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
 	return n.agyTranscriptMetaIn(n.agyRootKnownFor(conversation), conversation, now, agyTranscriptPath)
 }
 
 func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bool) {
-	if n == nil || conversation == "" || !uuidRe.MatchString(conversation) {
+	if n == nil || conversation == "" || !sessionassistant.UUIDPattern.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
 	now := time.Now().UTC()
@@ -222,7 +234,7 @@ func (n *Node) agyDesktopTranscriptMeta(conversation string) (agySessionMeta, bo
 }
 
 func (n *Node) agyTranscriptMetaIn(dir, conversation string, now time.Time, rel string) (agySessionMeta, bool) {
-	if n == nil || dir == "" || conversation == "" || !uuidRe.MatchString(conversation) {
+	if n == nil || dir == "" || conversation == "" || !sessionassistant.UUIDPattern.MatchString(conversation) {
 		return agySessionMeta{}, false
 	}
 	key := transcriptindex.AgyMetaKey(dir, conversation, rel, agyFullTranscriptPath)
@@ -379,7 +391,7 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 		u.background.Apply(s)
-		agytranscript.ApplyActivity(s, u.Turn(), n.live.agyOff.Load()) // the newest landed step, as a transcript row's activity (#26900)
+		agytranscript.ApplyActivity(s, u.Turn(), n.liveBook.AgyOff()) // the newest landed step, as a transcript row's activity (#26900)
 		if s.Model == "" && u.Model() != "" {
 			s.Model = u.Model()
 		}

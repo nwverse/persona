@@ -1,5 +1,19 @@
 # Lessons: web UI and interactions
 
+## Joined Tailwind classes do not override each other (#51485)
+
+`cx(base, className)` joins classes, it does not merge them: with `text-[12.5px]` in a primitive's base and `text-xs` from
+the caller, both apply and the one later in the generated stylesheet wins, whatever order the call wrote. A primitive
+that takes a `className` drops its own size when the caller names one (`textSize` in `web/src/ui/atoms.tsx`). A class
+nothing defines (`text-danger`) fails silently the same way: it draws nothing, so the font ratchet now refuses one.
+
+## Check side panel navigation with real input (#51276)
+
+Chromium can run a microtask between a window capture listener and React's delegated click handler. Clearing the
+panel trigger there lost Back for both pointer and Enter activation. A scripted `element.click()` kept the JavaScript
+stack busy through both listeners and hid the bug. Check the event's dispatch phase and exercise the actual button
+with Playwright. Also check a stopped event followed by an unrelated open before the next microtask.
+
 ## Hold sidebar scroll across transit routes and async redirects (#50068)
 
 - Sidebar links to tasks and to-dos navigate through `/todos`, which `TodosSplitGateBody` replaces with `/tasks/...` or
@@ -11,6 +25,13 @@
   To-dos, yet an unbound re-armed hold (or a direct `tasks` open) can also leak onto a later `⌘K` or direct link within
   the 2 s window. Bind the hold to its `nav-stack` entry on initial open and again on the replaced destination inside
   `carrySidebarTodoScrollHold`, clearing the hold as soon as any later navigation leaves that entry.
+
+## Keep loaded Agent groups when the sort order refreshes (#51341)
+
+Archiving a session refreshes pins and mutes. Even identical values can produce a new comparator. Rebuilding
+every open section on that change briefly emptied the list, so Chromium clamped the scroll position and the
+second page disappeared. Update the order with `setPresentation` and test that a focused neighbor on the second
+page survives the removal and refresh. Checking the final first page alone misses the jump.
 
 ## A single edit and a replaced layout have different undo lifetimes (#45093)
 
@@ -377,6 +398,10 @@ reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export
 with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
 idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
 
+Check both the reader and the renderer (#51138). Moving a card's open action out of its shell still leaves the
+target parser on the first screen if the transcript imports its reply tag parser from the same module. Import the
+tag parser directly and keep open actions with the controls so a click retains the browser's user activation.
+
 Such a split also moves the idle line when no idle code changes (#31983). The idle pages import first-screen code by
 its minified export names, and the build counts their gzip without fixing names, so a change in what `app-first` exports
 renames those imports and the locals that follow them. Six splits that left every idle chunk's modules as they were
@@ -408,6 +433,10 @@ make synchronous unit suites preload the new boundary; the browser check still o
 New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
 
 ## Narrow startup locale entries against the built cold chunks
+
+When the build asks for new startup keys, check which import brought in their reader first. In #51079 the chat
+shell needed the link picker's close handler. Publishing a copy of picker visibility into `link-more.ts` made the
+shell load document editing too. Moving three strings into startup still left the first screen over budget.
 
 A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
 chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
@@ -900,6 +929,11 @@ deadline: "Loading conversation" for ten seconds on every load, unless the user 
 tests load all catalogs and cannot see it, and the main thread is idle meanwhile. A production build against the mock
 hub shows it as a gap with no requests; wrapping `globalThis.__personaI18nRest` to log each caller's stack names the
 held import.
+
+The first cache read also waits for every import in `useTranscript.ts`'s `loadReconcile()`, including the helper that
+keeps a reader's place across history changes (#51004). Even a helper with no strings waits for a catalog in production.
+`main-i18n-order.test.ts` checks each import against the build's gate. Keep the browser check too, since it covers
+waits outside that loader.
 
 ## A dynamic import of a first-screen module keeps all of its exports there (#34631)
 
@@ -2841,6 +2875,15 @@ you split small helpers: moving a few hundred bytes of code measured anywhere fr
 blocks elsewhere, and words weigh most in Japanese. The UI governance counts a control that moves to a lazy file as new,
 so the frame with the button stayed where it was and what it says moved.
 
+Look for words too (#50952): the text of a model error's fix and of a `/loop` draft came with every cold start, because
+their namespaces were listed whole. The functions that read them moved to files of their own, and the words went along.
+What waits for such a chunk must not offer the wrong thing meanwhile: the error card holds its Retry back until
+it knows the fix. A further divider of 2.4 KB freed 39 B, as its lazy frame costs as much, so it stayed.
+
+Catalog entries match prefixes. The first screen's `lib-inbox.undo` entry also covers `lib-inbox.undone_failed`,
+which a single-item action can read before the full catalog arrives (#51337). Check both directions of the
+action with the rest of the catalog held back, then release it and check the bulk action.
+
 ## A missing field can be an answer, not a gap (#50607)
 
 Cards had a chain of stand-ins for an empty or generic title: direction, session row, to-do, folder. For a bot's card the
@@ -2848,6 +2891,34 @@ hub leaves the title out on purpose, and each stand-in put it back. Before you f
 it may have meant that, and give a surface one function for the name rather than `a || b || c` of its own: the sidebar,
 the system notification, Main chat's tray and the answered history each had one, and a fix of the chain alone would have
 missed them. Test it with a page that does know the name, and with the field going away while the card waits.
+
+## A rule the first screen must know can keep its answer there and its reasoning elsewhere (#51013)
+
+A blocked bot has to be known from the first frame, or its cached chat shows for a moment after a reload. The code that
+works it out cost 630 B of the first screen, most of the room left. Only the kept answer and a short queue stayed there
+(`lib/bot-shut.ts`, 260 B with the calls). The rest loads after the first render and reads what the queue held, in order.
+
+## What answers a refusal must not bring back what was refused (#51599)
+
+A refused chat had the waiting cards read, with the one function there was for that, which also reads the list of chats. The list
+had the chat, so it opened, asked again and was refused again: 300 requests a second, without an end. There was a count against
+that, but each list set it back. The test of it had a hub whose list lacks the chat, so it passed. Give such a test a hub that
+answers everything else as a real one does, and count the requests in the built app as well.
+
+A review then asked for random orders (#51690). The order it was worried about was right already, but within 150 seeds the model had one
+that nobody had thought of: a wait of "three changes at most" ran out while the hub had not answered at all. Count answers for
+such a limit, not events that happen to pass by. A failed read is no answer either: one function returned `undefined` for "none"
+and for "no idea", so three errors counted as three times none. Return the two apart. Let the made-up hub contradict itself, be
+late, have nothing and lose answers in every way a read can fail, run some thousand seeds once, and check that the model fails
+when each rule is taken out (`bot-blocked.refused.model.test.ts`).
+
+An answer can carry somebody else's failure (#51864). The hub gives 200 and an empty list when its own question to the manager
+failed, so telling answers from errors on the page was not enough. Before "none" is taken for an answer, follow it to where it is
+made, and see what else ends there.
+
+"Not while one is out" needs a note that somebody asked (#51935). A guard against a second read dropped the wish for it as well, and that
+was the last event there was. Keep one flag beside the read, look at it when the read is back, and test it with an event that
+nothing follows.
 
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 

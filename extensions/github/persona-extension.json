@@ -55,6 +55,13 @@
         "hosts": ["github.com", "www.github.com", "api.github.com", "ssh.github.com"],
         "capabilities": ["pr_status"]
       }
+    ],
+    "people_lookup": [
+      {
+        "id": "github",
+        "name": "GitHub",
+        "prefixes": ["github", "gh"]
+      }
     ]
   },
   "configuration": {

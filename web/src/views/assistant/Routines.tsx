@@ -586,7 +586,7 @@ function RoutinesPage({
         {/* host-owned sidebar navigation toggle */}
         <IconButton icon="sidebar" label={t("assistant-routines.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         {rpgIcons && <rpgIcons.RpgRoleIcon role="courier" size={24} decorative />}
-        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">{t("assistant-routines.title")}</h1>
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("assistant-routines.title")}</h1>
         {pagePinPlacement.showPin && <PinPageButton pageKey="routines" data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />}
         {/* host-owned page refresh control */}
         <IconButton

@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,10 +59,6 @@ const (
 	maxLauncherDisplayName = 64
 )
 
-func cleanLauncherModels(in []proto.AgentModel) []proto.AgentModel {
-	return runtimeextras.CleanLauncherModels(in, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
-}
-
 // cleanLaunchers keeps unique runtime launchers with shell or runtime-id names, valid agents, clipped text and bounded
 // lists. Permission modes are Persona's once read (proto.PermissionModeSet).
 func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
@@ -72,7 +70,7 @@ func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
 			if !shellcmd.NameRe.MatchString(l.AssistantFor) { // a launcher's name, or none
 				l.AssistantFor = ""
 			}
-			l.Models = cleanLauncherModels(l.Models)
+			l.Models = runtimeextras.CleanLauncherModels(l.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
 		})
 }
 
@@ -275,11 +273,11 @@ func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (
 			return nil, nil, refusal("launcher_missing", i18n.T(i18n.From(ctx), "hub-context_handoff.launcher_missing"), nil)
 		}
 		if sameKind(h) {
-			p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
+			p.AgentType = n.launcherConfig().AgentKind(p.Launcher, p.AgentType)
 		} else {
 			p.Shell = true
 			if h.id() == t3code.RuntimeID { // T3 Code's bridge picks its provider of that kind (t3codebridge_models.go)
-				p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
+				p.AgentType = n.launcherConfig().AgentKind(p.Launcher, p.AgentType)
 			}
 		}
 	}
@@ -308,9 +306,9 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 	// What the session ran with, for what the takeover leaves out: its directory, and its launcher — a branch's is the
 	// provider of the session it was branched from (fork.go), so the runtime continues it on the same account rather
 	// than on whichever provider ran last (#8130).
-	st, _ := n.state.get(p.Resume)
-	p.Cwd = cmp.Or(p.Cwd, st.Cwd)
-	p.Launcher = cmp.Or(p.Launcher, st.Launcher)
+	st, _ := n.state.Get(p.Resume)
+	p.Cwd = cmp.Or(p.Cwd, st.Cwd())
+	p.Launcher = cmp.Or(p.Launcher, st.Launcher())
 	if p.Cwd == "" {
 		if path := n.transcriptPath(p.Resume); path != "" {
 			if fi, err := os.Stat(path); err == nil {
@@ -362,11 +360,11 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
-	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+	if isGuest, isRoom, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 		if isRoom {
-			return errRoomRecord
+			return assistantguest.ErrRoomRecord
 		}
-		return errGuestAgent
+		return assistantguest.ErrAgent
 	}
 	h := n.engineRuntime(ctx)
 	if h == nil {
@@ -375,9 +373,9 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	var clearTaskChannel bool
 	wireText := text
 	if !h.supportsTaskInstructions() && n.state != nil {
-		if st, ok := n.state.get(id); ok && st.TaskInstructions != "" && st.TaskInstructionChannel != "" {
+		if st, ok := n.state.Get(id); ok && st.TaskInstructions() != "" && st.TaskInstructionChannel() != "" {
 			var err error
-			if wireText, err = nodekit.TaskResumeFallback(ctx, wireText, st.TaskInstructions, true, st.TaskInstructionChannel); err != nil {
+			if wireText, err = nodekit.TaskResumeFallback(ctx, wireText, st.TaskInstructions(), true, st.TaskInstructionChannel()); err != nil {
 				return err
 			}
 			clearTaskChannel = true
@@ -408,7 +406,7 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 		}
 		n.logRuntimeSendErr(h, "session.send", to, err)
 	} else if clearTaskChannel && n.state != nil {
-		n.state.clearTaskInstructionChannel(id)
+		n.state.ClearTaskInstructionChannel(id)
 	}
 	return err
 }
@@ -442,7 +440,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requ
 		return proto.LauncherModels{}, err
 	}
 	// Apply the same bounds as runtime.launchers before exposing a native response.
-	out.Agent, out.Models = fallback.Agent, cleanLauncherModels(out.Models)
+	out.Agent, out.Models = fallback.Agent, runtimeextras.CleanLauncherModels(out.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
 	out.SupportsStartModel = false // only the node's native omp start can advertise this.
 	if out.Models == nil {
 		out.Models = []proto.AgentModel{}
@@ -463,7 +461,7 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 	if !supported {
 		return proto.LauncherCheck{}, false
 	}
-	ctx, cancel := context.WithTimeout(ctx, launcherCheckTimeout)
+	ctx, cancel := context.WithTimeout(ctx, launchers.CheckTimeout)
 	defer cancel()
 	start := time.Now()
 	var result proto.LauncherCheck

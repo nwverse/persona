@@ -1,0 +1,234 @@
+package sessioncache
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// Deleting a conversation (issue #801) only takes it out of the apps' lists: the hub notes when (settings
+// sessions.deleted, by "machine/conversation id") and leaves out of what it sends the apps an offline session that has
+// not been used since. The transcript stays on its computer; once the session is used again (resumed, a new
+// message) it is listed again. A start that failed (start_error) goes the same way, right away instead of when the
+// node forgets it. A finished one that is still open (idle, seen) goes too. Running sessions and the assistant's
+// conversations (they archive) cannot be deleted.
+
+const DeletedSessionsKey = "sessions.deleted"
+
+// A DeletionBook holds the recoverable list hides for a hub. Its zero value loads on demand.
+type DeletionBook struct {
+	mu     sync.Mutex
+	loaded bool
+	m      map[string]time.Time // "machine/session id" → when it was deleted, as saved
+	// m split at the first "/": machine → session id → when. Every push looks up its machine here instead of going
+	// through all the notes, which never expire. The maps are replaced, never changed, so readers keep theirs.
+	byMachine map[string]map[string]time.Time
+}
+
+type DeletionStore interface {
+	Setting(context.Context, string, any) (bool, error)
+	PutSetting(context.Context, string, any) error
+}
+
+// Deletions binds the book to the current hub store and its delivery path.
+type Deletions struct {
+	book    *DeletionBook
+	store   DeletionStore
+	logf    func(string, ...any)
+	changed func()
+}
+
+func (b *DeletionBook) Bind(store DeletionStore, logf func(string, ...any), changed func()) Deletions {
+	return Deletions{b, store, logf, changed}
+}
+
+// notesByMachine is DeletionBook.byMachine for the notes m.
+func notesByMachine(m map[string]time.Time) map[string]map[string]time.Time {
+	out := map[string]map[string]time.Time{}
+	for k, t := range m {
+		if machine, sid, ok := strings.Cut(k, "/"); ok {
+			if out[machine] == nil {
+				out[machine] = map[string]time.Time{}
+			}
+			out[machine][sid] = t
+		}
+	}
+	return out
+}
+
+// deletedLocked reads the notes once; b.mu is held. A failed read leaves them unloaded (nothing is saved over them).
+func (h Deletions) deletedLocked(ctx context.Context) bool {
+	b := h.book
+	if b.loaded {
+		return true
+	}
+	m := map[string]time.Time{}
+	if h.store != nil {
+		if _, err := h.store.Setting(ctx, DeletedSessionsKey, &m); err != nil {
+			h.logf("load deleted sessions: %v", err)
+			return false
+		}
+	}
+	if m == nil {
+		m = map[string]time.Time{}
+	}
+	b.m, b.byMachine, b.loaded = m, notesByMachine(m), true
+	return true
+}
+
+// deletedAt is when each deleted session of machine was deleted, by session id (nil: none). Read only: it is the
+// book's own map, which nobody changes.
+func (h Deletions) deletedAt(machine string) map[string]time.Time {
+	b := h.book
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !h.deletedLocked(context.Background()) {
+		return nil
+	}
+	if !strings.Contains(machine, "/") {
+		return b.byMachine[machine]
+	}
+	// hub.json does not forbid a "/" in a machine id; byMachine splits such notes at its first "/", so go through them.
+	var out map[string]time.Time
+	prefix := machine + "/"
+	for k, t := range b.m {
+		if sid, ok := strings.CutPrefix(k, prefix); ok {
+			if out == nil {
+				out = map[string]time.Time{}
+			}
+			out[sid] = t
+		}
+	}
+	return out
+}
+
+// Snapshot returns a copy of all hub deletion notes ("machine/conversation id" → when deleted),
+// or false while the settings could not be read.
+func (h Deletions) Snapshot(ctx context.Context) (map[string]time.Time, bool) {
+	b := h.book
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !h.deletedLocked(ctx) {
+		return nil, false
+	}
+	out := make(map[string]time.Time, len(b.m))
+	maps.Copy(out, b.m)
+	return out, true
+}
+
+// Shown is list (a machine's decorated sessions) without the ones the user deleted: what the apps get. When none is
+// left out, as on most pushes, it is list itself: a session is ~1.4 KB and a busy machine lists 150, so a copy was
+// ~200 KB on every push. list is never changed.
+func (h Deletions) Shown(machine string, list []proto.Session) []proto.Session {
+	del := h.deletedAt(machine)
+	hidden := func(s *proto.Session) bool {
+		return s.IsDeleted() || s.Archived && !s.Assistant || proto.SessionHiddenByDeletion(*s, del)
+	}
+	for i := range list {
+		if !hidden(&list[i]) {
+			continue
+		}
+		out := make([]proto.Session, i, len(list)-1)
+		copy(out, list[:i])
+		for j := i + 1; j < len(list); j++ {
+			if !hidden(&list[j]) {
+				out = append(out, list[j])
+			}
+		}
+		return out
+	}
+	return list
+}
+
+var (
+	errDeleteRunning   = i18n.Err("hub-deleted_sessions.running")
+	errDeleteAssistant = i18n.Err("hub-deleted_sessions.assistant")
+	ErrDeleteUnknown   = i18n.Err("hub-deleted_sessions.unknown")
+	errDeleteHeld      = i18n.Err("hub-deleted_sessions.held")
+)
+
+// Hide validates the current decorated row before recording a recoverable deletion.
+func (h Deletions) Hide(ctx context.Context, machine string, s proto.Session, found bool) (int, error) {
+	switch {
+	case !found:
+		return http.StatusNotFound, ErrDeleteUnknown
+	case s.Assistant:
+		return http.StatusBadRequest, errDeleteAssistant
+	case s.Starting || s.Status == proto.StatusWorking || (s.Status == proto.StatusBlocked && !s.IsUnanswerableExternalClaude()):
+		return http.StatusConflict, errDeleteRunning
+	case holdsMessages(s):
+		// Its computer's manager would send them once the computer is back, and the first would start it again: the
+		// owner deletes those first (#10661).
+		return http.StatusConflict, errDeleteHeld
+	}
+	if err := h.Note(ctx, machine, s.ConversationID(), time.Now().UTC()); err != nil {
+		return http.StatusInternalServerError, err
+	}
+	return http.StatusOK, nil
+}
+
+// holdsMessages: s's row shows messages held for it while its computer is away (proto.UndeliveredMessage.Computer).
+func holdsMessages(s proto.Session) bool {
+	return s.Undelivered != nil && slices.ContainsFunc(*s.Undelivered, func(u proto.UndeliveredMessage) bool { return u.Computer != "" })
+}
+
+// Note keeps deletion timestamps without expiry. A manager may retain
+// an archived/restored snapshot indefinitely, including across its downtime;
+// expiring a tombstone would unexpectedly revive that old conversation.
+func (h Deletions) Note(ctx context.Context, machine, id string, at time.Time) error {
+	if h.store == nil {
+		return errors.New("no database")
+	}
+	b := h.book
+	b.mu.Lock()
+	if !h.deletedLocked(ctx) {
+		b.mu.Unlock()
+		return errors.New("deleted sessions could not be read")
+	}
+	next := make(map[string]time.Time, len(b.m)+1)
+	for k, t := range b.m {
+		next[k] = t
+	}
+	key := machine + "/" + id
+	next[key] = at
+	byMachine := make(map[string]map[string]time.Time, len(b.byMachine)+1)
+	maps.Copy(byMachine, b.byMachine)
+	mk, sid, _ := strings.Cut(key, "/") // as notesByMachine splits it
+	mine := make(map[string]time.Time, len(byMachine[mk])+1)
+	maps.Copy(mine, byMachine[mk])
+	mine[sid] = at
+	byMachine[mk] = mine
+	if err := h.store.PutSetting(ctx, DeletedSessionsKey, next); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	b.m, b.byMachine = next, byMachine
+	b.mu.Unlock()
+	h.changed()
+	return nil
+}
+
+// DeletionView is a read-only view of a single machine's immutable deletion timestamps.
+type DeletionView struct{ notes map[string]time.Time }
+
+func (h Deletions) For(machine string) DeletionView { return DeletionView{h.deletedAt(machine)} }
+
+func (v DeletionView) Lookup(id string) (time.Time, bool) { at, ok := v.notes[id]; return at, ok }
+func (v DeletionView) Hides(row proto.Session) bool {
+	return proto.SessionHiddenByDeletion(row, v.notes)
+}
+func (v DeletionView) LegacyInput(id, owner string, kept []proto.Session, told Told) LegacyMachineInput {
+	return NewLegacyMachineInput(id, owner, kept, v.notes, told)
+}
+func (v DeletionView) ResolveInfo(raw json.RawMessage, callErr error, row proto.Session, listed bool, mid, sid, owner string) (json.RawMessage, error) {
+	return ResolveInfo(raw, callErr, row, listed, mid, sid, owner, v.notes)
+}

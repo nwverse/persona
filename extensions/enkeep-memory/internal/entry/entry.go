@@ -318,6 +318,7 @@ type DispositionRecord struct {
 	Reason      string `json:"reason,omitempty"`
 	Landed      string `json:"landed,omitempty"`
 	PendingDay  string `json:"pending_day,omitempty"`
+	Repeat      bool   `json:"repeat,omitempty"`
 	At          string `json:"at"`
 }
 
@@ -333,6 +334,21 @@ func (e *Entry) LatestDisposition() *DispositionRecord {
 		}
 	}
 	return nil
+}
+
+// SupervisorRepeatDay returns the newest repeat-mark day matching day; an empty day matches any occurrence.
+func SupervisorRepeatDay(e *Entry, day string) string {
+	latest := ""
+	if e == nil {
+		return latest
+	}
+	for _, v := range e.Verdicts {
+		d := v.Disposition
+		if d != nil && d.Repeat && (day == "" || (d.PendingDay != "" && strings.HasPrefix(day, d.PendingDay))) && d.PendingDay > latest {
+			latest = d.PendingDay
+		}
+	}
+	return latest
 }
 
 // ResolvedDisposition returns the current destination only when no newer
@@ -784,4 +800,17 @@ type TypeDef struct {
 	Origin  string `json:"origin"` // seed (the first-run starter pack), model (seen ≥2 times), user
 	Seen    int    `json:"seen"`
 	Renamed string `json:"renamed,omitempty"` // the user renamed or merged it into this one
+}
+
+// RedactSecretQuotes applies redact to any inline evidence quote matching
+// isSecret on a newly constructed or hydrated Entry.
+func (e *Entry) RedactSecretQuotes(isSecret func(string) bool, redact func(string) string) {
+	if e == nil || isSecret == nil || redact == nil {
+		return
+	}
+	for i := range e.Evidence {
+		if e.Evidence[i].Quote != "" && isSecret(e.Evidence[i].Quote) {
+			e.Evidence[i].Quote = redact(e.Evidence[i].Quote)
+		}
+	}
 }

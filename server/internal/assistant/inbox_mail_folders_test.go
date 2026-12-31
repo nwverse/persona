@@ -29,7 +29,7 @@ func TestInboxMailFolderUIDs(t *testing.T) {
 	round := func(inbox, folder []assistantwire.InboxMailSummary) {
 		a := assistantwire.InboxMailAccount{ID: "a1", Email: "me@example.test", Messages: inbox,
 			Folders: []assistantwire.InboxMailFolder{{Name: "GitHub", UIDValidity: 8, Messages: folder}}}
-		h.Service.collectMail(ctx, &assistantwire.InboxMailRead{Accounts: []assistantwire.InboxMailAccount{a}})
+		h.Service.inbox.sources.CollectMail(ctx, &assistantwire.InboxMailRead{Accounts: []assistantwire.InboxMailAccount{a}})
 	}
 	inbox := []assistantwire.InboxMailSummary{mailPage("INBOX", 9000, false)}
 	round(inbox, nil)
@@ -77,7 +77,7 @@ func TestInboxMailFoldersOffPageAndRenumber(t *testing.T) {
 	f := assistantwire.InboxMailFolder{Name: "GitHub", UIDValidity: 8, Messages: []assistantwire.InboxMailSummary{msg}}
 	collect := func(folders ...assistantwire.InboxMailFolder) {
 		a.Folders = folders
-		h.Service.collectMail(ctx, &assistantwire.InboxMailRead{Accounts: []assistantwire.InboxMailAccount{a}})
+		h.Service.inbox.sources.CollectMail(ctx, &assistantwire.InboxMailRead{Accounts: []assistantwire.InboxMailAccount{a}})
 	}
 	collect(f)
 	if len(h.in.mail.bodyAsks) != 2 || !slices.Contains(h.in.mail.bodyAsks, assistantwire.InboxMailRef{AccountID: a.ID, Mailbox: f.Name, UID: 7}) {

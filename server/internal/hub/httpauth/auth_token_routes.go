@@ -37,11 +37,17 @@ const (
 type Principal = principal
 
 type principal struct {
-	ID           string
-	Role         string
-	PairHash     string
-	PairRedeemed bool
-	Machine      string
+	ID               string
+	Name             string
+	Role             string
+	Kind             string
+	PairHash         string
+	PairRedeemed     bool
+	Machine          string
+	Scopes           []string
+	PairExpires      time.Time
+	ExpiresAt        time.Time
+	RegisteredDevice bool
 }
 
 // PhonePrimaryView is the "phone" object of GET /api/v1/auth/tokens and PUT /api/v1/phone/primary. It moved with

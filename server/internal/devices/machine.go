@@ -258,6 +258,8 @@ type Machine struct {
 	claudeDirsMu sync.Mutex
 	// hiddenDirs is the machine's hidden Agent folders, cached (agentdirs.go).
 	hiddenDirs hiddenDirsCache
+	// botChats are the chats of the machine's bots (bot_chats.go).
+	botChats botChats
 	// herdrSessionsBlocked is the machine's blocked named herdr sessions, cached (herdrsessions.go).
 	herdrSessionsBlocked herdrSessionsCache
 	// nodeCmd replaces the node command (tests).
@@ -1073,11 +1075,11 @@ func isReadOnlyDeviceMethod(method string) bool {
 	}
 	switch method {
 	case "ping", proto.MethodDebugTraceQuery, "telemetry.spans",
-		"sessions.history", "sessions.exists", "session.item", "session.image",
+		"sessions.history", "sessions.exists", proto.MethodSessionsBots, "session.item", "session.image",
 		"session.skills", "session.echo_status",
 		"herdr.server.status", "herdr.sessions.list",
 		"launchers.list", "launchers.models", "start.status",
-		"machine.diagnose", "machine.storage.usage",
+		"machine.diagnose", "machine.storage.usage", proto.MethodMachineWorkDirGet,
 		"fs.list", "fs.read", "fs.stat", "fs.task.list",
 		"task.workspace.capabilities", "update.inventory", "usage.windows",
 		"agentbot.roster", "agentbot.items", "agentbot.describe", "agentbot.history",
@@ -1363,6 +1365,7 @@ func (m *Machine) takeRows(list []proto.Session) proto.SessionOffsets {
 		list[i].Title = transcript.ListTitle(list[i].Title)
 		offsets.Record(list[i].SessionID, i)
 	}
+	m.noteBotChats(list)
 	return offsets
 }
 
@@ -1598,6 +1601,8 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		return // the manager's alone
 	case "claude.dirs":
 		m.rememberClaudeDirs(params)
+	case proto.EventOrcaBotsChanged:
+		m.askBotChats(true) // it may know now whose chat one is
 	case proto.EventEnginesChanged: // what the node found of its engines changed since node.info (node/orcaengine.go)
 		m.onEnginesChanged(params)
 		return

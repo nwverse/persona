@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
@@ -23,7 +24,11 @@ const (
 var ErrConfirmRequired = i18n.Err("assistant-profile.full_access_confirmation_required")
 
 // Settings is a segment of the flat assistant profile.
-type Settings struct{ v stored }
+type Settings struct {
+	v                         stored
+	rawDefaultMode, rawPolicy string
+	projected                 bool
+}
 
 // stored is the persisted shape. It stays unnamed (an alias), so a decode error names only the member.
 type stored = struct {
@@ -54,7 +59,7 @@ func (s Settings) Tier() string {
 // SavedPolicy is the stored orchestration policy, without what the tier makes of it (Policy).
 func (s Settings) SavedPolicy() string { return s.v.OrchestrationPolicy }
 
-// SavedAutonomous reports whether SavedPolicy is autonomous. The prompt switches follow it.
+// SavedAutonomous reports whether SavedPolicy is autonomous.
 func (s Settings) SavedAutonomous() bool { return s.v.OrchestrationPolicy == OrchestrationAutonomous }
 
 // Policy is the orchestration policy in force.
@@ -104,13 +109,34 @@ func (s Settings) SavedReversible() *bool {
 // SaveReversible stores the switch.
 func (s *Settings) SaveReversible(on *bool) { s.v.AutoApproveReversibleSettings = on }
 
-// Projected is s as the running manager reads it: a set tier replaces the stored mode and policy.
+// Projected is s as the running manager reads it: a set tier replaces the stored mode and policy. The stored legacy
+// fields stay available through State so drift remains visible after projection.
 func (s Settings) Projected() Settings {
 	if s.v.PermissionTier != "" {
+		s.rawDefaultMode, s.rawPolicy, s.projected = s.v.DefaultPermissionMode, s.v.OrchestrationPolicy, true
 		s.v.DefaultPermissionMode = dispatchcap.EffectiveDefaultPermissionMode(s.v.PermissionTier, s.v.DefaultPermissionMode)
 		s.v.OrchestrationPolicy = s.Policy()
 	}
 	return s
+}
+
+// State is the single derived permission and orchestration state projected on /assistant and /model-config.
+func (s Settings) State(watch *bool) assistantwire.PermissionState {
+	mode, policy := s.v.DefaultPermissionMode, s.v.OrchestrationPolicy
+	if s.projected {
+		mode, policy = s.rawDefaultMode, s.rawPolicy
+	}
+	return dispatchcap.ResolveGlobalPermissionState(s.v.PermissionTier, mode, policy, s.v.AutoApproveReversibleSettings, watch)
+}
+
+// StateView is State projected on the assistant wire view, carrying the owner hint only when reconciliation is needed.
+func (s Settings) StateView(lang i18n.Lang, watch *bool) assistantwire.PermissionStateView {
+	state := s.State(watch)
+	hint := ""
+	if state.ReconciliationRequired {
+		hint = PermissionTierMigrationHint(lang)
+	}
+	return state.View(hint)
 }
 
 // KeepsTier reports whether changing setting key by action to value is a change of the orchestration policy after which
@@ -158,9 +184,15 @@ func (s *Settings) SetPolicy(policy string, watch **bool) {
 }
 
 // SetDefaultMode saves the mode of an older client. With a tier set it is a tier change, and reaching full access that
-// way needs confirmed.
+// way needs confirmed. Without a tier, a legacy autonomous policy already resolves to full access; otherwise a new
+// escalation to full access needs the owner's confirmation. A stored full-access value (an old archive included) can
+// be saved again unchanged, and the mode-only write never derives orchestration or auto-approval fields.
 func (s *Settings) SetDefaultMode(mode string, confirmed bool, watch **bool) error {
 	if s.v.PermissionTier == "" {
+		if dispatchcap.RequiresOwnerConfirmation(dispatchcap.NormalizePermissionTier(mode)) &&
+			!s.Autonomous() && !s.storedModeIsFullAccess() && !confirmed {
+			return ErrConfirmRequired
+		}
 		s.v.DefaultPermissionMode = mode
 		return nil
 	}
@@ -170,6 +202,12 @@ func (s *Settings) SetDefaultMode(mode string, confirmed bool, watch **bool) err
 	}
 	s.SetTier(tier, watch)
 	return nil
+}
+
+// storedModeIsFullAccess reports whether the persisted default mode already represents full access, so re-saving the
+// same legacy value is not a new escalation.
+func (s Settings) storedModeIsFullAccess() bool {
+	return dispatchcap.NormalizePermissionTier(s.v.DefaultPermissionMode) == dispatchcap.TierFullAccess
 }
 
 // Patch applies what a settings request sends; nil is not sent. A tier decides alone. confirmed is the owner's

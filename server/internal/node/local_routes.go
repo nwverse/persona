@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"slices"
 	"strings"
 
@@ -11,8 +12,11 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -80,9 +84,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		cancel()
 	}()
 
-	if req.Kind == terminalOutputOpen {
+	if req.Kind == termhost.OutputOpenKind {
 		if !terminalOutputSocketPrivate(c, binding) {
-			refuseTerminalOutput(c)
+			termhost.RefuseOutput(c)
 			return
 		}
 		n.serveTerminalOutput(ctx, c, req.Input)
@@ -115,7 +119,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			p := n.processes.Session(id)
-			return p != nil && p.StartedWith().Agent == "claude" && !p.StartedWith().Guest && p.Origin() != originInbox && p.Attributable()
+			return p.ProvesHooks()
 		}
 		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
 			out, postWrite = n.receipts.Attach(ctx, id, tool, out, owns, n.peer.Call)
@@ -145,7 +149,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			machine := n.machineID
 			n.mu.Unlock()
-			pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": pidPayload()}
+			pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": os.Getpid()}
 			if n.bin != "" {
 				pong["bin"] = n.bin
 			}
@@ -157,7 +161,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			var target nodeclient.UpdateInventoryTarget
 			if err := json.Unmarshal(req.Input, &target); err != nil {
 				resp = map[string]any{"error": "invalid explicit update inventory target"}
-			} else if inventory, err := n.updateInventory(ctx, target); err != nil {
+			} else if inventory, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, doctor.UpdateProcessCensus); err != nil {
 				resp = map[string]any{"error": err.Error()}
 			} else {
 				resp = inventory
@@ -167,7 +171,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
 			resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
 		case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
-			if check, ok := n.codexHooksCheckIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default)); ok {
+			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), codexHookSource{n: n}); ok {
 				resp = check
 			} else {
 				resp = map[string]any{}
@@ -179,7 +183,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = nodeproto.CLIApproval{Reason: i18n.T(i18n.Resolve(req.Locale).Or(i18n.Default), "node-larkgate.runtime_denied")}
 			}
 		case "ask": // personad ask (scriptcli.go)
-			if !n.localOwner(ctx, c) { // a guest or closed worker asks nobody (assistant_aside.go, assistant_guest.go)
+			if !n.localOwner(ctx, c) { // a guest or closed worker asks nobody (assistant_aside.go, assistant/guest)
 				resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: asideScriptRefusal}
 				break
 			}
@@ -341,7 +345,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			// A guest's (its MCP server says so, or this node knows it is one): the hub gives it only its own tools.
 			callerCwd := n.mcpCallerCwd(c, session)
-			detectedGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, callerCwd)
+			detectedGuest, _, guestKind, guestTools, _ := n.guests(nil).Resolve(session, callerCwd)
 			guest := req.Guest || detectedGuest
 			if detectedGuest && (!assistant || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || (rt != nil && (!runtimeSessionID(session) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, session)))) {
 				resp = map[string]any{"tools": []proto.Tool{}}
@@ -353,7 +357,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			mcpSID := session
 			if detectedGuest {
-				mcpSID = n.guestMCPSessionID(session)
+				mcpSID = n.guests(nil).MCPSessionID(session)
 			}
 			params := localext.Query(req.Input, mcpSID, assistant, guest)
 			params.WithSOTASurface = req.WithSOTASurface
@@ -372,7 +376,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// runs those commands with Bash, through its hook. Only a full list: an unchanged one keeps what was sent.
 				// shortcut: a gate that comes or goes while the hub's tools stay the same shows at their next change.
 				visibility := localext.DiscoveryVisibility(res)
-				visitor := n.isVisitorSession(session)
+				visitor := n.sessionFlags().Visitor(session)
 				if res.Tools != nil && rt != nil && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 				}
@@ -524,11 +528,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if viewSession == "" && !assistant && req.Pane != "" {
 				viewSession = n.paneCaller(req.Pane)
 			}
-			detectedGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(sid, n.mcpCallerCwd(c, sid))
+			detectedGuest, _, guestKind, guestTools, _ := n.guests(nil).Resolve(sid, n.mcpCallerCwd(c, sid))
 			guest := req.Guest || detectedGuest
 			paneGuestAgent := !assistant && req.SessionID == "" && req.Pane != "" && sid != "" &&
 				sid == n.paneCaller(req.Pane) && slices.Contains(callerTools, req.Name)
-			if detectedGuest && ((!assistant && !paneGuestAgent) || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
+			if detectedGuest && ((!assistant && !paneGuestAgent) || !assistantguest.ToolAllowed(guestKind, guestTools, req.Name) || (rt != nil && (!runtimeSessionID(sid) || !n.runtimeSupportsGuest(rt) || n.runtimes == nil || !n.runtimes.owns(rt, sid)))) {
 				resp = toolVisibilityDenied()
 				break
 			}
@@ -554,7 +558,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			mcpSID := sid
 			if detectedGuest {
-				mcpSID = n.guestMCPSessionID(sid)
+				mcpSID = n.guests(nil).MCPSessionID(sid)
 			}
 			params := req.MCPCallParams(mcpSID, assistant, guest, runtimereg.MCPOpID(req.OpID))
 			assistantwire.MarkVerifiedSecretStoreCaller(params, req.Name, assistant, guest, desktopAuth.isDesktop)
@@ -579,7 +583,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if origin := n.assistantOrigin(sid); origin != "" {
 				params["origin"] = origin
 			}
-			n.routerMCPAttestation(sid).ApplyCallParams(params, !guest && sid != "")
+			n.sessionFlags().RouterMCPAttestation(sid).ApplyCallParams(params, !guest && sid != "")
 			if req.WaitUpdates {
 				waitID, wait = n.mcpWaits.Begin(c)
 				if wait != nil {
@@ -600,7 +604,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"ok": false, "error": asideScriptRefusal}
 				break
 			}
-			if bundleResp, bundlePostWrite, handled := handleBundleSockRequest(ctx, n.reload, req); handled {
+			if bundleResp, bundlePostWrite, handled := n.reload.bundleUpdate().HandleSock(ctx, req.Kind, req.Input); handled {
 				resp = bundleResp
 				postWrite = bundlePostWrite
 			} else {
@@ -615,7 +619,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	b, _ := json.Marshal(resp)
 	if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 {
 		if recoveryDelivered != nil {
-			n.state.hookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
+			n.state.HookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
 		}
 		if postWrite != nil {
 			postWrite()

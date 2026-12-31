@@ -1,4 +1,4 @@
-Reconcile (mark done) or undo an Inbox item with optimistic version locking, auditable evidence, a follow-up watermark check, and reply-obligation safety guards. Use `action: "done"` (default) only when the underlying matter is already resolved and no external reply is still owed: supply `item_id`, the item's current `version`, a concise `reason`, an `http(s)` `evidence_url` or `evidence_ref`, and an RFC 3339 `resolved_at` timestamp at or after the item's latest message time. Reconciliation fails closed if the item changed, newer messages arrived after `resolved_at`, a handling turn or suggestion is active, or an external reply is still owed. Use `action: "undo"` with `item_id` (and optional `reconcile_id` from the `undo` handle) to reopen a reconciled item.{{template "shared/mcp_language" .}}
+Reconcile (mark done) or undo an Inbox item with optimistic version locking, an optional audit trail, a follow-up watermark check, and safety guards. Use `action: "done"` (default) when the matter is finished enough to close: supply `item_id`, the item's current `version`, and a concise `reason`. `evidence_url` or `evidence_ref` and an RFC 3339 `resolved_at` are optional; omit `resolved_at` to record the closure time now. When supplied, `resolved_at` must not be in the future and must be at or after the item's latest message time. Reconciliation fails closed if the item changed, an explicit `resolved_at` predates a newer update, a handling turn is active, a suggestion awaits confirmation, or the owner's response is still unjudged. If an external reply or promised follow-up is still owed, closure still succeeds and the result includes a `warning`; pass that reminder to the owner instead of claiming the conversation was fully answered. Use `action: "undo"` with `item_id` (and optional `reconcile_id` from the `undo` handle) to reopen a reconciled item.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -24,15 +24,15 @@ Reconcile (mark done) or undo an Inbox item with optimistic version locking, aud
     },
     "evidence_url": {
       "type": "string",
-      "description": "Auditable http(s) evidence URL proving resolution (evidence_url or evidence_ref is required for done)"
+      "description": "Optional auditable http(s) evidence URL proving resolution"
     },
     "evidence_ref": {
       "type": "string",
-      "description": "Auditable single-line external reference proving resolution (evidence_url or evidence_ref is required for done)"
+      "description": "Optional auditable single-line external reference proving resolution"
     },
     "resolved_at": {
       "type": "string",
-      "description": "RFC 3339 timestamp when resolution occurred; must be at or after the item's latest message timestamp (required for done)"
+      "description": "Optional RFC 3339 timestamp when resolution occurred; defaults to now and, when supplied, must be at or after the item's latest message timestamp"
     },
     "reconcile_id": {
       "type": "string",

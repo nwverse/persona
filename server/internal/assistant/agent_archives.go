@@ -86,14 +86,14 @@ func (svc *Service) loadAgentArchivesLocked(ctx context.Context) error {
 	}
 	records := map[string]agentArchive{}
 	if _, err := store.Setting(ctx, agentArchivesKey, &records); err != nil {
-		return err
+		return b.snapshot.Unread(err)
 	}
 	if records == nil {
 		records = map[string]agentArchive{}
 	}
 	idleclose.NormalizeLoadedArchiveTitles(records)
 	b.records, b.pending, b.loaded = records, map[string]bool{}, true
-	b.snapshot.Store(&records)
+	b.snapshot.First(&records, func() { fleetinventory.EachMachine(svc.devs, svc.HiddenAgentDirsChanged) })
 	return nil
 }
 
@@ -295,7 +295,7 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 		if changed {
 			svc.publishList(m.ID)
 		}
-		for _, row := range list {
+		for _, row := range fleetinventory.WithoutBlockedBots(m.ID, list, svc.agentDirs) {
 			if ctx.Err() != nil {
 				return
 			}
@@ -479,7 +479,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 	}
 	next := maps.Clone(b.records)
 	rec, changedAt := idleclose.BuildArchiveRecord(prev, snapshot, s, archived, time.Now().UTC(), archiveSourceFrom(ctx))
-	next[key] = rec
+	next[key] = rec.Continues(s.MachineID, s, b.records)
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
 		b.unlock()
 		return time.Time{}, err

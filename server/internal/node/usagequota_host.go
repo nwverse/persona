@@ -17,8 +17,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/quota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/usagedir"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -26,20 +29,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// quotaWindows is the single owner of subscription quota-window state. The
-// root only binds the results other subsystems own through quotaSources and
-// the process/file effects through quotaPorts; it never reads or writes the
-// owner's fields directly.
+// quotaWindows binds the other owners' results and process effects through the
+// frozen Sources/Ports seams, then hands them to the owner holder. The holder
+// owns single initialization, path binding and all quota-window state; the
+// root never reads or writes the owner's fields directly.
 func (n *Node) quotaWindows() *orchestrator.Windows {
-	n.usageWindowsOnce.Do(func() {
-		if n.usageWindows == nil {
-			n.usageWindows = orchestrator.NewWindows(n.quotaSources(), n.quotaPorts(), n.home, n.dir, writeNodePluginFile, n.quotaLogf, nil)
-		}
-	})
-	if n.usageWindows.Dir() != n.dir {
-		n.usageWindows.SyncPaths(n.home, n.dir)
-	}
-	return n.usageWindows
+	return n.usageWindows.Get(n.quotaSources(), n.quotaPorts(), n.home, n.dir, writeNodePluginFile, n.quotaLogf)
 }
 
 func (n *Node) quotaLogf(format string, args ...any) {
@@ -54,16 +49,17 @@ func (n *Node) quotaSources() orchestrator.Sources {
 		n.beginUsageCodexScan,     // beginCodexScan
 		nil,                       // codexHomeReadable (homes are filtered by codexHomes)
 		n.usageClaudeDirs,         // claudeDirs
-		n.usageClaudeProcessDirs,  // claudeProcessDirs
-		n.claudeConfigPathForDir,  // claudeConfigPath
-		n.claudeStreamLocalPlan,   // claudeStreamPlan
-		n.usageAgyLaunchers,       // usageLaunchers
-		n.cachedLaunchers,         // cachedLaunchers
+		func() []string { return n.claudeDirsOwner().DisposableDirs() },   // claudeDisposableDirs
+		func() []string { return n.claudeDirsOwner().PIDDirs() },          // claudeProcessDirs
+		n.claudeConfigPathForDir,                                          // claudeConfigPath
+		n.claudeStreamLocalPlan,                                           // claudeStreamPlan
+		n.usageAgyLaunchers,                                               // usageLaunchers
+		n.cachedLaunchers,                                                 // cachedLaunchers
 		func() []proto.Launcher { return n.withAgyProfileLaunchers(nil) }, // profileLaunchers
-		n.runtimeLaunchers, // runtimeLaunchers
-		func() *agentexec.Registry { return n.driverRegistry }, // driverRegistry
-		n.cursorActiveSince, // cursorActiveSince
-		n.usageDirReadable,  // dirReadable
+		n.runtimeLaunchers,                                                // runtimeLaunchers
+		func() *agentexec.Registry { return n.driverRegistry },            // driverRegistry
+		n.cursorActiveSince,                                               // cursorActiveSince
+		n.usageDirReadable,                                                // dirReadable
 		func(id string) (map[string]string, error) { return enabledAgyProfileEnv(n.home, id) }, // profileEnv
 		n.builtinAgyExecutable, // builtinAgyPath
 		n.trackAgyProfileCall,  // trackProfileCall
@@ -81,7 +77,7 @@ func (n *Node) quotaSources() orchestrator.Sources {
 func (n *Node) claudeProbeSettings(dir string) []byte {
 	s := map[string]any{"disableAllHooks": true}
 	if dir != "" {
-		if own, err := readLauncherSettings(filepath.Join(dir, "settings.json"), dir, n.home); err == nil {
+		if own, err := launchers.ReadSettings(filepath.Join(dir, "settings.json"), dir, n.home); err == nil {
 			nodekit.KeepGuestSettings(s, own, sessionassistant.GuestSettingsKeys)
 		}
 	}
@@ -94,16 +90,16 @@ func (n *Node) claudeProbeSettings(dir string) []byte {
 
 func (n *Node) quotaPorts() orchestrator.Ports {
 	ports := orchestrator.NewPorts(
-		interactiveShell,      // interactiveShell
-		loginShell,            // loginShell
-		scriptPath,            // scriptPath
-		commandInProfile,      // commandInProfile
-		powerShellQuote,       // powerShellQuote
-		localShellArgs,        // localShellArgs
-		writeTempFile,         // writeTempFile
-		killGroupOnCancel,     // killGroupOnCancel
-		msysCmdLine,           // msysCmdLine
-		n.claudeProbeSettings, // claudeSettings
+		interactiveShell,               // interactiveShell
+		loginShell,                     // loginShell
+		scriptPath,                     // scriptPath
+		nodeassistant.CommandInProfile, // commandInProfile
+		powerShellQuote,                // powerShellQuote
+		localShellArgs,                 // localShellArgs
+		writeTempFile,                  // writeTempFile
+		killGroupOnCancel,              // killGroupOnCancel
+		msysCmdLine,                    // msysCmdLine
+		n.claudeProbeSettings,          // claudeSettings
 		func(ctx context.Context, dir string, env []string, args []string, end bool) (*exec.Cmd, error) {
 			if claudeUsageCommand != nil {
 				return claudeUsageCommand(ctx, dir, env, args, end)
@@ -210,10 +206,6 @@ func (n *Node) usageClaudeDirs() []string {
 	return out
 }
 
-func (n *Node) usageClaudeProcessDirs() []string {
-	return n.claudeDirsOwner().PIDDirs()
-}
-
 // claudeConfigPathForDir resolves the .claude.json path for a discovered Claude config directory when enriching a
 // single unnamed status-line drop.
 func (n *Node) claudeConfigPathForDir(dir string) string {
@@ -275,7 +267,7 @@ func (n *Node) hasExplicitClaudeDefaultProfile(defaultUserDir string) bool {
 		return realPath(proto.ExpandHome(raw, n.home)) == defaultUserDir
 	}
 	if n.state != nil {
-		for _, dir := range n.state.configDirs() {
+		for _, dir := range n.state.ConfigDirs() {
 			if matchesDefault(dir) {
 				return true
 			}
@@ -288,7 +280,7 @@ func (n *Node) hasExplicitClaudeDefaultProfile(defaultUserDir string) bool {
 		}
 	}
 	for _, l := range n.managed.Entries() {
-		for _, kv := range launcherEnvVars(l.Env) {
+		for _, kv := range modelswitch.LauncherEnvVars(l.Env) {
 			if kv[0] == "CLAUDE_CONFIG_DIR" && matchesDefault(kv[1]) {
 				return true
 			}
@@ -314,7 +306,7 @@ func (n *Node) claudeStreamLocalPlan(launcher, configDir string) orchestrator.Cl
 	if launcher == "" {
 		return orchestrator.ClaudeLocalPlan{}
 	}
-	profileDir := n.assistantConfigDir(launcher, "")
+	profileDir := n.profiles().ConfigDir(launcher, "")
 	if !filepath.IsAbs(profileDir) {
 		return orchestrator.ClaudeLocalPlan{}
 	}
@@ -420,7 +412,7 @@ func (n *Node) startCodexAppSession(ctx context.Context, cli, home, tempDir stri
 // WithUsageWindowClock replaces the clock used by one refresh's scans and stored sample time.
 func WithUsageWindowClock(now func() time.Time) NodeOption {
 	return func(n *Node) {
-		n.usageWindows = orchestrator.NewWindows(n.quotaSources(), n.quotaPorts(), n.home, n.dir, writeNodePluginFile, n.quotaLogf, now)
+		n.usageWindows.SetClock(now)
 	}
 }
 
@@ -444,7 +436,7 @@ func (n *Node) usageRuntimeReport(h *runtimeConn) orchestrator.RuntimeReport {
 
 // SystemCodexUsageCLI prefers the machine's Codex CLI and falls back to the Desktop bundle.
 func SystemCodexUsageCLI() (string, error) {
-	if cli, err := agentExecutable("codex"); err == nil {
+	if cli, err := agentPrograms.Lookup("codex", localShell, bundledCodexCLI); err == nil {
 		return cli, nil
 	}
 	return codexAppCLI()

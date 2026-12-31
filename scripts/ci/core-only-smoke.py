@@ -43,6 +43,7 @@ Prints one verdict line: PASS, FAIL or TIMEOUT.
 Needs Go, Docker (DOCKER names another client, e.g. a wrapper) and Python 3.
 """
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -122,9 +123,9 @@ def node_commands():
 
 
 # Standard programs that expose a connector and its account route on first start.
-ALWAYS_CONNECTORS = {"github": "github", "mail": "mail"}
+ALWAYS_CONNECTORS = {}
 # Built-in modules registered as standard extensions that add a built-in extension row in /api/v1/extensions.
-MODULE_EXTENSIONS = {"imessage": "imessage", "mail": "mail", "volc": "volc"}
+MODULE_EXTENSIONS = {}
 
 _REGISTER_STANDARD_RE = re.compile(
     r"builtinext\.RegisterStandard\(\s*builtinext\.StandardExtension\{([^}]*)\}\s*\)",
@@ -135,7 +136,7 @@ _STANDARD_MODULE_LITERAL_RE = re.compile(r'\bModule:\s*"([a-z0-9-]+)"')
 
 # A route the manager serves for a module (not the kernel's hub_routes), by module id: answered (not 404)
 # while it is there, 404 once it is gone.
-MODULE_ROUTES = {"mail": "/api/v1/mail/accounts", "recording": "/api/v1/recordings"}
+MODULE_ROUTES = {"recording": "/api/v1/recordings"}
 
 
 # Modules whose module.<id> flag only an extension that claimed them announces (healthhost.ProjectModuleFeatures). The
@@ -162,7 +163,8 @@ def seed_recordings(home, server=SERVER):
     data = home / ".persona/data"
     data.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PERSONA_RECORDING_FIXTURE_DIR=str(data))
-    r = run(["go", "test", "-count=1", "-run", "^TestWriteRecordingFixture$", "./internal/modules/all/"], 600, cwd=server, env=env)
+    # Skip DWARF generation and redundant vet on this throwaway fixture generator binary.
+    r = run(["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "-run", "^TestWriteRecordingFixture$", "./internal/modules/all/"], 600, cwd=server, env=env)
     if r.returncode != 0:
         raise Failed("writing the kept recordings: " + (r.stdout + r.stderr).strip()[-2000:])
     check(recording_files(home), f"the fixture wrote no recording under {data}")
@@ -526,9 +528,10 @@ def run(args, timeout, **kw):
         raise TimedOut(" ".join(map(str, args[:3])))
 
 
-def build(tags, out):
+def build(tags, out, programs=PROGRAMS):
     env = dict(os.environ, GOFLAGS=(os.environ.get("GOFLAGS", "") + " -trimpath").strip())
-    args = ["go", "build"] + (["-tags", tags] if tags else []) + ["-o", str(out) + "/"] + [f"./cmd/{p}" for p in PROGRAMS]
+    # Throwaway smoke binaries never need DWARF debug info; -ldflags=-w cuts link time and disk I/O without invalidating GOCACHE.
+    args = ["go", "build", "-ldflags=-w"] + (["-tags", tags] if tags else []) + ["-o", str(out) + "/"] + [f"./cmd/{p}" for p in programs]
     r = run(args, 900, cwd=SERVER, env=env)
     if r.returncode != 0:
         raise Failed("build: " + (r.stderr or r.stdout).strip()[-2000:])
@@ -541,16 +544,24 @@ def postgres(name):
     if r.returncode != 0:
         raise Failed("postgres container: " + r.stderr.strip())
     deadline = time.monotonic() + 90
-    while run([DOCKER, "exec", name, "pg_isready", "-U", "persona", "-d", "persona"], 10).returncode != 0:
-        if time.monotonic() > deadline:
-            raise TimedOut("Postgres readiness")
-        time.sleep(1)
+
+    def probe_ready(args):
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimedOut("Postgres readiness")
+            try:
+                if run(args, min(30, max(5, remaining))).returncode == 0:
+                    return
+            except TimedOut:
+                if time.monotonic() >= deadline:
+                    raise TimedOut("Postgres readiness")
+            time.sleep(1)
+
+    probe_ready([DOCKER, "exec", name, "pg_isready", "-U", "persona", "-d", "persona"])
     # pg_isready answers during the image's first-start init too: wait until the final server takes TCP connections.
-    port = run([DOCKER, "port", name, "5432/tcp"], 10).stdout.strip().splitlines()[0].rsplit(":", 1)[1]
-    while run([DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1"], 10).returncode != 0:
-        if time.monotonic() > deadline:
-            raise TimedOut("Postgres readiness")
-        time.sleep(1)
+    port = run([DOCKER, "port", name, "5432/tcp"], 30).stdout.strip().splitlines()[0].rsplit(":", 1)[1]
+    probe_ready([DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1"])
     return f"postgres://persona:smoke-only@127.0.0.1:{port}/persona?sslmode=disable"
 
 
@@ -767,14 +778,20 @@ def main():
         connectors = module_connectors()
         module_exts = module_extensions()
         commands = node_commands()
-        build("" if default else "persona_core_only", bindir)
-        print(f"built {', '.join(PROGRAMS)} ({'default' if default else 'core-only'}) in {time.monotonic() - started:.0f}s", flush=True)
-        subcommands(bindir, default, flat(programs))
-        device_commands(bindir, default, flat(commands))
-        database = postgres(container)
+        # Overlap throwaway Go binary build, Postgres container startup, and fixture seeding so container init and
+        # the ./internal/modules/all fixture binary link do not sit serially on the critical path.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as prep_pool:
+            build_fut = prep_pool.submit(build, "" if default else "persona_core_only", bindir)
+            pg_fut = prep_pool.submit(postgres, container)
+            seed_fut = prep_pool.submit(seed_recordings, home)
+            build_fut.result()
+            print(f"built {', '.join(PROGRAMS)} ({'default' if default else 'core-only'}) in {time.monotonic() - started:.0f}s", flush=True)
+            subcommands(bindir, default, flat(programs))
+            device_commands(bindir, default, flat(commands))
+            database = pg_fut.result()
+            seed_fut.result()
         port, token = free_port(), secrets.token_hex(24)
         write_hub_json(home, port, token, database)
-        seed_recordings(home)
         stored = recording_files(home)
         base = f"http://127.0.0.1:{port}"
         hub = start_hub(bindir, home, work, log)

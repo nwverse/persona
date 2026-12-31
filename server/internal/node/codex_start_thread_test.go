@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -118,7 +119,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 			e.CodexEffortFallback = proto.CodexFallbackNotify
 			prompt := ""
 			if tc.name == "shared model with prompt fallback" {
-				if err := os.WriteFile(n.codexConfigPath(), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
+				if err := os.WriteFile(codexhome.ConfigPath(n.codexHome()), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				prompt = nodekit.TaskFallback("Review the change.", e.TaskInstructions)
@@ -147,7 +148,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 			if tc.key != "developerInstructions" && starts[0]["developerInstructions"] != nil {
 				t.Fatalf("prompt fallback became a developer instruction: %v", starts)
 			}
-			st, _ := n.state.get(s.SessionID)
+			st, _ := recordtest.Get(n.state, s.SessionID)
 			wantChannel := ""
 			if tc.name == "matching instructions" {
 				wantChannel = "codex"
@@ -196,7 +197,7 @@ func TestCodexStartThreadInheritsConfiguredSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _, cwd, rf, _ := codexStartSettingsFixture(t)
 			config := []byte("model_reasoning_effort = 'low'\ndeveloper_instructions = 'Configured policy.'\n")
-			if err := os.WriteFile(n.codexConfigPath(), config, 0o600); err != nil {
+			if err := os.WriteFile(codexhome.ConfigPath(n.codexHome()), config, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			e := modelExecution{Effort: tc.effort, TaskInstructions: tc.instructions, CodexEffortFallback: proto.CodexFallbackNotify}

@@ -160,6 +160,13 @@ export function backgroundWaiting(s: Session): boolean {
   return reason?.kind === "background" && reason.waiting === true;
 }
 
+/** Working only because background work runs after the turn ended (not a foreground reply and not a pure wait). */
+export function backgroundWorking(s: Session): boolean {
+  if (activityOf(s) !== "working") return false;
+  if (backgroundWaiting(s)) return false;
+  return Boolean(s.background_working || viewOf(s).reason?.kind === "background");
+}
+
 export function stateColor(st: StatusMarkState): string {
   switch (st) {
     case "needs_you":
@@ -260,13 +267,13 @@ export const isGenericInteractionTitle = (title?: string): boolean => /^(\.|pers
 type CardOfChat = Pick<Interaction, "session_title" | "bot"> & Partial<Pick<Interaction, "machine_id" | "session_id">>;
 type ChatRow = Pick<Session, "machine_id" | "session_id" | "bot" | "status">;
 /** What stands for the chat on a bot's card that comes without a name for it ("" for its Home Chat, which goes by the bot's
- *  name); undefined on every other card. The hub decides for each card whether it may name its chat, so no other copy of the
+ *  name, and for a bot kept to Orca, whose chats are not named here); undefined on every other card. The hub decides for each card whether it may name its chat, so no other copy of the
  *  name fills it in (#50607). `row`, when it is that chat's own, says which kind of chat it is, never what it is called. */
 export function unnamedCardChat(ix: CardOfChat, row?: ChatRow): string | undefined {
   const own = row && row.session_id === ix.session_id && row.machine_id === ix.machine_id ? row : undefined;
   const bot = own?.bot ?? ix.bot;
   if (!bot || !(bot.untitled || ix.bot?.untitled || isGenericInteractionTitle(ix.session_title))) return undefined;
-  return bot.home && bot.name?.trim() ? "" : unnamedBotChat(own?.status);
+  return (bot.home || ix.bot?.blocked) && bot.name?.trim() ? "" : unnamedBotChat(own?.status);
 }
 /** The name a card has for the chat it is from: the one it comes with, else on a bot's card the bot and what stands for the chat. */
 export function cardChatName(ix: CardOfChat, row?: ChatRow): string {

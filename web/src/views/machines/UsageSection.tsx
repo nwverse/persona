@@ -30,6 +30,9 @@ import { formatDate, t } from "../../i18n";
 import { useWidth } from "../../lib/use-width";
 import { namedLauncher, providerIdNote, providerLabel, providerTitle, useProviderNames } from "../../lib/provider-names";
 
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+
 const H = 150;
 const HIT_H = 84;
 const AXIS_W = 52;
@@ -343,7 +346,7 @@ function Filter({ label, all, value, options, labelOf = launcherName, onChange, 
           </option>
         ))}
       </select>
-      <span aria-hidden className="pointer-events-none absolute right-2.5 text-[9px]">▾</span>
+      <span aria-hidden className="pointer-events-none absolute right-2.5 text-submeta">▾</span>
     </label>
   );
 }
@@ -545,7 +548,7 @@ function HitRate({ data, hover, onHover }: { data: MachineUsage; hover: number |
           {ticks.map((v) => (
             <g key={v}>
               <line x1={0} x2={W} y1={y(v)} y2={y(v)} stroke="var(--line)" strokeWidth={1} shapeRendering="crispEdges" />
-              <text x={W + 6} y={y(v)} dy="0.35em" fontSize={10.5} fill="var(--ink-3)" className="tabular-nums">{percentText(v)}</text>
+              <text x={W + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(10.5) }} fill="var(--ink-3)" className="tabular-nums">{percentText(v)}</text>
             </g>
           ))}
           <XTicks ticks={times} x={x} W={W} range={data.range} H={HIT_H} />
@@ -638,7 +641,7 @@ function Grid({ axis, y, W, format }: { axis: { top: number; ticks: number[] }; 
       {axis.ticks.map((v) => (
         <g key={v}>
           <line x1={0} x2={W} y1={y(v)} y2={y(v)} stroke="var(--line)" strokeWidth={1} shapeRendering="crispEdges" />
-          <text x={W + 6} y={y(v)} dy="0.35em" fontSize={10.5} fill="var(--ink-3)" className="tabular-nums">{format(v)}</text>
+          <text x={W + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(10.5) }} fill="var(--ink-3)" className="tabular-nums">{format(v)}</text>
         </g>
       ))}
     </>
@@ -656,7 +659,7 @@ function XTicks({ ticks, x, W, range, H: h = H, hoverX = null }: { ticks: number
         return (
           <g key={tt}>
             <line x1={tx} x2={tx} y1={TOP} y2={h} stroke="var(--line)" strokeWidth={1} shapeRendering="crispEdges" />
-            <text visibility={covered ? "hidden" : undefined} x={anchor === "start" ? 0 : anchor === "end" ? W : tx} y={h + 14} textAnchor={anchor} fontSize={10.5} fill="var(--ink-3)" className="tabular-nums">
+            <text visibility={covered ? "hidden" : undefined} x={anchor === "start" ? 0 : anchor === "end" ? W : tx} y={h + 14} textAnchor={anchor} style={{ fontSize: scaledPx(10.5) }} fill="var(--ink-3)" className="tabular-nums">
               {range === "7d" ? dayLabel(tt) : hm(tt)}
             </text>
           </g>
@@ -673,7 +676,7 @@ function Crosshair({ at, H: h, label, W }: { at: number | null; H: number; label
     <g pointerEvents="none">
       <line x1={at} x2={at} y1={TOP} y2={h} stroke="var(--ink-3)" strokeWidth={1} shapeRendering="crispEdges" />
       <rect x={Math.min(Math.max(0, at - w / 2), W - w)} y={h + 2} width={w} height={16} rx={4} fill="var(--tooltip-bg)" />
-      <text x={Math.min(Math.max(w / 2, at), W - w / 2)} y={h + 14} textAnchor="middle" fontSize={10.5} fill="var(--tooltip-fg)" className="tabular-nums">{label}</text>
+      <text x={Math.min(Math.max(w / 2, at), W - w / 2)} y={h + 14} textAnchor="middle" style={{ fontSize: scaledPx(10.5) }} fill="var(--tooltip-fg)" className="tabular-nums">{label}</text>
     </g>
   );
 }

@@ -23,7 +23,11 @@ import { PageBoundary } from "../../PageBoundary";
 import { ConversationTasksPanel } from "../../chat/ConversationTasksPanel";
 import { panelLabel, useWorkspaceRow, type WorkspaceView } from "../../WorkspaceTabs";
 import { useWorkspaceLab } from "../../../lib/workspace";
+import { useBotChatShut } from "../../../lib/bot-shut";
+import { lazyPage } from "../../../lib/lazy-page";
 import "./SidePanel.css";
+
+const DeletedConversation = lazyPage(() => import("../../DeletedConversation").then((m) => m.DeletedConversation));
 
 // Files, Git, the file viewer and a link load when one is first opened (#2673): with their viewers (sheets, Office,
 // compare, documents) they are a large part of the main bundle no first screen needs. So do a task's and an Agent's
@@ -396,7 +400,7 @@ export function SidePanelView({
   const content = blank ? null : (
     <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
       <Suspense fallback={loading}>
-        {keptShown ? null : panel.kind === "new-tab" ? workspace?.newTab : renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
+        {keptShown ? null : panel.kind === "new-tab" ? workspace?.newTab : renderPanel ? renderPanel(panel, { onClose, onBack: back }) : <PanelBody p={panel} onClose={onClose} leaving={leaving} />}
       </Suspense>
     </PageBoundary>
   );
@@ -449,7 +453,7 @@ export function SidePanelView({
                     {own(p, (
                       <PageBoundary page={keptKey(p)}>
                         <Suspense fallback={loading}>
-                          {renderPanel ? renderPanel(p, { onClose, onBack: back }) : body(p, onClose)}
+                          {renderPanel ? renderPanel(p, { onClose, onBack: back }) : <PanelBody p={p} onClose={onClose} leaving={leaving} />}
                         </Suspense>
                       </PageBoundary>
                     ))}
@@ -1039,7 +1043,13 @@ function OverviewSlot({ mid, sid }: { mid: string; sid: string }) {
   return <div data-overview-slot={`${mid}/${sid}`} className="flex min-h-0 flex-1 flex-col" />;
 }
 
-function body(p: Panel, onClose: () => void) {
+/** A panel of a chat shows what is in it (its changes, its commands, its terminal): with a bot kept to Orca, none does. */
+function PanelBody({ p, onClose, leaving }: { p: Panel; onClose: () => void; leaving?: boolean }) {
+  const mid = "mid" in p ? p.mid : "", sid = ("sid" in p && p.sid) || "";
+  return useBotChatShut(mid, sid) ? <DeletedConversation mid={mid} sid={sid} onClose={onClose} /> : body(p, onClose, leaving);
+}
+
+function body(p: Panel, onClose: () => void, leaving?: boolean) {
   switch (p.kind) {
     case "extension-conversation":
       return <ExtensionConversationPanel key={p.conversation.key} conversation={p.conversation} onClose={onClose} />;
@@ -1070,7 +1080,7 @@ function body(p: Panel, onClose: () => void) {
       return <TeamPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} worker={p.worker} at={p.at} onClose={onClose} />;
     case "sides":
       // keyed by the parent, not the side: picking another pill keeps the strip where it is
-      return <SidesPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} side={p.side} at={p.at} kept={p.kept} onClose={onClose} />;
+      return <SidesPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} side={p.side} at={p.at} kept={p.kept} leaving={leaving} onClose={onClose} />;
     case "background":
       // keyed by the session, not the run: asking for another run (a new object) goes to its detail without a remount
       return <BackgroundPanel key={`${p.mid}/${p.sid}`} mid={p.mid} sid={p.sid} opened={p} onClose={onClose} />;
@@ -1084,7 +1094,7 @@ function body(p: Panel, onClose: () => void) {
       // keyed by the conversation, not the message: switching pinned anchors keeps the panel mounted without remounting
       return <PinnedMessagePanel key={`${p.mid}/${p.sid}`} panel={p} onClose={onClose} />;
     case "preview":
-      return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} onClose={onClose} />;
+      return <PreviewPanel key={`${p.mid}/${p.sid}/${p.port ?? ""}${p.path ?? ""}${p.url ?? ""}${p.allowPrivateNetwork ? ":private" : ""}/${p.sourceMid ?? ""}/${p.sourceSid ?? ""}`} mid={p.mid} sid={p.sid} cwd={p.cwd} port={p.port} path={p.path} url={p.url} allowPrivateNetwork={p.allowPrivateNetwork} sourceMid={p.sourceMid} sourceSid={p.sourceSid} onClose={onClose} />;
     case "usage":
       return <UsagePanel key="usage" onClose={onClose} />;
     case "screen":

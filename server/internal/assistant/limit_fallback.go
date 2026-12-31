@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"maps"
 	"slices"
 	"strings"
@@ -267,7 +268,7 @@ func (s *Service) limitFallbackStart(ctx context.Context, machine, sid string, n
 	if fb.FailedTurnAt.IsZero() || fb.ReturnRepeats > 0 {
 		fb.RestoreAt = leaderdown.ReturnAt(fb.RestoreAt, now, fb.ReturnRepeats)
 	}
-	role, err := s.logicalRoleRequired(ctx, machine, sid)
+	role, err := s.logicalHistory().LogicalRoleRequired(ctx, machine, sid)
 	if err != nil {
 		return
 	}
@@ -306,7 +307,7 @@ func (h leaderDownHost) LDInfo(ctx context.Context, _ string, sid string) leader
 }
 
 func (h leaderDownHost) LDEmit(ctx context.Context, ev leaderdown.Event) {
-	h.s.signal(superviseSignal{Kind: sigLeaderDown, Report: ev.Report(), To: ev.To(), RaisedBy: ev.RaisedBy(), SpaceSlug: ev.SpaceSlug(),
+	h.s.signal(supervisequeue.Signal{Kind: leaderdown.Kind, Report: ev.Report(), To: ev.To(), RaisedBy: ev.RaisedBy(), SpaceSlug: ev.SpaceSlug(),
 		Machine: ev.Machine(), Session: ev.Session(), Launcher: ev.Launcher(), Key: ev.Key(), Detail: ev.Detail(), At: ev.At()})
 }
 

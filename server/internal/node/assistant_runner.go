@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
@@ -105,7 +106,7 @@ func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, se
 		}
 	})
 
-	upper, lower := addNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
+	upper, lower := modelswitch.AddNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
 	return process, cache, upper, lower, nil
 }
 
@@ -138,7 +139,7 @@ func recordOf(p *nodeassistant.Process, cursor uint64) runnerRecord {
 		Tasks: r.Tasks, TasksObserved: r.TasksObserved, CodexRoutine: s.CodexRoutine, WritePolicy: s.WritePolicy,
 		Categories: s.Categories, CategoriesSet: s.CategoriesKnown, CategoriesFile: s.CategoriesFile, CategoriesLive: r.CategoriesLive,
 		Guest: s.Guest, Visitor: s.Visitor, Origin: s.Origin, Endpoint: s.Endpoint, ClaudeVersion: r.ClaudeVersion, ReplyModel: r.ReplyModel,
-		Partial: r.Partial, InitSeen: r.InitSeen, Lifecycle: r.Lifecycle, TUI: s.TUI, InputJournal: s.InputJournal,
+		Partial: r.Partial, InitSeen: r.InitSeen, Lifecycle: r.Lifecycle, TUI: s.TUI, InputJournal: s.InputJournal, InputLaunch: s.InputLaunch,
 		CacheBase: runner.Endpoints().CacheBase, Gate: runner.Endpoints().GateBase != ""}
 	if o := ownerOf(p, nil); o != nil {
 		if gp := o.gateOwner().Existing(); gp != nil && rec.Gate {
@@ -157,8 +158,7 @@ func (rec runnerRecord) endpoints() runnerproto.Endpoints {
 	return ends
 }
 
-// start is what the recorded process was started with, as far as every runtime's record says it. Each runtime has to say
-// whether it goes on as a visitor's, since that decides what its approvals may allow.
+// Each runtime supplies visitor status on restore because it determines which approvals are allowed.
 func (rec runnerRecord) start(agent string, visitor bool, cmd *exec.Cmd, stdin io.WriteCloser, pidStart string) agentexec.ProcessStart {
 	born := rec.Born
 	if born.IsZero() {
@@ -167,7 +167,7 @@ func (rec runnerRecord) start(agent string, visitor bool, cmd *exec.Cmd, stdin i
 	return agentexec.ProcessStart{ID: agentexec.SessionID(rec.Conv), Agent: agent, Launcher: rec.Launcher, Cwd: rec.Cwd, Cmd: cmd, Stdin: stdin, PIDStart: pidStart,
 		Born: born, LastActive: rec.LastActive, Mode: rec.Mode, Effort: rec.Effort, CanBypass: rec.CanBypass,
 		Fingerprint: rec.Fingerprint, ProcKey: rec.ProcKey, CatalogDigest: rec.CatalogDigest,
-		CodexRoutine: rec.CodexRoutine, WritePolicy: rec.WritePolicy, Categories: rec.Categories, CategoriesKnown: rec.CategoriesSet,
+		CodexRoutine: rec.CodexRoutine, WritePolicy: rec.WritePolicy, Categories: rec.Categories, CategoriesKnown: rec.CategoriesSet, InputJournal: rec.InputJournal, InputLaunch: rec.InputLaunch,
 		Origin: rec.Origin, Guest: rec.Guest, Visitor: visitor, CompactIdleAt: rec.CompactIdleAt, DeclaredWindow: rec.DeclaredWindow, Endpoint: rec.Endpoint}
 }
 
@@ -394,7 +394,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	}
 	rec.Model.SupervisionRole = rec.SupervisionRole
 	start := rec.start("claude", rec.Visitor, cmd, runner, meta.ChildStartTime)
-	start.CategoriesFile, start.TUI, start.InputJournal = rec.CategoriesFile, rec.TUI, rec.InputJournal
+	start.CategoriesFile, start.TUI = rec.CategoriesFile, rec.TUI
 	run := rec.run()
 	run.InitSeen, run.Lifecycle, run.CategoriesLive, run.ClaudeVersion, run.ReplyModel = rec.InitSeen, rec.Lifecycle, rec.CategoriesLive, rec.ClaudeVersion, rec.ReplyModel
 	p := nodeassistant.NewProcess(start, run, rec.Model.Execution, nil)

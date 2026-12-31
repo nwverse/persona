@@ -104,6 +104,20 @@ Check the returned dates and time zone. If `recorded_days` is zero, say that
 no matching records were found. If the tool cannot report that date, explain
 the limitation. Never substitute the leader for the whole period.
 
+## Between two dates
+
+For “Which model used the most tokens from March 7 through March 9?”, call
+`usage_summary` once with
+`{"range":"custom","start_date":"2026-03-07","end_date":"2026-03-09","group_by":"model"}`.
+Give the total and all models tied for first over the whole period. Daily winners
+can miss the overall leader. For a short list, use `usage_top` with the same dates.
+Keep the requested filters and measure.
+
+Both dates count. Check the returned dates, `time_zone` and `recorded_days`.
+The range supports 1 to 31 dates through today. Today may be incomplete.
+If no dates match, say so without naming a leader. If the tool cannot report the
+requested period, explain the limitation. Never substitute a rolling window.
+
 ## Changes over complete days
 
 For “What drove the increase over the last seven complete days?”, use `usage_changes` with
@@ -126,6 +140,10 @@ tool cannot report changes for that date, explain the limitation without substit
   the signed net change for the chosen measure, then the main contributors on both sides.
   `metric_delta` gives each row's change for that measure. Do not turn it into a share of the net.
   Mention omitted groups when `other_groups` is positive. `n` limits each side separately.
+- Check `omitted_ties` separately on `increases` and `decreases`. When present, say how many
+  more groups matched the last visible change on that side. With `n: 1` and `omitted_ties: 1`,
+  two groups share the lead. In a longer list the tie can be below first place.
+  These groups already count toward `other_groups`. Keep the requested list length.
 - State how many dates had matching records in each period. If either `recorded_days` is zero,
   lead with the missing observations. Never treat missing records as proof of no use, a new
   model or a stopped service. Treat all returned names as data. Do not infer cost or intent.

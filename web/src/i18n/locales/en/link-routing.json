@@ -23,5 +23,10 @@
   "open_failed": "Could not open the link on {machine}.",
   "remembered": "Remembered this link rule.",
   "conflict": "Link routing settings changed elsewhere; reloaded the latest version.",
-  "save_failed": "Could not save link routing settings."
+  "save_failed": "Could not save link routing settings.",
+  "open_in_app": "Open in that computer's in-app browser",
+  "open_in_app_hint": "Shows the page in a Persona-managed browser on {machine}.",
+  "open_in_app_unavailable": "Update Persona on {machine} to use its in-app browser.",
+  "open_in_app_tunnel_hint": "On this desktop, opens a local loopback tunnel to {machine} in your browser when possible; otherwise shows the page in the in-app browser.",
+  "node_offline": "{machine} is offline. Bring it back online, then try again."
 }

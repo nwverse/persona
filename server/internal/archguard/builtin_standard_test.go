@@ -22,7 +22,7 @@ const builtinDir = "internal/builtinext"
 // before the admission rule; recording's default-on state was approved for the Wave C5e cutover in #40037.
 func builtinDefaultOn(id string) bool {
 	switch id {
-	case "briefing", "github", "knowledge-history", "mail", "recording", "second-opinion", "web-publishing":
+	case "recording":
 		return true
 	}
 	return false
@@ -303,23 +303,23 @@ func extensionConstant(tree *sourceTree, pkg *sourcePackage, name string) string
 
 func TestBuiltinStandardPlanted(t *testing.T) {
 	// Use a real extension and manifest with a small, independent composition root.
-	const source = `//go:build !persona_core_only && !persona_without_cache_monitor
+	const source = `//go:build !persona_core_only && !persona_without_recording
 
 package all
 
 import (
-	ext "github.com/nwverse/persona/server/extensions/cache-monitor"
+	ext "github.com/nwverse/persona/server/extensions/recording"
 	be "github.com/nwverse/persona/server/internal/builtinext"
 )
 
 func init() {
 	be.RegisterStandard(be.StandardExtension{
-		Module: "cache-monitor", Subcommand: "cache-monitor", Manifest: ext.Manifest, Run: ext.Run,
+		Module: "recording", Subcommand: "recording", Manifest: ext.Manifest, Run: ext.Run, EnabledByDefault: true,
 	})
 }
 `
 	const file = modulesAll + "/sample.go"
-	listed := []string{"cache-monitor"}
+	listed := []string{"recording"}
 	for _, tc := range []struct {
 		name, path, body string
 		allowed          []string
@@ -328,10 +328,10 @@ func init() {
 		{"listed", file, source, listed, ""},
 		{"unlisted", file, source, nil, "absent from testdata/builtin_standard.txt"},
 		{"duplicate", file, source + source[strings.Index(source, "func init"):], listed, "already registered"},
-		{"stale", file, source, []string{"cache-monitor", "missing"}, "stale or duplicate"},
-		{"wrong module", file, strings.Replace(source, `Module: "cache-monitor"`, `Module: "other"`, 1), listed, "Module must match"},
+		{"stale", file, source, []string{"recording", "missing"}, "stale or duplicate"},
+		{"wrong module", file, strings.Replace(source, `Module: "recording"`, `Module: "other"`, 1), listed, "Module must match"},
 		{"wrong runner", file, strings.Replace(source, "Run: ext.Run", "Run: other.Run", 1), listed, "Run must come from"},
-		{"default on", file, strings.Replace(source, "Run: ext.Run,", "Run: ext.Run, EnabledByDefault: true,", 1), listed, "EnabledByDefault must be false"},
+		{"default off", file, strings.Replace(source, "EnabledByDefault: true,", "EnabledByDefault: false,", 1), listed, "EnabledByDefault must be true"},
 		{"core only", file, strings.Replace(source, "!persona_core_only", "persona_core_only", 1), listed, "must be present by default"},
 		{"outside root", "internal/other/extra_windows.go", source, listed, "directly in an init"},
 		{"tagged program", modulesAll + "/extra_windows.go", `//go:build persona_core_only

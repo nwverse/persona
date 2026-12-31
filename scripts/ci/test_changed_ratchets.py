@@ -2346,6 +2346,218 @@ class CoreUIGovernanceTests(CommandCase):
         self.commit("Remove the catalog")
         self.assertIn("cannot remove", self.ui()[2])
 
+    def test_stale_slot_cleanup_rejects_missing_and_symlink_sources(self):
+        path = "apple/PersonaWatch/Tools.swift"
+        real = "apple/PersonaWatch/RealTools.swift"
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={path: {"builders": ["liveTool", "goneTool"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(real, "struct OtherView {}\n"),
+            self.write(path, "struct Tools { func liveTool() {} }\n"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+
+        # Ordinary files on both sides: stale name cleanup passes.
+        updated = json.loads(json.dumps(base_catalog))
+        updated["slots"][-1]["binding"][path]["builders"] = ["liveTool"]
+        self.write(slots.PATH, json.dumps(updated))
+        self.commit("Drop stale tool symbol")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        # Dropping a live name is refused.
+        live_dropped = json.loads(json.dumps(base_catalog))
+        live_dropped["slots"][-1]["binding"][path]["builders"] = ["goneTool"]
+        self.write(slots.PATH, json.dumps(live_dropped))
+        self.commit("Drop live tool symbol")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("liveTool", error)
+
+        # Dropping the entire row when head is missing exercises losses() missing-file rejection.
+        dropped = json.loads(json.dumps(base_catalog))
+        dropped["slots"] = [s for s in dropped["slots"] if path not in s.get("binding", {})]
+        self.write(slots.PATH, json.dumps(dropped))
+        (self.repo / path).unlink()
+        self.commit("Delete tool host while dropping row")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+        # Head-only symlink (base is still an ordinary file) cannot prove staleness.
+        (self.repo / path).symlink_to("RealTools.swift")
+        self.commit("Replace tool host with symlink while dropping row")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+        # Head-only dangling symlink cannot prove staleness either.
+        (self.repo / path).unlink()
+        (self.repo / path).symlink_to("DoesNotExist.swift")
+        self.commit("Replace tool host with dangling symlink while dropping row")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+        # Base-only symlink (head is an ordinary file) cannot prove staleness.
+        self.on_main(lambda: (
+            (self.repo / path).unlink(),
+            (self.repo / path).symlink_to("RealTools.swift"),
+        ))
+        self.git("merge", "-q", "-X", "ours", "main")
+        (self.repo / path).unlink()
+        self.write(path, "struct Tools { func liveTool() {} }\n")
+        self.commit("Restore ordinary file on head while base is symlink")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+    def test_retirement_rejects_directory_and_symlink_parent(self):
+        path = "apple/PersonaWatch/RetireHost.swift"
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={path: {"containers": ["RetireHost"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(path, "struct RetireHost {}\n"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+        retired = json.loads(json.dumps(base_catalog))
+        retired["slots"] = [s for s in retired["slots"] if path not in s.get("binding", {})]
+        retired["retirements"] = [dict(
+            path=path, issue="#1", reason="Remove retired watch host.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui",
+                        role="containers", symbol="RetireHost")])]
+        self.write(slots.PATH, json.dumps(retired))
+
+        # Replacing the file with a directory must block retirement.
+        target = self.repo / path
+        target.unlink()
+        (target / "placeholder.txt").parent.mkdir(parents=True)
+        (target / "placeholder.txt").write_text("occupied\n", encoding="utf-8")
+        self.commit("Replace retired host with directory")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
+
+        # Replacing the parent directory with a symlink must block retirement.
+        (target / "placeholder.txt").unlink()
+        target.rmdir()
+        self.write("apple/RealWatch/Other.swift", "struct Other {}\n")
+        self.git("rm", "-rfq", "apple/PersonaWatch")
+        watch_dir = self.repo / "apple/PersonaWatch"
+        if watch_dir.exists():
+            shutil.rmtree(watch_dir)
+        watch_dir.symlink_to("RealWatch")
+        self.commit("Replace parent directory with symlink")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
+
+    def test_three_way_merge_uses_merged_mode_for_stale_cleanup(self):
+        path = "apple/PersonaWatch/FlipHost.swift"
+        real = "apple/PersonaWatch/RealFlip.swift"
+        # Direction A: ancestor symlink -> main restores ordinary file, head untouched -> passes.
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={path: {"builders": ["liveTool", "goneTool"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(real, "struct Other {}\n"),
+            (self.repo / path).symlink_to("RealFlip.swift"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+        updated = json.loads(json.dumps(base_catalog))
+        updated["slots"][-1]["binding"][path]["builders"] = ["liveTool"]
+        self.write(slots.PATH, json.dumps(updated))
+        self.commit("Drop stale tool while head leaves symlink untouched")
+        self.on_main(lambda: (
+            (self.repo / path).unlink(),
+            self.write(path, "struct FlipHost { func liveTool() {} }\n"),
+        ))
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        # Direction B: ancestor ordinary file -> main replaces with symlink, head untouched -> rejected.
+        self.git("merge", "-q", "main")
+        self.on_main(lambda: (
+            (self.repo / path).unlink(),
+            (self.repo / path).symlink_to("RealFlip.swift"),
+        ))
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+    def test_directory_with_managed_child_and_file_parent_blocker_are_occupied(self):
+        old = "apple/PersonaWatch/OccHost.swift"
+        new = "apple/PersonaWatch/Shell/OccHost.swift"
+        blocker = "apple/PersonaWatch/Blocker.swift"
+        blocked_dest = f"{blocker}/Sub.swift"
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={old: {"containers": ["OccHost"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(old, "struct OccHost {}\n"),
+            self.write(f"{new}/Child.swift", "struct Child {}\n"),
+            self.write(blocker, "struct Blocker {}\n"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+
+        # Move to pre-existing directory with a managed .swift child must fail (requires ls-tree -t).
+        move_dest = json.loads(json.dumps(base_catalog))
+        move_dest["slots"][-1]["binding"] = {new: {"containers": ["OccHost"]}}
+        move_dest["migrations"] = [{"from": old, "to": new}]
+        self.write(slots.PATH, json.dumps(move_dest))
+        (self.repo / old).unlink()
+        (self.repo / f"{new}/Child.swift").unlink()
+        (self.repo / new).rmdir()
+        self.write(new, "struct OccHost {}\n")
+        self.commit("Move host onto directory that held a .swift child")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("expected a source move to a new file", error)
+
+        # Move to a path whose parent is an ordinary file at base must fail as occupied.
+        move_blocked = json.loads(json.dumps(base_catalog))
+        move_blocked["slots"][-1]["binding"] = {blocked_dest: {"containers": ["OccHost"]}}
+        move_blocked["migrations"] = [{"from": old, "to": blocked_dest}]
+        self.write(slots.PATH, json.dumps(move_blocked))
+        (self.repo / new).unlink()
+        (self.repo / blocker).unlink()
+        self.write(blocked_dest, "struct OccHost {}\n")
+        self.commit("Move host beneath path blocked by ordinary file at base")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("expected a source move to a new file", error)
+
+        # Retirement where old is replaced with a directory containing a .swift child must fail.
+        retired = json.loads(json.dumps(base_catalog))
+        retired["slots"] = [s for s in retired["slots"] if old not in s.get("binding", {})]
+        retired["retirements"] = [dict(
+            path=old, issue="#1", reason="Remove watch host.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui",
+                        role="containers", symbol="OccHost")])]
+        self.write(slots.PATH, json.dumps(retired))
+        (self.repo / blocked_dest).unlink()
+        self.write(f"{old}/Child.swift", "struct Child {}\n")
+        self.commit("Replace retired host with directory containing .swift child")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
+
+        # Direct entry_modes check: ordinary parent file reports 'occupied', never '100644'.
+        repo = changed_ratchets.Repository(self.repo)
+        modes = repo.entry_modes("main", [new, blocked_dest])
+        self.assertEqual(modes.get(new), "040000")
+        self.assertEqual(modes.get(blocked_dest), "occupied")
+
     def test_native_parse_errors_and_host_conflicts_require_retry(self):
         self.write(native.INDEX, '@Builder phoneHeader() {')
         self.commit("Unbalanced native host")
@@ -3237,7 +3449,7 @@ class CoreUIGovernanceTests(CommandCase):
         import yaml
 
         workflow = yaml.load((ROOT / ".github/workflows/ui-governance.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        checkout_step, step = workflow["jobs"]["governance"]["steps"]
+        _, checkout_step, step = workflow["jobs"]["governance"]["steps"]
         inputs = checkout_step["with"]
 
         self.git("config", "uploadpack.allowFilter", "true")
@@ -3605,6 +3817,82 @@ class CatFileChunkTests(unittest.TestCase):
             with self.assertRaises(changed_ratchets.CheckError) as caught:
                 self.repo._cat([oid])
         self.assertIn("git cat-file could not read blob " + oid, str(caught.exception))
+
+
+class VendoredRenderBundleGovernanceTests(RepositoryCase):
+    MINIFIED = (
+        "var r={rules:[{hidden:false}]};"
+        "function f(){return r.rules.filter(t=>YS(t)&&t.hidden);"
+        "return list.sort(function(a,b){return mYn(a.selector,b.selector)});}\n"
+    )
+    RENDER_JS = (
+        "function visibleActions(actions){return actions.filter(a=>!a.hidden);}\n"
+    )
+
+    def _run_ui(self):
+        return changed_ratchets.ui_governance_failures(
+            changed_ratchets.Change(changed_ratchets.Repository(self.repo), "main", "change"))
+
+    def test_deleting_vendored_render_min_js_bundles_does_not_invoke_web_host_guard(self):
+        bundles = (
+            "android/core/designsystem/src/main/assets/render/mermaid.min.js",
+            "apple/Persona/Resources/Render/mermaid.min.js",
+            "harmony/entry/src/main/resources/rawfile/render/mermaid.min.js",
+            "android/core/designsystem/src/main/assets/render/katex.min.js",
+        )
+
+        def install():
+            for path in bundles:
+                self.write(path, self.MINIFIED)
+
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+        for path in bundles:
+            (self.repo / path).unlink()
+        self.commit("Remove duplicated vendored render minified bundles")
+
+        with mock.patch.object(changed_ratchets.web_host_guard, "check", wraps=changed_ratchets.web_host_guard.check) as check:
+            failures, notes = self._run_ui()
+        self.assertEqual(failures, [], failures)
+        self.assertEqual(notes, [], notes)
+        check.assert_not_called()
+
+    def test_editing_first_party_render_js_still_reaches_web_host_guard(self):
+        path = "apple/Persona/Resources/Render/render.js"
+
+        def install():
+            self.write(path, self.RENDER_JS)
+
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+        self.write(path, "function visibleActions(actions){return actions;}\n")
+        self.commit("Drop visibility filter in first-party render.js")
+
+        seen = []
+
+        def fake_check(change, web_config, scripts, *args, **kwargs):
+            seen.append(set(scripts))
+            return [f"{path}: lost action visibility filter"]
+
+        with mock.patch.object(changed_ratchets.web_host_guard, "check", side_effect=fake_check):
+            failures, _ = self._run_ui()
+        self.assertEqual(seen, [{path}])
+        self.assertTrue(any(path in line and "lost action visibility filter" in line for line in failures), failures)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_first_party_render_js_remains_governed_end_to_end(self):
+        path = "apple/Persona/Resources/Render/render.js"
+
+        def install():
+            self.write(path, self.RENDER_JS)
+
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+        self.write(path, "function visibleActions(actions){return actions;}\n")
+        self.commit("Drop visibility filter in first-party render.js")
+
+        failures, _ = self._run_ui()
+        self.assertTrue(any(path in line and "lost action visibility filter" in line for line in failures), failures)
 
 
 if __name__ == "__main__":

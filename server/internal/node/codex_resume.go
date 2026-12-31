@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -168,11 +169,11 @@ func (n *Node) codexOpenNow(path string, cliOnly bool) (open, complete bool) {
 }
 
 func codexWrapperProbeFn(path, home string) (string, string, map[string]string, []string, bool, bool, bool) {
-	sp, err := scriptProbeIn(path, home, nil)
+	sp, err := launchers.ScriptProbeIn(path, home, nil)
 	if err != nil {
 		return "", "", nil, nil, false, false, false
 	}
-	return sp.Agent, sp.Program, sp.Env, sp.Args, sp.EnvUnknown, codexOnRemote(sp.Args) || codexScriptHasRemote(path, home), true
+	return sp.Agent, sp.Program, sp.Env, sp.Args, sp.EnvUnknown, codexOnRemote(sp.Args) || launchers.CodexScriptHasRemote(path, home), true
 }
 
 func (n *Node) codexCanonicalBin() string {
@@ -214,7 +215,7 @@ func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
 // codexResumeSafeArgv rewrites bare "codex" in argv to a verified native Codex binary when
 // canonical PATH codex is an unsafe wrapper, preserving leading assignments and trailing args.
 func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
-	return codexwrapper.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, scriptShown(n.codexCanonicalBin(), n.home))
+	return codexwrapper.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, codexwrapper.ScriptShown(n.codexCanonicalBin(), n.home))
 }
 
 // codexResumeLauncher is the launcher a thread started outside Persona is resumed with: the caller's when it runs
@@ -246,8 +247,8 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 			}
 		}
 		if path != "" && path != n.bin && !codexdiscovery.IsCLIExecutable(path) {
-			p, err := scriptProbeIn(path, n.home, nil)
-			if err != nil || p.Agent != "codex" || p.EnvUnknown || p.Env["CODEX_HOME"] != "" || codexOnRemote(p.Args) || codexScriptHasRemote(path, n.home) ||
+			p, err := launchers.ScriptProbeIn(path, n.home, nil)
+			if err != nil || p.Agent != "codex" || p.EnvUnknown || p.Env["CODEX_HOME"] != "" || codexOnRemote(p.Args) || launchers.CodexScriptHasRemote(path, n.home) ||
 				!codexwrapper.CodexWrapperChainSafeForDefaultHome(path, p.Program, n.codexLookupPATH(), n.home, codexdiscovery.IsCLIExecutable, codexWrapperProbeFn) {
 				return fallback()
 			}
@@ -279,15 +280,15 @@ func (n *Node) paneOf(id string) string {
 // it with when it did, otherwise in its rollout's directory through launcher (when it runs Codex) or plain codex.
 // What it was resumed with is kept, so the next time it comes back the same way.
 func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string, images []proto.Image, mode string) error {
-	st, mine := n.state.get(id)
-	previousMode := st.AppMode
+	saved, mine := n.state.Get(id)
+	st, previousMode := codexResumeOf(saved), saved.AppMode()
 	if mode != "" {
-		st.AppMode = "" // An explicit non-plan choice restores the launcher's own permission behavior.
+		st.mode = "" // An explicit non-plan choice restores the launcher's own permission behavior.
 		if codexModeIsReadOnly(mode) {
-			st.AppMode = proto.ModePlan
+			st.mode = proto.ModePlan
 		}
 	}
-	complete := mine && st.Launcher != "" && st.Cwd != ""
+	complete := mine && st.launcher != "" && st.cwd != ""
 	busy := refusal(codexResumeRefused, "这个 Codex 会话正在电脑上运行（或还在启动），这次没有发送：等它出现在列表里再发。", nil)
 	if at, ok := codexResumes.Load(id); ok && time.Since(at.(time.Time)) < codexResumeHold {
 		return busy
@@ -313,20 +314,15 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		if !ok || path == "" {
 			return refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
 		}
-		st.Launcher = n.codexResumeLauncher(ctx, launcher)
-		if st.Launcher == "" {
-			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, scriptShown(n.codexCanonicalBin(), n.home), "")
+		st.launcher = n.codexResumeLauncher(ctx, launcher)
+		if st.launcher == "" {
+			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, codexwrapper.ScriptShown(n.codexCanonicalBin(), n.home), "")
 		}
-		st.Cwd = metaOf(src.home, path).cwd
+		st.cwd = metaOf(src.home, path).cwd
 	}
 	err := n.resumeOtherWith(ctx, id, st, text, images)
 	if err != nil && encryptedCodexFailure(err.Error()) {
-		n.takeovers.mu.Lock()
-		if n.takeovers.failed == nil {
-			n.takeovers.failed = map[string]bool{}
-		}
-		n.takeovers.failed[id] = true
-		n.takeovers.mu.Unlock()
+		n.takeovers.Fail(id)
 		codexResumes.Delete(id)
 		return takeoverRefusal("continue_only")
 	}
@@ -335,12 +331,12 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 	} else {
 		codexResumes.Delete(id)
 	}
-	if (!complete || st.AppMode != previousMode) && (err == nil || maybeDelivered(err)) {
+	if (!complete || st.mode != previousMode) && (err == nil || maybeDelivered(err)) {
 		pane := n.paneOf(id)
 		if a, ok := n.agent(id); ok {
 			pane = a.PaneID
 		}
-		n.state.resumeCodex(id, st.Launcher, st.Cwd, st.AppMode, pane)
+		n.state.ResumeCodex(id, st.launcher, st.cwd, st.mode, pane)
 	}
 	return err
 }
@@ -355,8 +351,8 @@ func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mod
 		}
 		return n.sessionFor(id, a), nil
 	}
-	st, mine := n.state.get(id)
-	if !n.codexResumableIn(ctx, id, nil) && (n.externalCodex(id) || !mine || st.Launcher == "" || st.Cwd == "") {
+	st, mine := n.state.Get(id)
+	if !n.codexResumableIn(ctx, id, nil) && (n.externalCodex(id) || !mine || st.Launcher() == "" || st.Cwd() == "") {
 		return nil, refusal(codexResumeRefused, "这个 Codex 会话正被别的程序打开，或不是在终端里开的：请在电脑上恢复（codex resume）。", nil)
 	}
 	if err := n.resumeCodexThread(ctx, id, launcher, prompt, nil, mode); err != nil {

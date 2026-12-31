@@ -10,6 +10,7 @@ import { isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../..
 import { passedUpCards } from "../../lib/main-chat-cards";
 import { canStartFreshSession, COMPACT_FEATURE, COMPACT_REQUESTED_EVENT, DONE_RECENT_MS, FAILED_RECENT_MS, NEW_MAIN_FEATURE } from "../../lib/compaction";
 import { runtimeFallbackText } from "../../lib/runtime-fallback";
+import { isPureBackgroundWait } from "../../lib/conversation-subtask-status";
 import { personaState } from "../../lib/persona";
 import { conversationPage } from "../../lib/conversation-page";
 import { lazyPage } from "../../lib/lazy-page";
@@ -46,7 +47,7 @@ export function AssistantFace({ session, last }: { session?: Session; last?: Pic
     ).length + (isMainSession ? passedUpCards(s.assistant, s.interactions, s.mutes, session.manager).length : 0);
   });
   if (!persona.info && !persona.mochi) return null;
-  const state = personaState({ online: conn === "online", machineOnline, state: session?.state, interactions: waiting, last });
+  const state = personaState({ online: conn === "online", machineOnline, state: session && isPureBackgroundWait(session) ? "idle" : session?.state, interactions: waiting, last });
   return <PersonaDot size={30} state={state} fallback={null} className="-my-1" />;
 }
 

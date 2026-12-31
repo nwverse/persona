@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/projectreview"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -214,8 +215,8 @@ func (s *Service) projectReviewSession(ctx context.Context, row proto.Session, p
 	}
 }
 
-func (s *Service) projectReviewStall(ctx context.Context, g superviseSignal, rows []proto.Session) {
-	if g.Kind != sigStalled && g.Kind != sigNoProgress && g.Kind != sigNeedsYou {
+func (s *Service) projectReviewStall(ctx context.Context, g supervisequeue.Signal, rows []proto.Session) {
+	if g.Kind != supervisequeue.SigStalled && g.Kind != supervisequeue.SigNoProgress && g.Kind != supervisequeue.SigNeedsYou {
 		return
 	}
 	p := s.projectReview
@@ -231,7 +232,7 @@ func (s *Service) projectReviewStall(ctx context.Context, g superviseSignal, row
 			at := projectReviewProgress(row)
 			b, authorized := p.taskBinding(SessionRef{MachineID: g.Machine, SessionID: g.Session}, task, time.Time{})
 			kind := "stalled"
-			if g.Kind == sigNeedsYou {
+			if g.Kind == supervisequeue.SigNeedsYou {
 				kind = "waiting_for_owner"
 			}
 			if authorized && !at.IsZero() && ownconfig.IsProjectReviewRef(g.Key) {

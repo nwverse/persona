@@ -44,6 +44,8 @@ nonisolated enum ServerEvent: Sendable {
     /// Claude's current status line; nil clears it on recovery, turn end or unwatch.
     case live(SessionKey, SessionLive?)
     case interaction(Interaction)
+    /// The hub refuses a chat's subscription: its bot is blocked (`BotBlocked`). One that was open just gets nothing more.
+    case botBlocked(SessionKey)
     /// assistant: what the assistant answered and why, when it answered the question for the user (#544).
     case interactionResolved(String, assistant: AssistantAnswer?)
     case interactionResolvedOccurrence(String, assistant: AssistantAnswer?, createdAt: String)
@@ -414,6 +416,7 @@ nonisolated enum ServerEvent: Sendable {
             return .hookEvent(key, event: e.event ?? "", message: e.message, lastText: e.lastAssistantMessage)
         case "error":
             let frame = try? JSON.decoder.decode(ErrorCodeFrame.self, from: data)
+            if let key, frame?.code?.string == BotBlocked.code { return .botBlocked(key) }
             return .error(key, e.error ?? frame?.error?.string ?? String(localized: "Unknown error"),
                           code: frame?.code?.string, reason: frame?.reason?.string ?? e.reason?.string)
         case "revs":
@@ -539,6 +542,7 @@ nonisolated extension ServerEvent {
         case .messageReactions(let key, let manager, let history, let revision):
             return .messageReactions(k(key), manager: manager, history: history, revision: revision)
         case .conversationDeleted(let key): return .conversationDeleted(k(key))
+        case .botBlocked(let key): return .botBlocked(k(key))
         case .live(let key, let live): return .live(k(key), live)
         case .interaction(let ix): var ix = ix; ix.group = group; return .interaction(ix)
         case .hookEvent(let key, let event, let message, let lastText):
@@ -997,7 +1001,7 @@ final class LiveConnection {
                                       todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView,
                                       uiPlacements: usesUIPlacements)
         let wsURL = WebSocketKeepAlive.webSocketURL(from: config.url, percentEncodedPathSuffix: "/api/v1/ws", queryItems: wsQuery)!
-        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url))
+        var req = URLRequest(url: config.routed(wsURL))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)
@@ -1020,7 +1024,7 @@ final class LiveConnection {
     nonisolated static func fetchHello(_ config: ServerConfig, timeout: Duration = .seconds(15)) async throws -> HubHello {
         let wsURL = WebSocketKeepAlive.webSocketURL(from: config.url, percentEncodedPathSuffix: "/api/v1/ws",
                                                     queryItems: Self.queryItems(EventCursor()))!
-        var req = URLRequest(url: HubTransport.resolve(wsURL, hub: config.url))
+        var req = URLRequest(url: config.routed(wsURL))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         RequestClientMetadata.current.apply(to: &req)

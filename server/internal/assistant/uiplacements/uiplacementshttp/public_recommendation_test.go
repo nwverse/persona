@@ -96,7 +96,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
 			core/conversation.copy-session-id=more core/conversation.delete=more
 			core/conversation.move-direction=more core/conversation.background-activity=more core/conversation.direction-handoff=hidden core/conversation.rewind-list=hidden
-			core/conversation.bot-chats=hidden`},
+			core/conversation.extension-panels=hidden core/conversation.bot-chats=hidden`},
 		{"core/conversation.rewind", "core/conversation.rewind-turn=hidden"},
 		{"core/conversation.compact-window", "core/conversation.compact-window-override=hidden core/conversation.compact-window-apply-global=hidden"},
 		{"core/conversation.chrome", `
@@ -205,7 +205,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		"core/composer.status-bar", "core/conversation.chrome", "core/conversation.task-tray", "core/usage.popover",
 	}
 	webItems := []assistantwire.UIPlacementID{
-		"core/conversation.move-direction", "core/conversation.background-activity", "core/conversation.direction-handoff", "core/conversation.rewind-list", "core/composer.permission-mode", "core/composer.follow-up-mode",
+		"core/conversation.move-direction", "core/conversation.background-activity", "core/conversation.direction-handoff", "core/conversation.rewind-list", "core/conversation.extension-panels", "core/composer.permission-mode", "core/composer.follow-up-mode",
 		"core/message.turn-sources",
 	}
 	for _, bucket := range state.Recommendation.Baseline {
@@ -338,11 +338,11 @@ func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {
 			core/conversation.session-overview=pinned core/conversation.files=more core/conversation.new-chat=pinned
 			core/conversation.share=more core/conversation.find=hidden core/conversation.knowledge=more
 			core/conversation.rename=more core/conversation.terminal=more
-			core/conversation.context-details=hidden core/conversation.run-history=hidden`},
+			core/conversation.bot-chats=hidden core/conversation.context-details=hidden core/conversation.run-history=hidden`},
 		{"ios:regular", `
 			core/conversation.session-overview=pinned core/conversation.files=more core/conversation.share=more
 			core/conversation.find=hidden core/conversation.knowledge=more core/conversation.rename=more
-			core/conversation.terminal=more core/conversation.context-details=hidden`},
+			core/conversation.terminal=more core/conversation.bot-chats=hidden core/conversation.context-details=hidden`},
 		{"macos:regular", "core/conversation.terminal=pinned"},
 	} {
 		t.Run(string(tc.scope), func(t *testing.T) {

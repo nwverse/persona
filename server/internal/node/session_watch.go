@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
+	"github.com/nwverse/persona/server/internal/node/subagentlife/agentusage"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -56,7 +58,7 @@ const maxSubagentWatches = 16
 func (n *Node) subagentWatches() int {
 	count := 0
 	for id := range n.watchBook.ActiveSnapshot() {
-		if _, _, sub := splitSubagent(id); sub {
+		if _, _, sub := subagentlife.SplitID(id); sub {
 			count++
 		}
 	}
@@ -147,7 +149,7 @@ func (n *Node) watchFor(parent context.Context, id string, since int) (err error
 		n.mu.Unlock()
 		return nil
 	}
-	if _, _, sub := splitSubagent(id); sub && n.subagentWatches() >= maxSubagentWatches {
+	if _, _, sub := subagentlife.SplitID(id); sub && n.subagentWatches() >= maxSubagentWatches {
 		n.mu.Unlock()
 		return fmt.Errorf("too many subagent conversations followed (%d): close one first", maxSubagentWatches)
 	}
@@ -223,14 +225,14 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) er
 	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
 	items = n.applyBotmuxTurnsCached(id, f, items)
-	agentUsage(f, items) // finished subagents' results carry what they used (agent_usage.go)
+	agentusage.AgentUsage(f, items) // finished subagents' results carry what they used (agent_usage.go)
 	items = n.echoed(id, f, items)
 	n.toolViews.attach(id, items, true, f)
 	n.ttft.annotate(id, items, true)
 	// On the bulk lane with credit: a push of a page with images otherwise went to the transport at once, and the
 	// pong behind it waited for all of it (rpc.Peer.NotifyBulk). Never called from the hub connection's read loop.
 	for _, part := range sessionexec.PushParts(sessionexec.PushImages(items), span) {
-		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(part.Items())}, part.Span(), true))
+		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(part.Items())}, part.Span(), true))
 	}
 	n.commitOutputCursor(id, span.To)
 	n.refreshWatchedBotmux(w)

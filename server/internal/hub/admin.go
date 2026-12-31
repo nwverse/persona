@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -139,7 +138,7 @@ func (h *Hub) adminRoutes(mux *http.ServeMux, api, web http.Handler) http.Handle
 	h.adminOwnerRoutes(closed)
 	h.sharing().RegisterAdminShareRoutes(closed)
 	h.sharing().RegisterAdminSessionRoutes(closed)
-	artifactapp.RegisterAdminRoutes(closed, h.artifactAdminRoutesDeps())
+	h.artifactOwner().RegisterAdminRoutes(closed)
 	h.adminCore().RegisterNetworkRoutes(closed)
 	h.adminExtensionRoutes(closed)
 	// Hub mesh (docs/archive/operations/plan-hub-mesh.md 2.7): /peers and /routes, from the mesh's own file.
@@ -304,12 +303,9 @@ func (h *Hub) adminDeps() httpauth.Deps {
 			}
 			return time.Now()
 		},
-		Logf:        h.logf,
-		RequestLang: h.requestLang,
-		PendingRestart: func(l i18n.Lang) httpauth.RestartView {
-			r := h.pendingRestart(l)
-			return httpauth.RestartView{Required: r.Required, Reasons: r.Reasons}
-		},
+		Logf:           h.logf,
+		RequestLang:    h.requestLang,
+		PendingRestart: h.pendingRestart,
 		ConfiguredName: h.configuredHubName,
 		DefaultName:    h.defaultHubName,
 		StartedAt:      func() time.Time { return processStart.UTC() },
@@ -474,13 +470,10 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			}
 			return &httpauth.MachineDetail{Address: m.cfg.Address, Proxy: m.cfg.Proxy, Derived: m.derived, Paths: h.pathInfos(m)}
 		},
-		KeptBy:       h.keptBy,
-		LinkPairable: h.linkPairable,
-		PendingRestart: func(l i18n.Lang) httpauth.RestartView {
-			r := h.pendingRestart(l)
-			return httpauth.RestartView{Required: r.Required, Reasons: r.Reasons}
-		},
-		RequestLang: h.requestLang,
+		KeptBy:         h.keptBy,
+		LinkPairable:   h.linkPairable,
+		PendingRestart: h.pendingRestart,
+		RequestLang:    h.requestLang,
 		DeviceCaller: func(r *http.Request) httpauth.DeviceCaller {
 			p := principalOf(r.Context())
 			return httpauth.DeviceCaller{Actor: trustActor(p), Full: mayTrust(p), Master: p.ID == ""}
@@ -537,7 +530,9 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		HubNameOf:     h.hubNameOf,
 		ShortID:       shortID,
 
-		Revoked:         h.revoked,
+		Revoked: func(id string) {
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
+		},
 		SendRevocations: func(to []string) { h.peerComponent().SendRevocations(to) },
 		NewlyReachable: func(old, v any) []string {
 			var ov *federation.TopologyView

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,7 +49,7 @@ func (n *Node) agentsListRefusal(id string) error {
 	if !n.panes.View().OnAgentsList(id) {
 		return nil
 	}
-	return refusal(openElsewhere, claudeAgentsList+"。这次没有发送。", map[string]any{"where": whereAgentsList})
+	return refusal(openElsewhere, claudeAgentsList+"。这次没有发送。", map[string]any{"where": claude.WhereAgentsList})
 }
 
 // claudeEvidence is what the rules of node/agentexec/claude read of live claude c.
@@ -87,10 +88,7 @@ func (n *Node) claudeInPane(c claudeProc) bool {
 	if claude.ListedIn(n.panes.View().HostAgents(), panes) {
 		return true
 	}
-	if n.paneClaudes == nil {
-		n.paneClaudes = map[int]claude.PaneGraceSeen{}
-	}
-	return claude.ObservePaneGrace(n.paneClaudes, c.pid, c.ProcStart, time.Now(), outsidePaneGrace, paneClaudeForget)
+	return n.paneClaudes.Observe(c.pid, c.ProcStart, time.Now(), outsidePaneGrace, paneClaudeForget)
 }
 
 // unplacedBusyCLI: claudeInPane suppresses an outside row even if the host has lost the session binding. Such a busy
@@ -128,7 +126,8 @@ func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pas
 		if s.Rev > 0 {
 			path := n.transcriptPathIn(s.SessionID, pass)
 			if st, err := pass.files().stat(path); err == nil && st.Size() == s.Rev {
-				s.Queued = n.meta(path, st).queue
+				m := n.meta(path, st)
+				s.SetQueue(m.queue, m.queueInternal)
 			}
 		}
 		delete(pending, c.SessionID)
@@ -229,7 +228,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			}
 			s = claude.OutsidePaneRow(s, pane, dialog)
 		}
-		if source == proto.SourceClaudeTerminal && claude.CanStopOutsideProc(proc, takeoverWriterPort{}) {
+		if source == proto.SourceClaudeTerminal && claude.CanStopOutsideProc(proc, claude.NewSystemWriterPort(processArgv)) {
 			s.Capabilities.Close = proto.Bool(true)
 		}
 		if endAsk != "" && s.AttentionReason == "" {
@@ -292,13 +291,13 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			m.putActivity(&s)
 			m.turnErr.set(&s)
 			if status == proto.StatusWorking || status == proto.StatusBlocked {
-				s.Queued = m.queue
+				s.SetQueue(m.queue, m.queueInternal)
 			}
 			s.WokeByTask = m.wake
 			s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
 			n.setBackground(&s, m)
 		}
-		n.setBackgroundWait(&s)
+		n.backgroundWatch.Settle(&s, n.backgroundClaudes)
 		s.Subagents = n.subagentsInPass(id, pass.files())
 		if source == proto.SourceClaudeDesktop {
 			n.decorateClaudeDesktop(&s, index, projects)
@@ -313,10 +312,10 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 // heldConfirmed reports whether session id has a message its claude c holds for approval at the computer.
 func (n *Node) heldConfirmed(id string, c claudeProc) bool {
 	at := time.Now()
-	if n.heldSends.hasRecords(id) {
-		n.reconcileHeldSends(id, c)
+	if n.heldSends.HasRecords(id) {
+		n.heldSends.Reconcile(id, n.transcriptPath(id), c.Status, at)
 	}
-	return n.heldSends.hasConfirmed(id, at)
+	return n.heldSends.HasConfirmed(id, at)
 }
 
 // outsidePane is the tmux pane an outside claude runs in, "" when none.
@@ -445,7 +444,7 @@ func (n *Node) sendOutsideOf(ctx context.Context, id, text string, images []prot
 		// Keep the hold notice with the record so the pane-less held card shows the reason and is projected once known.
 		at := time.Now()
 		cause, held := peer.HeldNotice(n.transcriptPath(id), anchor.Offset)
-		n.heldSends.add(id, text, peer.RelayFromOf(ctx), cause, held, at, anchor.Offset)
+		n.heldSends.Add(id, text, peer.RelayFromOf(ctx), cause, held, at, anchor.Offset)
 	}
 	_, held := peer.HeldNotice(n.transcriptPath(id), anchor.Offset)
 	if held {
@@ -533,7 +532,7 @@ func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) st
 			if launched := claude.ArgsPermissionMode(args); launched != "" {
 				return launched
 			}
-			return cmp.Or(gatewayPort{n}.SettingsDefaultMode(args, c.Cwd, configDir, n.home), mode)
+			return cmp.Or(n.claudeSettingsDefaultMode(args, c.Cwd, configDir), mode)
 		}
 	}
 	return mode
@@ -686,8 +685,8 @@ func (n *Node) drivenClaudePane(id string) (string, bool) {
 		}
 	}
 	if len(panes) == 0 {
-		if found := n.findLiveClaudeBySessionID(id, "", ""); found.pid > 0 {
-			add(found.pid)
+		if found := n.findLiveClaudeBySessionID(id, "", ""); found.PID() > 0 {
+			add(found.PID())
 		}
 	}
 	panes = slices.DeleteFunc(panes, func(pane string) bool { return !n.paneHostEnabled(pane) })
@@ -737,6 +736,8 @@ func paneEnvKeys() []string {
 // claudeCLI is Claude Code. A row that names no agent is one too.
 type claudeCLI struct{ plainCLI }
 
+func (claudeCLI) readsClaudeFile() bool { return true }
+
 func (claudeCLI) owner(m paneSend) paneOwner { return claudeSend{m} }
 func (claudeCLI) live(r *listedPane) liveRow { return claudePaneRow{r} }
 func (claudeCLI) resumable() bool            { return true }
@@ -744,7 +745,7 @@ func (claudeCLI) resumable() bool            { return true }
 func (claudeCLI) owesTranscript(status string) bool {
 	return status == proto.StatusWorking || status == proto.StatusDone
 }
-func (claudeCLI) restored(s *proto.Session, st sessionState) { showReadonlyAsPlan(s, st) }
+func (claudeCLI) restored(s *proto.Session, st record.View) { showReadonlyAsPlan(s, st) }
 
 func (c claudeCLI) canBypass(s *proto.Session, pass *listRound) bool {
 	if s.Status == proto.StatusOffline || s.Status == proto.StatusInterrupted {

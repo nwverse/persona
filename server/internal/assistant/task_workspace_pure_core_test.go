@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -359,8 +360,8 @@ func testPureCorePRFollowup(t *testing.T) {
 	if closed.DoneAt == nil {
 		t.Fatal("post-close PR follow-up reopened the task")
 	}
-	if notices := laterFor(e.s, "conv1"); !slices.ContainsFunc(notices, func(msg relayMsg) bool {
-		return msg.Tool == prFollowupTool && strings.Contains(msg.Text, fupPR)
+	if notices := laterFor(e.s, "conv1"); !slices.ContainsFunc(notices, func(msg relay.Message) bool {
+		return msg.Tool == relay.PrFollowupTool && strings.Contains(msg.Text, fupPR)
 	}) {
 		t.Fatalf("post-close follow-up did not report the merged PR: %+v", notices)
 	}

@@ -12,7 +12,7 @@ func init() {
 }
 
 // searchSlot is the node's alias of the core's single-flight cancellation slot;
-// Node.searchActive is touched directly by the supersession tests.
+// SearchBook.Active is read by the supersession tests.
 type searchSlot = sessionexec.SearchSlot
 
 // sessionsSearch answers sessions.search: a bounded local scan of this node's own Agent sessions
@@ -21,6 +21,9 @@ type searchSlot = sessionexec.SearchSlot
 func (n *Node) sessionsSearch(ctx context.Context, p devicewire.SessionsSearchParams) (devicewire.SessionsSearchReply, error) {
 	var none devicewire.SessionsSearchReply
 	prep, err := sessionexec.PrepareSearch(p.Query, p.Harness, p.Limit, p.BudgetMS)
+	if err == nil {
+		err = n.awaitSessionConfig(ctx)
+	}
 	if err != nil {
 		return none, err
 	}
@@ -30,20 +33,11 @@ func (n *Node) sessionsSearch(ctx context.Context, p devicewire.SessionsSearchPa
 	defer cancel()
 
 	slot := sessionexec.NewSearchSlot(cancel)
-	n.searchMu.Lock()
-	prev := n.searchActive
-	n.searchActive = slot
-	n.searchMu.Unlock()
+	prev := n.searchBook.Begin(slot)
 	if prev != nil {
 		prev.Supersede()
 	}
-	defer func() {
-		n.searchMu.Lock()
-		if n.searchActive == slot {
-			n.searchActive = nil
-		}
-		n.searchMu.Unlock()
-	}()
+	defer n.searchBook.End(slot)
 
 	reply := n.sessionsSearchScan(ctx, prep.Words, p, prep.Limit)
 	if slot.Superseded() {

@@ -146,14 +146,14 @@ class Backend:
             raise self.reaction_error
         return {i: list(self.owner_reacted.get(i, [])) for i in msg_ids}
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING, at_all=False):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=_MISSING, at_all=False, thread_chat=None):
         if self.send_error:
             raise self.send_error
         given = reply_in_thread is not _MISSING
         self.sent.append((chat, text, root) if not mentions else (chat, text, root, mentions))
         self.sent_calls.append({"chat": chat, "text": text, "root": root, "mentions": list(mentions),
                                 "reply_in_thread": reply_in_thread if given else True,
-                                "reply_in_thread_given": given, "at_all": at_all})
+                                "reply_in_thread_given": given, "at_all": at_all, "thread_chat": thread_chat})
         return self.send_result
 
     def edit_message(self, chat, message_id, text, mentions=(), at_all=False):
@@ -241,6 +241,26 @@ def message(msg_id, chat, position, sender="u_a", text="你好", kind="dm", at_m
             "in_topic": in_topic}
 
 
+def sqlite_files_bytes(db_path):
+    """Bytes of the main database and its WAL sidecar (when present). In WAL mode recent writes may only be in -wal."""
+    chunks = []
+    for suffix in ("", "-wal"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                chunks.append(handle.read())
+    return b"".join(chunks)
+
+
+def assert_no_plaintext_on_disk(testcase, db_path, secret):
+    """The privacy contract covers both the main file and the WAL sidecar after pruning/checkpointing."""
+    for suffix in ("", "-wal"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                testcase.assertNotIn(secret.encode(), handle.read(), "plaintext left in %s" % path)
+
+
 class MediaMimeTest(unittest.TestCase):
     def test_specific_hints_win_over_generic_byte_signatures(self):
         docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -267,6 +287,47 @@ class MediaMimeTest(unittest.TestCase):
         self.assertEqual(mime_type("text/html\r\nX-Evil: 1"), "")
         self.assertEqual(media_mime("file", b"unknown bytes", "text/html\r\nX-Evil: 1"), "application/octet-stream")
         self.assertEqual(media_mime("file", b"\x89PNG\r\n\x1a\n...", "application/octet-stream"), "image/png")
+
+
+class StoreWalTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "x.db")
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+
+    def test_wal_pragmas(self):
+        db = self.store._db
+        self.assertEqual(str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+        self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+        self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        self.assertEqual(db.execute("PRAGMA secure_delete").fetchone()[0], 1)
+
+    def test_prune_checkpoints_and_wipes_the_wal_sidecar(self):
+        secret = "WAL_PRUNE_SENTINEL_51421"
+        self.store.upsert_message(
+            message("m_old", "c1", 1, text=secret, at=time.time() - 9 * 86400), "u_me", True)
+        self.store.upsert_message(
+            message("m_new", "c1", 2, text="keep", at=time.time() - 2 * 86400), "u_me", True)
+        self.assertIn(secret.encode(), sqlite_files_bytes(self.path))
+        self.store.prune(time.time() - 7 * 86400)
+        self.assertEqual([m["id"] for m in self.store.after(0, 10)], ["m_new"])
+        assert_no_plaintext_on_disk(self, self.path, secret)
+
+    def test_close_checkpoints_the_wal_sidecar(self):
+        secret = "WAL_CLOSE_SENTINEL_51421"
+        self.store.upsert_message(message("m1", "c1", 1, text=secret), "u_me", True)
+        self.store.close()
+        wal_path = self.path + "-wal"
+        # A clean close checkpoints and truncates/removes the WAL sidecar; the retained row lives in the main file.
+        if os.path.exists(wal_path):
+            self.assertEqual(os.path.getsize(wal_path), 0)
+        reopened = Store(self.path)
+        try:
+            self.assertEqual([m["id"] for m in reopened.after(0, 10)], ["m1"])
+        finally:
+            reopened.close()
 
 
 class ConnectorTest(unittest.TestCase):
@@ -324,6 +385,19 @@ class ConnectorTest(unittest.TestCase):
         context = self.c._agent_context(request)
         self.assertIn("chat_id=g1 chat_kind=group open_chat_id=oc_group_123", context)
         self.assertEqual(self.backend.chat_info_calls, ["g1"])
+
+    def test_direct_agent_context_includes_the_open_chat_id_feishu_gives(self):
+        self.sign_in()
+        for chat, info, shown in (("d1", {"name": "小明", "open_chat_id": "oc_direct_1"}, " open_chat_id=oc_direct_1"),
+                                  ("d2", {"name": "小明"}, "")):
+            with self.subTest(chat):
+                self.backend.chats[chat] = info
+                request = message("m-" + chat, chat, 1, sender=ME, text="/agent check")
+                self.c.on_message(request)
+                self.backend.chat_info_calls.clear()
+                for _ in range(2):  # Also an answer without an id is not asked for again at once.
+                    self.assertIn("\nchat_id=%s chat_kind=direct%s\n" % (chat, shown), self.c._agent_context(request))
+                self.assertEqual(self.backend.chat_info_calls, [chat])
 
     def test_message_emotions_read_only_known_chat_rows_and_match_legacy_text(self):
         def lookup(ids):
@@ -3080,15 +3154,15 @@ class ConnectorTest(unittest.TestCase):
         self.c.on_message(message("m_old", "c1", 1, text=sentinel, at=old))
         self.c.on_message(message("m_new", "c1", 2, text="keep me", at=recent))
         db_path = os.path.join(self.dir.name, "x.db")
-        with open(db_path, "rb") as f:
-            self.assertIn(sentinel.encode(), f.read())
+        # In WAL mode the just-written rows can still live only in the -wal sidecar, so scan both files.
+        self.assertIn(sentinel.encode(), sqlite_files_bytes(db_path))
 
         self.c._prune()
         kept = [m["id"] for m in self.c.store.after(0, 10)]
         self.assertEqual(kept, ["m_new"])
-        # PRAGMA secure_delete = ON + VACUUM removes deleted plaintext bytes from the SQLite file on disk.
-        with open(db_path, "rb") as f:
-            self.assertNotIn(sentinel.encode(), f.read())
+        # PRAGMA secure_delete = ON + VACUUM + wal_checkpoint(TRUNCATE) removes deleted plaintext from both the
+        # main database and the WAL sidecar file on disk.
+        assert_no_plaintext_on_disk(self, db_path, sentinel)
 
     def test_archive_idle_falls_back_to_age_pruning(self):
         self.sign_in()
@@ -3589,6 +3663,87 @@ class ConnectorTest(unittest.TestCase):
         self.backend.restore_error = Expired()
         self.c._boot()
         self.assertIn("失效", self.c.status({})["error"])
+
+    def test_edited_post_live_update_marks_dirty_without_retriggering_new_message_hooks(self):
+        self.sign_in()
+        initial = message(
+            "m_post_edit", "g1", 1, kind="group", sender="u_bot", msg_type="POST",
+            text="[富文本] Working",
+        )
+        initial["sender_type"] = "bot"
+        initial["markdown"] = "[富文本] Working"
+        initial["parts"] = [{"kind": "text", "text": "Working", "block": "paragraph", "block_id": "1"}]
+        with (
+            mock.patch.object(self.c, "_maybe_hook", return_value=False) as hook_mock,
+            mock.patch.object(self.c, "_maybe_agent", return_value=False) as agent_mock,
+            mock.patch.object(self.c, "_maybe_guest_dm") as guest_mock,
+            mock.patch.object(self.c, "_maybe_auto_react") as react_mock,
+        ):
+            self.c._on_live(initial)
+            self.assertEqual(self.c.store.chat("g1")["unread"], 1)
+            self.assertEqual((hook_mock.call_count, agent_mock.call_count, guest_mock.call_count, react_mock.call_count),
+                             (1, 1, 1, 1))
+
+            # Re-delivering the unchanged message does not mark dirty or re-trigger hooks.
+            self.c._dirty.clear()
+            self.c._on_live(dict(initial))
+            self.assertFalse(self.c._dirty.is_set())
+            self.assertEqual(self.c.store.chat("g1")["unread"], 1)
+            self.assertEqual((hook_mock.call_count, agent_mock.call_count, guest_mock.call_count, react_mock.call_count),
+                             (1, 1, 1, 1))
+
+            # In-place edit updates SQLite and marks _dirty, but does not increment unread or re-run live hooks.
+            edited = dict(
+                initial,
+                text="[富文本] Done\n/agent do not retrigger",
+                markdown="[富文本] Done\n**Result**",
+                media=[{"kind": "image", "key": "img_done"}],
+                mentions=[{"id": ME, "label": "@Me", "start": 0, "end": 3}],
+                parts=[{"kind": "text", "text": "Done", "block": "paragraph", "block_id": "1"}],
+                at_me=True,
+            )
+            self.c._dirty.clear()
+            self.c._on_live(edited)
+            self.assertTrue(self.c._dirty.is_set())
+            self.assertEqual(self.c.store.chat("g1")["unread"], 1)
+            self.assertEqual((hook_mock.call_count, agent_mock.call_count, guest_mock.call_count, react_mock.call_count),
+                             (1, 1, 1, 1))
+
+        row = self.c.store.message("m_post_edit")
+        self.assertEqual(row["text"], edited["text"])
+        self.assertEqual(row["markdown"], edited["markdown"])
+        self.assertEqual(row["media"], edited["media"])
+        self.assertEqual(row["mentions"], edited["mentions"])
+        self.assertEqual(row["parts"], edited["parts"])
+        self.assertTrue(row["at_me"])
+        self.assertEqual(len(self.c.store.after(0, 10)), 1)
+
+    def test_history_refreshes_edited_post_message_in_place(self):
+        self.sign_in()
+        initial = message("m_hist_post", "c1", 1, sender="u_bot", msg_type="POST", text="[富文本] Working")
+        initial["markdown"] = "[富文本] Working"
+        initial["parts"] = [{"kind": "text", "text": "Working", "block": "paragraph", "block_id": "1"}]
+        self.c.on_message(initial)
+        self.c._dirty.clear()
+
+        edited = dict(
+            initial,
+            text="[富文本] Completed\nAll checks passed",
+            markdown="[富文本] Completed\n**All checks passed**",
+            media=[{"kind": "image", "key": "img_ok"}],
+            mentions=[{"id": ME, "label": "@Me", "start": 0, "end": 3}],
+            parts=[{"kind": "text", "text": "All checks passed", "block": "paragraph", "block_id": "1"}],
+            at_me=True,
+            edit_mark="2:1700000005000",
+        )
+        self.backend.older = {1: edited}
+        page = self.c._history("c1", None, 50)
+        self.assertEqual(page["messages"][0]["text"], edited["text"])
+        self.assertTrue(self.c._dirty.is_set())
+        row = self.c.store.message("m_hist_post")
+        self.assertEqual((row["text"], row["markdown"], row["media"], row["mentions"], row["parts"]),
+                         (edited["text"], edited["markdown"], edited["media"], edited["mentions"], edited["parts"]))
+        self.assertEqual(len(self.c.store.after(0, 10)), 1)
 
 
 class CalendarTest(unittest.TestCase):

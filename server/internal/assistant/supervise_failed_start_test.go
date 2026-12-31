@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/db"
@@ -157,7 +158,7 @@ func TestCancelledFailedStartWithParkedContinuation(t *testing.T) {
 			staleAgent := proto.Session{MachineID: "box", SessionID: secondNow.Agents[0].SessionID, State: proto.StateWorking,
 				Status: proto.StatusWorking, UpdatedAt: time.Now().Add(-6 * time.Hour)}
 			signals := watchSignals(secondNow, []proto.Session{staleAgent}, time.Now().Add(24*time.Hour))
-			failSupervisionIf(t, len(signals) != 1 || signals[0].Kind != sigParkContactDue, "parked continuation should raise only supervisor contact follow-up: %+v", signals)
+			failSupervisionIf(t, len(signals) != 1 || signals[0].Kind != supervisequeue.SigParkContactDue, "parked continuation should raise only supervisor contact follow-up: %+v", signals)
 		})
 	}
 }

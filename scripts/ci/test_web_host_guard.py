@@ -75,6 +75,39 @@ class CounterTests(unittest.TestCase):
                      checkbox.replace('/>', 'onchange="launch()" />'), '<button id="toggle-context-menus">Run</button>'):
             self.assertTrue(guard.discovery.system_entries(path, html))
 
+    def test_production_excludes_vendored_render_min_bundles_only(self):
+        excluded = (
+            "android/core/designsystem/src/main/assets/render/mermaid.min.js",
+            "android/core/designsystem/src/main/assets/render/katex.min.js",
+            "apple/Persona/Resources/Render/mermaid.min.js",
+            "apple/Persona/Resources/Render/katex.min.js",
+            "harmony/entry/src/main/resources/rawfile/render/mermaid.min.js",
+            "harmony/entry/src/main/resources/rawfile/render/katex.min.js",
+            "apple/Persona/Resources/Render/diagram.min.mjs",
+            "harmony/entry/src/main/resources/rawfile/render/diagram.min.cjs",
+        )
+        for path in excluded:
+            with self.subTest(excluded=path):
+                self.assertFalse(guard.discovery.production(path))
+
+        governed = (
+            "android/core/designsystem/src/main/assets/render/render.js",
+            "android/core/designsystem/src/main/assets/render/render.html",
+            "apple/Persona/Resources/Render/render.js",
+            "apple/Persona/Resources/Render/preview_pick.js",
+            "apple/Persona/Resources/Render/render.html",
+            "harmony/entry/src/main/resources/rawfile/render/render.js",
+            "harmony/entry/src/main/resources/rawfile/render/render.html",
+            "web/src/lib/mermaid.min.js",
+            "web/src/views/chat/custom.min.js",
+            "apple/PersonaShare/SharePage.min.js",
+            "android/feature/settings/src/main/res/raw/extension_web_bundle.min.js",
+            "apple/Persona/Resources/Render/nested/mermaid.min.js",
+        )
+        for path in governed:
+            with self.subTest(governed=path):
+                self.assertTrue(guard.discovery.production(path))
+
     def test_tightening_cannot_pay_for_an_extra_copy_or_a_promotion(self):
         shown = guard.Entry("toolbar", "Foo", False, HOST, 3)
         gated = guard.Entry("toolbar", "Foo", True, HOST, 90)
@@ -2905,6 +2938,7 @@ export function TypeSelect({ types, value, onChange }) {
                     elif path in (
                         "web/src/lib/extension-conversation-placement.ts",
                         "web/src/lib/labs-extension-conversation.ts",
+                        "web/src/views/link/link-routing-placements.ts",
                     ):
                         # Placement/Labs configuration sources export typed hooks/sources used by host views
                         # without rendering JSX directly.
@@ -3350,8 +3384,8 @@ function Progress({ tasks }) {
         # from the same snapshot and both modules are part of the real header reachability graph (#34453).
         # MessageActions lazy-mounts MessageOutlineSlot the same way, once its placement is visible (#39086).
         lazy_sources = {CHAT + "SwarmBoardSlot.tsx", CHAT + "SwarmBoardBar.tsx", CHAT + "MessageOutlineSlot.tsx"}
-        # The Composer slot renderer also reaches the statically imported dictation control.
-        slot_sources = {CHAT + "ComposerDictation.tsx"}
+        # The Composer slot renderer reaches the dictation control and its local chunk error boundary.
+        slot_sources = {CHAT + "ComposerDictation.tsx", "web/src/views/LazyPart.tsx"}
         self.assertEqual(loaded - set(WEB["builders"]["callers"]) - {HOST, BINDING, guard.parity.WEB},
                          WEB["bindings"]["renderers"].keys() | set(WEB["bindings"]["children"]) |
                          WEB["builders"]["arrays"].keys() |

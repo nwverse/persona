@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -112,7 +113,7 @@ func TestPickingTheModeItRunsInCancelsAWaitingRestart(t *testing.T) {
 		if e := events()[before]; e.Outcome != proto.ModeRestartDropped || e.Mode != proto.ModeBypass || e.Reason != want.reason {
 			t.Errorf("picking %s while the restart waits reported %+v, want dropped for %s", want.pick, e, want.reason)
 		}
-		if n.switches().restartMode(sidA) != "" {
+		if n.books().Switches().Restarts().Ticket(sidA).Mode() != "" {
 			t.Fatalf("picking %s left the restart waiting", want.pick)
 		}
 	}
@@ -156,41 +157,18 @@ func TestModeRestartOutcomesAreReported(t *testing.T) {
 		if err := pick(t, n, map[string]any{"permission_mode": proto.ModeBypass}); err != nil {
 			t.Fatal(err)
 		}
-		sh := n.switches()
+		sh := n.books().Switches().Restarts()
 		waitFor(t, "the first try settled", func() bool {
-			sh.mu.Lock()
-			defer sh.mu.Unlock()
-			r := sh.restarts[sidA]
-			return r != nil && !r.applying
+			r := sh.Ticket(sidA)
+			return r.Mode() != "" && !r.Applying()
 		})
-		sh.mu.Lock()
-		sh.restarts[sidA].at = time.Now().Add(-modeRestartMaxAge - time.Minute)
-		sh.mu.Unlock()
-		n.tryModeRestart(sidA)
+		repick(sh, sidA, time.Now().Add(-switchflow.RestartMaxAge-time.Minute))
+		n.switching().TryRestart(sidA)
 		if e := outcome(t, events, proto.ModeRestartDropped); e.Reason != proto.ModeRestartReasonExpired {
 			t.Errorf("drop reported as %+v", e)
 		}
-		if n.switches().restartMode(sidA) != "" {
+		if n.books().Switches().Restarts().Ticket(sidA).Mode() != "" {
 			t.Error("a pick older than the limit still waits")
 		}
 	})
-}
-
-// A restart that did not work says how, in a code the apps put in words; one the node cannot name says nothing.
-func TestRestartFailureReasons(t *testing.T) {
-	for _, c := range []struct {
-		err  error
-		want string
-	}{
-		{refusal(proto.CodeSwitchNotStopped, "the agent did not quit", nil), proto.ModeRestartReasonNotStopped},
-		{refusal(proto.CodeSwitchFailed, "did not come up", nil), proto.ModeRestartReasonStartFailed},
-		{refusal(proto.CodeSwitchFailedStopped, "it has stopped", nil), proto.ModeRestartReasonStopped},
-		{refusal(proto.CodeClaudeNotLoggedIn, "not signed in", nil), proto.ModeRestartReasonClaudeNotLoggedIn},
-		{refusal(proto.CodeSwitchUnsupported, "no", nil), ""},
-		{io.ErrUnexpectedEOF, ""},
-	} {
-		if got := restartFailure(c.err); got != c.want {
-			t.Errorf("%v: %q, want %q", c.err, got, c.want)
-		}
-	}
 }

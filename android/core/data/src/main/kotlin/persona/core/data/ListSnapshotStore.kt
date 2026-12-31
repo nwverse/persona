@@ -152,6 +152,12 @@ internal suspend inline fun <reified T> ListSnapshotStore?.save(key: String, val
     quietly { this?.write(key, JsonCodec.encodeToString(value)) }
 }
 
+/** Which sessions of the pairing's hub keep their cards out of the main chat, erased with the pairing. */
+fun ListSnapshotStore.askerCache(): persona.core.domain.tasks.AskerCache = object : persona.core.domain.tasks.AskerCache {
+    override suspend fun read(): List<persona.core.domain.tasks.KeptAsker>? = restore("main-chat-askers")
+    override suspend fun write(askers: List<persona.core.domain.tasks.KeptAsker>) = save("main-chat-askers", askers)
+}
+
 /** The pairing's to-dos as last read from its hub, for TasksStore's first paint (#4533). */
 @OptIn(ExperimentalSerializationApi::class)
 fun ListSnapshotStore.todoCache(maxBytes: Long = TODO_SNAPSHOT_MAX_BYTES): persona.core.domain.tasks.TodoCache =

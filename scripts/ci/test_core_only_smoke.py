@@ -23,22 +23,22 @@ module_e2e = _load("module_e2e_for_test", CI_DIR / "module-e2e.py")
 class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
     def test_module_extensions_finds_standard_programs(self):
         extensions = smoke.module_extensions()
-        self.assertEqual(extensions.get("imessage"), ["imessage"])
-        self.assertEqual(extensions.get("mail"), ["mail"])
-        self.assertEqual(extensions.get("volc"), ["volc"])
+        self.assertNotIn("imessage", extensions)
+        self.assertNotIn("mail", extensions)
+        self.assertNotIn("volc", extensions)
 
-    def test_module_connectors_finds_standard_github_and_mail(self):
-        self.assertEqual(smoke.module_connectors(), {"github": ["github"], "mail": ["mail"]})
+    def test_module_connectors_is_empty_after_standard_retirements(self):
+        self.assertEqual(smoke.module_connectors(), {})
 
-    def test_mail_uses_the_existing_accounts_route(self):
+    def test_retired_mail_metadata_announces_feature_without_builtin_program(self):
         for present in (True, False):
             ids = ["mail"] if present else []
             features = {"modules", "module.mail"} if present else {"modules"}
-            with self.subTest(present=present), patch.object(smoke, "observe", return_value=(features, ids, ids)), \
-                    patch.object(smoke, "http", return_value=(200 if present else 404, "")) as http:
+            with self.subTest(present=present), patch.object(smoke, "observe", return_value=(features, [], [])), \
+                    patch.object(smoke, "http") as http:
                 smoke.expect("", "token", ids, ids, [] if present else ["mail"], {},
                              smoke.module_connectors(), smoke.module_extensions())
-                http.assert_called_once_with("/api/v1/mail/accounts", "token")
+                http.assert_not_called()
 
     def test_unclaimed_health_must_not_announce_its_flag(self):
         def expect(features, loaded, present, absent):
@@ -99,7 +99,7 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
                 if path == "/api/v1/managers":
                     return 200, "{}"
                 if path == "/api/v1/extensions":
-                    return 200, json.dumps({"extensions": [{"id": "imessage"}]})
+                    return 200, json.dumps({"extensions": []})
                 if path == "/api/v1/connectors?all=1":
                     return 200, json.dumps({"connectors": []})
                 return 404, ""
@@ -227,6 +227,28 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
             )
             with self.assertRaises(smoke.Failed):
                 smoke.opt_in_ids(server)
+
+    def test_postgres_readiness_retries_transient_docker_exec_timeout(self):
+        from unittest.mock import MagicMock
+
+        calls = []
+
+        def fake_run(args, timeout, **kw):
+            calls.append((list(args), timeout))
+            if args[1] == "run":
+                return MagicMock(returncode=0, stdout="cid\n", stderr="")
+            if args[1] == "port":
+                return MagicMock(returncode=0, stdout="127.0.0.1:54321\n", stderr="")
+            if "pg_isready" in args and sum("pg_isready" in c[0] for c in calls) == 1:
+                raise smoke.TimedOut("docker exec test-pg")
+            return MagicMock(returncode=0, stdout="1\n", stderr="")
+
+        with patch.object(smoke, "run", side_effect=fake_run), patch.object(smoke.time, "sleep"):
+            url = smoke.postgres("test-pg")
+
+        self.assertEqual(url, "postgres://persona:smoke-only@127.0.0.1:54321/persona?sslmode=disable")
+        self.assertEqual(sum("pg_isready" in c[0] for c in calls), 2)
+        self.assertEqual(sum("psql" in c[0] for c in calls), 1)
 
 
 if __name__ == "__main__":

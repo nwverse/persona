@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localport"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 )
 
@@ -69,7 +70,7 @@ func TestScanListenersFindsAChildsServer(t *testing.T) {
 				t.Fatal("the helper did not listen")
 			}
 			// The pane: the test process is its shell, the helper its child.
-			procs, err := portscan.ListProcs(context.Background(), updateProcessArgv)
+			procs, err := portscan.ListProcs(context.Background(), doctor.ProcessArgv)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,7 +96,7 @@ func TestScanListenersFindsAChildsServer(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = sib.Process.Kill(); _ = sib.Wait() })
-			if procs, err = portscan.ListProcs(context.Background(), updateProcessArgv); err != nil { // the table again: it has the sibling now
+			if procs, err = portscan.ListProcs(context.Background(), doctor.ProcessArgv); err != nil { // the table again: it has the sibling now
 				t.Fatal(err)
 			}
 			other, err := portscan.ScanListeners(context.Background(), procs, map[string][]int{"w2:p1": {1 << 30, sib.Process.Pid}}, nil, nil)

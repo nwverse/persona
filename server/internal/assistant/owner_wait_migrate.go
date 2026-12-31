@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
@@ -48,7 +49,7 @@ func (s *Service) migrateOwnerWaits(ctx context.Context) []string {
 		}
 		moved = append(moved, t.ID)
 		s.todoPushOver(t.ID) // the hub's needs_user push for it is over
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: t.Supervision.Waits.Work.UTC().Format(time.RFC3339Nano),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: t.Supervision.Waits.Work.UTC().Format(time.RFC3339Nano),
 			Detail: ownerWaitDetail(reason)})
 	}
 	if len(moved) > 0 {

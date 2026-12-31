@@ -3,35 +3,18 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // A fresh data directory has no usage/ parent yet. The quota owner's atomic
 // writer must create it with the historical 0700 mode before the first write.
-func TestQuotaWindowsFirstPersistCreatesUsageDirectory(t *testing.T) {
-	n := &Node{home: t.TempDir(), dir: filepath.Join(t.TempDir(), "fresh-data")}
-	if err := n.quotaWindows().WriteAccounts(map[string]proto.UsageNodeAccount{
-		"codex:test": {SourceKey: "codex:test"},
-	}); err != nil {
-		t.Fatalf("first persist into a missing data directory failed: %v", err)
-	}
-	path := filepath.Join(n.dir, "usage", "windows.json")
-	st, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("usage/windows.json was not written: %v", err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("windows.json mode = %o, want 0600", st.Mode().Perm())
-	}
-}
 
 // The first cold launcher discovery populates the discovered scripts while
 // n.launchers runs. The quota binding must read that map after discovery, not
@@ -39,11 +22,6 @@ func TestQuotaWindowsFirstPersistCreatesUsageDirectory(t *testing.T) {
 func TestUsageAgyLaunchersReturnsScriptsFromColdDiscovery(t *testing.T) {
 	saveAndRestoreNodeLauncherState(t)
 	emptyLauncherCache(t)
-	lastPathScan.Lock()
-	lastPathScan.got = nil
-	lastPathScan.running = false
-	lastPathScan.Unlock()
-
 	bin := t.TempDir()
 	fakeexe.Write(t, filepath.Join(bin, "agy-research"), `#!/bin/sh
 exec agy --remote-agent --project research-1 "$@"
@@ -51,10 +29,10 @@ exec agy --remote-agent --project research-1 "$@"
 
 	// The framed helper segment is empty; the PATH segment carries the bin dir
 	// so the shell discovery scans the wrapper and fills the discovered scripts.
-	scanLaunchersFunc = func(context.Context) ([]byte, error) {
+	localShell = launchers.NewShell(func(context.Context, string, ...string) ([]byte, error) {
 		fields := []string{"", "", "", "", "", "", "", "", "", bin}
-		return []byte(launcherBegin + "\n" + strings.Join(fields, "\x1d") + launcherEnd), nil
-	}
+		return []byte(launchers.ListBegin + "\n" + strings.Join(fields, "\x1d") + launchers.ListEnd), nil
+	}, launchers.ProbeTimeout)
 
 	n := &Node{home: t.TempDir()}
 	list, scripts := n.usageAgyLaunchers(t.Context())
@@ -90,30 +68,5 @@ func TestRuntimeHostUsageWindowsWiring(t *testing.T) {
 	snap := n.quotaWindows().Snapshot()
 	if !snap.Enabled || len(snap.Accounts) != 1 || snap.Accounts[0].Windows[0].UsedPercent != 40 {
 		t.Fatalf("usage.windows event did not reach quota owner: %+v", snap)
-	}
-}
-
-// Concurrent callers (such as two runtime connections arriving at startup)
-// must initialize the quota owner once without racing on n.usageWindows.
-func TestQuotaWindowsConcurrentInitNoRace(t *testing.T) {
-	n := &Node{home: t.TempDir(), dir: t.TempDir()}
-	const workers = 8
-	got := make([]any, workers)
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for i := range workers {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			<-start
-			got[i] = n.quotaWindows()
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	for i := 1; i < workers; i++ {
-		if got[i] != got[0] {
-			t.Fatalf("worker %d got distinct owner instance", i)
-		}
 	}
 }

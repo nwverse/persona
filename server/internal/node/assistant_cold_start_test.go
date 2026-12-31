@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -375,7 +376,7 @@ func TestAssistantPreStartDeadlineRefusesWithoutStarting(t *testing.T) {
 // A settings request asked when the caller's deadline has already passed names its stage and wait like one whose
 // deadline passes while it waits, not a bare context error (#27938). A cancellation stays the context's error.
 func TestAssistantControlPastDeadlineKeepsStage(t *testing.T) {
-	p := testProc(agentexec.ProcessStart{Agent: "claude", Stdin: nopCloser{io.Discard}}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
+	p := testProc(agentexec.ProcessStart{Agent: "claude", Stdin: coldStartNopCloser{io.Discard}}, func(p *nodeassistant.Process) { p.WatchedOn(nil, nil, false) })
 	past, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	_, err := p.ControlAnswer(past, map[string]any{"subtype": "set_permission_mode"})
@@ -422,7 +423,7 @@ esac
 ` + fakeCLI
 	replaceFakeClaude(t, script)
 	out := sendRound(t, n, "timeout-round")
-	if out["context"] != roundKept || out["why"] != roundWhyStartFailed {
+	if out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyStartFailed {
 		t.Fatalf("round fallback = %v", out)
 	}
 	starts := roundStarts(t, argv)
@@ -438,7 +439,7 @@ esac
 		raw, _ := os.ReadFile(filepath.Join(dir, "stdin.jsonl"))
 		return strings.Count(string(raw), `"type":"user"`) == 1
 	})
-	st, _ := n.state.get(roundConversation)
+	st, _ := recordtest.Get(n.state, roundConversation)
 	if st.AppMode != "acceptEdits" || st.AppEffort != "high" {
 		t.Fatalf("fallback saved settings: %q %q", st.AppMode, st.AppEffort)
 	}
@@ -449,3 +450,7 @@ func waitedLong(e *nodeassistant.ControlTimeoutError) time.Duration {
 	_, wait := e.Waited()
 	return wait
 }
+
+type coldStartNopCloser struct{ io.Writer }
+
+func (coldStartNopCloser) Close() error { return nil }

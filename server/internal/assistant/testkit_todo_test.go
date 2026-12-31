@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
@@ -390,14 +391,14 @@ func agentChoiceMessage(t *testing.T, s *Service, r SessionRef, text string) {
 	}
 }
 
-func dispatchSupervisionNow(t *testing.T, s *Service, signals ...superviseSignal) {
+func dispatchSupervisionNow(t *testing.T, s *Service, signals ...supervisequeue.Signal) {
 	t.Helper()
 	// pendingDecisionReply keeps automatic delivery asleep; this explicit dispatch uses an expired gather window.
 	s.superviseTimes.gather = time.Millisecond
 	b := &s.supervise
-	pending := make(map[string]superviseSignal, len(signals))
+	pending := make(map[string]supervisequeue.Signal, len(signals))
 	for _, signal := range signals {
-		pending[signal.id()] = superviseSignal{Todo: signal.Todo, Kind: signal.Kind, Key: signal.Key,
+		pending[signal.ID()] = supervisequeue.Signal{Todo: signal.Todo, Kind: signal.Kind, Key: signal.Key,
 			At: time.Now().Add(-time.Minute), Machine: signal.Machine, Session: signal.Session, Detail: signal.Detail}
 	}
 	b.dedupMu.Lock()
@@ -425,7 +426,7 @@ func dispatchSupervisionNow(t *testing.T, s *Service, signals ...superviseSignal
 	s.sendDigest(context.Background())
 }
 
-func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
+func pendingDecisionReply(t *testing.T, s *Service, todo Todo) supervisequeue.Signal {
 	t.Helper()
 	a := askOf(s, todo.ID)
 	if a == nil {
@@ -442,12 +443,12 @@ func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
 		b.timer = nil
 	}
 	b.timerAt = time.Time{}
-	b.pending = map[string]superviseSignal{}
+	b.pending = map[string]supervisequeue.Signal{}
 	b.mu.Unlock()
 	b.dedupMu.Unlock()
 	s.UserSpoke(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
 	waitFor(t, "pending decision reply", func() bool {
-		return strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply)
+		return strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), supervisequeue.SigDecisionReply)
 	})
 	s.supervise.mu.Lock()
 	if s.supervise.timer != nil {
@@ -455,9 +456,9 @@ func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
 		s.supervise.timer = nil
 	}
 	s.supervise.timerAt = time.Time{}
-	g := s.supervise.pending[todo.ID+"|"+sigDecisionReply]
+	g := s.supervise.pending[todo.ID+"|"+supervisequeue.SigDecisionReply]
 	s.supervise.mu.Unlock()
-	if g.Kind != sigDecisionReply {
+	if g.Kind != supervisequeue.SigDecisionReply {
 		t.Fatalf("pending signal = %+v", g)
 	}
 	return g
@@ -1883,12 +1884,10 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 type failingHandoffStore struct {
 	Store
 	todoStore
-	mu                 sync.Mutex
-	rows               map[string]db.TodoContextHandoffRow
-	byOp               map[string]string
-	failUpdateDelivery error
-	failLinkAgent      error
-	linkAttempts       int
+	mu sync.Mutex
+	*platformtest.Handoffs
+	failLinkAgent error
+	linkAttempts  int
 }
 
 func newFailingHandoffStore(base Store, failUpdateDelivery, failLinkAgent error) *failingHandoffStore {
@@ -1896,91 +1895,9 @@ func newFailingHandoffStore(base Store, failUpdateDelivery, failLinkAgent error)
 		base = &memStore{}
 	}
 	return &failingHandoffStore{
-		Store: base, rows: map[string]db.TodoContextHandoffRow{}, byOp: map[string]string{}, failUpdateDelivery: failUpdateDelivery,
+		Store: base, Handoffs: platformtest.NewHandoffs(handoffDeliveryAccepted, failUpdateDelivery),
 		failLinkAgent: failLinkAgent,
 	}
-}
-
-func (f *failingHandoffStore) CreateTodoContextHandoff(_ context.Context, r db.TodoContextHandoffRow) (*db.TodoContextHandoffRow, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	opKey := r.TodoID + "|" + r.OperationID
-	if id, exists := f.byOp[opKey]; exists {
-		cp := f.rows[id]
-		return &cp, false, nil
-	}
-	f.rows[r.ID] = r
-	f.byOp[opKey] = r.ID
-	cp := r
-	return &cp, true, nil
-}
-
-func (f *failingHandoffStore) UpdateTodoContextHandoffDelivery(_ context.Context, id, targetMachine, targetSession, targetAgent, deliveryStatus, deliveryError string, at time.Time) (*db.TodoContextHandoffRow, error) {
-	if f.failUpdateDelivery != nil {
-		return nil, f.failUpdateDelivery
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r, ok := f.rows[id]
-	if !ok {
-		return nil, errors.New("not found")
-	}
-	if targetMachine != "" {
-		r.TargetMachine = targetMachine
-	}
-	if targetSession != "" {
-		r.TargetSession = targetSession
-	}
-	if targetAgent != "" {
-		r.TargetAgent = targetAgent
-	}
-	r.DeliveryStatus = deliveryStatus
-	r.DeliveryError = deliveryError
-	r.UpdatedAt = at
-	if deliveryStatus == handoffDeliveryAccepted && r.DeliveredAt == nil {
-		r.DeliveredAt = &at
-	}
-	f.rows[id] = r
-	cp := r
-	return &cp, nil
-}
-
-func (f *failingHandoffStore) GetTodoContextHandoff(_ context.Context, id string) (*db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r, ok := f.rows[id]; ok {
-		cp := r
-		return &cp, nil
-	}
-	return nil, nil
-}
-
-func (f *failingHandoffStore) GetTodoContextHandoffByOperation(_ context.Context, todoID, operationID string) (*db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if id, ok := f.byOp[todoID+"|"+operationID]; ok {
-		cp := f.rows[id]
-		return &cp, nil
-	}
-	return nil, nil
-}
-
-func (f *failingHandoffStore) ListTodoContextHandoffs(_ context.Context, todoID string) ([]db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []db.TodoContextHandoffRow
-	for _, r := range f.rows {
-		if r.TodoID == todoID {
-			out = append(out, r)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.TodoContextHandoffRow) int {
-		if byTime := b.CreatedAt.Compare(a.CreatedAt); byTime != 0 {
-			return byTime
-		}
-		return strings.Compare(b.ID, a.ID)
-	})
-	return out, nil
 }
 
 func (f *failingHandoffStore) ListTodoDecisions(_ context.Context, _ string, _ bool) ([]db.TodoDecisionRow, error) {
@@ -2455,11 +2372,11 @@ func dbTodoDoneEdit(done bool) db.TodoEdit {
 	return db.TodoEdit{Done: &done}
 }
 
-func pendingParentCloseout(s *Service, parentID string) (superviseSignal, bool) {
+func pendingParentCloseout(s *Service, parentID string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: parentID, Kind: sigParentCloseout}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: parentID, Kind: supervisequeue.SigParentCloseout}).ID()]
 	return g, ok
 }
 
@@ -3164,11 +3081,9 @@ func intPtr(v int) *int { return &v }
 func waitForTodoRelayDrain(t testing.TB, s *Service) {
 	t.Helper()
 	waitFor(t, "in-flight to-do relay", func() bool {
-		r := &s.relays
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		for to := range r.sending.All() {
-			if q := queueIn(r.st.Queue, to); len(q) > 0 && q[0].TodoDeliveryID != "" {
+		v, _ := s.relays.ReadSignals(context.Background())
+		for to, q := range v.Queues {
+			if v.Sending(to) && len(q) > 0 && q[0].TodoDeliveryID != "" {
 				return false
 			}
 		}

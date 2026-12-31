@@ -42,6 +42,7 @@ import persona.core.contracts.api.MainConversationSender
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.TasksApi
 import persona.core.domain.sort.AgentPreferences
+import persona.core.domain.tasks.Asker
 import persona.core.domain.tasks.TasksStore
 import persona.feature.chat.ChatAppBindings
 import persona.feature.chat.TodoRestores
@@ -94,11 +95,24 @@ class StoreMainChatTrayTest {
     @Test fun theWidgetReadsWhoAskedAPassedUpCard() {
         val hub = Hub("hub-a")
         val tray = tray(MutableStateFlow(hub.bindings))
-        assertEquals(emptyList<Session>(), tray.tray.value?.askers)
+        assertEquals(emptyMap<SessionKey, Asker>(), tray.tray.value?.askers)
         tray.follow(setOf(SessionKey("box", "helper")))
-        assertEquals(listOf(hub.helper), tray.tray.value?.askers)
+        assertEquals(mapOf(SessionKey("box", "helper") to Asker(hidden = true)), tray.tray.value?.askers)
         tray.follow(emptySet())
-        assertEquals(emptyList<Session>(), tray.tray.value?.askers)
+        assertEquals("what is known of it stays for the next card", setOf(SessionKey("box", "helper")), tray.tray.value?.askers?.keys)
+    }
+
+    /** Two accounts whose hubs use the same ids: what one says of a session is nothing to the other (#51926). */
+    @Test fun anotherPairingsAskersAreItsOwn() {
+        val first = Hub("hub-a")
+        val second = Hub("hub-b", hidden = false)
+        val wiring = MutableStateFlow<ChatAppBindings?>(first.bindings)
+        val tray = tray(wiring)
+        tray.follow(setOf(SessionKey("box", "helper")))
+        wiring.value = second.bindings
+        assertEquals(mapOf(SessionKey("box", "helper") to Asker(hidden = false)), tray.tray.value?.askers)
+        wiring.value = first.bindings
+        assertEquals(mapOf(SessionKey("box", "helper") to Asker(hidden = true)), tray.tray.value?.askers)
     }
 
     private fun tray(
@@ -117,10 +131,10 @@ class StoreMainChatTrayTest {
     }
 
     /** A pairing whose store keeps the feed of one conversation nobody reads. */
-    private inner class Hub(id: String) {
+    private inner class Hub(id: String, hidden: Boolean = true) {
         val asked = mutableListOf<String>()
         val connection = Connection()
-        val helper = Session("box", "helper", hiddenByDirectory = true)
+        val helper = Session("box", "helper", hiddenByDirectory = hidden)
         val store = TasksStore(object : TasksApi {
             override suspend fun taskAgent(key: SessionKey): Session? = helper.takeIf { it.key == key }
             override suspend fun todos(): List<Todo> = emptyList()

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import urlClassification from "../../../spec/fixtures/link-routing/url-classification.json";
 import { classifyLinkURL, decideLinkRouting, defaultTargetSelection, isLoopbackLinkURL, type LinkRoutingContext } from "./link-routing-engine";
 import {
   linkRoutingBrowserID,
@@ -191,6 +192,19 @@ describe("decideLinkRouting", () => {
 });
 
 describe("classifyLinkURL", () => {
+  it("replays the shared Go/Web URL classification fixture", () => {
+    expect(urlClassification.version).toBe(1);
+    expect(urlClassification.cases.length).toBeGreaterThan(0);
+    const allowed = new Set(["public", "private", "metadata", "invalid"]);
+    const seen = new Set<string>();
+    for (const c of urlClassification.cases) {
+      expect(seen.has(c.name), `duplicate case ${c.name}`).toBe(false);
+      seen.add(c.name);
+      expect(allowed.has(c.expected), c.name).toBe(true);
+      expect(classifyLinkURL(c.url), `${c.name} (${c.url})`).toBe(c.expected);
+    }
+  });
+
   it("classifies public and private literals", () => {
     expect(classifyLinkURL("https://example.com/a")).toBe("public");
     expect(classifyLinkURL("http://8.8.8.8/")).toBe("public");
@@ -239,10 +253,21 @@ describe("classifyLinkURL", () => {
       expect(classifyLinkURL(url), url).toBe("metadata");
     }
     expect(classifyLinkURL("http://10。0。0。5/")).toBe("private");
+    expect(classifyLinkURL("http://face.cafe/")).toBe("public");
+    expect(classifyLinkURL("http://dead.beef/")).toBe("public");
+    expect(classifyLinkURL("http://0x7f.0.0.1/")).toBe("invalid");
     // Trailing fullwidth dot is trimmed like ASCII: metadata still classifies metadata, while a trailing-dot IP
     // literal stays non-canonical and invalid.
     expect(classifyLinkURL("http://metadata.google.internal。/")).toBe("metadata");
     expect(classifyLinkURL("http://169.254.169.254。/")).toBe("invalid");
+  });
+
+  it("bounds URL length by UTF-8 bytes like the server", () => {
+    const prefix = "https://example.com/";
+    const exact = prefix + "\u00e9".repeat((8192 - prefix.length) / 2);
+    expect(exact.length).toBeLessThan(8192);
+    expect(classifyLinkURL(exact)).toBe("public");
+    expect(classifyLinkURL(`${exact}\u00e9`)).toBe("invalid");
   });
 
   it("rejects non-canonical IP literals and IPv6 zone ids", () => {
@@ -307,5 +332,51 @@ describe("unsupported regex character classes", () => {
       } as LinkRoutingRule;
       expect(decideLinkRouting("http://example.com/", config([rule]), ctx).kind, pattern).toBe("local");
     }
+  });
+});
+
+describe("open_mode in_app rules", () => {
+  it("returns an app decision for an open_machine rule with open_mode in_app", () => {
+    const r = rule({
+      action: "open_machine",
+      open_mode: "in_app",
+      host_pattern: "docs\\.example\\.com$",
+      target_machine_id: "macbook",
+      allow_private_network: true,
+    });
+    const decision = decideLinkRouting("https://docs.example.com/guide", config([r]), ctx);
+    expect(decision).toMatchObject({
+      kind: "app",
+      targetMachineId: "macbook",
+      allowPrivateNetwork: true,
+    });
+    expect(decision.rule?.id).toBe(r.id);
+  });
+
+  it("treats an omitted or browser open_mode as a browser machine decision", () => {
+    const omitted = rule({ action: "open_machine", target_machine_id: "macbook", browser_id: linkRoutingBrowserID("chromium-chrome") });
+    const explicit = rule({ action: "open_machine", open_mode: "browser", target_machine_id: "macbook", profile_id: linkRoutingProfileID("chromium-default") });
+    expect(decideLinkRouting("https://example.com/a", config([omitted]), ctx)).toMatchObject({
+      kind: "machine",
+      targetMachineId: "macbook",
+      browserId: "chromium-chrome",
+    });
+    expect(decideLinkRouting("https://example.com/a", config([explicit]), ctx)).toMatchObject({
+      kind: "machine",
+      targetMachineId: "macbook",
+      profileId: "chromium-default",
+    });
+  });
+
+  it("ignores an in_app rule without target_machine_id", () => {
+    const bad = rule({ action: "open_machine", open_mode: "in_app" });
+    const local = rule({ action: "open_local" });
+    expect(decideLinkRouting("https://example.com/a", config([bad, local]), ctx)).toMatchObject({ kind: "local", rule: local });
+  });
+
+  it("prefers a session-scoped in_app rule over broader rules", () => {
+    const app = rule({ action: "open_machine", open_mode: "in_app", source_machine_id: "m1", session_id: "s1", target_machine_id: "macbook" });
+    const machine = rule({ action: "open_machine", target_machine_id: "other", priority: 10 });
+    expect(decideLinkRouting("https://example.com/a", config([machine, app]), ctx)).toMatchObject({ kind: "app", targetMachineId: "macbook" });
   });
 });

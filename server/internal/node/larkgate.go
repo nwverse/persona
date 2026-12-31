@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/voicelint"
@@ -33,7 +34,7 @@ func (n *Node) larkGate(ctx context.Context, in hookInput, command string, ix pr
 		return hooks.Decision{}, err
 	}
 	if out.decision == "allow" && out.card.Kind != proto.LarkThroughCard {
-		if guest, _, _, _, _ := n.guestSessionInfo(string(in.SessionID), in.Cwd); guest {
+		if guest, _, _, _, _ := n.guests(nil).Resolve(string(in.SessionID), in.Cwd); guest {
 			return hooks.Decision{}, nil
 		}
 	}
@@ -95,15 +96,15 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	}
 	inSpace := n.gates().SpaceSession(session) || identity.InSpace(cwd)
 	remote := n.isRemoteRuntimeSession(session)
-	guest, _, _, _, _ := n.guestSessionInfo(session, cwd)
+	guest, _, _, _, _ := n.guests(nil).Resolve(session, cwd)
 	restricted := n.taintEnforcesSession(session) || n.isDispatchReadonly(session)
 	confirmWrites := inSpace || remote || guest || restricted
 	mode, _ := n.modesOf(session)
 	origin, launchCwd := n.assistantOriginCwd(session)
 	explicit := false
 	if n.state != nil {
-		st, ok := n.state.get(session)
-		explicit = ok && (st.AppModeExplicit || st.AppMode != "")
+		st, ok := n.state.Get(session)
+		explicit = ok && (st.AppModeExplicit() || st.AppMode() != "")
 	}
 	mode = larkgateport.ResolveHookBypassMode(mode, hookMode, explicit, restricted || remote, guest, origin == originInbox, n.isAssistantSession(session))
 	bypassAssistant := !confirmWrites && mode == proto.ModeBypass && n.isAssistantSession(session)
@@ -125,7 +126,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		RelaxedPath: effectivePolicy.AllowLocalDownloadPaths && access.LocalNonInbox(),
 		Cwd:         cwd,
 		Home:        n.home,
-		StateDirs:   []string{n.dir, identity.DataDir(n.home)},
+		StateDirs:   n.workRoots.StateAndWorkDirs(n.home, n.dir),
 		SecretCheck: n.inboxSecretPathDeniedIn,
 	}
 	// Only bypass reads file-driven read loops and notes through path variables as what they are (#15860): every
@@ -188,8 +189,8 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		if larkgate.GateUsagePipeline(command, cfg.Gates, g.Command) {
 			if launchCwd == "" && bypass && n.state != nil {
 				// A local runtime records its assistant directory in session state.
-				st, _ := n.state.get(session)
-				launchCwd = st.Cwd
+				st, _ := n.state.Get(session)
+				launchCwd = st.Cwd()
 			}
 			if n.hasGateUsageWrapper(launchCwd, g) {
 				return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
@@ -396,7 +397,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 			access.InboxReadOnly() &&
 			!n.assistantLarkInvalid() &&
 			cuaBashVerdict(ctx, command) == "" &&
-			opBashVerdict(command) == "" &&
+			secrets.OpRefusal(command) == "" &&
 			n.inboxLocalReadOnlyBash(command, cwd, launchCwd, cfg, v) {
 			return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
 		}
@@ -553,11 +554,11 @@ func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsh
 }
 
 func (n *Node) docPreparePermAllowed(ctx context.Context, sid, cwd string) bool {
-	if n.peer == nil || webBundleSessionReserved(sid) || n.isRoundFork(sid) || isAgyDesktopSessionID(sid) || n.isVisitorSession(sid) || n.isRouterSession(sid) {
+	if n.peer == nil || webBundleSessionReserved(sid) || n.processes.RoundParent(n.state, sid) != "" || isAgyDesktopSessionID(sid) || n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid) {
 		return false
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(sid); ok && st.EngineRuntime == agyDesktopRuntimeID {
+		if st, ok := n.state.Get(sid); ok && st.EngineRuntime() == agyDesktopRuntimeID {
 			return false
 		}
 	}
@@ -567,7 +568,7 @@ func (n *Node) docPreparePermAllowed(ctx context.Context, sid, cwd string) bool 
 			toolSet = idn.ToolSet
 		}
 	}
-	guest, _, _, _, _ := n.guestSessionInfo(sid, cwd)
+	guest, _, _, _, _ := n.guests(nil).Resolve(sid, cwd)
 	return !guest && toolSet == "" && n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), larkgateport.OutboundDocPrepareToolName, larkgateport.OutboundDocPrepareToolName)
 }
 

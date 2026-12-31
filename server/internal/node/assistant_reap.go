@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -23,11 +25,11 @@ import (
 func (n *Node) assistantReleases(ids []string) map[string]nodeassistant.ReleaseWindow {
 	out := map[string]nodeassistant.ReleaseWindow{}
 	for _, id := range ids {
-		st, ok := n.state.get(id)
-		if !ok || (!st.IsMain && !st.IsLeader) || st.IdleCompaction == nil {
+		st, ok := n.state.Get(id)
+		if !ok || (!st.IsMain() && !st.IsLeader()) || st.IdleCompaction() == nil {
 			continue
 		}
-		if r := nodeassistant.ReleaseOf(st.IdleCompaction.Policy); r != (nodeassistant.ReleaseWindow{}) {
+		if r := nodeassistant.ReleaseOf(st.IdleCompaction().Policy); r != (nodeassistant.ReleaseWindow{}) {
 			out[id] = r
 		}
 	}
@@ -39,9 +41,9 @@ func (n *Node) assistantReleases(ids []string) map[string]nodeassistant.ReleaseW
 type assistantStopEffects struct{ n *Node }
 
 func (e assistantStopEffects) StopAsked(id string, hubAt time.Time) error {
-	at, _ := e.n.state.stopped(id, proto.StopUser)
+	at, _ := e.n.state.Stopped(id, proto.StopUser)
 	at = cmp.Or(at, time.Now().UnixNano())
-	if err := tuisubmit.StopInputsAtHub(e.n.tuiInputPath(id), time.Unix(0, at), hubAt); err != nil {
+	if err := tuisubmit.StopInputsAtHub(tui.InputPath(e.n.dir, id), time.Unix(0, at), hubAt); err != nil {
 		return err
 	}
 	// An explicit Stop wins over any queued same-model or fallback continuation: cancelled before the session lock, a
@@ -54,7 +56,7 @@ func (e assistantStopEffects) StopAsked(id string, hubAt time.Time) error {
 func (e assistantStopEffects) RecoveryCancelled(id string) { e.n.cancelAssistantRecovery(id) }
 
 func (e assistantStopEffects) InputsClosed(id string) error {
-	if err := e.n.stopTUIInputs(id); err != nil {
+	if err := tui.StopInputs(e.n.dir, id); err != nil {
 		return err
 	}
 	e.n.forgetCacheWarm(id)
@@ -248,15 +250,15 @@ func (restartRecords) Interrupted(p *nodeassistant.Process, id string) {
 	if n == nil {
 		return
 	}
-	st, ok := n.state.get(id)
-	if !ok || st.StopCause != proto.StopUnknown {
+	st, ok := n.state.Get(id)
+	if !ok || st.StopCause() != proto.StopUnknown {
 		return
 	}
-	at := max(time.Now().UnixNano(), st.StopCauseAt+1)
-	if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt, st.StopCauseAt, at); err != nil {
+	at := max(time.Now().UnixNano(), st.StopCauseAt()+1)
+	if err := nodeassistant.QueueRestart(n.dir, id, st.StartedAt(), st.StopCauseAt(), at); err != nil {
 		n.logf("queue restart: %v", err)
 	}
-	n.state.stopForRestart(id, st.StartedAt, st.StopCauseAt, at)
+	n.state.StopForRestart(id, st.StartedAt(), st.StopCauseAt(), at)
 }
 
 // compactIdle sends /compact to an idle process before releasing it and reports it as session maintenance.
@@ -277,27 +279,17 @@ func (n *Node) compactIdle(p *nodeassistant.Process) {
 	same := n.processes.Session(id) == p && !n.recoversOrHooks(id)
 	n.mu.Unlock()
 	idle := p.AtRest() && !subagent
-	state, _ := n.state.get(id)
-	if !same || !idle || state.SegmentRetired {
+	state, _ := n.state.Get(id)
+	if !same || !idle || state.SegmentRetired() {
 		return
 	}
 	if p.CacheWarmTripped() {
 		n.recycleTrippedCacheWarm(p)
 		return
 	}
-	// The life lock is already held. Recheck activity before releasing without a compact.
-	if !state.CompactProfile.Known() && !state.IsMain && !state.IsLeader && state.TaskID == "" {
-		n.reapIdleHeld(id, p, true)
-		return
-	}
-	command := n.assistantCompactCommand(id)
-	fresh, _ := n.state.get(id)
-	if fresh.CompactProfile == compaction.Discussion() {
-		if !n.captureCompactEvidence(context.Background(), id, fresh) {
-			n.reapIdleHeld(id, p, true)
-			return
-		}
-	} else if !fresh.CompactProfile.Known() && !fresh.IsMain && !fresh.IsLeader && fresh.TaskID == "" {
+	checkpoints := nodeassistant.NewCheckpoints(n.state, n.dir, n.logger)
+	command := checkpoints.IdleSummary(context.Background(), id, state, n, n.checkpointPath)
+	if command == "" {
 		n.reapIdleHeld(id, p, true)
 		return
 	}
@@ -316,18 +308,9 @@ func (n *Node) compactIdle(p *nodeassistant.Process) {
 	if !begun {
 		return
 	}
-	if state.IsMain || state.IsLeader {
-		n.beginAutomaticCompact(id)
-	}
-	n.state.startIdleCompaction(id, startedAt)
-	n.notifySessions()
-	if err := p.WriteCompact(command); err != nil {
-		n.logger.Printf("assistant %s: compact: %v", id[:8], err)
-		n.compactionEnded(id, "\u6ca1\u80fd\u5f00\u59cb\u538b\u7f29\uff1a"+err.Error())
+	if err := n.compactions().SendIdle(p, state, startedAt, command, tokens); err != nil {
 		n.stopAssistant(id)
-		return
 	}
-	n.logger.Printf("assistant %s: idle with %d tokens in context, compacting before letting it go", id[:8], tokens)
 }
 
 // recoversOrHooks: a recovery of id's turn or a hook of its CLI is under way.
@@ -418,9 +401,9 @@ func (n *Node) sweepAssistants() {
 	}
 	n.mu.Unlock()
 	for _, id := range timedOut {
-		n.compactionEnded(id, i18n.T("", "node-assistant-compact.timeout"))
+		n.compactions().EndCompaction(id, i18n.T("", "node-assistant-compact.timeout"))
 	}
-	n.sweepCompactions()
+	n.processes.SweepCompactions(n.compactions(), n.state.CompactingIDs())
 	for _, p := range compact {
 		n.compactIdle(p)
 	}
@@ -436,8 +419,8 @@ func (n *Node) sweepAssistants() {
 // releasesUncompacted: the policy compacts only the main conversation's and the leads' processes before they go, and id
 // is neither.
 func (n *Node) releasesUncompacted(id string) bool {
-	st, ok := n.state.get(id)
-	return ok && compactbeforeinput.ReleaseCompactionSuppressed(n.agyIdleCompactionPolicy().AssistantMainLeadsOnly, st.IsMain, st.IsLeader, st.TaskID != "")
+	st, ok := n.state.Get(id)
+	return ok && compactbeforeinput.ReleaseCompactionSuppressed(n.agyIdleCompactionPolicy().AssistantMainLeadsOnly, st.IsMain(), st.IsLeader(), st.TaskID() != "")
 }
 
 // reapIdle lets one idle process go if no operation holds assistantLife, p is still registered for id, and p has not

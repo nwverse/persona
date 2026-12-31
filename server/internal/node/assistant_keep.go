@@ -6,6 +6,8 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 )
 
 // A resident node keeps headless conversations across a hub restart/reconnect (docs/operations/hub-restart.md "Chats
@@ -26,7 +28,7 @@ func AssistantsBusy() bool {
 }
 
 // keeperStopGrace is how long stopAndWait gives conversations to end on SIGTERM before it kills their process
-// groups; keeperKillWait bounds the wait after that SIGKILL. Variables so tests can shorten them.
+// groups; keeperKillWait bounds the wait after that SIGKILL. Variables so tests can doctor.Shorten them.
 var (
 	keeperStopGrace = 5 * time.Second
 	keeperKillWait  = 2 * time.Second
@@ -45,6 +47,8 @@ type residentShare struct {
 	warm       *nodeassistant.WarmPool
 	// gates is the process's gate proxy: the conversations kept hold their addresses at it (Node.gateOwner).
 	gates larkgate.Gates
+	// reviews is the connection a Codex review that outlived its own is asked on.
+	reviews sessionexec.LoadedConnection[reviewSeat]
 }
 
 func newResidentShare() *residentShare {
@@ -54,7 +58,7 @@ func newResidentShare() *residentShare {
 
 // joins has n be one of its connections, before n serves.
 func (r *residentShare) joins(n *Node) {
-	n.handsOn, n.sharedGates, n.assistantState.recoveries, n.assistantState.cacheWarm = r.kept, &r.gates, r.recoveries, r.warm
+	n.handsOn, n.sharedGates, n.assistantState.recoveries, n.assistantState.cacheWarm, n.reviews = r.kept, &r.gates, r.recoveries, r.warm, &r.reviews
 }
 
 // end ends what is kept, after the last connection handed it over.
@@ -127,7 +131,7 @@ func (n *Node) resumeAssistants(adopted []*nodeassistant.Process) {
 		}
 		n.deltaOrder.Unlock()
 		if p.Codex() != nil {
-			scheduleTaskSync(p, false)
+			nodeassistant.ScheduleTaskSync(p, false, commitTaskRead)
 		}
 	}
 	if len(adopted) > 0 {
@@ -145,14 +149,14 @@ func (n *Node) persistAdoptedTasks(adopted []*nodeassistant.Process) {
 
 // takeStoppedTasks are the conversations stopped while no record of theirs was at hand. Nothing is taken once n handed its
 // conversations over: the next connection reads it.
-func (n *Node) takeStoppedTasks() (stopped []assistantLaunch) {
+func (n *Node) takeStoppedTasks() (stopped []recordwire.AssistantLaunch) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.assistantState.recoveryClosed {
 		return nil
 	}
 	for id, p := range n.seat().TakeStopped() {
-		stopped = append(stopped, launchOf(p, id))
+		stopped = append(stopped, nodeassistant.LaunchOf(p, id))
 	}
 	return stopped
 }

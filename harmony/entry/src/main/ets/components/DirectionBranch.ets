@@ -9,6 +9,7 @@ import {
   DirectionNode,
   DirectionTaskNode,
   directionTaskAgents,
+  directionTaskLeadAgent,
   directionTaskSingleAgent,
   directionTaskStateLabelKey,
   directionTaskStateTone,
@@ -17,6 +18,9 @@ import {
 } from '../core/Directions';
 import { matchesConversationPin } from '../core/ConversationPins';
 import type { ConversationPin } from '../core/ConversationPins';
+import { directionBranchRunLabelKey, resolveDirectionBranchRunKind } from '../core/SidebarChatStatus';
+import type { DirectionBranchRunKind } from '../core/SidebarChatStatus';
+import { BackgroundPulseMark } from '../design/BackgroundPulseMark';
 import { Colors } from '../design/Colors';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { tr } from '../design/Strings';
@@ -72,7 +76,12 @@ export struct DirectionBranchControl {
 export struct DirectionBranchStatus {
   @Param node?: DirectionNode = undefined;
   @Param running: boolean = false;
+  @Param runKind?: DirectionBranchRunKind = undefined;
   @Param attentionCount: number = -1;
+
+  @Computed get effectiveRunKind(): DirectionBranchRunKind {
+    return resolveDirectionBranchRunKind(this.runKind, this.running, this.node?.running === true);
+  }
 
   @Computed get attention(): number {
     if (this.attentionCount >= 0) return this.attentionCount;
@@ -97,14 +106,31 @@ export struct DirectionBranchStatus {
   }
 
   build() {
-    if (this.running || this.node?.running || this.attention > 0 || this.verifyCount > 0 || this.deferredCount > 0) {
+    if (this.effectiveRunKind !== 'none' || this.attention > 0 || this.verifyCount > 0 || this.deferredCount > 0) {
       Row({ space: Tokens.spaceXs }) {
-        if (this.running || this.node?.running) {
+        if (this.effectiveRunKind === 'foreground') {
           Row() {
             WorkingArcSpinner({ diameter: Tokens.inset, tint: Colors.working, surface: Color.Transparent })
           }
           .accessibilityGroup(true)
-          .accessibilityText(tr('working'))
+          .accessibilityText(tr(directionBranchRunLabelKey('foreground')))
+          .id('direction.branch.running.' + (this.node?.id || 'main'))
+        } else if (this.effectiveRunKind === 'background_working') {
+          Row() {
+            BackgroundPulseMark({ markSize: Tokens.inset, tint: Colors.secondary })
+          }
+          .accessibilityGroup(true)
+          .accessibilityText(tr(directionBranchRunLabelKey('background_working')))
+          .id('direction.branch.running.' + (this.node?.id || 'main'))
+        } else if (this.effectiveRunKind === 'background_waiting') {
+          Row() {
+            SymbolGlyph(Symbols.waiting)
+              .fontSize(String(Tokens.inset) + 'vp')
+              .fontColor([Colors.secondary])
+              .accessibilityLevel('no')
+          }
+          .accessibilityGroup(true)
+          .accessibilityText(tr(directionBranchRunLabelKey('background_waiting')))
           .id('direction.branch.running.' + (this.node?.id || 'main'))
         }
         if (this.attention > 0) {
@@ -214,6 +240,9 @@ struct DirectionBranchTask {
   @Computed get single(): DirectionAgentNode | undefined {
     return directionTaskSingleAgent(this.agentLines);
   }
+  @Computed get leadAgent(): DirectionAgentNode | undefined {
+    return directionTaskLeadAgent(this.agentLines);
+  }
   @Computed get title(): string { return this.task.title || tr('directions_untitled_todo'); }
 
   aboutToAppear(): void { this.syncAgents(); }
@@ -224,7 +253,14 @@ struct DirectionBranchTask {
       (line: DirectionAgentLine) => line.node.machine_id + '/' + line.node.session_id, this, this, '', '');
   }
 
-  private openTask(): void {
+  private openTask(backingTask: boolean = false): void {
+    if (!backingTask) {
+      const lead = this.leadAgent;
+      if (lead && this.task.state !== 'review') {
+        this.onOpenSession(lead.machine_id, lead.session_id, lead.title, false);
+        return;
+      }
+    }
     this.onOpenTask(this.task.id, this.title);
   }
 
@@ -260,7 +296,7 @@ struct DirectionBranchTask {
     .padding(0)
     .backgroundColor(Color.Transparent)
     .accessibilityText(tr(opensTask ? 'topics_open_todo' : 'assistant_feed_open_agent') + ' · ' + this.title)
-    .onClick(() => { if (opensTask) this.openTask(); else this.openSingle(); })
+    .onClick(() => { if (opensTask) this.openTask(true); else this.openSingle(); })
     .id((opensTask ? 'direction.branch.backing.task.' : 'direction.branch.task.agent.') + this.task.id)
   }
 

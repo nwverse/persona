@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskquiet "github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -147,11 +148,12 @@ func TestScheduleRunQuietEndsTheRunSilently(t *testing.T) {
 
 	// A restart rebuilds the mark from the history; a later run that was not quiet ends it.
 	fresh := &schedule.QuietRunBook{}
-	fresh.Restore([]schedule.ScheduleRun{got}, s.quietRowAt)
+	rowAt := func(rev int64, seen time.Time) func(proto.Session) bool { return taskquiet.NewRowAt(rev, seen).Holds }
+	fresh.Restore([]schedule.ScheduleRun{got}, rowAt)
 	if !fresh.Holds(x.done) {
 		t.Fatal("the quiet mark survives a restart")
 	}
-	fresh.Restore([]schedule.ScheduleRun{got, {ID: "r2", SessionID: "own-ci", Status: schedule.RunOK}}, s.quietRowAt)
+	fresh.Restore([]schedule.ScheduleRun{got, {ID: "r2", SessionID: "own-ci", Status: schedule.RunOK}}, rowAt)
 	if fresh.Holds(x.done) {
 		t.Fatal("a later ordinary run of that conversation ends the mark")
 	}
@@ -362,10 +364,10 @@ func TestScheduleRunQuietWatcherRecordsTheRun(t *testing.T) {
 				if status != c.want || got.Quiet && got.Summary != "CI on main passed" {
 					t.Fatalf("recorded %s (%+v), want %s", status, got, c.want)
 				}
-				if len(s.relays.st.Later["previous"]) != 0 {
+				if len(laterFor(s, "previous")) != 0 {
 					t.Fatal("a closed task received the failure in addition to the main conversation")
 				}
-				if kept := s.relays.st.Later["main-1"]; len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
+				if kept := laterFor(s, "main-1"); len(kept) != c.kept || c.kept > 0 && !strings.Contains(kept[0].Text, "task=rt_ci") {
 					t.Fatalf("the main conversation kept %+v, want %d", kept, c.kept)
 				}
 			})

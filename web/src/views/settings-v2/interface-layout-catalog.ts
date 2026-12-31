@@ -1120,6 +1120,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "hidden",
       },
       {
+        id: "core/conversation.extension-panels",
+        titleKey: "settings-ui-layout.item_header_extension_panels",
+        descKey: "settings-ui-layout.item_header_extension_panels_desc",
+        icon: "extension",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/conversation.chat-width",
         common: true,
         titleKey: "settings-ui-layout.item_header_chat_width",
@@ -2197,6 +2204,23 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     items: [],
   },
   {
+    id: "core/link-routing",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    common: true,
+    titleKey: "settings-ui-layout.slot_link_routing",
+    descKey: "settings-ui-layout.slot_link_routing_desc",
+    icon: "link",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/link-routing.choose-machine", titleKey: "settings-ui-layout.item_link_routing_choose_machine", descKey: "settings-ui-layout.item_link_routing_choose_machine_desc", icon: "machine", defaultVisibility: "hidden", neverInMenu: true, unordered: true, common: true },
+      { id: "core/link-routing.remember-rule", titleKey: "settings-ui-layout.item_link_routing_remember_rule", descKey: "settings-ui-layout.item_link_routing_remember_rule_desc", icon: "check", defaultVisibility: "hidden", neverInMenu: true, unordered: true, common: true },
+    ],
+  },
+  {
     id: "core/messages.workspace-toolbar",
     domain: "chat",
     scene: "messages",
@@ -2606,19 +2630,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
           assistantScoped: true,
         },
       },
-      {
-        id: "module/task-workspace/direction-okr-collection",
-        titleKey: "settings-ui-layout.item_tasks_direction_okr_collection",
-        descKey: "settings-ui-layout.item_tasks_direction_okr_collection_desc",
-        icon: "play",
-        defaultVisibility: "hidden",
-        management: {
-          labelKey: "settings-ui-layout.link_task_workspace_module",
-          targetNameKey: "settings-ui-layout.item_tasks_direction_okr",
-          route: { category: "integrations", integrationSub: "builtin_module:task-workspace" },
-          assistantScoped: true,
-        },
-      },
     ],
   },
   {
@@ -2908,7 +2919,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     variants: [],
     limitConfig: {
       labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(7),
+      options: actionLimitOptions(8),
     },
     items: [
       { id: "core/devices.view-mode", titleKey: "settings-ui-layout.item_devices_view_mode", descKey: "settings-ui-layout.item_devices_view_mode_desc", icon: "layers", defaultVisibility: "pinned", common: true },
@@ -2926,6 +2937,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "pinned",
         management: registryLink("core/devices.paired-devices", { labelKey: "settings-ui-layout.link_devices" }),
       },
+      { id: "core/devices.work-dir", titleKey: "settings-ui-layout.item_devices_work_dir", descKey: "settings-ui-layout.item_devices_work_dir_desc", icon: "folder", defaultVisibility: "hidden" },
     ],
   },
   {

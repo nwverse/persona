@@ -34,7 +34,7 @@ func goalAnswers(t *testing.T, f *fakeHerdr, home, cwd, plain, ansi, verdict str
 			if verdict != "" {
 				f.setScreens("w1:p2", plain+"\n❯ "+text+"\n  ⎿  "+verdict+"\n", ansi)
 			}
-		case text == ultracodeCommand(true):
+		case text == "/effort ultracode on":
 			f.setScreens("w1:p2", plain+"\n❯ "+text+"\n  ⎿ Ultracode on (this session only): dynamic workflows on every task. Effort stays max.\n", ansi)
 		default:
 			writeUserLine(t, home, cwd, startedID(f), text)

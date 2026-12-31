@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -185,6 +187,13 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	if err != nil {
 		return nil, err
 	}
+	// Keep the general conversation-project book aligned with the project the owner filed the direction under (#32649).
+	// Bind's write-back synchronizes the record itself; a failure here leaves the record's project authoritative.
+	if project != "" {
+		if _, _, err := s.convProjects.Bind(ctx, convProjectHost{s}, machine, id, project, titleByUser); err != nil {
+			s.logf("bind direction conversation %s to project %q: %v", short(id), project, err)
+		}
+	}
 	view := leaderView{By: record.By, At: record.At}
 	view.ID, view.Project = id, record.Project
 	if added {
@@ -211,7 +220,6 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 
 // endDirection takes leader id out of assistant.leaders and hands its open tasks back to main.
 func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
-	defer s.moduleRuntime.CommitWrite()() // fence the seat-ending CAS against ownership record commits
 	var ended bool
 	if _, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
 		ended = convpins.End(&v.Leaders, id)
@@ -268,7 +276,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 		s.ensureTodosLoaded, s.isLeader,
 		func() []tododir.ClaimCandidate {
 			all := s.treeTodos()
-			owners := s.directionOwners(all)
+			owners := s.directionOwners(all, true)
 			out := make([]tododir.ClaimCandidate, 0, len(all))
 			for _, item := range all {
 				t := item.Todo
@@ -521,10 +529,10 @@ func (h directionHandoffHost) ReadContext(ctx context.Context, machine, oldID st
 	if s.settings(ctx).MainHandoffSkipsBackground {
 		params["skip_background"] = true // a node from before it ignores the flag and hands over every round
 	}
-	var raw mainHandoff
+	var raw json.RawMessage
 	err := s.call(read, machine, DeviceAssistantHandoff, params, &raw)
-	raw = boundLogicalHandoff(raw, true)
-	return raw.Summary, convpins.HandoffTurns(len(raw.Recent), func(i int) (string, string) { return raw.Recent[i].Role, raw.Recent[i].Text }), err
+	summary, turns, _ := logicalhistory.BoundHandoffContext(raw, true)
+	return summary, turns, err
 }
 
 func (h directionHandoffHost) ValidateTarget(ctx context.Context, oldID, targetID string) (string, string, string, error) {

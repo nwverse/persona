@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,7 +17,7 @@ const carbonModel = "gemini-4-carbon"
 func normNode(t *testing.T) *Node {
 	t.Helper()
 	n, _ := testNode(t)
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	useTestDiscovery(t)
 	tkSetDiscoveryList([]proto.Launcher{})
 	tkSetDiscoveryLoaded(true)
@@ -29,15 +31,9 @@ func TestNormalizeSessionRowModel(t *testing.T) {
 			"gw": {Name: "gw", Model: carbonModel, OpusModel: "opus-5", Models: []proto.ProviderModel{{ID: carbonModel}}},
 		})
 		key := n.home + "\x00gw\x00claude\x00fp"
-		launcherModelsCache.Lock()
-		launcherModelsCache.at[key], launcherModelsCache.got[key] = time.Now(), proto.LauncherModels{Models: []proto.AgentModel{{ID: carbonModel}}}
-		launcherModelsCache.Unlock()
-		t.Cleanup(func() {
-			launcherModelsCache.Lock()
-			delete(launcherModelsCache.at, key)
-			delete(launcherModelsCache.got, key)
-			launcherModelsCache.Unlock()
-		})
+		observedAt := time.Now()
+		launchers.StoreModels(key, observedAt, proto.LauncherModels{Models: []proto.AgentModel{{ID: carbonModel}}})
+		t.Cleanup(func() { launchers.DiscardModels(key, observedAt) })
 
 		for _, echoed := range []string{
 			"passthrough/route-gemini-4-carbon/" + carbonModel,
@@ -62,7 +58,7 @@ func TestNormalizeSessionRowModel(t *testing.T) {
 	t.Run("decorateIn keeps the echoed route on Model and the launch id on RequestedModel", func(t *testing.T) {
 		n := normNode(t)
 		setManagedEntries(n, map[string]proto.ManagedLauncher{"gw": {Name: "gw", Model: carbonModel}})
-		n.state.put("s-routed", sessionState{Launcher: "gw", Cwd: "/code", Model: carbonModel})
+		recordtest.Put(n.state, "s-routed", recordtest.Row{Launcher: "gw", Cwd: "/code", Model: carbonModel})
 		echoed := "route-a/" + carbonModel
 		s := &proto.Session{SessionID: "s-routed", Cwd: "/code", Model: echoed}
 		n.decorateIn(s, nil)

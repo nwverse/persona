@@ -113,7 +113,7 @@ separate questions.
 
 The hub only handles communication: app and other clients ↔ managers, hub ↔ hub (linked hubs), connections (WebSocket, node / connector links), pairing and auth, the admin UI, push delivery, and various relays.
 Business logic lives in the managers (`server/internal/assistant`, `devices`, `extmgr`; see `docs/server/machines.md`, `docs/extensions/extensions.md` ("Who owns what"), `docs/assistant/assistant.md`, and `docs/architecture/server-first-logic.md` for the server-first / thin-client boundary):
-the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/ownership_lists.go`, `server/internal/hub/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
+the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/routeowner/lists/ownership_lists.go`, `server/internal/hub/routeowner/lists/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
 An ordinary route goes as one `http.request` on the bus, its body read whole (a body of 1 MiB or more goes on a relay stream of its own beside the bus, `http.request_streamed`, so the bus is not held up behind it: `docs/protocol/protocol.md` "Forwarding App requests"); a route that upgrades to a WebSocket cannot, so the extensions' routes and the assistant's
 WebSocket routes (`assistantwire.SocketRoutes`: a meeting's audio socket, `docs/assistant/meeting-minutes.md` "Audio from the phone") go over a relay stream instead
 (`extwire.MethodAccept`): the manager dials the relay and serves the request there, and later ones while the hub keeps the stream open (`docs/extensions/extensions.md` ("Who owns what")), and the manager's extensions layer hands the assistant's to it
@@ -161,7 +161,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
   - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
-  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
+  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
 - **Upgrade migration**:
   - Hub admin over TLS checks `__Host-persona_admin` first and reads legacy TLS names (`persona_admin_tls`, then the pre-cutover TLS alias) only when `__Host-persona_admin` is absent, so already-signed-in admins are not logged out by an upgrade. This fallback is safe because admin cookie values are 256-bit server-issued secrets verified against Postgres, and once `__Host-persona_admin` is present, tossed legacy cookies are ignored. Sign-in writes only the canonical name; sign-out clears both `__Host-persona_admin` (`Path=/`) and legacy names (`Path=/api/v1/admin/`).
@@ -1180,10 +1180,8 @@ of entry goes through the same design. The central lists keep the entries they h
   may leave out and the owner may switch off; the modules registered here are part of Persona Core.
 - **Two ways in, one registry**:
   - A module in a subpackage is registered from `New`, where its central line was, and takes its own dependencies,
-    typed port interfaces, through its own constructor: `reg.Register(saved.NewModule(store, events))`.
-    `saved/module.go` builds `saved.Host` from what `NewModule` was given and the `Kernel`'s services, so `saved.Host`
-    stays saved's own adapter and no kernel infrastructure feeds it. saved's own store and events are not typed yet
-    (#15222, "Validated and sealed" below); a new module does not copy them.
+    typed port interfaces, through its own constructor. For example, `saved/module.go` builds `saved.Host` from
+    the ports `saved.NewModule` was given and the `Kernel`'s services ("Validated and sealed" below).
   - A domain inside package `assistant` calls a package-level front door from an `init()` in its own file, and its
     names are values, validated where they are made: `registerRoutes(seam.NewModuleName("x"), (*Service).xRoutes)`,
     `registerTools(after, …)` or `registerLoop(seam.NewLoopName("x"), (*Service).xLoop)`. `New` adds them to the same
@@ -1202,8 +1200,8 @@ of entry goes through the same design. The central lists keep the entries they h
   3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
      (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots.
      Its loops take the `Loop` slot #16163 designed, `server/internal/assistant/kernel/seam/loops.go` as draft
-     #16183 wrote it, which `registerLoop` then adds the listed loops through;
-  4. `registerRoutes` and `registerLoop` (#7891);
+     #16183 wrote it;
+  4. `registerRoutes` and `registerLoop` in `server/internal/assistant/seam_slots.go` (#16163, #7891);
   5. `registerTools`, with or just before the Inbox's tools (S5).
 
   Until a slot exists, its entries go where they went before. The route calls already in `New`, and the tools and
@@ -1221,8 +1219,8 @@ implements in `server/internal/assistant/seam_ports.go`:
 ```go
 reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 defer reg.Seal()       // New returns it sealed: registering later is a defect
-// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
-reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
+reg.Register(saved.NewModule(func() saved.PromptStore { return s.store() }, assembly.SavedRevisions(s.store),
+    func() seam.Broadcaster { return s.currentHub() }).WithOriginals(s.call))
 ```
 
 A module names itself and registers through the `Kernel` it is handed (`server/internal/assistant/saved/module.go`):
@@ -1240,19 +1238,22 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   `Registry.Register` a name another module took. `seam.NewRoute(pattern, serve)` refuses a pattern in neither
   `assistantwire.Routes` nor `assistantwire.InboxRoutes` and a nil handler, and `Kernel.Route` a pattern already
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
+- **Domain entries.** `registerRoutes` and `registerLoop` reject zero names, duplicate names within each kind and nil
+  functions during `init`. Before other modules register, `New` binds each route group through `routesThrough` under its
+  own module name and any loops under `assistant-loops`. The registry checks for collisions across modules.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
-  is a defect. It offers the services every module uses (`Route`, `Full` and `BodyError`) and the slots that replace
-  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot`
-  below); never a
-  store, an untyped event or a domain method. `Kernel.Publish(ctx, assistantwire.Event)`, the service that publishes
-  contract events to the apps, comes with its first user, saved's events (#15222, with `assistantwire.Event` and a
-  golden per event kind): no module of the kernel builds a `map[string]any` event yet. A module takes its own
-  dependencies through its own constructor, as typed port interfaces `New` hands it: no `any`, no map of them and no
-  runtime assertion to get a port back ("Domain model", "Typed seams").
-- **saved's legacy ports.** `saved.NewModule` is the one exception, and not an example to copy: it takes saved's store
-  as `func() any` and its events as `func(context.Context, map[string]any)`, the shape `saved.Host` always had, and
-  saved asserts its ports back out of that store at run time. It stays only because open drafts edit `saved.go` and
-  the files that make those assertions; #15222 gives saved typed ports once they land.
+  is a defect. It offers shared services (`Route`, `Full`, `BodyError` and `Publish`) and the slots that replace
+  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot` below).
+  The kernel exposes no store, untyped event or domain method. A module receives typed ports through its constructor
+  from `New`, without `any`, a map of dependencies or runtime assertions to recover them ("Domain model", "Typed seams").
+- **Publishing to apps.** During registration, `Kernel.WithBroadcaster` binds the current hub provider to the module's
+  copy of the kernel. `Kernel.Publish(ctx, assistantwire.Event)` marshals a contract struct and sends it through
+  `Hub.Broadcast`. Saved uses one struct per event kind. `TestSavedEventGoldens` pins the exact JSON sent by all three
+  routes, including the order of the saved search revision and type (#15222).
+- **Saved storage.** Prompts use `saved.PromptStore`. Searches and stars require `saved.RevisionedSettings` for
+  atomic updates. The production database must implement both. At the composition boundary, `assembly.SavedRevisions`
+  checks for revision support on each lookup so a replacement store can still serve prompts alone. Each provider
+  returns nil when its store is unavailable.
 - **Bus methods.** `seam.NewBusMethod[P, R](name, fn)` refuses an empty name, one that is not lower-case words joined
   by dots (`inbox.repo_mutes`), a name no domain lists as a module's, and a nil `fn`; `Kernel.Bus` refuses a name
   another module registered. A domain lists its modules' methods from an init() in its own wire file,
@@ -1284,7 +1285,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   and fails on a listed name among them.
 - **Loops.** `seam.NewLoopName(name)` refuses what `seam.NewModuleName` does; `Kernel.Loop(name, run)` refuses a
   zero name, a name another loop took (whichever module registered it) and a nil `run`. `Service.Run` calls
-  `Registry.StartLoops` once, after the loops it lists and before `scheduleLoop`, and each registered loop runs on a
+  `Registry.StartLoops` once, after the loops it lists and before `s.schedule().ScheduleLoop(ctx)`, and each registered loop runs on a
   goroutine of its own until Run's context ends, with no recover around it, as the listed ones have none: the knowledge
   base's `knowledge-archive` and `knowledge-history` loops.
 - **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
@@ -1397,8 +1398,24 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   `server/internal/node/browser_bridge.go`) support cross-machine link routing. Discovery returns browser and
   profile metadata only; open validates the URL through `server/internal/netaddr/linkurl.go` and launches an argv
   array with no shell. Cloud metadata addresses are always refused; private/loopback addresses require the caller's
-  explicit consent.
+  explicit consent. Node-side open requires a successful DNS answer and repeats the lookup immediately before
+  launch, failing closed on resolution error, an empty answer, a changed IP set or a new metadata/private answer.
+  The native OS browser still performs its own TLS resolution; because TLS SNI and the HTTP Origin cannot be
+  rewritten to an IP literal, this path cannot bind the connection to the validated address. Full network-layer
+  connection binding is the responsibility of the in-app remote browser (PR2).
   The hub answers `node_outdated` for a node that does not announce the capability.
+- The in-app remote browser (cross-machine link routing PR2) extends the existing preview routes instead of adding
+  routes: `previeworigin` validates a `url` + `allow_private_network` request with `internal/netaddr`, gates it on
+  the node's `preview_url_v1` capability, audits only scheme/host/port through the machine audit store, and relays
+  `preview.open` with the URL mode parameters. On the node, `node/preview/local` runs separate Persona-managed
+  browser Hosts and profiles (`persona/remote-browser/strict` and `persona/remote-browser/private-allowed`, each
+  0700 with parent/child symlink and owner checks, no downloads, own idle timeout and tab ceiling) behind a
+  loopback policy proxy with a random per-instance Basic credential (never on the Chromium command line; answered
+  over CDP only for `Proxy` auth challenges) whose dialer re-checks the resolved IP before connect, plus CDP
+  navigation/popup checks; the dev-server preview path and its profile are unchanged. The web rule engine and
+  governed picker add the optional `open_mode: in_app` on `open_machine` rules (decision kind `app`) gated on
+  the machine list's optional `preview_url` field; URL previews require the own registered full-device credential,
+  and policy or outdated-node refusals to WebSocket upgrades arrive as one structured error frame.
 
 ### Resident session execution
 
@@ -1442,6 +1459,8 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
+  - direct top-level `s.X(…)` calls in the assistant's `New` in `service.go`, by method name (`s.archiveRoutes`), with new route groups going through `registerRoutes`;
+  - `go` statements in `Service.Run` in `service_run.go`, including conditional starts, by callee (`s.a2aLoop`), with new loops going through `registerLoop`;
   - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
@@ -1569,16 +1588,14 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   adapters stay there. The root constructs the engine in `service.go` through `kernel/assembly/a2ahop.go`, whose
   `a2ahop.Deps` adapter embeds the platform base and session lookup and delegates every other question to typed
   function ports. The launch-budget, stop-loss and content-taint capabilities remain optional assertions on that
-  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The relay book and its lock
-  stay in the root beside the conversation code; their queue and hop operations are among the ports, so no lock or
-  mutable relay state crosses into `kernel/assembly`. Historical type aliases, error identities, status constants,
-  message projections and one-line engine forwarders remain in `a2ahop_delegators.go` for the staying adapters,
-  white-box tests and the frozen task/to-do call sites.
+  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The queue and hop operations
+  of `conversation/relay.Ledger`, which owns the relay's state and lock, are among the ports, so neither crosses into
+  `kernel/assembly`. The root's callers use the engine directly.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
   codemod (`server/scripts/assistant_extract/schedule.map` has the replay command): 26 of its issue's list, and
-  `schedule_cas.go`, which the preparation split from `state_cas.go`. Its state (the schedule, the delayed waits'
+  `schedule_cas.go`, which the preparation split from the relay queue's own saves. Its state (the schedule, the delayed waits'
   recovery, the routine checks' cards, the wake-ons, the quiet runs, and the two clocks and the turn poll tests set) is
   the component's; the root reaches it through `s.schedule()` (`schedule_wire.go`, with its `Host`), which makes it on
   first use like `s.models()`. Its `Host` hands it two sibling components whole, `Models()` and `Knowledge()`, so it is
@@ -1688,9 +1705,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   (the ledger, the names shown, the queued pass and the naming jobs under way) is the component's; the root reaches it
   through `s.agentNaming()`, which makes it on first use in the `Service`'s own `agentNames` field. `kernel/assembly`
   supplies its `Host` and registers the autoname route through `kernel/seam`; no root wire adapter remains. A start's
-  tab naming (`agent_tab_start.go`) stays in the root and
-  runs as one of the component's jobs (`Go`): none starts once the assistant has stopped, and a test waits for it with
-  the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
+  tab naming (`agentnaming/start_tab.go`) runs as one of the component's jobs (`Go`): none starts once the assistant has
+  stopped, and a test waits for it with the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
   with the settings (`profile.go` and `profile_write.go`), which hand the component its `Prefs`. The fleet's lists call
   `NameRow` directly, and `dispatch_test.go` exercises that same component entry through its `Service`. The root's
   integration tests of the naming stay in the root while they build a `Service`, seeding and reading the ledger
@@ -1873,7 +1889,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   conversation (`assistant.keep_undelivered`), saved in order, sent once the conversation can start, looked for rather
   than sent again when its first attempt's outcome is unknown, and the `/undelivered/{msg}` retry and drop routes,
   `undelivered.go` moved with the codemod (`server/scripts/assistant_extract/undelivered.map` has the replay command and
-  the hand edits). The root reaches it through `s.keptMessages()` (`relay_later.go`), which makes it on first use;
+  the hand edits). The root reaches it through `s.keptMessages()` (`quiet_messages.go`), which makes it on first use;
   `kernel/assembly` supplies its `Host` over `platform.Base` and `platform.Routes` and registers its routes and loop
   through `kernel/seam`. The hub and the computers come through the
   `Host` as their ports (`ports.Hub` for a credential's revocation, `ports.Devices` for the held Agent messages the
@@ -2099,10 +2115,10 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   the lock that orders changes; the archive's lock is innermost and is not held while the store writes.
   `conversations.go` adapts the root's providers. Archguard's `TestConversationArchiveHasOneOwner` lists who else may
   name the row and who may stage an edit. Pins read the archive through the owner (`convpins`).
-- **Delivery between conversations** is moving to `assistant/conversation/relay` (#43445), one group of operations at a
-  time. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
+- **Delivery between conversations** is `assistant/conversation/relay` (#43445). `Ledger` has the queues, everything saved
+  with them, what is remembered of the tries, the timers and the one lock over it. The package owns how a message waits for its receiver: a queue holds each message once, what is saved in which
   order, what is put back when a save fails. The feature a message comes from decides its words, its identity and how
-  long it is worth sending. What such a feature keeps beside the queue in `relayState` (the wake cap and the notes of
+  long it is worth sending. What such a feature keeps beside the queue in `relay.state` (the wake cap and the notes of
   `keptwatch`, the conclusions of `scheduledrun`, the failures of `deploymentwake`, the cards' wakes, supervision's
   pending signals, the conversations a conversation opened) is saved in the same write and not interpreted.
   A message enters a queue by `Enqueue` (it may join one that waits; the caller says whether a failed save gives it back
@@ -2118,10 +2134,16 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `keptwatch`'s (`move.go`). A queue is a `relay.Lines`: only the package can put a message in, take one out or change one,
   and everyone else reads copies; the load may mend what it just read (`Mended`). After a removal that could not be saved the head still waits, so the next look is at the
   time its attempt was given, not at once; what came of it is told once, at the first of these tries that has
-  something to tell, and not after one that delivered it. The state and its lock still lie in the root; `relayReceiver` in
-  `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
-  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function that touches them, by
-  field and by type, so that an alias counts too, with the step that takes it away.
+  something to tell, and not after one that delivered it. `Service.relays` is a pointer to the ledger, and the root only calls
+  its methods: each takes the lock, reads the state unless it is in memory, changes and saves it, and puts it back when
+  that fails. What it is given and what it returns are copies, a supervision signal with everything it points to; only what
+  a message points to is shared, and nobody writes to it. There is no operation that takes an arbitrary change: a
+  few ask their caller under the lock, each about one value and never with a table of the ledger. The ledger asks the root through five small ports (`Hosts`, bound in
+  `relay_ledger.go`): where it is saved, what a restart restores, who drains, the transcript check of one conversation,
+  and what follows a quiet message that was taken. The lock comes after those of the to-dos, the questions and the
+  hand-overs and before the cards' own; nothing is sent and no node is called while it is held. Archguard's
+  `TestRelayStateAccess` holds the root to that pointer: no field of the ledger is open, and its list of root functions
+  that touch the state is empty.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2433,7 +2455,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
 - **The workout uploads** are `assistant/workouts` (#7891): the host side of the phone's report of a finished workout.
   `POST /api/v1/assistant/health/workouts` checks who sends and how much, and hands the report to the claimed Health
   extension without the schedule's lock. The extension checks the report, asks for its one-off task through
-  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt. Before the schedule deletes or prunes such a
+  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt; for an extension before 0.1.22
+  `healthhost/compat_workouts.go` makes the task and names it in the upload. Before the schedule deletes or prunes such a
   task, `KeepReceipt` records the workout in the manager's send ledger (`sent_messages`); when that write fails the
   task stays, and a recorded workout never gets a second task, whatever became of the extension's receipt. The component
   also assembles the strength report's prompt again when the task runs. It holds no state: `s.workouts()` in `health.go`
@@ -2592,7 +2615,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   that one attempt, and lets a manager that comes up after a restart look again. `missing_reply.go` and
   `missing_reply_input.go` moved with the codemod (`server/scripts/assistant_extract/missingreply.map` has the replay
   command and the hand edits). It holds no state, so the root makes it at each use through `s.missingReply()` and the
-  `Service` gains no field; `relay_drain.go`'s `ownerTurnMax`, the bound on how old an input the recheck looks at, is
+  `Service` gains no field; `relay_drain.go`'s `relay.Timing.MaxTurn`, the bound on how old an input the recheck looks at, is
   handed to `Recheck`. The root keeps `missing_reply.go` for its side: `firstReplySendID`, the ledger key of a first
   message, which the record of the owner's sends uses (`secret_handoff.go`, `start.go`); the accessor; the `Host`
   over `platform.Base` and `platform.SessionLookup` (beyond them, the settled-turn timer, the feed's once-only write,
@@ -3047,7 +3070,7 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `mainAutoCompact` field, so the root makes the component at each call over it through `s.autoCompact()` and the
   `Service` gains no field. The root keeps `main_auto_compact.go` for its side: the accessor, the `Host` adapter, the
   setting parsers (which the settings call), `compactRole` and the conversations `mainAutoCompactSessions` tracks on
-  a machine (their `cfg.Leaders` reads are frozen in `supervision_sites.txt`), the relay check over a `relayMsg`, and
+  a machine (their `cfg.Leaders` reads are frozen in `supervision_sites.txt`), the relay check over a `relay.Message`, and
   one-line forwarders that keep `service.go` and `start.go` unchanged. Its `Host` embeds nothing: it names the
   `platform.Base` methods it uses (`Call`, `Logf`), the settings at one read (the policy, and the root's `compactRole`
   for a conversation, asked only when needed), the decorated session row, whether background work runs, the relay
@@ -3211,10 +3234,19 @@ does not count, so the ratchets measure state, not only files:
   (`turnOwner`, `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into
   (a start's `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's
   branch; its comment says what it does not see.
-- **Session records**: `TestSessionRecordAccess` (`server/internal/archguard/record_access_test.go`) lists in
-  `record_access.txt` each function outside `session_state.go` that touches a field of the record store, its locks among
-  them. The list only gets shorter. Other code reads records through named queries there, which return copies, and
-  changes them through its operations.
+- **Session records**: `sessionexec/record` owns a session's record: its fields, the stored format, loading, merging,
+  saving and the rule that a restriction only tightens. Other code reads a `View`, a copy without fields, and changes a
+  record through a named operation of `record.Store`; anything else does not compile
+  (`TestRecordsCannotBeWrittenFromOutside`, `server/internal/archguard/record_groups_test.go`). Inside the package the
+  fields form eleven groups. `TestSessionRecordGroups` lets only the file that declares a group write its fields, and
+  refuses an exported name that takes or gives a whole record. Tests outside the package make and read records through
+  `record/recordtest`, in the stored format.
+
+- **Starting an agent again in its terminal**: `sessionexec/switchflow` owns the one order for a move to another
+  launcher, another CLI or a permission mode no key reaches, and the books of what is under way (`switchflow.Book`,
+  held by the resident process through `resident.Books`). A CLI answers only for itself, through `Source`, `Target`,
+  `Relauncher` and `Restarter`; the root says where a session runs and does what its terminals are asked. When to look
+  again, what may be sent twice and what a failure goes back to change there and nowhere else.
 
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.

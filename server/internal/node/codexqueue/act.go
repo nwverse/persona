@@ -53,8 +53,8 @@ func (t Thread) List(ctx context.Context) ([]Entry, error) {
 	return entries, said(err)
 }
 
-// Snapshot reads all the texts and client IDs under a single timeout.
-func (t Thread) Snapshot(ctx context.Context) ([]string, []string, string, error) {
+// read is List under a single timeout.
+func (t Thread) read(ctx context.Context) ([]Entry, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -62,16 +62,25 @@ func (t Thread) Snapshot(ctx context.Context) ([]string, []string, string, error
 	defer cancel()
 	entries, err := t.List(ctx)
 	if err != nil {
+		return nil, err
+	}
+	return entries, ctx.Err()
+}
+
+// Snapshot reads all the texts and client IDs.
+func (t Thread) Snapshot(ctx context.Context) ([]string, []string, string, error) {
+	entries, err := t.read(ctx)
+	if err != nil {
 		return nil, nil, "", err
 	}
 	texts, ids := ExtractSnapshot(entries)
-	return texts, ids, Revision(t.id, entries), ctx.Err()
+	return texts, ids, Revision(t.id, entries), nil
 }
 
 // Revision covers the ordered persistent IDs. A hidden first item, missing
 // ID or repeated ID cannot grant a Send now target.
 func Revision(thread string, entries []Entry) string {
-	if len(entries) == 0 || !Listed(entries[0].Text()) {
+	if len(entries) == 0 {
 		return ""
 	}
 	ids := []string{thread}
@@ -88,36 +97,35 @@ func Revision(thread string, entries []Entry) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Steer acts only on the first submission of the clicked revision. Record
-// consumption before deletion, then return the verified remaining entries.
-func (t Thread) Steer(ctx context.Context, revision, turn string, took func(clientID string)) ([]Entry, error) {
+// Steer acts only on the first submission of the clicked revision. When the entry was already consumed
+// into the running turn but its queue deletion is unconfirmed (the send-now call was retried), it only
+// removes the entry: it is never steered twice. Record consumption before deletion, then return the
+// verified remaining entries.
+func (t Thread) Steer(ctx context.Context, revision, turn string, consumed func(Entry) bool, took func(Entry)) ([]Entry, error) {
 	entry, _, err := t.pick(ctx, revision, planSteer)
 	if err != nil {
 		return nil, err
+	}
+	if consumed != nil && consumed(entry) {
+		return t.removeSent(ctx, entry)
 	}
 	input := []steerTextInput{{text: entry.Text()}}
 	if err := t.call(ctx, "turn/steer", codexSendNowSteerParams{ThreadID: t.id, ExpectedTurnID: turn, Input: input}, nil); err != nil {
 		return nil, said(err)
 	}
-	took(entry.ClientMsgID())
-	if err := t.call(ctx, "thread/queue/delete", codexQueueSubmissionParams{t.id, entry.ID()}, nil); err != nil {
-		return nil, notRemoved(said(err))
-	}
-	after, err := t.List(ctx)
-	if err != nil {
-		return nil, notRemoved(err)
-	}
-	if slices.ContainsFunc(after, func(e Entry) bool { return e.ID() == entry.ID() }) {
-		return nil, notRemoved(nil)
-	}
-	return after, nil
+	took(entry)
+	return t.removeSent(ctx, entry)
 }
 
-// Start resumes the displayed head by persistent ID after an interruption.
-func (t Thread) Start(ctx context.Context, revision string, took func(clientID, turn string)) ([]Entry, error) {
+// Start resumes the displayed head by persistent ID after an interruption. A consumed head whose start
+// is unconfirmed is only removed, so a retry never starts the same submission twice.
+func (t Thread) Start(ctx context.Context, revision string, consumed func(Entry) bool, took func(Entry, string)) ([]Entry, error) {
 	entry, before, err := t.pick(ctx, revision, PlanCodexQueuedStart[Entry])
 	if err != nil {
 		return nil, err
+	}
+	if consumed != nil && consumed(entry) {
+		return t.removeSent(ctx, entry)
 	}
 	var started struct {
 		Turn struct {
@@ -131,10 +139,26 @@ func (t Thread) Start(ctx context.Context, revision string, took func(clientID, 
 		}
 		return nil, err
 	}
-	took(entry.ClientMsgID(), started.Turn.ID)
+	took(entry, started.Turn.ID)
 	after, err := t.List(ctx)
 	if err != nil {
 		after = slices.DeleteFunc(before, func(e Entry) bool { return e.ID() == entry.ID() })
+	}
+	return after, nil
+}
+
+// removeSent deletes an entry already delivered into a turn and verifies its disappearance, keeping the
+// send-now-in-doubt answer when deletion cannot be confirmed. It never reports success on uncertainty.
+func (t Thread) removeSent(ctx context.Context, entry Entry) ([]Entry, error) {
+	if err := t.call(ctx, "thread/queue/delete", codexQueueSubmissionParams{t.id, entry.ID()}, nil); err != nil {
+		return nil, notRemoved(said(err))
+	}
+	after, err := t.List(ctx)
+	if err != nil {
+		return nil, notRemoved(err)
+	}
+	if slices.ContainsFunc(after, func(e Entry) bool { return e.ID() == entry.ID() }) {
+		return nil, notRemoved(nil)
 	}
 	return after, nil
 }
@@ -161,7 +185,14 @@ func (t Thread) pick(ctx context.Context, revision string, plan func(string, []E
 	if revision == "" || revision != Revision(t.id, entries) {
 		return Entry{}, nil, refusal("send_now_unrecognized", "The displayed Codex queue changed. Refresh it and try again.")
 	}
-	entry, no := plan(entries[0].Text(), entries)
+	want := ""
+	for _, entry := range entries {
+		if !Internal(entry.Text()) {
+			want = entry.Text()
+			break
+		}
+	}
+	entry, no := plan(want, entries)
 	if no != nil {
 		return Entry{}, nil, refusal(no.Code, no.Message)
 	}
@@ -172,6 +203,8 @@ func (t Thread) pick(ctx context.Context, revision string, plan func(string, []E
 type Edit struct {
 	shown, left []string
 	target      int
+	remaining   []Entry
+	matched     bool
 }
 
 // PlanEdit reads which entry goes: keep lists the places of shown that stay, in order. An edit removes exactly one and
@@ -190,20 +223,40 @@ func PlanEdit(keep []int, shown []string) (Edit, error) {
 		}
 		e.left = append(e.left, shown[index])
 	}
+	// The omitted position is the first index not carried through unchanged.
+	e.target = len(shown) - 1
+	for i, index := range keep {
+		if index != i {
+			e.target = i
+			break
+		}
+	}
 	return e, nil
 }
 
 // Left is the texts that stay queued.
 func (e Edit) Left() []string { return e.left }
 
+// Remaining returns the verified complete queue after the selected entry is deleted.
+// Find must have succeeded first. The hidden count comes from this same snapshot.
+func (e Edit) Remaining() []Entry { return e.remaining }
+
 // Find is the entry e takes off t, while the queue still is what the client showed and the entry is plain text that no
 // other one repeats.
-func (e Edit) Find(ctx context.Context, t Thread) (Entry, error) {
-	entries, err := t.List(ctx)
+func (e *Edit) Find(ctx context.Context, t Thread) (Entry, error) {
+	all, err := t.List(ctx)
 	if err != nil {
 		return Entry{}, err
 	}
-	if len(entries) != len(e.shown) {
+	entries := make([]Entry, 0, len(all))
+	indexes := make([]int, 0, len(all))
+	for i, queued := range all {
+		if !Internal(queued.Text()) {
+			entries = append(entries, queued)
+			indexes = append(indexes, i)
+		}
+	}
+	if len(entries) != len(e.shown) || e.target < 0 || e.target >= len(entries) {
 		return Entry{}, queueChanged()
 	}
 	entry := entries[e.target]
@@ -215,6 +268,12 @@ func (e Edit) Find(ctx context.Context, t Thread) (Entry, error) {
 	if !entry.HasID() || entry.Text() == "" || !entry.TextOnly() {
 		return Entry{}, refusal("queue_edit_unsupported", "This Codex queue entry cannot be safely withdrawn as text.")
 	}
+	// Keep the complete list, including hidden entries, for the synchronous post-delete projection.
+	remove := indexes[e.target]
+	e.remaining = make([]Entry, 0, len(all)-1)
+	e.remaining = append(e.remaining, all[:remove]...)
+	e.remaining = append(e.remaining, all[remove+1:]...)
+	e.matched = true
 	return entry, nil
 }
 

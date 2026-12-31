@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -232,7 +233,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandbackLegacySchema(t *testing.T) {
 				it.Agent.SessionID = "session-policy-association"
 				h.Service.inbox.Release()
 			}
-			_, _, err := h.Service.suggest(context.Background(), "session-policy-association", suggestIn{Kind: record.SuggestReply, Text: "Synthetic draft across a policy change"})
+			_, _, err := h.Service.suggest(context.Background(), "session-policy-association", assist.SuggestIn{Kind: record.SuggestReply, Text: "Synthetic draft across a policy change"})
 			if !errors.Is(err, record.ErrReplyPolicyDenied) {
 				t.Fatalf("suggestion used the pre-wait policy, error = %v", err)
 			}
@@ -273,7 +274,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandbackLegacySchema(t *testing.T) {
 				it.Agent.SessionID = "session-A"
 				h.Service.inbox.Release()
 			}
-			_, _, err := h.Service.suggest(context.Background(), "session-A", suggestIn{Kind: record.SuggestReply, Text: "Delayed synthetic suggestion"})
+			_, _, err := h.Service.suggest(context.Background(), "session-A", assist.SuggestIn{Kind: record.SuggestReply, Text: "Delayed synthetic suggestion"})
 			if !errors.Is(err, errNotProcessing) {
 				t.Fatalf("suggestion lost its session binding during the fresh read, error = %v", err)
 			}
@@ -2965,7 +2966,7 @@ func replyPolicyRefreshedMailSurvivor(t *testing.T, readBody bool) *record.Inbox
 	if survivor.Last != "9" {
 		t.Fatalf("mail fixture did not refresh the survivor: last=%q", survivor.Last)
 	}
-	if readBody && !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, survivor)) {
+	if readBody && !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, survivor)) {
 		t.Fatal("mail fixture could not read the refreshed survivor body")
 	}
 	return survivor
@@ -3145,7 +3146,7 @@ func TestInboxReplyPolicyCompleteMailBodyWithHeadersIsNotTruncated(t *testing.T)
 		t.Fatalf("mail fixture produced %d items, want one", len(items))
 	}
 	it := h.Service.inbox.liveItem(items[0])
-	if !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) || it.BodyOf != it.Last || utf8.RuneCountInString(it.Context) <= 3000 {
+	if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) || it.BodyOf != it.Last || utf8.RuneCountInString(it.Context) <= 3000 {
 		t.Fatalf("test setup did not create a complete body whose formatted context exceeds the limit: body_of=%q last=%q context_runes=%d",
 			it.BodyOf, it.Last, utf8.RuneCountInString(it.Context))
 	}

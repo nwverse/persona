@@ -974,7 +974,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		rec.ClosedAt = time.Now().UTC().Add(agentArchiveCloseTimeout + agentArchiveTimeout)
 	}
 	next := maps.Clone(b.records)
-	next[key] = rec
+	next[key] = rec.Continues(row.MachineID, row, b.records)
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
 		b.unlock()
 		return idleArchiveStage{}, err

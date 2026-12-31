@@ -54,30 +54,10 @@ module openai-speech
 module deepseek-speech
 module outbound-style
 module proposal-brief
-module deploy-health-check
-module deploy-release-file
 module captures
 # Module roots, standard extensions and portable driver clients.
-go server/extensions/briefing briefing
-go server/extensions/cache-monitor cache-monitor
-go server/extensions/deepseek-speech deepseek-speech
-go server/extensions/engines-extra/... engines-extra
-go server/extensions/github/... github
-go server/extensions/imessage/... imessage
-go server/extensions/knowledge-history/... knowledge-history
 go server/extensions/lark/... lark
-go server/extensions/mail/... mail
-go server/extensions/office/... office
-go server/extensions/openai-speech openai-speech
-go server/extensions/outbound-style/... outbound-style
-go server/extensions/proposal-brief/... proposal-brief
-go server/extensions/deploy-health-check/... deploy-health-check
-go server/extensions/deploy-release-file/... deploy-release-file
 go server/extensions/recording/... recording
-go server/extensions/second-opinion second-opinion
-go server/extensions/volc/... volc
-go server/extensions/web-publishing web-publishing
-go server/extensions/weekly-review weekly-review
 go server/internal/modules/*/... *
 go server/internal/node/agentexec/bridgehub core
 go server/internal/modules/all core
@@ -96,10 +76,6 @@ go sdk/go/kbdoc core
 go sdk/go/mailwire core
 go sdk/go/textfmt core
 go sdk/go/wire core
-go server/cmd/briefing briefing
-go server/cmd/deepseek-speech deepseek-speech
-go server/cmd/focus-lab core
-go server/cmd/openai-speech openai-speech
 go server/cmd/password-wasm core
 go server/cmd/persona-carrier core
 go server/cmd/persona-hub core
@@ -109,11 +85,7 @@ go server/cmd/persona-memory-eval core
 go server/cmd/persona-node core
 go server/cmd/persona-sandbox-init core
 go server/cmd/personad core
-go server/cmd/second-opinion second-opinion
 go server/cmd/voicelint core
-go server/cmd/volc volc
-go server/cmd/web-publishing web-publishing
-go server/cmd/weekly-review weekly-review
 go server/internal/acceptloop core
 go server/internal/actionbatch core
 go server/internal/agentdesc core
@@ -225,7 +197,6 @@ go server/internal/assistant/channelroute/routetest core
 go server/internal/chatsearch core
 go server/internal/chatsearch/searchtext core
 go server/internal/assistant/checkpointfork core
-go server/internal/assistant/checkup core
 go server/internal/assistant/coalesce core
 go server/internal/assistant/closeoutgate core
 go server/internal/assistant/codereview core
@@ -242,8 +213,6 @@ go server/internal/assistant/conversation/direction/directiontest core
 go server/internal/assistant/conversation/mainchat core
 go server/internal/assistant/conversation/origins core
 go server/internal/assistant/conversation/relay core
-go server/internal/assistant/conversation/relay/internal/door core
-go server/internal/assistant/conversation/relay/relaytest core
 go server/internal/assistant/conversation/titles core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
@@ -558,6 +527,7 @@ go server/internal/assistant/secretfill core
 go server/internal/assistant/secrets core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/selfcheck core
+go server/internal/assistant/selfcheck/collect core
 go server/internal/assistant/selfcheck/integration core
 go server/internal/assistant/sessionauth core
 go server/internal/assistant/sessionauth/sessionprofile core
@@ -800,6 +770,7 @@ go server/internal/connector core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
+go server/internal/connector/conformance/mailtest core
 go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
@@ -856,11 +827,16 @@ go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/channelcall core
+go server/internal/extmgr/computerpersona core
+go server/internal/extmgr/contribevents core
+go server/internal/extmgr/contribsync core
 go server/internal/extmgr/eventbus core
+go server/internal/extmgr/extpath core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/healthclaim core
 go server/internal/extmgr/hostmodule core
 go server/internal/extmgr/inboxsettings core
+go server/internal/extmgr/invokehttp core
 go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
@@ -871,20 +847,26 @@ go server/internal/extmgr/moduleslot core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/nodeslots core
 go server/internal/extmgr/outboundhooks core
+go server/internal/extmgr/outwardpreview core
 go server/internal/extmgr/outwardwrite core
 go server/internal/extmgr/owneraction core
+go server/internal/extmgr/peoplelookup core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
 go server/internal/extmgr/settingspatch core
+go server/internal/extmgr/skydive core
 go server/internal/extmgr/sourcechat core
 go server/internal/extmgr/sourceguard core
 go server/internal/extmgr/sourcesubs core
+go server/internal/extmgr/spacetools core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/syncsucc core
+go server/internal/extmgr/textlookup core
 go server/internal/extmgr/twinmigrate core
 go server/internal/extmgr/workspacetarget core
+go server/internal/extmgr/workspacetarget/workspacetargettest core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
 go server/internal/extwire core
@@ -898,16 +880,19 @@ go server/internal/herdr core
 go server/internal/herdrcore core
 go server/internal/host core
 go server/internal/hub core
-go server/internal/hub/artifactrules core
+go server/internal/hub/artifacts core
 go server/internal/hub/artifacts/app core
+go server/internal/hub/artifacts/rules core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/clientop/integration core
+go server/internal/hub/device/relay core
 go server/internal/hub/extterminal core
 go server/internal/hub/extterminal/extsocket core
 go server/internal/hub/extterminal/extsocket/extsockettest core
 go server/internal/hub/extterminal/socketflow core
 go server/internal/hub/federation core
+go server/internal/hub/federation/ddns core
 go server/internal/hub/federation/integration core
 go server/internal/hub/federation/tunneltest core
 go server/internal/hub/federation/voice core
@@ -926,6 +911,7 @@ go server/internal/hub/jsoncut core
 go server/internal/hub/lookupload core
 go server/internal/hub/machinecards core
 go server/internal/hub/machinecards/assignment core
+go server/internal/hub/machinecards/codexinventory core
 go server/internal/hub/machinecards/keptentry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
@@ -942,6 +928,7 @@ go server/internal/hub/reviewshares/reviewsections core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
 go server/internal/hub/routeowner core
+go server/internal/hub/routeowner/lists core
 go server/internal/hub/routeowner/routeownertest core
 go server/internal/hub/routeowner/setuproutestest core
 go server/internal/hub/sessioncache core
@@ -1047,6 +1034,7 @@ go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
 go server/internal/node/agentexec/claude/peer core
+go server/internal/node/agentexec/claude/ultracode core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core
@@ -1066,8 +1054,7 @@ go server/internal/node/agentexec/codex/codexrewrite core
 go server/internal/node/agentexec/codex/codexspare core
 go server/internal/node/agentexec/codex/codexstart core
 go server/internal/node/agentexec/codex/codextakeover core
-go server/internal/node/agentexec/codex/focusbox core
-go server/internal/node/agentexec/codex/focusbox/outboxwire core
+go server/internal/node/agentexec/codex/codexwrapper core
 go server/internal/node/agentexec/codex/traex core
 go server/internal/node/agentexec/cursor core
 go server/internal/node/agentexec/light core
@@ -1082,6 +1069,7 @@ go server/internal/node/agentexec/t3code/status core
 go server/internal/node/agentexec/t3code/visit core
 go server/internal/node/agentexec/t3code/visit/t3codevisittest core
 go server/internal/node/agentexec/termhost core
+go server/internal/node/agentexec/termhost/fullclient core
 go server/internal/node/agentexec/termhost/herdr core
 go server/internal/node/agentexec/termhost/herdr/classic core
 go server/internal/node/agentexec/termhost/hostproc core
@@ -1089,6 +1077,8 @@ go server/internal/node/agentexec/termhost/orca core
 go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
+go server/internal/node/agentexec/termhost/reclaim core
+go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
 go server/internal/node/agentexec/usagequota core
@@ -1100,9 +1090,13 @@ go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
 go server/internal/node/assistant core
+go server/internal/node/assistant/guest core
+go server/internal/node/assistant/memory core
+go server/internal/node/assistant/tui core
 go server/internal/node/assistant/tuisubmit core
 go server/internal/node/assistant/tuisubmit/tuisubmittest core
 go server/internal/node/assistant/turnend core
+go server/internal/node/assistant/warmtest core
 go server/internal/node/assistantrecovery core
 go server/internal/node/botmuxcursortest core
 go server/internal/node/checkpointrewind core
@@ -1127,6 +1121,10 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/fileops core
+go server/internal/node/integration/launchers core
+go server/internal/node/integration/localext core
+go server/internal/node/integration/localops core
 go server/internal/node/integration/policyrefresh core
 go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
@@ -1141,6 +1139,8 @@ go server/internal/node/localext/program core
 go server/internal/node/machineops core
 go server/internal/node/machineops/displays core
 go server/internal/node/machineops/doctor core
+go server/internal/node/machineops/inputhelper core
+go server/internal/node/machineops/launchers core
 go server/internal/node/machineops/local core
 go server/internal/node/machineops/local/archive core
 go server/internal/node/machineops/local/archive/archivetest core
@@ -1158,9 +1158,11 @@ go server/internal/node/openingfreezetest core
 go server/internal/node/orcachattest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
+go server/internal/node/preview/linkbrowser core
 go server/internal/node/preview/local core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
+go server/internal/node/resident/ownerlines core
 go server/internal/node/resident/sessionlist core
 go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core
@@ -1171,20 +1173,26 @@ go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
 go server/internal/node/secgate/inboxpolicy core
 go server/internal/node/secgate/readonlyreport core
+go server/internal/node/secgate/runtimebind core
+go server/internal/node/secgate/secrets core
 go server/internal/node/secgate/taskboundary core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
 go server/internal/node/sessionexec/goalpause core
 go server/internal/node/sessionexec/panes core
+go server/internal/node/sessionexec/record/recordtest core
+go server/internal/node/sessionexec/switchflow core
 go server/internal/node/sessionexec/transcripttail core
 go server/internal/node/sessionsearch core
 go server/internal/node/startreceipt core
 go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
+go server/internal/node/subagentlife/agentusage core
 go server/internal/node/subagentlife/integration core
 go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core
+go server/internal/node/transcriptindex/livereply core
 go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
@@ -1217,6 +1225,8 @@ go server/internal/outboundhook core
 go server/internal/outboundhookwire core
 go server/internal/pageruntime core
 go server/internal/passwordpake core
+go server/internal/permissionmodel core
+go server/internal/permissionmodel/modelwire core
 go server/internal/pgdocker core
 go server/internal/pinneddial core
 go server/internal/preview core
@@ -1268,6 +1278,8 @@ go server/internal/shareproof core
 go server/internal/shareproxy core
 go server/internal/shellcmd core
 go server/internal/shellread core
+go server/internal/skydive/contract core
+go server/internal/skydive/controller core
 go server/internal/slowlinksoak core
 go server/internal/softfail core
 go server/internal/spacedoc core
@@ -1290,10 +1302,14 @@ go server/internal/telemetry/webindex core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
 go server/internal/testkit core
+go server/internal/testkit/agyfakeacp core
+go server/internal/testkit/claimtest core
 go server/internal/testkit/decisioncard core
 go server/internal/testkit/decisionrelay core
 go server/internal/testkit/fakeexe core
+go server/internal/testkit/managerweb core
 go server/internal/testkit/runnerexit core
+go server/internal/testkit/voicetest core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/timelinewire core
@@ -1396,6 +1412,8 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaAppCore core
+apple apple/Packages/PersonaAssistant core
+apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
@@ -1495,6 +1513,7 @@ web web/src/modules core
 web web/src/pages core
 web web/src/pages/annual-review core
 web web/src/pages/background-ai core
+web web/src/pages/bots core
 web web/src/pages/direction-outline core
 web web/src/pages/direction-summary core
 web web/src/pages/related-tasks core

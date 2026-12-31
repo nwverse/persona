@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,13 +44,25 @@ func (n *Node) reconcileStaleTurnWith(p *nodeassistant.Process, timing nodeassis
 	if p == nil || !p.Alive() {
 		return false
 	}
-	if p.StartedWith().Agent == "codex" && p.Codex() != nil {
-		n.maybeProbeStaleCodexTurn(p, timing)
-		return false
+	cli, ok := n.cli(p.StartedWith().Agent).(quietTurns)
+	return ok && cli.reconcileQuiet(p, timing, claudeTurn)
+}
+
+// quietTurns is a CLI that can say of a process that printed nothing for long whether its turn is over.
+type quietTurns interface {
+	reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, claudeTurn func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool
+}
+
+// Codex is asked, and says so later.
+func (c codexCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, _ func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool {
+	if p.Codex() != nil {
+		c.n.maybeProbeStaleCodexTurn(p, timing)
 	}
-	if p.StartedWith().Agent != "claude" {
-		return false
-	}
+	return false
+}
+
+func (c claudeCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, claudeTurn func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool {
+	n := c.n
 	n.mu.Lock()
 	recovering := n.recoveries().Of(p.ID()) != nil
 	n.mu.Unlock()
@@ -116,7 +129,7 @@ func (n *Node) probeStaleCodexTurnWith(p *nodeassistant.Process, turn agentexec.
 	case decision.Recycle():
 		n.recycleQuietCodexTurnWith(p, turn, timing)
 	case decision.LogError():
-		n.logf("assistant codex %s: thread/read failed during stale-turn probe: %s", short(p.ID()), redactCheck(err.Error()))
+		n.logf("assistant codex %s: thread/read failed during stale-turn probe: %s", short(p.ID()), launchers.RedactCheck(err.Error()))
 	}
 }
 

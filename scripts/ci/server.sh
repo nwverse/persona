@@ -2,9 +2,9 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-windows|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
+usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
 [ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
-case "$lane" in all|compile|build|build-compile|build-windows|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
+case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -20,12 +20,29 @@ export GOFLAGS
 compile_host_steps() {
   local vet_seconds="${CI_VET_SECONDS:-600}"
   ci_run 'Server vet' "$vet_seconds" bash -c 'cd server && go vet -ldflags= ./...'
-  ci_run 'Server build' 600 bash -c 'cd server && go build ./...'
+  # Throwaway compile check (binaries are discarded); -ldflags=-w skips DWARF generation without invalidating GOCACHE.
+  ci_run 'Server build' 600 bash -c 'cd server && go build -ldflags=-w ./...'
+}
+
+compile_host_build_step() {
+  # Throwaway compile check (binaries are discarded); -ldflags=-w skips DWARF generation without invalidating GOCACHE.
+  # Hosted CI runs this separately from build-vet-1..6 so the shared `build` GOCACHE stays ~786 MB zstd (build-only)
+  # instead of ~2.22 GB (test-variant .a archives written by `go vet ./...`), speeding up every shard's cache restore.
+  ci_run 'Server build' 600 bash -c 'cd server && go build -ldflags=-w ./...'
 }
 
 compile_windows_step() {
   local vet_seconds="${CI_VET_SECONDS:-600}"
-  ci_run 'Windows node build and vet' "$vet_seconds" bash -c 'cd server && GOOS=windows GOARCH=amd64 go build ./... && GOOS=windows GOARCH=amd64 go vet -ldflags= ./...'
+  # Run go vet before go build (matching compile_host_steps): go vet compiles packages and test variants in one action
+  # graph and populates GOCACHE, so the subsequent go build hits cache and only links ./cmd/... binaries (skipping DWARF
+  # generation with -ldflags=-w since this check discards output binaries).
+  ci_run 'Windows node build and vet' "$vet_seconds" bash -c 'cd server && GOOS=windows GOARCH=amd64 go vet -ldflags= ./... && GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...'
+}
+
+compile_windows_build_step() {
+  # Hosted CI splits Windows cross-compile from build-windows-vet-1..6 so each lane finishes under 2m and the
+  # shared `build-windows` GOCACHE stays slim (~800 MB zstd instead of ~2.21 GB).
+  ci_run 'Windows node build' 600 bash -c 'cd server && GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...'
 }
 
 compile_gofmt_step() {
@@ -49,12 +66,35 @@ build_tags_steps() {
 build_smoke_steps() {
   # The core alone runs (#13978): a persona_core_only hub and manager start against a disposable Postgres, the manager
   # loads no module, every module's program, extension and route is absent, and both stop cleanly.
+  # Run the three fast, independent schema/SDK/sample checks concurrently with the core-only hub smoke so they finish
+  # before the hub smoke completes instead of adding ~20-50s serially at the end of build-smoke.
+  if [ "$lane" = build-smoke ]; then
+    local log_schema log_sdk log_samples p_schema p_sdk p_samples rc=0
+    log_schema=$(mktemp "${TMPDIR:-/tmp}/persona-smoke-schema.XXXXXX")
+    log_sdk=$(mktemp "${TMPDIR:-/tmp}/persona-smoke-sdk.XXXXXX")
+    log_samples=$(mktemp "${TMPDIR:-/tmp}/persona-smoke-samples.XXXXXX")
+    trap 'rm -f "${log_schema:-}" "${log_sdk:-}" "${log_samples:-}"' RETURN
+    ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_template_schema.py && python3 scripts/test/test_sdk_bundle.py' >"$log_schema" 2>&1 &
+    p_schema=$!
+    ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -ldflags=-w -count=1 -timeout=4m ./...' >"$log_sdk" 2>&1 &
+    p_sdk=$!
+    ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && for d in quicknotes reminders; do (cd "sdk/examples/$d" && go vet ./... && go test -ldflags=-w -count=1 -timeout=4m ./...) || exit 1; done' >"$log_samples" 2>&1 &
+    p_samples=$!
+    ci_run 'Core-only hub smoke' 900 python3 scripts/ci/core-only-smoke.py || rc=$?
+    wait "$p_schema" || rc=$?
+    cat "$log_schema"
+    wait "$p_sdk" || rc=$?
+    cat "$log_sdk"
+    wait "$p_samples" || rc=$?
+    cat "$log_samples"
+    return "$rc"
+  fi
   ci_run 'Core-only hub smoke' 900 python3 scripts/ci/core-only-smoke.py
   ci_run 'Extension schema and SDK bundle' 300 bash -c 'python3 scripts/test/test_extension_schema.py && python3 scripts/test/test_module_schema.py && python3 scripts/test/test_template_schema.py && python3 scripts/test/test_sdk_bundle.py'
-  ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -count=1 -timeout=4m ./...'
+  ci_run 'Go SDK tests' 300 bash -c 'cd sdk/go && go test -ldflags=-w -count=1 -timeout=4m ./...'
   # The sample extensions' own tests: gofmt over every sample, then go vet and go test in each sample module
   # (quicknotes: a page/route/flag sample; reminders: scheduled jobs and a switchable alert category, #13402).
-  ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && for d in quicknotes reminders; do (cd "sdk/examples/$d" && go vet ./... && go test -count=1 -timeout=4m ./...) || exit 1; done'
+  ci_run 'Sample extension tests' 300 bash -c 'test -z "$(gofmt -l sdk/examples)" && for d in quicknotes reminders; do (cd "sdk/examples/$d" && go vet ./... && go test -ldflags=-w -count=1 -timeout=4m ./...) || exit 1; done'
 }
 
 build_modules_steps() {
@@ -90,22 +130,41 @@ fi
 if [ "$lane" = compile ]; then exit 0; fi
 
 if [ "$lane" = build-compile ]; then
-  compile_host_steps
+  compile_host_build_step
   compile_gofmt_step
   exit 0
 fi
+case "$lane" in
+  build-vet-[1-6])
+    vet_shard="${lane#build-vet-}"
+    ci_run "Server vet (${vet_shard}/6)" "${CI_VET_SECONDS:-600}" python3 scripts/ci/server-vet.py --shard "${vet_shard}/6"
+    exit 0
+    ;;
+esac
 if [ "$lane" = build-windows ]; then
-  compile_windows_step
+  compile_windows_build_step
   exit 0
 fi
+case "$lane" in
+  build-windows-vet-[1-6])
+    vet_shard="${lane#build-windows-vet-}"
+    ci_run "Windows node vet (${vet_shard}/6)" "${CI_VET_SECONDS:-600}" python3 scripts/ci/server-vet.py --goos windows --goarch amd64 --shard "${vet_shard}/6"
+    exit 0
+    ;;
+esac
 if [ "$lane" = build-tags ]; then
   build_tags_steps
   exit 0
 fi
 case "$lane" in
-  build-modules-[1-5])
+  build-modules-[1-9]|build-modules-10)
     shard_idx="${lane#build-modules-}"
-    ci_run "Builds without each module (${shard_idx}/5)" 900 python3 scripts/ci/server-module-builds.py --shard "${shard_idx}/5" --skip-archguard
+    ci_run "Builds without each module (${shard_idx}/10, build)" 900 python3 scripts/ci/server-module-builds.py --shard "${shard_idx}/10" --phase build --skip-archguard
+    exit 0
+    ;;
+  build-modules-test-[1-9]|build-modules-test-10)
+    shard_idx="${lane#build-modules-test-}"
+    ci_run "Builds without each module (${shard_idx}/10, test)" 900 python3 scripts/ci/server-module-builds.py --shard "${shard_idx}/10" --phase test --skip-archguard
     exit 0
     ;;
 esac
@@ -167,12 +226,12 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   # the module list, the kernel and the assistant's tests of the briefing's paths (they skip what needs the module and
   # check the core without it) pass with the pilot left out; with every module left out they are the core lanes'. The
   # assistant runs a -run subset: its whole package takes about 9 minutes per tag, too long for this lane.
-  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... github.com/nwverse/persona/server/extensions/briefing/... ./cmd/briefing/... ./internal/assistant/briefingadapt/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/webfonts/ || exit 1; done'
+  GOFLAGS="$TEST_GOFLAGS" ci_run 'Core-only and module-less builds' 900 bash -c 'cd server && for t in persona_without_briefing; do go test -tags "$t" -count=1 -timeout=6m ./internal/modapi/... ./internal/assistant/briefingadapt/... ./internal/assistant/kernel/... && go test -tags "$t" -count=1 -timeout=6m -run "Brief|Module|Setting|Routine|Facts|ScheduledConfiguration|NorthStar|Accept|Later|Golden" ./internal/assistant/ ./internal/assistant/convattention/ ./internal/assistant/webfonts/ || exit 1; done'
 fi
 if [ "$lane" = all ] || [ "$lane" = node ]; then
   # Mail metadata lives in the composition root, outside the module.json loop.
-  # Build this tag explicitly and check the standard program and the old client routes.
-  if [ -d server/extensions/mail ]; then
+  # Build this tag explicitly and check the metadata switch and the old client routes.
+  if [ -f server/internal/modules/all/mail.go ]; then
     ci_run 'Builds without the mail module' 900 bash -ec 'cd server; t=persona_without_mail; go build -tags "$t" ./...; go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/mailwire/... ./internal/extmgr/mailhost/...; go test -tags "$t" -count=1 -timeout=6m -run "Mail|Inbox|Connector|SelfSettings|Sent|Recall|Golden|SourceMove" ./internal/extmgr/'
   fi
   # Meeting recording (docs/architecture/core-and-modules.md "Recording"): left out, the server builds and the core's
@@ -206,7 +265,7 @@ if [ "$lane" = all ] || [ "$lane" = core-node ]; then
   fi
 fi
 if [ "$lane" = all ] || [ "$lane" = managers ]; then
-  if [ -d server/extensions/github ] || [ -d server/extensions/imessage ]; then
+  if [ -d server/extensions/imessage ]; then
     # Keep the managers lane's Messages check on the same dependency rules as the full archguard run.
     ci_run 'Messages stays out of trimmed commands' 180 bash -ec 'cd server; go test -count=1 -run "^TestTrimmedCommandsExcludeOptionalPackages$/^(persona_without_imessage|persona_core_only)$" ./internal/archguard'
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the connector modules' 900 bash -c 'cd server && for t in persona_without_github persona_without_imessage; do go test -tags "$t" -count=1 -timeout=6m ./internal/githubwire/... ./internal/imessagewire/... ./internal/connector/... ./cmd/persona-node/... && go test -tags "$t" -count=1 -timeout=6m -run "GitHub|IMessage|Connector|Inbox|Sent|Recall|Golden|Subscription|Market|Audit" ./internal/extmgr/ && go test -tags "$t" -count=1 -timeout=6m -run "TestCI|TestIMessage|Builtin|LocalConnector" ./internal/assistant/ ./internal/assistant/owndb/ ./internal/node/ || exit 1; done'

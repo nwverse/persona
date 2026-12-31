@@ -10,10 +10,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,7 +26,7 @@ import (
 func (n *Node) codexAssistantArgs(key string, boundary bool) []string {
 	args := []string{"--disable", "memories", "--enable", "mcp_tool_list_changed"}
 	if boundary {
-		args = append(args, n.codexBoundaryArgs(key)...)
+		args = append(args, codexhooks.BoundaryArgs(n.codexBoundaryCommand(key))...)
 	}
 	return args
 }
@@ -62,7 +65,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		if !resume {
 			return nil, errCodexAssistantThreadUnresolved
 		}
-		st, _ := n.state.get(id)
+		st, _ := n.state.Get(id)
 		var err error
 		if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
 			return nil, err
@@ -84,7 +87,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
 	}
-	visitor := execution.Visitor || n.isVisitorSession(id)
+	visitor := execution.Visitor || n.sessionFlags().Visitor(id)
 	var visitorID string
 	if visitor && !resume && execution.StartupContext != nil {
 		visitorID = sessionassistant.NewIDFrom(execution.StartupContext)
@@ -105,10 +108,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	startup := codexThreadOptions{mode: mode}
 	var writePolicy proto.AssistantWriteBoundary
-	startup.compactLimit = n.assistantCompactionPolicy(launcher, cwd, "", execution).codexLimit()
-	startup.compactPrompt = n.assistantCompactInstructions(id)
+	startup.compactLimit = n.assistantCompactionPolicy(launcher, cwd, "", execution).CodexLimit()
+	startup.compactPrompt = n.CompactInstructions(id)
 	if procOrigin != originInbox && !visitor {
-		writePolicy = n.launchWritePolicy(context.Background(), id, execution)
+		writePolicy = n.writes().Launch(context.Background(), id, execution.Execution)
 	}
 	args := n.codexAssistantArgs(key, !writePolicy.IsZero())
 	if visitor {
@@ -142,7 +145,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
 	cmd.Env = identity.Environment(cmd.Env, modelswitch.ModelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	if agent == "codex" {
-		cmd, err = n.confineCodexStart(writePolicy, cwd, cmd)
+		cmd, err = n.writes().ConfineCodex(writePolicy, cwd, cmd, n.codexHome())
 		if err != nil {
 			return nil, err
 		}
@@ -151,7 +154,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	msysCmdLine(cmd)
 	processExecution := execution
 	processExecution.StartupContext = nil // a live or resident process must never keep the completed RPC's context
-	if processExecution.IsRouter() || n.isRouterSession(id) {
+	if processExecution.IsRouter() || n.sessionFlags().Router(id) {
 		processExecution.SessionProfile = assistantwire.SessionProfileRouter
 	}
 	p, err := n.startPrepared(context.Background(), id, cwd, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
@@ -215,7 +218,7 @@ func (s assistantCodexStart) ThreadOpened(p *nodeassistant.Process) {
 // are writable roots, and its macOS sandbox refuses one with a symlink in it (~/.persona → .persona, a ~/.claude kept in
 // dotfiles), turning every command down before it runs. Only Codex sees the real paths; the session keeps its cwd.
 func (n *Node) codexDirs(cwd string) (root, memDir string) {
-	memDir = n.memoryForUse(cwd)
+	memDir = n.memoryOwner().ForUse(cwd)
 	if err := os.MkdirAll(memDir, 0o700); err != nil {
 		n.logger.Printf("assistant codex: memory dir: %v", err)
 	}
@@ -236,11 +239,12 @@ func (n *Node) realDir(dir string) string {
 type codexSparePort struct{ n *Node }
 
 func (p codexSparePort) AbandonFreshStart(id string) {
-	p.n.state.abandonStart(id)
+	p.n.state.AbandonStart(id)
 	p.n.mu.Lock()
 	p.n.localTranscripts.Paths().Delete(id)
-	delete(p.n.modes, id)
+	p.n.settings.Delete(id)
 	p.n.mu.Unlock()
+	p.n.ultracodeBook.Forget(id)
 }
 
 func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life().Take(id) }
@@ -250,10 +254,12 @@ func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life
 type w123bCodexCommandDeps struct{ n *Node }
 
 func (d w123bCodexCommandDeps) BaseEnv() []string {
-	return withoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
+	return modelswitch.WithoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
 }
-func (d w123bCodexCommandDeps) ClearEnv(env, clear []string) []string { return withoutEnv(env, clear) }
-func (d w123bCodexCommandDeps) NodeDir() string                       { return d.n.dir }
+func (d w123bCodexCommandDeps) ClearEnv(env, clear []string) []string {
+	return modelswitch.WithoutEnv(env, clear)
+}
+func (d w123bCodexCommandDeps) NodeDir() string { return d.n.dir }
 func (d w123bCodexCommandDeps) LauncherForScript(name string) string {
 	return d.n.launcherForScript(name)
 }
@@ -264,21 +270,24 @@ func (d w123bCodexCommandDeps) CodexCatalog(l proto.ManagedLauncher) string {
 	catalog, _ := d.n.codexCatalogFor(l)
 	return catalog
 }
-func (d w123bCodexCommandDeps) ManagedEnv(l proto.ManagedLauncher) []string { return managedEnv(l) }
-func (d w123bCodexCommandDeps) LaunchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, catalog string) []string {
-	return launchArgv(agent, args, respArgs, respEffort, respModel, respEnv, catalog)
+func (d w123bCodexCommandDeps) ManagedEnv(l proto.ManagedLauncher) []string {
+	return launchers.ManagedEnv(l)
 }
-func (d w123bCodexCommandDeps) LauncherDefaultEffort(l proto.ManagedLauncher) string {
-	return launcherDefaultEffort(l)
+func (d w123bCodexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args []string, model string, env []string, catalog string) []string {
+	return launchers.ManagedLaunchArgv("codex", args, provider.Args, provider.CodexProvider, model, env, catalog)
 }
-func (d w123bCodexCommandDeps) EnvClearFor(l proto.ManagedLauncher) []string { return envClearFor(l) }
-func (d w123bCodexCommandDeps) OtherSpelling(key string) []string            { return otherSpelling(key) }
+func (d w123bCodexCommandDeps) EnvClearFor(l proto.ManagedLauncher) []string {
+	return modelswitch.EnvClearFor(l)
+}
+func (d w123bCodexCommandDeps) OtherSpelling(key string) []string {
+	return modelswitch.OtherSpelling(key)
+}
 func (d w123bCodexCommandDeps) ShellEnvCarriers(assignments []string) (args, env []string) {
 	return codexstart.ShellEnvCarriers(assignments)
 }
 func (d w123bCodexCommandDeps) ShellFlag(shell string) string { return shellFlag(shell) }
 func (d w123bCodexCommandDeps) WithOpGuardEnv(env []string, dir string) []string {
-	return withOpGuardEnv(env, dir)
+	return secgate.WithOpGuardEnv(env, dir)
 }
 func (d w123bCodexCommandDeps) PowerShellCodexCommand(command string, args []string, routeCodex bool) string {
 	return powerShellCodexCommand(command, args, routeCodex)

@@ -38,7 +38,7 @@ type TurnJudged struct {
 	Check     TaskDoneCheck                     `json:"check"`
 	Run       *db.TodoRun                       `json:"run,omitempty"`
 	ReasonKey string                            `json:"reason_key,omitempty"`
-	Unlinked  []UnlinkedPane                    `json:"agy_unlinked,omitempty"`
+	Unlinked  []supervisequeue.UnlinkedPane     `json:"agy_unlinked,omitempty"`
 	Err       string                            `json:"err,omitempty"`
 	Skip      string                            `json:"skip,omitempty"`
 	At        time.Time                         `json:"at"`

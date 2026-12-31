@@ -221,11 +221,15 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
     case sourceUnavailable
     /// Another app takes the answer (`terminal_only: true` with known `answer_in`, #41220).
     case answerInApp(AnswerApp)
+    /// Its bot's folder is blocked (`BotBlocked`): only Orca shows and answers it.
+    case botBlocked
 
     /// True when the block is a quiet informational line naming the external app that takes the answer.
     var isAnswerInApp: Bool {
-        if case .answerInApp = self { return true }
-        return false
+        switch self {
+        case .answerInApp, .botBlocked: true
+        default: false
+        }
     }
 
     var message: String {
@@ -241,6 +245,8 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
         case .answerInApp(let app):
             let name = MachineEngine.displayName(app.rawValue)
             return String(localized: "This version of \(name) takes the answer only in \(name) itself, on the computer or in its phone app.")
+        case .botBlocked:
+            return BotBlocked.words
         }
     }
 }
@@ -263,6 +269,7 @@ nonisolated extension Interaction {
     }
 
     var codexSourceBlock: AnswerBlock? {
+        if isWithheld { return .botBlocked }
         if questionSourceUnavailable == true { return .sourceUnavailable }
         if let app = readInApp { return .answerInApp(app) }
         if terminalOnly == true { return kind == .screen ? .codexTerminal : .computer }

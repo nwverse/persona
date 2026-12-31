@@ -42,7 +42,7 @@ func (n *Node) startContinue(ctx context.Context, id, choice string) (*proto.Ses
 	if failed == nil || failed.spec == nil || listed.StartErrorCode != proto.CodeShellWaiting {
 		return nil, errStartNotWaiting
 	}
-	if failed.spec.execution.SecretTicket != "" { // its values were for one start, and that one took them (secretenv.go)
+	if failed.spec.execution.SecretTicket != "" { // its values were for one start, and that one took them (secgate/secrets)
 		return nil, refusal(proto.CodeSecretEnvGone, "this start's secret values were used up; start it again", nil)
 	}
 	pane, line := listed.StartErrorArgs["pane"], listed.StartErrorArgs["line"]

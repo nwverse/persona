@@ -20,11 +20,11 @@ func TestScheduleRoutineAgyProfile(t *testing.T) {
 			{Name: "agy@shell", Source: "path", Agent: "claude"},
 		}
 		c := newTestServiceSK(t, f)
-		c.host.(*hostST).serviceHostStub = serviceHostStub{&cardApplyHost{hostSK: &hostSK{}}}
+		c.host.(*hostST).serviceHostStub = serviceHostStub{Host: &cardApplyHost{hostSK: &hostSK{}}}
 		setTasks(c)
 		ctx := t.Context()
 		create := json.RawMessage(`{"title":"Morning","prompt":"Check status","time":"09:00",` + machine + `"launcher":"agy@backup"}`)
-		if _, err := c.ToolScheduleRoutine(ctx, "server", "", create); err != nil {
+		if _, err := c.ToolScheduleRoutine(ctx, "server", "main", create); err != nil {
 			t.Fatalf("create %s: %v", create, err)
 		}
 		tasks, _ := scheduleState(c)
@@ -43,7 +43,7 @@ func TestScheduleRoutineAgyProfile(t *testing.T) {
 		for _, name := range []string{"agy@shell", "agy@missing", "agy@backup;echo", "agy@backup@@", "agy@backup\n", "other@backup"} {
 			quoted, _ := json.Marshal(name)
 			edit := json.RawMessage(`{"id":"` + task.ID + `",` + machine + `"launcher":` + string(quoted) + `}`)
-			if _, err := c.ToolScheduleRoutine(ctx, "server", "", edit); err == nil {
+			if _, err := c.ToolScheduleRoutine(ctx, "server", "main", edit); err == nil {
 				t.Errorf("accepted %s", edit)
 			}
 		}
@@ -59,10 +59,10 @@ func TestScheduleRoutineAgyProfileNeedsInventory(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	c := newTestServiceSK(t, f)
-	c.host.(*hostST).serviceHostStub = serviceHostStub{&cardApplyHost{hostSK: &hostSK{}}}
+	c.host.(*hostST).serviceHostStub = serviceHostStub{Host: &cardApplyHost{hostSK: &hostSK{}}}
 	setTasks(c)
 	args := json.RawMessage(`{"title":"Morning","prompt":"Check status","time":"09:00","execution_machine_id":"server","launcher":"agy@backup"}`)
-	if _, err := c.ToolScheduleRoutine(t.Context(), "server", "", args); err == nil {
+	if _, err := c.ToolScheduleRoutine(t.Context(), "server", "main", args); err == nil {
 		t.Fatal("accepted an account without a live or cached profile")
 	}
 	if tasks, _ := scheduleState(c); len(tasks) != 0 {

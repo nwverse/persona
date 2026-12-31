@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardpreview"
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/sourceguard"
@@ -435,7 +436,7 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			return
 		}
 		if p.Kind == connectorwire.PromptOAuth2 {
-			if callbackURL == "" || len(p.State) < 43 || !extwire.ValidLoopbackToken(p.State) || (!strings.HasPrefix(strings.ToLower(p.URL), "https://") || !extwire.IsSafeAuthWebURL(p.URL)) {
+			if callbackURL == "" || len(p.State) < 43 || !extwire.ValidLoopbackToken(string(p.State)) || (!strings.HasPrefix(strings.ToLower(p.URL), "https://") || !extwire.IsSafeAuthWebURL(p.URL)) {
 				writeErr(w, http.StatusBadGateway, errors.New("invalid OAuth authorization prompt"))
 				return
 			}
@@ -460,7 +461,7 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			return
 		}
 		if p.Kind == connectorwire.PromptOAuth2 {
-			if err := h.connectorOAuth.register(&connectorOAuthSession{lang: i18n.From(r.Context()), id: id, actor: actor(r), state: p.State, callback: callbackURL, step: p.Step, expires: p.ExpiresAt, prompt: p, login: l}); err != nil {
+			if err := h.connectorOAuth.register(&connectorOAuthSession{lang: i18n.From(r.Context()), id: id, actor: actor(r), state: string(p.State), callback: callbackURL, step: p.Step, expires: p.ExpiresAt, prompt: p, login: l}); err != nil {
 				writeErr(w, http.StatusTooManyRequests, err)
 				return
 			}
@@ -1057,15 +1058,7 @@ func describeMail(ctx context.Context, client Mail, name string, args json.RawMe
 		call.summary = summary
 		return act, summary, nil
 	}
-	if pv, ok := client.(interface {
-		SendPreview(json.RawMessage) (string, *proto.ApprovalMessagePreview, error)
-	}); ok {
-		summary, preview, err := pv.SendPreview(args)
-		act.Preview = preview
-		return act, summary, err
-	}
-	summary, err := client.SendSummary(args)
-	return act, summary, err
+	return outwardpreview.DescribeApproval(ctx, client, act, "mail", name, args)
 }
 
 func mailMoveNeedsApproval(ctx context.Context) error {
