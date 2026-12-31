@@ -241,4 +241,45 @@ describe("a list that starts anew", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(["bot_a:endpoint", "m1/home"].map(shut)).toEqual([true, true]);
   });
+
+  it("has it read for an open chat that nobody knows the bot of yet, as after a reload, and closes that chat once its own row says it", async () => {
+    const l = await list((id) => json({ session: row({ blocked: true }, id) }));
+    await l.load();
+    const { applyCompleteSessions } = await import("./store");
+    applyCompleteSessions([{ machine_id: "m1", session_id: "plain", title: "No bot's", cwd: "/w" } as Session]);
+    l.listen("plain");
+    l.name("bot_a:endpoint");
+    await l.load();
+    expect(l.asked).toEqual([]); // the open chat is no bot's, as its row says
+    l.listen("home");
+    l.name("bot_a:endpoint");
+    await l.load();
+    expect(l.asked).toEqual(["bot_a:endpoint"]);
+    expect(shut("m1/home")).toBe(false); // whose chat it is, nobody has said
+    mod.botNews({ chats: [chat("home"), chat("home", {}, "m2")] });
+    expect(["m1/home", "m2/home", "m1/plain"].map(shut)).toEqual([true, false, false]);
+  });
+
+  it("forgets what was named once the whole list was read, not when that failed", async () => {
+    const l = await list((id) => json({ session: row({}, id) })), { refreshAgentSessions } = await import("./agents");
+    mod.botNews({ chats: [chat("home")] });
+    l.listen("home");
+    const paged = globalThis.fetch;
+    let status = 502;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => (/\/agents\/sessions$/.test(new URL(url, "http://hub").pathname) && !url.includes("limit=") ? json({ sessions: [], error: "away" }, status) : paged(url, init))));
+    l.name("bot_a:endpoint");
+    await refreshAgentSessions(false);
+    status = 200;
+    l.name("bot_b:endpoint", "bot_c:endpoint");
+    await refreshAgentSessions(false); // an older hub: every row at once
+    vi.stubGlobal("fetch", paged);
+    await l.load(); // the same hub, with pages now
+    expect(l.asked).toEqual([]);
+    l.name("bot_a:endpoint");
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: "away" }, 502)));
+    await refreshAgentSessions(false);
+    vi.stubGlobal("fetch", paged);
+    await l.load();
+    expect(l.asked).toEqual(["bot_a:endpoint"]); // that read told nothing
+  });
 });

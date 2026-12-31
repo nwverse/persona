@@ -10,13 +10,18 @@ import { changedListeners, personalSessions, type AgentSession } from "./agents"
 import { api, enc, onCredentialChange } from "./api";
 import { again, botNews, bots, hearBotNews, restoreShut, shut, shutChanged, shutKey, type BotNews } from "./bot-shut";
 import { removeStoredValue, storeValue } from "./compatibility";
-import { changeInteraction, interactionByID, listenedChats } from "./store";
+import { changeInteraction, getSession, getState, interactionByID, listenedChats, refresh } from "./store";
 import type { Interaction } from "./types";
 
 /** Shut chats a list had again, without the mark, while their bot's row still had it: they open with the bot. */
 const back = new Set<string>();
 /** The bot each listed chat is of: its row is gone by the time the bot's own row says it is blocked. */
 const botOf = new Map<string, string>();
+/** The bot a chat is of, "" for one of no bot; undefined while this page has no row of it, as right after a reload. */
+function whose(chat: string): string | undefined {
+  const at = chat.indexOf("/"), row = getSession(chat.slice(0, at), chat.slice(at + 1));
+  return botOf.get(chat) ?? (row && (row.bot ? keyOf(row.machine_id, row.bot.id) : ""));
+}
 /** The bot each row is of, by the row's id. One registered by hand says so only while its bot is blocked. */
 const rowOf = new Map<string, string>();
 // a row says something once, when it comes: the lists keep one that did not change and hand it out again
@@ -41,6 +46,31 @@ function mark(what: string, bot?: string): boolean {
   if (shut.has(what) && (shut.get(what) || !bot)) return waited; // which bot it is can come later
   shut.set(what, bot);
   return true;
+}
+
+const chatOfCard = (ix: Interaction) => keyOf(ix.machine_id, ix.session_id);
+const botOfCard = (ix: Interaction) => (ix.bot?.id ? keyOf(ix.machine_id, ix.bot.id) : botOf.get(chatOfCard(ix)) ?? "");
+/** The waiting cards that something else than the hub's own copy of them closed: their bot's row, or a refusal of their chat. */
+const closedCards = new Set<string>();
+/** Those cards say no more what they ask (lib/bot-shut.ts toldCard), as the hub's next copy of each does. */
+function closeCards(of: (ix: Interaction) => boolean) {
+  for (const ix of getState().interactions) {
+    if (ix.bot?.blocked || !of(ix)) continue;
+    closedCards.add(ix.id);
+    changeInteraction(ix.id, { ...ix, bot: { id: "", ...ix.bot, blocked: true } });
+  }
+}
+/** What such a card asks is gone from this page. Once its bot and its chat are open again and the hub has not told the card anew,
+ *  the waiting cards are read. */
+function reopenCards() {
+  let read = false;
+  for (const id of closedCards) {
+    const ix = interactionByID(id), still = ix?.bot?.blocked;
+    if (still && (shut.has(chatOfCard(ix)) || bots.has(botOfCard(ix)))) continue;
+    closedCards.delete(id);
+    read ||= Boolean(still);
+  }
+  if (read) void refresh();
 }
 
 /** The bot is open again: its rows, and the chats that a list had before that. Its other chats wait for a row of their own. */
@@ -73,7 +103,9 @@ function noteRows(rows: Extract<BotNews, { rows: unknown }>["rows"]) {
     if (key) rowOf.set(id, key);
     changed = mark(id, bot.blocked ? key : undefined) || changed;
     if (bot.blocked) {
-      if (!key || was) continue;
+      if (!key) continue;
+      closeCards((ix) => botOfCard(ix) === key);
+      if (was) continue;
       bots.add(key);
       changed = true;
       for (const chat of [...again]) if (shut.get(chat) === key) again.delete(chat);
@@ -81,7 +113,10 @@ function noteRows(rows: Extract<BotNews, { rows: unknown }>["rows"]) {
       continue;
     }
     changed = reopen(key) || changed;
-    if (bot.sessionId) changed = mark(keyOf(bot.machineId, bot.sessionId)) || changed;
+    if (bot.sessionId) {
+      if (key) botOf.set(keyOf(bot.machineId, bot.sessionId), key);
+      changed = mark(keyOf(bot.machineId, bot.sessionId)) || changed;
+    }
   }
   return changed;
 }
@@ -109,11 +144,16 @@ function noteRefused(path: string) {
   if (!kind) return false;
   const id = decodeURIComponent(first);
   if (kind === "agents/sessions") return mark(id, "");
-  if (kind === "sessions") return closeChat(id, decodeURIComponent(second));
+  if (kind === "sessions") {
+    const chat = keyOf(id, decodeURIComponent(second));
+    closeCards((ix) => chatOfCard(ix) === chat);
+    return closeChat(id, decodeURIComponent(second));
+  }
   // a refused answer turns its card into one to read, as the hub's own next copy of it does: that copy opens it again
   const ix = interactionByID(id);
   if (!ix) return false;
   const card: Interaction = { ...ix, terminal_only: true, answer_in: "orca", bot: { id: "", ...ix.bot, blocked: true } };
+  closedCards.add(id);
   changeInteraction(id, card);
   return noteCards([card]);
 }
@@ -132,9 +172,9 @@ function told() {
   for (const [id, answers] of named) if (answers > 1) named.set(id, answers - 1); else named.delete(id);
 }
 async function readRows(page: readonly { id: string }[]) {
-  const listed = new Set(page.map((row) => row.id)), open = new Set(listenedChats().flatMap((chat) => botOf.get(chat) ?? [])), mine = seen;
-  // a named row matters when its bot has a chat open here, or when nobody knows yet which bot it is of
-  const ids = new Set([...named.keys()].filter((id) => open.has(rowOf.get(id) ?? "") || (open.size > 0 && !rowOf.has(id))));
+  const listed = new Set(page.map((row) => row.id)), open = new Set(listenedChats().map(whose)), mine = seen;
+  // a named row matters when its bot has a chat open here, or can have one: nobody knows yet which bot the row, or the chat, is of
+  const ids = new Set([...named.keys()].filter((id) => open.has(undefined) || (rowOf.has(id) ? open.has(rowOf.get(id)) : [...open].some(Boolean))));
   for (const what of shut.keys()) if (isRow(what)) ids.add(what);
   told();
   for (const id of ids) {
@@ -169,6 +209,7 @@ function start() {
   named.clear();
   rowOf.clear();
   back.clear();
+  closedCards.clear();
   botOf.clear();
   seen = new WeakSet();
 }
@@ -179,7 +220,8 @@ export const resetBotBlockedForTests = () => { start(); restoreShut(); };
 restoreShut();
 hearBotNews((news) => {
   if ("rows" in news ? noteRows(news.rows) : "chats" in news ? noteChats(news.chats) : "cards" in news ? noteCards(news.cards) : noteRefused(news.refused)) save();
-  if ("change" in news) told();
+  if ("change" in news && news.change) told();
+  reopenCards();
 });
 // the list can have been read before this file was here
 if (personalSessions.getSnapshot().loaded) void readRows(personalSessions.getSnapshot().rows);

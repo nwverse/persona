@@ -45,6 +45,14 @@ export function restoreShut() {
 }
 restoreShut();
 
+const KEPT_OF_CARD = "id created_at expires_at no_expiry seen_at seen_ttl_seconds machine_id session_id manager private mirror_of push_level delegating agent agent_label folded_under folded_under_machine_id folded_as folded_side".split(" ") as (keyof Interaction)[];
+/** A card as this page keeps it. Of one whose bot is kept to Orca: that something waits, whose it is and where it counts, never what
+ *  it asks, whatever the hub sent. */
+export const toldCard = (ix: Interaction): Interaction =>
+  ix.bot?.blocked
+    ? { ...(Object.fromEntries(KEPT_OF_CARD.map((k) => [k, ix[k]])) as unknown as Interaction), kind: "question", terminal_only: true, answer_in: "orca", bot: { id: ix.bot.id, name: ix.bot.name, home: ix.bot.home, blocked: true } }
+    : ix;
+
 const listeners = new Set<() => void>();
 export const shutChanged = () => listeners.forEach((l) => l());
 const subscribe = (l: () => void) => {

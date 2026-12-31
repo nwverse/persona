@@ -79,6 +79,8 @@ const composer = async (page: Page) => {
   return box;
 };
 const shot = async (page: Page, name: string) => { if (process.env.PERSONA_BOT_SHOTS) { await page.waitForTimeout(350); await page.screenshot({ path: `${process.env.PERSONA_BOT_SHOTS}/blocked-${name}.png` }); } };
+/** What of the waiting question the page has anywhere, attributes included: its words, its choices, its chat's name. */
+const told = async (page: Page) => { const html = await page.content(); return [ASK, "Roll back", "Fix first", "Next step", "Login page"].filter((word) => html.includes(word)); };
 const refusals = (page: Page, ...more: number[]) => page.on("response", (r) => { if ([403, ...more].includes(r.status())) test.info().annotations.push({ type: `expected-http-${r.status()}`, description: r.url() }); });
 
 for (const [size, viewport, theme] of SIZES) {
@@ -154,9 +156,9 @@ for (const [size, viewport, theme] of SIZES) {
     h.block();
     await openApp({ ...h.options, viewport, theme, path: "/inbox" });
     const phone = size === "phone", drawer = () => page.getByRole("button", { name: /^Sidebar/ }).first().click();
-    // the card is there to read
-    const card = main(page).locator("a, button").filter({ hasText: ASK }).first();
-    await expect(card).toBeVisible();
+    // the card is there, and says where to handle it: nothing of what it asks, though this server sends that
+    await expect(main(page).locator("a, button").filter({ hasText: TITLE }).first()).toBeVisible();
+    expect(await told(page)).toEqual([]);
     if (phone) await drawer();
     const rows = page.locator("[data-sidebar-column] a:has([data-bot-avatar])").filter({ hasText: "Helper" });
     await expect(rows).toHaveCount(2);
@@ -304,16 +306,85 @@ for (const [size, viewport, theme] of SIZES) for (const word of ["the bot's row"
   });
 }
 
+// The owner's decision: while the folder is blocked a question that waits says that it waits and where it is handled, and nothing else.
+for (const how of ["its card, with all it asks (an older server)", "its card, without that", "the bot's row alone", "a refusal of its chat alone"] as const) {
+  test(`a question that waits says no more what it asks, told by ${how}`, async ({ openApp, page }) => {
+    refusals(page);
+    const h = hub(), posts: string[] = [], full = h.card, row = how === "the bot's row alone", refusal = how === "a refusal of its chat alone";
+    let held: Promise<void> | undefined;
+    await page.route("**/api/v1/interactions", async (route) => { const late = held; if (!late) return route.fallback(); await late; await route.fulfill({ json: { interactions: [full] } }).catch(() => {}); });
+    await openApp({ ...h.options, viewport: SIZES[0][1], path: "/requests/i1" });
+    page.on("request", (r) => { if (r.method() !== "GET" && /\/(messages|chats|resolve)/.test(r.url())) posts.push(r.url()); });
+    const card = page.locator("[data-pending-card]"), inbox = main(page).locator("a").filter({ hasText: "Studio" }), count = page.locator("[data-sidebar-column] a:has([data-bot-avatar])").first();
+    await expect(card).toContainText(ASK);
+    await card.locator("textarea, input[type=text]").first().fill("Ask Mia first");
+    // a list of the waiting questions that left before the block, and comes after it
+    let release = () => {};
+    held = new Promise((done) => { release = done; });
+    h.state.send!({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: [], stream: "second" });
+    await page.waitForTimeout(300);
+    h.block();
+    if (row) h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] });
+    else if (refusal) h.state.send!({ type: "error", machine_id: "studio", session_id: "side", backlog: true, incomplete: true, code: "bot_blocked", retryable: false, delivered: "none", error: REFUSED.error });
+    else h.state.send!({ type: "interaction", interaction: how.includes("older") ? h.state.cards[0] : { ...h.state.cards[0], questions: undefined, session_title: undefined } });
+    await expect(card).toContainText(TITLE);
+    release();
+    held = undefined;
+    await page.waitForTimeout(500);
+    await expect(card).toContainText(TITLE);
+    await count.hover();
+    await expect(page.locator("[data-sidebar-row-hover-card]")).toContainText(TITLE);
+    expect(await told(page)).toEqual([]);
+    expect(await page.content()).not.toContain("Ask Mia first");
+    await expect(card.getByRole("button", { name: /Roll back|Submit|Send/ })).toHaveCount(0);
+    await expect(main(page)).not.toContainText("Answered");
+    await page.evaluate(() => { history.pushState(null, "", "/inbox"); dispatchEvent(new PopStateEvent("popstate")); });
+    await expect(inbox).toHaveCount(1); // in its place, once
+    await expect(inbox).toContainText(TITLE);
+    await expect(inbox).not.toContainText(/Untitled|New chat/); // its name is left out, not missing
+    expect(await told(page)).toEqual([]);
+    if (!refusal) await expect(count).toContainText("1");
+    // it is over: the hub tells the card again, or this page asks for it where nobody told it of the card
+    h.lift();
+    h.back();
+    h.state.cards = [full];
+    h.state.rows = [{ ...h.state.rows[0], bot: { ...(h.state.rows[0].bot as Json), status: "needs_you", needsYou: 1, openItems: 1, waiting: [{ id: "q1", sessionId: "side", chatTitle: "Login page", ask: ASK }], ask: ASK } }, h.state.rows[1]];
+    h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] });
+    h.push();
+    if (!row && !refusal) h.state.send!({ type: "interaction", interaction: full });
+    await expect(inbox).toContainText(ASK);
+    await page.evaluate(() => { history.pushState(null, "", "/requests/i1"); dispatchEvent(new PopStateEvent("popstate")); });
+    await expect(card).toContainText(ASK);
+    await expect(card.locator("textarea, input[type=text]").first()).toHaveValue("Ask Mia first");
+    expect(posts).toEqual([]);
+  });
+}
+
+test("a question without its words is not taken for one of a blocked bot, and its twin keeps its own", async ({ openApp, page }) => {
+  const h = hub(), twin = { ...h.card, id: "i2", machine_id: "attic", session_id: "home", session_title: "Backups", questions: [{ question: "Keep the old backup?", header: "", multi_select: false, options: [{ label: "Keep it", description: "" }] }] };
+  h.state.cards = [{ ...h.card, questions: undefined, session_title: undefined }, twin];
+  await openApp({ ...h.options, viewport: SIZES[0][1], path: "/inbox" });
+  const rows = main(page).locator("a").filter({ hasText: /Studio|Attic PC/ });
+  await expect(rows).toHaveCount(2);
+  await expect(main(page)).not.toContainText(TITLE);
+  h.block();
+  h.tell();
+  await expect(rows.filter({ hasText: "Studio" })).toContainText(TITLE);
+  await expect(rows.filter({ hasText: "Attic PC" })).toContainText("Keep the old backup?");
+});
+
 test("the server or the computer starts again while it is blocked: the card is gone, not answered, and stays gone", async ({ openApp, page }) => {
   refusals(page);
   const h = hub();
   await openApp({ ...h.options, viewport: SIZES[0][1], path: "/inbox" });
-  const card = main(page).locator("a, button").filter({ hasText: ASK }), waits = page.locator("[data-bot-question]");
-  await expect(card.first()).toBeVisible();
+  const waits = page.locator("[data-bot-question]");
+  await expect(main(page).locator("a, button").filter({ hasText: ASK }).first()).toBeVisible();
   h.block();
   h.tell();
+  const card = main(page).locator("a, button").filter({ hasText: TITLE });
   await expect(waits).toContainText("Open it in Orca");
-  await expect(card.first()).toBeVisible(); // to read
+  await expect(card.first()).toBeVisible(); // it still waits
+  await expect(main(page)).not.toContainText(ASK);
   // it starts again: another stream, and a list of cards without it
   h.state.cards = [];
   h.state.send!({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: [], stream: "second" });
