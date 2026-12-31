@@ -762,7 +762,7 @@ func (s *Service) suggestionTaken(ctx context.Context, x *suggesting, done *ledg
 		}
 	}
 	if cards {
-		if card := handoffCardOf(it, g, in.Outcome); card != nil {
+		if card := assist.HandoffCardOf(it, g, in.Outcome); card != nil {
 			s.postHandoffCard(ctx, *x.from, id, *card)
 		}
 	}
