@@ -97,7 +97,10 @@ func TestCarriedScanRevalidated(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			st, _ := f.Stat()
+			st, err := f.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
 			sc.mu.Lock()
 			sc.checkCarried(f, st)
 			kept := sc.off == int64(len(src))
@@ -117,10 +120,11 @@ func TestCarriedScanRevalidated(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "s.jsonl")
 		writeFile(t, path, string(src))
 		n1, n2, carry := &Node{}, &Node{}, &transcriptindex.Carry[quickMeta, *bgScan]{}
-		st, _ := os.Stat(path)
-		n1.meta(path, st)
+		n1.meta(path, mustStat(t, path))
 		n1.handOverBgScans(carry)
-		_ = os.Remove(path)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 		n2.adoptBgScans(carry)
 		n2.pruneGoneMetas(nil)
 		if n2.transcriptMetaCache.Scans().Len() != 0 || n2.transcriptMetaCache.Metas().Len() != 0 {
@@ -129,12 +133,20 @@ func TestCarriedScanRevalidated(t *testing.T) {
 	})
 }
 
+func mustStat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
 // Carried quick metas are reused on reconnect when size+mtime match, and zeroed readAt forces a re-read on change.
 func TestCarriedQuickMetaReuseAndInvalidation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	now := time.Now().Truncate(time.Second)
+	path, now := filepath.Join(t.TempDir(), "s.jsonl"), time.Now().Truncate(time.Second)
 	writeFile(t, path, string(carryTranscript(now, 'a')))
-	st, _ := os.Stat(path)
+	st := mustStat(t, path)
 	n1, n2, carry := &Node{}, &Node{}, &transcriptindex.Carry[quickMeta, *bgScan]{}
 	if m1 := n1.metaQuick(path, st); m1.cwd != "/work/carry" || m1.readAt.IsZero() {
 		t.Fatalf("unexpected initial quickMeta: cwd=%q readAt=%v", m1.cwd, m1.readAt)
@@ -147,10 +159,9 @@ func TestCarriedQuickMetaReuseAndInvalidation(t *testing.T) {
 	if m2 := n2.metaQuick(path, st); m2.cwd != "/work/carry" || !m2.readAt.IsZero() {
 		t.Fatalf("unchanged file was re-read instead of reusing carried quickMeta: cwd=%q readAt=%v", m2.cwd, m2.readAt)
 	}
-	// Appending a new turn right after reconnect must re-read immediately despite metaMinInterval.
 	appended := fmt.Sprintf(`{"type":"assistant","uuid":"a9","timestamp":%q,"message":{"role":"assistant","content":[{"type":"text","text":"after reconnect"}]}}`+"\n", now.Add(time.Second).UTC().Format(time.RFC3339))
 	writeFile(t, path, string(carryTranscript(now, 'a'))+appended)
-	st2, _ := os.Stat(path)
+	st2 := mustStat(t, path)
 	if m3 := n2.metaQuick(path, st2); m3.lastText != "after reconnect" || m3.size != st2.Size() || m3.readAt.IsZero() {
 		t.Fatalf("changed file reused stale carried quickMeta: lastText=%q size=%d/%d readAt=%v", m3.lastText, m3.size, st2.Size(), m3.readAt)
 	}
@@ -163,13 +174,12 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
-	t.Setenv("PATH", os.Getenv("PATH")) // New puts ~/.local/bin and the like in front
+	t.Setenv("PATH", os.Getenv("PATH"))
 	defer func(v int64) { bgSyncLimit = v }(bgSyncLimit)
 	bgSyncLimit = 1 << 10
 	const id = "c0ffee00-0000-4000-8000-000000000001"
 	path := filepath.Join(home, ".claude", "projects", "-work-carry", id+".jsonl")
 	writeFile(t, path, string(carryTranscript(time.Now(), 'a')))
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var mu sync.Mutex
@@ -208,16 +218,18 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 		}
 		return hub, a
 	}
+	nodeOf := func(i int) *Node {
+		mu.Lock()
+		defer mu.Unlock()
+		return nodes[i]
+	}
 	listed := func(hub *rpc.Peer, i int, readMeta bool) bool {
 		t.Helper()
 		offlineCache.Lock()
 		offlineCache.at = time.Time{}
 		offlineCache.Unlock()
 		if i == 1 {
-			mu.Lock()
-			previous := nodes[0]
-			mu.Unlock()
-			previous.appendOffline(nil, nil)
+			nodeOf(0).appendOffline(nil, nil)
 		}
 		var reply struct {
 			Sessions []proto.Session `json:"sessions"`
@@ -228,27 +240,14 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 		if !slices.ContainsFunc(reply.Sessions, func(s proto.Session) bool { return s.SessionID == id }) {
 			t.Fatalf("%s is not listed", id)
 		}
-		mu.Lock()
-		n := nodes[i]
-		mu.Unlock()
-		n.mu.Lock()
+		n := nodeOf(i)
 		m := n.transcriptMetaCache.Metas().Value(path)
-		n.mu.Unlock()
 		if readMeta {
-			st, _ := os.Stat(path)
-			m = n.meta(path, st)
+			m = n.meta(path, mustStat(t, path))
 		}
 		return !m.bgWait && len(m.bg) == 1 && strings.Contains(m.bg[0].Command, "sleep 600")
 	}
-	scanOf := func(i int) *bgScan {
-		mu.Lock()
-		n := nodes[i]
-		mu.Unlock()
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return n.transcriptMetaCache.Scans().Value(path)
-	}
-
+	scanOf := func(i int) *bgScan { return nodeOf(i).transcriptMetaCache.Scans().Value(path) }
 	hub, conn := connect()
 	if listed(hub, 0, false) {
 		t.Fatal("first connection: the first list has the task before any read of the transcript")
@@ -256,14 +255,10 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 	waitFor(t, "the first connection's read of the transcript", func() bool { return listed(hub, 0, true) })
 	first := scanOf(0)
 	conn.Close()
-
 	hub, conn = connect()
 	defer conn.Close()
-	if !listed(hub, 1, true) {
-		t.Fatal("second connection: first use of the transcript's meta lacks the carried background task")
-	}
-	if sc := scanOf(1); sc != first {
-		t.Fatal("second connection: not the first connection's scan")
+	if !listed(hub, 1, true) || scanOf(1) != first {
+		t.Fatal("second connection: missing carried background task or scan")
 	}
 }
 

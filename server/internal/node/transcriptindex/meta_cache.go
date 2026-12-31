@@ -154,24 +154,22 @@ func (c *Carry[M, S]) Take() (map[string]M, map[string]S) {
 	return metas, scans
 }
 
-// Adopt installs carried metas and scans into cache without overwriting entries already present in cache.
-// prepareMeta and prepareScan run before merging (without holding the carry lock) when non-nil.
-func (c *Carry[M, S]) Adopt(cache *MetaCache[M, S], prepareMeta func(M) M, prepareScan func(S)) {
-	if c == nil || cache == nil {
+// Adopt drains carried metas and scans, runs prepareScan (if non-nil) without holding cache's locks, then calls
+// apply under which the caller may take its own lock before calling MergeMissing on cache's books.
+func (c *Carry[M, S]) Adopt(prepareScan func(S), apply func(metas map[string]M, scans map[string]S)) {
+	if c == nil || apply == nil {
 		return
 	}
 	metas, scans := c.Take()
+	if len(metas) == 0 && len(scans) == 0 {
+		return
+	}
 	if prepareScan != nil {
 		for _, sc := range scans {
 			prepareScan(sc)
 		}
 	}
-	if len(metas) > 0 {
-		cache.Metas().MergeMissing(metas, prepareMeta)
-	}
-	if len(scans) > 0 {
-		cache.Scans().MergeMissing(scans)
-	}
+	apply(metas, scans)
 }
 
 // GoneDirBook remembers the newest pruned transcript mtime for each working directory.

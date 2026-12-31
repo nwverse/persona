@@ -110,10 +110,10 @@ func TestMetaBookMergeAndDrainAndCarry(t *testing.T) {
 	dst.Metas().Put("a", metaVal{name: "from-new", readAt: now})
 	dst.Scans().Put("a", &second)
 	var prepared []*int
-	carry.Adopt(&dst,
-		func(m metaVal) metaVal { m.readAt = time.Time{}; return m },
-		func(s *int) { prepared = append(prepared, s) },
-	)
+	carry.Adopt(func(s *int) { prepared = append(prepared, s) }, func(metas map[string]metaVal, scans map[string]*int) {
+		dst.Metas().MergeMissing(metas, func(m metaVal) metaVal { m.readAt = time.Time{}; return m })
+		dst.Scans().MergeMissing(scans)
+	})
 	if len(prepared) != 2 {
 		t.Fatalf("prepared scans = %d, want 2", len(prepared))
 	}

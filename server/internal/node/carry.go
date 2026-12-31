@@ -109,20 +109,17 @@ func (n *Node) handOverFinishedTerminals(c *finishedCarry) {
 
 // adoptBgScans gives n the quick metas and scans the last connection's Node handed over. Called before Serve.
 func (n *Node) adoptBgScans(c *transcriptindex.Carry[quickMeta, *bgScan]) {
-	metas, scans := c.Take()
-	if len(metas) == 0 && len(scans) == 0 {
-		return
-	}
-	for _, sc := range scans { // each one's lock without n.mu: n.mu is never held while taking a bgScan's lock
+	c.Adopt(func(sc *bgScan) { // each scan's lock without n.mu: n.mu is never held while taking a bgScan's lock
 		sc.mu.Lock()
 		sc.seen.carried = true
 		sc.mu.Unlock()
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	// Zero readAt so a file modified across reconnect is re-read immediately instead of hitting metaMinInterval.
-	n.transcriptMetaCache.Metas().MergeMissing(metas, func(m quickMeta) quickMeta { m.readAt = time.Time{}; return m })
-	n.transcriptMetaCache.Scans().MergeMissing(scans) // the new Node's own entries win
+	}, func(metas map[string]quickMeta, scans map[string]*bgScan) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		// Zero readAt so a file modified across reconnect is re-read immediately instead of hitting metaMinInterval.
+		n.transcriptMetaCache.Metas().MergeMissing(metas, func(m quickMeta) quickMeta { m.readAt = time.Time{}; return m })
+		n.transcriptMetaCache.Scans().MergeMissing(scans) // the new Node's own entries win
+	})
 }
 
 // handOverBgScans leaves n's quick metas and scans for the next connection's Node once Serve has returned.
