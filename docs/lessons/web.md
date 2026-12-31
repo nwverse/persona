@@ -377,6 +377,10 @@ reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export
 with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
 idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
 
+Check both the reader and the renderer (#51138). Moving a card's open action out of its shell still leaves the
+target parser on the first screen if the transcript imports its reply tag parser from the same module. Import the
+tag parser directly and keep open actions with the controls so a click retains the browser's user activation.
+
 Such a split also moves the idle line when no idle code changes (#31983). The idle pages import first-screen code by
 its minified export names, and the build counts their gzip without fixing names, so a change in what `app-first` exports
 renames those imports and the locals that follow them. Six splits that left every idle chunk's modules as they were
@@ -408,6 +412,10 @@ make synchronous unit suites preload the new boundary; the browser check still o
 New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
 
 ## Narrow startup locale entries against the built cold chunks
+
+When the build asks for new startup keys, check which import brought in their reader first. In #51079 the chat
+shell needed the link picker's close handler. Publishing a copy of picker visibility into `link-more.ts` made the
+shell load document editing too. Moving three strings into startup still left the first screen over budget.
 
 A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
 chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix

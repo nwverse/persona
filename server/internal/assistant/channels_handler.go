@@ -4,12 +4,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func (s *Service) nativeAsks(ctx context.Context) larkhost.Asks {
+	v, err := s.messageChannel(ctx, channel.Feishu)
+	if err != nil {
+		s.logf("channels: looking up the bot for interaction cards: %v", err)
+	}
+	if v.Source == channel.SourcePlugin {
+		return larkhost.None{}
+	}
+	// Keep tracking cards when the list is unavailable. The hub checks ownership on every post and update.
+	return s.larkModule()
+}
 
 // handlerHost is the thin root adapter for channelpace's handler flows: each
 // method is a one-line delegation or the narrow book/hub boundary.
@@ -32,9 +47,7 @@ func (h handlerHost) Reannounce(ctx context.Context, ix proto.Interaction) {
 	h.s.InteractionAnnounced(ctx, InteractionAnnounced{Interaction: ix})
 }
 func (h handlerHost) AsksCatchUp(ctx context.Context, p map[string]proto.Interaction) {
-	if h.s.nativeBot(ctx) {
-		h.s.larkModule().AsksCatchUp(ctx, p)
-	}
+	h.s.nativeAsks(ctx).AsksCatchUp(ctx, p)
 }
 func (h handlerHost) AskFollow(ctx context.Context, m, se string) { h.s.askFollow(ctx, m, se) }
 func (h handlerHost) ForgetChannelList()                          { h.s.channels().ForgetList() }
@@ -50,10 +63,8 @@ func (h handlerHost) ResolutionHow(l i18n.Lang, ix proto.Interaction, r proto.Re
 	return resolutionText(l, ix, r)
 }
 func (h handlerHost) EndedChannel(ix proto.Interaction, how string, inChat, away bool) {
-	ctx := context.Background()
-	if h.s.nativeBot(ctx) {
-		h.s.larkModule().AskEnded(ix, how, inChat)
-	}
+	ctx, ix := context.Background(), h.s.outgoing(ix)
+	h.s.nativeAsks(ctx).AskEnded(ix, how, inChat)
 	if away {
 		h.s.channels().CardAway(ctx, ix)
 		return
@@ -155,12 +166,10 @@ func (s *Service) toolChannelReply(ctx context.Context, machine, session string,
 		func(c, replyTo string) { s.channels().Replied(c, s.canonical(machine), session, replyTo) })
 }
 func (s *Service) InteractionAnnounced(ctx context.Context, p InteractionAnnounced) {
-	if !s.channels().Announced(p.Interaction) {
+	if fleetinventory.InOrcaOnly(s.outgoing(p.Interaction)) || !s.channels().Announced(p.Interaction) {
 		return
 	}
-	if s.nativeBot(ctx) {
-		go s.larkModule().AskAnnounced(p.Interaction)
-	}
+	go func() { s.nativeAsks(context.WithoutCancel(ctx)).AskAnnounced(p.Interaction) }()
 	go channelpace.InteractionFanout(context.Background(), channelPorts{s}, p.Interaction)
 	go s.taskAsks(p.Interaction)
 	s.boardChanged()

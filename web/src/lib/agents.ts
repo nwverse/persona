@@ -278,8 +278,8 @@ export interface Outgoing {
 type ListState = { sessions: AgentSession[]; loaded: boolean; error: string; sources: AgentSourceStatus[] | null };
 let list: ListState = { sessions: [], loaded: false, error: "", sources: null };
 const listeners = new Set<() => void>();
-const emit = (p: Partial<ListState>) => {
-  if (p.sessions) botNews({ rows: p.sessions });
+const emit = (p: Partial<ListState>, whole?: true) => {
+  if (p.sessions) botNews({ rows: p.sessions, change: whole });
   list = { ...list, ...p };
   listeners.forEach((l) => l());
 };
@@ -298,7 +298,11 @@ let pageCounts = false;
 /** Set from hello: whether this hub reads a personal page's counts with it (`with_counts`, #6496), one request per
  *  refresh instead of two. A filtered personal list follows (PagedSessionList). */
 export function setPersonalPageCounts(on: boolean) { pageCounts = on; }
-export const personalSessions = new SessionList<AgentSession>("/agents/sessions", (s) => s.id, personalOrder, undefined, undefined, { pageCounts: () => pageCounts });
+export const personalSessions = new SessionList<AgentSession>("/agents/sessions", (s) => s.id, personalOrder, undefined, undefined, {
+  pageCounts: () => pageCounts,
+  // a changed row can be on no page that was loaded: a bot that is blocked says so there too (lib/bot-blocked.ts)
+  onDelta: (rows) => botNews({ rows, change: true }),
+});
 export function setAgentListMode(enabled: boolean) {
   bounded = enabled;
 }
@@ -341,6 +345,7 @@ export function refreshAgentSessions(withSources = true): Promise<void> {
     return queued;
   }
   const gen = listGen;
+  const whole = !bounded || undefined; // every row there is, so all that changed
   const read = bounded ? personalSessions.load().then(() => personalSessions.getSnapshot().rows) : fetchSessions();
   const status =
     withSources || Date.now() - sourcesReadAt >= SOURCES_FRESH_MS
@@ -354,7 +359,7 @@ export function refreshAgentSessions(withSources = true): Promise<void> {
       : Promise.resolve(null);
   const pull: Promise<void> = Promise.all([read, status])
     .then(([sessions, sources]) => {
-      if (gen === listGen) emit({ sessions, loaded: true, error: "", ...(sources ? { sources } : {}) });
+      if (gen === listGen) emit({ sessions, loaded: true, error: "", ...(sources ? { sources } : {}) }, whole);
     })
     .catch((e) => {
       if (gen === listGen) emit({ loaded: true, error: errorText(e) });

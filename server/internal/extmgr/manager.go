@@ -115,6 +115,7 @@ type Options struct {
 	KeepsChatTitle agents.KeepsChatTitle
 	// BlocksAgentSession is the block of a computer's Agent folder rules, for its Orca bots; nil blocks nothing (tests).
 	BlocksAgentSession agents.BlocksSession
+	BlocksAgentFolder  agents.BlocksFolder // the same of a folder alone: a bot that lives there is refused
 	// ManagerID is the manager's id ("" is the built-in one's, the assistant).
 	ManagerID string
 	// HubURL and HubClient are how the manager reaches the hub (its manager.json's hub, and the client that pins the
@@ -375,11 +376,9 @@ type Manager struct {
 	// The lease round's clock (nil: time.Now; tests move it).
 	extensionLeaseNow func() time.Time
 
-	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
-	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
-	purgeMu                sync.Mutex
-	purgeOnce              sync.Once
-	purgeWake              chan struct{}
+	purgeMu   sync.Mutex
+	purgeOnce sync.Once
+	purgeWake chan struct{}
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex

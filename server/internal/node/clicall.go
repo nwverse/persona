@@ -619,7 +619,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		switch req.Name {
 		case "kb_get", "kb_list", "kb_search", "kb_graph", "kb_relations", "kb_update":
 			if id, assistant := n.a2aCaller(ctx, c, req, ""); !assistant && n.workerReportAllowed(id) && n.reportTodo(id) != "" {
-				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max, 20 attempts per task). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
+				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
 			}
 		}
 		return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
@@ -639,8 +639,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		}
 	}
 	if !registered {
-		if st, ok := n.state.get(session); ok && st.Cwd != "" {
-			cwd = st.Cwd
+		if st, ok := n.state.Get(session); ok && st.Cwd() != "" {
+			cwd = st.Cwd()
 		} else if s, _, ok := n.runtimes.rowOf(session); ok && s.Cwd != "" {
 			cwd = s.Cwd
 		} else if n.runtimeAssistant(session) {

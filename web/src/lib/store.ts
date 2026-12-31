@@ -28,7 +28,7 @@ import { applySessionDelta, assistantSessionLookup, SESSIONS_DELTA_FEATURE, sess
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
 import { dueMarks, heldRows, liveMarks, markEnded, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
-import { botNews } from "./bot-shut";
+import { botNews, toldCard } from "./bot-shut";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
 import { RestartReadRetry } from "./restart-read-retry";
 import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isManagerOfflineError, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
@@ -1016,12 +1016,10 @@ function listedRows(): Map<string, Session> {
 /** The row that says whether a card's session is hidden (#8584). On a paging hub a chat detail kept from an opened chat
  *  is not refreshed by summary deltas: the list's row decides, else the card's exact lookup, and only then any row. */
 export function cardSessionRow(mid: string, sid: string): Session | undefined {
-  if (state.features.includes(SESSIONS_LIST_FEATURE)) {
-    const id = cardIdentity(mid, sid);
-    const row = listedRows().get(id) ?? cardRows.get(id)?.row;
-    if (row) return row;
-  }
-  return getSession(mid, sid);
+  const id = cardIdentity(mid, sid), row = (state.features.includes(SESSIONS_LIST_FEATURE) && (listedRows().get(id) ?? cardRows.get(id)?.row)) || getSession(mid, sid);
+  // The rule that keeps a bot to Orca has its chat leave every list, and the last row of it, read as the rule is set, say
+  // hidden by a directory (#51164). That is no rule that hides, so it is not this card's row: the hub counts the card on.
+  return row?.hidden_by_directory && !row.session_hidden && state.interactions.some((ix) => ix.bot?.blocked && cardIdentity(ix.machine_id, ix.session_id) === id) ? undefined : row;
 }
 
 /** List changes say which off-page rows changed: a changed row is that session's newest word, a removed one (hidden,
@@ -1399,6 +1397,9 @@ export function listenSession(mid: string, sid: string, l: SessionListener) {
     if (ls?.size === 0) sessionListeners.delete(k);
   };
 }
+
+/** The chats something on this page listens to, each as `<computer>/<session>`. */
+export const listenedChats = () => [...sessionListeners.keys()];
 
 /** Tests only: how many sessions have a listener set. */
 export function sessionListenerKeysForTests() {
@@ -2763,6 +2764,7 @@ export function interactionByID(id: string) {
 }
 
 export function changeInteraction(id: string, ix: Interaction | null) {
+  if (ix) ix = toldCard(ix);
   rememberLatest(ixChanges, id, { rev: ++ixRev, ix }, IX_CHANGES_KEPT);
   // the hub sends every pending card again now and then: one that says what the page has already changes nothing
   const old = ix && interactionByID(id);
@@ -2786,7 +2788,7 @@ export function markCardAnswerQueued(ix: Interaction) {
 export function mergeInteractions(snapshot: Interaction[], before: number): Interaction[] {
   const out = new Map(snapshot.filter((i) => !occurrenceCovered(endedHere, i) && !occurrenceCovered(resolvedSeen, i)).map((i) => {
     const current = interactionByID(i.id);
-    return [i.id, current && laterTime(current.created_at, i.created_at) ? current : i];
+    return [i.id, current && laterTime(current.created_at, i.created_at) ? current : toldCard(i)];
   }));
   for (const [id, c] of ixChanges) {
     if (c.rev <= before) continue;

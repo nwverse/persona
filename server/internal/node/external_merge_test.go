@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -98,7 +100,7 @@ func TestExternalMergeModelLookupPreservesBindingAndPolicy(t *testing.T) {
 			t.Fatal("an unpinned execution fingerprint lost its external revision")
 		}
 	}
-	if _, ok := f.n.external.lookup(launcher); ok {
+	if _, ok := f.n.external.Lookup(launcher); ok {
 		t.Fatal("reading manager execution metadata unexpectedly loaded an adapter inventory")
 	}
 }
@@ -130,7 +132,7 @@ func TestExternalMergeRPCPreservesProfileBindingAndPolicy(t *testing.T) {
 		model.SupervisionInstructions != execution.SupervisionInstructions || !model.IsMain {
 		t.Fatal("RPC dispatch lost explicit CLI execution metadata")
 	}
-	st, _ := f.n.state.get(id)
+	st, _ := recordtest.Get(f.n.state, id)
 	if st.ConfigDir != profile || st.SupervisionInstructions != execution.SupervisionInstructions || st.Launcher != launcher {
 		t.Fatal("saved conversation metadata diverged from its native process")
 	}
@@ -196,7 +198,7 @@ func TestExternalMergeRPCRejectsUnsupportedRuntimeBeforeFallback(t *testing.T) {
 				f, launcher, execution, _ := externalAssistantFixture(t, false)
 				id := execution.External.SessionID
 				// Since #22244 session.send resumes only a conversation in a directory the node owns.
-				f.n.state.put(id, sessionState{Launcher: launcher, Cwd: ownAssistantDir(t, f.n), IsMain: true})
+				recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: ownAssistantDir(t, f.n), IsMain: true})
 				execution.Runtime = runtime
 				params := externalMergeParams(launcher, execution, "must not be delivered")
 				delete(params, "launcher") // infer the external launcher from the conversation before runtime normalization
@@ -228,7 +230,7 @@ func TestExternalMergeCompactRefreshesTrustedBindingAndKeepsProfile(t *testing.T
 			f, launcher, execution, _ := externalAssistantFixture(t, false)
 			externalMergeRecordNative(t, f)
 			id, profile, cwd := execution.External.SessionID, t.TempDir(), t.TempDir()
-			f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, Model: "old-model", ModelFingerprint: "old-fingerprint",
+			recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, Model: "old-model", ModelFingerprint: "old-fingerprint",
 				IsMain: true, ConfigDir: profile, SupervisionInstructions: "Previous policy."})
 			controlTranscript(t, f, id)
 			execution.SupervisionInstructions, execution.SupervisionResolved = "Current manager-authorized policy.", true
@@ -262,7 +264,7 @@ func TestExternalMergeCompactRefreshesTrustedBindingAndKeepsProfile(t *testing.T
 			if strings.TrimSpace(f.file("external-profile")) != profile || !strings.Contains(f.file("external-argv"), "--resume "+id) {
 				t.Fatal("cold compaction did not resume inside the saved profile")
 			}
-			if st, _ := f.n.state.get(id); st.ConfigDir != profile || st.SupervisionInstructions != execution.SupervisionInstructions {
+			if st, _ := recordtest.Get(f.n.state, id); st.ConfigDir != profile || st.SupervisionInstructions != execution.SupervisionInstructions {
 				t.Fatal("compaction did not preserve the profile and persist the current role")
 			}
 			f.fh.mu.Lock()
@@ -285,7 +287,7 @@ func TestExternalMergeBusyRoleChangeRefusesWithoutDelivery(t *testing.T) {
 			binding.Revision = "sha256:" + strings.Repeat("2", 64)
 			execution.External = &binding
 			update(binding.Revision)
-			f.n.external.launchers(t.Context(), true)
+			_, _ = f.n.external.Launchers(t.Context(), true)
 			p.HoldTurn()
 			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
 			f.n.contextCompacted(p.ID())
@@ -317,7 +319,7 @@ func TestExternalMergePolicyChangeUsesCurrentRevision(t *testing.T) {
 			binding.Revision = "sha256:" + strings.Repeat("2", 64)
 			execution.External, execution.SupervisionInstructions = &binding, policy
 			update(binding.Revision)
-			f.n.external.launchers(t.Context(), true)
+			_, _ = f.n.external.Launchers(t.Context(), true)
 			// Mark compaction completed so the revised policy takes effect on this frozen conversation.
 			f.n.contextCompacted(id)
 			if _, err := nodeCall(t, f.n, "session.send", externalMergeParams(launcher, execution, "continue under the current policy")); err != nil {
@@ -396,7 +398,7 @@ func TestExternalMergeRequiredRestartUsesCurrentRevision(t *testing.T) {
 			binding.Revision = "sha256:" + strings.Repeat("2", 64)
 			execution.External = &binding
 			update(binding.Revision)
-			f.n.external.launchers(t.Context(), true)
+			_, _ = f.n.external.Launchers(t.Context(), true)
 			params := externalMergeParams(launcher, execution, "continue with current connection settings")
 			switch reason {
 			case "compaction_refresh":
@@ -429,7 +431,7 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 	execution.SupervisionInstructions, execution.SupervisionResolved = "Keep the same authorized policy.", true
 	id, cwd := execution.External.SessionID, t.TempDir()
 	p := externalMergeStart(t, f, launcher, cwd, execution)
-	state, _ := f.n.state.get(id)
+	state, _ := recordtest.Get(f.n.state, id)
 	keeper := residentOf(f.n)
 	f.n.handOverAssistants()
 	f.n.external.Close()
@@ -442,11 +444,11 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 	next := codexTestNode(t)
 	next.home, next.dir, next.bin = f.n.home, f.n.dir, f.n.bin
 	keeper.joins(next)
-	next.state.put(id, state)
+	recordtest.Put(next.state, id, state)
 	g := &cliFixture{n: next, fh: withFakeHub(t, next), dir: f.dir}
 	externalMergeModelReply(g, launcher, execution)
 	var err error
-	next.external, err = loadExternalAdapterRegistry()
+	next.external, err = localext.LoadExternalAdapters()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -460,7 +462,7 @@ func TestExternalMergeCatalogRevisionKeepsActualProcess(t *testing.T) {
 		!current.SupervisionResolved || current.SupervisionInstructions != execution.SupervisionInstructions {
 		t.Fatal("resident reconnect did not retrieve current trusted authority and role policy")
 	}
-	if _, warm := next.external.lookup(launcher); warm {
+	if _, warm := next.external.Lookup(launcher); warm {
 		t.Fatal("resident fixture prewarmed the new connection's registry")
 	}
 	if _, err := nodeCall(t, next, "session.send", externalMergeParams(resolved, current, "after resident reconnect")); err != nil {
