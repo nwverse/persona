@@ -1,6 +1,7 @@
 package settle
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -78,11 +79,15 @@ func TestLegacyProjectAndReachReadSameBoolean(t *testing.T) {
 func TestHotMemberUsesTopLevelReviewAndOwnProtection(t *testing.T) {
 	group := entry.ClaimGroup{K: entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "proj-alpha"}}}}
 	claims := &entry.Claims{G: []entry.ClaimGroup{group}}
-	member := &entry.Entry{ID: "i-old", OriginVersion: "daily/20@rules/5"}
+	member := &entry.Entry{ID: "i-old", OriginVersion: "daily/20@rules/5", Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "proj-alpha"}}}
+	beforeScopes := append([]entry.Scope(nil), member.Scopes...)
 	ctx := ClaimsContext{ID: "j-carrier", KnownProjects: []string{"proj-alpha"}, ReviewLegacyProjectScope: true}
 	reading := readClaims(claims, ctx, false, member)
 	if got := reading.Groups[0].App.Place.Value; got == TriLimited {
 		t.Fatalf("old hot member remained limited: %+v", reading.Groups[0].App.Place)
+	}
+	if !reflect.DeepEqual(member.Scopes, beforeScopes) || member.OriginVersion != "daily/20@rules/5" {
+		t.Fatal("read mutated persisted entry scope provenance")
 	}
 	member.Pinned = true
 	reading = readClaims(claims, ctx, false, member)

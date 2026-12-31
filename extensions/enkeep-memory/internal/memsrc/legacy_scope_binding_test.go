@@ -61,6 +61,27 @@ func TestLedgerClaimsContextAdmission(t *testing.T) {
 	}
 }
 
+func TestUniversalProjectMarkersClearedOnStandingPageAndSelfCard(t *testing.T) {
+	for _, surface := range []string{"standing", "page", "selfcard"} {
+		t.Run(surface, func(t *testing.T) {
+			e := &entry.Entry{ID: "j-universal", Facet: entry.Judgement, MemoryClassV06: entry.ClassUniversalContract}
+			ent := Entry{ID: e.ID, Subjects: []string{ProjectScopeSubject("project-alpha")}}
+			if surface != "selfcard" {
+				ent = entryOf(nil, item{e: e, standing: surface == "standing"})
+				ent.Subjects = append(ent.Subjects, ProjectScopeSubject("project-alpha"))
+			}
+			wa := wirePoolAttached{where: &settle.WireWhere{Mode: settle.WireModeUnstated}, reviewLegacy: true}
+			ws := &wirePoolState{palette: []wirePoolAttached{wa}, baseTriples: []uint32{1}}
+			got, _ := applyWirePoolStateAt(ent, ws, 0, true)
+			for _, s := range got.Subjects {
+				if hasProjectScopePrefix(s) {
+					t.Fatalf("%s retained project marker: %v", surface, got.Subjects)
+				}
+			}
+		})
+	}
+}
+
 func TestWireProjectMarkersFollowFoldReview(t *testing.T) {
 	marker := ProjectScopeSubject("project-alpha")
 	for _, tc := range []struct {

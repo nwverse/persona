@@ -1627,6 +1627,18 @@ func claimsReadingCacheKey(src *ClaimsSource, id string, entries []*entry.Entry,
 	if trimmedID == "" {
 		effBaseID = strings.TrimSpace(base.ID)
 	}
+	reviewLegacy := base.ReviewLegacyProjectScope
+	if !reviewLegacy {
+		for _, e := range entries {
+			if e != nil && e.ID == id {
+				reviewLegacy = settle.ReviewLegacyUniversalEntry(e)
+				break
+			}
+		}
+	}
+	if !reviewLegacy && src != nil && src.HotLookup != nil {
+		reviewLegacy = settle.ReviewLegacyUniversalEntry(src.HotLookup(id))
+	}
 
 	var stackBuf [512]byte
 	b := stackBuf[:0]
@@ -1657,7 +1669,7 @@ func claimsReadingCacheKey(src *ClaimsSource, id string, entries []*entry.Entry,
 			b = appendCacheKeyStr(b, e.Verdicts[n-1].Mark)
 		}
 		b = appendCacheKeyInt(b, len(e.Scopes))
-		b = appendCacheKeyBool(b, base.ReviewLegacyProjectScope && settle.LegacyScopeReviewable(e, e.Seed))
+		b = appendCacheKeyBool(b, reviewLegacy && settle.LegacyScopeReviewable(e, e.Seed))
 		b = appendCacheKeyInt(b, len(e.Members))
 		if len(e.Members) > 0 {
 			b = appendCacheKeyUintptr(b, reflect.ValueOf(e.Members).Pointer())
