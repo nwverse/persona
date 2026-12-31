@@ -567,14 +567,47 @@ class PullRequestBaseTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), extra_commits[-1])
-            # Only the single origin/main fetch should have run; no fallback deepen of recent_merge.
-            self.assertEqual(res.stderr.count("From "), 1, res.stderr)
+            # origin/main equals extra_commits[-1] which is already local via depth=20, so ls-remote +
+            # update-ref pins refs/remotes/origin/main with zero git fetch round trips!
+            self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(d20_clone), "rev-parse", "origin/main"], text=True).strip(),
+                extra_commits[-1],
+            )
             self.assertEqual(
                 set(subprocess.check_output(
                     ["git", "-C", str(d20_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
                 ).split()),
                 {recent_merge, r0},
             )
+
+            # 4) Non-promisor repo with alternates avoids --filter=tree:0 on secondary fetches (preventing
+            # index-pack --promisor repack_local_links overhead / SIGABRT on shared-cache runners).
+            mirror = base_dir / "mirror.git"
+            subprocess.run(["git", "clone", "--bare", "-q", origin.as_uri(), str(mirror)], check=True)
+            alt_clone = base_dir / "alt_clone"
+            subprocess.run(["git", "init", "-q", str(alt_clone)], check=True)
+            (alt_clone / ".git/objects/info/alternates").write_text(str(mirror / "objects") + "\n")
+            subprocess.run(["git", "-C", str(alt_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(alt_clone), "fetch", "-q", "--no-tags", "--depth=20",
+                            "origin", f"+{recent_merge}:refs/remotes/pull/2/merge"], check=True)
+            subprocess.run(["git", "-C", str(alt_clone), "checkout", "-q", "refs/remotes/pull/2/merge"], check=True)
+            # Advance origin/main by one commit so a real fetch runs instead of the ls-remote fast path.
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "main"], check=True)
+            m_newer = commit_in(seed, "docs/m_newer.md", "newer\n", "main-newer")
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main"], check=True)
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--base", "origin/main"],
+                cwd=alt_clone, env=d20_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), m_newer)
+            promisor = subprocess.run(
+                ["git", "-C", str(alt_clone), "config", "--bool", "--get", "remote.origin.promisor"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(promisor.stdout.strip(), "true")
 
 
 class ManualWorkflowTests(unittest.TestCase):
