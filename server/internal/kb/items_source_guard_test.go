@@ -130,33 +130,56 @@ func TestIngestResolvesAliasForRequestWithoutCanonicalKey(t *testing.T) {
 	}
 }
 
-// TestAdmissionRereadsTargetAfterSourceChange simulates a read-then-source-change (TOCTOU): the caller holds a
-// stale lark snapshot, but the store now names a foreign channel. Admission must read the target again and refuse.
+// TestAdmissionRereadsTargetAfterSourceChange drives the real pushed-ingestion path. The checkpoint changes the
+// stored channel after the initial read (and after priming the alias cache), so admission must re-read every target
+// before merging and refuse without changing title, body, aliases or sources.
 func TestAdmissionRereadsTargetAfterSourceChange(t *testing.T) {
+	ctx := context.Background()
 	e := testEngine(t, nil)
 	old := &Item{
 		Kind: KindDoc, ID: "doc-toctou", Source: "lark", CanonicalKey: "feishu_doc:toctou",
+		Title: "Before", Content: "before body", Revision: 4,
 		Sources: []kbwire.SourceRef{{Channel: "lark", Account: "account-work", Entry: "gateway"}},
 	}
 	if err := e.Store.PutItem(old); err != nil {
 		t.Fatal(err)
 	}
-	stale, _ := e.Store.Item(KindDoc, old.ID)
-	changed := *stale
-	changed.Sources = []kbwire.SourceRef{{Channel: larksyncwire.ConnectorID, Account: "account-personal", Entry: "drive"}}
-	if err := e.Store.PutItem(&changed); err != nil {
-		t.Fatal(err)
+	e.Store.Items(KindDoc) // prime the metadata/alias cache before the source changes
+	if _, ok := e.Store.canonicalItemByName(KindDoc, "doc-toctou"); !ok {
+		t.Fatal("canonical name was not primed")
+	}
+	before, _ := e.Store.Item(KindDoc, old.ID)
+	beforeSnap := snapshotItem(before)
+	e.beforeItemAdmission = func() {
+		fresh, ok := e.Store.Item(KindDoc, old.ID)
+		if !ok {
+			return
+		}
+		changed := *fresh
+		changed.Sources = []kbwire.SourceRef{{Channel: larksyncwire.ConnectorID, Account: "account-personal", Entry: "drive"}}
+		if err := e.Store.PutItem(&changed); err != nil {
+			t.Errorf("change source at admission checkpoint: %v", err)
+		}
 	}
 	wireItem := canonicalIncoming("doc-other-toctou", "feishu_doc:toctou", "Late write", 5,
 		kbwire.SourceRef{Channel: "lark", Account: "account-work", Entry: "search"})
-	incoming := ItemFromWire(wireItem)
-	incoming.Source = "lark"
-	fresh, _, conflict := e.admitItemWrite(stale, &incoming, "lark")
-	if conflict == nil || conflict.Code != itemConflictSource || conflict.Reason != reasonCrossSource {
-		t.Fatalf("conflict = %+v, want cross-source refusal after reread", conflict)
+	res, err := e.IngestPushedItems(ctx, "lark", []kbwire.Item{wireItem})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if fresh == nil || len(fresh.Sources) != 1 || fresh.Sources[0].Channel != larksyncwire.ConnectorID {
-		t.Fatalf("admission did not return the fresh target: %+v", fresh)
+	assertConflict(t, res, 0, "feishu_doc:toctou", itemConflictSource, reasonCrossSource)
+	after, ok := e.Store.Item(KindDoc, old.ID)
+	if !ok {
+		t.Fatal("target disappeared")
+	}
+	if after.Title != beforeSnap.Title || after.Content != beforeSnap.Content || after.CanonicalKey != beforeSnap.CanonicalKey {
+		t.Fatalf("refused TOCTOU write changed the record: %+v", after)
+	}
+	if len(after.Sources) != 1 || after.Sources[0].Channel != larksyncwire.ConnectorID {
+		t.Fatalf("test source change was not preserved untouched: %+v", after.Sources)
+	}
+	if _, ok := e.Store.Item(KindDoc, wireItem.ID); ok {
+		t.Fatal("refused TOCTOU item created a new file")
 	}
 }
 

@@ -28,10 +28,8 @@ type ItemSource = kbwire.ItemSource
 // exactly the same fields.
 type ingestItemsResult = kbwire.ItemsWriteAck
 
-// IngestItems is the single ingestion core for every connector item. The items.list pull (CollectItems) fetches the
-// batch through the connector's ItemSource and the connector.items.put push hands the batch straight in; both call
-// this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
-// atomic writes have one implementation and cannot diverge between push and pull.
+// IngestItems is the pull-lane entry point (CollectItems). Push calls IngestPushedItems so the same ingestion
+// core additionally enforces connector-bound channel and account admission before every canonical merge.
 func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
 	return e.ingestItemsLocked(ctx, source, items, false)
 }
@@ -78,15 +76,25 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			aliasTarget = ok
 		}
 		completion := ""
+		if pushed && e.beforeItemAdmission != nil {
+			// Test-only checkpoint: lets a test change the stored owner after the initial read so the admission
+			// reread and full candidate scan are exercised through the real ingestion path.
+			e.beforeItemAdmission()
+		}
 		if pushed && ok {
 			var conflict *kbwire.ItemConflict
-			old, completion, conflict = e.admitItemWrite(old, &it, source)
+			old, completion, conflict = e.admitItemWrite(&aligned, old, &it, source, true)
 			if conflict != nil {
 				rejectItemWrite(&res, index, conflict)
 				continue
 			}
 			if old != nil && !directOK && it.CanonicalKey == "" {
 				aliasTarget = true
+			}
+		} else if pushed {
+			if conflict := admitNewItemWrite(&it, source); conflict != nil {
+				rejectItemWrite(&res, index, conflict)
+				continue
 			}
 		}
 		if it.CanonicalKey != "" || aliasTarget {
@@ -108,6 +116,14 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				}
 			}
 			if ok {
+				if pushed {
+					// Revalidate every named candidate immediately before the canonical merge and neighbor
+					// convergence; a conflict here still precedes every write.
+					if _, _, conflict := e.admitItemWrite(&aligned, old, &it, source, false); conflict != nil {
+						rejectItemWrite(&res, index, conflict)
+						continue
+					}
+				}
 				merged, err := e.mergeCanonical(old, &it, source, completion)
 				if err != nil {
 					return res, err
@@ -154,10 +170,26 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				res.Skipped++
 				continue
 			}
+			pushedSourceAdded := false
+			if pushed && ok {
+				// A direct no-kid update keeps the record's original owner. Its source refs are unioned explicitly
+				// before the legacy preservation logic, including when the incoming revision is stale.
+				it.Source = old.Source
+				mergedSources := mergeItemSources(old.Sources, it.Sources)
+				pushedSourceAdded = len(mergedSources) > len(old.Sources)
+				it.Sources = mergedSources
+				old.Sources = mergedSources
+			}
 			if completion == "" && itemIsHollow(old) && itemIsHollow(&it) {
 				// A canonical record may already list this stub's ID as an alias (the reverse arrival order).
 				// Merge into that survivor instead of updating the hollow file, then deleting it.
 				if canonical, found := aligned.findCanonical(e.Store, &it); found && canonical.ID != old.ID {
+					if pushed {
+						if _, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false); conflict != nil {
+							rejectItemWrite(&res, index, conflict)
+							continue
+						}
+					}
 					merged, removed, err := e.convergeHollowPair(it.Kind, canonical.ID, old.ID, &it)
 					if err != nil {
 						return res, err
@@ -175,7 +207,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			}
 			// A source that sends no revisions (revision 0) still delivers full snapshots: changed event end,
 			// link or calendar metadata must reach the stored item, not be skipped as unchanged.
-			if completion == "" && !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) &&
+			if completion == "" && !pushedSourceAdded && !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) &&
 				old.EndAt.Equal(it.EndAt) && old.URL == it.URL && old.Where == it.Where {
 				signals := kbwire.CanonicalSignals(it.Signals)
 				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) { // canonical: a reordering is no change
@@ -193,7 +225,23 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				}
 				continue
 			}
-			if it.Revision < old.Revision && completion == "" {
+			if it.Revision < old.Revision {
+				if pushed && ok {
+					// A stale no-kid write may only add provenance or complete the legacy account. Never let its
+					// title, body or lower revision overwrite the stored record.
+					mergedSources := mergeItemSources(old.Sources, it.Sources)
+					changed := completion != "" || pushedSourceAdded || !slices.Equal(mergedSources, old.Sources)
+					if changed {
+						old.Sources = mergedSources
+						if err := e.Store.PutItem(old); err != nil {
+							return res, err
+						}
+						res.Updated++
+					} else {
+						res.Skipped++
+					}
+					continue
+				}
 				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
 				// every item, so this never holds for it).
 				res.Skipped++
@@ -215,6 +263,12 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// The canonical item was stored first and already knows this alias: never create the hollow file
 			// beside it. An unsaved sighting may add only the canonical fields another source may contribute.
 			if canonical, found := aligned.findCanonical(e.Store, &it); found {
+				if pushed {
+					if _, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false); conflict != nil {
+						rejectItemWrite(&res, index, conflict)
+						continue
+					}
+				}
 				if !e.restrictedSightingChanges(canonical, &it) {
 					res.Skipped++
 					continue

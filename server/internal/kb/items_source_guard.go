@@ -54,27 +54,18 @@ func validSourceAccount(account string) bool {
 	return true
 }
 
-// normalizedSourceRefs fills omitted channels from the batch's first explicit channel, then from fallback. Older
-// records often omit Channel even though their other refs or their owning Source identify it.
+// normalizedSourceRefs fills omitted channels from the trusted fallback. It deliberately does not inherit another
+// ref's explicit channel: a legacy record with one empty and one explicit channel must remain visibly mixed.
 func normalizedSourceRefs(refs []kbwire.SourceRef, fallback string) []kbwire.SourceRef {
 	out := make([]kbwire.SourceRef, len(refs))
 	copy(out, refs)
-	explicit := ""
-	for _, ref := range out {
-		if channel := strings.TrimSpace(ref.Channel); channel != "" {
-			explicit = channel
-			break
-		}
-	}
-	if explicit == "" {
-		explicit = fallback
-	}
 	for i := range out {
 		if strings.TrimSpace(out[i].Channel) == "" {
-			out[i].Channel = explicit
+			out[i].Channel = fallback
 		}
 		out[i].Channel = strings.TrimSpace(out[i].Channel)
 		out[i].Account = strings.TrimSpace(out[i].Account)
+		out[i].Entry = strings.TrimSpace(out[i].Entry)
 	}
 	return out
 }
@@ -107,13 +98,29 @@ func sourceAccountSet(refs []kbwire.SourceRef) (map[string]bool, bool) {
 	return accounts, true
 }
 
+func isLiveKBRef(ref kbwire.SourceRef) bool {
+	entry := strings.ToLower(strings.TrimSpace(ref.Entry))
+	channel := strings.ToLower(strings.TrimSpace(ref.Channel))
+	return entry == larkLiveKBEntry || channel == larkLiveKBEntry
+}
+
 func hasLiveKBRef(refs []kbwire.SourceRef) bool {
 	for _, ref := range refs {
-		if ref.Entry == larkLiveKBEntry || ref.Channel == larkLiveKBEntry {
+		if isLiveKBRef(ref) {
 			return true
 		}
 	}
 	return false
+}
+
+func independentUpstreamRefs(refs []kbwire.SourceRef) []kbwire.SourceRef {
+	out := make([]kbwire.SourceRef, 0, len(refs))
+	for _, ref := range refs {
+		if !isLiveKBRef(ref) {
+			out = append(out, ref)
+		}
+	}
+	return out
 }
 
 func onlyAccount(accounts map[string]bool) (string, bool) {
@@ -124,6 +131,10 @@ func onlyAccount(accounts map[string]bool) (string, bool) {
 		return account, true
 	}
 	return "", false
+}
+
+func mergeItemSources(have, add []kbwire.SourceRef) []kbwire.SourceRef {
+	return larksyncwire.MergeSources(have, add)
 }
 
 func itemWriteConflict(it *Item, code, reason string) *kbwire.ItemConflict {
@@ -156,10 +167,33 @@ func (e *Engine) canonicalTargetByNames(it *Item) (*Item, bool) {
 	return nil, false
 }
 
+// admittedIncomingSources validates the connector-bound source identity. Empty channels inherit the trusted
+// connector source; an explicit channel naming another connector is never accepted from that call.
+func admittedIncomingSources(incoming *Item, source string) ([]kbwire.SourceRef, map[string]bool, bool, *kbwire.ItemConflict) {
+	fallback := fallbackSourceChannel(source)
+	refs := normalizedSourceRefs(incoming.Sources, fallback)
+	for _, ref := range refs {
+		if ref.Channel != fallback {
+			return nil, nil, false, itemWriteConflict(incoming, itemConflictSource, reasonCrossSource)
+		}
+	}
+	accounts, valid := sourceAccountSet(refs)
+	if !valid || len(accounts) > 1 {
+		return nil, nil, false, itemWriteConflict(incoming, itemConflictAccount, reasonAccountMismatch)
+	}
+	incoming.Sources = refs
+	return refs, accounts, valid, nil
+}
+
+func admitNewItemWrite(incoming *Item, source string) *kbwire.ItemConflict {
+	_, _, _, conflict := admittedIncomingSources(incoming, source)
+	return conflict
+}
+
 // admitItemWrite re-reads every target named by the incoming item inside the caller's ingestion critical section.
 // It returns the fresh primary target, the account that may legally complete a legacy shell, or a permanent
 // conflict. It never writes: the caller persists the normal merge and the account completion together.
-func (e *Engine) admitItemWrite(old *Item, incoming *Item, source string) (*Item, string, *kbwire.ItemConflict) {
+func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, source string, applyCompletion bool) (*Item, string, *kbwire.ItemConflict) {
 	if e == nil || e.Store == nil || incoming == nil {
 		return old, "", nil
 	}
@@ -176,6 +210,13 @@ func (e *Engine) admitItemWrite(old *Item, incoming *Item, source string) (*Item
 	}
 	if old != nil {
 		addID(old.ID)
+	}
+	if tokens != nil {
+		// The full per-kind name index is required when several hollow shards or canonical records share a token;
+		// canonicalItemByName intentionally refuses to choose one ambiguous target.
+		for _, candidate := range tokens.candidates(e.Store, incoming) {
+			addID(candidate.ID)
+		}
 	}
 	names := itemLookupNames(incoming)
 	if old != nil {
@@ -195,9 +236,11 @@ func (e *Engine) admitItemWrite(old *Item, incoming *Item, source string) (*Item
 	primary := ordered[0]
 
 	fallbackIn := fallbackSourceChannel(source)
-	inRefs := normalizedSourceRefs(incoming.Sources, fallbackIn)
+	inRefs, inAccounts, inAccountsValid, incomingConflict := admittedIncomingSources(incoming, source)
+	if incomingConflict != nil {
+		return primary, "", incomingConflict
+	}
 	inChannels := sourceChannelSet(inRefs, fallbackIn)
-	inAccounts, inAccountsValid := sourceAccountSet(inRefs)
 	active := larkLikeSource(source) || larkLikeSource(incoming.Source) || hasLiveKBRef(inRefs) || len(inAccounts) > 0
 	for _, candidate := range ordered {
 		fallbackOld := fallbackSourceChannel(e.itemSource(candidate))
@@ -239,16 +282,15 @@ func (e *Engine) admitItemWrite(old *Item, incoming *Item, source string) (*Item
 			return primary, "", itemWriteConflict(incoming, itemConflictAccount, reasonAccountMismatch)
 		}
 		oldAccount, oldHasAccount := onlyAccount(oldAccounts)
+		if oldHasAccount && !hasIncomingAccount {
+			// An account-bound record cannot be updated by a write that omits the binding.
+			return primary, "", itemWriteConflict(incoming, itemConflictAccount, reasonAccountMismatch)
+		}
 		if oldHasAccount && hasIncomingAccount && oldAccount != incomingAccount {
 			return primary, "", itemWriteConflict(incoming, itemConflictAccount, reasonAccountMismatch)
 		}
 		if !oldHasAccount && hasLiveKBRef(inRefs) {
-			independent := make([]kbwire.SourceRef, 0, len(inRefs))
-			for _, ref := range inRefs {
-				if ref.Entry != larkLiveKBEntry && ref.Channel != larkLiveKBEntry {
-					independent = append(independent, ref)
-				}
-			}
+			independent := independentUpstreamRefs(inRefs)
 			independentAccounts, independentValid := sourceAccountSet(independent)
 			independentAccount, oneIndependent := onlyAccount(independentAccounts)
 			if len(independent) == 0 || !independentValid || !oneIndependent ||
@@ -260,7 +302,7 @@ func (e *Engine) admitItemWrite(old *Item, incoming *Item, source string) (*Item
 			complete = incomingAccount
 		}
 	}
-	if complete != "" {
+	if complete != "" && applyCompletion {
 		e.completeLegacyAccount(primary, complete, fallbackSourceChannel(e.itemSource(primary)))
 	}
 	return primary, complete, nil
@@ -294,13 +336,10 @@ func (e *Engine) completeLegacyAccount(old *Item, account, channel string) {
 // Non-Lark connectors without source attribution keep the original accountless lookup.
 func (e *Engine) docTitleLookupAccount(it *Item, source string) (string, bool) {
 	fallback := fallbackSourceChannel(source)
-	if it.Source != "" {
-		fallback = fallbackSourceChannel(it.Source)
-	}
 	refs := normalizedSourceRefs(it.Sources, fallback)
 	active := larkLikeSource(source) || larkLikeSource(it.Source) || hasLiveKBRef(refs)
 	channels := sourceChannelSet(refs, fallback)
-	if len(channels) > 1 {
+	if len(channels) != 1 || !channels[fallback] {
 		return "", false
 	}
 	for channel := range channels {
@@ -319,12 +358,7 @@ func (e *Engine) docTitleLookupAccount(it *Item, source string) (string, bool) {
 	if len(refs) == 0 || !hasAccount {
 		return "", false
 	}
-	independent := make([]kbwire.SourceRef, 0, len(refs))
-	for _, ref := range refs {
-		if ref.Entry != larkLiveKBEntry && ref.Channel != larkLiveKBEntry {
-			independent = append(independent, ref)
-		}
-	}
+	independent := independentUpstreamRefs(refs)
 	independentAccounts, valid := sourceAccountSet(independent)
 	independentAccount, one := onlyAccount(independentAccounts)
 	if len(independent) == 0 || !valid || !one || independentAccount != account {

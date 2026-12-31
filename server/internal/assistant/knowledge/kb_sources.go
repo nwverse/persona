@@ -379,8 +379,11 @@ func (b BusItems) docTitle(ctx context.Context, url, account string) string {
 	var out struct {
 		Title string `json:"title"`
 	}
-	if b.s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsDocTitle,
-		map[string]any{"id": b.id, "url": url, "account": account}, &out) != nil {
+	params := map[string]any{"id": b.id, "url": url}
+	if account != "" {
+		params["account"] = account
+	}
+	if b.s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsDocTitle, params, &out) != nil {
 		return ""
 	}
 	return out.Title

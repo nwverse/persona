@@ -64,8 +64,8 @@ func (s *Component) PutPosts(ctx context.Context, p assistantwire.KBPosts) ([]st
 	return out, nil
 }
 
-// PutItems stores a connector's pushed document/meeting/event batch through the single kb.Engine.IngestItems core
-// the items.list pull uses (docs/assistant/knowledge.md "Pipeline"). The extmgr has already bound
+// PutItems stores a connector's pushed document/meeting/event batch through kb.Engine.IngestPushedItems, the
+// push-specific entry point of the shared ingestion core. The extmgr has already bound
 // p.Connector to the calling connector and run the enabled/feed/read-only gates; here the component checks it may
 // write and holds itemWrites for the whole ingestion, so it serializes against the pull lane's ingestion phase and
 // Forget's item deletion (lock order sourceWrites → postWrites → itemWrites in Forget).
