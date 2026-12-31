@@ -11,6 +11,9 @@ export interface APIErrorInfo {
   /** Likely to pass if tried again later (5xx, rate limits, timeouts); false when someone has to act (login, a bad
    *  request); undefined when the text does not say. */
   transient?: boolean;
+  /** True when a structured error body only mentions safety/refusal markers in diagnostic or echo fields without a
+   *  direct refusal conclusion (#51937): automatic retry stays off without attributing the failure to safeguards. */
+  unconfirmed?: boolean;
   requestId?: string;
   session?: string;
   /** What to fix, when the words say (not_logged_in / auth_failed / model_route / tool_search_unsupported): the hub's
@@ -397,16 +400,162 @@ const REFUSAL_MARKERS = ["safeguards flagged", "[frontier_llm]", "safety classif
   "flagged for possible cybersecurity risk", "flagged for possible biological risk", "limited access to this content for safety reasons",
   "safeguards sometimes flag", "prohibited content guidelines", '"stop_reason":"refusal"', '"stop_reason": "refusal"'];
 
-/** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
- *  samples (its testdata/texts.json). */
-export function safeguardsError(text?: string): boolean {
-  const s = (text ?? "").toLowerCase();
-  return REFUSAL_MARKERS.some((m) => s.includes(m)) || (s.includes("can't help with this") && s.includes("start a new session to continue"));
+const STOP_REASON_REFUSAL_RE = /"stop_reason"\s*:\s*"refusal"/;
+const DIRECT_ERROR_TEXT_KEYS = new Set(["message", "detail", "reason", "code", "type", "status"]);
+
+type SafeguardsEvidence = "none" | "confirmed" | "ambiguous";
+type JsonObject = Record<string, unknown>;
+
+function isPlainObject(v: unknown): v is JsonObject {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-function fixCode(s: string, status?: number, restricted?: boolean): string | undefined {
+function hasRefusalMarker(lower: string): boolean {
+  return (
+    REFUSAL_MARKERS.some((m) => lower.includes(m)) ||
+    STOP_REASON_REFUSAL_RE.test(lower) ||
+    (lower.includes("can't help with this") && lower.includes("start a new session to continue"))
+  );
+}
+
+/** Extracts balanced top-level JSON objects/arrays in `text`, returning parsed blocks alongside the text outside them. */
+function extractEmbeddedJson(text: string): { outside: string; values: Array<JsonObject | unknown[]> } | null {
+  const values: Array<JsonObject | unknown[]> = [];
+  const outsideParts: string[] = [];
+  let cursor = 0;
+  let attempts = 0;
+  for (let start = 0; start < text.length && attempts < 8; start++) {
+    const open = text[start];
+    if (open !== "{" && open !== "[") continue;
+    const close = open === "{" ? "}" : "]";
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === open) {
+        depth++;
+      } else if (ch === close) {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end === -1) continue;
+    attempts++;
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+      if (isPlainObject(parsed) || Array.isArray(parsed)) {
+        outsideParts.push(text.slice(cursor, start));
+        values.push(parsed);
+        cursor = end + 1;
+        start = end;
+      }
+    } catch {
+      // Not valid JSON (e.g. bracketed tags like "[frontier_llm]"); keep scanning.
+    }
+  }
+  if (values.length === 0) return null;
+  outsideParts.push(text.slice(cursor));
+  return { outside: outsideParts.join("\n"), values };
+}
+
+function stringHasDirectSafeguards(val: string, depth: number, directTexts: string[]): boolean {
+  const lower = val.toLowerCase();
+  if (!hasRefusalMarker(lower)) {
+    directTexts.push(lower);
+    return false;
+  }
+  if (depth <= 3 && (val.includes("{") || val.includes("["))) {
+    return classifySafeguardsEvidence(val, depth + 1) === "confirmed";
+  }
+  return true;
+}
+
+function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: string[]): boolean {
+  if (depth > 3) return false;
+  let hasErrorEnvelope = false;
+  for (const [rawKey, val] of Object.entries(obj)) {
+    const key = rawKey.toLowerCase();
+    if (key === "stop_reason" && typeof val === "string" && val.trim().toLowerCase() === "refusal") {
+      return true;
+    }
+    if (key === "stop_details" && isPlainObject(val)) {
+      for (const [dk, dv] of Object.entries(val)) {
+        if (dk.toLowerCase() === "type" && typeof dv === "string" && dv.trim().toLowerCase() === "refusal") {
+          return true;
+        }
+      }
+    }
+    if (key === "error") {
+      if (typeof val === "string") {
+        hasErrorEnvelope = true;
+        if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+      } else if (isPlainObject(val)) {
+        hasErrorEnvelope = true;
+        if (objectHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+      }
+    }
+  }
+  // When a structured `error` envelope is present, sibling fields other than `stop_reason` / `stop_details`
+  // (such as `trace`, `input`, or `request`) are diagnostic/echo context rather than the direct failure message.
+  if (!hasErrorEnvelope) {
+    for (const [rawKey, val] of Object.entries(obj)) {
+      const key = rawKey.toLowerCase();
+      if (DIRECT_ERROR_TEXT_KEYS.has(key) && typeof val === "string") {
+        if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function classifySafeguardsEvidence(text?: string, depth = 0): SafeguardsEvidence {
+  const raw = text ?? "";
+  const lower = raw.toLowerCase();
+  if (!hasRefusalMarker(lower)) return "none";
+  if (depth > 3) return "confirmed";
+  const embedded = extractEmbeddedJson(raw);
+  if (!embedded) return "confirmed";
+  if (hasRefusalMarker(embedded.outside.toLowerCase())) return "confirmed";
+  const directTexts: string[] = [];
+  const confirmed = embedded.values.some((value) =>
+    Array.isArray(value)
+      ? value.some((item) => isPlainObject(item) && objectHasDirectSafeguards(item, depth, directTexts))
+      : objectHasDirectSafeguards(value, depth, directTexts),
+  );
+  if (confirmed || (directTexts.length > 0 && hasRefusalMarker(directTexts.join("\n")))) {
+    return "confirmed";
+  }
+  return "ambiguous";
+}
+
+/** A turn the model's safeguards declined, whichever service says so: the hub's safetyrefusal.Text, held to the same
+ *  samples (its testdata/texts.json). Quoted refusal markers that appear only in JSON diagnostic/echo fields (such as
+ *  `trace`, `input`, or `request`) are treated as ambiguous rather than a confirmed safeguards refusal (#51937). */
+export function safeguardsError(text?: string): boolean {
+  return classifySafeguardsEvidence(text) === "confirmed";
+}
+
+function fixCode(
+  s: string,
+  status?: number,
+  restricted?: boolean,
+  safeguards: SafeguardsEvidence = classifySafeguardsEvidence(s),
+): string | undefined {
   if (restricted ?? accountRestrictedError(s)) return ACCOUNT_RESTRICTED_CODE;
-  if (safeguardsError(s)) return "safeguards";
+  if (safeguards === "confirmed") return "safeguards";
   if ((status === 400 || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
   if (imageLimitError(s)) return IMAGE_LIMIT_CODE;
@@ -518,13 +667,15 @@ function parseAPIErrorWith(text: string | undefined, precomputedRestricted: bool
   else return null;
   const status = extractStatus(body);
   const lower = body.toLowerCase();
-  const [reason, transient] = explain(lower, status, restricted);
+  const safeguards = classifySafeguardsEvidence(body);
+  const [reason, transient] = explain(lower, status, restricted, safeguards);
   return {
     status,
     reason,
     transient,
+    ...(safeguards === "ambiguous" && !restricted ? { unconfirmed: true } : {}),
     ...responseIds(body),
-    code: fixCode(lower, status, restricted),
+    code: fixCode(lower, status, restricted, safeguards),
     raw: t,
   };
 }
@@ -545,15 +696,21 @@ export function parseRetryAPIError(text?: string): APIErrorInfo | null {
   const normalized = raw.startsWith("API Error:") ? raw : raw === "API Error" ? "API Error:" : `API Error: ${raw}`;
   const info = parseAPIErrorWith(normalized, restricted);
   if (!info) return null;
-  const dropped = info.status === undefined && info.code === undefined && DROPPED_RE.test(raw) && !/time(?:d )?out/i.test(raw);
+  const dropped = info.status === undefined && info.code === undefined && !info.unconfirmed && DROPPED_RE.test(raw) && !/time(?:d )?out/i.test(raw);
   return dropped ? { ...info, reason: t("lib-api-errors.connection_dropped"), transient: true, raw } : { ...info, raw };
 }
 
-function explain(s: string, status?: number, restricted?: boolean): [string, boolean | undefined] {
+function explain(
+  s: string,
+  status?: number,
+  restricted?: boolean,
+  safeguards: SafeguardsEvidence = classifySafeguardsEvidence(s),
+): [string, boolean | undefined] {
   if (unrecoverableError(s)) return [t("lib-api-errors.conversation_invalid"), false];
   if (restricted ?? accountRestrictedError(s)) return [t("lib-api-errors.account_restricted"), false];
   if (agyQuotaLimit(s)) return [t("lib-usage-limit.short"), false];
-  if (fixCode(s, status, restricted) === "safeguards") return [t("lib-api-errors.safeguards"), false];
+  if (safeguards === "confirmed") return [t("lib-api-errors.safeguards"), false];
+  if (safeguards === "ambiguous") return [t("lib-api-errors.unconfirmed_failure"), false];
   if (inlineMediaBudgetError(s)) return [t("lib-api-errors.media_budget_exceeded"), false];
   if (imageLimitError(s)) return [t("lib-api-errors.images_too_large"), false];
   if (contextTooLongError(s)) return [t("lib-api-errors.context_too_long"), false];
