@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
-	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -909,14 +908,9 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	)
 
 	// Fold s-alpha-sub under s-alpha-parent, through the task Agent s-alpha-mid, as fleet_fold does on the hub.
-	e.s.fleet.foldMu.Lock()
-	if e.s.fleet.folds == nil {
-		e.s.fleet.folds = map[string]fleetinventory.Fold{}
-	}
-	e.s.fleet.folds["mac"] = fleetinventory.FoldSessions([]proto.Session{
+	e.s.foldInventory("mac", []proto.Session{
 		{SessionID: "s-alpha-parent"}, {SessionID: "s-alpha-mid", ParentSessionID: "s-alpha-parent"}, {SessionID: "s-alpha-sub", ParentSessionID: "s-alpha-mid"},
-	}, nil)
-	e.s.fleet.foldMu.Unlock()
+	})
 
 	putIX := func(id, sid, tool string, delegating, claimed bool, at time.Time, rt cardbooktest.Route) {
 		pendCard(e.s, cardbooktest.Card{Claimed: claimed, Route: rt, Ix: proto.Interaction{ID: id, MachineID: "mac", SessionID: sid, Kind: proto.IxPermission, ToolName: tool, Delegating: delegating, CreatedAt: at, ExpiresAt: now.Add(time.Hour)}})
@@ -1035,16 +1029,10 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 	e.s.todos.activeBySession[[2]string{"mac", "s-parent"}] = id
 	e.s.todos.mu.Unlock()
 
-	e.s.fleet.foldMu.Lock()
-	if e.s.fleet.folds == nil {
-		e.s.fleet.folds = map[string]fleetinventory.Fold{}
-	}
 	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent"}
 	child.SetParentMachineID("mac")
-	e.s.fleet.folds["worker-box"] = fleetinventory.FoldFleet(map[string][]proto.Session{
-		"mac": {{SessionID: "s-parent"}}, "worker-box": {child},
-	}, nil)["worker-box"]
-	e.s.fleet.foldMu.Unlock()
+	e.s.foldInventory("mac", []proto.Session{{SessionID: "s-parent"}})
+	e.s.foldInventory("worker-box", []proto.Session{child})
 
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-parent", State: proto.StateNeedsYou, PendingInteractions: 1})
 	e.s.directionTreeSync(ctx)
