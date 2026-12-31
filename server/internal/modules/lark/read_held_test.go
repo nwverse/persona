@@ -338,6 +338,11 @@ func TestReadDirectMultiCardBudgetUnavailableRetriesSubsequentChunk(t *testing.T
 		t.Fatalf("marked DONE before card 2 succeeded: %v", reacts)
 	}
 
+	firstAttemptCalls := len(keys)
+	if firstAttemptCalls != 2 || keys[0] != wantKey0 || keys[1] != wantKey1 {
+		t.Fatalf("first attempt keys = %q, want [%q %q]", keys, wantKey0, wantKey1)
+	}
+
 	s.finishChannelRun(r, &channel.Result{Answer: long})
 	if got, _ := s.channelRunByID(r.ID); got != nil {
 		t.Fatal("direct multi-card /read run did not finish after retry succeeded")
@@ -345,14 +350,9 @@ func TestReadDirectMultiCardBudgetUnavailableRetriesSubsequentChunk(t *testing.T
 	if notes := s.hub.(*fakeHub).appParams(AppFeishu, FeishuText); len(notes) != 0 {
 		t.Fatalf("unexpected missing-pieces note after recovery: %v", notes)
 	}
-	var seenKey1 int
-	for _, k := range keys {
-		if k == wantKey1 {
-			seenKey1++
-		}
-	}
-	if len(keys) < 4 || keys[0] != wantKey0 || keys[1] != wantKey1 || seenKey1 != 2 {
-		t.Fatalf("keys = %q, want card 1 (%q) and card 2 (%q) retried with same key", keys, wantKey0, wantKey1)
+	retryKeys := keys[firstAttemptCalls:]
+	if len(retryKeys) < 2 || retryKeys[0] != wantKey0 || retryKeys[1] != wantKey1 {
+		t.Fatalf("retry keys = %q (all=%q), want first two retry keys [%q %q]", retryKeys, keys, wantKey0, wantKey1)
 	}
 }
 
