@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,12 +43,13 @@ func (n *Node) forkableIn(s proto.Session, pass *listRound) bool {
 	}
 	var ok bool
 	var t string
+	copied, copies := n.cli(s.Agent).(transcriptForker)
 	if s.SourceKind == proto.SourceRuntime {
 		if s.Capabilities != nil && s.Capabilities.Fork {
 			ok = n.assistantOrigin(s.SessionID) != originInbox
 		} else {
 			t = n.runtimes.transcriptOf(s.SessionID)
-			ok = t != "" && (s.Agent == "" || s.Agent == "claude") && !n.runtimeAssistantIn(s.SessionID, pass) && n.claudeTranscript(t, false) != ""
+			ok = t != "" && copies && !n.runtimeAssistantIn(s.SessionID, pass) && copied.forkSource(t) != ""
 		}
 	} else {
 		switch s.SourceKind {
@@ -55,10 +57,10 @@ func (n *Node) forkableIn(s proto.Session, pass *listRound) bool {
 		default:
 			return false
 		}
-		if _, codex := n.codexSource(s.SessionID); codex || (s.Agent != "" && s.Agent != "claude") || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
+		if _, codex := n.codexSource(s.SessionID); codex || !copies || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
 			return false
 		}
-		ok = n.claudeTranscript(s.SessionID, false) != ""
+		ok = copied.forkSource(s.SessionID) != ""
 	}
 	if !ok {
 		return false
@@ -73,6 +75,11 @@ func (n *Node) forkableIn(s proto.Session, pass *listRound) bool {
 	}
 	return true
 }
+
+// transcriptForker is a CLI whose transcript the node copies into a branch: that of id, "" when it is not known.
+type transcriptForker interface{ forkSource(id string) string }
+
+func (c claudeCLI) forkSource(id string) string { return c.n.claudeTranscript(id, false) }
 
 // claudeTranscript is session id's own Claude transcript (<id>.jsonl), or "". look: find it when it is not known yet;
 // the session list does not (it has looked for every row already, and a glob per row on every rebuild is costly).
@@ -377,10 +384,10 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 	_, isEngine := engineRuntimes[h.id()]
 	roIDs := n.readonlySessionIDs(h, source.SessionID)
 	_, boundRuntime, _, dispatchReadonly, conflict, _ := n.readonlyCallBinding(h, source.SessionID)
-	if conflict || n.runtimes.isPendingReadonly(h, roIDs...) {
+	if conflict || n.runtimes.isPendingReadonly(roIDs...) {
 		return "", readonlyStartUnsupported()
 	}
-	sourceEnforce := boundRuntime != "" || (dispatchReadonly && !isEngine && (h.agent() == agyAgent || h.externalEnforcedReadonlyRuntime()))
+	sourceEnforce := boundRuntime != "" || (dispatchReadonly && !isEngine && h.enforcesReadonly())
 	startGen, startCapGen := h.currentProfileGen(), h.currentCapGen()
 	if sourceEnforce {
 		if err := n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, st, startGen, startCapGen); err != nil {
@@ -395,7 +402,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 		}
 	}
 	forkSandbox := false
-	if sourceEnforce && h.agent() == agyAgent {
+	if sourceEnforce && h.traits().readonlySandbox {
 		if err := n.limitTurnParams(ctx, h, source.SessionID, st.Launcher(), params, true, true); err != nil {
 			return "", err
 		}
@@ -409,7 +416,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 	} else if sourceEnforce && !isEngine {
 		params["enforce_readonly"] = true
 	}
-	if h.agent() == agyAgent && assistant && st.IsMain() && st.Guest() == nil {
+	if h.traits().writeProfile && assistant && st.IsMain() && st.Guest() == nil {
 		if err := n.applyRuntimeWriteProfile(ctx, h, source.SessionID, source.Cwd, st, params); err != nil {
 			return "", err
 		}
@@ -417,31 +424,26 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 	curRO := n.readonlySessionIDs(h, source.SessionID)
 	forkStrict := sourceEnforce && !isEngine
 	b := n.runtimes
-	roWindowID, forkPlainSeq := uint64(0), uint64(0)
-	roForkOK, roForkID, roForkRowID, finishROFork := false, "", "", func(bool, ...string) {}
-	var beforeOwned map[string]bool
+	var start runtimebind.Start
+	var startAllowed bool
+	roForkOK, roForkID, roForkRowID := false, "", ""
 	if forkStrict {
 		allowRO := func() bool {
 			curIDs := runtimeextras.AppendTrustedSessionIDs(curRO, n.trustedSandboxSessionIDs, source.SessionID)
 			requestedLauncher := cmp.Or(st.Launcher(), h.helloLauncher())
-			beforeOwned = runtimeextras.OwnerIDSet(b.owner)
-			ok := runtimeextras.ReadonlyStartWindowForIDs(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.isPendingReadonlyLocked, n.readonlyBindingForSessionIDs, n.readonlyLauncherForIDs, n.trustedSandboxSessionIDs, curIDs, nil, h.id(), forkSandbox, h.agent() == agyAgent, h.agySandboxSentLocked(), runtimeextras.OtherOwner(b.owner, h, source.SessionID), requestedLauncher, n.runtimeSupportsEnforcedReadonlyForLauncher(h, requestedLauncher))
-			return ok
+			return runtimeextras.ReadonlyStartWindowForIDs(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.roStarts.Pending, n.readonlyBindingForSessionIDs, n.readonlyLauncherForIDs, n.trustedSandboxSessionIDs, curIDs, nil, h.id(), forkSandbox, h.traits().readonlySandbox, h.agySandboxSentLocked(), runtimeextras.OtherOwner(b.owner, h, source.SessionID), requestedLauncher, n.runtimeSupportsEnforcedReadonlyForLauncher(h, requestedLauncher))
 		}
-		var roOK bool
-		roWindowID, finishROFork, roOK = b.beginReadonlyStart(h, allowRO)
-		if !roOK {
+		if start, startAllowed = b.beginReadonlyStart(h, allowRO); !startAllowed {
 			return "", readonlyStartUnsupported()
 		}
-		defer func() { finishROFork(roForkOK, roForkID, roForkRowID) }()
+		defer func() { b.finishReadonlyStart(start, roForkOK, roForkID, roForkRowID) }()
 	} else {
-		seq, plainOK := b.beginPlainStart(h, curRO, func() bool {
-			return runtimeextras.PlainStartAllowed(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.isPendingReadonlyLocked, n.readonlyBindingForSessionIDs, curRO, isEngine && dispatchReadonly, n.trustedSandboxSessionIDs, source.SessionID)
+		start, startAllowed = b.beginPlainStart(h, "", curRO, func() bool {
+			return runtimeextras.PlainStartAllowed(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.roStarts.Pending, n.readonlyBindingForSessionIDs, curRO, isEngine && dispatchReadonly, n.trustedSandboxSessionIDs, source.SessionID)
 		})
-		if !plainOK {
+		if !startAllowed {
 			return "", readonlyStartUnsupported()
 		}
-		forkPlainSeq = seq
 	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.fork", source.SessionID)
 	err := h.peer.Call(ctx, "session.fork", params, &out)
@@ -450,9 +452,9 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 		return "", err
 	}
 	if forkStrict {
-		roForkID, roForkRowID = runtimeextras.ForkCandidateIDs(source.SessionID, out.ID, out.Session, runtimeIDRe.MatchString, n.readonlyExcludedID(h, beforeOwned))
+		roForkID, roForkRowID = runtimeextras.ForkCandidateIDs(source.SessionID, out.ID, out.Session, runtimeIDRe.MatchString, n.readonlyExcludedID(h, start))
 	}
-	if forkStrict && (beforeOwned[out.ID] || out.Session != nil && beforeOwned[out.Session.SessionID]) {
+	if forkStrict && (start.AlreadyOwned(out.ID) || out.Session != nil && start.AlreadyOwned(out.Session.SessionID)) {
 		return "", readonlyStartUnsupported()
 	}
 	if !runtimeIDRe.MatchString(out.ID) || out.ID == source.SessionID || out.Session != nil && out.Session.SessionID != out.ID {
@@ -499,7 +501,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 		if owner := n.runtimes.ownerOf(out.ID); !forkStrict && owner != nil && owner != h {
 			return "", n.runtimeAway(ctx, h.label())
 		}
-		if _, err := n.listStartedAtGenWith(h, startGen, startCapGen, forkPlainSeq, "", forkStrict, false, true, roWindowID, 0, *out.Session, "", func(*proto.Session) { persistFork() }); err != nil {
+		if _, err := n.listStartedAtGenWith(h, startGen, startCapGen, start, false, true, *out.Session, "", func(*proto.Session) { persistFork() }); err != nil {
 			return "", err
 		}
 	} else {
@@ -515,7 +517,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 			rt, _, dispatch, _, conflict := n.readonlyBindingForSessionIDs(ids...)
 			return ids, rt, dispatch, conflict
 		}
-		if err := n.runtimes.acceptForkID(h, out.ID, isAgyDesktopSessionID(out.ID), startGen, startCapGen, forkStrict, forkPlainSeq, roWindowID, bindingFacts(targetIDs), stateBindingFacts, persistFork); err != nil {
+		if err := n.runtimes.acceptForkID(h, out.ID, isAgyDesktopSessionID(out.ID), startGen, startCapGen, start, bindingFacts(targetIDs), stateBindingFacts, persistFork); err != nil {
 			return "", err
 		}
 	}
