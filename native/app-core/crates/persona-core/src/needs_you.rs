@@ -36,7 +36,7 @@ impl TryFrom<String> for Time {
     type Error = &'static str;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        utc_timestamp(&value).map(Self).ok_or("invalid UTC timestamp")
+        utc_timestamp(&value).map(Self).ok_or("invalid RFC 3339 timestamp")
     }
 }
 

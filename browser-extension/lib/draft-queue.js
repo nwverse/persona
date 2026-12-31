@@ -23,7 +23,13 @@
       clear() { undo = items; items = []; },
       reset() { undo = null; items = []; },
       canUndo: () => undo !== null,
-      undo() { if (undo) items = undo; undo = null; },
+      undo() {
+        if (!undo) return;
+        // Restore the original order, keeping any notes saved after the removal.
+        const current = new Map(items.map((item) => [item.id, item]));
+        items = undo.map((item) => current.get(item.id) ?? item);
+        undo = null;
+      },
     };
   }
 

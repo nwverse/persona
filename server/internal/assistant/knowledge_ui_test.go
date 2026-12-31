@@ -337,7 +337,7 @@ func TestImportedHistoryStaysReadableWithoutTheModule(t *testing.T) {
 }
 
 // The old pages switch remains authoritative. Direct history choices are
-// adopted by the installation during bootstrap (TestHistoryHandoffPostgres).
+// adopted by the installation during bootstrap.
 func TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport(t *testing.T) {
 	ctx := context.Background()
 	for _, c := range []struct {
