@@ -28,6 +28,7 @@ import { applySessionDelta, assistantSessionLookup, SESSIONS_DELTA_FEATURE, sess
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
 import { dueMarks, heldRows, liveMarks, markEnded, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
+import { botNews, toldCard } from "./bot-shut";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
 import { RestartReadRetry } from "./restart-read-retry";
 import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isManagerOfflineError, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
@@ -617,6 +618,7 @@ const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
   const { rows, counts } = runtimeSessions.getSnapshot();
   const rowsChanged = rows !== state.sessionSummaries;
+  if (rowsChanged) botNews({ chats: rows });
   if (rowsChanged && !runtimeSessions.isSummary()) {
     const next = new Map(rows.map((row) => [runtimeIdentity(row), row]));
     applyCompleteSessions(rows.filter((row) => listedFull.get(runtimeIdentity(row)) !== row));
@@ -663,6 +665,7 @@ onRuntimeAgentChanges((upsert) => {
   keepTaskRows(upsert);
 });
 onRuntimeChanges((upsert, remove) => {
+  botNews({ chats: upsert });
   for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
   // Older paged hubs return complete rows. Update only details already retained; never materialize the delta backlog.
   const summary = runtimeSessions.isSummary();
@@ -1013,12 +1016,10 @@ function listedRows(): Map<string, Session> {
 /** The row that says whether a card's session is hidden (#8584). On a paging hub a chat detail kept from an opened chat
  *  is not refreshed by summary deltas: the list's row decides, else the card's exact lookup, and only then any row. */
 export function cardSessionRow(mid: string, sid: string): Session | undefined {
-  if (state.features.includes(SESSIONS_LIST_FEATURE)) {
-    const id = cardIdentity(mid, sid);
-    const row = listedRows().get(id) ?? cardRows.get(id)?.row;
-    if (row) return row;
-  }
-  return getSession(mid, sid);
+  const id = cardIdentity(mid, sid), row = (state.features.includes(SESSIONS_LIST_FEATURE) && (listedRows().get(id) ?? cardRows.get(id)?.row)) || getSession(mid, sid);
+  // The rule that keeps a bot to Orca has its chat leave every list, and the last row of it, read as the rule is set, say
+  // hidden by a directory (#51164). That is no rule that hides, so it is not this card's row: the hub counts the card on.
+  return row?.hidden_by_directory && !row.session_hidden && state.interactions.some((ix) => ix.bot?.blocked && cardIdentity(ix.machine_id, ix.session_id) === id) ? undefined : row;
 }
 
 /** List changes say which off-page rows changed: a changed row is that session's newest word, a removed one (hidden,
@@ -1396,6 +1397,9 @@ export function listenSession(mid: string, sid: string, l: SessionListener) {
     if (ls?.size === 0) sessionListeners.delete(k);
   };
 }
+
+/** The chats something on this page listens to, each as `<computer>/<session>`. */
+export const listenedChats = () => [...sessionListeners.keys()];
 
 /** Tests only: how many sessions have a listener set. */
 export function sessionListenerKeysForTests() {
@@ -2194,6 +2198,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       }
       break;
     case "sessions": {
+      botNews({ chats: (msg.sessions as Session[]) ?? [] });
       void refreshAgentsDisplay(true);
       const mid = msg.machine_id as string;
       sessionsChanged(mid);
@@ -2206,12 +2211,14 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       const mid = msg.machine_id as string;
       sessionsChanged(mid);
       const upsert = (msg.upsert as Session[]) ?? [];
+      botNews({ chats: upsert });
       const list = applySessionDelta(state.sessions[mid] ?? [], upsert, (msg.remove as string[]) ?? []);
       set({ sessions: { ...state.sessions, [mid]: list }, ...syncAssistant(mid, upsert) });
       break;
     }
     case "session": {
       const s = msg.session as Session;
+      botNews({ chats: [s] });
       sessionsChanged(s.machine_id);
       markCompleteSessionRow(s); // the full `session` event carries all task arrays
       upsertSession(s, { undelivered: true }); // the hub's whole row
@@ -2222,6 +2229,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       const prev = interactionByID(ix.id);
       if (prev && laterTime(prev.created_at, ix.created_at)) break;
       if (!occurrenceCovered(endedHere, ix) && !occurrenceCovered(resolvedSeen, ix)) {
+        botNews({ cards: [ix] });
         changeInteraction(ix.id, ix);
         refreshCountsForCard(prev, ix);
       }
@@ -2256,6 +2264,9 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       sessionListeners.get(key(e.machine_id, e.session_id))?.forEach((l) => l.items?.(e));
       break;
     }
+    case "error": // a subscription that was refused; one that was open only goes quiet, which says nothing
+      if (msg.code === "bot_blocked" && msg.session_id) botNews({ refused: sessionPath(msg.machine_id as string, msg.session_id as string) });
+      break;
     case "revs": {
       // Transcripts that grew while their rows' other fields stayed: only an open chat uses it, to notice a lost push.
       const mid = msg.machine_id as string;
@@ -2748,11 +2759,12 @@ export function setPushGrading(pushGrading: boolean) {
   if (state.pushGrading !== pushGrading) set({ pushGrading });
 }
 
-function interactionByID(id: string) {
+export function interactionByID(id: string) {
   return state.interactions.find((ix) => ix.id === id);
 }
 
-function changeInteraction(id: string, ix: Interaction | null) {
+export function changeInteraction(id: string, ix: Interaction | null) {
+  if (ix) ix = toldCard(ix);
   rememberLatest(ixChanges, id, { rev: ++ixRev, ix }, IX_CHANGES_KEPT);
   // the hub sends every pending card again now and then: one that says what the page has already changes nothing
   const old = ix && interactionByID(id);
@@ -2776,7 +2788,7 @@ export function markCardAnswerQueued(ix: Interaction) {
 export function mergeInteractions(snapshot: Interaction[], before: number): Interaction[] {
   const out = new Map(snapshot.filter((i) => !occurrenceCovered(endedHere, i) && !occurrenceCovered(resolvedSeen, i)).map((i) => {
     const current = interactionByID(i.id);
-    return [i.id, current && laterTime(current.created_at, i.created_at) ? current : i];
+    return [i.id, current && laterTime(current.created_at, i.created_at) ? current : toldCard(i)];
   }));
   for (const [id, c] of ixChanges) {
     if (c.rev <= before) continue;
@@ -3442,6 +3454,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
   const patch: Partial<State> = { loaded: true };
   if (sessions.status === "fulfilled" && sessions.value) {
     const by: Record<string, Session[]> = {};
+    botNews({ chats: sessions.value.sessions ?? [] });
     for (const s of sessions.value.sessions ?? []) (by[s.machine_id] ??= []).push(s);
     if (deltaOn()) {
       // What the socket pushed is newer than this answer (the request went out before): keep it, take only the Codex
@@ -3454,6 +3467,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
     patch.sessions = by;
   }
   if (interactions.status === "fulfilled" && Array.isArray(interactions.value?.interactions)) {
+    botNews({ cards: interactions.value.interactions });
     patch.interactions = mergeInteractions(interactions.value.interactions, before);
     reconcileMeta[0]++;
   }

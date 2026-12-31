@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -23,7 +24,7 @@ import (
 func (n *Node) codexAssistantArgs(key string, boundary bool) []string {
 	args := []string{"--disable", "memories", "--enable", "mcp_tool_list_changed"}
 	if boundary {
-		args = append(args, n.codexBoundaryArgs(key)...)
+		args = append(args, codexhooks.BoundaryArgs(n.codexBoundaryCommand(key))...)
 	}
 	return args
 }
@@ -62,7 +63,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		if !resume {
 			return nil, errCodexAssistantThreadUnresolved
 		}
-		st, _ := n.state.get(id)
+		st, _ := n.state.Get(id)
 		var err error
 		if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
 			return nil, err
@@ -215,7 +216,7 @@ func (s assistantCodexStart) ThreadOpened(p *nodeassistant.Process) {
 // are writable roots, and its macOS sandbox refuses one with a symlink in it (~/.persona → .persona, a ~/.claude kept in
 // dotfiles), turning every command down before it runs. Only Codex sees the real paths; the session keeps its cwd.
 func (n *Node) codexDirs(cwd string) (root, memDir string) {
-	memDir = n.memoryForUse(cwd)
+	memDir = n.memoryOwner().ForUse(cwd)
 	if err := os.MkdirAll(memDir, 0o700); err != nil {
 		n.logger.Printf("assistant codex: memory dir: %v", err)
 	}
@@ -236,7 +237,7 @@ func (n *Node) realDir(dir string) string {
 type codexSparePort struct{ n *Node }
 
 func (p codexSparePort) AbandonFreshStart(id string) {
-	p.n.state.abandonStart(id)
+	p.n.state.AbandonStart(id)
 	p.n.mu.Lock()
 	p.n.localTranscripts.Paths().Delete(id)
 	p.n.settings.Delete(id)

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +29,7 @@ import (
 // process has no built-in tools (--tools "") and none of the owner's Claude Code setup (assistant.GuestSettingArgs,
 // guestSettingsFile: no user settings, CLAUDE.md or AGENTS.md files, rules or auto memory). It loads only Persona's MCP
 // server (strict MCP config, no user's or extensions' servers), and only its own tools. The hub lists and runs only those
-// for it and gives it no live snapshot; the tools it has are kept in its sessionState.Guest.
+// for it and gives it no live snapshot; the tools it has are kept in its record.View.Guest.
 // Guest tool bounds and admission rules live in the node-free
 // sessionexec/assistant core (W9-D5).
 // meetingGuestDefaultBuiltinTools is the default read-only web search built-in exposed to Claude Code meeting
@@ -106,7 +107,7 @@ func (n *Node) assistantGuestDelete(params json.RawMessage) (any, error) {
 	return n.assistantGuestDeleteCtx(context.Background(), params)
 }
 func (n *Node) assistantGuestDeleteCtx(ctx context.Context, params json.RawMessage) (any, error) {
-	if err := nodeassistant.W122GuestDeleteRoom(w122GuestDeps{n: n}, n.state, n.state.revokedGuestInfo, ctx, params); err != nil {
+	if err := nodeassistant.W122GuestDeleteRoom(w122GuestDeps{n: n}, n.state, n.state.RevokedGuestInfo, ctx, params); err != nil {
 		return nil, err
 	}
 	return map[string]any{"deleted": true}, nil
@@ -136,8 +137,8 @@ func (n *Node) awaitStateLoaded(ctx context.Context) error {
 	if n == nil || n.state == nil {
 		return nil
 	}
-	if n.state.isLoading() {
-		if err := n.state.loaded(ctx); err != nil {
+	if n.state.IsLoading() {
+		if err := n.state.Loaded(ctx); err != nil {
 			return err
 		}
 	}
@@ -208,14 +209,102 @@ func extensionGuestDir(cwd string, bases []string, pass *listFS) bool {
 func (n *Node) checkGuestCwd(isRoom bool, cwd string) error {
 	return nodeassistant.W122GuestCheckCwd(w122GuestDeps{n: n}, isRoom, cwd, errRoomRecord, errGuestAgent)
 }
+
+// guestCaller reports whether the socket peer runs inside a guest process tree.
 func (n *Node) guestCaller(c net.Conn) bool {
-	return nodeassistant.W122GuestCaller(w122GuestDeps{n: n}, c)
+	if id, ok := n.assistantCaller(c); ok && id != "" {
+		if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest {
+			return true
+		}
+	}
+	if c == nil || n.runtimes == nil {
+		return false
+	}
+	pid, err := peerPID(c)
+	if err != nil {
+		return false
+	}
+	id, _, ok := n.runtimeWorkerSessionInLine(lineage(pid, parentPID), nil, parentPID)
+	if !ok || id == "" {
+		return false
+	}
+	guest, _, _, _, _ := n.guestSessionInfo(id, "")
+	return guest
 }
+
+// sessionPeer reports whether the peer descends from an assistant process, an assistant-capable runtime host or a tracked
+// runtime worker.
+func (n *Node) sessionPeer(c net.Conn) bool {
+	if c == nil {
+		return false
+	}
+	pid, err := peerPID(c)
+	if err != nil {
+		return false
+	}
+	line := lineage(pid, parentPID)
+	if _, ok := assistantIn(line, n.localAssistantRoots()); ok || slices.ContainsFunc(line[1:], func(pid int) bool {
+		_, ok := n.liveClaudeForPID(pid)
+		return ok || len(n.panesForKnownPID(pid)) > 0
+	}) {
+		return true
+	}
+	if n.runtimes == nil || n.runtimes.assistantIn(line) != nil {
+		return n.runtimes != nil
+	}
+	_, _, worker := n.runtimeWorkerSessionInLine(line, nil, parentPID)
+	return worker
+}
+
+// guestOrUnloadedAssistantSockCaller guards sensitive endpoints against guest and visitor workers while hub state is still
+// loading.
 func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Conn) bool {
-	return nodeassistant.W122GuestOrUnloadedCaller(w122GuestDeps{n: n}, ctx, c)
+	kept := func() bool { return n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) || n.visitorCommand(c) }
+	if kept() {
+		return true
+	}
+	if n.state == nil || n.recordsLoaded() || !n.sessionPeer(c) {
+		return false
+	}
+	return n.awaitStateLoaded(ctx) != nil || kept()
 }
+
+// visitorCommand reports whether the peer is a command in a visitor session.
+func (n *Node) visitorCommand(c net.Conn) bool {
+	id, unsure := n.requestOf(c, 1)
+	if len(unsure) > 0 || id == "" {
+		return len(unsure) > 0
+	}
+	p := n.localSessionProc(id)
+	return p == nil || p.HasStarted()
+}
+
+// localGuestLauncherBootstrap decides whether c is the initial managed-launcher bootstrap of a local guest and returns its
+// process.
 func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, launcherName string) (*nodeassistant.Process, bool) {
-	return nodeassistant.W122GuestLauncherBootstrap(w122GuestDeps{n: n}, ctx, c, launcherName)
+	if c == nil || strings.TrimSpace(launcherName) == "" || n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) {
+		return nil, false
+	}
+	pid, err := peerPID(c)
+	if err != nil {
+		return nil, false
+	}
+	id, local, ok := n.assistantOriginInLine(lineage(pid, parentPID), parentPID)
+	if !ok || !local || id == "" {
+		return nil, false
+	}
+	p := n.localSessionProc(id)
+	launcher, awaits := p.AwaitsGuestLauncher()
+	if !awaits {
+		return nil, false
+	}
+	if isGuest, _, kind, tools, _ := n.guestSessionInfo(id, p.StartedWith().Cwd); !isGuest || assistant.CheckGuestToolsForKind(kind, tools) != nil {
+		return nil, false
+	}
+	if _, managed := n.managed.Launcher(launcher); managed && launcherName != launcher {
+		return nil, false
+	}
+	return p, true
 }
 func (n *Node) isMeetingRoomTranscriptPathIn(src string, pass *listRound) bool {
 	_, meeting := n.guestTranscriptPathIn(src, pass)
@@ -293,8 +382,81 @@ func (n *Node) isVisitorSession(id string) bool {
 func (n *Node) visitorRun(ctx context.Context, params json.RawMessage) (any, error) {
 	return nodekit.VisitorRun(params, n.bin, n.awaitStateLoaded(ctx), n.isVisitorSession)
 }
+
+// requestOf is visitorIn for the peer process or its parents alone.
 func (n *Node) requestOf(c net.Conn, from int) (session string, unsure []string) {
-	return nodeassistant.W122GuestRequestOf(w122GuestDeps{n: n}, c, from)
+	if pid, err := peerPID(c); err == nil {
+		return n.visitorIn(lineage(pid, parentPID), from, 0)
+	}
+	return "", nil
+}
+
+// visitorIn attributes a process lineage to a visitor session, or reports the sessions it may belong to. from is where in
+// line a session may run; below a visitor's program the attribution is the visitor's or unsure, never the owner's.
+func (n *Node) visitorIn(line []int, from, self int) (session string, unsure []string) {
+	session, unsure = n.visitorAbove(line[min(from, len(line)):], self)
+	left, may := nodekit.VisitorLeft(line, n.isVisitorSession, func(pid int) bool { return len(n.panesForKnownPID(pid)) > 0 })
+	if left != "" || session == "" && len(unsure) == 0 {
+		return left, may
+	}
+	return session, unsure
+}
+
+// visitorAbove is visitorIn by the sessions known to run in line.
+func (n *Node) visitorAbove(line []int, self int) (session string, unsure []string) {
+	at, live := nodeassistant.W122GuestVisitorsNow(w122GuestDeps{n: n})
+	if !live && !slices.ContainsFunc(line, func(pid int) bool {
+		id, _ := n.sessionOfProcess(pid)
+		return n.isVisitorSession(id)
+	}) {
+		return "", nil
+	}
+	if !n.panes.View().LastPanesKnown() {
+		_ = n.refreshHosts(context.Background())
+	}
+	delete(at, self)
+	line, roots := nodekit.Below(line, nodeLineage()), n.localAssistantRoots()
+	for _, pid := range line {
+		ids := []string{roots[pid]}
+		if c, ok := n.liveClaudeForPID(pid); ok {
+			ids = append(ids, c.SessionID)
+		}
+		for _, pane := range n.panesForKnownPID(pid) {
+			ids = append(ids, n.paneCaller(pane))
+		}
+		if i := slices.IndexFunc(ids, n.isVisitorSession); i >= 0 {
+			return ids[i], nil
+		}
+	}
+	if id, _, ok := n.runtimeWorkerSessionInLine(line, nil, parentPID); ok && n.isVisitorSession(id) {
+		return id, nil
+	}
+	if n.state != nil {
+		for id := range n.state.Visitors() {
+			if a, runs := n.agent(id); runs && n.paneMatchesHostProcesses(context.Background(), a.PaneID, line) {
+				return id, nil
+			}
+		}
+	}
+	for i := len(line) - 1; i >= 0; i-- { // from the outside: a runtime inside a visitor's session does not say whose a process is
+		id, runtime := n.sessionOfProcess(line[i])
+		if in, unsure := at.Of(line[slices.Index(line, runtime)+1:]); id == "" || in != "" || len(unsure) > 0 {
+			continue
+		} else if n.isVisitorSession(id) {
+			return id, nil
+		}
+		delete(at, runtime) // the owner's: what else that runtime runs is not asking
+	}
+	return at.Of(line)
+}
+
+// claimVisitor makes id a visitor's session, unless it was there before the start (before; nil when that is not known)
+// or is no id a runtime may give.
+func (n *Node) claimVisitor(id string, before map[string]bool, start recordwire.VisitorStart) error {
+	if before == nil || before[id] || !runtimeIDRe.MatchString(id) || !n.state.ReserveVisitor(id, start) {
+		return nodekit.ErrVisitorMismatch
+	}
+	return nil
 }
 
 // startVisitorAs readies a visitor's start on h under id, which the hub gives and h is to answer with (VisitorRuntime; no
@@ -310,25 +472,22 @@ func (n *Node) startVisitorAs(ctx context.Context, h *runtimeConn, before map[st
 	} else if !n.runtimes.startsVisitor(h, id) {
 		return nil, nodekit.ErrVisitorSystem
 	}
-	launcher, launchCwd := launcher, cwd
-	began := time.Now().UTC()
-	engine := engineRuntimes[h.id()]
-	process := n.runtimes.runsIn(id, "")
+	start := recordwire.VisitorStart{Launcher: launcher, Cwd: cwd, Engine: engineRuntimes[h.id()], Process: n.runtimes.runsIn(id, ""), Began: time.Now().UTC()}
 	if !known {
-		if err := n.state.claimVisitor(id, before, launcher, launchCwd, engine, process, began); err != nil {
+		if err := n.claimVisitor(id, before, start); err != nil {
 			n.runtimes.visitorsStart((*nodekit.SessionProcesses).NotStarted, id)
 			return nil, err
 		}
 	}
-	n.state.noteVisitorProcesses(n.runtimes.runsIn)
+	n.state.NoteVisitorProcesses(n.runtimes.runsIn)
 	return func(answer string, err error) error {
 		if err == nil && answer != id {
-			n.visitorAstray(ctx, h, before, id, answer, launcher, launchCwd, engine, process, began)
+			n.visitorAstray(ctx, h, before, id, answer, start)
 			err = nodekit.ErrVisitorMismatch
 		} else if runtimeextras.StartRefused(err) {
 			n.runtimes.visitorsStart((*nodekit.SessionProcesses).NotStarted, id) // the id stays the visitor's
 		}
-		n.state.noteVisitorProcesses(n.runtimes.runsIn)
+		n.state.NoteVisitorProcesses(n.runtimes.runsIn)
 		return err
 	}, nil
 }
@@ -336,9 +495,9 @@ func (n *Node) startVisitorAs(ctx context.Context, h *runtimeConn, before map[st
 // visitorAstray takes the answer of h to visitor's start id when it names another session. What h started stays the
 // visitor's (SessionProcesses.Astray). A session nothing was known of is noted as the visitor's and stopped; one that was
 // there, or that another start may have made meanwhile, is left as it is.
-func (n *Node) visitorAstray(ctx context.Context, h *runtimeConn, before map[string]bool, id, answer, launcher, cwd, engine, process string, began time.Time) {
+func (n *Node) visitorAstray(ctx context.Context, h *runtimeConn, before map[string]bool, id, answer string, start recordwire.VisitorStart) {
 	theirs := answer != "" && !before[answer] && !n.runtimes.underWay.MayBe(h.id(), answer) &&
-		n.state.claimVisitor(answer, n.sessionsBefore(true), launcher, cwd, engine, process, began) == nil
+		n.claimVisitor(answer, n.sessionsBefore(true), start) == nil
 	n.runtimes.visitorsStart(func(s *nodekit.SessionProcesses, id string) {
 		s.Astray(id, map[bool]string{false: answer}[before[answer]], theirs)
 	}, id)
@@ -359,18 +518,49 @@ func (n *Node) visitorAstray(ctx context.Context, h *runtimeConn, before map[str
 func (n *Node) sessionOfProcess(pid int) (session string, runtime int) {
 	session, runtime = n.runtimes.ownerOfProcess(pid)
 	if asked := n.runtimes.strayOf(session); asked != "" {
-		if _, recorded := n.state.get(session); !recorded {
+		if _, recorded := n.state.Get(session); !recorded {
 			return asked, runtime
 		}
 	}
 	return session, runtime
 }
 
+// bindRequest binds a socket tool request to the visitor session its peer process belongs to, rewriting the request in
+// place. It reports false when the request may still be of an unidentified visitor.
 func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bool {
-	return nodeassistant.W122GuestBindRequest(w122GuestDeps{n: n}, ctx, c, req)
+	if req.Kind != "mcp.tools" && req.Kind != "mcp.call" && req.Kind != "cli.call" {
+		return true
+	} else if n.awaitStateLoaded(ctx) != nil {
+		return req.Kind == "mcp.tools" // which says itself that the records are not there
+	}
+	id, unsure := n.requestOf(c, 0)
+	if len(unsure) == 1 && req.SessionID == unsure[0] {
+		id, unsure = unsure[0], nil
+	}
+	if id != "" {
+		req.SessionID = id
+		if n.paneCaller(req.Pane) != id {
+			req.Pane = ""
+		}
+		if n.taskCodexCaller(req.CodexThreadID) != id {
+			req.CodexThreadID = ""
+		}
+	}
+	return len(unsure) == 0
 }
+
+// runtimeMayAsk reports whether runtime h may ask for tools as session: inside a visitor session, only as that one; and
+// not for a session it does not run, or none, while it runs a visitor's (unnamed: that is asked too).
 func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string, unnamed bool) bool {
-	return nodeassistant.W122GuestRuntimeMayAsk(w122GuestDeps{n: n}, ctx, h, session, unnamed)
+	if n.awaitStateLoaded(ctx) != nil {
+		return false
+	}
+	pid := runtimeConnPID(h)
+	if id, unsure := n.visitorIn(lineage(pid, parentPID), 0, pid); len(unsure) > 0 || id != "" && !(session == id && n.runtimes.owns(h, id)) {
+		return false
+	}
+	at, _ := nodeassistant.W122GuestVisitorsNow(w122GuestDeps{n: n})
+	return !unnamed || at[pid] == nil || n.runtimes.owns(h, session)
 }
 func (n *Node) isRouterSession(id string) bool {
 	if n == nil || id == "" {
@@ -397,7 +587,7 @@ func (n *Node) visitorRuntimeToolsFor(ctx context.Context, id string, asAssistan
 	return nodeassistant.W122GuestVisitorRuntimeTools(w122GuestDeps{n: n}, ctx, id, asAssistant)
 }
 func (n *Node) sessionsBefore(capture bool) map[string]bool {
-	return nodeassistant.W122GuestSessionsBefore(w122GuestDeps{n: n}, n.state.sessionIDs, capture)
+	return nodeassistant.W122GuestSessionsBefore(w122GuestDeps{n: n}, n.state.SessionIDs, capture)
 }
 func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, s *proto.Session, err error, runtime string) error {
 	if !visitor || err != nil || s == nil || s.SessionID == "" {
@@ -407,7 +597,7 @@ func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, 
 		if before[s.SessionID] && !n.isVisitorSession(s.SessionID) {
 			return nodekit.ErrVisitorMismatch
 		}
-		if n.state.noteVisitorStart(s.SessionID, s.Cwd, s.Launcher, before, n.resolveAlias) {
+		if n.state.NoteVisitorStart(s.SessionID, s.Cwd, s.Launcher, before, n.resolveAlias) {
 			return nodekit.ErrVisitorMismatch
 		}
 	}
@@ -469,8 +659,8 @@ func (d w122GuestDeps) GuestDeleteState(id string) (cwd string, room, known bool
 	if d.n.state == nil {
 		return "", false, false
 	}
-	st, ok := d.n.state.get(id)
-	return st.Cwd, d.n.roomFor(st.GuestKind, st.Cwd, nil), ok
+	st, ok := d.n.state.Get(id)
+	return st.Cwd(), d.n.roomFor(st.GuestKind(), st.Cwd(), nil), ok
 }
 func (d w122GuestDeps) RuntimeListedInfo(id string) (cwd string, hasRow, hasBelongs bool) {
 	if d.n.runtimes == nil {
@@ -501,21 +691,21 @@ func (d w122GuestDeps) RevokedGuestKind(id string) (string, bool) {
 	if d.n.state == nil {
 		return "", false
 	}
-	return d.n.state.revokedGuestKind(id)
+	return d.n.state.RevokedGuestKind(id)
 }
 func (d w122GuestDeps) GuestStateRow(id string) (cwd, kind string, tools []string, room, ok bool) {
 	if d.n.state == nil {
 		return "", "", nil, false, false
 	}
-	st, found := d.n.state.get(id)
-	return st.Cwd, st.GuestKind, st.Guest, d.n.roomFor(st.GuestKind, st.Cwd, d.pass), found
+	st, found := d.n.state.Get(id)
+	return st.Cwd(), st.GuestKind(), st.Guest(), d.n.roomFor(st.GuestKind(), st.Cwd(), d.pass), found
 }
 func (d w122GuestDeps) GuestRoomID(id string) (kind, cwd string, ok bool) {
 	if d.n.state == nil {
 		return "", "", false
 	}
-	rv, found := d.n.state.hasGuestRoomID(id)
-	return rv.GuestKind, rv.Cwd, found
+	rv, found := d.n.state.HasGuestRoomID(id)
+	return rv.GuestKind(), rv.Cwd(), found
 }
 func (d w122GuestDeps) RuntimeCwd(id string) string {
 	if d.n.runtimes == nil {
@@ -546,8 +736,8 @@ func (d w122GuestDeps) GuestVisitor(id string) (visitor, ok bool) {
 	if d.n.state == nil {
 		return false, false
 	}
-	st, found := d.n.state.get(id)
-	return st.Visitor, found
+	st, found := d.n.state.Get(id)
+	return st.Visitor(), found
 }
 func (d w122GuestDeps) GuestSessionInfo(id, cwd string) (isGuest, isRoom bool, kind string, tools []string, outCwd string) {
 	return d.n.guestSessionInfo(id, cwd)
@@ -556,112 +746,37 @@ func (d w122GuestDeps) W122GuestTools(id string) []string {
 	if d.n.state == nil {
 		return nil
 	}
-	st, _ := d.n.state.get(id)
-	return st.Guest
+	st, _ := d.n.state.Get(id)
+	return st.Guest()
 }
 func (d w122GuestDeps) GuestRoomClaim(id string) (storedRoomID, provisionalRoomID string, hasGuestTools bool) {
 	if d.n.state == nil {
 		return "", "", false
 	}
-	st, ok := d.n.state.get(id)
-	if !ok || len(st.Guest) == 0 {
+	st, ok := d.n.state.Get(id)
+	if !ok || len(st.Guest()) == 0 {
 		return "", "", false
 	}
-	return st.GuestRoomID, d.n.state.provisionalGuestRoom(id), true
+	return st.GuestRoomID(), d.n.state.ProvisionalGuestRoom(id), true
 }
 func (d w122GuestDeps) IsRouterSession(id string) bool { return d.n.isRouterSession(id) }
 func (d w122GuestDeps) RouterState(id string) (profile, startOpID, routerPreassignedID string, ok bool) {
 	if d.n.state == nil {
 		return "", "", "", false
 	}
-	st, found := d.n.state.get(id)
-	return st.SessionProfile, st.StartOpID, st.RouterPreassignedID, found
-}
-func (d w122GuestDeps) AssistantCaller(c net.Conn) (string, bool) { return d.n.assistantCaller(c) }
-func (d w122GuestDeps) AssistantOriginInLine(line []int) (string, bool, bool) {
-	return d.n.assistantOriginInLine(line, parentPID)
-}
-func (d w122GuestDeps) PeerPID(c net.Conn) (int, error) { return peerPID(c) }
-func (d w122GuestDeps) Lineage(pid int) []int           { return lineage(pid, parentPID) }
-func (d w122GuestDeps) RuntimesPresent() bool           { return d.n.runtimes != nil }
-func (d w122GuestDeps) RuntimeWorkerInLine(line []int) (string, bool) {
-	id, _, ok := d.n.runtimeWorkerSessionInLine(line, nil, parentPID)
-	return id, ok
-}
-func (d w122GuestDeps) LocalAssistantIn(line []int) bool {
-	_, ok := assistantIn(line, d.n.localAssistantRoots())
-	return ok
-}
-func (d w122GuestDeps) ClaudeOrPaneForPID(pid int) bool {
-	_, ok := d.n.liveClaudeForPID(pid)
-	return ok || len(d.n.panesForKnownPID(pid)) > 0
-}
-func (d w122GuestDeps) RuntimeAssistantIn(line []int) bool {
-	return d.n.runtimes != nil && d.n.runtimes.assistantIn(line) != nil
-}
-func (d w122GuestDeps) ClosedRuntimeWorkerCaller(c net.Conn) bool {
-	return d.n.closedRuntimeWorkerCaller(c)
-}
-func (d w122GuestDeps) RecordsLoaded() bool { return d.n.recordsLoaded() }
-func (d w122GuestDeps) SessionProcReady(id string) bool {
-	p := d.n.localSessionProc(id)
-	return p == nil || p.HasStarted()
-}
-func (d w122GuestDeps) VisitorsNow() (nodekit.VisitorProcesses, bool) {
-	return nodeassistant.W122GuestVisitorsNow(d)
+	st, found := d.n.state.Get(id)
+	return st.SessionProfile(), st.StartOpID(), st.RouterPreassignedID(), found
 }
 func (d w122GuestDeps) RuntimeRunsAlone(id string) (alone bool) {
 	d.n.runtimes.visitorsStart(func(s *nodekit.SessionProcesses, id string) { alone = s.Alone(id) }, id)
 	return alone
 }
-func (d w122GuestDeps) TerminalsStarted() bool {
-	return d.n.panes.View().LastPanesKnown() == false
-}
-func (d w122GuestDeps) RefreshHosts(ctx context.Context) error { return d.n.refreshHosts(ctx) }
-func (d w122GuestDeps) LocalLineRoots(line []int) ([]int, map[int]string) {
-	return nodekit.Below(line, nodeLineage()), d.n.localAssistantRoots()
-}
-func (d w122GuestDeps) ClaudeSessionForPID(pid int) (string, bool) {
-	c, ok := d.n.liveClaudeForPID(pid)
-	return c.SessionID, ok
-}
-func (d w122GuestDeps) PaneCallersForPID(pid int) []string {
-	var ids []string
-	for _, pane := range d.n.panesForKnownPID(pid) {
-		ids = append(ids, d.n.paneCaller(pane))
-	}
-	return ids
-}
-func (d w122GuestDeps) SessionOfProcess(pid int) (session string, runtime int) {
-	return d.n.sessionOfProcess(pid)
-}
-func (d w122GuestDeps) HasKnownPanes(pid int) bool {
-	return len(d.n.panesForKnownPID(pid)) > 0
-}
-func (d w122GuestDeps) MatchingVisitorAgent(line []int) string {
-	if d.n.state == nil {
-		return ""
-	}
-	for _, presence := range d.n.state.visitorPresences() {
-		if a, runs := d.n.agent(presence.id); runs && d.n.paneMatchesHostProcesses(context.Background(), a.PaneID, line) {
-			return presence.id
-		}
-	}
-	return ""
-}
-func (d w122GuestDeps) BootstrapProc(id string) *nodeassistant.Process {
-	return d.n.localSessionProc(id)
-}
-func (d w122GuestDeps) ManagedLauncher(name string) bool {
-	_, managed := d.n.managed.Launcher(name)
-	return managed
-}
 func (d w122GuestDeps) StateFlagView(id string) (nodeassistant.W122GuestFlagView, bool) {
 	if d.n.state == nil {
 		return nodeassistant.W122GuestFlagView{}, false
 	}
-	st, ok := d.n.state.get(id)
-	return nodeassistant.NewW122GuestFlagView(st.Visitor, st.SessionProfile != ""), ok
+	st, ok := d.n.state.Get(id)
+	return nodeassistant.NewW122GuestFlagView(st.Visitor(), st.SessionProfile() != ""), ok
 }
 func (d w122GuestDeps) ProcFlagView(id string) (direct, provisional nodeassistant.W122GuestFlagView, directOK, provisionalOK, visitorListed bool) {
 	d.n.mu.Lock()
@@ -687,8 +802,8 @@ func (d w122GuestDeps) VisitorRecords() []nodeassistant.W122GuestVisitorRecord {
 		return nil
 	}
 	var records []nodeassistant.W122GuestVisitorRecord
-	for _, presence := range d.n.state.visitorPresences() {
-		records = append(records, nodeassistant.NewW122GuestVisitorRecord(presence.id, presence.process, nodekit.Ended(presence.cause)))
+	for id, st := range d.n.state.Visitors() {
+		records = append(records, nodeassistant.NewW122GuestVisitorRecord(id, st.VisitorProcess(), nodekit.Ended(st.StopCause())))
 	}
 	return records
 }
@@ -705,15 +820,10 @@ func (d w122GuestDeps) RuntimeSupportsGuest(h any) bool {
 func (d w122GuestDeps) RuntimeRunsIn(id, kept string) string { return d.n.runtimes.runsIn(id, kept) }
 func (d w122GuestDeps) RuntimeConnPID(h any) int             { return runtimeConnPID(h.(*runtimeConn)) }
 func (d w122GuestDeps) RuntimeConnID(h any) string           { return h.(*runtimeConn).id() }
-func (d w122GuestDeps) RuntimeOwns(h any, id string) bool {
-	return d.n.runtimes.owns(h.(*runtimeConn), id)
-}
 func (d w122GuestDeps) RuntimePIDOf(runtime string) int      { return d.n.runtimes.pidOf(runtime) }
 func (d w122GuestDeps) AgentRunning(id string) bool          { _, runs := d.n.agent(id); return runs }
 func (d w122GuestDeps) SessionProcExists(id string) bool     { return d.n.localSessionProc(id) != nil }
 func (d w122GuestDeps) IsAssistantSession(id string) bool    { return d.n.isAssistantSession(id) }
-func (d w122GuestDeps) PaneCaller(pane string) string        { return d.n.paneCaller(pane) }
-func (d w122GuestDeps) TaskCodexCaller(thread string) string { return d.n.taskCodexCaller(thread) }
 func (d w122GuestDeps) NodeSessionIDs() (agents, codexWaiting []string) {
 	v := d.n.panes.View()
 	for id := range v.Agents() {

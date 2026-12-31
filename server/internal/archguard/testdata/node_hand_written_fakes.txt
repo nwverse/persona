@@ -23,7 +23,6 @@ assistant_tool_search_test.go 1
 assistant_tui_test.go 6
 awake_test.go 3
 categories_env_test.go 1
-checkpoint_test.go 1
 cindybridge_test.go 1
 claudeauth_test.go 2
 claudedesktop_models_test.go 1
@@ -63,7 +62,6 @@ kirobridge_test.go 2
 lark_false_positive_test.go 1
 larkcli_runtime_test.go 1
 larkcligate_test.go 3
-larkgate_card_context_test.go 3
 larkgate_custom_policy_test.go 1
 larkgate_test.go 4
 launcher_gateway_models_test.go 1
@@ -93,7 +91,6 @@ runner_handover_gate_test.go 1
 secretenv_test.go 1
 secretrun_test.go 2
 selfprogram_test.go 1
-senders_test.go 5
 skills_import_test.go 2
 suggestion_test.go 1
 sysproxy_test.go 2

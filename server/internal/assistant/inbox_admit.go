@@ -54,8 +54,9 @@ func (s *Service) admitInbox(ctx context.Context, batch *ledger.Round, todo []le
 func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.Ref) {
 	b := &s.inbox
 	verdicts := make([]assist.Verdict, len(todo))
-	window, stop := context.WithTimeout(context.Background(), admitWindow)
+	window, stop := context.WithTimeout(ctx, admitWindow)
 	defer stop()
+	triageCtx := context.WithValue(ctx, triageMemoryKey{}, s.turnExtensionMemoryBatch(window))
 	sem := make(chan struct{}, triageConcurrency)
 	var wg sync.WaitGroup
 	for i, r := range todo {
@@ -77,7 +78,7 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, verdicts[i] = s.askTriage(ctx, r, admitTimeout)
+			_, verdicts[i] = s.askTriage(triageCtx, r, admitTimeout)
 		}()
 	}
 	wg.Wait()

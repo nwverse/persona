@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -148,7 +149,7 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 		}
 		return devicewire.TaskTerminalPending
 	}
-	n.state.stopped(id, proto.StopTaskCompleted)
+	n.state.Stopped(id, proto.StopTaskCompleted)
 	n.notifySessions()
 	return devicewire.TaskTerminalClosed
 }
@@ -186,7 +187,7 @@ func taskTerminalAgent(ctx context.Context, route herdrRoute, target devicewire.
 		return host.Agent{}, false
 	}
 	var matched host.Agent
-	for _, a := range fromHerdrAgents(route.SessionName(), snap.Agents) {
+	for _, a := range classic.FromHerdrAgents(route.SessionName(), snap.Agents) {
 		if a.PaneID != target.PaneID && a.SessionID() != target.SessionID {
 			continue
 		}
@@ -233,9 +234,9 @@ func (n *Node) taskTerminalAtRest(ctx context.Context, target devicewire.TaskTer
 
 func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent host.Agent) bool {
 	id, pane := target.SessionID, target.PaneID
-	st, mine := n.state.get(id)
+	st, mine := n.state.Get(id)
 	status := n.liveStatusIn(id, agent, time.Now(), nil)
-	if !mine || st.Pane != pane || st.PendingSwitch != nil || st.StopCause != proto.StopUnknown ||
+	if !mine || st.Pane() != pane || st.PendingSwitch() != nil || st.StopCause() != proto.StopUnknown ||
 		(status != proto.StatusDone && status != proto.StatusIdle) || n.restarting(id) || n.isAssistantSession(id) {
 		return false
 	}

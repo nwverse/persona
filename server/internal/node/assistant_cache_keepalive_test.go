@@ -21,32 +21,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/warmtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const cacheFixtureBody = `{"model":"example-model","system":[{"type":"text","text":"fixture prompt","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"fixture"}],"max_tokens":100,"stream":true}`
-
-// The isolated fake CLI uses the last --settings env over its launcher's process
-// env, as Claude does. It calls a fake provider, then emits that provider message
-// id on the root stream. It never invokes a real CLI or reads real configuration.
-const cacheWirePython = `import json, os, sys, urllib.request
-args=sys.argv[1:]
-base=os.environ.get('ANTHROPIC_BASE_URL','')
-for i, arg in enumerate(args):
- if arg=='--settings' and i+1<len(args):
-  try:
-   with open(args[i+1]) as f: base=json.load(f).get('env',{}).get('ANTHROPIC_BASE_URL',base)
-  except FileNotFoundError: pass
-body=os.environ['CACHE_FIXTURE_BODY'].encode()
-req=urllib.request.Request(base.rstrip('/')+'/v1/messages',body,{'Content-Type':'application/json','X-Api-Key':'fixture-key'})
-with urllib.request.urlopen(req,timeout=5) as r: raw=r.read().decode()
-for line in raw.splitlines():
- if line.startswith('data: '):
-  e=json.loads(line[6:])
-  if e.get('type')=='message_start':
-   print(json.dumps({'type':'stream_event','parent_tool_use_id':('tool_child' if os.environ.get('CACHE_FIXTURE_CHILD') else None),'event':e}),flush=True)
-`
 
 // cacheBase is where the cache proxy of p's runner listens, "" for none.
 func cacheBase(p *nodeassistant.Process) string { return p.RunnerProc().Endpoints().CacheBase }
@@ -54,6 +36,14 @@ func cacheBase(p *nodeassistant.Process) string { return p.RunnerProc().Endpoint
 // cacheProxyOf is the proxy the node keeps p's prompt cache warm with.
 func cacheProxyOf(n *Node, p *nodeassistant.Process) nodeassistant.WarmProxy {
 	return n.cacheWarmPool().Proxy(p.ID())
+}
+
+func cacheTestUpstream(t *testing.T, f *cliFixture) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	writeFile(t, filepath.Join(f.dir, "cache-wire.py"), warmtest.WirePython)
+	script := strings.Replace(fakeCLI, `*'"type":"user"'*)`, `*'"type":"user"'*)`+"\n      python3 \"$CLI_FAKE_DIR/cache-wire.py\" \"$@\"", 1)
+	replaceFakeClaude(t, script)
+	return warmtest.Upstream(t, cacheFixtureBody, portProbeAgents)
 }
 
 func TestAssistantCacheProxyScopeAndLauncherPrecedence(t *testing.T) {
@@ -67,32 +57,7 @@ func TestAssistantCacheProxyScopeAndLauncherPrecedence(t *testing.T) {
 			if tc.name == "inherited-child" {
 				t.Setenv("CACHE_FIXTURE_CHILD", "1")
 			}
-			writeFile(t, filepath.Join(f.dir, "cache-wire.py"), cacheWirePython)
-			script := strings.Replace(fakeCLI, `*'"type":"user"'*)`, `*'"type":"user"'*)`+"\n      python3 \"$CLI_FAKE_DIR/cache-wire.py\" \"$@\"", 1)
-			replaceFakeClaude(t, script)
-			var requests atomic.Int32
-			var marked atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet && r.URL.Path == "/" && slices.Contains(portProbeAgents, r.Header.Get("User-Agent")) {
-					// A Persona node on the machine running these tests (they run under its agents) finds this server
-					// among an agent's ports and probes it (ports.go). It is not a provider request: counted, it let
-					// the wait below pass before the CLI's own request and failed the byte check.
-					return
-				}
-				b, _ := io.ReadAll(r.Body)
-				requests.Add(1)
-				if r.Header.Get("X-Persona-Request-Kind") == "cache-keepalive" {
-					marked.Add(1)
-					_, _ = io.WriteString(w, `{"usage":{"cache_read_input_tokens":1234,"cache_creation_input_tokens":0,"output_tokens":1}}`)
-					return
-				}
-				if string(b) != cacheFixtureBody {
-					t.Error("normal provider bytes changed")
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"model\":\"example-model\",\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":1234}}}\n\n")
-			}))
-			defer upstream.Close()
+			upstream, requests, marked := cacheTestUpstream(t, f)
 			launcher := "gw"
 			if tc.managed {
 				f.fakeLaunch(t)
@@ -218,6 +183,36 @@ func TestAssistantCacheProxyScopeAndLauncherPrecedence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCacheWarmAfterAssistantSend(t *testing.T) {
+	warmtest.CheckAfterSend(t, newUUID, func(t *testing.T, model map[string]any) (*record.Store, warmtest.Send, func(time.Time)) {
+		f := cliTestBash(t)
+		t.Setenv("CACHE_FIXTURE_BODY", cacheFixtureBody)
+		up, calls, renewals := cacheTestUpstream(t, f)
+		f.fakeLaunch(t)
+		f.n.setManaged([]proto.ManagedLauncher{{Name: "gw", Kind: "api", BaseURL: up.URL, Model: "example-model"}})
+		f.fh.mu.Lock()
+		f.fh.model = model
+		f.fh.mu.Unlock()
+		send := func(msg map[string]any) (*nodeassistant.Process, *atomic.Int32) {
+			raw, err := nodeCall(t, f.n, "assistant.send", msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sent struct {
+				ID string `json:"session_id"`
+			}
+			if err := json.Unmarshal(raw, &sent); err != nil || sent.ID == "" {
+				t.Fatal("unexpected send result", err)
+			}
+			cliWait(t, "provider request", func() bool { return calls.Load() == 1 })
+			f.idle(t, sent.ID)
+			t.Cleanup(f.n.cacheWarmPool().Close)
+			return f.proc(sent.ID), renewals
+		}
+		return f.n.state, send, func(now time.Time) { lookAtCacheWarm(f.n, now) }
+	})
 }
 
 // lookAtCacheWarm is sweepCacheWarm that returns when its looks are over.
@@ -819,18 +814,19 @@ func TestCacheWarmSweepForgetsWhatItMayNotKeep(t *testing.T) {
 	policy := map[string]any{"enabled": true, "interval_minutes": 55, "max_requests": 24}
 	for name, tc := range map[string]struct {
 		model  map[string]any
-		record sessionState
+		record recordtest.Row
 	}{
 		"unknown":  {},
-		"visitor":  {model: map[string]any{"launcher": "gw", "cache_keepalive": policy}, record: sessionState{Visitor: true}},
-		"a router": {model: map[string]any{"launcher": "gw", "cache_keepalive": policy}, record: sessionState{SessionProfile: string(assistantwire.SessionProfileRouter)}},
+		"guest":    {model: map[string]any{"launcher": "gw", "cache_keepalive": policy}, record: recordtest.Row{Guest: []string{"tool"}}},
+		"visitor":  {model: map[string]any{"launcher": "gw", "cache_keepalive": policy}, record: recordtest.Row{Visitor: true}},
+		"a router": {model: map[string]any{"launcher": "gw", "cache_keepalive": policy}, record: recordtest.Row{SessionProfile: string(assistantwire.SessionProfileRouter)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f.fh.mu.Lock()
 			f.fh.model = tc.model
 			f.fh.mu.Unlock()
 			id := newUUID()
-			f.n.state.put(id, tc.record)
+			recordtest.Put(f.n.state, id, tc.record)
 			launcher, current, _ := f.n.assistantModelDecision(t.Context(), id)
 			proxy := &warmFake{}
 			f.n.cacheWarmPool().Put(id, proxy, launcher, current.Execution, f.n.executionFingerprint(launcher, modelExecution{}))
@@ -900,7 +896,7 @@ func TestAssistantCacheWarmTripRecyclesClaude(t *testing.T) {
 			if stage == "during compaction" {
 				done = make(chan error, 1)
 				first.CompactedTo(idleCompactPolicy.ContextTokens)
-				f.n.state.update(id, func(st *sessionState) bool {
+				recordtest.Edit(f.n.state, id, func(st *recordtest.Row) bool {
 					st.IdleCompaction = &recordwire.IdleCompactionState{Policy: idleCompactPolicy, Since: time.Now().Add(-time.Hour), Tokens: idleCompactPolicy.ContextTokens}
 					return true
 				})

@@ -78,20 +78,14 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if !legacyOpen && !memrecall.MemoryRecallEnabled(os.Getenv) {
 		return ""
 	}
-	b := s.cachedExtensionMemoryBatch(ctx)
 	if dedup == nil {
-		dedup = s.standingTurnDedup(ctx, machine, session, b)
+		dedup = s.standingTurnDedup(ctx, machine, session, s.extensionMemoryBatch(ctx))
 	}
 	recall := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
 	if !legacyOpen && len(recall.Lines()) == 0 {
 		return ""
 	}
-	section, delivered := f.Scene.DynamicWithRecall(recall, nil, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
-		if !f.MemoryCheck {
-			return ""
-		}
-		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
-	}, func() []string {
+	section, delivered := f.Scene.DynamicWithRecall(recall, nil, f.MemoryLang, limit, dedup, normalizeMemoryLine, nil, func() []string {
 		if !legacyOpen {
 			return nil
 		}

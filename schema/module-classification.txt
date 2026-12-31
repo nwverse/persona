@@ -856,6 +856,7 @@ go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/channelcall core
+go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/healthclaim core
@@ -871,6 +872,7 @@ go server/internal/extmgr/moduleslot core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/nodeslots core
 go server/internal/extmgr/outboundhooks core
+go server/internal/extmgr/outwardpreview core
 go server/internal/extmgr/outwardwrite core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
@@ -1082,6 +1084,7 @@ go server/internal/node/agentexec/t3code/status core
 go server/internal/node/agentexec/t3code/visit core
 go server/internal/node/agentexec/t3code/visit/t3codevisittest core
 go server/internal/node/agentexec/termhost core
+go server/internal/node/agentexec/termhost/fullclient core
 go server/internal/node/agentexec/termhost/herdr core
 go server/internal/node/agentexec/termhost/herdr/classic core
 go server/internal/node/agentexec/termhost/hostproc core
@@ -1128,6 +1131,7 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/localext core
 go server/internal/node/integration/policyrefresh core
 go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
@@ -1159,9 +1163,11 @@ go server/internal/node/openingfreezetest core
 go server/internal/node/orcachattest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
+go server/internal/node/preview/linkbrowser core
 go server/internal/node/preview/local core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
+go server/internal/node/resident/ownerlines core
 go server/internal/node/resident/sessionlist core
 go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core
@@ -1397,6 +1403,7 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaAppCore core
+apple apple/Packages/PersonaAssistant core
 apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core

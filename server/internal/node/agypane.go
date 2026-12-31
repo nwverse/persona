@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -397,15 +398,15 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 			info["title"] = a.Title
 		}
 	}
-	if st, ok := n.state.get(id); ok {
-		if st.Launcher != "" {
-			info["launcher"] = st.Launcher
+	if st, ok := n.state.Get(id); ok {
+		if st.Launcher() != "" {
+			info["launcher"] = st.Launcher()
 		}
-		if st.Model != "" {
-			info["model"] = st.Model
+		if st.Model() != "" {
+			info["model"] = st.Model()
 		}
-		if st.AppMode != "" {
-			info["permission_mode"] = st.AppMode
+		if st.AppMode() != "" {
+			info["permission_mode"] = st.AppMode()
 		}
 	}
 	if conversation := n.agyConversation(id, pane); conversation != "" {
@@ -561,9 +562,9 @@ func (c agyCLI) live(r *listedPane) liveRow {
 	return row
 }
 
-func (agyCLI) restored(s *proto.Session, st sessionState) {
-	if strings.HasPrefix(st.Launcher, agyProfilePrefix) {
-		s.SetQuotaScope(proto.AgyAccountScope(st.Launcher, ""))
+func (agyCLI) restored(s *proto.Session, st record.View) {
+	if strings.HasPrefix(st.Launcher(), agyProfilePrefix) {
+		s.SetQuotaScope(proto.AgyAccountScope(st.Launcher(), ""))
 	}
 }
 
@@ -740,7 +741,7 @@ func (r *agyPaneRow) merge() {
 		r.busy = true
 		s.Queued = n.agyQueuedFor(r.id, r.a.PaneID)
 	} else {
-		n.clearAgyQueue(r.id, r.a.PaneID)
+		n.agyQueues.Clear(r.id, r.a.PaneID)
 	}
 	r.introducedAs(cmp.Or(r.conversation, r.id))
 }

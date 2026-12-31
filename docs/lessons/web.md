@@ -377,6 +377,10 @@ reading `isOrchestratorModelId` through `lib/orchestrator-models.ts`'s re-export
 with it: `lib/extension-ui.ts`, on the first screen only for `KNOWN_ITEMS`, would move `lib/extension-ui-v6.ts` into the
 idle tier through the idle chart and view pages, over `IDLE_TIER_BUDGET`.
 
+Check both the reader and the renderer (#51138). Moving a card's open action out of its shell still leaves the
+target parser on the first screen if the transcript imports its reply tag parser from the same module. Import the
+tag parser directly and keep open actions with the controls so a click retains the browser's user activation.
+
 Such a split also moves the idle line when no idle code changes (#31983). The idle pages import first-screen code by
 its minified export names, and the build counts their gzip without fixing names, so a change in what `app-first` exports
 renames those imports and the locals that follow them. Six splits that left every idle chunk's modules as they were
@@ -408,6 +412,10 @@ make synchronous unit suites preload the new boundary; the browser check still o
 New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
 
 ## Narrow startup locale entries against the built cold chunks
+
+When the build asks for new startup keys, check which import brought in their reader first. In #51079 the chat
+shell needed the link picker's close handler. Publishing a copy of picker visibility into `link-more.ts` made the
+shell load document editing too. Moving three strings into startup still left the first screen over budget.
 
 A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
 chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
@@ -2858,6 +2866,12 @@ hub leaves the title out on purpose, and each stand-in put it back. Before you f
 it may have meant that, and give a surface one function for the name rather than `a || b || c` of its own: the sidebar,
 the system notification, Main chat's tray and the answered history each had one, and a fix of the chain alone would have
 missed them. Test it with a page that does know the name, and with the field going away while the card waits.
+
+## A rule the first screen must know can keep its answer there and its reasoning elsewhere (#51013)
+
+A blocked bot has to be known from the first frame, or its cached chat shows for a moment after a reload. The code that
+works it out cost 630 B of the first screen, most of the room left. Only the kept answer and a short queue stayed there
+(`lib/bot-shut.ts`, 260 B with the calls). The rest loads after the first render and reads what the queue held, in order.
 
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
