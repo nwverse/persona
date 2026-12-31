@@ -1069,6 +1069,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.history" {
 		out = m.historyTold(out)
 	}
+	if p.Method == "agentbot.roster" {
+		m.noteRoster(out)
+	}
 	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}

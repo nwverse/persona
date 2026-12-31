@@ -1,0 +1,458 @@
+package devices
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
+)
+
+// restNode is the computer of a manager that has an archive: what it was asked, how it answers, and what nobody is given of the archive.
+type restNode struct {
+	t       *testing.T
+	d       *Devices
+	m       *Machine
+	node    *heldNode
+	mu      sync.Mutex
+	asked   [][]string
+	answer  func(sessions []wireids.SessionID) (proto.SessionsBots, error)
+	folders map[string]string    // of the archive's sessions
+	changed map[string]time.Time // when their records changed
+	of      int
+}
+
+// newRestNode is that computer, on store st, connected once up is closed. Its bot b1 lives in /bots/helper.
+func newRestNode(t *testing.T, st Store, id string, up chan struct{}, folders map[string]string) *restNode {
+	t.Helper()
+	r := &restNode{t: t, d: newTestDevices(t), node: botNode(), folders: folders, changed: map[string]time.Time{}}
+	r.d.opts.Store = st
+	r.node.listed = []string{}
+	for session := range folders {
+		r.changed[session] = time.Now().Add(-time.Hour)
+	}
+	r.d.opts.ArchivedRow = func(machine, session string) (proto.Session, bool, bool) {
+		folder, ok := folders[session]
+		return proto.Session{SessionID: session, Cwd: folder}, ok, true
+	}
+	r.node.whose = func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		var ids []string
+		for _, id := range sessions {
+			ids = append(ids, id.String())
+		}
+		r.asked = append(r.asked, ids)
+		if r.answer == nil {
+			return proto.SessionsBots{}, nil
+		}
+		return r.answer(sessions)
+	}
+	r.m = laterMachine(t, r.d, id, id, r.node, up)
+	return r
+}
+
+// learns has the archive told, as with every list of the computer's.
+func (r *restNode) learns() {
+	r.d.LearnBotChats(r.m.cfg.ID, fmt.Sprint("archive ", r.of), func() ([]string, map[string]string, map[string]time.Time) { return nil, r.folders, r.changed })
+}
+
+// roster has the bots read, as the extensions' manager does. blocked: the bot's folder is, as the computer has it.
+func (r *restNode) roster(blocked bool) {
+	r.t.Helper()
+	r.node.says = map[string]any{"agentbot.roster": proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Name: "Helper", Folder: "/bots/helper", Blocked: blocked}}}}
+	if _, err := r.d.Call(r.t.Context(), devicewire.NodeCall{MachineID: r.m.cfg.ID, Method: "agentbot.roster", TimeoutMS: 2000}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// questions are what the computer was asked since the last call, a string for each.
+func (r *restNode) questions() string {
+	synctest.Wait()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var all []string
+	for _, ids := range r.asked {
+		slices.Sort(ids)
+		all = append(all, strings.Join(ids, " "))
+	}
+	r.asked = nil
+	return strings.Join(all, " | ")
+}
+
+// keptBack are the archive's sessions that nobody is given.
+func (r *restNode) keptBack() string {
+	var ids []string
+	withheld := r.d.Withholds(r.m.cfg.ID)
+	for session, folder := range r.folders {
+		if withheld != nil && withheld(&proto.Session{SessionID: session, Cwd: folder}) {
+			ids = append(ids, session)
+		}
+	}
+	slices.Sort(ids)
+	return strings.Join(ids, " ")
+}
+
+func (r *restNode) want(what, asked, keptBack string) {
+	r.t.Helper()
+	if got := r.questions(); got != asked {
+		r.t.Errorf("%s: asked %q, want %q", what, got, asked)
+	}
+	if got := r.keptBack(); got != keptBack {
+		r.t.Errorf("%s: %q are kept back, want %q", what, got, keptBack)
+	}
+}
+
+func (r *restNode) answers(got proto.SessionsBots, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.answer = func([]wireids.SessionID) (proto.SessionsBots, error) { return got, err }
+}
+
+// whoseTheyAre is what the computer knows: a chat of the blocked bot's in a folder no rule names, one of another bot's, one that is nobody's
+// and one that is from its Orca without a word on whose it is. It has no word of the ordinary ones, whatever they are called.
+var whoseTheyAre = proto.SessionsBots{Chats: []proto.SessionOfBot{{SessionID: "bots", Bot: proto.BotRef{ID: "b1", Name: "Helper"}, Folder: "/work/site", Home: "/bots/helper"},
+	{SessionID: "other bot's", Bot: proto.BotRef{ID: "b2", Name: "Second"}, Folder: "/work/site", Home: "/bots/second"}},
+	Nobodys: []wireids.SessionID{"nobodys"}, Unknown: []wireids.SessionID{"orcas"}}
+
+func restFolders() map[string]string {
+	return map[string]string{"bots": "/work/site", "other bot's": "/work/site", "nobodys": "/work/site", "orcas": "/work/site", "fork": "/work/site", "plain": "/work/helper"}
+}
+
+const allOfRest = "bots fork nobodys orcas other bot's plain"
+
+// A chat of a blocked bot's that works where no rule holds is told from the rest of the archive by its computer alone. It is asked only while
+// a bot is blocked there, once, and by the ids alone. Only the blocked bot's own is kept back, from the answer on: where a chat is from says
+// nothing of whose it is, and no word of one nothing at all. The rule's lift gives it back, and what was learned holds for the next manager.
+func TestTheRestOfTheArchiveIsAskedAboutWhileABotIsBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, up := newMemStore(), make(chan struct{})
+		r, other := newRestNode(t, st, "mac", up, restFolders()), newRestNode(t, st, "win", up, restFolders())
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(whoseTheyAre, nil)
+		all := []*restNode{r, other}
+		for _, n := range all {
+			block(t, n.m, "/bots/helper")
+			n.learns()
+			later(time.Minute)
+			n.want("away", "", "")
+		}
+		close(up)
+		later(time.Minute)
+		for _, n := range all {
+			n.learns()
+			later(time.Minute)
+			n.want("a folder is blocked, and nobody has said that a bot is", "", "")
+			n.roster(true)
+			later(time.Second)
+		}
+		r.want("its bot is", allOfRest, "bots")
+		other.want("the same ids on another computer, which knows none", allOfRest, "")
+		if params, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: []wireids.SessionID{"bots"}}); string(params) != `{"sessions":["bots"]}` {
+			t.Errorf("the computer is told more than the ids: %s", params)
+		}
+		block(t, r.m, "")
+		r.want("lifted", "", "")
+		block(t, r.m, "/bots/helper")
+		r.want("blocked again: what is known holds at once", "", "bots")
+		later(time.Second) // the store has it
+
+		next := newRestNode(t, st, "mac", make(chan struct{}), restFolders())
+		next.learns()
+		next.want("the next manager, the computer away", "", "bots")
+	})
+}
+
+// However often the computer connects or its bots change, it is not asked again about what it had no word of, for an hour. It is about what it
+// knew, as a chat can be given to a bot, once a minute at most. A record that changes and another program of the computer's are asked about anew.
+func TestTheRestOfTheArchiveIsNotAskedAboutOverAndOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		r := newRestNode(t, newMemStore(), "mac", up, restFolders())
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(whoseTheyAre, nil)
+		later(time.Second)
+		block(t, r.m, "/bots/helper")
+		r.learns()
+		r.roster(true)
+		later(time.Second)
+		r.want("at first", allOfRest, "bots")
+		changes := func(times int) {
+			for range times {
+				_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+				later(3 * time.Second)
+				r.learns()
+				later(3 * time.Second)
+			}
+		}
+		changes(5)
+		r.want("its bots change within a minute", "", "bots")
+		changes(10)
+		r.want("and again", "nobodys orcas", "bots")
+		later(2 * time.Minute)
+		r.learns()
+		later(time.Second)
+		r.want("the last change, which came within that minute", "nobodys orcas", "bots")
+		for range 20 {
+			later(time.Minute)
+			r.learns()
+		}
+		r.want("nothing changes", "", "bots")
+		for range 3 {
+			r.node.drop()
+			later(time.Minute)
+			r.learns()
+			later(time.Second)
+		}
+		if got := r.questions(); strings.Contains(got, "plain") || strings.Contains(got, "fork") || strings.Count(got, "nobodys") > 3 {
+			t.Errorf("it connects three times: asked %q", got)
+		}
+
+		given := whoseTheyAre
+		given.Chats = append(slices.Clone(given.Chats), proto.SessionOfBot{SessionID: "nobodys", Bot: proto.BotRef{ID: "b1"}, Folder: "/work/site", Home: "/bots/helper"})
+		given.Nobodys = nil
+		r.answers(given, nil)
+		later(time.Minute)
+		changes(1)
+		r.want("one is given to the bot", "nobodys orcas", "bots nobodys")
+
+		r.answers(proto.SessionsBots{}, nil)
+		later(time.Hour)
+		r.learns()
+		later(time.Second)
+		if got := r.questions(); got != "fork orcas plain" && got != "fork plain" {
+			t.Errorf("an hour later: asked %q", got)
+		}
+		if got := r.keptBack(); got != "bots nobodys" {
+			t.Errorf("a book that has lost them takes nothing back: %q", got)
+		}
+		r.changed["plain"], r.of = time.Now(), r.of+1
+		r.learns()
+		later(time.Second)
+		r.want("a record changes", "plain", "bots nobodys")
+		r.m.mu.Lock()
+		r.m.info.Version = "newer"
+		r.m.mu.Unlock()
+		later(time.Minute)
+		r.learns()
+		later(time.Second)
+		r.want("another program", "fork orcas plain", "bots nobodys")
+	})
+}
+
+// No answer is no answer: the sessions are asked about again, ever more seldom, and nothing is taken for ordinary or kept back meanwhile. The
+// questions that cannot wait go on as before.
+func TestTheRestOfTheArchiveWithoutAnAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		r := newRestNode(t, newMemStore(), "mac", up, restFolders())
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(whoseTheyAre, errors.New("unknown method"))
+		later(time.Second)
+		block(t, r.m, "/bots/helper")
+		r.learns()
+		r.roster(true)
+		tries := 0
+		for range 24 * 60 {
+			later(time.Minute)
+			r.learns()
+			if tries += strings.Count(r.questions(), "plain"); tries == 3 && r.keptBack() != "" {
+				t.Fatalf("kept back without an answer: %s", r.keptBack())
+			}
+		}
+		if tries < 24 || tries > 32 {
+			t.Errorf("asked %d times in a day", tries)
+		}
+		r.node.drop()
+		later(time.Second)
+		r.learns()
+		r.want("it connects again", "", "")
+		r.answers(whoseTheyAre, nil)
+		later(time.Hour)
+		r.learns()
+		later(time.Second)
+		r.want("it answers", allOfRest, "bots")
+	})
+}
+
+// The sessions of a blocked folder come first, and the rest of the archive goes on after them.
+func TestTheRestOfTheArchiveWaitsForTheOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		folders := restFolders()
+		folders["there"] = "/bots/helper/notes"
+		r := newRestNode(t, newMemStore(), "mac", up, folders)
+		t.Cleanup(func() { later(time.Minute) })
+		later(time.Second)
+		if _, err := r.m.editHiddenAgentDirs(t.Context(), func([]proto.HiddenAgentDir) ([]proto.HiddenAgentDir, error) {
+			return []proto.HiddenAgentDir{{Pattern: "/bots/helper", Enabled: true, Action: proto.AgentDirBlock}, {Pattern: "/bots/helper/*", Enabled: true, Action: proto.AgentDirBlock}}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r.d.SetKeep(map[string][]string{"mac": {"plain"}})
+		r.roster(true)
+		r.learns()
+		later(10 * time.Second)
+		r.want("one after the other", "plain there | bots fork nobodys orcas other bot's", "")
+		r.answers(proto.SessionsBots{}, errors.New("busy"))
+		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		later(65 * time.Second)
+		if got := r.questions(); got != "plain there | plain there | plain there" {
+			t.Errorf("those that cannot wait are asked about again as before: %q", got)
+		}
+	})
+}
+
+// Only a bot that is blocked opens the questions: by the computer's own word, or by the rules of now and where its bots live. That Orca does
+// not run says nothing, so what was known of its bots stands.
+func TestWhatOpensTheQuestionsAboutTheRest(t *testing.T) {
+	d := newTestDevices(t)
+	d.opts.Store = newMemStore()
+	m := offlineMachine(d, "mac", "Studio Mac")
+	roster := func(running bool, bots ...proto.OrcaBot) {
+		raw, _ := json.Marshal(proto.OrcaBotRoster{Running: running, Bots: bots})
+		m.noteRoster(raw)
+	}
+	want := func(what string, is bool) {
+		t.Helper()
+		if got := m.hasBlockedBot(t.Context()); got != is {
+			t.Errorf("%s: %t", what, got)
+		}
+	}
+	roster(true, proto.OrcaBot{BotID: "b1", Folder: "/bots/helper", Blocked: true})
+	want("no rule", false)
+	block(t, m, "/work/site")
+	want("the computer has it as blocked, by a link that is not known here", true)
+	roster(true, proto.OrcaBot{BotID: "b1", Folder: "/bots/helper"}, proto.OrcaBot{BotID: "b2"})
+	want("another folder is", false)
+	block(t, m, "/bots/helper")
+	want("its folder is", true)
+	roster(false)
+	want("Orca does not run", true)
+	roster(true)
+	want("it has no bots any more", false)
+	m.takeRows(botNode().sessions())
+	want("its Home Chat was listed there once", true)
+	m.noteRoster(json.RawMessage(`"not a roster"`))
+	want("an answer that cannot be read", true)
+	block(t, m, "")
+	want("lifted", false)
+}
+
+// Of a bot that is gone the computer may still have the chats, and not where it lived. What is known here of that holds. When nothing is, nobody
+// can say that it was blocked: its chats are told, and asked about as seldom as those that the computer has no word of.
+func TestTheRestOfTheArchiveOfABotThatIsGone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		r := newRestNode(t, newMemStore(), "mac", up, map[string]string{"old": "/work/site", "older": "/work/site"})
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(proto.SessionsBots{Chats: []proto.SessionOfBot{{SessionID: "old", Bot: proto.BotRef{ID: "b1"}, Folder: "/work/site"}, {SessionID: "older", Bot: proto.BotRef{ID: "gone"}, Folder: "/work/site"}}}, nil)
+		later(time.Second)
+		block(t, r.m, "/bots/helper")
+		r.m.takeRows(botNode().sessions()) // b1's Home Chat was in a list
+		r.roster(true)
+		r.learns()
+		later(time.Second)
+		r.want("one of them is known to have lived there", "old older", "old")
+		for range 10 {
+			_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+			later(2 * time.Minute)
+			r.learns()
+		}
+		r.want("the bots change", "", "old")
+	})
+}
+
+// A computer that does not come to an end with the rest keeps nothing else waiting for long.
+func TestASlowAnswerAboutTheRestHoldsNothingUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		r := newRestNode(t, newMemStore(), "mac", up, restFolders())
+		t.Cleanup(func() { later(time.Minute) })
+		var urgent sync.Map
+		began := time.Now()
+		r.node.whose = func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
+			if slices.Contains(sessions, "kept") {
+				urgent.LoadOrStore("kept", time.Since(began))
+				return proto.SessionsBots{}, nil
+			}
+			later(40 * time.Second)
+			return whoseTheyAre, nil
+		}
+		later(time.Second)
+		block(t, r.m, "/bots/helper")
+		r.learns()
+		began = time.Now()
+		r.roster(true)
+		later(time.Second)
+		r.d.SetKeep(map[string][]string{"mac": {"kept"}})
+		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		later(45 * time.Second)
+		if after, asked := urgent.Load("kept"); !asked || after.(time.Duration) > restWait+botChatsPause {
+			t.Errorf("asked %t, after %v", asked, after)
+		}
+		if got := r.keptBack(); got != "" {
+			t.Errorf("an answer that nobody waits for any more counts: %s", got)
+		}
+	})
+}
+
+// A large archive goes in batches with a pause between them, those whose record changed last first, and once in an hour.
+func TestTheRestOfALargeArchive(t *testing.T) {
+	for _, n := range []int{5000, restMost + 1234} {
+		synctest.Test(t, func(t *testing.T) {
+			folders := make(map[string]string, n)
+			for i := range n {
+				folders[fmt.Sprintf("00000000-0000-4000-8000-%012d", i)] = fmt.Sprintf("/work/p%d", i%200)
+			}
+			up := make(chan struct{})
+			close(up)
+			r := newRestNode(t, newMemStore(), "mac", up, folders)
+			t.Cleanup(func() { later(time.Minute) })
+			base := time.Now().Add(-30 * 24 * time.Hour)
+			for i := range n {
+				r.changed[fmt.Sprintf("00000000-0000-4000-8000-%012d", i)] = base.Add(time.Duration(i) * time.Second)
+			}
+			later(time.Second)
+			block(t, r.m, "/bots/helper")
+			r.learns()
+			began, bytes, sessions, last, first := time.Now(), 0, 0, time.Duration(0), ""
+			r.mu.Lock()
+			r.answer = func(ids []wireids.SessionID) (proto.SessionsBots, error) {
+				raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: ids})
+				if first == "" {
+					first = ids[0].String()
+				}
+				if len(ids) > restBatch {
+					t.Errorf("%d at once", len(ids))
+				}
+				bytes, sessions, last = bytes+len(raw), sessions+len(ids), time.Since(began)
+				return proto.SessionsBots{}, nil
+			}
+			r.mu.Unlock()
+			r.roster(true)
+			for range 50 {
+				later(time.Minute)
+				_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+				r.learns()
+			}
+			t.Logf("%d records: %d ids in %d questions, %d KB, the last after %v", n, sessions, len(r.asked), bytes/1000, last)
+			if want := min(n, restMost); sessions != want || len(r.asked) != (want+restBatch-1)/restBatch || last > time.Duration(want/restBatch)*botChatsPause || first != fmt.Sprintf("00000000-0000-4000-8000-%012d", n-1) {
+				t.Errorf("asked about %d, want %d; the first is %s", sessions, want, first)
+			}
+		})
+	}
+}

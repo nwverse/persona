@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
@@ -362,11 +363,11 @@ func WithoutBlockedBots(machine string, list []proto.Session, devices any) []pro
 // again may not say either that it is from Orca. It is taken for that only when the computer has said it of this session (devices.ListedByOrca).
 func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []proto.Session) {
 	if d, ok := devices.(interface {
-		LearnBotChats(machine string, of any, kept func() (sessions []string, unnamed map[string]string))
+		LearnBotChats(machine string, of any, kept func() (sessions []string, unnamed map[string]string, rest map[string]time.Time))
 	}); ok {
-		d.LearnBotChats(machine, part.Of, func() (sessions []string, unnamed map[string]string) {
+		d.LearnBotChats(machine, part.Of, func() (sessions []string, unnamed map[string]string, rest map[string]time.Time) {
 			defer part.Read()()
-			unnamed = map[string]string{}
+			unnamed, rest = map[string]string{}, map[string]time.Time{}
 			for _, rec := range part.Records {
 				switch kept := &rec.Session; {
 				case kept.MachineID != machine:
@@ -374,9 +375,12 @@ func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []pr
 					sessions = append(sessions, kept.SessionID)
 				case rec.NamesNoApp() && kept.Cwd != "":
 					unnamed[kept.SessionID] = kept.Cwd
+					if !rec.OfBot() {
+						rest[kept.SessionID] = rec.ChangedAt
+					}
 				}
 			}
-			return sessions, unnamed
+			return sessions, unnamed, rest
 		})
 	}
 	d, ok := devices.(interface{ BlocksAgentFolder(id, folder string) bool })

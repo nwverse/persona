@@ -35,7 +35,7 @@ type ruledDevices struct {
 	proven atomic.Pointer[[]string]
 	// asked is called whenever the rules are read, as the decoration of every row does.
 	asked atomic.Pointer[func()]
-	asks  atomic.Pointer[func() ([]string, map[string]string)] // what LearnBotChats was given
+	asks  atomic.Pointer[func() ([]string, map[string]string, map[string]time.Time)] // what LearnBotChats was given
 	// said are sessions that the computer has said to be from its Orca, whoever's they are.
 	said atomic.Pointer[[]string]
 	// orcas are the sessions that the archive has from the computer's Orca, whatever a row says of them. unread: it has not been read, and
@@ -62,7 +62,7 @@ func (d *ruledDevices) ListedByOrca(machine string) func(session string) bool {
 	}
 }
 
-func (d *ruledDevices) LearnBotChats(machine string, _ any, kept func() ([]string, map[string]string)) {
+func (d *ruledDevices) LearnBotChats(machine string, _ any, kept func() ([]string, map[string]string, map[string]time.Time)) {
 	if machine == "box" {
 		d.asks.Store(&kept)
 	}
@@ -261,9 +261,14 @@ func (d *ruledDevices) wantAsks(t *testing.T, sessions []string, unnamed map[str
 	if kept == nil {
 		t.Fatal("nothing to ask about")
 	}
-	of, folders := (*kept)()
+	of, folders, rest := (*kept)()
 	if slices.Sort(of); !slices.Equal(of, sessions) || !maps.Equal(folders, unnamed) {
 		t.Errorf("asked about %q and %q, want %q and %q", of, folders, sessions, unnamed)
+	}
+	for session, changed := range rest { // the same ones, with when their record changed
+		if _, is := unnamed[session]; !is || changed.IsZero() || len(rest) != len(unnamed) {
+			t.Errorf("of these %q changed at %v", session, changed)
+		}
 	}
 }
 
