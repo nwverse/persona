@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const pruneRuleID = "11111111-2222-3333-4444-555555555555"
@@ -158,6 +160,56 @@ func assertOverflowBackup(t *testing.T, path, original string) {
 	}
 	if got := readPruneFile(t, backup); got != original {
 		t.Fatal("the backup is not the complete original transcript")
+	}
+}
+
+func TestPruneChangesHistoryOnReopen(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		tail  []string
+		prune func(string) (bool, bool, error)
+	}{
+		{"refusal", refusalTurnLines("two"), PruneClaudeRefusalFile},
+		{"overflow", overflowTurnLines("two", "two", overflowFixtureText, false), PruneClaudeContextOverflowFile},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clean := cleanTurn("one")
+			target := writePruneFile(t, append(clean, test.tail...))
+			if err := os.Chmod(target, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			path := target
+			if runtime.GOOS != "windows" {
+				path = filepath.Join(t.TempDir(), "link.jsonl")
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, before, err := transcript.NewFile(path).RefreshSpan()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := test.prune(path); err != nil {
+				t.Fatal(err)
+			}
+			_, after, err := transcript.NewFile(path).RefreshSpan()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.History == before.History {
+				t.Errorf("reopened transcript kept history %q", before.History)
+			}
+			if got := readPruneFile(t, target); got != strings.Join(clean, "\n")+"\n" {
+				t.Errorf("expected only the clean turn at the target, got %q", got)
+			}
+			info, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !prunePermIs(info, 0o640) {
+				t.Errorf("target mode = %o, want 0640", info.Mode().Perm())
+			}
+		})
 	}
 }
 

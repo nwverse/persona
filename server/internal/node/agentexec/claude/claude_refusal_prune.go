@@ -239,13 +239,8 @@ func PruneClaudeRefusalFile(path string) (pruned bool, hasCleanTurns bool, err e
 		return false, true, err
 	}
 	if firstRefused > 0 || turns[firstRefused].afterBarrier {
-		if err := f.Truncate(turns[firstRefused].startOffset); err != nil {
-			return false, true, err
-		}
-		if err := f.Sync(); err != nil {
-			return false, true, err
-		}
-		return true, true, nil
+		err = replaceTranscriptPrefix(f, turns[firstRefused].startOffset)
+		return err == nil, true, err
 	}
 	// The very first turn was refused: no clean turn follows it, so there is nothing to resume. The backup is the
 	// session's only copy of the file.
@@ -256,6 +251,30 @@ func PruneClaudeRefusalFile(path string) (pruned bool, hasCleanTurns bool, err e
 		return false, false, err
 	}
 	return true, false, nil
+}
+
+func replaceTranscriptPrefix(src *os.File, end int64) error {
+	target, err := filepath.EvalSymlinks(src.Name())
+	if err != nil {
+		return err
+	}
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".prune-*")
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyN(tmp, io.NewSectionReader(src, 0, end), end)
+	err = errors.Join(err, tmp.Chmod(info.Mode().Perm()), tmp.Sync(), tmp.Close(), src.Close())
+	if err == nil {
+		err = os.Rename(tmp.Name(), target)
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
+	}
+	return nil
 }
 
 // isRefusalCompactBarrier reports a main-chain record marking a successful Claude Code compaction.
