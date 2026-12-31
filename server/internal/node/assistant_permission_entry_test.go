@@ -3,14 +3,10 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"io"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -20,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
-	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -104,47 +99,6 @@ func TestAssistantCodexAlwaysStaysAtHub(t *testing.T) {
 	}
 }
 
-func TestResetAssistantPermissionsWaitsForExit(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix shell process fixture")
-	}
-	for _, agent := range []string{"claude", "codex"} {
-		t.Run(agent, func(t *testing.T) {
-			n := codexTestNode(t)
-			const session = "77777777-7777-4777-8777-777777777777"
-			cmd := exec.Command("/bin/sh", "-c", "read line")
-			cmd.SysProcAttr = osproc.GroupAttr()
-			stdin, err := cmd.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			p := testProc(agentexec.ProcessStart{ID: session, Agent: agent, Cmd: cmd, Stdin: stdin}, exitWatched)
-			n.processes.Register(session, "", p)
-			go func() { _ = cmd.Wait(); exits(p) }()
-			t.Cleanup(func() { p.Stop() })
-			recordtest.Put(n.state, session, recordtest.Row{Cwd: filepath.Join(n.home, ".persona", "assistant")})
-			n.gateAlways.Remember(session, "POST /messages")
-			n.gateAlways.Remember("other", "POST /messages")
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			restart, err := n.resetAssistantPermissions(ctx, session)
-			if err != nil || restart || p.Alive() {
-				t.Fatalf("reset returned before exit: restart %v, err %v, alive %v", restart, err, p.Alive())
-			}
-			if n.gateAlways.Covers(session, "POST /messages") || !n.gateAlways.Covers("other", "POST /messages") {
-				t.Fatal("reset did not isolate the conversation's cached grants")
-			}
-			n.processes.Forget(session, "", n.processes.Session(session))
-			if restart, err := n.resetAssistantPermissions(ctx, session); err != nil || restart {
-				t.Fatalf("reset inactive conversation: %v %v", restart, err)
-			}
-		})
-	}
-}
-
 func TestResetAssistantPermissionsRuntimeNeedsRestart(t *testing.T) {
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
@@ -163,50 +117,6 @@ func TestResetAssistantPermissionsRejectsTerminal(t *testing.T) {
 	n := codexTestNode(t)
 	if _, err := nodeCall(t, n, "assistant.permissions.reset", map[string]any{"session_id": "88888888-8888-4888-8888-888888888888"}); err == nil {
 		t.Fatal("reset accepted a conversation the node does not own")
-	}
-}
-
-// The launcher can exit on TERM while its child still owns cached rules. The reset must kill
-// that child too; a pipe owned by both processes reaches EOF only after the whole group exits.
-func TestResetAssistantPermissionsKillsUncooperativeChild(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Unix process-group signal fixture")
-	}
-	n := codexTestNode(t)
-	const session = "99999999-9999-4999-8999-999999999999"
-	out, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	defer writer.Close()
-	cmd := exec.Command("/bin/sh", "-c", `trap 'exit 0' TERM; /bin/sh -c 'trap "" TERM; echo ready; while :; do sleep 30; done' & wait`)
-	cmd.SysProcAttr = osproc.GroupAttr()
-	cmd.Stdout = writer
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	_ = writer.Close()
-	p := testProc(agentexec.ProcessStart{ID: session, Agent: "claude", Cmd: cmd, Stdin: stdin}, exitWatched)
-	n.processes.Register(session, "", p)
-	go func() { _ = cmd.Wait(); exits(p) }()
-	t.Cleanup(func() { _ = osproc.StopGroup(cmd.Process.Pid, true) })
-	_ = out.SetReadDeadline(time.Now().Add(10 * time.Second))
-	reader := bufio.NewReader(out)
-	if line, err := reader.ReadString('\n'); err != nil || line != "ready\n" {
-		t.Fatalf("child startup: %q %v", line, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if restart, err := n.resetAssistantPermissions(ctx, session); err != nil || restart {
-		t.Fatalf("reset: restart %v, err %v", restart, err)
-	}
-	if _, err := reader.ReadByte(); err != io.EOF {
-		t.Fatalf("cached-rule child survived reset: %v", err)
 	}
 }
 

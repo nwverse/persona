@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 
 	"context"
 	"encoding/json"
@@ -200,7 +201,7 @@ func TestAssistantNewProfileAuthFailsOpen(t *testing.T) {
 			n.home = os.Getenv("HOME")
 			n.dir = filepath.Join(n.home, ".persona")
 			n.claudeV.set("2.1.308")
-			selected := n.assistantConfigDir(tc.launcher, "")
+			selected := n.profiles().ConfigDir(tc.launcher, "")
 			if tc.managed {
 				n.setManaged([]proto.ManagedLauncher{{Name: tc.launcher, BaseURL: "https://gw.example.com", APIKey: "test-key"}})
 			}
@@ -226,13 +227,13 @@ func TestAssistantNewProfileAuthFailsOpen(t *testing.T) {
 func TestAssistantProfileSelectionBoundaries(t *testing.T) {
 	t.Run("scope cannot escape", func(t *testing.T) {
 		n := scopedTestNode(t)
-		if _, err := n.assistantProfileSelection(context.Background(), "", "claude", t.TempDir(), false); err == nil {
+		if _, err := n.selectProfile(context.Background(), "", "claude", t.TempDir(), false); err == nil {
 			t.Fatal("an external profile escaped the node's session scope")
 		}
-		if got, err := n.assistantProfileSelection(context.Background(), "", "claude", "", false); err != nil || got != n.sessionScope.claude {
+		if got, err := n.selectProfile(context.Background(), "", "claude", "", false); err != nil || got != n.sessionScope.claude {
 			t.Fatalf("scoped default=%q: %v", got, err)
 		}
-		if got, err := n.assistantProfileSelection(context.Background(), "", "claude", "legacy", false); err != nil || got != n.sessionScope.claude {
+		if got, err := n.selectProfile(context.Background(), "", "claude", "legacy", false); err != nil || got != n.sessionScope.claude {
 			t.Fatalf("legacy did not resolve to the node's scoped profile: got %q, want %q (error %v)", got, n.sessionScope.claude, err)
 		}
 	})
@@ -241,10 +242,10 @@ func TestAssistantProfileSelectionBoundaries(t *testing.T) {
 		profile := t.TempDir()
 		writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
 		settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
-		if got, err := f.n.assistantProfileSelection(context.Background(), "", "work", "", false); err != nil || got != profile {
+		if got, err := f.n.selectProfile(context.Background(), "", "work", "", false); err != nil || got != profile {
 			t.Fatalf("wrapper default=%q: %v", got, err)
 		}
-		if _, err := f.n.assistantProfileSelection(context.Background(), "", "work", t.TempDir(), false); err == nil {
+		if _, err := f.n.selectProfile(context.Background(), "", "work", t.TempDir(), false); err == nil {
 			t.Fatal("a conflicting wrapper was accepted")
 		}
 	})
@@ -341,7 +342,7 @@ done
 			if got := envValue(nowOf(f.proc(res.SessionID)).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile[tc.start] {
 				t.Fatalf("the conversation runs in %q, want %q", got, profile[tc.start])
 			}
-			if st, _ := recordtest.Get(n.state, res.SessionID); !sameAssistantProfile(st.ConfigDir, profile[tc.start]) {
+			if st, _ := recordtest.Get(n.state, res.SessionID); !nodeassistant.SameAssistantProfile(st.ConfigDir, profile[tc.start]) {
 				t.Fatalf("recorded profile %q, want %q", st.ConfigDir, profile[tc.start])
 			}
 			f.idle(t, res.SessionID)

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -323,7 +324,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 			}
 		}
 		if cwd == "" {
-			cwd = n.assistantDirOf(".persona/assistant")
+			cwd = assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")
 		}
 	}
 	if cwd = n.runtimeAssistantCwd(id, cwd, st); cwd == "" {

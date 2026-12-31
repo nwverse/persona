@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 
 	"encoding/json"
@@ -145,13 +146,13 @@ func TestAssistantResumeFollowsTheTranscriptOverARecordedProfile(t *testing.T) {
 			}
 			p := f.proc(id)
 			got, set := lookupEnv(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR")
-			if want == "default" && set || want != "default" && !sameScopePath(got, want) {
+			if want == "default" && set || want != "default" && !nodeassistant.SameScopePath(got, want) {
 				t.Fatalf("process profile %q (set %v), want %q", got, set, want)
 			}
-			if child := strings.TrimSuffix(f.file("cli-profile"), "\n"); want == "default" && child != "unset" || want != "default" && !sameScopePath(strings.TrimPrefix(child, "set:"), want) {
+			if child := strings.TrimSuffix(f.file("cli-profile"), "\n"); want == "default" && child != "unset" || want != "default" && !nodeassistant.SameScopePath(strings.TrimPrefix(child, "set:"), want) {
 				t.Fatalf("CLI child profile %q, want %q", child, want)
 			}
-			if st, _ := recordtest.Get(n.state, id); st.ConfigDir != want && !sameScopePath(st.ConfigDir, want) {
+			if st, _ := recordtest.Get(n.state, id); st.ConfigDir != want && !nodeassistant.SameScopePath(st.ConfigDir, want) {
 				t.Fatalf("recorded profile %q, want %q", st.ConfigDir, want)
 			}
 			// The recorded profile, asked for explicitly, is no move.

@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 
 	"encoding/json"
@@ -84,7 +85,7 @@ func TestAssistantResumeKeepsARunningProcessProfile(t *testing.T) {
 	n.mu.Lock()
 	n.localTranscripts.Paths().ForgetFresh(id) // past the half minute the remembered path is trusted for
 	n.mu.Unlock()
-	if got := n.transcriptPath(id); !sameScopePath(got, filepath.Join(real, ".claude", "projects", "-assistant", id+".jsonl")) {
+	if got := n.transcriptPath(id); !nodeassistant.SameScopePath(got, filepath.Join(real, ".claude", "projects", "-assistant", id+".jsonl")) {
 		t.Fatalf("newest copy found at %q, want the one in ~/.claude", got)
 	}
 	if _, err := nodeCall(t, n, "assistant.send", params); err != nil {
@@ -94,10 +95,10 @@ func TestAssistantResumeKeepsARunningProcessProfile(t *testing.T) {
 	if p != first {
 		t.Fatal("the second message started another process")
 	}
-	if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); !sameScopePath(got, private) {
+	if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); !nodeassistant.SameScopePath(got, private) {
 		t.Fatalf("process profile %q, want %q", got, private)
 	}
-	if st, _ := recordtest.Get(n.state, id); !sameScopePath(st.ConfigDir, private) {
+	if st, _ := recordtest.Get(n.state, id); !nodeassistant.SameScopePath(st.ConfigDir, private) {
 		t.Fatalf("recorded profile %q while the process runs in %q", st.ConfigDir, private)
 	}
 }
