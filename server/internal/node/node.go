@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
@@ -323,7 +324,7 @@ type Node struct {
 	codexPanes          codexhome.PaneTracker                   // codex pane appearances, restarts, and guessed rows
 	paneSeen            map[string]time.Time                    // claude pane without a host session id -> first seen (zero: there when node started)
 	settings            modelpool.Settings                      // the one mode/effort/model/confirmation ledger (modes.go)
-	ultracodes          map[string]*ultracodeState              // independent Claude ultracode workflow book (ultracode.go)
+	ultracodeBook       ultracode.Book                          // Claude Code's ultracode switch in each session (agentexec/claude/ultracode)
 	heldSends           claude.HeldSends                        // messages outside Claudes held, by session
 	terms               termhost.Streams                        // the terminals streaming to the hub, and the local sockets reading along (terminal.go)
 	fulls               fullclient.Views                        // the web's full herdr views, and their focus sync (terminal.go)
@@ -682,9 +683,8 @@ func New(version string, args ...any) (*Node, error) {
 		bin:     bin,
 		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 
-		panePIDs:   map[string]panePID{},
-		ultracodes: map[string]*ultracodeState{},
-		events:     newHerdrEvents(),
+		panePIDs: map[string]panePID{},
+		events:   newHerdrEvents(),
 		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
 		// isolated Codex fixture lives under the short /tmp root for socket length.
 		// Production keeps the temporary-home protection (#34815).
@@ -1003,7 +1003,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 		if !ok && n.reloadState(ctx) {
 			n.persistAdoptedTasks(adopted)
 			n.state.NoteVisitorProcesses(n.runtimes.runsIn)
-			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
+			n.ultraSwitches().StateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
 		}
@@ -1031,7 +1031,7 @@ const stateLoadTimeout = 20 * time.Second
 
 // loadState pulls session state from the hub and uploads legacy sessions.json once.
 func (n *Node) loadState(ctx context.Context) bool {
-	defer n.ultracodeStateLoaded()
+	defer n.ultraSwitches().StateLoaded()
 	n.resident.StateDirty().NextConnEpoch()
 	n.state.Connect(n.persistState, func(id string) { n.resident.StateDirty().ClearClean(id, 0) })
 	n.importLegacyState()
@@ -1876,7 +1876,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return ok(n.setSessionSpeed(ctx, p.SessionID, p.ServiceTier))
 	}
 	if method == "session.ultracode" {
-		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
+		partial, err := n.ultraSwitches().Set(ctx, p.SessionID, p.Ultracode, p.DismissLost)
+		if partial {
+			err = partialModesErr(err)
+		}
+		return ok(err)
 	}
 	admission := Admission{method: methodName(method), sessionID: p.SessionID, lease: admissionFrom(ctx)}
 	if h := n.methods().sessions[admission.method]; h != nil {
@@ -2844,7 +2848,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			agentUsage(f, items)
 			f.MarkBeforeCompact(items)
-			return nonNil(n.echoed(p.SessionID, f, items))
+			return nodekit.NonNilItems(n.echoed(p.SessionID, f, items))
 		}
 		limit := p.Limit
 		if limit <= 0 || limit > 500 {
@@ -3360,8 +3364,6 @@ func withSpan(m map[string]any, sp transcript.Span, continues bool) map[string]a
 	return m
 }
 
-func nonNil(items []proto.Item) []proto.Item { return nodekit.NonNilItems(items) }
-
 func (n *Node) info(ctx context.Context) proto.NodeInfo {
 	return n.connectionInfo(ctx, false)
 }
@@ -3441,8 +3443,6 @@ func claudeProbe(ctx context.Context) (version string, missing bool) {
 		return oneShot(loginShell(c, localClaudeVersionCommand())).Output()
 	}, claude.ProbeResult)
 }
-
-func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
 func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
 	if n == nil || n.state == nil {

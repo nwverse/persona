@@ -1052,6 +1052,7 @@ go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
 go server/internal/node/agentexec/claude/peer core
+go server/internal/node/agentexec/claude/ultracode core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core

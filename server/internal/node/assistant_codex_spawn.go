@@ -241,8 +241,8 @@ func (p codexSparePort) AbandonFreshStart(id string) {
 	p.n.mu.Lock()
 	p.n.localTranscripts.Paths().Delete(id)
 	p.n.settings.Delete(id)
-	delete(p.n.ultracodes, id)
 	p.n.mu.Unlock()
+	p.n.ultracodeBook.Forget(id)
 }
 
 func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life().Take(id) }

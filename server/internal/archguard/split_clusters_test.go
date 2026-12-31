@@ -118,6 +118,11 @@ var movedClusters = []struct {
 	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
 	{"node", "node/agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
+	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
+	// makes it. The root keeps ultracodeport.go, which answers what the package asks of the node.
+	{"node", "node/agentexec/claude/ultracode", []string{"ultracode.go", "ultracode_history.go"},
+		[]string{"ultracodeState", "Book", "Switches", "Evidence", "NewEvidence", "Wanted", "StartsProcess", "UnsupportedCode",
+			"wantsUltracode", "ultracodeOutcome", "ultracodeVersionNote", "ultracodeCommand", "readUltracodeHistory"}},
 	// The AGY transcript file and the model-run account-stat platform files moved into node/agentexec/agy (#34235, #34336).
 	// The root keeps modelrun_agy_pool.go and agyaliases.go as wiring; W6-5 (#33387) deleted the
 	// modelrun_agy_account.go pure-alias shell and call sites bind the leaf directly (agy.X), with the node GOOS

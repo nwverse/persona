@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -635,7 +636,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 		s.SetAgentIntroduced(true)
 	}
 	n.modeRestartRow(s) // mode_restart.go
-	n.ultracodeRow(s, pass)
+	n.ultraSwitches().Row(s, ultracodePort{n, pass})
 	n.terminalEdits().WakeEffortChange(s)
 	n.assistantRewindCaps(s, st, pass)
 }
@@ -733,7 +734,7 @@ func (n *Node) pollAgents(ctx context.Context) {
 	var listed time.Time
 	for {
 		sigs := n.signalSnapshot()
-		kicked, ok := nextChange(ctx, t.C, sigs, listed)
+		kicked, ok := termherdr.NextChange(ctx, t.C, sigs, listed)
 		if !ok {
 			return
 		}
