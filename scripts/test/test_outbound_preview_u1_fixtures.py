@@ -8,9 +8,9 @@ spec/fixtures/outbound-preview/u1/README.md and enforced by the U1-V1 through U1
 docs/review/ux-invariants.md: full-body visibility before irreversible approval, no quick allow on outward or
 unseen folded/truncated/absent bodies, one canonical message_preview source, displayed/submitted/applied edit and
 revision equality, complete truncation metadata and gates, target/sender/mentions/attachments/reply visibility,
-and additive backward compatibility. Every one of the 32 required scenarios must be present.
+and additive backward compatibility. Every one of the 36 required scenarios must be present.
 
-All 32 scenarios are deterministic and every source reference is a repository file:line verified to exist.
+All 36 scenarios are deterministic and every source reference is a repository file:line verified to exist.
 """
 import copy
 import hashlib

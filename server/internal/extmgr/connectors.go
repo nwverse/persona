@@ -233,7 +233,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		yes := true
 		ix.AlwaysLabel, ix.AlwaysHonored = clubFollowAlwaysLabel, &yes
 	} else if !workspace && !files {
-		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview)
+		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview, ix)
 	}
 	moveSummary := ""
 	if moveCall != nil {

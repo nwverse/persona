@@ -92,7 +92,7 @@ The fixture reference model enforces the seven U1 visibility clauses from
 
 ## Case shape
 
-- `name`: stable snake_case scenario id; all 32 names are required.
+- `name`: stable snake_case scenario id; all 36 names are required.
 - `description`: what contract rule the case pins.
 - `contract`: non-empty list of the U1 clause names above.
 - `initial`: `channel` (the eight outward message channels or `connector_operation`),

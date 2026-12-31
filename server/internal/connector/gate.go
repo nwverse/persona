@@ -462,6 +462,46 @@ func card(summary string) (text string, truncated bool) {
 	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost), true
 }
 
+// resolveActionOutboundContract resolves a connector action's additive contract declaration with the server
+// precedence: outward message channels, canonical previews and explicit message declarations are message,
+// invalid declarations are cleared, and external_operation stays complete only when declared complete and the
+// server card kept the summary whole.
+func resolveActionOutboundContract(name string, act Action, summary string, summaryTruncated bool) (string, bool) {
+	contract := act.OutboundContract
+	if !proto.ValidOutboundContract(contract) {
+		contract = ""
+	}
+	if act.Preview != nil || proto.OutwardMessageChannel(name) || contract == proto.OutboundContractMessage {
+		contract = proto.OutboundContractMessage
+	}
+	summaryComplete := contract == proto.OutboundContractExternalOperation &&
+		act.SummaryComplete && !summaryTruncated && strings.TrimSpace(summary) != ""
+	return contract, summaryComplete
+}
+
+// actionOutboundReviewState evaluates the review floor an action's resolved contract would require if the
+// action were prepared as a card. It is used by the persisted-UserRule path so a direct ThroughRule decision
+// cannot bypass a non-message contract or the review floor.
+func actionOutboundReviewState(name string, act Action, summary string, summaryTruncated bool) (string, bool, bool) {
+	contract, summaryComplete := resolveActionOutboundContract(name, act, summary, summaryTruncated)
+	ix := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: name, Summary: summary,
+		OutboundContract: contract, SummaryComplete: summaryComplete, MessagePreview: act.Preview,
+	}
+	if contract == proto.OutboundContractMessage {
+		ix.OutwardWrite = true
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	return ix.OutboundContract, ix.SummaryComplete, ix.RequiresReview
+}
+
+// ActionOutboundReviewState resolves an action's outbound contract and review floor after applying the
+// server card cap to summary, for callers deciding whether a card may offer persistent auto-allow options.
+func ActionOutboundReviewState(name string, act Action, summary string) (string, bool, bool) {
+	text, truncated := card(summary)
+	return actionOutboundReviewState(name, act, text, truncated)
+}
+
 // gatePlan is the result of evaluating the write gate before asking the owner on the phone:
 //   - result != nil: the call was refused (or a batch wait ended without letting it through)
 //   - needsCard: the caller must obtain owner confirmation using summary and input, then apply through/batch
@@ -546,6 +586,17 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
 		return gatePlan{result: &res}
 	case Allow:
+		if rule != nil && rule.fromUser {
+			got, errRes := describeOnce()
+			if errRes != nil {
+				return gatePlan{result: errRes}
+			}
+			contract, _, requiresReview := actionOutboundReviewState(name, got.act, got.summary, got.summaryTruncated)
+			rawNonMessage := got.act.Preview == nil && got.act.OutboundContract != "" && got.act.OutboundContract != proto.OutboundContractMessage
+			if requiresReview || rawNonMessage || (contract != "" && contract != proto.OutboundContractMessage) {
+				return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+			}
+		}
 		if rule != nil && rule.matchedRole != "" && !emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args)) {
 			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
 		}
@@ -720,15 +771,7 @@ confirmCard:
 		summary += "\n\n" + notice
 	}
 	wp, declared := c.Manifest().WritePolicyFor(name)
-	outboundContract := act.OutboundContract
-	if !proto.ValidOutboundContract(outboundContract) {
-		outboundContract = ""
-	}
-	if act.Preview != nil || outboundContract == proto.OutboundContractMessage {
-		outboundContract = proto.OutboundContractMessage
-	}
-	summaryComplete := outboundContract == proto.OutboundContractExternalOperation &&
-		act.SummaryComplete && !summaryTruncated
+	outboundContract, summaryComplete := resolveActionOutboundContract(name, act, summary, summaryTruncated)
 	return gatePlan{
 		through:          through,
 		needsCard:        true,
