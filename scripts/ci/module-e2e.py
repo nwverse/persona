@@ -107,7 +107,8 @@ SERVER = {
     },
     # Bundled server/extensions/github was retired (#51770); live GitHub runs through standalone extensions/github.
     "github": {},
-    "imessage": {"extensions": ["imessage"]},
+    # Bundled server/extensions/imessage was retired (#51770); live Messages runs through standalone extensions/imessage.
+    "imessage": {},
     # Lark: its parts are the bot's client (internal/botport), the lark-cli adapter (internal/cliport) and the assistant's
     # Feishu layer (internal/larkhost), none with a route or list entry of its own. The bot's settings
     # (/api/v1/bots/feishu) are the extension host's and answer in every build (binding and starting are what is refused

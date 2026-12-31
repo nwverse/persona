@@ -39,7 +39,8 @@ func LastWordsBefore(f *os.File, end int64) (string, bool) {
 			if len(line) == 0 {
 				continue
 			}
-			if bytes.Contains(line, []byte(`"type":"user"`)) && len(line) > 8<<10 && !notAPrompt(line) {
+			if bytes.Contains(line, []byte(`"type":"user"`)) && len(line) > 8<<10 && !notAPrompt(line) && !transcript.IsPureRequestMetaLine(line) {
+				tm.ObserveSkippedUserSDK(line)
 				if !bytes.Contains(line, []byte(`"tool_result"`)) && !tm.Codex {
 					tm.TurnOpen, tm.TurnClosed = true, false
 					tm.ClaudeTurnStarted(bytes.Contains(line, []byte(`<task-notification>`)))

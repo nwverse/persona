@@ -125,7 +125,7 @@ def node_commands():
 # Standard programs that expose a connector and its account route on first start.
 ALWAYS_CONNECTORS = {}
 # Built-in modules registered as standard extensions that add a built-in extension row in /api/v1/extensions.
-MODULE_EXTENSIONS = {"imessage": "imessage"}
+MODULE_EXTENSIONS = {}
 
 _REGISTER_STANDARD_RE = re.compile(
     r"builtinext\.RegisterStandard\(\s*builtinext\.StandardExtension\{([^}]*)\}\s*\)",

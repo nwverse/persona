@@ -126,10 +126,11 @@ func refusalLaunchers() []proto.ManagedLauncher {
 }
 
 // What `personad launch` gets for a provider (launcher.env) and does with it: for one behind a gateway the variables
-// reach the claude it execs, a Persona conversation's too (PERSONA_ASSISTANT=1), after the shell's, and its settings
-// env, which Claude Code applies over the process environment. An empty value from the launcher's own environment
-// replaces the shell's, so claude sees it empty, once. A provider that sets none (Anthropic's API) leaves the shell's
-// alone.
+// reach the claude it execs, a Persona conversation's too (PERSONA_ASSISTANT=1), and its settings env. An empty value
+// from the launcher's own environment replaces the shell's, so claude sees it empty, once. `personad launch` drops an
+// inherited CLAUDE_CODE_DISABLE_REFUSAL_RETRY when the provider sets it (#52000), since the shell's value would
+// otherwise come first in the environment Claude Code reads. A provider that sets none (Anthropic's API) leaves the
+// shell's alone.
 func TestRefusalFallbackReachesPersonadLaunch(t *testing.T) {
 	n := testConfig(t.TempDir(), t.TempDir())
 	n.managed.SetManaged(refusalLaunchers())
@@ -143,18 +144,27 @@ func TestRefusalFallbackReachesPersonadLaunch(t *testing.T) {
 		{"listed", "1", "1", false},
 		{"official", "-", "-", false},
 	} {
-		resp := n.testEnv(tc.launcher)
-		if e, _ := resp["error"].(string); e != "" {
-			t.Fatalf("%s: %s", tc.launcher, e)
+		raw, err := json.Marshal(n.testEnv(tc.launcher))
+		if err != nil {
+			t.Fatal(err)
 		}
-		env, _ := resp["env"].([]string)
-		clear, _ := resp["clear"].([]string)
+		var resp launcherEnvResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Error != "" {
+			t.Fatalf("%s: %s", tc.launcher, resp.Error)
+		}
+		if _, err := resp.ClaudeArgs([]string{"-p"}, t.TempDir(), func(string) {}); err != nil {
+			t.Fatalf("%s: %v", tc.launcher, err)
+		}
+		env, clear := resp.Env, resp.Clear
 		for _, v := range []struct {
 			key, want string
 			replaced  bool
 		}{
 			{refusalFallbackOff, tc.want, tc.replaced},
-			{refusalRetryOff, tc.retry, false},
+			{refusalRetryOff, tc.retry, tc.retry != "-"},
 		} {
 			if v.want == "-" {
 				if got := envEntries(env, v.key); len(got) != 0 {
