@@ -50,16 +50,19 @@ class BotInOrcaTest {
         val rows = MutableStateFlow(listOf(old, twin))
         val held = MutableStateFlow<OrcaOnly?>(null)
         val shown = mutableListOf<List<Session>>()
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { shownInOrcaOnly(rows, held).collect { shown += it } }
-        assertEquals("nothing before it is known what is blocked", emptyList<List<Session>>(), shown)
-        held.value = blocked
+        val list = shownInOrcaOnly(rows, held, backgroundScope)
+        assertEquals("the rows are there already, and it is not known what is blocked", emptyList<Session>(), list.value)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { list.collect { if (it.isNotEmpty()) shown += it } }
+        runCurrent()
+        assertEquals(emptyList<List<Session>>(), shown)
+        held.value = blocked; runCurrent()
         val row = shown.last().first()
         assertEquals(listOf("Helper", null, null, null), listOf(row.title, row.lastText, row.failureReason, row.work?.line))
         assertEquals("its state, counts and place stay", listOf("needs_you", 2, 1, true), listOf(row.state, row.pendingInteractions, row.work?.needsYou, row.hiddenByDirectory))
         // The row is brought up to date where it is, first while the bot is blocked.
-        rows.value = listOf(old.copy(lastText = "New words", failureReason = null, work = null), twin)
+        rows.value = listOf(old.copy(lastText = "New words", failureReason = null, work = null), twin); runCurrent()
         assertFalse(shown.any { list -> listOf("Old", "New", "Paint").any { it in list.first().toString() } })
-        held.value = OrcaOnly()
+        held.value = OrcaOnly(); runCurrent()
         assertEquals("New words", shown.last().first().lastText)
         assertFalse(shown.any { "Old" in it.first().toString() })
         assertTrue("the other computer's is as it was", shown.all { it.last() == twin })

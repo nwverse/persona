@@ -110,8 +110,7 @@ class ChatDataRepositories internal constructor(
      * handled in Orca only, while the list still has it, is without its words. Until that is known there is no row at all.
      */
     val shownSessions: StateFlow<List<Session>> = shownInOrcaOnly(agentViewedSessions(answeredSessions(sessions.sessions, interactions),
-        interactions.pending, preferences?.preferences?.map { it.mutes } ?: flowOf(persona.core.contracts.api.HubPreferenceSet())), orcaOnly)
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+        interactions.pending, preferences?.preferences?.map { it.mutes } ?: flowOf(persona.core.contracts.api.HubPreferenceSet())), orcaOnly, scope)
     /** [sessions] with [shownSessions] as its list, for the pages that take a repository (the Persona tab). */
     val shownRepository = sessions.showing(shownSessions)
     val chats = HubChatRepository(transport, connection, items, sessions, scope,
@@ -147,9 +146,9 @@ class ChatDataRepositories internal constructor(
     }
 }
 
-/** [sessions] without the words of what is [held]; none of them before that is known. */
-internal fun shownInOrcaOnly(sessions: Flow<List<Session>>, held: Flow<OrcaOnly?>): Flow<List<Session>> =
-    sessions.combine(held) { list, known -> known?.let(list::inOrcaOnly) }.filterNotNull()
+/** [sessions] without the words of what is [held]; none of them before that is known, so the first value is no kept row either. */
+internal fun shownInOrcaOnly(sessions: Flow<List<Session>>, held: Flow<OrcaOnly?>, scope: CoroutineScope): StateFlow<List<Session>> =
+    sessions.combine(held) { list, known -> known?.let(list::inOrcaOnly) }.filterNotNull().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
 /**
  * The chat page's scroll read receipt (the newest reply settled on screen): a look, not the user's Mark as read, so it
