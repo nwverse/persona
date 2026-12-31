@@ -123,12 +123,27 @@ class PeopleLookupTest(unittest.TestCase):
             self.assertEqual(len(res2["matches"]), 1)
             self.assertEqual(len(backend.search_calls), calls_before)
 
-            # Card fetches cached detail without extra backend call.
+            # Card fetches cached detail without extra backend call and localizes by ui_lang.
             card = lookup.card({"contribution": "larkx", "id": "u_alice"})
             self.assertTrue(card["found"])
             self.assertEqual(card["name"], "Alice Zhang")
             self.assertEqual(card["subtitle"], "Engineering")
             self.assertEqual(len(backend.search_calls), calls_before)
+
+            card_zh = lookup.card({"contribution": "larkx", "id": "u_alice", "ui_lang": "zh-Hans"})
+            self.assertEqual(card_zh["source_label"], "飞书")
+            self.assertEqual([f["label"] for f in card_zh["card_fields"]], ["部门", "邮箱", "简介"])
+            self.assertEqual([a["label"] for a in card_zh["actions"]], ["发消息", "复制 ID"])
+            self.assertEqual(len(backend.search_calls), calls_before)
+
+            card_ja = lookup.card({"contribution": "larkx", "id": "u_alice", "ui_lang": "ja"})
+            self.assertEqual([f["label"] for f in card_ja["card_fields"]], ["部署", "メール", "自己紹介"])
+            self.assertEqual([a["label"] for a in card_ja["actions"]], ["メッセージ", "ID をコピー"])
+
+            res_zh = lookup.resolve({"contribution": "larkx", "queries": ["@alice.z"], "ui_lang": "zh-CN"})
+            self.assertEqual(res_zh["matches"][0]["source_label"], "飞书")
+            self.assertEqual(res_zh["matches"][0]["card_fields"][0]["label"], "部门")
+            self.assertEqual(res_zh["matches"][0]["actions"][0]["label"], "发消息")
 
             # Negative cache expires after 60s; positive stays cached for 300s.
             now[0] += 70.0

@@ -116,6 +116,37 @@ func TestResolvePeopleAndCard(t *testing.T) {
 		t.Fatalf("card should reuse positive cache: before=%d after=%d", before, hits.Load())
 	}
 
+	// ui_lang localizes card field labels, stats, and action labels in zh-Hans and ja without extra API calls.
+	cardZH, err := c.PeopleCard(context.Background(), wire.PeopleLookupCardParams{
+		Contribution: wire.PeopleLookupContributionID("github"),
+		ID:           "octocat",
+		UILang:       "zh-Hans",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cardZH.CardFields) < 4 || cardZH.CardFields[0].Label != "简介" || cardZH.CardFields[1].Label != "公司" ||
+		cardZH.CardFields[2].Label != "地点" || cardZH.CardFields[3].Value != "8 个仓库 · 1000 位关注者" ||
+		cardZH.Actions[1].Label != "复制用户名" {
+		t.Fatalf("zh-Hans card = %+v", cardZH)
+	}
+	cardJA, err := c.PeopleCard(context.Background(), wire.PeopleLookupCardParams{
+		Contribution: wire.PeopleLookupContributionID("github"),
+		ID:           "octocat",
+		UILang:       "ja",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cardJA.CardFields) < 4 || cardJA.CardFields[0].Label != "自己紹介" || cardJA.CardFields[1].Label != "所属" ||
+		cardJA.CardFields[2].Label != "所在地" || cardJA.CardFields[3].Value != "8 リポジトリ · 1000 フォロワー" ||
+		cardJA.Actions[1].Label != "ハンドルをコピー" {
+		t.Fatalf("ja card = %+v", cardJA)
+	}
+	if hits.Load() != before {
+		t.Fatalf("localized card lookups should reuse cache: before=%d after=%d", before, hits.Load())
+	}
+
 	// After negative TTL expires, missing-user is re-queried.
 	mu.Lock()
 	now = now.Add(peopleNegativeTTL + time.Second)

@@ -19184,6 +19184,8 @@ var Calls = map[string]Call{
 	"code_intel.references":            {Name: "code_intel.references", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelLocationsResult"},
 	"code_intel.hover":                 {Name: "code_intel.hover", From: "hub", Params: "CodeIntelPositionParams", Result: "CodeIntelHoverResult"},
 	"code_intel.symbols":               {Name: "code_intel.symbols", From: "hub", Params: "CodeIntelFileParams", Result: "CodeIntelSymbolsResult"},
+	"people_lookup.resolve":            {Name: "people_lookup.resolve", From: "hub", Params: "PeopleLookupResolveParams", Result: "PeopleLookupResolveResult"},
+	"people_lookup.card":               {Name: "people_lookup.card", From: "hub", Params: "PeopleLookupCardParams", Result: "PeopleLookupCardResult"},
 	"routine_facts.collect":            {Name: "routine_facts.collect", From: "hub", Params: "RoutineFactsParams", Result: "RoutineFactsResult"},
 	"schedule.run":                     {Name: "schedule.run", From: "hub", Params: "ScheduleRunParams", Result: "ScheduleRunResult"},
 	"inbox_scope.list":                 {Name: "inbox_scope.list", From: "hub", Params: "InboxScopeListParams", Result: "InboxScopeListResult"},

@@ -8,6 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
+// PeopleLookupNamespace is the RPC namespace for people_lookup contributions.
+const PeopleLookupNamespace = "people_lookup"
+
 var peopleLookupPrefix = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // checkPeopleLookup holds a people_lookup item to the point's rules: an id like text_lookup's, an optional display

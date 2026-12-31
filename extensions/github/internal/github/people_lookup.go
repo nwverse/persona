@@ -110,7 +110,7 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 		if !found || profile == nil {
 			continue
 		}
-		matches = append(matches, c.githubUserToMatch(raw, profile))
+		matches = append(matches, c.githubUserToMatch(raw, profile, params.UILang))
 	}
 	return wire.PeopleLookupResolveResult{Matches: matches}, nil
 }
@@ -125,7 +125,7 @@ func (c *Connector) PeopleCard(ctx context.Context, params wire.PeopleLookupCard
 	if !found || profile == nil {
 		return wire.PeopleLookupCardResult{Found: false}, nil
 	}
-	return c.githubUserToCard(profile), nil
+	return c.githubUserToCard(profile, params.UILang), nil
 }
 
 func (c *Connector) lookupGitHubUser(ctx context.Context, login string) (*githubUserProfile, bool) {
@@ -185,11 +185,60 @@ func (c *Connector) clockNow() time.Time {
 	return time.Now()
 }
 
-func (c *Connector) githubUserToMatch(query string, u *githubUserProfile) wire.PeopleLookupMatch {
+type githubPeopleLabels struct {
+	bio        string
+	company    string
+	location   string
+	email      string
+	stats      func(repos, followers int) string
+	copyHandle string
+}
+
+func githubLabelsForLang(uiLang string) githubPeopleLabels {
+	low := strings.ToLower(strings.TrimSpace(uiLang))
+	switch {
+	case strings.HasPrefix(low, "zh"):
+		return githubPeopleLabels{
+			bio:      "简介",
+			company:  "公司",
+			location: "地点",
+			email:    "邮箱",
+			stats: func(repos, followers int) string {
+				return fmt.Sprintf("%d 个仓库 · %d 位关注者", repos, followers)
+			},
+			copyHandle: "复制用户名",
+		}
+	case strings.HasPrefix(low, "ja"):
+		return githubPeopleLabels{
+			bio:      "自己紹介",
+			company:  "所属",
+			location: "所在地",
+			email:    "メール",
+			stats: func(repos, followers int) string {
+				return fmt.Sprintf("%d リポジトリ · %d フォロワー", repos, followers)
+			},
+			copyHandle: "ハンドルをコピー",
+		}
+	default:
+		return githubPeopleLabels{
+			bio:      "Bio",
+			company:  "Company",
+			location: "Location",
+			email:    "Email",
+			stats: func(repos, followers int) string {
+				return fmt.Sprintf("%d repos · %d followers", repos, followers)
+			},
+			copyHandle: "Copy handle",
+		}
+	}
+}
+
+func (c *Connector) githubUserToMatch(query string, u *githubUserProfile, uiLang string) wire.PeopleLookupMatch {
 	displayName := cmp.Or(strings.TrimSpace(u.Name), u.Login)
 	profileURL := githubProfileURL(c.cfg.host(), u)
 	avatar := c.avatarRef(u.Login, u.AvatarURL)
 	subtitle := githubUserSubtitle(u)
+	labels := githubLabelsForLang(uiLang)
 	return wire.PeopleLookupMatch{
 		Query:       query,
 		ID:          wire.PeopleLookupPersonID(u.Login),
@@ -199,16 +248,17 @@ func (c *Connector) githubUserToMatch(query string, u *githubUserProfile) wire.P
 		AvatarRef:   avatar,
 		URL:         profileURL,
 		SourceLabel: "GitHub",
-		CardFields:  githubUserFields(u, 4),
-		Actions:     githubUserActions(u, profileURL),
+		CardFields:  githubUserFields(u, 4, labels),
+		Actions:     githubUserActions(u, profileURL, labels),
 		HasCard:     true,
 	}
 }
 
-func (c *Connector) githubUserToCard(u *githubUserProfile) wire.PeopleLookupCardResult {
+func (c *Connector) githubUserToCard(u *githubUserProfile, uiLang string) wire.PeopleLookupCardResult {
 	displayName := cmp.Or(strings.TrimSpace(u.Name), u.Login)
 	profileURL := githubProfileURL(c.cfg.host(), u)
 	avatar := c.avatarRef(u.Login, u.AvatarURL)
+	labels := githubLabelsForLang(uiLang)
 	return wire.PeopleLookupCardResult{
 		Found:       true,
 		ID:          wire.PeopleLookupPersonID(u.Login),
@@ -218,8 +268,8 @@ func (c *Connector) githubUserToCard(u *githubUserProfile) wire.PeopleLookupCard
 		AvatarRef:   avatar,
 		URL:         profileURL,
 		SourceLabel: "GitHub",
-		CardFields:  githubUserFields(u, 8),
-		Actions:     githubUserActions(u, profileURL),
+		CardFields:  githubUserFields(u, 8, labels),
+		Actions:     githubUserActions(u, profileURL, labels),
 	}
 }
 
@@ -241,7 +291,7 @@ func githubUserSubtitle(u *githubUserProfile) string {
 	return strings.Join(parts, " · ")
 }
 
-func githubUserFields(u *githubUserProfile, limit int) []wire.PeopleLookupField {
+func githubUserFields(u *githubUserProfile, limit int, labels githubPeopleLabels) []wire.PeopleLookupField {
 	var fields []wire.PeopleLookupField
 	add := func(label, value string) {
 		value = strings.TrimSpace(value)
@@ -250,17 +300,17 @@ func githubUserFields(u *githubUserProfile, limit int) []wire.PeopleLookupField 
 		}
 		fields = append(fields, wire.PeopleLookupField{Label: label, Value: value})
 	}
-	add("Bio", u.Bio)
-	add("Company", u.Company)
-	add("Location", u.Location)
-	add("Email", u.Email)
+	add(labels.bio, u.Bio)
+	add(labels.company, u.Company)
+	add(labels.location, u.Location)
+	add(labels.email, u.Email)
 	if u.Followers > 0 || u.Repos > 0 {
-		add("GitHub", fmt.Sprintf("%d repos · %d followers", u.Repos, u.Followers))
+		add("GitHub", labels.stats(u.Repos, u.Followers))
 	}
 	return fields
 }
 
-func githubUserActions(u *githubUserProfile, profileURL string) []wire.PeopleLookupAction {
+func githubUserActions(u *githubUserProfile, profileURL string, labels githubPeopleLabels) []wire.PeopleLookupAction {
 	var actions []wire.PeopleLookupAction
 	if profileURL != "" {
 		actions = append(actions, wire.PeopleLookupAction{
@@ -271,7 +321,7 @@ func githubUserActions(u *githubUserProfile, profileURL string) []wire.PeopleLoo
 	}
 	actions = append(actions, wire.PeopleLookupAction{
 		Kind:  wire.PeopleLookupActionKindCopyID,
-		Label: "Copy handle",
+		Label: labels.copyHandle,
 		Value: "@" + u.Login,
 	})
 	return actions

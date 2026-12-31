@@ -17999,6 +17999,8 @@ export const CALLS: Record<string, Call> = {
   "code_intel.references": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },
   "code_intel.hover": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelHoverResult" },
   "code_intel.symbols": { from: "hub", params: "CodeIntelFileParams", result: "CodeIntelSymbolsResult" },
+  "people_lookup.resolve": { from: "hub", params: "PeopleLookupResolveParams", result: "PeopleLookupResolveResult" },
+  "people_lookup.card": { from: "hub", params: "PeopleLookupCardParams", result: "PeopleLookupCardResult" },
   "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
   "schedule.run": { from: "hub", params: "ScheduleRunParams", result: "ScheduleRunResult" },
   "inbox_scope.list": { from: "hub", params: "InboxScopeListParams", result: "InboxScopeListResult" },

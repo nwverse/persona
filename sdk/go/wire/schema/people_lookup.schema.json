@@ -4,6 +4,10 @@
   "title": "People lookup provider protocol",
   "description": "The people_lookup extension point's calls (version 1; docs/extensions/extensions.md \"Looking up people\"): the apps ask the manager to resolve exact, unambiguous person identifiers in message text into inline person pills and to load an on-demand profile card when clicked. The manager asks enabled, running providers in deterministic order (by extension id then contribution id) with positive/negative TTL caching and in-flight coalescing, and rewrites every avatar reference into the manager's /api/v1/avatars/{source}/{value} proxy path.",
   "x-side": "plugin",
+  "x-methods": {
+    "people_lookup.resolve": {"from": "hub", "params": "PeopleLookupResolveParams", "result": "PeopleLookupResolveResult"},
+    "people_lookup.card": {"from": "hub", "params": "PeopleLookupCardParams", "result": "PeopleLookupCardResult"}
+  },
   "$defs": {
     "PeopleLookupPersonID": {
       "description": "A provider-scoped stable person identifier returned by people_lookup.resolve and requested by people_lookup.card.",

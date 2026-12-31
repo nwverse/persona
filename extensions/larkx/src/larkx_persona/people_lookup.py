@@ -11,6 +11,53 @@ BATCH_MAX = 30
 _PREFIXES = frozenset(("lark", "feishu", "larkx"))
 _SAFE_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
 
+# Localized labels for profile card fields and actions (en, zh-Hans, ja).
+_LABELS = {
+    "en": {
+        "source": "Lark",
+        "department": "Department",
+        "email": "Email",
+        "bio": "Bio",
+        "en_name": "English name",
+        "message": "Message",
+        "copy_id": "Copy ID",
+        "profile": "Profile",
+    },
+    "zh-Hans": {
+        "source": "飞书",
+        "department": "部门",
+        "email": "邮箱",
+        "bio": "简介",
+        "en_name": "英文名",
+        "message": "发消息",
+        "copy_id": "复制 ID",
+        "profile": "个人主页",
+    },
+    "ja": {
+        "source": "Lark",
+        "department": "部署",
+        "email": "メール",
+        "bio": "自己紹介",
+        "en_name": "英語名",
+        "message": "メッセージ",
+        "copy_id": "ID をコピー",
+        "profile": "プロフィール",
+    },
+}
+
+
+def _normalize_ui_lang(raw):
+    s = str(raw or "").strip().lower()
+    if s.startswith("zh"):
+        return "zh-Hans"
+    if s.startswith("ja"):
+        return "ja"
+    return "en"
+
+
+def _labels(ui_lang):
+    return _LABELS[_normalize_ui_lang(ui_lang)]
+
 
 def parse_lark_person_query(raw):
     """Extract a normalized query token if raw is eligible for larkx people lookup.
@@ -115,6 +162,7 @@ class PeopleLookup:
         raw_queries = params.get("queries") if isinstance(params, dict) else None
         if not isinstance(raw_queries, list) or not raw_queries:
             return {"matches": []}
+        ui_lang = params.get("ui_lang") if isinstance(params, dict) else ""
         matches = []
         seen = set()
         for raw in raw_queries[:BATCH_MAX]:
@@ -126,11 +174,12 @@ class PeopleLookup:
                 continue
             cand = self._resolve_one(token)
             if cand is not None:
-                matches.append(self._to_match(raw, cand))
+                matches.append(self._to_match(raw, cand, ui_lang))
         return {"matches": matches}
 
     def card(self, params):
         raw_id = params.get("id") if isinstance(params, dict) else ""
+        ui_lang = params.get("ui_lang") if isinstance(params, dict) else ""
         uid = parse_lark_person_query(str(raw_id or ""))
         if not uid:
             return {"found": False}
@@ -139,11 +188,11 @@ class PeopleLookup:
         with self._lock:
             hit = self._by_id.get((gen, uid))
             if hit and hit[0] > now and hit[1] is not None:
-                return self._to_card(hit[1])
+                return self._to_card(hit[1], ui_lang)
         cand = self._resolve_one(uid)
         if cand is None:
             return {"found": False}
-        return self._to_card(cand)
+        return self._to_card(cand, ui_lang)
 
     def _account_gen(self):
         return getattr(self._connector, "_account_gen", 0)
@@ -213,12 +262,13 @@ class PeopleLookup:
         return next(iter(candidates.values()))
 
     @staticmethod
-    def _to_match(query, cand):
+    def _to_match(query, cand, ui_lang=""):
+        labels = _labels(ui_lang)
         match = {
             "query": query,
             "id": cand["id"],
             "name": cand["name"],
-            "source_label": "Lark",
+            "source_label": labels["source"],
             "has_card": True,
         }
         if cand["handle"]:
@@ -232,21 +282,22 @@ class PeopleLookup:
             match["avatar_ref"] = cand["avatar_ref"]
         if cand["url"]:
             match["url"] = cand["url"]
-        fields = _build_fields(cand, 4)
+        fields = _build_fields(cand, 4, labels)
         if fields:
             match["card_fields"] = fields
-        actions = _build_actions(cand)
+        actions = _build_actions(cand, labels)
         if actions:
             match["actions"] = actions
         return match
 
     @staticmethod
-    def _to_card(cand):
+    def _to_card(cand, ui_lang=""):
+        labels = _labels(ui_lang)
         card = {
             "found": True,
             "id": cand["id"],
             "name": cand["name"],
-            "source_label": "Lark",
+            "source_label": labels["source"],
         }
         if cand["handle"]:
             card["handle"] = cand["handle"]
@@ -259,42 +310,42 @@ class PeopleLookup:
             card["avatar_ref"] = cand["avatar_ref"]
         if cand["url"]:
             card["url"] = cand["url"]
-        fields = _build_fields(cand, 8)
+        fields = _build_fields(cand, 8, labels)
         if fields:
             card["card_fields"] = fields
-        actions = _build_actions(cand)
+        actions = _build_actions(cand, labels)
         if actions:
             card["actions"] = actions
         return card
 
 
-def _build_fields(cand, limit):
+def _build_fields(cand, limit, labels):
     fields = []
     for label, value in (
-        ("Department", cand["department"]),
-        ("Email", cand["email"]),
-        ("Bio", cand["description"]),
-        ("English name", cand["en_name"] if cand["en_name"] != cand["name"] else ""),
+        (labels["department"], cand["department"]),
+        (labels["email"], cand["email"]),
+        (labels["bio"], cand["description"]),
+        (labels["en_name"], cand["en_name"] if cand["en_name"] != cand["name"] else ""),
     ):
         if value and len(fields) < limit:
             fields.append({"label": label, "value": value})
     return fields
 
 
-def _build_actions(cand):
+def _build_actions(cand, labels):
     actions = [
         {
             "kind": "open_chat",
-            "label": "Message",
+            "label": labels["message"],
             "messaging_source": "larkx",
             "user_id": cand["id"],
         },
         {
             "kind": "copy_id",
-            "label": "Copy ID",
+            "label": labels["copy_id"],
             "value": cand["handle"] or cand["id"],
         },
     ]
     if cand["url"]:
-        actions.insert(0, {"kind": "open_url", "label": "Profile", "url": cand["url"]})
+        actions.insert(0, {"kind": "open_url", "label": labels["profile"], "url": cand["url"]})
     return actions
