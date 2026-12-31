@@ -4,6 +4,10 @@
   at initialization (#51114). Exercise the published package selected by the released Hub.
   A source build with an overlaid manifest only tests the code being built today.
 
+- A signed package that took over a built-in keeps its installation on an in-place update (#51145). Check
+  for the same market provider and a strictly newer version. Use the data compatibility check when reconnecting
+  data kept after uninstall, where the previous version still limits what can attach it.
+
 - An extension can write data or create a managed key on its first run
   (#50017). Ask which saved copy to reconnect before committing the install.
   Exercise the first render and a real write. A later restore test alone

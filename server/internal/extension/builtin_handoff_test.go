@@ -11,6 +11,52 @@ import (
 	"testing"
 )
 
+func TestBuiltinSuccessorMarketVersionPolicy(t *testing.T) {
+	official := Official
+	t.Cleanup(func() { Official = official })
+	Official.PreviousSigningKeys = []string{"retired-fixture-key"}
+	for _, id := range []string{"fixture-standard", "mail", "github", "voice", "imessage"} {
+		t.Run(id, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, from, to string
+				change         func(*Record, *Record)
+				want           bool
+			}{
+				{"major", "1.0.7", "2.0.1", nil, true},
+				{"zero major minor", "0.3.1", "0.4.0", nil, true},
+				{"downgrade", "2.0.1", "1.0.7", nil, false},
+				{"same version", "1.0.7", "1.0.7", nil, false},
+				{"invalid installed version", "invalid", "2.0.1", nil, false},
+				{"different market", "1.0.7", "2.0.1", func(_, next *Record) {
+					next.Origin = MarketOrigin("other", id)
+				}, false},
+				{"unsigned predecessor", "1.0.7", "2.0.1", func(old, _ *Record) {
+					old.MarketKey = ""
+				}, false},
+				{"no handoff", "1.0.7", "2.0.1", func(old, _ *Record) {
+					old.BuiltinPredecessor = false
+				}, false},
+				{"different official signing key", "1.0.7", "2.0.1", func(old, _ *Record) {
+					old.MarketKey = Official.PreviousSigningKeys[0]
+				}, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					old := Record{ID: id, Source: SourceInstalled, BuiltinPredecessor: true,
+						Origin: MarketOrigin("official", id), MarketKey: Official.SigningKey, Version: tc.from}
+					next := old
+					next.Version = tc.to
+					if tc.change != nil {
+						tc.change(&old, &next)
+					}
+					if got := old.CanUpgradeBuiltinSuccessor(next); got != tc.want {
+						t.Fatalf("in-place upgrade allowed = %v, want %v", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
 // Exercise the same signature-verified, downloaded marketplace package and
 // registry preview as the public installation flow. A built-in starts with
 // fewer grants than its independently versioned successor.
