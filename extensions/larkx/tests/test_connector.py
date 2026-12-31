@@ -4016,9 +4016,9 @@ class CalendarTest(unittest.TestCase):
         self.assertNotIn("content", denied)
 
     def test_doc_body_real_timeout_and_permission_revocation(self):
-        from larkx_persona.real import RealBackend
+        from types import SimpleNamespace
         from larkx_persona import docs
-        import requests
+        from larkx_persona.real import RealBackend
 
         self.doc_hits("docx", "docx", "docx")
         backend = RealBackend.__new__(RealBackend)
@@ -4028,8 +4028,10 @@ class CalendarTest(unittest.TestCase):
         page.json.return_value = {"code": 0, "data": {"block_map": {
             "document001": {"data": {"type": "page", "children": ["p"]}},
             "p": {"data": {"type": "text", "_runs": [{"kind": "text", "text": "secret"}]}}}}}
-        with mock.patch("requests.get", side_effect=[requests.Timeout(), page, mock.Mock(status_code=429)]) as get, \
-                mock.patch("requests.post", return_value=mock.Mock(status_code=403)) as post:
+        get = mock.Mock(side_effect=[TimeoutError(), page, mock.Mock(status_code=429)])
+        post = mock.Mock(return_value=mock.Mock(status_code=403))
+        fake_requests = SimpleNamespace(get=get, post=post, Timeout=TimeoutError, RequestException=OSError)
+        with mock.patch.dict(sys.modules, {"requests": fake_requests}):
             items = self.c.items_list({})["items"]
         self.assertEqual((get.call_count, post.call_count), (3, 1))
         self.assertTrue(all(0 < call.kwargs["timeout"] <= 2 for call in get.call_args_list))
