@@ -666,6 +666,9 @@ describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
     ]) {
       expect(accountRestrictedError(nonEnvelope)).toBe(false);
       expect(parseAPIError(nonEnvelope)).toBeNull();
+      const viaRetry = parseRetryAPIError(nonEnvelope);
+      expect(viaRetry?.code).not.toBe(ACCOUNT_RESTRICTED_CODE);
+      expect(viaRetry?.transient).not.toBe(false);
     }
   });
 });

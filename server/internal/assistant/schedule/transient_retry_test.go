@@ -1252,6 +1252,20 @@ func TestWatchScheduledRunRefusedBriefingDoesNotRetryAndKeepsFallback(t *testing
 			wantFallbacks: 1,
 		},
 		{
+			name:          "account_disabled_503_notifies_once_without_retry",
+			turnErr:       `API Error: 503 {"error":{"code":"account_disabled"}}`,
+			turnKind:      proto.TurnErrorTransient,
+			wantResends:   0,
+			wantFallbacks: 1,
+		},
+		{
+			name:          "account_suspended_429_notifies_once_without_retry",
+			turnErr:       `API Error: 429 {"error":{"type":"account_suspended"}}`,
+			turnKind:      proto.TurnErrorTransient,
+			wantResends:   0,
+			wantFallbacks: 1,
+		},
+		{
 			name:          "transient_503_still_retries",
 			turnErr:       "API Error: 503 Service Unavailable",
 			turnKind:      proto.TurnErrorTransient,

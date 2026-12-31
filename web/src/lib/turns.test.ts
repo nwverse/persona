@@ -1016,6 +1016,14 @@ describe("withSessionTurnError", () => {
       expect(restricted[1].kind === "apiError" && restricted[1].info.code).toBe("account_restricted");
       expect(restricted[1].kind === "apiError" && restricted[1].info.transient).toBe(false);
     }
+
+    // Synthetic retry prefixing must not promote plain status prose containing an account_disabled key into account_restricted.
+    const statusReport = withSessionTurnError(base, {
+      turn_error: 'Status report: {"status":"ok","code":"account_disabled"}',
+      turn_error_kind: "transient",
+    });
+    expect(statusReport[1].kind === "apiError" && statusReport[1].info.code).toBeUndefined();
+    expect(statusReport[1].kind === "apiError" && statusReport[1].info.transient).toBe(true);
   });
 
   it("does not mark a normally completed answer cut when a no_output error follows", () => {

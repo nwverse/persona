@@ -463,7 +463,12 @@ export function unrecoverableError(text?: string): boolean {
 }
 
 export function parseAPIError(text?: string): APIErrorInfo | null {
+  return parseAPIErrorWith(text, undefined);
+}
+
+function parseAPIErrorWith(text: string | undefined, precomputedRestricted: boolean | undefined): APIErrorInfo | null {
   const t = (text ?? "").trim();
+  const restricted = precomputedRestricted ?? accountRestrictedError(t);
   let body: string;
   if (t.startsWith("API Error:")) body = t.slice("API Error:".length);
   // i18n-ignore: the hub's notice for a model API error starts with these words
@@ -476,11 +481,9 @@ export function parseAPIError(text?: string): APIErrorInfo | null {
   else if (isBareContextTooLongLine(t)) body = t;
   else if (inlineMediaBudgetError(t) && BARE_INLINE_MEDIA_BUDGET_PREFIX_RE.test(t)) body = t;
   else if (unrecoverableError(t) && t.toLowerCase().startsWith("this conversation was compacted natively by ")) body = t;
-  else if (isNamedCLIStatusError(t) && accountRestrictedError(t)) body = t;
+  else if (isNamedCLIStatusError(t) && restricted) body = t;
   else return null;
   const status = extractStatus(body);
-  // Preserve outer API Error / named-CLI-status signal and original casing before lowercasing body.
-  const restricted = accountRestrictedError(t) || accountRestrictedError(body);
   const lower = body.toLowerCase();
   const [reason, transient] = explain(lower, status, restricted);
   return {
@@ -504,8 +507,11 @@ const DROPPED_RE = /\beof\b|connection reset|broken pipe/i;
 export function parseRetryAPIError(text?: string): APIErrorInfo | null {
   const raw = (text ?? "").trim();
   if (!raw) return null;
+  // Evaluate explicit account-restriction envelopes strictly against the raw input so the synthetic
+  // "API Error: " prefix used for generic retry parsing never promotes prose like "Status report: {...}".
+  const restricted = accountRestrictedError(raw);
   const normalized = raw.startsWith("API Error:") ? raw : raw === "API Error" ? "API Error:" : `API Error: ${raw}`;
-  const info = parseAPIError(normalized);
+  const info = parseAPIErrorWith(normalized, restricted);
   if (!info) return null;
   const dropped = info.status === undefined && info.code === undefined && DROPPED_RE.test(raw) && !/time(?:d )?out/i.test(raw);
   return dropped ? { ...info, reason: t("lib-api-errors.connection_dropped"), transient: true, raw } : { ...info, raw };
@@ -515,7 +521,7 @@ function explain(s: string, status?: number, restricted?: boolean): [string, boo
   if (unrecoverableError(s)) return [t("lib-api-errors.conversation_invalid"), false];
   if (restricted ?? accountRestrictedError(s)) return [t("lib-api-errors.account_restricted"), false];
   if (agyQuotaLimit(s)) return [t("lib-usage-limit.short"), false];
-  if (fixCode(s, status) === "safeguards") return [t("lib-api-errors.safeguards"), false];
+  if (fixCode(s, status, restricted) === "safeguards") return [t("lib-api-errors.safeguards"), false];
   if (inlineMediaBudgetError(s)) return [t("lib-api-errors.media_budget_exceeded"), false];
   if (imageLimitError(s)) return [t("lib-api-errors.images_too_large"), false];
   if (contextTooLongError(s)) return [t("lib-api-errors.context_too_long"), false];
