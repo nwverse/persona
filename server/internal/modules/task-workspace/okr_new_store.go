@@ -1,11 +1,13 @@
 package taskworkspace
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"time"
 
@@ -15,8 +17,9 @@ import (
 // ---- request/response DTOs (strictly decoded by the MCP layer; JSON tags are the contract) ----
 
 // optionalNullable distinguishes an omitted field (Present false), an explicit JSON null
-// (Present true, Null true) and a concrete value. The top-level tool decoder keeps
-// DisallowUnknownFields; this type only owns the known nullable fields.
+// (Present true, Null true) and a concrete value. A custom UnmarshalJSON does not inherit the
+// tool decoder's DisallowUnknownFields, so the nested value is decoded strictly here: a misspelled
+// table field must fail instead of replacing the stored table with an empty one.
 type optionalNullable[T any] struct {
 	present bool
 	null    bool
@@ -29,7 +32,15 @@ func (o *optionalNullable[T]) UnmarshalJSON(data []byte) error {
 		o.null = true
 		return nil
 	}
-	return json.Unmarshal(data, &o.value)
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&o.value); err != nil {
+		return okrInvalid("%v", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return okrInvalid("unexpected data after the JSON value")
+	}
+	return nil
 }
 
 func (o optionalNullable[T]) Present() bool { return o.present }
@@ -51,21 +62,21 @@ type okrPage[T any] struct {
 }
 
 type okrGetResponse struct {
-	DirectionID   string                          `json:"direction_id"`
-	OKR           *directionOKR                   `json:"okr"`
+	DirectionID   string                           `json:"direction_id"`
+	OKR           *directionOKR                    `json:"okr"`
 	Notes         map[string]okrPage[progressNote] `json:"notes"`
-	Metrics       *directionMetrics               `json:"metrics"`
+	Metrics       *directionMetrics                `json:"metrics"`
 	Points        map[string]okrPage[metricPoint]  `json:"points"`
-	LegacyChanged bool                            `json:"legacy_changed"`
+	LegacyChanged bool                             `json:"legacy_changed"`
 }
 
 type keyResultPatch struct {
-	ID            string                     `json:"id"`
-	Title         *string                    `json:"title"`
-	Scale         optionalNullable[string]   `json:"scale"`
-	Status        optionalNullable[string]   `json:"status"`
-	Criteria      *[]string                  `json:"criteria"`
-	LinkedTaskIDs *[]string                  `json:"linked_task_ids"`
+	ID            string                   `json:"id"`
+	Title         *string                  `json:"title"`
+	Scale         optionalNullable[string] `json:"scale"`
+	Status        optionalNullable[string] `json:"status"`
+	Criteria      *[]string                `json:"criteria"`
+	LinkedTaskIDs *[]string                `json:"linked_task_ids"`
 }
 
 type okrSaveInput struct {
@@ -406,7 +417,7 @@ func randomID(prefix string) string {
 	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		// crypto/rand failure means the process cannot safely mint ids; fall back to a timestamp-shaped value.
-		return prefix + hex.EncodeToString([]byte(time.Now().Format("20060102T150405.000000000")))
+		return prefix + hex.EncodeToString([]byte(time.Now().UTC().Format("20060102T150405.000000000")))
 	}
 	return prefix + hex.EncodeToString(b)
 }

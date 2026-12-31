@@ -17,6 +17,7 @@ export interface OkrKeyResultListProps {
   onLoadNotes: (krId: string) => void;
   manager?: string;
   owner: string;
+  refreshTick: number;
   taskById?: ReadonlyMap<string, TaskSummary>;
   onSelectTask?: (id: string, manager?: string) => void;
 }
@@ -53,6 +54,7 @@ function KeyResultRow({
   onLoadNotes,
   manager,
   owner,
+  refreshTick,
   taskById,
   onSelectTask,
 }: Omit<OkrKeyResultListProps, "keyResults" | "notesByKr"> & {
@@ -159,6 +161,7 @@ function KeyResultRow({
               taskIds={result.linked_task_ids}
               manager={manager}
               owner={owner}
+              refreshTick={refreshTick}
               knownTasks={taskById}
               onSelectTask={onSelectTask}
             />
@@ -175,6 +178,7 @@ export function OkrKeyResultList({
   onLoadNotes,
   manager,
   owner,
+  refreshTick,
   taskById,
   onSelectTask,
 }: OkrKeyResultListProps) {
@@ -200,6 +204,7 @@ export function OkrKeyResultList({
             onLoadNotes={onLoadNotes}
             manager={manager}
             owner={owner}
+            refreshTick={refreshTick}
             taskById={taskById}
             onSelectTask={onSelectTask}
           />

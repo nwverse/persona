@@ -1,8 +1,10 @@
 // Live linked tasks for a key result. OKR data stores only task ids; titles/status/navigation come exclusively
-// from (a) the current workspace scope's taskById prop, or (b) a successful live detail read for this mount.
+// from (a) the current workspace scope's taskById prop, or (b) a successful live detail read for the current scope.
+// A refresh, an identity change or a change in the visible task set starts a new scope: earlier details stop
+// rendering in that same render and must be read again under the current authorization.
 // Historical detail/list caches are deliberately never read: a task removed from the current scope, deleted or
 // unauthorized resolves to a non-interactive short-id placeholder and must not reveal an old cached title.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import {
   readTaskDetail,
@@ -17,6 +19,8 @@ export interface OkrLinkedTasksProps {
   taskIds: readonly string[];
   manager?: string;
   owner: string;
+  /** Changes on every refresh of the direction; details read before it are no longer trusted. */
+  refreshTick: number;
   /** Current visible-task map from the workspace canvas; the only prop-side title source. */
   knownTasks?: ReadonlyMap<string, TaskSummary>;
   onSelectTask?: (id: string, manager?: string) => void;
@@ -26,13 +30,10 @@ export function OkrLinkedTasks({
   taskIds,
   manager,
   owner,
+  refreshTick,
   knownTasks,
   onSelectTask,
 }: OkrLinkedTasksProps) {
-  const [liveById, setLiveById] = useState<Record<string, TaskDetailRow>>({});
-  const settledRef = useRef<Set<string>>(new Set());
-  const inFlightRef = useRef<Map<string, AbortController>>(new Map());
-
   const uniqueIds = useMemo(() => {
     const uniq: string[] = [];
     const seen = new Set<string>();
@@ -44,40 +45,42 @@ export function OkrLinkedTasks({
     }
     return uniq;
   }, [taskIds]);
-  const idsKey = uniqueIds.join("\u0001");
+  // The parent may rebuild the map without changing what is visible, so the scope compares ids, not map identity.
+  const visibleKey = useMemo(
+    () =>
+      JSON.stringify(
+        [...(knownTasks?.entries() ?? [])]
+          .filter(([, task]) => task.title?.trim())
+          .map(([id]) => id)
+          .sort(),
+      ),
+    [knownTasks],
+  );
+  const missingKey = JSON.stringify(uniqueIds.filter((id) => !knownTasks?.get(id)?.title?.trim()));
+  const scopeKey = JSON.stringify([owner, manager ?? "", refreshTick, visibleKey, missingKey]);
+
+  // Details carry the scope they were read in, so a stale one is unusable before any effect runs.
+  const [live, setLive] = useState<{ scope: string; byId: Record<string, TaskDetailRow> }>({ scope: "", byId: {} });
+  const liveById = live.scope === scopeKey ? live.byId : {};
 
   useEffect(() => {
-    return () => {
-      for (const ac of inFlightRef.current.values()) ac.abort();
-      inFlightRef.current.clear();
-    };
-  }, []);
-
-  useEffect(() => {
-    const ids = idsKey ? idsKey.split("\u0001") : [];
-    for (const id of ids) {
-      // The current scope map is authoritative; no detail read is needed while it carries a title.
-      if (knownTasks?.get(id)?.title?.trim()) continue;
-      if (settledRef.current.has(id) || inFlightRef.current.has(id)) continue;
-
-      const ac = new AbortController();
-      inFlightRef.current.set(id, ac);
-      readTaskDetail(id, { manager, owner, signal: ac.signal })
+    const ac = new AbortController();
+    for (const id of JSON.parse(missingKey) as string[]) {
+      // Never join a read that started before this scope: its answer may predate a deletion or a lost permission.
+      readTaskDetail(id, { manager, owner, signal: ac.signal, dedupe: false })
         .then((res) => {
           if (ac.signal.aborted) return;
-          settledRef.current.add(id);
-          setLiveById((prev) => ({ ...prev, [id]: res.task }));
+          setLive((prev) => ({
+            scope: scopeKey,
+            byId: { ...(prev.scope === scopeKey ? prev.byId : {}), [id]: res.task },
+          }));
         })
         .catch(() => {
-          // Deterministic rejection (deleted/forbidden/unknown): settle without a title so the placeholder stays.
-          if (ac.signal.aborted) return;
-          settledRef.current.add(id);
-        })
-        .finally(() => {
-          if (inFlightRef.current.get(id) === ac) inFlightRef.current.delete(id);
+          // Deleted, forbidden or unknown: the placeholder stays until the next scope.
         });
     }
-  }, [idsKey, manager, owner, knownTasks]);
+    return () => ac.abort();
+  }, [scopeKey, missingKey, manager, owner]);
 
   if (uniqueIds.length === 0) {
     return (

@@ -364,6 +364,8 @@ function DirectionOkrSectionInner({
             onLoadNotes={loadNotes}
             manager={manager}
             owner={owner}
+            // Both the workspace refresh and this section's own reload re-check linked-task access.
+            refreshTick={refreshTick + reloadNonce}
             taskById={taskById}
             onSelectTask={onSelectTask}
           />

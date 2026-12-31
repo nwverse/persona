@@ -313,6 +313,112 @@ describe("DirectionOkrSection key-result layout", () => {
     expect(onSelectTask).not.toHaveBeenCalled();
   });
 
+  describe("live detail access is re-checked for the same direction", () => {
+    const LIVE_ID = "task-gone-2";
+    const row = (testId: string) => host.querySelector(`[data-testid="tw-okr-task-${testId}-${LIVE_ID}"]`);
+    // Each entry answers one detail read of LIVE_ID, in order.
+    let detailReads: ((response: Response) => void)[];
+    const liveDetail = (title: string) =>
+      json({ task: { id: LIVE_ID, manager: "assistant", title, phase: "working", updated_at: T1 } });
+
+    async function show(refreshTick: number, taskById = new Map([["task-known-1", knownTask]])) {
+      await act(async () => {
+        root.render(
+          <DirectionOkrSection
+            directionId="dir_okr"
+            manager="assistant"
+            owner="owner-1"
+            canWrite
+            refreshTick={refreshTick}
+            taskById={taskById}
+            onSelectTask={onSelectTask}
+          />,
+        );
+      });
+      await flush();
+    }
+
+    async function answer(index: number, response: Promise<Response>) {
+      detailReads[index](await response);
+      await flush();
+    }
+
+    function expectPlaceholder() {
+      expect(row("link")).toBeNull();
+      expect(row("placeholder")?.textContent).toMatch(/^Task .{1,8}$/);
+      expect(row("placeholder")?.closest("button")).toBeNull();
+      expect(host.textContent).not.toContain("LIVE TITLE");
+    }
+
+    beforeEach(async () => {
+      detailReads = [];
+      mockFetch((url) => {
+        if (url.includes("/directions/dir_okr/okr")) return json(SNAPSHOT);
+        if (url.includes(`/tasks/${LIVE_ID}`)) {
+          return new Promise<Response>((resolve) => detailReads.push(resolve));
+        }
+        return json({}, 404);
+      });
+      await show(0);
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-1"]')!.click();
+      });
+      await flush();
+      expect(detailReads).toHaveLength(1);
+    });
+
+    it("drops the old title on refresh and stays a placeholder once the task is gone", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      expect(row("link")?.textContent).toContain("LIVE TITLE");
+
+      await show(1);
+      // The new read is still pending: the earlier authorization no longer counts.
+      expect(detailReads).toHaveLength(2);
+      expectPlaceholder();
+
+      await answer(1, json({ error: "not found" }, 404));
+      expectPlaceholder();
+    });
+
+    it("shows the title again only after the refreshed read succeeds", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      await show(1);
+      expectPlaceholder();
+      await answer(1, liveDetail("Renamed task"));
+      expect(row("link")?.textContent).toContain("Renamed task");
+    });
+
+    it("ignores a read that started before the refresh", async () => {
+      await show(1);
+      expect(detailReads).toHaveLength(2);
+      await answer(0, liveDetail("LIVE TITLE"));
+      expectPlaceholder();
+      await answer(1, json({ error: "forbidden" }, 403));
+      expectPlaceholder();
+    });
+
+    it("re-checks when the visible task set changes, but not when only the map is rebuilt", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      await show(0, new Map([["task-known-1", { ...knownTask }]]));
+      expect(detailReads).toHaveLength(1);
+      expect(row("link")?.textContent).toContain("LIVE TITLE");
+
+      await show(0, new Map());
+      expect(detailReads).toHaveLength(2);
+      expectPlaceholder();
+    });
+
+    it("re-checks after the section's own refresh button", async () => {
+      await answer(0, liveDetail("LIVE TITLE"));
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-refresh"]')!.click();
+      });
+      await flush();
+      expect(detailReads).toHaveLength(2);
+      expectPlaceholder();
+    });
+  });
+
   it("renders an empty linked-task zone without fetching when no task ids exist", async () => {
     await render();
     await act(async () => {

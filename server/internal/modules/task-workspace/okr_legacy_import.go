@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,6 +43,7 @@ const (
 	importMaxBytes = 64 * 1024 * 1024
 )
 
+// importBudget stops a scan as soon as the atomic batch ceiling is crossed.
 type importBudget struct {
 	ops   int
 	bytes int
@@ -55,6 +55,29 @@ func (b *importBudget) charge(opCount, dataBytes int) error {
 	if b.ops > importMaxOps || b.bytes > importMaxBytes {
 		return okrTooLargef("legacy import exceeds the atomic batch limit (%d ops / %d bytes)", importMaxOps, importMaxBytes)
 	}
+	return nil
+}
+
+// importBatch collects the operations of one direction import and charges every one of them, with its real encoded
+// size, when it is added. A direction that cannot fit one atomic commit is therefore rejected during the scan.
+type importBatch struct {
+	ops    []modapi.RecordOperation
+	budget importBudget
+}
+
+// add encodes value once, checks its record bound and appends the operation.
+func (b *importBatch) add(collection, key string, sortKey []byte, value any, maxValueBytes int) error {
+	op, err := okrPut(collection, key, 0, sortKey, value)
+	if err != nil {
+		return okrCorruptf("encode imported record: %v", err)
+	}
+	if len(op.Data) > maxValueBytes {
+		return okrTooLargef("imported record %q exceeds %d bytes", key, maxValueBytes)
+	}
+	if err := b.budget.charge(1, len(op.Data)+len(op.Key)+len(op.SortKey)); err != nil {
+		return err
+	}
+	b.ops = append(b.ops, op)
 	return nil
 }
 
@@ -199,16 +222,9 @@ func (s *okrStore) ensureLegacyImport(ctx context.Context, direction string) (*l
 	if direction == "" {
 		return nil, okrInvalid("direction_id is required")
 	}
-	receiptRecord, err := s.get(ctx, directionOKRCollection, okrImportKey(direction))
-	if err != nil {
-		return nil, err
-	}
-	if receiptRecord != nil {
-		var receipt legacyImport
-		if err := json.Unmarshal(receiptRecord.Data, &receipt); err != nil {
-			return nil, okrCorruptf("import receipt %q: %v", receiptRecord.Key, err)
-		}
-		return &receipt, nil
+	receipt, err := s.readReceipt(ctx, direction)
+	if err != nil || receipt != nil {
+		return receipt, err
 	}
 
 	// Slow path: coalesce concurrent first imports for the same direction in this process.
@@ -229,26 +245,31 @@ func (s *okrStore) ensureLegacyImport(ctx context.Context, direction string) (*l
 	s.importFlights[direction] = flight
 	s.importMu.Unlock()
 
-	receipt, ops, buildErr := s.buildLegacyImport(ctx, direction)
-	if buildErr == nil {
-		buildErr = s.commitImport(ctx, ops)
-	}
-	if buildErr != nil {
-		// Another process (or a previous attempt) won the Expected:0 receipt race; reuse its result.
-		if errors.Is(buildErr, errOKRConflict) {
-			if winner, getErr := s.readReceipt(ctx, direction); getErr == nil && winner != nil {
-				receipt = winner
-				buildErr = nil
-			}
-		}
-	}
-	flight.receipt = receipt
-	flight.err = buildErr
+	flight.receipt, flight.err = s.importOnce(ctx, direction)
 	s.importMu.Lock()
 	delete(s.importFlights, direction)
 	close(flight.done)
 	s.importMu.Unlock()
-	return receipt, buildErr
+	return flight.receipt, flight.err
+}
+
+// importOnce runs the slow path for the caller that owns the direction's flight. A previous flight may have finished
+// between the caller's receipt read and its own flight, so the receipt is read again before anything is built.
+func (s *okrStore) importOnce(ctx context.Context, direction string) (*legacyImport, error) {
+	if receipt, err := s.readReceipt(ctx, direction); err != nil || receipt != nil {
+		return receipt, err
+	}
+	receipt, ops, err := s.buildLegacyImport(ctx, direction)
+	if err == nil {
+		err = s.commitImport(ctx, ops)
+	}
+	if errors.Is(err, errOKRConflict) {
+		// Another process won the Expected:0 receipt race; reuse its result.
+		if winner, getErr := s.readReceipt(ctx, direction); getErr == nil && winner != nil {
+			return winner, nil
+		}
+	}
+	return receipt, err
 }
 
 func (s *okrStore) readReceipt(ctx context.Context, direction string) (*legacyImport, error) {
@@ -282,7 +303,7 @@ func (s *okrStore) buildLegacyImport(ctx context.Context, direction string) (*le
 		ImportedAt:  now,
 	}
 
-	var ops []modapi.RecordOperation
+	batch := &importBatch{}
 	if winner.tenure == "" {
 		receipt.SkippedReason = legacySkipNoPointer
 		digest, err := s.computeLegacyDigest(ctx, direction, "", "")
@@ -322,42 +343,39 @@ func (s *okrStore) buildLegacyImport(ctx context.Context, direction string) (*le
 				return nil, nil, err
 			}
 			okrRecord := mapLegacyOKR(direction, snapshot, krNotes, now)
-			metricsRecord, points, err := s.mapLegacyMetrics(ctx, direction, winner, snapshot)
+			if len(okrRecord.KeyResults) > okrKeyResultMaxCount {
+				return nil, nil, okrTooLargef("imported direction has more than %d key results", okrKeyResultMaxCount)
+			}
+			receipt.ImportedOKR = true
+			if err := batch.add(directionOKRCollection, okrMainKey(direction),
+				[]byte(okrMainKey(direction)), okrRecord, okrMainRecordMaxBytes); err != nil {
+				return nil, nil, err
+			}
+			for _, note := range krNotes {
+				if err := batch.add(directionOKRCollection, okrNoteKey(direction, note.KRID, note.ID),
+					okrNoteSortKey(direction, note.KRID, note.At, note.ID), note, okrNoteMaxBytes); err != nil {
+					return nil, nil, err
+				}
+			}
+			metricsRecord, err := s.mapLegacyMetrics(ctx, direction, winner, snapshot, batch)
 			if err != nil {
 				return nil, nil, err
 			}
-			if err := validateImportCapacity(okrRecord, krNotes, metricsRecord, points); err != nil {
-				return nil, nil, err
-			}
-			receipt.ImportedOKR = true
-			ops = append(ops, mustPut(directionOKRCollection, okrMainKey(direction),
-				[]byte(okrMainKey(direction)), okrRecord))
-			for i := range krNotes {
-				note := krNotes[i]
-				ops = append(ops, mustPut(directionOKRCollection, okrNoteKey(direction, note.KRID, note.ID),
-					okrNoteSortKey(direction, note.KRID, note.At, note.ID), note))
-			}
 			if metricsRecord != nil {
 				receipt.ImportedMetrics = true
-				ops = append(ops, mustPut(directionMetricsCollection, metricsMainKey(direction),
-					[]byte(metricsMainKey(direction)), metricsRecord))
-				for i := range points {
-					point := points[i]
-					ops = append(ops, mustPut(directionMetricsCollection,
-						metricPointKey(direction, point.MetricID, point.ID),
-						metricPointSortKey(direction, point.MetricID, point.At, point.Order, point.ID), point))
+				if err := batch.add(directionMetricsCollection, metricsMainKey(direction),
+					[]byte(metricsMainKey(direction)), metricsRecord, okrMainRecordMaxBytes); err != nil {
+					return nil, nil, err
 				}
 			}
 		}
 	}
 
-	receiptOp := mustPut(directionOKRCollection, okrImportKey(direction),
-		[]byte(okrImportKey(direction)), receipt)
-	ops = append([]modapi.RecordOperation{receiptOp}, ops...)
-	if err := validateImportBatch(ops); err != nil {
+	if err := batch.add(directionOKRCollection, okrImportKey(direction),
+		[]byte(okrImportKey(direction)), receipt, okrMainRecordMaxBytes); err != nil {
 		return nil, nil, err
 	}
-	return receipt, ops, nil
+	return receipt, batch.ops, nil
 }
 
 func (s *okrStore) commitImport(ctx context.Context, ops []modapi.RecordOperation) error {
@@ -500,19 +518,17 @@ type legacyObservation struct {
 }
 
 type legacySeriesGroup struct {
-	metricID     string
-	title        string
-	unit         string
-	baseline     *float64
-	target       *float64
-	observations []legacyObservation
+	metric       metric
+	usedPointIDs map[string]struct{}
 }
 
 // mapLegacyMetrics maps observations into independent metric definitions and points. Readings are
 // grouped by (series id, environment fingerprint): the primary environment keeps the metric id,
 // while another environment or a retired/replaced series becomes its own recognizably titled metric.
-// Missing series definitions no longer block the direction; a missing observation value does.
-func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winner legacyCandidate, snapshot okrwire.CycleSnapshot) (*directionMetrics, []metricPoint, error) {
+// Missing series definitions no longer block the direction; a missing observation value or an
+// observation with neither a time nor a mainline order does. Every point goes into batch as it is
+// scanned, so the scan stops at the page that crosses the batch ceiling.
+func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winner legacyCandidate, snapshot okrwire.CycleSnapshot, batch *importBatch) (*directionMetrics, error) {
 	seriesByID := map[string]okrwire.MetricSeries{}
 	for _, series := range snapshot.Series {
 		seriesByID[string(series.ID)] = series
@@ -539,7 +555,6 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 	groups := map[string]*legacySeriesGroup{}
 	groupOrder := []string{}
 	usedMetricIDs := map[string]struct{}{}
-	budget := &importBudget{}
 	prefix := okrObservationPrefix(direction, winner.tenure, winner.cycleID)
 
 	err := s.forEachRecord(ctx, okrObservationCollection, prefix, func(record modapi.StorageRecord) error {
@@ -547,15 +562,20 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 		if err := json.Unmarshal(record.Data, &observation); err != nil {
 			return okrCorruptf("observation %q: %v", record.Key, err)
 		}
-		if observation.Quality == okrwire.QualityInvalid {
-			return nil
-		}
+		// A missing or non-finite value is corruption whatever the quality says, so it is checked before
+		// invalid readings are left out.
 		if observation.Value == nil {
 			return okrCorruptf("observation %q is missing its value", record.Key)
 		}
 		value := *observation.Value
 		if math.IsNaN(value) || math.IsInf(value, 0) {
 			return okrCorruptf("observation %q has a non-finite value", record.Key)
+		}
+		if observation.Quality == okrwire.QualityInvalid {
+			return nil
+		}
+		if observation.MeasuredAt.IsZero() && observation.MainlineOrder == nil {
+			return okrCorruptf("observation %q has neither measured_at nor mainline_order", record.Key)
 		}
 		seriesID := string(observation.SeriesID)
 		if seriesID == "" {
@@ -613,53 +633,45 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 			}
 			usedMetricIDs[metricID] = struct{}{}
 			group = &legacySeriesGroup{
-				metricID: metricID, title: title, unit: unit,
-				baseline: baseline, target: target,
+				metric:       metric{ID: metricID, Title: title, Unit: unit, Baseline: baseline, Target: target},
+				usedPointIDs: map[string]struct{}{},
 			}
 			groups[groupKey] = group
 			groupOrder = append(groupOrder, groupKey)
 		}
-		group.observations = append(group.observations, observation)
-		return budget.charge(1, len(record.Data))
+		pointID := boundLegacyID(string(observation.ID))
+		if _, exists := group.usedPointIDs[pointID]; exists {
+			pointID = "p-" + okrIDHash(seriesID+"\x00"+string(observation.ID))
+		}
+		group.usedPointIDs[pointID] = struct{}{}
+		point := metricPoint{
+			ID: pointID, DirectionID: direction, MetricID: group.metric.ID, Value: value,
+		}
+		if !observation.MeasuredAt.IsZero() {
+			at := observation.MeasuredAt.UTC()
+			point.At = &at
+		} else {
+			point.Order = observation.MainlineOrder
+		}
+		if observation.Quality == okrwire.QualitySuspect || observation.Quality == okrwire.QualityProvisional {
+			point.Note = "legacy quality: " + string(observation.Quality)
+		}
+		return batch.add(directionMetricsCollection, metricPointKey(direction, point.MetricID, point.ID),
+			metricPointSortKey(direction, point.MetricID, point.At, point.Order, point.ID), point, okrNoteMaxBytes)
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(groups) == 0 {
-		return nil, nil, nil
+		return nil, nil
+	}
+	if len(groups) > metricsMaxCount {
+		return nil, okrTooLargef("imported direction has more than %d metrics", metricsMaxCount)
 	}
 
 	metrics := make([]metric, 0, len(groupOrder))
-	points := make([]metricPoint, 0)
-	usedPointIDs := map[string]struct{}{}
 	for _, groupKey := range groupOrder {
-		group := groups[groupKey]
-		metrics = append(metrics, metric{
-			ID: group.metricID, Title: group.title, Unit: group.unit,
-			Baseline: group.baseline, Target: group.target,
-		})
-		for i := range group.observations {
-			observation := group.observations[i]
-			pointID := boundLegacyID(string(observation.ID))
-			if _, exists := usedPointIDs[group.metricID+"/"+pointID]; exists {
-				pointID = "p-" + okrIDHash(string(observation.SeriesID)+"\x00"+string(observation.ID))
-			}
-			usedPointIDs[group.metricID+"/"+pointID] = struct{}{}
-			point := metricPoint{
-				ID: pointID, DirectionID: direction, MetricID: group.metricID, Value: *observation.Value,
-			}
-			if !observation.MeasuredAt.IsZero() {
-				at := observation.MeasuredAt.UTC()
-				point.At = &at
-			} else if observation.MainlineOrder != nil {
-				order := *observation.MainlineOrder
-				point.Order = &order
-			}
-			if observation.Quality == okrwire.QualitySuspect || observation.Quality == okrwire.QualityProvisional {
-				point.Note = "legacy quality: " + string(observation.Quality)
-			}
-			points = append(points, point)
-		}
+		metrics = append(metrics, groups[groupKey].metric)
 	}
 	return &directionMetrics{
 		DirectionID: direction,
@@ -667,7 +679,7 @@ func (s *okrStore) mapLegacyMetrics(ctx context.Context, direction string, winne
 		Enabled:     true,
 		Metrics:     metrics,
 		UpdatedAt:   s.now().UTC(),
-	}, points, nil
+	}, nil
 }
 
 // boundLegacyID maps a legacy identifier (whose limit was measured in runes) into the new 128-byte
@@ -710,70 +722,6 @@ func utf8ValidNoNUL(s string) bool {
 	return true
 }
 
-// ---- capacity and batch validation ----
-
-func validateImportCapacity(okrRecord directionOKR, notes []progressNote, metrics *directionMetrics, points []metricPoint) error {
-	if len(okrRecord.KeyResults) > okrKeyResultMaxCount {
-		return okrTooLargef("imported direction has more than %d key results", okrKeyResultMaxCount)
-	}
-	if data, err := json.Marshal(okrRecord); err != nil {
-		return okrCorruptf("encode imported OKR: %v", err)
-	} else if len(data) > okrMainRecordMaxBytes {
-		return okrTooLargef("imported OKR main record exceeds %d bytes", okrMainRecordMaxBytes)
-	}
-	for i := range notes {
-		if data, err := json.Marshal(notes[i]); err != nil {
-			return okrCorruptf("encode imported note: %v", err)
-		} else if len(data) > okrNoteMaxBytes {
-			return okrTooLargef("imported progress note exceeds %d bytes", okrNoteMaxBytes)
-		}
-	}
-	if metrics != nil {
-		if len(metrics.Metrics) > metricsMaxCount {
-			return okrTooLargef("imported direction has more than %d metrics", metricsMaxCount)
-		}
-		if data, err := json.Marshal(*metrics); err != nil {
-			return okrCorruptf("encode imported metrics: %v", err)
-		} else if len(data) > okrMainRecordMaxBytes {
-			return okrTooLargef("imported metrics main record exceeds %d bytes", okrMainRecordMaxBytes)
-		}
-	}
-	for i := range points {
-		if data, err := json.Marshal(points[i]); err != nil {
-			return okrCorruptf("encode imported point: %v", err)
-		} else if len(data) > okrNoteMaxBytes {
-			return okrTooLargef("imported metric point exceeds %d bytes", okrNoteMaxBytes)
-		}
-	}
-	return nil
-}
-
-// validateImportBatch enforces the record engine's batch op and byte ceilings before attempting the commit.
-func validateImportBatch(ops []modapi.RecordOperation) error {
-	const maxOps = 32768
-	const maxBytes = 64 * 1024 * 1024
-	if len(ops) > maxOps {
-		return okrTooLargef("legacy import batch has %d operations (limit %d)", len(ops), maxOps)
-	}
-	total := 0
-	for i := range ops {
-		total += len(ops[i].Data) + len(ops[i].Key) + len(ops[i].SortKey)
-	}
-	if total > maxBytes {
-		return okrTooLargef("legacy import batch is %d bytes (limit %d)", total, maxBytes)
-	}
-	return nil
-}
-
-func mustPut(collection, key string, sortKey []byte, value any) modapi.RecordOperation {
-	op, err := okrPut(collection, key, 0, sortKey, value)
-	if err != nil {
-		// All import values are encoded from validated structs; a failure here is an implementation defect.
-		panic(err)
-	}
-	return op
-}
-
 // ---- change detection ----
 
 func (s *okrStore) legacyHeads(ctx context.Context) (map[string]uint64, error) {
@@ -809,6 +757,12 @@ func (s *okrStore) legacyChanged(ctx context.Context, direction string) (bool, e
 		}
 		if seq != receipt.SourceHeads[collection] {
 			digest, err := s.computeLegacyDigest(ctx, direction, receipt.SourceTenureID, receipt.SourceCycleID)
+			var apiErr *okrAPIError
+			if errors.As(err, &apiErr) && apiErr.code == okrCodeTooLarge {
+				// The imported source fitted the scan budget, so exceeding it now proves the legacy side grew. The
+				// new records do not depend on it and must stay readable.
+				return true, nil
+			}
 			if err != nil {
 				return false, err
 			}
@@ -819,31 +773,47 @@ func (s *okrStore) legacyChanged(ctx context.Context, direction string) (bool, e
 }
 
 // computeLegacyDigest hashes the selection-related legacy records for one direction: all a/ pointers, the winning
-// snapshot and controls, its observations and importable kr-status evidence. Receipts, rollups and fact blobs are
-// excluded. Records are sorted by (collection, key) and every field is length-prefixed.
+// snapshot and controls, its observations and its evidence. Receipts, rollups and fact blobs are excluded. Records are
+// hashed page by page as the ordered scans return them, collection by collection, with every field length-prefixed;
+// nothing is kept in memory beyond the current page. The import budget bounds the scan.
 func (s *okrStore) computeLegacyDigest(ctx context.Context, direction, tenure, cycle string) (string, error) {
-	type digestRecord struct {
-		collection string
-		key        string
-		data       []byte
+	h := sha256.New()
+	var length [8]byte
+	writeField := func(value []byte) {
+		binary.BigEndian.PutUint64(length[:], uint64(len(value)))
+		h.Write(length[:])
+		h.Write(value)
 	}
-	var records []digestRecord
 	budget := &importBudget{}
-	collect := func(collection, prefix string) error {
-		return s.forEachRecord(ctx, collection, []byte(prefix), func(item modapi.StorageRecord) error {
-			records = append(records, digestRecord{
-				collection: collection, key: string(item.Key), data: item.Data,
-			})
-			return budget.charge(0, len(item.Data))
+	hashRecord := func(collection string, record *modapi.StorageRecord) error {
+		if err := budget.charge(1, len(record.Data)); err != nil {
+			return err
+		}
+		writeField([]byte(collection))
+		writeField([]byte(record.Key))
+		writeField(record.Data)
+		return nil
+	}
+	hashPrefix := func(collection string, prefix []byte) error {
+		return s.forEachRecord(ctx, collection, prefix, func(record modapi.StorageRecord) error {
+			return hashRecord(collection, &record)
 		})
 	}
 
-	if err := collect(okrStateCollection, string(okrActivePrefix(direction))); err != nil {
+	// Every record is hashed as raw bytes: corrupted legacy JSON must not break change detection for the new
+	// collections, and any evidence change counts.
+	if tenure != "" && cycle != "" {
+		if err := hashPrefix(okrEvidenceCollection, okrEvidencePrefix(direction, tenure, cycle)); err != nil {
+			return "", err
+		}
+		if err := hashPrefix(okrObservationCollection, okrObservationPrefix(direction, tenure, cycle)); err != nil {
+			return "", err
+		}
+	}
+	if err := hashPrefix(okrStateCollection, okrActivePrefix(direction)); err != nil {
 		return "", err
 	}
 	if tenure != "" {
-		// Hash the selected snapshot and controls as raw bytes: corrupted legacy JSON must not
-		// break change detection for the new collections.
 		for _, key := range []string{
 			okrCycleKey(direction, tenure, cycle),
 			okrControlsKey(direction, tenure),
@@ -853,43 +823,11 @@ func (s *okrStore) computeLegacyDigest(ctx context.Context, direction, tenure, c
 				return "", err
 			}
 			if record != nil {
-				records = append(records, digestRecord{
-					okrStateCollection, string(record.Key), record.Data,
-				})
-				if err := budget.charge(0, len(record.Data)); err != nil {
+				if err := hashRecord(okrStateCollection, record); err != nil {
 					return "", err
 				}
 			}
 		}
-		if cycle != "" {
-			if err := collect(okrObservationCollection, string(okrObservationPrefix(direction, tenure, cycle))); err != nil {
-				return "", err
-			}
-			// Hash every evidence record under the cycle prefix without decoding; a corrupt
-			// milestone cannot block the new read path, and any evidence change is conservative.
-			if err := collect(okrEvidenceCollection, string(okrEvidencePrefix(direction, tenure, cycle))); err != nil {
-				return "", err
-			}
-		}
-	}
-
-	sort.Slice(records, func(i, j int) bool {
-		if records[i].collection != records[j].collection {
-			return records[i].collection < records[j].collection
-		}
-		return records[i].key < records[j].key
-	})
-	h := sha256.New()
-	var length [8]byte
-	writeField := func(value []byte) {
-		binary.BigEndian.PutUint64(length[:], uint64(len(value)))
-		h.Write(length[:])
-		h.Write(value)
-	}
-	for _, record := range records {
-		writeField([]byte(record.collection))
-		writeField([]byte(record.key))
-		writeField(record.data)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
