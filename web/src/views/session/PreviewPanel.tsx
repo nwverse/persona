@@ -10,7 +10,7 @@ import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
 import {
   addressOf, buttonName, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand,
-  elementQuote, frameImageMime, frameMatchesViewport, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen,
+  elementQuote, frameImageMime, frameLogicalSize, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen,
   parseBinary, parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE,
   PREVIEW_RESIZE_DEBOUNCE_MS, previewOptions, previewPortKey, previewProblems, previewSocketURL, previewURLOrigin,
   previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize, toPage, type PickedElement, type PreviewGrant,
@@ -1048,7 +1048,8 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     if (!mime) return;
     const gen = viewportGen.current;
     const expected = sizeNow.current;
-    if (!frameMatchesViewport({ w, h }, expected)) return;
+    const logical = frameLogicalSize({ w, h }, expected);
+    if (!logical) return;
     let bmp: ImageBitmap;
     try {
       bmp = await createImageBitmap(new Blob([data as BlobPart], { type: mime }));
@@ -1057,14 +1058,15 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     }
     try {
       if (canvas.current !== c || seq < lastDrawnSeq.current) return;
-      if (gen !== viewportGen.current || !frameMatchesViewport({ w, h }, sizeNow.current)) return;
+      const current = frameLogicalSize({ w, h }, sizeNow.current);
+      if (gen !== viewportGen.current || !current) return;
       lastDrawnSeq.current = seq;
       if (c.width !== bmp.width || c.height !== bmp.height) {
         c.width = bmp.width;
         c.height = bmp.height;
       }
       c.getContext("2d")?.drawImage(bmp, 0, 0);
-      pageSize.current = { w, h };
+      pageSize.current = current;
       setDrawn(true);
       if (pendingActionRef.current?.kind === "shot") {
         const { full } = pendingActionRef.current;
