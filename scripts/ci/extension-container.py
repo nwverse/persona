@@ -271,6 +271,16 @@ def probe_problems(probe):
     return problems
 
 
+# A refused /proc mount as bwrap reports it ("Can't mount proc on /proc", "mounting proc: Permission denied",
+# "Can't bind mount /oldroot/proc on /newroot/proc"): the word proc on its own, never inside "process".
+PROC_REFUSAL = re.compile(r"(?<![\w-])proc(?![\w-])")
+
+
+def names_proc(text):
+    """Whether an error names the proc filesystem or a /proc path, not merely a word containing "proc"."""
+    return bool(PROC_REFUSAL.search(text or ""))
+
+
 def fail_closed_problems(detail):
     """A required sandbox that cannot start must refuse the extension and say why, naming /proc."""
     sandbox = detail.get("sandbox") or {}
@@ -282,7 +292,7 @@ def fail_closed_problems(detail):
     if detail.get("status") == "running":
         problems.append("the extension runs without its sandbox")
     reason = (sandbox.get("why") or "") + " " + (sandbox.get("detail") or "")
-    if not sandbox.get("why") or "proc" not in reason:
+    if not sandbox.get("why") or not names_proc(reason):
         problems.append("no specific /proc reason: %r" % reason.strip())
     return problems
 
@@ -493,7 +503,7 @@ class Release:
               % ("allowed" if exception_ok else "REFUSED", exception or "ok"), flush=True)
         if denied_ok:
             print("UNVERIFIED: this host does not reproduce the protected-proc refusal", flush=True)
-        elif "proc" not in denied:
+        elif not names_proc(denied):
             raise RuntimeError("fresh procfs refused for another reason: " + denied)
 
         package = self.fixture / "data/ci-extension"

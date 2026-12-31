@@ -144,11 +144,23 @@ class ReleaseJudgmentTests(unittest.TestCase):
                                ({"sandbox": {**refused["sandbox"], "active": True}}, "reports active"),
                                ({"sandbox": {**refused["sandbox"], "enabled": False}}, "not required"),
                                ({"sandbox": {**refused["sandbox"], "detail": "no bwrap"}}, "/proc reason"),
-                               ({"sandbox": {**refused["sandbox"], "why": ""}}, "/proc reason")]:
+                               ({"sandbox": {**refused["sandbox"], "why": ""}}, "/proc reason"),
+                               # "process" is not /proc: an unrelated start failure must not pass as the refusal.
+                               ({"sandbox": {**refused["sandbox"], "why": "Extension sandbox unavailable",
+                                             "detail": "manager process exited"}}, "/proc reason"),
+                               ({"sandbox": {**refused["sandbox"], "detail": "processing timed out"}}, "/proc reason")]:
             with self.subTest(change):
                 problems = ec.fail_closed_problems({**refused, **change})
                 self.assertTrue(any(needle in p for p in problems), problems)
         self.assertTrue(ec.fail_closed_problems({}))
+
+    def test_names_proc(self):
+        for text in ("bwrap: Can't mount proc on /proc: Operation not permitted",
+                     "bwrap: mounting proc: Permission denied",
+                     "bwrap: Can't bind mount /oldroot/proc on /newroot/proc: Permission denied"):
+            self.assertTrue(ec.names_proc(text), text)
+        for text in ("manager process exited", "processing timed out", "procfs-helper failed", "", None):
+            self.assertFalse(ec.names_proc(text), text)
 
     def test_boxed_package_matches_the_go_test(self):
         """The release check installs the same package the extmgr sandbox test builds (boxedPackageWith)."""
