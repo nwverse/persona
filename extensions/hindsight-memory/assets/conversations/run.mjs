@@ -1,13 +1,13 @@
 import { HindsightClient } from '@vectorize-io/hindsight-client'
-import { execFile } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { text } from 'node:stream/consumers'
 
-const { endpoint, bank, root, rows, ids, query, worker, ...access } = JSON.parse(await text(process.stdin))
+const { endpoint, bank, root, rows, query, worker, ...access } = JSON.parse(await text(process.stdin))
 const scope = access.leader ? [access.leader] : worker
-const excluded = id => access.forget?.includes(id) || (ids?.length && !ids.includes(id))
+const denied = project => access.excluded_projects?.includes(project) || !(access.projects?.includes('*') || access.projects?.includes(project))
 const hook = fileURLToPath(import.meta.resolve('@vectorize-io/hindsight-coding-agents/dist/claude-stop-hook.js'))
 const valid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,110}$/.test(id)
 const tag = project => project ? 'project:' + project : 'owner:main'
@@ -19,7 +19,7 @@ async function remove(id) {
 }
 
 async function retain({ id, project, messages }) {
-  if (!messages?.some(m => m.role === 'user')) return remove(id)
+  if (!messages?.some(m => m.role === 'user')) return access.projects?.includes('*') ? undefined : remove(id)
   const turns = messages.map(m => m.via === 'voice' && !m.spoken?.length ? {...m, role: 'assistant'} : m)
   const cwd = join(root, id)
   const transcript_path = join(cwd, 'turns.jsonl')
@@ -36,16 +36,13 @@ async function retain({ id, project, messages }) {
     JSON.stringify({type: role, timestamp: at, message: {role, content: spoken?.length ? spoken.join('\n') : text}})).join('\n') + '\n', {mode: 0o600})
   await writeFile(diag, '', { mode: 0o600 })
   const env = { ...process.env, HOME: cwd, TMPDIR: cwd, HINDSIGHT_CONFIG: config, HINDSIGHT_DIAG_FILE: diag }
-  await new Promise((resolve, reject) => {
-    const child = execFile(process.execPath, [hook], { cwd, env, timeout: 30000 }, err => err ? reject(err) : resolve())
-    child.stdin.on('error', reject)
-    child.stdin.end(JSON.stringify({hook_event_name: 'Stop', cwd, session_id: id, transcript_path}))
-  })
+  const input = JSON.stringify({hook_event_name: 'Stop', cwd, session_id: id, transcript_path})
+  execFileSync(process.execPath, [hook], { cwd, env, input, timeout: 30000 })
   const events = (await readFile(diag,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse)
   if (!events.some(e => e.event === 'retain_ok' && e.session === id)) throw Error('Conversation submission failed')
 }
 
-async function sync() {
+if (!query) {
   await mkdir(root, {recursive: true, mode: 0o700})
   for (const id of await readdir(root)) {
     if (!valid(id)) continue
@@ -53,14 +50,15 @@ async function sync() {
     try { project = JSON.parse(await readFile(join(root,id,'config.json'))).retainMetadata.project }
     catch (err) {
       if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err
-      if (!excluded(id)) continue
+      if (!access.forget?.includes(id)) continue
     }
-    const current = rows.find(r => r.id === id)
-    if (excluded(id) || (project && !access.projects?.includes(project)) || (current && current.project !== project)) await remove(id)
+    const current = rows?.find(r => r.id === id)
+    if (access.forget?.includes(id) || (project && denied(project)) || (current && current.project !== project && !access.projects?.includes('*'))) await remove(id)
   }
-  for (const row of rows) if (valid(row.id)) await retain(row)
-}
-async function recall() {
+  for (const row of rows ?? []) if (valid(row.id)) await retain(row)
+} else {
+  const fetch = globalThis.fetch
+  globalThis.fetch = (request, init) => fetch(request, { ...init, redirect: 'error' })
   const result = await new HindsightClient({ baseUrl: endpoint, maxAttempts: 1 }).recall(bank, query, {
     minScores: access.recall_min_score == null ? undefined : {final: access.recall_min_score},
     types: ['world','experience','observation'], budget: 'mid', maxTokens: 4096,
@@ -73,12 +71,12 @@ async function recall() {
     const sources = observation ? hit.source_fact_ids?.map(id => result.source_facts?.[id]) : [hit]
     if (!sources?.length || (observation && result.source_facts_truncated)) continue
     const project = sources[0]?.metadata?.project
-    if (project === undefined || (project && !access.projects?.includes(project)) || (scope && (!project || !scope.includes(project)))) continue
+    if (project === undefined || (project && denied(project)) || (scope && (!project || !scope.includes(project)))) continue
     const refs = []
     let at
     for (const source of sources) {
       const id = source?.metadata?.conversation
-      if (!id || !valid(id) || excluded(id) || source.document_id !== 'conversation:' + id ||
+      if (!id || !valid(id) || access.forget?.includes(id) || source.document_id !== 'conversation:' + id ||
           source.metadata.project !== project) break
       const chunk = result.chunks?.[source.chunk_id]
       const time = chunk?.text.split('\n').find(l => l.startsWith('{"role":"') && !l.startsWith('{"role":"system"') && l.endsWith('}'))
@@ -94,4 +92,3 @@ async function recall() {
   }
   console.log(JSON.stringify(entries))
 }
-await (query ? recall() : sync())

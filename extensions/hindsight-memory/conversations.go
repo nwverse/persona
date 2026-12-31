@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -31,8 +31,8 @@ type conversationInput struct {
 	Endpoint       string            `json:"endpoint"`
 	Bank           string            `json:"bank"`
 	Root           string            `json:"root"`
-	IDs            []string          `json:"ids"`
 	Projects       []string          `json:"projects"`
+	Excluded       []string          `json:"excluded_projects"`
 	Forget         []string          `json:"forget"`
 	Rows           []conversationRow `json:"rows"`
 	Query          string            `json:"query"`
@@ -41,11 +41,12 @@ type conversationInput struct {
 }
 
 type conversations struct {
-	input  conversationInput
-	run    func(context.Context, conversationInput) ([]labeledEntry, error)
-	seen   map[string]wire.AssistantConversation
-	recent bool
-	cancel context.CancelFunc
+	input      conversationInput
+	run        func(context.Context, conversationInput) ([]labeledEntry, error)
+	seen       map[string]wire.AssistantConversation
+	recent     bool
+	discovered atomic.Value // immutable []string for wildcard queries
+	cancel     context.CancelFunc
 }
 
 func startConversations(ctx context.Context, c config, endpoint, dir string, h conversationHub) *conversations {
@@ -57,7 +58,7 @@ func startConversations(ctx context.Context, c config, endpoint, dir string, h c
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := &conversations{cancel: cancel, run: nodeRunner(filepath.Join(filepath.Dir(exe), "../assets/conversations/run.mjs")), input: conversationInput{
 		RecallMinScore: c.RecallMinScore, Endpoint: endpoint, Bank: c.ConversationBank, Root: filepath.Join(dir, "conversations", c.ConversationBank),
-		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
+		Projects: c.Projects, Excluded: c.Excluded, Forget: c.Forget,
 	}}
 	go func() {
 		ticker := time.NewTicker(time.Minute)
@@ -109,9 +110,8 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire
 			return nil, err
 		}
 		for _, r := range page.Items {
-			selected := len(c.input.IDs) == 0 || slices.Contains(c.input.IDs, r.ID)
-			permitted := r.Main && r.Project == "" || !r.Main && r.Project != "" && slices.Contains(c.input.Projects, r.Project)
-			if selected && permitted && r.Origin == "user" && r.Space == "" && !slices.Contains(c.input.Forget, r.ID) {
+			permitted := r.Main && r.Project == "" || !r.Main && r.Project != "" && !slices.Contains(c.input.Excluded, r.Project) && (slices.Contains(c.input.Projects, "*") || slices.Contains(c.input.Projects, r.Project))
+			if permitted && r.Origin == "user" && r.Space == "" && !slices.Contains(c.input.Forget, r.ID) {
 				rows[r.ID] = r
 			}
 		}
@@ -119,7 +119,7 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire
 			return rows, nil
 		}
 		if *page.NextOffset <= p.Offset {
-			return nil, errors.New("invalid conversation cursor")
+			return nil, invalid("invalid conversation cursor")
 		}
 		p.Offset = *page.NextOffset
 	}
@@ -135,7 +135,6 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 		return err
 	}
 	in := c.input
-	in.Rows = []conversationRow{}
 	complete := true
 	for id, r := range current {
 		if old, ok := c.seen[id]; ok && old.Project == r.Project && old.Updated.Equal(r.Updated) {
@@ -164,7 +163,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 				break
 			}
 			if p.AfterSeq != nil && *page.NextSeq <= *p.AfterSeq {
-				return errors.New("invalid message cursor")
+				return invalid("invalid message cursor")
 			}
 			p.AfterSeq = page.NextSeq
 		}
@@ -183,12 +182,17 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 		return err
 	}
 	c.recent = complete
+	projects, _ := c.discovered.Load().([]string)
 	if c.seen == nil {
 		c.seen = make(map[string]wire.AssistantConversation)
 	}
 	for _, row := range in.Rows {
 		c.seen[row.ID] = current[row.ID]
+		if row.Project != "" && row.Project != "*" && !slices.Contains(projects, row.Project) {
+			projects = append(projects, row.Project)
+		}
 	}
+	c.discovered.Store(projects)
 	return nil
 }
 
@@ -198,6 +202,10 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	}
 	in := c.input
 	in.Query = p.Query
+	if slices.Contains(in.Projects, "*") {
+		in.Projects, _ = c.discovered.Load().([]string)
+	}
+	in.Projects = slices.DeleteFunc(slices.Clone(in.Projects), func(project string) bool { return project == "" || slices.Contains(in.Excluded, project) })
 	switch {
 	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space"):
 		if p.AllSharedProjects && validSharedRequest(p) && len(in.Projects) > 0 {
@@ -215,10 +223,10 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	}
 	ch := make(chan []labeledEntry, 1)
 	go func() {
-		defer close(ch)
 		if entries, err := c.run(ctx, in); err == nil {
 			ch <- entries
 		}
+		close(ch)
 	}()
 	return ch
 }
