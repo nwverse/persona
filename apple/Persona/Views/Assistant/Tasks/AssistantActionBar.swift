@@ -364,7 +364,8 @@ struct AssistantActionBar: View {
         let hasWrapUp = isMain && model.api != nil ? HandoffWrapUp.hasItems(InboxStore.shared.scopedHandedOff, sessionID: conversation) : false
         return ActionBarInputs(
             conversation: conversation, main: main, group: group, isMain: isMain, todos: todos,
-            sessions: sessions, interactions: interactions, interactionSessions: interactionSessions,
+            sessions: sessions, interactions: interactions, hiddenCards: Set(interactions.lazy.filter(model.hidesCard).map(\.uid)),
+            interactionSessions: interactionSessions,
             plans: plans, feed: feed, now: now,
             restored: TodoRestores.load(), going: going, views: views,
             superseded: shown == nil ? store.supersededFailedStarts(now: now) : nil,
@@ -401,7 +402,7 @@ struct AssistantActionBar: View {
     private nonisolated static func taskDockCards(_ inputs: ActionBarInputs, todos: [TodoItem]) -> [DockCard] {
         guard !inputs.interactions.isEmpty else { return [] }
         var pendingByKey: [SessionKey: [Interaction]] = [:]
-        for ix in inputs.interactions where ix.answerableHere && ix.group == inputs.group {
+        for ix in inputs.interactions where ix.answerableHere && ix.group == inputs.group && !inputs.hiddenCards.contains(ix.uid) {
             pendingByKey[ix.sessionKey, default: []].append(ix)
         }
         guard !pendingByKey.isEmpty else { return [] }

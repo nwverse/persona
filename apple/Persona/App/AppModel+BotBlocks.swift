@@ -62,7 +62,8 @@ extension AppModel {
     /// How a notification that comes while the app is in front shows. One about a shut chat was sent before the block and says
     /// what is no longer said here: it does not show, and its card waits in the lists as before.
     func presentation(of key: SessionKey?, urgent: Bool) -> ForegroundPresentation {
-        .of(key: key, visible: visibleSession, quiet: key.map { isQuiet($0) || botBlocks.shuts(chat: $0) } ?? false, urgent: urgent)
+        .of(key: key, visible: visibleSession, quiet: key.map { isQuiet($0) || botBlocks.shuts(chat: $0) || hiddenChats.contains($0) } ?? false,
+            urgent: urgent)
     }
 
     private func readCards(_ group: String) async {

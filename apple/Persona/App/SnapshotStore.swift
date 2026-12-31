@@ -241,6 +241,7 @@ extension AppModel {
     /// cold start, and what was on its way (`restoreOutbox`).
     func restoreSaved() {
         botBlocks.restore() // first: nothing a blocked bot's chat said is shown again, and nothing for it goes out
+        hiddenChats.restore() // and no card of a folder the user hides
         restoreSnapshot()
         restoreOutbox()
         for key in chats.keys where botBlocks.shuts(chat: key) { stopOutbox(key) }

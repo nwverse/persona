@@ -22,12 +22,11 @@ struct ApproveFirstIntent: AppIntent {
         do {
             // The oldest of every group's cards 「Persona 状态」 reads out (#5257): never a muted agent's or a quiet
             // task's, settled at its own group's hub.
-            async let sessionsRequest = IntentSupport.sessions()
-            async let interactionsRequest = IntentSupport.interactions()
-            async let mutesRequest = IntentSupport.mutes()
-            let sessions = try await sessionsRequest
-            guard let first = Self.target(try await interactionsRequest, sessions: sessions,
-                                          mutes: try await mutesRequest) else {
+            let (sessions, interactions, mutes) = try await IntentSupport.waiting()
+            guard let first = Self.target(interactions, sessions: sessions, mutes: mutes) else {
+                guard IntentPicker.visible(interactions, sessions: sessions, mutes: mutes).isEmpty else { // a blocked bot's alone
+                    return .result(value: BotBlocked.words, dialog: IntentSupport.dialog(BotBlocked.words))
+                }
                 throw IntentFailure.noPending
             }
             if let block = first.codexSourceBlock {

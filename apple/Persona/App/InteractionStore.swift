@@ -15,6 +15,8 @@ final class InteractionStore {
         var answered = false
         var tries = 0
         var nextAt = Date.distantPast
+        /// Whether anything came back yet, a failure too.
+        var landed = false
     }
 
     static let endedInteractionOccurrenceLimit = 500
@@ -23,6 +25,8 @@ final class InteractionStore {
 
     /// Wired by `AppModel` so folded cards appear on their parent / side session only while that session is indexed.
     @ObservationIgnored var sessionExists: (SessionKey) -> Bool = { _ in false }
+    /// A new card calls for attention; a test counts it.
+    @ObservationIgnored var attention: () -> Void = { Haptics.attention() }
     /// Wired by `AppModel` to trigger cross-domain reactions (snapshot, badges, notification withdrawal, diff prewarm, lookups).
     @ObservationIgnored var onInteractionsChanged: ((_ settled: [String: Interaction], _ added: [Interaction]) -> Void)?
 
@@ -90,13 +94,19 @@ final class InteractionStore {
     @ObservationIgnored private var deferLivePendingRefresh = false
 
     @ObservationIgnored var cardLookups: [SessionKey: CardLookup] = [:]
-    @ObservationIgnored var cardLookupsOut: Set<SessionKey> = []
+    /// The reads that are out, each with its turn: one that is not the chat's last any more says nothing.
+    @ObservationIgnored var cardLookupsOut: [SessionKey: UUID] = [:]
+    /// The account each group's lookups are of (`AppModel.phoneAccount(in:)`).
+    @ObservationIgnored var cardAccounts: [String: String] = [:]
+    /// Cards that came while nobody knew whether their chat is hidden: each buzzes once that is known, if the user sees it.
+    @ObservationIgnored var cardsToAnnounce: Set<String> = []
     @ObservationIgnored var cardLookupWake: (at: Date, task: Task<Void, Never>)?
     @ObservationIgnored var cardLookupsStale: Set<SessionKey> = []
     @ObservationIgnored var cardSessionsListed: Set<SessionKey> = []
     @ObservationIgnored var lastListedRows: [String: [SessionKey: Session]] = [:]
     /// Each hub's listed rows by key, and the lists they were read from (`SessionListModel.rowsStamp`).
     @ObservationIgnored var listedRowsIndex: [String: (stamps: Set<UInt64>, rows: [SessionKey: Session])] = [:]
+    /// Chats the hub says are in no list any more (`APIClient.CardSession.over`), never those it only had no row of.
     @ObservationIgnored var cardSessionsGone: Set<SessionKey> = []
 
     /// When each group's whole list of pending interactions was last asked for (`NotificationWithdrawal.stale`).

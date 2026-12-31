@@ -69,8 +69,10 @@ nonisolated struct WatchSummary: Codable, Sendable, Equatable {
     /// The groups whose hub folds side sessions (`SideFold.feature`): the summary's sessions are folded already, and the
     /// watch folds its own reads of those hubs the same way. Nil from an older phone.
     var sideFold: [String]? = nil
+    /// What the phone knows of the waiting cards' chats, for the watch's own reads; nil from an older phone.
+    var chats: WatchChats? = nil
 
-    enum CodingKeys: String, CodingKey { case sessions, interactions, machines, inbox, at, sideFold = "side_fold" }
+    enum CodingKeys: String, CodingKey { case sessions, interactions, machines, inbox, at, sideFold = "side_fold", chats }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -84,6 +86,7 @@ nonisolated struct WatchSummary: Codable, Sendable, Equatable {
         try c.encodeIfPresent(inbox, forKey: .inbox)
         try c.encode(at, forKey: .at)
         try c.encodeIfPresent(sideFold, forKey: .sideFold)
+        try c.encodeIfPresent(chats, forKey: .chats)
     }
 }
 

@@ -261,7 +261,7 @@ extension AppModel {
         }
         let session = cardSessionResolver()
         var assistant = 0
-        for ix in interactions.values where !ix.isDisplayMirror && session(ix.sessionKey)?.hiddenByDirectory != true && !ix.supervisorHeld {
+        for ix in interactions.values where !ix.isDisplayMirror && !ix.supervisorHeld && !hidesCard(ix, reading: session) {
             guard scope.has(ix.manager ?? session(ix.sessionKey)?.manager, group: ix.group) else { continue }
             switch place(ix.sessionKey) {
             case .assistant, .quiet: assistant += 1
@@ -292,7 +292,7 @@ extension AppModel {
         return AssistantBadges.waiting(roster: roster, group: group, sessions: waitingRows(rows, reading: resolve),
                                        interactions: directoryVisibleInteractions(reading: resolve),
                                        known: resolve) { key, session in
-            if session?.hiddenByDirectory == true || resolve(key)?.hiddenByDirectory == true { return false }
+            if session?.hiddenByDirectory == true || resolve(key)?.hiddenByDirectory == true || hiddenChats.contains(key) { return false }
             switch TabBadges.place(key, session: session, quiet: session?.quiet == true || isQuiet(key), mutes: pinsStore(key.group)?.mutes) {
             case .assistant, .agents: return true
             case .quiet, .muted: return false

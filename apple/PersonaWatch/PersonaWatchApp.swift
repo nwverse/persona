@@ -76,7 +76,9 @@ extension View {
 @Observable
 final class WatchModel {
     /// Each group's credential ("" = the default group); one group from a phone before several hubs.
-    var configs: [String: ServerConfig] = [:]
+    var configs: [String: ServerConfig] = [:] {
+        didSet { chats = chats.leaving(Set(oldValue.keys.filter { configs[$0] != oldValue[$0] })) } // another account's chats are others
+    }
     @ObservationIgnored var extensionDeviceIDs: [String: String] = [:]
     var extensionCapabilities: [String: [String]] = [:]
     var extensionSurface: WatchExtensionDestination?
@@ -91,6 +93,9 @@ final class WatchModel {
     var groups: [String] { configs.keys.sorted { ($0.isEmpty ? 0 : 1, $0) < ($1.isEmpty ? 0 : 1, $1) } }
     var sessions: [Session] = []
     var interactions: [Interaction] = []
+    /// What is known of the waiting cards' chats beside the rows of one read, and when the phone last said it.
+    @ObservationIgnored private var chats: WatchChats = .empty
+    @ObservationIgnored private var chatsHeardAt = Date.distantPast
     /// Card `uid`s with an explicit `interrupt_and_deliver` request currently in flight.
     var interruptingIDs: Set<String> = []
     /// Non-muted pending cards (including delegating questions) plus supervisor-held cards so `WatchPet.status` knows
@@ -267,8 +272,9 @@ final class WatchModel {
                 .filter { self.configs[$0.key] != nil }
             self.groupFailures = []
             self.groupIncompatibilities = self.groupIncompatibilities.filter { self.configs[$0.key] != nil }
+            self.chatsHeardAt = .now
             self.apply(sessions: s.sessions, interactions: s.interactions, machines: s.machines,
-                       at: WatchGroupRefresh.dataDate(ofSummaryAt: s.at))
+                       chats: self.chats.hearing(s.chats, cards: s.interactions), at: WatchGroupRefresh.dataDate(ofSummaryAt: s.at))
             if let inbox = s.inbox { self.applyInbox(inbox) }
             self.publishPet()
         }
@@ -282,9 +288,11 @@ final class WatchModel {
         Task { await poll() }
     }
 
-    private func apply(sessions: [Session], interactions: [Interaction], machines: [Machine], at: Date = .now) {
+    private func apply(sessions: [Session], interactions: [Interaction], machines: [Machine], chats: WatchChats, at: Date = .now) {
+        let revealed = self.chats.hidden.subtracting(chats.hidden).union(self.chats.shut.subtracting(chats.shut))
+        self.chats = chats
         let applied = WatchGroupRefresh.apply(sessions: sessions, interactions: interactions,
-                                              sideFoldGroups: SideFold.rememberedGroups(groups))
+                                              sideFoldGroups: SideFold.rememberedGroups(groups), chats: chats)
         // Only a card seen for the first time buzzes: one that vanished with a failed group and came back with it is
         // already in the persisted record (#4369).
         let freshUids = WatchGroupRefresh.newHapticUids(seen: Set(seenInteractionUids), current: applied.interactions)
@@ -296,6 +304,7 @@ final class WatchModel {
         guard !freshUids.isEmpty else { return }
         seenInteractionUids = WatchGroupRefresh.rememberSeen(seenInteractionUids, adding: freshUids)
         UserDefaults.standard.setPref(seenInteractionUids, for: .watchSeenInteractionUIDs)
+        guard WatchGroupRefresh.buzzes(for: freshUids, in: applied.interactions, revealed: revealed) else { return }
         WKInterfaceDevice.current().play(.notification)
     }
 
@@ -334,7 +343,7 @@ final class WatchModel {
         var failure: Error?
         let multi = configs.count > 1
         // Every group at once: one hub out of reach held the others back by its requests' 30 s every refresh (#4705).
-        let apis = Dictionary(pollable.compactMap { g in api(g).map { (g, $0) } }, uniquingKeysWith: { a, _ in a })
+        let apis = Dictionary(pollable.compactMap { g in api(g).map { (g, $0) } }, uniquingKeysWith: { a, _ in a }), askedAt = Date.now
         let asked = pollable.filter { apis[$0] != nil }
         let attempted = asked.count
         await HubFanOut.run(asked, fetch: { g in
@@ -373,9 +382,9 @@ final class WatchModel {
         let showWholePageError = allFailed && groupIncompatibilities.isEmpty
         groupFailures = showWholePageError ? [] : merged.staleFailed.filter { configs[$0] != nil && groupIncompatibilities[$0] == nil }
         if !fetched.isEmpty {
-            let kept = groups.compactMap { groupData[$0] }
-            apply(sessions: kept.flatMap(\.sessions), interactions: kept.flatMap(\.interactions),
-                  machines: kept.flatMap(\.machines))
+            let kept = groups.compactMap { groupData[$0] }, cards = kept.flatMap(\.interactions)
+            apply(sessions: kept.flatMap(\.sessions), interactions: cards, machines: kept.flatMap(\.machines),
+                  chats: chats.reading(fetched.values.flatMap(\.sessions), cards: cards, isNewer: askedAt > chatsHeardAt))
         }
         if let firstGroup = groups.first, groupIncompatibilities[firstGroup] == nil, let first = api(firstGroup) {
             do {

@@ -175,14 +175,24 @@ nonisolated struct SessionDetailAnswer: Sendable {
 }
 
 nonisolated extension APIError {
+    /// The local transport can supply decoded fields instead of HTTP bytes.
+    private var answeredBody: JSONValue? {
+        if let rawBody { return details ?? (try? JSON.decoder.decode(JSONValue.self, from: rawBody)) }
+        return details ?? (fields["code"] == nil ? nil : .object(fields.mapValues(JSONValue.string)))
+    }
+
+    /// The computer's own word that it has no such session (`GET …/info`; the server's `taskapp.SessionConfirmedMissing`). Any other
+    /// 404 is no proof, and neither is a session without a transcript, a failure to try again or a computer that is away.
+    func confirmsMissing(_ key: SessionKey) -> Bool {
+        guard status == 404, let body = answeredBody, SessionInfoResolution.matches(body, machine: key.machineID, session: key.sessionID),
+              body["code"] == .string("not_found"), body["reason"] != .string("no_transcript"),
+              [nil, .null, .bool(false)].contains(body["retryable"]) else { return false }
+        if let sure = body["confirmed_missing"], sure != .null { return sure == .bool(true) }
+        return body["reason"] == .string("unknown_session")
+    }
+
     func sessionFailure(for key: SessionKey) -> SessionInfoResolution {
-        // The local transport can supply decoded fields instead of HTTP bytes.
-        let body: JSONValue?
-        if let rawBody {
-            body = details ?? (try? JSON.decoder.decode(JSONValue.self, from: rawBody))
-        } else {
-            body = details ?? (fields["code"] == nil ? nil : .object(fields.mapValues(JSONValue.string)))
-        }
+        let body = answeredBody
         if let body, case .object = body,
            !SessionInfoResolution.matches(body, machine: key.machineID, session: key.sessionID) { return .error }
         return SessionInfoResolution.failure(status: status, body: body)
@@ -219,13 +229,14 @@ extension APIClient {
     /// query in one request. An older paged hub has no id filter: narrow by machine/title, then inspect each bounded
     /// page by full identity (duplicate titles are not identities). nil: no machine lists that session (an id that
     /// was never written out, or one that has since gone), which is not a failure of the request.
-    func sessionListDetail(_ key: SessionKey, title: String) async throws -> Session? {
-        try await sessionListDetailAnswer(key, title: title).row
+    func sessionListDetail(_ key: SessionKey, title: String, timeout: TimeInterval = 30) async throws -> Session? {
+        try await sessionListDetailAnswer(key, title: title, timeout: timeout).row
     }
 
     /// `sessionListDetail`, with the revision the hub's exact answer stands at (`sessions_lookup` only; nil from the paged
     /// fallback, whose pages are no baseline for one row): what a later hint's `since` is compared with (#9479).
-    func sessionListDetailAnswer(_ key: SessionKey, title: String, includingArchived: Bool = false) async throws -> SessionDetailAnswer {
+    func sessionListDetailAnswer(_ key: SessionKey, title: String, includingArchived: Bool = false,
+                                 timeout: TimeInterval = 30) async throws -> SessionDetailAnswer {
         func decode(_ data: Data) async throws -> SessionListPage<Session> {
             try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(SessionListPage<Session>.self, from: data) }.value
         }
@@ -236,7 +247,7 @@ extension APIClient {
         if sessionLookup {
             var query = ["summary": "0", "machine_id": key.machineID, "session_id": key.sessionID]
             if includingArchived && agentSessionArchives { query["include_archived"] = "1" }
-            let page = try await decode(try await request("GET", "/api/v1/sessions", query: query))
+            let page = try await decode(try await request("GET", "/api/v1/sessions", query: query, timeout: timeout))
             if let row = match(page) { return SessionDetailAnswer(row: row, revision: page.revision) }
             guard includingArchived else { return SessionDetailAnswer(revision: page.revision) }
             answer = try await sessionInfoDetail(key)

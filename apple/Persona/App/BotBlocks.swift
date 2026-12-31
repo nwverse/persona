@@ -50,6 +50,8 @@ nonisolated struct BotWord: Hashable, Sendable {
         var rows: [String: Set<BotRowID>] = [:] // by group: rows shut for themselves
         /// Chats shut for themselves, whatever their bot is.
         var alone: Set<SessionKey> = []
+        /// Those of them a card of which the hub itself marked. Nil in what an older version kept.
+        var marked: Set<SessionKey>?
         /// Chats of a bot that is open again, until the hub's lists have them or its row opens them.
         var waits: Set<SessionKey> = []
 
@@ -81,6 +83,9 @@ nonisolated struct BotWord: Hashable, Sendable {
 
     private(set) var subjects: Set<BotSubject> = []
     private(set) var bots: Set<BotAddress> = []
+    /// Chats that a refusal alone has shut, and no card of theirs that the hub marked: an older hub marks none, and goes on telling
+    /// what such a card asks.
+    @ObservationIgnored private var refusedOnly: Set<SessionKey> = []
 
     /// Whose word it is (`AppModel.phoneAccount(in:)`): nothing one account was told holds for another.
     @ObservationIgnored var account: (_ group: String) -> String? = { _ in nil }
@@ -131,11 +136,13 @@ nonisolated struct BotWord: Hashable, Sendable {
 
     func shuts(chat key: SessionKey) -> Bool { subjects.contains(.chat(key)) }
     func shuts(row id: String, group: String) -> Bool { subjects.contains(.row(id, group: group)) }
-    /// `toldAt`: when the hub told the card like this. One told as open after its chat was shut for its own is open again; the chat
-    /// may still wait for its list.
+    /// `toldAt`: when the hub told the card like this. A hub that marks a blocked bot's cards tells one as open again once that is
+    /// over, while its chat may still wait for its list. Without a mark a card says nothing of a block, however often it is told: a
+    /// refusal is about the chat, and the card goes with it.
     func shuts(_ card: Interaction, toldAt: Date) -> Bool {
         if card.isWithheld || address(of: card).map(bots.contains) == true { return true }
-        return shuts(chat: card.sessionKey) && toldAt <= shutAt[card.sessionKey]?.at ?? .distantPast
+        guard shuts(chat: card.sessionKey) else { return false }
+        return refusedOnly.contains(card.sessionKey) || toldAt <= shutAt[card.sessionKey]?.at ?? .distantPast
     }
     func owner(of key: SessionKey) -> BotAddress? { owners[key] }
     /// Whose chat an open page is on, also once its session has left the lists: that says nothing of a block, and only the
@@ -254,6 +261,7 @@ nonisolated struct BotWord: Hashable, Sendable {
     @discardableResult private func shutAlone(_ chat: SessionKey, refused: Bool, in kept: inout Kept) -> Bool {
         shutAt[chat] = Shut(mark: ask(), at: .now, refused: refused || shutAt[chat]?.refused == true)
         kept.waits.remove(chat)
+        if !refused { kept.marked = (kept.marked ?? []).union([chat]) }
         return kept.alone.insert(chat).inserted
     }
 
@@ -289,6 +297,7 @@ nonisolated struct BotWord: Hashable, Sendable {
     private func opened(_ chats: [SessionKey], asked: Int, in kept: inout Kept) {
         for chat in chats where asked > shutAt[chat]?.mark ?? 0 {
             if kept.alone.remove(chat) != nil || kept.waits.remove(chat) != nil { shutAt[chat] = nil }
+            kept.marked?.remove(chat)
         }
     }
 
@@ -446,14 +455,16 @@ nonisolated struct BotWord: Hashable, Sendable {
     }
 
     private func publish() {
-        var nextSubjects = Set<BotSubject>(), nextBots = Set<BotAddress>()
+        var nextSubjects = Set<BotSubject>(), nextBots = Set<BotAddress>(), nextRefused = Set<SessionKey>()
         for (account, kept) in kept {
             let groups = Set(kept.bots.keys.map(\.group)).union(kept.rows.keys).union(kept.alone.union(kept.waits).map(\.group))
             for group in groups where (self.account(group) ?? "") == account {
                 nextSubjects.formUnion(kept.subjects(group))
                 nextBots.formUnion(kept.bots.keys.filter { $0.group == group })
+                nextRefused.formUnion(kept.alone.subtracting(kept.marked ?? []).filter { $0.group == group })
             }
         }
+        refusedOnly = nextRefused
         let change = Change(shut: nextSubjects.subtracting(subjects), opened: subjects.subtracting(nextSubjects),
                             blocked: nextBots.subtracting(bots), unblocked: bots.subtracting(nextBots))
         guard change != Change() else { return }

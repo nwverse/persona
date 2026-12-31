@@ -186,10 +186,24 @@ nonisolated enum IntentSupport {
 
     /// Every group's sessions, or one group's, as the Agents list has them: a side session folded into its parent's
     /// chat (`folded`).
-    static func sessions(group: String? = nil) async throws -> [Session] {
+    static func sessions(group: String? = nil) async throws -> [Session] { folded(try await rows(group: group)) }
+
+    /// Every row of theirs, the folded ones and those of folders the user hides too, each with its mark.
+    private static func rows(group: String? = nil) async throws -> [Session] {
         var out: [Session] = []
         for api in try clients() where group == nil || api.group == group { out += try await api.sessions() }
-        return folded(out)
+        return out
+    }
+
+    /// What waits as the app itself shows it: without the cards of folders the user hides, and a blocked bot's without their words,
+    /// also where an older hub still sends them (`BotBlocks`).
+    @MainActor static func waiting() async throws -> (sessions: [Session], cards: [Interaction], mutes: [String: Pins]) {
+        async let rowsRequest = rows()
+        async let cardsRequest = interactions()
+        async let mutesRequest = mutes()
+        let all = try await rowsRequest, cards = try await cardsRequest, mutes = try await mutesRequest, app = AppModel.shared
+        return (folded(all), IntentPicker.shown(cards, rows: all, hidden: app.hiddenChats.contains)
+            .map { app.withholdingBlocked($0, toldAt: .now) }, mutes)
     }
 
     /// A side session lives in its parent's chat (#7944, `SideFold`): Siri and Shortcuts list, count and send to the
@@ -248,7 +262,7 @@ nonisolated enum IntentPicker {
     /// neither reads it out nor settles it.
     static func visible(_ interactions: [Interaction], sessions: [Session], mutes: [String: Pins]) -> [Interaction] {
         let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-        return interactions.filter { ix in
+        return shown(interactions, rows: sessions).filter { ix in
             guard !ix.isDisplayMirror, ix.answerableHere else { return false }
             let s = byKey[ix.sessionKey]
             switch TabBadges.place(ix.sessionKey, session: s, quiet: s?.quiet == true, mutes: mutes[ix.group]) {
@@ -259,20 +273,28 @@ nonisolated enum IntentPicker {
         }
     }
 
+    /// `interactions` without those of folders the user hides (`CardVisibility`): by the hub's `rows`, and where they lack the chat by
+    /// `hidden`, what the app knows of it. The hub leaves a chat out while it cannot ask the chat's computer.
+    static func shown(_ interactions: [Interaction], rows: [Session], hidden: (SessionKey) -> Bool = { _ in false }) -> [Interaction] {
+        let marks = CardVisibility.rows(rows)
+        return interactions.filter { ix in !CardVisibility.hides(ix) { marks[$0] ?? (hidden($0) ? true : nil) } }
+    }
+
     /// How many agents 「Persona 状态」 says are working, as the island counts them (#180): the Agents tab's at work by
     /// the hub's `state` (not herdr's raw status). Persona's own conversations, quiet tasks' agents and muted ones are
     /// left out, by the same rule as the waiting cards (`TabBadges.place`).
     static func working(_ sessions: [Session], mutes: [String: Pins]) -> Int {
         sessions.filter { s in
-            s.agentView.phase == .working && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
+            s.agentView.phase == .working && s.hiddenByDirectory != true && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
         }.count
     }
 
     /// What Siri reads out as waiting and the first of it: 「Persona 状态」 says how many and reads `first`;
-    /// 「批准第一个待处理」 settles that same `first` (#5257).
+    /// 「批准第一个待处理」 settles that same `first` (#5257). A blocked bot's card counts, and is neither read out nor settled: only
+    /// Orca answers it.
     static func waiting(_ interactions: [Interaction], sessions: [Session], mutes: [String: Pins])
         -> (cards: [Interaction], first: Interaction?) {
         let cards = visible(interactions, sessions: sessions, mutes: mutes)
-        return (cards, pending(cards))
+        return (cards, pending(cards.filter { !$0.isWithheld }))
     }
 }

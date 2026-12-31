@@ -688,7 +688,7 @@ extension QuestionDock {
         }
         let group = model.hub?.group ?? ""
         var pendingByKey: [SessionKey: [Interaction]] = [:]
-        for ix in pending where ix.answerableHere && ix.group == group {
+        for ix in pending where ix.answerableHere && ix.group == group && !model.hidesCard(ix) {
             pendingByKey[ix.sessionKey, default: []].append(ix)
         }
         guard !pendingByKey.isEmpty else {

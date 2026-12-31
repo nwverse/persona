@@ -116,8 +116,10 @@ App Shortcut phrase.
 - Takes the first pending item ordered by `created_at`, oldest first, from the same cards `PersonaStatusIntent` reads
   out (`IntentPicker.waiting`, #5257), by the tab badges' rule (`TabBadges.place`): Persona's own cards count; a quiet
   task's agent's (the hub's `quiet`, #1731) and a muted agent's (itself or its space unless turned back on, from each
-  group's `GET /api/v1/mutes`, or the hub's `muted` stamp on the card) are skipped. So Siri never approves a card other
-  than the one it just read out.
+  group's `GET /api/v1/mutes`, or the hub's `muted` stamp on the card) are skipped. So is one of a folder the user hides,
+  by the hub's row or by what the app knows where the hub has none (`IntentSupport.waiting`, #51949). A blocked bot's card
+  counts, and is neither read out nor settled; where only such cards wait, both intents say to handle it in Orca. So Siri
+  never approves a card other than the one it just read out.
 - `permission` → `{allow:true}`; `plan` → `{approve:true, mode:"acceptEdits"}`, as the notification and Live Activity buttons
   send: Siri never shows the plan in full, so edits go through but commands still ask. **Approve & Auto-Run**
   (`bypassPermissions`) stays in the app (`docs/integrations/claude-integration.md`).

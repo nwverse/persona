@@ -660,6 +660,37 @@ nonisolated extension APIClient {
         }.value
     }
 
+    /// What the hub has of a waiting card's chat, asked by its id.
+    enum CardSession: Sendable {
+        case row(Session)
+        /// It has no row and does not say why: the same when it could not ask the chat's computer.
+        case none
+        /// It says that no list has the chat any more: its computer has none, or it is archived, removed or ended.
+        case over
+        case failed
+    }
+
+    /// `proof`: whether a chat without a row is asked about once more, for the app still counts it as waiting.
+    func cardSession(_ key: SessionKey, proof: Bool) async -> CardSession {
+        do {
+            if let row = try await sessionListDetail(key, title: "", timeout: 8) { return .row(row) }
+        } catch { return .failed }
+        guard proof else { return .none }
+        return await sessionIsOver(key) ? .over : .none
+    }
+
+    private func sessionIsOver(_ key: SessionKey) async -> Bool {
+        do {
+            let body = try JSON.decoder.decode(JSONValue.self, from: try await request("GET", infoPath(key), timeout: 8))
+            return switch SessionInfoResolution.detail(body, machine: key.machineID, session: key.sessionID, lookup: sessionLookup) {
+            case .archived, .unlisted, .deleted: true
+            case .nonDetail, .notFound, .error: false
+            }
+        } catch let error as APIError {
+            return error.confirmsMissing(key) || error.sessionFailure(for: key) == .deleted || error.status == 404 && error.code == "session_hidden"
+        } catch { return false }
+    }
+
     /// This fallback belongs only to navigation. Delivery checks must use the list.
     func sessionInfoDetail(_ key: SessionKey) async throws -> SessionDetailAnswer {
         let data: Data

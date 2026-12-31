@@ -1,0 +1,108 @@
+import Foundation
+import PersonaWire
+import Testing
+@testable import Persona
+
+/// Siri and the watch show, read out, settle and buzz for the waiting cards that the app itself shows, and for no other (#51949). Every name
+/// and id here is made up.
+@MainActor struct CardVisibilityTests {
+    private func session(_ id: String, hidden: Bool = false, approves: Bool = true) throws -> Session {
+        let json: [String: Any] = ["machine_id": "m1", "session_id": id, "title": id, "cwd": "/w", "status": "idle", "state": "needs_you",
+                                   "hidden_by_directory": hidden, "capabilities": ["read": true, "send": approves, "approve": approves]]
+        return try JSON.decoder.decode(Session.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    private func card(_ chat: String, at second: Int, kind: String = "permission", under parent: String? = nil, muted: Bool = false, blocked: Bool = false) throws -> Interaction {
+        var json: [String: Any] = ["id": chat.isEmpty ? "ix-none" : "ix-" + chat, "machine_id": "m1", "session_id": chat, "kind": kind, "summary": "asks in \(chat)",
+                                   "created_at": "2026-12-30T10:00:0\(second)Z", "muted": muted]
+        if let parent { json["folded_under"] = parent }
+        if blocked { json["bot"] = ["id": "b-1", "name": "Helper", "blocked": true] }
+        return try JSON.decoder.decode(Interaction.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    // MARK: Siri
+
+    private struct Case {
+        let name: String
+        let cards: [Interaction]
+        /// How many Siri says are waiting, the one it reads out, and whether it may settle that one.
+        let counted: Int, first: String?, settles: Bool
+    }
+
+    @Test func siriReadsAndSettlesOnlyWhatTheAppShows() throws {
+        let rows = [try session("open"), try session("hidden", hidden: true), try session("over", approves: false), try session("later")]
+        let open = try card("open", at: 5), hidden = try card("hidden", at: 1)
+        let cases = [
+            Case(name: "a hidden one is older", cards: [open, hidden], counted: 1, first: "ix-open", settles: true),
+            Case(name: "nothing but hidden ones", cards: [hidden, try card("child", at: 2, under: "hidden")], counted: 0, first: nil, settles: false),
+            Case(name: "one that the app knows to be hidden, and no list has", cards: [open, try card("away", at: 1)], counted: 1, first: "ix-open", settles: true),
+            Case(name: "one that no list has", cards: [open, try card("unlisted", at: 1)], counted: 2, first: "ix-unlisted", settles: false),
+            Case(name: "one that takes no approval any more", cards: [open, try card("over", at: 1)], counted: 2, first: "ix-over", settles: false),
+            Case(name: "one folded under a chat that shows", cards: [open, try card("child", at: 1, under: "later")], counted: 2, first: "ix-child", settles: true),
+            Case(name: "one of no chat", cards: [open, try card("", at: 1)], counted: 2, first: "ix-none", settles: true),
+            Case(name: "a muted one", cards: [open, try card("later", at: 1, muted: true)], counted: 1, first: "ix-open", settles: true),
+            Case(name: "a blocked bot's", cards: [open, try card("bot", at: 1, blocked: true)], counted: 2, first: "ix-open", settles: true),
+            Case(name: "nothing but a blocked bot's", cards: [try card("bot", at: 1, blocked: true), hidden], counted: 1, first: nil, settles: false),
+            Case(name: "a question", cards: [open, try card("later", at: 1, kind: "question")], counted: 2, first: "ix-later", settles: false),
+        ]
+        for c in cases {
+            let cards = IntentPicker.shown(c.cards, rows: rows, hidden: { $0.sessionID == "away" })
+            let waiting = IntentPicker.waiting(cards, sessions: rows, mutes: [:]), target = ApproveFirstIntent.target(cards, sessions: rows, mutes: [:])
+            #expect(waiting.cards.count == c.counted && waiting.first?.id == c.first && target?.id == c.first, "\(c.name)")
+            let settles = target.map { t in ApproveFirstIntent.resolution(for: t) != nil && t.canAnswer(session: rows.first { $0.key == t.sessionKey }) }
+            #expect(settles ?? false == c.settles, "\(c.name)")
+            let says = PersonaStatusIntent.text(sessions: rows, interactions: cards, mutes: [:])
+            for card in c.cards where card.id != c.first { #expect(!says.contains("asks in \(card.sessionID)"), "\(c.name)") }
+            if let first = waiting.first, first.kind == .permission { #expect(says.contains("asks in \(first.sessionID)"), "\(c.name)") }
+            #expect(says.contains(BotBlocked.words) == (c.first == nil && c.counted > 0), "\(c.name)")
+        }
+        // The folder shows again: the hub's row goes before what the app knew.
+        let shown = [try session("open"), try session("hidden")]
+        #expect(ApproveFirstIntent.target(IntentPicker.shown([open, hidden], rows: shown, hidden: { _ in true }), sessions: shown, mutes: [:])?.id == "ix-hidden")
+    }
+
+    // MARK: The watch
+
+    private func key(_ id: String, group: String = "") -> SessionKey { SessionKey(group: group, machineID: "m1", sessionID: id) }
+
+    /// The watch reads the hub itself: its rows say what is hidden, and where they lack a chat what the phone or an earlier read said stands.
+    @Test func theWatchKeepsWhatWasSaidOfAChatWithoutARow() throws {
+        let hidden = try card("hidden", at: 1), open = try card("open", at: 2), bot = try card("bot", at: 3), cards = [hidden, open, bot]
+        var chats = WatchChats().reading([try session("hidden", hidden: true), try session("open")], cards: cards, isNewer: true)
+        #expect(chats.hidden == [key("hidden")] && chats.shown(cards).map(\.id) == ["ix-open", "ix-bot"])
+        chats = chats.reading([try session("open")], cards: cards, isNewer: true)
+        #expect(chats.shown(cards).map(\.id) == ["ix-open", "ix-bot"])
+
+        // An older hub marks no card of a blocked bot. The phone knows that its chat was refused.
+        chats = chats.hearing(WatchChats(shut: [key("bot")]), cards: [open, bot.withheld()])
+        #expect(chats.hidden == [key("hidden")]) // which the phone did not pass on
+        for _ in 0 ..< 2 {
+            chats = chats.reading([try session("open")], cards: cards, isNewer: true)
+            let shown = chats.shown(cards)
+            #expect(shown.map(\.id) == ["ix-open", "ix-bot"] && shown.map(\.isWithheld) == [false, true] && shown.last?.summary == nil)
+        }
+        // Rows that were asked for before the phone said it take nothing back; those asked for since do.
+        let rows = [try session("open"), try session("bot"), try session("hidden")]
+        #expect(chats.reading(rows, cards: cards, isNewer: false) == chats)
+        #expect(chats.reading(rows, cards: cards, isNewer: true) == WatchChats())
+        #expect(chats.hearing(WatchChats(), cards: cards) == WatchChats()) // the phone passes all of them on, whole
+        #expect(chats.leaving([""]) == WatchChats() && chats.leaving(["work"]) == chats)
+        #expect(chats.reading(rows, cards: [open], isNewer: false) == WatchChats()) // nothing is kept of a card that is over
+    }
+
+    @Test func theSameChatOfAnotherGroupIsAnother() throws {
+        var other = try card("hidden", at: 1)
+        other.group = "work"
+        let chats = WatchChats(hidden: [key("hidden")], shut: [key("bot")])
+        #expect(chats.shown([other, try card("hidden", at: 1)]).map(\.uid) == ["work|ix-hidden"])
+    }
+
+    /// A card that is new to the wrist buzzes, but not one that is Orca's, or was there all along and only shows again.
+    @Test func onlyNewsBuzzesOnTheWrist() throws {
+        let open = try card("open", at: 1), bot = try card("bot", at: 2, blocked: true), cards = [open, bot]
+        #expect(WatchGroupRefresh.buzzes(for: ["ix-open", "ix-bot"], in: cards, revealed: []))
+        #expect(!WatchGroupRefresh.buzzes(for: ["ix-bot"], in: cards, revealed: []))
+        #expect(!WatchGroupRefresh.buzzes(for: ["ix-open"], in: cards, revealed: [key("open")]))
+        #expect(!WatchGroupRefresh.buzzes(for: [], in: cards, revealed: []))
+    }
+}

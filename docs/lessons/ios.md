@@ -40,6 +40,13 @@ the path already right, or builds a new page that starts on the other chat: a no
 the wrong conversation. Opening a chat by name goes through `AppModel.askedFor`, and a page that lists chats clears
 `chatSwitched` when it comes back, as the Agents list does. A new way to open a chat needs the same call.
 
+## An answer without a row is no answer (#51949)
+
+`GET /api/v1/sessions?session_id=` gives 200 and an empty page for a chat that does not exist, and the same when the hub could not ask
+the chat's computer. The app took it for "gone", dropped the row that said the chat's folder is hidden, and the card came back with its
+question. A failed request had kept it. Whatever a client drops, opens or stops counting needs the hub's explicit word (`…/info`,
+`APIError.confirmsMissing`). A test with a hub that answers 404 does not find this: let it answer 200 with nothing.
+
 ## A later page is as old as the first one (#51496)
 
 The hub freezes a paged list with its first page, so what a cursor brings is from then, however late it is asked for. The first page

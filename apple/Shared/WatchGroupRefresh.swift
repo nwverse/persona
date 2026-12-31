@@ -11,6 +11,46 @@ nonisolated struct WatchGroupData: Equatable, Sendable {
     static let empty = WatchGroupData(sessions: [], interactions: [], machines: [])
 }
 
+/// What the phone knows of waiting cards' chats that the watch's own reads may not say: a hub leaves a chat out of its list while it
+/// cannot ask the chat's computer, and an older one marks no card of a blocked bot.
+nonisolated struct WatchChats: Codable, Equatable, Sendable {
+    static let empty = WatchChats()
+
+    /// In folders the user hides.
+    var hidden: Set<SessionKey> = []
+    /// Kept to Orca (`BotBlocks`).
+    var shut: Set<SessionKey> = []
+
+    /// The cards the watch shows, those of a shut chat without their words.
+    func shown(_ cards: [Interaction]) -> [Interaction] {
+        cards.filter { !CardVisibility.hides($0) { hidden.contains($0) ? true : nil } }
+            .map { !$0.isWithheld && shut.contains($0.sessionKey) ? $0.withheld() : $0 }
+    }
+
+    /// The watch's own read had `rows` beside `cards`. A row says of its chat what is so, and no hub lists one that is shut; a chat
+    /// without a row stays as it was. `isNewer`: it was asked for after the phone's word, else it takes nothing back.
+    func reading(_ rows: [Session], cards: [Interaction], isNewer: Bool) -> WatchChats {
+        let waiting = Set(cards.flatMap { [$0.sessionKey, $0.requestHomeKey] })
+        var next = WatchChats(hidden: hidden.intersection(waiting), shut: shut.intersection(waiting))
+        for row in rows where waiting.contains(row.key) {
+            if row.hiddenByDirectory == true { next.hidden.insert(row.key) } else if isNewer { next.hidden.remove(row.key) }
+            if isNewer, !row.isWithheld { next.shut.remove(row.key) }
+        }
+        return next
+    }
+
+    /// Without what was known of chats of `groups`.
+    func leaving(_ groups: Set<String>) -> WatchChats {
+        WatchChats(hidden: hidden.filter { !groups.contains($0.group) }, shut: shut.filter { !groups.contains($0.group) })
+    }
+
+    /// The phone's word, with what the watch found out itself of chats whose cards the phone did not pass on. Nil from an older phone.
+    func hearing(_ phone: WatchChats?, cards: [Interaction]) -> WatchChats {
+        let passed = Set(cards.map(\.sessionKey))
+        return WatchChats(hidden: hidden.subtracting(passed).union(phone?.hidden ?? []), shut: phone?.shut ?? [])
+    }
+}
+
 /// Protocol/build admission rejection recorded for a watch hub group after HTTP 409 `app_too_old` / `hub_too_old`.
 nonisolated struct WatchGroupCompat: Equatable, Sendable {
     var compat: HubCompat
@@ -76,10 +116,12 @@ nonisolated enum WatchGroupRefresh {
     /// bots' Home Chats when a surface shows Bots (#42034; Watch has no Bots section so `botsShown` stays false there),
     /// hides muted, delegating, and supervisor-held cards from the wrist list (`WatchInteractions.leavingMuted`), and
     /// keeps non-muted plus supervisor-held cards for `WatchPet.status` (`WatchInteractions.forPet`).
+    /// Leaves out what folders the user hides have, and says nothing of a shut chat's card (`WatchChats`).
     @MainActor static func apply(sessions: [Session], interactions: [Interaction], sideFoldGroups: Set<String> = [],
-                                 botsShown: Bool = false, listedBotChats: Set<SessionKey> = []) -> Applied {
+                                 botsShown: Bool = false, listedBotChats: Set<SessionKey> = [], chats: WatchChats = .empty) -> Applied {
         // Agents of quiet tasks and their questions are the main conversation's to tell (#1731), by the hub's word.
-        let (sessions, interactions) = QuietTasks.leavingOut(sessions: sessions, interactions: interactions, quiet: \.quiet)
+        let (sessions, interactions) = QuietTasks.leavingOut(sessions: sessions.filter { $0.hiddenByDirectory != true },
+                                                             interactions: chats.shown(interactions), quiet: \.quiet)
         // A side session lives in its parent's chat (#7944): no row of its own on the wrist, the parent in its folded state.
         // The phone's summary is folded already; folding it again changes nothing.
         let folded = SideFold.fold(sessions, groups: sideFoldGroups).listed
@@ -169,6 +211,13 @@ nonisolated enum WatchGroupRefresh {
     static func newHapticUids(seen: Set<String>, current: [Interaction]) -> [String] {
         var seen = seen
         return current.map(\.uid).filter { seen.insert($0).inserted }
+    }
+
+    /// Whether the cards seen for the first time (`fresh`) call for attention: not a blocked bot's, which is Orca's, nor one that only
+    /// shows again because its chat is hidden or shut no more (`revealed`).
+    static func buzzes(for fresh: [String], in cards: [Interaction], revealed: Set<SessionKey>) -> Bool {
+        let fresh = Set(fresh)
+        return cards.contains { fresh.contains($0.uid) && !$0.isWithheld && !revealed.contains($0.sessionKey) }
     }
 
     /// The uids already buzzed for, oldest first and de-duplicated. New uids append; when more than `limit` are kept

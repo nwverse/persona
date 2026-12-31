@@ -440,11 +440,12 @@ final class AppModel {
     /// Kept rows as the counts read them for waiting sessions: through the cards' resolver, without the ones the hub no
     /// longer has or that are directory-hidden.
     func waitingRows(_ rows: [Session], reading session: (SessionKey) -> Session?) -> [Session] {
-        rows.compactMap { interactionStore.cardSessionsGone.contains($0.key) ? nil : session($0.key) ?? $0 }.filter { $0.hiddenByDirectory != true }
+        rows.compactMap { interactionStore.cardSessionsGone.contains($0.key) ? nil : session($0.key) ?? $0 }
+            .filter { $0.hiddenByDirectory != true && !hiddenChats.contains($0.key) }
     }
     /// `directoryVisibleInteractions` with a resolver the caller reads the same pass with.
     func directoryVisibleInteractions(reading session: (SessionKey) -> Session?) -> [Interaction] {
-        aggregatePendingInteractions.filter { session($0.sessionKey)?.hiddenByDirectory != true }
+        aggregatePendingInteractions.filter { !hidesCard($0, reading: session) }
     }
     /// Pending cards' sessions no list holds, from an exact lookup each (#8584).
     var cardSessionRows: [SessionKey: Session] { interactionStore.cardSessionRows }
@@ -482,6 +483,7 @@ final class AppModel {
     let stateFolder: URL?
     /// The bots blocked on their computers, and what that shuts here (#50237).
     let botBlocks: BotBlocks
+    let hiddenChats: HiddenChats
     let navigationCounts: NavigationCounts
     #if DEBUG
     /// Unit tests: the client every group's requests go to (`FakeHub.client`) instead of the paired hubs'.
@@ -1260,6 +1262,7 @@ final class AppModel {
         }
         self.stateFolder = stateFolder
         botBlocks = BotBlocks(folder: stateFolder)
+        hiddenChats = HiddenChats(folder: stateFolder)
         // Composer saved state (drafts, quotes, comments): read once per launch (never twice via stored property
         // initializers). Tests with an isolated `stateFolder` (#24231) load synchronously once unless exercising
         // `deferBootDraftsLoad`; production app boot loads once off the main thread via `CacheWrites` and merges
@@ -1385,6 +1388,7 @@ final class AppModel {
         #endif
         buildLinks()
         followBotBlocks()
+        hiddenChats.account = { [weak self] in self?.phoneAccount(in: $0) }
         if registry.hubs.isEmpty, !registryUnreadable, UserDefaults.standard.bool(forKey: Self.demoKey) {
             links = [makeLink("", .demo)]
         }
@@ -2484,6 +2488,7 @@ final class AppModel {
             let hadPhoneHealth = link(group)?.allowsPhoneHealth
             link(group)?.received(hello)
             botBlocks.connected(group)
+            hiddenChats.publish()
             #if os(iOS)
             if isHub { refreshSavedPromptPlacements(reconnect: true) }
             #endif
@@ -3580,13 +3585,18 @@ final class AppModel {
         // A task's agent asking: the watch names the task (docs/assistant/unified-entry.md「Steps」). Muted agents and spaces
         // stay off the wrist too (#4360), the same rule as the Agents badge and the inbox.
         let tasks = TasksStore.shared
-        let interactions = asking.filter { $0.showsOnWatch && !isQuiet($0.sessionKey) && !isMuted($0.sessionKey) }.map { ix in
+        // Nor does one of a folder the user hides, or one whose chat has no answer yet: it goes once that is known (`landCardSession`).
+        let interactions = asking.filter {
+            $0.showsOnWatch && !isQuiet($0.sessionKey) && !isMuted($0.sessionKey) && !hidesCard($0) && !awaitsCardSession($0)
+        }.map { ix in
             var ix = ix
             ix.taskTitle = tasks.task(of: ix.sessionKey)?.title
             return ix
         }
-        return WatchSummary(sessions: WatchGroupRefresh.summarySessions(live), interactions: interactions, machines: machines,
-                            inbox: Array(inbox.prefix(20)), sideFold: links.isEmpty ? nil : sideFoldGroups.sorted())
+        return WatchSummary(sessions: WatchGroupRefresh.summarySessions(live.filter { $0.hiddenByDirectory != true }), interactions: interactions,
+                            machines: machines, inbox: Array(inbox.prefix(20)), sideFold: links.isEmpty ? nil : sideFoldGroups.sorted(),
+                            chats: WatchChats(hidden: Set(asking.lazy.filter(hidesCard).map(\.sessionKey)),
+                                              shut: Set(asking.lazy.filter(\.isWithheld).map(\.sessionKey))))
     }
 
     // MARK: Extracted domain stored state
