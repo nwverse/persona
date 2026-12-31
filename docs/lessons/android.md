@@ -1482,3 +1482,10 @@ bot entered by hand has a row without any `bot` while nothing is wrong with it. 
 all three, and against a real hub the page stayed open, or never opened again. When a page depends on a row, read the rows an event
 names by themselves if the list lacks them, remember which row said something so that the same row can take it back, and find out whose a
 chat is from the chat's own row. Test with more rows than one page holds and with the row off the list.
+
+## A copy with fields set to null forgets the next field (#51080)
+
+`Session.inOrcaOnly()` took the previews off a blocked bot's row by naming them, and left the failure, the start and turn errors, the work
+line with its closeout and the held messages, which the row's line and the search read. A session has over a hundred fields and gets new
+ones. Where a value must lose all text, build it from the few fields that stay (`Interaction.inOrcaOnly`), or walk the serial descriptor in
+a test, fill every text and compare what is left with a list of names. Copies held elsewhere, such as a search's answer, need it as well.

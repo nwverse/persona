@@ -708,9 +708,14 @@ offers nothing that would be refused.
   not known, also one the user sent again, the message stays "needs review" under its id and is not sent again. Its receipt on the hub may
   still settle it (`MessageRequest.receiptOnly`); the chat is not read for that. A share still in the queue uploads nothing.
 - **New chats** keep to the rules above for a refusal: a first try is over, one after an unknown outcome keeps its id.
-- **Lists that still have such a session** (rare: it normally leaves them) show it by the bot's name, without words and actions.
+- **Lists that still have such a session** (often for a moment: a refusal, a card or the bot's row can come before the list) show it by
+  the bot's name, with its state, place and counts, without words and actions (`Session.inOrcaOnly`). `OrcaOnlyContractTest` fills every
+  field a session has and names the few texts that may stay, so a new field fails there until somebody decides. The kept list waits at a
+  start until the phone has read what is blocked. Search answers stay on the page while the query does, so both searches
+  (`AgentsViewModel.archivedSearchHits`, `AssistantFullSearch`) take the words away when a bot is blocked later.
 - Tests: `OrcaOnlyContractTest`, `OrcaOnlyRulesTest`, `OrcaOnlyBookTest` (with a hub whose words overtake each other at random),
   `BotInOrcaTest`, `AgentBotsRepositoryTest`, `BotChatsRepositoryTest`, `BotRefusalsTest`, `BotInOrcaPageTest`, `AgentsBotsTest`,
+  `HttpAgentBotsTest`, `ArchivedAgentsParityTest`, `UnifiedAgentSearchArchivedTest`,
   `InteractionNotificationPostingTest`, `NotificationExecutionTest`, `PendingRequestCatchUpTest`, `GroupAgentBotsTest`, `PlatformEntryTest`,
   and `BotInOrcaHubTest`, the app's own runtime and network stack against two made-up hubs that use the same ids;
   screenshots in `build/bot-in-orca-shots/` and `build/bots-shots/`.

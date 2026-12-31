@@ -8,6 +8,7 @@ import androidx.arch.core.executor.ArchTaskExecutor
 import androidx.arch.core.executor.TaskExecutor
 import androidx.test.core.app.ApplicationProvider
 import java.security.Security
+import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,7 @@ import persona.core.contracts.BotRef
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.OrcaOnly
 import persona.core.contracts.Resolution
+import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBots
@@ -54,6 +56,9 @@ import persona.core.data.HubCredentials
 import persona.core.data.HubDataStore
 import persona.core.data.StoredScope
 import persona.core.data.addPairedHub
+import persona.core.domain.answer.rowLine
+import persona.core.domain.sort.AgentQuery
+import persona.core.domain.sort.admits
 import persona.core.domain.sort.waitsForYou
 
 /**
@@ -105,7 +110,11 @@ class BotInOrcaHubTest {
         val asked = CopyOnWriteArrayList<String>()
         private val sockets = CopyOnWriteArrayList<WebSocket>()
         private val bot get() = """{"id":"b-1","name":"Helper","home":true${if (blocked) ""","blocked":true""" else ""}}"""
-        val session get() = """{"machine_id":"studio","session_id":"home","title":"Helper","status":"idle","state":"idle","last_text":"Newest words","bot":$bot}"""
+        val session get() = row("Newest")
+        /** The chat in the list with a [word] in every place that a list, a search or a line under it could show. */
+        fun row(word: String) = """{"machine_id":"studio","session_id":"home","title":"$word title","status":"idle","state":"unread","last_text":"$word words","asks":"$word ask",
+            "failure_reason":"$word failure","turn_error":"$word error","start_error":"$word start","activity":"$word step","pending_interactions":1,"updated_at":"2030-01-01T00:00:00Z",
+            "work":{"phase":"blocked","on":"user","needs_you":1,"line":"$word line","closeout":{"summary":"$word closeout"}},"undelivered":[{"id":"u-1","text":"$word held"}],"bot":$bot}"""
         val card get() = """{"id":"ix-1","machine_id":"studio","session_id":"home","kind":"question","created_at":"2030-01-01T00:00:00Z","summary":"Which color?",
             "questions":[{"question":"Which color?","options":[{"label":"Blue"}]}]${if (blocked) ""","terminal_only":true,"answer_in":"orca"""" else ""},"bot":$bot}"""
         private val row get() = (marked ?: blocked).let { blocked -> """{"id":"bot_a:endpoint","title":"Helper","rankTimeMs":5,${if (blocked) "" else """"previewText":"Newest words","""}"bot":{"botId":"b-1","machineId":"studio",
@@ -315,6 +324,49 @@ class BotInOrcaHubTest {
         until("the block, by the frame alone") { bots.orcaOnly.first() == held }
         until("the open chat shows nothing") { seen.last() == "" }
         assertEquals("the other hub's is another chat", "Which color?", card(mine)?.summary)
+    }
+
+    // The chat stays in the list, since a refusal, a card, a frame or the bot's row are often first. Whichever says it, no list and no
+    // search has a word of it from then on; after the block the hub's present row counts, not the one from before.
+
+    @Test fun aRowLosesItsWordsByARefusal() = rowLosesItsWords { runtime.messages.send(theirs, "Is it done?", "m-1") }
+    @Test fun aRowLosesItsWordsByItsCard() = rowLosesItsWords { work.push("""{"type":"interaction","interaction":${work.card}}""") }
+    @Test fun aRowLosesItsWordsByItsBotsRow() = rowLosesItsWords { work.push("""{"type":"agents","session_ids":["bot_a:endpoint"]}""") }
+    @Test fun aRowLosesItsWordsByItsOwnMark() = rowLosesItsWords { work.push("""{"type":"sessions","machine_id":"studio","sessions":[${work.row("Middle")}]}""") }
+    @Test fun aRowLosesItsWordsByARefusedSubscription() = rowLosesItsWords {
+        work.push("""{"type":"error","machine_id":"studio","session_id":"home","backlog":true,"incomplete":true,"code":"bot_blocked","retryable":false,"delivered":"none","error":"Blocked"}""")
+    }
+
+    private fun rowLosesItsWords(say: suspend Phone.() -> Unit) = phone {
+        val list = mergedSessions(stacks)
+        fun row(key: SessionKey) = list.sessions.value.firstOrNull { it.key == key }
+        fun words(of: Session?) = of.toString().contains(Regex("Newest|Middle"))
+        until("both rows") { words(row(mine)) && words(row(theirs)) }
+        val twin = row(mine)
+        val seen = CopyOnWriteArrayList<Session>()
+        val watching = CoroutineScope(Dispatchers.IO).launch { list.sessions.collect { rows -> rows.firstOrNull { it.key == theirs }?.let(seen::add) } }
+        try {
+            work.blocked = true
+            say()
+            until("the row is without words") { row(theirs)?.bot?.blocked == true }
+            val shown = row(theirs)!!
+            assertFalse("$shown", words(shown))
+            assertEquals("Helper", shown.displayTitle)
+            assertFalse("a search", AgentQuery.parse("Newest").admits(shown, false, null, Instant.now()))
+            assertEquals("no line under it", null, shown.rowLine(null, Instant.now()))
+            assertEquals("its counts and state", listOf("unread", 1, 1), listOf(shown.state, shown.pendingInteractions, shown.work?.needsYou))
+            assertEquals("the other hub's", twin, row(mine))
+            until("whoever looks has seen that") { seen.lastOrNull()?.bot?.blocked == true }
+            val from = seen.size
+            work.push("""{"type":"sessions","machine_id":"studio","sessions":[${work.row("Middle")}]}""")
+            until("it is brought up to date") { stacks.of(theirs.machineId)!!.repositories.sessions.sessions.value.single().bot?.blocked == true }
+            work.blocked = false
+            work.push("""{"type":"agents","session_ids":["bot_a:endpoint"]}""")
+            work.push("""{"type":"sessions","machine_id":"studio","sessions":[${work.row("After")}]}""")
+            until("the hub's present row") { row(theirs)?.lastText == "After words" }
+            delay(100)
+            assertFalse("nothing from before in between", seen.drop(from).any(::words))
+        } finally { watching.cancel() }
     }
 
     /** The hub starts again while the bot is blocked and does not put the card up any more. */
