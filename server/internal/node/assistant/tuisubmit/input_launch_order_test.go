@@ -113,6 +113,9 @@ func TestLateReadLaunchMatrix(t *testing.T) {
 	}
 }
 
+// Generate intact acceptances only. Rebuilding a damaged record after a
+// failed withdrawal loses its original queue position, so a later read of
+// the rebuilt resend can leave a previously queued message unconfirmed.
 func TestLateReadLaunchProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		state := rapid.SampledFrom([]string{"cancelled", "unconfirmed", "read", "pending"}).Draw(rt, "state")
