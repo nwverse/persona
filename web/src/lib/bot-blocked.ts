@@ -141,10 +141,13 @@ function askOpened(ix: Interaction) {
   if (voided.delete(chatOfCard(ix))) dropRead(chatOfCard(ix));
   readChat(ix);
 }
-/** The rows that came, once no read is out. */
+/** Whether the list that the page has says that a chat is there. It is read once in two seconds at most, and can be from before a block. */
+const inList = (mid: string, sid: string) => getState().sessionSummaries.some((s) => s.session_id === sid && s.machine_id === mid);
+/** The rows that came, once no read is out. One that is hidden says nothing yet while an older list still has the chat, as a card goes by
+ *  the list first (lib/store.ts cardSessionRow): the card waits for the change of the list that is due. */
 function takeRows(): boolean {
   if (out.size || !came.length) return false;
-  const rows = came, chats = new Set(rows.map((row) => keyOf(row.machine_id, row.session_id)));
+  const rows = came.filter((row) => !((row.hidden_by_directory || row.session_hidden) && inList(row.machine_id, row.session_id))), chats = new Set(rows.map((row) => keyOf(row.machine_id, row.session_id)));
   came = [];
   for (const ix of getState().interactions) if (waits.get(ix.id) && chats.has(chatOfCard(ix))) waits.set(ix.id, 0);
   return noteChats(rows.filter((row) => again.has(keyOf(row.machine_id, row.session_id))));
@@ -186,7 +189,7 @@ const CHANGES = 3;
  *  before the block, in an answer that was late. */
 function waitForRow(ix: Interaction) {
   const { id, machine_id: mid, session_id: sid } = ix;
-  if (!waits.has(id) && interactionByID(id)?.bot?.blocked && answersForOne() && !getState().sessionSummaries.some((s) => s.session_id === sid && s.machine_id === mid)) waits.set(id, CHANGES);
+  if (!waits.has(id) && interactionByID(id)?.bot?.blocked && answersForOne() && (stillShut(ix) || !inList(mid, sid))) waits.set(id, CHANGES);
   if (waits.get(id)) askOpened(ix);
 }
 /** The list of chats changed, and says nothing of those that still wait. */

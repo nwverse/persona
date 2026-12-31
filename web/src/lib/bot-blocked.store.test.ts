@@ -12,6 +12,7 @@ import { answerCard } from "./card-answer";
 import { createBotChat, unconfirmedBotChat } from "./bot-chats";
 import { untilDelivered } from "./ops";
 import { entryReason, keepFailed, outboxEntry, outboxKey, retryOutboxEntry } from "./outbox";
+import { runtimeSessions } from "./runtime-list";
 import { connect, getState, refresh, reset, setOutbox } from "./store";
 import type { AgentSession } from "./agents";
 import type { Interaction, Session } from "./types";
@@ -728,6 +729,32 @@ describe("the end of a block, with the row of the chat from before", () => {
     lists[1]();
     await wait();
     expect([read.length, await listed(), says()]).toEqual([1, [card.id], false]);
+  });
+
+  // a list is read once in two seconds at most: quick blocks and ends leave one that has the chat from before the last of them
+  for (const hides of [true, false]) it(`goes by no list from before the block, when ${hides ? "a rule hides the folder after it" : "nothing hides it"}`, async () => {
+    list = [chat("side")];
+    push({ type: "sessions_list" });
+    await wait();
+    push({ type: "interaction", interaction: card });
+    await wait();
+    expect([await listed(), says()]).toEqual([[card.id], true]);
+    pending = [blocked];
+    push({ type: "interaction", interaction: blocked });
+    exact = async () => rowsOf(hides ? old() : chat("side"));
+    pending = [card];
+    push({ type: "interaction", interaction: card });
+    expect([await listed(), says()]).toEqual([[card.id], false]);
+    await wait();
+    expect([await listed(), says()]).toEqual([[card.id], !hides]);
+    if (!hides) return;
+    // the list is read
+    runtimeSessions.reset();
+    list = [];
+    await runtimeSessions.load();
+    botNews({ chats: [], change: true });
+    await wait();
+    expect(await listed()).toEqual([]);
   });
 
   it("asks no more than once for cards of one chat that say different things", async () => {
