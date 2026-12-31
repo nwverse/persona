@@ -112,7 +112,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, search func(con
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
-	query = stripQuotedReply(query)
+	query = stripQuotedReply(memoryapp.TurnEntityQuery(query))
 	if query == "" {
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil

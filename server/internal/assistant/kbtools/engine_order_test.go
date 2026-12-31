@@ -73,7 +73,7 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 func TestOwnerRecallCurrentWordsAndOrder(t *testing.T) {
 	h := newHost(t)
 	ctx := WithMemoryPersonal(t.Context(), true)
-	for _, q := range []string{"好的", "进展呢", "有结果吗？", "那这个呢", "登录 cookie 和密码怎么改？", "上周 token 消耗如何？", "token usage", "Read-only monitoring errors=0, no automatic rollback", "a < b"} { // i18n-ignore: user query fixtures
+	for _, q := range []string{"好的", "进展呢", "有结果吗？", "那这个呢", "登录 cookie 和密码怎么改？", "上周 token 消耗如何？", "token usage", "show the access token", strings.Repeat("orchard ", 257) + "status", "Read-only monitoring errors=0, no automatic rollback", "a < b"} { // i18n-ignore: user query fixtures
 		t.Run(q, func(t *testing.T) {
 			calls := 0
 			c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {

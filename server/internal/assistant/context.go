@@ -732,6 +732,13 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 		if dynamic {
 			// MainFacts owns the per-question read.
 			snapshot = s.withStandingMemoryWith(ctx, machine, session, snapshot, dedup, personal)
+			if s.isMain(ctx, session) {
+				f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
+				styles, _ := f.Scene.Dynamic(nil, f.MemoryLang, memoryMainEntityMax, dedup, normalizeMemoryLine, nil, func() []string {
+					return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(memoryapp.TurnEntityQuery(p.Query)), f.MemoryLang)
+				})
+				add(styles)
+			}
 		} else {
 			snapshot = s.conversationMemory(ctx, p, snapshot, dedup, personal)
 		}
