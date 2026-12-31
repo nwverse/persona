@@ -138,8 +138,7 @@ func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending b
 	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(includePending))
 }
 
-// wrongLineageDecision checks persisted corrections and, for ordinary writes,
-// corrections that arrived while the primary store was busy.
+// wrongLineageDecision checks persisted and pending corrections for writes.
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {
 	return store.CheckOwnerRestatement(c.St.S, e, id, c.wrongLineageTombstones(includePending), c.loc())
 }

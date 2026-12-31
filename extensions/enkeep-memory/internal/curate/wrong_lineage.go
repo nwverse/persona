@@ -88,7 +88,6 @@ func (c *Curator) restoreWrongLineages(specs []entry.LineageTombstone, v entry.V
 		return err
 	}
 	s.WrongLineages = probe.WrongLineages
-nextEntry:
 	for _, id := range sortedKeys(s.Entries) {
 		e := s.Entries[id]
 		if e == nil || !store.IsEntrySuppressedByTombstones(e, id, removed) ||
@@ -99,7 +98,7 @@ nextEntry:
 			if err := c.Merge(id, want, "restored wrong lineage merged into restatement", "restore"); err != nil {
 				return err
 			}
-			continue nextEntry
+			continue
 		}
 		e = c.mutateEntry(id)
 		if e.RestoreWrong(v) {

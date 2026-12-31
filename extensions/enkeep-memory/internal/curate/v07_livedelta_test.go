@@ -284,6 +284,15 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	st.Lock()
 	eAfter := st.S.Entries[targetID]
 	appliedAt := st.S.AppliedLiveDelta[ev.EventID]
+	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
+	successorAfter := st.S.Entries[successorID]
+	var oldEvidence, successorEvidence []entry.Evidence
+	if eAfter != nil {
+		oldEvidence = slices.Clone(eAfter.Evidence)
+	}
+	if successorAfter != nil {
+		successorEvidence = slices.Clone(successorAfter.Evidence)
+	}
 	st.Unlock()
 	if eAfter == nil || eAfter.Live() {
 		t.Fatalf("marked-wrong entry resurrected after Daily drain: %+v", eAfter)
@@ -297,6 +306,26 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(dir, store.LiveDeltaFile)); err == nil && len(raw) != 0 {
 		t.Fatalf("live-delta.jsonl not truncated after Daily Publish: %d bytes remain", len(raw))
 	}
+	if successorAfter == nil || !successorAfter.Live() || !entry.IsPendingDisposition(successorAfter) {
+		t.Fatalf("restatement is not live and pending disposition after Daily: %+v", successorAfter)
+	}
+	if len(successorEvidence) == 0 {
+		t.Fatal("restatement has no new evidence")
+	}
+	for _, ev := range successorEvidence {
+		if slices.ContainsFunc(oldEvidence, func(old entry.Evidence) bool {
+			return old.Ref == ev.Ref && old.Day == ev.Day && old.N == ev.N && old.Seq == ev.Seq
+		}) {
+			t.Fatalf("restatement carried old evidence location %s day %s n %d seq %d", ev.Ref, ev.Day, ev.N, ev.Seq)
+		}
+	}
+	effAfterDaily, _, _ := c.EffectiveState(c.Live.Snapshot().State)
+	candsAfterDaily, _ := memsrc.CompileResidentWithOptions(effAfterDaily, nil, memsrc.ResidentBytes, memsrc.CompileOptions{AsOfDay: day})
+	for _, cand := range candsAfterDaily {
+		if cand.ID == successorID {
+			t.Fatalf("pending restatement entered standing memory: %+v", cand)
+		}
+	}
 
 	// Verify symmetric restore via LiveDelta re-enables immediately and persists on ReplayLiveDelta.
 	restEv, err := c.RestoreLiveDelta([]string{targetID}, "user", "restored by owner")
@@ -304,8 +333,17 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 		t.Fatalf("RestoreLiveDelta: %v", err)
 	}
 	effRestored, _, _ := c.EffectiveState(c.Live.Snapshot().State)
-	if !effRestored.Entries[targetID].Live() {
-		t.Fatalf("RestoreLiveDelta did not restore entry immediately in overlay")
+	effOriginal := effRestored.Entries[targetID]
+	effSuccessor := effRestored.Entries[successorID]
+	successorLive := effSuccessor != nil && effSuccessor.Live()
+	originalMerged := effOriginal != nil && effOriginal.MergedInto == successorID
+	t.Logf("restore overlay: successor_live=%t original_merged=%t", successorLive, originalMerged)
+	if successorLive {
+		if effOriginal == nil || effOriginal.Live() || !originalMerged {
+			t.Fatalf("restore overlay did not merge original into live successor: original=%+v successor=%+v", effOriginal, effSuccessor)
+		}
+	} else if effOriginal == nil || !effOriginal.Live() {
+		t.Fatalf("RestoreLiveDelta did not restore entry immediately in overlay: %+v", effOriginal)
 	}
 	if _, err := c.ReplayLiveDelta(context.Background()); err != nil {
 		t.Fatalf("ReplayLiveDelta after restore: %v", err)
@@ -313,14 +351,13 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	st.Lock()
 	restoredPrimary := st.S.Entries[targetID]
 	restoredApplied := st.S.AppliedLiveDelta[restEv.EventID]
-	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
 	successor := st.S.Entries[successorID]
 	st.Unlock()
 	if restoredApplied == "" {
 		t.Fatalf("RestoreLiveDelta event was not applied: %q", restEv.EventID)
 	}
 	aLive := restoredPrimary != nil && restoredPrimary.Live()
-	successorLive := successor != nil && successor.Live()
+	successorLive = successor != nil && successor.Live()
 	if !aLive && !successorLive {
 		t.Fatalf("RestoreLiveDelta did not persist a live entry for %s: primary=%+v successor=%+v", targetID, restoredPrimary, successor)
 	}
