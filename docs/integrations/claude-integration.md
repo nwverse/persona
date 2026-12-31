@@ -702,7 +702,7 @@ engine: the same pick, the same message that carries it out, the same time bound
   typed nothing counts as one that did not come up. The typing lock is not
   what holds it: the claude start's first prompt takes that lock itself.
 - **Fallbacks**: a parked session that does not come up gives way to a fresh one once (its record put back,
-  `stateFile.putBack`); a fresh one that does not come up loses the history it was given, the pane is cleared and the
+  `record.Store.UndoEngineSwitch`); a fresh one that does not come up loses the history it was given, the pane is cleared and the
   agent resumed on its own launcher (`comeBack`: Claude Code as above; Codex `codex resume <id>` with its record's
   model and mode), `switch_failed`, or `switch_failed_stopped` when that does not come up either. A start in the adopted
   pane never closes it (`closeNewTab`, `closeCodexStart`).
@@ -825,7 +825,7 @@ Claude Code shows a message it holds as a dialog titled "Held message from anoth
 - **Revision**: the message rows are in `Rev`, so the next held message is another card.
 - **Fixture**: assembled from the 2.1.337 bundle's strings (`claude-2.1.337-held-message-120.txt`), as the 2.1.309 auto-mode notice was, until a real capture replaces it.
 
-The node keeps every message it sent through the inbox that the session did not take (`heldsend.go`): its text and who the manager said wrote it (`relay_from`, `relay_from_runtime`, `relay_from_session`; `agent_send` sets them, and the hub drops them from app and extension sends). A screen card's read (`session.screen` with `dialog`) gets that record as `held`, but only when the dialog's message rows show the record's first words. Anything less certain gives nothing, so a card never shows one message's text for another.
+The node keeps every message it sent through the inbox that the session did not take (`server/internal/node/agentexec/claude/heldsend.go`): its text and who the manager said wrote it (`relay_from`, `relay_from_runtime`, `relay_from_session`; `agent_send` sets them, and the hub drops them from app and extension sends). A screen card's read (`session.screen` with `dialog`) gets that record as `held`, but only when the dialog's message rows show the record's first words. Anything less certain gives nothing, so a card never shows one message's text for another.
 
 The hub (`screencard.WithHeld`) builds the card from this:
 

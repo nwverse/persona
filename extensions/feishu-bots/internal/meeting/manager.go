@@ -149,6 +149,14 @@ type Manager struct {
 	recoveryMu        sync.Mutex
 	recoveryRunning   bool
 	recoveryStartedAt time.Time
+
+	// Multi-role meeting bus / unified egress arbiter settings and terminal fence.
+	egressGlobalInterval time.Duration
+	egressSummaryWait    time.Duration
+	egressMu             sync.Mutex
+	egressJobs           map[string]*egressJobRecord
+	egressJobSeq         uint64
+	terminalLeaseGens    map[uint64]time.Time
 }
 
 type botIdentity struct {
@@ -317,7 +325,31 @@ type activeSession struct {
 	wakeCh                 chan struct{}
 	finalizeDone           chan struct{}
 
+	bus     *meetingEventBus
+	arbiter *egressArbiter
+
+	runtimeCloseOnce     sync.Once
+	egressEchoSuppressed atomic.Uint64
+
 	qaWG sync.WaitGroup
+}
+
+// closeBusArbiter idempotently stops the meeting event bus role workers and
+// the egress arbiter worker. It is called from watchLoop teardown, detach and
+// StopBot so a detached session never leaks an arbiter goroutine blocked on
+// its condition variable.
+func (sess *activeSession) closeBusArbiter() {
+	if sess == nil {
+		return
+	}
+	sess.runtimeCloseOnce.Do(func() {
+		if sess.bus != nil {
+			sess.bus.close()
+		}
+		if sess.arbiter != nil {
+			sess.arbiter.close()
+		}
+	})
 }
 
 func (sess *activeSession) setEndReason(reason string) {
@@ -477,19 +509,23 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 			99991668: true,
 			99991677: true,
 		},
-		activeByMeeting:    map[string]*activeSession{},
-		activeByBot:        map[string]map[string]*activeSession{},
-		leaseByMeeting:     map[string]uint64{},
-		joiningByMeeting:   map[string]string{},
-		joiningByBot:       map[string]map[string]struct{}{},
-		joiningSummaryChat: map[string]string{},
-		joiningCancels:     map[string]map[string]context.CancelFunc{},
-		autoJoinInFlight:   map[calendarOccurrence]struct{}{},
-		botStopGeneration:  map[string]uint64{},
-		seenExternalEvts:   map[string]time.Time{},
-		inFlightExtEvents:  map[string]struct{}{},
-		botIdentities:      map[string]botIdentity{},
-		lastScanByBot:      map[string]BotScanStatus{},
+		activeByMeeting:      map[string]*activeSession{},
+		activeByBot:          map[string]map[string]*activeSession{},
+		leaseByMeeting:       map[string]uint64{},
+		joiningByMeeting:     map[string]string{},
+		joiningByBot:         map[string]map[string]struct{}{},
+		joiningSummaryChat:   map[string]string{},
+		joiningCancels:       map[string]map[string]context.CancelFunc{},
+		autoJoinInFlight:     map[calendarOccurrence]struct{}{},
+		botStopGeneration:    map[string]uint64{},
+		seenExternalEvts:     map[string]time.Time{},
+		inFlightExtEvents:    map[string]struct{}{},
+		botIdentities:        map[string]botIdentity{},
+		lastScanByBot:        map[string]BotScanStatus{},
+		egressGlobalInterval: defaultEgressGlobalEvery,
+		egressSummaryWait:    defaultEgressSummaryWait,
+		egressJobs:           map[string]*egressJobRecord{},
+		terminalLeaseGens:    map[uint64]time.Time{},
 	}
 }
 
@@ -722,6 +758,7 @@ func (m *Manager) StopBot(botID string) {
 		sess.mu.Unlock()
 		sess.persistMu.Unlock()
 		sess.cancel()
+		sess.closeBusArbiter()
 	}
 }
 
@@ -961,6 +998,10 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		finalizeDone:     make(chan struct{}),
 	}
 
+	sess.bus = newMeetingEventBus(m, sess)
+	sess.bus.applyConfiguredRoles(bot.Meeting.Roles)
+	sess.arbiter = newEgressArbiter(m, sess)
+
 	greeting := strings.TrimSpace(bot.Meeting.Greeting)
 	if greeting != "" {
 		// Record greeting before sending so push/poll echo can never wake the bot.
@@ -980,6 +1021,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	if m.botStopGeneration[bot.ID] != joinGeneration {
 		m.mu.Unlock()
 		cancel()
+		sess.closeBusArbiter()
 		return store.MeetingRecord{}, fmt.Errorf("bot %q was stopped while joining meeting %s", bot.ID, meetingNo)
 	}
 	// Guard against call_id-only invites (where lockKey was empty) or different keys resolving
@@ -988,6 +1030,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		pendingChatID := rec.SummaryChatID
 		m.mu.Unlock()
 		cancel()
+		sess.closeBusArbiter()
 		if pendingChatID != "" {
 			m.backfillSessionSummaryChatID(existing, pendingChatID)
 		}
@@ -1014,6 +1057,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 	}
 	abandonStopped := func() (store.MeetingRecord, error) {
 		cancel()
+		sess.closeBusArbiter()
 		m.mu.Lock()
 		m.removeActiveSessionLocked(sess)
 		m.mu.Unlock()
@@ -1339,6 +1383,9 @@ func (m *Manager) RecoverActiveMeetings(
 				sess.botAppName = id.appName
 			}
 			sess.participants = buildDirectoryFromEntries(entries, sess.botOpenID)
+			sess.bus = newMeetingEventBus(m, sess)
+			sess.bus.applyConfiguredRoles(bot.Meeting.Roles)
+			sess.arbiter = newEgressArbiter(m, sess)
 			m.addActiveSessionLocked(sess)
 		}
 		m.mu.Unlock()
@@ -2150,6 +2197,7 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 		m.mu.Lock()
 		m.removeActiveSessionLocked(sess)
 		m.mu.Unlock()
+		sess.closeBusArbiter()
 		sess.closeFinalizeDone()
 	}()
 
@@ -2378,6 +2426,12 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 					} else {
 						emptySince = time.Time{}
 					}
+				} else {
+					// RosterUnknown: a failed probe or a response without an explicit
+					// participants array never carries the empty-room grace forward.
+					// This matches TLA+ RosterUnknown (emptyTicks' = 0) so only an
+					// unbroken run of explicit only-bot rosters can end the meeting.
+					emptySince = time.Time{}
 				}
 			}
 		}
@@ -2673,6 +2727,42 @@ func (m *Manager) handlePollSuccess(sess *activeSession, nextPageToken string) {
 	}
 }
 
+// isParticipantLifecycleActivity reports whether an activity event describes a
+// participant/member join, leave, or presence change rather than content.
+func isParticipantLifecycleActivity(ev feishu.MeetingActivityEvent) bool {
+	if ev.IsEnded || ev.IsChat {
+		return false
+	}
+	return isParticipantActivity(ev.ActivityType)
+}
+
+// publishEmptyParticipantActivity forwards an empty-text participant lifecycle
+// event to role subscribers without turning it into transcript content or a
+// live-activity signal. Self-authored events remain suppressed and push retries
+// or poll fallbacks reusing the same event ID fan out only once.
+func (m *Manager) publishEmptyParticipantActivity(sess *activeSession, ev feishu.MeetingActivityEvent) {
+	if sess == nil {
+		return
+	}
+	now := m.now()
+	sess.mu.Lock()
+	if sess.finalized || sess.detached {
+		sess.mu.Unlock()
+		return
+	}
+	if sess.isSelfEchoLocked(ev, "", now) {
+		sess.egressEchoSuppressed.Add(1)
+		sess.mu.Unlock()
+		return
+	}
+	if sess.isDuplicateParticipantLifecycleLocked(ev, now) {
+		sess.mu.Unlock()
+		return
+	}
+	sess.mu.Unlock()
+	m.publishBusActivity(sess, ev, nil)
+}
+
 // ingestActivity handles one normalized meeting activity event from either real-time
 // push or fallback polling. Returns true only when the caller already confirmed the
 // meeting ended; end signals are routed through EndingConfirming, never canceled here.
@@ -2689,6 +2779,9 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 		sess.markLiveActivityLocked()
 		sess.clearEndingConfirmLocked()
 		sess.mu.Unlock()
+		// Non-terminal events still flow to subscribed roles, but never end
+		// the meeting or arm empty-room grace.
+		m.publishBusActivity(sess, ev, nil)
 		return false
 	}
 	if ev.IsEnded {
@@ -2706,6 +2799,9 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 
 	rawText := strings.TrimSpace(ev.Text)
 	if rawText == "" {
+		if isParticipantLifecycleActivity(ev) {
+			m.publishEmptyParticipantActivity(sess, ev)
+		}
 		return false
 	}
 	now := m.now()
@@ -2739,6 +2835,7 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 	// Strict multi-layer self-echo suppression: bot-authored messages and card
 	// receipts never enter the transcript, never wake QA and never clear ending.
 	if sess.isSelfEchoLocked(ev, rawText, now) {
+		sess.egressEchoSuppressed.Add(1)
 		sess.mu.Unlock()
 		sess.persistMu.Unlock()
 		return false
@@ -2868,6 +2965,10 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 	}, shouldPersistState, recCopy)
 	sess.persistMu.Unlock()
 
+	// Fan out the accepted, deduplicated, non-echo human event to subscribed
+	// logical role agents without blocking the physical meeting loop.
+	m.publishBusActivity(sess, ev, &entry)
+
 	if skipLogMsg != "" {
 		m.logf("%s", skipLogMsg)
 	}
@@ -2904,6 +3005,19 @@ func (m *Manager) persistActivityLocked(
 }
 
 func (sess *activeSession) isDuplicateLocked(ev feishu.MeetingActivityEvent, text string, now time.Time) bool {
+	return sess.isDuplicateWithFingerprintLocked(ev, activityFingerprint(ev.SpeakerName, text, ev.IsChat), now)
+}
+
+// isDuplicateParticipantLifecycleLocked deduplicates empty-text participant
+// lifecycle events by event ID and by a lifecycle-specific fingerprint that
+// includes the activity type and participant identity. Content fingerprints
+// carry only speaker, text and chat state, which would conflate distinct
+// participant actions or attendees.
+func (sess *activeSession) isDuplicateParticipantLifecycleLocked(ev feishu.MeetingActivityEvent, now time.Time) bool {
+	return sess.isDuplicateWithFingerprintLocked(ev, participantLifecycleFingerprint(ev), now)
+}
+
+func (sess *activeSession) isDuplicateWithFingerprintLocked(ev feishu.MeetingActivityEvent, fp string, now time.Time) bool {
 	if len(sess.seenEventIDs) > maxDedupEntries {
 		cutoff := now.Add(-dedupRetentionWindow)
 		for k, t := range sess.seenEventIDs {
@@ -2928,7 +3042,6 @@ func (sess *activeSession) isDuplicateLocked(ev feishu.MeetingActivityEvent, tex
 		}
 	}
 
-	fp := activityFingerprint(ev.SpeakerName, text, ev.IsChat)
 	if prev, ok := sess.seenFingerprints[fp]; ok && now.Sub(prev.at) <= dedupFingerprintWindow {
 		// Deduplicate when event_id is missing on either side or when push and poll report the same activity.
 		if eventID == "" || !prev.hadEventID || (ev.Source != "" && prev.source != "" && ev.Source != prev.source) {
@@ -3277,6 +3390,7 @@ func (m *Manager) detach(sess *activeSession) {
 			m.logf("feishu-bots [%s]: flush active meeting %s state on shutdown failed: %v", sess.bot.ID, recCopy.ID, err)
 		}
 	}
+	sess.closeBusArbiter()
 	m.logf("feishu-bots [%s]: detached active meeting %s (meeting_id=%s, lines=%d) for process shutdown",
 		sess.bot.ID, sess.record.ID, sess.record.MeetingID, linesCount)
 }
@@ -3327,6 +3441,16 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 	}
 	m.recordCalendarEnd(rec)
 	sess.persistMu.Unlock()
+	// Terminalize the bus and egress arbiter before leaving: queued non-terminal
+	// role speech is canceled, new submissions fail closed, and the lease
+	// generation is recorded as terminal for late callers.
+	if sess.bus != nil {
+		sess.bus.closeTerminal()
+	}
+	if sess.arbiter != nil {
+		sess.arbiter.beginTerminal(effectiveReason)
+	}
+	m.markLeaseTerminal(sess.leaseGen)
 	sess.cancel()
 
 	if sess.client != nil && strings.TrimSpace(rec.MeetingID) != "" {
@@ -3339,16 +3463,34 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 		rec.LinesCount = len(lines)
 	}
 
+	// Persist an authoritative role summary that was already sent before the
+	// terminal transition even when there are no transcript lines or no Hub
+	// client available for automatic summary generation.
+	sentRoleSummary := ""
+	if sess.arbiter != nil {
+		sentRoleSummary = sess.arbiter.sentAuthoritativeSummaryText()
+		if sentRoleSummary != "" {
+			rec.Summary = sentRoleSummary
+		}
+	}
+
 	if len(lines) > 0 && m.hub != nil && m.hub.Ready() {
-		sum, err := m.generateAndDeliverSummary(rec, sess.bot, sess.client, lines, participants, botOpenID)
-		if err != nil {
-			safeErr := proactive.SanitizeOutbound(err.Error())
-			m.logf("feishu-bots [%s]: meeting %s summary failed: %s", sess.bot.ID, rec.MeetingID, safeErr)
-			rec.Error = truncateError("summary: " + safeErr)
-		} else if sum != "" {
-			rec.Summary = sum
-			if strings.HasPrefix(rec.Error, "summary: ") || strings.HasPrefix(rec.Error, "poll: ") {
-				rec.Error = ""
+		// SingleAuthoritativeFinalization: at most one summary per meeting.
+		// A role summary already sent pre-terminal owns the single slot; an
+		// unsent queued summary was canceled by beginTerminal above and frees it.
+		if sentRoleSummary != "" || (sess.arbiter != nil && !sess.arbiter.claimAuthoritativeSummary()) {
+			m.logf("feishu-bots [%s]: meeting %s final summary skipped (summary already sent or claimed)", sess.bot.ID, rec.MeetingID)
+		} else {
+			sum, err := m.generateAndDeliverSummary(rec, sess.bot, sess.client, lines, participants, botOpenID)
+			if err != nil {
+				safeErr := proactive.SanitizeOutbound(err.Error())
+				m.logf("feishu-bots [%s]: meeting %s summary failed: %s", sess.bot.ID, rec.MeetingID, safeErr)
+				rec.Error = truncateError("summary: " + safeErr)
+			} else if sum != "" {
+				rec.Summary = sum
+				if strings.HasPrefix(rec.Error, "summary: ") || strings.HasPrefix(rec.Error, "poll: ") {
+					rec.Error = ""
+				}
 			}
 		}
 	}
@@ -3752,6 +3894,18 @@ func lastRune(s string) rune {
 
 func activityFingerprint(speaker, text string, isChat bool) string {
 	return normalizeWakeText(speaker) + "|" + normalizeWakeText(text) + "|" + fmt.Sprint(isChat)
+}
+
+// participantLifecycleFingerprint scopes deduplication to the specific
+// participant lifecycle action and attendee. It prefers the stable open ID and
+// falls back to the normalized speaker name when the open ID is absent.
+func participantLifecycleFingerprint(ev feishu.MeetingActivityEvent) string {
+	participant := strings.ToLower(strings.TrimSpace(ev.SpeakerOpenID))
+	if participant == "" {
+		participant = normalizeWakeText(ev.SpeakerName)
+	}
+	activity := strings.ToLower(strings.TrimSpace(ev.ActivityType))
+	return "participant-lifecycle|" + activity + "|" + participant
 }
 
 func formatTranscriptLines(entries []transcriptEntry) []string {

@@ -512,6 +512,7 @@ agents.read          GET /api/v1/interactions/history
 -                    GET /api/v1/kb-organizing
 kb.read              GET /api/v1/kb-search
 -                    GET /api/v1/kb-trash
+-                    GET /api/v1/kb/archive-maintenance
 kb.read              GET /api/v1/kb/chats/{id}/context
 kb.read              GET /api/v1/kb/chats/{id}/days/{day}
 kb.read              GET /api/v1/kb/moments/{id}
@@ -626,6 +627,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/machines/{mid}/storage/hotspots
 -                    GET /api/v1/machines/{mid}/storage/usage
 -                    GET /api/v1/machines/{mid}/toolchain
+-                    GET /api/v1/machines/{mid}/work-dir
 -                    GET /api/v1/managers
 -                    GET /api/v1/managers/{id}/navigation/placements
 -                    GET /api/v1/managers/{id}/navigation/placements/usage
@@ -1186,6 +1188,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/interactions/{id}/seen
 -                    POST /api/v1/iphone/try
 -                    POST /api/v1/kb-trash/{id}/restore
+-                    POST /api/v1/kb/archive-maintenance
 -                    POST /api/v1/later/{id}/handled
 -                    POST /api/v1/launchers
 -                    POST /api/v1/launchers/api-risk
@@ -1674,6 +1677,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/machines/{mid}/op-guard
 -                    PUT /api/v1/machines/{mid}/orca-chat-starts
 -                    PUT /api/v1/machines/{mid}/persona-session-filter
+-                    PUT /api/v1/machines/{mid}/work-dir
 -                    PUT /api/v1/meetings/rules
 -                    PUT /api/v1/model-config/direction-pins/{direction}
 -                    PUT /api/v1/model-config/purpose-fallbacks

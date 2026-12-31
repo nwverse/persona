@@ -80,6 +80,16 @@ describe("startupMatcher", () => {
     expect(startupMatcher([])("common.ok")).toBe(false);
   });
 
+  it("keeps document labels in startup and loads editing text with early Markdown", () => {
+    const first = startupMatcher(startup);
+    const withMarkdown = startupMatcher(early);
+    expect(first("lib-links.doc")).toBe(true);
+    for (const key of ["lib-links.edit_plain", "lib-links.edit_with_ask", "lib-links.whole_document"]) {
+      expect(first(key), key).toBe(false);
+      expect(withMarkdown(key), key).toBe(true);
+    }
+  });
+
   it("keeps retry available at startup and loads deferred controls' words with their readers", () => {
     const configured = startupMatcher(startup);
     expect(configured("chat-chatview.retry")).toBe(true);
@@ -217,7 +227,7 @@ describe("startupMatcher", () => {
   it("defers assistant-view and body-only assistantcard strings while keeping shell and bubble keys eager", () => {
     const configured = startupMatcher(startup);
     for (const key of Object.keys(assistantViewMessages)) expect(configured(`lib-assistant-view.${key}`), key).toBe(false);
-    const eagerCardKeys = new Set(["cannot_open", "from_card", "unavailable"]);
+    const eagerCardKeys = new Set(["from_card", "unavailable"]);
     for (const key of Object.keys(assistantCardMessages)) {
       expect(configured(`ui-assistantcard.${key}`), key).toBe(eagerCardKeys.has(key));
     }

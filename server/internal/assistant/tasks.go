@@ -839,6 +839,12 @@ func (e *planTaskPatch) PublishSaved(ctx context.Context, row db.TaskPlanRow) {
 	e.s.publishTaskPlan(ctx, p)
 }
 
+// feedNotice is the kind of a conversation feed notice (assistantwire.FeedNotice); noticeBody is its wire shape.
+const feedNotice = assistantwire.FeedNotice
+
+// noticeBody is a notice's body, the wire shape kept in assistantwire.
+type noticeBody = assistantwire.FeedNoticeBody
+
 // appendFeedAt appends an item at at and tells the clients. Most callers use time.Now(); a Today card or carried-over
 // task supplies its own time.
 func (s *Service) appendFeedAt(ctx context.Context, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, error) {
@@ -1620,6 +1626,9 @@ func (s *Service) taskRoutes() {
 		if !fullRole(r) {
 			writeTypedNothing(w, http.StatusForbidden, "", errors.New("read-only role cannot send"))
 			return
+		}
+		if ownerFindingDropRequest(r) {
+			r = r.WithContext(withOwnerFindingDrop(r.Context()))
 		}
 		taskapp.RouteConversation(w, r, s.startEventWrite, s.routeVerificationFeedback, s.routeDecisionAnswer, s.routeToTask,
 			writeTypedNothing, func(err error, answer bool) {

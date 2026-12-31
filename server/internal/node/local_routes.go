@@ -116,7 +116,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			p := n.processes.Session(id)
-			return p != nil && p.StartedWith().Agent == "claude" && !p.StartedWith().Guest && p.Origin() != originInbox && p.Attributable()
+			return p.ProvesHooks()
 		}
 		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
 			out, postWrite = n.receipts.Attach(ctx, id, tool, out, owns, n.peer.Call)
@@ -616,7 +616,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	b, _ := json.Marshal(resp)
 	if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 {
 		if recoveryDelivered != nil {
-			n.state.hookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
+			n.state.HookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
 		}
 		if postWrite != nil {
 			postWrite()

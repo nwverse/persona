@@ -75,8 +75,9 @@ See [App Intents](../apple/intents.md) for the action and receipt behavior.
 
 ## Ongoing Health conversation
 
-In Web Settings › Labs, **Ongoing Health conversation** is off until you turn it on. It is
-for people who want Tell Health and automatic workout reports in one place over time.
+Open Health and use **Ongoing health conversation** in its **Settings** section to keep Tell Health
+and automatic workout reports in one place over time. The first visit imports the former choice
+for existing users. The default on the Stable channel is off.
 The setting applies to the default assistant, so Tell Health and workout reports from any
 device go to the same Health conversation. Web also opens that conversation when you enter
 Health. A conversation link, the history picker, and **New Chat** still open the chat or
@@ -125,9 +126,12 @@ Sources:
   When the hub asks node to prepare the directory (`assistant.prepare`), the relative path it passes is `.persona/health`.
   `identity.HealthDir`, `identity.SpaceHealth`, `identity.SpaceOf` are in `server/internal/identity/paths.go`; `IsAssistantDir` also holds for the health directory,
   so health chats, like assistant chats, are "assistant chats" (`assistant: true`) and use the same tools, authorization and questions.
-- **CLAUDE.md**: the Health space has its own `server/internal/prompts/assistant/health_claude_md.md` (golden: `server/internal/assistant/testdata/prompts/health_claude_md.without_module.golden`):
+- **CLAUDE.md**: the Health space has its own `server/internal/prompts/assistant/health_claude_md.md`:
   talk only about health; read system data with `phone_health_summary` and shared medications with `phone_medications` (read only); log Persona water and protein with `health_intake`, and other data such as weight and sleep with `phone_health_write_sample` (confirmed on the phone); do not write to the knowledge base or send health content to other chats; when the user wants to share with someone (doctor, coach, family), help send it, with the send confirmed on the phone;
   no diagnosis, no prescribing; on danger signs, tell the user to seek medical care first; when discussing numbers, attach a `persona-view` chart by default ("Charts" below). Like the main assistant's, it comes in two forms: the full one, and a views-guide variant (`views_guide_md`) that refers to the managed `persona-views` skill instead of the inline example; the node uses the variant only once that skill is ready in the health directory (`assistantskills.ViewsGuideReady`) and the full one otherwise. Connector and plugin skills are installed the same way as in the assistant directory, but the instructions plugins give the assistant (`plugins.Instructions`) are not added to the health CLAUDE.md: those were written for the main chat's work scenarios, and v1 deliberately leaves them out.
+  For the expected output in each language, see the golden tests for the
+  [full prompt](../../server/internal/assistant/health_test.go#L116) and the
+  [views-guide variant](../../server/internal/prompts/health_views_test.go#L54).
 - **Memory**: Claude Code's auto memory is per working directory (`~/.claude/projects/<encoded dir>/memory/`). Only health chats read and write the health directory's memory; it is not in the main chat's context, and vice versa.
 - **Files** (#3282): the main chat's Claude can read files on the computer with Read / Bash; separate directories do not mean unreadable. So the main chat (not the Health space's assistant chat) starts with deny rules:
   Read and Edit may not touch the health directory or its Claude project directory (memory, transcripts), `server/internal/node/healthdeny.go`; the CLI gets them via `--disallowedTools`. This includes project directories in temporary Claude config roots that session discovery has retired as expired: root expiry must not make prior health transcripts or memory readable. The same rules cover the track directories the manager names on `assistant.prepare` (`deny_dirs`, capability `deny_dirs_v1`, #13177).
@@ -782,7 +786,7 @@ The legacy built-in Web Health module (`modules/health/Health.tsx`) and its brow
   - When `module.health` is advertised, `Space` opens the writable Health home with a composer, recent Health conversations, and default categories. Sending the first message calls `POST /assistant/conversations?space=health` with `space: "health"` and navigates to `/tracks/health/<id>`. `/health/<id>` and `/tracks/health/<id>` open the writable `ChatView`; both aliases preserve a message link's `?at=`, and history and **New chat** return to `/tracks/health/new`.
   - When `module.health` is not advertised, the same `/health…` and `/tracks/health…` addresses open the permanent Core read-only archive in `Space` (`HealthReadOnlyData` / `web/src/pages/HealthReadOnlyPanel.tsx` for stored checkup reports and Health memory, and `ReadOnlyChatView` for stored transcripts).
 - **Live flag and stale switch**: the entry, space and route subscribe to the hub hello and the selected manager's module list, so changing `module.health` switches the UI without a reload. The retired Web module's browser switch `persona.modules.off` is not read for Health; a leftover value cannot lock the space read-only.
-- **Labs**: in Web Settings › Labs, **Ongoing Health conversation** (`web/src/lib/labs-health-main-chat.ts`) is gated on `module.health` (see "Ongoing Health conversation" above). Health chats stay out of the main chat's history list.
+- **Chat history**: Health chats stay out of the main chat's history list.
 
 
 Verification image removed; see the associated PR.

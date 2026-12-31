@@ -8,6 +8,7 @@ import { OutboundSenderPicker } from './OutboundSenderPicker';
 import { SecondOpinionPanel } from './SecondOpinionPanel';
 import { supportsSecondOpinion } from '../core/CrossModelReview';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { Haptics } from '../platform/Haptics';
 import { CardDetailsFormat } from './CardDetailsSheet';
 import { Disclosure } from './Disclosure';
 import type { CardActionState, ReplyDraftCardActions, WriteBackCardActions } from '../core/CardActions';
@@ -21,6 +22,8 @@ import { SupersededInfo } from '../core/AssistantCardText';
 import { ClientModel } from '../models/ClientModel';
 import { deviceFeatures } from '../models/DeviceFeatures';
 import { AssistantFeedModel } from '../models/AssistantFeed';
+import { resolveConversationSubtaskRoute } from '../core/ConversationSubtaskRoute';
+import { TaskTrayRow } from '../models/AssistantTrays';
 import { decodeDirectStartReceipt, dispatchBindingLabel, receiptDispatchLink } from '../core/AssistantDispatch';
 import { DecisionPager } from '../models/DecisionPager';
 import { Decision, ResourceRow, Wire } from '../models/Wire';
@@ -353,6 +356,83 @@ export interface DirectStartPresentation {
   readonly destination?: ResourceRow;
 }
 
+/**
+ * Resolves the target ResourceRow for a conversation task/subtask tap:
+ * opens the most urgent active launchable Agent session unless the task is in `user_check`
+ * or has no launchable active Agent, in which case it returns the fallback to-do row.
+ */
+export function resolveConversationTaskTarget(
+  model: ClientModel | undefined,
+  feed: AssistantFeedModel | undefined,
+  todoRow: ResourceRow | undefined,
+  todoData?: Record<string, Object>
+): ResourceRow | undefined {
+  if (!todoRow) return undefined;
+  if (todoRow.kind === 'session') return todoRow;
+  const id = todoRow.id;
+  let source: Record<string, Object> | undefined = todoData && Object.keys(todoData).length > 0 ? todoData : undefined;
+  if (!source && id && feed) {
+    const owned = typeof feed.todo === 'function' ? feed.todo(id) : undefined;
+    if (owned && Object.keys(owned).length > 0) source = owned;
+    else if (Array.isArray(feed.directoryTodos)) {
+      source = feed.directoryTodos.find((value: Record<string, Object>): boolean => Wire.text(value, 'id') === id);
+    }
+  }
+  if (!source) {
+    if (typeof todoRow.readData === 'function') source = todoRow.readData();
+    else if (typeof todoRow.data === 'function') source = todoRow.data();
+  }
+  const owner = feed?.owner || todoRow.manager || model?.profile?.manager || '';
+  const group = model?.profile?.id || todoRow.group || '';
+  const route = resolveConversationSubtaskRoute({
+    todo: source,
+    sessions: model?.sessions || [],
+    owner,
+    group
+  });
+  if (route.kind === 'session') {
+    if (route.session) return route.session;
+    if (route.fallback) {
+      const fb = route.fallback;
+      const sessionRow = new ResourceRow(fb.sessionId, fb.title || fb.sessionId, 'session');
+      sessionRow.machine = fb.machineId;
+      sessionRow.session = fb.sessionId;
+      sessionRow.manager = fb.manager || owner;
+      sessionRow.group = fb.group || group;
+      sessionRow.path = fb.cwd;
+      sessionRow.raw = JSON.stringify(fb.agent);
+      return sessionRow;
+    }
+  }
+  return todoRow;
+}
+
+/**
+ * Returns a copy of `entry` whose `resource` points to the resolved Agent session (or keeps `entry`
+ * unchanged when the task is `user_check` or has no launchable active Agent).
+ */
+export function resolveTrayEntryTarget(
+  model: ClientModel | undefined,
+  feed: AssistantFeedModel | undefined,
+  entry: TaskTrayRow
+): TaskTrayRow {
+  if (entry.kind !== 'todo' || !entry.resource) return entry;
+  const target = resolveConversationTaskTarget(model, feed, entry.resource, entry.data);
+  if (!target || target === entry.resource) return entry;
+  const routed = new TaskTrayRow(entry.kind, entry.id, entry.bucket, entry.status, entry.title, entry.note, entry.data, target);
+  routed.at = entry.at;
+  routed.rank = entry.rank;
+  routed.order = entry.order;
+  routed.groupHeading = entry.groupHeading;
+  routed.agentCount = entry.agentCount;
+  routed.waitingForOwner = entry.waitingForOwner;
+  routed.wireKey = entry.wireKey;
+  routed.rootKey = entry.rootKey;
+  routed.uncounted = entry.uncounted;
+  routed.fresh = entry.fresh;
+  return routed;
+}
+
 export function directStartPresentation(model: ClientModel, feed: AssistantFeedModel,
   item: Record<string, Object> | undefined): DirectStartPresentation | undefined {
   if (!item) return undefined;
@@ -589,8 +669,10 @@ export struct AssistantActivityCards {
   aboutToAppear(): void { this.updateReceiptView(); }
   // Refresh by-value host slots on replacement, without rebuilding the editor or sender picker.
   @Local private messageActionRevision: number = 0;
+  @Local private suggestionExpanded: boolean = false;
   @Monitor('item') itemChanged(): void {
     this.messageActionRevision++;
+    this.suggestionExpanded = false;
     this.updateReceiptView();
   }
   @Monitor('feed.items', 'feed.todos', 'feed.todosReady', 'feed.todoError', 'feed.busyKeys', 'feed.uncertainKeys', 'model.sessions', 'model.machines', 'model.unresolvedWrites', 'model.selected', 'model.profile', 'model.pendingDecisions', 'model.decision', 'model.connected')
@@ -1123,15 +1205,37 @@ export struct AssistantActivityCards {
             .width('100%')
         }
         MarkdownText({
-          text: foldCardText(
-            this.formatFeedMarkdown(
-              Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
-              Wire.bool(this.body, 'outward_write')
-            ),
-            { maxLines: 5 }
-          ).text,
+          text: this.suggestionExpanded
+            ? this.formatFeedMarkdown(
+                Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+                Wire.bool(this.body, 'outward_write')
+              )
+            : foldCardText(
+                this.formatFeedMarkdown(
+                  Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+                  Wire.bool(this.body, 'outward_write')
+                ),
+                { maxLines: 5 }
+              ).text,
           onLink: (address: string): void => this.onLink(address)
         })
+        if (foldCardText(
+          this.formatFeedMarkdown(
+            Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+            Wire.bool(this.body, 'outward_write')
+          ),
+          { maxLines: 5 }
+        ).truncated || (Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft')).length > 280) {
+          Disclosure({
+            open: this.suggestionExpanded,
+            kind: 'full',
+            viewId: 'assistant.suggestion.details.' + Wire.text(this.item, 'id'),
+            onToggle: (): void => {
+              Haptics.selection();
+              this.suggestionExpanded = !this.suggestionExpanded;
+            }
+          })
+        }
       }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
         .backgroundColor(Colors.surface)
         .borderRadius(PhoneStyle.cardRadius).clip(true)

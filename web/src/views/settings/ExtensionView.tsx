@@ -9,7 +9,7 @@
 import { pickFiles, uploadFiles, uploadProblem, type UploadProgress } from "../../lib/extension-upload";
 import { knownPlace } from "../../lib/extension-slots";
 import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ApiError, credentialOwner, errorText, getToken, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
+import { ApiError, credentialOwner, errorText, getToken, isTransient, jitteredDelay, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
 import { browserStorage } from "../../lib/compatibility";
 import { BASE, stripBase } from "../../lib/base";
 import { currentRoster, onRoster } from "../../lib/managers";
@@ -18,7 +18,7 @@ import { extIdOf } from "../../lib/extension-api";
 import { uuid } from "../../lib/format";
 import { openLink } from "../../lib/links";
 import { openTarget, requiresOpenConfirmation } from "../../lib/assistant-card-actions";
-import { openTargetOf } from "../../ui/AssistantCard";
+import { openTargetOf } from "../../ui/assistant-card-open";
 import {
   actUI, fieldValues, httpOnlyUI, isUnsupported, pushPage, refreshDelay, renderUI, submitValues, uiPlaces, UI_VERSION,
   type ExtensionSettingsIntent, type UIAction, type UIContext, type UIFilter, type UIItem, type UIMore, type UIPage, type UIPlace, type UIPush, type UISearch, type UITabs, type UIView,
@@ -26,6 +26,7 @@ import {
 import { numberProblem } from "../../lib/extension-ui-presentation";
 import { captureReturnTarget, pageOutcome } from "../../lib/extension-conversation";
 import { takeOverlayEntry, withoutOverlayState } from "../../lib/back-close";
+import { openPageDestination } from "./open-page-destination";
 import { navigate } from "../../lib/router";
 import { navStateForInPage } from "../../lib/nav-stack";
 import { isResumed } from "../../lib/reconnect";
@@ -64,6 +65,10 @@ import { ExtensionOwnerScope } from "../../lib/extension-owner";
 const fieldBaseClass =
   "h-8 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 const inputClass = `w-full ${fieldBaseClass}`;
+
+/** Failed draws in a row nothing is said of: about 15 s of trying again. */
+const QUIET_TRIES = 5;
+const outOfReach = (e: unknown) => isTransient(e) || (e instanceof ApiError && e.code === "assistant_offline");
 
 /**
  * Draws again while the view is on screen (docs/extensions/extensions.md "Refresh"): `delay` ms after it was last drawn, never while the
@@ -321,10 +326,11 @@ function ExtensionView({ remember, target, partition, onView: onViewProp, ...pro
   if (ready) negotiated.current = true;
   // System/embedded slots remain full fitted snapshots. Old hubs keep the exact existing component.
   // Another manager's extension draws over HTTP, which names its manager on each request (docs/assistant/managers.md "Clients").
+  // So does a panel beside a conversation: the stream's open does not carry which one.
   // The manager's own pages (an id starting with "-": the subscription pages #2041, Dashboards #15017) are drawn over HTTP
   // only, so they have nothing to wait for the hello for either.
   const managerPage = httpOnlyUI(props.extension);
-  const httpOnly = !!(props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
+  const httpOnly = !!(props.context?.conversation || props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
   const language = currentLanguage();
   const rememberState = Boolean(remember && !props.compact && !props.embedded && !props.state);
   const scope = useMemo(feedCacheScope, []);
@@ -616,6 +622,7 @@ export function LegacyExtensionUI({
   const [query, setQuery] = useState(""); // the search box as typed
   const stateRef = useRef<string | undefined>(top.state);
   const drawnRef = useRef(false); // a view has been drawn
+  const gap = useRef<{ tries: number; timer?: ReturnType<typeof setTimeout> }>({ tries: 0 }); // failed draws in a row, and the next try
   const asked = useRef(0);
   const visitRef = useRef(0);
   const inFlightRef = useRef(false);
@@ -645,6 +652,7 @@ export function LegacyExtensionUI({
       inFlightRef.current = false;
       live.forEach((f) => clearTimeout(f.timer));
       live.clear();
+      clearTimeout(gap.current.timer);
       clearTimeout(copiedTimer.current);
       if (confirmingRef.current) {
         const pending = confirmingRef.current;
@@ -711,6 +719,7 @@ export function LegacyExtensionUI({
       setStack(nextStack);
     }
     drawnRef.current = true;
+    gap.current.tries = 0;
     if (current.length === 1) usedRememberedRef.current = false;
     // a control's choice stays only while its request is on its way: once answered, what the extension draws is shown
     setControls((c) => keepFlying(c, flight.current));
@@ -724,6 +733,7 @@ export function LegacyExtensionUI({
   // and is not drawn, nor its error shown (#4931).
   const load = useCallback((keep?: boolean) => {
     refreshPending.current = false;
+    clearTimeout(gap.current.timer);
     const mine = ++asked.current;
     const loadMine = ++loadReqRef.current;
     const expectedKey = pageKey;
@@ -765,6 +775,13 @@ export function LegacyExtensionUI({
         else if (onMissing && e instanceof ApiError && e.status === 404 && depth === 1) onMissing();
         else if (onFailed && !drawnRef.current) onFailed(e);
         else {
+          // Beside a conversation, out of reach for a moment (the server or its assistant restarts): what is drawn stays
+          // and it asks again by itself, saying so only when that goes on.
+          if (context?.conversation && outOfReach(e)) {
+            const tries = gap.current.tries++;
+            gap.current.timer = setTimeout(() => load(keep === true || drawnRef.current), jitteredDelay(Math.min(500 * 2 ** tries, 15_000)));
+            if (tries < QUIET_TRIES) return;
+          }
           const notFound = !drawnRef.current && depth === 1 && e instanceof ApiError && e.status === 404;
           setFailure({ message: errorText(e), attempt: mine, notFound, checkSetup: notFound && setupOwner !== undefined && !httpOnlyUI(extension) });
           setDrawnAt(Date.now()); // a failed refresh waits a whole interval too
@@ -781,6 +798,7 @@ export function LegacyExtensionUI({
   // a new page (pushed, popped, another one): its own state, a fresh view
   useEffect(() => {
     visitRef.current += 1;
+    gap.current.tries = 0;
     stateRef.current = top.state;
     drawnRef.current = false;
     flight.current.forEach((f) => clearTimeout(f.timer));
@@ -976,6 +994,17 @@ export function LegacyExtensionUI({
     // A full page may open an existing Persona session or to-do (#14617): route locally, like an assistant card.
     // The hub only keeps session and task targets on extension pages; other forms still go through ui.action.
     if (action.open) {
+      const visit = visitRef.current;
+      const opening = openPageDestination(action.open, () =>
+        selection.current === selected && isCurrentPage(pageKey, top.id, visit, targetKey));
+      if (opening) {
+        setBusy(action.id);
+        try {
+          return await opening;
+        } finally {
+          if (mountedRef.current) setBusy("");
+        }
+      }
       const to = openTarget(action.open);
       if (to?.kind === "ext-terminal" && to.extension !== extension) {
         toast(t("ui-assistantcard.cannot_open"), "error");
@@ -1052,6 +1081,7 @@ export function LegacyExtensionUI({
   const fetchQuiet = useCallback(
     async (action: UIAction, extra?: Record<string, string>) => {
       // it does not take a number (it does not make a draw on its way older), but its view is not drawn over a newer one
+      if (action.open) return null; // Background reads must never trigger navigation or send open actions.
       const at = asked.current;
       const expectedKey = pageKey;
       const expectedId = top.id;
@@ -1123,6 +1153,7 @@ export function LegacyExtensionUI({
     if (!r.push && !r.pop && isCurrentPage(expectedKey, expectedId, expectedVisit, expectedTarget) && (r.reload || (r.view && at !== asked.current && !inFlightRef.current))) load(true);
   };
   const applyControl = (c: UIRowControl, value: string) => {
+    if (c.action.open) { void run(c.action); return; }
     setControls((x) => ({ ...x, [c.name]: value }));
     const on = flight.current.get(c.name);
     if (on) on.queued = { c, value };

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -83,13 +84,13 @@ func TestNativeSuggestionNodeWiring(t *testing.T) {
 		p := suggestionClaudeProc(t, "as-claude-1", false)
 		id := p.ID()
 		n.processes.Register(id, "", p)
-		n.state.put(id, sessionState{Launcher: "claude", Cwd: p.StartedWith().Cwd, OriginKnown: true})
+		recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: p.StartedWith().Cwd, OriginKnown: true})
 		guest := suggestionClaudeProc(t, "as-claude-guest", true)
 		gid := guest.ID()
 		n.mu.Lock()
 		n.processes.Register(gid, "", guest)
 		n.mu.Unlock()
-		n.state.put(gid, sessionState{Launcher: "claude", Cwd: guest.StartedWith().Cwd, OriginKnown: true})
+		recordtest.Put(n.state, gid, recordtest.Row{Launcher: "claude", Cwd: guest.StartedWith().Cwd, OriginKnown: true})
 		feed := func(line string) { n.readAssistant(p, strings.NewReader(line+"\n")) }
 		sug := func() string { return n.listPolicy.Suggestions().Text(id) }
 		feed(`{"type":"prompt_suggestion","suggestion":"Run the unit tests","session_id":"as-claude-1"}`)
@@ -157,7 +158,7 @@ func TestNativeSuggestionNodeWiring(t *testing.T) {
 		p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread})
 		p.Named(testThread)
 		n.processes.Register(testThread, "", p)
-		n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true})
+		recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true})
 		n.mu.Lock()
 		n.watchBook.ReplaceActive(map[string]*watch{testThread: {cancel: func() {}}})
 		n.mu.Unlock()
@@ -199,9 +200,8 @@ func TestNativeSuggestionNodeWiring(t *testing.T) {
 		}
 		f.mu.Unlock()
 		completed(n, c, "turn-1")
-		waitFor(t, "sampleUnsupported latched", func() bool {
-			unsupported, _ := c.SampleState()
-			return unsupported
+		waitFor(t, "the first sample refused", func() bool {
+			return len(f.sent("thread/sample")) == 1 && !n.listPolicy.Suggestions().Pending(testThread)
 		})
 		completed(n, c, "turn-2")
 		if n.listPolicy.Suggestions().Pending(testThread) || len(f.sent("thread/sample")) != 1 {

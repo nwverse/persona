@@ -1,4 +1,5 @@
 // Complete metadata for one active chat. List projection/cursors never become chat detail state.
+import { botNews } from "./bot-shut";
 import { useEffect, useMemo, useState } from "react";
 import { api, ApiError, errorText, sessionPath } from "./api";
 import { noteArchived } from "./agent-archive-state";
@@ -97,6 +98,9 @@ export class SessionDetailLoader {
   private hintedAt = 0;
   /** The index revision the exact lookup's last answer stands at: "" when there is none to build on. */
   private at = "";
+  /** Unrelated incremental hints observed while a load is in flight, used to advance `at` without re-polling. */
+  private inFlightHints: Array<{ since: string; revision: string }> = [];
+  private inFlightNeedsReload = false;
   constructor(
     private mid: string,
     private sid: string,
@@ -113,6 +117,8 @@ export class SessionDetailLoader {
       do {
         if (this.stopped || generation !== this.generation) return;
         this.queued = false;
+        this.inFlightHints = [];
+        this.inFlightNeedsReload = false;
         this.at = "";
         this.controller = new AbortController();
         // an earlier failure's words, or "no such session", stay until an answer replaces them
@@ -122,6 +128,23 @@ export class SessionDetailLoader {
           if (this.lookup() && !this.legacy) {
             const { row, revision, liveUnlisted } = await exactLookup(this.mid, this.sid, this.controller.signal);
             if (this.stopped || generation !== this.generation) return;
+            let nextAt = revision;
+            if (!this.queued && this.inFlightHints.length > 0) {
+              const hints = this.inFlightHints;
+              let idx = -1;
+              if (revision !== "") {
+                if (hints[0].since === revision) idx = 0;
+                else {
+                  const found = hints.findIndex((h) => h.revision === revision);
+                  if (found >= 0) idx = found + 1;
+                }
+              }
+              if (idx >= 0) {
+                if (idx < hints.length) nextAt = hints[hints.length - 1].revision;
+              } else {
+                this.queued = true;
+              }
+            }
             const cached = this.cache();
             const stale = Boolean(row?.unlisted && (this.queued || (cached && !cached.unlisted)));
             if (stale && this.queued) continue;
@@ -129,7 +152,7 @@ export class SessionDetailLoader {
             if (this.stopped || generation !== this.generation) return;
             const out = stale ? (cached?.deleted ? undefined : cached) : row;
             this.answered();
-            this.at = revision;
+            this.at = nextAt;
             this.gone = !stale && !out && !liveUnlisted;
             this.last = stale || out || liveUnlisted ? "" : t("runtime-session.missing");
             if (out) this.ready = true;
@@ -219,9 +242,22 @@ export class SessionDetailLoader {
    *  after a quiet DETAIL_HINT_MS, else once when it ends, not once per hint while the chat's agent works (#36064). */
   hint(msg?: ListHint) {
     if (this.stopped) return;
-    if (!this.inFlight && this.at !== "" && msg?.since === this.at && typeof msg.revision === "string" && Array.isArray(msg.changed)
-      && !msg.changed.some((id) => Array.isArray(id) && id[0] === this.mid && id[1] === this.sid)) {
-      this.at = msg.revision;
+    const unrelated = typeof msg?.since === "string" && typeof msg.revision === "string" && Array.isArray(msg.changed)
+      && !msg.changed.some((id) => Array.isArray(id) && id[0] === this.mid && id[1] === this.sid);
+    if (!this.inFlight && this.at !== "" && unrelated && msg.since === this.at) {
+      this.at = msg.revision as string;
+      return;
+    }
+    if (this.inFlight) {
+      if (unrelated && !this.inFlightNeedsReload && this.inFlightHints.length < 64) {
+        const last = this.inFlightHints[this.inFlightHints.length - 1];
+        if (!last || last.revision === msg.since) {
+          this.inFlightHints.push({ since: msg.since as string, revision: msg.revision as string });
+          return;
+        }
+      }
+      this.inFlightNeedsReload = true;
+      this.queued = true;
       return;
     }
     if (this.paced) return;
@@ -269,6 +305,8 @@ export class SessionDetailLoader {
     this.controller?.abort();
     this.inFlight = undefined;
     this.queued = false;
+    this.inFlightHints = [];
+    this.inFlightNeedsReload = false;
     this.legacy = false;
     return this.load();
   }
@@ -280,6 +318,8 @@ export class SessionDetailLoader {
     clearTimeout(this.paced);
     this.paced = undefined;
     this.queued = false;
+    this.inFlightHints = [];
+    this.inFlightNeedsReload = false;
     this.controller?.abort();
   }
 }
@@ -301,7 +341,7 @@ export function useRuntimeSession(mid: string, sid: string, enabled = true) {
   useEffect(() => {
     if (!online || !enabled) return;
     const emitDetail = (next: DetailState) => setDetailEntry({ key: targetKey, state: next });
-    const loader = new SessionDetailLoader(mid, sid, () => getState().features.includes(SESSIONS_LOOKUP_FEATURE), () => getSession(mid, sid), (row) => applyCompleteSessions([row]), emitDetail);
+    const loader = new SessionDetailLoader(mid, sid, () => getState().features.includes(SESSIONS_LOOKUP_FEATURE), () => getSession(mid, sid), (row) => { botNews({ chats: [row] }); applyCompleteSessions([row]); }, emitDetail);
     let live = true;
     const read = () => { if (live && document.visibilityState !== "hidden") void loader.load(); };
     setRetry(() => () => { if (live) void loader.retry(); });

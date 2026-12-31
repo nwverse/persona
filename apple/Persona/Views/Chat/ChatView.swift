@@ -255,8 +255,11 @@ struct ChatView: View {
     @State var barsVertical = false
     /// The slim header's height while the actions are in the side column (`sideHeader`).
     @State var sideHeaderHeight: CGFloat = 0
-    /// The keyboard is up on the composer: the slim header gives its rows to the chat (`sideHeader`).
-    @State var composerTyping = false
+    /// The keyboard is up on the composer: the slim header gives its rows to the chat (`sideHeader`). Its own object, so
+    /// focusing or leaving the field redraws only the parts that read it (the footer, the side header, the floating
+    /// capsule) instead of the whole page with its transcript.
+    @State var composerFocus = ComposerTypingFocus()
+    var composerTyping: Bool { composerFocus.typing }
     /// Safari-style chrome (title row, agent strip, tabs): it follows the finger as the list scrolls and settles
     /// open or folded when the finger lifts. Its own object so the per-frame updates only redraw the header.
     @State var chrome = ChatChrome()
@@ -705,6 +708,14 @@ struct ChatView: View {
             #endif
             return scratch.lines
         }
+        // A conversation shown again in a new page: its lines from when it was last shown, if nothing changed since.
+        let sharesLines = ChatLinesSwitchCache.eligible(style: style, backgroundActivity: backgroundActivity,
+                                                        readOnlyTranscript: readOnlyTranscript, viewingSubagent: viewing != nil,
+                                                        historyActive: historyActive)
+        let chatStore = store
+        if sharesLines, let kept = ChatLinesSwitchCache.shared.lookup(shownKey, store: chatStore, key: key, scope: scope) {
+            return restoreLines(kept, key: key, scope: scope, childRows: kids)
+        }
         #if DEBUG
         scratch.linesCacheMisses &+= 1
         #endif
@@ -826,8 +837,8 @@ struct ChatView: View {
                                              reportedModels: reportedModels)
         #if os(iOS)
         // An Agent's long finished answers as several rows: one row many screens tall stuttered whenever it was on
-        // screen (#4970). Persona's own conversation keeps its boxed answers whole.
-        if style == .dev { lines = ChatLines.splitAnswers(lines) }
+        // screen (#4970). Assistant replies split after assistantTimeline / sourceRuns / hidingCloseout below.
+        if style == .dev { lines = ChatLines.splitAnswers(lines, skipBotmuxDecoded: isBotmuxSession && botmuxMode == .decoded) }
         #endif
         #if canImport(PersonaAgentSwitch)
         if style == .dev, viewing == nil, !backgroundActivity, branchView == nil {
@@ -879,9 +890,22 @@ struct ChatView: View {
         lines = ChatLines.sourceRuns(lines, compactBackgroundSources: key.compactBackgroundSources)
         // The card in the header says the closeout (#3612): the reply that carried the raw block shows without it.
         if key.closeout { lines = ChatLines.hidingCloseout(lines) }
+        #if os(iOS)
+        // Split long boxed Assistant replies after timeline/source/closeout transforms so a multi-screen reply never
+        // sits as a single direct child inside the flipped LazyVStack.
+        if style == .assistant {
+            lines = ChatLines.splitAnswers(lines, skipBotmuxDecoded: isBotmuxSession && botmuxMode == .decoded)
+        }
+        #endif
         if key.minimalReplies, frozen == nil, !historyActive, !scratch.lines.isEmpty,
            scratch.linesKey?.transcript.session == key.transcript.session, scratch.linesKey?.minimalReplies == true,
-           let answer = lines.last(where: { if case .row(let r) = $0.content { r.isAnswer } else { false } }),
+           let answer = lines.last(where: {
+               switch $0.content {
+               case .row(let r): r.isAnswer
+               case .answerPart(_, _, let index, _): index == 0
+               default: false
+               }
+           }),
            !scratch.lines.reversed().contains(where: { $0.id == answer.id }) {
             scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
         }
@@ -901,6 +925,12 @@ struct ChatView: View {
         scratch.linesKey = tailWindow == nil ? key : nil
         scratch.tailWindow = tailWindow
         if tailWindow != nil { hydrateTailLater() }
+        if sharesLines, tailWindow == nil {
+            ChatLinesSwitchCache.shared.store(.init(lines: lines, processParents: scratch.processParents,
+                                                    planRowIDs: scratch.planRowIDs, liveReplyBefore: scratch.liveReplyBefore,
+                                                    cardReplyPlaces: scratch.cardReplyPlaces),
+                                              for: shownKey, store: chatStore, key: key, scope: scope)
+        }
         #if DEBUG
         ChatScratch.debugLinesCacheObserver?(shownKey, false, lines.count)
         #endif
@@ -908,6 +938,34 @@ struct ChatView: View {
                                                          streaming: key.streaming, running: key.live != nil,
                                                          frozen: frozen != nil, withheld: items.count - cut))
         return lines
+    }
+
+    /// Puts lines kept by `ChatLinesSwitchCache` in this page's scratch as `currentLines()` would have left them.
+    private func restoreLines(_ kept: ChatLinesSwitchCache.Projection, key: ChatScratch.LinesKey,
+                              scope: ChatReadingCheckpoint.Scope?, childRows: [Session]) -> [ChatLine] {
+        #if DEBUG
+        scratch.linesCacheHits &+= 1
+        #endif
+        #if canImport(PersonaAgentSwitch)
+        scratch.nextEngineWindow = nil
+        #endif
+        scratch.childRows = childRows
+        scratch.projectedOnce = true
+        scratch.lines = kept.lines
+        if !kept.lines.isEmpty, scratch.presentationActive { // #40918
+            SDKOperations.chatLinesReady(shownKey, kept.lines.count)
+        }
+        scratch.processParents = kept.processParents
+        scratch.reading.commit(kept.lines, scope: scope, style: style, visible: scratch.readingLines)
+        scratch.planRowIDs = kept.planRowIDs
+        scratch.liveReplyBefore = kept.liveReplyBefore
+        scratch.cardReplyPlaces = kept.cardReplyPlaces
+        scratch.linesKey = key
+        scratch.tailWindow = nil
+        #if DEBUG
+        ChatScratch.debugLinesCacheObserver?(shownKey, true, kept.lines.count)
+        #endif
+        return kept.lines
     }
 
     /// The list shows only the newest blocks of a chat just opened (`ChatTailFirst`) and they are on screen: the rest
@@ -941,7 +999,7 @@ struct ChatView: View {
         if let main = model.assistantMain?.sessionID, !main.isEmpty, shownKey.sessionID == main { return true }
         return ChatLines.foldsBackground(assistant: true, conversation: shownKey.sessionID,
                                          main: model.assistantMain?.sessionID, on: true,
-                                         leaders: Set(model.assistantLeaders))
+                                         leaders: model.assistantDomain.leaderSet(in: model.conversationOrderScope))
     }
 
     /// Server-side timeline policy for the current conversation (independent of local branch-history viewing so
@@ -1320,6 +1378,8 @@ struct ChatView: View {
                     ReplyUsageFooter(item: item)
                 }
             }
+            .unfolding(Unfolding(revealing: minimalReplies && scratch.revealingReply?.id == item.id
+                                 && (scratch.revealingReply?.until ?? .distantPast) > .now))
         case .feed(let item): FeedLine(item: item, group: shownKey.group)
         case .quick(let result): QuickResultCard(result: result)
         case .placeMap(let result): PlaceMapCard(result: result)

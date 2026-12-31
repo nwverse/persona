@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { t } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { resolveSettingsV2Route, type SettingsV2Route } from "../../lib/settings/compat-routes";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { MODULES } from "../../modules";
 import { requestedModelsPage } from "../settings/models-pages";
 import type { Tab } from "../settings/nav";
 import { SEARCH_INDEX, searchSettings, type SearchGroup } from "../settings/search";
+import { WORKBENCH_REGIONS } from "./interface-layout-catalog";
+import {
+  interfaceLayoutItemAnchor,
+  interfaceLayoutRegionAnchor,
+  resolveInterfaceLayoutAnchor,
+} from "./interface-layout-search";
 import { detectModifiedCategories, searchV2Settings, V2_EXTRA_SEARCH } from "./registry";
 
 // The rendered owners in CategoryContent and its pages, independent of the compatibility map.
@@ -94,7 +100,6 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "configuration-sidebar-keep-place-keep_place",
     "configuration-kb-topic-tree-topic_tree",
     "configuration-terminal-local-output-local_output",
-    "health-main-chat-lab",
   ]],
   ["devices", { category: "devices" }, ["devices", "browser-extension", "device-local-appearance", "device-local-shortcuts", "device-local-scope"]],
   ["integrations", { category: "integrations" }, [
@@ -253,5 +258,130 @@ describe("Settings v2 search destinations", () => {
       idle_auto_compact_tokens: 300_000,
       idle_release_minutes: 20,
     }, false).has("automation")).toBe(false);
+  });
+
+  it("indexes granular Interface Layout regions and controls with unique compat-routes-safe anchors across locales", async () => {
+    const anchors = new Set<string>();
+    for (const region of WORKBENCH_REGIONS) {
+      const regionAnchor = interfaceLayoutRegionAnchor(region.id);
+      expect(anchors.has(regionAnchor), region.id).toBe(false);
+      anchors.add(regionAnchor);
+      expect(resolveSettingsV2Route(new URL(`/settings?tab=interface-layout#${regionAnchor}`, "https://example.invalid"))).toEqual({
+        category: "interface-layout",
+        anchor: regionAnchor,
+      });
+      expect(resolveInterfaceLayoutAnchor(regionAnchor)).toEqual({ regionId: region.id });
+
+      for (const item of region.items) {
+        if (item.hostProtected) continue;
+        const itemAnchor = interfaceLayoutItemAnchor(item.id);
+        expect(anchors.has(itemAnchor), item.id).toBe(false);
+        anchors.add(itemAnchor);
+        expect(resolveSettingsV2Route(new URL(`/settings?tab=interface-layout#${itemAnchor}`, "https://example.invalid"))).toEqual({
+          category: "interface-layout",
+          anchor: itemAnchor,
+        });
+        expect(resolveInterfaceLayoutAnchor(itemAnchor)).toEqual({ regionId: region.id, itemId: item.id });
+      }
+    }
+
+    const originAnchor = interfaceLayoutItemAnchor("core/navigation.conversation-row-origin");
+    try {
+      for (const [lang, query] of [
+        ["zh-Hans", "行内来源标记"],
+        ["en", "Inline origin"],
+        ["en", "Row Origin Mark"],
+        ["en", "conversation-row-origin"],
+        ["ja", "行ソースマーク"],
+      ] as const) {
+        await initI18n(lang);
+        expect(searchV2Settings(query).items, `${lang}:${query}`).toContainEqual(
+          expect.objectContaining({
+            category: "interface-layout",
+            anchor: originAnchor,
+          }),
+        );
+      }
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it("filters unavailable module controls and regions from Interface Layout search and aligns unified composer search", async () => {
+    const voiceCallAnchor = interfaceLayoutItemAnchor("module/voice/call");
+    const onlineMeetingsRegionAnchor = interfaceLayoutRegionAnchor("core/media.online-meetings");
+    const onlineMeetingsAnchor = interfaceLayoutItemAnchor("module/recording/online-meetings");
+    const healthStarterRegionAnchor = interfaceLayoutRegionAnchor("core/media.health-starter");
+    const healthPromptAnchor = interfaceLayoutItemAnchor("module/health/starter-prompts");
+
+    // When modules are disabled/unavailable, neither their controls nor regions whose entries are all gated off appear.
+    const gatedOff = searchV2Settings("module/voice/call", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: (id) => !id.startsWith("module/voice/") && !id.startsWith("module/recording/") && !id.startsWith("module/health/"),
+    });
+    expect(gatedOff.items.map((item) => item.anchor)).not.toContain(voiceCallAnchor);
+
+    const gatedOffMeetings = searchV2Settings("core/media.online-meetings", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: (id) => !id.startsWith("module/recording/"),
+    });
+    expect(gatedOffMeetings.items.map((item) => item.anchor)).not.toContain(onlineMeetingsRegionAnchor);
+    expect(gatedOffMeetings.items.map((item) => item.anchor)).not.toContain(onlineMeetingsAnchor);
+
+    const gatedOffHealth = searchV2Settings("core/media.health-starter", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: (id) => !id.startsWith("module/health/"),
+    });
+    expect(gatedOffHealth.items.map((item) => item.anchor)).not.toContain(healthStarterRegionAnchor);
+    expect(gatedOffHealth.items.map((item) => item.anchor)).not.toContain(healthPromptAnchor);
+
+    // When enabled, the module controls and regions appear normally.
+    const gatedOn = searchV2Settings("module/voice/call", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: () => true,
+    });
+    expect(gatedOn.items.map((item) => item.anchor)).toContain(voiceCallAnchor);
+
+    const gatedOnHealth = searchV2Settings("core/media.health-starter", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: () => true,
+    });
+    expect(gatedOnHealth.items.map((item) => item.anchor)).toContain(healthStarterRegionAnchor);
+
+    // In unified composer mode, status-bar and trailing-actions regions fold into core/composer.actions
+    // while preserving searchability for both technical IDs and localized source region names.
+    const unifiedActionsAnchor = interfaceLayoutRegionAnchor("core/composer.actions");
+    const statusBarRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/composer.status-bar")!;
+    const trailingActionsRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/composer.trailing-actions")!;
+
+    for (const query of [
+      "core/composer.status-bar",
+      "core/composer.trailing-actions",
+      t(statusBarRegion.titleKey),
+      t(trailingActionsRegion.titleKey),
+    ]) {
+      const hit = searchV2Settings(query, false, false, false, null, true, {
+        limit: Infinity,
+        isEntryAvailable: () => true,
+        unifiedComposer: true,
+      });
+      const anchors = hit.items.map((item) => item.anchor);
+      expect(anchors, query).toContain(unifiedActionsAnchor);
+      expect(anchors, query).not.toContain(interfaceLayoutRegionAnchor("core/composer.status-bar"));
+      expect(anchors, query).not.toContain(interfaceLayoutRegionAnchor("core/composer.trailing-actions"));
+    }
+
+    const unifiedQuotaSearch = searchV2Settings("core/composer.status-quota", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: () => true,
+      unifiedComposer: true,
+    });
+    expect(unifiedQuotaSearch.items).toContainEqual(
+      expect.objectContaining({
+        category: "interface-layout",
+        anchor: interfaceLayoutItemAnchor("core/composer.status-quota"),
+        subtitle: `${t("settings-v2.cat_interface_layout")} › ${t("settings-ui-layout.slot_composer_unified")}`,
+      }),
+    );
   });
 });

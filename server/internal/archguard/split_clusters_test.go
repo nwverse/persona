@@ -197,7 +197,8 @@ var movedClusters = []struct {
 	{"node", "node/sessionexec/panes", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},
-	// Checkpoint rewind (#32176) extracted from the retained checkpoint.go and its platform process files.
+	// Checkpoint rewind (#32176), with the captures and their state (#33387), extracted from checkpoint.go, which stays
+	// as the port and the RPC entries.
 	{"node", "node/checkpointrewind", nil, nil},
 	// Steering/queue relay behind the owner turn (#33624); steer.go and the assistant turn/segment/TUI files stay root.
 	{"node", "node/steerrest", nil, nil},
@@ -285,8 +286,8 @@ var movedClusters = []struct {
 	{"node", "node/launchhook", nil, nil},
 	{"node", "node/runtimeextras", nil, nil},
 	// The delivery evidence repository names and their matching (#35532) first moved into node/workspace/deliveryrepo,
-	// then merged into the neutral internal/repositorywire package; delivery_verify.go keeps the RPCs, the verifier
-	// registry and the checkout checks. The row locks the names they had in the root out of it.
+	// then merged into the neutral internal/repositorywire package; node/localext/delivery_verify.go has the
+	// verifier registry and the checkout checks. The row locks the names they had in the root out of it.
 	{"node", "repositorywire", nil, []string{"normalizeDeliveryRepository", "validDeliveryHost",
 		"deliveryRepoRef", "splitDeliveryRepository", "requestDeliveryRepo", "deliveryOriginMatches"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
@@ -1717,7 +1718,7 @@ var componentNames = []string{"New", "Options"}
 // need a comment on the row explaining why the root symbol stays.
 var autoScanNameSkip = map[string]map[string]bool{
 	"node/agentexec/cursor": {"Launch": true},                                                             // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
-	"node/localext":         {"Probe": true, "MemoryFile": true},                                          // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct. localext.MemoryFile is the card engine's alias to its unexported shape; root memory.go keeps the manager-facing JSON wire record MemoryFile (frozen node record baseline) and converts at the seam.
+	"node/localext":         {"Probe": true},                                                              // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct.
 	"node/sessionexec":      {"Admission": true},                                                          // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
 	"hub/updateprogram":     {"AdmitDirectSwitch": true},                                                  // package AdmitDirectSwitch is the home-rooted rule; root AdmitDirectSwitch is the public hubcli entry delegating to it
 	"hub/httpauth":          {"AdminCommand": true, "AdminConfig": true, "Machine": true, "Device": true}, // AdminCommand is the public hubcli CLI wrapper delegating to the package; AdminConfig is the root config alias ~20 test/config sites construct; Machine/Device are pre-existing root core types the moved wire aliases share names with
