@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -38,11 +39,12 @@ type conversationInput struct {
 	Worker         []string          `json:"worker"`
 }
 type conversations struct {
-	input  conversationInput
-	run    func(context.Context, conversationInput) ([]labeledEntry, error)
-	seen   map[string]wire.AssistantConversation
-	recent bool
-	cancel context.CancelFunc
+	input      conversationInput
+	revocation atomic.Uint64
+	run        func(context.Context, conversationInput) ([]labeledEntry, error)
+	seen       map[string]wire.AssistantConversation
+	recent     bool
+	cancel     context.CancelFunc
 }
 
 func startConversations(ctx context.Context, c config, endpoint, dir string, h conversationHub) *conversations {
@@ -99,7 +101,6 @@ func nodeRunner(script string) func(context.Context, conversationInput) ([]label
 }
 
 func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire.AssistantConversationsParams, in *conversationInput) (map[string]wire.AssistantConversation, error) {
-	in.Forget = slices.Clone(c.input.Forget)
 	rows := map[string]wire.AssistantConversation{}
 	for {
 		page, err := h.AssistantConversations(ctx, p)
@@ -134,6 +135,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 		p.Since = time.Now().UTC().Add(-7*24*time.Hour + 5*time.Minute).Format(time.RFC3339)
 	}
 	in := c.input
+	in.Forget = slices.Clone(c.input.Forget)
 	current, err := c.inventory(ctx, h, p, &in)
 	if err != nil {
 		return err
@@ -183,6 +185,11 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 	}
 	if _, err = c.run(ctx, in); err != nil {
 		return err
+	}
+	if len(in.Forget) > 0 || slices.ContainsFunc(in.Rows, func(r conversationRow) bool {
+		return !slices.ContainsFunc(r.Messages, func(m wire.AssistantMessage) bool { return m.Role == "user" })
+	}) {
+		c.revocation.Add(1)
 	}
 	c.recent = complete
 	for _, id := range in.Forget {
