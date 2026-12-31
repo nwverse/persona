@@ -32,6 +32,9 @@ PYPI_INDEX = "https://pypi.org/simple"
 # A connection that lasted this long was fine: the next failure starts the backoff over.
 STEADY_SECONDS = 60
 BACKOFF_MOST = 60
+# Frames read and ACKed but waiting for the single ordered processing consumer.
+WS_PACKET_QUEUE = 256
+_QUEUE_END = object()
 EMOJI_CACHE_SECONDS = 3600
 EMOJI_CATALOGUE_MOST = 500
 EMOJI_GROUPS_MOST = 30
@@ -2085,23 +2088,34 @@ class RealBackend:
             client, began = self._client, time.time()
             if client is None:
                 return
+            # "up" is reported only after the WebSocket handshake succeeds inside _receive_ws. A failed connect
+            # therefore produces no link event at all; "down" follows only a connection that actually came up.
+            up_reported = False
+
+            def report_up():
+                nonlocal up_reported
+                if not up_reported:
+                    up_reported = True
+                    on_link("up")
+
             try:
-                on_link("up")
-                self._run(client, received, stop, reacted)
+                self._run(client, received, stop, reacted, on_link_up=report_up)
             except self._lark.AuthExpired:
                 on_link("expired")
                 return
             except Exception:
                 pass
-            on_link("down")
+            if up_reported:
+                on_link("down")
             if time.time() - began > STEADY_SECONDS:
                 wait = 1
             stop.wait(wait)
             wait = min(wait * 2, BACKOFF_MOST)
 
-    def _run(self, client, received, stop, reacted=None):
+    def _run(self, client, received, stop, reacted=None, on_link_up=None):
         async def until_stopped():
-            task = asyncio.ensure_future(self._receive_ws(client, received, stop, reacted))
+            task = asyncio.ensure_future(
+                self._receive_ws(client, received, stop, reacted, on_link_up=on_link_up))
             try:
                 while not task.done():
                     if stop.is_set():
@@ -2124,33 +2138,60 @@ class RealBackend:
 
         asyncio.run(until_stopped())
 
-    async def _receive_ws(self, client, received, stop, reacted=None):
+    async def _receive_ws(self, client, received, stop, reacted=None, on_link_up=None):
         import websockets
         from larkx.proto import lark_all_pb2 as L
         from larkx.proto import proto_pb2 as P
 
         url = client.build_ws_url()
         async with websockets.connect(url) as ws:
+            # The handshake succeeded: only now is the link "up".
+            if on_link_up is not None:
+                on_link_up()
+            # Parsing and ACK run in the receive task so a slow HTTP pull or SQLite write in the consumer cannot delay
+            # later frames or their ACKs. The bounded queue applies backpressure only when processing falls far behind.
+            queue = asyncio.Queue(maxsize=WS_PACKET_QUEUE)
+            draining = [False]
+            process = asyncio.create_task(
+                self._process_ws_packets(queue, client, received, L, reacted, draining))
             heartbeat = asyncio.create_task(client.heartbeat_loop(ws))
-            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop, reacted))
+            receive = asyncio.create_task(self._receive_frames(ws, client, P, queue, stop))
+            tasks = (receive, heartbeat, process)
             try:
-                done, _ = await asyncio.wait({receive, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(set(tasks), return_when=asyncio.FIRST_COMPLETED)
                 error = None
-                for task in (receive, heartbeat):
+                for task in tasks:
                     if task in done and not task.cancelled():
                         found = task.exception()
                         if found is not None and (error is None or self._auth_expired(found)):
                             error = found
+                # Reading ended (stream closed/dropped, or heartbeat stopped): drain packets already parsed and ACKed
+                # so the old inline ordering and delivery are preserved before reporting the connection error, unless
+                # authentication has already expired.
+                if (receive in done or heartbeat in done) and not self._auth_expired(error):
+                    if not receive.done():
+                        receive.cancel()
+                        try:
+                            await receive
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as receive_error:
+                            if error is None or self._auth_expired(receive_error):
+                                error = receive_error
+                    if not process.done() and not self._auth_expired(error):
+                        drain_error = await self._drain_ws_queue(queue, process, draining)
+                        if drain_error is not None and (error is None or self._auth_expired(drain_error)):
+                            error = drain_error
                 if error is not None:
                     raise error
                 # A heartbeat that ends on its own (normally or by error) must not leave a silent connection open.
                 if heartbeat in done:
                     raise ConnectionError("ws heartbeat stopped")
             finally:
-                for task in (receive, heartbeat):
+                for task in tasks:
                     if not task.done():
                         task.cancel()
-                for task in (receive, heartbeat):
+                for task in tasks:
                     try:
                         await task
                     except asyncio.CancelledError:
@@ -2158,11 +2199,48 @@ class RealBackend:
                     except Exception:
                         pass
 
-    async def _receive_frames(self, ws, client, received, P, L, stop, reacted=None):
+    async def _drain_ws_queue(self, queue, process, draining):
+        """Signal the consumer to finish queued packets and await it, returning its first exception (if any).
+
+        Uses a non-blocking drain flag + best-effort sentinel so draining never deadlocks when the bounded queue is
+        full and the consumer exits early with an exception (for example AuthExpired).
+        """
+        draining[0] = True
+        try:
+            queue.put_nowait(_QUEUE_END)
+        except asyncio.QueueFull:
+            pass
+        try:
+            await process
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            return error
+        return None
+
+    async def _receive_frames(self, ws, client, P, queue, stop):
         async for raw in ws:
             if stop.is_set():
                 return
-            await self._handle_ws_raw(raw, ws, client, received, P, L, reacted)
+            parsed = await self._parse_and_ack_frame(raw, ws, client, P)
+            if parsed is None:
+                continue
+            cmd, payload = parsed
+            await queue.put((cmd, payload))
+
+    async def _process_ws_packets(self, queue, client, received, L, reacted, draining):
+        """Consumes packets in arrival order. AuthExpired propagates so the connection terminates and re-authenticates."""
+        while True:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                if draining[0]:
+                    return
+                item = await queue.get()
+            if item is _QUEUE_END:
+                return
+            cmd, payload = item
+            await self._dispatch_ws_packet(cmd, payload, client, received, L, reacted)
 
     def _auth_expired(self, error):
         cls = getattr(self._lark, "AuthExpired", None)
@@ -2189,7 +2267,9 @@ class RealBackend:
             counts = self._ws_warning_counts
             counts[key] = counts.get(key, 0) + 1
 
-    async def _handle_ws_raw(self, raw, ws, client, received, P, L, reacted=None):
+    async def _parse_and_ack_frame(self, raw, ws, client, P):
+        """Parse one wire frame and send its ACK before any slow packet handling. Returns (cmd, payload), or None when
+        the frame is malformed, skipped (JSON), or its ACK failed. AuthExpired propagates to the connection loop."""
         try:
             frame = P.Frame()
             frame.ParseFromString(raw)
@@ -2200,16 +2280,16 @@ class RealBackend:
             if self._auth_expired(error):
                 raise
             self._warn_ws("frame", error)
-            return
+            return None
         try:
             decoded = _decode_frame_payload(payload, encoding, payload_type=payload_type)
         except Exception as error:
             if self._auth_expired(error):
                 raise
             self._warn_ws("decode", error)
-            return
+            return None
         if decoded is None:
-            return
+            return None
         try:
             packet = P.Packet()
             packet.ParseFromString(decoded)
@@ -2217,7 +2297,7 @@ class RealBackend:
             if self._auth_expired(error):
                 raise
             self._warn_ws("packet", error)
-            return
+            return None
         sid = getattr(packet, "sid", "") or ""
         if sid:
             try:
@@ -2226,12 +2306,15 @@ class RealBackend:
                 if self._auth_expired(error):
                     raise
                 self._warn_ws("ack", error)
-                return
+                return None
         try:
             cmd = int(getattr(packet, "cmd", 0) or 0)
         except (TypeError, ValueError):
-            return
+            return None
         payload = getattr(packet, "payload", b"") or b""
+        return cmd, payload
+
+    async def _dispatch_ws_packet(self, cmd, payload, client, received, L, reacted=None):
         try:
             if cmd == 6:
                 await self._handle_push_messages(payload, client, received, L)
@@ -2246,6 +2329,13 @@ class RealBackend:
                 raise
             stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}.get(cmd, "push_reactions")
             self._warn_ws(stage, error)
+
+    async def _handle_ws_raw(self, raw, ws, client, received, P, L, reacted=None):
+        parsed = await self._parse_and_ack_frame(raw, ws, client, P)
+        if parsed is None:
+            return
+        cmd, payload = parsed
+        await self._dispatch_ws_packet(cmd, payload, client, received, L, reacted)
 
     async def _emit_live(self, norm, received):
         try:
