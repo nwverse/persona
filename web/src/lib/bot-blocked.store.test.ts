@@ -331,17 +331,17 @@ describe("the end of a block, with the row of the chat from before", () => {
   const blocked = { ...card, terminal_only: true, answer_in: "orca", bot: { ...bot, blocked: true } } as Interaction;
   const listed = async () => (await import("./sessions")).directoryVisibleCards(getState().interactions).map((ix) => ix.id);
   const says = () => JSON.stringify(getState().interactions).includes("Which one?");
-  let exact: () => Promise<Response>, pending: Interaction[], reads: number;
+  let exact: () => Promise<Response>, pending: Interaction[], reads: number, list: Session[];
   const rowsOf = (...rows: Session[]) => json(200, { sessions: rows, remove: [], has_more: false, total: rows.length, revision: "s1" });
 
   beforeEach(async () => {
-    [exact, pending, reads] = [async () => rowsOf(old()), [blocked], 0];
+    [exact, pending, reads, list] = [async () => rowsOf(old()), [blocked], 0, []];
     answers = (path) => (path === "/interactions" ? json(200, { interactions: pending }) : undefined);
     const other = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (url, init) => {
       const at = new URL(String(url), "http://demo");
       if (at.searchParams.has("session_id")) { reads++; return exact(); }
-      return at.pathname.endsWith("/sessions") ? json(200, { sessions: [], remove: [], added: [], has_more: false, total: 0, revision: "s1" }) : other(url, init);
+      return at.pathname.endsWith("/sessions") ? json(200, { sessions: list, remove: [], added: [], has_more: false, total: list.length, revision: `s${list.length}` }) : other(url, init);
     });
     reset();
     resetBotBlockedForTests();
@@ -430,6 +430,15 @@ describe("the end of a block, with the row of the chat from before", () => {
     botNews({ cards: [card] });
     await wait();
     expect([await listed(), says()]).toEqual([[card.id], false]);
+  });
+
+  it("opens at once, and asks for nothing, when a list has the chat already", async () => {
+    list = [chat("side")];
+    push({ type: "sessions_list" });
+    await wait();
+    reads = 0;
+    push({ type: "interaction", interaction: card });
+    expect([await listed(), says(), reads]).toEqual([[card.id], true, 0]);
   });
 
   it("opens with a list that has the chat", async () => {
