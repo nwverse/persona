@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -115,7 +116,7 @@ func runsAgyBefore(a agyClaim, at time.Time, b agyClaim, bt time.Time) bool {
 // agyCompanionRowDriving reports whether the local Antigravity companion itself is actively driving s (rather than
 // merely reflecting external CLI or Paseo activity from the local conversation store).
 func (n *Node) agyCompanionRowDriving(s *proto.Session, owner *runtimeConn, source agyCompanionRow) bool {
-	if s.Starting || len(s.Queued) > 0 || s.PendingInteractions > 0 {
+	if s.Starting || proto.HasQueuedInput(s) || s.PendingInteractions > 0 {
 		return true
 	}
 	if source.acpActive || n.runtimes.agyTurnActive(owner, s.SessionID) {
@@ -198,7 +199,7 @@ func agyRuntimeOf(hello runtimeHello, facts runtimeTraits) runtimeAgent {
 
 // launcher: the companion's own launcher runs a saved profile and a managed Antigravity launcher, not a shell wrapper.
 func (agyRuntime) launcher(n *Node, name string) (string, bool) {
-	if _, wrapper := discoveredAgyWrapperEnv(name); !wrapper && (strings.HasPrefix(name, agyProfilePrefix) || n.isManagedAgyLauncher(name)) {
+	if _, wrapper := launchers.DiscoveredAgyWrapperEnv(name); !wrapper && (strings.HasPrefix(name, agyProfilePrefix) || n.isManagedAgyLauncher(name)) {
 		return agyAgent, true
 	}
 	return name, false

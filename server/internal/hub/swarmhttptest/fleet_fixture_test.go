@@ -145,6 +145,9 @@ func newFleetFixture(t *testing.T, rows ...proto.Session) *fleetFixture {
 			if p.SessionID == "legacy" {
 				return nil, &rpc.Error{Code: bus.CodeUnknownMethod, Message: method}
 			}
+			if p.SessionID == "unread" {
+				return nil, &rpc.Error{Code: "internal", Message: "session index unavailable"}
+			}
 			for _, row := range rows {
 				if row.MachineID == string(p.MachineID) && row.SessionID == string(p.SessionID) {
 					return assistantwire.FleetSessionLookupResult{Found: true, Session: &row, Archived: row.Archived}, nil
@@ -154,6 +157,18 @@ func newFleetFixture(t *testing.T, rows ...proto.Session) *fleetFixture {
 		case devicewire.MethodCall, devicewire.MethodReadCall:
 			if items := f.items.Load(); items != nil {
 				return map[string]any{"items": *items, "history": "h1", "from_seq": 0, "to_seq": len(*items)}, nil
+			}
+			var call devicewire.NodeCall
+			var asked struct {
+				SessionID string `json:"session_id"`
+			}
+			if json.Unmarshal(raw, &call) == nil && call.Method == "session.info" && json.Unmarshal(call.Params, &asked) == nil {
+				switch asked.SessionID {
+				case "gone":
+					return nil, &rpc.Error{Code: proto.CodeNotFound, Message: "no such session", Data: json.RawMessage(`{"reason":"` + proto.NotFoundUnknownSession + `"}`)}
+				case "unread":
+					return nil, &rpc.Error{Code: "node_unreachable", Message: "away"}
+				}
 			}
 			return nil, &rpc.Error{Code: proto.CodeNotFound, Message: "not there"}
 		case assistantwire.MethodHTTP:

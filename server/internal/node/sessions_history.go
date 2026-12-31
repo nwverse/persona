@@ -55,13 +55,8 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 	}
 	after := historyread.CursorKey(q)
 	wants := func(source string) bool { return p.Source == "" || p.Source == source }
-	// Warm startup can serve History before this connection's full node.configure reaches the node.
-	if n.sessionListingPending.Load() && n.sessionConfigReady != nil {
-		select {
-		case <-n.sessionConfigReady:
-		case <-ctx.Done():
-			return historywire.Answer{}, ctx.Err()
-		}
+	if err := n.awaitSessionConfig(ctx); err != nil {
+		return historywire.Answer{}, err
 	}
 	ownedOnly := n.personaStartedSessionsOnly.Load()
 	// History is one-shot, unlike the live list which publishes again when the launch state arrives. Wait for the

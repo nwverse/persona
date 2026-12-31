@@ -24,6 +24,7 @@ import {
 import { bindRecentsCoreHooks } from '../models/AssistantRecentChats';
 import { bindAgentSetupCoreHooks } from '../models/AgentLaunchChoices';
 import { AgentViewCore } from '../models/AgentViews';
+import { bindAgentNeedsYouCore } from '../models/AgentAttention';
 
 let targetsAttached: boolean = false;
 
@@ -56,6 +57,7 @@ function ensureProjectionTargetsAttached(): void {
       projectTurns: hooks.coreProjectTurns,
       projectTaskIndex: hooks.coreProjectTaskIndex
     });
+    bindAgentNeedsYouCore(hooks.coreProjectNeedsYou);
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -73,6 +75,9 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     }
     if (typeof native.coreProjectAgentViews === 'function') {
       hooks.coreProjectAgentViews = (input: string): string => native.coreProjectAgentViews(input);
+    }
+    if (typeof native.coreProjectNeedsYou === 'function') {
+      hooks.coreProjectNeedsYou = (input: string): string => native.coreProjectNeedsYou(input);
     }
     if (typeof native.coreProjectAnswer === 'function') {
       hooks.coreProjectAnswer = (input: string): string => native.coreProjectAnswer(input);
@@ -111,7 +116,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
 /**
  * Registers all already-exported `libpersona_core_ohos.so` projection symbols once into `CoreProjections`
  * and propagates them to `StreamMarkdown`, `InteractionDecision`, `AssistantRecentChats`,
- * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, and `AgentViewCore`.
+ * `AgentLaunchChoices`, `MessageImageGallery`, `Domain`, `AgentAttention` and `AgentViewCore`.
  */
 export function registerNativeCoreProjections(): string[] {
   ensureProjectionTargetsAttached();
@@ -138,6 +143,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   const names: string[] = [];
   if (hooks.coreProjectSort) names.push('coreProjectSort');
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
+  if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

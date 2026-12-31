@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -222,7 +223,7 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 		(name == agyRuntimeID || name == opencodeRuntimeID || name == kiroRuntimeID) {
 		return true
 	}
-	if n.autoCompanionsOn() && hasDiscoveredAgyWrapperEnv(name) {
+	if n.autoCompanionsOn() && launchers.HasDiscoveredAgyWrapperEnv(name) {
 		return true
 	}
 	return false
@@ -418,7 +419,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	timing := telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(clientID), rpc.CallerTrace(ctx)).Via("assistant")
 	defer func() { timing.End(sendErr) }() // the node's span of the send, unless input_written ended it
 	timing.Mark("assistant_received", true)
-	if launcher != "" && !validNodeLauncherName(launcher) {
+	if launcher != "" && !launchers.ValidName(launcher) {
 		return "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if id != "" || assistant.NewIDFrom(ctx) != "" {
@@ -1019,7 +1020,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if err := n.ensureManaged(ctx, launcher); err != nil { // the conversation's own provider (managed.go)
+	if err := n.managed.Ensure(ctx, launcher, n); err != nil { // the conversation's own provider (managed.go)
 		return "", err
 	}
 	if execution.PersistedModel && execution.Model != "" {
@@ -1111,7 +1112,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	}
 	asked := ""
 	if agent == "claude" {
-		if _, err := n.resolveClaudeModelArg(ctx, launcher, execution.Model); err != nil {
+		if _, err := n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, execution.Model); err != nil {
 			return "", err
 		}
 		asked = assistantguest.StartProfile(executionOption(options).ConfigDir, guestKind, resume, n.sessionScope != nil)
@@ -2279,7 +2280,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 			// A failed turn (is_error, or an answer that is only an auth / upstream error) is the session's turn
 			// error, as Codex's is: the apps show it failed and the push says so (#4669). The transcript may hold no
 			// line for it at all (a start refused before the model ran).
-			failureText, failureKind := turnend.Failure(ev.IsError, ev.Result, kinds, redactCheck)
+			failureText, failureKind := turnend.Failure(ev.IsError, ev.Result, kinds, launchers.RedactCheck)
 			end.Failure = agentexec.TurnFailure{Text: failureText, Kind: agentexec.TurnFailureKind(failureKind)}
 		}
 		var again *nodeassistant.Again
@@ -2508,15 +2509,15 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			status = proto.StatusWorking
 		}
 		turnError, turnErrorKind := row.TurnError.Text, string(row.TurnError.Kind)
-		queued, interactive, withdrawable := row.Queued, row.Interactive, row.Withdrawable
+		queued, queuedInternal, interactive, withdrawable := row.Queued, row.QueuedInternal, row.Interactive, row.Withdrawable
 		liveTasks, procModel, checksQueue := row.Tasks, row.Model, row.ChecksQueue
 		if !busy {
 			if st, ok := n.state.Get(p.ID()); ok && st.AwaitingFirstMessage() {
 				status = proto.StatusIdle
 			}
 		}
-		s := proto.Session{SessionID: p.ID(), Cwd: p.StartedWith().Cwd, Status: status, Launcher: p.StartedWith().Launcher, UpdatedAt: updated.UTC(),
-			Queued: queued}
+		s := proto.Session{SessionID: p.ID(), Cwd: p.StartedWith().Cwd, Status: status, Launcher: p.StartedWith().Launcher, UpdatedAt: updated.UTC()}
+		s.SetQueue(queued, queuedInternal)
 		// The proc's agent kind is authoritative for both stream-json Claude processes (cx is nil) and Codex
 		// app-server ones (cx set). Gating this on cx used to leave every warm Claude assistant conversation with
 		// an empty Agent on sessions.list (scheduled and direction supervisor chats whose spare Claude process stays
@@ -2562,25 +2563,23 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			}
 			record.set(&s)
 		}
-		var queueRevision string
-		var queueUnverified bool
 		liveCodex := p.NativeCodex() != nil
+		queueRevision, queueUnverified, queueInternal := "", false, 0
 		if liveCodex {
 			checklist, threadID := p.Codex().Plan()
 			checklist.Apply(&s, m.codexPlanAt)
 			n.assistantSpeedRow(p.Codex(), &s)
-			// The persistent Codex queue waits while a turn runs and also while an interrupted
-			// thread is paused, so project it whenever the cache has it (never only while busy).
+			// Project the persistent queue even while paused or idle; the cache also carries hidden counts.
 			if threadID != "" {
-				s.Queued, queueRevision, queueUnverified = p.Codex().ProjectCodexQueue(s.SessionID, threadID, codexQueueCacheTTL, func() { n.notifySessionsSoon() })
+				s.Queued, queueRevision, queueInternal, queueUnverified = p.Codex().ProjectCodexQueue(s.SessionID, threadID, codexQueueCacheTTL, func() { n.notifySessionsSoon() })
+				s.SetQueuedInternal(queueInternal)
 			}
 		}
 		// A queue-only capability set would suppress the headless defaults in assistantRewindCaps.
 		n.decorateIn(&s, pass)
 		if s.Capabilities != nil {
 			s.Capabilities.QueueExpected = checksQueue || liveCodex
-			s.Capabilities.QueueRevision = queueRevision
-			s.Capabilities.QueueUnverified = queueUnverified
+			s.Capabilities.QueueRevision, s.Capabilities.QueueUnverified = queueRevision, queueUnverified
 		}
 		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)
@@ -2661,6 +2660,7 @@ func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 	}
 	list = n.visibleSessions(list)
 	n.inventory.Record(list, incomplete, time.Now(), false, nil, 0)
+	list = n.inventory.ForManager(list)
 	n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), false, &n.outsideListGen, 0)
 }
 

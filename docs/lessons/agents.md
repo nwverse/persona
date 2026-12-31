@@ -1317,7 +1317,7 @@ refused replies to a fallback model the gateway does not serve, but only in the 
 days, 71 such stops there ended without a switch, while all 4 switches in Persona conversations ended in 404. Those run
 in a private config directory (`<PERSONA_HOME>/profiles/<launcher>`, #4310), and Claude Code reads the user settings of
 the config directory it runs in, never `~/.claude`'s. Something that must hold wherever Persona runs claude goes into the
-managed launcher's environment (`providerEnv`, `node/launcherenv.go`): that reaches `personad launch` and the
+managed launcher's environment (`providerEnv`, `node/machineops/launchers/launcherenv.go`): that reaches `personad launch` and the
 generated `--settings` env, whatever profile the process uses. A rule Persona applies to every provider
 of a kind is code there (as #7319 is for gateways whose model list lacks a fallback model); a user's own choice is the
 provider's `env` field, where a value, an empty one too, overrides a Persona default. Check such a setting in the
@@ -2519,7 +2519,7 @@ With `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` on, Claude Code caches the gat
 while that is the running gateway. Several providers on one computer overwrite each other's list, so a headless
 `initialize` answer is not a stable source for a provider's gateway models. Turning discovery off to hide entries is
 wrong too: it removes the gateway's list from every `/model` the user opens. Read the gateway itself
-(`node/launcher_gateway_models.go`) and compare lists from several computers before concluding a list is clean.
+(`node/machineops/launchers/launcher_gateway_models.go`) and compare lists from several computers before concluding a list is clean.
 
 ## A Claude session without Persona's hooks still asks with AskUserQuestion (#8515)
 
@@ -3278,3 +3278,22 @@ message by what it says and when, not by its place or number, and let one in dou
 - A counter that says "somebody learned more since I looked" must move for everybody who learns, not for all but one.
 - A field added to a type inside `Session` needs its line in `proto/session_wire.go` too. Without it every row silently
   takes the slow encoder. `go test ./internal/proto` says so, the tests of the package that sets the field do not.
+
+## A row says how a session is listed now, not where it came from (#51692)
+
+- A chat of Orca's is listed by the bridge at first and from its agent's transcript later, with the same id: Orca does not run, or
+  closed it a week ago. A rule that read the row's source and its bot mark let such a chat out of a blocked folder. Hold a rule about
+  a session against what is kept of its id (`devices.Withholds`), and use the row only for what is true of the row.
+- `keep_sessions` exempts a session from the folder rules in every list that a computer makes, its history and its full-text search
+  too. A new call that answers about several sessions has to go through the same rule on the manager.
+- An archive record is written anew from the row of now. What only the first record knew has to be carried over (`Record.Replaces`).
+- A sweep that finds nothing proves nothing about a source that the made-up data does not have. The stand-in agent wrote no
+  transcript, and a sandbox below the system's temporary folder has no Codex home for the node. Check first that each sample is told
+  while no rule is set.
+- What is kept of a file by its size and time may only be what the file says. The full-text search kept the decision whether a session may
+  be found as well, and that goes by the rules, the filters and the kept sessions too. So a chat first searched for under a rule stayed
+  lost after the lift, and one searched for before the rule stayed found (#51852). Try both orders, and touch no file in between.
+- One Codex thread has another session id in each Codex home. Take every id from where the lists take it (`codexhome.SourceID`), and
+  give the made-up computer more than one home.
+- An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
+  knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.

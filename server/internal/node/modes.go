@@ -20,6 +20,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -93,7 +94,7 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 		if !agentexec.IsClaudeAgentType(managed.AgentType()) {
 			return ""
 		}
-		args, configDir = managed.Args, cmp.Or(configDir, managedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
+		args, configDir = managed.Args, cmp.Or(configDir, launchers.ManagedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
 	} else {
 		if launcher != "" && !agentexec.IsClaudeAgentType(launcher) {
 			if agent := launcherAgentType(launcher); agent != "" && !agentexec.IsClaudeAgentType(agent) {
@@ -111,17 +112,17 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 	if configDir == "" && n.home != "" {
 		configDir = filepath.Join(n.home, ".claude")
 	}
-	own := settingsArg(args)
-	endpoint := managedBaseURL(managed)
+	own := launchers.SettingsArg(args)
+	endpoint := modelswitch.ManagedBaseURL(managed)
 	if !managedHere {
 		endpoint, _ = claudeEndpoint(probe, own, configDir, cwd, n.home)
 	}
-	anthropic := anthropicEndpoint(endpoint)
+	anthropic := modelswitch.AnthropicEndpoint(endpoint)
 	classifier, mode := "", ""
 	if !anthropic {
 		set := false
 		if managedHere {
-			for _, kv := range launcherEnvVars(managed.Env) {
+			for _, kv := range modelswitch.LauncherEnvVars(managed.Env) {
 				if kv[0] == modelpool.AutoModeServerEnv {
 					classifier, set = kv[1], true
 				}
@@ -625,10 +626,10 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	params := map[string]any{"session_id": id, "permission_mode": mode, "effort": effort, "assistant": true}
 	var cwd string
 	if guest != nil {
-		if err := n.guestPaths(nil).ValidateRuntimePolicy(room, guest.Kind, guest.Tools, guest.Cwd); err != nil {
+		if err := n.guestPaths(nil).ValidateRuntimePolicy(room, string(guest.Kind), guest.Tools, guest.Cwd); err != nil {
 			return "", false, err
 		}
-		guest.Kind, cwd = sessionassistant.GuestRuntimeKind(guest.Kind), guest.Cwd
+		guest.Kind, cwd = agentexec.GuestPolicyKind(sessionassistant.GuestRuntimeKind(string(guest.Kind))), guest.Cwd
 		params["permission_mode"] = "default"
 		if env := n.guestEnvForRuntime(h); env != nil {
 			params["env"] = env
@@ -654,7 +655,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	var started *runtimereg.PendingToken[*runtimeConn]
 	if guest != nil {
 		token := randHex(16)
-		started = n.runtimes.beginGuestStart(h, token, guest.Kind, guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
+		started = n.runtimes.beginGuestStart(h, token, string(guest.Kind), guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
 		defer n.runtimes.abortGuestStart(started)
 		params["guest_policy"], params["guest_token"] = guest, token
 	}
@@ -678,7 +679,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 		return "", false, err
 	}
 	if guest != nil && modelpool.GuestModeEscalation(reply) {
-		n.state.RevokeGuest(id, guest.Kind, "")
+		n.state.RevokeGuest(id, string(guest.Kind), "")
 		n.closeUnattestedRuntimeSession(ctx, h, id)
 		return "", false, errors.New("guest runtime session escalated permission mode")
 	}
@@ -976,13 +977,13 @@ func (n *Node) stoppedModel(ctx context.Context, launcher, model string) (string
 	if model == "" {
 		return "", nil
 	}
-	if _, err := modelswitch.ModelCommand(model); err != nil || isDefaultAlias(model) {
+	if _, err := modelswitch.ModelCommand(model); err != nil || modelswitch.IsDefaultAlias(model) {
 		return "", err
 	}
 	if launcher == "" {
 		return model, nil
 	}
-	resolved, err := n.resolveClaudeModelArg(ctx, launcher, model)
+	resolved, err := n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, model)
 	if err != nil || resolved == "" {
 		return "", err
 	}

@@ -32,17 +32,19 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 23
+      max-parallel: 24
       matrix:
-        # Twenty-three lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
-        lane: [lint-core-module, lint-feature-heavy, lint-feature-other, lint-app, lint-platform-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings, test-feature-assistant, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug, test-app-release, test-platform-spacepro, core-alone-test, core-alone-lint, hub-edition-core-only, hub-edition-full]
+        # Twenty-four lanes balanced by task time; each runs its share in one Gradle invocation (scripts/ci/android-shards.py).
+        lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings, test-feature-assistant, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug, test-app-release, test-platform-spacepro, core-alone-test, core-alone-lint, hub-edition-core-only, hub-edition-full]
     env:
       # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst) can safely raise Gradle workers, daemon heaps,
       # intra-module test forks/recycling thresholds, explicit lint worker heap (so AGP runs lint analyses in parallel
       # instead of defaulting each worker to the 12g daemon heap), and Terminal VT native build jobs above the 16 GB local defaults.
       # Keep test forks at 8 (matching reserved CPU capacity without starving Robolectric main-looper timings in
       # Compose/hub tests) and recycle Robolectric workers every 80 classes under a 2 GiB heap.
-      ANDROID_CI_MAX_WORKERS: '12'
+      # Use 16 Gradle workers and a 4g lint worker heap so per-component lintAnalyzeDebug / lintAnalyzeDebugUnitTest
+      # tasks run in parallel across modules without GC stalls on heavy modules (:feature:chat, :feature:settings).
+      ANDROID_CI_MAX_WORKERS: '16'
       ANDROID_CI_TEST_FORKS: '8'
       ANDROID_CI_TEST_FORK_EVERY: '80'
       ANDROID_CI_TEST_MAX_HEAP: '2048m'
@@ -268,7 +270,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/go-build
-          key: android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ hashFiles('server/**/*.go', 'sdk/go/**/*.go') }}
+          key: android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-${{ github.sha }}
           restore-keys: |
             android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             android-hub-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ matrix.lane }}-

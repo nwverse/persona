@@ -482,6 +482,24 @@ pub struct LegacyCard {
     pub delegating: bool,
 }
 
+/// D11 ownership, shared by the old-hub five-phase view and the complete Agents row projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CardOwner {
+    User,
+    Assistant,
+    Supervisor,
+}
+
+impl CardOwner {
+    pub(crate) fn of(kind: &str, delegating: bool) -> Self {
+        match (delegating, kind) {
+            (false, _) => Self::User,
+            (true, "question") => Self::Assistant,
+            (true, _) => Self::Supervisor,
+        }
+    }
+}
+
 /// The owner's mute switches, keyed `machine/session` and `machine/space`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
 pub struct LegacyMutes {
@@ -773,10 +791,10 @@ pub fn legacy_views_with(
         }
         let own = own_cards.entry(asker.as_str()).or_default();
         own.total += 1;
-        if !card.delegating {
-            own.has_owner_card = true;
-        } else if card.kind != "question" {
-            own.supervised += 1;
+        match CardOwner::of(&card.kind, card.delegating) {
+            CardOwner::User => own.has_owner_card = true,
+            CardOwner::Supervisor => own.supervised += 1,
+            CardOwner::Assistant => {}
         }
     }
 

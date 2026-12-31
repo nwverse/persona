@@ -940,6 +940,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 const (
 	directionPromptSettingPrefix           = "direction."
 	directionPromptSettingSuffix           = ".prompt"
+	directionProjectSettingSuffix          = ".project"
 	directionAutoReviewPolicySettingSuffix = ".auto_review_policy"
 )
 
@@ -954,6 +955,21 @@ func DirectionPromptID(key string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
+	return id, id != ""
+}
+
+// DirectionProjectKey names a direction's knowledge-base project binding proposal (#32649). The value itself lives in
+// assistant.conversation_projects; the key only carries the approval card and the location check.
+func DirectionProjectKey(id string) string {
+	return directionPromptSettingPrefix + id + directionProjectSettingSuffix
+}
+
+// DirectionProjectID recognizes the keys owned by direction project proposals.
+func DirectionProjectID(key string) (string, bool) {
+	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionProjectSettingSuffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionProjectSettingSuffix)
 	return id, id != ""
 }
 

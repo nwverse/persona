@@ -12,8 +12,10 @@ export interface PersonaCoreNative {
   coreFlush(handle: number, timeoutMillis: number): boolean;
   coreClose(handle: number): void;
   coreConfig(): Uint8Array;
+  coreSync(handle: number, command: Uint8Array): Uint8Array;
   coreProjectSort(input: string): string;
   coreProjectAgentViews(input: string): string;
+  coreProjectNeedsYou(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

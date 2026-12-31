@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -406,10 +406,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	nodekit.LinkPersonaSides(out, n.state.SideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
 	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
-	linkHostChildren(out, agents)               // herdr's sub-agent terminals under the pane that started them
-	orcahost.LinkBotRuns(out, n.orcaBotHomes()) // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
-	listing.Place(out, n.home, physicalRoot)    // and in their projects (#8521)
-	n.joinFolderSpaces(out, agents)             // one folder, one space, whichever app placed a session there (folderspace.go)
+	linkHostChildren(out, agents)                                                                                           // herdr's sub-agent terminals under the pane that started them
+	orca.MarkBots(out, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.claudeDirsOwner()) // whose chats they are (#16891)
+	listing.Place(out, n.home, physicalRoot)                                                                                // and in their projects (#8521)
+	n.joinFolderSpaces(out, agents)                                                                                         // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.checkpoints.NoteEnds(checkpointPort{n: n}, n.logf, out)
 	}
@@ -789,6 +789,7 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		return revs
 	}
 	if changed {
+		list = n.inventory.ForManager(list)
 		n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), checkGen, &n.outsideListGen, gen)
 	} else if len(revs) > 0 {
 		n.sent.SendRevs(n.peer, revs)
@@ -864,6 +865,18 @@ func (n *Node) sessionConfigReceived() {
 			n.logger.Printf("session list gate opened after %s (suppressed=%d)", closedFor.Round(time.Millisecond), dropped)
 		}
 	}
+}
+
+// awaitSessionConfig: a warm startup can serve a call about many sessions before the rules, in the full node.configure, reach the node.
+func (n *Node) awaitSessionConfig(ctx context.Context) error {
+	if n.sessionListingPending.Load() && n.sessionConfigReady != nil {
+		select {
+		case <-n.sessionConfigReady:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // visibleSessions is the list sent to the manager. Keep the full inventory for node operations such as update safety.

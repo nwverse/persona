@@ -551,6 +551,10 @@ Gradle then called the tests up to date and skipped them. A deliberately broken 
 
 **To check the setup**, break one rule on purpose and confirm the binding tests fail before trusting them.
 
+Run `scripts/ci/core.sh` and `:core:rustcore:test` serially in a checkout (#51759). The Gradle host build writes to
+the same Cargo debug directory. Cargo can finish linking the tests, then rustdoc can lose an `--extern` library
+while the other build replaces it. A missing JNI rlib at that point does not necessarily mean a missing dependency.
+
 ## Linux shows a child still in exec with an empty environment (2026-12-08, #25627)
 
 `exec.Cmd.Start` returns once the child has started its `exec`, not once it has finished: on Linux, for some
@@ -592,7 +596,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and the Office generator tests (now in `server/extensions/office`) failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
