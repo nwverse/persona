@@ -7331,6 +7331,18 @@ export interface ConnectorAction {
   format?: string;
   /** Optional canonical outbound message preview for the approval card. */
   preview?: ApprovalMessagePreview;
+  /**
+   * Optional additive declaration of what the write authorizes: message, external_operation or opaque_agent_proxy.
+   * The server authenticates the declaration and resolves the final outbound_contract; absent or unknown values fail
+   * closed.
+   */
+  outbound_contract?: string;
+  /**
+   * Optional additive declaration that summary fully describes an external_operation without hiding or truncating
+   * approval-critical fields. Honored only for external_operation and cleared when the server card cap truncates the
+   * summary.
+   */
+  summary_complete?: boolean;
 }
 
 /**
@@ -7347,6 +7359,18 @@ export interface ConnectorDescribeResult {
    * extension's own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
    */
   auto_confirm?: ConnectorAutoConfirm;
+  /**
+   * Optional additive declaration of what the write authorizes: message, external_operation or opaque_agent_proxy.
+   * The server authenticates the declaration and resolves the final outbound_contract; absent or unknown values fail
+   * closed.
+   */
+  outbound_contract?: string;
+  /**
+   * Optional additive declaration that summary fully describes an external_operation without hiding or truncating
+   * approval-critical fields. Honored only for external_operation and cleared when the server card cap truncates the
+   * summary.
+   */
+  summary_complete?: boolean;
 }
 
 /**

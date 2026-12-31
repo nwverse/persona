@@ -431,9 +431,10 @@ func outboundPreviewCheck(ctx context.Context) func(context.Context, *proto.Appr
 }
 
 type describedAction struct {
-	ok      bool
-	act     Action
-	summary string
+	ok               bool
+	act              Action
+	summary          string
+	summaryTruncated bool
 }
 
 func confirmsEach(ctx context.Context) bool {
@@ -452,12 +453,13 @@ func ConfirmsEach(ctx context.Context) bool { return confirmsEach(ctx) }
 const cardMost = 16000
 
 // card is Describe's words as the card shows them: at most cardMost runes, saying how much was left out.
-func card(summary string) string {
+// The bool reports whether the card cap cut the summary, so the caller can clear summary_complete.
+func card(summary string) (text string, truncated bool) {
 	r := []rune(summary)
 	if len(r) <= cardMost {
-		return summary
+		return summary, false
 	}
-	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost)
+	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost), true
 }
 
 // gatePlan is the result of evaluating the write gate before asking the owner on the phone:
@@ -472,6 +474,11 @@ type gatePlan struct {
 	summary     string
 	// preview is the optional canonical outbound message preview described by the connector.
 	preview *proto.ApprovalMessagePreview
+	// outboundContract and summaryComplete are the connector's declared contract and whether the
+	// server card kept the full summary untruncated.
+	outboundContract string
+	summaryComplete  bool
+	cardTruncated    bool
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
 	format    string
 	batch     *batchOwner
@@ -504,7 +511,8 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 			res := proto.TextResult(err.Error(), true)
 			return describedAction{}, &res
 		}
-		desc = describedAction{ok: true, act: act, summary: card(summary)}
+		text, truncated := card(summary)
+		desc = describedAction{ok: true, act: act, summary: text, summaryTruncated: truncated}
 		return desc, nil
 	}
 	if d == Allow && hasPrecheck {
@@ -636,9 +644,10 @@ type gatePolicy struct {
 func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage,
 	privacy func(context.Context) bool, previewCheck func(context.Context, *proto.ApprovalMessagePreview) bool, notice string, clamped bool, desc describedAction) gatePlan {
 	var (
-		act     Action
-		summary string
-		err     error
+		act              Action
+		summary          string
+		summaryTruncated bool
+		err              error
 	)
 	// Guarded conditional auto-confirm requires ALL of:
 	//  1. no explicit Confirm rule in connector_gate (rule == nil)
@@ -659,7 +668,7 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 							res := proto.TextResult(err.Error(), true)
 							return gatePlan{result: &res}
 						}
-						summary = card(summary)
+						summary, summaryTruncated = card(summary)
 						if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) &&
 							(act.Preview == nil || len(act.Preview.Attachments) == 0) &&
 							(privacy == nil || !privacy(ctx)) &&
@@ -693,14 +702,14 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 		}
 	}
 	if desc.ok {
-		act, summary = desc.act, desc.summary
+		act, summary, summaryTruncated = desc.act, desc.summary, desc.summaryTruncated
 	} else {
 		act, summary, err = a.Describe(ctx, name, args)
 		if err != nil {
 			res := proto.TextResult(err.Error(), true)
 			return gatePlan{result: &res}
 		}
-		summary = card(summary)
+		summary, summaryTruncated = card(summary)
 	}
 confirmCard:
 	through := LetThrough{Kind: ThroughCard, Summary: summary}
@@ -711,13 +720,25 @@ confirmCard:
 		summary += "\n\n" + notice
 	}
 	wp, declared := c.Manifest().WritePolicyFor(name)
+	outboundContract := act.OutboundContract
+	if !proto.ValidOutboundContract(outboundContract) {
+		outboundContract = ""
+	}
+	if act.Preview != nil || outboundContract == proto.OutboundContractMessage {
+		outboundContract = proto.OutboundContractMessage
+	}
+	summaryComplete := outboundContract == proto.OutboundContractExternalOperation &&
+		act.SummaryComplete && !summaryTruncated
 	return gatePlan{
-		through:   through,
-		needsCard: true,
-		summary:   summary,
-		preview:   act.Preview,
-		format:    cardFormat(act.Format),
-		ownerOnly: declared && wp.Ledger != "",
+		through:          through,
+		needsCard:        true,
+		summary:          summary,
+		preview:          act.Preview,
+		outboundContract: outboundContract,
+		summaryComplete:  summaryComplete,
+		cardTruncated:    summaryTruncated,
+		format:           cardFormat(act.Format),
+		ownerOnly:        declared && wp.Ledger != "",
 	}
 }
 

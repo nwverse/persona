@@ -15,7 +15,7 @@
     },
     "cases": {
       "type": "array",
-      "minItems": 31,
+      "minItems": 36,
       "items": {
         "$ref": "#/$defs/Case"
       }
@@ -31,7 +31,8 @@
         "mail_send",
         "collab_send",
         "mcp_outward",
-        "larkcli"
+        "larkcli",
+        "connector_operation"
       ]
     },
     "Surface": {
@@ -278,7 +279,9 @@
         "reply_preview",
         "outbound_user_confirm",
         "autonomous",
-        "revision"
+        "revision",
+        "outbound_contract",
+        "summary_complete"
       ],
       "properties": {
         "channel": {
@@ -371,6 +374,12 @@
         },
         "body_text": {
           "$ref": "#/$defs/NullableString"
+        },
+        "outbound_contract": {
+          "$ref": "#/$defs/OutboundContract"
+        },
+        "summary_complete": {
+          "type": "boolean"
         }
       }
     },
@@ -395,7 +404,8 @@
             "no_card_send",
             "autonomous_approve",
             "truncate_preview",
-            "degrade_preview"
+            "degrade_preview",
+            "truncate_summary"
           ]
         },
         "text": {
@@ -478,7 +488,9 @@
         "direct_send_offered",
         "no_card_send_allowed",
         "autonomous_allowed",
-        "refusals"
+        "refusals",
+        "outbound_contract",
+        "summary_complete"
       ],
       "properties": {
         "shown_full_body": {
@@ -554,7 +566,8 @@
         "preview_source": {
           "enum": [
             "canonical",
-            "summary"
+            "summary",
+            "external_operation"
           ]
         },
         "requires_review": {
@@ -604,6 +617,12 @@
           "additionalProperties": {
             "$ref": "#/$defs/CheckpointExpectation"
           }
+        },
+        "outbound_contract": {
+          "$ref": "#/$defs/OutboundContract"
+        },
+        "summary_complete": {
+          "type": "boolean"
         }
       }
     },
@@ -701,6 +720,14 @@
           }
         }
       }
+    },
+    "OutboundContract": {
+      "enum": [
+        "message",
+        "external_operation",
+        "opaque_agent_proxy",
+        "unknown"
+      ]
     }
   }
 }

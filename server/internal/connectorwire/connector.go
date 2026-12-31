@@ -114,7 +114,23 @@ type Action struct {
 	Format  string `json:"format,omitempty"`
 	// Preview is the optional canonical outbound message preview (proto.ApprovalMessagePreview).
 	Preview *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+	// OutboundContract is the connector or extension's optional declaration of what the write authorizes:
+	// proto.OutboundContractMessage, proto.OutboundContractExternalOperation or
+	// proto.OutboundContractOpaqueAgentProxy. The server authenticates it and resolves the final contract;
+	// absent or unknown values fail closed.
+	OutboundContract string `json:"outbound_contract,omitempty"`
+	// SummaryComplete declares that Summary fully describes an external operation without hiding or
+	// truncating approval-critical fields. The server only honors it for external_operation declarations
+	// and clears it whenever its own card cap truncates Summary.
+	SummaryComplete bool `json:"summary_complete,omitempty"`
 }
+
+// Outbound contract declarations an action may carry (aliases of proto's wire constants).
+const (
+	OutboundContractMessage           = proto.OutboundContractMessage
+	OutboundContractExternalOperation = proto.OutboundContractExternalOperation
+	OutboundContractOpaqueAgentProxy  = proto.OutboundContractOpaqueAgentProxy
+)
 
 // FormatMarkdown is the one Action.Format a card draws as Markdown (proto.Interaction.Format's "markdown"); any other
 // value is literal text.

@@ -243,6 +243,26 @@ type ApprovalMessagePreview struct {
 	OriginalRunes    int                       `json:"original_runes,omitempty"`
 }
 
+// OutwardContract classifies what an outward approval card authorizes. The hub resolves it from
+// server-authenticated evidence (gated command, outward message channel, MCP human_external, canonical
+// message preview, or a connector/extension declaration from actions.describe); clients must not derive
+// it from tool names.
+const (
+	// OutboundContractMessage is an outward message whose body must come from the canonical preview.
+	OutboundContractMessage = "message"
+	// OutboundContractExternalOperation is a complete, non-message operation described by its full summary.
+	OutboundContractExternalOperation = "external_operation"
+	// OutboundContractOpaqueAgentProxy wraps an opaque agent or proxy whose effects cannot be summarized;
+	// it stays fail-closed and is never exempt from the message-preview review floor.
+	OutboundContractOpaqueAgentProxy = "opaque_agent_proxy"
+)
+
+// ValidOutboundContract reports whether contract is one of the three recognized wire values.
+func ValidOutboundContract(contract string) bool {
+	return contract == OutboundContractMessage || contract == OutboundContractExternalOperation ||
+		contract == OutboundContractOpaqueAgentProxy
+}
+
 // OutwardMessageChannel reports whether channel names one of the eight outward preview channels.
 func OutwardMessageChannel(channel string) bool {
 	switch strings.ToLower(strings.TrimSpace(channel)) {
@@ -311,10 +331,61 @@ func MessagePreviewMentionsEveryone(p *ApprovalMessagePreview) bool {
 	return false
 }
 
+// NormalizeOutboundContract resolves and validates the trusted outbound contract on ix in priority order:
+// a gated command, one of the eight outward message channels or a message preview is always message; a
+// declared opaque_agent_proxy forces summary_complete=false; a declared external_operation keeps its
+// classification only while summary_complete stays true; every other or unknown declaration is fail-closed
+// (cleared contract and summary_complete=false). It never trusts tool-name heuristics for non-message cards.
+func (ix *Interaction) NormalizeOutboundContract() {
+	if ix == nil {
+		return
+	}
+	if ix.GatedCommand != nil || OutwardMessageChannel(ix.ToolName) || ix.MessagePreview != nil {
+		ix.OutboundContract = OutboundContractMessage
+		ix.SummaryComplete = false
+		return
+	}
+	switch ix.OutboundContract {
+	case OutboundContractMessage:
+		ix.SummaryComplete = false
+	case OutboundContractOpaqueAgentProxy:
+		ix.SummaryComplete = false
+	case OutboundContractExternalOperation:
+		if strings.TrimSpace(ix.Summary) == "" {
+			ix.SummaryComplete = false
+		}
+	default:
+		ix.OutboundContract = ""
+		ix.SummaryComplete = false
+	}
+}
+
 // EnforceMessagePreviewReviewFloor marks an outward card for full review when its canonical preview is
-// missing, truncated or empty and the card carries no editable text. It is the additive U1-V3 fail-closed floor.
+// missing, truncated or empty and the card carries no editable text. Only a server-authenticated, complete
+// and untruncated external_operation (summary_complete=true and a non-blank summary) is exempt from the
+// message-preview requirement; opaque_agent_proxy and unknown/default contracts stay fail-closed. It is the
+// additive U1-V3 fail-closed floor.
 func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
-	if ix == nil || !ix.IsOutwardCard() {
+	if ix == nil {
+		return
+	}
+	ix.NormalizeOutboundContract()
+	switch ix.OutboundContract {
+	case OutboundContractExternalOperation:
+		if strings.TrimSpace(ix.Summary) == "" {
+			ix.SummaryComplete = false
+		}
+		if ix.SummaryComplete {
+			return
+		}
+		ix.RequiresReview = true
+		return
+	case OutboundContractOpaqueAgentProxy:
+		ix.SummaryComplete = false
+		ix.RequiresReview = true
+		return
+	}
+	if !ix.IsOutwardCard() {
 		return
 	}
 	p := ix.MessagePreview
@@ -561,6 +632,14 @@ type Interaction struct {
 	// the owner (node/larkgate.go). Runtimes cannot declare it (node/runtimes_events.go clears it), and the
 	// manager honors it only on permission cards.
 	OutwardWrite bool `json:"outward_write,omitempty"`
+	// OutboundContract is the server-authenticated outward contract classification: message,
+	// external_operation or opaque_agent_proxy. Untrusted runtimes, nodes and extensions cannot set it
+	// directly; only the trusted hub card builders resolve it. Unknown or absent values fail closed.
+	OutboundContract string `json:"outbound_contract,omitempty"`
+	// SummaryComplete reports that the card Summary fully describes a complete, untruncated
+	// external_operation (never set for message, opaque_agent_proxy or unknown contracts). Server-owned:
+	// untrusted ingress clears it and the server card cap clears it when Summary is cut.
+	SummaryComplete bool `json:"summary_complete,omitempty"`
 	// DecisionClass identifies which of the owner's six decision classes this trusted server-produced card
 	// belongs to. Runtimes and nodes cannot declare it (node/runtimes_events.go and assistant/fleet_ix.go clear it).
 	DecisionClass DecisionClass `json:"decision_class,omitempty"`

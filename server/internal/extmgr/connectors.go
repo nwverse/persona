@@ -220,6 +220,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: cwd,
 		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview || files,
+		OutboundContract: prep.OutboundContract(), SummaryComplete: prep.SummaryComplete(),
 		MessagePreview: preview, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
 	ix.EnforceMessagePreviewReviewFloor()

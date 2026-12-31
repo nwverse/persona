@@ -28,8 +28,14 @@ type summarizer interface {
 func DescribeApproval(ctx context.Context, client any, act connector.Action, contribution, name string, args json.RawMessage) (connector.Action, string, error) {
 	if inv, ok := client.(invoker); ok {
 		var out struct {
-			Summary string                        `json:"summary"`
-			Preview *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+			Action struct {
+				OutboundContract string `json:"outbound_contract,omitempty"`
+				SummaryComplete  bool   `json:"summary_complete,omitempty"`
+			} `json:"action"`
+			Summary          string                        `json:"summary"`
+			Preview          *proto.ApprovalMessagePreview `json:"preview,omitempty"`
+			OutboundContract string                        `json:"outbound_contract,omitempty"`
+			SummaryComplete  bool                          `json:"summary_complete,omitempty"`
 		}
 		in := struct {
 			wire.ConnectorCallParams
@@ -37,6 +43,11 @@ func DescribeApproval(ctx context.Context, client any, act connector.Action, con
 		}{wire.ConnectorCallParams{Contribution: contribution, Name: name, Args: args}, string(i18n.From(ctx))}
 		err := inv.Invoke(ctx, "actions.describe", in, &out)
 		act.Preview = out.Preview
+		if out.Action.OutboundContract != "" {
+			act.OutboundContract, act.SummaryComplete = out.Action.OutboundContract, out.Action.SummaryComplete
+		} else {
+			act.OutboundContract, act.SummaryComplete = out.OutboundContract, out.SummaryComplete
+		}
 		return act, out.Summary, err
 	}
 	if s, ok := client.(summarizer); ok {

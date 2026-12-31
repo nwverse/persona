@@ -47,6 +47,9 @@ def base_state(**overrides):
         "appliedRev": "none",
         "decision": "none",
         "records": 0,
+        "contract": "message",
+        "summaryComplete": False,
+        "serverAuth": True,
     }
     unknown = set(overrides) - set(state)
     if unknown:
@@ -72,11 +75,41 @@ PROFILES = {
         channel="larkx_send_dm", surface="feishu_card", client="server",
         bodyLen=300, senderOptions=True, entry="quick",
     ),
+    "external_complete": base_state(
+        channel="connector_operation", bodyLen=800, previewState="absent",
+        previewSource="external_operation", contract="external_operation",
+        summaryComplete=True, serverAuth=True,
+    ),
+    "opaque_proxy": base_state(
+        channel="connector_operation", surface="agents_list", bodyLen=300,
+        previewState="absent", previewSource="summary",
+        contract="opaque_agent_proxy", summaryComplete=False, requiresReview=True,
+    ),
+}
+
+MESSAGE_CHANNELS = {
+    "message_send", "larkx_send", "larkx_send_dm", "larkx_edit",
+    "mail_send", "collab_send", "mcp_outward", "larkcli",
 }
 
 
+def complete_external_operation(state):
+    return (
+        state["contract"] == "external_operation"
+        and state["summaryComplete"]
+        and state["serverAuth"]
+        and state["previewState"] == "absent"
+        and not state["editable"]
+        and state["channel"] not in MESSAGE_CHANNELS
+    )
+
+
 def can_view(state):
-    return state["previewState"] != "absent" or state["editable"]
+    return (
+        state["previewState"] != "absent"
+        or state["editable"]
+        or complete_external_operation(state)
+    )
 
 
 def apply_action(state, action):
@@ -108,12 +141,27 @@ def apply_action(state, action):
     elif action == "ApproveCard":
         assert state["decision"] == "none" and state["records"] == 0
         assert state["entry"] in ("card", "open") and state["shown"]
+        assert state["contract"] not in ("opaque_agent_proxy", "unknown")
+        if state["contract"] == "external_operation":
+            assert complete_external_operation(state)
         assert state["submittedRev"] in ("r1", "r2") and state["submittedRev"] == state["rev"]
         state["decision"] = "approve"
         state["records"] = 1
         state["appliedText"] = "edited" if state["edited"] else "original"
         state["appliedRev"] = state["submittedRev"]
         state["sendMode"] = "card"
+    elif action == "TruncateCardSummary":
+        assert (
+            state["decision"] == "none"
+            and state["contract"] == "external_operation"
+            and state["summaryComplete"]
+        )
+        state["summaryComplete"] = False
+        state["previewSource"] = "summary"
+        state["shown"] = False
+        state["expanded"] = False
+        state["confirmedFull"] = False
+        state["requiresReview"] = True
     elif action == "DropPreview":
         assert state["decision"] == "none" and state["previewState"] != "absent"
         state["previewState"] = "absent"
@@ -143,6 +191,11 @@ SCENARIOS = [
     ("stale_revision_pending", "web_short", ["SubmitRevision(r1)"]),
     ("drop_preview_review_floor", "web_short", ["DropPreview"]),
     ("sender_options_pending", "larkx_dm", ["ViewBody"]),
+    ("external_operation_complete_approve", "external_complete",
+     ["ViewBody", "SubmitRevision(r2)", "ApproveCard"]),
+    ("external_operation_truncate_fail_closed", "external_complete",
+     ["ViewBody", "TruncateCardSummary", "SubmitRevision(r2)"]),
+    ("opaque_proxy_fail_closed", "opaque_proxy", ["SubmitRevision(r2)"]),
 ]
 
 

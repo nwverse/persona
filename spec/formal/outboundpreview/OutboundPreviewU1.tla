@@ -4,8 +4,9 @@
    docs/operations/dual-track-verification.md).
 
    Modeled facts:
-   * An outward-eligibility flag, one of eight outward channels, one of fourteen
-     entry surfaces and one of five clients plus the legacy client.
+   * An outward-eligibility flag, one of eight outward message channels plus the
+     connector_operation channel, one of fourteen entry surfaces and one of five
+     clients plus the legacy client.
    * The canonical preview state absent | full | truncated; the body length in
      runes; explicit truncation metadata (reason and original runes); whether a
      card carries editable_text or sender_options.
@@ -17,9 +18,17 @@
    * Displayed/source/edited state: previewSource canonical | summary; edited
      and appliedText none | original | edited; card revision rev and submitted
      revision submittedRev; applied revision appliedRev.
+   * Twenty bounded initial profiles covering the legacy surfaces and the
+     trusted additive outbound contract message | external_operation |
+     opaque_agent_proxy | unknown with summary_complete and serverAuth. Only a
+     server-authenticated, complete external_operation (summaryComplete and
+     summary_complete=true with no message preview) may be viewed and approved
+     on the full card from its operation summary; opaque_agent_proxy and unknown
+     stay requires_review=true and fail closed; TruncateCardSummary models the
+     server card cap clearing summaryComplete and invalidating the review.
    * Strict = TRUE models the contract guards. Strict = FALSE is the ablation
      that disables the visibility, quick-allow, direct-seen, truncation,
-     revision and review-floor guards and must be caught by TLC.
+     revision, review-floor and outbound-contract guards and must be caught by TLC.
 
    The model is a finite-domain abstraction, not a replacement for the Go and
    client tests or the cross-client fixtures in
@@ -29,8 +38,9 @@ EXTENDS Integers, TLC
 
 CONSTANT Strict
 
-Channels == {"message_send", "larkx_send", "larkx_send_dm", "larkx_edit",
-             "mail_send", "collab_send", "mcp_outward", "larkcli"}
+MessageChannels == {"message_send", "larkx_send", "larkx_send_dm", "larkx_edit",
+                    "mail_send", "collab_send", "mcp_outward", "larkcli"}
+Channels == MessageChannels \cup {"connector_operation"}
 Surfaces == {"notification", "lockscreen", "watch", "siri", "tray",
              "inbox_draft", "inbox_suggestion", "feed_message", "agents_list",
              "glass_needs_you", "overview", "spacepro", "xiaoyi_inline",
@@ -40,26 +50,28 @@ RuneCounts == {0, 120, 180, 200, 300, 400, 500, 800, 1200, 2500, 8000, 8001}
 PreviewStates == {"absent", "full", "truncated"}
 TruncationReasons == {"none", "transport_cap", "preview_cap", "summary_cap", "card_cap"}
 Entries == {"card", "quick", "direct", "open"}
-PreviewSources == {"canonical", "summary"}
+PreviewSources == {"canonical", "summary", "external_operation"}
 SendModes == {"card", "no_card", "autonomous"}
 AppliedTexts == {"none", "original", "edited"}
 Revs == {"r1", "r2"}
 SubmittedRevs == {"missing", "unknown", "r1", "r2"}
 AppliedRevs == {"none", "missing", "unknown", "r1", "r2"}
 Decisions == {"none", "approve", "deny"}
+Contracts == {"message", "external_operation", "opaque_agent_proxy", "unknown"}
 FoldThreshold == 200
 
 VARIABLES
   channel, surface, client, bodyLen, previewState, truncationReason,
   originalRunes, requiresReview, outward, editable, senderOptions, shown,
   expanded, confirmedFull, entry, previewSource, sendMode, edited,
-  appliedText, rev, submittedRev, appliedRev, decision, records
+  appliedText, rev, submittedRev, appliedRev, decision, records,
+  contract, summaryComplete, serverAuth
 
 vars == <<channel, surface, client, bodyLen, previewState, truncationReason,
           originalRunes, requiresReview, outward, editable, senderOptions,
           shown, expanded, confirmedFull, entry, previewSource, sendMode,
           edited, appliedText, rev, submittedRev, appliedRev, decision,
-          records>>
+          records, contract, summaryComplete, serverAuth>>
 
 (* ---------------------------------------------------------------------------
    Bounded initial profiles
@@ -75,6 +87,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Web editable outward card *)
      /\ channel = "message_send" /\ surface = "feed_message" /\ client = "web"
      /\ bodyLen = 500 /\ previewState = "full" /\ truncationReason = "none"
@@ -84,6 +97,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Android editable quick list card *)
      /\ channel = "message_send" /\ surface = "agents_list" /\ client = "android"
      /\ bodyLen = 400 /\ previewState = "full" /\ truncationReason = "none"
@@ -93,6 +107,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Larkx send truncated preview at preview cap *)
      /\ channel = "larkx_send" /\ surface = "feishu_card" /\ client = "server"
      /\ bodyLen = 8001 /\ previewState = "truncated"
@@ -103,6 +118,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Larkx send full card boundary *)
      /\ channel = "larkx_send" /\ surface = "feishu_card" /\ client = "server"
      /\ bodyLen = 8000 /\ previewState = "full" /\ truncationReason = "none"
@@ -112,6 +128,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Larkx edit truncated card *)
      /\ channel = "larkx_edit" /\ surface = "feishu_card" /\ client = "server"
      /\ bodyLen = 180 /\ previewState = "truncated"
@@ -122,6 +139,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Larkx DM with sender options *)
      /\ channel = "larkx_send_dm" /\ surface = "feishu_card" /\ client = "server"
      /\ bodyLen = 300 /\ previewState = "full" /\ truncationReason = "none"
@@ -131,6 +149,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* MCP outward editable preview *)
      /\ channel = "mcp_outward" /\ surface = "feed_message" /\ client = "web"
      /\ bodyLen = 500 /\ previewState = "full" /\ truncationReason = "none"
@@ -140,6 +159,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Mail missing preview requires review *)
      /\ channel = "mail_send" /\ surface = "inbox_draft" /\ client = "web"
      /\ bodyLen = 800 /\ previewState = "absent" /\ truncationReason = "none"
@@ -149,6 +169,7 @@ Init ==
      /\ previewSource = "summary" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Collab send full preview *)
      /\ channel = "collab_send" /\ surface = "spacepro" /\ client = "android"
      /\ bodyLen = 300 /\ previewState = "full" /\ truncationReason = "none"
@@ -158,6 +179,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Larkcli multi-call missing preview on a legacy client *)
      /\ channel = "larkcli" /\ surface = "agents_list" /\ client = "legacy"
      /\ bodyLen = 300 /\ previewState = "absent" /\ truncationReason = "none"
@@ -167,6 +189,7 @@ Init ==
      /\ previewSource = "summary" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Harmony direct-send suggestion *)
      /\ channel = "larkx_send" /\ surface = "inbox_suggestion" /\ client = "harmony"
      /\ bodyLen = 200 /\ previewState = "full" /\ truncationReason = "none"
@@ -176,6 +199,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Apple notification truncated card *)
      /\ channel = "larkx_send" /\ surface = "notification" /\ client = "apple"
      /\ bodyLen = 1200 /\ previewState = "truncated"
@@ -186,6 +210,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Harmony Feishu bot summary cap with sender options *)
      /\ channel = "message_send" /\ surface = "feishu_card" /\ client = "harmony"
      /\ bodyLen = 2500 /\ previewState = "truncated"
@@ -196,6 +221,7 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
   \/ (* Ordinary non-outward short card exercises the safe quick-allow path *)
      /\ channel = "message_send" /\ surface = "feed_message" /\ client = "web"
      /\ bodyLen = 120 /\ previewState = "full" /\ truncationReason = "none"
@@ -205,21 +231,74 @@ Init ==
      /\ previewSource = "canonical" /\ sendMode = "card" /\ edited = FALSE
      /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
      /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "message" /\ summaryComplete = FALSE /\ serverAuth = TRUE
+  \/ (* Complete server-authenticated external_operation (monday create item) *)
+     /\ channel = "connector_operation" /\ surface = "feed_message" /\ client = "web"
+     /\ bodyLen = 800 /\ previewState = "absent" /\ truncationReason = "none"
+     /\ originalRunes = 0 /\ requiresReview = FALSE /\ outward = TRUE
+     /\ editable = FALSE /\ senderOptions = FALSE /\ shown = FALSE
+     /\ expanded = FALSE /\ confirmedFull = FALSE /\ entry = "card"
+     /\ previewSource = "external_operation" /\ sendMode = "card" /\ edited = FALSE
+     /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
+     /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "external_operation" /\ summaryComplete = TRUE /\ serverAuth = TRUE
+  \/ (* Incomplete external_operation stays fail-closed *)
+     /\ channel = "connector_operation" /\ surface = "feed_message" /\ client = "web"
+     /\ bodyLen = 120 /\ previewState = "absent" /\ truncationReason = "none"
+     /\ originalRunes = 0 /\ requiresReview = TRUE /\ outward = TRUE
+     /\ editable = FALSE /\ senderOptions = FALSE /\ shown = FALSE
+     /\ expanded = FALSE /\ confirmedFull = FALSE /\ entry = "card"
+     /\ previewSource = "summary" /\ sendMode = "card" /\ edited = FALSE
+     /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
+     /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "external_operation" /\ summaryComplete = FALSE /\ serverAuth = TRUE
+  \/ (* Unauthenticated external_operation declaration must fail closed *)
+     /\ channel = "connector_operation" /\ surface = "feed_message" /\ client = "web"
+     /\ bodyLen = 200 /\ previewState = "absent" /\ truncationReason = "none"
+     /\ originalRunes = 0 /\ requiresReview = TRUE /\ outward = TRUE
+     /\ editable = FALSE /\ senderOptions = FALSE /\ shown = FALSE
+     /\ expanded = FALSE /\ confirmedFull = FALSE /\ entry = "card"
+     /\ previewSource = "summary" /\ sendMode = "card" /\ edited = FALSE
+     /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
+     /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "external_operation" /\ summaryComplete = TRUE /\ serverAuth = FALSE
+  \/ (* Opaque agent proxy stays requires_review and fail-closed *)
+     /\ channel = "connector_operation" /\ surface = "agents_list" /\ client = "web"
+     /\ bodyLen = 300 /\ previewState = "absent" /\ truncationReason = "none"
+     /\ originalRunes = 0 /\ requiresReview = TRUE /\ outward = TRUE
+     /\ editable = FALSE /\ senderOptions = FALSE /\ shown = FALSE
+     /\ expanded = FALSE /\ confirmedFull = FALSE /\ entry = "card"
+     /\ previewSource = "summary" /\ sendMode = "card" /\ edited = FALSE
+     /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
+     /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "opaque_agent_proxy" /\ summaryComplete = FALSE /\ serverAuth = TRUE
+  \/ (* Unknown/absent outbound contract stays fail-closed *)
+     /\ channel = "connector_operation" /\ surface = "feed_message" /\ client = "web"
+     /\ bodyLen = 180 /\ previewState = "absent" /\ truncationReason = "none"
+     /\ originalRunes = 0 /\ requiresReview = TRUE /\ outward = TRUE
+     /\ editable = FALSE /\ senderOptions = FALSE /\ shown = FALSE
+     /\ expanded = FALSE /\ confirmedFull = FALSE /\ entry = "card"
+     /\ previewSource = "summary" /\ sendMode = "card" /\ edited = FALSE
+     /\ appliedText = "none" /\ rev = "r2" /\ submittedRev = "missing"
+     /\ appliedRev = "none" /\ decision = "none" /\ records = 0
+     /\ contract = "unknown" /\ summaryComplete = FALSE /\ serverAuth = TRUE
 
 (* ---------------------------------------------------------------------------
    Contract guard predicates
    --------------------------------------------------------------------------- *)
 
+CompleteExternalOp == contract = "external_operation" /\ summaryComplete /\ serverAuth /\ previewState = "absent" /\ ~editable /\ channel \notin MessageChannels
 AppliedFor == IF edited THEN "edited" ELSE "original"
 ApproveShownOK == IF Strict THEN shown ELSE TRUE
+ApproveContractOK == IF Strict THEN ~(contract \in {"opaque_agent_proxy", "unknown"}) /\ ((contract = "external_operation") => CompleteExternalOp) ELSE TRUE
 QuickPolicyOK == IF Strict THEN (~outward /\ ~senderOptions /\ previewState = "full" /\ ~requiresReview /\ (shown \/ bodyLen <= FoldThreshold)) ELSE TRUE
 DirectSeenOK == IF Strict THEN (shown \/ confirmedFull) ELSE TRUE
 DirectPolicyOK == IF Strict THEN (previewState = "full" /\ ~senderOptions) ELSE TRUE
-AutoSendOK == IF Strict THEN (previewState = "full" /\ shown) ELSE TRUE
+AutoSendOK == IF Strict THEN (contract = "message" /\ previewState = "full" /\ shown) ELSE TRUE
 RevisionOK == IF Strict THEN (submittedRev \in Revs /\ submittedRev = rev) ELSE TRUE
 ApproveRecordOK == decision = "none" /\ records = 0
 
-CanView == IF Strict THEN (previewState /= "absent" \/ editable) ELSE TRUE
+CanView == IF Strict THEN (previewState /= "absent" \/ editable \/ CompleteExternalOp) ELSE TRUE
 
 (* ---------------------------------------------------------------------------
    Transitions
@@ -235,7 +314,7 @@ ViewBody ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   expanded, confirmedFull, entry, previewSource, sendMode, edited,
-                  appliedText, rev, submittedRev, appliedRev, decision, records>>
+                  appliedText, rev, submittedRev, appliedRev, decision, records, contract, summaryComplete, serverAuth>>
 
 Expand ==
   /\ decision = "none"
@@ -246,7 +325,7 @@ Expand ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   confirmedFull, entry, previewSource, sendMode, edited, appliedText,
-                  rev, submittedRev, appliedRev, decision, records>>
+                  rev, submittedRev, appliedRev, decision, records, contract, summaryComplete, serverAuth>>
 
 ConfirmFull ==
   /\ decision = "none"
@@ -256,7 +335,7 @@ ConfirmFull ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, entry, previewSource, sendMode, edited, appliedText,
-                  rev, submittedRev, appliedRev, decision, records>>
+                  rev, submittedRev, appliedRev, decision, records, contract, summaryComplete, serverAuth>>
 
 EditText ==
   /\ decision = "none"
@@ -266,7 +345,7 @@ EditText ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, entry, previewSource, sendMode,
-                  appliedText, rev, submittedRev, appliedRev, decision, records>>
+                  appliedText, rev, submittedRev, appliedRev, decision, records, contract, summaryComplete, serverAuth>>
 
 SubmitRevision(t) ==
   /\ t \in SubmittedRevs
@@ -275,12 +354,13 @@ SubmitRevision(t) ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, entry, previewSource, sendMode,
-                  edited, appliedText, rev, appliedRev, decision, records>>
+                  edited, appliedText, rev, appliedRev, decision, records, contract, summaryComplete, serverAuth>>
 
 ApproveCard ==
   /\ ApproveRecordOK
   /\ entry \in {"card", "open"}
   /\ ApproveShownOK
+  /\ ApproveContractOK
   /\ RevisionOK
   /\ decision' = "approve"
   /\ records' = records + 1
@@ -290,7 +370,7 @@ ApproveCard ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, entry, previewSource, edited, rev,
-                  submittedRev>>
+                  submittedRev, contract, summaryComplete, serverAuth>>
 
 QuickAllow ==
   /\ decision = "none"
@@ -306,7 +386,7 @@ QuickAllow ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, entry, previewSource,
-                  edited, rev, submittedRev>>
+                  edited, rev, submittedRev, contract, summaryComplete, serverAuth>>
 
 DirectSend ==
   /\ decision = "none"
@@ -323,7 +403,7 @@ DirectSend ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, entry, previewSource,
-                  edited, rev, submittedRev>>
+                  edited, rev, submittedRev, contract, summaryComplete, serverAuth>>
 
 NoCardSend ==
   /\ decision = "none"
@@ -339,7 +419,7 @@ NoCardSend ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, previewSource, edited, rev,
-                  submittedRev>>
+                  submittedRev, contract, summaryComplete, serverAuth>>
 
 AutonomousApprove ==
   /\ decision = "none"
@@ -355,7 +435,7 @@ AutonomousApprove ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, previewSource, edited, rev,
-                  submittedRev>>
+                  submittedRev, contract, summaryComplete, serverAuth>>
 
 Deny ==
   /\ decision = "none"
@@ -367,7 +447,22 @@ Deny ==
   /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
                   originalRunes, requiresReview, outward, editable, senderOptions,
                   shown, expanded, confirmedFull, entry, previewSource, sendMode,
-                  edited, rev, submittedRev>>
+                  edited, rev, submittedRev, contract, summaryComplete, serverAuth>>
+
+TruncateCardSummary ==
+  /\ decision = "none"
+  /\ contract = "external_operation"
+  /\ summaryComplete
+  /\ summaryComplete' = FALSE
+  /\ previewSource' = "summary"
+  /\ shown' = FALSE
+  /\ expanded' = FALSE
+  /\ confirmedFull' = FALSE
+  /\ requiresReview' = IF Strict THEN TRUE ELSE requiresReview
+  /\ UNCHANGED <<channel, surface, client, bodyLen, previewState, truncationReason,
+                  originalRunes, outward, editable, senderOptions, entry, sendMode,
+                  edited, appliedText, rev, submittedRev, appliedRev, decision,
+                  records, contract, serverAuth>>
 
 DropPreview ==
   /\ decision = "none"
@@ -382,7 +477,7 @@ DropPreview ==
   /\ requiresReview' = IF Strict /\ outward /\ ~editable THEN TRUE ELSE requiresReview
   /\ UNCHANGED <<channel, surface, client, bodyLen, outward, editable,
                   senderOptions, entry, sendMode, edited, appliedText, rev, submittedRev,
-                  appliedRev, decision, records>>
+                  appliedRev, decision, records, contract, summaryComplete, serverAuth>>
 
 NormalNext ==
   \/ ViewBody
@@ -396,6 +491,7 @@ NormalNext ==
   \/ NoCardSend
   \/ AutonomousApprove
   \/ Deny
+  \/ TruncateCardSummary
   \/ Wait
 
 FaultNext == DropPreview
@@ -433,6 +529,9 @@ TypeOK ==
   /\ appliedRev \in AppliedRevs
   /\ decision \in Decisions
   /\ records \in 0..2
+  /\ contract \in Contracts
+  /\ summaryComplete \in BOOLEAN
+  /\ serverAuth \in BOOLEAN
   /\ (expanded => shown)
   /\ ((previewState = "truncated") <=> (truncationReason /= "none"))
   /\ ((previewState = "truncated") => (originalRunes = bodyLen))
@@ -450,8 +549,8 @@ I3_NoDirectSendUnseen ==
   (decision = "approve" /\ entry = "direct") => (shown \/ confirmedFull)
 
 I4_SinglePreviewSource ==
-  /\ (shown => previewSource = "canonical")
-  /\ ((outward /\ previewState = "absent" /\ ~editable) => requiresReview = TRUE)
+  /\ (shown => (previewSource \in {"canonical", "external_operation"} \/ contract = "external_operation"))
+  /\ ((outward /\ previewState = "absent" /\ ~editable /\ ~CompleteExternalOp) => requiresReview = TRUE)
 
 I5_EditMatchesApplied ==
   /\ (decision = "approve") => (appliedText = IF edited THEN "edited" ELSE "original")
@@ -471,6 +570,19 @@ I7_SingleDecisionRecorded ==
 I8_RevisionMatchesApplied ==
   (decision = "approve") => (submittedRev = rev /\ appliedRev = rev)
 
+I9_OutboundContractRules ==
+  /\ ((channel \in MessageChannels \/ previewState /= "absent" \/ editable) => contract = "message")
+  /\ ((contract = "external_operation") => channel \notin MessageChannels)
+  /\ ((contract /= "external_operation") => summaryComplete = FALSE)
+  /\ ((contract \in {"opaque_agent_proxy", "unknown"}) => (requiresReview = TRUE /\ summaryComplete = FALSE))
+  /\ ((contract = "external_operation" /\ ~CompleteExternalOp) => requiresReview = TRUE)
+  /\ ((CompleteExternalOp /\ shown) => previewSource = "external_operation")
+  /\ ((previewSource = "external_operation") => CompleteExternalOp)
+  /\ ((decision = "approve" /\ contract = "external_operation") =>
+        (CompleteExternalOp /\ serverAuth = TRUE /\ summaryComplete = TRUE
+         /\ sendMode = "card" /\ entry \in {"card", "open"}))
+  /\ ((decision = "approve") => contract \notin {"opaque_agent_proxy", "unknown"})
+
 AllSafe ==
   /\ TypeOK
   /\ I1_FullBodySeenBeforeApprove
@@ -481,6 +593,7 @@ AllSafe ==
   /\ I6_TruncatedBlocksNoCardAndAuto
   /\ I7_SingleDecisionRecorded
   /\ I8_RevisionMatchesApplied
+  /\ I9_OutboundContractRules
 
 (* ---------------------------------------------------------------------------
    Unreachable safety probes (negated bad states, checked by the runner)
@@ -558,5 +671,27 @@ ProbeSenderOptionsPending ==
   ~(channel = "larkx_send_dm" /\ senderOptions = TRUE /\ previewState = "full"
     /\ shown = TRUE /\ previewSource = "canonical" /\ decision = "none"
     /\ records = 0)
+
+ProbeExternalOperationCardApproved ==
+  ~(channel = "connector_operation" /\ surface = "feed_message" /\ client = "web"
+    /\ bodyLen = 800 /\ contract = "external_operation" /\ summaryComplete = TRUE
+    /\ serverAuth = TRUE /\ previewState = "absent" /\ previewSource = "external_operation"
+    /\ shown = TRUE /\ decision = "approve" /\ entry = "card" /\ sendMode = "card"
+    /\ appliedText = "original" /\ submittedRev = "r2" /\ appliedRev = "r2"
+    /\ records = 1 /\ edited = FALSE /\ requiresReview = FALSE /\ outward = TRUE)
+
+ProbeExternalOperationTruncatedFailClosed ==
+  ~(channel = "connector_operation" /\ surface = "feed_message" /\ client = "web"
+    /\ bodyLen = 800 /\ contract = "external_operation" /\ summaryComplete = FALSE
+    /\ serverAuth = TRUE /\ previewState = "absent" /\ previewSource = "summary"
+    /\ shown = FALSE /\ decision = "none" /\ records = 0 /\ requiresReview = TRUE
+    /\ submittedRev = "missing")
+
+ProbeOpaqueProxyFailClosed ==
+  ~(channel = "connector_operation" /\ surface = "agents_list" /\ client = "web"
+    /\ bodyLen = 300 /\ contract = "opaque_agent_proxy" /\ summaryComplete = FALSE
+    /\ serverAuth = TRUE /\ previewState = "absent" /\ previewSource = "summary"
+    /\ shown = FALSE /\ decision = "none" /\ records = 0 /\ requiresReview = TRUE
+    /\ submittedRev = "r1")
 
 ====

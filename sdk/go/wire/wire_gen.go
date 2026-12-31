@@ -7298,6 +7298,14 @@ type ConnectorAction struct {
 	Format string `json:"format,omitempty"`
 	// Optional canonical outbound message preview for the approval card.
 	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
+	// Optional additive declaration of what the write authorizes: message, external_operation or opaque_agent_proxy. The
+	// server authenticates the declaration and resolves the final outbound_contract; absent or unknown values fail
+	// closed.
+	OutboundContract string `json:"outbound_contract,omitempty"`
+	// Optional additive declaration that summary fully describes an external_operation without hiding or truncating
+	// approval-critical fields. Honored only for external_operation and cleared when the server card cap truncates the
+	// summary.
+	SummaryComplete bool `json:"summary_complete,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
@@ -7310,6 +7318,14 @@ type ConnectorDescribeResult struct {
 	// Optional short-lived single-use credential returned only when approval_protocol was negotiated and the extension's
 	// own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
 	AutoConfirm *ConnectorAutoConfirm `json:"auto_confirm,omitempty"`
+	// Optional additive declaration of what the write authorizes: message, external_operation or opaque_agent_proxy. The
+	// server authenticates the declaration and resolves the final outbound_contract; absent or unknown values fail
+	// closed.
+	OutboundContract string `json:"outbound_contract,omitempty"`
+	// Optional additive declaration that summary fully describes an external_operation without hiding or truncating
+	// approval-critical fields. Honored only for external_operation and cleared when the server card cap truncates the
+	// summary.
+	SummaryComplete bool `json:"summary_complete,omitempty"`
 }
 
 // ApprovalMessagePreview: canonical preview of the message an outward write sends; all fields are optional and an

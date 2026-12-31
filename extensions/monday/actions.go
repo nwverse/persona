@@ -60,8 +60,21 @@ func describeAction(name string, raw json.RawMessage) (map[string]any, error) {
 	return describeActionWithToken(name, raw, "")
 }
 
+const (
+	// outboundContractExternalOperation marks these monday writes as complete non-message operations
+	// whose full summary is the approval card's operation description.
+	outboundContractExternalOperation = "external_operation"
+)
+
+// redactionChanged reports whether inline redaction or cleaning changed the field text, meaning the
+// summary no longer shows the exact approval-critical value (for example a token or a control sequence).
+func redactionChanged(raw, token string) bool {
+	return redactedInline(raw, token) != strings.TrimSpace(raw)
+}
+
 func describeActionWithToken(name string, raw json.RawMessage, token string) (map[string]any, error) {
 	var summary string
+	summaryComplete := false
 	switch name {
 	case "monday_create_item":
 		var in createArgs
@@ -71,6 +84,7 @@ func describeActionWithToken(name string, raw json.RawMessage, token string) (ma
 		if err := in.validate(); err != nil {
 			return nil, err
 		}
+		summaryComplete = !redactionChanged(in.Name, token)
 		summary = fmt.Sprintf("Create monday item in board %d\nTitle: %s", in.BoardID, redactedInline(in.Name, token))
 	case "monday_update_status":
 		var in statusArgs
@@ -80,11 +94,23 @@ func describeActionWithToken(name string, raw json.RawMessage, token string) (ma
 		if err := in.validate(); err != nil {
 			return nil, err
 		}
+		summaryComplete = !redactionChanged(in.ColumnID, token) && !redactionChanged(in.Label, token)
 		summary = fmt.Sprintf("Update monday item %d on board %d\nColumn %s → %s", in.ItemID, in.BoardID, redactedInline(in.ColumnID, token), redactedInline(in.Label, token))
 	default:
 		return nil, fmt.Errorf("unknown action %q", name)
 	}
-	return map[string]any{"action": map[string]any{"name": name, "visible": "owner"}, "summary": summary}, nil
+	action := map[string]any{
+		"name":              name,
+		"visible":           "owner",
+		"outbound_contract": outboundContractExternalOperation,
+		"summary_complete":  summaryComplete,
+	}
+	return map[string]any{
+		"action":            action,
+		"summary":           summary,
+		"outbound_contract": outboundContractExternalOperation,
+		"summary_complete":  summaryComplete,
+	}, nil
 }
 
 func (a *app) doAction(ctx context.Context, requestID, name string, raw json.RawMessage) (map[string]any, error) {

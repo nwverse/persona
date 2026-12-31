@@ -88,6 +88,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	// manager's exact-call continuation fingerprint.
 	ix.ExecutionCwd = cwd
 	ix.OutwardWrite = false
+	ix.OutboundContract, ix.SummaryComplete = "", false
 	ix.MessagePreview = nil // only the node's own parse of this command may fill it
 	snapshot := n.policySnapshot(ctx)
 	cfg := snapshot.Config()

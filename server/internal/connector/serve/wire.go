@@ -224,6 +224,10 @@ type (
 		Summary     string                        `json:"summary"`
 		Preview     *proto.ApprovalMessagePreview `json:"preview,omitempty"`
 		AutoConfirm *connector.AutoConfirmGrant   `json:"auto_confirm,omitempty"`
+		// OutboundContract and SummaryComplete are the optional additive contract declaration; older
+		// programs omit them and the hub fails closed.
+		OutboundContract string `json:"outbound_contract,omitempty"`
+		SummaryComplete  bool   `json:"summary_complete,omitempty"`
 	}
 	ThreadParams struct {
 		Thread string `json:"thread"`

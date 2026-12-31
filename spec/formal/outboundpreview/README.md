@@ -2,25 +2,30 @@
 
 This directory holds the Wave U1 PR 1 L1 bounded TLA+ specification for the U1 outbound preview
 full-content visibility contract (`docs/review/ux-invariants.md`, `docs/operations/dual-track-verification.md`,
-tracking issue #40625). It models the eight outward channels, fourteen entry surfaces, five clients
-plus the legacy client, the canonical preview states `absent`, `full` and `truncated`, explicit
-truncation metadata, full-body visibility by in-card view or one explicit expand, explicit
-full-body confirmation for direct-send surfaces, entry paths `card`, `quick`, `direct` and `open`,
-approval send modes `card`, `no_card` and `autonomous`, edited text and revision binding, single
-decision recording and the review floor. The matching cross-client contract data lives in
-`spec/fixtures/outbound-preview/u1/`.
+tracking issue #40625). It models the eight outward message channels plus the modeled
+`connector_operation` channel, fourteen entry surfaces, five clients plus the legacy client, the
+canonical preview states `absent`, `full` and `truncated`, explicit truncation metadata, full-body
+visibility by in-card view or one explicit expand, explicit full-body confirmation for direct-send
+surfaces, entry paths `card`, `quick`, `direct` and `open`, approval send modes `card`, `no_card`
+and `autonomous`, edited text and revision binding, single decision recording and the review floor.
+It also models the additive server-trusted `outbound_contract` (`message`, `external_operation`,
+`opaque_agent_proxy`, `unknown`), `summary_complete` and `serverAuth` declaration, the precedence
+from message surfaces and editable previews to `message`, the fail-closed `opaque_agent_proxy` and
+unknown cases, and `TruncateCardSummary` clearing `summary_complete` when the card summary is
+truncated. The matching cross-client contract data lives in `spec/fixtures/outbound-preview/u1/`.
 
-**Scope note.** Wave U1 PR 1 delivers the specification, model, configs, tools and fixture-model
-reference traces only. No production Server, Web, Apple, Android or HarmonyOS code is changed; the
-unified server preview and client adoption follow in later U1 waves. The committed `traces/*.jsonl`
-corpus is deterministic fixture-model reference data, not production execution traces; the real Go
-server trace export lands in PR 3 alongside the unified server preview.
+**Scope note.** This module is the bounded L1 formal model for the U1 outbound preview contract.
+The production Go server, extensions, fixtures and formal model now carry the additive
+`outbound_contract` and `summary_complete` fields together, declared with source anchors below;
+client rendering beyond the contract declarations remains in later U1 waves. The committed
+`traces/*.jsonl` corpus is deterministic fixture-model reference data, not production execution
+traces.
 
 ## Files
 
-- `OutboundPreviewU1.tla` - the bounded state machine with 15 initial profiles, contract guard
-  predicates, transitions, eight safety invariants (`I1` through `I8`), `TypeOK`, `AllSafe`, four
-  unreachable safety probe predicates and eight reachability probe predicates.
+- `OutboundPreviewU1.tla` - the bounded state machine with 20 initial profiles, contract guard
+  predicates, transitions, nine safety invariants (`I1` through `I9`), `TypeOK`, `AllSafe`, four
+  unreachable safety probe predicates and eleven reachability probe predicates.
 - `module.json` - shared harness descriptor: configs, invariants, required actions, reachable
   probes, ablation, invariant config template and the single-line mutant matrix.
 - `cfg/normal.cfg` - normal online graph (`NormalNext`, without `DropPreview`), `AllSafe`, deadlock
@@ -29,12 +34,13 @@ server trace export lands in PR 3 alongside the unified server preview.
 - `cfg/deadlock.cfg` - full `Next` graph with only TLC's deadlock detector.
 - `cfg/graph.cfg` - full `Next` graph dump for probes and trace refinement.
 - `cfg/ablate.cfg` - ablation `Strict = FALSE`; TLC must violate `AllSafe` with exit code 12.
-- `cfg/probe_*.cfg` - eight reachable BFS-minimal witness probes and four unreachable safety probes.
+- `cfg/probe_*.cfg` - eleven reachable BFS-minimal witness probes and four unreachable safety
+  probes.
 - `tools/anchor_check.py`, `tools/anchors.tsv` - module-specific drift gate against server and
   client declarations.
 - `tools/emit_traces.py` - module-specific deterministic fixture-model trace emitter
   (`--write`/`--check`).
-- `traces/` - eight deterministic fixture-model reference traces, refined by the shared harness
+- `traces/` - eleven deterministic fixture-model reference traces, refined by the shared harness
   `spec/formal/harness/trace_validator.py` with its unconditional tamper self-test.
 - Shared harness (`spec/formal/harness/anti_vacuity.py` and `trace_validator.py`) - Gates 1-4
   (base TLC, DOT graph/BFS probes, ablation, single-line mutants) and JSONL trace refinement; no
@@ -48,7 +54,7 @@ uses finite domains only; there is no unbounded counter.
 
 | Variable | Domain / meaning |
 | --- | --- |
-| `channel` | The eight outward channels: `message_send`, `larkx_send`, `larkx_send_dm`, `larkx_edit`, `mail_send`, `collab_send`, `mcp_outward`, `larkcli`. |
+| `channel` | The eight outward message channels (`message_send`, `larkx_send`, `larkx_send_dm`, `larkx_edit`, `mail_send`, `collab_send`, `mcp_outward`, `larkcli`) plus `connector_operation` for external operations. |
 | `surface` | The fourteen entry surfaces: `notification`, `lockscreen`, `watch`, `siri`, `tray`, `inbox_draft`, `inbox_suggestion`, `feed_message`, `agents_list`, `glass_needs_you`, `overview`, `spacepro`, `xiaoyi_inline`, `feishu_card`. |
 | `client` | `server`, `web`, `apple`, `android`, `harmony`, `legacy`. |
 | `bodyLen` | Full outgoing body rune count in `{0, 120, 180, 200, 300, 400, 500, 800, 1200, 2500, 8000, 8001}`. A body is folded when `bodyLen > FoldThreshold` with `FoldThreshold = 200`. |
@@ -59,20 +65,24 @@ uses finite domains only; there is no unbounded counter.
 | `editable` / `senderOptions` | Presence of `editable_text` and non-empty `sender_options`. |
 | `shown` / `expanded` / `confirmedFull` | Full body seen; one explicit expand; explicit full-body confirmation dialog. |
 | `entry` | `card`, `quick`, `direct` or `open`. |
-| `previewSource` | `canonical` when `previewState` is `full` or `truncated`, or `editable` is true; `summary` when `previewState` is `absent` and `editable` is false. Initial profiles and `DropPreview` set it; `ViewBody` and `Expand` leave it unchanged. |
+| `previewSource` | `canonical` when `previewState` is `full` or `truncated`, or `editable` is true; `summary` when `previewState` is `absent` and `editable` is false; `external_operation` for a complete server-authenticated external operation whose card body comes from the operation summary. Initial profiles, `DropPreview` and `TruncateCardSummary` set it; `ViewBody` and `Expand` leave it unchanged. |
+| `contract` / `summaryComplete` / `serverAuth` | Additive outbound contract `message`, `external_operation`, `opaque_agent_proxy` or `unknown`; whether the operation summary is complete and not hidden by redaction or truncation; whether the declaration came from the server-trusted path. |
 | `sendMode` | `card`, `no_card` or `autonomous`. |
 | `edited` / `appliedText` | Edit applied before approval and the applied body source `none`, `original` or `edited`. |
 | `rev` / `submittedRev` / `appliedRev` | Current revision (`r1` or `r2`), submitted revision (`missing`, `unknown`, `r1`, `r2`) and applied revision. |
 | `decision` / `records` | `none`, `approve` or `deny`; decision record count in `0..2` (the contract keeps it at most 1). |
 
-The full graph has 1057 distinct states, 4628 edges and 15 initial states; every state keeps `Wait`
+The full graph has 1131 distinct states, 4912 edges and 20 initial states; every state keeps `Wait`
 enabled so the deadlock config finds no terminal state. Under `Strict`, `CanView` requires
-`previewState /= "absent"` or `editable`, so a missing preview with no editable text can never set
-`shown = TRUE`; `requires_review` is a fail-closed review floor, not a substitute for a body.
-`ViewBody` and `Expand` never rewrite `previewSource`, which makes `I4_SinglePreviewSource`'s
-`shown => previewSource = "canonical"` genuinely falsifiable by a preview-source drift. `U1-V7` is
-bounded through the `legacy` client profile: it models a legacy client ignoring additive fields while
-`requires_review` still blocks quick and unviewed approval paths.
+`previewState /= "absent"`, `editable`, or `CompleteExternalOp` (only a server-authenticated,
+complete `external_operation` with `summaryComplete = TRUE` and no message preview), so a missing
+preview with no editable text and no complete external operation can never set `shown = TRUE`;
+`requires_review` is a fail-closed review floor, not a substitute for a body. `ViewBody` and
+`Expand` never rewrite `previewSource`, which makes `I4_SinglePreviewSource`'s shown-source rule
+genuinely falsifiable by a preview-source drift; `I9_OutboundContractRules` carries the contract
+precedence and fail-closed rules, including the shown complete external operation source. `U1-V7`
+is bounded through the `legacy` client profile: it models a legacy client ignoring additive fields
+while `requires_review` still blocks quick and unviewed approval paths.
 
 ## U1 clause to TLA+ invariant mapping
 
@@ -80,7 +90,7 @@ bounded through the `legacy` client profile: it models a legacy client ignoring 
 | --- | --- |
 | `U1-V1` Full-Content Visibility | `I1_FullBodySeenBeforeApprove` |
 | `U1-V2` No Unseen Direct Send | `I2_NoQuickAllowWhenOutwardOrTruncated`, `I3_NoDirectSendUnseen` |
-| `U1-V3` Single Preview Source of Truth | `I4_SinglePreviewSource` |
+| `U1-V3` Single Preview Source of Truth | `I4_SinglePreviewSource`, `I9_OutboundContractRules` |
 | `U1-V4` Edit and Revision Consistency | `I5_EditMatchesApplied`, `I8_RevisionMatchesApplied` |
 | `U1-V5` Explicit Truncation Gate | `I6_TruncatedBlocksNoCardAndAuto` |
 | `U1-V6` Target / Sender / Attachments Visibility | `I2_NoQuickAllowWhenOutwardOrTruncated` sender-options gate and the fixture model visibility fields |
@@ -97,33 +107,35 @@ bounded through the `legacy` client profile: it models a legacy client ignoring 
 | `I1_FullBodySeenBeforeApprove` | An outward in-card or open approval requires `shown = TRUE`. |
 | `I2_NoQuickAllowWhenOutwardOrTruncated` | A quick approval requires `~outward`, no `sender_options`, `previewState = "full"`, no `requires_review` and either a shown body or a short unfolded body. |
 | `I3_NoDirectSendUnseen` | A direct approval requires the full body shown or explicitly confirmed. |
-| `I4_SinglePreviewSource` | A shown body has canonical source; an outward card missing `message_preview` without `editable_text` requires `requires_review = TRUE`. Since `ViewBody`/`Expand` keep `previewSource` unchanged, a mutant or ablation that renders a summary-only body as shown violates this invariant. |
+| `I4_SinglePreviewSource` | A shown body has canonical or external-operation source, or belongs to an `external_operation` contract (whose shown-source parity and completeness are checked by `I9`); an outward card missing `message_preview` without `editable_text` requires `requires_review = TRUE` unless it is a complete external operation. Since `ViewBody`/`Expand` keep `previewSource` unchanged, a mutant or ablation that renders a summary-only message body as shown violates this invariant. |
 | `I5_EditMatchesApplied` | Approval applies `edited` when edited and `original` otherwise; no approval leaves applied text `none`. |
 | `I6_TruncatedBlocksNoCardAndAuto` | A truncated preview carries complete reason/original metadata and allows only in-card/open approval with `sendMode = "card"`, blocking quick, direct, no-card and autonomous approval. |
 | `I7_SingleDecisionRecorded` | At most one decision is recorded and decision state and record count agree. |
 | `I8_RevisionMatchesApplied` | Approval requires `submittedRev = rev` and `appliedRev = rev`. |
+| `I9_OutboundContractRules` | `message` is mandatory on message channels, previews and editable cards; `external_operation` stays off message channels; `summaryComplete` only applies to `external_operation`; `opaque_agent_proxy` and `unknown` keep `requiresReview = TRUE` and `summaryComplete = FALSE`; incomplete external operations keep `requiresReview = TRUE`; a shown complete external operation must use `previewSource = "external_operation"`; external-operation approval requires `CompleteExternalOp`, `serverAuth`, `summaryComplete`, card mode and card/open entry; approval never passes `opaque_agent_proxy` or `unknown`. |
 
 ## Action-to-clause mapping
 
 | TLA action | Behavior |
 | --- | --- |
-| `ViewBody`, `Expand` | Show the canonical full body in-card or with one explicit expand; under `Strict` refused unless `previewState /= "absent"` or `editable`, and they keep `previewSource` unchanged. |
+| `ViewBody`, `Expand` | Show the canonical full body in-card or with one explicit expand; under `Strict` refused unless `previewState /= "absent"`, `editable`, or `CompleteExternalOp`, and they keep `previewSource` unchanged. |
 | `ConfirmFull` | Explicit full-body confirmation for direct-send surfaces on a full preview. |
 | `EditText` | Owner edits `editable_text` before deciding. |
 | `SubmitRevision(t)` | Submit one of `missing`, `unknown`, `r1` or `r2`; only a matching revision passes `RevisionOK`. |
-| `ApproveCard` | In-card/open approval after full body visibility, revision match and a single decision record. |
+| `ApproveCard` | In-card/open approval after full body visibility, revision match, a single decision record and `ApproveContractOK` (no `opaque_agent_proxy` or `unknown`; an `external_operation` must be `CompleteExternalOp`). |
 | `QuickAllow` | One-tap approval guarded by `QuickPolicyOK` and revision match. |
 | `DirectSend` | Direct send guarded by `DirectSeenOK`, `DirectPolicyOK` and revision match. |
 | `NoCardSend`, `AutonomousApprove` | Cardless and autonomous approval guarded by `AutoSendOK` and revision match; both are blocked on truncated previews. |
 | `Deny` | Deny once without applying a body. |
+| `TruncateCardSummary` | Server card-summary cap on a complete external operation: clears `summaryComplete`, sets `previewSource = "summary"`, clears shown/expanded/confirmed state and enforces `requires_review = TRUE` under `Strict`. |
 | `DropPreview` | Faulty preview degradation to `absent`; sets `previewSource` to `canonical` when `editable` else `summary`, and enforces `requires_review = TRUE` under `Strict` for an outward card without `editable_text`. |
 | `Wait` | Stuttering exit action keeping every state deadlock-free. |
 
 ## Ablation
 
 Gate 3 runs `cfg/ablate.cfg`, which sets `Strict = FALSE` and disables the full-body, quick-allow,
-direct-seen, truncation, revision and review-floor guards. The initial states stay safe; TLC
-violates `AllSafe` (exit 12) through an unguarded approval or preview degradation.
+direct-seen, truncation, revision, review-floor and outbound-contract guards. The initial states
+stay safe; TLC violates `AllSafe` (exit 12) through an unguarded approval or preview degradation.
 
 ## Reachability probes
 
@@ -140,6 +152,9 @@ requires exact BFS-minimal witnesses. Observed BFS lengths and witnesses from th
 | `DropPreviewReviewFloor` | Preview drop enforces the review floor | 1 | `DropPreview` |
 | `StaleRevisionPending` | Stale submission stays pending | 1 | `SubmitRevision` |
 | `SenderOptionsPending` | Sender options shown with full body | 1 | `ViewBody` |
+| `ExternalOperationCardApproved` | Complete external operation viewed and approved on the full card | 3 | `ViewBody, SubmitRevision, ApproveCard` |
+| `ExternalOperationTruncatedFailClosed` | Card-summary truncation clears complete summary and review | 1 | `TruncateCardSummary` |
+| `OpaqueProxyFailClosed` | Opaque agent proxy stays fail-closed on review | 1 | `SubmitRevision` |
 
 The four unreachable safety probes are checked by the runner in a lightweight shell loop: each
 `cfg/probe_Safety*.cfg` runs TLC with its own `-metadir` under the temporary build directory and
@@ -168,6 +183,8 @@ invariant with zero unintended kills, as checked by the shared harness Gate 4:
 | `M6_truncated_no_card_and_auto` | `AutoSendOK` drops the full preview check | `I6_TruncatedBlocksNoCardAndAuto` |
 | `M7_record_decision_twice` | `ApproveRecordOK` becomes `records < 2` | `I7_SingleDecisionRecorded` |
 | `M8_revision_mismatch_applied` | `RevisionOK` always true | `I8_RevisionMatchesApplied` |
+| `M9_unauthenticated_external_operation` | `CompleteExternalOp` drops `serverAuth` | `I9_OutboundContractRules` |
+| `M10_truncate_summary_keeps_complete` | `TruncateCardSummary` keeps `summaryComplete` | `I9_OutboundContractRules` |
 
 ## Fixture-model reference traces
 
@@ -178,9 +195,10 @@ shared `spec/formal/harness/trace_validator.py` can refine checkpoints over the 
 and prove tamper rejection. The Go server trace export lands in PR 3 alongside the unified server
 preview.
 
-The eight traces cover: short Web full preview approval; long folded expand approval; edited
+The eleven traces cover: short Web full preview approval; long folded expand approval; edited
 revision apply; truncated quick blocked; truncated no-card and autonomous blocked; stale revision
-pending; preview drop review floor; and sender options pending. The shared harness
+pending; preview drop review floor; sender options pending; complete external operation approval;
+external operation card-summary truncation fail-closed; and opaque agent proxy fail-closed. The shared harness
 `trace_validator.py --tamper-selftest` rejects illegal initial actions, skipped transitions, forged
 states, unknown actions, sequence gaps, interleaved scenarios, empty files and tampered append
 segments while accepting genuine repeated and multi-scenario appends.
@@ -194,7 +212,11 @@ the autonomy sender gates in `sender_guard.go` and `gate.go`; the collab executo
 outward MCP write editable path; the outbound voice gate and message_send card builder; the larkx
 summary truncations in `extensions/larkx/src/larkx_persona/connector.py`; the Web preview block and
 quick-answer review gate; the Apple interaction and push review gates; and the Android and HarmonyOS
-interaction, sender and five-line fold declarations.
+interaction, sender and five-line fold declarations. The contract anchors also resolve
+`outbound_contract` and `summary_complete` on `proto.Interaction`, the contract constants and
+`NormalizeOutboundContract`, the autonomy rejection in `internal_approval.go`, the connector action
+contract fields, gate card truncation, and the `monday` and `persona-phone` declarations (44 anchor
+patterns in total).
 
 ## Running it
 
@@ -217,9 +239,10 @@ harness cache); the runner hardcodes no private temporary jar path.
 
 ## Explicit non-goals
 
-- No production code, Server or client, is changed by this module in Wave U1 PR 1.
 - Unbounded proofs, real client rendering, real network transport caps and real-clock behavior are
   outside this bounded model.
+- Client rendering and adoption beyond the additive contract declarations are outside this bounded
+  model; production Go behavior is verified by the server, extension and fixture tests.
 - Lean 4 remains deferred; this lane is L1 bounded TLA+ only.
 - The committed traces are fixture-model reference traces; production Go server traces follow in
   PR 3 with the unified server preview.

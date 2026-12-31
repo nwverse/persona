@@ -7,9 +7,12 @@ import (
 )
 
 func TestSanitizeAskInteractionClearsReviewFlag(t *testing.T) {
-	got := SanitizeAskInteraction(proto.Interaction{Kind: proto.IxPermission, RequiresReview: true}, false, "", "")
-	if got.RequiresReview {
-		t.Fatalf("node-supplied review flag survived: %+v", got)
+	got := SanitizeAskInteraction(proto.Interaction{
+		Kind: proto.IxPermission, RequiresReview: true,
+		OutboundContract: proto.OutboundContractExternalOperation, SummaryComplete: true,
+	}, false, "", "")
+	if got.RequiresReview || got.OutboundContract != "" || got.SummaryComplete {
+		t.Fatalf("node-supplied review/contract fields survived: %+v", got)
 	}
 }
 
