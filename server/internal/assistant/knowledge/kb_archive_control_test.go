@@ -25,6 +25,61 @@ const (
 	resumeBody      = `{"action":"resume","reason":"pressure cleared"}`
 )
 
+type archiveFakeTimer struct {
+	clock   *archiveFakeClock
+	at      time.Time
+	fn      func()
+	stopped bool
+}
+
+func (t *archiveFakeTimer) Stop() bool {
+	t.clock.mu.Lock()
+	defer t.clock.mu.Unlock()
+	if t.stopped {
+		return false
+	}
+	t.stopped = true
+	return true
+}
+
+type archiveFakeClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*archiveFakeTimer
+}
+
+func (c *archiveFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *archiveFakeClock) AfterFunc(d time.Duration, fn func()) archiveTimer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	timer := &archiveFakeTimer{clock: c, at: c.now.Add(d), fn: fn}
+	c.timers = append(c.timers, timer)
+	return timer
+}
+
+// Advance fires the timers due at the new time without a status request, so
+// expiry is tested as an automatic transition rather than a lazy read cleanup.
+func (c *archiveFakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	var due []*archiveFakeTimer
+	for _, timer := range c.timers {
+		if !timer.stopped && !timer.at.After(c.now) {
+			timer.stopped = true
+			due = append(due, timer)
+		}
+	}
+	c.mu.Unlock()
+	for _, timer := range due {
+		timer.fn()
+	}
+}
+
 func maintenanceCall(c *Component, body string) *httptest.ResponseRecorder {
 	method := http.MethodPost
 	if body == "" {
@@ -45,55 +100,68 @@ func maintenanceResult(t *testing.T, c *Component, body string) archiveStatus {
 
 func TestArchiveControlExpiresAndRenews(t *testing.T) {
 	t.Setenv(kbArchiveMaintenanceEnv, "")
-	synctest.Test(t, func(t *testing.T) {
-		f := newFakeHub()
-		var logs strings.Builder
-		f.logf = func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) }
-		c := newKBService(t, f)
-		if got := maintenanceResult(t, c, ""); got != (archiveStatus{Environment: "normal"}) {
-			t.Fatalf("initial status: %+v", got)
-		}
-		end := time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)
-		got := maintenanceResult(t, c, pauseBody)
-		if !got.Paused || got.Remaining != 60 || got.Expires != end || got.Reason != "disk pressure" || got.Action != "pause" {
-			t.Fatalf("pause: %+v", got)
-		}
-		<-time.After(59500 * time.Millisecond)
-		if got := maintenanceResult(t, c, ""); !got.Paused || got.Remaining != 1 {
-			t.Fatalf("partial second: %+v", got)
-		}
-		maintenanceResult(t, c, `{"action":"pause","ttl_seconds":2,"reason":"renewed"}`)
-		<-time.After(time.Second)
-		synctest.Wait()
-		if got := maintenanceResult(t, c, ""); !got.Paused || got.Reason != "renewed" || got.Remaining != 1 || len(c.archiveControl.resume) != 0 {
-			t.Fatalf("old deadline affected replacement: %+v", got)
-		}
-		<-time.After(time.Second)
-		synctest.Wait()
-		if c.archiveControl.paused() || len(c.archiveControl.resume) != 1 {
-			t.Fatal("expiry did not wake the loop without a status request")
-		}
-		if got := maintenanceResult(t, c, ""); got != (archiveStatus{Environment: "normal", Action: "expire", Reason: "renewed"}) {
-			t.Fatalf("expired status: %+v", got)
-		}
-		maintenanceResult(t, c, pauseBody)
-		if got := maintenanceResult(t, c, resumeBody); got.Paused || got.Remaining != 0 || got.Expires != "" || got.Reason != "pressure cleared" {
-			t.Fatalf("early resume: %+v", got)
-		}
-		<-time.After(time.Minute)
-		synctest.Wait()
-		if got := maintenanceResult(t, c, ""); got.Action != "resume" || got.Paused {
-			t.Fatalf("stale timer after resume: %+v", got)
-		}
-		if text := logs.String(); strings.Count(text, "event=archive_maintenance action=expire") != 1 ||
-			!strings.Contains(text, `action=pause actor=hub ttl_seconds=60 reason="disk pressure"`) ||
-			!strings.Contains(text, `action=resume actor=hub ttl_seconds=0 reason="pressure cleared"`) {
-			t.Fatalf("unexpected audit events: %s", text)
-		}
-		if c.Current() != nil {
-			t.Fatal("control requests opened the archive")
-		}
-	})
+	f := newFakeHub()
+	var logs strings.Builder
+	f.logf = func(format string, args ...any) { fmt.Fprintf(&logs, format+"\n", args...) }
+	c := newKBService(t, f)
+	clock := &archiveFakeClock{now: time.Date(2026, time.December, 31, 12, 0, 0, 0, time.UTC)}
+	c.archiveControl.now = clock.Now
+	c.archiveControl.afterFunc = clock.AfterFunc
+	t.Cleanup(c.archiveControl.stop)
+	if got := maintenanceResult(t, c, ""); got.Paused || got.Source != "none" || got.Environment != "normal" || got.Action != "" {
+		t.Fatalf("initial status: %+v", got)
+	}
+	start := clock.Now()
+	end := start.Add(time.Minute).Format(time.RFC3339Nano)
+	got := maintenanceResult(t, c, pauseBody)
+	if !got.Paused || !got.RuntimePaused || got.Source != "runtime" || got.Remaining != 60 ||
+		got.Expires != end || got.PausedAt != start.Format(time.RFC3339Nano) || got.Reason != "disk pressure" ||
+		got.Action != "pause" || got.Actor != "hub" || got.LastActionAt != start.Format(time.RFC3339Nano) {
+		t.Fatalf("pause: %+v", got)
+	}
+	clock.Advance(59500 * time.Millisecond)
+	if got := maintenanceResult(t, c, ""); !got.Paused || got.Remaining != 1 {
+		t.Fatalf("partial second: %+v", got)
+	}
+	renewedAt := clock.Now()
+	maintenanceResult(t, c, `{"action":"pause","ttl_seconds":2,"reason":"renewed"}`)
+	clock.Advance(time.Second)
+	if got := maintenanceResult(t, c, ""); !got.Paused || got.Reason != "renewed" || got.Remaining != 1 ||
+		got.PausedAt != renewedAt.Format(time.RFC3339Nano) || len(c.archiveControl.resume) != 0 {
+		t.Fatalf("old deadline affected replacement: %+v", got)
+	}
+	clock.Advance(time.Second)
+	if c.archiveControl.paused() || len(c.archiveControl.resume) != 1 {
+		t.Fatal("expiry did not wake the loop without a status request")
+	}
+	expiredAt := clock.Now().Format(time.RFC3339Nano)
+	if got := maintenanceResult(t, c, ""); got.Paused || got.Source != "none" || got.Action != "expire" ||
+		got.Reason != "renewed" || got.PausedAt != "" || got.Expires != "" || got.Remaining != 0 ||
+		got.LastActionAt != expiredAt {
+		t.Fatalf("expired status: %+v", got)
+	}
+	<-c.archiveControl.resume
+	maintenanceResult(t, c, pauseBody)
+	if got := maintenanceResult(t, c, resumeBody); got.Paused || got.RuntimePaused || got.Source != "none" ||
+		got.Remaining != 0 || got.PausedAt != "" || got.Expires != "" || got.Reason != "pressure cleared" ||
+		got.Action != "resume" {
+		t.Fatalf("early resume: %+v", got)
+	}
+	if got := maintenanceResult(t, c, resumeBody); got.Paused || got.Action != "resume" {
+		t.Fatalf("idempotent resume: %+v", got)
+	}
+	clock.Advance(time.Minute)
+	if got := maintenanceResult(t, c, ""); got.Action != "resume" || got.Paused {
+		t.Fatalf("stale timer after resume: %+v", got)
+	}
+	if text := logs.String(); strings.Count(text, "event=archive_maintenance action=expire") != 1 ||
+		!strings.Contains(text, `action=pause actor=hub ttl_seconds=60 reason="disk pressure"`) ||
+		!strings.Contains(text, `action=resume actor=hub ttl_seconds=0 reason="pressure cleared"`) {
+		t.Fatalf("unexpected audit events: %s", text)
+	}
+	if c.Current() != nil {
+		t.Fatal("control requests opened the archive")
+	}
 }
 
 func TestArchiveControlRejectsUnauthorizedOrInvalidChanges(t *testing.T) {
@@ -119,13 +187,16 @@ func TestArchiveControlRejectsUnauthorizedOrInvalidChanges(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("mixed relay credentials: HTTP %d", w.Code)
 	}
+	if w := selectionCall(c, http.MethodPut, maintenancePath, pauseBody, "full"); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("unsupported method: HTTP %d, want 405", w.Code)
+	}
 	for _, body := range []string{
-		`{}`, `null`, `[]`, `{"action":"pause","reason":"missing"}`, `{"action":"pause","ttl_seconds":30}`,
+		`{}`, `null`, `[]`, `{"action":"pause","reason":"missing"}`,
 		`{"action":"pause","ttl_seconds":0,"reason":"zero"}`, `{"action":"pause","ttl_seconds":-1,"reason":"negative"}`,
 		`{"action":"pause","ttl_seconds":3601,"reason":"too long"}`, `{"action":"pause","ttl_seconds":1.5,"reason":"fraction"}`,
 		`{"action":"pause","ttl_seconds":999999999999999999999,"reason":"overflow"}`,
 		`{"action":"pause","ttl_seconds":1,"ttl_seconds":2,"reason":"duplicate"}`,
-		`{"action":"pause","ttl_seconds":1,"reason":"invalid\nlabel"}`, `{"action":"resume","reason":" "}`,
+		`{"action":"pause","ttl_seconds":1,"reason":"invalid\nlabel"}`,
 		`{"action":"resume","ttl_seconds":null,"reason":"unexpected"}`, `{"action":"reset","reason":"unknown"}`,
 		`{"action":"resume","reason":"done","extra":true}`, pauseBody + "{}", strings.Repeat(" ", 1025) + pauseBody,
 	} {
@@ -135,6 +206,12 @@ func TestArchiveControlRejectsUnauthorizedOrInvalidChanges(t *testing.T) {
 	}
 	if got := maintenanceResult(t, c, ""); got.Action != "" {
 		t.Fatalf("rejected request changed status: %+v", got)
+	}
+	if got := maintenanceResult(t, c, `{"action":"pause","ttl_seconds":30}`); !got.Paused || got.Reason != "" {
+		t.Fatalf("omitted optional reason was rejected: %+v", got)
+	}
+	if got := maintenanceResult(t, c, `{"action":"resume"}`); got.Paused || got.Reason != "" {
+		t.Fatalf("resume without a reason failed: %+v", got)
 	}
 	if got := maintenanceResult(t, c, `{"action":"pause","ttl_seconds":3600,"reason":"planned work"}`); !got.Paused || got.Remaining <= 0 {
 		t.Fatalf("maximum TTL rejected: %+v", got)
@@ -181,12 +258,17 @@ func TestArchiveControlEnvironmentAndScanIsolation(t *testing.T) {
 		t.Fatal("resume bypassed the original throttle")
 	}
 	t.Setenv(kbArchiveMaintenanceEnv, " OFF ")
-	maintenanceResult(t, c, pauseBody)
-	if got := maintenanceResult(t, c, resumeBody); !got.Paused || got.Remaining != 0 || got.Environment != "pause" {
+	if got := maintenanceResult(t, c, pauseBody); !got.Paused || got.Source != "both" ||
+		!got.RuntimePaused || !got.EnvironmentPaused || got.Environment != "pause" {
+		t.Fatalf("runtime and environment pause: %+v", got)
+	}
+	if got := maintenanceResult(t, c, resumeBody); !got.Paused || got.Source != "env" ||
+		got.RuntimePaused || !got.EnvironmentPaused || got.Remaining != 0 || got.Expires != "" ||
+		got.EnvironmentWarning != "environment_pause_active" {
 		t.Fatalf("resume overrode environment pause: %+v", got)
 	}
 	t.Setenv(kbArchiveMaintenanceEnv, "invalid")
-	if got := maintenanceResult(t, c, ""); got.Paused || got.Environment != "normal" {
+	if got := maintenanceResult(t, c, ""); got.Paused || got.Source != "none" || got.Environment != "normal" {
 		t.Fatalf("invalid environment: %+v", got)
 	}
 }
@@ -205,7 +287,10 @@ func TestArchiveControlConcurrentRequests(t *testing.T) {
 				var got archiveStatus
 				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil ||
 					got.Paused != (got.Remaining > 0) || got.Paused != (got.Expires != "") ||
-					got.Paused != (got.Action == "pause") || body == pauseBody && !got.Paused || body == resumeBody && got.Paused {
+					got.Paused != (got.Action == "pause") ||
+					got.Paused != (got.RuntimePaused || got.EnvironmentPaused) ||
+					got.Source != archivePauseSource(got.RuntimePaused, got.EnvironmentPaused) ||
+					body == pauseBody && !got.Paused || body == resumeBody && got.Paused {
 					t.Errorf("inconsistent maintenance response: %d %s", w.Code, w.Body)
 					return
 				}

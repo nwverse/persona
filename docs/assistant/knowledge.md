@@ -355,10 +355,12 @@ archive lane after the engine is published, so a cold open does not hold the fir
 
 **Temporary archive maintenance pause for operators.** Before a planned service switch, use the manager's
 `/api/v1/kb/archive-maintenance` control ([protocol](../protocol/protocol.md#knowledge-base-api)) to reduce disk work.
-A pause lasts at most one hour and ends on expiry, explicit resume or manager restart. The manager logs pause,
-resume and expiry events with the reason. No file or database row stores this override. Both the hub and the
-manager must support the route. Check the returned state and disk activity before switching. An accepted pause
-lets an admitted write finish and does not certify that all disk work has drained.
+A pause lasts at most one hour and ends on expiry, explicit resume or manager restart. The status distinguishes
+runtime and environment pauses, reports the source, pause start, expiry, remaining seconds and latest operation, and
+warns when the environment policy still prevents a resume. The manager logs pause, resume and expiry events with the
+optional reason. No file or database row stores this override. Both the hub and the manager must support the route.
+Check the returned state and disk activity before switching. An accepted pause lets an admitted write finish and does
+not certify that all disk work has drained.
 
 The manager checks for a pause between archive steps, startup passes, item sources, chat compressions and project
 maintenance steps. Legacy metadata and summary receipt scans use their existing cancellation checkpoints. The
