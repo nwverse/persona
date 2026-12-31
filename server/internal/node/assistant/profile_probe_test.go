@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 )
 
 func TestProfileProbeCacheHitMissSingleflightAndExpiry(t *testing.T) {
@@ -256,5 +258,74 @@ func TestProfileProbeCacheReturnsThePartialValueWithItsError(t *testing.T) {
 		if err == nil || val != "partial shell" || runs != i+1 {
 			t.Fatalf("get %d = (%v, %v) after %d runs, want the partial value with its error, taken again", i, val, err, runs)
 		}
+	}
+}
+
+func TestProfileProbeCacheGetRenewAndLauncherProfileEnv(t *testing.T) {
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	home := t.TempDir()
+	cache := NewProfileProbeCacheWithClock(clock)
+	runs := 0
+	fp := "fp1"
+	take := func(ctx context.Context, launcher string, args []string) (mprobe.Probe, bool, error) {
+		return TakeProbe(
+			ctx,
+			launcher,
+			args,
+			func(context.Context, string) (string, error) { return "", nil },
+			func(context.Context, string, ...string) (mprobe.Probe, error) {
+				runs++
+				return mprobe.Probe{
+					Agent:  "claude",
+					File:   "/tmp/work-wrapper",
+					FileFP: fp,
+					Env:    map[string]string{"CLAUDE_CONFIG_DIR": "/profiles/work"},
+				}, nil
+			},
+			func(string) string { return fp },
+		)
+	}
+
+	env, err := cache.LauncherProfileEnv(context.Background(), home, "work", func(string) string { return fp }, take)
+	if err != nil || env["CLAUDE_CONFIG_DIR"] != "/profiles/work" || runs != 1 {
+		t.Fatalf("LauncherProfileEnv = (%v, %v) runs=%d", env, err, runs)
+	}
+	// Cached hit does not re-probe.
+	env, err = cache.LauncherProfileEnv(context.Background(), home, "work", func(string) string { return fp }, take)
+	if err != nil || env["CLAUDE_CONFIG_DIR"] != "/profiles/work" || runs != 1 {
+		t.Fatalf("cached LauncherProfileEnv = (%v, %v) runs=%d", env, err, runs)
+	}
+	// Not due for renewal yet.
+	if got := cache.RenewHome(context.Background(), home, func(string) string { return fp }, take); got != 0 {
+		t.Fatalf("premature renew = %d, want 0", got)
+	}
+	// Advance into renewal window: RenewHome refreshes once and preserves last-used timestamp.
+	key := ProfileProbeKey(home, "work", nil)
+	_, usedBefore, _ := cache.EntryTimes(key)
+	advance(ProfileProbeFresh - ProfileProbeRenew/2)
+	if got := cache.RenewHome(context.Background(), home, func(string) string { return fp }, take); got != 1 || runs != 2 {
+		t.Fatalf("due renew = %d runs=%d, want 1/2", got, runs)
+	}
+	_, usedAfter, _ := cache.EntryTimes(key)
+	if !usedAfter.Equal(usedBefore) {
+		t.Fatalf("renewal changed used timestamp: %v -> %v", usedBefore, usedAfter)
+	}
+	// Idle past ProfileProbeKeep: no longer renewed.
+	advance(ProfileProbeKeep)
+	cache.SetHomeTimes(home, clock().Add(-(ProfileProbeFresh - ProfileProbeRenew/2)), clock().Add(-ProfileProbeKeep))
+	if got := cache.RenewHome(context.Background(), home, func(string) string { return fp }, take); got != 0 {
+		t.Fatalf("idle probe renewed = %d, want 0", got)
 	}
 }

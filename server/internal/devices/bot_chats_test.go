@@ -112,7 +112,7 @@ func TestTheComputerSaysWhoseChatsOldSessionsAre(t *testing.T) {
 		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
 		all := []string{"archived", "plain", "second", "gone", "archived"}
 		var archive any = "first"
-		learn := func() { d.LearnBotChats("mac", archive, func() []string { return all }) }
+		learn := func() { d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return all, nil }) }
 		want := func(what string, times, tellings int, last ...wireids.SessionID) {
 			t.Helper()
 			synctest.Wait()
@@ -256,7 +256,7 @@ func TestNewsWhileTheComputerAnswers(t *testing.T) {
 		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
 		later(time.Second)
 		block(t, m, "/bots/helper")
-		d.LearnBotChats("mac", "archive", func() []string { return []string{"old"} })
+		d.LearnBotChats("mac", "archive", func() ([]string, map[string]string) { return []string{"old"}, nil })
 		later(time.Minute)
 		if got := unknownThere(d, "mac", "/bots/helper", "old"); len(got) != 0 || asked.Load() != 2 {
 			t.Errorf("unknown %q, asked %d times", got, asked.Load())
@@ -292,7 +292,7 @@ func olderComputer(t *testing.T, most int32, answer error) {
 		later(time.Second)
 		block(t, m, "/bots/helper")
 		for range 10 {
-			d.LearnBotChats("mac", "archive", func() []string { return []string{"gone"} })
+			d.LearnBotChats("mac", "archive", func() ([]string, map[string]string) { return []string{"gone"}, nil })
 			later(botChatsAgain)
 		}
 		if got := unknownThere(d, "mac", "/bots/helper", "gone"); len(got) != 1 || asked.Load() == 0 || asked.Load() > most {
@@ -334,6 +334,125 @@ func TestWhatNobodyIsGiven(t *testing.T) {
 			t.Errorf("%s: %t", c.what, got)
 		}
 	}
+}
+
+// A record that an earlier version wrote again while the chat was listed from its transcript does not say any more that the chat was Orca's.
+// The computer may: it is asked about the records in a blocked folder that name no app, and what it has listed from Orca without a word on
+// whose it is is kept back, for the next manager too, until it is seen to be nobody's or the rule is lifted. Nothing else is a word that a
+// session is Orca's: not that the computer has no answer, not what another computer says of the same id, and not the folder.
+func TestTheComputerSaysThatAnArchivedChatIsOrcas(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newMemStore()
+		folders := map[string]string{"again": "/bots/helper", "codex": "/bots/helper", "bots": "/bots/helper", "plain": "/bots/helper", "nobodys": "/bots/helper",
+			"tool": "/bots/helper", "desktop": "/bots/helper", "elsewhere": "/work/site", "never archived": "/bots/helper"}
+		kinds := map[string]string{"codex": "codex_history", "tool": proto.SourceRuntime, "desktop": proto.SourceClaudeDesktop}
+		start := func(answers func(sessions []wireids.SessionID) (proto.SessionsBots, error)) (*Devices, chan struct{}, func(machine string) string, *atomic.Int32) {
+			d, told := newTestDevices(t), &atomic.Int32{}
+			d.opts.Store = st
+			d.opts.HiddenAgentDirsChanged = func(string) { told.Add(1) }
+			d.opts.ArchivedRow = func(_, session string) (proto.Session, bool, bool) {
+				folder, ok := folders[session]
+				return proto.Session{SessionID: session, Cwd: folder, SourceKind: kinds[session]}, ok && session != "never archived", true
+			}
+			up := make(chan struct{})
+			n := botNode()
+			n.whose = answers
+			for _, id := range []string{"mac", "win"} {
+				block(t, laterMachine(t, d, id, id, n, up), "/bots/helper")
+			}
+			return d, up, func(machine string) string {
+				var ids []string
+				withheld := d.Withholds(machine)
+				for session, folder := range folders {
+					if withheld != nil && withheld(&proto.Session{SessionID: session, Cwd: folder}) {
+						ids = append(ids, session)
+					}
+				}
+				slices.Sort(ids)
+				return fmt.Sprintf("%q", ids)
+			}, told
+		}
+		unnamed := func() ([]string, map[string]string) { // as the archive gives them (fleetinventory.ArchivedBots)
+			records := maps.Clone(folders)
+			maps.DeleteFunc(records, func(session, _ string) bool { return proto.NamesItsApp(kinds[session]) || session == "never archived" })
+			return nil, records
+		}
+		var mu sync.Mutex
+		var asked [][]wireids.SessionID
+		answer := proto.SessionsBots{Chats: []proto.SessionOfBot{{SessionID: "bots", Bot: proto.BotRef{ID: "b1"}, Folder: "/bots/helper", Home: "/bots/helper"}}, Nobodys: []wireids.SessionID{"nobodys"},
+			Unknown: []wireids.SessionID{"again", "codex", "tool", "desktop", "never archived", "elsewhere", "not asked"}}
+		t.Cleanup(func() { later(time.Minute) })
+		d, up, keptBack, told := start(func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			slices.Sort(sessions)
+			asked = append(asked, sessions)
+			return answer, nil
+		})
+		questions := func() [][]wireids.SessionID {
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(asked)
+		}
+		d.SetKeep(map[string][]string{"mac": {"tool", "desktop", "never archived"}})
+		var archive any = "first"
+		d.LearnBotChats("mac", archive, unnamed)
+		if got := keptBack("mac"); got != "[]" || len(questions()) != 0 {
+			t.Errorf("the computer has not answered: %s are kept back, asked %v", got, questions())
+		}
+		close(up)
+		later(time.Second)
+		before := told.Load()
+		d.LearnBotChats("mac", archive, unnamed)
+		later(10 * time.Second)
+		const all = `["again" "bots" "codex"]`
+		if want := []wireids.SessionID{"again", "bots", "codex", "desktop", "never archived", "nobodys", "plain", "tool"}; keptBack("mac") != all || len(questions()) != 1 || !slices.Equal(questions()[0], want) || told.Load() != before+1 {
+			t.Errorf("it has answered: %s are kept back, asked %v, told %d times", keptBack("mac"), questions(), told.Load()-before)
+		}
+		if got := keptBack("win"); got != "[]" {
+			t.Errorf("the same ids on another computer: %s", got)
+		}
+		if of := d.ListedByOrca("mac"); !of("again") || of("plain") || of("not asked") || of("nobodys") || d.ListedByOrca("win")("again") || d.ListedByOrca("nope") != nil {
+			t.Error("what the computer has listed from Orca is something else")
+		}
+		var refused *rpc.Error
+		if err := callAbout(d, "mac", "session.items", "again"); !errors.As(err, &refused) || refused.Code != proto.CodeNotFound {
+			t.Errorf("a call about it: %v", err)
+		}
+		d.machineByID("mac").askBotChats(true) // the same again is no news
+		later(10 * time.Second)
+		if len(questions()) != 2 || told.Load() != before+1 {
+			t.Errorf("asked %d times, told %d times", len(questions()), told.Load()-before)
+		}
+		mu.Lock()
+		answer = proto.SessionsBots{Unknown: []wireids.SessionID{"plain"}} // what it said before stands
+		mu.Unlock()
+		d.machineByID("mac").askBotChats(true)
+		later(10 * time.Second)
+		if got := keptBack("mac"); got != `["again" "bots" "codex" "plain"]` || told.Load() != before+2 {
+			t.Errorf("one more is from its Orca: %s, told %d times", got, told.Load()-before)
+		}
+
+		next, _, keptBack, _ := start(nil)
+		if got := keptBack("mac"); got != `["again" "bots" "codex" "plain"]` {
+			t.Errorf("after a restart, away: %s", got)
+		}
+		next.machineByID("mac").botChats.mu.Lock()
+		next.machineByID("mac").botChats.putNobodys("again", time.Now())
+		next.machineByID("mac").botChats.mu.Unlock()
+		if got := keptBack("mac"); got != `["bots" "codex" "plain"]` {
+			t.Errorf("seen to be nobody's: %s", got)
+		}
+		block(t, next.machineByID("mac"), "/work/another")
+		if got := keptBack("mac"); got != "[]" || next.ListedByOrca("mac") == nil {
+			t.Errorf("another folder is blocked: %s", got)
+		}
+		block(t, next.machineByID("mac"), "")
+		if got := keptBack("mac"); got != "[]" || next.ListedByOrca("mac") != nil {
+			t.Errorf("lifted: %s", got)
+		}
+	})
 }
 
 // A call about an archived session of Orca's whose owner is unknown is answered as for one that is not there, and gets nowhere: it is not
@@ -499,6 +618,27 @@ func TestTheBookOfNobodysChatsIsBounded(t *testing.T) {
 	}
 	if c.put("1", botChat{Bot: proto.BotRef{ID: "b1"}, Seen: now}, ""); c.bot("1").ID != "b1" || len(c.book.Nobodys) != botChatsKept-1 {
 		t.Error("one that is given to a bot is still nobody's")
+	}
+}
+
+// What the computer said of Orca's chats is bounded as well, and outlives a book that is read late.
+func TestTheBookOfOrcasChatsIsBounded(t *testing.T) {
+	var c botChats
+	now := time.Now()
+	for i := range botChatsKept + 1 {
+		c.said(&c.book.Orcas, fmt.Sprint(i), now.Add(time.Duration(i)*time.Second))
+	}
+	if len(c.book.Orcas) != botChatsKept || c.ofOrcas("0") || !c.ofOrcas("1") || c.said(&c.book.Orcas, "1", now) {
+		t.Errorf("%d kept: %t %t", len(c.book.Orcas), c.ofOrcas("0"), c.ofOrcas("1"))
+	}
+	st := newMemStore()
+	st.kv = map[string]json.RawMessage{botChatsKey("mac"): json.RawMessage(`{"chats":{},"orcas":{"kept":"2026-12-01T00:00:00Z"}}`)}
+	d := newTestDevices(t)
+	d.opts.Store = st
+	m := offlineMachine(d, "mac", "Studio Mac")
+	m.botChats.said(&m.botChats.book.Orcas, "said since", now)
+	if book := m.knownBotChats(t.Context()); !book.ofOrcas("kept") || !book.ofOrcas("said since") || book.ofOrcas("another") {
+		t.Errorf("read: %v", book.book.Orcas)
 	}
 }
 
@@ -739,7 +879,7 @@ func TestTheComputerIsAskedAboutWhatItGoesOnListing(t *testing.T) {
 		later(time.Second)
 		d.SetKeep(map[string][]string{"mac": {"side", "kept"}, "win": {"another"}})
 		var archive any = "first"
-		d.LearnBotChats("mac", archive, func() []string { return nil })
+		d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return nil, nil })
 		later(time.Minute)
 		if len(asked) != 0 {
 			t.Errorf("asked while no folder is blocked: %v", asked)
@@ -748,9 +888,9 @@ func TestTheComputerIsAskedAboutWhatItGoesOnListing(t *testing.T) {
 		if got := blockedNow(d, "mac"); got != "[]" {
 			t.Errorf("before the computer says where the bot lives: %s", got)
 		}
-		d.LearnBotChats("mac", archive, func() []string { return nil })
+		d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return nil, nil })
 		later(time.Minute)
-		d.LearnBotChats("mac", archive, func() []string { return nil })
+		d.LearnBotChats("mac", archive, func() ([]string, map[string]string) { return nil, nil })
 		later(time.Minute)
 		if len(asked) != 1 || !slices.Equal(asked[0], []wireids.SessionID{"kept", "side"}) {
 			t.Errorf("asked %v", asked)

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/federation/ddns"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -91,10 +92,10 @@ func (h *Hub) startPublic(ctx context.Context) error {
 	if err := netproxy.CheckPlaintextLoopbackOnly(h.cfg.Security.PlaintextLoopbackOnly, h.cfg.Public.TLSListen); err != nil {
 		return err
 	}
-	if err := h.cfg.checkPreview(); err != nil {
+	if err := h.cfg.originSite().CheckPreview(); err != nil {
 		return err
 	}
-	if err := h.cfg.checkSandboxOrigin(); err != nil {
+	if err := h.cfg.originSite().CheckSandboxOrigin(); err != nil {
 		return err
 	}
 	if err := artifactowner.ValidateConfig(h.cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
@@ -251,7 +252,7 @@ func (h *Hub) refreshPreviewTLS() error {
 	if p.CertFile == "" || p.KeyFile == "" {
 		return fmt.Errorf("preview.cert_file and preview.key_file must be set together")
 	}
-	domain, err := previewDomainOf(p.Domain)
+	domain, err := previeworigin.DomainOf(p.Domain)
 	if err != nil || domain == "" {
 		return fmt.Errorf("preview.domain is required for preview.cert_file")
 	}

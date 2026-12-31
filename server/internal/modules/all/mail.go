@@ -2,14 +2,12 @@
 
 package all
 
-import (
-	standard "github.com/nwverse/persona/server/extensions/mail"
-	"github.com/nwverse/persona/server/extensions/mail/program"
-	"github.com/nwverse/persona/server/internal/builtinext"
-	"github.com/nwverse/persona/server/internal/modapi"
-)
+import "github.com/nwverse/persona/server/internal/modapi"
 
-// Preserve the existing settings target, reload policy and feature announcement.
+// mailMetadata preserves the module.mail feature flag, reload policy, and
+// Settings integration target after retiring the bundled server/extensions/mail
+// program (#51770). Live Mail runs through the standalone official
+// extensions/mail package (modapi.ExtensionModules and mailhost).
 type mailMetadata struct{}
 
 func (mailMetadata) Info() modapi.Info {
@@ -22,11 +20,4 @@ func (mailMetadata) Info() modapi.Info {
 
 func (mailMetadata) Register(modapi.Host) error { return nil }
 
-func init() {
-	modules = append(modules, mailMetadata{})
-	builtinext.RegisterStandard(builtinext.StandardExtension{
-		Module: "mail", Subcommand: "mail", Summary: "Run the Mail connector",
-		Manifest: standard.Manifest, Run: program.Run, EnabledByDefault: true,
-		AutoHandoff: true,
-	})
-}
+func init() { modules = append(modules, mailMetadata{}) }

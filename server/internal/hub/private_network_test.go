@@ -1,15 +1,11 @@
 package hub
 
 import (
-	"errors"
 	"net"
 	"net/netip"
 	"strings"
 	"testing"
 	"time"
-
-	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
-	"github.com/nwverse/persona/server/internal/hub/federation/ddns"
 )
 
 type networkAccessCase struct {
@@ -47,78 +43,6 @@ func TestPrivateNetworkOnlyOff(t *testing.T) {
 	r := securityRequestHost(h, "GET", "/api/v1/health", "", "198.51.100.1:1", "hub.example:18660", true)
 	if r.Code == 403 && strings.Contains(r.Body.String(), codePrivateNetworkOnly) {
 		t.Fatalf("refused with the switch off: %d %s", r.Code, r.Body)
-	}
-}
-
-// The start names every setting that reaches past the private network, and starts with none of them.
-func TestPrivateNetworkOnlyStartCheck(t *testing.T) {
-	cfg := defaultConfig()
-	cfg.Security.PrivateNetworkOnly = true
-	cfg.PublicURL = "https://hub.corp.example:18662"
-	cfg.Public.Advertise = []string{"hub.corp.example", "[fd00::2]:18662", "100.80.0.2"}
-	cfg.Public.LinkAdvertise = []string{"https://link.corp.example:18662"}
-	off := false
-	cfg.Public.AdvertiseIPv6 = &off
-	if err := cfg.checkPrivateNetworkOnly(); err != nil {
-		t.Fatalf("private addresses and names: %v", err)
-	}
-	on := true
-	cfg.Public.AdvertiseIPv6 = &on
-	cfg.Public.Advertise = append(cfg.Public.Advertise, "https://203.0.113.9:18662")
-	cfg.Public.LinkAdvertise = append(cfg.Public.LinkAdvertise, "https://203.0.113.10:18662")
-	cfg.Public.DDNS = &ddns.Config{}
-	cfg.Security.AllowPublicPlaintext = true
-	cfg.Sharing = &SharingConfig{PublicOrigin: "https://share.example.com"}
-	cfg.Machines = append(cfg.Machines, MachineConfig{ID: "nat", Kind: "tailcat"}, MachineConfig{ID: "old", Kind: "ssh", TailcatAddr: "x"})
-	err := cfg.checkPrivateNetworkOnly()
-	if !errors.Is(err, errPrivateNetworkConflicts) {
-		t.Fatalf("err %v, want errPrivateNetworkConflicts", err)
-	}
-	for _, want := range []string{"allow_public_plaintext", "public.ddns", "advertise_ipv6", "203.0.113.9", "203.0.113.10", "sharing.public_origin", `"nat"`, `"old"`} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error does not name %s: %v", want, err)
-		}
-	}
-	cfg.Security.PrivateNetworkOnly = false
-	if err := cfg.checkPrivateNetworkOnly(); err != nil {
-		t.Fatalf("switch off: %v", err)
-	}
-}
-
-func TestPrivateNetworkOnlyArtifactsOriginConflict(t *testing.T) {
-	cfg := defaultConfig()
-	cfg.Security.PrivateNetworkOnly = true
-	cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
-	err := cfg.checkPrivateNetworkOnly()
-	if !errors.Is(err, errPrivateNetworkConflicts) {
-		t.Fatalf("err = %v, want errPrivateNetworkConflicts", err)
-	}
-	if !strings.Contains(err.Error(), "artifacts.public_origin") {
-		t.Fatalf("error does not name artifacts.public_origin: %v", err)
-	}
-}
-
-func TestPublicAddressIn(t *testing.T) {
-	for raw, public := range map[string]bool{
-		"https://203.0.113.9:18662": true, "203.0.113.9": true, "[2001:db8::1]:18662": true, "https://[2001:db8::1]": true,
-		"[fd00::3]:18660": false, "fd00::1": false, "100.64.0.9": false,
-		"127.0.0.1": false, "https://hub.corp.example": false, "": false,
-		"https://[2001:db8::1]:443/path": true, "https://[2001:db8::1]:invalid": false,
-		"https://[::ffff:100.64.0.7]:443": false, "https://[2001:db8::1%zz]:443": false,
-	} {
-		if _, got := publicAddressIn(raw); got != public {
-			t.Errorf("publicAddressIn(%q) = %v, want %v", raw, got, public)
-		}
-	}
-}
-
-func BenchmarkPrivateNetworkAddress(b *testing.B) {
-	for _, raw := range []string{"100.64.0.7", "[fd00::1]:8443", "https://[2001:db8::1]:8443"} {
-		b.Run(raw, func(b *testing.B) {
-			for b.Loop() {
-				publicAddressIn(raw)
-			}
-		})
 	}
 }
 

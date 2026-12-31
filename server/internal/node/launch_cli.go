@@ -92,7 +92,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	}
 	nodeDir := nodeclient.DataDir()
 
-	if err := command.Prepare(name, args, nodeDir, w122CacheSettingsPort{}); err != nil {
+	if err := command.Prepare(name, args, nodeDir, cacheSettingsPort{}); err != nil {
 		return err
 	}
 	if ticket != "" {

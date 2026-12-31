@@ -22,7 +22,7 @@ const builtinDir = "internal/builtinext"
 // before the admission rule; recording's default-on state was approved for the Wave C5e cutover in #40037.
 func builtinDefaultOn(id string) bool {
 	switch id {
-	case "mail", "recording":
+	case "recording":
 		return true
 	}
 	return false

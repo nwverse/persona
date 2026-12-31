@@ -114,7 +114,9 @@ SERVER = {
     # without the module), and the lark-cli connector exists only where lark.cli is configured, which the test hub is not.
     # So what the gate sees of it is its hello flag and the manager's module list. The web app gates nothing on it.
     "lark": {},
-    "mail": {"connectors": ["mail"], "extensions": ["mail"], "routes": ["/api/v1/mail/accounts"]},
+    # Bundled server/extensions/mail was retired (#51770); live Mail runs through the standalone official
+    # extensions/mail package while mailMetadata preserves the module.mail feature flag and Settings target.
+    "mail": {},
     # its sessions run on the computers (internal/modules/all/node): nothing on the manager but its flag
     "screen-share": {},
     # The ego browser program moved into computer-use (W8-2a): the manager contributes only its manifest and hello

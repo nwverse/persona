@@ -90,8 +90,8 @@ func (n *Node) adoptSpareProc(cwd, launcher, mode string, options ...modelExecut
 func (n *Node) spareNeedLocked(p *nodeassistant.Process, cwd, launcher string, execution modelExecution, writePolicy proto.AssistantWriteBoundary) agentexec.SpareNeed {
 	with := p.StartedWith()
 	return agentexec.SpareNeed{Launcher: launcher, Cwd: cwd, Fingerprint: n.executionFingerprint(with.Launcher, execution), WritePolicy: writePolicy,
-		SameProfile: nodeassistant.SameAssistantProfile(p.ConfigDir(), execution.ConfigDir), MCPRevision: n.assistantPrepared[assistantPrepareDir(with.Cwd)].mcpMounts.Revision,
-		Categories: n.processCategoriesLocked(with.Cwd, ""), ToolSearchRefused: n.toolSearchRefused(with.Launcher, p.RunningModel(), with.Endpoint)}
+		SameProfile: nodeassistant.SameAssistantProfile(p.ConfigDir(), execution.ConfigDir), MCPRevision: n.assistantState.mcpMounts.Revision(with.Cwd),
+		Categories: n.processCategoriesLocked(with.Cwd, ""), ToolSearchRefused: nodeassistant.DefaultToolSearchRefusals().Refused(n.dir, with.Launcher, p.RunningModel(), with.Endpoint)}
 }
 
 // assistantWarm makes sure a fresh spare process is waiting for the next new conversation.

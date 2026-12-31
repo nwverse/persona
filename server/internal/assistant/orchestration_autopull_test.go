@@ -1896,7 +1896,7 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 			strings.Contains(w.Body.String(), "secret-private-path") {
 			t.Fatalf("unexpected self-check HTTP response: code=%d rep=%+v", w.Code, rep.AutopullStatus)
 		}
-		if quiet := rs.selfCheckAtOpts(ctx, *now, time.UTC, i18n.En, 24, false); quiet.AutopullStatus != nil || quiet.Throughput != nil {
+		if quiet := rs.selfCheck().AtOpts(ctx, *now, time.UTC, i18n.En, 24, false); quiet.AutopullStatus != nil || quiet.Throughput != nil {
 			t.Fatalf("includeThroughput=false should omit observational blocks")
 		}
 		// Landed task recovers naturally; deleting old cancelled todos preserves c1/c2 (P2-1) without re-triggering backoff.

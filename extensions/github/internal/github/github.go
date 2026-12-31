@@ -142,6 +142,8 @@ type Connector struct {
 
 	lists listCache // pagedata.go: the page's lists
 
+	people peopleCache // people_lookup.go: cached /users/{login} profiles
+
 	// Running as an extension (extension.go): the user's triage rules, and how a computer's gh login is asked for.
 	rules    string
 	filter   InboxFilter // filter.go: the repositories and kinds the inbox takes
@@ -500,6 +502,10 @@ func (c *Connector) clearAccountCaches() {
 	c.inbox.mu.Lock()
 	c.inbox.clear()
 	c.inbox.mu.Unlock()
+
+	c.people.mu.Lock()
+	c.syncPeopleCacheGenLocked()
+	c.people.mu.Unlock()
 }
 
 // Run checks the sign-in now and then until ctx ends: again soon while it fails, and when the machine connects.

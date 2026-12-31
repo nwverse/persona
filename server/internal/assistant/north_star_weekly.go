@@ -220,12 +220,6 @@ func (s *Service) northStar() *northstar.Component {
 // one.
 type NorthStar = northstar.Readout
 
-// northStarStore is what the readout reads (northstar.ReadoutStore): self_check.go and self_check_throughput.go.
-type northStarStore = northstar.ReadoutStore
-
-// percent is northstar.Percent: self_check.go.
-func percent(r float64) string { return northstar.Percent(r) }
-
 // probeDir is northstar.ProbeDir: self_check.go and self_check_throughput.go.
 func probeDir(cwd string) bool { return northstar.ProbeDir(cwd) }
 

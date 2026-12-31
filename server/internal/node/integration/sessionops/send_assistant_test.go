@@ -62,7 +62,7 @@ func TestSendAssistant(t *testing.T) {
 	}{
 		{"delivered", map[string]any{"ok": true}, nil, delivered, delivered},
 		{"ok false", map[string]any{"ok": false}, nil, delivered, delivered},
-		{"queued", map[string]any{"queued": true}, nil, queued, delivered},
+		{"queued", map[string]any{"queued": true}, nil, queued, queued},
 		{"refused", nil, errBusy, reply{code: "busy", message: "not now", data: `{"delivered":"unknown","retry":true}`},
 			reply{code: "busy", message: "not now", data: `{"delivered":"unknown","retry":true}`}},
 	} {
@@ -304,8 +304,8 @@ func TestSendAssistantReceiptsAndRepeatCounts(t *testing.T) {
 			name: "queued", says: map[string]any{"ok": true, "queued": true},
 			assistant:  reply{result: `{"permission_mode":"` + proto.ModeBypass + `","queued":true,"session_id":"session-a1"}`},
 			assistant2: reply{result: `{"duplicate":true,"permission_mode":"` + proto.ModeBypass + `","queued":true,"session_id":"session-a1"}`},
-			// A repeat answers with the plain ok: the first send's queue receipt is not replayed on session.send.
-			session: reply{result: `{"ok":true,"queued":true}`}, session2: reply{result: `{"ok":true}`}, asks: 1,
+			// A repeat preserves the first send's queue receipt on session.send too (SendOnce, #50739).
+			session: reply{result: `{"ok":true,"queued":true}`}, session2: reply{result: `{"ok":true,"queued":true}`}, asks: 1,
 		},
 		{
 			name:       "explicitly not delivered",
@@ -542,7 +542,7 @@ func TestSendAssistantClaudeProcessReceipts(t *testing.T) {
 	read(t, n.ask("assistant.send", id, message("m-a")), reply{result: claudeQueued})
 	read(t, n.ask("assistant.send", id, message("m-a")), reply{result: claudeReplay})
 	read(t, n.ask(send, id, message("m-s")), reply{result: `{"ok":true,"queued":true}`})
-	read(t, n.ask(send, id, message("m-s")), reply{result: `{"ok":true}`})
+	read(t, n.ask(send, id, message("m-s")), reply{result: `{"ok":true,"queued":true}`})
 	if got := len(starts(id)); got != startsBefore {
 		t.Errorf("the conversation started %d times, want %d", got, startsBefore)
 	}
