@@ -40,6 +40,8 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.AgentBotStatus
+import persona.core.contracts.api.BotQuestion
 import persona.core.contracts.api.ChatRepository
 import persona.core.contracts.api.ChatSnapshot
 import persona.core.designsystem.AppStyle
@@ -120,6 +122,29 @@ class AgentsBotsShotsTest {
         everyLook("bots-hidden")
     }
 
+    /** What waits, each question under its bot; two bots of one name on two computers. */
+    private fun asking(): List<AgentBot> {
+        fun at(minutes: Long) = now.minus(Duration.ofMinutes(minutes))
+        return listOf(
+            bot("Release helper", AgentBotStatus.NeedsYou, needsYou = 2, activeAt = at(3)).copy(botId = "b-1", waiting = listOf(
+                BotQuestion("q1", "side1", "Blank login page", "Roll back first, or fix it forward?"),
+                BotQuestion("q2", "old1", "Changelog draft", "Two entries describe the same change. Should I merge them into one line or keep both for the reviewers?", closed = true))),
+            bot("Installer", AgentBotStatus.NeedsYou, agent = "codex", needsYou = 1, activeAt = at(9)).copy(botId = "b-2", waiting = listOf(
+                BotQuestion("q3", "chat-Installer", ask = "Allow the package manager to run?", terminalOnly = true))),
+            bot("Daily digest", agent = "grok", preview = "Nine updates since yesterday", activeAt = at(20)).copy(botId = "b-3"),
+            bot("Daily digest", agent = "claude", machine = "box", session = "chat-digest-box", preview = "Nothing new", activeAt = at(50)).copy(botId = "b-3"),
+        )
+    }
+
+    @Test fun questionsInEveryStyle() { mount(asking()); everyLook("bots-questions") }
+    @Test @Config(qualifiers = "zh-rCN-w400dp-h1000dp-xhdpi") fun questionsInChinese() { mount(asking()); save("bots-questions-zh") }
+    @Test @Config(qualifiers = "ja-w400dp-h1000dp-xhdpi") fun questionsInJapanese() { mount(asking()); save("bots-questions-ja") }
+    @Test @Config(qualifiers = "en-w360dp-h1100dp-xhdpi", fontScale = 1.8f) fun questionsInLargeText() { mount(asking()); save("bots-questions-large-text") }
+
+    /** The first two are handled in Orca only: name, state, count and place as before, and none of their words. */
+    @Test fun handledInOrcaInEveryStyle() { mount(asking().mapIndexed { at, bot -> if (at < 2) bot.inOrcaOnly() else bot }); everyLook("bots-in-orca") }
+    @Test @Config(qualifiers = "zh-rCN-w400dp-h1000dp-xhdpi") fun handledInOrcaInChinese() { mount(asking().map(AgentBot::inOrcaOnly)); save("bots-in-orca-zh") }
+
     @Test fun byComputerFoldedAndOneBot() {
         val (model, service) = mount(botsInEveryState(now))
         rule.runOnIdle { model.grouping(AgentGrouping.MachineSpace) }
@@ -194,4 +219,44 @@ class AgentsBotsShotsTest {
     @Test @Config(qualifiers = "zh-rCN-w400dp-h1000dp-xhdpi") fun chinese() { mount(botsInEveryState(now)); save("bots-zh") }
     @Test @Config(qualifiers = "ja-w400dp-h1000dp-xhdpi") fun japanese() { mount(botsInEveryState(now)); save("bots-ja") }
     @Test @Config(qualifiers = "en-w360dp-h1100dp-xhdpi", fontScale = 1.8f) fun largeText() { mount(botsInEveryState(now)); save("bots-large-text") }
+
+    /** Chinese light/dark captures of invented bots with their open Home Chats, section shown and hidden (#42034). */
+    @Test @Config(qualifiers = "zh-rCN-w400dp-h1000dp-xhdpi") fun botHomeChatsChinese() {
+        val zhMachines = listOf(
+            Machine("laptop", "工作笔记本", online = true), // i18n-ignore: invented test computer name
+            Machine("box", "编译主机", online = true, icon = "server"), // i18n-ignore: invented test computer name
+        )
+        val zhBots = listOf(
+            bot("晨报助手", AgentBotStatus.NeedsYou, agent = "claude", machine = "laptop", session = "chat-morning", // i18n-ignore: invented bot fixture
+                needsYou = 1, ask = "要跳过周末的日报吗？", activeAt = now.minus(Duration.ofMinutes(1))), // i18n-ignore: invented bot fixture
+            bot("审查助手", AgentBotStatus.Working, agent = "codex", machine = "laptop", session = "chat-review", // i18n-ignore: invented bot fixture
+                preview = "正在检查最近的提交记录", activeAt = now.minus(Duration.ofMinutes(4))), // i18n-ignore: invented bot fixture
+        )
+        val zhSessions = listOf(
+            """"machine_id":"laptop","session_id":"chat-morning","title":"晨报助手","state":"needs_you","agent":"claude","cwd":"/home/example/bots/morning","repo_root":"/home/example/bots/morning","worktree":"/home/example/bots/morning","last_text":"要跳过周末的日报吗？","updated_at":"${ago(1)}","bot":{"id":"bot-morning","name":"晨报助手","home":true}""", // i18n-ignore: invented Chinese fixture
+            """"machine_id":"laptop","session_id":"chat-review","title":"审查助手","state":"working","agent":"codex","cwd":"/home/example/bots/review","repo_root":"/home/example/bots/review","worktree":"/home/example/bots/review","last_text":"正在检查最近的提交记录","updated_at":"${ago(4)}","bot":{"id":"bot-review","name":"审查助手","home":true}""", // i18n-ignore: invented Chinese fixture
+            """"machine_id":"laptop","session_id":"login","title":"修复登录表单重试逻辑","state":"working","agent":"claude","cwd":"$repo","repo_root":"$repo","worktree":"$repo","branch":"main","last_text":"正在补齐边界单元测试","updated_at":"${ago(3)}"""", // i18n-ignore: invented Chinese fixture
+            """"machine_id":"laptop","session_id":"notes","title":"整理发布说明","state":"unread","agent":"codex","cwd":"$repo","repo_root":"$repo","worktree":"$repo","branch":"main","last_text":"已起草 v2.4 变更清单","updated_at":"${ago(15)}"""", // i18n-ignore: invented Chinese fixture
+            """"machine_id":"box","session_id":"importer","title":"排查导入器耗时","state":"working","agent":"claude","cwd":"/srv/api","repo_root":"/srv/api","worktree":"/srv/api","branch":"main","last_text":"一半时间花在解析阶段","updated_at":"${ago(25)}"""", // i18n-ignore: invented Chinese fixture
+        ).map { JsonCodec.decodeFromString(Session.serializer(), "{$it}") }
+        val service = FakeBots(zhBots)
+        val model = agentsModel(zhSessions, zhMachines, bots = service)
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                CompositionLocalProvider(LocalHomeChrome provides agentsHomeChrome,
+                    LocalUIPlacementState provides if (shown) placement else MutableStateFlow(UIPlacementEditorState())) {
+                    key(style) { AgentsScreen(model, NoNavigation, AgentsMetadata(), clock = Clock.fixed(now, ZoneOffset.UTC)) }
+                }
+            }
+        }
+        rule.waitUntil(5_000) { model.page.value.loaded }
+        for (night in listOf(false, true)) {
+            rule.runOnIdle { style = AppStyle.Glass; dark = night; shown = true }
+            rule.waitUntil(5_000) { model.page.value.botsShown }
+            save("bot-chats-zh-shown")
+            rule.runOnIdle { style = AppStyle.Glass; dark = night; shown = false }
+            rule.waitUntil(5_000) { !model.page.value.botsShown }
+            save("bot-chats-zh-hidden")
+        }
+    }
 }

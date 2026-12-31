@@ -136,6 +136,8 @@ export interface TasksKernelItemSummary {
   readonly project?: string;
   readonly effective_direction_id?: string;
   readonly effective_direction_name?: string;
+  readonly origin?: string;
+  readonly supervisor?: string;
   readonly ask_pending?: boolean;
   readonly quiet?: boolean;
   readonly priority?: TasksKernelPriority;
@@ -335,6 +337,8 @@ export interface TasksKernelDetailRecord {
   readonly project?: string;
   readonly effective_direction_id?: string;
   readonly effective_direction_name?: string;
+  readonly origin?: string;
+  readonly supervisor?: string;
   readonly ask_pending?: boolean;
   readonly priority?: TasksKernelPriority;
   readonly rawPriority?: string;
@@ -470,6 +474,28 @@ export function resolveTasksCapability(input: TasksKernelCapabilityInput): Tasks
     ? input.features?.includes(CAPABILITY_TASKS_CONTRACTS) === true
     : online.length > 0 && online.every((m: TasksKernelManagerEntry) => m.tasks_contracts_v1 === true);
   return { canRead, canWrite: false };
+}
+
+/**
+ * Whether the target's Task contract cannot be proven from the hello features or roster.
+ * A missing roster entry, an offline/unknown peer, or capabilities not yet received are
+ * unknown, not proof of an old server: writes must try the canonical /tasks route first and
+ * let the strict pre-handler absence retry the legacy twin. An online entry that explicitly
+ * omits the contract is a known older server and keeps the direct legacy prefix.
+ */
+export function tasksCapabilityUnknown(input: TasksKernelCapabilityInput): boolean {
+  const roster = input.roster || [];
+  const defaultMgr = (input.defaultManager || '').trim();
+  const target = (input.targetManager || defaultMgr).trim();
+  if (!target) return false;
+  const entry = roster.find((m: TasksKernelManagerEntry): boolean => m.id === target);
+  if (entry) {
+    // An offline/unknown-state peer cannot be proven old; an online entry's contract flag is authoritative.
+    return entry.online !== true;
+  }
+  // A missing declaration for a non-default target is unknown. The default manager is governed
+  // by the hub hello features already folded into the source, so keep its direct legacy path.
+  return target !== defaultMgr;
 }
 
 export function isTaskNotFound(status: number, code: string = ''): boolean {
@@ -661,6 +687,80 @@ export function buildCoreTaskPipelineRequest(todoId: string, manager?: string): 
     path: rolePipelinePath(todoId),
     method: 'GET',
     headers: buildTasksManagerHeaders(manager)
+  };
+}
+
+export function buildCoreTaskPipelineRecoverRequest(
+  todoId: string,
+  manager: string | undefined,
+  action: string,
+  expectedRevision?: number,
+  idempotencyKey?: string,
+  note?: string
+): TasksKernelHttpRequest {
+  const body: Record<string, Object> = {};
+  body['action'] = action;
+  if (expectedRevision !== undefined && Number.isFinite(expectedRevision)) {
+    body['expected_revision'] = Math.trunc(expectedRevision);
+  }
+  if (idempotencyKey && idempotencyKey.trim()) body['idempotency_key'] = idempotencyKey.trim();
+  if (note && note.trim()) body['note'] = note.trim();
+  return {
+    path: rolePipelinePath(todoId) + '/recover',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body
+  };
+}
+
+export function buildCoreTaskPipelineCancelRequest(
+  todoId: string,
+  manager: string | undefined,
+  expectedRevision?: number,
+  idempotencyKey?: string
+): TasksKernelHttpRequest {
+  const body: Record<string, Object> = {};
+  if (expectedRevision !== undefined && Number.isFinite(expectedRevision)) {
+    body['expected_revision'] = Math.trunc(expectedRevision);
+  }
+  if (idempotencyKey && idempotencyKey.trim()) body['idempotency_key'] = idempotencyKey.trim();
+  return {
+    path: rolePipelinePath(todoId) + '/cancel',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body
+  };
+}
+
+export function buildCoreTaskPipelineHotSwapRequest(
+  todoId: string,
+  manager: string | undefined,
+  role: string,
+  reason?: string,
+  expectedRevision?: number,
+  idempotencyKey?: string
+): TasksKernelHttpRequest {
+  const body: Record<string, Object> = {};
+  body['role'] = role;
+  if (reason && reason.trim()) body['reason'] = reason.trim();
+  if (expectedRevision !== undefined && Number.isFinite(expectedRevision)) {
+    body['expected_revision'] = Math.trunc(expectedRevision);
+  }
+  if (idempotencyKey && idempotencyKey.trim()) body['idempotency_key'] = idempotencyKey.trim();
+  return {
+    path: rolePipelinePath(todoId) + '/hot-swap',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body
+  };
+}
+
+export function buildCoreTaskPipelineResumeRequest(todoId: string, manager?: string): TasksKernelHttpRequest {
+  return {
+    path: rolePipelinePath(todoId) + '/resume',
+    method: 'POST',
+    headers: buildTasksManagerHeaders(manager),
+    body: {}
   };
 }
 
@@ -909,6 +1009,8 @@ export function parseCoreTaskSummary(raw: Object | undefined): TasksKernelItemSu
     project: nullableTrimmedString(obj, 'project') || undefined,
     effective_direction_id: nullableTrimmedString(obj, 'effective_direction_id') || undefined,
     effective_direction_name: nullableTrimmedString(obj, 'effective_direction_name') || undefined,
+    origin: nullableTrimmedString(obj, 'origin') || undefined,
+    supervisor: nullableTrimmedString(obj, 'supervisor') || undefined,
     ask_pending: obj['ask_pending'] === true ? true : (obj['ask_pending'] === false ? false : undefined),
     quiet: obj['quiet'] === true ? true : (obj['quiet'] === false ? false : undefined),
     priority: prio.priority,
@@ -983,6 +1085,8 @@ export function applyTaskWrittenToSummary(
     project: written.project !== undefined ? (written.project || undefined) : row.project,
     effective_direction_id: row.effective_direction_id,
     effective_direction_name: row.effective_direction_name,
+    origin: row.origin,
+    supervisor: row.supervisor,
     ask_pending: row.ask_pending,
     quiet: written.quiet !== undefined ? written.quiet : row.quiet,
     priority: written.priority !== undefined ? written.priority : (written.rawPriority !== undefined ? undefined : row.priority),
@@ -1265,6 +1369,8 @@ export function parseCoreTaskDetailResponse(
       project: nullableTrimmedString(taskObj, 'project') || undefined,
       effective_direction_id: nullableTrimmedString(taskObj, 'effective_direction_id') || undefined,
       effective_direction_name: nullableTrimmedString(taskObj, 'effective_direction_name') || undefined,
+      origin: nullableTrimmedString(taskObj, 'origin') || undefined,
+      supervisor: nullableTrimmedString(taskObj, 'supervisor') || undefined,
       ask_pending: taskObj['ask_pending'] === true ? true : (taskObj['ask_pending'] === false ? false : undefined),
       priority: detailPrio.priority,
       rawPriority: detailPrio.rawPriority,

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/pushrefuse"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -32,10 +33,12 @@ type NotifyPort interface {
 	MarkPushed(ch, machine, session string)
 	// PushedLately reports whether that copy arrived within the recent window.
 	PushedLately(ch, machine, session string) bool
+	// RepliedLately reports whether channel_reply delivered a reply to one channel/conversation in the recent window.
+	RepliedLately(ch, machine, session string) bool
 	// IsMainOn reports whether machine/session is the assistant's main conversation.
 	IsMainOn(ctx context.Context, machine, session string) bool
 	// TaskOfConversation names the scheduled task whose own conversation this is ("" when none).
-	TaskOfConversation(ctx context.Context, machine, session string) string
+	TaskOfConversation(ctx context.Context, machine, session string) (label, groupChannel string)
 	// QuietTaskTurn reports a quiet task agent's turn that must not reach channels.
 	QuietTaskTurn(ctx context.Context, machine, session string) bool
 	// Session reads one conversation row from the hub.
@@ -43,7 +46,7 @@ type NotifyPort interface {
 	// MirrorRedact reports whether the session's track policy redacts channel mirrors.
 	MirrorRedact(ctx context.Context, sess proto.Session) bool
 	// TransientRetryTurn reports a transient retry turn that must not be mirrored.
-	TransientRetryTurn(ctx context.Context, sess proto.Session) bool
+	TransientRetryTurn(ctx context.Context, machine string, sess proto.Session) bool
 	// LastTurn reads the conversation's last asked/answer pair and its turn identity.
 	LastTurn(ctx context.Context, machine, session string) (asked, answer, turn string, ok bool)
 	// BotLang is the owner's current language.
@@ -58,8 +61,7 @@ type NotifyPort interface {
 	Logf(format string, args ...any)
 }
 
-// PushTold sends a push to every eligible channel, reporting each copy to r. It is the moved body of the root
-// channelPushTold, with the root effects behind p. The caller owns the parent timeout and the report's lifecycle.
+// PushTold reports one copy per eligible destination. An addressed group job never becomes a private copy.
 func PushTold(parent context.Context, p NotifyPort, machine, session, title, body, ref string, took func(id string) bool,
 	r *pushgrade.CopyReport) (map[string]error, error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
@@ -68,10 +70,11 @@ func PushTold(parent context.Context, p NotifyPort, machine, session, title, bod
 		r.Going()
 		return nil, err
 	}
+	_, group := p.TaskOfConversation(ctx, machine, session)
 	var to []string
 	var copies []pushgrade.Copy
 	for _, v := range p.TextChannels(ctx) {
-		if v.Capabilities.Push && FeatureOn(v, channel.FeaturePushes) && (took == nil || !took(v.ID)) {
+		if v.ID != group && v.Capabilities.Push && FeatureOn(v, channel.FeaturePushes) && (took == nil || !took(v.ID)) {
 			to = append(to, v.ID)
 			copies = append(copies, pushgrade.Copy{Channel: v.ID, Name: cmp.Or(v.Name, v.ID)})
 		}
@@ -114,7 +117,7 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		return
 	}
 	main := p.IsMainOn(ctx, machine, session)
-	task := p.TaskOfConversation(ctx, machine, session)
+	task, group := p.TaskOfConversation(ctx, machine, session)
 	if !main && task == "" {
 		return
 	}
@@ -123,9 +126,9 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	}
 	sess, ok := p.Session(ctx, machine, session)
 	if !ok || sess.WokeByTask && !main || p.MirrorRedact(ctx, sess) {
-		return // the runs of a space that redacts stay off the channels (health.go)
+		return // the runs of a space that redacts stay off the channels (track_registry.go)
 	}
-	if p.TransientRetryTurn(ctx, sess) {
+	if p.TransientRetryTurn(ctx, machine, sess) {
 		return
 	}
 	asked, answer, turn, ok := p.LastTurn(ctx, machine, session)
@@ -135,6 +138,10 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	var ids []string
 	for _, v := range to {
 		switch {
+		case v.ID == group:
+			continue // an explicit group target never becomes a private copy
+		case p.RepliedLately(v.ID, machine, session):
+			continue // channel_reply already answered this channel
 		case FeatureOn(v, channel.FeaturePushes) && p.PushedLately(v.ID, machine, session):
 			continue // its notify_user copy already reached this channel
 		case strings.Contains(asked, `title="`+v.Name+`机器人"`): // i18n-ignore: matches the title prompts/channel/message.md writes
@@ -153,8 +160,8 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	head := i18n.T(l, "assistant-channels_plugin.main_chat")
 	if !main {
 		head = i18n.T(l, "assistant-channels_plugin.scheduled_task", i18n.Args{"task": task})
-	} else if asked != "" {
-		head += i18n.T(l, "assistant-channels_plugin.asked_elsewhere", i18n.Args{"asked": textfmt.Clip(textfmt.OneLine(ClipContext(asked)), 80)})
+	} else if q := MirrorQuestion(asked); q != "" {
+		head += i18n.T(l, "assistant-channels_plugin.asked_elsewhere", i18n.Args{"asked": q})
 	}
 	text := head + "\n\n" + answer
 	FanOut(parent, ids, func(ctx context.Context, id string) {
@@ -170,32 +177,41 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	})
 }
 
-// InteractionFanout decides the plugin channels that drive an interaction's conversation and asks each in text. It is
-// the moved body of channelInteraction.
+// MirrorQuestion returns the owner's clipped one-line question for the "asked elsewhere"
+// mirror header/footer, or "" when the turn was opened by a non-owner/internal delivery
+// (such as a conversation_send relay or injected message) or carries only context blocks.
+func MirrorQuestion(asked string) string {
+	if asked == "" || prompts.DeliveredSource(asked) != nil || prompts.ParseInjected(asked) != nil {
+		return ""
+	}
+	return textfmt.Clip(textfmt.OneLine(ClipContext(asked)), 80)
+}
+
+// InteractionFanout decides the plugin channels that drive an interaction's conversation and asks each, with buttons or in
+// text. It is the moved body of channelInteraction.
 func InteractionFanout(ctx context.Context, p NotifyPort, ix proto.Interaction) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// Decided once for every channel, and only when one needs it.
+	redacted := sync.OnceValue(func() bool { return p.IxSensitive(ctx, ix) })
 	var to []string
-	redacted, decided := false, false
-	redacts := func() bool { // decided once for every channel, and only when one needs it
-		if !decided {
-			redacted, decided = p.IxSensitive(ctx, ix), true
-		}
-		return redacted
-	}
 	for _, v := range p.TextChannels(ctx) {
-		if v.Capabilities.Asks != channel.AsksText || !FeatureOn(v, channel.FeatureAsks) {
-			continue
+		if asksOf(ctx, p, v, ix, redacted) {
+			to = append(to, v.ID)
 		}
-		if ix.Private {
-			continue // a Just me turn's card: never in a channel (meeting_justme.go)
-		}
-		// "All questions" does not take a card that says something sensitive: only one the channel drives itself
-		// (health.go, info_use.go).
-		if !p.Drives(ctx, v.ID, ix.MachineID, ix.SessionID) && (!FeatureOn(v, channel.FeatureAllAsks) || redacts()) {
-			continue
-		}
-		to = append(to, v.ID)
 	}
 	FanOut(context.Background(), to, func(ctx context.Context, id string) { p.AskInChannel(ctx, id, ix) })
+}
+
+// asksOf says whether channel v is asked ix.
+func asksOf(ctx context.Context, p NotifyPort, v channel.View, ix proto.Interaction, redacted func() bool) bool {
+	if v.Capabilities.Asks != channel.AsksText && v.Capabilities.Asks != channel.AsksButtons || !FeatureOn(v, channel.FeatureAsks) {
+		return false
+	}
+	if ix.Private {
+		return false // a Just me turn's card: never in a channel (meeting_justme.go)
+	}
+	// "All questions" does not take a card that says something sensitive: only one the channel drives itself
+	// (track_registry.go, info_use.go).
+	return p.Drives(ctx, v.ID, ix.MachineID, ix.SessionID) || FeatureOn(v, channel.FeatureAllAsks) && !redacted()
 }

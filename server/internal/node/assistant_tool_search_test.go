@@ -11,6 +11,10 @@ import (
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -20,11 +24,11 @@ import (
 // launcher there (TestAssistantShellLauncherCompaction): exactly true (#7317).
 func TestAssistantToolSearchOn(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(f.proc(id).cmd.Env, "ENABLE_TOOL_SEARCH"); got != "true" {
+	if got := envValue(nowOf(f.proc(id)).Cmd.Env, "ENABLE_TOOL_SEARCH"); got != "true" {
 		t.Fatalf("claude has ENABLE_TOOL_SEARCH=%q, want \"true\"", got)
 	}
 }
@@ -76,21 +80,21 @@ func TestClaudeEndpointLayers(t *testing.T) {
 	shell := map[string]string{"ANTHROPIC_BASE_URL": "https://shell.example.com"}
 	for _, tc := range []struct {
 		name    string
-		p       Probe
+		p       mprobe.Probe
 		own     string
 		profile string
 		local   bool
 		want    string
 		ownTS   bool
 	}{
-		{"the launcher's --settings", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, filepath.Join(home, "own.json"), profile, true, "https://own.example.com", true},
-		{"the project's local settings", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, true, "https://local.example.com", true},
-		{"the user's settings", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, false, "https://user.example.com", true},
-		{"what the launcher exports", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", t.TempDir(), false, "https://env.example.com", false},
-		{"an empty value is Anthropic's API", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": ""}, Shell: shell}, "", t.TempDir(), false, "", false},
-		{"the shell's", Probe{Env: map[string]string{}, Shell: shell}, "", t.TempDir(), false, "https://shell.example.com", false},
-		{"the shell's, unset by the launcher", Probe{Env: map[string]string{}, Shell: shell, Unset: []string{"ANTHROPIC_BASE_URL"}}, "", t.TempDir(), false, "", false},
-		{"the launcher exports ENABLE_TOOL_SEARCH", Probe{Env: map[string]string{"ENABLE_TOOL_SEARCH": "true"}, Shell: map[string]string{}}, "", t.TempDir(), false, "", true},
+		{"the launcher's --settings", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, filepath.Join(home, "own.json"), profile, true, "https://own.example.com", true},
+		{"the project's local settings", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, true, "https://local.example.com", true},
+		{"the user's settings", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, false, "https://user.example.com", true},
+		{"what the launcher exports", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", t.TempDir(), false, "https://env.example.com", false},
+		{"an empty value is Anthropic's API", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": ""}, Shell: shell}, "", t.TempDir(), false, "", false},
+		{"the shell's", mprobe.Probe{Env: map[string]string{}, Shell: shell}, "", t.TempDir(), false, "https://shell.example.com", false},
+		{"the shell's, unset by the launcher", mprobe.Probe{Env: map[string]string{}, Shell: shell, Unset: []string{"ANTHROPIC_BASE_URL"}}, "", t.TempDir(), false, "", false},
+		{"the launcher exports ENABLE_TOOL_SEARCH", mprobe.Probe{Env: map[string]string{"ENABLE_TOOL_SEARCH": "true"}, Shell: map[string]string{}}, "", t.TempDir(), false, "", true},
 	} {
 		dir := cwd
 		if !tc.local {
@@ -116,7 +120,7 @@ func TestClaudeEndpointManagedPolicy(t *testing.T) {
 	writeFile(t, policy, `{"env":{"ANTHROPIC_BASE_URL":"https://policy.example.com"}}`)
 	own := filepath.Join(dir, "own.json")
 	writeFile(t, own, `{"env":{"ANTHROPIC_BASE_URL":"https://own.example.com"}}`)
-	p := Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: map[string]string{}}
+	p := mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: map[string]string{}}
 	endpoint := func() (string, bool) { return claudeEndpoint(p, own, t.TempDir(), t.TempDir(), dir) }
 	if got, ownTS := endpoint(); got != "https://policy.example.com" || ownTS {
 		t.Fatalf("managed-settings.json: %q own %v", got, ownTS)
@@ -144,19 +148,19 @@ func TestClaudeEndpointManagedPolicy(t *testing.T) {
 
 // toolSearchStartOf starts launcher's claude for a new conversation and says what its start sets: ENABLE_TOOL_SEARCH
 // in the process environment and in its settings env ("-": not set).
-func toolSearchStartOf(t *testing.T, f *cliFixture, launcher string, execution modelExecution) (*assistantProc, string, string) {
+func toolSearchStartOf(t *testing.T, f *cliFixture, launcher string, execution modelExecution) (*nodeassistant.Process, string, string) {
 	t.Helper()
 	p, err := f.n.spawnClaude(newUUID(), t.TempDir(), launcher, false, false, execution)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { f.n.stopAssistant(p.id) })
+	t.Cleanup(func() { f.n.stopAssistant(p.ID()) })
 	env := "-"
-	if i := slices.IndexFunc(p.cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, toolSearchEnv+"=") }); i >= 0 {
-		env = strings.TrimPrefix(p.cmd.Env[i], toolSearchEnv+"=")
+	if i := slices.IndexFunc(nowOf(p).Cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, toolSearchEnv+"=") }); i >= 0 {
+		env = strings.TrimPrefix(nowOf(p).Cmd.Env[i], toolSearchEnv+"=")
 	}
 	settings := "-"
-	if s, err := readLauncherSettings(settingsArg(p.cmd.Args), p.cwd, os.Getenv("HOME")); err == nil {
+	if s, err := readLauncherSettings(settingsArg(nowOf(p).Cmd.Args), p.StartedWith().Cwd, os.Getenv("HOME")); err == nil {
 		if v, ok := settingsEnv(s)[toolSearchEnv]; ok {
 			settings = v
 		}
@@ -189,6 +193,7 @@ function own { ( export ANTHROPIC_BASE_URL=http://127.0.0.1:9 ENABLE_TOOL_SEARCH
 		t.Run(tc.launcher, func(t *testing.T) {
 			f := cliTest(t)
 			writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), rc)
+			settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 			writeFile(t, filepath.Join(os.Getenv("HOME"), "gw-settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9"}}`)
 			if tc.managed != nil {
 				f.fakeLaunch(t)
@@ -241,8 +246,8 @@ func TestToolSearchRefusalIsRememberedPerLauncherAndModel(t *testing.T) {
 	f := cliTest(t)
 	f.n.noteToolSearchRefused("claude", "", "")
 	p, env, settings := toolSearchStartOf(t, f, "claude", cliExec())
-	if env != "false" || settings != "false" || !p.toolSearch.forceOff {
-		t.Fatalf("start env %q, settings env %q, forced %v", env, settings, p.toolSearch.forceOff)
+	if env != "false" || settings != "false" || !p.StartedWith().ToolSearchOff {
+		t.Fatalf("start env %q, settings env %q, forced %v", env, settings, p.StartedWith().ToolSearchOff)
 	}
 }
 
@@ -308,7 +313,7 @@ func TestToolSearchRefusalRetriesOnceWithoutToolSearch(t *testing.T) {
 				flags = append(flags, "503-first")
 			}
 			f := toolSearchCLITest(t, flags...)
-			id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "plan the ferry trip", nil, "", "", cliExec())
+			id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "plan the ferry trip"}, cliExec())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -325,7 +330,7 @@ func TestToolSearchRefusalRetriesOnceWithoutToolSearch(t *testing.T) {
 			if sess := f.session(t, id); !then503 && sess.TurnError != "" || then503 && !strings.Contains(sess.TurnError, "503") {
 				t.Fatalf("unexpected turn error after tool-search recovery: %q", sess.TurnError)
 			}
-			if p := f.proc(id); p == nil || !p.toolSearch.forceOff {
+			if p := f.proc(id); p == nil || !p.StartedWith().ToolSearchOff {
 				t.Fatalf("the conversation does not run with tool search off: %+v", p)
 			}
 			if !f.n.toolSearchRefused("claude", "", "") {
@@ -343,7 +348,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 	testkit.CheckToolSearchRefusalOnSupervisionTurn(t, testkit.ToolSearchSupervisionHarness{
 		StartOwner: func() error {
 			var err error
-			id, err = f.n.assistantSend(context.Background(), "", cwd, "claude", "owner message", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
+			id, err = f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "owner message"}, modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
 			if err == nil {
 				f.idle(t, id)
 			}
@@ -357,21 +362,26 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 			}
 			return nil
 		},
+		Prepare: func() {
+			// The owner's first turn already refused on the default ("") endpoint and the resident process runs with
+			// tool search off, so overwrite the in-memory refusal with an unmatched sentinel endpoint and recycle the
+			// process to reproduce a fresh refusal on the supervision delivery.
+			nodeassistant.DefaultToolSearchRefusals().Note(f.n.dir, "claude", "claude-owner", "https://reset.invalid")
+			f.n.stopAssistantProcessAndForgetTasks(id)
+		},
 		SendSupervision: func() error {
-			_, err := f.n.assistantSend(context.WithValue(context.Background(), supervisionDeliveryKey{}, true), id, cwd, "claude", "supervision check", nil, "", "high", modelExecution{Model: "claude-sup", Effort: "high", UseEffort: true, Fingerprint: "sup-fp"})
+			// The manager convergence (PR #41500) delivers the conversation's own execution for existing sessions.
+			_, err := f.n.admitAssistant(sessionassistant.WithSupervision(context.Background()), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "supervision check"}, modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
 			return err
 		},
 		WaitForResendIdle: func() {
 			cliWait(t, "supervision tool-search resend", func() bool { return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 2 })
 			f.idle(t, id)
 		},
-		RecordEffort: func(effort string) { f.n.recordAssistantMode(f.proc(id), "effort", effort) },
 		Inspect: func() testkit.SupervisionProcState {
 			p := f.proc(id)
-			p.mu.Lock()
-			sup, off := p.model.supervision, p.toolSearch.forceOff
-			p.mu.Unlock()
-			st, _ := f.n.state.get(id)
+			sup, off := nowOf(p).Model.Supervision, p.StartedWith().ToolSearchOff
+			st, _ := recordtest.Get(f.n.state, id)
 			return testkit.SupervisionProcState{Supervision: sup, ToolSearchOff: off, PersistedModel: st.Model, PersistedFP: st.ModelFingerprint, PersistedFollows: st.FollowsSetting, PersistedEffort: st.AppEffort}
 		},
 	})
@@ -383,7 +393,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 func TestToolSearchRefusalIsRetriedOnlyOnce(t *testing.T) {
 	t.Run("refused again", func(t *testing.T) {
 		f := toolSearchCLITest(t, "always-refuse")
-		id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "original request", nil, "", "", cliExec())
+		id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"}, cliExec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -401,7 +411,7 @@ func TestToolSearchRefusalIsRetriedOnlyOnce(t *testing.T) {
 	})
 	t.Run("background tasks", func(t *testing.T) {
 		f := toolSearchCLITest(t, "tasks")
-		id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "original request", nil, "", "", cliExec())
+		id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"}, cliExec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -420,26 +430,26 @@ func TestToolSearchRefusalIsRetriedOnlyOnce(t *testing.T) {
 func TestIdleConversationRestartsWhenItsLauncherRefusedToolSearch(t *testing.T) {
 	f := cliTest(t)
 	ctx := context.Background()
-	id, err := f.n.assistantSend(ctx, "", t.TempDir(), "claude", "hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	first := f.proc(id)
-	if _, err := f.n.assistantSend(ctx, id, "", "claude", "again", nil, "", "", cliExec()); err != nil {
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, launcher: "claude", text: "again"}, cliExec()); err != nil {
 		t.Fatal(err)
 	}
 	if f.proc(id) != first {
 		t.Fatal("restarted with nothing refused")
 	}
 	f.idle(t, id)
-	f.n.noteToolSearchRefused("claude", first.model.Model, first.endpoint) // another conversation's turn was refused
-	if _, err := f.n.assistantSend(ctx, id, "", "claude", "and again", nil, "", "", cliExec()); err != nil {
+	f.n.noteToolSearchRefused("claude", nowOf(first).Model.Model, first.StartedWith().Endpoint) // another conversation's turn was refused
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, launcher: "claude", text: "and again"}, cliExec()); err != nil {
 		t.Fatal(err)
 	}
 	p := f.proc(id)
-	if p == first || !p.toolSearch.forceOff || envValue(p.cmd.Env, toolSearchEnv) != "false" {
-		t.Fatalf("not restarted with tool search off: same %v, %+v", p == first, p.toolSearch)
+	if p == first || !p.StartedWith().ToolSearchOff || envValue(nowOf(p).Cmd.Env, toolSearchEnv) != "false" {
+		t.Fatalf("not restarted with tool search off: same %v, %+v", p == first, p.StartedWith())
 	}
 	f.idle(t, id)
 
@@ -449,11 +459,11 @@ func TestIdleConversationRestartsWhenItsLauncherRefusedToolSearch(t *testing.T) 
 		t.Fatal(err)
 	}
 	g.n.mu.Lock()
-	spare := g.n.spare
+	spare := g.n.processes.Spare()
 	g.n.mu.Unlock()
-	t.Cleanup(spare.stop)
-	g.n.noteToolSearchRefused("claude", spare.model.Model, spare.endpoint)
-	if got := g.n.adoptSpare(cwd, "claude", cliExec()); got != nil {
+	t.Cleanup(spare.Stop)
+	g.n.noteToolSearchRefused("claude", nowOf(spare).Model.Model, spare.StartedWith().Endpoint)
+	if got := g.n.adoptSpareFor(cwd, "claude", "", cliExec()); got != nil {
 		t.Fatal("a spare started with tool search on was adopted after its endpoint refused it")
 	}
 }
@@ -467,27 +477,27 @@ func TestWarmReplacesASpareMadeStaleByAToolSearchRefusal(t *testing.T) {
 	if err := f.n.assistantWarm(cwd, "claude", execution); err != nil {
 		t.Fatal(err)
 	}
-	spare := func() *assistantProc {
+	spare := func() *nodeassistant.Process {
 		f.n.mu.Lock()
 		defer f.n.mu.Unlock()
-		return f.n.spare
+		return f.n.processes.Spare()
 	}
 	stale := spare()
-	t.Cleanup(stale.stop)
-	f.n.noteToolSearchRefused("claude", stale.model.Model, stale.endpoint)
-	if got := f.n.adoptSpare(cwd, "claude", execution); got != nil {
+	t.Cleanup(stale.Stop)
+	f.n.noteToolSearchRefused("claude", nowOf(stale).Model.Model, stale.StartedWith().Endpoint)
+	if got := f.n.adoptSpareFor(cwd, "claude", "", execution); got != nil {
 		t.Fatal("a spare started with tool search on was adopted after its endpoint refused it")
 	}
 	if err := f.n.assistantWarm(cwd, "claude", execution); err != nil {
 		t.Fatal(err)
 	}
 	fresh := spare()
-	if fresh == nil || fresh == stale || !fresh.toolSearch.forceOff {
+	if fresh == nil || fresh == stale || !fresh.StartedWith().ToolSearchOff {
 		t.Fatalf("the stale spare was kept (same %v), or its replacement has tool search on", fresh == stale)
 	}
-	t.Cleanup(fresh.stop)
-	cliWait(t, "the stale spare to stop", func() bool { return !stale.alive() })
-	if got := f.n.adoptSpare(cwd, "claude", execution); got != fresh {
+	t.Cleanup(fresh.Stop)
+	cliWait(t, "the stale spare to stop", func() bool { return !stale.Alive() })
+	if got := f.n.adoptSpareFor(cwd, "claude", "", execution); got != fresh {
 		t.Fatal("the spare started with every tool loaded was not adopted")
 	}
 }

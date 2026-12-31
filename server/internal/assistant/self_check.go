@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"net/http"
 	"slices"
 	"strconv"
@@ -11,11 +13,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/selfcheck"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -220,8 +222,8 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 
 	// Card ledger counts across the local date(s) overlapping [since, until).
 	daySet := map[string]bool{}
-	endDay := dayStart(until.Add(-time.Nanosecond).In(loc))
-	for d := dayStart(since.In(loc)); !d.After(endDay); d = d.AddDate(0, 0, 1) {
+	endDay := feedwindow.DayStart(until.Add(-time.Nanosecond).In(loc))
+	for d := feedwindow.DayStart(since.In(loc)); !d.After(endDay); d = d.AddDate(0, 0, 1) {
 		daySet[d.Format(time.DateOnly)] = true
 		if len(daySet) >= cardLedgerDays {
 			break
@@ -358,47 +360,30 @@ func (s *Service) collectSelfCheckStalled(ctx context.Context, now time.Time) as
 		summary.Unknown = true
 		return summary
 	}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.DoneAt != nil || t.CancelledAt != nil || t.SomedayUntil != nil || t.isConcern() {
-			continue
-		}
-		if t.Supervision == nil {
-			continue
-		}
+	for _, t := range s.todos.stalledTasks() {
 		var stalledState assistantwire.StalledTodoState
-		switch t.Supervision.State {
-		case reviewParked:
+		switch t.state {
+		case todobook.ReviewParked:
 			summary.Parked++
 			stalledState = assistantwire.StalledStateParked
-		case reviewNeedsUser:
+		case todobook.ReviewNeedsUser:
 			summary.NeedsUser++
 			stalledState = assistantwire.StalledStateNeedsUser
-		case reviewPending:
+		case todobook.ReviewPending:
 			summary.PendingReview++
 			continue
-		default:
-			continue
-		}
-		refAt := t.Supervision.UpdatedAt
-		if refAt.IsZero() {
-			refAt = t.UpdatedAt
-		}
-		if refAt.IsZero() {
-			refAt = t.CreatedAt
 		}
 		ageHours := 0
-		if !refAt.IsZero() && now.After(refAt) {
-			ageHours = int(now.Sub(refAt) / time.Hour)
+		if !t.since.IsZero() && now.After(t.since) {
+			ageHours = int(now.Sub(t.since) / time.Hour)
 		}
 		summary.Samples = append(summary.Samples, assistantwire.SelfCheckStalledTask{
-			TodoID:   wireids.TodoID(t.ID),
-			Title:    textfmt.Clip(textfmt.OneLine(t.Title), 60),
+			TodoID:   wireids.TodoID(t.id),
+			Title:    textfmt.Clip(textfmt.OneLine(t.title), 60),
 			State:    stalledState,
 			AgeHours: ageHours,
 		})
 	}
-	s.todos.mu.RUnlock()
 
 	summary.Total = summary.Parked + summary.NeedsUser
 	unattended := s.unattendedHandedOut()
@@ -420,20 +405,14 @@ func (s *Service) verifyBotGroupCandidate(ctx context.Context, channel, target s
 		return false
 	}
 	options := s.prepareOutboundOptions(ctx, channel, target, parsedOutboundMessage{}, "bot")
-	for _, opt := range options {
-		if opt.Connector == channel &&
-			!outboundvoice.IsBotInviteOption(opt) &&
-			(opt.OptionKey == "" || opt.OptionKey == "bot") &&
-			opt.Identity == connectorwire.OutboundIdentityBot &&
-			!opt.Disabled &&
-			opt.ChatScope == connectorwire.OutboundChatScopeGroup {
-			return true
-		}
-	}
-	return false
+	sender, ok := outboundvoice.CompositeBotOption(options, target)
+	return ok && sender.Connector == channel
 }
 
-// collectSelfCheckBotCandidates finds strictly verified bot-channel group targets (channel=larkcli, identity=bot,
+// Existing sent-as-user rows and summaries share this archive partition.
+const selfCheckBotArchive = "larkcli"
+
+// collectSelfCheckBotCandidates finds strictly verified bot-channel group targets (identity=bot,
 // let_through.kind=card, outcome=sent|already_delivered, non-recalled, verified active group scope) manually approved
 // >= selfCheckBotRepeatMin times in [since, until) without an existing standing authorization.
 // Owner-identity (send-as-user) rows and 1:1 DMs are ALWAYS excluded.
@@ -442,7 +421,9 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	if !ok {
 		return nil
 	}
-	rows, err := st.SentAsUsersForArchive(ctx, "larkcli", since, until)
+	// Read the historical channel partition. Each row and the current
+	// prepared sender must independently qualify for a recommendation.
+	rows, err := st.SentAsUsersForArchive(ctx, selfCheckBotArchive, since, until)
 	if err != nil {
 		s.logf("self_check: sent_as_user: %v", err)
 		return nil
@@ -463,11 +444,11 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		if n < selfCheckBotRepeatMin {
 			continue
 		}
-		grant, err := s.messageGrant(ctx, "larkcli", k.target, k.scenario, "bot")
+		grant, err := standing.MatchMessage(ctx, s, selfCheckBotArchive, k.target, k.scenario, "bot")
 		if err != nil || grant != nil {
 			continue
 		}
-		preverified = append(preverified, selfcheck.NewBotRuleCandidate("larkcli", k.target, k.scenario, n))
+		preverified = append(preverified, selfcheck.NewBotRuleCandidate(selfCheckBotArchive, k.target, k.scenario, n))
 	}
 	slices.SortFunc(preverified, func(a, b selfcheck.BotRuleCandidate) int {
 		return cmp.Or(b.Count()-a.Count(), strings.Compare(a.Target(), b.Target()), strings.Compare(a.Scenario(), b.Scenario()))
@@ -511,28 +492,19 @@ func (s *Service) collectSelfCheckAutoReviewBlocked(ctx context.Context, since, 
 	}
 	count := 0
 	var latestBlocked, latestSuccess time.Time
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t == nil || t.isConcern() || t.Supervision == nil || t.Supervision.AutoReview == nil {
-			continue
-		}
-		a := t.Supervision.AutoReview
-		if a.EndedAt == nil || a.EndedAt.Before(since) || !a.EndedAt.Before(until) {
-			continue
-		}
+	for _, r := range s.todos.reviewsEndedIn(since, until) {
 		switch {
-		case a.State == autoFailed && codereview.IsAutoReviewPermissionBlockError(a.Error):
+		case r.State == autoFailed && codereview.IsAutoReviewPermissionBlockError(r.Error):
 			count++
-			if a.EndedAt.After(latestBlocked) {
-				latestBlocked = *a.EndedAt
+			if r.EndedAt.After(latestBlocked) {
+				latestBlocked = *r.EndedAt
 			}
-		case a.State == autoClean || a.State == autoBlocking:
-			if a.EndedAt.After(latestSuccess) {
-				latestSuccess = *a.EndedAt
+		case r.State == autoClean || r.State == autoBlocking:
+			if r.EndedAt.After(latestSuccess) {
+				latestSuccess = *r.EndedAt
 			}
 		}
 	}
-	s.todos.mu.RUnlock()
 	if count == 0 || (!latestSuccess.IsZero() && latestSuccess.After(latestBlocked)) {
 		return 0, ""
 	}
@@ -588,7 +560,7 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 	for _, rec := range rep.Recommendations {
 		if rec.Code == assistantwire.SelfCheckRecStandingAuthBot {
 			out = append(out, i18n.T(lang, "assistant-self_check.brief_bot_rule", i18n.Args{
-				"channel":  "larkcli",
+				"channel":  selfCheckBotArchive,
 				"target":   rec.Target,
 				"scenario": selfcheck.ScenarioLabel(lang, rec.Scenario),
 				"count":    rec.Count,
@@ -641,7 +613,7 @@ func (s *Service) selfCheckRoutes() {
 		if lang == "" && s.hub != nil {
 			lang = s.models().RequestCtxLang(r.Context())
 		}
-		rep := s.selfCheckAt(r.Context(), time.Now(), zoneOf(selfCheckSettings(r.Context(), s).Timezone), lang, hours)
+		rep := s.selfCheckAt(r.Context(), time.Now(), selfCheckSettings(r.Context(), s).Zone.Location(), lang, hours)
 		apierr.WriteJSON(w, rep)
 	})
 }

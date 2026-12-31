@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,6 +22,7 @@ type clientMeta struct {
 	Instance       string          `json:"instance"`
 	Platform       string          `json:"platform"`
 	Channel        string          `json:"channel,omitempty"`
+	FormFactor     string          `json:"device_form_factor"`
 	Version        string          `json:"version"`
 	Build          json.RawMessage `json:"build"`
 	ClientProtocol int             `json:"client_protocol"`
@@ -31,15 +34,17 @@ type clientMeta struct {
 		Version string `json:"version"`
 		SDK     int    `json:"sdk"`
 	} `json:"os"`
-	features  map[string]bool
-	heartbeat heartbeatConfig
-	updates   chan heartbeatConfig
-	done      <-chan struct{}
+	features   map[string]bool
+	notifyHold *pushburst.HelloBuffer // protected by Hub.mu during negotiation
+	heartbeat  heartbeatConfig
+	updates    chan heartbeatConfig
+	done       <-chan struct{}
 }
 
 func (meta *clientMeta) fillVersion(previous clientMeta) {
 	meta.Platform = cmp.Or(meta.Platform, previous.Platform)
 	meta.Channel = cmp.Or(meta.Channel, previous.Channel)
+	meta.FormFactor = cmp.Or(meta.FormFactor, previous.FormFactor)
 	meta.Version = cmp.Or(meta.Version, previous.Version)
 	meta.ClientProtocol = cmp.Or(meta.ClientProtocol, previous.ClientProtocol)
 	meta.MinHubProtocol = cmp.Or(meta.MinHubProtocol, previous.MinHubProtocol)
@@ -74,6 +79,13 @@ func (c *client) has(feature string) bool {
 	return c.meta.features[feature]
 }
 
+// isHeadset: an XR headset that reports whether it is worn (hub/push/headsetalert).
+func (c *client) isHeadset() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.meta.features[headsetalert.Feature] && headsetalert.IsHeadset(c.meta.FormFactor)
+}
+
 // wants reports whether the client asked for feature on the WebSocket URL (?features=) or in client_hello: the
 // check for opt-in events (toSubscribersWith). The older capabilities keep their own (has, client.delta).
 func (c *client) wants(feature string) bool {
@@ -95,7 +107,7 @@ func (c *client) osName() string {
 // before c.meta is replaced or the app is recorded in client_apps. It applies to the same
 // admission-constrained roles as admitClient; link/peer/extension keep their own negotiation.
 // Direct unit callers have no live connection (c.conn == nil) and keep normal metadata handling.
-func helloProtocolRejection(c *client, meta clientMeta) (string, error) {
+func (h *Hub) helloProtocolRejection(c *client, meta clientMeta) (string, error) {
 	if c.conn == nil || compat.ProtocolExemptRole(c.role) {
 		return "", nil
 	}
@@ -111,7 +123,7 @@ func helloProtocolRejection(c *client, meta clientMeta) (string, error) {
 		Build:          build,
 		ClientProtocol: meta.ClientProtocol,
 		MinHubProtocol: meta.MinHubProtocol,
-	}.incompatibility(proto.MinAppBuild, proto.MinClientProtocol)
+	}.incompatibility(h.admissionPolicy())
 }
 
 func (h *Hub) onClientHello(c *client, data []byte) {
@@ -159,24 +171,30 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	if !i18n.Valid(i18n.Lang(msg.Locale)) {
 		msg.Locale = c.meta.Locale
 	}
-	if code, reason := helloProtocolRejection(c, msg.clientMeta); code != "" {
+	if code, reason := h.helloProtocolRejection(c, msg.clientMeta); code != "" {
 		c.mu.Unlock()
 		h.mu.Unlock()
 		h.rejectClientHello(c, code, reason)
 		return
 	}
 	c.canonicalContracts.Store(msg.features[compat.Feature])
+	if c.role != roleReadOnly && c.role != roleScoped && msg.features["ws_notify"] {
+		msg.notifyHold = pushburst.NewHelloBuffer(notifyRingMax)
+	}
 	c.meta = msg.clientMeta
 	c.mu.Unlock()
 	ring := h.rememberNotify(c, msg.features)
-	h.mu.Unlock()
+	var osChanged bool
 	if osName := strings.TrimSpace(msg.OS.Name); osName != "" && c.device != "" && !strings.HasPrefix(c.device, "pair_") {
-		h.mu.Lock()
-		if h.clientOS == nil {
-			h.clientOS = map[string]string{}
+		osChanged = h.clientOS[c.device] != osName
+		putEntry(&h.clientOS, c.device, osName)
+		if c.phonePhysical {
+			h.phoneReadyLocked(c, msg.Platform)
 		}
-		h.clientOS[c.device] = osName
-		h.mu.Unlock()
+	}
+	h.mu.Unlock()
+	if osChanged {
+		h.phoneToolsChanged()
 	}
 	// The initial snapshot can precede client_hello. Refresh only affected
 	// lists on a locale change, after releasing the client and hub locks.
@@ -217,6 +235,7 @@ func (h *Hub) onClientHello(c *client, data []byte) {
 	if !wasCounts && c.wants(proto.FeatureCountsView) {
 		defer h.sendCountsViews(c) // the views kept so far; the new ones follow (counts_view.go)
 	}
+	h.featuresChanged() // it may listen only now
 	c.helloAck(hb)
 }
 

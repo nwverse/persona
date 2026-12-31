@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -24,7 +26,7 @@ func (n *Node) terminalSpeedPane(id, pane string) bool {
 }
 
 func (n *Node) claudeTerminalSpeedChoices(id string, m quickMeta) []proto.ServiceTier {
-	env, _ := n.sessionEnv(id)
+	env, _ := n.claudeDirsOwner().SessionEnv(id)
 	if m.surface != transcript.SurfaceDesktop && termhost.FastModel(n.shownModel(id, m.model), m.version, env.FastUnavailable, env.Vertex) {
 		return []proto.ServiceTier{{ID: "default", Name: "Standard"}, {ID: "priority", Name: "Fast"}}
 	}
@@ -59,9 +61,7 @@ func terminalSpeedUnconfirmed() error {
 
 func (n *Node) setTerminalSpeed(ctx context.Context, id, tier string) error {
 	a, live := n.agent(id)
-	n.mu.Lock()
-	parked := n.onAgentsList[id]
-	n.mu.Unlock()
+	parked := n.panes.View().OnAgentsList(id)
 	if parked || !live || n.isAssistantSession(id) || a.AgentStatus == proto.StatusOffline || a.AgentStatus == proto.StatusInterrupted {
 		return speedUnsupported()
 	}
@@ -122,7 +122,7 @@ func (d claudeSpeedDeps) PlainDraftRefusal(ctx context.Context, pane string) err
 		return err
 	}
 	if box.draft {
-		return inputDraftRefusal("speed", box)
+		return modelpool.InputDraftRefusal("speed", box.box())
 	}
 	return nil
 }
@@ -139,5 +139,5 @@ func (d claudeSpeedDeps) Uncertain(err error) error               { return uncer
 func (d claudeSpeedDeps) Typed(pane, cmd string)                  { d.n.execution().Input().Typed(pane, cmd) }
 func (d claudeSpeedDeps) RefreshMeta(path string, st os.FileInfo) { d.n.metaNow(path, st) }
 func (d claudeSpeedDeps) NotifySessionsSoon()                     { d.n.notifySessionsSoon() }
-func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return codexEffortTimeout }
+func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return nodeassistant.CodexEffortTimeout }
 func (d claudeSpeedDeps) PollInterval() time.Duration             { return modelLook }

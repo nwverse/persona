@@ -189,7 +189,7 @@
 
     <string name="task_workspace_okr_freshness_fresh">Fresh</string>
     <string name="task_workspace_okr_freshness_stale">Stale</string>
-    <string name="task_workspace_okr_freshness_missing">Missing</string>
+    <string name="task_workspace_okr_freshness_missing">No data</string>
     <string name="task_workspace_okr_collection_unauthorized">Collection paused</string>
     <string name="task_workspace_okr_collection_offline">Collector offline</string>
     <string name="task_workspace_okr_collection_unconfigured">Not configured</string>

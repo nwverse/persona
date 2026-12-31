@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"path/filepath"
@@ -24,9 +25,7 @@ func desktopTimes(focused, turnEdge int64) string {
 // attended has the desktop app in front with someone at it (true) or not, for the test.
 func attended(t *testing.T, v *bool) {
 	t.Helper()
-	old := claudeAppAttended
-	claudeAppAttended = func() bool { return *v }
-	t.Cleanup(func() { claudeAppAttended = old })
+	t.Cleanup(desktop.OverrideAttendedForTest(func() bool { return *v }))
 }
 
 // appDoc is a Herdr app layout document: one space for folder with one tab holding t1, plus a key the node does not
@@ -45,10 +44,10 @@ func useDesktopDirs(t *testing.T) (first, third string) {
 	t.Helper()
 	base := t.TempDir()
 	first, third = filepath.Join(base, "Claude"), filepath.Join(base, "Claude-3p")
-	old, oldOpens := claudeDesktopDirs, claudeDesktopOpens
-	claudeDesktopDirs = func(string) []string { return []string{first, third} }
+	t.Cleanup(desktop.OverrideDirsForTest(func(string) []string { return []string{first, third} }))
+	oldOpens := claudeDesktopOpens
 	claudeDesktopOpens = true // the Mac's app, on any system the tests run on
-	t.Cleanup(func() { claudeDesktopDirs, claudeDesktopOpens = old, oldOpens })
+	t.Cleanup(func() { claudeDesktopOpens = oldOpens })
 	return first, third
 }
 
@@ -117,7 +116,8 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 		t.Fatal(err)
 	}
 	a := &fakeDesktopApp{t: t, home: home, index: third, inboxes: map[string]*fakeInbox{}, modes: map[string]string{}}
-	oldSeed, oldOpen := seedDesktopSession, openDesktopLink
+	oldSeed := seedDesktopSession
+	t.Cleanup(func() { seedDesktopSession = oldSeed })
 	seedDesktopSession = func(_ context.Context, claude, dir, id, title string) error {
 		a.mu.Lock()
 		a.seeds = append(a.seeds, fakeSeed{claude, dir, id, title})
@@ -127,7 +127,7 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 			fmt.Sprintf(`{"type":"user","uuid":"u1","timestamp":"2026-11-12T09:00:00Z","cwd":%q,"sessionId":%q,"message":{"role":"user","content":"<command-name>/rename</command-name>"}}`, dir, id))
 		return nil
 	}
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		a.mu.Lock()
 		a.links = append(a.links, link)
 		noImport, spare := a.noImport, a.spareOnImport
@@ -163,8 +163,7 @@ func newFakeDesktopApp(t *testing.T, home string) *fakeDesktopApp {
 			}()
 		}
 		return nil
-	}
-	t.Cleanup(func() { seedDesktopSession, openDesktopLink = oldSeed, oldOpen })
+	}))
 	return a
 }
 

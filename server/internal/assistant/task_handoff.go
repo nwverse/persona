@@ -3,12 +3,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,11 +17,11 @@ import (
 func (s *Service) taskHandoff(ctx context.Context, machine string, fit models.StartAgent, task *PlanTask) string {
 	entry := s.taskEntryWithHost(ctx, machine, fit, task.Host)
 	entry.Readonly = task.Readonly
-	if !s.promptWorkerSlimOn(ctx) {
+	if v := s.settings(ctx); !v.Prompt.WorkerSlim() {
 		return prompts.RenderTaskHandoff(entry)
 	}
-	handoff := prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{TaskHandoff: entry, HasTodo: true, DeliveryPRHint: !task.Readonly})
-	return handoff + "\n\n" + slimWorkerTaskFiles(task, entry.Language)
+	handoff := prompts.RenderSlimTaskHandoff(slimTaskHandoffInput(ctx, s, entry, task, s.tbriefs.EffectiveOfTodo(s, task.TodoID, task.Brief).WorkModeNow, "", true, false, false))
+	return handoff + "\n\n" + taskapp.SlimWorkerTaskFiles(entry.Language, []string{task.Prompt, task.Goal, task.Context}, task.DoneWhen)
 }
 
 // taskEntry is the verified way the fitted Agent reaches its own Persona tools: the MCP tools, the terminal entry
@@ -85,92 +84,20 @@ func (s *Service) nodeExecutable(ctx context.Context, machine string) string {
 	return string(encoded)
 }
 
-var workerChecklistMarker = lazyre.New(`^(?:(?:[-*+•]|\p{Nd}+[.)]) +|\p{Nd}+[、．）] *)?(?:\[[ xX]\] +)?`) // i18n-ignore: CJK list numbering a task's checklist lines use, matched in its own text
-var workerCriterionMarkup = lazyre.New("(`+[^`]+`+)|" + `\*\*([^*]+)\*\*|__([^_]+)__`)
-
-const workerCriterionPunctuation = ".,;:!?…。，、；：！？" // i18n-ignore: CJK punctuation trimmed from criteria in the task's own words
-
 // workerPromptCriteria removes criteria already supplied as checklist lines or longer clauses in the assignment.
-// The supervisor keeps the original criteria and the worker sees the original wording of any remaining criteria.
 func workerPromptCriteria(t *PlanTask) []string {
-	if len(t.DoneWhen) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool)
-	var paragraphs []string
-	for _, body := range []string{t.Prompt, t.Context} {
-		lines := strings.Split(body, "\n")
-		for i, line := range lines {
-			lines[i] = normalizeWorkerCriterionLine(line)
-			seen[trimWorkerCriterion(lines[i])] = true
-		}
-		for paragraph := range strings.SplitSeq(strings.Join(lines, "\n"), "\n\n") {
-			paragraphs = append(paragraphs, strings.Join(strings.Fields(paragraph), " "))
-		}
-	}
-	var criteria []string
-	for _, criterion := range t.DoneWhen {
-		normalized := trimWorkerCriterion(normalizeWorkerCriterionLine(criterion))
-		if !seen[normalized] && !workerCriterionInParagraphs(normalized, paragraphs) {
-			criteria = append(criteria, criterion)
-		}
-	}
-	return criteria
+	return taskapp.WorkerPromptCriteria(t.Prompt, t.Context, t.DoneWhen)
 }
 
-func normalizeWorkerCriterionLine(text string) string {
-	text = strings.Join(strings.Fields(text), " ")
-	text = workerChecklistMarker.ReplaceAllString(text, "")
-	// Keep emphasis-like characters inside inline code literal.
-	text = workerCriterionMarkup.ReplaceAllString(text, "$1$2$3")
-	return strings.TrimSpace(strings.ReplaceAll(text, "`", ""))
-}
-
-func trimWorkerCriterion(text string) string {
-	return strings.Trim(text, " \"'“”‘’"+workerCriterionPunctuation)
-}
-
-// workerCriterionInParagraphs checks longer criteria at clause boundaries so short phrases and partial clauses
-// cannot erase a new requirement merely because they share words with the assignment.
-func workerCriterionInParagraphs(criterion string, paragraphs []string) bool {
-	if utf8.RuneCountInString(criterion) < 20 {
-		return false
+func slimTaskHandoffInput(ctx context.Context, s *Service, entry prompts.TaskHandoff, t *PlanTask, workMode assistantwire.WorkMode, continues string, hasTodo, investigation, hasPipeline bool) prompts.SlimTaskHandoff {
+	prepared, bound := 0, 0
+	if t.usesPreparedWorkspace() {
+		prepared = len(t.WorkspaceResolved.Repositories)
 	}
-	for _, paragraph := range paragraphs {
-		for start := 0; start < len(paragraph); {
-			index := strings.Index(paragraph[start:], criterion)
-			if index < 0 {
-				break
-			}
-			i := start + index
-			start = i + len(criterion)
-			before := strings.TrimSpace(paragraph[:i])
-			after := strings.TrimSpace(paragraph[start:])
-			left, _ := utf8.DecodeLastRuneInString(before)
-			right, _ := utf8.DecodeRuneInString(after)
-			if (before == "" || strings.ContainsRune(workerCriterionPunctuation, left)) &&
-				(after == "" || strings.ContainsRune(workerCriterionPunctuation, right)) {
-				return true
-			}
+	if !t.Readonly && entry.MCP && t.TodoID != "" {
+		if set, err := s.savedTodoRepositories(ctx, t.TodoID); err == nil {
+			bound = len(set.Repositories)
 		}
 	}
-	return false
-}
-
-// A task can ask for a downloadable file in its text or criteria. Input attachments do not imply a file deliverable.
-var workerFileDelivery = lazyre.New("(?im)" +
-	`(?:^|[ \x60])file:[ \t]*(?:<|/|[a-z]:[\\/])|` +
-	`\b(?:attach|deliver|export|provide|return|send)\b[^\n.!?]{0,64}\b(?:file|attachment|pdf|csv|xlsx|docx|zip|png|jpe?g|spreadsheet)s?\b|` +
-	`(?:交付|导出|发送|提供|附上)[^\n。！？]{0,24}(?:文件|附件|表格|压缩包|pdf|csv|xlsx|docx|zip|png)|` + // i18n-ignore: Chinese words a task uses to ask for a file, matched in its own text
-	`(?:ファイル|pdf|csv|xlsx|docx|zip|png)[^\n。！？]{0,24}(?:提出|納品|添付|出力|送付|エクスポート)`) // i18n-ignore: Japanese words a task uses to ask for a file, matched in its own text
-
-func slimWorkerTaskFiles(t *PlanTask, language string) string {
-	for _, texts := range [][]string{{t.Prompt, t.Goal, t.Context}, t.DoneWhen} {
-		for _, text := range texts {
-			if workerFileDelivery.MatchString(text) {
-				return prompts.RenderTaskFiles(language)
-			}
-		}
-	}
-	return prompts.RenderSlimTaskFiles(language)
+	return taskapp.BuildSlimTaskHandoff(entry, workMode, continues, hasTodo, t.Parent != "", investigation, t.planFirst, t.Readonly, t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil, hasPipeline || t.RolePipeline != nil && t.RolePipeline.Enabled, prepared, bound, t.BoundaryConstraints, []string{t.Prompt, t.Goal, t.Context}, t.DoneWhen)
 }

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -22,76 +23,61 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	if here.Main == "" || here.MachineID == "" {
 		return
 	}
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
 	var stale []staleSupervisorRelay
-	for to, queue := range b.st.Queue {
-		if to == here.Main || to == here.BackgroundSupervisor || b.draining[to] || b.replacingLocked(to) {
-			continue
+	b, held := &s.relays, relayQueues{s}.Held
+	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+		for msg, signals := range queuedSupervision(queues) {
+			if to := msg.to; to != here.Main && to != here.BackgroundSupervisor && !held(to) && !msg.Withdrawn && msg.TriedAt.IsZero() && msg.DoubtedAt.IsZero() && msg.Looks == 0 && msg.LookAfter.IsZero() && !msg.Due.After(now) && !b.tries.InDoubt(relayMsgID(to, msg.relayMsg)) && slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() && g.Todo != "" }) && !msg.decisionSince().IsZero() {
+				stale = append(stale, staleSupervisorRelay{to: to, msg: msg.relayMsg})
+			}
 		}
-		for _, msg := range queue {
-			if msg.Tool != superviseTool || msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.Looks != 0 || !msg.LookAfter.IsZero() || msg.Due.After(now) || !b.doubted[relayMsgID(to, msg)].IsZero() {
-				continue
-			}
-			signals, structured := decodeDigestSignals(msg.Signals)
-			if !structured || len(signals) == 0 || !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) {
-				continue // informational-only messages never become a new decision for main
-			}
-			queuedAt := msg.QueuedAt
-			if queuedAt.IsZero() {
-				queuedAt = msg.At // queues written before QueuedAt was persisted still have their original timestamp
-			}
-			if queuedAt.IsZero() || now.Sub(queuedAt) < supervisorRelayEscalateAfter {
-				continue
-			}
-			stale = append(stale, staleSupervisorRelay{to: to, msg: msg})
-		}
-	}
-	b.mu.Unlock()
+	})
 	if len(stale) == 0 {
 		return
 	}
-	var ids []string
-	for _, item := range stale {
-		ids = append(ids, item.to)
+	ids := make([]string, len(stale))
+	for i, item := range stale {
+		ids[i] = item.to
 	}
-	list, missing := supervisequeue.MissingSupervisors(ctx, here.MachineID, s.assistantMachines(ctx, here), ids, s.sessions, s.canonical, func(id string) (string, string) {
+	list, missing, rows := supervisequeue.SupervisorRows(ctx, here.MachineID, s.assistantMachines(ctx, here), ids, s.sessions, s.canonical, func(id string) (string, string) {
 		home := s.directionMachine(ctx, here, id)
-		if seat, _ := s.activeSupervisor(ctx, id); seat.IsSpace() {
-			return home, s.logicalExecutionMachine(ctx, home, id)
-		}
-		return home, home
+		return home, s.logicalExecutionMachine(ctx, home, id)
 	})
 	changed := false
 	for _, candidate := range stale {
-		if !missing[candidate.to] && !s.refusalCloses(ctx, s.conversationMachine(ctx, candidate.to, ""), candidate.to) {
+		to, guardFallback, seenRev := candidate.to, false, uint64(0)
+		queuedAt := candidate.msg.decisionSince()
+		aged := now.Sub(queuedAt) >= supervisorRelayEscalateAfter
+		machine := cmp.Or(rows[to].MachineID, s.conversationMachine(ctx, to, ""), here.MachineID)
+		if row, ok := rows[to]; ok && !missing[to] && !s.refusalCloses(ctx, machine, to) {
+			// Observe even before aged so a zero UpdatedAt starts tracking when the limit first appears.
+			if !b.holdCallbacks.CheckUsageLimitEscalation(to, &row, queuedAt, now, supervisorRelayEscalateAfter) || !aged {
+				continue
+			}
+			inFlight, rev := s.convswitch().LimitFallbackSnapshot(ctx, machine, to)
+			if inFlight {
+				continue
+			}
+			guardFallback, seenRev = true, rev
+		} else if !aged || (!missing[to] && !s.refusalCloses(ctx, machine, to)) {
 			continue
 		}
-		to := candidate.to
 		_, _, keep := s.recheckQueuedDigestAt(ctx, to, candidate.msg, true, func(g superviseSignal) (superviseSignal, bool) {
-			if !g.waitsOnDecision() {
-				return g, false // keep progress and other informational entries with their assigned supervisor
-			}
-			if s.recheckDigestTarget(ctx, here, g) != to {
-				return g, false // a reassignment follows current routing, not the old recipient's timeout
+			if !g.waitsOnDecision() || g.Todo == "" || s.recheckDigestTarget(ctx, here, g) != to || (guardFallback && !s.convswitch().LimitFallbackCommitAllowed(ctx, machine, to, seenRev)) {
+				return g, false
 			}
 			why := fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up (%s: %s).", short(to), supervisorRelayEscalateAfter, g.Kind, clip(oneLine(g.Detail), 300))
 			seat, _ := s.activeSupervisor(ctx, to)
-			if s.privateSupervisor(ctx, seat.Space) {
+			private := s.noticePrivate(ctx, seat.Space, to)
+			if private {
 				why = sigDecide
 			}
-			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
+			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: supervisequeue.EscalationKey(g.Todo, g.Kind, g.Key, private), Detail: why, At: g.At}, true
 		})
 		changed = changed || !keep
 	}
 	if changed {
-		// A missing source has no list event of its own. Deliver to main (or a newly assigned recipient) from its list.
-		mainMachine := here.mainRouteMachine()
-		if s.sameMachine(mainMachine, here.MachineID) {
+		if mainMachine := here.mainRouteMachine(); s.sameMachine(mainMachine, here.MachineID) {
 			s.drainRelays(here.MachineID, list)
 		} else if mainList, err := s.sessions(ctx, mainMachine); err == nil {
 			s.drainRelays(mainMachine, mainList)

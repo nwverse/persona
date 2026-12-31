@@ -18,6 +18,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -262,15 +266,15 @@ func TestHerdrServerOfACustomDataDirIsItsOwn(t *testing.T) {
 		t.Fatalf("default alive %v, custom alive %v", herdrAlive(context.Background(), def.Socket), herdrAlive(context.Background(), a.Socket))
 	}
 	// What the server of the custom directory starts with.
-	env := withHerdrSession(herdrServerEnv(append(os.Environ(), "ANTHROPIC_API_KEY=sk-test"), "/bin/sh", nil), a.Session)
+	env := termherdr.WithSession(termherdr.ServerEnv(append(os.Environ(), "ANTHROPIC_API_KEY=sk-test"), "/bin/sh", nil), a.Session)
 	if !slices.Contains(env, "HERDR_SESSION="+a.Session) || slices.Contains(env, "ANTHROPIC_API_KEY=sk-test") {
 		t.Fatalf("server env %q", env)
 	}
-	if got := withHerdrSession([]string{"HOME=/h"}, ""); !slices.Equal(got, []string{"HOME=/h"}) {
+	if got := termherdr.WithSession([]string{"HOME=/h"}, ""); !slices.Equal(got, []string{"HOME=/h"}) {
 		t.Fatalf("default server env changed: %q", got)
 	}
 	for _, own := range []string{"HERDR_SESSION=mine", "HERDR_SOCKET_PATH=/s/h.sock"} { // what the user set stands
-		if got := withHerdrSession([]string{own}, a.Session); !slices.Equal(got, []string{own}) {
+		if got := termherdr.WithSession([]string{own}, a.Session); !slices.Equal(got, []string{own}) {
 			t.Fatalf("%s overridden: %q", own, got)
 		}
 	}
@@ -281,9 +285,9 @@ func TestHerdrAtNodeStartWaitsForTheHub(t *testing.T) {
 	n, _ := downHerdrNode(t)
 	fl := &fakeLaunch{}
 	withLaunchHerdr(t, fl)
-	prev := herdrStartWait
-	herdrStartWait = time.Hour
-	t.Cleanup(func() { herdrStartWait = prev })
+	prev := termherdr.StartWait
+	termherdr.StartWait = time.Hour
+	t.Cleanup(func() { termherdr.StartWait = prev })
 	done := make(chan struct{})
 	go func() { n.herdrAtStart(context.Background()); close(done) }()
 	// A hub that never answers leaves the start blocked until its timeout; no fixed sleep is needed to check this.
@@ -295,14 +299,14 @@ func TestHerdrAtNodeStartWaitsForTheHub(t *testing.T) {
 	if fl.starts.Load() != 0 {
 		t.Fatal("started before the hub said")
 	}
-	n.setHerdrAutostart(false)
+	n.hstart.SetAutostart(false)
 	<-done
 	if fl.starts.Load() != 0 {
 		t.Fatal("started although turned off")
 	}
 
 	n2, _ := downHerdrNode(t)
-	herdrStartWait = 10 * time.Millisecond // an older hub never says: on
+	termherdr.StartWait = 10 * time.Millisecond // an older hub never says: on
 	n2.herdrAtStart(context.Background())
 	if fl.starts.Load() != 1 {
 		t.Fatalf("%d starts", fl.starts.Load())
@@ -340,7 +344,7 @@ func TestClaudeResumeArgv(t *testing.T) {
 	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Settings: "/Users/me/a\nb/s.json"}, startID); ok {
 		t.Fatal("control character accepted")
 	}
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Model: strings.Repeat("m", maxResumeArgv)}, startID); ok {
+	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Model: strings.Repeat("m", termherdr.MaxResumeArgv)}, startID); ok {
 		t.Fatal("over 8 KiB accepted")
 	}
 	// A shell-function launcher that passes its own --settings (a gateway's): the launcher, its flags and Persona's.
@@ -358,13 +362,23 @@ func TestClaudeResumeArgv(t *testing.T) {
 		t.Fatalf("argv %q", argv)
 	}
 	// A Codex's resume says it is Codex; a compatible CLI and pi have no name in herdr: nothing in front.
-	for _, tc := range []struct{ kind, launcher, want string }{
-		{"codex", "cx", dquote(n.bin) + " codex-start --herdr-resume --launcher cx resume " + startID},
-		{traexAgent, "tx", "tx resume " + startID},
-		{piAgent, "pi", "HERDR_AGENT=pi pi --approve --session " + startID},
+	// Codex in a read-only mode reports through its grant again; a visitor's Pi stays behind the visitor's parent, as its
+	// first start did.
+	pi := "pi --approve --session " + startID
+	for _, tc := range []struct {
+		spec agentLaunch
+		want string
+	}{
+		{agentLaunch{Agent: "codex", Launcher: "cx"}, dquote(n.bin) + " codex-start --herdr-resume --launcher cx resume " + startID},
+		{agentLaunch{Agent: "codex", Launcher: "cx", Mode: proto.ModePlan}, dquote(n.bin) + " codex-start --herdr-resume " + readonlyreport.HerdrRestoreFlag + " --launcher cx resume " + startID},
+		{agentLaunch{Agent: "codex", Launcher: "cx", DispatchReadonly: true}, dquote(n.bin) + " codex-start --herdr-resume " + readonlyreport.HerdrRestoreFlag + " --launcher cx resume " + startID},
+		{agentLaunch{Agent: "codex", Launcher: "cx", Mode: proto.ModePlan, Visitor: true}, dquote(n.bin) + " codex-start --herdr-resume --launcher cx resume " + startID},
+		{agentLaunch{Agent: traexAgent, Launcher: "tx"}, "tx resume " + startID},
+		{agentLaunch{Agent: piAgent, Launcher: "pi"}, "HERDR_AGENT=pi " + pi},
+		{agentLaunch{Agent: piAgent, Launcher: "pi", Visitor: true}, "HERDR_AGENT=pi " + nodekit.VisitorTyped(n.bin, startID, pi, "pi", dquote)},
 	} {
-		if argv, ok := n.agentResumeArgv(agentLaunch{Agent: tc.kind, Launcher: tc.launcher}, startID); !ok || argv[1] != inAgentEnv(n.dir, tc.want, dquote) {
-			t.Errorf("%s: argv %q, want eval %q", tc.kind, argv, tc.want)
+		if argv, ok := n.agentResumeArgv(tc.spec, startID); !ok || argv[1] != inAgentEnv(n.dir, tc.want, dquote) {
+			t.Errorf("%+v: argv %q, want eval %q", tc.spec, argv, tc.want)
 		}
 	}
 }
@@ -391,9 +405,9 @@ func TestPersonaClaudeIsNotResumedBare(t *testing.T) {
 	n.resumeOnSessionStart("w1:p2", startID) // the same session: already said
 	n.resumeOnSessionStart("w1:p9", sidB)    // a pane Persona did not start
 	waitWithin(t, time.Second, "the unchanged resume state", func() bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return n.launches["w1:p2"].ID == startID && n.launches["w1:p9"].ID == ""
+		started, _ := n.launches.Of("w1:p2")
+		_, other := n.launches.Of("w1:p9")
+		return started.ID == startID && !other
 	})
 	assertTrace(t, f.trace(), nil)
 
@@ -407,7 +421,7 @@ func TestPersonaClaudeIsNotResumedBare(t *testing.T) {
 // their resume command once the node sees them; the user's own claude in the next pane does not.
 func TestRunningPersonaClaudeGetsItsResumeCommand(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.state.put(startID, sessionState{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, StartedAt: time.Now()})
+	recordtest.Put(n.state, startID, recordtest.Row{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, StartedAt: time.Now()})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		claudeAgent(startID, proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, ""),
 		claudeAgent(sidB, proto.StatusIdle, "w1:p3", "w1:t3", "w1", home, ""), // the user's own
@@ -481,9 +495,8 @@ func TestResumeCommandOnAHerdrThatDropsIt(t *testing.T) {
 	if got := strings.Count(logs.String(), "0.9.1"); got != 1 { // lines naming this herdr, in whatever words
 		t.Fatalf("warned %d times, want once for the server:\n%s", got, logs.String())
 	}
-	n.mu.Lock()
-	server := n.launches["w1:p2"].Server
-	n.mu.Unlock()
+	held, _ := n.launches.Of("w1:p2")
+	server := held.Server
 	if server == "" || server != launch.Client().ServerID() {
 		t.Fatalf("not settled against this server: %q", server)
 	}
@@ -519,7 +532,7 @@ func TestPersonaOtherAgentsResumeWithLauncher(t *testing.T) {
 
 	// 2. Backfill for running Codex agent
 	f.reset()
-	n.state.put(sidB, sessionState{Pane: "w1:p5", Launcher: "custom_traex", Cwd: home, StartedAt: time.Now()})
+	recordtest.Put(n.state, sidB, recordtest.Row{Pane: "w1:p5", Launcher: "custom_traex", Cwd: home, StartedAt: time.Now()})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		agentOf("traex", sidB, proto.StatusIdle, "w1:p5", "w1:t5", "w1", home, ""),
 		agentOf("codex", "00000000-0000-4000-8000-000000000099", proto.StatusIdle, "w1:p6", "w1:t6", "w1", home, ""), // user's own

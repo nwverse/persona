@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -37,15 +36,9 @@ func TestRuntimeLauncherReportsVerifiedSupervisionChannel(t *testing.T) {
 }
 
 func TestSupervisionRefusalListsSnapshotWithoutStartingDiscovery(t *testing.T) {
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Time{}, []proto.Launcher{{Name: "local-cc", Source: "zshrc"}, {Name: "grok", Source: "grok", Assistant: true}}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	saveAndRestoreNodeLauncherState(t)
+	tkSetDiscoveryLoaded(false)
+	tkSetDiscoveryList([]proto.Launcher{{Name: "local-cc", Source: "zshrc"}, {Name: "grok", Source: "grok", Assistant: true}})
 	n := &Node{}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		err := n.supervisionRuntimeRefusal(i18n.With(context.Background(), lang)).(*rpc.Error)
@@ -81,8 +74,8 @@ func TestRuntimeSupervisionRefusalPreservesDeliveryEvidence(t *testing.T) {
 func TestRuntimeLauncherInboxPolicyGating(t *testing.T) {
 	base := func() *runtimeConn {
 		h := &runtimeConn{builtinAgy: true}
-		h.hello.Runtime = agyRuntimeID
-		h.hello.Agent = agyAgent
+		h.hello.Runtime, h.hello.Agent = agyRuntimeID, agyAgent
+		saidHello(h)
 		h.hello.Launcher = agyAgent
 		h.hello.Caps.Assistant = true
 		h.hello.Caps.InboxPolicy = true
@@ -137,7 +130,7 @@ func TestNodeAssistantInboxRuntimeReturnsLauncherIncompatible(t *testing.T) {
 		called = true
 		return map[string]any{"ok": true}, nil
 	}
-	_, err := n.assistantSend(context.Background(), "", filepath.Join(n.home, ".persona", "assistant"), "dsh", "Inbox fixture", nil, proto.ModeDefault, "", modelExecution{Origin: originInbox, OriginKnown: true})
+	_, err := n.admitAssistant(context.Background(), assistantMessage{cwd: filepath.Join(n.home, ".persona", "assistant"), launcher: "dsh", text: "Inbox fixture", mode: proto.ModeDefault}, modelExecution{Origin: originInbox, OriginKnown: true})
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible {
 		t.Fatalf("runtime inbox refusal = %v, want CodeLauncherIncompatible", err)

@@ -54,7 +54,7 @@ func ForkToWorktree(ctx context.Context, p Port, session string, turn int64, cwd
 	if err != nil {
 		return res, fail("worktree_failed", "could not resolve the repository root: %v", err)
 	}
-	unlock := p.Lock(commonDir)
+	unlock := Lock(commonDir)
 	defer unlock()
 	refs, err := refsOf(ctx, p.Git, sourceRoot, session)
 	if err != nil {
@@ -82,7 +82,7 @@ func ForkToWorktree(ctx context.Context, p Port, session string, turn int64, cwd
 	if base == "" || !filepath.IsAbs(base) {
 		return res, fail("worktree_failed", "the managed worktrees directory is not configured")
 	}
-	if withinDir(mainRoot, base) || withinDir(sourceRoot, base) {
+	if sameOrWithinDir(mainRoot, base) || sameOrWithinDir(sourceRoot, base) {
 		return res, fail("worktree_failed", "the managed worktrees directory is inside the repository")
 	}
 	if err := os.MkdirAll(base, 0o755); err != nil {
@@ -132,16 +132,16 @@ func ForkToWorktree(ctx context.Context, p Port, session string, turn int64, cwd
 		}
 		return res, cause
 	}
-	if err := materializeSnapshot(ctx, p.Git, dest, hash, baseCommit); err != nil {
+	if err := materializeSnapshot(ctx, p.Git, dest, hash, baseCommit, RepoIgnoreFile(sourceRoot)); err != nil {
 		return cleanup(fail("worktree_failed", "could not materialize the checkpoint: %v", err))
 	}
 	return assistantwire.CheckpointForkNodeResult{Turn: turn, Ref: target.Ref, Hash: hash, Path: dest, Branch: branch, Root: mainRoot}, nil
 }
 
 // materializeSnapshot writes checkpointHash's tree into dest through a private index, and removes files of
-// baseCommit's tree that the checkpoint no longer has. dest's real index and HEAD are left as worktree add made them,
-// and the source checkout is never addressed.
-func materializeSnapshot(ctx context.Context, git gitFunc, dest, checkpointHash, baseCommit string) error {
+// baseCommit's tree that the checkpoint no longer has while preserving paths excluded by .personaignore.
+// dest's real index and HEAD are left as worktree add made them, and the source checkout is never addressed.
+func materializeSnapshot(ctx context.Context, git gitFunc, dest, checkpointHash, baseCommit, sourceIgnoreFile string) error {
 	gitDirOut, err := git(ctx, dest, nil, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return err
@@ -163,16 +163,27 @@ func materializeSnapshot(ctx context.Context, git gitFunc, dest, checkpointHash,
 	if err != nil {
 		return err
 	}
+	treePaths := splitNul(treeOut)
 	inTree := map[string]bool{}
-	for _, name := range splitNul(treeOut) {
+	for _, name := range treePaths {
 		inTree[name] = true
+	}
+	excludeFiles, cleanupExclude := excludeFilesForTree(ctx, git, dest, gitDir, checkpointHash, inTree, sourceIgnoreFile)
+	defer cleanupExclude()
+	excludedBase, err := excludedCachedPaths(ctx, git, dest, nil, excludeFiles)
+	if err != nil {
+		return err
+	}
+	excludedInTree, err := excludedCachedPaths(ctx, git, dest, env, excludeFiles)
+	if err != nil {
+		return err
 	}
 	baseOut, err := git(ctx, dest, nil, "ls-tree", "-r", "-z", "--name-only", baseCommit)
 	if err != nil {
 		return err
 	}
 	for _, name := range splitNul(baseOut) {
-		if inTree[name] {
+		if inTree[name] || excludedBase[name] || excludedInTree[name] {
 			continue
 		}
 		full := filepath.Join(dest, filepath.FromSlash(name))
@@ -181,8 +192,24 @@ func materializeSnapshot(ctx context.Context, git gitFunc, dest, checkpointHash,
 		}
 		removeEmptyParents(dest, filepath.Dir(full))
 	}
-	if _, err := git(ctx, dest, env, "checkout-index", "-f", "-q", "-a"); err != nil {
-		return err
+	if len(excludedInTree) == 0 && len(excludedBase) == 0 {
+		if _, err := git(ctx, dest, env, "checkout-index", "-f", "-q", "-a"); err != nil {
+			return err
+		}
+		return nil
+	}
+	write := make([]string, 0, len(treePaths))
+	for _, name := range treePaths {
+		if !excludedInTree[name] && !excludedBase[name] {
+			write = append(write, name)
+		}
+	}
+	for start := 0; start < len(write); start += 64 {
+		end := min(start+64, len(write))
+		args := append([]string{"checkout-index", "-f", "-q", "--"}, write[start:end]...)
+		if _, err := git(ctx, dest, env, args...); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -213,6 +240,8 @@ func DiscardWorktree(ctx context.Context, p Port, path, branch, root string) (as
 	if err != nil {
 		return res, fail("worktree_failed", "could not inspect the repository: %v", err)
 	}
+	unlock := Lock(common)
+	defer unlock()
 	mainRoot, err := mainWorktreeRoot(ctx, p.Git, top)
 	if err != nil {
 		return res, fail("worktree_failed", "could not resolve the repository root: %v", err)
@@ -282,6 +311,8 @@ func discardExistingFork(ctx context.Context, p Port, path, branch, root string)
 	if samePath(gitDir, common) {
 		return res, fail("not_fork_worktree", "the main worktree is never discarded")
 	}
+	unlock := Lock(common)
+	defer unlock()
 	currentOut, err := p.Git(ctx, path, nil, "branch", "--show-current")
 	if err != nil {
 		return res, fail("worktree_failed", "could not read the worktree branch: %v", err)
@@ -443,19 +474,67 @@ func samePath(a, b string) bool {
 	return filepath.Clean(a) == filepath.Clean(b)
 }
 
-func withinDir(base, target string) bool {
-	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(target))
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
+func resolveExistingPath(p string) (string, bool) {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved), true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false
 	}
-	// Compare resolved paths too, so a symlinked managed directory cannot point outside itself.
-	if rb, err := filepath.EvalSymlinks(filepath.Clean(base)); err == nil {
-		if rt, err := filepath.EvalSymlinks(filepath.Clean(target)); err == nil {
-			rr, err := filepath.Rel(rb, rt)
-			return err == nil && rr != "." && rr != ".." && !strings.HasPrefix(rr, ".."+string(filepath.Separator)) && !filepath.IsAbs(rr)
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			out := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return filepath.Clean(out), true
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
 		}
 	}
-	return true
+}
+
+func relStrictlyWithin(base, target string) bool {
+	rel, err := filepath.Rel(base, target)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func sameOrWithinDir(base, target string) bool {
+	cb, ct := filepath.Clean(base), filepath.Clean(target)
+	if cb == ct || relStrictlyWithin(cb, ct) {
+		return true
+	}
+	if rb, okB := resolveExistingPath(cb); okB {
+		if rt, okT := resolveExistingPath(ct); okT {
+			return rb == rt || relStrictlyWithin(rb, rt)
+		}
+	}
+	return false
+}
+
+func withinDir(base, target string) bool {
+	cb, ct := filepath.Clean(base), filepath.Clean(target)
+	if !relStrictlyWithin(cb, ct) {
+		return false
+	}
+	// Resolve symlinks through the nearest existing ancestor so a symlinked directory cannot escape base
+	// even when target itself does not exist yet.
+	rb, okB := resolveExistingPath(cb)
+	rt, okT := resolveExistingPath(ct)
+	if !okB || !okT {
+		return false
+	}
+	return relStrictlyWithin(rb, rt)
 }
 
 func cmpOr(a, b string) string {

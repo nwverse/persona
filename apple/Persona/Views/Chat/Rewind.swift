@@ -170,6 +170,20 @@ nonisolated enum Rewind {
     /// The input box on the computer still holds the message (it could not be emptied).
     static var inputKept: String { String(localized: "Rewound, but the message is still in Claude's input box on the computer") }
 
+    /// The refusal of a rewind to any point, or of its preview, in words for the confirmation.
+    static func pointFailure(_ error: Error) -> String {
+        guard let e = error as? APIError else { return failure(error) }
+        switch e.code {
+        // The running turn did not stop in time: the chat is as it was, and the same press may do next time.
+        case "rewind_busy" where e.fields["reason"] == "not_stopped":
+            return String(localized: "The running turn did not stop in time, so nothing was rewound. Try again.")
+        case "rewind_mismatch", "rewind_busy": return String(localized: "The chat changed in the meantime. Check again.")
+        case "rewind_before_compact": return RewindPointBlock.beforeCompact.text
+        case "rewind_retired_segment": return RewindPointBlock.retiredSegment.text
+        default: return failure(e)
+        }
+    }
+
     /// The hub's refusal in words for the toast.
     static func failure(_ error: Error) -> String {
         if let e = error as? APIError {

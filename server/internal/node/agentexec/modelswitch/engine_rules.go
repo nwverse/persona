@@ -10,40 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Switch timing budgets mirrored from the node root's launcher switch.
-const (
-	SwitchMaxAge      = 24 * time.Hour
-	SwitchProbeWait   = time.Minute
-	SwitchExitWait    = 10 * time.Second
-	SwitchStartWait   = 90 * time.Second
-	SwitchBudget      = 5 * time.Minute
-	EngineSwitchExtra = 30 * time.Second
-)
-
-// EngineSwitchBudget bounds a cross-engine switch from the first Ctrl+C on.
-const EngineSwitchBudget = SwitchBudget + EngineSwitchExtra
-
-// StretchGrace is how long after leaving a session its last activity still counts.
-const StretchGrace = 2 * time.Minute
-
-// IsSwitchEngine reports whether engine participates in cross-engine switching.
-func IsSwitchEngine(engine string) bool {
-	return agentexec.SupportsEngineSwitch(agentexec.Family(engine))
-}
-
-// AgentEngine is the engine a live agent runs; "" for any other kind.
-func AgentEngine(a host.Agent) string {
-	if engine := firstNonEmpty(a.Agent, "claude"); IsSwitchEngine(engine) {
-		return engine
-	}
-	return ""
-}
+// stretchGrace is how long after leaving a session its last activity still counts.
+const stretchGrace = 2 * time.Minute
 
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
@@ -56,17 +28,17 @@ func firstNonEmpty(values ...string) string {
 
 // EngineUnsupported is the refusal for a session that cannot switch engines.
 func EngineUnsupported(why string) error {
-	return Refusal(proto.CodeSwitchUnsupported, "only a Claude Code, Codex, or Antigravity Agent running in a terminal Persona drives can switch to another engine: "+why)
+	return refusal(proto.CodeSwitchUnsupported, "only a Claude Code, Codex, or Antigravity Agent running in a terminal Persona drives can switch to another engine: "+why)
 }
 
 // SwitchUnsupported is the refusal for a launcher switch that cannot run.
 func SwitchUnsupported(why string) error {
-	return Refusal(proto.CodeSwitchUnsupported, "only a Claude Code Agent running in a terminal can switch to another launcher: "+why)
+	return refusal(proto.CodeSwitchUnsupported, "only a Claude Code Agent running in a terminal can switch to another launcher: "+why)
 }
 
 // SwitchUnderWay is the refusal while a switch is already moving.
 func SwitchUnderWay() error {
-	return Refusal(proto.CodeSwitchUnderWay, "the agent is moving to another launcher right now: try again once it runs")
+	return refusal(proto.CodeSwitchUnderWay, "the agent is moving to another launcher right now: try again once it runs")
 }
 
 // EngineName is the human name for an engine.
@@ -84,8 +56,14 @@ func EngineName(agent string) string {
 
 // AsSwitchError keeps a coded switch_* error, otherwise classifies err as unsupported.
 func AsSwitchError(err error, unsupported func(why string) error) error {
+	if err == nil {
+		return nil
+	}
 	var re *rpc.Error
 	if errors.As(err, &re) && strings.HasPrefix(re.Code, "switch_") {
+		return err
+	}
+	if unsupported == nil {
 		return err
 	}
 	return unsupported(err.Error())
@@ -116,7 +94,7 @@ type engineHistoryKey struct{}
 
 // WithEngineHistory attaches legs to ctx.
 func WithEngineHistory(ctx context.Context, legs []proto.EngineLeg) context.Context {
-	return context.WithValue(ctx, engineHistoryKey{}, legs)
+	return context.WithValue(ctx, engineHistoryKey{}, slices.Clone(legs))
 }
 
 // EngineHistoryOf returns the attached legs.
@@ -126,14 +104,17 @@ func EngineHistoryOf(ctx context.Context) ([]proto.EngineLeg, bool) {
 }
 
 // UnconfirmedStart wraps a start error whose message delivery is unknown.
-func UnconfirmedStart(err error, deliveredUnknown string) error {
-	b, _ := json.Marshal(map[string]string{"delivered": deliveredUnknown})
+func UnconfirmedStart(err error) error {
+	b, _ := json.Marshal(map[string]string{"delivered": "unknown"})
 	return &rpc.Error{Message: err.Error(), Data: b}
 }
 
 // ParkedRow reports whether a session row is a parked engine session the list
 // may leave out during a switch.
 func ParkedRow(s *proto.Session) bool {
+	if s == nil {
+		return false
+	}
 	if s.Starting {
 		ps := s.PendingSwitchValue()
 		return ps != nil && ps.Agent != ""
@@ -206,10 +187,12 @@ func JoinStretches(list []proto.Session, chains map[string][]proto.EngineLeg) ma
 		}
 		until := map[string]time.Time{}
 		for _, l := range s.EngineHistory() {
-			until[l.SessionID] = l.Until
+			if prev, ok := until[l.SessionID]; !ok || l.Until.After(prev) {
+				until[l.SessionID] = l.Until
+			}
 		}
 		for id, left := range until {
-			if j, listed := index[id]; listed && j != i && ParkedRow(&list[j]) && !list[j].UpdatedAt.After(left.Add(StretchGrace)) {
+			if j, listed := index[id]; listed && j != i && ParkedRow(&list[j]) && !list[j].UpdatedAt.After(left.Add(stretchGrace)) {
 				hidden[id] = true
 			}
 		}

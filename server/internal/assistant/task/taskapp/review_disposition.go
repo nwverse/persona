@@ -256,13 +256,32 @@ func HasScheduleTime(remindAt, dueAt *time.Time, dueDate string, somedayUntil *t
 	return remindAt != nil || dueAt != nil || dueDate != "" || somedayUntil != nil
 }
 
+// ReviewStageResult is the verdict that settles one stage of the task's collaboration pipeline, never the task itself.
+const ReviewStageResult = "stage"
+
+// ValidateLeaderVerdict checks a task leader's review intent before looking up the worker.
+func ValidateLeaderVerdict(verdict, kind, note string, qualityDefect, hasUnmet bool) error {
+	switch verdict {
+	case "accepted", "rework", "needs_user", "cancelled", "findings", ReviewStageResult:
+	default:
+		return fmt.Errorf("verdict must be accepted, rework, needs_user, cancelled, findings or %s", ReviewStageResult)
+	}
+	if err := ValidateReworkClassification(verdict, kind, qualityDefect); err != nil {
+		return err
+	}
+	if verdict == "rework" && note == "" && !hasUnmet {
+		return fmt.Errorf("rework: say what is missing (a check that is not met, or note)")
+	}
+	return nil
+}
+
 // ValidateVerdict checks review intent before looking up the task.
 func ValidateVerdict(verdict, kind, note, reason string, withdraw, userCheck, qualityDefect bool) error {
 	switch verdict {
 	case "accepted", "rework", "needs_user", "parked", "cancelled":
-	case "findings":
+	case "findings", ReviewStageResult:
 	default:
-		return fmt.Errorf("verdict must be accepted, rework, needs_user, parked, cancelled or findings")
+		return fmt.Errorf("verdict must be accepted, rework, needs_user, parked, cancelled, findings or %s", ReviewStageResult)
 	}
 	if err := ValidateReworkClassification(verdict, kind, qualityDefect); err != nil {
 		return err

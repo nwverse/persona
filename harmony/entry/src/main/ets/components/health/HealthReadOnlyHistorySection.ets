@@ -155,12 +155,21 @@ export struct HealthReadOnlyHistorySection {
       if (!this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
       if (!uris || uris.length === 0 || !uris[0]) return;
       const bytes = new util.TextEncoder().encodeInto(exported.ndjson);
-      const file = fileIo.openSync(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+      const file = await fileIo.open(uris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+      let wrote = false;
       try {
-        fileIo.writeSync(file.fd, bytes.buffer as ArrayBuffer);
+        if (!this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
+        await fileIo.truncate(file.fd, 0);
+        if (!this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
+        await fileIo.write(file.fd, bytes.buffer as ArrayBuffer);
+        wrote = true;
       } finally {
-        fileIo.closeSync(file.fd);
+        try { await fileIo.close(file.fd); } catch (err) {
+          const code = err ? (err as Object as Record<string, Object>)['code'] : undefined;
+          console.warn('cleanup:health_export_close', typeof code === 'number' ? code : 0);
+        }
       }
+      if (!wrote || !this.active || rev !== this.saveRevision || scope !== this.model.scope()) return;
       Haptics.success();
       this.showToast(tr('health_history_exported').replace('{name}', exported.filename));
     } catch (_) {
@@ -289,7 +298,7 @@ export struct HealthReadOnlyHistorySection {
         .alignItems(VerticalAlign.Center)
 
         Row({ space: Tokens.spaceS }) {
-          ForEach(HEALTH_HISTORY_DATASETS as readonly HealthHistoryDataset[], (tab: HealthHistoryDataset) => {
+          ForEach(Array.from(HEALTH_HISTORY_DATASETS), (tab: HealthHistoryDataset) => {
             this.datasetTab(tab)
           }, (tab: HealthHistoryDataset) => tab)
         }
@@ -297,7 +306,7 @@ export struct HealthReadOnlyHistorySection {
 
         if (this.history.loading && this.history.rows.length === 0) {
           Row() {
-            LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+            LoadingProgress().width(20).height(20).color(Colors.secondary)
           }
           .width('100%')
           .justifyContent(FlexAlign.Center)

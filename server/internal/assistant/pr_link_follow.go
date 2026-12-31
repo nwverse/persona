@@ -2,9 +2,12 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
 
 // Delivery PRs that exist only as repository links (#14049).
@@ -21,15 +24,7 @@ func (s *Service) followLinkedDeliveryPRs(ctx context.Context, now time.Time) {
 	if _, ok := s.store().(todoRepositoryStore); !ok {
 		return
 	}
-	s.todos.mu.RLock()
-	var tasks []Todo
-	for _, t := range s.todos.todos {
-		if prsStillFollowed(*t, now) && (t.Supervision != nil || t.isConcern()) && !isAskTodo(t.ID) {
-			tasks = append(tasks, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
-	for _, t := range tasks {
+	for _, t := range s.todos.linkedPRTasks(now) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -40,13 +35,13 @@ func (s *Service) followLinkedDeliveryPRs(ctx context.Context, now time.Time) {
 		if err != nil {
 			continue // read again after deployRecheck
 		}
-		followed := map[string]bool{normalizePRKey(t.PRURL): true}
+		followed := map[string]bool{taskapp.NormalizePRURL(t.PRURL): true}
 		for _, u := range t.PRs {
-			followed[normalizePRKey(u)] = true
+			followed[taskapp.NormalizePRURL(u)] = true
 		}
 		var add []string
 		for _, u := range delivery {
-			if k := normalizePRKey(u); k != "" && !followed[k] {
+			if k := taskapp.NormalizePRURL(u); k != "" && !followed[k] {
 				followed[k] = true
 				add = append(add, u)
 			}
@@ -76,46 +71,10 @@ func (s *Service) linkReadDue(id string, now time.Time) bool {
 // followStagePRs adds urls to task id's stage as earlier PRs (oldest first, the current PR unchanged), so the PR
 // status sweep reads them.
 func (s *Service) followStagePRs(ctx context.Context, id string, urls []string) {
-	b := &s.reports
-	b.stageWriting.Lock()
-	defer b.stageWriting.Unlock()
-	b.mu.Lock()
-	if !s.loadStagesLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
-	cur := b.stages[id]
-	prs := slices.Clone(cur.PRs)
-	for _, u := range urls {
-		k := normalizePRKey(u)
-		if k == normalizePRKey(cur.PR) || slices.ContainsFunc(prs, func(p string) bool { return normalizePRKey(p) == k }) {
-			continue
-		}
-		prs = keptPRs(prs, u)
-	}
-	if slices.Equal(prs, cur.PRs) {
-		b.mu.Unlock()
-		return
-	}
-	cur.PRs = prs
-	stages := make(map[string]todoStage, len(b.stages))
-	for k, v := range b.stages {
-		stages[k] = v
-	}
-	stages[id] = cur
-	if err := s.putStages(ctx, stages); err != nil {
-		b.mu.Unlock()
-		s.logf("task %s: follow linked delivery PRs: %v", id, err)
-		return
-	}
-	b.stages[id] = cur
-	b.mu.Unlock()
-	s.todos.mu.Lock()
-	if t := s.todos.todos[id]; t != nil {
-		t.PRs, t.OtherPRs = cur.PRs, cur.otherPRFacts()
-	}
-	s.todos.mu.Unlock()
-	s.todosChanged(ctx)
+	s.stages().FollowPRs(ctx, id, urls, func(st stages.TodoStage) {
+		s.todos.setFollowedPRs(id, st)
+		s.todosChanged(ctx)
+	})
 }
 
 // closedPRSuccessors names the other PRs in task t's repository links, whatever their role, when its PR closed
@@ -130,16 +89,16 @@ func (s *Service) closedPRSuccessors(ctx context.Context, t Todo, closed string)
 		return ""
 	}
 	var merged, other []string
-	seen := map[string]bool{normalizePRKey(closed): true}
+	seen := map[string]bool{taskapp.NormalizePRURL(closed): true}
 	for _, row := range set.Repositories {
 		for _, l := range row.Links {
 			u := strings.TrimSpace(l.CanonicalURL)
-			k := normalizePRKey(u)
+			k := taskapp.NormalizePRURL(u)
 			if l.Kind != "pull_request" || k == "" || seen[k] {
 				continue
 			}
 			seen[k] = true
-			if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
+			if f, ok := todobook.TodoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
 				merged = append(merged, u+" (merged)")
 			} else {
 				other = append(other, u)
@@ -163,7 +122,7 @@ func (s *Service) mergedDeliveryPR(ctx context.Context, id string) string {
 		return ""
 	}
 	for _, u := range delivery {
-		if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
+		if f, ok := todobook.TodoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
 			return u
 		}
 	}

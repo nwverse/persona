@@ -68,6 +68,8 @@ type sentTrace struct {
 	answeredBy string // proto.Resolution.AnsweredBy of its answer: empty when the user answered in the app
 }
 
+func (h *Manager) NeedsCallerRoles() bool { return h.connectors.NeedsCallerRoles() }
+
 // newConnectors is the connectors' registry for the gate's rules, with the ledger listening to what goes out.
 func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 	r := connector.NewRegistry(rules)
@@ -76,7 +78,10 @@ func (h *Manager) newConnectors(rules []connector.Rule) *connector.Registry {
 			h.logf("connector_auto_confirm: %v", err)
 		}
 	}
-	r.SetSent(h.recordSent)
+	r.SetSent(h.recordSent, func(ctx context.Context, a connector.CallerRoleAudit) bool {
+		st, _ := h.store.(auditStore)
+		return st != nil && st.AddExtensionAudit(ctx, a.Text("connector"), connector.CallerRoleAuditAction, "conversation:"+a.Text("conversation_id"), mustJSON(a.Detail())) == nil
+	})
 	r.SetUserRuleUsed(h.recordUserRuleUsed)
 	r.SetAutoAllowed(h.recordAutoAllowed)
 	r.SetLedgerGuard(h.ledgerGuard)
@@ -551,7 +556,7 @@ func recordedAuthorship(authored proto.SentAuthored, card proto.ToneCardID, vers
 	return authored, nil
 }
 
-// RecordNodeSent answers a node's lark.sent (proto.MethodLarkSent, node/gateproxy.go): its gate proxy forwarded a write
+// RecordNodeSent answers a node's lark.sent (proto.MethodLarkSent, node/larkgate/gate_proxy.go): its gate proxy forwarded a write
 // as the user and the API took it. The node's gate decided before the command ran and cannot see whether it sent, so
 // this is where such a write gets its row. machineID is the connection the request came in on, a computer of this
 // manager's (permission_denied for any other): the row's origin.machine_id is that, whatever the params say, and so

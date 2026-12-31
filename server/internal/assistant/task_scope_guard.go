@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // A scope or estimate change must not push a finished, card-less review further out of sight (#12648). A supervised
@@ -39,7 +40,7 @@ type taskScopeGuardRequest struct {
 // act (#12648 review).
 func (s *Service) cardlessOwnerWaitGuard(ctx context.Context, t Todo, req taskScopeGuardRequest) (bool, error) {
 	v := t.Supervision
-	if v == nil || t.DoneAt != nil || v.state(t) != reviewPending {
+	if v == nil || t.DoneAt != nil || v.StateOf(t) != todobook.ReviewPending {
 		return false, nil
 	}
 	since := v.UpdatedAt
@@ -50,7 +51,7 @@ func (s *Service) cardlessOwnerWaitGuard(ctx context.Context, t Todo, req taskSc
 	if waited < decisionSettle {
 		return false, nil
 	}
-	if a, ok := s.askCopy(t.ID); ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero() {
+	if a, ok := s.accept.Ask(t.ID); ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero() {
 		return false, nil // an open ask already gives the owner something to answer
 	}
 	for _, c := range s.taskAgents(ctx, t) {
@@ -95,7 +96,7 @@ func (s *Service) hasInvestigationFindingScopeBlocker(ctx context.Context, t Tod
 		return false
 	}
 	r := v.Investigation
-	if r.Stale || !r.current(t, v) {
+	if r.Stale || !r.Current(t, v) {
 		return true
 	}
 	for _, f := range r.Items {
@@ -106,7 +107,7 @@ func (s *Service) hasInvestigationFindingScopeBlocker(ctx context.Context, t Tod
 		if d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped) {
 			continue
 		}
-		if len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f, true) {
+		if len(d.FollowUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f, true) {
 			continue
 		}
 		if d.NeedsUser != "" && s.investigationDecisionMatches(ctx, t, f, true) {

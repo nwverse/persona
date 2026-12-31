@@ -60,7 +60,8 @@
       "ts": "2026-01-01T12:14:24.566Z",
       "role": "assistant",
       "kind": "text",
-      "text": "You've hit your session limit · resets 4:20pm (UTC)"
+      "text": "You've hit your session limit · resets 4:20pm (UTC)",
+      "runtime_placeholder": true
     },
     {
       "id": "00000000-0000-4000-8000-000000000006#0",
@@ -105,7 +106,8 @@
       "ts": "2026-01-01T12:14:27.144Z",
       "role": "assistant",
       "kind": "text",
-      "text": "You've hit your session limit · resets 4:20pm (UTC)"
+      "text": "You've hit your session limit · resets 4:20pm (UTC)",
+      "runtime_placeholder": true
     },
     {
       "id": "00000000-0000-4000-8000-000000000010#0",
@@ -142,7 +144,8 @@
       "ts": "2026-01-01T12:15:11.291Z",
       "role": "assistant",
       "kind": "text",
-      "text": "You've hit your session limit · resets 4:20pm (UTC)"
+      "text": "You've hit your session limit · resets 4:20pm (UTC)",
+      "runtime_placeholder": true
     },
     {
       "id": "00000000-0000-4000-8000-000000000015#0",

@@ -1,5 +1,7 @@
 import Foundation
+import PersonaWire
 import Testing
+import UIKit
 @testable import Persona
 
 /// A message only on this phone (failed, or waiting for the network) is deleted from its long press as from its mark's
@@ -18,13 +20,24 @@ struct PendingDeleteTests {
         return p
     }
 
-    /// What the next launch finds in the outbox, once this one's last write (300 ms after a change) is done.
-    private func relaunched() async throws -> [PendingMessage] {
-        try await Task.sleep(for: .milliseconds(600))
+    /// What `model` still has to write of its outbox (300 ms after a change) is on disk. Nothing is written that was not due.
+    private func written(_ model: AppModel) async {
+        model.outboxWriter.flush()
+        await CacheWrites.drain()
+    }
+
+    /// What the next launch finds in the outbox, once `model`'s last write is done.
+    private func relaunched(after model: AppModel) async -> [PendingMessage] {
+        await written(model)
+        return await onDisk()
+    }
+
+    /// What a launch finds in the outbox now.
+    private func onDisk() async -> [PendingMessage] {
         let after = AppModel(stateFolder: folder)
         after.restoreOutbox()
         let back = after.chat(key).pending
-        try await Task.sleep(for: .milliseconds(600)) // what the restore writes back
+        await written(after) // what the restore writes back
         return back
     }
 
@@ -55,7 +68,7 @@ struct PendingDeleteTests {
         model.discard(key, waiting)
         #expect(model.chat(key).pending.map(\.id) == [kept.id])
         #expect(model.toast?.action?.title == String(localized: "Undo"))
-        #expect(try await relaunched().map(\.id) == [kept.id])
+        #expect(await relaunched(after: model).map(\.id) == [kept.id])
     }
 
     @Test func undoPutsItBackWhereItWas() async throws {
@@ -67,7 +80,23 @@ struct PendingDeleteTests {
         try #require(model.toast?.action).run()
         #expect(model.chat(key).pending.map(\.id) == [first.id, second.id])
         #expect(model.chat(key).pending.first?.state == .failed) // still the user's to resend or delete
-        #expect(try await relaunched().map(\.id) == [first.id, second.id])
+        #expect(await relaunched(after: model).map(\.id) == [first.id, second.id])
+    }
+
+    /// Deleted, and the app left at once: the system may end it in the background, before the write a deletion waits for.
+    @Test func leavingTheAppRightAfterADeleteKeepsItDeleted() async throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let gone = message(.waiting), kept = message(.failed, "Book two tickets")
+        let model = AppModel(stateFolder: folder)
+        model.chat(key).pending = [gone, kept]
+        model.saveOutbox()
+        await written(model)
+        #expect(await onDisk().map(\.id) == [gone.id, kept.id])
+        model.discard(key, gone)
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        await CacheWrites.drain() // as the app does before it gives up its background time
+        #expect(await onDisk().map(\.id) == [kept.id])
+        withExtendedLifetime(model) {}
     }
 
     /// Don't Send acts on the message as it is when the tap lands, not as the menu saw it (#8171): one the outbox started
@@ -92,7 +121,7 @@ struct PendingDeleteTests {
         model.chat(key).pending[0].state = .failed
         model.discard(key, seen)
         #expect(model.chat(key).pending.isEmpty)
-        #expect(try await relaunched().isEmpty)
+        #expect(await relaunched(after: model).isEmpty)
     }
 
     /// Deleted, then its transcript copy came in after all (a send whose outcome was unknown): Undo adds no second one.

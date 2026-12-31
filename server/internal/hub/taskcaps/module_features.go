@@ -7,12 +7,15 @@ import (
 	"time"
 )
 
+// modulesMarker is the wire feature flag announcing that module.<id> flags are published.
+const modulesMarker = "modules"
+
 // DefaultModuleHoldWindow bounds how long the Hub keeps a disconnected manager's
 // last confirmed module feature flags in hello.features during a brief restart or
 // reconnect, matching the hub's transient bus-loss grace window.
 const DefaultModuleHoldWindow = 2 * time.Minute
 
-// ModulesMarker is the wire feature flag announcing that module.<id> flags are published.
+// ModulesMarker is the exported form of modulesMarker.
 const ModulesMarker = modulesMarker
 
 // IsModuleFeature reports whether flag is the modules marker or a module.<id> flag.
@@ -98,9 +101,13 @@ type ModuleHold struct {
 }
 
 // Hold records the module flags confirmed by manager id before its bus connection
-// ended using the hold's clock.
-func (h *ModuleHold) Hold(id string, features []string) {
+// ended using the hold's clock, and says how long they stay: 0 when there are none.
+func (h *ModuleHold) Hold(id string, features []string) time.Duration {
 	h.HoldAt(id, features, h.now())
+	if len(h.byID[id].features) == 0 {
+		return 0
+	}
+	return h.graceWindow()
 }
 
 // HoldAt records the module flags confirmed by manager id at now. If features did

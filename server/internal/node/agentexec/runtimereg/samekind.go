@@ -7,10 +7,6 @@ import (
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
-// SameKind reports whether a runtime runs only its own launchers
-// (caps.same_kind).
-func SameKind(capsSameKind bool) bool { return capsSameKind }
-
 // CleanInstead keeps what a runtime says it did not start as asked when well
 // formed: a launcher name, an effort of Persona's, a model of bounded length;
 // nil when nothing is left. effortValid reports an effort mode accepted by the

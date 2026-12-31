@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -86,14 +87,14 @@ func TestRuntimeNamesItsUnlistedTranscripts(t *testing.T) {
 	// Away for longer than the list of sessions not running goes back: its word no longer stands.
 	n.runtimes.mu.Lock()
 	u := n.runtimes.unlisted["paseo"]
-	if u.gone.IsZero() || !u.set[archived] {
+	if u.Gone.IsZero() || !u.Set[archived] {
 		n.runtimes.mu.Unlock()
 		t.Fatalf("kept as %+v", u)
 	}
-	u.gone = time.Now().Add(-unlistedKeep - time.Second)
+	u.Gone = time.Now().Add(-runtimereg.UnlistedKeep - time.Second)
 	n.runtimes.unlisted["paseo"] = u
 	a := n.runtimes.away["paseo"]
-	a.Gone = u.gone
+	a.Gone = u.Gone
 	n.runtimes.away["paseo"] = a
 	n.runtimes.mu.Unlock()
 	if got := n.runtimes.unlistedTranscripts(); got != nil {
@@ -175,29 +176,14 @@ func TestRuntimeArchivedSessionKeepsItsID(t *testing.T) {
 	}
 }
 
-// What a push may name: ids Claude itself uses, a bounded number of them; and a connection says when they changed.
+// Registry-level unlisted retention: connection hello guard, change tracking,
+// and reconnect overlap. Pure UnlistedSet validation and cap rules live in
+// node/agentexec/runtimereg/unlisted_test.go.
 func TestUnlistedSet(t *testing.T) {
 	const a, b = "5d510000-0000-4000-8000-00000000000a", "5d510000-0000-4000-8000-00000000000b"
-	if got := unlistedSet(nil); got != nil {
-		t.Fatalf("none named: %v", got)
-	}
-	if got := unlistedSet([]string{"", "../x", "has space"}); got != nil {
-		t.Fatalf("no id among them: %v", got)
-	}
-	if got := unlistedSet([]string{a, "../x", a, b}); len(got) != 2 || !got[a] || !got[b] {
-		t.Fatalf("named %v", got)
-	}
-	many := make([]string, 0, unlistedMax+50)
-	for i := range unlistedMax + 50 {
-		many = append(many, "5d51"+hex8(i)+"-0000-4000-8000-000000000000")
-	}
-	// Too many: the last ones named are kept (a runtime names its latest last).
-	if got := unlistedSet(many); len(got) != unlistedMax || got[many[0]] || !got[many[len(many)-1]] {
-		t.Fatalf("kept %d of %d, the first %v, the last %v", len(got), len(many), got[many[0]], got[many[len(many)-1]])
-	}
 	reg := newRuntimeRegistry()
 	h := reg.add(nil)
-	if reg.setUnlisted(h, unlistedSet([]string{a})) || reg.unlistedTranscripts() != nil {
+	if reg.setUnlisted(h, runtimereg.UnlistedSet([]string{a}, validID)) || reg.unlistedTranscripts() != nil {
 		t.Fatal("a connection that has not said hello named transcripts")
 	}
 	h.hello, h.ready = runtimeHello{Runtime: "paseo"}, true
@@ -205,26 +191,20 @@ func TestUnlistedSet(t *testing.T) {
 		set     []string
 		changed bool
 	}{{nil, false}, {[]string{a}, true}, {[]string{a}, false}, {[]string{b}, true}, {[]string{a, b}, true}, {[]string{b, a}, false}, {nil, true}, {nil, false}} {
-		if got := reg.setUnlisted(h, unlistedSet(c.set)); got != c.changed {
+		if got := reg.setUnlisted(h, runtimereg.UnlistedSet(c.set, validID)); got != c.changed {
 			t.Fatalf("set %v: changed %v, want %v", c.set, got, c.changed)
 		}
 	}
 	// Two connections of one runtime (it reconnected before the old one was gone): the one that leaves takes nothing.
-	reg.setUnlisted(h, unlistedSet([]string{a}))
+	reg.setUnlisted(h, runtimereg.UnlistedSet([]string{a}, validID))
 	again := reg.add(nil)
 	again.hello, again.ready = h.hello, true
 	reg.remove(h)
-	if u := reg.unlisted["paseo"]; !u.gone.IsZero() || !u.set[a] {
+	if u := reg.unlisted["paseo"]; !u.Gone.IsZero() || !u.Set[a] {
 		t.Fatalf("after the old connection left: %+v", u)
 	}
 	reg.remove(again)
-	if u := reg.unlisted["paseo"]; u.gone.IsZero() || !reg.unlistedTranscripts()[a] {
+	if u := reg.unlisted["paseo"]; u.Gone.IsZero() || !reg.unlistedTranscripts()[a] {
 		t.Fatalf("after the runtime left: %+v", u)
 	}
-}
-
-// hex8 is i as four hex digits (ids for a test that needs many).
-func hex8(i int) string {
-	const digits = "0123456789abcdef"
-	return string([]byte{digits[i>>12&15], digits[i>>8&15], digits[i>>4&15], digits[i&15]})
 }

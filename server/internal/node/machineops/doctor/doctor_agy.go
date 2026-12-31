@@ -16,9 +16,6 @@ import (
 // legacyAgyLaunchAgentCheck is the stable check name for obsolete standalone Antigravity agents.
 const legacyAgyLaunchAgentCheck = "agy-legacy-launchagent"
 
-// LegacyAgyLaunchAgentCheck is the exported check name for root wiring.
-const LegacyAgyLaunchAgentCheck = legacyAgyLaunchAgentCheck
-
 func plistStrings(b []byte) []string {
 	d := xml.NewDecoder(bytes.NewReader(b))
 	var out []string
@@ -79,8 +76,8 @@ func isLegacyAgyDesktopPlist(path string) bool {
 	return false
 }
 
-// LaunchAgentLabel reads the Label from a plist, falling back to the file name without .plist.
-func LaunchAgentLabel(path, name string) string {
+// launchAgentLabel reads the Label from a plist, falling back to the file name without .plist.
+func launchAgentLabel(path, name string) string {
 	fallback := strings.TrimSuffix(name, ".plist")
 	b, ok := readPlistLimited(path)
 	if !ok {
@@ -142,7 +139,7 @@ func fixLegacyAgyLaunchAgents(ctx context.Context, opts Options, items []string)
 		path := filepath.Join(opts.LegacyAgyLaunchAgentsDir, name)
 		if opts.Launchctl != nil && domain != "" {
 			stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			out, err := opts.Launchctl(stopCtx, "bootout", domain+"/"+LaunchAgentLabel(path, name))
+			out, err := opts.Launchctl(stopCtx, "bootout", domain+"/"+launchAgentLabel(path, name))
 			cancel()
 			if err != nil && !launchctlNotLoaded(out, err) {
 				continue

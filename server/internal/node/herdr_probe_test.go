@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // When herdr's probe times out (busy host), herdrRunning must report known=false instead of falsely
@@ -54,18 +56,18 @@ func TestEnsureHerdrDoesNotSpawnDuplicateOnTimeout(t *testing.T) {
 			n, _ := downHerdrNode(t)
 			fl := &fakeLaunch{}
 			withLaunchHerdr(t, fl)
-			prevDial := dialHerdr
-			dialHerdr = func(context.Context, string) (net.Conn, error) {
+			prevDial := herdr.DialFn
+			herdr.DialFn = func(context.Context, string) (net.Conn, error) {
 				return nil, tc.err
 			}
-			t.Cleanup(func() { dialHerdr = prevDial })
+			t.Cleanup(func() { herdr.DialFn = prevDial })
 
 			if running, known := n.herdrRunning(context.Background()); running || known {
 				t.Fatalf("herdrRunning under %s: running=%v known=%v, want false, false", tc.name, running, known)
 			}
 			err := n.ensureHerdr(context.Background(), "busy probe test")
-			if !errors.Is(err, errHerdrBusy) {
-				t.Fatalf("ensureHerdr error = %v, want errHerdrBusy", err)
+			if !errors.Is(err, herdr.ErrBusy) {
+				t.Fatalf("ensureHerdr error = %v, want herdr.ErrBusy", err)
 			}
 			if got := fl.starts.Load(); got != 0 {
 				t.Fatalf("ensureHerdr spawned %d duplicate server(s) during busy probe", got)

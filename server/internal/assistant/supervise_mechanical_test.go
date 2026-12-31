@@ -15,6 +15,9 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,6 +30,10 @@ func setMechanicalTodo(s *Service, todo Todo) {
 }
 
 func TestMechanicalSignalTable(t *testing.T) {
+	putWake := func(s *Service, c *proto.Session, turnAt, wakeAt time.Time) {
+		s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: turnAt, WakeAt: &wakeAt,
+			Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wakeAt}})
+	}
 	for _, tc := range []struct {
 		name         string
 		setup        func(*testing.T, *Service, *fakeHub, *Todo, *proto.Session, time.Time)
@@ -35,39 +42,35 @@ func TestMechanicalSignalTable(t *testing.T) {
 		{name: "open upstream review stays for supervisor"},
 		{name: "merged and passing advances delivery without acceptance", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
-		}, wantDelivery: deliveryMerged},
+		}, wantDelivery: stages.DeliveryMerged},
 		{name: "merged delivery gate stays for supervisor", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, _ *proto.Session, _ time.Time) {
-			todo.Delivery.State = deliveryMerged
+			todo.Delivery.State = stages.DeliveryMerged
 			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 		}},
 		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(time.Hour)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt, now.Add(time.Hour))
 		}},
 		{name: "native scheduled wake defers with triage wake disabled", setup: func(_ *testing.T, s *Service, f *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
 			todo.Delivery = nil
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 			f.setSessions("box", *c)
+			s.work.mu.Lock()
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
+			s.work.mu.Unlock()
 		}},
 		{name: "expired wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(-time.Minute)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt, now.Add(-time.Minute))
 			todo.Delivery = nil
 		}},
 		{name: "stale wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(time.Hour)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt.Add(-time.Hour), WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt.Add(-time.Hour), now.Add(time.Hour))
 			todo.Delivery = nil
 		}},
 		{name: "wake disabled does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
-			at := now.Add(time.Hour)
-			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt, WakeAt: &at,
-				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: at}})
+			putWake(s, c, c.UpdatedAt, now.Add(time.Hour))
+			s.work.mu.Lock()
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
+			s.work.mu.Unlock()
 			todo.Delivery = nil
 		}},
 	} {
@@ -81,18 +84,12 @@ func TestMechanicalSignalTable(t *testing.T) {
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)
 			got := todoNow(s, todo.ID)
 			wantRetry := tc.name == "current future wake defers" || tc.name == "native scheduled wake defers with triage wake disabled"
-			if handled || !retry.IsZero() && !wantRetry {
-				t.Fatalf("mechanical signal was handled or unexpectedly retried: handled=%v retry=%v todo=%+v", handled, retry, got)
-			}
+			failSupervisionIf(t, handled || !retry.IsZero() && !wantRetry, "mechanical signal was handled or unexpectedly retried: handled=%v retry=%v todo=%+v", handled, retry, got)
 			if got.Supervision.State != todo.Supervision.State || len(got.Supervision.Reviews) != len(todo.Supervision.Reviews) || got.DoneAt != nil {
 				t.Fatalf("mechanical path fabricated a park or changed review state: before=%+v after=%+v", todo.Supervision, got)
 			}
-			if tc.wantDelivery != "" && (got.Delivery == nil || got.Delivery.State != tc.wantDelivery || got.DoneAt != nil || got.Supervision.State != "") {
-				t.Fatalf("delivery transition accepted/failed: %+v", got)
-			}
-			if (tc.name == "current future wake defers" || tc.name == "native scheduled wake defers with triage wake disabled") && (retry.IsZero() || handled || got.Supervision.State != "") {
-				t.Fatalf("future wake not deferred: handled=%v retry=%v todo=%+v", handled, retry, got)
-			}
+			failSupervisionIf(t, tc.wantDelivery != "" && (got.Delivery == nil || got.Delivery.State != tc.wantDelivery || got.DoneAt != nil || got.Supervision.State != ""), "delivery transition accepted/failed: %+v", got)
+			failSupervisionIf(t, (tc.name == "current future wake defers" || tc.name == "native scheduled wake defers with triage wake disabled") && (retry.IsZero() || handled || got.Supervision.State != ""), "future wake not deferred: handled=%v retry=%v todo=%+v", handled, retry, got)
 			if tc.wantDelivery == "" && tc.name != "current future wake defers" && tc.name != "native scheduled wake defers with triage wake disabled" && got.Supervision.State != "" {
 				t.Fatalf("unexpected parking: %+v", got.Supervision)
 			}
@@ -109,16 +106,16 @@ func TestMechanicalSignalFailsOpen(t *testing.T) {
 		signal superviseSignal
 		mutate func(*testing.T, *Service, *fakeHub, *Todo, *proto.Session, time.Time)
 	}{
-		{"review signal", superviseSignal{Kind: sigReview}, nil}, {"failed signal", superviseSignal{Kind: sigFailed}, nil},
+		{"review signal", superviseSignal{Kind: supervisequeue.SigReview}, nil}, {"failed signal", superviseSignal{Kind: sigFailed}, nil},
 		{"needs you", superviseSignal{Kind: sigNeedsYou}, nil}, {"interrupted", superviseSignal{Kind: sigInterrupted}, nil},
 		{"all agents stopped needs judgment", superviseSignal{Kind: sigAllStopped}, nil},
 		{"owner ended parking with a decision", superviseSignal{Kind: sigParkDecided}, nil},
-		{"unjudged", superviseSignal{Kind: sigUnjudged}, nil}, {"question report", superviseSignal{Kind: sigReport, Report: upReportQuestion}, nil},
+		{"unjudged", superviseSignal{Kind: supervisequeue.SigUnjudged}, nil}, {"question report", superviseSignal{Kind: sigReport, Report: upReportQuestion}, nil},
 		{"rework", superviseSignal{Kind: sigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
-			t.Supervision.State = reviewRework
+			t.Supervision.State = todobook.ReviewRework
 		}},
 		{"pending review", superviseSignal{Kind: sigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
-			t.Supervision.State = reviewPending
+			t.Supervision.State = todobook.ReviewPending
 		}},
 		{"owner wait", superviseSignal{Kind: sigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
 			t.Supervision.Waits = &OwnerWait{Reason: "choose"}
@@ -211,9 +208,7 @@ func TestMechanicalSignalFailsOpen(t *testing.T) {
 			g.Machine, g.Session = c.MachineID, c.SessionID
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)
 			got := todoNow(s, todo.ID)
-			if handled || !retry.IsZero() || got.Supervision.State != todo.Supervision.State || got.DoneAt != nil {
-				t.Fatalf("not fail-open: handled=%v retry=%v todo=%+v", handled, retry, got)
-			}
+			failSupervisionIf(t, handled || !retry.IsZero() || got.Supervision.State != todo.Supervision.State || got.DoneAt != nil, "not fail-open: handled=%v retry=%v todo=%+v", handled, retry, got)
 		})
 	}
 }
@@ -255,17 +250,13 @@ func TestScreenMechanicalSignalsDefersIdleWithReportSiblingAndWake(t *testing.T)
 	report := superviseSignal{Todo: todo.ID, Kind: sigReport, Key: "report-1", Machine: "box", Session: c.SessionID}
 
 	got := s.screenMechanicalSignals(context.Background(), []superviseSignal{report, idle}, now, now.Add(-time.Minute))
-	if len(got) != 1 || got[0].Kind != sigReport {
-		t.Fatalf("a live wakeup did not defer the report's idle sibling: %+v", got)
-	}
+	failSupervisionIf(t, len(got) != 1 || got[0].Kind != sigReport, "a live wakeup did not defer the report's idle sibling: %+v", got)
 	for _, call := range f.calls {
 		if call.Method == "git.pr" {
 			t.Fatalf("wake-only screening inspected the PR: calls=%+v", f.calls)
 		}
 	}
-	if state := todoNow(s, todo.ID).Supervision.State; state != "" {
-		t.Fatalf("wake-only screening changed supervision state to %q", state)
-	}
+	requireSupervisionEqual(t, todoNow(s, todo.ID).Supervision.State, "", "wake-only screening changed supervision state to %q")
 	// Put back, it is not due again at once (the digest would spin on it), nor when the watch raises it again.
 	for _, raise := range []bool{false, true} {
 		if raise {
@@ -304,16 +295,10 @@ func TestScreenMechanicalSignalsDeferredIdleLeavesDigestBatch(t *testing.T) {
 	before := len(assistantSendsTo(f, "conv1"))
 	wakeRound(s, idle, superviseSignal{Todo: other.ID, Kind: sigInterrupted, Key: "other-1", At: now.Add(-50 * time.Minute)})
 	text := strings.Join(f.noticesTo("conv1")[before:], "\n")
-	if strings.Contains(text, todo.ID+"，signal=idle") {
-		t.Fatalf("batch release reclaimed the deferred idle: %s", text)
-	}
-	if !strings.Contains(text, "signal=interrupted") {
-		t.Fatalf("the other to-do did not release the digest control: %s", text)
-	}
+	failSupervisionIf(t, strings.Contains(text, todo.ID+"，signal=idle"), "batch release reclaimed the deferred idle: %s", text)
+	failSupervisionIf(t, !strings.Contains(text, "signal=interrupted"), "the other to-do did not release the digest control: %s", text)
 	deferred, ok := pendingSuperviseSignal(s, todo.ID, sigIdle)
-	if !ok || deferred.batchTo != "" || !deferred.batchUntil.IsZero() {
-		t.Fatalf("deferred idle retained its batch: pending=%v signal=%+v", ok, deferred)
-	}
+	failSupervisionIf(t, !ok || deferred.batchTo != "" || !deferred.batchUntil.IsZero(), "deferred idle retained its batch: pending=%v signal=%+v", ok, deferred)
 }
 
 func TestScreenMechanicalSignalsDefersIdleDuringWakeupTurn(t *testing.T) {
@@ -329,9 +314,7 @@ func TestScreenMechanicalSignalsDefersIdleDuringWakeupTurn(t *testing.T) {
 	idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: "box", Session: c.SessionID}
 
 	got := s.screenMechanicalSignals(context.Background(), []superviseSignal{idle}, now, now.Add(-time.Minute))
-	if len(got) != 0 {
-		t.Fatalf("the previous stop's idle was released during its wakeup turn: %+v", got)
-	}
+	failSupervisionIf(t, len(got) != 0, "the previous stop's idle was released during its wakeup turn: %+v", got)
 	g, deferred := pendingSuperviseSignal(s, todo.ID, sigIdle)
 	if wait, _ := digestWait(now, time.Time{}, []superviseSignal{g}, superviseTimings{}); !deferred || wait < supervisequeue.HoldMin {
 		t.Fatalf("the wakeup turn's stale idle was not held for rescreening: pending=%v due in %s", deferred, wait)
@@ -352,9 +335,7 @@ func TestPRConflictIsNeverMechanicalWithoutAgents(t *testing.T) {
 			if got := s.screenMechanicalSignals(context.Background(), []superviseSignal{g}, now, time.Time{}); len(got) != 1 || got[0].Kind != sigPRConflict {
 				t.Fatalf("responsible supervisor lost the conflict: %+v", got)
 			}
-			if len(f.asked) != 0 || todoNow(s, todo.ID).Supervision.State != "" {
-				t.Fatal("screening changed the task or called a model instead of forwarding the signal")
-			}
+			failSupervisionIf(t, len(f.asked) != 0 || todoNow(s, todo.ID).Supervision.State != "", "screening changed the task or called a model instead of forwarding the signal")
 		})
 	}
 }
@@ -385,24 +366,20 @@ func TestSendDigestRoutesOpenReviewForSupervision(t *testing.T) {
 func TestMechanicalDeliveryPersistenceFailureFailsOpen(t *testing.T) {
 	s, f, todo, c, now := mechanicalFixture(t)
 	old := *todo.Delivery
-	if !s.setTaskDelivery(context.Background(), todo.ID, old) {
-		t.Fatal("could not seed persisted delivery")
-	}
+	failSupervisionIf(t, !s.setTaskDelivery(context.Background(), todo.ID, old), "could not seed persisted delivery")
 	st := s.store().(*memStore)
 	st.FailPuts(errors.New("disk unavailable"))
 	mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 	setMechanicalTodo(s, todo)
 	handled, retry := s.mechanicalSignal(context.Background(), superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: "box", Session: c.SessionID}, now)
 	got := todoNow(s, todo.ID)
-	if handled || !retry.IsZero() || got.Delivery == nil || *got.Delivery != old || got.Supervision.State != "" {
-		t.Fatalf("failed delivery persistence was consumed: handled=%v retry=%v todo=%+v", handled, retry, got)
-	}
+	failSupervisionIf(t, handled || !retry.IsZero() || got.Delivery == nil || *got.Delivery != old || got.Supervision.State != "", "failed delivery persistence was consumed: handled=%v retry=%v todo=%+v", handled, retry, got)
 }
 
 func TestSupervisionIdleShell(t *testing.T) {
 	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
 		setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOutcomes })
-		todo.Supervision.State, todo.Supervision.Round = reviewRework, 1
+		todo.Supervision.State, todo.Supervision.Round = todobook.ReviewRework, 1
 		setMechanicalTodo(s, todo)
 		c := reviewWorker(proto.StatusDone)
 		c.State = proto.StateUnread
@@ -411,7 +388,7 @@ func TestSupervisionIdleShell(t *testing.T) {
 		wake := func(text string) {
 			c.LastText, c.UpdatedAt = text, time.Now()
 			f.setSessions("box", c)
-			s.superviseJudged(t.Context(), todo, c.UpdatedAt, taskDoneCheck{Verdict: verdictNotDone, Reason: text}, nil)
+			s.superviseJudged(t.Context(), todo, c.UpdatedAt, turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: text}, nil)
 			time.Sleep(time.Second) // sleep-ok: advance the virtual digest clock
 		}
 		wake("first")
@@ -429,11 +406,9 @@ func TestSupervisionIdleShell(t *testing.T) {
 			t.Errorf("live wait brought wakes to %d, want 1", n)
 		}
 		idle, ok := pendingSuperviseSignal(s, todo.ID, sigIdle)
-		for _, kind := range []string{sigFailed, sigReview, sigNeedsYou, sigDecide, sigTimedOut, sigStuck, sigInterrupted} {
+		for _, kind := range []string{sigFailed, supervisequeue.SigReview, sigNeedsYou, sigDecide, sigTimedOut, sigStuck, sigInterrupted} {
 			kept, held := s.partitionFinalWakeSignals(t.Context(), []superviseSignal{idle, {Todo: todo.ID, Kind: kind}}, time.Now(), "drain")
-			if !ok || len(kept) != 1 || kept[0].Kind != kind || len(held) != 1 || held[0].Kind != sigIdle {
-				t.Fatalf("lost %s or released waiting idle", kind)
-			}
+			failSupervisionIf(t, !ok || len(kept) != 1 || kept[0].Kind != kind || len(held) != 1 || held[0].Kind != sigIdle, "lost %s or released waiting idle", kind)
 		}
 		c.Background, c.BackgroundWorking, c.BackgroundWaiting, c.State = nil, false, false, proto.StateUnread
 		wake("third")
@@ -448,10 +423,10 @@ func TestSupervisionIdleShell(t *testing.T) {
 func TestAskingAnswersWhatRaisingDoes(t *testing.T) {
 	s, _, todo := newSupervisedServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}})
 	stopSupervisionTimers(s)
-	s.turnOf(t.Context(), todo.ID) // reads the ledger, which a turn's signal is written to
+	s.tasks.turns.Lookup(t.Context(), todo.ID) // reads the ledger, which a turn's signal is written to
 	todo.Supervision.Waits = &OwnerWait{At: time.Now()}
 	kinds := map[string]string{"sigStalled": sigStalled, "sigForegroundStalled": sigForegroundStalled, "sigNoProgress": sigNoProgress, "sigOrphaned": sigOrphaned,
-		"sigEstimateDue": sigEstimateDue, "sigNeedsYou": sigNeedsYou, "sigReview": sigReview, "sigTimedOut": sigTimedOut, "sigAllStopped": sigAllStopped}
+		"sigEstimateDue": sigEstimateDue, "sigNeedsYou": sigNeedsYou, "supervisequeue.SigReview": supervisequeue.SigReview, "sigTimedOut": sigTimedOut, "sigAllStopped": sigAllStopped}
 	src, err := os.ReadFile("supervise_signals.go")
 	mustDo(t, err)
 	_, watch, _ := strings.Cut(string(src), "\nfunc watchSignals(")
@@ -462,7 +437,7 @@ func TestAskingAnswersWhatRaisingDoes(t *testing.T) {
 	b, stretch := &s.supervise, rapid.SampledFrom([]string{"", "before", "now"})
 	reporters := rapid.SampledFrom([]map[string]reporter{{}, {todo.Origin: {StoppedAt: &todo.CreatedAt}}})
 	state := func() string {
-		raw, err := json.Marshal([]any{s.tasks.turns.doc, b.pending, b.sent, b.taken, storedSupervisePending(t, s)})
+		raw, err := json.Marshal([]any{ledgerDocForTest(t, s), b.pending, b.sent, b.taken, storedSupervisePending(t, s)})
 		mustDo(t, err)
 		return string(raw)
 	}
@@ -497,7 +472,7 @@ func TestAQueuedEstimateCueIsJudgedAsBeforeItsMark(t *testing.T) {
 	failSupervisionIf(t, !s.estimateDueCurrent(todo, told, key, true), "the queue's own copy is dropped")
 	rapid.Check(t, func(r *rapid.T) {
 		task, b, v, key := todo, brief, *todo.Supervision, rapid.SampledFrom([]string{key, "of another estimate", ""}).Draw(r, "key")
-		task.Supervision, v.State = &v, rapid.SampledFrom([]string{"", reviewPending, reviewNeedsUser, reviewParked, reviewUserCheck}).Draw(r, "state")
+		task.Supervision, v.State = &v, rapid.SampledFrom([]string{"", todobook.ReviewPending, todobook.ReviewNeedsUser, todobook.ReviewParked, todobook.ReviewUserCheck}).Draw(r, "state")
 		task.DoneAt, b.EstimateSourceNow = rapid.SampledFrom([]*time.Time{nil, &todo.CreatedAt}).Draw(r, "done"), rapid.SampledFrom([]string{brief.EstimateSourceNow, "learned"}).Draw(r, "source")
 		before := s.estimateDueCurrent(task, b, key, false)
 		b.EstimateDueToldAt = &todo.CreatedAt

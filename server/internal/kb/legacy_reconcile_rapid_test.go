@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"maps"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
 // The reconciliation transform only fills missing fields: for every randomized
@@ -27,10 +29,15 @@ func TestLegacyItemReconcileRapidIdempotentAndPreserving(t *testing.T) {
 			Draw(rt, "body_state")
 		hasWriter := rapid.Bool().Draw(rt, "has_writer")
 		writerBy := rapid.SampledFrom([]string{UserWriter, ExtensionWriter("synthetic"), ""}).Draw(rt, "writer_by")
-		source := rapid.SampledFrom([]string{"", UserWriter, "lark", "synthetic-extension"}).Draw(rt, "source")
+		source := rapid.SampledFrom([]string{"", UserWriter, larksyncwire.ConnectorID, "lark", "synthetic-extension"}).Draw(rt, "source")
+		hasSourceRef := rapid.Bool().Draw(rt, "has_source_ref")
+		refChannel := rapid.SampledFrom([]string{"", larksyncwire.ConnectorID, "other-connector"}).Draw(rt, "ref_channel")
+		refEntry := rapid.SampledFrom([]string{larksyncwire.EntryDrive, larksyncwire.EntryWiki, larksyncwire.EntryDocSearch, larksyncwire.EntryMessage}).Draw(rt, "ref_entry")
 		existingSignals := rapid.SliceOf(rapid.SampledFrom([]string{
-			kbwire.SignalMentions, kbwire.SignalCommentMentions, kbwire.SignalAuthored, kbwire.SignalViewed,
+			kbwire.SignalMentions, kbwire.SignalCommentMentions, kbwire.SignalAuthored, kbwire.SignalViewed, "future_signal",
 		})).Draw(rt, "signals")
+		locked := rapid.Bool().Draw(rt, "locked")
+		hasTaggedAt := rapid.Bool().Draw(rt, "has_tagged_at")
 		extraKey := rapid.Bool().Draw(rt, "extra_key")
 
 		it := &Item{
@@ -41,6 +48,13 @@ func TestLegacyItemReconcileRapidIdempotentAndPreserving(t *testing.T) {
 			BodyState: bodyState,
 			Signals:   existingSignals,
 			Source:    source,
+		}
+		it.Locked = locked
+		if hasTaggedAt {
+			it.TaggedAt = time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+		}
+		if hasSourceRef {
+			it.Sources = []kbwire.SourceRef{{Channel: refChannel, Entry: refEntry}}
 		}
 		if bodyState == kbwire.BodyComplete {
 			it.BodyBytes = len(content)
@@ -64,14 +78,26 @@ func TestLegacyItemReconcileRapidIdempotentAndPreserving(t *testing.T) {
 		if source != "" {
 			raw["source"] = source
 		}
+		if hasSourceRef {
+			raw["sources"] = it.Sources
+		}
+		if locked {
+			raw["locked"] = true
+		}
+		if hasTaggedAt {
+			raw["tagged_at"] = it.TaggedAt
+		}
 		if extraKey {
 			raw["locked_fields"] = []string{"tags"}
 		}
 
-		updates := legacyItemReconcileUpdates(it)
+		updates, clearTaggedAt := legacyItemReconcileUpdates(it)
 		originalKeys := maps.Clone(raw)
 		for k, v := range updates {
 			raw[k] = v
+		}
+		if clearTaggedAt {
+			delete(raw, "tagged_at")
 		}
 
 		// Every key the pass does not change keeps its original value.
@@ -79,21 +105,26 @@ func TestLegacyItemReconcileRapidIdempotentAndPreserving(t *testing.T) {
 			if _, changed := updates[k]; changed {
 				continue
 			}
+			if k == "tagged_at" && clearTaggedAt {
+				continue
+			}
 			if !legacyJSONEqual(v, raw[k]) {
 				rt.Fatalf("key %q changed from %#v to %#v", k, v, raw[k])
 			}
 		}
-		// An explicit body state is never overwritten.
+		// An explicit body state is never overwritten; blank content never sets complete.
 		if bodyState != "" {
 			if _, changed := updates["body_state"]; changed {
 				rt.Fatalf("explicit body_state %q overwritten", bodyState)
 			}
-		} else if content != "" {
+		} else if strings.TrimSpace(content) != "" {
 			if got, _ := raw["body_state"].(string); got != kbwire.BodyComplete {
 				rt.Fatalf("body_state = %v, want complete for stored content", raw["body_state"])
 			}
+		} else if _, changed := updates["body_state"]; changed {
+			rt.Fatalf("blank content must not set body_state: %#v", updates)
 		}
-		// Existing signals are preserved in order and authored is added at most once.
+		// Existing signals are preserved and authored is added at most once.
 		finalSignals, _ := raw["signals"].([]string)
 		for _, s := range existingSignals {
 			if !legacyContainsString(finalSignals, s) {
@@ -114,6 +145,10 @@ func TestLegacyItemReconcileRapidIdempotentAndPreserving(t *testing.T) {
 		if gotCount := legacyCountString(finalSignals, kbwire.SignalAuthored); gotCount != wantCount {
 			rt.Fatalf("authored count = %d, want %d (signals=%v)", gotCount, wantCount, finalSignals)
 		}
+		wantClearTaggedAt := ownershipProven && !origHasAuthored && !locked && hasTaggedAt
+		if clearTaggedAt != wantClearTaggedAt {
+			rt.Fatalf("clearTaggedAt = %v, want %v", clearTaggedAt, wantClearTaggedAt)
+		}
 
 		// Re-decode the patched record and apply again: no further change.
 		b, err := json.Marshal(raw)
@@ -124,8 +159,8 @@ func TestLegacyItemReconcileRapidIdempotentAndPreserving(t *testing.T) {
 		if err := json.Unmarshal(b, &patched); err != nil {
 			rt.Fatal(err)
 		}
-		if again := legacyItemReconcileUpdates(&patched); again != nil {
-			rt.Fatalf("second pass produced updates %#v on %+v", again, patched)
+		if again, againClear := legacyItemReconcileUpdates(&patched); again != nil || againClear {
+			rt.Fatalf("second pass produced updates %#v clearTaggedAt=%v on %+v", again, againClear, patched)
 		}
 	})
 }

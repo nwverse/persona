@@ -23,10 +23,6 @@ const compactRecoveryBytes = 6 * 1024
 
 type compactRecoveryData = prompts.CompactRecovery
 
-func recoveryTodoInScope(t Todo, session string, main bool) bool {
-	return main || truth.InScope(session, "", t.Origin, t.DirectionID, t.ConversationID) || t.Supervision != nil && t.Supervision.Supervisor == session
-}
-
 // compactRecoverySource reads only records in this managed conversation's scope. Agent outcomes are deliberately
 // excluded from user decisions. Thread/card/manual choices retain their own durable provenance.
 func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) compactRecoveryData {
@@ -38,7 +34,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 	main := cfg.Main == p.SessionID && cfg.mainRouteMachine() == p.MachineID
 	leader := s.runtimeLeadEligible(ctx, p.SessionID) && s.sameMachine(p.MachineID, s.directionMachine(ctx, cfg, p.SessionID))
 	loadErr := s.ensureTodosLoaded(ctx)
-	worker, isWorker := s.openTodoOfAgent(p.MachineID, p.SessionID)
+	worker, isWorker := s.todos.activeTodo([2]string{p.MachineID, p.SessionID})
 	// The owner's other conversations read their own scope, as a leader does, once the budget admits them (#24669).
 	if !main && !leader && !isWorker && s.compactRecoveryBudget(ctx, p) == 0 {
 		return out
@@ -64,7 +60,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			lead = id
 		}
 	}
-	if d := s.directionOf(lead); d != nil && d.EndedAt == nil {
+	if d := s.directions().Of(lead); d != nil && d.EndedAt == nil {
 		for _, line := range strings.Split(d.Notes, "\n") {
 			out.Rules = append(out.Rules, prompts.RecoveryEntry{Source: "direction/" + lead + "/notes", Text: line})
 		}
@@ -72,7 +68,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			slugs = append(slugs, d.Project)
 		}
 	}
-	if (main || leader) && cfg.workGuideOn() {
+	if (main || leader) && cfg.Prompt.WorkGuide() {
 		out.Rules = append(out.Rules, prompts.RecoveryEntry{
 			Source: "protocol/persona-work",
 			Text:   segmentrotate.DefaultWorkGuideProtocolSummary(answerLanguage(s.hello(ctx).Locale)),
@@ -187,7 +183,7 @@ func (s *Service) compactRecoveryBudget(ctx context.Context, p ContextParams) in
 		return compactRecoveryBytes
 	}
 	if s.ensureTodosLoaded(ctx) == nil {
-		if _, ok := s.openTodoOfAgent(p.MachineID, p.SessionID); ok {
+		if _, ok := s.todos.activeTodo([2]string{p.MachineID, p.SessionID}); ok {
 			return 3 * 1024
 		}
 	}
@@ -239,7 +235,8 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 		data.Promises = promisecheck.Recovery(ctx, s.store(), p.MachineID, p.SessionID, string(s.lang(ctx)))
 	}
 	data.Evidence = compaction.Restore(p.Checkpoint, s.compactionProfile(ctx, p))
-	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, s.promptContextDedupOn(ctx))}
+	cfg := s.settings(ctx)
+	return ContextResult{RecoveryID: p.RecoveryID, Recovery: truth.Assemble(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget, cfg.Prompt.ContextDedup())}
 }
 
 type waitHost struct {
@@ -271,13 +268,17 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		refs[a2aRef{h.machine, h.sid}] = []string{h.sid}
 	}
 	cfg := s.settings(ctx)
-	s.accept.mu.Lock()
-	if !s.loadAcceptLocked(ctx) {
-		s.accept.mu.Unlock()
+	if !s.accept.Ready(ctx) {
 		p.Missing("acceptance")
 		return
 	}
-	s.accept.mu.Unlock()
+	var queued map[string]*PlanTask
+	if slices.ContainsFunc(h.todos, func(t Todo) bool { return t.DoneAt == nil && t.CancelledAt == nil }) {
+		var err error
+		if queued, err = s.queuedTodoTasks(ctx); err != nil {
+			p.MissingLaunch()
+		}
+	}
 	for _, t := range h.todos {
 		if ctx.Err() != nil {
 			return
@@ -285,15 +286,18 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		if t.CancelledAt != nil {
 			continue
 		}
-		if a, readable, ok := s.askCopyReadable(t.ID); !readable {
+		if a, readable, ok := s.accept.Read(t.ID); !readable {
 			p.Missing("acceptance")
-		} else if ok && a.AcceptedAt.IsZero() && acceptRoundWaits(&a, t, false, cfg.OrchestrationPolicy) {
-			p.Acceptance(t.ID, decideAsk(&a), heldForBriefing(&a))
+		} else if ok && a.AcceptedAt.IsZero() && a.Waits(taskFacts(t), cfg.Permissions.SavedPolicy(), false) {
+			p.Acceptance(t.ID, a.IsDecision(), a.Held())
 		}
 		if t.DoneAt != nil {
 			continue
 		}
-		if t.Origin != "" && currentDelivery(t).waitsForOwner() {
+		if s.taskStartInFlight(t.ID) || queued[t.ID] != nil && todoWaitsForStart(t, queued[t.ID].Queue.QueuedAt) && truth.QueuedLaunchActive(queued[t.ID].Queue.Key, queued[t.ID].Skipped, queued[t.ID].Error) {
+			p.Launching(t.ID)
+		}
+		if t.Origin != "" && currentDelivery(t).WaitsForOwner() {
 			p.Approval(t.ID)
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)
@@ -362,14 +366,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 }
 
 func (s *Service) recoveryTodos(ctx context.Context, sid string, main bool, worker Todo, isWorker bool) ([]Todo, map[string]bool) {
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if isWorker && t.ID == worker.ID || !isWorker && recoveryTodoInScope(*t, sid, main) {
-			todos = append(todos, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.todos.recoveryTasks(sid, main, worker.ID, isWorker)
 	hidden := s.privateSeats(ctx, sid)
 	todos = slices.DeleteFunc(todos, func(t Todo) bool {
 		return hidden[t.Origin] || hidden[t.DirectionID] || hidden[t.ConversationID] || t.Supervision != nil && hidden[t.Supervision.Supervisor]

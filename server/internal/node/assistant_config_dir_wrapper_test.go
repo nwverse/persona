@@ -3,10 +3,15 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // A wrapper launcher that sets its own CLAUDE_CONFIG_DIR only ever opens its own profile. A conversation whose recorded
@@ -20,12 +25,12 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 			n := f.n
 			n.home = os.Getenv("HOME")
 			n.dir = filepath.Join(n.home, ".persona")
-			n.cdirs = newClaudeDirs()
-			n.cdirs.scan = func() map[int]procEnv { return nil }
+			testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			os.Unsetenv("CLAUDE_CONFIG_DIR")
 			profile := filepath.Join(n.home, ".config", "claude-code", "profiles", "work")
 			writeFile(t, filepath.Join(n.home, ".zshrc"), `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
+			settleFile(t, filepath.Join(n.home, ".zshrc"))
 			cwd := filepath.Join(n.dir, "assistant")
 			id := "a5500000-0000-4000-8000-000000000401"
 			wrapperCopy := scenario == "wrapper-holds-older-copy"
@@ -50,10 +55,10 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 			if err != nil {
 				t.Fatalf("resume refused: %v", err)
 			}
-			if got := envValue(f.proc(id).cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
+			if got := envValue(nowOf(f.proc(id)).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
 				t.Fatalf("process profile %q, want %q", got, profile)
 			}
-			if st, _ := n.state.get(id); st.ConfigDir != profile {
+			if st, _ := recordtest.Get(n.state, id); st.ConfigDir != profile {
 				t.Fatalf("recorded profile %q, want %q", st.ConfigDir, profile)
 			}
 		})
@@ -65,7 +70,7 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 func TestAssistantResumeIntoTheDefaultProfileReadsItsModelSetting(t *testing.T) {
 	f, real := resumeTest(t)
 	n := f.n
-	for _, k := range claudeModelVars {
+	for _, k := range nodeassistant.ClaudeModelVars() {
 		t.Setenv(k, "")
 	}
 	managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
@@ -86,20 +91,20 @@ func TestAssistantResumeIntoTheDefaultProfileReadsItsModelSetting(t *testing.T) 
 		t.Fatalf("resume failed: %v (child saw %q)", err, f.file("cli-profile"))
 	}
 	p := f.proc(id)
-	if got, set := lookupEnv(p.cmd.Environ(), "CLAUDE_CONFIG_DIR"); set {
+	if got, set := lookupEnv(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); set {
 		t.Fatalf("process CLAUDE_CONFIG_DIR = %q, want unset (~/.claude)", got)
 	}
 	if got := f.file("cli-profile"); got != "unset\n" {
 		t.Fatalf("CLI child CLAUDE_CONFIG_DIR = %q, want unset", got)
 	}
 	model := ""
-	if i := indexOf(p.cmd.Args, "--model"); i >= 0 && i+1 < len(p.cmd.Args) {
-		model = p.cmd.Args[i+1]
+	if i := indexOf(nowOf(p).Cmd.Args, "--model"); i >= 0 && i+1 < len(nowOf(p).Cmd.Args) {
+		model = nowOf(p).Cmd.Args[i+1]
 	}
 	if model != "sonnet" {
 		t.Fatalf("resumed on --model %q, want ~/.claude/settings.json's %q", model, "sonnet")
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != "default" {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != "default" {
 		t.Fatalf("recorded profile %q, want default", st.ConfigDir)
 	}
 }

@@ -290,3 +290,53 @@ func TestReassemblePSCommand(t *testing.T) {
 		}
 	})
 }
+
+func TestIsAppServerProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		exe  string
+		want bool
+	}{
+		{"direct codex app-server", []string{"/usr/local/bin/codex", "app-server", "-c", "a=b"}, "/usr/local/bin/codex", true},
+		{"global flags before app-server", []string{"codex", "-c", "foo=bar", "app-server"}, "/usr/local/bin/codex", true},
+		{"node codex.js shim", []string{"node", "/opt/codex/bin/codex.js", "app-server"}, "/usr/bin/node", true},
+		{"custom codex executable path", []string{"wrapper", "app-server"}, "/opt/bin/codex-custom", true},
+		{"codex exec is not app-server", []string{"codex", "exec", "hi"}, "/usr/local/bin/codex", false},
+		{"claude binary", []string{"/usr/local/bin/claude", "--output-format", "stream-json"}, "/usr/local/bin/claude", false},
+		{"shell", []string{"/bin/zsh", "-l"}, "/bin/zsh", false},
+		{"empty", nil, "/usr/local/bin/codex", false},
+	} {
+		if got := codexdiscovery.IsAppServerProcess(tc.args, tc.exe); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestCodexDesktopProcessDetection(t *testing.T) {
+	cases := []struct {
+		name        string
+		args        []string
+		wantOK      bool
+		wantDesktop bool
+	}{
+		{"macOS Codex App GUI", []string{"/Applications/Codex.app/Contents/MacOS/Codex"}, true, true},
+		{"macOS Codex App bundled stdio app-server", []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server"}, true, true},
+		{"macOS ChatGPT bundled stdio app-server", []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "app-server"}, true, true},
+		{"Linux codex-desktop GUI", []string{"/usr/bin/codex-desktop"}, true, true},
+		{"Windows OpenAI.Codex GUI", []string{`C:\Program Files\WindowsApps\OpenAI.Codex_1.0\Codex.exe`}, true, true},
+		{"unrelated CLI stdio app-server", []string{"/usr/local/bin/codex", "app-server"}, true, false},
+		{"shared listening daemon", []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server", "--listen", "unix:///tmp/c.sock"}, true, false},
+		{"bundled CLI used in terminal", []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"}, true, false},
+		{"ordinary CLI", []string{"codex"}, true, false},
+		{"unrelated process", []string{"/usr/bin/vim", "notes.md"}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, ok := codexdiscovery.ParseArgs(1234, tc.args, "")
+			if ok != tc.wantOK || (ok && p.Desktop != tc.wantDesktop) {
+				t.Fatalf("ParseArgs(%v) = (%+v, %v), want ok=%v desktop=%v", tc.args, p, ok, tc.wantOK, tc.wantDesktop)
+			}
+		})
+	}
+}

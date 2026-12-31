@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,14 +30,14 @@ func TestDeferredUnsupervisedTurnRetriesWithoutInventory(t *testing.T) {
 			nodeListed(s, f, row)
 			end, _ := turnEndOf(items)
 			work := time.Now()
-			s.takeTurn(ctx, todo, row, items, end, true, work, turnDone)
+			s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, row, items, end, true, work, turns.Done, "", "", nil)
 			s.rememberSessionActivity(ctx, "box", "s1")
-			s.applyTaskDone(ctx, todo, work, true, taskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Finished"}, nil)
-			if e, _ := s.turnOf(ctx, todo.ID); e.deferredAction() == nil || e.Judged.Check.Verdict != verdictDone {
+			s.applyTaskDone(ctx, todo, work, true, turns.TaskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Finished"}, nil)
+			if e, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); e.DeferredAction() == nil || e.Judged.Check.Verdict != verdictDone {
 				t.Fatal("the owner's activity did not defer reporting the saved judgment")
 			}
 			f.setSessions("box")
-			s.setSessions("box", nil)
+			listRows(s, "box", nil)
 			switch change {
 			case "new turn":
 				f.setItems(turnPage("later-turn", "Another exchange finished.", true)...)
@@ -66,7 +68,7 @@ func TestDeferredUnsupervisedTurnRetriesWithoutInventory(t *testing.T) {
 			sweeps(t, s, todo.ID, 2)
 			got := todoNow(s, todo.ID)
 			if change == "same turn" {
-				if got.DoneAt != nil || got.Supervision == nil || got.Supervision.State != reviewPending {
+				if got.DoneAt != nil || got.Supervision == nil || got.Supervision.State != todobook.ReviewPending {
 					t.Fatalf("the durable completed turn did not reach review: %+v", got)
 				}
 				f.mu.Lock()
@@ -100,16 +102,16 @@ func TestDeferredUnsupervisedTurnRetriesFromDurableLedgerWithoutInventory(t *tes
 	nodeListed(s, f, row)
 	end, _ := turnEndOf(items)
 	work := time.Now()
-	s.takeTurn(ctx, todo, row, items, end, true, work, turnDone)
+	s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, row, items, end, true, work, turns.Done, "", "", nil)
 	s.rememberSessionActivity(ctx, "box", "s1")
-	s.applyTaskDone(ctx, todo, work, true, taskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Finished"}, nil)
+	s.applyTaskDone(ctx, todo, work, true, turns.TaskDoneCheck{Verdict: verdictDone, WouldClose: true, Reason: "Finished"}, nil)
 	again, f2 := restartedOn(t, database)
 	again.taskActivity.now = clock.Now
 	setSettings(t, again, func(v *Settings) { v.Main = "conv1" })
 	f2.judge = `{"verdict":"done","reason":"Finished and verified"}`
 	f2.setItems(items...)
 	f2.setSessions("box")
-	again.setSessions("box", nil)
+	listRows(again, "box", nil)
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -117,13 +119,13 @@ func TestDeferredUnsupervisedTurnRetriesFromDurableLedgerWithoutInventory(t *tes
 	if got := todoNow(again, todo.ID); got.DoneAt != nil {
 		t.Fatal("a manager restart lost the durable owner-activity hold")
 	}
-	if e, ok := again.turnOf(ctx, todo.ID); !ok || e.Key != end.Key ||
-		e.deferredAction() == nil || !e.deferredAction().DeferUntil.Equal(clock.Now().Add(taskUserIdle)) {
+	if e, ok, _ := again.tasks.turns.Lookup(ctx, todo.ID); !ok || e.Key != end.Key ||
+		e.DeferredAction() == nil || !e.DeferredAction().DeferUntil.Equal(clock.Now().Add(taskUserIdle)) {
 		t.Fatalf("the pending turn did not survive restart: %+v", e)
 	}
 	clock.advance(taskUserIdle + time.Second)
 	sweeps(t, again, todo.ID, 2)
-	if got := todoNow(again, todo.ID); got.DoneAt != nil || got.Supervision == nil || got.Supervision.State != reviewPending {
+	if got := todoNow(again, todo.ID); got.DoneAt != nil || got.Supervision == nil || got.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("the restarted manager did not recover the turn for review: %+v", got)
 	}
 	f2.mu.Lock()

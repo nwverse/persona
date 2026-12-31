@@ -129,4 +129,18 @@ class NewProviderStateTest {
         model.providerAdded("launcher.fast")
         assertEquals("launcher.jv_team", model.state.value.draft.provider)
     }
+
+    @Test fun presetsSharingAGroupFoldIntoOnePickerRow() {
+        val volc = ProviderPreset("builtin/volcengine", ProviderPreset.BUILTIN, "Volcengine Ark", description = "按量",
+            displayName = "火山方舟", group = "volcengine", groupName = "火山方舟", groupDescription = "平台", variantName = "按量付费")
+        val coding = ProviderPreset("builtin/volcengine-coding", ProviderPreset.BUILTIN, "Coding", displayName = "火山方舟 Coding Plan",
+            group = "volcengine", variantName = "Coding Plan")
+        val single = ProviderPreset("builtin/one", ProviderPreset.BUILTIN, "One", group = "one", variantName = "唯一")
+        val groups = listOf(team, volc, coding, single).pickerGroups()
+        assertEquals(3, groups.size)
+        assertEquals("火山方舟", groups[1].title)
+        assertEquals("平台", groups[1].detail)
+        assertEquals(listOf("按量付费", "Coding Plan"), groups[1].presets.map { it.variantTitle })
+        assertEquals("One", groups[2].title)
+    }
 }

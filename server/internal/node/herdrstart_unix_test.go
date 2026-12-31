@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // The systemd/ops white-box tests (LauncherOps injection, unit-state parsing,
@@ -32,7 +34,7 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			}
 		})
 
-		prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdrReadyWait
+		prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdr.ReadyWait
 		launchHerdr = func(ctx context.Context, bin, s string) (<-chan error, error) {
 			starts.Add(1)
 			select {
@@ -44,8 +46,8 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			return nil, nil
 		}
 		findHerdr = func(context.Context, string) string { return "/opt/test/bin/herdr" }
-		herdrReadyWait = 5 * time.Second
-		t.Cleanup(func() { launchHerdr, findHerdr, herdrReadyWait = prevLaunch, prevFind, prevWait })
+		herdr.ReadyWait = 5 * time.Second
+		t.Cleanup(func() { launchHerdr, findHerdr, herdr.ReadyWait = prevLaunch, prevFind, prevWait })
 
 		const callers = 8
 		errs := make([]error, callers)
@@ -88,7 +90,7 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 		var starts atomic.Int32
 		probed := make(chan struct{}, 1)
 
-		prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdrReadyWait
+		prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdr.ReadyWait
 		// The core launcher probed an activating unit and returned handled with
 		// no child exit channel; the node still waits for the socket.
 		launchHerdr = func(context.Context, string, string) (<-chan error, error) {
@@ -100,8 +102,8 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			return nil, nil
 		}
 		findHerdr = func(context.Context, string) string { return "/opt/test/bin/herdr" }
-		herdrReadyWait = 5 * time.Second
-		t.Cleanup(func() { launchHerdr, findHerdr, herdrReadyWait = prevLaunch, prevFind, prevWait })
+		herdr.ReadyWait = 5 * time.Second
+		t.Cleanup(func() { launchHerdr, findHerdr, herdr.ReadyWait = prevLaunch, prevFind, prevWait })
 
 		const callers = 8
 		errs := make([]error, callers)

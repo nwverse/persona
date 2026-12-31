@@ -559,6 +559,7 @@ func (c *Client) readyPeerFor(name string) (*peer, bool, error) {
 
 func (c *Client) runLoop(ctx context.Context) {
 	defer c.wg.Done()
+	defer c.finishLoop()
 
 	retryDelay := c.cfg.BaseRetry
 	for {
@@ -633,17 +634,35 @@ func (c *Client) serveConnection(ctx context.Context, conn net.Conn) (time.Durat
 
 	if prev != nil {
 		prev.close(ErrClosed)
+		prev.waitHandlers()
 	}
+
+	stopCloseOnCancel := context.AfterFunc(ctx, func() {
+		p.close(ErrClosed)
+	})
+	defer stopCloseOnCancel()
+
 	p.start()
 
 	helloCtx, cancel := context.WithTimeout(ctx, c.cfg.HelloTimeout)
+	stopCloseOnHelloTimeout := context.AfterFunc(helloCtx, func() {
+		p.close(ErrTimeout)
+	})
 	helloReq, helloDescEpoch := c.buildHelloRequestWithEpoch()
 	var resp HelloResponse
 	err := p.call(helloCtx, MethodRuntimeHello, helloReq, &resp)
+	helloTimedOut := !stopCloseOnHelloTimeout()
 	cancel()
+	if err == nil && helloTimedOut {
+		err = helloCtx.Err()
+	}
 	if err != nil {
 		p.close(err)
 		c.clearPeer(p)
+		p.waitHandlers()
+		if ctx.Err() != nil {
+			return 0, nil
+		}
 		if ErrorCode(err) == ErrCodeRuntimeConflict {
 			return c.cfg.ConflictRetry, err
 		}
@@ -654,6 +673,7 @@ func (c *Client) serveConnection(ctx context.Context, conn net.Conn) (time.Durat
 		reqErr := fmt.Errorf("runtimesdk: node missing required features: %s", strings.Join(missing, ", "))
 		p.close(reqErr)
 		c.clearPeer(p)
+		p.waitHandlers()
 		return c.cfg.BaseRetry, reqErr
 	}
 
@@ -670,6 +690,7 @@ func (c *Client) serveConnection(ctx context.Context, conn net.Conn) (time.Durat
 	if c.closed || c.activePeer != p {
 		c.mu.Unlock()
 		p.close(ErrClosed)
+		p.waitHandlers()
 		return 0, nil
 	}
 	if c.pendingHub != nil {
@@ -711,12 +732,13 @@ func (c *Client) serveConnection(ctx context.Context, conn net.Conn) (time.Durat
 			c.hubReady = true
 			if !c.hubDraining {
 				c.hubDraining = true
+				c.wg.Add(1)
 				drain = true
 			}
 		}
 		c.mu.Unlock()
 		if drain {
-			c.drainHubCallbacks()
+			go c.drainHubCallbacks()
 		}
 	}
 
@@ -725,12 +747,45 @@ func (c *Client) serveConnection(ctx context.Context, conn net.Conn) (time.Durat
 		cause := p.err()
 		c.clearPeer(p)
 		p.waitHandlers()
+		if ctx.Err() != nil {
+			return 0, nil
+		}
 		return 0, cause
 	case <-ctx.Done():
 		p.close(ErrClosed)
 		c.clearPeer(p)
 		p.waitHandlers()
 		return 0, nil
+	}
+}
+
+func (c *Client) finishLoop() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	active := c.activePeer
+	c.activePeer = nil
+	wasReady := c.ready
+	c.ready = false
+	c.pendingHub = nil
+	c.pendingKeep = nil
+	c.pendingKeepSet = false
+	c.hubReady = false
+	c.hubPending = nil
+	ch := c.readyCh
+	c.mu.Unlock()
+
+	if active != nil {
+		active.close(ErrClosed)
+	}
+	if !wasReady {
+		close(ch)
+	}
+	if active != nil {
+		active.waitHandlers()
 	}
 }
 
@@ -759,6 +814,7 @@ func (c *Client) clearPeer(p *peer) {
 }
 
 func (c *Client) drainHubCallbacks() {
+	defer c.wg.Done()
 	for {
 		c.mu.Lock()
 		if c.closed || !c.hubReady || len(c.hubPending) == 0 {
@@ -831,7 +887,7 @@ func (c *Client) handleEvent(src *peer, event string, params json.RawMessage) {
 			}
 			var drain bool
 			c.mu.Lock()
-			if c.activePeer == src {
+			if !c.closed && c.activePeer == src {
 				if !c.ready {
 					v := connected
 					c.pendingHub = &v
@@ -845,6 +901,7 @@ func (c *Client) handleEvent(src *peer, event string, params json.RawMessage) {
 						c.hubPending = append(c.hubPending, connected)
 						if c.hubReady && !c.hubDraining {
 							c.hubDraining = true
+							c.wg.Add(1)
 							drain = true
 						}
 					}
@@ -852,14 +909,14 @@ func (c *Client) handleEvent(src *peer, event string, params json.RawMessage) {
 			}
 			c.mu.Unlock()
 			if drain {
-				c.drainHubCallbacks()
+				go c.drainHubCallbacks()
 			}
 		}
 	case EventRuntimeKeep:
 		var ev RuntimeKeepEvent
 		if json.Unmarshal(params, &ev) == nil {
 			c.mu.Lock()
-			if c.activePeer == src {
+			if !c.closed && c.activePeer == src {
 				if !c.ready {
 					c.pendingKeep = slices.Clone(ev.Sessions)
 					c.pendingKeepSet = true
@@ -872,7 +929,12 @@ func (c *Client) handleEvent(src *peer, event string, params json.RawMessage) {
 	}
 
 	if c.cfg.OnEvent != nil {
-		c.cfg.OnEvent(event, params)
+		c.mu.Lock()
+		active := !c.closed && c.activePeer == src
+		c.mu.Unlock()
+		if active {
+			c.cfg.OnEvent(event, params)
+		}
 	}
 }
 

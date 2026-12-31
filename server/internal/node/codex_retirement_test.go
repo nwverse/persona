@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -55,7 +56,7 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 			}
 			rf.mu.Unlock()
 
-			n.bindPane("w1:p1", remoteRaw)
+			n.bindPaneSeen("w1:p1", remoteRaw, time.Now)
 			f.reply("session.snapshot", snapshot(nil, nil, []any{
 				agentOf("codex", remoteRaw, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, ""),
 			}, nil))
@@ -86,7 +87,7 @@ func TestCodexRetirementRechecksOwnerInput(t *testing.T) {
 			if code, _ := refusalOf(t, err); code != notRetirable {
 				t.Fatalf("retirement refusal = %v, want %s", err, notRetirable)
 			}
-			if st, _ := n.state.get(remoteRaw); st.StopCause.AllowsSupervisorResume() {
+			if st, _ := recordtest.Get(n.state, remoteRaw); st.StopCause.AllowsSupervisorResume() {
 				t.Fatal("refused retirement granted automatic recovery")
 			}
 			closesNothing(t, f)

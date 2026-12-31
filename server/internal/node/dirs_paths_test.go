@@ -4,33 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-)
 
-func TestDirectoryParentRoots(t *testing.T) {
-	root := string(filepath.Separator)
-	if filepath.Separator == '\\' {
-		root = filepath.VolumeName(t.TempDir()) + `\`
-	}
-	cases := []struct{ path, want string }{
-		{root, ""},
-		{filepath.Join(root, "project"), root},
-		{filepath.Join(root, "project", "src"), filepath.Join(root, "project")},
-	}
-	if filepath.Separator == '\\' {
-		cases = append(cases, []struct{ path, want string }{
-			{`C:\`, ""},
-			{`C:/`, ""},
-			{`\\server\share`, ""},
-			{`\\server\share\`, ""},
-			{`\\server\share\project`, `\\server\share\`},
-		}...)
-	}
-	for _, tc := range cases {
-		if got := directoryParent(tc.path); got != tc.want {
-			t.Errorf("directoryParent(%q) = %q, want %q", tc.path, got, tc.want)
-		}
-	}
-}
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+)
 
 func TestDirsAndResolveHomePaths(t *testing.T) {
 	home := t.TempDir()
@@ -44,7 +20,7 @@ func TestDirsAndResolveHomePaths(t *testing.T) {
 		paths = append(paths, `~\project`)
 	}
 	for _, path := range paths {
-		listed, err := n.dirs(path)
+		listed, err := filelocal.ListDirs(n.home, path, n.recentDirs())
 		if err != nil {
 			t.Fatalf("dirs(%q): %v", path, err)
 		}

@@ -1,9 +1,11 @@
 package mail
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +14,31 @@ import (
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 )
+
+const (
+	// defaultMaxListHeaderBytes caps the Content-Type/Content-Transfer-Encoding
+	// header bytes retained per message during mailbox listing.
+	defaultMaxListHeaderBytes = 16 << 10
+	// defaultMaxListSectionDrainBytes caps how many bytes a single list body
+	// section literal may stream before aborting and discarding the connection.
+	defaultMaxListSectionDrainBytes = 64 << 10
+)
+
+func (s *IMAP) listSectionLimits() (keepHeader, drainLimit, msgLimit int64) {
+	keepHeader = s.limits.MaxListHeaderBytes
+	if keepHeader <= 0 {
+		keepHeader = defaultMaxListHeaderBytes
+	}
+	drainLimit = s.limits.MaxListSectionDrainBytes
+	if drainLimit <= 0 {
+		drainLimit = defaultMaxListSectionDrainBytes
+	}
+	if drainLimit < keepHeader {
+		drainLimit = keepHeader
+	}
+	msgLimit = max(int64(128<<10), drainLimit*2)
+	return keepHeader, drainLimit, msgLimit
+}
 
 var defaultLocalScan = LocalScan{Batch: 100, Budget: 2000, Time: 6 * time.Second}
 var defaultPageFetch = PageFetch{Batch: 50, Reserve: 6 * time.Second}
@@ -89,7 +116,13 @@ func (s *IMAP) ListMessages(ctx context.Context, opts ListOptions) (*ListResult,
 		if all[i].Date != all[j].Date {
 			return all[i].Date > all[j].Date // RFC3339 sorts lexicographically
 		}
-		return all[i].UID > all[j].UID
+		if all[i].UID != all[j].UID {
+			return all[i].UID > all[j].UID
+		}
+		if all[i].AccountID != all[j].AccountID {
+			return all[i].AccountID < all[j].AccountID
+		}
+		return all[i].Mailbox < all[j].Mailbox
 	})
 	if len(all) > limit {
 		all = all[:limit]
@@ -105,7 +138,7 @@ type uidSearch struct {
 	// scannedTo is set when a local search stopped before the oldest message: it is the lowest UID looked at, and
 	// the messages below it have not been looked at yet.
 	scannedTo imap.UID
-	// headersOnly: the server found nothing, so the headers were matched here (searchLocally).
+	// headersOnly: the headers were matched here (searchLocally).
 	headersOnly bool
 }
 
@@ -119,34 +152,74 @@ func (s *IMAP) searchUIDs(ctx context.Context, c *imapclient.Client, a *MailAcco
 	if query != "" && a.Provider == ProviderGmail {
 		// Gmail query syntax needs X-GM-RAW, which the IMAP client library
 		// cannot express; use a short-lived raw connection.
-		if uids, err := s.GmailSearch(ctx, a, mailbox, query, beforeUID); err == nil {
+		uids, err := s.GmailSearch(ctx, a, mailbox, query, beforeUID)
+		if err == nil {
 			return uidSearch{uids: uids}, nil
 		}
+		// A search that failed because the operation is over must not start a
+		// second TEXT search and report its results. The socket deadline and the
+		// context timer share an instant, so the context may still report no
+		// error when the raw connection already timed out. A tagged NO/BAD from
+		// the server is a protocol refusal, not an abort, and still falls back.
+		if cerr := ctx.Err(); cerr != nil {
+			return uidSearch{}, cerr
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return uidSearch{}, err
+		}
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return uidSearch{}, context.DeadlineExceeded
+		}
 		s.host.Logf("mail: X-GM-RAW search failed, falling back to TEXT search")
+	}
+	// QQ Mail may stall on non-ASCII TEXT or return every UID for ASCII.
+	// Check the actual server, since account domains can override the preset.
+	host := strings.TrimSuffix(strings.TrimSpace(a.IMAPHost), ".")
+	if query != "" && a.Provider != ProviderGmail && strings.EqualFold(host, qqPreset().IMAPHost) {
+		return s.searchLocally(c, beforeUID, query, want, started)
 	}
 	criteria := belowUID(beforeUID)
 	if query != "" {
 		criteria.Text = append(criteria.Text, query)
 	}
-	data, err := c.UIDSearch(criteria, nil).Wait()
+	data, err := uidSearchWithReply(c, criteria)
 	if query != "" {
 		// Not every server searches on its side: NetEase 163 answers every keyword SEARCH (TEXT, BODY, SUBJECT,
 		// FROM, any language) with nothing, even for a word in the subject; others refuse some queries with NO.
 		// Match the headers here then. A server that does search and found nothing costs one bounded scan.
 		var ie *imap.Error
 		switch {
-		case err == nil && len(data.AllUIDs()) == 0:
-			return s.searchLocally(c, beforeUID, query, want, started)
+		case err == nil:
+			set, ok := uidSetFromSearchOrEmpty(data)
+			if !ok {
+				return uidSearch{}, errUnexpectedSearchResult
+			}
+			if len(set) == 0 {
+				return s.searchLocally(c, beforeUID, query, want, started)
+			}
+			uids, _, ok := newestUIDsFromSet(set, max(want, 1), beforeUID)
+			if !ok {
+				return uidSearch{}, errUnexpectedSearchResult
+			}
+			return uidSearch{uids: uids}, nil
 		case errors.As(err, &ie):
 			s.host.Logf("mail: keyword search refused, matching headers locally: %v", err)
 			return s.searchLocally(c, beforeUID, query, want, started)
+		default:
+			return uidSearch{}, err
 		}
 	}
 	if err != nil {
 		return uidSearch{}, err
 	}
-	uids := data.AllUIDs()
-	sort.Slice(uids, func(i, j int) bool { return uids[i] < uids[j] })
+	set, ok := uidSetFromSearchOrEmpty(data)
+	if !ok {
+		return uidSearch{}, errUnexpectedSearchResult
+	}
+	uids, _, ok := newestUIDsFromSet(set, max(want, 1), beforeUID)
+	if !ok {
+		return uidSearch{}, errUnexpectedSearchResult
+	}
 	return uidSearch{uids: uids}, nil
 }
 
@@ -183,14 +256,20 @@ func (s *IMAP) searchLocally(c *imapclient.Client, beforeUID uint32, query strin
 	if beforeUID == 1 {
 		return uidSearch{headersOnly: true}, nil
 	}
-	data, err := c.UIDSearch(belowUID(beforeUID), nil).Wait()
+	data, err := uidSearchWithReply(c, belowUID(beforeUID))
 	if err != nil {
 		return uidSearch{}, err
 	}
-	all := data.AllUIDs()
-	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
-
+	set, ok := uidSetFromSearchOrEmpty(data)
+	if !ok {
+		return uidSearch{}, errUnexpectedSearchResult
+	}
 	limits := s.localScanLimits()
+	all, moreOlder, ok := newestUIDsFromSet(set, limits.Budget, beforeUID)
+	if !ok {
+		return uidSearch{}, errUnexpectedSearchResult
+	}
+
 	terms := strings.Fields(strings.ToLower(query))
 	out := uidSearch{headersOnly: true}
 	deadline := started.Add(limits.Time)
@@ -216,8 +295,10 @@ func (s *IMAP) searchLocally(c *imapclient.Client, beforeUID uint32, query strin
 			break
 		}
 	}
-	if end > 0 {
+	if end > 0 && end < len(all) {
 		out.scannedTo = all[end] // the lowest UID looked at
+	} else if moreOlder && len(out.uids) < want && len(all) > 0 {
+		out.scannedTo = all[0]
 	}
 	sort.Slice(out.uids, func(i, j int) bool { return out.uids[i] < out.uids[j] })
 	return out, nil
@@ -257,10 +338,17 @@ func (s *IMAP) listOne(ctx context.Context, a *MailAccount, mailbox string, limi
 	// Resume the page on a new login as long as UIDVALIDITY agrees. Repeating the search can lose the connection
 	// again (seen with QQ Mail), and refetching completed batches wastes time on slow servers.
 	var (
-		res       *ListResult
-		uids      []imap.UID
-		nextBatch int
+		res              *ListResult
+		uids             []imap.UID
+		nextBatch        int
+		doneUIDs         map[imap.UID]struct{}
+		noSectionUIDs    map[imap.UID]struct{}
+		sectionOverflows int
 	)
+	defaultBodySection := []*imap.FetchItemBodySection{
+		{Specifier: imap.PartSpecifierHeader, HeaderFields: []string{"Content-Type", "Content-Transfer-Encoding"}, Peek: true},
+		{Specifier: imap.PartSpecifierText, Partial: &imap.SectionPartial{Offset: 0, Size: SnippetBytes}, Peek: true},
+	}
 	options := imap.FetchOptions{
 		UID:           true,
 		Envelope:      true,
@@ -268,12 +356,9 @@ func (s *IMAP) listOne(ctx context.Context, a *MailAccount, mailbox string, limi
 		InternalDate:  true,
 		RFC822Size:    true,
 		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
-		BodySection: []*imap.FetchItemBodySection{
-			{Specifier: imap.PartSpecifierHeader, HeaderFields: []string{"Content-Type", "Content-Transfer-Encoding"}, Peek: true},
-			{Specifier: imap.PartSpecifierText, Partial: &imap.SectionPartial{Offset: 0, Size: SnippetBytes}, Peek: true},
-		},
+		BodySection:   defaultBodySection,
 	}
-	err := s.withConnAt(ctx, a, op, func(c *imapclient.Client, deadline time.Time) error {
+	err := s.withConnTryAt(ctx, a, op, func(c *imapclient.Client, deadline time.Time, try, maxTries int) error {
 		// When the operation began, connecting included (a cold login to a slow server takes seconds), and not again
 		// on a retry: the page's time counts from here. A sooner context deadline makes it earlier, which is safe.
 		started := deadline.Add(-NetworkTimeout)
@@ -282,49 +367,165 @@ func (s *IMAP) listOne(ctx context.Context, a *MailAccount, mailbox string, limi
 			return FailedAt("select "+mailbox, err)
 		}
 		if res == nil || res.UIDValidity != sel.UIDValidity {
-			found, err := s.searchUIDs(ctx, c, a, mailbox, beforeUID, query, limit+1, started)
+			searchCtx, cancelSearch := context.WithDeadline(ctx, deadline)
+			found, err := s.searchUIDs(searchCtx, c, a, mailbox, beforeUID, query, limit+1, started)
+			cancelSearch()
 			if err != nil {
 				return FailedAt("search", err)
 			}
 			uids, nextBatch = found.uids, 0
+			noSectionUIDs = nil
+			sectionOverflows = 0
+			options.BodySection = defaultBodySection
 			res = &ListResult{Messages: []MailSummary{}, HeadersOnly: found.headersOnly, UIDValidity: sel.UIDValidity, UIDNext: uint32(sel.UIDNext)}
 			switch {
 			case len(uids) > limit:
-				uids = uids[len(uids)-limit:]
+				uids = slices.Clone(uids[len(uids)-limit:])
 				res.HasMore, res.NextBeforeUID = true, uint32(uids[0])
 			case found.scannedTo > 0:
 				// A local search ran out of its page's Budget: carry on below the last message it looked at.
 				res.HasMore, res.NextBeforeUID = true, uint32(found.scannedTo)
 			}
+			doneUIDs = make(map[imap.UID]struct{}, len(uids))
 			sort.Slice(uids, func(i, j int) bool { return uids[i] > uids[j] })
+		}
+
+		appendSummaries := func(msgs []*imapclient.FetchMessageBuffer, allow map[imap.UID]struct{}) {
+			for _, m := range msgs {
+				if m.UID != 0 {
+					if allow != nil {
+						if _, ok := allow[m.UID]; !ok {
+							continue
+						}
+					}
+					if _, seen := doneUIDs[m.UID]; seen {
+						continue
+					}
+					doneUIDs[m.UID] = struct{}{}
+				} else if allow != nil {
+					continue
+				}
+				res.Messages = append(res.Messages, SummaryFrom(a, mailbox, m))
+			}
 		}
 
 		// Newest first, a batch at a time: a slow server (NetEase 163 takes seconds for a batch of old mail) could
 		// otherwise run the page past its deadline. Once little time is left the page ends here and the rest comes
 		// with the next one.
 		fetch := s.pageFetchLimits()
+		requestedEnd := len(uids)
 		for i := nextBatch; i < len(uids); i += fetch.Batch {
 			// The first batch on a connection is new work or the retry of an already started batch.
 			if i > nextBatch && time.Now().After(deadline.Add(-fetch.Reserve)) {
 				res.HasMore, res.NextBeforeUID = true, uint32(uids[i-1])
+				requestedEnd = i
 				break
 			}
-			var set imap.UIDSet
-			set.AddNum(uids[i:min(i+fetch.Batch, len(uids))]...)
-			msgs, err := c.Fetch(set, &options).Collect()
-			if err != nil {
-				nextBatch = i
-				if options.BodyStructure != nil && Ended(c) && bodyStructureDecodeError(err) {
-					// Omit optional attachment metadata for this batch and the rest of this page. Attachment detection
-					// needs part metadata. Opening the message still reads the full MIME tree.
-					options.BodyStructure = nil
-					return &reconnectForFallback{FailedAt("fetch", err)}
+			batchUIDs := uids[i:min(i+fetch.Batch, len(uids))]
+			var withoutSection, withSection []imap.UID
+			for _, u := range batchUIDs {
+				if _, done := doneUIDs[u]; done {
+					continue
 				}
-				return FailedAt("fetch", err)
+				if options.BodySection == nil {
+					withoutSection = append(withoutSection, u)
+				} else if _, skip := noSectionUIDs[u]; skip {
+					withoutSection = append(withoutSection, u)
+				} else {
+					withSection = append(withSection, u)
+				}
 			}
-			for _, m := range msgs {
-				res.Messages = append(res.Messages, SummaryFrom(a, mailbox, m))
+			if len(withoutSection) > 0 {
+				noSecOpts := options
+				noSecOpts.BodySection = nil
+				var set imap.UIDSet
+				set.AddNum(withoutSection...)
+				msgs, _, _, err := s.fetchListBatch(a.ID.String(), c, set, &noSecOpts)
+				if err != nil {
+					nextBatch = i
+					if options.BodyStructure != nil && Ended(c) && bodyStructureDecodeError(err) {
+						options.BodyStructure = nil
+						if sectionOverflows > 0 && try+1 >= min(maxTries+2, maxFallbackTries) {
+							options.BodySection = nil
+						}
+						return &reconnectForFallback{FailedAt("fetch", err)}
+					}
+					return FailedAt("fetch", err)
+				}
+				appendSummaries(msgs, nil)
 			}
+			if len(withSection) > 0 {
+				var set imap.UIDSet
+				set.AddNum(withSection...)
+				msgs, badUID, sectionOverflow, err := s.fetchListBatch(a.ID.String(), c, set, &options)
+				if err != nil {
+					nextBatch = i
+					if sectionOverflow && options.BodySection != nil {
+						requested := make(map[imap.UID]struct{}, len(withSection))
+						for _, u := range withSection {
+							requested[u] = struct{}{}
+						}
+						appendSummaries(msgs, requested)
+						if badUID == 0 && len(withSection) == 1 {
+							badUID = withSection[0]
+						}
+						_, badInRequested := requested[badUID]
+						// Isolate only the offending UID (or failing batch if UID was not
+						// received before the overflowing literal) on the first section
+						// overflow when another retry remains after try+1 for a page-wide
+						// fallback. When only one retry remains in the maxFallbackTries
+						// budget (e.g. after a transport drop and BODYSTRUCTURE fallback),
+						// disable BodySection page-wide immediately so the final attempt
+						// performs a summary-only fetch.
+						nextMaxTries := min(maxTries+1, maxFallbackTries)
+						afterNextFallbackMaxTries := min(nextMaxTries+1, maxFallbackTries)
+						canIsolate := sectionOverflows == 0 && try+1 < afterNextFallbackMaxTries
+						sectionOverflows++
+						switch {
+						case canIsolate && badUID != 0 && badInRequested:
+							if noSectionUIDs == nil {
+								noSectionUIDs = make(map[imap.UID]struct{})
+							}
+							noSectionUIDs[badUID] = struct{}{}
+						case canIsolate:
+							if noSectionUIDs == nil {
+								noSectionUIDs = make(map[imap.UID]struct{}, len(withSection))
+							}
+							for _, u := range withSection {
+								if _, done := doneUIDs[u]; !done {
+									noSectionUIDs[u] = struct{}{}
+								}
+							}
+						default:
+							options.BodySection = nil
+						}
+						return &reconnectForFallback{FailedAt("fetch", err)}
+					}
+					if options.BodyStructure != nil && Ended(c) && bodyStructureDecodeError(err) {
+						// Omit optional attachment metadata for this batch and the rest of this page. Attachment detection
+						// needs part metadata. Opening the message still reads the full MIME tree.
+						options.BodyStructure = nil
+						if sectionOverflows > 0 && try+1 >= min(maxTries+2, maxFallbackTries) {
+							options.BodySection = nil
+						}
+						return &reconnectForFallback{FailedAt("fetch", err)}
+					}
+					return FailedAt("fetch", err)
+				}
+				appendSummaries(msgs, nil)
+			}
+		}
+		if missing := missingFetchUIDs(uids, doneUIDs, requestedEnd); len(missing) > 0 {
+			present, rerr := searchPresentMissingUIDs(c, missing)
+			if rerr != nil {
+				return FailedAt("fetch", &MissingFetchUIDError{Missing: len(missing)})
+			}
+			if present > 0 {
+				return FailedAt("fetch", &MissingFetchUIDError{Missing: present})
+			}
+			// Every missing UID was expunged by another client between SEARCH and
+			// FETCH. Keep the fetched page and its cursor: NextBeforeUID already
+			// points below the searched page, so the next page advances past them.
 		}
 		sort.SliceStable(res.Messages, func(i, j int) bool {
 			return res.Messages[i].UID > res.Messages[j].UID
@@ -335,6 +536,336 @@ func (s *IMAP) listOne(ctx context.Context, a *MailAccount, mailbox string, limi
 		return nil, err
 	}
 	return res, nil
+}
+
+// missingFetchUIDs returns the requested UIDs among uids[:requestedEnd] that
+// were not recorded as returned.
+func missingFetchUIDs(uids []imap.UID, done map[imap.UID]struct{}, requestedEnd int) []imap.UID {
+	if requestedEnd < 0 {
+		requestedEnd = 0
+	}
+	if requestedEnd > len(uids) {
+		requestedEnd = len(uids)
+	}
+	var missing []imap.UID
+	for _, u := range uids[:requestedEnd] {
+		if _, ok := done[u]; !ok {
+			missing = append(missing, u)
+		}
+	}
+	return missing
+}
+
+// missingFetchUIDCount reports how many requested UIDs among uids[:requestedEnd]
+// were not recorded as returned.
+func missingFetchUIDCount(uids []imap.UID, done map[imap.UID]struct{}, requestedEnd int) int {
+	return len(missingFetchUIDs(uids, done, requestedEnd))
+}
+
+var errUnexpectedSearchResult = errors.New("mail: unexpected imap search response")
+
+// uidSearchWithReply runs one UID SEARCH and, when the connection observer is
+// available, requires that a complete SEARCH/ESEARCH response frame matched
+// this command's tag before its tagged completion. go-imap initializes All to
+// an empty UIDSet before sending the command, so a tagged OK without matching
+// search data would otherwise look like a valid empty result.
+func uidSearchWithReply(c *imapclient.Client, criteria *imap.SearchCriteria) (*imap.SearchData, error) {
+	obs := searchObserverFor(c)
+	var before uint64
+	if obs != nil {
+		before = obs.completedSnapshot()
+	}
+	data, err := c.UIDSearch(criteria, nil).Wait()
+	if err != nil {
+		return nil, err
+	}
+	if obs != nil {
+		result, ok := obs.resultAfter(before)
+		if !ok || !result.hasSearchData {
+			return nil, errUnexpectedSearchResult
+		}
+	}
+	return data, nil
+}
+
+// uidSetFromSearch extracts a compressed UID set from a UID SEARCH result.
+// Only an explicit imap.UIDSet (including an empty one) with static, ordered
+// ranges is accepted; missing results and sequence-number sets are rejected.
+func uidSetFromSearch(data *imap.SearchData) (imap.UIDSet, bool) {
+	if data == nil {
+		return nil, false
+	}
+	if data.All == nil {
+		if data.Count == 0 && data.Min == 0 && data.Max == 0 {
+			return nil, true
+		}
+		return nil, false
+	}
+	set, ok := data.All.(imap.UIDSet)
+	if !ok || !validUIDSetRanges(set) {
+		return nil, false
+	}
+	total, first, last, ok := uidSetStats(set)
+	if !ok {
+		return nil, false
+	}
+	if data.Count > 0 && uint64(data.Count) != total {
+		return nil, false
+	}
+	if data.Min > 0 && (total == 0 || uint64(data.Min) != first) {
+		return nil, false
+	}
+	if data.Max > 0 && (total == 0 || uint64(data.Max) != last) {
+		return nil, false
+	}
+	return set, true
+}
+
+// uidSetFromSearchOrEmpty accepts the same validated result, including an
+// ESEARCH response with an explicit zero count and no ALL field.
+func uidSetFromSearchOrEmpty(data *imap.SearchData) (imap.UIDSet, bool) {
+	return uidSetFromSearch(data)
+}
+
+func uidSetStats(set imap.UIDSet) (total, first, last uint64, ok bool) {
+	if !validUIDSetRanges(set) {
+		return 0, 0, 0, false
+	}
+	if len(set) == 0 {
+		return 0, 0, 0, true
+	}
+	for _, r := range set {
+		total += uint64(r.Stop) - uint64(r.Start) + 1
+	}
+	return total, uint64(set[0].Start), uint64(set[len(set)-1].Stop), true
+}
+
+func validUIDSetRanges(set imap.UIDSet) bool {
+	for i, r := range set {
+		if r.Start == 0 || r.Stop == 0 || r.Start > r.Stop {
+			return false
+		}
+		if i > 0 && r.Start <= set[i-1].Stop {
+			return false
+		}
+	}
+	return true
+}
+
+func validateUIDSetBound(set imap.UIDSet, beforeUID uint32) bool {
+	if !validUIDSetRanges(set) {
+		return false
+	}
+	if beforeUID > 1 {
+		for _, r := range set {
+			if r.Stop >= imap.UID(beforeUID) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// newestUIDsFromSet returns up to limit newest UIDs from set in ascending
+// order, whether older UIDs exist beyond them, and whether the set was valid.
+// It walks compressed ranges from the newest end and never expands a range
+// beyond limit, so a tiny malicious range cannot trigger a huge allocation.
+func newestUIDsFromSet(set imap.UIDSet, limit int, beforeUID uint32) ([]imap.UID, bool, bool) {
+	if !validateUIDSetBound(set, beforeUID) {
+		return nil, false, false
+	}
+	if limit <= 0 {
+		return nil, len(set) > 0, true
+	}
+	type piece struct{ start, stop imap.UID }
+	pieces := make([]piece, 0, len(set))
+	remaining := limit
+	more := false
+	for i := len(set) - 1; i >= 0; i-- {
+		r := set[i]
+		size := uint64(r.Stop) - uint64(r.Start) + 1
+		if uint64(remaining) >= size {
+			pieces = append(pieces, piece{r.Start, r.Stop})
+			remaining -= int(size)
+			if remaining == 0 {
+				if i > 0 {
+					more = true
+				}
+				break
+			}
+			continue
+		}
+		takeStart := r.Stop - imap.UID(remaining) + 1
+		pieces = append(pieces, piece{takeStart, r.Stop})
+		more = true
+		remaining = 0
+		break
+	}
+	var uids []imap.UID
+	for i := len(pieces) - 1; i >= 0; i-- {
+		for u := uint64(pieces[i].start); u <= uint64(pieces[i].stop); u++ {
+			uids = append(uids, imap.UID(u))
+		}
+	}
+	return uids, more, true
+}
+
+// uidSetSubsetCount counts distinct requested UIDs contained in set and
+// rejects any range that includes a UID outside requested, without expanding
+// ranges.
+func uidSetSubsetCount(set imap.UIDSet, requested []imap.UID) (int, bool) {
+	if !validUIDSetRanges(set) {
+		return 0, false
+	}
+	if len(set) == 0 {
+		return 0, true
+	}
+	wanted := make(map[imap.UID]struct{}, len(requested))
+	for _, u := range requested {
+		if u != 0 {
+			wanted[u] = struct{}{}
+		}
+	}
+	req := make([]imap.UID, 0, len(wanted))
+	for u := range wanted {
+		req = append(req, u)
+	}
+	sort.Slice(req, func(i, j int) bool { return req[i] < req[j] })
+	present := make(map[imap.UID]struct{}, len(req))
+	for _, r := range set {
+		size := uint64(r.Stop) - uint64(r.Start) + 1
+		lo := sort.Search(len(req), func(i int) bool { return req[i] >= r.Start })
+		hi := sort.Search(len(req), func(i int) bool { return req[i] > r.Stop })
+		if uint64(hi-lo) != size {
+			return 0, false
+		}
+		for _, u := range req[lo:hi] {
+			present[u] = struct{}{}
+		}
+	}
+	return len(present), true
+}
+
+// searchPresentMissingUIDs runs one read-only UID SEARCH on the same connection
+// to check which missing FETCH UIDs the server still reports as present. Any
+// malformed, missing, wrong-type, or unrelated result is rejected.
+func searchPresentMissingUIDs(c *imapclient.Client, missing []imap.UID) (int, error) {
+	var set imap.UIDSet
+	set.AddNum(missing...)
+	data, err := uidSearchWithReply(c, &imap.SearchCriteria{UID: []imap.UIDSet{set}})
+	if err != nil {
+		return 0, err
+	}
+	found, ok := uidSetFromSearch(data)
+	if !ok {
+		return 0, errUnexpectedSearchResult
+	}
+	present, ok := uidSetSubsetCount(found, missing)
+	if !ok {
+		return 0, errUnexpectedSearchResult
+	}
+	return present, nil
+}
+
+// fetchListBatch streams one summary batch with FetchCommand.Next(), capping
+// every header/body literal so an oversized header or server ignoring partial
+// ranges cannot exhaust memory. On a section overflow, it returns messages
+// completed before the overflowing item alongside the offending UID so listOne
+// can isolate that message without stripping previews from healthy siblings.
+func (s *IMAP) fetchListBatch(accountID string, c *imapclient.Client, set imap.UIDSet, options *imap.FetchOptions) ([]*imapclient.FetchMessageBuffer, imap.UID, bool, error) {
+	keepHeader, drainLimit, msgLimit := s.listSectionLimits()
+	fetch := c.Fetch(set, options)
+	var batch []*imapclient.FetchMessageBuffer
+	for msg := fetch.Next(); msg != nil; msg = fetch.Next() {
+		buf := &imapclient.FetchMessageBuffer{SeqNum: msg.SeqNum}
+		msgLeft := msgLimit
+		for item := msg.Next(); item != nil; item = msg.Next() {
+			switch item := item.(type) {
+			case imapclient.FetchItemDataUID:
+				buf.UID = item.UID
+			case imapclient.FetchItemDataFlags:
+				buf.Flags = item.Flags
+			case imapclient.FetchItemDataEnvelope:
+				buf.Envelope = item.Envelope
+			case imapclient.FetchItemDataInternalDate:
+				buf.InternalDate = item.Time
+			case imapclient.FetchItemDataRFC822Size:
+				buf.RFC822Size = item.Size
+			case imapclient.FetchItemDataBodyStructure:
+				buf.BodyStructure = item.BodyStructure
+			case imapclient.FetchItemDataBodySection:
+				var keep int64
+				if item.Section != nil {
+					switch item.Section.Specifier {
+					case imap.PartSpecifierHeader:
+						keep = keepHeader
+					case imap.PartSpecifierText:
+						keep = SnippetBytes
+					}
+				}
+				readLimit := min(drainLimit, msgLeft)
+				var data []byte
+				if item.Literal != nil {
+					kept, consumed, exceeded, rerr := readCappedAndDrainLiteral(item.Literal, keep, readLimit)
+					if rerr != nil {
+						<-c.Closed()
+						return nil, 0, false, rerr
+					}
+					if exceeded {
+						s.abortFetch(accountID, c, fetch, msg, item.Literal, consumed)
+						return batch, buf.UID, true, &MessageTooLargeError{Size: item.Literal.Size(), Limit: readLimit}
+					}
+					msgLeft -= consumed
+					if item.Section != nil && item.Section.Specifier == imap.PartSpecifierHeader && consumed > keep {
+						kept = terminateTruncatedHeader(kept)
+					}
+					data = kept
+				}
+				buf.BodySection = append(buf.BodySection, imapclient.FetchBodySectionBuffer{
+					Section: item.Section,
+					Bytes:   data,
+				})
+			case imapclient.FetchItemDataBinarySection:
+				if item.Literal != nil {
+					readLimit := min(drainLimit, msgLeft)
+					_, consumed, exceeded, rerr := readCappedAndDrainLiteral(item.Literal, 0, readLimit)
+					if rerr != nil {
+						<-c.Closed()
+						return nil, 0, false, rerr
+					}
+					if exceeded {
+						s.abortFetch(accountID, c, fetch, msg, item.Literal, consumed)
+						return batch, buf.UID, true, &MessageTooLargeError{Size: item.Literal.Size(), Limit: readLimit}
+					}
+					msgLeft -= consumed
+				}
+			}
+		}
+		batch = append(batch, buf)
+	}
+	if err := fetch.Close(); err != nil {
+		return nil, 0, false, err
+	}
+	return batch, 0, false, nil
+}
+
+// terminateTruncatedHeader trims a truncated header slice to its last complete
+// line and ensures a blank-line separator so Snippet() does not parse leading
+// body lines as headers.
+func terminateTruncatedHeader(b []byte) []byte {
+	idx := bytes.LastIndexByte(b, '\n')
+	if idx < 0 {
+		return []byte("\r\n")
+	}
+	b = b[:idx+1]
+	if bytes.HasSuffix(b, []byte("\r\n\r\n")) || bytes.HasSuffix(b, []byte("\n\n")) {
+		return b
+	}
+	out := make([]byte, len(b)+2)
+	copy(out, b)
+	out[len(b)] = '\r'
+	out[len(b)+1] = '\n'
+	return out
 }
 
 // go-imap flattens decoder errors to text. A BODYSTRUCTURE error inside readBody is often labeled with a body-type

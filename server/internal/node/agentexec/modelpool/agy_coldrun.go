@@ -8,16 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/aiwire"
-	"github.com/nwverse/persona/server/internal/osproc"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ColdIsolatedRun is the per-attempt execution callback for one isolated agy
@@ -61,7 +63,7 @@ func RunAgyColdIsolated[I any](
 // WriteAgyModelRunFiles writes the workspace-scoped zero-tool custom agent
 // definition (agent.md) and the strict isolated settings.json into dir,
 // returning the settings file path.
-func WriteAgyModelRunFiles(dir, dataRoot, system, provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel, settingsPorts AgySettingsPorts) (string, error) {
+func WriteAgyModelRunFiles(dir, dataRoot, system, provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel) (string, error) {
 	agentDir := filepath.Join(dir, ".agents", "agents", AgyModelRunAgentName)
 	if err := os.MkdirAll(agentDir, 0o700); err != nil {
 		return "", err
@@ -69,7 +71,7 @@ func WriteAgyModelRunFiles(dir, dataRoot, system, provider string, orch *proto.O
 	if _, err := writeTempFile(agentDir, "agent.md", AgyModelRunAgentMarkdown(system)); err != nil {
 		return "", err
 	}
-	settingsJSON, err := AgyModelRunSettingsFrom(dataRoot, provider, orch, catalog, settingsPorts)
+	settingsJSON, err := AgyModelRunSettingsFrom(dataRoot, provider, orch, catalog)
 	if err != nil {
 		return "", err
 	}
@@ -250,21 +252,40 @@ func IsAgyColdEffortUnsupported(text string) bool {
 // this value so cancellation-cause identity is preserved across the boundary.
 var ErrAgyInteractiveAuth = errors.New("agy requested interactive authentication")
 
+// coldRunDrain is how long output is still read once the process has exited and something else holds it open.
+const coldRunDrain = 2 * time.Second
+
 // RunWithEarlyAuthDetect captures combined stdout+stderr and cancels the process
 // immediately if matchLine detects an interactive login prompt (e.g. agy
-// waiting 60 seconds for an OAuth browser callback when signed out).
+// waiting 60 seconds for an OAuth browser callback when signed out). Output ends
+// with the process: one it left in the background with the same stdout is waited
+// for coldRunDrain at most.
 func RunWithEarlyAuthDetect(ctx context.Context, cancel context.CancelCauseFunc, cmd *exec.Cmd, matchLine func(string) bool) ([]byte, error) {
-	stdout, err := cmd.StdoutPipe()
+	// Not StdoutPipe: Wait closes that one, and here it runs while the output is still read.
+	stdout, output, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
+	defer stdout.Close()
+	cmd.Stdout, cmd.Stderr = output, output
+	err = cmd.Start()
+	_ = output.Close()
+	if err != nil {
 		return nil, err
 	}
-	// A descendant can retain the write end after the launcher dies. WaitDelay cannot interrupt Scan before Wait.
+	// A descendant can retain the write end after the launcher dies, and only closing the read end interrupts Scan.
 	stopReading := context.AfterFunc(ctx, func() { _ = stdout.Close() })
 	defer stopReading()
+	scanned, waited := make(chan struct{}), make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		select {
+		case <-scanned:
+		case <-time.After(coldRunDrain):
+			_ = stdout.Close()
+		}
+		waited <- err
+	}()
 	var buf bytes.Buffer
 	sc := bufio.NewScanner(stdout)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -276,7 +297,8 @@ func RunWithEarlyAuthDetect(ctx context.Context, cancel context.CancelCauseFunc,
 			cancel(ErrAgyInteractiveAuth)
 		}
 	}
-	waitErr := cmd.Wait()
+	close(scanned)
+	waitErr := <-waited
 	if ctx.Err() != nil {
 		// A child forking during the first group signal can survive it on macOS (#5942).
 		osproc.SweepGroup(cmd.Process.Pid, time.Second)
@@ -364,26 +386,6 @@ func RunAgyModelCommandInDetailed(ctx context.Context, cancel context.CancelCaus
 	return proto.ModelRunAnswer{}, effortUnsupported, errors.New("model.run: " + msg)
 }
 
-// AgySettingsPorts are the node-owned inputs to the strict agy settings
-// document: the orchestrator projection and the on-disk settings reader used
-// to carry over only customModelsConfig. The reader returns the raw settings
-// JSON; this package projects the one allowed key itself.
-type AgySettingsPorts struct {
-	orchestratorSettings func(orch *proto.OrchestratorConfig, catalog []proto.AgentModel) map[string]string
-	readSettingsFile     func(path string) (json.RawMessage, error)
-}
-
-// NewAgySettingsPorts builds the settings port set.
-func NewAgySettingsPorts(
-	orchestratorSettings func(orch *proto.OrchestratorConfig, catalog []proto.AgentModel) map[string]string,
-	readSettingsFile func(path string) (json.RawMessage, error),
-) AgySettingsPorts {
-	return AgySettingsPorts{
-		orchestratorSettings: orchestratorSettings,
-		readSettingsFile:     readSettingsFile,
-	}
-}
-
 // agyPermissions is the strict zero-permission allow/ask/deny document.
 type agyPermissions struct {
 	Allow []string `json:"allow"`
@@ -398,7 +400,7 @@ type agyPermissions struct {
 // user's settings.json, so one launcher cannot leak into another's run; only
 // customModelsConfig is inherited. Permissions, hooks, statusLine, title and
 // trustedWorkspaces are never inherited.
-func AgyModelRunSettingsFrom(dataRoot, provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel, ports AgySettingsPorts) ([]byte, error) {
+func AgyModelRunSettingsFrom(dataRoot, provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel) ([]byte, error) {
 	// RawMessage map (not map[string]any): typed execution payload, sorted JSON keys like the former map.
 	cfg := map[string]json.RawMessage{
 		"agentMode":               rawJSON(""),       // default non-auto: auto/accept-edits cannot auto-approve
@@ -423,7 +425,7 @@ func AgyModelRunSettingsFrom(dataRoot, provider string, orch *proto.Orchestrator
 	if provider != "" {
 		cfg["modelProvider"] = rawJSON(provider)
 	}
-	if om := ports.orchestratorSettings(orch, catalog); len(om) > 0 {
+	if om := panebind.AgyOrchestratorSettingsMap(orch, catalog); len(om) > 0 {
 		cfg["orchestrator"] = rawJSON(om)
 	}
 	if dataRoot != "" {
@@ -431,7 +433,7 @@ func AgyModelRunSettingsFrom(dataRoot, provider string, orch *proto.Orchestrator
 		if real, err := filepath.EvalSymlinks(cfgPath); err == nil {
 			cfgPath = real
 		}
-		if raw, err := ports.readSettingsFile(cfgPath); err == nil {
+		if raw, err := os.ReadFile(cfgPath); err == nil {
 			var existing struct {
 				CustomModelsConfig json.RawMessage `json:"customModelsConfig"`
 			}

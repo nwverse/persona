@@ -5,6 +5,7 @@ package managerupdate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
@@ -62,6 +63,7 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 					t.Fatal(err)
 				}
 				t.Setenv(managerDrill, "guardian")
+				t.Setenv(launcherWaitEnv, "") // launchd starts the installed service without the package environment.
 				t.Setenv("GORACE", "atexit_sleep_ms=0")
 			}
 			prepare(t, p)
@@ -247,6 +249,39 @@ func TestDevelopmentCutoverIgnoresAnOrdinaryPackage(t *testing.T) {
 	}
 }
 
+// interruptDevelopmentCutover prepares a journal for the followed build and
+// returns a check that recovery has moved past this prepared attempt.
+func interruptDevelopmentCutover(t *testing.T, dir string, build update.Build, staged, next *DevelopmentImage) func() {
+	t.Helper()
+	pending, candidate := managerInstallState(dir), upgrade.NewCandidateID()
+	intent, err := upgrade.NewSwitchIntent(candidate, pending.BackupPath(candidate, time.Now()), []string{"manager"}, []string{staged.binary(dir)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := pending.Begin(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only a live database yields a cutover plan, so the journal gets the followed build's part here.
+	journal := map[string]any{}
+	if _, err := update.Load(pending.DiagnosticPath(), &journal); err != nil {
+		t.Fatal(err)
+	}
+	journal["candidate_build"] = next.Target.Build
+	journal["cutover"] = []map[string]any{{"part": "manager", "identity": "database", "from_generation": 1}}
+	journal["standalone_manager"] = map[string]any{"path": next.binary(dir), "sha256": next.SHA256, "commit": next.Target.Commit,
+		"from_version": build.Version, "to_version": next.Target.Version}
+	if err := update.Save(pending.DiagnosticPath(), journal); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if status, err := pending.Inspect(); err != nil || status.AttemptID() == id && status.Phase() == upgrade.Prepared() {
+			t.Fatalf("the interrupted cutover was not recovered: %v, %v", status.Phase(), err)
+		}
+	}
+}
+
 func TestManagerCutoverBindsTheServingDatabase(t *testing.T) {
 	useReferenceManager(t, "complete")
 	base := os.Getenv(dbtest.Env)
@@ -335,10 +370,19 @@ func TestStandaloneManagerPreflightBeforeStoppingWriters(t *testing.T) {
 	if err := image.preflightStandalone(t.Context(), dir, active); err != nil {
 		t.Fatalf("online preflight rejected its own serving connection: %v", err)
 	}
+	if err := update.Save(developmentRetryPath(dir), developmentRetry{SHA256: image.SHA256, PostStopFailures: 2}); err != nil {
+		t.Fatal(err)
+	}
 	path := os.Getenv("PATH")
 	t.Setenv("PATH", t.TempDir())
-	if ok, err := image.PreflightStandalone(t.Context(), dir, active); ok || err == nil || !strings.Contains(err.Error(), "pg_dump") {
+	start := time.Now()
+	ok, err := image.PreflightStandalone(t.Context(), dir, active)
+	if ok || err == nil || !strings.Contains(err.Error(), "pg_dump") {
 		t.Fatalf("missing backup tool was admitted: %v", err)
+	}
+	retry := requireDevelopmentRetry(t, dir, image.SHA256, 2, start, 20*time.Second)
+	if !strings.Contains(err.Error(), retry.Until.Format(time.RFC3339Nano)) {
+		t.Fatalf("preflight failure omitted the retry deadline: %v", err)
 	}
 	t.Setenv("PATH", path)
 	if ok, err := image.PreflightStandalone(t.Context(), dir, active); ok || err != nil {
@@ -644,5 +688,66 @@ func TestManagerAuthorityAndSelectionRespectSchema(t *testing.T) {
 		if _, _, err := selectManagerCutover(ctx, p.Dir, 2, current); err == nil || !strings.Contains(err.Error(), "separate database") {
 			t.Fatalf("admitted a shared database: %v", err)
 		}
+	}
+}
+
+// TestStandaloneManagerPreflightRejectsZstdLessClient verifies that a
+// pg_dump without zstd support blocks the Manager preflight before writers stop
+// and before any backup root or cutover attempt is created.
+func TestStandaloneManagerPreflightRejectsZstdLessClient(t *testing.T) {
+	base := os.Getenv(dbtest.Env)
+	if base == "" {
+		t.Skip("requires a disposable PostgreSQL cluster")
+	}
+	requireManagerDrillClients(t, base)
+	dir := t.TempDir()
+	url := prepareManagerDrillDB(t, base)
+	if err := writeJSON(filepath.Join(dir, "manager.json"), map[string]string{"database_url": url}); err != nil {
+		t.Fatal(err)
+	}
+	active, err := db.Attach(t.Context(), url, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	image := DevelopmentImage{FromGeneration: 1, SHA256: strings.Repeat("a", 64)}
+	if err := image.preflightStandalone(t.Context(), dir, active); err != nil {
+		t.Fatalf("real client must pass preflight: %v", err)
+	}
+
+	tools := t.TempDir()
+	marker := filepath.Join(tools, "dump-called")
+	pgDump := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > %q
+for arg in "$@"; do
+  case "$arg" in
+    --compress=zstd*) echo "compression algorithm zstd is unsupported" >&2; exit 1 ;;
+  esac
+done
+exit 0
+`, marker)
+	for name, content := range map[string]string{
+		"pg_dump":    pgDump,
+		"pg_restore": "#!/bin/sh\nexit 0\n",
+		"psql":       "#!/bin/sh\nexit 0\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tools, name), []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", tools)
+	ok, err := image.PreflightStandalone(t.Context(), dir, active)
+	if ok || err == nil || !strings.Contains(err.Error(), "pg_dump") || !strings.Contains(err.Error(), "zstd") {
+		t.Fatalf("zstd-less pg_dump was admitted: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("probe did not invoke pg_dump: %v", err)
+	}
+	root := managerInstallState(dir).BackupRoot()
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("preflight created the backup root %s: %v", root, err)
+	}
+	if status, err := managerInstallState(dir).Inspect(); err != nil || status.Phase() != upgrade.NoAttempt() {
+		t.Fatalf("preflight opened a cutover attempt: phase=%s err=%v", status.Phase(), err)
 	}
 }

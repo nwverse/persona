@@ -64,6 +64,7 @@ func TestScriptGrantBindsEveryExecutionInput(t *testing.T) {
 		"generation":  func(s *scriptScope) { s.Generation++ },
 		"consumer":    func(s *scriptScope) { s.Consumer = "other" },
 		"trigger":     func(s *scriptScope) { s.AllowManual = true },
+		"manifest":    func(s *scriptScope) { s.Manifest = "version: v1" },
 		"target":      func(s *scriptScope) { s.Program.MachineID = "other" },
 		"interpreter": func(s *scriptScope) { s.Program.Interpreter = "/bin/other" },
 		"directory":   func(s *scriptScope) { s.Program.Directory = "/other" },
@@ -122,5 +123,65 @@ func TestScriptArtifactRequiresOneCompleteVersionedObject(t *testing.T) {
 	}
 	if _, err := scriptArtifact(proto.ScriptExitOnly, proto.ScheduledScriptResult{Completed: true, ExitCode: &code}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestScriptEmptyManifestPreservesLegacyReviewBytesAndDigest pins the exact
+// JSON serialization and SHA-256 digest when Manifest is empty so existing
+// grants without a manifest keep matching across upgrades, and verifies that a
+// single-byte Manifest edit invalidates an approved manifest grant.
+func TestScriptEmptyManifestPreservesLegacyReviewBytesAndDigest(t *testing.T) {
+	now := time.Unix(1000, 0)
+	scope := reviewedScriptScope()
+	challenge, ok := prepareScriptReview(scope, "review", now.Add(time.Minute))
+	if !ok {
+		t.Fatal("valid legacy scope rejected")
+	}
+	const wantReview = `{"Manager":"manager","TaskID":"task","Definition":"daily-0900","Generation":1,"Owner":"slot","Consumer":"metrics","AllowManual":false,"Program":{"machine_id":"node","interpreter":"/bin/sh","source":"printf test","args":["value"],"directory":"/work","timeout_seconds":10,"output":"json_v1"}}`
+	if string(challenge.review) != wantReview {
+		t.Fatalf("empty-manifest review bytes drifted:\ngot:  %s\nwant: %s", challenge.review, wantReview)
+	}
+	yes := true
+	legacyGrant, ok := challenge.approve("review", proto.Resolution{Allow: &yes}, now)
+	if !ok {
+		t.Fatal("approve legacy scope")
+	}
+	if !legacyGrant.matches(scope) {
+		t.Fatal("legacy grant did not match empty-manifest scope")
+	}
+
+	// Non-empty manifest: any single-character edit invalidates the grant.
+	withManifest := reviewedScriptScope()
+	withManifest.Manifest = "Version: v1\nCadence: 60m\n"
+	c2, ok := prepareScriptReview(withManifest, "review-2", now.Add(time.Minute))
+	if !ok {
+		t.Fatal("manifest scope rejected")
+	}
+	manifestGrant, ok := c2.approve("review-2", proto.Resolution{Allow: &yes}, now)
+	if !ok {
+		t.Fatal("approve manifest scope")
+	}
+	if !manifestGrant.matches(withManifest) {
+		t.Fatal("manifest grant did not match identical manifest")
+	}
+	edited := withManifest
+	edited.Manifest = "Version: v2\nCadence: 60m\n"
+	if manifestGrant.matches(edited) {
+		t.Fatal("single-character manifest edit still matched previous grant")
+	}
+	if manifestGrant.matches(scope) {
+		t.Fatal("clearing manifest still matched previous manifest grant")
+	}
+
+	// Overlong or NUL-containing manifests fail validation closed.
+	tooLong := reviewedScriptScope()
+	tooLong.Manifest = string(make([]byte, proto.ScriptManifestLimit+1))
+	if _, ok := prepareScriptReview(tooLong, "review-3", now.Add(time.Minute)); ok {
+		t.Fatal("accepted oversized manifest")
+	}
+	withNUL := reviewedScriptScope()
+	withNUL.Manifest = "bad\x00manifest"
+	if _, ok := prepareScriptReview(withNUL, "review-4", now.Add(time.Minute)); ok {
+		t.Fatal("accepted NUL byte in manifest")
 	}
 }

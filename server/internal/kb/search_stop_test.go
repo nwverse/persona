@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -30,7 +31,7 @@ func TestClassifySearchStopSeparatesEmptyAdmissionScanResultsAndCancellation(t *
 		{name: "completed empty", wantReason: kbwire.SearchStopComplete, wantCause: kbwire.SearchCauseNone},
 		{name: "queue deadline", admission: context.DeadlineExceeded, wantReason: kbwire.SearchStopQueueTimeout, wantCause: kbwire.SearchCauseDeadline},
 		{name: "scan deadline zero hits", ctxErr: context.DeadlineExceeded, interrupted: true, wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline},
-		{name: "scan deadline with hits", ctxErr: context.DeadlineExceeded, interrupted: true, hits: 3, wantReason: kbwire.SearchStopPartialResults, wantCause: kbwire.SearchCauseDeadline},
+		{name: "scan deadline with hits", ctxErr: context.DeadlineExceeded, interrupted: true, hits: 3, wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline},
 		{name: "result cap with hits", truncated: true, hits: 3, wantReason: kbwire.SearchStopResultLimit, wantCause: kbwire.SearchCauseResultLimit},
 		{name: "parent canceled", ctxErr: context.Canceled, interrupted: true, wantReason: kbwire.SearchStopCanceled, wantCause: kbwire.SearchCauseCanceled},
 		{name: "unknown stop does not blame load", ctxErr: errors.New("unobserved stop"), interrupted: true, wantReason: kbwire.SearchStopIncomplete, wantCause: kbwire.SearchCauseUnknown},
@@ -40,7 +41,7 @@ func TestClassifySearchStopSeparatesEmptyAdmissionScanResultsAndCancellation(t *
 			t.Parallel()
 			var reason, cause string
 			if tc.admission != nil {
-				reason, cause = classifySearchAdmission(tc.admission)
+				reason, cause = classifySearchAdmission(t.Context(), tc.admission)
 			} else {
 				reason, cause = classifySearchStop(tc.ctxErr, tc.interrupted, tc.hits, tc.truncated)
 			}
@@ -52,50 +53,63 @@ func TestClassifySearchStopSeparatesEmptyAdmissionScanResultsAndCancellation(t *
 }
 
 func TestSearchCoverageQueueTimeoutDoesNotScan(t *testing.T) {
-	e := &Engine{Store: &Store{Dir: t.TempDir()}}
-	first, err := e.beginSearch(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first()
-	second, err := e.beginSearch(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second()
+	synctest.Test(t, func(t *testing.T) {
+		e := &Engine{Store: &Store{Dir: t.TempDir()}}
+		first, err := e.beginSearch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer first()
+		second, err := e.beginSearch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer second()
 
-	var reads atomic.Int64
-	oldHook := findReadHook
-	findReadHook = func(string) { reads.Add(1) }
-	t.Cleanup(func() { findReadHook = oldHook })
+		var reads atomic.Int64
+		oldHook := findReadHook
+		findReadHook = func(string) { reads.Add(1) }
+		t.Cleanup(func() { findReadHook = oldHook })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-	defer cancel()
-	_, _, _, _, _, _, _, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("admission error = %v, want deadline", err)
-	}
-	if reason != kbwire.SearchStopQueueTimeout || cause != kbwire.SearchCauseDeadline {
-		t.Fatalf("stop = %s/%s, want queue_timeout/deadline", reason, cause)
-	}
-	if reads.Load() != 0 {
-		t.Fatalf("queued search read %d files", reads.Load())
-	}
+		for _, tc := range []struct {
+			parentLimit time.Duration
+			want        string
+		}{
+			{2 * searchQueueBudget, kbwire.SearchStopQueueTimeout},
+			{25 * time.Millisecond, kbwire.SearchStopIncomplete},
+		} {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.parentLimit)
+			start := time.Now()
+			_, _, _, _, _, _, _, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
+			waited := time.Since(start)
+			parentErr := ctx.Err()
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("admission error = %v, want deadline", err)
+			}
+			if reason != tc.want || cause != kbwire.SearchCauseDeadline || waited != min(tc.parentLimit, searchQueueBudget) {
+				t.Fatalf("parent %s: stop = %s/%s after %s, want %s/deadline", tc.parentLimit, reason, cause, waited, tc.want)
+			}
+			if (parentErr == nil) != (reason == kbwire.SearchStopQueueTimeout) {
+				t.Fatalf("parent error %v, reason %s", parentErr, reason)
+			}
+		}
+		if reads.Load() != 0 {
+			t.Fatalf("queued search read %d files", reads.Load())
+		}
+	})
 }
 
 func TestSearchCoverageInterruptedScanOutcomes(t *testing.T) {
 	tests := []struct {
-		name           string
-		content        string
-		cancel         bool
-		wantReason     string
-		wantCause      string
-		wantCandidates string
+		name       string
+		content    string
+		cancel     bool
+		wantReason string
+		wantCause  string
 	}{
-		{name: "deadline zero hits", content: "ordinary text without the term\n", wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline, wantCandidates: "zero"},
-		// A matching line observed before cancellation can still be absent from the ranked report. The expected
-		// outcome therefore follows the actual returned hits instead of assuming one scheduling order.
-		{name: "deadline with a match before stop", content: "one line containing needle\n", wantCause: kbwire.SearchCauseDeadline, wantCandidates: "positive"},
+		{name: "deadline zero hits", content: "ordinary text without the term\n", wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline},
+		{name: "deadline with a match before stop", content: "one line containing needle\n", wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline},
 		{name: "parent cancellation", content: "ordinary text without the term\n", cancel: true, wantReason: kbwire.SearchStopCanceled, wantCause: kbwire.SearchCauseCanceled},
 	}
 	for _, tc := range tests {
@@ -120,36 +134,9 @@ func TestSearchCoverageInterruptedScanOutcomes(t *testing.T) {
 			}
 			t.Cleanup(func() { findReadHook = oldHook })
 
-			_, total, hitCount, _, _, _, partial, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantReason := tc.wantReason
-			if wantReason == "" {
-				if hitCount > 0 {
-					wantReason = kbwire.SearchStopPartialResults
-				} else {
-					wantReason = kbwire.SearchStopScanTruncated
-				}
-			}
-			if reason != wantReason || cause != tc.wantCause || !partial {
-				t.Fatalf("stop = %s/%s partial=%v hits=%d, want %s/%s partial=true", reason, cause, partial, hitCount, wantReason, tc.wantCause)
-			}
-			if reason == kbwire.SearchStopScanTruncated && hitCount != 0 {
-				t.Fatalf("scan-truncated zero-result outcome returned %d hits", hitCount)
-			}
-			if reason == kbwire.SearchStopPartialResults && hitCount == 0 {
-				t.Fatal("partial-results outcome had no returned hits")
-			}
-			switch tc.wantCandidates {
-			case "zero":
-				if total != 0 {
-					t.Fatalf("zero-hit truncation counted %d candidates", total)
-				}
-			case "positive":
-				if total == 0 {
-					t.Fatal("an observed but unreturned match was not counted in coverage")
-				}
+			text, total, hitCount, ids, truncated, alias, partial, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
+			if !errors.Is(err, ErrSearchIncomplete) || !errors.Is(err, ctx.Err()) || reason != tc.wantReason || cause != tc.wantCause || partial || text != "" || total != 0 || hitCount != 0 || ids != nil || truncated || alias {
+				t.Fatalf("interrupted search returned %q total=%d hits=%d ids=%v stop=%s/%s partial=%v err=%v", text, total, hitCount, ids, reason, cause, partial, err)
 			}
 		})
 	}

@@ -2,6 +2,10 @@
 
 Pitfalls hit while integrating DSH (`docs/integrations/dsh.md`) and node's runtime support (`server/internal/node/runtimes.go`, `integrations/runtime-sdk`, spec in `docs/integrations/runtimes.md`).
 
+- **An empty history page claims the session** (#42038). A new Codex conversation can have a running process and no transcript yet.
+  Returning an empty page for its ID sent the first message to Pi. Test the same one-item `session.items` probe before and after
+  recording a Pi session in the store. Only the second probe should succeed, even if neither probe has a file to read.
+
 - **A native rename can leave an earlier summary intact** (#8902). Grok's `_x.ai/session/rename` persists the current name in `generated_title` and marks it manual, but can keep the earlier `session_summary`. Register the SDK's rename handler, wait for native success, and prefer `generated_title` on every scan. Test a second rename followed by a fresh runtime, as a first rename alone can populate both fields and hide the bug.
 - **Grok's session record does not say which client opened it, and only a terminal's `grok` registers its session** (#20079, Grok CLI 1.0.97). Orca's chats (`grok agent stdio`) and Paseo's agents (`grok agent --no-leader stdio`) are interactive ACP sessions with no `session_kind`, just like the companion's own. A companion that listed every recent native session therefore listed the engines' conversations a second time. It also listed Paseo's one-turn helper calls (naming a workspace's branch) and the empty sessions a client opened only to read the models: about 45 idle rows titled "Grok", which pushed real rows out of the 80-row list. Decide by ownership instead. A session is the companion's when its own metadata sits beside the transcript, or when Grok's `active_sessions.json` holds it. The terminal UI enters its session there with its pid as soon as it starts and removes it on exit; a session opened through ACP is never entered. Since the registry forgets a conversation on exit, record the terminal's ownership in the metadata. To measure this, open a throwaway session in a scratch folder (no prompt, no model call) and delete only that session's record.
 
@@ -26,7 +30,7 @@ Pitfalls hit while integrating DSH (`docs/integrations/dsh.md`) and node's runti
 - **`blocked` makes the hub fabricate a terminal card** (found 2026-11-01 when merging the Codex source into master): for a `blocked` session with no matching card, the hub reads the screen
   and fabricates a "terminal is waiting for you" card. While a DSH question waits for someone in its own web page, the session is `blocked` and `session.screen` returns an empty screen, so an extra blank terminal card shows up on the phone.
   Now sources without terminal capability (`capabilities.terminal` false) never get one; the manager makes these cards (`assistant.syncScreenInteractions` in `assistant/fleet_ix_screen.go`). An end-to-end test with the harness acting as hub can't catch hub-side or manager-side problems like this;
-  when adding such behavior, add a case to that side's tests (`hub/runtime_test.go`, or `assistant/fleet_cards_test.go`, e.g. `TestNoScreenCardWithoutATerminal`).
+  when adding such behavior, add a case to that side's tests (`hub/pushburst/runtime_test.go`, or `assistant/fleet_cards_test.go`, e.g. `TestNoScreenCardWithoutATerminal`).
 - **A card without `agent` is drawn as Claude's**: iOS / Android / web all offer "Always Allow in Session" on approval cards without `agent`. DSH can only treat that as "allow once", so pressing it still asks again.
   node tags runtime cards with `agent` / `agent_label`, and the apps only offer "always allow" on Claude's cards or cards with `always_label`.
 - **The list is not ownership** (2026-11-01): the plugin only lists recent top-level sessions (last 7 days, at most 80). node used to decide ownership from "the current list" only, so a DSH session that dropped off the list

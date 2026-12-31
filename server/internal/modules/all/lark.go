@@ -5,10 +5,12 @@ package all
 import (
 	"context"
 	"net/http"
-	"time"
 
+	larkext "github.com/nwverse/persona/server/extensions/lark"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -30,6 +32,7 @@ func init() {
 		l, _ := larkhost.LayerFrom(ctx).(*lark.Layer) // nil: no layer of this build's module on the request
 		return l
 	}))
+	successorExtensionID := capabilitywire.SuccessorID(larkext.Program().ID)
 	botport.Provide(lark.Module{}.Info().ID, botport.Provider{
 		New: func(appID, appSecret, domain string, h *http.Client) botport.Client {
 			c := feishubot.New(appID, appSecret, domain)
@@ -59,13 +62,23 @@ func init() {
 			NewUserAuth: func(accounts, open string, h *http.Client) larksyncwire.UserAuth {
 				return larkauth.NewUserAuth(accounts, open, h)
 			},
-			NewSyncer: func(h *http.Client, now func() time.Time) larksyncwire.Syncer {
-				return larksync.NewSyncer(h, now)
-			},
 		},
 		NewSyncService: func(h botport.SyncHost) botport.SyncService {
 			return larksync.NewService(h)
 		},
+		SyncSuccessor: capabilitywire.SuccessorDecl{
+			Capability:     larksyncwire.CapabilitySync,
+			Point:          "connectors",
+			ExtensionID:    successorExtensionID,
+			ContributionID: capabilitywire.ContributionID(larksyncwire.ConnectorID),
+		},
+		BotSuccessor: capabilitywire.SuccessorDecl{
+			Capability:     larksyncwire.CapabilityBot,
+			Point:          "channel",
+			ExtensionID:    successorExtensionID,
+			ContributionID: capabilitywire.ContributionID(channel.Feishu),
+		},
+		WakeConnectorID: "larkx",
 		NewMeetingService: func(h botport.MeetingHost) botport.MeetingService {
 			if h == nil {
 				return meetingbot.NewService(nil)
@@ -73,9 +86,11 @@ func init() {
 			return meetingbot.NewService(h)
 		},
 	})
-	larkhost.Provide(lark.Module{}.Info().ID, func(h larkhost.Host) larkhost.Layer { return lark.New(h) })
+	larkhost.Provide(lark.Module{}.Info().ID, func(h larkhost.Host, given larkhost.Start) larkhost.Layer {
+		return lark.New(h, lark.Start(given))
+	})
 	cliport.Provide(lark.Module{}.Info().ID, cliport.Provider{
-		NewRunner:    func(cfg cliwire.Config) cliport.Runner { return larkcli.New(cfg) },
+		NewRunner:    func(cfg cliwire.Config) cliport.Runner { return larkcli.NewPort(cfg) },
 		NewConnector: func(cfg cliwire.Config) cliport.Connector { return larkconnector.New(cfg) },
 	})
 }

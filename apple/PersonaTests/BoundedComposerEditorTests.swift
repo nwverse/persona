@@ -245,6 +245,59 @@ import UIKit
         }
     }
 
+    @Test func floatingFooterKeepsTheMeasuredTextViewAcrossCollapseAndRefocus() async throws {
+        let state = HostState()
+        let controller = CompactFloatingController()
+        let inputs = CompactFloatingChromeInputs(preferenceEnabled: true, isCompactWidth: true)
+        var measured: CGFloat = 0
+        var slot: CGFloat = -1
+        let footer = HostedEditor(state: state)
+            .modifier(CompactFloatingFocus(controller: controller) { state.focused = true })
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measured = $0 }
+            .modifier(CompactFloatingFooter(isCollapsed: { !controller.manuallyExpanded },
+                                            usesZeroHeight: { !controller.reservesFooterSpace }))
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { slot = $0 }
+        let host = UIHostingController(rootView: VStack { Spacer(); footer })
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try #require(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previousKey = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            let wasKey = window.isKeyWindow
+            window.isHidden = true
+            window.rootViewController = nil
+            if wasKey { previousKey?.makeKey() }
+        }
+
+        // SwiftUI can report geometry before UIKit inserts the representable into the window.
+        try await waitForComposer("The collapsed editor did not warm up") {
+            slot == 0 && measured > 0 && self.findComposerTextView(in: host.view)?.window === window
+        }
+        let editor = try #require(findComposerTextView(in: host.view))
+        let height = measured
+        let start = Date.now
+        for _ in 0..<2 {
+            controller.expandAndFocus(now: start)
+            #expect(!state.focused && !editor.isFirstResponder)
+            try await waitForComposer("The expanded editor did not take focus") {
+                slot == height && editor.isFirstResponder
+            }
+            #expect(controller.pendingFocusRequest == nil)
+            state.focused = false
+            try #require(settle(window) { !editor.isFirstResponder })
+            let point = editor.convert(CGPoint(x: editor.bounds.midX, y: editor.bounds.midY), to: window)
+            let collapsed = controller.state.recordDrag(delta: 24, userDragging: true, inputs: inputs,
+                                                        now: start.addingTimeInterval(1))
+            #expect(collapsed)
+            try #require(settle(window) { slot == 0 })
+            #expect(measured == height)
+            #expect(findComposerTextView(in: host.view) === editor)
+            #expect(window.hitTest(point, with: nil)?.isDescendant(of: editor) != true)
+        }
+    }
+
     @Test func singleTextViewIdentitySurvivesTransitionsAndClearsUnicodeDraftSafely() throws {
         let state = HostState()
         let host = UIHostingController(rootView: HostedEditor(state: state))
@@ -425,6 +478,239 @@ import UIKit
         container.cancelPendingFocusTransitions()
         await nextMainQueueTurn()
         #expect(container.textView.isFirstResponder, "cancelPendingFocusTransitions must drop queued resign")
+    }
+
+    @Test func cardReturnSendsOnlyAfterPinyinIsConfirmed() throws {
+        let state = HostState()
+        state.text = "第一行\n你好👩🏽‍💻世界\n第三行"
+        let container = BoundedComposerContainer(typography: standardTypography)
+        let card = BoundedComposerEditorRepresentable(
+            text: state.text, selection: nil, isFocused: true, placeholder: "Ask Persona",
+            accessibilityIdentifier: "shell-composer-field", maximumLines: Theme.PhoneChats.editorLimit,
+            reservedTrailingWidth: 0, isActive: true, canSend: true, gate: nil,
+            returnSendsEnabled: true, returnSendsPaused: false, listKeys: nil,
+            setText: { state.text = $0 }, setSelection: { state.selection = $0 }, setFocused: { state.focused = $0 },
+            onReturnSend: { state.sendCount += 1 }, onMetricsChange: { _ in }
+        )
+        let coordinator = card.makeCoordinator()
+        coordinator.container = container
+        let field = container.textView
+        field.delegate = coordinator
+        field.text = state.text
+        field.selectedRange = NSRange(location: "第一行\n你好👩🏽‍💻".utf16.count, length: 0)
+        field.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
+        let mark = try #require(field.markedTextRange)
+        try #require(field.text(in: mark) == "zhong")
+
+        func allowsReturn() -> Bool {
+            coordinator.textView(field, shouldChangeTextIn: field.selectedRange, replacementText: "\n")
+        }
+        #expect(allowsReturn(), "Leave Return to the composing keyboard")
+        #expect(state.sendCount == 0)
+        field.setMarkedText("中", selectedRange: NSRange(location: 1, length: 0))
+        field.unmarkText()
+        try #require(field.markedTextRange == nil)
+        #expect(field.text == "第一行\n你好👩🏽‍💻中世界\n第三行")
+        #expect(!allowsReturn(), "Once confirmed, Return sends instead of adding a line break")
+        #expect(state.sendCount == 1)
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private let phonePrefix = "第一行\n第二行\n第三行\n你好👩🏽‍💻"
+    private let phoneSuffix = "世界\n第五行\n第六行\n第七行\n末行"
+
+    @Test(.enabled("The inline page is iPhone-only") { await MainActor.run { UIDevice.current.userInterfaceIdiom == .phone } })
+    func phonePagePreservesMarkedPinyinAndFocus() async throws {
+        let pinyin = "pinyin"
+        let start = phonePrefix.utf16.count
+        try await withPhoneComposer(phonePrefix + phoneSuffix) { state, field, showPage in
+            field.selectedRange = NSRange(location: start, length: 0)
+            field.setMarkedText(pinyin, selectedRange: NSRange(location: pinyin.utf16.count, length: 0))
+
+            // Read the live range afresh. The draft binding can lag behind an input method.
+            @MainActor func checkComposition() throws {
+                let mark = try #require(field.markedTextRange)
+                #expect(field.text(in: mark) == pinyin)
+                #expect(field.offset(from: field.beginningOfDocument, to: mark.start) == start)
+                #expect(field.offset(from: mark.start, to: mark.end) == pinyin.utf16.count)
+                #expect(field.selectedRange == NSRange(location: start + pinyin.utf16.count, length: 0))
+                #expect(field.text == phonePrefix + pinyin + phoneSuffix)
+            }
+            try checkComposition()
+            try await showPage(true)
+            try checkComposition()
+            try await showPage(false)
+            try checkComposition()
+
+            field.setMarkedText("拼音", selectedRange: NSRange(location: 2, length: 0))
+            field.unmarkText()
+            field.insertText("！")
+            let committed = phonePrefix + "拼音！" + phoneSuffix
+            try await waitForComposer("The confirmed words and next edit reach the draft") { state.text == committed }
+            #expect(field.markedTextRange == nil)
+            #expect(field.text == committed)
+            #expect(state.sendCount == 0)
+        }
+    }
+
+    @Test(.enabled("The inline page is iPhone-only") { await MainActor.run { UIDevice.current.userInterfaceIdiom == .phone } })
+    func phonePagePreservesUTF16SelectionAndCaret() async throws {
+        let selected = "中👨‍👩‍👧‍👦文"
+        let draft = phonePrefix + selected + phoneSuffix
+        try await withPhoneComposer(draft) { state, field, showPage in
+            @MainActor func roundTrip(_ text: String, _ range: NSRange) async throws {
+                try await waitForComposer("UIKit published the selection to SwiftUI") {
+                    state.text == text && BoundedComposerSelection.nsRange(from: state.selection, in: state.text) == range
+                }
+                for open in [true, false] {
+                    try await showPage(open)
+                    #expect(field.text == text)
+                    #expect(state.text == text)
+                    #expect(field.selectedRange == range)
+                    #expect(BoundedComposerSelection.nsRange(from: state.selection, in: state.text) == range)
+                }
+            }
+
+            let selection = NSRange(location: phonePrefix.utf16.count, length: selected.utf16.count)
+            field.selectedRange = selection
+            try await roundTrip(draft, selection)
+            field.insertText("新👋🏽")
+            let edited = phonePrefix + "新👋🏽"
+            try await roundTrip(edited + phoneSuffix, NSRange(location: edited.utf16.count, length: 0))
+            field.insertText("继续")
+            let continued = edited + "继续" + phoneSuffix
+            try await waitForComposer("Typing continues at the restored caret") { state.text == continued }
+            #expect(field.text == continued)
+            #expect(field.selectedRange == NSRange(location: (edited + "继续").utf16.count, length: 0))
+        }
+    }
+
+    @Test(.enabled("The inline page is iPhone-only") { await MainActor.run { UIDevice.current.userInterfaceIdiom == .phone } })
+    func phonePagePlainReturnInsertsNewlineWithoutSending() async throws {
+        try await withPhoneComposer(phonePrefix + phoneSuffix) { state, field, showPage in
+            try await showPage(true)
+            field.selectedRange = NSRange(location: phonePrefix.utf16.count, length: 0)
+            field.insertText("\n")
+            let edited = phonePrefix + "\n" + phoneSuffix
+            try await waitForComposer("The page keeps the line break in the draft") { state.text == edited }
+            #expect(field.text == edited)
+            #expect(state.sendCount == 0)
+            #expect(field.selectedRange == NSRange(location: phonePrefix.utf16.count + 1, length: 0))
+            #expect(field.isFirstResponder && state.focused)
+
+            // A positive control on the same page: the explicit Send action still works.
+            let window = try #require(field.window)
+            try await activateComposerButton("composer-page-send", in: window)
+            try await waitForComposer("Explicit Send closes the page") {
+                state.sendCount > 0 && field.accessibilityIdentifier == "shell-composer-field"
+            }
+            #expect(state.sendCount == 1)
+        }
+    }
+
+    private struct NoModes: View, Equatable {
+        var body: some View { EmptyView() }
+    }
+
+    private func withPhoneComposer(
+        _ draft: String,
+        _ exercise: @MainActor (HostState, ComposerTextView, @MainActor (Bool) async throws -> Void) async throws -> Void
+    ) async throws {
+        // Enable SwiftUI's accessibility tree just for the hosted controls, preserving active automation.
+        let library = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        defer { dlclose(library) }
+        let symbol = try #require(dlsym(library, "_AXSSetAutomationEnabled"))
+        typealias Enable = @convention(c) (Int32) -> Void
+        typealias Enabled = @convention(c) () -> Int32
+        let automation = unsafeBitCast(symbol, to: Enable.self)
+        let query = try #require(dlsym(library, "_AXSAutomationEnabled"))
+        let enabled = unsafeBitCast(query, to: Enabled.self)
+        let wasEnabled = enabled() != 0
+        if !wasEnabled { automation(1) }
+        defer {
+            if !wasEnabled { automation(0) }
+            #expect((enabled() != 0) == wasEnabled)
+        }
+
+        let state = HostState()
+        state.text = draft
+        @Bindable var bindings = state
+        let shell = ShellState()
+        shell.phoneChats = true
+        let bar = ShellComposerBar(
+            placeholder: "Ask Persona", text: $bindings.text, selection: $bindings.selection,
+            focused: $bindings.focused, canSend: true, send: { state.sendCount += 1 },
+            attach: { EmptyView() }, modes: { NoModes() }
+        )
+        .environment(\.phoneChatComposer, true)
+        .environment(\.shell, shell)
+        .padding(.horizontal, Theme.PhoneChats.inset)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try #require(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previousKey = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIHostingController(rootView: bar)
+        window.makeKeyAndVisible()
+        defer {
+            let wasKey = window.isKeyWindow
+            window.isHidden = true
+            window.rootViewController = nil
+            if wasKey { previousKey?.makeKey() }
+        }
+
+        try #require(settle(window) { self.findComposerTextView(in: window)?.text == draft })
+        let field = try #require(findComposerTextView(in: window))
+        let container = try #require(field.superview as? BoundedComposerContainer)
+        try #require(field.becomeFirstResponder())
+        defer { field.resignFirstResponder() }
+        try await waitForComposer("The card took focus") { field.isFirstResponder && state.focused }
+        try #require(field.accessibilityIdentifier == "shell-composer-field" && container.currentTypography.phoneComposer)
+        try #require(!shell.phoneEditorOpen && !container.phonePage && !field.returnSendsPaused)
+
+        @MainActor func showPage(_ open: Bool) async throws {
+            let buttonID = open ? "shell-composer-expand" : "composer-page-collapse"
+            let fieldID = open ? "composer-page-field" : "shell-composer-field"
+            let blur = NotificationCenter.default.addObserver(
+                forName: UITextView.textDidEndEditingNotification, object: field, queue: .main
+            ) { _ in Issue.record("The editor resigned first responder during a page transition") }
+            defer { NotificationCenter.default.removeObserver(blur) }
+            try await activateComposerButton(buttonID, in: window)
+            try await waitForComposer("The editor did not switch to \(fieldID)") {
+                shell.phoneEditorOpen == open && self.findComposerTextView(in: window)?.accessibilityIdentifier == fieldID
+            }
+            await nextMainQueueTurn()
+            window.layoutIfNeeded()
+            try #require(findComposerTextView(in: window) === field)
+            #expect(countIdentifiers(fieldID, in: window) == 1)
+            #expect(container.phonePage == open)
+            #expect(field.returnSendsPaused == open)
+            #expect(field.isFirstResponder && state.focused)
+        }
+        try await exercise(state, field, showPage)
+    }
+
+    private func activateComposerButton(_ id: String, in window: UIWindow) async throws {
+        var button: NSObject?
+        try await waitForComposer("Missing button: \(id)") {
+            button = RuntimeCLI.elements(matching: ["id": id, "trait": "button"]).first {
+                RuntimeCLI.view(of: $0.object)?.window === window && !$0.traits.contains(.notEnabled)
+            }?.object
+            return button != nil
+        }
+        let control = try #require(button)
+        try #require(control.accessibilityActivate(), "Failed to activate \(id)")
+    }
+    #endif
+
+    // Metrics and selection changes are published asynchronously on the main queue.
+    private func waitForComposer(_ reason: String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !condition() {
+            try #require(ContinuousClock.now < deadline, "\(reason)")
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     /// FIFO behind queued main-queue focus transitions, rather than a timing sleep.

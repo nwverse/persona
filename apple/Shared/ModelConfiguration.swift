@@ -3,6 +3,7 @@ import PersonaWire
 
 /// The hub owns the purpose catalog and inheritance; clients edit only supported fields.
 nonisolated struct ModelBinding: Codable, Hashable, Sendable {
+    static let empty = ModelBinding()
     var provider: String?
     var model: String?
     var effort: String?
@@ -116,12 +117,14 @@ nonisolated struct ModelPurpose: Codable, Hashable, Identifiable, Sendable {
     var description: String?
     /// A detailed extension purpose may expose the hub's ordered candidate policy.
     var candidates: ExtensionModelCandidates?
+    /// The owner switched this use off; absent on every other use and on an older hub.
+    var disabled: Bool?
 
     var isExtensionPurpose: Bool { id.hasPrefix("extension.") && kind == "api" }
     var extensionCandidates: ExtensionModelCandidates? { isExtensionPurpose && hasWritableFields ? candidates : nil }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, group, kind, parent, override, effective, revision, status, limit, fields, uses, runtimes, description, candidates
+        case id, name, group, kind, parent, override, effective, revision, status, limit, fields, uses, runtimes, description, candidates, disabled
         case categoryID = "category_id"
         case effectiveResolved = "effective_resolved"
         case effectivePermission = "effective_permission"
@@ -246,12 +249,19 @@ nonisolated struct ModelConfiguration: Decodable, Sendable {
     /// Present and true when the Hub and selected Manager support Switch all models (`model-switch-all`).
     var switchAll: Bool? = nil
     var defaultPermissionMode: String? = nil
+    /// Present when the Manager has an explicitly persisted unified permission tier (`GET /api/v1/model-config`).
+    var permissionTier: String? = nil
+    var permissionTierExplicit: Bool? = nil
+    var permissionTiers: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case purposes, providers
         case overridesRevision = "overrides_revision"
         case switchAll = "switch_all"
         case defaultPermissionMode = "default_permission_mode"
+        case permissionTier = "permission_tier"
+        case permissionTierExplicit = "permission_tier_explicit"
+        case permissionTiers = "permission_tiers"
     }
 }
 
@@ -259,10 +269,12 @@ nonisolated struct ModelPurposeDetail: Decodable, Sendable {
     var purpose: ModelPurpose
     var providers: [ModelProvider]
     var defaultPermissionMode: String? = nil
+    var permissionTier: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case purpose, providers
         case defaultPermissionMode = "default_permission_mode"
+        case permissionTier = "permission_tier"
     }
 }
 

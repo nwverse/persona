@@ -1,7 +1,5 @@
 package persona.core.hub
 
-import persona.core.contracts.ProtocolCompatibility
-
 import persona.core.contracts.Endpoint
 import persona.core.contracts.Health
 import persona.core.contracts.JsonCodec
@@ -18,6 +16,10 @@ import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -292,6 +294,10 @@ class HubHttpClient(
      */
     @Volatile var access: (HttpUrl) -> persona.core.contracts.api.HubAccess? = { null }
 
+    private val _refusedBotChats = MutableSharedFlow<persona.core.contracts.SessionKey>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    /** The chats this hub refused a request for because their bot is handled in Orca only, whichever request it was. */
+    val refusedBotChats: SharedFlow<persona.core.contracts.SessionKey> = _refusedBotChats.asSharedFlow()
+
     /** The pin the endpoint at [url] presented in its last TLS handshake. */
     internal fun seenPin(url: HttpUrl): String? = seenPins[tlsKey(url.host, url.port)]
 
@@ -344,7 +350,7 @@ class HubHttpClient(
                 }
                 // The language the app shows, so the hub answers in it (docs/protocol/i18n.md); also on WebSocket upgrades.
                 val builder = request.newBuilder().header("Accept-Language", persona.core.contracts.ClientLanguage.tag)
-                ProtocolCompatibility.clientHeaders.forEach { builder.header(it, clientHeaderValue) }
+                builder.header("X-Persona-Client", clientHeaderValue)
                 if (request.header(persona.core.contracts.api.HubCompat.ClientProtocolHeader) == null) {
                     builder.header(persona.core.contracts.api.HubCompat.ClientProtocolHeader, persona.core.contracts.api.HubCompat.ClientProtocol.toString())
                 }
@@ -353,9 +359,6 @@ class HubHttpClient(
                 }
                 if (appBuild > 0 && request.header(persona.core.contracts.api.HubCompat.AppBuildHeader) == null) {
                     builder.header(persona.core.contracts.api.HubCompat.AppBuildHeader, appBuild.toString())
-                }
-                ProtocolCompatibility.operationHeaders.firstNotNullOfOrNull { request.header(it) }?.let { id ->
-                    ProtocolCompatibility.operationHeaders.forEach { builder.header(it, id) }
                 }
                 // The current assistant (docs/assistant/managers.md): its requests name it; none for the default.
                 // A thing a merged list showed as another manager's (an inbox item, an extension) names that one. A
@@ -386,6 +389,7 @@ class HubHttpClient(
                     response.close()
                     throw HubFailure(if (token != null) HubError.AccessRejected else HubError.AccessRequired, status = status)
                 }
+                refusedBotChat(request.url, response)?.let(_refusedBotChats::tryEmit)
                 response
             }
             .addNetworkInterceptor { chain ->

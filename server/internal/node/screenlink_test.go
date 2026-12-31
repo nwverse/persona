@@ -15,6 +15,7 @@ import (
 	_ "github.com/nwverse/persona/server/internal/modules/all/node" // the screen-share module, as the node runs it
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/streams"
 )
@@ -95,10 +96,11 @@ func newLinkRig(t *testing.T) *linkRig {
 			r.served <- c
 		}
 	}()
-	swap(t, &portDialer, func(ctx context.Context, port int, _ string) (net.Conn, error) {
+	_, restoreDial := portscan.SetDialerForTest(func(ctx context.Context, port int, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", vnc.Addr().String())
 	})
+	t.Cleanup(restoreDial)
 	var nodeMux *streams.Mux
 	r.hub = streams.New(func(e string, p any) error {
 		b, _ := json.Marshal(p)
@@ -335,12 +337,13 @@ func TestPortDialSwitchOffDuringConnect(t *testing.T) {
 	old := hubModules.Swap(nil)
 	t.Cleanup(func() { hubModules.Store(old) })
 	r := newLinkRig(t)
-	dial := portDialer
-	swap(t, &portDialer, func(ctx context.Context, port int, addr string) (net.Conn, error) {
+	var dial portscan.DialFunc
+	dial, restoreDial := portscan.SetDialerForTest(func(ctx context.Context, port int, addr string) (net.Conn, error) {
 		c, err := dial(ctx, port, addr)
 		r.n.applyHubModules([]string{moduleswitch.Marker})
 		return c, err
 	})
+	t.Cleanup(restoreDial)
 	phone, res, err := r.dial("p1", map[string]any{"port": termhost.ScreenSharingPort, "pair": "K", "link": true})
 	mustErr(t, err)
 	defer phone.Close()

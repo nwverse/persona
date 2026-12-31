@@ -44,7 +44,7 @@ const DeviceSessionItems = assistantwire.DeviceSessionItems
 // settingsView is the slice of manager settings the engine reads.
 type settingsView struct {
 	Main                      string
-	OrchestrationPolicy       string
+	RelayMaxHops              int
 	RelayNoInterruptOwnerTurn *bool
 }
 

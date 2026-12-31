@@ -1,5 +1,7 @@
 #!/bin/bash
 # Build an extension for every platform its manifest names and pack it: dist/<id>-<version>.tar.gz (+ its sha256).
+# One with programs for the hub only is also packed once per platform, dist/<id>-<version>__<platform>.tar.gz: the
+# same package without the other platforms' programs. The marketplace publishes those (catalog.py package_platforms).
 #   ./scripts/extensions/package.sh <id>   the extension is extensions/<id>/
 # Install on the hub's machine: personad extension install file:/path/to/<id>-<version>.tar.gz
 set -euo pipefail
@@ -7,7 +9,7 @@ cd "$(dirname "$0")/../.."
 id="${1:?usage: scripts/extensions/package.sh <extension id>}"
 id="${id%/}"; id="${id#extensions/}"
 src="extensions/$id"
-# Market packages always contain every declared runtime and skill platform. PERSONA_PACKAGE_DIST overrides the
+# Every declared runtime and skill platform is always built. PERSONA_PACKAGE_DIST overrides the
 # output directory for isolated verification builds; relative paths stay anchored at the checkout.
 dist="${PERSONA_PACKAGE_DIST:-dist}"
 case "$dist" in /*) ;; *) dist="$PWD/$dist" ;; esac
@@ -48,7 +50,14 @@ tmp_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n
 PY
   go_overlay="$build_tmp/go-overlay.json"
 fi
-dist=$(python3 -I - "$src" "$dist" "$version" <<'PY'
+platforms_raw=$(scripts/extensions/manifest.py platforms "$id")
+platforms=()
+if [ -n "$platforms_raw" ]; then
+  set -f
+  IFS=' ' read -r -a platforms <<< "$platforms_raw"
+  set +f
+fi
+dist=$(python3 -I - "$src" "$dist" "$version" ${platforms[@]+"${platforms[@]}"} <<'PY'
 import pathlib, sys
 
 src, dist = map(pathlib.Path, sys.argv[1:3])
@@ -58,8 +67,8 @@ src, dist = src.resolve(strict=True), dist.resolve()
 out = dist / src.name
 if "\n" in str(dist) or dist == dist.parent or out == src or out in src.parents or src in out.parents:
     raise SystemExit("unsafe package output directory")
-archive = f"{src.name}-{sys.argv[3]}.tar.gz"
-for name in (src.name, archive, archive + ".tmp", archive + ".sha256"):
+archives = [f"{src.name}-{sys.argv[3]}{suffix}.tar.gz" for suffix in ("", *("__" + p for p in sys.argv[4:]))]
+for name in (src.name, *(archive + end for archive in archives for end in ("", ".tmp", ".sha256", ".sha256.tmp"))):
     if (dist / name).is_symlink():
         raise SystemExit(f"refusing a symlink as package output: {name}")
 print(dist)
@@ -77,9 +86,49 @@ scripts/extensions/manifest.py packaged "$id" "$version" >"$out/persona-extensio
 cp "$out/persona-extension.json" "$out/persona-plugin.json"
 build_manifest="$out/persona-extension.json"
 # Package source-owned assets (icons and their licenses) alongside skills, instructions, looks and translations.
-for extra in skills assistant looks assets l10n; do
-  [ -d "$src/$extra" ] && cp -R "$src/$extra" "$out/"
-done
+# Copy explicitly without following symlinks so a symlinked directory or file can never escape the extension tree.
+python3 -I - "$src" "$out" <<'PY'
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+
+src = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+
+
+def copy_tree_no_symlinks(src_dir, dst_dir, label):
+    if src_dir.is_symlink():
+        raise SystemExit(f"symlink not allowed in package source: {label}")
+    if not src_dir.exists():
+        return
+    if not src_dir.is_dir():
+        raise SystemExit(f"expected directory in package source: {label}")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(os.scandir(src_dir), key=lambda e: e.name):
+        rel = f"{label}/{entry.name}"
+        if entry.is_symlink():
+            raise SystemExit(f"symlink not allowed in package source: {rel}")
+        st = os.lstat(entry.path)
+        target = dst_dir / entry.name
+        if stat.S_ISDIR(st.st_mode):
+            copy_tree_no_symlinks(pathlib.Path(entry.path), target, rel)
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copy2(entry.path, target, follow_symlinks=False)
+        else:
+            raise SystemExit(f"unsupported file type in package source: {rel}")
+
+
+for extra in ("skills", "assistant", "looks", "assets", "l10n"):
+    copy_tree_no_symlinks(src / extra, out / extra, extra)
+
+for lock in sorted((out / "assets").rglob("package-lock.json")):
+    subprocess.run(["npm", "ci", "--prefix", ".", "--ignore-scripts", "--omit=dev", "--no-bin-links",
+                    "--registry=https://registry.npmjs.org", "--no-audit", "--no-fund"],
+                   cwd=lock.parent, check=True)
+PY
 # The packaged manifest owns the exact contents of each offline Web UI bundle.
 python3 -I - "$src" "$out" "$id" <<'PY'
 import base64
@@ -315,7 +364,7 @@ if declared:
     fail(f"missing declared bundle directories: {missing}")
 PY
 # Native TypeScript source packages ship the import-free bundle and its verified digest.
-if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("runtime", {}).get("mode") == "deno" else 1)' "$manifest"; then
+if python3 -I -c 'import json,sys; r = json.load(open(sys.argv[1])).get("runtime"); sys.exit(0 if isinstance(r, dict) and r.get("mode") == "deno" else 1)' "$manifest"; then
   # A clean checkout has no build output. Compile through the extension's locked
   # public dependencies, not a pre-existing local bundle or an untracked SDK edit.
   if [ ! -x "$src/node_modules/.bin/esbuild" ]; then
@@ -323,14 +372,25 @@ if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).ge
     npm --prefix "$src" ci --ignore-scripts --registry=https://registry.npmjs.org --no-audit --no-fund
   fi
   python3 -I - "$src" "$out" "$version" "$source_version" <<'PY'
-import hashlib, json, pathlib, shutil, subprocess, sys, tempfile
+import hashlib, json, pathlib, posixpath, shutil, subprocess, sys, tempfile
 src, out, version, source_version = sys.argv[1:5]
 src, out = pathlib.Path(src), pathlib.Path(out)
 m = json.loads((out / "persona-extension.json").read_text())
-source = m["runtime"]["source"]
-relative = pathlib.Path(source["bundle"])
-if relative.is_absolute() or ".." in relative.parts:
+source = (m.get("runtime") or {}).get("source")
+if not isinstance(source, dict) or not isinstance(source.get("bundle"), str):
     raise SystemExit("invalid source bundle path")
+bundle_rel = source["bundle"]
+if (
+    not bundle_rel
+    or bundle_rel in (".", "..")
+    or bundle_rel.startswith(("/", "../"))
+    or "\\" in bundle_rel
+    or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in bundle_rel)
+    or posixpath.normpath(bundle_rel) != bundle_rel
+    or bundle_rel in ("persona-extension.json", "persona-plugin.json")
+):
+    raise SystemExit("invalid source bundle path")
+relative = pathlib.Path(bundle_rel)
 
 def exclude_outputs(directory, names):
     ignored = {"build", "node_modules"}
@@ -354,9 +414,16 @@ with tempfile.TemporaryDirectory(dir=".") as tmp:
     if (src / "node_modules").is_dir():
         (work / "node_modules").symlink_to((src / "node_modules").resolve(), target_is_directory=True)
     subprocess.run(["npm", "--prefix", str(work), "run", "build:source"], check=True)
-    data = (work / relative).read_bytes()
+    current = work
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise SystemExit("built source bundle must not be a symlink")
+    if not current.is_file():
+        raise SystemExit("built source bundle is missing or not a regular file")
+    data = current.read_bytes()
 actual_sha = hashlib.sha256(data).hexdigest() if data else ""
-if not data or actual_sha != source["sha256"]:
+if not data or actual_sha != source.get("sha256"):
     if version != source_version and data:
         # The override changes the inlined version, so the rebuilt bundle digest differs from the
         # committed reference. Record the actual digest in the packaged manifests; the hub verifies
@@ -375,22 +442,49 @@ fi
 # A Python extension (a requirements.txt next to its manifest) runs from its source as it is: the launcher in bin/, the
 # program in src/ and the hash-locked requirements.txt it installs itself on first start. Not its tests; caches
 # (__pycache__, *.pyc) and editor leftovers stay out, files are 0644 and launchers 0755.
-if [ -f "$src/requirements.txt" ]; then
-  cp -R "$src/bin" "$src/src" "$out/"
-  cp "$src/requirements.txt" "$out/"
-  python3 -I - "$out" <<'PY'
-import os, shutil, sys
-out = sys.argv[1]
+if [ -f "$src/requirements.txt" ] || [ -L "$src/requirements.txt" ]; then
+  python3 -I - "$src" "$out" <<'PY'
+import os, pathlib, shutil, stat, sys
+
+src = pathlib.Path(sys.argv[1])
+out = pathlib.Path(sys.argv[2])
+req = src / "requirements.txt"
+if req.is_symlink() or not req.is_file():
+    raise SystemExit("requirements.txt must be a regular file, not a symlink")
+shutil.copy2(req, out / "requirements.txt", follow_symlinks=False)
+os.chmod(out / "requirements.txt", 0o644)
+
+
+def copy_no_symlinks(src_dir, dst_dir, label):
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        raise SystemExit(f"python extension {label} must be a real directory")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(os.scandir(src_dir), key=lambda e: e.name):
+        rel = f"{label}/{entry.name}"
+        if entry.is_symlink():
+            raise SystemExit(f"symlink not allowed in python extension: {rel}")
+        st = os.lstat(entry.path)
+        target = dst_dir / entry.name
+        if stat.S_ISDIR(st.st_mode):
+            copy_no_symlinks(pathlib.Path(entry.path), target, rel)
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copy2(entry.path, target, follow_symlinks=False)
+        else:
+            raise SystemExit(f"unsupported file type in python extension: {rel}")
+
+
+copy_no_symlinks(src / "bin", out / "bin", "bin")
+copy_no_symlinks(src / "src", out / "src", "src")
 for top in ("bin", "src", "skills", "assistant"):
     for dirpath, dirs, files in os.walk(os.path.join(out, top), topdown=True):
         for name in [n for n in dirs + files if n.startswith(".") or n.endswith(("~", ".pyc")) or n == "__pycache__"]:
             p = os.path.join(dirpath, name)
-            shutil.rmtree(p) if os.path.isdir(p) else os.remove(p)
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
             if name in dirs:
                 dirs.remove(name)
         for name in files:
             p = os.path.join(dirpath, name)
-            if os.path.exists(p):
+            if os.path.exists(p) and not os.path.islink(p):
                 os.chmod(p, 0o755 if top == "bin" else 0o644)
 PY
 fi
@@ -400,7 +494,24 @@ fi
 # -I: with -c, Python would otherwise put the cwd (repo root, an untrusted PR tree in CI) first on sys.path,
 # letting a planted json.py shadow the stdlib module. The snippet uses only stdlib json/sys and an explicit argv path.
 python3 -I - "$build_manifest" <<'PY' |
-import json, sys
+import json, posixpath, re, sys
+
+PLATFORM_RE = re.compile(r"(?:linux|darwin|windows)-(?:amd64|arm64)")
+RESERVED_PATHS = {"persona-extension.json", "persona-plugin.json"}
+
+
+def safe_output_path(path):
+    return (
+        isinstance(path, str)
+        and path not in ("", ".", "..")
+        and not path.startswith(("/", "../"))
+        and "\\" not in path
+        and not any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in path)
+        and posixpath.normpath(path) == path
+        and path not in RESERVED_PATHS
+    )
+
+
 with open(sys.argv[1], encoding="utf-8") as stream:
     manifest = json.load(stream)
 jobs = set()
@@ -413,6 +524,10 @@ command = node.get("command")
 if isinstance(command, dict):
     jobs.update(command.items())
 for platform, path in sorted(jobs):
+    if not isinstance(platform, str) or not PLATFORM_RE.fullmatch(platform):
+        raise SystemExit(f"unsafe build platform: {platform!r}")
+    if not safe_output_path(path):
+        raise SystemExit(f"unsafe build output path: {path!r}")
     print(platform, path)
 PY
 while read -r plat path; do
@@ -423,39 +538,76 @@ while read -r plat path; do
   esac
   overlay_args=()
   [ -n "$go_overlay" ] && overlay_args=(-overlay "$go_overlay")
+  mkdir -p "$(dirname "$out/$path")"
   env "${build_env[@]}" go -C "$src" build -trimpath -buildvcs=false -ldflags "-s -w" -o "$out/$path" ${overlay_args[@]+"${overlay_args[@]}"} .
 done
 # A skill's programs (contributes.skills[].programs, nwverse/persona#16265): one build per platform the manifest names,
 # darwin, linux or windows, at the package path it gives (the hub hands each computer its own platform's at
 # skills/<dir>/bin/<name>). The program is the module's cmd/<name> when there is one, its root package otherwise.
-python3 -I -c 'import json,sys
-for s in json.load(open(sys.argv[1])).get("contributes", {}).get("skills", []):
+python3 -I - "$manifest" <<'PY' |
+import json, posixpath, re, sys
+
+PLATFORM_RE = re.compile(r"(?:linux|darwin|windows)-(?:amd64|arm64)")
+PROGRAM_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+RESERVED_PATHS = {"persona-extension.json", "persona-plugin.json"}
+
+
+def safe_output_path(path):
+    return (
+        isinstance(path, str)
+        and path not in ("", ".", "..")
+        and not path.startswith(("/", "../"))
+        and "\\" not in path
+        and not any(ord(ch) <= 0x20 or ord(ch) == 0x7f for ch in path)
+        and posixpath.normpath(path) == path
+        and path not in RESERVED_PATHS
+    )
+
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    data = json.load(stream)
+for s in (data.get("contributes") or {}).get("skills") or []:
     for name, c in sorted((s.get("programs") or {}).items()):
+        if not isinstance(name, str) or not PROGRAM_NAME_RE.fullmatch(name) or ".." in name:
+            raise SystemExit(f"unsafe skill program name: {name!r}")
+        if not isinstance(c, dict):
+            raise SystemExit(f"invalid skill program map for {name!r}")
         for plat, path in sorted(c.items()):
-            print(name, plat, path)' "$manifest" |
+            if not isinstance(plat, str) or not PLATFORM_RE.fullmatch(plat):
+                raise SystemExit(f"unsafe skill program platform: {plat!r}")
+            if not safe_output_path(path):
+                raise SystemExit(f"unsafe skill program output path: {path!r}")
+            print(name, plat, path)
+PY
 while read -r name plat path; do
+  if [ -L "$src/cmd" ] || [ -L "$src/cmd/$name" ]; then
+    echo "symlink not allowed in skill program source: cmd/$name" >&2
+    exit 1
+  fi
   pkg=.
   [ -d "$src/cmd/$name" ] && pkg="./cmd/$name"
   overlay_args=()
   [ -n "$go_overlay" ] && overlay_args=(-overlay "$go_overlay")
+  mkdir -p "$(dirname "$out/$path")"
   env GOOS="${plat%-*}" GOARCH="${plat#*-}" CGO_ENABLED=0 go -C "$src" build -trimpath -buildvcs=false -ldflags "-s -w" -o "$out/$path" ${overlay_args[@]+"${overlay_args[@]}"} "$pkg"
 done
 rmdir "$out/bin" 2>/dev/null || true # nothing built: no empty bin/ in the package
 # No macOS/editor junk in the archive, and no variable metadata: the same input tree must produce the same bytes.
 # Python's tar/gzip writers give every entry mtime 0, uid/gid 0 and a stable sorted order, and gzip mtime 0, on
 # both GNU and BSD tar systems. File modes keep only the executable bit, normalized across umasks and checkouts.
-python3 -I - "$dist" "$id" "$version" <<'PY'
+python3 -I - "$dist" "$id" "$version" ${platforms[@]+"${platforms[@]}"} <<'PY'
 import gzip
 import hashlib
+import json
 import os
 import pathlib
 import stat
 import sys
 import tarfile
+import tempfile
 
-dist, extension_id, version = sys.argv[1:]
+dist, extension_id, version, *platforms = sys.argv[1:]
 root = pathlib.Path(dist) / extension_id
-archive = pathlib.Path(dist) / f"{extension_id}-{version}.tar.gz"
 
 
 def junk(name):
@@ -472,50 +624,95 @@ for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             entries.append(pathlib.Path(dirpath) / name)
 
 entries.sort(key=lambda path: path.relative_to(root).as_posix())
-temporary = archive.with_name(archive.name + ".tmp")
-try:
-    with open(temporary, "wb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as compressed:
-            with tarfile.open(fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT) as bundle:
-                for path in entries:
-                    relative = path.relative_to(root).as_posix()
-                    name = extension_id if relative == "." else f"{extension_id}/{relative}"
-                    info = tarfile.TarInfo(name)
-                    info.mtime = 0
-                    info.uid = info.gid = 0
-                    info.uname = info.gname = ""
-                    info.pax_headers = {}
-                    mode = path.lstat().st_mode
-                    if stat.S_ISLNK(mode):
-                        info.type = tarfile.SYMTYPE
-                        info.linkname = os.readlink(path)
-                        info.mode = 0o777
-                        info.size = 0
-                        bundle.addfile(info)
-                    elif stat.S_ISDIR(mode):
-                        info.type = tarfile.DIRTYPE
-                        info.name += "/"
-                        info.mode = 0o755
-                        info.size = 0
-                        bundle.addfile(info)
-                    elif stat.S_ISREG(mode):
-                        info.type = tarfile.REGTYPE
-                        info.mode = 0o755 if mode & 0o111 else 0o644
-                        info.size = path.stat().st_size
-                        with open(path, "rb") as source:
-                            bundle.addfile(info, source)
-                    else:
-                        raise SystemExit(f"unsupported file type in package: {path}")
-    os.chmod(temporary, 0o644)
-    os.replace(temporary, archive)
-finally:
-    temporary.unlink(missing_ok=True)
 
-digest = hashlib.sha256()
-with open(archive, "rb") as stream:
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        digest.update(chunk)
-sha256 = digest.hexdigest()
-archive.with_name(archive.name + ".sha256").write_text(f"{sha256}  {archive.name}\n", encoding="ascii")
-print(f"{sha256}  {archive.name}")
+
+def pack(suffix="", left_out=frozenset()):
+    archive = pathlib.Path(dist) / f"{extension_id}-{version}{suffix}.tar.gz"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dist,
+            prefix=f".{archive.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as raw:
+            temporary = pathlib.Path(raw.name)
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as compressed:
+                with tarfile.open(fileobj=compressed, mode="w", format=tarfile.GNU_FORMAT) as bundle:
+                    for path in entries:
+                        relative = path.relative_to(root).as_posix()
+                        if relative in left_out:
+                            continue
+                        name = extension_id if relative == "." else f"{extension_id}/{relative}"
+                        info = tarfile.TarInfo(name)
+                        info.mtime = 0
+                        info.uid = info.gid = 0
+                        info.uname = info.gname = ""
+                        info.pax_headers = {}
+                        st = path.lstat()
+                        mode = st.st_mode
+                        if stat.S_ISLNK(mode):
+                            raise SystemExit(f"symlinks are not allowed in package: {path}")
+                        elif stat.S_ISDIR(mode):
+                            info.type = tarfile.DIRTYPE
+                            info.name += "/"
+                            info.mode = 0o755
+                            info.size = 0
+                            bundle.addfile(info)
+                        elif stat.S_ISREG(mode):
+                            info.type = tarfile.REGTYPE
+                            info.mode = 0o755 if mode & 0o111 else 0o644
+                            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                            with os.fdopen(os.open(path, flags), "rb") as source:
+                                fstat = os.fstat(source.fileno())
+                                if not stat.S_ISREG(fstat.st_mode):
+                                    raise SystemExit(f"unsupported file type in package: {path}")
+                                info.size = fstat.st_size
+                                bundle.addfile(info, source)
+                        else:
+                            raise SystemExit(f"unsupported file type in package: {path}")
+            raw.flush()
+            os.fsync(raw.fileno())
+        digest = hashlib.sha256()
+        with open(temporary, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        sha256 = digest.hexdigest()
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, archive)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+    sha_file = archive.with_name(archive.name + ".sha256")
+    sha_tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="ascii",
+            dir=dist,
+            prefix=f".{sha_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as sha_stream:
+            sha_tmp = pathlib.Path(sha_stream.name)
+            sha_stream.write(f"{sha256}  {archive.name}\n")
+            sha_stream.flush()
+            os.fsync(sha_stream.fileno())
+        os.chmod(sha_tmp, 0o644)
+        os.replace(sha_tmp, sha_file)
+        sha_tmp = None
+    finally:
+        if sha_tmp is not None:
+            sha_tmp.unlink(missing_ok=True)
+    print(f"{sha256}  {archive.name}")
+
+
+pack()
+if platforms:
+    command = json.loads((root / "persona-extension.json").read_text(encoding="utf-8"))["runtime"]["command"]
+    for platform in platforms:
+        pack("__" + platform, set(command.values()) - {command[platform]})
 PY

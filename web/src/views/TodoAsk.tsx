@@ -11,11 +11,13 @@ import { t } from "../i18n";
 import { errorText } from "../lib/api";
 import { acceptBrief } from "../lib/feed";
 import { blockedChoice, recordedRefusal } from "../lib/answer-taken";
+import { dropDecisionReplyDraft } from "../lib/card-drafts";
 import type { AskAnswer } from "../lib/accept-brief";
 import { stateName } from "../lib/state-labels";
 import { navigate } from "../lib/router";
 import { hubHas, refreshTodos, useStore } from "../lib/store";
-import { askTake, askTone, hasExecutionOffer, openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
+import { openAsk, type AskTake, type Todo, type TodoAsk } from "../lib/todos";
+import { askTake, askTone, hasExecutionOffer } from "../lib/todos-ask";
 import { Button, cx, toast, type ToastAction } from "../ui/atoms";
 import { Icon, type IconName } from "../ui/icons";
 
@@ -115,6 +117,7 @@ export function useTakeAsk(
     setState({ round, taking: "busy" });
     try {
       const res = await (kept ? onAccept(todo.id, round, { option: kept }) : onAccept(todo.id, round));
+      dropDecisionReplyDraft(todo.id, round, todo.manager);
       setState({ round, taking: res === "accepted" ? "taken" : res });
       onAnswered?.(round);
       onNotice(takenText(what, res === "accepted" ? "taken" : res), "ok");

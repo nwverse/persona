@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash, createSign, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer as createHTTPServer } from "node:http";
 import { createServer as createHTTPSServer } from "node:https";
@@ -14,7 +13,6 @@ import {
   HubRouteController,
   HubRoutePreferences,
   ROUTE_STAGGER_MS,
-  buildSavedHubRoute,
   classifyHealthResponse,
   inspectCandidate,
   isConnectivityFailureError,
@@ -28,44 +26,10 @@ import {
 import type { CandidateInspector, HubRouteControllerOptions, ProbeOutcome, RouteCandidate } from "../src/hub-route.js";
 import { JSONStore } from "../src/store.js";
 import { parseHubAddress } from "../src/urls.js";
+import { makeSelfSignedCert } from "./self-signed-cert.js";
+import { buildSavedHubRoute } from "./saved-route.js";
 
 const source = (name: string) => readFile(join(import.meta.dirname, "..", "..", "src", name), "utf8");
-
-function derLength(len: number): Buffer {
-  if (len < 0x80) return Buffer.from([len]);
-  const bytes: number[] = [];
-  let n = len;
-  while (n > 0) {
-    bytes.unshift(n & 0xff);
-    n >>= 8;
-  }
-  return Buffer.from([0x80 | bytes.length, ...bytes]);
-}
-const derTag = (tag: number, content: Buffer): Buffer => Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
-const derSequence = (...items: Buffer[]): Buffer => derTag(0x30, Buffer.concat(items));
-const derBitString = (content: Buffer): Buffer => derTag(0x03, Buffer.concat([Buffer.from([0x00]), content]));
-const derOID = (oidBytes: number[]): Buffer => derTag(0x06, Buffer.from(oidBytes));
-
-function makeSelfSignedCert(): { key: string; cert: string; pin: string } {
-  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const spki = publicKey.export({ type: "spki", format: "der" });
-  const pin = createHash("sha256").update(spki).digest("base64url");
-  const sigAlg = derSequence(derOID([0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]));
-  const cn = derSequence(derTag(0x31, derSequence(derOID([0x55, 0x04, 0x03]), derTag(0x0c, Buffer.from("127.0.0.1", "utf8")))));
-  const validity = derSequence(
-    derTag(0x17, Buffer.from("250101000000Z", "ascii")),
-    derTag(0x17, Buffer.from("350101000000Z", "ascii")),
-  );
-  const tbs = derSequence(derTag(0xa0, derTag(0x02, Buffer.from([0x02]))), derTag(0x02, Buffer.from([0x01])), sigAlg, cn, validity, cn, spki);
-  const signature = createSign("SHA256").update(tbs).sign(privateKey);
-  const certDer = derSequence(tbs, sigAlg, derBitString(signature));
-  const b64 = certDer.toString("base64").match(/.{1,64}/g)!.join("\n");
-  return {
-    key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    cert: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
-    pin,
-  };
-}
 
 class FakeClock {
   nowMs = 1_000_000;
@@ -141,7 +105,7 @@ function timedProbes(clock: FakeClock, samples: () => readonly (number | ProbeOu
 function rttController(
   clock: FakeClock,
   samples: () => readonly (number | ProbeOutcome | undefined)[],
-  options?: Pick<HubRouteControllerOptions, "canRecheck" | "network" | "inspect">,
+  options?: Partial<Pick<HubRouteControllerOptions, "canRecheck" | "network" | "inspect" | "route" | "holdRoute">>,
 ) {
   const probes = timedProbes(clock, samples);
   const reroutes: string[] = [];
@@ -869,9 +833,804 @@ test("isConnectivityFailureError distinguishes network outages from aborts", () 
 
 test("main.ts probes every multi-address pairing before loading and wires saved route recovery", async () => {
   const main = await source("main.ts");
-  assert.match(main, /const candidates = pairingCandidates\([^;]+\);\s+if \(candidates.length > 1\) \{/, "connect must probe when any alternate address is eligible");
+  assert.match(main, /const candidates = pairingProbes\([^;]+\);\s+if \(candidates.length > 1 \|\| \(parsed.hubId && !recognized\)\) \{/, "connect must probe alternate addresses and verify an unrecognized hub identifier");
   assert.match(main, /probePairing\(candidates,/);
   assert.match(main, /hubRoute/, "main.ts must persist and restore saved route candidates");
   assert.match(main, /HubRouteController/, "main.ts must drive member fallback and center recovery");
   assert.match(main, /!live\.busy\(\)/, "center recovery must not interrupt a live call or meeting recording");
+});
+
+test("refreshNetwork drains its pending network recheck automatically once an interrupted probe settles", async () => {
+  const clock = new FakeClock();
+  let network = "network-a";
+  let finishOldProbe!: () => void;
+  const oldProbe = new Promise<{ outcome: "answers" }>(resolve => {
+    finishOldProbe = () => resolve({ outcome: "answers" });
+  });
+  const samples = timedProbes(clock, () => [200, 20, "unreachable"]);
+  const { controller } = rttController(clock, () => [], {
+    network: () => network,
+    inspect: (candidate, signal) => {
+      if (network === "network-a" && candidate.address === 1) return oldProbe;
+      return samples.inspect(candidate, signal);
+    },
+  });
+
+  const inFlight = controller.recheckPreferred();
+  await clock.advance(20);
+  const probesBeforeSwitch = samples.started.length;
+
+  // Switching networks while a probe is in flight aborts the old probe; once it unwinds,
+  // the controller must probe the new network without requiring a second refreshNetwork() call.
+  network = "network-b";
+  await controller.refreshNetwork();
+  finishOldProbe();
+  assert.equal(await inFlight, undefined);
+  await clock.advance(200);
+  assert.equal(samples.started.length, probesBeforeSwitch + 3, "new network must be probed after interrupted probe finishes");
+  controller.stop();
+});
+
+test("a preempted network recheck retains networkRecheckPending until canRecheck returns", async () => {
+  const clock = new FakeClock();
+  let network = "network-a";
+  let canRecheck = true;
+  const { controller, started } = rttController(clock, () => [200, 20, "unreachable"], {
+    network: () => network,
+    canRecheck: () => canRecheck,
+  });
+
+  network = "network-b";
+  const first = controller.refreshNetwork();
+  await clock.advance(10);
+  // A call starts mid-probe, preempting the network-b comparison before it completes.
+  canRecheck = false;
+  await clock.advance(200);
+  assert.equal(await first, undefined);
+
+  // Once the call ends, refreshNetwork() on the same network-b must still run the missed comparison.
+  canRecheck = true;
+  const before = started.length;
+  const retry = controller.refreshNetwork();
+  await clock.advance(200);
+  await retry;
+  assert.equal(started.length, before + 3);
+  controller.stop();
+});
+
+test("setActive clears stale activeFailurePending queued from the previous route", async () => {
+  const clock = new FakeClock();
+  let samples: readonly (number | ProbeOutcome)[] = [200, 20, "unreachable"];
+  const { controller, reroutes, started } = rttController(clock, () => samples);
+
+  const periodic = controller.recheckPreferred();
+  await clock.advance(5);
+  // Active failure arrives while periodic probe is in flight, queueing activeFailurePending for primary.
+  const queued = controller.handleActiveFailure();
+  assert.equal(await queued, undefined);
+  // Switching active route to secondary must discard the stale failure queued for primary.
+  samples = ["unreachable", "unreachable", 15];
+  const beforeSwitch = started.length;
+  controller.setActive(secondary.hub);
+  await clock.advance(200);
+  assert.equal(await periodic, undefined);
+  await clock.advance(50);
+  assert.equal(started.length, beforeSwitch, "stale activeFailurePending from old route must not probe new route");
+  assert.deepEqual(reroutes, []);
+  controller.stop();
+});
+
+test("onReroute rejection does not cause an unhandled rejection from timer or drain paths", async () => {
+  const clock = new FakeClock();
+  const { inspect } = timedProbes(clock, () => [200, 20, "unreachable"]);
+  const controller = new HubRouteController({
+    route: directRoute,
+    active: primary.hub,
+    inspect,
+    recheckMs: 500,
+    onReroute: async () => {
+      throw new Error("window destroyed during reroute");
+    },
+    ...clock.options,
+  });
+
+  let unhandled: unknown;
+  const onUnhandled = (reason: unknown) => { unhandled = reason; };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    controller.start();
+    await clock.advance(500);
+    await clock.advance(200);
+    await clock.advance(500);
+    await clock.advance(200);
+    // Allow any floating rejection microtasks to surface.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled, undefined, "onReroute rejection must be contained without unhandledRejection");
+    assert.equal(controller.active.url.href, primary.hub.url.href);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    controller.stop();
+  }
+});
+
+test("HubRouteController bounded seeded state-machine model maintains single in-flight probe, stop silence, and rejection containment", async () => {
+  const hubs = [primary.hub, secondary.hub, third.hub];
+  const networks = ["net-a", "net-b", "net-c"];
+  let unhandled: unknown;
+  const onUnhandled = (reason: unknown) => { unhandled = reason; };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    for (let seed = 1; seed <= 40; seed++) {
+      let state = seed >>> 0;
+      const rand = () => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state;
+      };
+      const clock = new FakeClock();
+      let network = networks[0]!;
+      let canRecheck = true;
+      let stopped = false;
+      let probesAfterStop = 0;
+      const pendingTimers: { done: () => void }[] = [];
+
+      const controller = new HubRouteController({
+        route: directRoute,
+        active: primary.hub,
+        network: () => network,
+        canRecheck: () => canRecheck,
+        recheckMs: 300,
+        failoverCooldownMs: 200,
+        inspect: async (candidate, signal) => {
+          if (stopped) probesAfterStop++;
+          const delay = 10 + (rand() % 40);
+          return await new Promise(resolve => {
+            const onAbort = () => resolve({ outcome: "unreachable" });
+            if (signal.aborted) return onAbort();
+            signal.addEventListener("abort", onAbort, { once: true });
+            const handle = clock.options.setTimer(() => {
+              signal.removeEventListener("abort", onAbort);
+              resolve((rand() % 3) === 0 ? { outcome: "unreachable" } : { outcome: "answers" });
+            }, delay);
+            pendingTimers.push({
+              done: () => {
+                clock.options.clearTimer(handle);
+                signal.removeEventListener("abort", onAbort);
+                resolve({ outcome: "unreachable" });
+              },
+            });
+          });
+        },
+        onReroute: async () => {
+          const mode = rand() % 3;
+          if (mode === 0) throw new Error("reroute failed");
+          return mode === 1;
+        },
+        ...clock.options,
+      });
+
+      controller.start();
+      for (let step = 0; step < 20; step++) {
+        const op = rand() % 7;
+        if (op === 0) {
+          network = networks[rand() % networks.length]!;
+          void controller.refreshNetwork();
+        } else if (op === 1) {
+          void controller.recheckPreferred();
+        } else if (op === 2) {
+          void controller.handleActiveFailure();
+        } else if (op === 3) {
+          canRecheck = (rand() & 1) === 1;
+        } else if (op === 4) {
+          controller.setActive(hubs[rand() % hubs.length]!);
+        } else if (op === 5) {
+          await clock.advance(50);
+        } else if (op === 6) {
+          await clock.advance(300);
+        }
+      }
+      controller.stop();
+      stopped = true;
+      await clock.advance(600);
+      assert.equal(probesAfterStop, 0, `seed ${seed}: probes launched after stop()`);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled, undefined, "seeded model must never leak unhandledRejection");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("switching networks clears the prior network's failover cooldown and drains aborted mid-probe failures", async () => {
+  const clock = new FakeClock();
+  let network = "network-a";
+  let samples: readonly (number | ProbeOutcome)[] = ["unreachable", 20, "unreachable"];
+  const { controller, reroutes } = rttController(clock, () => samples, {
+    network: () => network,
+  });
+
+  // 1. Failover succeeds on network-a (primary -> secondary), arming the 10 s cooldown on network-a.
+  const first = controller.handleActiveFailure();
+  await clock.advance(20);
+  await first;
+  assert.deepEqual(reroutes, [secondary.hub.url.href]);
+
+  // 2. Immediately switch to network-b where secondary is unreachable and primary answers.
+  // The old network's cooldown must not lock out failover on the new network.
+  network = "network-b";
+  samples = [20, "unreachable", "unreachable"];
+  const afterSwitch = controller.handleActiveFailure();
+  await clock.advance(20);
+  await afterSwitch;
+  assert.deepEqual(reroutes, [secondary.hub.url.href, primary.hub.url.href]);
+
+  // 3. Start a failover on network-b, then switch to network-c mid-probe while a new connectivity
+  // failure arrives: the aborted network-b failover must not burn network-c's cooldown.
+  samples = ["unreachable", 200, "unreachable"];
+  const midProbe = controller.handleActiveFailure();
+  await clock.advance(10);
+  network = "network-c";
+  samples = ["unreachable", "unreachable", 15];
+  const queued = controller.handleActiveFailure();
+  await clock.advance(30);
+  await midProbe;
+  await queued;
+  assert.deepEqual(reroutes, [secondary.hub.url.href, primary.hub.url.href, third.hub.url.href]);
+  controller.stop();
+});
+
+test("setActive clears stale failover cooldown from the previous route", async () => {
+  const clock = new FakeClock();
+  let samples: readonly (number | ProbeOutcome)[] = ["unreachable", 20, "unreachable"];
+  const { controller, reroutes } = rttController(clock, () => samples);
+
+  // Trigger a failover on primary -> secondary, arming cooldown.
+  const first = controller.handleActiveFailure();
+  await clock.advance(20);
+  await first;
+  assert.deepEqual(reroutes, [secondary.hub.url.href]);
+
+  // Externally switch active route to third; an immediate failure on third must not be suppressed.
+  controller.setActive(third.hub);
+  samples = [15, "unreachable", "unreachable"];
+  const next = controller.handleActiveFailure();
+  await clock.advance(20);
+  await next;
+  assert.deepEqual(reroutes, [secondary.hub.url.href, primary.hub.url.href]);
+  controller.stop();
+});
+
+test("bounded seeded interleavings reset failover cooldown on network switches while keeping same-network throttling", async () => {
+  const nets = ["net-0", "net-1", "net-2", "net-3"];
+  for (let seed = 1; seed <= 32; seed++) {
+    let state = (seed * 2654435761) >>> 0;
+    const rand = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const clock = new FakeClock();
+    let network = nets[0]!;
+    let failingIndex = 0;
+    let reachableIndex = 1;
+    const { controller, reroutes } = rttController(
+      clock,
+      () => [0, 1, 2].map(idx => (idx === failingIndex ? "unreachable" : idx === reachableIndex ? 15 : "unreachable")),
+      { network: () => network },
+    );
+
+    for (let step = 0; step < 12; step++) {
+      const prevNet = network;
+      const switchNet = (rand() % 2) === 0;
+      if (switchNet) {
+        network = nets[(nets.indexOf(prevNet) + 1 + (rand() % 3)) % nets.length]!;
+      }
+      const activeIdx = [primary, secondary, third].findIndex(c => c.hub.url.href === controller.active.url.href);
+      failingIndex = activeIdx;
+      reachableIndex = (activeIdx + 1) % 3;
+      const beforeReroutes = reroutes.length;
+
+      // Advance well below cooldown (50 ms << 10 000 ms).
+      await clock.advance(50);
+      const p = controller.handleActiveFailure();
+      await clock.advance(30);
+      await p;
+
+      if (switchNet || step === 0) {
+        assert.equal(
+          reroutes.length,
+          beforeReroutes + 1,
+          `seed=${seed} step=${step}: network switch ${prevNet}->${network} must allow immediate failover`,
+        );
+      } else {
+        assert.equal(
+          reroutes.length,
+          beforeReroutes,
+          `seed=${seed} step=${step}: same-network failure within cooldown must stay throttled`,
+        );
+      }
+    }
+    controller.stop();
+  }
+});
+
+test("switchTo clears stale activeFailurePending queued during an in-flight latency reroute", async () => {
+  const clock = new FakeClock();
+  let samples: readonly (number | ProbeOutcome)[] = [200, 20, "unreachable"];
+  const probes = timedProbes(clock, () => samples);
+  const reroutes: Array<{ href: string; reason: "latency" | "failure" }> = [];
+  let releaseReroute: ((ok: boolean) => void) | undefined;
+  let holdNextLatency = true;
+
+  const controller = new HubRouteController({
+    route: directRoute,
+    active: primary.hub,
+    inspect: probes.inspect,
+    ...clock.options,
+    onReroute: async (target, _signal, reason) => {
+      reroutes.push({ href: target.hub.url.href, reason });
+      if (reason === "latency" && holdNextLatency) {
+        holdNextLatency = false;
+        return await new Promise<boolean>(resolve => { releaseReroute = resolve; });
+      }
+      return true;
+    },
+  });
+
+  // First recheck establishes secondary as challenger; second enters onReroute and pauses.
+  const first = controller.recheckPreferred();
+  await clock.advance(250);
+  assert.equal(await first, undefined);
+
+  const second = controller.recheckPreferred();
+  await clock.advance(250);
+  assert.ok(releaseReroute, "second recheck must be awaiting onReroute");
+
+  // While onReroute is in flight, the old primary route emits a connectivity error.
+  assert.equal(await controller.handleActiveFailure(), undefined);
+
+  // If the stale failure were drained after committing secondary, secondary would appear down
+  // and immediately trigger spurious failover probes and a reroute to third.
+  samples = ["unreachable", "unreachable", 15];
+  const probesBeforeCommit = probes.started.length;
+  releaseReroute!(true);
+  assert.equal((await second)?.hub.url.href, secondary.hub.url.href);
+  await clock.advance(50);
+
+  assert.equal(controller.active.url.href, secondary.hub.url.href);
+  assert.equal(probes.started.length, probesBeforeCommit, "stale failure from previous route must not probe new route");
+  assert.deepEqual(reroutes, [{ href: secondary.hub.url.href, reason: "latency" }]);
+
+  // Because no spurious failure ran, secondary's failover cooldown is still clear for a real outage.
+  const realFailure = controller.handleActiveFailure();
+  await clock.advance(30);
+  assert.equal((await realFailure)?.hub.url.href, third.hub.url.href);
+  assert.equal(controller.active.url.href, third.hub.url.href);
+  controller.stop();
+});
+
+test("switchTo clears stale activeFailurePending queued during a slow failure reroute", async () => {
+  const clock = new FakeClock();
+  let samples: readonly (number | ProbeOutcome)[] = ["unreachable", 20, "unreachable"];
+  const probes = timedProbes(clock, () => samples);
+  const reroutes: string[] = [];
+  let releaseReroute: ((ok: boolean) => void) | undefined;
+
+  const controller = new HubRouteController({
+    route: directRoute,
+    active: primary.hub,
+    inspect: probes.inspect,
+    failoverCooldownMs: 50,
+    ...clock.options,
+    onReroute: async target => {
+      reroutes.push(target.hub.url.href);
+      if (!releaseReroute) {
+        return await new Promise<boolean>(resolve => { releaseReroute = resolve; });
+      }
+      return true;
+    },
+  });
+
+  const failing = controller.handleActiveFailure();
+  await clock.advance(30);
+  assert.ok(releaseReroute, "failure reroute must be awaiting onReroute");
+
+  // Advance past cooldown while onReroute is still pending, then queue a stale failure from primary.
+  await clock.advance(60);
+  assert.equal(await controller.handleActiveFailure(), undefined);
+
+  samples = ["unreachable", "unreachable", 15];
+  const probesBeforeCommit = probes.started.length;
+  releaseReroute!(true);
+  assert.equal((await failing)?.hub.url.href, secondary.hub.url.href);
+  await clock.advance(50);
+
+  assert.equal(controller.active.url.href, secondary.hub.url.href);
+  assert.equal(probes.started.length, probesBeforeCommit, "stale failure queued during slow reroute must not probe new route");
+  assert.deepEqual(reroutes, [secondary.hub.url.href]);
+  controller.stop();
+});
+
+test("failed or rejected onReroute preserves activeFailurePending for the unchanged route", async t => {
+  for (const mode of ["false", "throw"] as const) {
+    await t.test(`onReroute returns ${mode}`, async () => {
+      const clock = new FakeClock();
+      let samples: readonly (number | ProbeOutcome)[] = [200, 20, "unreachable"];
+      const probes = timedProbes(clock, () => samples);
+      const reroutes: Array<{ href: string; reason: "latency" | "failure" }> = [];
+      let releaseFirst!: () => void;
+      let firstCall = true;
+
+      const controller = new HubRouteController({
+        route: directRoute,
+        active: primary.hub,
+        inspect: probes.inspect,
+        ...clock.options,
+        onReroute: async (target, _signal, reason) => {
+          reroutes.push({ href: target.hub.url.href, reason });
+          if (firstCall) {
+            firstCall = false;
+            await new Promise<void>(resolve => { releaseFirst = resolve; });
+            if (mode === "throw") throw new Error("reroute failed");
+            return false;
+          }
+          return true;
+        },
+      });
+
+      const first = controller.recheckPreferred();
+      await clock.advance(250);
+      assert.equal(await first, undefined);
+
+      const second = controller.recheckPreferred();
+      await clock.advance(250);
+      assert.ok(releaseFirst, "second recheck must pause inside onReroute");
+
+      // Queue an active failure on primary while the latency reroute is still pending.
+      assert.equal(await controller.handleActiveFailure(), undefined);
+
+      // Now primary is down and third answers; rejecting/failing the latency reroute must drain failover.
+      samples = ["unreachable", "unreachable", 15];
+      releaseFirst();
+      assert.equal(await second, undefined);
+      await clock.advance(50);
+
+      assert.equal(controller.active.url.href, third.hub.url.href);
+      assert.deepEqual(reroutes, [
+        { href: secondary.hub.url.href, reason: "latency" },
+        { href: third.hub.url.href, reason: "failure" },
+      ]);
+      controller.stop();
+    });
+  }
+});
+
+test("a committed latency reroute clears the prior route's failover cooldown while failure reroutes preserve it", async () => {
+  const clock = new FakeClock();
+  let samples: readonly (number | ProbeOutcome)[] = [200, 20, "unreachable"];
+  const { controller, reroutes, recheck } = rttController(clock, () => samples);
+
+  // Arm lastFailoverAt on primary (primary answers its own verification probe, so it stays active).
+  const checkPrimary = controller.handleActiveFailure();
+  await clock.advance(250);
+  assert.equal(await checkPrimary, undefined);
+  assert.deepEqual(reroutes, []);
+
+  // Still well inside FAILOVER_COOLDOWN_MS, latency recheck switches primary -> secondary.
+  await clock.advance(50);
+  await recheck();
+  await recheck();
+  assert.equal(controller.active.url.href, secondary.hub.url.href);
+  assert.deepEqual(reroutes, [secondary.hub.url.href]);
+
+  // Immediate failure on the newly chosen secondary must not be suppressed by primary's cooldown.
+  samples = ["unreachable", "unreachable", 15];
+  await clock.advance(50);
+  const failover = controller.handleActiveFailure();
+  await clock.advance(30);
+  assert.equal((await failover)?.hub.url.href, third.hub.url.href);
+  assert.deepEqual(reroutes, [secondary.hub.url.href, third.hub.url.href]);
+
+  // By contrast, an immediate failure right after a "failure" failover must remain throttled.
+  samples = [15, "unreachable", "unreachable"];
+  await clock.advance(50);
+  assert.equal(await controller.handleActiveFailure(), undefined);
+  assert.equal(controller.active.url.href, third.hub.url.href);
+  assert.deepEqual(reroutes, [secondary.hub.url.href, third.hub.url.href]);
+  controller.stop();
+});
+
+test("network change during a committed reroute drains networkRecheckPending instead of stale activeFailurePending", async () => {
+  const clock = new FakeClock();
+  let network = "network-a";
+  let samples: readonly (number | ProbeOutcome)[] = [200, 20, "unreachable"];
+  const probes = timedProbes(clock, () => samples);
+  const reroutes: Array<{ href: string; reason: "latency" | "failure" }> = [];
+  let releaseReroute: ((ok: boolean) => void) | undefined;
+
+  const controller = new HubRouteController({
+    route: directRoute,
+    active: primary.hub,
+    inspect: probes.inspect,
+    network: () => network,
+    ...clock.options,
+    onReroute: async (target, _signal, reason) => {
+      reroutes.push({ href: target.hub.url.href, reason });
+      if (!releaseReroute) {
+        return await new Promise<boolean>(resolve => { releaseReroute = resolve; });
+      }
+      return true;
+    },
+  });
+
+  const first = controller.recheckPreferred();
+  await clock.advance(250);
+  assert.equal(await first, undefined);
+
+  const second = controller.recheckPreferred();
+  await clock.advance(250);
+  assert.ok(releaseReroute, "second recheck must be awaiting onReroute");
+
+  // Old route emits connectivity error on network-a, then the host switches to network-b before commit.
+  assert.equal(await controller.handleActiveFailure(), undefined);
+  network = "network-b";
+  samples = ["unreachable", "unreachable", 15];
+  const probesBeforeCommit = probes.started.length;
+
+  releaseReroute!(true);
+  assert.equal((await second)?.hub.url.href, secondary.hub.url.href);
+  await clock.advance(50);
+
+  // Stale activeFailurePending must not immediately fail over to third; instead networkRecheckPending
+  // probes all three candidates on network-b as the first comparison pass.
+  assert.equal(controller.active.url.href, secondary.hub.url.href);
+  assert.deepEqual(reroutes, [{ href: secondary.hub.url.href, reason: "latency" }]);
+  assert.deepEqual(
+    probes.started.slice(probesBeforeCommit).map(probe => probe.address).sort(),
+    [0, 1, 2],
+    "network-b recheck must compare all candidates instead of draining a stale failure",
+  );
+  controller.stop();
+});
+
+test("bounded seeded switchTo interleavings discard pre-commit failures, keep failed-reroute drains, and scope latency cooldown", async () => {
+  for (let seed = 1; seed <= 32; seed++) {
+    let state = (seed * 2654435761) >>> 0;
+    const rand = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+
+    const clock = new FakeClock();
+    const useLatency = (rand() & 1) === 0;
+    const midFailure = (rand() & 1) === 0;
+    const outcome = (["commit", "false", "throw"] as const)[rand() % 3]!;
+    const switchNetwork = (rand() & 1) === 0;
+    const preArmCooldown = useLatency && (rand() & 1) === 0;
+
+    let network = "net-a";
+    let samples: readonly (number | ProbeOutcome)[] = useLatency
+      ? [200, 20, "unreachable"]
+      : ["unreachable", 20, "unreachable"];
+    const probes = timedProbes(clock, () => samples);
+    const reroutes: Array<{ href: string; reason: "latency" | "failure" }> = [];
+    let releaseFirst: (() => void) | undefined;
+    let firstHeld = false;
+
+    const controller = new HubRouteController({
+      route: directRoute,
+      active: primary.hub,
+      inspect: probes.inspect,
+      network: () => network,
+      failoverCooldownMs: 2_000,
+      ...clock.options,
+      onReroute: async (target, _signal, reason) => {
+        reroutes.push({ href: target.hub.url.href, reason });
+        if (!firstHeld) {
+          firstHeld = true;
+          await new Promise<void>(resolve => { releaseFirst = resolve; });
+          if (outcome === "throw") throw new Error("reroute failed");
+          return outcome === "commit";
+        }
+        return true;
+      },
+    });
+
+    if (preArmCooldown) {
+      // Arm primary's failover cooldown before the latency reroute.
+      const warm = controller.handleActiveFailure();
+      await clock.advance(250);
+      assert.equal(await warm, undefined);
+      await clock.advance(20);
+    }
+
+    let pending: Promise<RouteCandidate | undefined>;
+    if (useLatency) {
+      const p1 = controller.recheckPreferred();
+      await clock.advance(250);
+      assert.equal(await p1, undefined);
+      pending = controller.recheckPreferred();
+      await clock.advance(250);
+    } else {
+      pending = controller.handleActiveFailure();
+      await clock.advance(30);
+    }
+    assert.ok(releaseFirst, `seed=${seed}: reroute did not pause`);
+
+    if (midFailure) {
+      if (!useLatency) {
+        // Advance past cooldown so a slow failure reroute can actually queue a stale activeFailurePending.
+        await clock.advance(2_100);
+      }
+      if (!preArmCooldown) {
+        assert.equal(await controller.handleActiveFailure(), undefined);
+      }
+    }
+
+    if (switchNetwork) {
+      network = "net-b";
+    }
+    // After commit (or failed reroute), make only third reachable.
+    samples = ["unreachable", "unreachable", 15];
+    const probesBeforeRelease = probes.started.length;
+    releaseFirst!();
+    const result = await pending;
+    await clock.advance(50);
+
+    const effectiveMidFailure = midFailure && !preArmCooldown;
+    if (outcome === "commit") {
+      assert.equal(result?.hub.url.href, secondary.hub.url.href, `seed=${seed}: expected secondary commit`);
+      assert.equal(controller.active.url.href, secondary.hub.url.href, `seed=${seed}: stale failure must not reroute away from secondary`);
+      assert.deepEqual(reroutes, [{ href: secondary.hub.url.href, reason: useLatency ? "latency" : "failure" }], `seed=${seed}: unexpected reroutes`);
+      if (!switchNetwork) {
+        assert.equal(probes.started.length, probesBeforeRelease, `seed=${seed}: stale failure launched probes`);
+      }
+
+      // Verify post-commit failover cooldown scoping.
+      const followUp = controller.handleActiveFailure();
+      await clock.advance(50);
+      const followUpRes = await followUp;
+      const shouldFailoverNow = useLatency || switchNetwork || (!useLatency && midFailure);
+      if (shouldFailoverNow) {
+        assert.equal(followUpRes?.hub.url.href, third.hub.url.href, `seed=${seed}: expected immediate failover on secondary`);
+      } else {
+        assert.equal(followUpRes, undefined, `seed=${seed}: same-network failure failover must stay throttled`);
+      }
+    } else {
+      assert.equal(result, undefined, `seed=${seed}: failed reroute must return undefined`);
+      if (effectiveMidFailure) {
+        assert.equal(controller.active.url.href, third.hub.url.href, `seed=${seed}: failed reroute must drain queued failure`);
+      } else {
+        assert.equal(controller.active.url.href, primary.hub.url.href, `seed=${seed}: route should remain primary`);
+      }
+    }
+    controller.stop();
+  }
+});
+
+test("a network change confirms a faster route after five seconds and a failed route after one", async () => {
+  for (const [current, confirmMs] of [[200, 5_000], ["unreachable", 1_000]] as const) {
+    const clock = new FakeClock();
+    let network = "network-a";
+    const { controller, reroutes, started } = rttController(clock, () => [current, 20, "unreachable"], { network: () => network });
+    network = "network-b";
+    const refresh = controller.refreshNetwork();
+    await clock.advance(300);
+    await refresh;
+    assert.deepEqual(reroutes, [], "one probe must not switch the route");
+    const probes = started.length;
+    await clock.advance(confirmMs - 400);
+    assert.equal(started.length, probes);
+    await clock.advance(1_000);
+    assert.deepEqual(reroutes, [secondary.hub.url.href]);
+    controller.stop();
+  }
+});
+
+test("a manually chosen address stays in use until the network changes or the address fails", async () => {
+  const clock = new FakeClock();
+  let samples: readonly (number | ProbeOutcome)[] = [200, 20, "unreachable"];
+  let held = true;
+  const { controller, reroutes, recheck } = rttController(clock, () => samples, { holdRoute: () => held });
+  await recheck();
+  await recheck();
+  assert.deepEqual(reroutes, []);
+  held = false;
+  await recheck();
+  await recheck();
+  assert.deepEqual(reroutes, [secondary.hub.url.href]);
+  controller.stop();
+
+  held = true;
+  samples = ["unreachable", 20, "unreachable"];
+  const failing = rttController(clock, () => samples, { holdRoute: () => held });
+  const failure = failing.controller.handleActiveFailure();
+  await clock.advance(300);
+  await failure;
+  assert.deepEqual(failing.reroutes, [secondary.hub.url.href]);
+  failing.controller.stop();
+});
+
+test("a manual order prefers the first address that answers in time over a faster later one", async () => {
+  const candidates = [primary, secondary, third];
+  const race = async (manualOrder: boolean, samples: readonly (number | ProbeOutcome)[]) => {
+    const clock = new FakeClock();
+    const probes = timedProbes(clock, () => samples);
+    const racing = raceCandidates(candidates, { manualOrder, inspect: probes.inspect, ...clock.options });
+    await clock.advance(5_000);
+    return (await racing).winner?.hub.url.href;
+  };
+  assert.equal(await race(true, [900, 10, 10]), primary.hub.url.href);
+  assert.equal(await race(false, [900, 10, 10]), secondary.hub.url.href);
+  assert.equal(await race(true, ["unreachable", 10, 10]), secondary.hub.url.href);
+  assert.equal(await race(true, [2_800, 10, 10]), secondary.hub.url.href);
+});
+
+test("route candidates follow the saved address order, skip disabled and offline entries, and use each address's own pins", () => {
+  const pin = "B".repeat(43), next = "C".repeat(43), member = "D".repeat(43);
+  const route = {
+    primary: "https://192.0.2.10:18662/",
+    hubId: "hub-a",
+    addresses: [
+      { url: "https://member.example/", source: "mesh" as const, enabled: true, member: true as const, pin: member },
+      { url: "https://192.0.2.10:18662/", source: "paired" as const, enabled: true, pin, pinNext: next },
+      { url: "https://off.example/", source: "manual" as const, enabled: false },
+      { url: "https://asleep.example/", source: "mesh" as const, enabled: true, member: true as const, offline: true as const },
+    ],
+  };
+  const found = routeCandidates(route, { "https://member.example": "A".repeat(43) });
+  assert.deepEqual(found.map(candidate => candidate.hub.url.href), ["https://member.example/", "https://192.0.2.10:18662/"]);
+  assert.equal(found[0]?.pin?.fp, member);
+  assert.deepEqual(found[1]?.pin, { origin: "https://192.0.2.10:18662", fp: pin, fpNext: next });
+  assert.ok(found.every(candidate => candidate.hubId === "hub-a" && candidate.allowCenter));
+  assert.equal(routeCandidates({ ...route, hubId: undefined } as unknown as Parameters<typeof routeCandidates>[0]).length, 1);
+});
+
+test("saved routes read the address list and still read routes written before it", () => {
+  const saved = parseSavedHubRoute({
+    primary: "https://hub.example/",
+    hubId: "hub-a",
+    hubName: "Home",
+    manualOrder: true,
+    addresses: [
+      { url: "https://hub.example/", source: "paired", enabled: true },
+      { url: "ftp://bad.example/", source: "manual", enabled: true },
+      { url: "https://hub.example/", source: "manual", enabled: true },
+      { url: "https://spare.example/", source: "manual", enabled: false, pin: "short" },
+      { url: "https://spare.example/", source: "manual", enabled: false },
+    ],
+  });
+  assert.equal(saved?.hubName, "Home");
+  assert.equal(saved?.manualOrder, true);
+  assert.deepEqual(saved?.addresses?.map(entry => [entry.url, entry.source, entry.enabled]), [
+    ["https://hub.example/", "paired", true],
+    ["https://spare.example/", "manual", false],
+  ]);
+  assert.deepEqual(parseSavedHubRoute({ primary: "https://hub.example/", alt: ["https://spare.example/"] }), {
+    primary: "https://hub.example/",
+    alt: ["https://spare.example/"],
+  });
+});
+
+test("a lost connection follows the user's address order and still switches when the address in use is no longer listed", async () => {
+  const [first, second] = ["https://first.example/", "https://second.example/"];
+  const entries = [
+    { url: first, source: "manual" as const, enabled: true },
+    { url: second, source: "manual" as const, enabled: true },
+    { url: "https://listed.example/", source: "mesh" as const, enabled: true, offline: true as const },
+  ];
+  for (const active of ["https://listed.example/", "https://gone.example/"]) {
+    const route = { primary: first, hubId: "hub-a", manualOrder: true as const, addresses: entries };
+    const preferences = new HubRoutePreferences();
+    const network = "home";
+    const [slow, fast] = routeCandidates(route);
+    preferences.record(network, [{ candidate: slow!, rttMs: 400, outcome: "answers" }, { candidate: fast!, rttMs: 5, outcome: "answers" }]);
+    const rerouted: string[] = [];
+    const controller = new HubRouteController({
+      route, active: parseHubAddress(active), preferences, network: () => network,
+      inspect: async candidate => ({ outcome: candidate.hub.url.href === active ? "unreachable" : "answers" }),
+      onReroute: async candidate => { rerouted.push(candidate.hub.url.href); return true; },
+    });
+    await controller.handleActiveFailure();
+    controller.stop();
+    assert.deepEqual(rerouted, [first], active);
+  }
 });

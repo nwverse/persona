@@ -5,7 +5,6 @@
 import { registerModule, registeredModules, type ModuleDescriptor } from "../core/module-host";
 import { executionPools } from "./execution-pools/module";
 import { externalReview } from "./external-review/module";
-import { health } from "./health/module";
 import { lark } from "./lark/module";
 import { mail } from "./mail/module";
 import { office } from "./office/module";
@@ -16,7 +15,17 @@ import { taskWorkspace } from "./task-workspace/module";
 import { voice } from "./voice/module";
 import { weeklyReview } from "./weekly-review/module";
 
-export const MODULES: readonly ModuleDescriptor[] = [health, voice, recording, lark, office, mail, weeklyReview, externalReview, executionPools, personalTodos, taskWorkspace, ...STANDALONE_MODULES];
+export const MODULES = [voice, recording, lark, office, mail, weeklyReview, externalReview, executionPools, personalTodos, taskWorkspace, ...STANDALONE_MODULES] satisfies readonly ModuleDescriptor[];
+
+/**
+ * Whether the manifest lists a module with `id`. The parameter is a plain string on purpose: tests and legacy routes
+ * compare against an id that may already have left the manifest (a retired module), while `ModuleId` only names ids
+ * the manifest currently derives. This is a membership check, not a gating call; runtime ids go to
+ * `moduleOnRuntimeId` in core/module-host.
+ */
+export function moduleListed(id: string): boolean {
+  return MODULES.some((m) => m.id === id);
+}
 
 /**
  * Registers each module once (a second call, a hot reload or a test importing the list again, is a no-op). This runs

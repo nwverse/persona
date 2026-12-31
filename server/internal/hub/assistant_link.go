@@ -22,9 +22,12 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -55,15 +58,13 @@ type assistantState struct {
 	// toolsFresh: tools were asked for since it last connected (another manager's are asked when needed).
 	toolsFresh bool
 
-	helloMu   sync.Mutex
-	lastHello string      // the hello answer it last got (manager.hello, manager.updated), as JSON
-	updating  atomic.Bool // a manager.updated check is on its way
-
+	helloMu       sync.Mutex
+	lastHello     string                 // the hello answer it last got (manager.hello, manager.updated), as JSON
+	updating      atomic.Bool            // a manager.updated check is on its way
+	skipTaskDelay atomic.Bool            // tests: settle tasks immediately for this hub's assistant
+	replyNotices  transcripttext.Notices // what the managers' feeds said of placeholders' recovery notices (http.go)
+	tasks         federation.Validators  // which manager answers each merged task list was built from (task_reads.go)
 }
-
-// taskSettleDelay is how long the assistant lets a task's agents stay still before the task counts as done: the
-// delay of the hub's own finished push (tests shorten it).
-var taskSettleDelay = func(c NotifyConfig) time.Duration { return c.doneDelay() }
 
 // authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
 func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, bool, error) {
@@ -78,6 +79,13 @@ func (h *Hub) authorizeProjectTodo(ctx context.Context, tok string) (principal, 
 // caller's role goes with them); while it is not connected they are answered 503 assistant_offline.
 func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range assistantwire.Routes {
+		if slices.Contains(assistantwire.ReactionRoutes, pattern) {
+			api.HandleFunc(pattern, httpauth.ReactionHandler(func(r *http.Request) (string, bool) {
+				p := principalOf(r.Context())
+				return p.Role, userDeviceWrite(p)
+			}, h.scopedPublicSession, h.sessionOwner, h.forwardHTTP))
+			continue
+		}
 		if httpauth.PTCRouteAllowed(pattern) { // an integration route: a ptc_ principal, to the manager that vouched for it
 			api.HandleFunc(pattern, httpauth.PTCOnly(func(r *http.Request) (string, bool) { p := principalOf(r.Context()); return p.Manager, p.ptc != nil }, h.forwardHTTP))
 			continue
@@ -90,10 +98,9 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		case assistantwire.RouteHealthCatalogMedia:
 			api.HandleFunc(pattern, h.forwardHealthCatalogMedia)
 			continue
-		case assistantwire.RouteCapabilityInspect:
+		case assistantwire.RouteCapabilityInspect, assistantwire.RouteWorkspaceReclaimSummary, assistantwire.RouteWorkspaceReclaimRun:
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !isFullCredential(principalOf(r.Context())) {
-					writeErr(w, http.StatusForbidden, i18n.Err("assistant-capabilities.owner_only"))
+				if !h.requireStorageFullRole(w, r) {
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -130,7 +137,11 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			continue
 		}
 		if pattern == assistantwire.RouteAgentIdleArchive || pattern == assistantwire.RouteAgentIdleArchiveAudit {
-			api.HandleFunc(pattern, h.forwardAgentIdleArchive)
+			api.HandleFunc(pattern, h.forwardAgentManagerCap(assistantwire.CapabilityAgentSessionIdleArchive, "agent_idle_archive_unsupported"))
+			continue
+		}
+		if pattern == assistantwire.RouteAgentHiddenList || pattern == assistantwire.RouteAgentHide || pattern == assistantwire.RouteAgentUnhide {
+			api.HandleFunc(pattern, h.forwardAgentManagerCap(assistantwire.CapabilityAgentSessionVisibility, "agent_visibility_unsupported"))
 			continue
 		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/autoname" { // a full device, a capable owner (agent_autoname.go)
@@ -140,7 +151,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if pattern == assistantwire.RouteOutboundAdaptTone || pattern == assistantwire.RouteOutboundDocBrief {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 				if !userDeviceWrite(principalOf(r.Context())) {
-					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
 				h.forwardOwned(w, r, h.byRequest)
@@ -193,6 +204,13 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if todoReceipt { // relayed as a send: one cut off on the way may have been taken (todo_receipts.go)
 			relay = h.todoRelay(todoKind, by)
 		}
+		if pattern == "POST /api/v1/assistant/conversations/{id}/aside" {
+			relay = func(w http.ResponseWriter, r *http.Request) {
+				if id, ok := h.owner(w, r, by); ok && httpauth.GuardAsideImages(w, r, h.busConnOf(id) == nil || h.managerCan(id, assistantwire.CapabilityAssistantAsideImages)) {
+					h.forwardHTTP(w, r, id)
+				}
+			}
+		}
 		if pattern == "POST /api/v1/sessions/{mid}/{sid}/unread-promote" {
 			next := relay
 			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
@@ -224,8 +242,8 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(storedTerminalTexts, pattern) {
 			relay = h.withoutTerminalControls(relay)
 		}
-		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(kind, next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
+		if receipt, ok := assistantwire.RecordingBodyIDReceipt(pattern); ok {
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(string(receipt.Kind), next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -259,7 +277,7 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 		r = withManager(withHumanStart(r), id) // a person's own app: its first message is theirs (secret_handoff.go)
 		if legacyAppOwner(r.Context()) {
 			r = r.WithContext(assistantwire.WithReplyInput(r.Context()))
-		} else if !h.isMember() && personSent(r.Context()) {
+		} else if !h.peerComponent().IsMember() && personSent(r.Context()) {
 			if caller, tokenHash, ok := h.admitOwnerDevice(r); ok {
 				proof := h.mintTurnStartProof(id, tokenHash, caller)
 				defer h.deleteTurnStartProof(proof)
@@ -270,8 +288,8 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 		if !ok {
 			return
 		}
-		defer turnDone()
-		r = r.WithContext(rpc.WithAfterDispatched(r.Context(), turnDone))
+		r, finish := clientop.WithStartTurn(r, turnDone)
+		defer finish()
 		h.bus.mu.Lock()
 		c := h.bus.current[id]
 		if c == nil || c.replaced {
@@ -300,7 +318,7 @@ func (h *Hub) startPlanRelayed() http.HandlerFunc {
 		if !ok {
 			return
 		}
-		if !h.isMember() && personSent(r.Context()) && !legacyAppOwner(r.Context()) {
+		if !h.peerComponent().IsMember() && personSent(r.Context()) && !legacyAppOwner(r.Context()) {
 			if planID := strings.TrimSpace(r.PathValue("id")); planID != "" {
 				if caller, tokenHash, ok := h.admitOwnerDevice(r); ok {
 					proof := h.mintPlanStartProof(id, planID, tokenHash, caller)
@@ -334,7 +352,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
 		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -349,12 +367,14 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	}
 	// The address the apps are told the hub's links start with (hello.go): the managers write theirs from it (#36081).
 	out.PublicURL = strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/")
-	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.isMember() || h.drQuarantined(), DRQuarantine: h.drQuarantined()}
+	out.Assistant = assistantwire.Placement{MachineID: h.defaultAssistantMachine(), Standby: h.peerComponent().IsMember() || h.admin.dr.Quarantined(), DRQuarantine: h.admin.dr.Quarantined()}
 	out.Assistant.Machines = h.machineIDs()
 	out.PersonaView, out.HTMLViews = true, true // for a manager from before #5509, which still reads them
-	out.DoneDelayMS = taskSettleDelay(h.cfg.Notify).Milliseconds()
+	if !h.assistant.skipTaskDelay.Load() {
+		out.DoneDelayMS = h.cfg.Notify.doneDelay().Milliseconds()
+	}
 	// The finished push's timings: the manager's to apply (fleet_push.go there).
-	out.Notify = assistantwire.NotifyTimings{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(),
+	out.Notify = assistantwire.NotifyTimings{DoneDelayMS: out.DoneDelayMS,
 		LongTurnMS: h.cfg.Notify.longTurn().Milliseconds(), BackgroundHoldMS: h.cfg.Notify.backgroundHold().Milliseconds()}
 	out.Models = h.hubModels() // the launchers hub.json's machines add (assistant_models.go)
 	return out
@@ -401,15 +421,15 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					continue
 				}
 				m.mu.Lock()
-				online, info := m.online, m.info
+				online, info, detail := m.online, m.info, m.err
 				m.mu.Unlock()
+				computer, browser, _ := h.extrasOf(m)
 				list = append(list, assistantwire.Device{ID: m.cfg.ID, Name: m.name(), Kind: m.kind(), SSHHost: m.cfg.SSHHost, Home: info.Home,
-					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version,
+					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version, StatusTimedOut: !online && proto.MachineStatusTimedOut(detail),
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
-					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
-					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
-					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					SpaceWorkspace:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
+					BrowserDesktop:   proto.MacBrowserDesktop(info.OS, browser, computer),
+					TaskInstructions: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions), StartIdempotency: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
+					ScratchWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace), SpaceWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
 					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
 					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
 					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID), BoundaryConstraints: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.BoundaryConstraints)})
@@ -426,7 +446,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				"complete": h.devicesUpFor(from) && !h.trustUnknown(), "others": others, "apps": h.clientAppList(ctx)})
 		case assistantwire.DeviceInteractionsList:
 			list := []proto.Interaction{}
-			for _, ix := range h.pendingInteractions() {
+			cards, _ := h.reported.cards.Snapshot()
+			for _, ix := range cards {
 				// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 				if ix.MirrorOf == "" && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 					list = append(list, ix)
@@ -451,7 +472,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, noDevice(p.Device)
 		}
 		list := []proto.Interaction{}
-		for _, ix := range h.pendingInteractions() {
+		cards, _ := h.reported.cards.Snapshot()
+		for _, ix := range cards {
 			// A manager reconnects authoritative operations; display copies belong only in app snapshots.
 			if ix.MirrorOf == "" && (ix.MachineID == "" || ix.MachineID == m.cfg.ID) && cmp.Or(ix.Manager, assistantwire.AssistantID) == from && h.cardAllowed(from, ix) {
 				list = append(list, ix)
@@ -521,7 +543,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			ctx = withLegacyTodoStart(ctx)
 		} else {
 			ctx = withAllowTodoCreationID(ctx)
-			if p.ShareDelegation != nil && !rawParamsHaveResume(p.Params) {
+			if p.ShareDelegation != nil && !publicshare.RawParamsHaveResume(p.Params) {
 				if res := h.verifyShareDelegation(ctx, from, m.cfg.ID, *p.ShareDelegation); res.Verified {
 					ctx = withVerifiedDelegatedShare(ctx, res)
 				}
@@ -686,7 +708,7 @@ func init() {
 		return out, busCodedError(err)
 	})
 	handleTypedBus(assistantwire.NotifyMethod, assistantwire.MethodNotify+": ", func(h *Hub, ctx context.Context, c *busConn, p assistantwire.NotifyRequest) (assistantwire.NotifyResult, error) {
-		if h.drQuarantined() {
+		if h.admin.dr.Quarantined() {
 			return assistantwire.NotifyResult{}, &rpc.Error{Code: h.admin.dr.ErrorCode(), Message: "hub is in disaster-recovery quarantine safe mode"}
 		}
 		from, id := c.managerID(), p.Notification.ID
@@ -784,7 +806,7 @@ func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hell
 func (h *Hub) assistantNameFor(ctx context.Context, id string) string {
 	name := h.customManagerName(ctx, id)
 	if id == h.defaultOwner(ctx) {
-		name = h.resolveSignInIdentity(ctx, h.userLang(), "").identity.AssistantName
+		name = h.resolveAssistantDisplayName(ctx, h.userLang())
 	}
 	// A look package's name is someone else's text: one line, no tags, at most 64 characters, before any prompt says it.
 	name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {

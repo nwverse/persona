@@ -5,10 +5,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
-import { api, credentialOwner, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
-import { MANAGER_HEADER } from "../../lib/manager-choice";
+import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
+import { MANAGER_HEADER, sameManager, shownManager } from "../../lib/manager-choice";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
-import { refreshAssistant } from "../../lib/store";
+import { patchAssistant, refreshAssistant } from "../../lib/store";
+import { useManagerTaskContracts } from "../../lib/todos-split";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { textareaClass } from "../assistant/parts";
 import { aboutMeSaves } from "../settings/about-me-saves";
@@ -19,17 +20,35 @@ import { MemoryDreams } from "../settings/MemoryDreams";
 import { MemoryQualityControls } from "../settings/MemoryQualityControls";
 import { Group, Row, RowFailed, settingsFieldClass, SettingsHint, Switch } from "../settings/SettingsParts";
 import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
+import { plainErrorText } from "./plain-error-text";
 
 const STANDING_MEMORY_BYTES = [4096, 8192, 16384] as const;
+
+/** Format a non-preset standing-memory value in the same unit style as the KB presets. */
+export function formatStandingBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kib = bytes / 1024;
+  const value = Number.isInteger(kib) ? String(kib) : kib.toFixed(1);
+  return `${value} KB`;
+}
+
+/** A profile read may apply only while mounted, not aborted, and no `/assistant` mutation landed after it started. */
+export function profileReadAllowed(
+  readSeq: number,
+  mutationSeq: number,
+  state: { aborted: boolean; mounted: boolean },
+): boolean {
+  return state.mounted && !state.aborted && readSeq === mutationSeq;
+}
 
 interface MemoryProfileState {
   manager?: string;
   notes?: string;
   notes_effective?: string;
   memory_dreaming?: boolean;
+  memory_turn_display?: boolean;
   memory_extension_standing_bytes?: number;
   task_lessons?: boolean;
-  tasks_kernel?: boolean;
 }
 
 export interface MemoryPageProps {
@@ -67,8 +86,10 @@ function MemoryPageInner({
   const [profileError, setProfileError] = useState("");
   const [files, setFiles] = useState<MemoryFile[] | null>(null);
   const [memoryError, setMemoryError] = useState("");
+  const [memoryLoading, setMemoryLoading] = useState(true);
   const [open, setOpen] = useState<MemoryEntry | null>(null);
   const [dreamingBusy, setDreamingBusy] = useState(false);
+  const [turnDisplayBusy, setTurnDisplayBusy] = useState(false);
   const [standingBusy, setStandingBusy] = useState(false);
   const [lessonsBusy, setLessonsBusy] = useState(false);
   const [qualityVersion, setQualityVersion] = useState(0);
@@ -77,10 +98,17 @@ function MemoryPageInner({
   const mountedRef = useRef(true);
   const curationGroupRef = useRef<HTMLSpanElement>(null);
   const dreamingBusyRef = useRef(false);
+  const turnDisplayBusyRef = useRef(false);
   const standingBusyRef = useRef(false);
   const lessonsBusyRef = useRef(false);
   const profileAbort = useRef<AbortController | null>(null);
   const memoryAbort = useRef<AbortController | null>(null);
+  // Monotonic fence for /assistant reads: a GET captured before a newer mutation must not overwrite it.
+  // The component remounts on assistant/credential change (keyed in MemoryPage), resetting the sequence.
+  const profileMutationSeqRef = useRef(0);
+  const bumpProfileMutation = useCallback(() => {
+    profileMutationSeqRef.current += 1;
+  }, []);
 
   const scopedApi: typeof api = useCallback(
     (path, init) =>
@@ -98,13 +126,27 @@ function MemoryPageInner({
     profileAbort.current?.abort();
     const ac = new AbortController();
     profileAbort.current = ac;
+    const readSeq = profileMutationSeqRef.current;
     setProfileError("");
     scopedApi<MemoryProfileState>("/assistant", { signal: ac.signal }).then(
       (r) => {
-        if (!ac.signal.aborted && mountedRef.current) setInfo(r);
+        if (profileReadAllowed(readSeq, profileMutationSeqRef.current, {
+          aborted: ac.signal.aborted,
+          mounted: mountedRef.current,
+        })) {
+          setInfo(r);
+        }
       },
       (e) => {
-        if (!ac.signal.aborted && mountedRef.current && !isAbort(e)) setProfileError(errorText(e));
+        if (
+          !isAbort(e) &&
+          profileReadAllowed(readSeq, profileMutationSeqRef.current, {
+            aborted: ac.signal.aborted,
+            mounted: mountedRef.current,
+          })
+        ) {
+          setProfileError(plainErrorText(e));
+        }
       },
     );
   }, [scopedApi]);
@@ -114,7 +156,7 @@ function MemoryPageInner({
     memoryAbort.current?.abort();
     const ac = new AbortController();
     memoryAbort.current = ac;
-    setMemoryError("");
+    setMemoryLoading(true);
     try {
       const r = await scopedApi<{ files?: MemoryFile[] }>("/assistant/memory?view=cards", { signal: ac.signal });
       if (ac.signal.aborted || !mountedRef.current) return;
@@ -122,8 +164,10 @@ function MemoryPageInner({
       setMemoryError("");
     } catch (e) {
       if (ac.signal.aborted || !mountedRef.current || isAbort(e)) return;
-      setMemoryError(errorText(e));
+      setMemoryError(plainErrorText(e));
       setFiles((cur) => cur ?? []);
+    } finally {
+      if (!ac.signal.aborted && mountedRef.current) setMemoryLoading(false);
     }
   }, [scopedApi]);
 
@@ -134,6 +178,7 @@ function MemoryPageInner({
     return () => {
       mountedRef.current = false;
       dreamingBusyRef.current = false;
+      turnDisplayBusyRef.current = false;
       standingBusyRef.current = false;
       lessonsBusyRef.current = false;
       profileAbort.current?.abort();
@@ -150,6 +195,7 @@ function MemoryPageInner({
   const setMemoryDreaming = async (on: boolean) => {
     if (dreamingBusyRef.current || !mountedRef.current) return;
     dreamingBusyRef.current = true;
+    bumpProfileMutation();
     const prev = info?.memory_dreaming;
     setDreamingBusy(true);
     setInfo((cur) => (cur ? { ...cur, memory_dreaming: on } : cur));
@@ -165,16 +211,45 @@ function MemoryPageInner({
       if (!mountedRef.current) return;
       revealCurationSaveFailure();
       setInfo((cur) => (cur ? { ...cur, memory_dreaming: prev ?? !on } : cur));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
       dreamingBusyRef.current = false;
       if (mountedRef.current) setDreamingBusy(false);
+      bumpProfileMutation();
+    }
+  };
+
+  const setMemoryTurnDisplay = async (on: boolean) => {
+    if (turnDisplayBusyRef.current || !mountedRef.current) return;
+    turnDisplayBusyRef.current = true;
+    bumpProfileMutation();
+    const prev = info?.memory_turn_display;
+    setTurnDisplayBusy(true);
+    setInfo((cur) => (cur ? { ...cur, memory_turn_display: on } : cur));
+    try {
+      const r = await scopedApi<MemoryProfileState>("/assistant", { method: "PUT", json: { memory_turn_display: on } });
+      if (!mountedRef.current) return;
+      if ((r.manager && r.manager !== manager) || r.memory_turn_display !== on) {
+        throw new Error(t("settings-assistantsettings.memory_turn_display_unconfirmed"));
+      }
+      setInfo((cur) => (cur ? { ...cur, memory_turn_display: r.memory_turn_display } : cur));
+      if (sameManager(manager, shownManager())) patchAssistant({ memory_turn_display: r.memory_turn_display });
+      void refreshAssistant().catch(() => {});
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((cur) => (cur ? { ...cur, memory_turn_display: prev ?? !on } : cur));
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
+    } finally {
+      turnDisplayBusyRef.current = false;
+      if (mountedRef.current) setTurnDisplayBusy(false);
+      bumpProfileMutation();
     }
   };
 
   const setStandingBytes = async (bytes: number) => {
     if (standingBusyRef.current || !mountedRef.current) return;
     standingBusyRef.current = true;
+    bumpProfileMutation();
     setStandingBusy(true);
     try {
       const r = await scopedApi<MemoryProfileState>("/assistant", {
@@ -190,16 +265,18 @@ function MemoryPageInner({
     } catch (e) {
       if (!mountedRef.current) return;
       revealCurationSaveFailure();
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
       standingBusyRef.current = false;
       if (mountedRef.current) setStandingBusy(false);
+      bumpProfileMutation();
     }
   };
 
   const setTaskLessons = async (on: boolean) => {
     if (lessonsBusyRef.current || !mountedRef.current) return;
     lessonsBusyRef.current = true;
+    bumpProfileMutation();
     const prev = info?.task_lessons;
     setLessonsBusy(true);
     setInfo((cur) => (cur ? { ...cur, task_lessons: on } : cur));
@@ -215,10 +292,11 @@ function MemoryPageInner({
       if (!mountedRef.current) return;
       revealCurationSaveFailure();
       setInfo((cur) => (cur ? { ...cur, task_lessons: prev ?? !on } : cur));
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
       lessonsBusyRef.current = false;
       if (mountedRef.current) setLessonsBusy(false);
+      bumpProfileMutation();
     }
   };
 
@@ -232,7 +310,8 @@ function MemoryPageInner({
     typeof info?.memory_dreaming === "boolean" ||
     typeof info?.memory_extension_standing_bytes === "number" ||
     typeof info?.task_lessons === "boolean";
-  const hideDirections = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
+  const taskContracts = useManagerTaskContracts(manager);
+  const hideDirections = taskContracts && moduleOn("task-workspace", undefined, manager);
   const originalNotes = info?.notes ?? info?.notes_effective ?? "";
   const usingHubNotes = Boolean(info && info.notes === undefined && originalNotes);
 
@@ -247,7 +326,11 @@ function MemoryPageInner({
           <AboutMeEditor
             notesSaves={notesSaves}
             info={info}
-            onSaved={(notes) => setInfo((cur) => (cur ? { ...cur, notes, notes_effective: notes.trim() } : cur))}
+            readOnly={readOnly}
+            onSaved={(notes) => {
+              bumpProfileMutation();
+              setInfo((cur) => (cur ? { ...cur, notes, notes_effective: notes.trim() } : cur));
+            }}
           />
         ) : profileError ? (
           <RowFailed
@@ -273,7 +356,7 @@ function MemoryPageInner({
           ) : undefined
         }
       >
-        {files === null ? (
+        {files === null || (memoryLoading && entries.length === 0) ? (
           <div className="px-4 py-4">
             <Loading />
           </div>
@@ -283,11 +366,13 @@ function MemoryPageInner({
               <RowFailed
                 text={t("settings-assistantsettings.memory_load_failed", { error: memoryError })}
                 retry={t("settings-assistantsettings.retry")}
+                busy={memoryLoading}
                 onRetry={() => void loadMemory()}
               />
             )}
             {entries.length === 0 ? (
-              !memoryError && (
+              !memoryError &&
+              !memoryLoading && (
                 <p className="px-4 py-3.5 text-label leading-relaxed text-ink-3">
                   {t("settings-assistantsettings.memory_empty")}
                 </p>
@@ -298,6 +383,24 @@ function MemoryPageInner({
           </>
         )}
       </Group>
+
+      {typeof info?.memory_turn_display === "boolean" && (
+        <Group anchor="memory-turn-display">
+          <Row
+            anchor="memory-turn-display-switch"
+            label={t("settings-assistantsettings.memory_turn_display")}
+            hint={t("settings-assistantsettings.memory_turn_display_hint")}
+            wrapHint
+          >
+            <Switch
+              on={info.memory_turn_display}
+              disabled={turnDisplayBusy || readOnly}
+              onChange={(on) => void setMemoryTurnDisplay(on)}
+              label={t("settings-assistantsettings.memory_turn_display")}
+            />
+          </Row>
+        </Group>
+      )}
 
       {hasMemoryOptions && info && (
         <Group
@@ -352,7 +455,7 @@ function MemoryPageInner({
               >
                 {!(STANDING_MEMORY_BYTES as readonly number[]).includes(info.memory_extension_standing_bytes) && (
                   <option value={String(info.memory_extension_standing_bytes)} disabled>
-                    {info.memory_extension_standing_bytes}
+                    {formatStandingBytes(info.memory_extension_standing_bytes)}
                   </option>
                 )}
                 {STANDING_MEMORY_BYTES.map((bytes) => (
@@ -388,13 +491,14 @@ function MemoryPageInner({
         onSettingsChanged={() => setQualityVersion((version) => version + 1)}
       />
 
-      {!hideDirections && <DirectionNotes deps={directionNotes} onOpenPermissions={onOpenPermissions} />}
+      {!hideDirections && <DirectionNotes deps={directionNotes} readOnly={readOnly} onOpenPermissions={onOpenPermissions} />}
 
       {openEntry && (
         <MemoryDialog
           scopedApi={scopedApi}
           key={openEntry.file.name}
           entry={openEntry}
+          readOnly={readOnly}
           onClose={() => setOpen(null)}
           onChanged={() => void loadMemory()}
         />
@@ -407,30 +511,47 @@ function MemoryPageInner({
 function AboutMeEditor({
   notesSaves,
   info,
+  readOnly = false,
   onSaved,
 }: {
   notesSaves: ReturnType<typeof aboutMeSaves>;
   info: MemoryProfileState;
+  readOnly?: boolean;
   onSaved: (notes: string) => void;
 }) {
   const original = info.notes ?? info.notes_effective ?? "";
-  const [text, setText] = useState(() => notesSaves.pending?.value ?? notesSaves.saved ?? original);
-  const [base, setBase] = useState(() => notesSaves.saved ?? original);
+  const [text, setText] = useState(() => (readOnly ? original : notesSaves.pending?.value ?? notesSaves.saved ?? original));
+  const [base, setBase] = useState(() => (readOnly ? original : notesSaves.saved ?? original));
   const [busy, setBusy] = useState(false);
   const changed = text !== base;
   const latest = useRef({ text, changed });
   latest.current = { text, changed };
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const editor = useRef({ generation: 0, mounted: false });
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
 
   const acknowledge = useCallback(
     async (value: string, promise: Promise<boolean>, quiet: boolean, notify = true) => {
+      if (readOnlyRef.current) return;
       const generation = editor.current.generation;
       if (editor.current.mounted) setBusy(true);
       const current = () => notesSaves.current(generation) && (quiet || editor.current.mounted);
       try {
-        if (!(await promise) || !current()) return;
+        const ok = await promise;
+        if (!current() || readOnlyRef.current) return;
+        if (!ok) {
+          if (notify || latest.current.text === value) {
+            toast(
+              t("settings-assistantsettings.about_save_failed", {
+                error: t("settings-assistantsettings.memory_read_only"),
+              }),
+              "error",
+            );
+          }
+          return;
+        }
         if (editor.current.mounted) {
           setBase(value);
           onSavedRef.current(value);
@@ -440,8 +561,8 @@ function AboutMeEditor({
           toast(t(quiet ? "settings-assistantsettings.about_saved" : "settings-assistantsettings.saved_new_chats"), "ok");
         }
       } catch (e) {
-        if (current() && (notify || latest.current.text === value)) {
-          toast(t("settings-assistantsettings.about_save_failed", { error: errorText(e) }), "error");
+        if (current() && !readOnlyRef.current && (notify || latest.current.text === value)) {
+          toast(t("settings-assistantsettings.about_save_failed", { error: plainErrorText(e) }), "error");
         }
       } finally {
         if (current() && editor.current.mounted) setBusy(false);
@@ -451,23 +572,28 @@ function AboutMeEditor({
   );
 
   const save = useCallback(
-    (value = text, quiet = false) => acknowledge(value, notesSaves.save(value), quiet),
+    (value = text, quiet = false) => {
+      if (readOnlyRef.current) return Promise.resolve();
+      return acknowledge(value, notesSaves.save(value), quiet);
+    },
     [acknowledge, notesSaves, text],
   );
 
   useEffect(() => {
     editor.current = { generation: notesSaves.attach(), mounted: true };
-    const pending = notesSaves.pending;
-    if (pending) {
-      void acknowledge(pending.value, pending.promise, true, false);
-    } else if (notesSaves.saved !== undefined) {
-      setBase(notesSaves.saved);
-      onSavedRef.current(notesSaves.saved);
+    if (!readOnlyRef.current) {
+      const pending = notesSaves.pending;
+      if (pending) {
+        void acknowledge(pending.value, pending.promise, true, false);
+      } else if (notesSaves.saved !== undefined) {
+        setBase(notesSaves.saved);
+        onSavedRef.current(notesSaves.saved);
+      }
     }
     return () => {
       editor.current.mounted = false;
       const { text: value, changed: dirty } = latest.current;
-      if (dirty || (notesSaves.pending && notesSaves.pending.value !== value)) {
+      if (!readOnlyRef.current && (dirty || (notesSaves.pending && notesSaves.pending.value !== value))) {
         void acknowledge(value, notesSaves.save(value), true);
       }
       notesSaves.detach();
@@ -480,9 +606,12 @@ function AboutMeEditor({
         className={cx(textareaClass, "min-h-32")}
         rows={5}
         value={text}
+        disabled={readOnly}
         aria-label={t("settings-assistantsettings.about_me")}
         placeholder={t("settings-assistantsettings.about_placeholder")}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => {
+          if (!readOnlyRef.current) setText(e.target.value);
+        }}
       />
       <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
         <p className="min-w-0 flex-1 text-submeta leading-snug text-ink-3">
@@ -491,11 +620,17 @@ function AboutMeEditor({
         </p>
         <div className="flex shrink-0 items-center gap-2">
           {changed && (
-            <Button tone="quiet" disabled={busy} onClick={() => setText(base)}>
+            <Button
+              tone="quiet"
+              disabled={busy || readOnly}
+              onClick={() => {
+                if (!readOnlyRef.current) setText(base);
+              }}
+            >
               {t("settings-assistantsettings.revert")}
             </Button>
           )}
-          <Button tone="primary" busy={busy} disabled={!changed} onClick={() => void save()}>
+          <Button tone="primary" busy={busy} disabled={readOnly || !changed} onClick={() => void save()}>
             {t("common.save")}
           </Button>
         </div>

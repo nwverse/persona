@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -169,7 +170,7 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 	first, second := connect(proto.EnginePaseo), connect("other")
 	const id = "paseo-legacy"
 	registry.setSessions(first, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
-	registry.watch(first, id, 17, "", t.Context())
+	registry.watches.Load().Watch(first.serial, id, 17, "", t.Context())
 	for _, step := range []struct {
 		request string
 		owner   *runtimeConn
@@ -185,7 +186,7 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 			t.Fatalf("%s: launcher listing and dispatch disagree", step.request)
 		}
 		rows := registry.appendSessions(nil)
-		if len(rows) != 1 || rows[0].SessionID != id || registry.ownerOf(id) != first || !registry.watchedOn(first, id) || registry.lastPushed(id) != 17 {
+		if len(rows) != 1 || rows[0].SessionID != id || registry.ownerOf(id) != first || !registry.watches.Load().On(first.serial, id) || registry.watches.Load().Cursor(id) != 17 {
 			t.Fatalf("%s: lost the running session or watch cursor: %+v", step.request, rows)
 		}
 	}
@@ -197,12 +198,14 @@ func TestEngineUseDefaultOnlyKeepsHosts(t *testing.T) {
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	epoch := n.engEpoch
+	epoch := n.panes.View().Epoch()
+	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.Layout{})
 	if err := n.useEngineChoice(context.Background(), proto.EngineChoice{Hosts: []string{"herdr", "orca"}, Default: "orca"}); err != nil {
 		t.Fatal(err)
 	}
-	if n.engEpoch != epoch || n.hosts.Get(host.Herdr) != hh || n.hosts.Get(host.Orca) != oh {
-		t.Errorf("hosts were replaced: epoch %d → %d", epoch, n.engEpoch)
+	_, layoutKept := n.panes.View().LayoutOf(host.Herdr)
+	if n.panes.View().Epoch() != epoch || n.hosts.Get(host.Herdr) != hh || n.hosts.Get(host.Orca) != oh || !layoutKept {
+		t.Errorf("hosts/observations replaced: epoch %d → %d, layout=%v", epoch, n.panes.View().Epoch(), layoutKept)
 	}
 	if _, ok := n.agent(sidOnly); !ok {
 		t.Error("agents were dropped")
@@ -256,7 +259,7 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 		t.Errorf("a session in one host is flagged: %v", got)
 	}
 	s := proto.Session{SessionID: sidShared}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if !slices.Equal(s.AlsoOpenIn, []string{"orca"}) {
 		t.Errorf("row also_open_in %v", s.AlsoOpenIn)
 	}

@@ -1,9 +1,13 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts" / "release" / "supersedes_args.sh"
@@ -33,7 +37,7 @@ class SupersedesArgsTest(unittest.TestCase):
         if env:
             merged.update(env)
         proc = subprocess.run(
-            ["bash", "-c", LOAD, "bash", str(HELPER), version, channel],
+            [host_bash.bash(), "-c", LOAD, "bash", str(HELPER), version, channel],
             env=merged, text=True, capture_output=True, timeout=30,
         )
         return proc
@@ -112,7 +116,7 @@ class SupersedesArgsTest(unittest.TestCase):
 
     def test_scripts_pass_shell_syntax(self):
         for script in (HELPER, PUBLISH, CORE):
-            proc = subprocess.run(["bash", "-n", str(script)], text=True,
+            proc = subprocess.run([host_bash.bash(), "-n", str(script)], text=True,
                                   capture_output=True, timeout=30)
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
 

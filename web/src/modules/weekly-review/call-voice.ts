@@ -4,7 +4,7 @@
 // pauses between what Persona says, so its own voice is never taken for the owner's, and a question goes to the call's
 // conversation as the owner's message, its answer read from the conversation's new items once it stops growing.
 import { api, sessionPath } from "../../lib/api";
-import { queueToSession } from "../../lib/outbox";
+import { queueToSession } from "../../lib/outbox-ask";
 import type { Item, ItemsPage } from "../../lib/types";
 import { HubDictationSession } from "../../views/chat/dictation-hub";
 import type { CallVoice } from "./call-walk";
@@ -51,20 +51,7 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
   let speaking: (() => void) | null = null;
   let hearing: (() => void) | null = null;
   let asking: (() => void) | null = null;
-
-  const waitPoll = (ms: number) =>
-    new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (asking === done) asking = null;
-        resolve();
-      };
-      const timer = setTimeout(done, ms);
-      asking = done;
-    });
+  const ABORTED = Symbol("aborted");
 
   const speakOne = (text: string) =>
     new Promise<void>((resolve) => {
@@ -83,13 +70,17 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
         timer = setTimeout(done, Math.min(20_000, Math.max(1200, text.length * 70)));
         return;
       }
-      const u = new SpeechSynthesisUtterance(text);
-      u.lang = lang;
-      const voice = synth.getVoices().find((v) => v.lang.toLowerCase().startsWith(lang.slice(0, 2).toLowerCase()));
-      if (voice) u.voice = voice;
-      u.onend = done;
-      u.onerror = done;
-      synth.speak(u);
+      try {
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = lang;
+        const voice = synth.getVoices().find((v) => v.lang.toLowerCase().startsWith(lang.slice(0, 2).toLowerCase()));
+        if (voice) u.voice = voice;
+        u.onend = done;
+        u.onerror = done;
+        synth.speak(u);
+      } catch {
+        done();
+      }
     });
 
   return {
@@ -172,7 +163,9 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
           finish(null);
         };
         hearing = cancelHearing;
-        void session.start();
+        void session.start().catch(() => {
+          if (!settled) cancelHearing();
+        });
       });
     },
 
@@ -182,33 +175,76 @@ export function browserVoice(o: { machineId?: string; conversationId?: string; l
       if (!mid || !sid || closed) return null;
       const cut = cutCount;
       const path = `${sessionPath(mid, sid)}/items`;
-      let since = 0;
+      const ac = new AbortController();
+      let stopPollWait: (() => void) | null = null;
+      const clearPollWait = () => {
+        stopPollWait?.();
+      };
+      const aborted = new Promise<typeof ABORTED>((resolve) => {
+        ac.signal.addEventListener("abort", () => resolve(ABORTED), { once: true });
+      });
+      const cancelAsk = () => {
+        ac.abort();
+        clearPollWait();
+      };
+      asking = cancelAsk;
+      const wait = (ms: number) =>
+        new Promise<void>((resolve) => {
+          if (ac.signal.aborted) {
+            resolve();
+            return;
+          }
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (stopPollWait === done) stopPollWait = null;
+            resolve();
+          };
+          const timer = setTimeout(done, ms);
+          stopPollWait = done;
+        });
+      const race = <T>(p: Promise<T>): Promise<T | typeof ABORTED> => {
+        p.catch(() => {});
+        return Promise.race([p, aborted]);
+      };
       try {
-        const latest = await api<ItemsPage>(`${path}?turns=1&lazy_images=1`, { dedupe: false });
-        since = latest.to_seq ?? Math.max(0, ...(latest.items ?? []).map((i) => i.seq));
-      } catch {
-        return null;
-      }
-      if (closed || cut !== cutCount) return null;
-      const { sent } = queueToSession(mid, sid, { text: question });
-      if (!(await sent.catch(() => false)) || closed || cut !== cutCount) return null;
-      const deadline = Date.now() + ANSWER_WAIT_MS;
-      let last = "";
-      while (Date.now() < deadline && !closed && cut === cutCount) {
-        await waitPoll(ANSWER_POLL_MS);
-        if (closed || cut !== cutCount) return null;
-        let said = "";
+        let since = 0;
         try {
-          said = replyText((await api<ItemsPage>(`${path}?after_seq=${since}&lazy_images=1`, { dedupe: false })).items ?? []);
+          const latest = await race(api<ItemsPage>(`${path}?turns=1&lazy_images=1`, { dedupe: false, signal: ac.signal }));
+          if (latest === ABORTED || closed || cut !== cutCount) return null;
+          since = latest.to_seq ?? Math.max(0, ...(latest.items ?? []).map((i) => i.seq));
         } catch {
-          continue;
+          return null;
         }
         if (closed || cut !== cutCount) return null;
-        if (said && said === last) return said;
-        last = said;
+        const { sent } = queueToSession(mid, sid, { text: question });
+        const sentOk = await race(sent.catch(() => false));
+        if (sentOk === ABORTED || !sentOk || closed || cut !== cutCount) return null;
+        const deadline = Date.now() + ANSWER_WAIT_MS;
+        let last = "";
+        while (Date.now() < deadline && !closed && cut === cutCount) {
+          await wait(ANSWER_POLL_MS);
+          if (closed || cut !== cutCount) return null;
+          let said = "";
+          try {
+            const page = await race(api<ItemsPage>(`${path}?after_seq=${since}&lazy_images=1`, { dedupe: false, signal: ac.signal }));
+            if (page === ABORTED || closed || cut !== cutCount) return null;
+            said = replyText(page.items ?? []);
+          } catch {
+            continue;
+          }
+          if (closed || cut !== cutCount) return null;
+          if (said && said === last) return said;
+          last = said;
+        }
+        if (closed || cut !== cutCount) return null;
+        return last || null;
+      } finally {
+        clearPollWait();
+        if (asking === cancelAsk) asking = null;
       }
-      if (closed || cut !== cutCount) return null;
-      return last || null;
     },
 
     cut() {

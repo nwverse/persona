@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -21,6 +22,7 @@ import (
 type PreviewRef struct {
 	PreviewID, Digest string
 	DiscardRetained   bool
+	StorageChoices    map[string]extwire.StorageRequestID
 }
 
 // PlanStore commits the records and their requested secret deletions as one batch; a plain error means nothing was
@@ -44,6 +46,18 @@ func (r *Registry) beginOperation() (func(), error) {
 		return nil, r.planProblem
 	}
 	return sync.OnceFunc(r.operationMu.Unlock), nil
+}
+
+// WithOperationFence runs fn while holding the registry's operation fence (the same lock that serializes
+// installs, upgrades, rollbacks, uninstalls, and record updates). Callers must not invoke Registry mutators
+// from inside fn.
+func (r *Registry) WithOperationFence(fn func() error) error {
+	unlock, err := r.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
 }
 
 // PlanError identifies the failure boundary without claiming that a committed program's external effects can roll back.
@@ -99,14 +113,15 @@ type packageMove struct {
 	moved          bool
 }
 
-// planTools installs the command-line programs of the plan's packages (StepTools) before anything is committed: a
+// planToolsLocked installs the command-line programs of the plan's packages (StepTools) before anything is committed: a
 // tool that does not install leaves the extension as it was. It answers the manifests it installed tools for.
-func (r *Registry) planTools(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) ([]plannedRecord, error) {
+// The caller must hold operationMu.
+func (r *Registry) planToolsLocked(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) ([]plannedRecord, error) {
 	r.mu.Lock()
 	plans, err := r.validatePlan(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	r.mu.Unlock()
 	if err != nil {
-		return nil, nil // commitPlan says why
+		return nil, nil // commitPlanLocked says why
 	}
 	var done []plannedRecord
 	any := false
@@ -114,7 +129,7 @@ func (r *Registry) planTools(ctx context.Context, id, previewID, digest string, 
 		if m := plan.preview.Manifest; plan.row.Remote == nil && len(m.Tools) > 0 {
 			any = true
 			if err := r.installToolsAt(ctx, m, plan.row.StorageKey()); err != nil {
-				r.dropPlanTools(append(done, plan))
+				r.dropPlanToolsLocked(append(done, plan))
 				return nil, &PlanError{"安装命令行", err}
 			}
 			done = append(done, plan)
@@ -126,13 +141,12 @@ func (r *Registry) planTools(ctx context.Context, id, previewID, digest string, 
 	return done, nil
 }
 
-// dropPlanTools undoes planTools for a plan that did not commit: what the versions that stay do not use goes.
-func (r *Registry) dropPlanTools(plans []plannedRecord) {
-	unlock, err := r.beginOperation()
-	if err != nil {
-		return
-	} // Indeterminate commits retain every potentially committed tool.
-	defer unlock()
+// dropPlanToolsLocked undoes planToolsLocked for a plan that did not commit: what the versions that stay do not use
+// goes. The caller must hold operationMu.
+func (r *Registry) dropPlanToolsLocked(plans []plannedRecord) {
+	if r.planProblem != nil {
+		return // Indeterminate commits retain every potentially committed tool.
+	}
 	for _, plan := range plans {
 		slot := plan.row.StorageKey()
 		var keep []string
@@ -165,17 +179,39 @@ func (r *Registry) AutoUpgradePlan(ctx context.Context, id, previewID, digest st
 	return r.applyPlan(ctx, id, previewID, digest, refs, actor, true, true)
 }
 
+// AutoAdoptPlan installs official package previewID over the row its built-in left behind on a build without it, with
+// nobody asked. adoptDormant refuses it for a row that is off or missing, or a package that asks for more.
+func (r *Registry) AutoAdoptPlan(ctx context.Context, previewID, digest, actor string) (*Extension, error) {
+	return r.applyPlan(ctx, "", previewID, digest, nil, actor, true, true)
+}
+
 func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string, complete, autoHandoff bool) (*Extension, error) {
-	tooled, err := r.planTools(ctx, id, previewID, digest, refs, complete, autoHandoff)
+	unlock, err := r.beginOperation()
 	if err != nil {
 		return nil, err
 	}
-	plans, main, err := r.commitPlan(ctx, id, previewID, digest, refs, complete, autoHandoff)
+	defer unlock()
+
+	tooled, err := r.planToolsLocked(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	if err != nil {
-		r.dropPlanTools(tooled)
+		return nil, err
+	}
+	plans, main, err := r.commitPlanLocked(ctx, id, previewID, digest, refs, complete, autoHandoff)
+	if err != nil {
+		r.dropPlanToolsLocked(tooled)
 		return nil, err
 	}
 	// Nothing runs, is pruned, or records a successful install before all database records have committed.
+	for _, plan := range plans {
+		if plan.preview.Upgrade {
+			if current := r.Snapshot(plan.row.ID); current != nil && current.Record.Version == plan.row.Version {
+				r.prune(plan.row.StorageKey(), plan.row.Version, plan.row.PreviousVersion)
+			}
+		}
+		r.dropStaging(plan.preview)
+	}
+	unlock()
+
 	for _, plan := range plans {
 		kind, action := "installed", "install"
 		detail := map[string]any{"version": plan.row.Version, "origin": plan.row.Origin, "permissions": plan.row.Granted}
@@ -185,17 +221,10 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 				kind = "renamed"
 			}
 			detail = map[string]any{"from": plan.preview.From, "to": plan.row.Version, "permissions": plan.row.Granted}
-			if unlock, err := r.beginOperation(); err == nil {
-				if current := r.Snapshot(plan.row.ID); current != nil && current.Record.Version == plan.row.Version {
-					r.prune(plan.row.StorageKey(), plan.row.Version, plan.row.PreviousVersion)
-				}
-				unlock()
-			}
 		}
 		if plan.discardRetained {
 			detail["discard_retained"] = true
 		}
-		r.dropStaging(plan.preview)
 		r.audit(ctx, plan.row.ID, action, actor, detail)
 		plan.oldMutation.finish()
 		plan.mutation.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old, Actor: actor})
@@ -203,12 +232,7 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 	return main, nil
 }
 
-func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) (plans []plannedRecord, main *Extension, err error) {
-	unlock, err := r.beginOperation()
-	if err != nil {
-		return nil, nil, err
-	}
-	defer unlock()
+func (r *Registry) commitPlanLocked(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) (plans []plannedRecord, main *Extension, err error) {
 	if r.store == nil {
 		return nil, nil, &PlanError{"校验", errors.New("没有数据库：装不了扩展")}
 	}
@@ -230,6 +254,11 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 			}
 			if !ManifestsEqual(pv.Manifest, current) {
 				return nil, nil, &PlanError{"校验", errors.New("预览后远端清单变了，请重新预览")}
+			}
+		}
+		if plan.old != nil && plan.old.Record.ID != plan.row.ID {
+			if err = r.mayRemove(ctx, plan.old.Record); err != nil {
+				return nil, nil, err
 			}
 		}
 		if plan.row.Enabled {
@@ -393,7 +422,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		return nil, errors.New("预览过期了，重新预览一次")
 	}
 	consent, _ := ctx.Value(installConsentKey{}).(PreviewRef)
-	if consent.DiscardRetained && (consent.PreviewID != previewID || consent.Digest != digest) {
+	if (consent.DiscardRetained || len(consent.StorageChoices) > 0) && (consent.PreviewID != previewID || consent.Digest != digest) {
 		return nil, errPlanDigest
 	}
 	if main.Upgrade != (id != "") || id != "" && main.UpgradeID() != r.canonicalID(id) {
@@ -401,6 +430,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 	}
 	if len(refs) != len(main.Bundle) {
 		return nil, fmt.Errorf("要一起确认 %d 个扩展，重新预览", len(main.Bundle))
+	}
+	if err := main.checkChoices(consent); err != nil {
+		return nil, err
 	}
 	complete = complete || main.Manifest.IsPack() || len(main.Bundle) > 0
 	all := make([]*Preview, 0, len(refs)+1)
@@ -441,7 +473,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if _, err := CheckEngines(m, r.build); err != nil {
 			return nil, err
 		}
-		if err := r.checkTriageRules(m, pv.source, pv.source.Kind == "market" && IsOfficialMarket(pv.marketSpec) && pv.verifiedMarketKey == Official.SigningKey); err != nil {
+		if err := r.checkAdmission(m, pv.source, pv.source.Kind == "market" && IsOfficialMarket(pv.marketSpec) && pv.verifiedMarketKey == Official.SigningKey); err != nil {
 			return nil, err
 		}
 		if pv.source.Kind != "remote" {
@@ -484,7 +516,15 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if pv == main {
 			requested = digest
 		}
-		row := Record{ID: m.ID, Source: SourceInstalled, Origin: pv.source.String(), Version: m.Version, Granted: m.Permissions, GrantedDigest: pv.Digest, Enabled: true, Config: json.RawMessage(`{}`), InstalledAt: r.now(), UpdatedAt: r.now()}
+		initialEnabled := true
+		if old == nil && !pv.Upgrade && r.InitialInstallEnabled != nil {
+			enabled, err := r.InitialInstallEnabled(ctx, m.ID)
+			if err != nil {
+				return nil, err
+			}
+			initialEnabled = enabled
+		}
+		row := Record{ID: m.ID, Source: SourceInstalled, Origin: pv.source.String(), Version: m.Version, Granted: m.Permissions, GrantedDigest: pv.Digest, Enabled: initialEnabled, Config: json.RawMessage(`{}`), InstalledAt: r.now(), UpdatedAt: r.now()}
 		if pv.Upgrade {
 			if old != nil && (pv.builtinHandoff || old.Record.BuiltinPredecessor) {
 				if autoHandoff && pv.builtinHandoff {
@@ -567,21 +607,24 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			row.DisabledContributions = m.StartsOff(nil, nil)
 			row.NewInstallation = !r.yielding(old)
 			if held, ok := r.dormantFor(m.ID); ok { // a row Load set aside: adopted in place, or refused (dormant.go)
-				if err := r.adoptDormant(ctx, held, pv, m, requested, &row); err != nil {
+				if err := r.adoptDormant(ctx, held, pv, m, requested, &row, autoHandoff); err != nil {
 					return nil, err
 				}
+			} else if autoHandoff {
+				return nil, ErrIdentity // nothing to continue: a new installation is the owner's to make
 			}
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
 		row.PackageDigest = pv.fingerprint
+		priorConfig := row.Config
 		discard := pv == main && consent.DiscardRetained
 		if discard {
 			freshHandoff := pv.builtinHandoff && old != nil && old.Record.freshBuiltinShell()
 			if !row.NewInstallation || !freshHandoff && (old != nil || pv.Upgrade || row.BuiltinPredecessor) {
 				return nil, ErrIdentity
 			}
-		} else if row.NewInstallation || pv.builtinHandoff || r.yielding(old) {
+		} else if pv.preparesReinstall() {
 			if pv.builtinHandoff && autoHandoff {
 				// The unattended handoff only continues the live installation.
 				// An uninstalled retained slot may hold another generation's
@@ -594,6 +637,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			}
 			if err := r.prepareReinstall(ctx, &row); err != nil {
 				return nil, err
+			}
+			if pv.reviewStorage {
+				row.Reconnect = &storageDecision{r.storage, pv.ID, consent.StorageChoices[pv.ID]}
 			}
 		}
 		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, pv.webBundles)
@@ -631,8 +677,8 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			return nil, err
 		}
 		if !row.ExpectedRetention.IsZero() {
-			if pv.builtinHandoff && string(compactConfig(old.Record.Config)) != "{}" {
-				row.Config = old.Record.Config
+			if row.BuiltinPredecessor && string(compactConfig(priorConfig)) != "{}" {
+				row.Config = priorConfig
 			} else {
 				row.Config = candidate.Schema.preferences(row.Config)
 			}
@@ -666,18 +712,27 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 	for key, p := range combined {
 		owners[key] = p.Full
 	}
+	held := repositoryHostsOf(combined)
 	for _, plan := range plans {
 		m := plan.preview.Manifest
+		if p := combined[m.ID]; p.Record.Enabled {
+			if err := exclusiveConflict(combined, p.Manifest); err != nil {
+				return nil, err
+			}
+		}
 		if errs := claimClashes(m, owners); len(errs) > 0 {
 			return nil, errors.Join(errs...)
 		}
-		if errs := r.mcpToolFamilyClashes(m); len(errs) > 0 {
+		if err := checkRepositoryHostClash(m, combined[m.ID].Record.Config, held); err != nil {
+			return nil, err
+		}
+		if errs := r.mcpToolFamilyClashes(m, plan.preview.source, plan.preview.official); len(errs) > 0 {
 			return nil, errors.Join(errs...)
 		}
 		for point, ids := range m.Contributions() {
 			for _, cid := range ids {
 				if owner := r.reserved[point][cid]; owner != "" {
-					if point != "mcp_tools" || !r.hostManagedTool(m.ID, cid) {
+					if !r.hostClaims(m, plan.preview.source, plan.preview.official, point, cid) {
 						return nil, fmt.Errorf("%s 的 %s 已由 %s 使用", point, cid, owner)
 					}
 				}

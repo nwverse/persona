@@ -194,7 +194,7 @@ func (s *Service) collectSelfCheckUsageThroughput(
 		if entry == nil {
 			machineName := ""
 			if machineKey != "" && machineKey != "unknown" {
-				if m, ok := s.fleetMachine(machineKey); ok {
+				if m, ok := s.fleetMachineByID(machineKey, false); ok {
 					machineName = strings.TrimSpace(m.Name)
 				}
 			}
@@ -554,19 +554,6 @@ func spanTotalTokens(sp db.UsageSpan) int64 {
 	return max(sp.Input, 0) + max(sp.CacheWrite, 0) + max(sp.CacheRead, 0) + max(sp.Output, 0)
 }
 
-func isProbeTodo(t *Todo) bool {
-	hasCwd := false
-	for _, a := range t.Agents {
-		if cwd := strings.TrimSpace(a.Cwd); cwd != "" {
-			hasCwd = true
-			if !probeDir(cwd) {
-				return false
-			}
-		}
-	}
-	return hasCwd
-}
-
 func collectSelfCheckEfficiency(
 	ctx context.Context,
 	s *Service,
@@ -581,67 +568,13 @@ func collectSelfCheckEfficiency(
 		s.logf("self_check: throughput efficiency load todos: %v", err)
 		return &assistantwire.SelfCheckEfficiency{Unknown: true}
 	}
-	type indexedSample struct {
-		todoID string
-		sample selfcheck.TodoSample
-	}
-	s.todos.mu.RLock()
-	entries := make([]indexedSample, 0, len(s.todos.todos))
+	entries := s.todos.efficiencySamples(win7dStart, until)
 	var repoQueryIDs []string
-	for _, t := range s.todos.todos {
-		if t == nil || t.isConcern() {
-			continue
+	for _, e := range entries {
+		if e.readPRs && e.todoID != "" {
+			repoQueryIDs = append(repoQueryIDs, e.todoID)
 		}
-		probe := isProbeTodo(t)
-		sample := selfcheck.NewTodoSample(probe)
-		extractPRs := false
-		if t.DoneAt != nil && !t.DoneAt.IsZero() && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "" {
-			sample = sample.WithCompleted(*t.DoneAt)
-			extractPRs = !probe && !t.DoneAt.Before(win7dStart) && t.DoneAt.Before(until)
-		}
-		if t.Supervision != nil && t.Supervision.AutoReview != nil {
-			ar := t.Supervision.AutoReview
-			at := ar.StartedAt
-			if ar.EndedAt != nil && !ar.EndedAt.IsZero() {
-				at = *ar.EndedAt
-			}
-			rProbe := probeDir(ar.Cwd) || probeDir(ar.RepoRoot)
-			rState := assistantwire.AutoReviewRunState(ar.State)
-			sample = sample.WithAutoReview(at, rProbe, rState, ar.Outcome, ar.Blocking)
-			if !extractPRs && !probe && !rProbe && !at.IsZero() && !at.Before(win7dStart) && at.Before(until) && selfcheck.IsValidTerminalReview(rState, ar.Outcome, ar.Blocking) {
-				extractPRs = true
-			}
-		}
-		if extractPRs {
-			if t.ID != "" {
-				repoQueryIDs = append(repoQueryIDs, t.ID)
-			}
-			urls := make([]string, 0, 2+len(t.PRs)+len(t.OtherPRs))
-			urls = append(urls, t.PRURL)
-			urls = append(urls, t.PRs...)
-			if t.PRStatus != nil {
-				urls = append(urls, t.PRStatus.URL)
-			}
-			for _, p := range t.OtherPRs {
-				urls = append(urls, p.URL)
-			}
-			for _, a := range registeredDeliverables(*t) {
-				urls = append(urls, a.URL)
-			}
-			texts := []string{t.Notes, t.DoneReason}
-			if t.Check != nil {
-				texts = append(texts, t.Check.Reason)
-			}
-			if t.Supervision != nil && t.Supervision.Progress != nil {
-				p := t.Supervision.Progress
-				texts = append(texts, p.Text, p.Detail)
-				texts = append(texts, p.Evidence...)
-			}
-			sample = sample.WithURLs(urls...).WithTexts(texts...)
-		}
-		entries = append(entries, indexedSample{todoID: t.ID, sample: sample})
 	}
-	s.todos.mu.RUnlock()
 
 	if len(repoQueryIDs) > 0 {
 		if batchStore, ok := s.store().(todoRepositoryBatchStore); ok {
@@ -728,7 +661,7 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || inactiveSet[id] {
 			continue
 		}
-		d, exists, loaded := s.directionSnapshot(ctx, id)
+		d, exists, loaded := s.directions().Snapshot(ctx, id)
 		if !loaded {
 			directionsUnknown = true
 			continue
@@ -882,7 +815,7 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 		if err := s.appCall(ctx, AppPlugins, PluginsAssistant, struct {
 			Machine string `json:"machine_id"`
 		}{Machine: cfg.MachineID}, &extPlugins); err == nil {
-			selfcheck.AppendExtensionInstructionsBloat(out, instprep.EffectiveExtensionInstructionsText(cfg.ExtensionInstructionsMode, extPlugins.Instructions, extPlugins.InstructionBlocks))
+			selfcheck.AppendExtensionInstructionsBloat(out, instprep.EffectiveExtensionInstructionsText(cfg.Instructions.Mode(), extPlugins.Instructions, extPlugins.InstructionBlocks))
 		}
 	}
 	return out

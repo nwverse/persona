@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,7 +86,8 @@ func (r *WorkoutReport) normalize(now time.Time) error {
 	r.Title = strings.TrimSpace(r.Title)
 	r.Activity = strings.TrimSpace(r.Activity)
 	r.Source = strings.TrimSpace(r.Source)
-	if !validWorkoutID(r.ID) || !utf8.ValidString(r.Title) || !utf8.ValidString(r.Activity) || !utf8.ValidString(r.Source) {
+	if !validWorkoutID(r.ID) || !utf8.ValidString(r.Title) || !utf8.ValidString(r.Activity) || !utf8.ValidString(r.Source) ||
+		!validFreeText(r.Title, false) || !validFreeText(r.Activity, false) || !validFreeText(r.Source, false) {
 		return ErrInvalidQuery
 	}
 	if len(r.Title) > 200 || len(r.Activity) > 80 || len(r.Source) > 256 {
@@ -183,6 +183,7 @@ const (
 // zone when supplied, otherwise the user's zone, and UTC only when both are
 // absent. "Local" is rejected because it would make the result depend on the
 // server machine rather than the person or the record.
+// Only a bad record zone is ErrInvalidQuery.
 func TrainingDayFor(start time.Time, recordZone, userZone string) (TrainingDay, error) {
 	if start.IsZero() {
 		return TrainingDay{}, ErrInvalidQuery
@@ -219,7 +220,7 @@ func resolveTrainingZone(recordZone, userZone string) (*time.Location, string, e
 	if userZone != "" {
 		location, err := loadTrainingZone(userZone)
 		if err != nil {
-			return nil, "", fmt.Errorf("%w: user timezone", ErrInvalidQuery)
+			return nil, "", fmt.Errorf("load user timezone: %w", err) // not the report's fault
 		}
 		return location, DayFromUser, nil
 	}
@@ -244,12 +245,12 @@ func loadTrainingZone(value string) (*time.Location, error) {
 	if len(trimmed) != 6 || (trimmed[0] != '+' && trimmed[0] != '-') || trimmed[3] != ':' {
 		return nil, errors.New("unknown timezone")
 	}
-	hours, err := strconv.Atoi(trimmed[1:3])
-	if err != nil || hours > 23 {
+	hours, ok := parseTwoASCIIDigits(trimmed[1:3])
+	if !ok || hours > 23 {
 		return nil, errors.New("invalid offset")
 	}
-	minutes, err := strconv.Atoi(trimmed[4:6])
-	if err != nil || minutes > 59 {
+	minutes, ok := parseTwoASCIIDigits(trimmed[4:6])
+	if !ok || minutes > 59 {
 		return nil, errors.New("invalid offset")
 	}
 	seconds := hours*3600 + minutes*60
@@ -257,6 +258,13 @@ func loadTrainingZone(value string) (*time.Location, error) {
 		seconds = -seconds
 	}
 	return time.FixedZone(trimmed, seconds), nil
+}
+
+func parseTwoASCIIDigits(s string) (int, bool) {
+	if len(s) != 2 || s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9' {
+		return 0, false
+	}
+	return int(s[0]-'0')*10 + int(s[1]-'0'), true
 }
 
 // TrainingDay attributes this report using its own zone, falling back to the
@@ -274,10 +282,9 @@ type WorkoutReceipt struct {
 	TaskID      string      `json:"task_id"`
 	TrainingDay TrainingDay `json:"training_day"`
 	AcceptedAt  time.Time   `json:"accepted_at"`
-	// CompatRaw preserves the first legacy scheduled-workout JSON value,
-	// including heart-rate series, splits and fields this typed projection does
-	// not know. It is persisted by the record DTO but omitted from ordinary UI
-	// JSON.
+	// CompatRaw supplies the saved measurements to scheduled reports. The
+	// legacy upload keeps its first original JSON value, including unknown
+	// fields. The record DTO persists the data outside ordinary UI JSON.
 	CompatRaw json.RawMessage `json:"-"`
 }
 
@@ -293,8 +300,8 @@ type WorkoutTask struct {
 	TrainingDay    TrainingDay
 	Report         WorkoutReport
 	// ReportDocument is the validated report JSON the host embeds in the task
-	// prompt. It is the serialized normalized report (strongly typed on both
-	// sides), carrying duration, distance, heart rate and splits.
+	// prompt: an upload's own document, or else the normalized report. It
+	// carries duration, distance, heart rate and splits.
 	ReportDocument string
 }
 
@@ -360,6 +367,7 @@ type Workouts struct {
 	tasks    WorkoutTaskPort
 	clock    healthapi.Clock
 	userZone string
+	changed  func()
 
 	// submitMu serializes submissions inside one extension process. The task
 	// port's deterministic ID remains the cross-process dedupe guard.
@@ -397,6 +405,33 @@ func TaskID(workoutID string) string {
 // the idempotent task port. If that answer is lost it reads the receipt again
 // and never blindly creates another task in the same uncertain call.
 func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutResult, error) {
+	return w.submit(ctx, report, nil, w.tasks)
+}
+
+// SubmitRaw is Submit for an upload: raw, the report's first JSON value as the
+// phone sent it, becomes the task's document and is kept with the receipt.
+func (w *Workouts) SubmitRaw(ctx context.Context, report WorkoutReport, raw []byte) (WorkoutResult, error) {
+	return w.submit(ctx, report, raw, w.tasks)
+}
+
+// SubmitScheduled is SubmitRaw for a Manager up to v0.29, which saved the task
+// itself and holds its schedule's lock until this returns: asking it for the
+// task would wait for that lock. taskID is the task it saved.
+func (w *Workouts) SubmitScheduled(ctx context.Context, report WorkoutReport, raw []byte, taskID string) (WorkoutResult, error) {
+	if taskID != TaskID(report.ID) {
+		return WorkoutResult{}, ErrInvalidQuery
+	}
+	return w.submit(ctx, report, raw, savedTask{})
+}
+
+// savedTask is the task port of a task that is already saved.
+type savedTask struct{}
+
+func (savedTask) EnsureWorkoutTask(_ context.Context, task WorkoutTask) (WorkoutTaskConfirmation, error) {
+	return WorkoutTaskConfirmation{TaskID: task.ID}, nil
+}
+
+func (w *Workouts) submit(ctx context.Context, report WorkoutReport, raw []byte, tasks WorkoutTaskPort) (WorkoutResult, error) {
 	now := w.now()
 	if err := report.normalize(now); err != nil {
 		return WorkoutResult{}, err
@@ -418,13 +453,15 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 	} else if ok {
 		return WorkoutResult{Receipt: existing, Duplicate: true}, nil
 	}
-	if w.tasks == nil {
+	if tasks == nil {
 		return WorkoutResult{}, ErrUnavailable
 	}
 
-	document, err := json.Marshal(report)
-	if err != nil {
-		return WorkoutResult{}, err
+	document := raw
+	if document == nil {
+		if document, err = json.Marshal(report); err != nil {
+			return WorkoutResult{}, err
+		}
 	}
 	task := WorkoutTask{
 		ID:             TaskID(report.ID),
@@ -436,7 +473,7 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 		Report:         report,
 		ReportDocument: string(document),
 	}
-	confirmation, err := w.tasks.EnsureWorkoutTask(ctx, task)
+	confirmation, err := tasks.EnsureWorkoutTask(ctx, task)
 	if err != nil {
 		if errors.Is(err, ErrDeliveryUnknown) {
 			if existing, ok, lookupErr := w.store.GetWorkoutReceipt(ctx, key); lookupErr != nil {
@@ -458,50 +495,22 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 		TaskID:      taskID,
 		TrainingDay: day,
 		AcceptedAt:  now,
+		// Keep the first original JSON value (or the typed report when the
+		// manager sent none) and never alias the caller's byte slice.
+		CompatRaw: append(json.RawMessage(nil), document...),
 	}
-	stored, created, err := w.store.SaveWorkoutReceipt(ctx, receipt)
-	if err != nil {
-		return WorkoutResult{}, err
-	}
-	return WorkoutResult{Receipt: stored, Duplicate: !created, TaskCreated: confirmation.Created && created}, nil
+	return w.saveReceipt(ctx, receipt, confirmation.Created)
 }
 
-// CommitScheduled persists a legacy scheduled-workout receipt after the
-// Manager has already created its durable task. It deliberately does not call
-// the task port: a missing task ID or storage failure must never produce an
-// accepted response. raw is the first original request JSON value.
-func (w *Workouts) CommitScheduled(ctx context.Context, report WorkoutReport, taskID string, raw []byte) (WorkoutResult, error) {
-	now := w.now()
-	if err := report.normalize(now); err != nil {
-		return WorkoutResult{}, err
-	}
-	if taskID != TaskID(report.ID) {
-		return WorkoutResult{}, ErrInvalidQuery
-	}
-	day, err := TrainingDayFor(report.Start, report.Timezone, w.userZone)
-	if err != nil {
-		return WorkoutResult{}, err
-	}
-	if w.store == nil {
-		return WorkoutResult{}, ErrUnavailable
-	}
-	key := IdempotencyKey(report.ID)
-	w.submitMu.Lock()
-	defer w.submitMu.Unlock()
-	if existing, ok, err := w.store.GetWorkoutReceipt(ctx, key); err != nil {
-		return WorkoutResult{}, err
-	} else if ok {
-		return WorkoutResult{Receipt: existing, Duplicate: true}, nil
-	}
-	receipt := WorkoutReceipt{
-		Key: key, WorkoutID: report.ID, TaskID: taskID, TrainingDay: day,
-		AcceptedAt: now, CompatRaw: append(json.RawMessage(nil), raw...),
-	}
+func (w *Workouts) saveReceipt(ctx context.Context, receipt WorkoutReceipt, taskCreated bool) (WorkoutResult, error) {
 	stored, created, err := w.store.SaveWorkoutReceipt(ctx, receipt)
 	if err != nil {
 		return WorkoutResult{}, err
 	}
-	return WorkoutResult{Receipt: stored, Duplicate: !created}, nil
+	if created && w.changed != nil {
+		w.changed()
+	}
+	return WorkoutResult{Receipt: stored, Duplicate: !created, TaskCreated: taskCreated && created}, nil
 }
 
 // Reconcile looks up the original receipt before any explicit retry. It never

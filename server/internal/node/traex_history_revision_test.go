@@ -50,12 +50,12 @@ func traexHistoryRevisionSession(t *testing.T, n *Node, id, last string) proto.S
 	// Model the next summary poll without sleeping through the list's existing metadata throttle.
 	p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
 	n.mu.Lock()
-	if m, ok := n.metas[p]; ok {
+	if m, ok := n.transcriptMetaCache.Metas().Get(p); ok {
 		m.readAt = time.Time{}
-		n.metas[p] = m
+		n.transcriptMetaCache.Metas().Put(p, m)
 	}
 	n.mu.Unlock()
-	for _, s := range n.traexSessions(map[string]bool{}) {
+	for _, s := range n.traexSessionsIn(map[string]bool{}, nil) {
 		if s.SessionID == id {
 			if s.Agent != traexAgent || s.Title != "Inspect the export" || s.Status != proto.StatusOffline || s.LastText != last {
 				t.Fatalf("conversation %s: agent %q, title %q, status %q, last %q; want last %q", id, s.Agent, s.Title, s.Status, s.LastText, last)
@@ -135,7 +135,7 @@ func TestTraexListingDoesNotRebuildChangedHistory(t *testing.T) {
 	traexHistoryRevisionSQL(t, db, `UPDATE thread_items SET item_json = REPLACE(item_json, 'correct', 'ready');
 		UPDATE thread_history_projection_state SET next_rollout_ordinal = next_rollout_ordinal + 1;`)
 	for range 4 {
-		if rows := n.traexSessions(map[string]bool{}); len(rows) != 1 {
+		if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 1 {
 			t.Fatalf("listing lost the conversation: %+v", rows)
 		}
 		if !os.SameFile(before, statOf(t, p)) {
@@ -309,7 +309,7 @@ exec "$TRAEX_REVISION_TEST_SQLITE" "$@"
 					}
 				}
 				for range 3 {
-					if rows := n.traexSessions(map[string]bool{}); len(rows) != 2 {
+					if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 2 {
 						t.Fatalf("listed %d conversations, want 2", len(rows))
 					}
 				}

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // signInCLI is resumeCLI that also answers `claude auth status`: signed in only in the user's own setup (no
@@ -32,9 +34,7 @@ esac
 func signInTest(t *testing.T) (f *cliFixture, real, id, cwd, private string) {
 	t.Helper()
 	f, real = resumeTest(t)
-	if err := os.WriteFile(filepath.Join(real, "bin", "claude"), []byte("#!/bin/sh\n"+signInCLI), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	replaceFakeClaude(t, signInCLI)
 	n := f.n
 	n.claudeV.set("2.1.308")
 	id = "a5500000-0000-4000-8000-000000011694"
@@ -65,7 +65,7 @@ func TestAssistantSwitchResumesWhereTheLauncherIsSignedIn(t *testing.T) {
 			t.Fatalf("%s missing", p)
 		}
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != "default" || st.Launcher != "claude" {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != "default" || st.Launcher != "claude" {
 		t.Fatalf("recorded %q on %q, want default on claude", st.ConfigDir, st.Launcher)
 	}
 }

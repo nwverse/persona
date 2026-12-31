@@ -18,6 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,7 +33,7 @@ func TestCodexRemoteChecklistInSessionList(t *testing.T) {
 	id := n.registerCodex(home, remoteRaw, "")
 	send := func(method, params string) {
 		t.Helper()
-		remote.message(codexMessage{Method: method, Params: json.RawMessage(fmt.Sprintf(params, remoteRaw))})
+		remote.message(agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(json.RawMessage(fmt.Sprintf(params, remoteRaw)))})
 	}
 	row := func() proto.Session {
 		t.Helper()
@@ -84,22 +88,22 @@ func TestCodexRemoteChecklistInSessionList(t *testing.T) {
 }
 
 func TestCodexChecklistRolloutReconciliation(t *testing.T) {
-	var live codexChecklist
-	if !live.update(json.RawMessage(`{"plan":[{"step":"Inspect parser","status":"inProgress"}]}`)) {
+	var live codexdaemon.Checklist
+	if !live.Update(json.RawMessage(`{"plan":[{"step":"Inspect parser","status":"inProgress"}]}`)) {
 		t.Fatal("valid live checklist rejected")
 	}
-	newer := live.at.Add(time.Second)
+	newer := time.Now().Add(time.Second)
 	row := proto.Session{}
-	live.apply(&row, newer)
+	live.Apply(&row, newer)
 	if row.Plan != nil {
 		t.Fatal("older live notification resurrected a rollout clear")
 	}
-	if !live.update(json.RawMessage(`{"plan":[]}`)) {
+	if !live.Update(json.RawMessage(`{"plan":[]}`)) {
 		t.Fatal("valid live clear rejected")
 	}
-	older := live.at.Add(-time.Second)
+	older := time.Now().Add(-time.Second)
 	row.Plan = &proto.PlanInfo{Total: 1, Current: "Inspect parser", At: older}
-	live.apply(&row, older)
+	live.Apply(&row, older)
 	if row.Plan != nil {
 		t.Fatal("older rollout resurrected a live clear")
 	}
@@ -189,18 +193,12 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	if f.count("thread/resume") != 1 || f.count("turn/start") != 1 {
 		t.Fatal("first message routing")
 	}
-	f.mu.Lock()
-	f.response = func(method string, _ map[string]any) (any, bool) {
+	f.responds(func(method string, _ map[string]any) (any, bool) {
 		return map[string]any{"queuedSubmission": map[string]any{"id": "accepted"}}, method == "thread/queue/add"
-	}
-	f.mu.Unlock()
+	})
 	for i, status := range []string{proto.StatusWorking, proto.StatusBlocked} {
-		c.mu.Lock()
-		thread := c.threads[remoteRaw]
-		thread.status = status
-		c.threads[remoteRaw] = thread
-		c.mu.Unlock()
-		ctx, queued := withSendQueued(context.WithValue(t.Context(), sendTraceKey{}, "message-id"))
+		changeThread(c, func(t *remoteThread) { t.status = status })
+		ctx, queued := withSendQueued(sessionexec.WithSendTrace(t.Context(), "message-id"))
 		if err := n.send(ctx, id, "follow up", nil, sendOpts{}); err != nil || !*queued {
 			t.Fatalf("%s send = %v, queued = %v", status, err, *queued)
 		}
@@ -217,11 +215,7 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	if err := n.send(t.Context(), id, "blocked", nil, sendOpts{Steer: true}); err == nil || f.count("turn/steer") != 0 {
 		t.Fatalf("rejected queue crossed a blocked card: %v", err)
 	}
-	c.mu.Lock()
-	thread := c.threads[remoteRaw]
-	thread.status = proto.StatusWorking
-	c.threads[remoteRaw] = thread
-	c.mu.Unlock()
+	changeThread(c, func(t *remoteThread) { t.status = proto.StatusWorking })
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "wait", "steer": false})
 	if err == nil || f.count("thread/queue/add") != 4 || f.count("turn/steer") != 0 {
 		t.Fatalf("explicit Queue fell through to steer: %v", err)
@@ -229,6 +223,12 @@ func TestCodexRemoteQueuesBeforeSteering(t *testing.T) {
 	err = n.send(context.Background(), id, "合成插话", nil, sendOpts{})
 	if err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 1 {
 		t.Fatalf("steer fallback: %v", err)
+	}
+	f.mu.Lock()
+	f.rejectMessage = "no active turn to steer"
+	f.mu.Unlock()
+	if err := n.sendCodexInterjection(t.Context(), id, "an answer"); err == nil || f.count("thread/queue/add") != 5 || f.count("turn/start") != 1 || f.count("turn/steer") != 2 {
+		t.Fatalf("an answer went past the turn that asked: %v", err)
 	}
 	if err := n.interruptCodex(context.Background(), id); err != nil {
 		t.Fatal(err)
@@ -460,13 +460,13 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 		{name: "rollout-parent", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
 			rollout: true, marked: true, allow: true, wantParent: true, decision: "accept"},
 		{name: "unmarked", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant, allow: true, wantParent: true},
-		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
-		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true},
+		{name: "standalone", method: command, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true, decision: "accept"},
+		{name: "standalone-deny", method: edit, answeredBy: proto.AnsweredByAssistant, marked: true, decision: "decline"},
 		{name: "owner-file-allow", method: edit, allow: true, decision: "accept"},
 		{name: "owner-file-deny", method: edit, decision: "decline"},
 		{name: "parent-unknown", method: command, parent: "parent-managed", answeredBy: proto.AnsweredByAssistant,
-			marked: true, allow: true},
-		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true},
+			marked: true, allow: true, decision: "accept"},
+		{name: "self-parent", method: command, parent: remoteRaw, answeredBy: proto.AnsweredByAssistant, marked: true, allow: true, decision: "accept"},
 		{name: "terminal-actor", method: command, parent: remoteOther, answeredBy: proto.AnsweredByTerminal,
 			marked: true, allow: true, wantParent: true},
 		{name: "no-standing-grant", method: command, parent: remoteOther, answeredBy: proto.AnsweredByAssistant,
@@ -536,7 +536,7 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 				t.Fatal("manager did not receive the approval")
 			}
 			var finished bool
-			key := codexRequestKey(json.RawMessage("71"))
+			key := codex.RequestKey(json.RawMessage("71"))
 			waitFor(t, "observer finishes processing the manager response", func() bool {
 				remote.mu.Lock()
 				defer remote.mu.Unlock()
@@ -562,8 +562,8 @@ func TestCodexRemoteChildApprovalRequiresSupervisorDecision(t *testing.T) {
 }
 
 func TestCodexRemoteRequestIDsAndRestartGeneration(t *testing.T) {
-	a := remoteInteractionID("machine", "one", "generation1", remoteRaw, json.RawMessage(`7`))
-	for _, b := range []string{remoteInteractionID("machine", "two", "generation1", remoteRaw, json.RawMessage(`7`)), remoteInteractionID("machine", "one", "generation2", remoteRaw, json.RawMessage(`7`)), remoteInteractionID("machine", "one", "generation1", remoteRaw, json.RawMessage(`"7"`))} {
+	a := codexdaemon.InteractionID("machine", "one", "generation1", remoteRaw, json.RawMessage(`7`))
+	for _, b := range []string{codexdaemon.InteractionID("machine", "two", "generation1", remoteRaw, json.RawMessage(`7`)), codexdaemon.InteractionID("machine", "one", "generation2", remoteRaw, json.RawMessage(`7`)), codexdaemon.InteractionID("machine", "one", "generation1", remoteRaw, json.RawMessage(`"7"`))} {
 		if a == b {
 			t.Fatal("request identities collide")
 		}
@@ -635,15 +635,15 @@ func TestCodexRemotePrivateUnixWebSocket(t *testing.T) {
 	if f.count("initialize") != 1 || f.count("thread/resume") != 0 {
 		t.Fatal("Unix transport did not initialize exactly once")
 	}
-	// Windows has no mode bits: privateSocket reads the access list there (codex_remote_windows.go), which chmod leaves.
+	// Windows has no mode bits: codexdaemon.PrivateSocket reads the access list there, which chmod leaves.
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(socket, 0666)
-		if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
+		if _, _, err := codexdaemon.ValidateEndpoint("unix://" + socket); err == nil {
 			t.Fatal("accepted insecure socket")
 		}
 	}
 	for _, endpoint := range []string{"ws://example.com:80", "ws://127.0.0.1:80/?token=secret", "ws://user:pass@127.0.0.1:80"} {
-		if _, _, err := validateCodexEndpoint(endpoint); err == nil {
+		if _, _, err := codexdaemon.ValidateEndpoint(endpoint); err == nil {
 			t.Fatalf("accepted unsafe endpoint %q", endpoint)
 		}
 	}

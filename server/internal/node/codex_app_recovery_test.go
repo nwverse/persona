@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -345,7 +347,7 @@ func TestCodexAppAutomaticResumeProvenanceAndConsumption(t *testing.T) {
 	if file := got(); !strings.Contains(strings.Join(file.Argv, " "), "resume "+startThread) || file.Prompt != "Un-draft the MR" {
 		t.Fatalf("unexpected start file: %+v", file)
 	}
-	if state, ok := n.state.get(startThread); !ok || state.StopCause != proto.StopUnknown {
+	if state, ok := recordtest.Get(n.state, startThread); !ok || state.StopCause != proto.StopUnknown {
 		t.Fatalf("state after successful resume: present=%t, stop cause=%s", ok, state.StopCause)
 	}
 	// The saved unknown stop survives the pane's exit and supersedes the completed rollout.
@@ -360,7 +362,7 @@ func TestCodexAppAutomaticResumeProvenanceAndConsumption(t *testing.T) {
 	if row.Capabilities.StopCause == proto.StopTaskCompleted {
 		t.Fatal("listing restored task_completed from the rollout after resume")
 	}
-	n.state.stopped(startThread, proto.StopUser)
+	n.state.Stopped(startThread, proto.StopUser)
 	if _, err := request(t, n, "session.start", map[string]any{
 		"resume_session_id": startThread, "prompt": "After user stop", "resume_automatic": true,
 	}); refusalCode(err) != "resume_not_allowed" {
@@ -385,7 +387,7 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 		name      string
 		savedStop bool
 	}{
-		// Consuming the old cause lets uncertainResumes hold the retry until the start is observed or resumeSettle expires.
+		// Consuming the old cause lets uncertainResumes hold the retry until the start is observed or sessionexec.ResumeSettle expires.
 		{name: "saved stop", savedStop: true},
 		// After CreateSpace returns an uncertain error, resumeCodexThread records an unknown stop cause that takes precedence over the rollout.
 		{name: "derived from rollout"},
@@ -404,8 +406,8 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 			path := writeCodexAppFinishedRollout(t, n.codexHome(), thread, cwd, 4*time.Hour)
 			n.registerCodex(n.codexHome(), thread, path)
 			if tc.savedStop {
-				n.state.put(thread, sessionState{Cwd: cwd, Launcher: "codex", StopCause: proto.StopTaskCompleted})
-			} else if _, ok := n.state.get(thread); ok {
+				recordtest.Put(n.state, thread, recordtest.Row{Cwd: cwd, Launcher: "codex", StopCause: proto.StopTaskCompleted})
+			} else if _, ok := recordtest.Get(n.state, thread); ok {
 				t.Fatal("rollout thread already has saved state before resume")
 			}
 			if cause := n.effectiveStopCause(thread); cause != proto.StopTaskCompleted {
@@ -414,7 +416,7 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 
 			resume := map[string]any{"resume_session_id": thread, "resume_automatic": true, "prompt": "Continue the task"}
 			_, err := request(t, n, "session.start", resume)
-			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || startFailedForSure(err) || h.workspaceAttempts != 1 {
+			if err == nil || !strings.Contains(err.Error(), h.startErr.Error()) || sessionexec.StartFailedForSure(err) || h.workspaceAttempts != 1 {
 				t.Fatalf("first resume = %v, workspace attempts = %d, want one uncertain start", err, h.workspaceAttempts)
 			}
 			if cause := n.effectiveStopCause(thread); cause != proto.StopUnknown {
@@ -425,34 +427,6 @@ func TestCodexAppAutomaticResumeSettlesAfterConsumingSavedStop(t *testing.T) {
 			}
 			if h.workspaceAttempts != 1 {
 				t.Errorf("second resume reached workspace creation: total attempts = %d", h.workspaceAttempts)
-			}
-		})
-	}
-}
-
-func TestCodexDesktopProcessDetection(t *testing.T) {
-	cases := []struct {
-		name        string
-		args        []string
-		wantOK      bool
-		wantDesktop bool
-	}{
-		{"macOS Codex App GUI", []string{"/Applications/Codex.app/Contents/MacOS/Codex"}, true, true},
-		{"macOS Codex App bundled stdio app-server", []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server"}, true, true},
-		{"macOS ChatGPT bundled stdio app-server", []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "app-server"}, true, true},
-		{"Linux codex-desktop GUI", []string{"/usr/bin/codex-desktop"}, true, true},
-		{"Windows OpenAI.Codex GUI", []string{`C:\Program Files\WindowsApps\OpenAI.Codex_1.0\Codex.exe`}, true, true},
-		{"unrelated CLI stdio app-server", []string{"/usr/local/bin/codex", "app-server"}, true, false},
-		{"shared listening daemon", []string{"/Applications/Codex.app/Contents/Resources/codex", "app-server", "--listen", "unix:///tmp/c.sock"}, true, false},
-		{"bundled CLI used in terminal", []string{"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"}, true, false},
-		{"ordinary CLI", []string{"codex"}, true, false},
-		{"unrelated process", []string{"/usr/bin/vim", "notes.md"}, false, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p, ok := codexProcessArgs(1234, tc.args, "")
-			if ok != tc.wantOK || (ok && p.desktop != tc.wantDesktop) {
-				t.Fatalf("codexProcessArgs(%v) = (%+v, %v), want ok=%v desktop=%v", tc.args, p, ok, tc.wantOK, tc.wantDesktop)
 			}
 		})
 	}

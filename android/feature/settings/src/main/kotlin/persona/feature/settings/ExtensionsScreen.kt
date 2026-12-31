@@ -108,7 +108,7 @@ internal fun ExtensionsPage(extensions: ExtensionManagement?, onBack: () -> Unit
         if (state.markets && onMarket != null) item("market") {
             JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.m)) {
                 JRow(stringResource(R.string.settings_ext_market), subtitle = stringResource(R.string.settings_ext_market_subtitle), leadingIcon = PhIcons.Cube,
-                    selected = detail == ExtensionMarketRoute, onClick = onMarket)
+                    selected = detail is ExtensionMarketRoute, onClick = onMarket)
             }
         }
         // Cards and nav pages, above the installed list, as iOS Settings › Extensions (docs/extensions/extensions.md "UI slots").
@@ -460,7 +460,8 @@ fun ExtensionPage(
     }
     val current = detail
     if (removing && current != null) UninstallDialog(current.extension.name.ifBlank { current.extension.id }, onDismiss = { removing = false },
-        installedVersion = current.extension.version, members = memberNames.named(current.extensionPack.map { it.id })) { keep, members ->
+        installedVersion = current.extension.version, keepDataReason = current.keepDataReason,
+        members = memberNames.named(current.extensionPack.map { it.id })) { keep, members ->
         removing = false
         scope.launch {
             if (model.uninstall(keep, members = members)) {

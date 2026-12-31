@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,7 +44,7 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					if tc.saved {
-						n.state.put(remoteRaw, sessionState{Launcher: "codex", Cwd: n.home, StopCause: tc.cause})
+						recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StopCause: tc.cause})
 					}
 					info, err := n.sessionInfo(t.Context(), remoteRaw)
 					if err != nil {
@@ -71,7 +72,7 @@ func stoppedCodexFixture(t *testing.T, ext string) (*Node, func(bool)) {
 	n.codexHanded()
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	old := time.Now().Add(-8 * 24 * time.Hour)
-	n.state.put(remoteRaw, sessionState{Launcher: "codex", Cwd: n.home, StartedAt: old, Pane: "gone", StopCause: proto.StopTaskCompleted})
+	recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, StartedAt: old, Pane: "gone", StopCause: proto.StopTaskCompleted})
 	if ext != "" {
 		path := filepath.Join(n.codexHome(), "archived_sessions", "rollout-test-"+remoteRaw+ext)
 		zsttest.WriteRollout(t, path, zsttest.SyntheticCodexRollout(remoteRaw, n.home, old, "test", 1, time.Second), ext == ".jsonl.zst", old)
@@ -97,23 +98,22 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			check(true)
 			if ext == "" {
 				_, err := n.sessionInfo(t.Context(), remoteRaw)
-				if rpcNotFoundReason(err) != proto.NotFoundNoTranscript {
+				if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 					t.Fatalf("ordinary session.info: %v", err)
 				}
 			}
-			n.rememberSessionProbeList(nil, true)
+			n.inventory.RememberProbe(nil, true, time.Now())
 			check(ext != "")
 			alias := proto.Session{SessionID: "live"}
 			alias.SetAliases([]string{remoteRaw})
-			n.rememberSessionProbeList([]proto.Session{alias}, false)
-			n.mu.Lock()
-			n.sessionProbeAt = time.Now().Add(-sessionProbeInventoryMaxAge - time.Second)
-			n.mu.Unlock()
+			n.inventory.RememberProbe([]proto.Session{alias}, false, time.Now())
+			probe, _ := n.inventory.Probe()
+			n.inventory.SetProbe(probe, time.Now().Add(-sessionProbeInventoryMaxAge-time.Second))
 			check(false)
-			codexapptest.CheckPartialStopVeto(alias, n.rememberSessionProbeList, check)
-			n.state.beginLoad()
+			codexapptest.CheckPartialStopVeto(alias, func(list []proto.Session, incomplete bool) { n.inventory.RememberProbe(list, incomplete, time.Now()) }, check)
+			n.state.BeginLoad()
 			check(false)
-			n.state.endLoad()
+			n.state.EndLoad()
 			n.takeovers.writers = func(codexSource) ([]codexWriter, error) {
 				n.execution().Input().Arrive(remoteRaw)()
 				return nil, nil
@@ -123,15 +123,15 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			drop := n.startsBegun.begin(remoteRaw, n.startWait())
 			check(false)
 			drop()
-			n.agents[remoteRaw] = host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle}
+			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
 			check(false)
-			delete(n.agents, remoteRaw)
-			n.panes["unmapped"] = remoteRaw
+			deleteLiveAgent(n, remoteRaw)
+			n.panes.Bind(n.paneGrants(), "unmapped", remoteRaw)
 			check(false)
-			delete(n.panes, "unmapped")
-			n.codexClaims = map[string]string{remoteRaw: "binding"}
+			n.panes.ReleaseIf(n.paneGrants(), "unmapped", remoteRaw)
+			n.panes.Claim("binding", remoteRaw)
 			check(false)
-			n.codexClaims = nil
+			n.panes.Unclaim(remoteRaw)
 			n.takeovers.lockHeld = func(codexSource) bool { return true }
 			check(false)
 			n.takeovers.lockHeld = nil

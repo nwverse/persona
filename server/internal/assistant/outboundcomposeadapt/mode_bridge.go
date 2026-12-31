@@ -4,13 +4,13 @@
 // Before the cutover both outbound domains ran on the Core LLM engine bound to
 // the single model purpose "outbound.compose" (which inherits the "kb" root).
 // After the cutover the production enforce route calls the bundled style and
-// document-brief extensions, whose authenticated model purposes are registered
-// by the composition root (see RegisterModeBridgeTarget). Each also inherits
-// "kb". Users who never overrode the legacy purpose therefore keep working
-// through the shared kb root with no migration. Users who pinned an explicit
-// provider/model/effort on "outbound.compose" would otherwise lose that pin
-// silently; this bridge seeds each active domain's extension slot from the
-// legacy record.
+// document-brief extensions, whose authenticated model purposes Core derives
+// from the installed extensions' manifests and model grants (see
+// discoverModeBridgeTarget). Each also inherits "kb". Users who never
+// overrode the legacy purpose therefore keep working through the shared kb
+// root with no migration. Users who pinned an explicit provider/model/effort
+// on "outbound.compose" would otherwise lose that pin silently; this bridge
+// seeds each active domain's extension slot from the legacy record.
 //
 // The two domains are migrated independently. A single global marker used to
 // lock both domains after the first one ran, so enabling the second domain
@@ -43,7 +43,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/outboundhookwire"
 )
@@ -88,61 +87,19 @@ type modeBridgeKV interface {
 	PutSettingIfUnset(ctx context.Context, key string, value any) error
 }
 
-// modeBridgePort is the stable seam name the composition root fills. It is the
-// call string the composition-root switch test matches.
-const modeBridgePort = "outboundcomposeadapt.RegisterModeBridgeTarget"
-
-// modeBridgeTarget is one neutral domain's registration. moduleID is the runtime
-// switch id of the optional module that owns the target; purpose is the
+// modeBridgeTarget is one discovered domain owner. moduleID is the public
+// runtime-switch id of the extension that owns the target; purpose is the
 // authenticated extension model purpose the bridge seeds.
 type modeBridgeTarget struct {
 	moduleID string
 	purpose  string
 }
 
-// modeBridgeTargetRegistry maps a neutral domain to the target that owns it. It
-// is populated only by the composition root; Core never names an optional module
-// id. A core-only build leaves it empty, so every domain is skipped and the
-// bridge is a natural no-op.
-var (
-	modeBridgeTargetsMu sync.RWMutex
-	modeBridgeTargets   = map[string]modeBridgeTarget{}
-)
-
-// RegisterModeBridgeTarget registers the extension model purpose for a neutral
-// outbound domain. moduleID is the composition-root module id used by the
-// runtime switch; modelPurpose is the authenticated extension model purpose.
-// It is intended for composition-root init functions and is safe to call
-// before the hub serves traffic. It also records a moduleswitch seam so the
-// composition-root switch gate sees the registration follow the module switch.
-func RegisterModeBridgeTarget(moduleID, domain, modelPurpose string) {
-	moduleID = strings.TrimSpace(moduleID)
-	domain = strings.TrimSpace(domain)
-	modelPurpose = strings.TrimSpace(modelPurpose)
-	if moduleID == "" || domain == "" || modelPurpose == "" {
-		return
-	}
-	modeBridgeTargetsMu.Lock()
-	modeBridgeTargets[domain] = modeBridgeTarget{moduleID: moduleID, purpose: modelPurpose}
-	modeBridgeTargetsMu.Unlock()
-
-	moduleswitch.Provided(modeBridgePort, moduleID, func(s moduleswitch.Set) bool {
-		return s.On(moduleID)
-	})
-}
-
-func modeBridgeTargetFor(domain string) (modeBridgeTarget, bool) {
-	modeBridgeTargetsMu.RLock()
-	defer modeBridgeTargetsMu.RUnlock()
-	target, ok := modeBridgeTargets[domain]
-	return target, ok
-}
-
 // modeBridgeContributorSource is the optional installed-extension list the
 // extension manager implements. It lets the bridge find a domain owner
-// generically from manifest-declared surfaces when the composition root's
-// static RegisterModeBridgeTarget call is compiled out (persona_core_only /
-// individually trimmed builds) but the same extension is installed separately.
+// generically from manifest-declared surfaces in every build, including
+// persona_core_only / individually trimmed builds with the same extension
+// installed from the marketplace.
 type modeBridgeContributorSource interface {
 	OutboundContributors() []outboundhookwire.Contributor
 }
@@ -161,10 +118,11 @@ func modeBridgeSurfaceForDomain(domain string) (outboundhookwire.Surface, bool) 
 }
 
 // modeBridgeDiscoveredTarget picks the first installed contributor declaring
-// the domain's surface. Contributors are sorted by id, so the choice is
-// deterministic. The purpose uses the stable StorageKey (falling back to the
-// public ID), matching ModelExtension.StorageKey/model.complete; moduleID keeps
-// the public id the runtime switch is keyed by. No module id is hardcoded.
+// the domain's surface. The contributor list is already in discovery order
+// (verified built-in/takeover first, then public id); the purpose uses the
+// stable StorageKey (falling back to the public ID), matching
+// ModelExtension.StorageKey/model.complete; moduleID keeps the public id the
+// runtime switch is keyed by. No module id is hardcoded.
 func modeBridgeDiscoveredTarget(domain string, contributors []outboundhookwire.Contributor) (modeBridgeTarget, bool) {
 	want, ok := modeBridgeSurfaceForDomain(domain)
 	if !ok {
@@ -191,13 +149,27 @@ func modeBridgeDiscoveredTarget(domain string, contributors []outboundhookwire.C
 	return modeBridgeTarget{}, false
 }
 
-// discoverModeBridgeTarget resolves a target through the wired installed
-// extension list. It is the generic fallback behind the static registry.
+// discoverModeBridgeTarget resolves a domain owner from the wired installed
+// extension list. Candidates that lack the models scope or whose runtime
+// module is switched off are filtered before selection, so the first eligible
+// contributor is the target; a switched-off or unauthorized owner never causes
+// a model-slot write.
 func (c *Component) discoverModeBridgeTarget(domain string) (modeBridgeTarget, bool) {
 	if c == nil || c.bridgeContributors == nil {
 		return modeBridgeTarget{}, false
 	}
-	return modeBridgeDiscoveredTarget(domain, c.bridgeContributors.OutboundContributors())
+	contributors := c.bridgeContributors.OutboundContributors()
+	eligible := make([]outboundhookwire.Contributor, 0, len(contributors))
+	for _, contributor := range contributors {
+		if !contributor.ModelsGranted {
+			continue
+		}
+		if !c.moduleEnabled(string(contributor.ID)) {
+			continue
+		}
+		eligible = append(eligible, contributor)
+	}
+	return modeBridgeDiscoveredTarget(domain, eligible)
 }
 
 // moduleEnabled reports whether the registered target's module is runtime-on.
@@ -266,26 +238,7 @@ type legacyBindingProbe struct {
 // domain or an unregistered target yields zero operations, so the default off
 // installation writes nothing.
 func planModeBridgeDomain(s modeBridgeDomainSnapshot) []modeBridgeOp {
-	if s.Sentinel || s.TargetKey == "" || !modeBridgeActive(s.Mode) {
-		return nil
-	}
-
-	var ops []modeBridgeOp
-
-	// Only a genuinely explicit legacy pin needs copying. An empty binding means
-	// the legacy purpose inherited kb, and the extension purpose inherits the
-	// same kb root, so there is nothing to seed.
-	if legacyHasExplicitBinding(s.LegacyRaw) && !s.TargetExists {
-		// Copy the verbatim record (revision and all binding fields survive)
-		// into the extension slot. PutSettingIfUnset protects a slot the user
-		// already configured.
-		ops = append(ops, modeBridgeOp{Key: s.TargetKey, Value: json.RawMessage(s.LegacyRaw)})
-	}
-
-	// The sentinel is written last by the applier ordering (ops are applied in
-	// order); seeds precede it so a crash between them simply retries idempotently.
-	ops = append(ops, modeBridgeOp{Key: s.SentinelKey, Value: true})
-	return ops
+	return airlockBridgePlan(s)
 }
 
 // modeBridgeActive reports whether a resolved mode participates in the new
@@ -377,35 +330,42 @@ func (c *Component) runModeBridge(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	sink := airlockTraceSinkFromContext(ctx)
+	if sink == nil {
+		for _, domain := range []string{ModeBridgeDomainCompose, ModeBridgeDomainDoc} {
+			c.runDomainModeBridge(ctx, kv, domain)
+		}
+		return
+	}
+	// Trace-enabled test path: resolve both domain modes once and share one
+	// tracker so every real transition records the complete bridge state.
+	modes := map[string]outboundcompose.Mode{
+		ModeBridgeDomainCompose: c.bridgeDomainMode(ctx, ModeBridgeDomainCompose),
+		ModeBridgeDomainDoc:     c.bridgeDomainMode(ctx, ModeBridgeDomainDoc),
+	}
+	tracker := newAirlockBridgeTracker(sink, modes)
 	for _, domain := range []string{ModeBridgeDomainCompose, ModeBridgeDomainDoc} {
-		c.runDomainModeBridge(ctx, kv, domain)
+		c.runDomainModeBridgeTracked(ctx, kv, domain, tracker)
 	}
 }
 
 // runDomainModeBridge migrates one neutral domain. It is separated so tests can
 // exercise read/apply/retry semantics per domain without a full compose call.
 func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV, domain string) {
+	c.runDomainModeBridgeTracked(parent, kv, domain, nil)
+}
+
+// runDomainModeBridgeTracked is the single per-domain implementation. tracker is
+// non-nil only when an in-package trace observer is attached to the context.
+func (c *Component) runDomainModeBridgeTracked(parent context.Context, kv modeBridgeKV, domain string, tracker *airlockBridgeTracker) {
 	if c == nil || kv == nil || c.bridge.completed(domain) {
 		return
 	}
-	target, registered := modeBridgeTargetFor(domain)
+	target, registered := c.discoverModeBridgeTarget(domain)
 	if !registered || strings.TrimSpace(target.purpose) == "" {
-		// Trimmed/core-only builds compile out the builtin registration.
-		// Recover the owner generically from the installed extension list and
-		// its manifest-declared surface instead of skipping the migration.
-		target, registered = c.discoverModeBridgeTarget(domain)
-	}
-	if !registered || strings.TrimSpace(target.purpose) == "" {
-		// No extension target in this build (e.g. persona_core_only with no
-		// outbound extension installed). Do not mark completion: registration
-		// is process-static today, but leaving it open keeps the seam honest
-		// and costs nothing without a target.
-		return
-	}
-	// A runtime-switched-off owner module is treated as absent: read/write neither
-	// its model slot nor its sentinel. Do not mark completion, so re-enabling the
-	// module later migrates it normally. The predicate is read live per run.
-	if !c.moduleEnabled(target.moduleID) {
+		// No eligible owner: no installed outbound extension, no model grant,
+		// or the owner's module is runtime-switched off. Do not mark completion
+		// so installing, granting or re-enabling one later migrates normally.
 		return
 	}
 	if parent == nil {
@@ -414,9 +374,32 @@ func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV,
 	ctx, cancel := context.WithTimeout(parent, modeBridgeTimeout)
 	defer cancel()
 
-	mode := c.bridgeDomainMode(ctx, domain)
-	if !modeBridgeActive(mode.String()) {
+	var mode outboundcompose.Mode
+	if tracker != nil {
+		if m, ok := tracker.modes[domain]; ok {
+			mode = m
+		} else {
+			mode = c.bridgeDomainMode(ctx, domain)
+		}
+	} else {
+		mode = c.bridgeDomainMode(ctx, domain)
+	}
+	if tracker == nil {
+		if sink := airlockTraceSinkFromContext(parent); sink != nil {
+			tracker = newAirlockBridgeTracker(sink, map[string]outboundcompose.Mode{domain: mode})
+		}
+	}
+	if tracker != nil {
+		tracker.setMode(domain, mode)
+	}
+	if !airlockBridgeModeActive(mode.String()) {
 		// Off/invalid: not complete, so a later switch to shadow/enforce runs.
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) {
+				st.stage = airlockBridgeStageOffSkipped
+			})
+			tracker.emit("BridgeOffSkip")
+		}
 		return
 	}
 
@@ -424,11 +407,29 @@ func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV,
 	targetKey := modeBridgeModelKey(target.purpose)
 
 	var sentinel bool
-	if found, err := kv.Setting(ctx, sentinelKey, &sentinel); err != nil {
-		c.logHookClassification("mode_bridge", "sentinel_read_failed")
+	foundSentinel, sentinelErr := kv.Setting(ctx, sentinelKey, &sentinel)
+	markCompleted, proceed, logCode := airlockBridgeSentinelStep(foundSentinel, sentinel, sentinelErr)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeSentinelReadFault")
+		}
 		return
-	} else if found && sentinel {
+	}
+	if markCompleted {
 		c.bridge.markCompleted(domain)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) {
+				st.sentinel = airlockBridgeSentinelPresent
+				st.stage = airlockBridgeStageDone
+				st.completed = true
+			})
+			tracker.emit("BridgeSentinelPresent")
+		}
+		return
+	}
+	if !proceed {
 		return
 	}
 
@@ -439,26 +440,81 @@ func (c *Component) runDomainModeBridge(parent context.Context, kv modeBridgeKV,
 		SentinelKey: sentinelKey,
 		Sentinel:    sentinel,
 	}
-	if raw, found, err := readRawSetting(ctx, kv, legacyComposeModelKey); err != nil {
-		c.logHookClassification("mode_bridge", "legacy_model_read_failed")
+	raw, found, err := readRawSetting(ctx, kv, legacyComposeModelKey)
+	legacyRaw, proceed, logCode := airlockBridgeLegacyStep(found, raw, err)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeLegacyReadFault")
+		}
 		return
-	} else if found {
-		snap.LegacyRaw = raw
 	}
-	if raw, found, err := readRawSetting(ctx, kv, targetKey); err != nil {
-		c.logHookClassification("mode_bridge", "target_slot_read_failed")
+	if found {
+		snap.LegacyRaw = legacyRaw
+	}
+	if tracker != nil && found {
+		tracker.legacyPin = legacyHasExplicitBinding(legacyRaw)
+	}
+	if !proceed {
 		return
-	} else {
-		snap.TargetExists = found && len(raw) > 0
 	}
 
-	if _, err := applyModeBridgeDomain(ctx, kv, snap); err != nil {
-		c.logHookClassification("mode_bridge", "apply_failed")
+	raw, found, err = readRawSetting(ctx, kv, targetKey)
+	exists, proceed, logCode := airlockBridgeTargetStep(found, raw, err)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeSlotReadFault")
+		}
+		return
+	}
+	snap.TargetExists = exists
+	if tracker != nil && exists {
+		tracker.update(domain, func(st *airlockBridgeDomainState) {
+			st.slot = airlockBridgeSlotUser
+			st.userSlot = true
+		})
+	}
+	if !proceed {
+		return
+	}
+
+	plannedSeed := false
+	for _, op := range airlockBridgePlan(snap) {
+		if op.Key == targetKey {
+			plannedSeed = true
+		}
+	}
+	_, err = applyModeBridgeDomain(ctx, kv, snap)
+	markCompleted, logCode = airlockBridgeApplyStep(err)
+	if logCode != "" {
+		c.logHookClassification("mode_bridge", logCode)
+		if tracker != nil {
+			tracker.update(domain, func(st *airlockBridgeDomainState) { st.stage = airlockBridgeStageFault })
+			tracker.emit("BridgeApplyFault")
+		}
+		return
+	}
+	if !markCompleted {
 		return
 	}
 	// The domain migrated or was confirmed to have no explicit pin; avoid
 	// repeating its IO for the rest of this process.
 	c.bridge.markCompleted(domain)
+	if tracker != nil {
+		tracker.update(domain, func(st *airlockBridgeDomainState) {
+			st.sentinel = airlockBridgeSentinelPresent
+			st.stage = airlockBridgeStageDone
+			st.completed = true
+			if plannedSeed {
+				st.slot = airlockBridgeSlotSeeded
+				st.userSlot = false
+			}
+		})
+		tracker.emit("BridgeMark")
+	}
 }
 
 // bridgeDomainMode resolves the effective mode for one neutral domain.

@@ -79,7 +79,8 @@ func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
 		{name: "owner explicit life space", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
 		{name: "owner life space supervisor", in: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: true},
 		{name: "unclassified non-main space defaults false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
-		{name: "direction leader outside life is false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: false},
+		{name: "owner leader outside work space is true", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: true},
+		{name: "leader in named work space is false", in: memrecall.NewSpaceOwnership("team-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"), want: false},
 		{name: "task worker is false", in: memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("worker"), want: false},
 		{name: "work-scoped main session is false", in: ownerPrivate.WithWorkScope(true), want: false},
 		{name: "named work space is false", in: memrecall.NewSpaceOwnership("team-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
@@ -96,7 +97,7 @@ func TestIsOwnerPrivateSpaceStrictDefaults(t *testing.T) {
 		{name: "outward session is false", in: ownerPrivate.WithOutward(true), want: false},
 		{name: "cross space is false", in: ownerPrivate.WithCrossSpace(true), want: false},
 		{name: "non-owner device is false", in: memrecall.NewSpaceOwnership("", "general").WithOwnerPersonal(false).WithSpaceKnown(true).WithRole("main"), want: false},
-		{name: "health space is false", in: memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
+		{name: "verified owner health space is true", in: memrecall.NewSpaceOwnership("health", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: true},
 		{name: "health space tagged life is false", in: memrecall.NewSpaceOwnership("health", "life").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
 		{name: "life space tagged health is false", in: memrecall.NewSpaceOwnership("life", "health").WithOwnerPersonal(true).WithSpaceKnown(true), want: false},
 		{name: "work domain on empty space is false", in: memrecall.NewSpaceOwnership("", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main"), want: false},
@@ -141,15 +142,22 @@ func TestUnifiedRecallExplicitWorkDomainAndUnknownSpaceGuard(t *testing.T) {
 			wantPrivate: false,
 		},
 		{
-			name:        "project direction leader without space passes explicit work",
+			name:        "owner direction leader without space passes general and private true",
 			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
 			projects:    []string{"platform-core"},
-			wantDomain:  wire.MemoryBriefDomainWork,
-			wantPrivate: false,
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: true,
 		},
 		{
-			name:        "project direction leader without bound project passes explicit work",
+			name:        "owner direction leader without bound project passes general and private true",
 			own:         memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+			wantDomain:  wire.MemoryBriefDomainGeneral,
+			wantPrivate: true,
+		},
+		{
+			name:        "leader inside named work space passes explicit work and private false",
+			own:         memrecall.NewSpaceOwnership("workspace-alpha", "work").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader"),
+			projects:    []string{"platform-core"},
 			wantDomain:  wire.MemoryBriefDomainWork,
 			wantPrivate: false,
 		},
@@ -666,4 +674,127 @@ func TestUnverifiedOrIsolatedLifeSpaceWithoutProjectsFailsClosed(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestUnifiedRecallSuppressLegacyMatrix(t *testing.T) {
+	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
+	errUnsupported := errors.New("method_undeclared")
+	errTransport := errors.New("synthetic transport failure")
+
+	t.Run("normal with items suppresses legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "it-1", Text: "Verify canary metrics before rollout.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork},
+					},
+					TotalBytes: 40,
+				}, nil
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-norm-items", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || out.FallbackLegacy() || !out.SuppressLegacy() || len(out.Lines()) != 1 {
+			t.Fatalf("normal with items outcome = %+v, want called=true fallback=false suppress=true lines=1", out)
+		}
+	})
+
+	t.Run("normal with 0 items suppresses legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{Items: []wire.MemoryRecallItem{}, TotalBytes: 0}, nil
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-norm-zero", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || out.FallbackLegacy() || !out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("normal with 0 items outcome = %+v, want called=true fallback=false suppress=true lines=0", out)
+		}
+	})
+
+	t.Run("normal with all items deduped still suppresses legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "dup-1", Text: "Already delivered standing rule.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork},
+					},
+					TotalBytes: 32,
+				}, nil
+			},
+		}
+		dedup := memrecall.NewTurnDedup()
+		dedup.Add("memory-extension:dup-1", "already delivered standing rule.")
+		in := memrecall.NewUnifiedRecallInput(true, "sess-norm-dedup", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), dedup, in, nil, nil)
+		if !out.Called() || out.FallbackLegacy() || !out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("deduped normal outcome = %+v, want called=true fallback=false suppress=true lines=0", out)
+		}
+	})
+
+	t.Run("timeout falls back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(ctx context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				<-ctx.Done()
+				return wire.MemoryRecallResult{}, ctx.Err()
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-timeout-fb", "Check rollout plan", ownerPrivate).WithTimeout(20 * time.Millisecond)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || !out.FallbackLegacy() || !out.Degraded() || out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("timeout outcome = %+v, want called=true fallback=true degraded=true suppress=false", out)
+		}
+	})
+
+	t.Run("error falls back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{}, errTransport
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-err-fb", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in,
+			func(err error) bool { return errors.Is(err, errUnsupported) }, nil)
+		if !out.Called() || !out.FallbackLegacy() || !out.Degraded() || out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("error outcome = %+v, want called=true fallback=true degraded=true suppress=false", out)
+		}
+	})
+
+	t.Run("unsupported falls back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(context.Context, string, wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				return wire.MemoryRecallResult{}, errUnsupported
+			},
+		}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-unsup-fb", "Check rollout plan", ownerPrivate)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in,
+			func(err error) bool { return errors.Is(err, errUnsupported) }, nil)
+		if !out.Called() || !out.FallbackLegacy() || out.Degraded() || out.SuppressLegacy() || len(out.Lines()) != 0 {
+			t.Fatalf("unsupported outcome = %+v, want called=true fallback=true degraded=false suppress=false", out)
+		}
+	})
+
+	t.Run("switch off and nil caller fall back to legacy", func(t *testing.T) {
+		caller := &fakeRecallCaller{}
+		off := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(false, "sess-off", "Check rollout plan", ownerPrivate), nil, nil)
+		if off.Called() || !off.FallbackLegacy() || off.SuppressLegacy() {
+			t.Fatalf("switch off outcome = %+v, want called=false fallback=true suppress=false", off)
+		}
+		nilOut := memrecall.ExecuteUnifiedRecall(t.Context(), nil, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-nil", "Check rollout plan", ownerPrivate), nil, nil)
+		if nilOut.Called() || !nilOut.FallbackLegacy() || nilOut.SuppressLegacy() {
+			t.Fatalf("nil caller outcome = %+v, want called=false fallback=true suppress=false", nilOut)
+		}
+	})
+
+	t.Run("skipped non-recallable turns do not suppress legacy", func(t *testing.T) {
+		mismatchOwn := memrecall.NewSpaceOwnership("health", "life").WithOwnerPersonal(true).WithSpaceKnown(true)
+		caller := &fakeRecallCaller{}
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(),
+			memrecall.NewUnifiedRecallInput(true, "sess-mismatch", "Check clinic schedule", mismatchOwn), nil, nil)
+		if out.Called() || out.SuppressLegacy() || len(caller.snapshot()) != 0 {
+			t.Fatalf("mismatch skip outcome = %+v, want called=false suppress=false calls=0", out)
+		}
+	})
 }

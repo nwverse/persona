@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,8 +101,8 @@ func TestLarkGateRejectsInvalidClientIDBeforePoppingCard(t *testing.T) {
 					t.Fatalf("%s decision = %#v, want deny", tc.name, spec)
 				}
 				reason, _ := spec["permissionDecisionReason"].(string)
-				if reason != larkInvalidClientIDMsg {
-					t.Fatalf("%s reason = %q, want %q", tc.name, reason, larkInvalidClientIDMsg)
+				if reason != larkgate.LarkInvalidClientIDMsg {
+					t.Fatalf("%s reason = %q, want %q", tc.name, reason, larkgate.LarkInvalidClientIDMsg)
 				}
 				if got := r.cards(); got != 0 {
 					t.Fatalf("%s popped %d approval card(s), want 0", tc.name, got)
@@ -118,7 +119,7 @@ func TestLarkGateRejectsInvalidClientIDBeforePoppingCard(t *testing.T) {
 		})
 		res := r.callMCP("POST", "/conversations/c1/messages", `{"text":"hello","clientId":"task-1202-01"}`)
 		text := callText(res)
-		if res["is_error"] != true || !strings.Contains(text, larkInvalidClientIDMsg) {
+		if res["is_error"] != true || !strings.Contains(text, larkgate.LarkInvalidClientIDMsg) {
 			t.Fatalf("MCP gate invalid clientId = %v (text=%q)", res, text)
 		}
 		if len(r.askedCards()) != 0 || r.ranCount() != 0 {
@@ -240,7 +241,7 @@ func TestLarkGateRejectsInvalidClientIDBeforePoppingCard(t *testing.T) {
 
 		// Dynamic query $(uuidgen) is handled by queryUnknown, not clientId UUID format error.
 		spec := runLarkEditHook(t, r, cwd, `ex POST /conversations/F1/files --url-query "clientId=$(uuidgen)"`, nil)
-		if reason, _ := spec["permissionDecisionReason"].(string); reason == larkInvalidClientIDMsg {
+		if reason, _ := spec["permissionDecisionReason"].(string); reason == larkgate.LarkInvalidClientIDMsg {
 			t.Fatalf("dynamic query $(uuidgen) falsely triggered clientId error: %#v", spec)
 		}
 
@@ -268,7 +269,7 @@ func TestLarkGateRejectsInvalidClientIDBeforePoppingCard(t *testing.T) {
 		r.processIn(cwd, testThread)
 		spec := runLarkEditHook(t, r, cwd, `ex POST /conversations/F1/messages '{"text":"hello","clientId":"bad"}'`, nil)
 		reason, _ := spec["permissionDecisionReason"].(string)
-		if spec["permissionDecision"] != "deny" || reason == larkInvalidClientIDMsg {
+		if spec["permissionDecision"] != "deny" || reason == larkgate.LarkInvalidClientIDMsg {
 			t.Fatalf("configured deny rule = %#v, want configured deny reason", spec)
 		}
 	})

@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -62,7 +64,7 @@ func TestAssistantCompactionRPCAndSpare(t *testing.T) {
 				params["is_main"] = true
 			} else {
 				params["session_id"] = "11111111-2222-3333-4444-555555555555"
-				n.state.put(params["session_id"].(string), sessionState{IsMain: true})
+				recordtest.Put(n.state, params["session_id"].(string), recordtest.Row{IsMain: true})
 			}
 			raw, err := nodeCall(t, n, "assistant.send", params)
 			if err != nil {
@@ -77,15 +79,15 @@ func TestAssistantCompactionRPCAndSpare(t *testing.T) {
 			defer n.stopAssistant(out.SessionID)
 			p := n.processes.Session(out.SessionID)
 			// The same for the main conversation and another: the 1M declared in the environment is followed, nothing written.
-			if p.compactIdleAt != 750_000 || envValue(p.cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") != "" {
-				t.Fatalf("process limits: idle %d, env %v", p.compactIdleAt, p.cmd.Env)
+			if nowOf(p).CompactIdleAt != 750_000 || envValue(nowOf(p).Cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") != "" {
+				t.Fatalf("process limits: idle %d, env %v", nowOf(p).CompactIdleAt, nowOf(p).Cmd.Env)
 			}
-			st, _ := n.state.get(out.SessionID)
+			st, _ := recordtest.Get(n.state, out.SessionID)
 			if st.IsMain != main {
 				t.Fatalf("stored scope %v", st.IsMain)
 			}
-			n.spare = p
-			if main && n.adoptSpare(p.cwd, p.launcher, modelExecution{ConfigDir: p.model.ConfigDir}) != nil { // only the scope differs
+			n.processes.KeepSpare(p)
+			if main && n.adoptSpareFor(p.StartedWith().Cwd, p.StartedWith().Launcher, "", modelExecution{ConfigDir: nowOf(p).Model.ConfigDir}) != nil { // only the scope differs
 				t.Fatal("a main process was adopted for an ordinary conversation")
 			}
 		})
@@ -166,9 +168,8 @@ func TestAssistantShellLauncherCompaction(t *testing.T) {
 					os.Unsetenv(k)
 				}
 				home := os.Getenv("HOME")
-				if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(tt.rc+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				writeFile(t, filepath.Join(home, ".zshrc"), tt.rc+"\n")
+				settleFile(t, filepath.Join(home, ".zshrc"))
 				n := codexTestNode(t)
 				n.dir = t.TempDir()
 				withFakeHub(t, n)
@@ -176,23 +177,23 @@ func TestAssistantShellLauncherCompaction(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer n.stopAssistant(p.id)
-				settings, err := readLauncherSettings(settingsArg(p.cmd.Args), p.cwd, home)
+				defer n.stopAssistant(p.ID())
+				settings, err := readLauncherSettings(settingsArg(nowOf(p).Cmd.Args), p.StartedWith().Cwd, home)
 				if err != nil {
 					entries, _ := os.ReadDir(filepath.Join(n.dir, "launcher-settings"))
-					t.Fatalf("%v; args=%q; settings files=%v", err, p.cmd.Args, entries)
+					t.Fatalf("%v; args=%q; settings files=%v", err, nowOf(p).Cmd.Args, entries)
 				}
 				env, _ := settings["env"].(map[string]any)
 				for _, k := range []string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"} {
 					if _, ok := env[k]; ok {
 						t.Fatalf("Persona wrote %s into the start's settings: %v", k, env)
 					}
-					if envValue(p.cmd.Env, k) != "" {
+					if envValue(nowOf(p).Cmd.Env, k) != "" {
 						t.Fatalf("Persona put %s into the start's environment", k)
 					}
 				}
-				if p.compactIdleAt != tt.idle {
-					t.Fatalf("idle %d, want %d", p.compactIdleAt, tt.idle)
+				if nowOf(p).CompactIdleAt != tt.idle {
+					t.Fatalf("idle %d, want %d", nowOf(p).CompactIdleAt, tt.idle)
 				}
 				var seen []byte
 				waitFor(t, "claude to write its environment", func() bool {
@@ -223,9 +224,8 @@ func TestAssistantLauncherTemporarySettings(t *testing.T) {
 	fakeClaudeHome(t, "printf '%s\\n' \"$@\" > \"$HOME/claude-args.part\"\nmv \"$HOME/claude-args.part\" \"$HOME/claude-args\"\nread line\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	home := os.Getenv("HOME")
 	rc := `function testtemp { local f; f=$(mktemp "$HOME/launcher-XXXXXX"); printf '%s' '{"env":{"LAUNCHER":"yes"}}' > "$f"; ( trap 'rm -f -- "$f"' EXIT; command claude "$@" --settings "$f" ) }`
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(rc+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, ".zshrc"), rc+"\n")
+	settleFile(t, filepath.Join(home, ".zshrc"))
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
 	withFakeHub(t, n)
@@ -233,7 +233,7 @@ func TestAssistantLauncherTemporarySettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a launcher whose --settings is a temporary file stopped the start: %v", err)
 	}
-	defer n.stopAssistant(p.id)
+	defer n.stopAssistant(p.ID())
 	var seen []byte
 	waitFor(t, "claude to write its arguments", func() bool {
 		seen, _ = os.ReadFile(filepath.Join(home, "claude-args"))
@@ -276,9 +276,8 @@ func TestAssistantUndeclaredPolicy(t *testing.T) {
 	home := os.Getenv("HOME")
 	rc := "function testproxy { command claude --model opus \"$@\"; }\nfunction testcodex { command codex \"$@\"; }\n" +
 		"function testcodexown { command codex -c model_auto_compact_token_limit=123456 \"$@\"; }\n"
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(rc), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, ".zshrc"), rc)
+	settleFile(t, filepath.Join(home, ".zshrc"))
 	n := codexTestNode(t)
 	n.dir = t.TempDir()
 	n.setManaged([]proto.ManagedLauncher{
@@ -340,12 +339,10 @@ func TestAssistantIdleCompactFromWindow(t *testing.T) {
 			n := assistantNode(t)
 			const id = "11111111-2222-3333-4444-555555555555"
 			c := assistantCompaction{window: tt.declared}
-			p := &assistantProc{id: id, agent: "claude", stdin: &stdinBuf{}, compactIdleAt: c.idle(), declaredWindow: c.declared()}
+			p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: &stdinBuf{}, CompactIdleAt: c.idle(), DeclaredWindow: c.declared()})
 			n.processes.Register(id, "", p)
 			n.readAssistant(p, strings.NewReader(strings.Join(tt.lines, "\n")+"\n"))
-			p.mu.Lock()
-			got := p.compactIdleAt
-			p.mu.Unlock()
+			got := nowOf(p).CompactIdleAt
 			if got != tt.want {
 				t.Fatalf("idle threshold %d, want %d", got, tt.want)
 			}
@@ -361,12 +358,12 @@ func TestAssistantCompactionStartOnAManagedLauncher(t *testing.T) {
 	f.n.setManaged([]proto.ManagedLauncher{{Name: "gw", Model: "big", CompactWindow: 200000, Models: []proto.ProviderModel{{ID: "big", ContextWindow: 1000000}}}})
 	execution := cliExec()
 	execution.IsMain = true
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "gw", "hello", nil, "", "", execution)
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "gw", text: "hello"}, execution)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p := f.proc(id)
-	if envValue(p.cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") != "200000" || envValue(p.cmd.Env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") != "1000000" || p.compactIdleAt != 150000 {
-		t.Fatalf("start env %v, idle %d", p.cmd.Env, p.compactIdleAt)
+	if envValue(nowOf(p).Cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") != "200000" || envValue(nowOf(p).Cmd.Env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS") != "1000000" || nowOf(p).CompactIdleAt != 150000 {
+		t.Fatalf("start env %v, idle %d", nowOf(p).Cmd.Env, nowOf(p).CompactIdleAt)
 	}
 }

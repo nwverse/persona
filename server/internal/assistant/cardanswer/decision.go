@@ -22,7 +22,7 @@ func EndedBy(status string, r *proto.Resolution) string {
 			return r.AnsweredBy
 		case r.Remembered:
 			return db.EndedByRemembered
-		case r.Dismiss && (r.Reason == proto.DismissedCleared || r.Reason == "replaced"):
+		case r.Dismiss && (r.Reason == proto.DismissedCleared || r.Reason == proto.DismissedUnreadable || r.Reason == "replaced"):
 			return db.EndedByCleared
 		case r.Dismiss && r.Reason == proto.DismissedWithdrawn:
 			return db.EndedByWithdrawn
@@ -54,6 +54,33 @@ func EndStatus(r proto.Resolution) string {
 		return "dismissed"
 	}
 	return "resolved"
+}
+
+// Why an answer does not settle its card.
+var (
+	ErrNotPending         = errors.New("no longer pending")
+	ErrMissingField       = errors.New("a required interaction field is missing")
+	ErrHandedToOwner      = errors.New("this interaction was handed to the user")
+	ErrHandedOn           = errors.New("this interaction is no longer with you: it was handed on before your answer came in")
+	ErrInvalidElicitation = errors.New("elicitation requires action accept, decline or cancel")
+)
+
+// DeclaredValues are the values of the fields ix declares; any other key is dropped as the answer comes in: nothing
+// reads one, and the history and everyone told of the answer would get it as typed.
+func DeclaredValues(ix proto.Interaction, values map[string]string) map[string]string {
+	if len(values) == 0 {
+		return values
+	}
+	var out map[string]string
+	for _, f := range ix.Fields {
+		if v, ok := values[f.Key]; ok {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[f.Key] = v
+		}
+	}
+	return out
 }
 
 var ErrMissingAllow = errors.New("permission resolution requires allow")

@@ -14,6 +14,13 @@ ROOT = ratchet_base.source_root()
 SETTINGS = "web/src/views/settings-v2/registry.ts"
 COMPAT = "web/src/lib/settings/compat-routes.ts"
 PROJECTIONS = parity.CATALOG + "testdata/public_projections.golden"
+NEW_PROJECTIONS = parity.CATALOG_NEW_DIR + "testdata/public_projections.golden"
+
+
+def projections_path(files):
+    if NEW_PROJECTIONS in files:
+        return NEW_PROJECTIONS
+    return PROJECTIONS
 
 
 def same(label, actual, expected):
@@ -22,11 +29,14 @@ def same(label, actual, expected):
 
 
 def placements(files):
-    """Use the public Go builder for membership and its tested projections for effective defaults."""
-    sources = {path: source_without_comments(text) for path, text in files.items() if parity.catalog_source(path)}
-    pairs = {(region, entry) for _, region, entries in parity.public_catalog(sources) for entry, *_ in entries}
+    """Use the public Go builder or generated catalog for membership and its tested projections for effective defaults."""
+    if parity.has_generated_catalog(files):
+        sources = {parity.CATALOG_GEN: files[parity.CATALOG_GEN]}
+    else:
+        sources = {path: source_without_comments(text) for path, text in files.items() if parity.catalog_source(path)}
+    pairs = parity.catalog_pairs(sources)
     policies = defaultdict(dict)
-    for line in files[PROJECTIONS].splitlines():
+    for line in files[projections_path(files)].splitlines():
         scope, region, *entries = line.split()
         for item in entries:
             entry, visibility = item.split("=")
@@ -82,10 +92,16 @@ def check_web(root):
 
 
 def check(root=ROOT):
-    sources = {str(file.relative_to(root)): file.read_text(encoding="utf-8")
-               for file in (root / parity.CATALOG).glob("recommendation*.go")
-               if parity.catalog_source(str(file.relative_to(root)))}
-    for path in (SETTINGS, COMPAT, PROJECTIONS, parity.WEB):
+    sources = {}
+    if (root / parity.CATALOG_GEN).is_file():
+        sources[parity.CATALOG_GEN] = (root / parity.CATALOG_GEN).read_text(encoding="utf-8")
+    if (root / parity.CATALOG).is_dir():
+        for file in (root / parity.CATALOG).glob("recommendation*.go"):
+            rel = str(file.relative_to(root))
+            if parity.catalog_source(rel):
+                sources[rel] = file.read_text(encoding="utf-8")
+    proj = NEW_PROJECTIONS if (root / NEW_PROJECTIONS).is_file() else PROJECTIONS
+    for path in (SETTINGS, COMPAT, proj, parity.WEB):
         sources[path] = (root / path).read_text(encoding="utf-8")
     placements(sources)
     categories({path: source_without_comments(sources[path]) for path in (SETTINGS, COMPAT)})

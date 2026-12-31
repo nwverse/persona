@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { isHubAdmin } from "../src/hub-links.js";
 import { externalBrowserURL, allowHubPermission, hubRoute, inHub, LINK_TEXT_CARRY_MAX, parseDeepLink, parseHubAddress, TEMPLATE_CARRY_MAX } from "../src/urls.js";
+import { seeded } from "./seeded.js";
 
 test("hub session permissions scope media, local fonts and clipboard writes to the configured hub main document", () => {
   const rootHub = parseHubAddress("https://hub.example/");
@@ -180,3 +182,283 @@ test("parseHubAddress supports schemeless host:port, inHub matches slashless sub
   }
 });
 
+test("parseHubAddress and externalBrowserURL reject port 0, bare fragments, and empty userinfo authority", () => {
+  for (const bad of [
+    "https://hub.example:0/",
+    "hub.example:0",
+    "https://hub.example/#",
+    "https://hub.example/persona#",
+    "https://@hub.example/",
+    "@hub.example",
+  ]) {
+    assert.throws(() => parseHubAddress(bad), bad);
+  }
+  assert.equal(externalBrowserURL("https://@example.com/a"), undefined);
+  assert.equal(externalBrowserURL("https://example.com:0/a"), undefined);
+});
+
+test("parseDeepLink accepts mixed-case non-special hosts and rejects bare fragments and empty authority markers", () => {
+  assert.deepEqual(parseDeepLink("persona://OPEN/inbox/i-1?manager=m2"), {
+    kind: "open",
+    url: "persona://OPEN/inbox/i-1?manager=m2",
+    route: "/inbox/i-1?manager=m2",
+  });
+  assert.equal(parseDeepLink("PERSONA://PAIR?token=temporary")?.kind, "pair-app");
+  assert.equal(parseDeepLink("JARVIS://LINK?url=https%3A%2F%2Fhub.example")?.kind, "pair-link");
+  assert.deepEqual(parseDeepLink("persona://TEMPLATE?template=default"), {
+    kind: "open",
+    url: "persona://TEMPLATE?template=default",
+    route: "/settings?tab=general&template=default",
+  });
+
+  for (const bad of [
+    "persona://open/inbox#",
+    "persona://pair?token=abc#",
+    "persona://link?url=https%3A%2F%2Fhub.example#",
+    "persona://@open/inbox",
+    "persona://open:/inbox",
+  ]) {
+    assert.equal(parseDeepLink(bad), undefined, bad);
+  }
+});
+
+test("inHub blocks percent-encoded traversal, backslash escapes, NUL bytes, and malformed encodings behind a subpath prefix", () => {
+  const subpathHub = parseHubAddress("https://corp.example/persona/");
+  const nestedHub = parseHubAddress("https://corp.example/org/persona/");
+  const encodedPrefixHub = parseHubAddress("https://corp.example/my%20persona/");
+
+  for (const escape of [
+    "https://corp.example/persona/%2e%2e/other-app/",
+    "https://corp.example/persona/%2E%2E/other-app/",
+    "https://corp.example/persona/%2e%2e%2fother-app/",
+    "https://corp.example/persona/%2E%2E%2Fother-app/",
+    "https://corp.example/persona/.%2e%2fother-app/",
+    "https://corp.example/persona/%2e.%2fother-app/",
+    "https://corp.example/persona/%2e%2e",
+    "https://corp.example/persona/%2e%2e/",
+    "https://corp.example/persona/%2e%2e%2fpersona2",
+    "https://corp.example/persona/%2e%2e%2fpersona2/",
+    "https://corp.example/persona/foo/%2e%2e%2f..%2fother-app",
+    "https://corp.example/persona/..%2fother-app",
+    "https://corp.example/persona/..%2Fpersona2/settings",
+    "https://corp.example/persona/%252e%252e/other-app/",
+    "https://corp.example/persona/%252E%252E/other-app/",
+    "https://corp.example/persona/%25252e%25252e/other-app/",
+    "https://corp.example/persona/%25%32%65%25%32%65/other-app/",
+    "https://corp.example/persona/..%252fother-app",
+    "https://corp.example/persona/foo/%252e%252e/..%2fother-app",
+    "https://corp.example/persona/100%25-done/%252e%252e/%252e%252e/other-app",
+    "https://corp.example/persona/%5c..%5cother-app",
+    "https://corp.example/persona/..%5cother-app",
+    "https://corp.example/persona/..%5C..%5Cother-app",
+    "https://corp.example/persona/%255c..%255cother-app",
+    "https://corp.example/persona/foo%5c..%5c..%5cother-app",
+    "https://corp.example/persona/%2525252525252525252e%2525252525252525252e/other-app",
+    "https://corp.example/persona/%ZZ",
+    "https://corp.example/persona/%2",
+    "https://corp.example/persona/%c0%af..%c0%afother-app",
+    "https://corp.example/persona/%25c0%25af..%25c0%25afother-app",
+    "https://corp.example/persona/settings%00",
+    "https://corp.example/persona/settings%2500",
+    "https://corp.example//persona/settings",
+    "https://corp.example/persona%2fsettings",
+    "https://corp.example/persona2",
+    "https://corp.example/persona2/settings",
+  ]) {
+    assert.equal(inHub(subpathHub, escape), false, escape);
+    assert.equal(allowHubPermission(subpathHub, "media", true, escape), false, escape);
+  }
+
+  // Deep nested prefix boundaries must also hold.
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/%2e%2e%2fother"), false);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/%2e%2e%2fpersona2"), false);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/%252e%252e/%252e%252e/other"), false);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/foo/%2e%2e/admin"), true);
+  assert.equal(inHub(nestedHub, "https://corp.example/org/persona/foo%2f%2e%2e%2fadmin"), true);
+
+  // Encoded characters inside the configured prefix remain supported without allowing traversal out of it.
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona/settings"), true);
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona"), true);
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona/%2e%2e%2fother"), false);
+  assert.equal(inHub(encodedPrefixHub, "https://corp.example/my%20persona/%252e%252e/other"), false);
+
+  // Valid in-prefix URLs and in-prefix normalizations continue to match.
+  for (const valid of [
+    "https://corp.example/persona",
+    "https://corp.example/persona/",
+    "https://corp.example/persona/settings?tab=general",
+    "https://corp.example/persona/foo/%2e%2e/admin",
+    "https://corp.example/persona/foo%2f%2e%2e%2fadmin",
+    "https://corp.example/persona/foo/%2e%2e",
+    "https://corp.example/persona/foo/%2e%2e/",
+    "https://corp.example/persona/%2e",
+    "https://corp.example/persona/foo/%252e%252e/settings",
+    "https://corp.example/persona/files/50%25%20off",
+    "https://corp.example/persona/s/mac-1/0b5c7e2a?at=msg-1",
+  ]) {
+    assert.equal(inHub(subpathHub, valid), true, valid);
+  }
+
+  // Sibling /admin traversal must never be classified as Hub Admin.
+  for (const adminEscape of [
+    "https://corp.example/persona/%2e%2e/admin",
+    "https://corp.example/persona/%2e%2e%2fadmin",
+    "https://corp.example/persona/%2e%2e%2fadmin/machines",
+    "https://corp.example/persona/%252e%252e/admin",
+    "https://corp.example/persona/..%2fadmin",
+    "https://corp.example/persona/%5c..%5cadmin",
+    "https://corp.example/persona/admin%00",
+    "https://corp.example/persona/%ZZ/admin",
+  ]) {
+    assert.equal(isHubAdmin(subpathHub, adminEscape), false, adminEscape);
+  }
+  assert.equal(isHubAdmin(subpathHub, "https://corp.example/persona/foo/%2e%2e/admin"), true);
+  assert.equal(isHubAdmin(subpathHub, "https://corp.example/persona/foo%2f%2e%2e%2fadmin"), true);
+  assert.equal(isHubAdmin(subpathHub, "https://corp.example/persona/admin/machines"), true);
+});
+
+test("hubRoute and parseDeepLink block subpath traversal, encoded escapes, NUL bytes, and malformed encodings", () => {
+  const subpathHub = parseHubAddress("https://corp.example/persona/");
+  const rootHub = parseHubAddress("https://corp.example/");
+
+  for (const unsafeRoute of [
+    "/%2e%2e/other-app",
+    "/%2E%2E/other-app",
+    "/%252e%252e/other-app",
+    "/..%2fother-app",
+    "/%5c..%5cother-app",
+    "/foo/../../other-app",
+    "/foo/%2e%2e/..",
+    "/foo/%252e%252e/..",
+    "/foo/%2e%2e/%2e%2e/other-app",
+    "/settings%00",
+    "/settings%2500",
+    "/%ZZ",
+    "/%2",
+    "/%c0%af..%c0%afother-app",
+  ]) {
+    assert.throws(() => hubRoute(subpathHub, unsafeRoute), `subpath hubRoute accepted ${unsafeRoute}`);
+    assert.throws(() => hubRoute(rootHub, unsafeRoute), `root hubRoute accepted ${unsafeRoute}`);
+    assert.equal(parseDeepLink(`persona://open${unsafeRoute}`), undefined, `direct deep link accepted ${unsafeRoute}`);
+    assert.equal(
+      parseDeepLink(`persona://open?route=${encodeURIComponent(unsafeRoute)}`),
+      undefined,
+      `route= deep link accepted ${unsafeRoute}`,
+    );
+  }
+
+  // Valid in-segment escaped slashes remain allowed and stay inside subpath hubs.
+  const escapedSession = parseDeepLink("persona://open/s/m/%2F%2Fevil");
+  assert.equal(escapedSession?.route, "/s/m/%2F%2Fevil");
+  const resolved = hubRoute(subpathHub, escapedSession!.route!);
+  assert.equal(inHub(subpathHub, resolved), true);
+});
+
+test("parseDeepLink drops prefilled text on dot-segments, encoded dot-segments, encoded slashes, and blank segments under /persona/", () => {
+  for (const raw of [
+    "persona://open/persona/..?text=phish",
+    "persona://open/persona/.?text=phish",
+    "persona://open/persona/%2e%2e?text=phish",
+    "persona://open/persona/%252e%252e?text=phish",
+    "persona://open/persona/%2e?text=phish",
+    "persona://open/persona/c-1%2fextra?text=phish",
+    "persona://open/persona/c-1%252fextra?text=phish",
+    "persona://open/persona/c-1%5cextra?text=phish",
+    "persona://open/persona/%20%20?text=phish",
+    `persona://open?route=${encodeURIComponent("/persona/%2e%2e?text=phish")}`,
+    `persona://open?route=${encodeURIComponent("/persona/c-1%2fextra?text=phish")}`,
+  ]) {
+    const parsed = parseDeepLink(raw);
+    if (parsed?.route) {
+      assert.ok(!parsed.route.includes("text="), `${raw} leaked text= into ${parsed.route}`);
+    }
+  }
+  // Legitimate percent-encoded conversation IDs still keep prefilled text.
+  assert.equal(
+    parseDeepLink("persona://open/persona/my%20chat?text=hello")?.route,
+    "/persona/my%20chat?text=hello",
+  );
+});
+
+test("parseHubAddress and externalBrowserURL reject backslash authority obfuscation, control chars, and invalid subpath prefixes", () => {
+  for (const badHub of [
+    "https:\\\\@hub.example/",
+    "https:/\\@hub.example/",
+    "https:\\/@hub.example/",
+    "https://hub.example\\sub",
+    "https://corp.example/persona/%ZZ",
+    "https://corp.example/persona%00/",
+    "https://corp.example/persona/%2e%2e/other",
+    "https://corp.example/persona/%252e%252e/other",
+    "https://corp.example/persona/%5cfoo",
+  ]) {
+    assert.throws(() => parseHubAddress(badHub), `parseHubAddress accepted ${badHub}`);
+  }
+
+  for (const badExternal of [
+    "https:\\\\@example.com/a",
+    "https:/\\@example.com/a",
+    "https:\\/@example.com/a",
+    "https://example.com/a\nb",
+    "https://example.com/a\rb",
+    "https://example.com/a\tb",
+    "https://example.com/a\u0000b",
+    "https://example.com/a\u001bb",
+  ]) {
+    assert.equal(externalBrowserURL(badExternal), undefined, `externalBrowserURL accepted ${badExternal}`);
+  }
+
+  // Valid encoded prefix remains self-consistent with inHub.
+  const encodedHub = parseHubAddress("https://corp.example/my%20persona/");
+  assert.equal(inHub(encodedHub, encodedHub.url), true);
+});
+
+test("seeded URL invariants: parseHubAddress self-consistency and hubRoute/parseDeepLink subpath containment", () => {
+  const hubs = [
+    parseHubAddress("https://corp.example/"),
+    parseHubAddress("https://corp.example/persona/"),
+    parseHubAddress("https://corp.example/org/my%20persona/"),
+  ];
+  for (const h of hubs) {
+    assert.equal(inHub(h, h.url), true);
+  }
+  const segs = ["persona", "settings", "s", "c-1", "my%20id", "..", ".", "%2e%2e", "%252e%252e", "%5c", "%00", "%ZZ", "a%2Fb"];
+  const queries = ["", "?at=msg-1", "?tab=models&text=hi", "?text=hello&token=secret", "?template=default"];
+  let acceptedRoutes = 0;
+  let rejectedRoutes = 0;
+  let hubRouteAccepted = 0;
+  let hubRouteRejected = 0;
+
+  for (let seed = 1; seed <= 80; seed++) {
+    const next = seeded(seed);
+    const depth = 1 + next(4);
+    const parts: string[] = [];
+    for (let i = 0; i < depth; i++) parts.push(segs[next(segs.length)]!);
+    const rawRoute = "/" + parts.join("/") + queries[next(queries.length)]!;
+
+    const dl = parseDeepLink(`persona://open${rawRoute}`);
+    if (dl?.route) {
+      acceptedRoutes++;
+      for (const h of hubs) {
+        const built = hubRoute(h, dl.route);
+        assert.equal(inHub(h, built), true, `seed=${seed} deep link escaped hub: ${built}`);
+      }
+    } else {
+      rejectedRoutes++;
+    }
+
+    for (const h of hubs) {
+      let built: string;
+      try {
+        built = hubRoute(h, rawRoute);
+      } catch {
+        hubRouteRejected++;
+        continue;
+      }
+      hubRouteAccepted++;
+      assert.equal(inHub(h, built), true, `seed=${seed} hubRoute escaped hub: ${built}`);
+    }
+  }
+  assert.ok(acceptedRoutes > 0 && rejectedRoutes > 0, `anti-vacuity: accepted=${acceptedRoutes} rejected=${rejectedRoutes}`);
+  assert.ok(hubRouteAccepted > 0 && hubRouteRejected > 0, `anti-vacuity: hubRouteAccepted=${hubRouteAccepted} hubRouteRejected=${hubRouteRejected}`);
+});

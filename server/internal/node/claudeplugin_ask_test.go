@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"fmt"
 	"path/filepath"
@@ -76,8 +78,7 @@ func askNode(t *testing.T) (*Node, *fakeHC, *fakeAskKeeper, string) {
 	t.Helper()
 	n, hc := hcSession(t)
 	profile := filepath.Join(n.home, "profiles", "work")
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{4242: {Cmd: true}} }
+	testSetScan(n, func() map[int]claude.ProcEnv { return map[int]claude.ProcEnv{4242: {Cmd: true}} })
 	k := &fakeAskKeeper{id: askPlugin, owned: map[string]bool{profile: true}}
 	n.pluginAsks.keeper = k
 	n.pluginAsks.configDir = func(pid int) (string, bool) { return profile, pid == 4242 }
@@ -130,9 +131,7 @@ func TestNodeLeavesPluginAskWhenUnsure(t *testing.T) {
 			return "0d000000-0000-4000-8000-0000000000ff", theAsk()
 		},
 		"on Claude's agents list": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
-			n.mu.Lock()
-			n.onAgentsList = map[string]bool{sidA: true}
-			n.mu.Unlock()
+			setAgentsListMarker(n, sidA, true)
 			return sidA, theAsk()
 		},
 		"only Persona-started sessions shown": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
@@ -140,7 +139,7 @@ func TestNodeLeavesPluginAskWhenUnsure(t *testing.T) {
 			return sidA, theAsk()
 		},
 		"no live claude runs it": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
-			n.cdirs.scan = func() map[int]procEnv { return nil }
+			testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 			return sidA, theAsk()
 		},
 		"its config directory unknown": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
@@ -152,11 +151,9 @@ func TestNodeLeavesPluginAskWhenUnsure(t *testing.T) {
 			return sidA, theAsk()
 		},
 		"a terminal the node does not read": func(_ *testing.T, n *Node, _ *fakeHC, _ *fakeAskKeeper, _ string) (string, string) {
-			n.mu.Lock()
-			a := n.agents[sidA]
+			a := n.panes.View().Agent(sidA)
 			a.PaneID = "tmux:%3"
-			n.agents[sidA] = a
-			n.mu.Unlock()
+			seedLiveAgent(n, sidA, a)
 			return sidA, theAsk()
 		},
 	}
@@ -222,9 +219,7 @@ func TestAnswersPluginAskFor(t *testing.T) {
 	if !answersPluginAsk(4242) {
 		t.Fatal("the serving node's session")
 	}
-	n.mu.Lock()
-	n.onAgentsList = map[string]bool{sidA: true}
-	n.mu.Unlock()
+	setAgentsListMarker(n, sidA, true)
 	if answersPluginAsk(4242) {
 		t.Fatal("a session on Claude's agents list, which the node does not answer in")
 	}

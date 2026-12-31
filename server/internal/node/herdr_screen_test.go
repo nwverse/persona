@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -30,8 +32,8 @@ func TestHerdrTUISetModePressesShiftTabUntilTheFooterShowsIt(t *testing.T) {
 	}
 	assertTrace(t, f.trace(), []string{
 		readVisible("w1:p1"), // check for an approval before entering the mode cycle
-		readVisible("w1:p1"), sendKeys("w1:p1", "shift+tab"),
-		readVisible("w1:p1"), sendKeys("w1:p1", "shift+tab"),
+		readVisible("w1:p1"), shiftTab("w1:p1"),
+		readVisible("w1:p1"), shiftTab("w1:p1"),
 		readVisible("w1:p1"),
 	})
 
@@ -63,8 +65,9 @@ func TestHerdrTUISetModeGivesUpOnBypass(t *testing.T) {
 	}
 	want := []string{readVisible("w1:p1")}
 	for range 6 { // a full TUI mode cycle plus one extra shift+tab
-		want = append(want, readVisible("w1:p1"), sendKeys("w1:p1", "shift+tab"))
+		want = append(want, readVisible("w1:p1"), shiftTab("w1:p1"))
 	}
+	want = append(want, readVisible("w1:p1")) // what the last key did: the list shows the mode the terminal is left in
 	assertTrace(t, f.trace(), want)
 }
 
@@ -479,7 +482,7 @@ func TestTerminalEffortRechecksCLICatalogBeforeTyping(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.setStatus(proto.StatusIdle)
-	if err := n.applyQueuedModelLocked(t.Context(), sidA); rpcCode(err) != "bad_request" || len(f.typed()) != 0 {
+	if err := n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA); rpcCode(err) != "bad_request" || len(f.typed()) != 0 {
 		t.Fatalf("unexpected application: %v, typed=%v", err, f.typed())
 	}
 	if q := n.queuedModelOf(sidA); q == nil || q.Error == "" {
@@ -572,6 +575,17 @@ func TestTerminalPermissionFailureIsNotAGrant(t *testing.T) {
 	}
 }
 
+func TestTerminalModeSwitchWaitsOutAHistoryRead(t *testing.T) {
+	testkit.CheckTerminalModeSwitchWaitsOutAHistoryRead(t, claudeQueue)
+}
+
+func TestTerminalModeSwitchUnseenIsUnknown(t *testing.T) {
+	old := paneDialogEvery
+	paneDialogEvery = 0
+	t.Cleanup(func() { paneDialogEvery = old })
+	testkit.CheckTerminalModeSwitchUnseenIsUnknown(t, claudeQueue)
+}
+
 func TestTerminalPermissionFailureReadsBackIntermediateMode(t *testing.T) {
 	testkit.CheckTerminalPermissionFailureReadsBackIntermediateMode(t, claudeQueue)
 }
@@ -591,7 +605,7 @@ func TestTerminalRestartNeverQuitsOverDraftOrApproval(t *testing.T) {
 			knownProcess(t, n, 4101)
 			plain := screenFixture(t, fixture+".txt")
 			f.setScreens("w1:p1", plain, plain)
-			n.switches().setRestart(sidA, proto.ModeBypass, time.Now(), 4101, "linux:4101")
+			n.switches().setRestart(sidA, proto.ModeBypass, time.Now(), claude.NewLiveProc(4101, "linux:4101", "", 0, nil))
 			n.tryModeRestart(sidA)
 			if n.switches().restartMode(sidA) != proto.ModeBypass || len(drove(f)) != 0 {
 				t.Fatalf("did not wait: pending=%q keys=%v", n.switches().restartMode(sidA), drove(f))
@@ -641,11 +655,7 @@ func TestTerminalRestartResumesWithMergedPicks(t *testing.T) {
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
 	sh := n.switches()
 	waitFor(t, "restart with merged picks", func() bool {
-		sh.mu.Lock()
-		if r := sh.restarts[sidA]; r != nil {
-			r.retryAt = time.Time{}
-		}
-		sh.mu.Unlock()
+		repick(sh, sidA, time.Now())
 		n.tryModeRestart(sidA)
 		return sh.restartMode(sidA) == ""
 	})
@@ -655,7 +665,7 @@ func TestTerminalRestartResumesWithMergedPicks(t *testing.T) {
 			t.Fatalf("missing %q in %q, events=%+v trace=%v", want, typed, events(), drove(f))
 		}
 	}
-	st, _ := n.state.get(sidA)
+	st, _ := recordtest.Get(n.state, sidA)
 	if st.PendingModel != nil || st.Model != "opus" || st.ModelEffort != "high" {
 		t.Fatalf("resume state = %q %q pending=%+v", st.Model, st.ModelEffort, st.PendingModel)
 	}
@@ -669,7 +679,7 @@ func TestTerminalEffortEnvironmentWins(t *testing.T) {
 func TestTerminalEffortValidatesThePendingModel(t *testing.T) {
 	n, _, _ := modelQueueFixture(t, proto.StatusWorking, true)
 	n.setManaged([]proto.ManagedLauncher{{Name: "work", Model: "small", Models: []proto.ProviderModel{{ID: "small", NoEffort: true}, {ID: "large", Efforts: []string{"low", "high"}}}}})
-	n.state.update(sidA, func(s *sessionState) bool { s.Launcher = "work"; s.Model = "small"; return true })
+	recordtest.Edit(n.state, sidA, func(s *recordtest.Row) bool { s.Launcher = "work"; s.Model = "small"; return true })
 	queueTestModel(t, n, "large", "high")
 	if err := setModes(t, n, sidA, "", "xhigh"); err == nil {
 		t.Fatal("accepted a missing level")

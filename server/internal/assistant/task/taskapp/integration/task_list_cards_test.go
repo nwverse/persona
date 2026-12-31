@@ -54,6 +54,18 @@ func asRole(svc http.Handler) func(method, target, body, role string) *httptest.
 	}
 }
 
+// asMarkedRole is asRole with the test's request marker on the context.
+func asMarkedRole(svc http.Handler) func(method, target, body, role string) *httptest.ResponseRecorder {
+	return func(method, target, body, role string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), listRequestMark{}, true))
+		req.Header.Set(w.RoleHeader, role)
+		res := httptest.NewRecorder()
+		svc.ServeHTTP(res, req)
+		return res
+	}
+}
+
 func cardsManagerOn(t testing.TB, waiting, working int, hub assistant.Hub, on func(*repositorystore.Store) assistant.Store) *assistant.Service {
 	t.Helper()
 	dsn := os.Getenv(dbtest.Env)
@@ -149,7 +161,7 @@ func TestTaskListCardsAreForWaitingTasksAlone(t *testing.T) {
 	}
 	var row struct {
 		w.TaskSummary
-		Origin       string
+		Origin       string `json:"origin"` // TaskSummary has its own origin since #41489; this one is the card's
 		Notes        *string
 		NotesPreview string `json:"notes_preview"`
 		Supervision  struct {

@@ -54,12 +54,17 @@ struct SPKIPinTests {
     ) -> URLAuthenticationChallenge {
         final class FakeProtectionSpace: URLProtectionSpace, @unchecked Sendable {
             private let _trust: SecTrust?
+            private let _proto: String?
             init(host: String, port: Int, proto: String?, method: String, trust: SecTrust?) {
                 self._trust = trust
+                self._proto = proto
                 super.init(host: host, port: port, protocol: proto, realm: nil, authenticationMethod: method)
             }
             required init?(coder: NSCoder) { fatalError("unused") }
             override var serverTrust: SecTrust? { _trust }
+            // Foundation answers "http" for a space made with no protocol. A real TLS handshake never says that: it says
+            // "https", an IPv6 literal's too.
+            override var `protocol`: String? { _proto }
         }
         final class DummySender: NSObject, URLAuthenticationChallengeSender {
             func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}

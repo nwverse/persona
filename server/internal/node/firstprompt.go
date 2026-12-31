@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/echomatch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -46,7 +47,7 @@ func (n *Node) firstPrompt(ctx context.Context, pane, id, prompt string, a *host
 	}
 	watch := n.watchPrompt(id, prompt)
 	if watch == nil {
-		watch = &promptWatch{want: echoWords(prompt)} // a new transcript can appear only after the first prompt
+		watch = &promptWatch{want: echomatch.Words(prompt)} // a new transcript can appear only after the first prompt
 	}
 	watch.after = since
 	draft := n.firstDraftFor(id, prompt)
@@ -179,7 +180,7 @@ func (n *Node) typeFirstAfterDialog(pane, id, prompt string) string {
 	typedAt := time.Now()
 	watch := n.watchPrompt(id, prompt) // as firstPrompt: the transcript may only appear with this message
 	if watch == nil {
-		watch = &promptWatch{want: echoWords(prompt)}
+		watch = &promptWatch{want: echomatch.Words(prompt)}
 	}
 	watch.after = typedAt
 	draft := n.firstDraftFor(id, prompt)
@@ -199,7 +200,7 @@ func (n *Node) typeFirstAfterDialog(pane, id, prompt string) string {
 func (n *Node) boxFreeAfterDialog(ctx context.Context, pane string) (ready, gone bool) {
 	a, err := n.paneAgent(ctx, pane)
 	if errors.Is(err, host.ErrNoAgent) || err == nil && a.Agent != "" && a.Agent != "claude" {
-		return false, n.shellInFront(ctx, pane)
+		return false, claude.ReadyShellInFront(ctx, pane, readyPort{n})
 	}
 	if err != nil || a.AgentStatus == proto.StatusBlocked || a.AgentStatus == proto.StatusWorking {
 		return false, false
@@ -287,13 +288,13 @@ const (
 )
 
 // firstPromptTaken waits for the transcript to show a message from since on, for firstPromptWait after it was typed.
-// While the owned draft remains (including image/long-paste placeholders), retry only Enter, with submitGrace
+// While the owned draft remains (including image/long-paste placeholders), retry only Enter, with claudeTiming.Grace
 // between attempts: image decoding can swallow an early Enter. Never press keys on a dialog or another draft.
 // entered records any attempted Enter, even a failed RPC: its delivery is ambiguous, so the caller must not re-paste.
 // At the deadline, working also counts as taken: typing it again would run it twice.
 func (n *Node) firstPromptTaken(ctx context.Context, pane, id, prompt string, typedAt time.Time, watch *promptWatch, draft *firstDraft) (taken, entered bool) {
 	deadline := typedAt.Add(firstPromptWait)
-	nextEnter := typedAt.Add(submitGrace)
+	nextEnter := typedAt.Add(n.claudeTiming.Grace)
 	for {
 		select {
 		case <-ctx.Done():
@@ -315,7 +316,7 @@ func (n *Node) firstPromptTaken(ctx context.Context, pane, id, prompt string, ty
 				entered = true
 				n.logf("start %s: first prompt still in the input box, pressing enter", id)
 				_ = n.sendKeys(ctx, pane, "enter")
-				nextEnter = time.Now().Add(submitGrace)
+				nextEnter = time.Now().Add(n.claudeTiming.Grace)
 			}
 		}
 	}
@@ -352,7 +353,7 @@ func (n *Node) firstDraftFor(id, prompt string) *firstDraft {
 }
 
 func (d *firstDraft) matches(box, prompt string) bool {
-	if !pendingPrompt(box, prompt) {
+	if !claude.PendingPrompt(box, prompt) {
 		return false
 	}
 	if pastePlaceholder.MatchString(box) {
@@ -463,7 +464,7 @@ func (n *Node) lostFirstPrompt(id, status string) string {
 	}
 	if status == proto.StatusWorking || n.promptedSince(id, p.at) {
 		n.lostFirst.clear(id)
-		n.dropHandoff(id, nil) // a switch's handoff waiting for this message (engine_switch.go) missed it
+		n.state.ConsumeHandoff(id, nil) // a switch's handoff waiting for this message (engine_switch.go) missed it
 		return ""
 	}
 	return p.why

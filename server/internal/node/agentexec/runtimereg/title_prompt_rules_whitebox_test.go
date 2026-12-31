@@ -1,10 +1,10 @@
-package runtimereg_test
+package runtimereg
 
 import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // TestPaseoPromptTitle is the moved pure table from the node root package
@@ -30,8 +30,57 @@ func TestPaseoPromptTitle(t *testing.T) {
 		{"   ", ""},
 		{"", ""},
 	} {
-		if got := runtimereg.PaseoPromptTitle(c.prompt); got != c.want {
+		if got := paseoPromptTitle(c.prompt); got != c.want {
 			t.Errorf("%q: %q, want %q", c.prompt, got, c.want)
 		}
+	}
+}
+
+func TestTitleSourceDemotesNonPromptTitles(t *testing.T) {
+	cases := []struct {
+		name  string
+		s     proto.Session
+		first string
+		want  proto.TitleSource
+	}{
+		{
+			name:  "prompt derived stays prompt",
+			s:     proto.Session{Title: "fix the login page", Cwd: "/w/app", TitleSource: proto.TitleSourcePrompt},
+			first: "  fix  the\tlogin page\nand its tests",
+			want:  proto.TitleSourcePrompt,
+		},
+		{
+			name:  "folder fallback stays prompt",
+			s:     proto.Session{Title: "app", Cwd: "/w/app", TitleSource: proto.TitleSourcePrompt},
+			first: "fix the login page",
+			want:  proto.TitleSourcePrompt,
+		},
+		{
+			name:  "custom given title demotes to unknown",
+			s:     proto.Session{Title: "Login page fix", Cwd: "/w/app", TitleSource: proto.TitleSourcePrompt},
+			first: "fix the login page",
+			want:  proto.TitleSourceUnknown,
+		},
+		{
+			name:  "empty title demotes to unknown",
+			s:     proto.Session{Title: "", Cwd: "/w/app", TitleSource: proto.TitleSourcePrompt},
+			first: "fix the login page",
+			want:  proto.TitleSourceUnknown,
+		},
+		{
+			name:  "already manual provenance untouched",
+			s:     proto.Session{Title: "Custom", Cwd: "/w/app", TitleSource: proto.TitleSourceManual},
+			first: "fix the login page",
+			want:  proto.TitleSourceManual,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := tc.s
+			TitleSource(&s, tc.first)
+			if s.TitleSource != tc.want {
+				t.Fatalf("TitleSource = %q, want %q", s.TitleSource, tc.want)
+			}
+		})
 	}
 }

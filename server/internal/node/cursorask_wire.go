@@ -23,19 +23,18 @@ func (n *Node) cursorApprovalOn(ctx context.Context, pane string) (*screen.Curso
 }
 
 func (n *Node) cursorApprovalCards(ctx context.Context) []proto.Interaction {
-	n.mu.Lock()
-	agents := make(map[string]host.Agent, len(n.agents))
-	for id, a := range n.agents {
+	v := n.panes.View()
+	agents := make(map[string]host.Agent, v.AgentCount())
+	for id, a := range v.Agents() {
 		if a.Agent == cursorAgent {
 			agents[id] = a
 		}
 	}
-	n.mu.Unlock()
 	now := time.Now()
 	open := map[string]bool{}
 	var out []proto.Interaction
 	for id, a := range agents {
-		if n.liveStatus(id, a, now) != proto.StatusBlocked {
+		if n.liveStatusIn(id, a, now, nil) != proto.StatusBlocked {
 			continue
 		}
 		d, err := n.cursorApprovalOn(ctx, a.PaneID)

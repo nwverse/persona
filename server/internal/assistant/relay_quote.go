@@ -1,18 +1,20 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
-	"errors"
-	"fmt"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"slices"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,51 +28,28 @@ import (
 // (prompts.RelayQuote); when it hands out work right after, briefOrigin takes the request from what the hub kept, by
 // the sender and the id in that block, never from the text a model wrote.
 const (
-	quoteLatest    = "latest" // quote: the one owner request in the current turn
-	quoteTurns     = 10       // turns of the sender's transcript read for it
+	quoteTurns     = 10 // turns of the sender's transcript read for it
 	relayQuotesKey = relayfold.RelayQuotesKey
-	quoteMemory    = relayfold.QuoteMemory
-	quotesKept     = relayfold.QuotesKept
 )
 
-// relayRequest carries the brief fields and the identifier the receiver can pass on. A part's reference
-// covers its complete source text, even when the quote kept or queued for delivery is clipped.
-type relayRequest struct {
-	BriefRequest
-	PartRef string `json:"part_ref,omitempty"`
-}
+// relayRequest carries the brief fields and the identifier the receiver can pass on.
+type relayRequest = quoteverify.Request
 
-func (q *relayRequest) reference() string {
-	if q.Part {
-		return q.PartRef
-	}
-	return q.MessageID
+func quoteReference(q *relayRequest) string {
+	return q.Reference()
 }
 
 // relayQuote is the persisted verified-quote record; its wire shape lives in relayfold.
-type relayQuote = relayfold.QuoteRecord[BriefRequest]
+type relayQuote = relayfold.QuoteRecord[briefs.BriefRequest]
 
 // quoteBook keeps the verified quotes by sender and id.
-type quoteBook = relayfold.QuoteBook[BriefRequest]
+type quoteBook = relayfold.QuoteBook[briefs.BriefRequest]
 
 func quoteRef(from, id string) string { return relayfold.QuoteRef(from, id) }
 
-// ownerRequest is the owner's message as a brief keeps it: the text verbatim, cut at briefRequestMax.
-func ownerRequest(text string, at time.Time, conversation, id string) *BriefRequest {
-	req := &BriefRequest{Text: text, At: at.UTC(), Conversation: conversation, MessageID: id}
-	req.limitText()
-	return req
-}
-
-func (req *BriefRequest) limitText() {
-	if utf8.RuneCountInString(req.Text) > briefRequestMax {
-		req.Text, req.Truncated = string([]rune(req.Text)[:briefRequestMax]), true
-	}
-}
-
 // verifiedQuote reads only what the manager kept for this sender and block reference.
 func (s *Service) verifiedQuote(ctx context.Context, from, id string) *relayRequest {
-	req, ok := s.quotes.Verified(ctx, from, id, func(q BriefRequest) BriefRequest {
+	req, ok := s.quotes.Verified(ctx, from, id, func(q briefs.BriefRequest) briefs.BriefRequest {
 		q.Via = slices.Clone(q.Via)
 		return q
 	})
@@ -86,7 +65,7 @@ func (s *Service) verifiedQuote(ctx context.Context, from, id string) *relayRequ
 
 // keepQuote saves a quote conversation from is sending, before it goes: a receiver that plans at once finds it.
 func (s *Service) keepQuote(ctx context.Context, from string, req relayRequest) {
-	s.quotes.Keep(ctx, from, req.reference(), req.BriefRequest)
+	s.quotes.Keep(ctx, from, quoteReference(&req), req.BriefRequest)
 }
 
 // supersedeQuotes marks cached quotes pointing at messages truncated by a rewind or in-place edit
@@ -108,7 +87,7 @@ func (s *Service) supersedeQuotes(ctx context.Context, conversation string, trun
 	if len(cut) == 0 {
 		return
 	}
-	s.quotes.Supersede(ctx, func(q BriefRequest) bool {
+	s.quotes.Supersede(ctx, func(q briefs.BriefRequest) bool {
 		return q.Conversation == conversation && cut[q.MessageID]
 	})
 }
@@ -122,95 +101,73 @@ func (s *Service) receivedQuote(ctx context.Context, it proto.Item, src *proto.M
 	return s.verifiedQuote(ctx, src.ConversationID, prompts.ParseRelayQuoteID(it.Text))
 }
 
-// resolveQuote verifies a turn-relative choice, a message id or the owner's exact words before relay admission.
 func (s *Service) resolveQuote(ctx context.Context, self, quote string) (*relayRequest, error) {
-	quote = strings.TrimSpace(quote)
-	if quote == "" {
-		return nil, nil
+	return quoteverify.Verify(ctx, self, quote, quoteverify.Deps{
+		DefaultMachine: func(ctx context.Context) string {
+			return cmp.Or(toolCallerMachine(ctx), s.settings(ctx).MachineID)
+		},
+		Resolve:       s.quoteSourceForVerify,
+		Call:          s.call,
+		Private:       s.meetingHooks().JustMeNow,
+		Received:      s.receivedQuote,
+		PrivatePrefix: justMeMsgPrefix,
+		MinimumWords:  urgentcall.QuoteMin,
+	})
+}
+
+func (s *Service) quoteSourceForVerify(ctx context.Context, machine, self string) (quoteverify.Source, error) {
+	source, err := s.quoteTranscriptSource(ctx, machine, self)
+	if err != nil {
+		return quoteverify.Source{}, err
 	}
-	machine := s.settings(ctx).MachineID
-	if s.meetingHooks().JustMeNow(machine, self) {
-		return nil, relayfold.ErrPrivateQuote
+	return quoteverify.Source{Machine: source.machine, Session: source.session, PublicID: source.publicID,
+		Agent: source.agent, Sources: source.sources}, nil
+}
+
+// quoteTranscriptSource resolves only the sending conversation. A logical root
+// stays on the logical history boundary; an alias without a logical row names
+// the active runtime session reported by the node.
+type quoteTranscriptSource struct {
+	machine, session, publicID, agent string
+	sources                           []relayfold.QuoteSource
+}
+
+func (s *Service) quoteTranscriptSource(ctx context.Context, machine, self string) (quoteTranscriptSource, error) {
+	row, known := s.session(ctx, machine, self)
+	if !known || !proto.SessionNamesID(row, self) {
+		dev, found, err := s.findAgentFor(ctx, machine, self, "", self, custody.ActionRead())
+		if err != nil {
+			return quoteTranscriptSource{}, err
+		}
+		machine, row = dev.ID, found
 	}
-	var res struct {
-		Items []proto.Item `json:"items"`
-	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if quote == quoteLatest {
-		// Codex pages give a steered message the same shape as an opening message. An explicit
-		// selection works even when the start of the turn is outside the page.
-		row, known := s.session(cctx, machine, self)
-		if !known || row.Agent == "codex" {
-			return nil, errors.New("not sent: this transcript does not identify the start of the current turn. Use the message id or the user's exact words in quote, or send without quote")
+	publicID := self
+	if st, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
+		c, err := s.physicalLogicalConversation(ctx, st, machine, self)
+		if err != nil {
+			return quoteTranscriptSource{}, err
+		}
+		if c != nil {
+			if c.Deleted {
+				return quoteTranscriptSource{}, db.ErrConversationDeleted
+			}
+			if c.SessionID != self || s.logicalHistory().RootMachine(c, machine, self) != c.MachineID {
+				return quoteTranscriptSource{}, logicalRefusal(ctx, "private_segment")
+			}
+			planned := []relayfold.QuoteSource{{Machine: c.MachineID, Session: c.SessionID, PublicID: c.SessionID, Agent: row.Agent, Turns: quoteTurns, Logical: true}}
+			return quoteTranscriptSource{machine: c.MachineID, session: c.SessionID, publicID: c.SessionID, agent: row.Agent, sources: planned}, nil
 		}
 	}
-	if err := s.call(cctx, machine, DeviceSessionItems,
-		map[string]any{"session_id": self, "turns": quoteTurns, "lazy_images": true}, &res); err != nil {
-		return nil, fmt.Errorf("not sent: this conversation could not be read to find the user's message to quote (%v). Send it again without quote", err)
+	if row.MachineID != "" {
+		machine = row.MachineID
 	}
-	// The node read may have been in flight when the current turn became private.
-	if s.meetingHooks().JustMeNow(machine, self) {
-		return nil, relayfold.ErrPrivateQuote
+	if row.ExecutionMachineID() != "" {
+		machine = string(row.ExecutionMachineID())
 	}
-	var req *relayRequest
-	var err error
-	if quote == quoteLatest {
-		req, err = s.quoteInTurn(ctx, self, res.Items)
-	} else {
-		req, err = s.quoteByIDOrWords(ctx, self, res.Items, quote)
-	}
-	if err != nil {
-		return nil, err
-	}
-	req.limitText()
-	if !slices.Contains(req.Via, self) {
-		req.Via = append(req.Via, self)
-	}
-	return req, nil
-}
-
-func (s *Service) quoteCandidate(ctx context.Context, self string, it proto.Item) *relayRequest {
-	if it.Role != "user" || it.Kind != proto.KindText || it.Task != nil || it.Wake {
-		return nil
-	}
-	if words := dc.OwnerMessageText(it, stripContext); words != "" {
-		// Keep the full text available for selection. Only the selected words are clipped for the brief.
-		return &relayRequest{BriefRequest: BriefRequest{Text: words, At: it.TS.UTC(), Conversation: self, MessageID: it.ID}}
-	}
-	return s.receivedQuote(ctx, it, prompts.ItemSource(it))
-}
-
-// quoteSelector adapts the brief request to the pure transcript selection rules.
-func (s *Service) quoteSelector() *relayfold.QuoteSelector[*relayRequest] {
-	return relayfold.NewQuoteSelector[*relayRequest](
-		func(ctx context.Context, self string, it proto.Item) (*relayRequest, bool) {
-			q := s.quoteCandidate(ctx, self, it)
-			return q, q != nil
-		},
-		func(q *relayRequest) string { return q.reference() },
-		func(q *relayRequest) string { return q.Text },
-		func(q *relayRequest) bool { return q.Truncated },
-		func(q *relayRequest) bool { return q.Part },
-		func(q *relayRequest) string { return q.MessageID },
-		func(q *relayRequest) string { return q.Conversation },
-		func(q *relayRequest, excerpt, partRef string) {
-			q.Part, q.Truncated = true, false
-			q.PartRef = partRef
-			q.Text = excerpt
-		},
-		func(it proto.Item) string { return dc.OwnerMessageText(it, stripContext) },
-		func(text string) string { return clip(oneLine(text), 60) },
-		justMeMsgPrefix, urgentcall.QuoteMin,
-	)
-}
-
-func (s *Service) quoteInTurn(ctx context.Context, self string, items []proto.Item) (*relayRequest, error) {
-	return s.quoteSelector().InTurn(ctx, self, items)
-}
-
-func (s *Service) quoteByIDOrWords(ctx context.Context, self string, items []proto.Item, selector string) (*relayRequest, error) {
-	return s.quoteSelector().ByIDOrWords(ctx, self, items, selector)
+	session := cmp.Or(row.SessionID, self)
+	planned := quoteverify.Plan(machine, self, row)
+	machine, session = planned[0].Machine, planned[0].Session
+	return quoteTranscriptSource{machine: machine, session: session, publicID: publicID, agent: row.Agent, sources: planned}, nil
 }
 
 // quoteExcerpt keeps the task-decision call sites short; the rule lives in relayfold.
@@ -221,34 +178,25 @@ func quoteExcerpt(text, words string) string { return relayfold.QuoteExcerpt(tex
 // that line (the card audit's P6, the owner 2026-12-06). The zero value names no conversation and reads UTC in
 // Chinese.
 type quoteWords struct {
-	titles  map[string]shownTitle
+	titles  map[string]titlebook.View
 	main    string
 	zone    *time.Location
 	lang    string // answerLanguage: "" Chinese, "English", "日本語"
-	maxHops int    // the relay hop limit the receiver is told (autonomy.RelayMaxHops); 0: relayMaxHops
+	maxHops int
 }
 
-// quoteWords is how a relay carrying quote says its where and when; without one there is nothing to say.
+func (profile Settings) relayHopLimit() int {
+	return autonomy.EffectiveRelayMaxHops(profile.Permissions.SavedPolicy(), profile.RelayMaxHops)
+}
+
 func (s *Service) quoteWords(ctx context.Context, quote *relayRequest) quoteWords {
-	if quote == nil {
-		return quoteWords{maxHops: autonomy.RelayMaxHops(s.settings(ctx).OrchestrationPolicy, relayMaxHops)}
+	profile := s.settings(ctx)
+	words := quoteWords{maxHops: profile.relayHopLimit()}
+	if quote != nil {
+		words.titles, _ = s.titles.Snapshot()
+		words.main, words.zone, words.lang = profile.Main, s.location(ctx), answerLanguage(s.hello(ctx).Locale)
 	}
-	titles, _ := s.conversationTitles()
-	return quoteWords{titles: titles, main: s.settings(ctx).Main, zone: s.location(ctx),
-		lang: answerLanguage(s.hello(ctx).Locale), maxHops: autonomy.RelayMaxHops(s.settings(ctx).OrchestrationPolicy, relayMaxHops)}
-}
-
-// said is where the owner wrote it: the main conversation, which each language names itself, else the conversation's
-// own name. Neither, and the line leaves the place out, because an id tells whoever reads the chat nothing.
-// The pure naming rule lives in relayfold.QuotePlaceName (#34788, Lane C); this is the root forwarder.
-func (w quoteWords) said(id string) (name string, main bool) {
-	return relayfold.QuotePlaceName(id, w.main, w.titles[id].title)
-}
-
-// when is the moment the owner wrote it on their own clock; the template writes it out in their language.
-// The zone conversion rule lives in relayfold.QuoteTime (#34788, Lane C).
-func (w quoteWords) when(at time.Time) time.Time {
-	return relayfold.QuoteTime(at, w.zone)
+	return words
 }
 
 // relayQuoteOf is the quote as the receiver reads it (assistant/relay.md).
@@ -256,7 +204,7 @@ func relayQuoteOf(req *relayRequest, w quoteWords) *prompts.RelayQuote {
 	if req == nil {
 		return nil
 	}
-	name, main := w.said(req.Conversation)
-	return &prompts.RelayQuote{ID: req.reference(), Part: req.Part, At: w.when(req.At),
+	name, main := relayfold.QuotePlaceName(req.Conversation, w.main, w.titles[req.Conversation].Title())
+	return &prompts.RelayQuote{ID: quoteReference(req), Part: req.Part, At: relayfold.QuoteTime(req.At, w.zone),
 		Conversation: name, Main: main, Text: req.Text}
 }

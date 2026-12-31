@@ -119,13 +119,13 @@ func (h *Hub) superviseAssistant(ctx context.Context) {
 	for ctx.Err() == nil {
 		// A Web development snapshot stops the manager and starts it again
 		// afterward (quiesce.go); while paused the supervisor waits here.
-		if !h.assistantProc.waitResumed(ctx) {
+		if !h.assistantProc.WaitResumed(ctx) {
 			return
 		}
 		began := time.Now()
 		runCtx, cancel := context.WithCancel(ctx)
 		exit := make(chan struct{})
-		if !h.assistantProc.register(exit, cancel) {
+		if !h.assistantProc.Register(exit, cancel) {
 			cancel()
 			continue
 		}
@@ -134,7 +134,7 @@ func (h *Hub) superviseAssistant(ctx context.Context) {
 		err := h.runAssistant(runCtx, token, spec)
 		stopped := runCtx.Err() != nil
 		cancel()
-		paused := h.assistantProc.unregister()
+		paused := h.assistantProc.Unregister()
 		if ctx.Err() != nil {
 			return
 		}

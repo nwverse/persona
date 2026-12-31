@@ -260,12 +260,10 @@ func TestWriteBoundarySeedKeptThroughAnEmptyHandOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.seedWriteBoundaryPolicy()
-	k := newAssistantKeeper()
-	k.mu.Lock()
-	empty := execpolicy.Snapshot{}
-	k.policy = &empty
-	k.mu.Unlock()
-	k.adopt(n)
+	unowned, _ := runtimeNode(t)
+	residentOf(unowned, n)
+	unowned.leaves()
+	n.takeOverAssistants()
 	got, seeded := n.policyConfig().WriteBoundary, n.policy.Snapshot().Seeded()
 	if got.IsZero() || !seeded {
 		t.Fatalf("after an empty hand-over the policy is %+v (from the record: %v), want the recorded boundary", got, seeded)
@@ -281,12 +279,10 @@ func TestWriteBoundarySeedCheckedAfterAHandOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	before.seedWriteBoundaryPolicy()
-	k := newAssistantKeeper()
-	before.mu.Lock()
-	k.keep(before, map[string]*assistantProc{})
-	before.mu.Unlock()
 	after, _ := runtimeNode(t)
-	k.adopt(after)
+	residentOf(before, after)
+	before.leaves()
+	after.takeOverAssistants()
 	after.confirmWriteBoundarySeed("m-2")
 	got := after.policyConfig().WriteBoundary
 	if !got.IsZero() {
@@ -303,16 +299,14 @@ func TestWriteBoundarySeedUnreadableOverAHandOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	before.seedWriteBoundaryPolicy()
-	k := newAssistantKeeper()
-	before.mu.Lock()
-	k.keep(before, map[string]*assistantProc{})
-	before.mu.Unlock()
 	after, _ := runtimeNode(t)
+	residentOf(before, after)
+	before.leaves()
 	if err := os.WriteFile(execpolicy.SeedPath(after.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	after.seedWriteBoundaryPolicy()
-	k.adopt(after)
+	after.takeOverAssistants()
 	after.confirmWriteBoundarySeed("m-2")
 	got, invalid := after.policyConfig().WriteBoundary, after.policy.Snapshot().Invalid()
 	if got.IsZero() || invalid {
@@ -354,20 +348,20 @@ func TestWriteBoundarySeedKeepsAFetchedConfigInvalid(t *testing.T) {
 	first, _ := runtimeNode(t)
 	first.mu.Lock()
 	first.setPolicy(proto.AssistantLark{}, time.Now()) // fetched, with the boundary off
-	k := newAssistantKeeper()
-	k.keep(first, map[string]*assistantProc{})
 	first.mu.Unlock()
+	k := residentOf(first)
+	first.leaves()
 	second, _ := runtimeNode(t) // fetches nothing
-	k.adopt(second)
-	second.mu.Lock()
-	k.keep(second, map[string]*assistantProc{})
-	second.mu.Unlock()
+	k.joins(second)
+	second.takeOverAssistants()
+	second.leaves()
 	third, _ := runtimeNode(t)
+	k.joins(third)
 	if err := os.WriteFile(execpolicy.SeedPath(third.dir), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	third.seedWriteBoundaryPolicy()
-	k.adopt(third)
+	third.takeOverAssistants()
 	invalid := third.policy.Snapshot().Invalid()
 	third.policy.Invalidate()
 	invalidAfterLoss := third.policy.Snapshot().Invalid()

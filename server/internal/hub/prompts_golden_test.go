@@ -113,9 +113,7 @@ func goldenMachines(h *Hub) {
 	}
 }
 
-var (
-	snapHeader = regexp.MustCompile(`^- 现在：\d{4}-\d\d-\d\d 周[日一二三四五六] \d\d:\d\d（([^）]+)）\n`)
-)
+var snapHeader = regexp.MustCompile(`^- 现在：\d{4}-\d\d-\d\d 周[日一二三四五六] \d\d:\d\d（([^）]+)）\n`)
 
 // normalSnapshot replaces the clock in the snapshot's first line.
 func normalSnapshot(t *testing.T, s string) string {
@@ -127,10 +125,16 @@ func normalSnapshot(t *testing.T, s string) string {
 	return "- 现在：YYYY-MM-DD 周X HH:MM（" + m[1] + "）\n" + s[len(m[0]):]
 }
 
-func snapshotHub(t *testing.T, full bool) *Hub {
+func normalPrefixedSnapshot(t *testing.T, s string) string {
 	t.Helper()
-	return snapshotHubOn(t, full, nil)
+	if prefix, rest, ok := strings.Cut(s, "\n\n"); ok {
+		return prefix + "\n\n" + normalSnapshot(t, rest)
+	}
+	t.Fatalf("prefixed snapshot: %q", s)
+	return ""
 }
+
+func snapshotHub(t *testing.T, full bool) *Hub { t.Helper(); return snapshotHubOn(t, full, nil) }
 
 func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 	t.Helper()
@@ -139,7 +143,7 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 		h.store = store
 	}
 	h.cfg.PublicURL = "http://hub.example.com:18660" // the default names this machine, and it shows in the links
-	putAssistantSettings(t, h, assistant.Settings{Timezone: "Asia/Shanghai"})
+	putAssistantSettings(t, h, assistant.Settings{Zone: zoneNamed("Asia/Shanghai")})
 	goldenMachines(h)
 	if !full { // no live state: chats and calendar left out
 		connectAssistant(t, h)
@@ -181,8 +185,7 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 	return h
 }
 
-// The snapshot is the assistant's (internal/assistant, context.go), read through the hub as a node asks for it: a side
-// conversation's context is the snapshot alone.
+// The snapshot is the assistant's (internal/assistant, context.go): an unverified side chat starts with the Ordinary notice.
 func TestGoldenAssistantSnapshot(t *testing.T) {
 	ctx := context.Background()
 	snapshot := func(h *Hub) string {
@@ -192,8 +195,8 @@ func TestGoldenAssistantSnapshot(t *testing.T) {
 		}
 		return res.Text
 	}
-	golden(t, "assistant_snapshot.full", normalSnapshot(t, snapshot(snapshotHub(t, true))))
-	golden(t, "assistant_snapshot.bare", normalSnapshot(t, snapshot(snapshotHub(t, false))))
+	golden(t, "assistant_snapshot.full", normalPrefixedSnapshot(t, snapshot(snapshotHub(t, true))))
+	golden(t, "assistant_snapshot.bare", normalPrefixedSnapshot(t, snapshot(snapshotHub(t, false))))
 }
 
 // The main conversation's context starts with a line saying so (needs Postgres for the saved main conversation).
@@ -208,22 +211,17 @@ func TestGoldenAssistantContextMain(t *testing.T) {
 	}
 	t.Cleanup(func() { clearAssistantSettings(store) })
 	h := snapshotHubOn(t, false, store)
-	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"})
+	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Zone: zoneNamed("Asia/Shanghai")})
 	setManagerJSON(t, h, "assistant.owner", "示例用户")
 	raw, _ := json.Marshal(map[string]string{"session_id": "main-session"})
 	res, err := nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := contextOf(t, res)
-	prefix, rest, ok := strings.Cut(text, "\n\n")
-	if !ok {
-		t.Fatalf("%q", text)
-	}
-	golden(t, "assistant_context.main", prefix+"\n\n"+normalSnapshot(t, rest))
+	golden(t, "assistant_context.main", normalPrefixedSnapshot(t, contextOf(t, res)))
 	raw, _ = json.Marshal(map[string]string{"session_id": "side-session"})
 	res, _ = nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
-	golden(t, "assistant_context.side", normalSnapshot(t, contextOf(t, res)))
+	golden(t, "assistant_context.side", normalPrefixedSnapshot(t, contextOf(t, res)))
 }
 
 // contextOf is the text of the node's assistant.context answer, as it goes on the wire.
@@ -259,16 +257,12 @@ func TestGoldenChannelMessage(t *testing.T) {
 	golden(t, "channel_answer_again.feishu", prompts.RenderChannelAnswerAgain(prompts.ChannelAnswerAgain{Name: "飞书"}))
 	golden(t, "channel_message.only_unsupported", prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "微信", Plain: true,
 		Asks: true, Unsupported: []string{"一段没有转写的语音"}}))
-	// A plain channel that sends pictures (#11986): the model may put a picture on a line of its own, in every language.
+	// Plain channels with images_out / local images / files_out (#11986, #12158, #14462), across all three languages.
 	for _, l := range []struct{ name, language string }{{"zh-Hans", ""}, {"en", "English"}, {"ja", "日本語"}} {
-		golden(t, "channel_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "WeChat",
-			Plain: true, Asks: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
-		// The same for a public mention on a plain channel that sends pictures (review of #12158).
-		golden(t, "channel_mention_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true,
-			Name: "Example Chat", Public: true, Plain: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
-		// A conversation on the manager's own computer may also name a file in its working directory (#14462).
-		golden(t, "channel_message.images_out_local."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true,
-			Name: "WeChat", Plain: true, Asks: true, ImagesOut: true, LocalImages: true, Language: l.language, Text: "Show me the chart"}))
+		golden(t, "channel_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "WeChat", Plain: true, Asks: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
+		golden(t, "channel_mention_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "Example Chat", Public: true, Plain: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
+		golden(t, "channel_message.images_out_local."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "WeChat", Plain: true, Asks: true, ImagesOut: true, LocalImages: true, Language: l.language, Text: "Show me the chart"}))
+		golden(t, "channel_message.files_out_local."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "WeChat", Plain: true, Asks: true, ImagesOut: true, LocalImages: true, LocalFiles: true, Language: l.language, Text: "Send the audio file"}))
 	}
 }
 
@@ -448,9 +442,9 @@ func TestTodoDecisionsGolden(t *testing.T) {
 	if got := prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: "x"}); got != "" {
 		t.Fatalf("no decisions = %q, want nothing", got)
 	}
-	golden(t, "todo_decisions.two", prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: `天气 App "1.3"`, Decisions: []prompts.TodoDecision{
-		{N: 1, Question: "先发哪个平台？", Choice: "安卓", Reason: "iOS 审核卡住了", When: "11-04 10:02"},
-		{N: 2, Question: "用哪个迁移号？", Choice: "0311", When: "11-04 11:30", Source: prompts.TodoDecisionCard, Asker: "发版 Agent"},
+	golden(t, "todo_decisions.two", prompts.RenderTodoDecisions(prompts.TodoDecisions{Title: `Weather App "1.3"`, Decisions: []prompts.TodoDecision{
+		{N: 1, Question: "Which platform first?", Choice: "Android", Reason: "iOS review is pending", When: "11-04 10:02"},
+		{N: 2, Question: "Which migration?", Choice: "0311", When: "11-04 11:30", Source: prompts.TodoDecisionCard, Asker: "Release Agent"},
 	}}))
 }
 

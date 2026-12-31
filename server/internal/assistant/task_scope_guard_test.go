@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +73,7 @@ func TestTaskScopeAllowedWithAnOpenAsk(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "做完了。")
 	agePendingReview(t, s, todo.ID)
-	s.askConclusion(context.Background(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Reason: "要不要发布", Recommend: "发布"})
+	s.askConclusion(context.Background(), todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 	if askOf(s, todo.ID) == nil {
 		t.Fatal("the conclusion ask was not kept")
 	}
@@ -90,8 +92,8 @@ func TestTaskScopeGuardLeavesOtherStatesAlone(t *testing.T) {
 	}
 	waitsForReview(t, s, f, todo.ID, "做完了。")
 	agePendingReview(t, s, todo.ID)
-	parkFor(t, s, todo.ID, "Wait for the upstream release", parkExternalEvent, "3d")
-	if cur := todoNow(s, todo.ID); cur.Supervision.state(cur) != reviewParked {
+	parkFor(t, s, todo.ID, "Wait for the upstream release", todobook.ParkExternalEvent, "3d")
+	if cur := todoNow(s, todo.ID); cur.Supervision.StateOf(cur) != todobook.ReviewParked {
 		t.Fatalf("the park did not take: %+v", cur.Supervision)
 	}
 	if _, err := runJSON(t, s, "conv1", "task_scope", scopeArgs(todo.ID)); err != nil {

@@ -2,10 +2,12 @@ package orca
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 )
 
 // TerminalOwner ties the session to the original terminal.create receipt and birth of the local PTY's root process.
@@ -60,9 +62,6 @@ type Shell struct {
 	cwd   string
 }
 
-// NewShell builds a shell observation.
-func NewShell(pid int, start, cwd string) Shell { return Shell{pid: pid, start: start, cwd: cwd} }
-
 // PID is the shell pid.
 func (s Shell) PID() int { return s.pid }
 
@@ -71,6 +70,35 @@ func (s Shell) Start() string { return s.start }
 
 // Cwd is the shell working directory.
 func (s Shell) Cwd() string { return s.cwd }
+
+// OwnerMatchesAgent reports whether a saved Orca terminal ownership receipt matches the live pane snapshot and state
+// pane binding.
+func OwnerMatchesAgent(owner TerminalOwner, statePane string, agent host.Agent) bool {
+	return statePane == agent.PaneID &&
+		owner.pane == agent.PaneID &&
+		owner.workspace == agent.WorkspaceID &&
+		owner.handle != "" &&
+		owner.incarnation != "" &&
+		owner.handle == agent.Tokens[orcahost.HandleToken] &&
+		owner.incarnation == agent.Tokens[orcahost.IncarnationToken]
+}
+
+// ShellMatchesClose reports whether an inspected shell process matches the expected idle shell PID and (when set)
+// session working directory.
+func ShellMatchesClose(shellPID int, shellCwd string, expectedPID int, expectedCwd string) bool {
+	if expectedPID <= 0 || expectedPID != shellPID {
+		return false
+	}
+	if expectedCwd != "" && (shellCwd == "" || filepath.Clean(shellCwd) != filepath.Clean(expectedCwd)) {
+		return false
+	}
+	return true
+}
+
+// TaskForegroundMatches reports whether the foreground command reported by Orca identifies expectedAgent.
+func TaskForegroundMatches(foreground, expectedAgent string) bool {
+	return foreground != "" && agentOfCmdWithAgy([]string{foreground}) == expectedAgent
+}
 
 // CloseInspector verifies the shell/process tree behind an Orca terminal close. It reads the process table through
 // the injected Lister and the birth marks through StartMark; the terminal foreground/cwd and shell-match helpers live
@@ -98,8 +126,8 @@ func (c CloseInspector) Inspect(ctx context.Context, owner TerminalOwner, agentP
 	if err != nil {
 		return Shell{}, false
 	}
-	shell := RootShell(procs, owner.rootPID)
-	if shell == 0 || !CloseProcessTree(procs, shell, agentPID) || !termhost.OrcaShellMatchesTerminal(shell, host.ParsePane(owner.pane).ID) {
+	shell := rootShell(procs, owner.rootPID)
+	if shell == 0 || !closeProcessTree(procs, shell, agentPID) || !termhost.OrcaShellMatchesTerminal(shell, host.ParsePane(owner.pane).ID) {
 		return Shell{}, false
 	}
 	foreground := shell
@@ -116,9 +144,9 @@ func (c CloseInspector) Inspect(ctx context.Context, owner TerminalOwner, agentP
 	return current, current.start != "" && mark(shell) == current.start && mark(owner.rootPID) == owner.rootStart
 }
 
-// RootShell is Orca's root shell: the root process itself when it is a shell, else the single direct child of a login
+// rootShell is Orca's root shell: the root process itself when it is a shell, else the single direct child of a login
 // process sharing its tty. Orca starts a login process on macOS; Linux can start the shell as the root process itself.
-func RootShell(procs map[int]hostproc.Proc, root int) int {
+func rootShell(procs map[int]hostproc.Proc, root int) int {
 	p := procs[root]
 	if p.TTY() == "" {
 		return 0
@@ -141,9 +169,9 @@ func RootShell(procs map[int]hostproc.Proc, root int) int {
 	return shell
 }
 
-// CloseProcessTree reports whether every descendant of shell stays within the allowed tree (the shell, its login
+// closeProcessTree reports whether every descendant of shell stays within the allowed tree (the shell, its login
 // parent and the agent chain up to shell).
-func CloseProcessTree(procs map[int]hostproc.Proc, shell, agent int) bool {
+func closeProcessTree(procs map[int]hostproc.Proc, shell, agent int) bool {
 	allowed := map[int]bool{shell: true}
 	if parent := procs[shell].PPID(); procs[parent].Cmd() == "login" && procs[parent].TTY() == procs[shell].TTY() {
 		allowed[parent] = true
@@ -157,7 +185,7 @@ func CloseProcessTree(procs map[int]hostproc.Proc, shell, agent int) bool {
 			allowed[pid] = true
 		}
 	}
-	for pid := range Owned([]int{shell}, procs) {
+	for pid := range owned([]int{shell}, procs) {
 		if !allowed[pid] {
 			return false
 		}
@@ -176,10 +204,9 @@ func procChildren(procs map[int]hostproc.Proc) map[int][]int {
 	return children
 }
 
-// Owned returns every descendant pid of roots plus, when no tty index is supplied, every other process sharing a
-// root's controlling terminal. This mirrors node.owned, which the close-tree check uses to reject an unrelated
-// process on the same terminal.
-func Owned(roots []int, procs map[int]hostproc.Proc) map[int]bool {
+// owned returns every descendant pid of roots plus every other process sharing a root's controlling terminal.
+// This mirrors node.owned, which the close-tree check uses to reject an unrelated process on the same terminal.
+func owned(roots []int, procs map[int]hostproc.Proc) map[int]bool {
 	children := procChildren(procs)
 	out := map[int]bool{}
 	ttys := map[string]bool{}
@@ -209,6 +236,3 @@ func Owned(roots []int, procs map[int]hostproc.Proc) map[int]bool {
 	}
 	return out
 }
-
-// CloseEnvMatches reports whether an environment string carries Orca's close-envelope match.
-func CloseEnvMatches(env, pane string) bool { return termhost.OrcaCloseEnvMatches(env, pane) }

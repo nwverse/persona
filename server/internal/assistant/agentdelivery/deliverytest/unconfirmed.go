@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -33,13 +35,28 @@ type unconfirmed struct {
 	key      atomic.Value // the answer's client message id
 	text     atomic.Value // the answer as it was sent
 	seen     atomic.Bool
-	book     *failingBook // until the manager starts again
+	book     *failingBook
 }
 
-// failingBook is the store of the rounds; fail makes every save of them fail.
+// failingBook is the store of the rounds, of what the supervisor is to be told, and of the tasks' links; fail,
+// failOutbox and failRelease make every save of them fail.
 type failingBook struct {
-	database *db.DB
-	fail     atomic.Bool
+	database                      *db.DB
+	fail, failOutbox, failRelease atomic.Bool
+}
+
+func (b *failingBook) CompareSettingRevision(ctx context.Context, key string, rev int64, v any) (int64, bool, error) {
+	if b.failOutbox.Load() && key == relayKey {
+		return 0, false, errors.New("the supervisor's messages cannot be saved")
+	}
+	return b.database.CompareSettingRevision(ctx, key, rev, v)
+}
+
+func (b *failingBook) ReleaseTodoAgent(ctx context.Context, todo, machine, session string, at time.Time) error {
+	if b.failRelease.Load() {
+		return errors.New("the link cannot be released")
+	}
+	return b.database.ReleaseTodoAgent(ctx, todo, machine, session, at)
 }
 
 func (b *failingBook) PutAcceptanceSettings(ctx context.Context, asks, outside any) error {
@@ -69,32 +86,92 @@ func (u *unconfirmed) sweep(row proto.Session) {
 // later moves the answers' clocks back by d and starts the manager again.
 func (u *unconfirmed) later(d time.Duration) {
 	u.t.Helper()
-	var asks map[string]map[string]any
-	if ok, err := u.database.Setting(u.t.Context(), acceptanceKey, &asks); !ok || err != nil {
-		u.t.Fatalf("read the asks: %v", err)
-	}
 	moved := 0
-	shift := func(receipt any) {
-		r, _ := receipt.(map[string]any)
+	u.edit(func(r map[string]any) {
 		wait, _ := r["wait"].(map[string]any)
 		for _, k := range []string{"since", "out_since", "rest_since"} {
 			if at, err := time.Parse(time.RFC3339Nano, str(wait[k])); err == nil {
 				wait[k], moved = at.Add(-d).Format(time.RFC3339Nano), moved+1
 			}
 		}
-	}
-	shift(asks[u.Task]["answer_receipt"])
-	left, _ := asks[u.Task]["unsettled_answers"].([]any)
-	for _, r := range left {
-		shift(r)
-	}
+	})
 	if moved == 0 {
-		u.t.Fatalf("no answer keeps the time it was sent: %v", asks[u.Task])
+		u.t.Fatal("no answer keeps the time it was sent")
 	}
+}
+
+// edit changes the task's saved answers and starts the manager again.
+func (u *unconfirmed) edit(change func(receipt map[string]any)) {
+	u.t.Helper()
+	u.editRound(func(ask map[string]any) {
+		left, _ := ask["unsettled_answers"].([]any)
+		for _, saved := range append(left, ask["answer_receipt"]) {
+			if r, ok := saved.(map[string]any); ok {
+				change(r)
+			}
+		}
+	})
+}
+
+// editRound changes the task's saved round and starts the manager again.
+func (u *unconfirmed) editRound(change func(ask map[string]any)) {
+	u.t.Helper()
+	asks := u.asks()
+	change(asks[u.Task])
 	if err := u.database.PutSetting(u.t.Context(), acceptanceKey, asks); err != nil {
 		u.t.Fatal(err)
 	}
 	u.Restart()
+}
+
+func (u *unconfirmed) asks() map[string]map[string]any {
+	u.t.Helper()
+	var asks map[string]map[string]any
+	if ok, err := u.database.Setting(u.t.Context(), acceptanceKey, &asks); !ok || err != nil {
+		u.t.Fatalf("read the asks: %v", err)
+	}
+	return asks
+}
+
+// newer gives the round that took the answer's place an answer of its own, sent to the same Agent over the same link.
+func (u *unconfirmed) newer(delivery string, phase proto.SessionDeliveryState) {
+	u.t.Helper()
+	u.editRound(func(ask map[string]any) {
+		r := maps.Clone(ask["unsettled_answers"].([]any)[0].(map[string]any))
+		for _, k := range []string{"temporary_linked_at", "wait", "handback_reason", "last_error"} {
+			delete(r, k)
+		}
+		r["decision_asked_at"], r["probe_id"], r["delivery"], r["probe_phase"] = ask["asked_at"], "newer-answer", delivery, phase
+		ask["answer_receipt"], ask["accepted_at"] = r, ask["asked_at"]
+	})
+}
+
+// relinked makes the answer one the stopped Agent was linked to the task again for, its send in phase.
+func (u *unconfirmed) relinked(phase proto.SessionDeliveryState) {
+	u.t.Helper()
+	linked, active := u.link()
+	if !active {
+		u.t.Fatal("the Agent is not linked")
+	}
+	u.edit(func(r map[string]any) {
+		r["probe_phase"], r["temporary_linked_at"] = phase, linked.Format(time.RFC3339Nano)
+	})
+}
+
+// link is when the Agent was linked to the task, and whether it still is.
+func (u *unconfirmed) link() (at time.Time, active bool) {
+	u.t.Helper()
+	rows, err := u.database.ListAllTodoAgents(u.t.Context())
+	if err != nil {
+		u.t.Fatal(err)
+	}
+	i := slices.IndexFunc(rows, func(a db.TodoAgentRow) bool {
+		return a.TodoID == u.Task && a.MachineID == u.Machine && a.SessionID == u.Session
+	})
+	if i < 0 {
+		u.t.Fatalf("the task has no Agent %s: %+v", u.Session, rows)
+	}
+	return rows[i].LinkedAt, rows[i].ReleasedAt == nil
 }
 
 func str(v any) string { s, _ := v.(string); return s }
@@ -169,13 +246,8 @@ func (u *unconfirmed) finish() {
 // left is how many answers of ended rounds are kept.
 func (u *unconfirmed) left() int {
 	u.t.Helper()
-	var asks map[string]struct {
-		Left []json.RawMessage `json:"unsettled_answers"`
-	}
-	if ok, err := u.database.Setting(u.t.Context(), acceptanceKey, &asks); !ok || err != nil {
-		u.t.Fatalf("read the asks: %v", err)
-	}
-	return len(asks[u.Task].Left)
+	left, _ := u.asks()[u.Task]["unsettled_answers"].([]any)
+	return len(left)
 }
 
 // told is how often the supervisor's messages so far say text.
@@ -201,6 +273,8 @@ func prepare(t *testing.T, open func(testing.TB) *db.DB, setup func(*testing.T, 
 	database := open(t)
 	book := &failingBook{database: database}
 	u := &unconfirmed{Handback: setup(t, database, platformtest.OverrideDB(database, book), ""), t: t, database: database, book: book}
+	restart := u.Handback.Restart
+	u.Handback.Restart = func(...platform.Store) { restart(platformtest.OverrideDB(database, book)) }
 	for _, method := range []string{assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen} {
 		u.OnNode(method, func(_ string, raw json.RawMessage) (any, error) {
 			var p struct {
@@ -449,6 +523,138 @@ func CheckUnconfirmed(t *testing.T, open func(testing.TB) *db.DB,
 			})
 		}
 	})
+
+	// The stopped Agent was linked to the task again for this answer. A newer round took its place, and then it turned out
+	// that the answer never left: nothing is left to keep that link for.
+	t.Run("replaced_and_never_sent_to_a_relinked_agent", func(t *testing.T) {
+		u := start(t, nil)
+		u.sweep(u.busy())
+		u.AskAgain()
+		u.relinked(proto.SessionDeliveryPrepared)
+		u.book.failRelease.Store(true)
+		u.sweep(u.atRest())
+		u.hubHeard(0, passed)
+		if _, active := u.link(); !active || u.left() != 1 {
+			t.Fatalf("a link that could not be released is forgotten (%d kept)", u.left())
+		}
+		u.book.failRelease.Store(false)
+		u.sweep(u.atRest())
+		if _, active := u.link(); active {
+			t.Fatal("the stopped Agent keeps the task")
+		}
+	})
+	t.Run("replaced_and_a_newer_answer_uses_the_link", func(t *testing.T) {
+		u := start(t, nil)
+		u.sweep(u.busy())
+		u.AskAgain()
+		u.relinked(proto.SessionDeliveryPrepared)
+		u.newer("pending", proto.SessionDeliveryQueued)
+		u.sweep(u.busy())
+		u.hubHeard(0, passed)
+		if _, active := u.link(); !active {
+			t.Fatal("the Agent lost the task while the newer answer is on its way to it")
+		}
+		u.newer("sent", proto.SessionDeliveryDelivered)
+		for range 2 {
+			u.sweep(u.busy())
+		}
+		if _, active := u.link(); !active {
+			t.Fatal("the Agent lost the task while it is at work on the newer answer")
+		}
+		if left := fmt.Sprint(u.asks()[u.Task]["unsettled_answers"]); strings.Contains(left, "temporary_linked_at") {
+			t.Fatalf("the link is still the older answer's to release: %s", left)
+		}
+	})
+	t.Run("replaced_and_maybe_sent_to_a_relinked_agent", func(t *testing.T) {
+		u := start(t, nil)
+		u.sweep(u.busy())
+		u.AskAgain()
+		u.relinked(proto.SessionDeliveryUnknown)
+		u.later(3 * time.Hour)
+		u.sweep(u.atRest())
+		u.handed("answer_not_seen")
+		if _, active := u.link(); !active {
+			t.Fatal("an Agent that may be at work on the answer lost the task")
+		}
+	})
+
+	// Its Agent did not come up again, and it left with a new one's start, of which nobody heard. The old Agent never had it.
+	t.Run("replaced_and_left_with_a_new_agent", func(t *testing.T) {
+		u := start(t, nil)
+		u.sweep(u.busy())
+		u.AskAgain()
+		u.relinked("accepted")
+		u.edit(func(r map[string]any) { r["with_successor"], r["successor_runtime"] = true, "claude" })
+		u.later(3 * time.Hour)
+		u.sweep(u.atRest())
+		g, ok := u.handoff("")
+		if unheard := i18n.T(i18n.Default, "assistant-reports.answer_start_unheard"); !ok || !strings.Contains(g.Detail, "claude: "+unheard) {
+			t.Fatalf("the supervisor was given %+v (%v)", g, ok)
+		}
+		if _, active := u.link(); active {
+			t.Fatal("the stopped Agent keeps the task")
+		}
+	})
+
+	// The supervisor got it, and that could not be noted in the receipt. Then it is seen.
+	t.Run("replaced_and_handed_over_but_not_saved", func(t *testing.T) {
+		u := start(t, nil)
+		u.sweep(u.busy())
+		u.AskAgain()
+		u.later(3 * time.Hour)
+		u.book.fail.Store(true)
+		u.sweep(u.atRest())
+		u.handed("answer_not_seen")
+		u.book.fail.Store(false)
+		u.seen.Store(true)
+		u.sweep(u.atRest())
+		u.hubHeard(0, arrived)
+		if g, ok := u.handoff(""); ok {
+			t.Fatalf("the supervisor still gets an answer that arrived: %+v", g)
+		}
+	})
+
+	// It arrived after the supervisor got it. Taking that back is not lost when it cannot be saved and the manager
+	// starts again: until it is saved, the answer is still looked for.
+	for _, tc := range []struct {
+		name           string
+		told, replaced bool
+	}{{"handed", false, false}, {"told", true, false}, {"handed_and_replaced", false, true}, {"told_and_replaced", true, true}} {
+		t.Run("not_taken_back_at_first/"+tc.name, func(t *testing.T) {
+			u := start(t, nil)
+			if tc.replaced {
+				u.sweep(u.busy())
+				u.AskAgain()
+			}
+			u.later(3 * time.Hour)
+			u.sweep(u.atRest())
+			u.handed("answer_not_seen")
+			if tc.told {
+				u.Wake()
+			}
+			u.seen.Store(true)
+			u.book.failOutbox.Store(true)
+			u.sweep(u.atRest())
+			u.book.failOutbox.Store(false)
+			u.Restart()
+			u.sweep(u.atRest())
+			if g, ok := u.handoff(""); ok {
+				t.Fatalf("the supervisor still gets the answer: %+v", g)
+			}
+			u.Wake()
+			if tc.replaced {
+				u.hubHeard(len(u.Told())-1, arrived)
+			} else if r := u.Receipt(); r.Delivery != "sent" {
+				t.Fatalf("the answer that arrived does not say so: %+v", r)
+			}
+			// The manager may tell the supervisor of the handover as soon as it starts. Whoever was told of it hears the rest.
+			late := i18n.T(i18n.Default, "assistant-reports.decision_arrived_late", i18n.Args{"decision": u.Choice})
+			n := u.told(late)
+			if handed := u.told(u.Choice) - n; n != handed || tc.told && n != 1 {
+				t.Fatalf("the supervisor got the answer %d times, and heard %d times that it arrived: %v", handed, n, u.Sent())
+			}
+		})
+	}
 
 	for _, finished := range []bool{false, true} {
 		t.Run(map[bool]string{false: "never_sent_and_replaced", true: "never_sent_and_task_finished"}[finished], func(t *testing.T) {

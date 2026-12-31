@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole/supervisionroleadapt"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -71,7 +75,7 @@ func TestRuntimeScheduledLeaderAcceptsOwnerFollowUp(t *testing.T) {
 	side := proto.Session{SessionID: "scheduled-run", MachineID: "server", Assistant: true, SourceKind: proto.SourceRuntime, Agent: "dsh", Launcher: "dsh", Status: proto.StatusIdle}
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{side.SessionID} })
 	f.setSessions("server", side)
-	s.originSet(ctx, side.MachineID, side.SessionID, OriginTask, "scheduled-check", "")
+	s.originSet(ctx, side.MachineID, side.SessionID, conversationhistory.OriginTask, "scheduled-check", "")
 	guardRuntimeFollowUp(f, side.SessionID)
 
 	sendRuntimeOwnerFollowUp(t, s, side.SessionID)
@@ -144,7 +148,7 @@ func TestSupervisionRuntimeRefusalStopsRelay(t *testing.T) {
 			tries := relayTries(f, "conv1")
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-				v.State = reviewPending
+				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -171,7 +175,7 @@ func TestSupervisionRuntimeRefusalStopsRelay(t *testing.T) {
 			if got := triesOf(f, tries); len(got) != 1 {
 				t.Fatalf("attempts = %v, want one", got)
 			}
-			if got := todoNow(s, task.ID); got.DoneAt != nil || got.Supervision.State != reviewPending {
+			if got := todoNow(s, task.ID); got.DoneAt != nil || got.Supervision.State != todobook.ReviewPending {
 				t.Fatalf("the task must remain available for review: %+v", got)
 			}
 		})
@@ -261,7 +265,7 @@ func TestRuntimeQueuedSupervisionMovesToOwnSupervisor(t *testing.T) {
 	f.mu.Unlock()
 	guardRuntimeFollowUp(f, side.SessionID)
 	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.Supervisor, v.State = side.SessionID, reviewPending
+		v.Supervisor, v.State = side.SessionID, todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -310,7 +314,7 @@ func TestRuntimeLeaderTasksAreReviewedByBackgroundSupervisor(t *testing.T) {
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = lead.SessionID; return true }); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.digestTarget(ctx, s.settings(ctx), superviseSignal{Todo: todo.ID, Kind: sigReview}); got != background.SessionID {
+	if got := s.digestTarget(ctx, s.settings(ctx), superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}); got != background.SessionID {
 		t.Fatalf("signal goes to %q, want the background supervisor", got)
 	}
 	failSupervisionIf(t, !s.backgroundSupervises(ctx, background.SessionID, todoNow(s, todo.ID)), "the background supervisor may not review the task it is told about")
@@ -463,7 +467,7 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 		main.SessionID: supervisionrole.RoleMain(), bg.SessionID: supervisionrole.RoleBackground(), lead.SessionID: supervisionrole.RoleLeader(),
 	} {
 		if got := dispatchedPolicy(t, s, id); got != mustSupervisionRole(t, role) {
-			t.Fatalf("%s did not receive its %s supervision policy", id, supervisionRoleWord(role))
+			t.Fatalf("%s did not receive its %s supervision policy", id, supervisionroleadapt.Store(role).Role)
 		}
 	}
 	// Leader task stays with the capable leader; background supervisor does not usurp it.
@@ -472,7 +476,7 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 	if _, _, err := s.updateSupervision(ctx, leadTodo.ID, func(v *Supervision) bool { v.Supervisor = lead.SessionID; return true }); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.digestTarget(ctx, cfg, superviseSignal{Todo: leadTodo.ID, Kind: sigReview}); got != lead.SessionID {
+	if got := s.digestTarget(ctx, cfg, superviseSignal{Todo: leadTodo.ID, Kind: supervisequeue.SigReview}); got != lead.SessionID {
 		t.Fatalf("capable leader signal went to %q, want %q", got, lead.SessionID)
 	}
 	failSupervisionIf(t, s.backgroundSupervises(ctx, bg.SessionID, todoNow(s, leadTodo.ID)), "background supervisor usurped a capable runtime leader's task")
@@ -498,7 +502,7 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 	if routed.Supervision == nil || routed.Supervision.Supervisor != main.SessionID {
 		t.Fatalf("routed supervisor = %+v, want main route %q", routed.Supervision, main.SessionID)
 	}
-	if got := s.digestTarget(ctx, cfg, superviseSignal{Todo: routed.ID, Kind: sigReview}); got != bg.SessionID {
+	if got := s.digestTarget(ctx, cfg, superviseSignal{Todo: routed.ID, Kind: supervisequeue.SigReview}); got != bg.SessionID {
 		t.Fatalf("routed digest target = %q, want capable background supervisor %q", got, bg.SessionID)
 	}
 }
@@ -520,7 +524,7 @@ func TestCapableRuntimeFailClosedRefusalStopsRelay(t *testing.T) {
 	f.mu.Unlock()
 	tries := relayTries(f, "conv1")
 	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -538,7 +542,7 @@ func TestCapableRuntimeFailClosedRefusalStopsRelay(t *testing.T) {
 	if got := triesOf(f, tries); len(got) != 1 {
 		t.Fatalf("attempts = %v, want one", got)
 	}
-	if got := todoNow(s, task.ID); got.DoneAt != nil || got.Supervision.State != reviewPending {
+	if got := todoNow(s, task.ID); got.DoneAt != nil || got.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("task must remain pending review: %+v", got)
 	}
 }

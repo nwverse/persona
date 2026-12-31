@@ -1,4 +1,6 @@
 import Foundation
+import PersonaClientInfo
+import PersonaWire
 import UserNotifications
 import UIKit
 
@@ -89,7 +91,7 @@ final class PushRegistrar {
 
     /// The wait before trying again after `count` failures in a row: 30 s, doubling, at most an hour.
     nonisolated static func backoff(_ count: Int) -> TimeInterval {
-        min(30 * pow(2, Double(max(count, 1) - 1)), 3600)
+        ExponentialBackoff(base: 30, cap: 3600).delay(forAttempt: max(count, 1) - 1)
     }
 
     init(system: System = .live, health: PushHealthStore = .shared) {
@@ -389,9 +391,9 @@ final class PushRegistrar {
 
     /// This device's id at the hub: its push token and its notification settings hang off it.
     static var deviceID: String {
-        if let id = UserDefaults.standard.string(forKey: "deviceID") { return id }
+        if let id = UserDefaults.standard.pref(.deviceID) { return id }
         let id = UUID().uuidString
-        UserDefaults.standard.set(id, forKey: "deviceID")
+        UserDefaults.standard.setPref(id, for: .deviceID)
         return id
     }
 }

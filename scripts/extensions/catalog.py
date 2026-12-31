@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Signed catalog primitives. Signatures cover the UTF-8 payload, never reserialized JSON."""
 import base64
+import binascii
 import datetime
+import functools
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
 import tempfile
+import urllib.request
 
 import config_form
 
@@ -44,19 +48,36 @@ DEFERRED_INITIAL_BASELINE = ""
 FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
 VERSION_MOST = 96
 PACKAGE_MOST = 200 * 1024 * 1024
+# Signed catalogs are small; the bound keeps a hostile file from being read whole into memory.
+MAX_CATALOG_BYTES = 16 * 1024 * 1024
 RELEASE_MOST = 16
+HUB_PLATFORMS = ("darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64")
+MARKET_PLATFORMS = HUB_PLATFORMS + ("windows-amd64", "windows-arm64")
+# These packages require handover code absent from the released Hub (#50430).
+WITHDRAWN = {("knowledge-history", "2.0.0"), ("voice", "1.6.1")}
+# The signed predecessor already lost this release (#51114). Import only this exact
+# version, and only until the predecessor itself supplies the compatible package.
+RECOVER = {"health": ("0.1.17", "27bc2233487ce44b86fb8e48d4c2314ebf08225c")}
 RELEASE_FIELDS = ("manifest", "packages", "l10n")
+# A detached signature only carries algorithm, key id and the raw signature bytes.
+SIGNATURE_FIELDS = frozenset({"alg", "key_id", "sig"})
 # First published Hub that understands permissions.secrets (nwverse/persona#31596, v0.19.0-beta.2).
 MANAGED_SECRETS_BUILD = 202612141557
 # First published Hub with the x-speech-provider configuration root key and speech.provide permission
 # (nwverse/persona#31168, v0.18.0-beta.5).
 SPEECH_PROVIDER_BUILD = 202612131627
+# A repository_providers host the built-in providers read, or one taken from a setting (config:<field>), is refused
+# by every Hub built from main up to this one (nwverse/persona#38391). Raise it to the first published build that
+# takes both once that build exists.
+REPOSITORY_HOSTS_REFUSED_BUILD = 202612261246
+RESERVED_REPOSITORY_HOSTS = {
+    "github.com", "www.github.com", "api.github.com", "ssh.github.com", "gitlab.com", "altssh.gitlab.com"}
 # Packaged manifest fields in the Hub immediately before nwverse/persona#14833.
 LEGACY_MANIFEST_FIELDS = {
     "manifest_version", "id", "name", "version", "description", "publisher", "homepage",
     "engines", "runtime", "node", "activation_events", "contributes", "off_by_default",
     "depends", "exports", "extension_pack", "configuration", "secrets", "settings_check",
-    "permissions", "tools", "auth", "host_integrations",
+    "permissions", "tools", "auth",
 }
 VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:[A-Za-z0-9-]+)(?:\.[A-Za-z0-9-]+)*)?")
 
@@ -131,13 +152,12 @@ def resolve_release(owned, previous, tree_changed):
     # The manifest file itself is excluded from tree_changed by the caller: its content is compared
     # above and tags/icon/replaces are source-only metadata handled separately.
     content_changed = core_changed or bool(tree_changed)
-    forced_metadata = len(previous.get("releases", ())) > 1
-    if not content_changed and not metadata_changed(owned, previous) and not forced_metadata:
-        return None
     if content_changed:
         target_version = next_patch_version(published)
         return "patch", dict(source, version=target_version)
-    # Tags/icon/replaces (or release-history pruning) reuse the immutable archive at its published version.
+    if not metadata_changed(owned, previous):
+        return None
+    # Metadata changes reuse the immutable archive at its published version.
     return "metadata", dict(source, version=published)
 
 
@@ -165,12 +185,12 @@ def expected_catalog_inventory(inventory, prior, changed_ids):
     return sorted(result, key=lambda item: item["manifest"]["id"])
 
 
-def persona_floor(manifest):
-    """Read the effective Hub build floor in the Hub's >=N / <N range syntax."""
+def persona_bounds(manifest):
+    """Read the inclusive lower and exclusive upper Hub build bounds."""
     engines = manifest.get("engines", {})
     requirement = engines.get("persona", "") if isinstance(engines, dict) else None
     if requirement == "":
-        return 0
+        return 0, 1 << 63
     bounds = requirement.split() if isinstance(requirement, str) else []
     if not bounds:
         raise ValueError("engines.persona must use >=N and <N build bounds")
@@ -186,7 +206,11 @@ def persona_floor(manifest):
             ceiling = min(ceiling, number)
     if max(1, floor) >= ceiling:
         raise ValueError("engines.persona range allows no Hub builds")
-    return floor
+    return floor, ceiling
+
+
+def persona_floor(manifest):
+    return persona_bounds(manifest)[0]
 
 
 def raises_floor(manifest, previous):
@@ -212,6 +236,26 @@ def understates_speech_provider_floor(manifest):
     return uses_speech_provider and persona_floor(manifest) < SPEECH_PROVIDER_BUILD
 
 
+def check_repository_hosts_floor(manifest):
+    """Refuse a manifest that Hubs without these repository hosts would be offered: they cannot read it at all."""
+    contributes = manifest.get("contributes")
+    items = contributes.get("repository_providers") if isinstance(contributes, dict) else None
+    hosts = [host for item in items if isinstance(item, dict) for host in item.get("hosts") or []
+             if isinstance(host, str)] if isinstance(items, list) else []
+    newer = sorted(host for host in hosts if host in RESERVED_REPOSITORY_HOSTS or host.startswith("config:"))
+    if newer and persona_floor(manifest) <= REPOSITORY_HOSTS_REFUSED_BUILD:
+        raise ValueError(f"repository_providers hosts {', '.join(newer)} require engines.persona >= the first published "
+                         f"Hub build that accepts them (later than {REPOSITORY_HOSTS_REFUSED_BUILD})")
+
+
+def check_fields_floor(manifest):
+    """Refuse a manifest with a field old Hubs do not know when it names no Hub build: they cannot read it at all."""
+    newer = sorted(manifest.keys() - LEGACY_MANIFEST_FIELDS)
+    if newer and persona_floor(manifest) == 0:
+        raise ValueError(f"top-level fields {', '.join(newer)} require engines.persona >= the first published Hub build "
+                         "that knows them")
+
+
 def needs_fallback(manifest, previous):
     # Older Hubs parse the top-level manifest before looking at releases. A renamed extension
     # that claims compatibility with an unknown permission makes them reject the entire catalog.
@@ -219,7 +263,9 @@ def needs_fallback(manifest, previous):
         raise ValueError(f"permissions.secrets requires engines.persona >= {MANAGED_SECRETS_BUILD}")
     if understates_speech_provider_floor(manifest):
         raise ValueError(f"x-speech-provider / speech.provide requires engines.persona >= {SPEECH_PROVIDER_BUILD}")
+    check_repository_hosts_floor(manifest)
     return (raises_floor(manifest, previous)
+            and not withdrawn(previous)
             and not understates_secrets_floor(previous["manifest"])
             and not understates_speech_provider_floor(previous["manifest"]))
 
@@ -289,6 +335,76 @@ def current_release(entry):
 
 def release_fields(entry):
     return {key: entry[key] for key in RELEASE_FIELDS if key in entry}
+
+
+def released_build():
+    build = os.environ.get("PERSONA_RELEASE_BUILD", "")
+    if not re.fullmatch(r"[1-9][0-9]{11}", build):
+        raise ValueError("publication requires PERSONA_RELEASE_BUILD from the latest stable release")
+    return int(build)
+
+
+def withdrawn(release):
+    m = release["manifest"]
+    return (m["id"], m["version"]) in WITHDRAWN
+
+
+def deferred_entry(previous):
+    """Keep signed history minus withdrawals. Never promote a newer schema to the legacy slot."""
+    if previous is None or withdrawn(previous):
+        return None
+    entry = previous.copy()
+    kept = [r for r in entry.pop("releases", ()) if not withdrawn(r)]
+    if kept:
+        entry["releases"] = kept
+    return entry
+
+
+def selected_package(releases, build, platform):
+    """The Hub prefers the newest compatible release with a package for its own platform."""
+    for release in releases:  # descending SemVer, top-level last
+        floor, ceiling = persona_bounds(release["manifest"])
+        if floor <= build < ceiling:
+            for package in release["packages"]:
+                if package_platform(package) in (platform, "any"):
+                    return release, package
+    return None, None
+
+
+@functools.cache
+def recover_release(extension_id, version, commit):
+    url = f"https://raw.githubusercontent.com/{DISTRIBUTION_REPOSITORY}/{commit}/persona-extensions.json"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        data = response.read(MAX_CATALOG_BYTES + 1)
+    if len(data) > MAX_CATALOG_BYTES:
+        raise ValueError("recovery catalog exceeds the maximum supported size")
+    _, body = verified_data(data)
+    for entry in body["extensions"]:
+        if entry["manifest"]["id"] == extension_id:
+            for release in entry.get("releases", ()):
+                if release["manifest"]["version"] == version:
+                    return release
+    raise ValueError(f"{extension_id}: missing {version} in the pinned signed catalog")
+
+
+def retained_releases(current, previous):
+    """Keep only stable Hub winners beyond the newest and the immutable top-level release."""
+    m = current["manifest"]
+    old = previous.get("releases", ())
+    if not old:
+        return []
+    build = released_build()
+    candidates = [r for r in old if r["manifest"]["version"] != m["version"] and not withdrawn(r)]
+    recovery = RECOVER.get(m["id"])
+    if recovery and persona_floor(m) > build:
+        version, commit = recovery
+        if ((m["id"], version) not in WITHDRAWN and all(r["manifest"]["version"] != version for r in candidates)
+                and version_key(previous["manifest"]["version"]) < version_key(version) < version_key(m["version"])):
+            candidates.append(recover_release(m["id"], version, commit))
+            candidates.sort(key=lambda r: version_key(r["manifest"]["version"]), reverse=True)
+    # At most one extra release per Hub platform, plus current, fits within RELEASE_MOST.
+    winners = [selected_package([current, *candidates], build, p)[0] for p in MARKET_PLATFORMS]
+    return [r for r in candidates if r in winners]
 
 
 def valid_icon_path(value):
@@ -417,9 +533,11 @@ def validate_generation(generation):
             or not GENERATION_FIELDS <= set(generation)
             or not set(generation) <= allowed_fields):
         raise ValueError("new catalog requires signed generation provenance")
-    if not any(generation["repository"] == repository and
-               generation["repository_id"] == repository_id
-               for repository, repository_id in CATALOG_REPOSITORIES):
+    repository_id = generation["repository_id"]
+    # bool is a subclass of int; require the exact integer type so true cannot stand in for an id.
+    if (type(repository_id) is not int or
+            not any(generation["repository"] == repository and repository_id == accepted
+                    for repository, accepted in CATALOG_REPOSITORIES)):
         raise ValueError("generation repository identity mismatch")
     if not isinstance(generation["source_commit"], str) or not FULL_SHA_RE.fullmatch(generation["source_commit"]):
         raise ValueError("generation source_commit must be a full SHA")
@@ -446,7 +564,12 @@ def invalid_constant(value):
 
 
 def loads(data):
-    return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    if not isinstance(data, (str, bytes, bytearray)):
+        raise ValueError("catalog JSON must be text or bytes")
+    try:
+        return json.loads(data, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except RecursionError as error:
+        raise ValueError("catalog JSON nesting exceeds limit") from error
 
 
 def encode(value):
@@ -456,7 +579,10 @@ def encode(value):
 def public_raw(line):
     if not isinstance(line, str) or not line.startswith("ed25519:"):
         raise ValueError("not an Ed25519 public key")
-    raw = base64.b64decode(line[8:], validate=True)
+    try:
+        raw = base64.b64decode(line[8:], validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("Ed25519 public key is not valid base64") from error
     if len(raw) != 32:
         raise ValueError("public key must be 32 bytes")
     return raw
@@ -467,20 +593,42 @@ def key_id(raw):
 
 
 def openssl(*args):
-    result = subprocess.run(["openssl", *map(str, args)], capture_output=True, timeout=30)
+    try:
+        result = subprocess.run(
+            ["openssl", *map(str, args)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        # Never surface process errors, diagnostics or key paths.
+        raise ValueError("OpenSSL operation failed: " + str(args[0])) from error
     if result.returncode:
         # Never include OpenSSL diagnostics or key paths in logs.
-        raise ValueError("OpenSSL operation failed: " + args[0])
+        raise ValueError("OpenSSL operation failed: " + str(args[0]))
     return result.stdout
 
 
 def verify_signature(payload, signature, public_key=None):
     raw = public_raw(public_key or APPROVED_PUBLIC_KEY)
-    if not isinstance(signature, dict) or signature.get("alg") != "ed25519":
+    if not isinstance(signature, dict):
+        raise ValueError("signature must be an object")
+    if set(signature) - SIGNATURE_FIELDS:
+        raise ValueError("signature contains unsupported fields")
+    if signature.get("alg") != "ed25519":
         raise ValueError("signature algorithm must be ed25519")
-    if signature.get("key_id") != key_id(raw):
+    signature_key_id = signature.get("key_id")
+    if not isinstance(signature_key_id, str) or not signature_key_id:
+        raise ValueError("signature key_id must be a non-empty string")
+    if signature_key_id != key_id(raw):
         raise ValueError("signature key does not match approved key")
-    sig = base64.b64decode(signature.get("sig", ""), validate=True)
+    encoded_signature = signature.get("sig")
+    if not isinstance(encoded_signature, str) or not encoded_signature:
+        raise ValueError("signature sig must be a non-empty base64 string")
+    try:
+        sig = base64.b64decode(encoded_signature, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("signature sig is not valid base64") from error
     if len(sig) != 64:
         raise ValueError("signature must be 64 bytes")
     with tempfile.TemporaryDirectory() as directory:
@@ -493,8 +641,16 @@ def verify_signature(payload, signature, public_key=None):
                 "-in", d / "payload", "-sigfile", d / "signature")
 
 
+def require_nonnegative_integer(value, field):
+    # type(...) is int, not isinstance: True/False are int subclasses and must not count.
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{field} must be a nonnegative integer")
+
+
 def validate_payload(payload):
-    if not isinstance(payload, dict) or payload.get("market_version") != 1:
+    if (not isinstance(payload, dict)
+            or type(payload.get("market_version")) is not int
+            or payload.get("market_version") != 1):
         raise ValueError("unsupported catalog payload")
     entries = payload.get("extensions")
     if not isinstance(entries, list):
@@ -523,8 +679,9 @@ def validate_payload(payload):
             else:
                 raise ValueError("icon_url must be an immutable official HTTPS URL")
         if ranked or "downloads" in entry:
-            if type(entry.get("downloads")) is not int or entry["downloads"] < 0:
-                raise ValueError("downloads must be a nonnegative integer")
+            require_nonnegative_integer(entry.get("downloads"), "downloads")
+        if "downloads_7d" in entry:
+            require_nonnegative_integer(entry["downloads_7d"], "downloads_7d")
         extension_id = entry["manifest"]["id"]
         try:
             validate_release(entry, extension_id, compatibility=True)
@@ -607,6 +764,30 @@ def package_platform(package):
     return platforms[0]
 
 
+def package_platforms(manifest):
+    """The platforms a new version is published for, one package each; empty: one package for every platform.
+
+    Only a hub program is per platform. A node program or a skill's program goes to other computers, and a web page
+    to the apps, so an extension with any of those keeps the one package that holds everything."""
+    if not isinstance(manifest, dict):
+        return []
+    contributes = manifest.get("contributes")
+    contributes = contributes if isinstance(contributes, dict) else {}
+    runtime = manifest.get("runtime")
+    command = runtime.get("command") if isinstance(runtime, dict) else None
+    skills = contributes.get("skills")
+    ui = contributes.get("ui")
+    if (not isinstance(command, dict) or len(command) < 2 or manifest.get("node") or contributes.get("web_shells") or
+            any(isinstance(skill, dict) and skill.get("programs") for skill in (skills if isinstance(skills, list) else ())) or
+            any(isinstance(item, dict) and "web_bundle" in item for item in (ui if isinstance(ui, list) else ()))):
+        return []
+    platforms = sorted(command)
+    if any(not isinstance(platform, str) or not re.fullmatch(r"(?:linux|darwin|windows)-(?:amd64|arm64)", platform)
+           for platform in platforms):
+        raise ValueError("unsafe package platform")
+    return platforms
+
+
 def envelope(payload, signatures):
     # Strict UTF-8 round trip preserves all signed bytes, including whitespace and trailing newline.
     text = payload.decode("utf-8")
@@ -615,10 +796,17 @@ def envelope(payload, signatures):
 
 
 def verified(path=CATALOG, public_key=None):
-    return verified_data(pathlib.Path(path).read_bytes(), public_key)
+    # Read one byte past the cap so an oversized file is rejected without loading it whole.
+    with pathlib.Path(path).open("rb") as handle:
+        data = handle.read(MAX_CATALOG_BYTES + 1)
+    if len(data) > MAX_CATALOG_BYTES:
+        raise ValueError("catalog exceeds the maximum supported size")
+    return verified_data(data, public_key)
 
 
 def verified_data(data, public_key=None):
+    if not isinstance(data, (bytes, str)):
+        raise ValueError("catalog data must be UTF-8 text or bytes")
     wrapper = loads(data)
     if not isinstance(wrapper, dict) or set(wrapper) != {"payload", "signatures"}:
         raise ValueError("catalog must be a single signed envelope")

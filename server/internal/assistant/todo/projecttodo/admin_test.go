@@ -10,46 +10,30 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
 
 func adminEnv(t *testing.T) (*fakeHost, *http.ServeMux, *db.DB) {
 	t.Helper()
-	ctx := context.Background()
-	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if url == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set")
-	}
-	// A fresh database of the test's own.
-	own, drop, err := dbtest.Own(ctx, url)
-	if err != nil || own == url {
-		t.Skipf("requires a role that can create disposable databases: %v", err)
-	}
-	t.Cleanup(drop)
-	d, err := db.Open(ctx, own, db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	d.UseTodoState(statestore.Machine{})
-	if err := d.TruncateForTest(ctx); err != nil {
-		t.Fatal(err)
-	}
+	d := openCopy(t, false)
+	h, mux := adminEnvOn(t, d)
+	return h, mux, d
+}
+
+func adminEnvOn(t *testing.T, d *db.DB) (*fakeHost, *http.ServeMux) {
+	t.Helper()
 	d.SetProjectTodoNotesKey([]byte("fictitious-isolated-test-key-not-a-secret"))
 	h := &fakeHost{d: d, rows: map[string]db.TodoRow{}}
 	mux := http.NewServeMux()
 	reg := func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }
 	Routes(h, reg)
 	AdminRoutes(h, reg)
-	return h, mux, d
+	return h, mux
 }
 
 func adminDo(t *testing.T, mux *http.ServeMux, role, method, path string, body any) (int, map[string]any) {

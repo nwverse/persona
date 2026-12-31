@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -88,9 +89,9 @@ func TestStopAndRetireClassifyNonHexRuntimeSessions(t *testing.T) {
 	}
 
 	// Mark the assistant session in state so runtimeAssistant(agyAsstID) is true.
-	n.state.put(agyAsstID, sessionState{Launcher: "agy", Cwd: asstDir, IsMain: true})
+	recordtest.Put(n.state, agyAsstID, recordtest.Row{Launcher: "agy", Cwd: asstDir, IsMain: true})
 	// Also record state for agyID to verify a refused session.stop does not mutate its StopCause.
-	n.state.put(agyID, sessionState{Launcher: "agy", Cwd: "/tmp/work"})
+	recordtest.Put(n.state, agyID, recordtest.Row{Launcher: "agy", Cwd: "/tmp/work"})
 
 	waitFor(t, "runtime sessions owned by node", func() bool {
 		h1, _, k1 := n.runtimes.belongs(agyID)
@@ -256,8 +257,8 @@ func TestRuntimeRetirePersistsStopCauseAndInfo(t *testing.T) {
 					if method != "state.load" {
 						return nil, nil, false
 					}
-					st, _ := n.state.get(id)
-					return map[string]any{"sessions": map[string]sessionState{id: st}}, nil, true
+					st, _ := recordtest.Get(n.state, id)
+					return map[string]any{"sessions": map[string]recordtest.Row{id: st}}, nil, true
 				}
 			}
 			raw, err := nodeCall(t, n, "session.retire", map[string]any{
@@ -279,7 +280,7 @@ func TestRuntimeRetirePersistsStopCauseAndInfo(t *testing.T) {
 			if got, ok := h.stopCause(id); !ok || got != tc.want {
 				t.Fatalf("runtime stop cause = %q (present=%v), want %q", got, ok, tc.want)
 			}
-			if _, ok := n.state.get(id); ok {
+			if _, ok := recordtest.Get(n.state, id); ok {
 				t.Fatal("runtime-owned session gained a Persona-owned state record")
 			}
 			infoRaw, err := nodeCall(t, n, "session.info", map[string]any{"session_id": id})
@@ -356,9 +357,7 @@ func TestRuntimeRetireRefusesHostPaneSnapshotLag(t *testing.T) {
 		h, _, known := n.runtimes.belongs(id)
 		return h != nil && known
 	})
-	n.mu.Lock()
-	n.agents[id] = host.Agent{Agent: "paseo", PaneID: "w1:p1"}
-	n.mu.Unlock()
+	seedLiveAgent(n, id, host.Agent{Agent: "paseo", PaneID: "w1:p1"})
 	if _, err := nodeCall(t, n, "session.retire", map[string]any{"session_id": id, "close_terminal": true}); err == nil {
 		t.Fatal("runtime session with a live host pane was retired")
 	} else if code, _ := refusalOf(t, err); code != notRetirable {
@@ -369,9 +368,7 @@ func TestRuntimeRetireRefusesHostPaneSnapshotLag(t *testing.T) {
 	}
 	// A runtime row can have lost its pane_id while the terminal merge still remembers the pane. That snapshot lag
 	// must fail closed too, not fall through to a terminal close.
-	n.mu.Lock()
-	delete(n.agents, id)
-	n.mu.Unlock()
+	deleteLiveAgent(n, id)
 	conn, _, _ := n.runtimes.belongs(id)
 	conn.mu.Lock()
 	if conn.panes == nil {
@@ -409,8 +406,8 @@ func TestRuntimeRetireRetriesFailedUserClose(t *testing.T) {
 		if method != "state.load" {
 			return nil, nil, false
 		}
-		st, _ := n.state.get(id)
-		return map[string]any{"sessions": map[string]sessionState{id: st}}, nil, true
+		st, _ := recordtest.Get(n.state, id)
+		return map[string]any{"sessions": map[string]recordtest.Row{id: st}}, nil, true
 	}
 	calls := 0
 	rt.answer = func(method string, _ json.RawMessage) (any, error) {

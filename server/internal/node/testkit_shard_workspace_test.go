@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -184,8 +185,8 @@ func worktreeNode(t *testing.T) worktreeFixture {
 // setWorktreeSupport decides whether the fake herdr "has" the worktree command, for this test only.
 func setWorktreeSupport(t *testing.T, ok bool) {
 	t.Helper()
-	worktreeSupport.Set("", ok)
-	t.Cleanup(func() { worktreeSupport.Clear("") })
+	classic.WorktreeSupport.Set("", ok)
+	t.Cleanup(func() { classic.WorktreeSupport.Clear("") })
 }
 
 func sharedStoreRequest(t *testing.T, home, upstream, name, branch string) taskworkspace.Request {
@@ -347,25 +348,6 @@ func workspaceTemp(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return path
-}
-
-// inLoginShell runs script the way loginShell does (`<shell> -ic`), with defs as the shell's rc file and nothing else
-// from this machine: zsh reads $ZDOTDIR/.zshrc, bash ~/.bashrc.
-func inLoginShell(t *testing.T, shell, defs, script string) string {
-	t.Helper()
-	path, err := exec.LookPath(shell)
-	if err != nil {
-		t.Skip("no " + shell)
-	}
-	dir := t.TempDir()
-	rc := map[string]string{"zsh": ".zshrc", "bash": ".bashrc"}[shell]
-	if err := os.WriteFile(filepath.Join(dir, rc), []byte(defs), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(context.Background(), path, "-ic", script)
-	cmd.Env = []string{"HOME=" + dir, "ZDOTDIR=" + dir, "PATH=/usr/bin:/bin", "USER=tester", "TERM=dumb"}
-	out, _ := cmd.Output()
-	return string(out)
 }
 
 func localWorkspaceSource(t *testing.T, n *Node, cwd, branch string) taskworkspace.LocalSource {

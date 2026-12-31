@@ -598,6 +598,49 @@ class UxInvariantsU1PermissionTest {
         assertTrue(errors.isEmpty())
     }
 
+    @Test fun confirmedOwnerRowExposesRequestedModeAndUndoRestoresFallback() = runTest {
+        for (requested in listOf("auto", "bypassPermissions", "acceptEdits")) {
+            val review = rowPreview(requested = requested)
+            val api = FailClosedPlanApi(review)
+            val controller = PlanPermissionController(
+                planFor(review),
+                hostFor(TasksStore(api, connection, backgroundScope), mutableListOf()),
+            )
+            controller.loadPreview()
+            val unconfirmed = requireNotNull(controller.choiceFor(0))
+            assertTrue("$requested: unconfirmed stays blocked", unconfirmed.isBlocked)
+            assertEquals("$requested: unconfirmed shows the fallback", "default", unconfirmed.selectedMode)
+            assertFalse(unconfirmed.isOwnerConfirmedRow)
+
+            controller.confirmOwner(0)
+            val confirmed = requireNotNull(controller.choiceFor(0))
+            assertFalse("$requested: confirmed row is ready", confirmed.isBlocked)
+            assertTrue(confirmed.isOwnerConfirmedRow)
+            assertEquals("$requested: confirmed header resolves the requested mode", requested, confirmed.selectedMode)
+            assertEquals(requested, confirmed.requestedMode)
+            assertFalse("$requested: confirmed row is not marked adjusted", confirmed.isAdjusted)
+
+            controller.cancelOwnerConfirm(0)
+            val undone = requireNotNull(controller.choiceFor(0))
+            assertTrue("$requested: undo blocks the row again", undone.isBlocked)
+            assertEquals("$requested: undo restores the fallback", "default", undone.selectedMode)
+        }
+
+        // A preview row without a requested mode never becomes confirmable or starts at a confirmed mode.
+        val blank = rowPreview(requested = "  ", ownerConfirmable = true, revision = "rev-1")
+        val blankController = PlanPermissionController(
+            planFor(blank),
+            hostFor(TasksStore(FailClosedPlanApi(blank), connection, backgroundScope), mutableListOf()),
+        )
+        blankController.loadPreview()
+        blankController.confirmOwner(0)
+        val blankChoice = requireNotNull(blankController.choiceFor(0))
+        assertTrue("blank requested mode stays blocked", blankChoice.isBlocked)
+        assertFalse(blankChoice.isOwnerConfirmableRow)
+        assertFalse(blankChoice.isOwnerConfirmedRow)
+        assertEquals("default", blankChoice.selectedMode)
+    }
+
     @Test fun ownerConfirmationFailsClosedUnlessEveryProtocolConditionHolds() = runTest {
         val cases = listOf(
             "unconfirmable flag false" to rowPreview(ownerConfirmable = false, cause = PlanUnverifiedCause.ComputerOffline),

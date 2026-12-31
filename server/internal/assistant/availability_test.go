@@ -32,8 +32,8 @@ func TestAvailabilityReplyWaitAndRounds(t *testing.T) {
 	ft := newFleetTest(t)
 	ft.f.sessions["mac"], ft.f.known["conv"] = nil, true // the fake hub answers the sends to it
 	s := ft.s
-	m, _ := s.fleetMachine("mac")
-	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: m.assistantCwd(), Status: proto.StatusIdle, LastText: "earlier"}
+	m, _ := s.fleetMachineByID("mac", false)
+	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: m.AssistantCwd(), Status: proto.StatusIdle, LastText: "earlier"}
 	ref := SessionRef{MachineID: "mac", SessionID: "conv"}
 	list := func(status, text string, queued ...string) {
 		c := conv
@@ -94,8 +94,8 @@ func TestAvailabilityReplyWaitAndRounds(t *testing.T) {
 func TestAvailabilityReplyWaitFallbacks(t *testing.T) {
 	ft := newFleetTest(t)
 	s := ft.s
-	m, _ := s.fleetMachine("mac")
-	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: m.assistantCwd(), Status: proto.StatusIdle, LastText: "OK"}
+	m, _ := s.fleetMachineByID("mac", false)
+	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: m.AssistantCwd(), Status: proto.StatusIdle, LastText: "OK"}
 	ref := SessionRef{MachineID: "mac", SessionID: "conv"}
 	ft.sessions("mac", conv)
 	s.UserSpoke(t.Context(), ref)
@@ -143,8 +143,8 @@ func TestAvailabilityReplyWaitFallbacks(t *testing.T) {
 func availConv(t *testing.T) (ft *fleetTest, ref SessionRef, list func(status, text string, queued ...string)) {
 	ft = newFleetTest(t)
 	ft.f.sessions["mac"], ft.f.known["conv"] = nil, true // the fake hub answers the sends to it
-	m, _ := ft.s.fleetMachine("mac")
-	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: m.assistantCwd(), Status: proto.StatusIdle, LastText: "earlier"}
+	m, _ := ft.s.fleetMachineByID("mac", false)
+	conv := proto.Session{SessionID: "conv", Agent: "claude", Cwd: m.AssistantCwd(), Status: proto.StatusIdle, LastText: "earlier"}
 	list = func(status, text string, queued ...string) {
 		c := conv
 		c.Status, c.LastText, c.Queued = status, text, queued
@@ -335,14 +335,14 @@ func TestAvailabilityQueueWait(t *testing.T) {
 	if n := s.queueRelay("receiver", relayMsg{Tool: superviseTool, Text: "Synthetic supervision."}); n != 2 {
 		t.Fatalf("queued %d", n)
 	}
-	queued := s.relays.st.Queue["receiver"][1]
+	queued := queueIn(s.relays.st.Queue, "receiver")[1]
 	if queued.Depth != 2 || queued.QueuedAt.IsZero() {
 		t.Fatalf("queued %+v", queued)
 	}
 	if !s.replaceQueuedSupervise("receiver", relayMsg{Tool: superviseTool, Text: "A later one."}) {
 		t.Fatal("not replaced")
 	}
-	if got := s.relays.st.Queue["receiver"][1]; got.Text != "A later one." || !got.QueuedAt.Equal(queued.QueuedAt) || got.Depth != 2 {
+	if got := queueIn(s.relays.st.Queue, "receiver")[1]; got.Text != "A later one." || !got.QueuedAt.Equal(queued.QueuedAt) || got.Depth != 2 {
 		t.Fatalf("the replacement lost when the first was queued: %+v", got)
 	}
 	now := s.availabilityQueued(t.Context(), time.Now())

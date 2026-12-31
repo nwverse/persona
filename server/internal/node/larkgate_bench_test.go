@@ -5,6 +5,8 @@ package node
 import (
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,8 +28,8 @@ func BenchmarkClassifyLark(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				classifyLark(benchLarkCmd, bc.gates, "", nil)
-				readsOnlyMemory("timeout 5 cat MEMORY.md", "/tmp", "/tmp")
+				larkgate.ClassifyLark(benchLarkCmd, bc.gates, "", nil)
+				nodeassistant.ReadsOnlyMemory("timeout 5 cat MEMORY.md", "/tmp", "/tmp")
 			}
 		})
 	}

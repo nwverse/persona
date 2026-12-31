@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -48,9 +51,7 @@ func TestClearSegmentInterrupt(t *testing.T) {
 				_, leave := n.activeAsks.Enter(t.Context(), proto.Interaction{SessionID: testThread, Kind: proto.IxPermission})
 				defer leave()
 			case "native approval":
-				c.mu.Lock()
-				c.asks["1"] = func() {}
-				c.mu.Unlock()
+				pendingAsk(c, "1")
 			case "background work":
 				f.mu.Lock()
 				f.results["thread/backgroundTerminals/list"] = map[string]any{"data": []map[string]string{{"command": "watch a build"}}}
@@ -100,28 +101,27 @@ func TestClearSegmentInterrupt(t *testing.T) {
 				if !errors.As(err, &failure) || failure.Code != tc.code || json.Unmarshal(failure.Data, &current) != nil || current.Status == "" || current.Delivered != "none" {
 					t.Fatalf("want %s with current state, got %v %+v", tc.code, err, failure)
 				}
-				if len(f.sent("turn/interrupt")) != 0 || current.TurnID != c.turn() {
+				if len(f.sent("turn/interrupt")) != 0 || current.TurnID != c.Turn() {
 					t.Fatal("a refusal interrupted a turn or returned stale state")
 				}
 			}
 			if len(f.sent("thread/backgroundTerminals/clean")) != 0 {
 				t.Fatal("clear called the broad Stop cleanup")
 			}
-			if st, _ := n.state.get(testThread); st.StopCause != "" {
+			if st, _ := recordtest.Get(n.state, testThread); st.StopCause != "" {
 				t.Fatalf("clear recorded a user Stop: %v", st.StopCause)
 			}
 		})
 	}
 }
 
-func clearSegmentCodex(t *testing.T) (*Node, *codexConn, *fakeAppServer) {
+func clearSegmentCodex(t *testing.T) (*Node, *nodeassistant.CodexConn, *fakeAppServer) {
 	t.Helper()
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	p, c, f := newFakeCodex(t, n, t.TempDir())
-	p.id, c.threadID = testThread, testThread
+	p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 	n.processes.Register(testThread, "", p)
-	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.cwd})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd})
 	f.mu.Lock()
 	f.results["thread/backgroundTerminals/list"] = map[string]any{"data": []any{}}
 	f.results["thread/read"] = map[string]any{"thread": map[string]any{"id": testThread, "status": map[string]string{"type": "active"}}}
@@ -132,7 +132,7 @@ func clearSegmentCodex(t *testing.T) (*Node, *codexConn, *fakeAppServer) {
 
 func TestClearSegmentWithoutOwnedTurnRefuses(t *testing.T) {
 	n := codexTestNode(t)
-	n.state.put(testThread, sessionState{Launcher: "claude"})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude"})
 	_, err := nodeCall(t, n, "assistant.segment.interrupt", map[string]any{"session_id": testThread, "expected_turn_id": "unproven", "expires_at": time.Now().Add(time.Second)})
 	if got := rpcCode(err); got != "segment_turn_unverified" {
 		t.Fatalf("unverified turn: %v", err)
@@ -141,20 +141,19 @@ func TestClearSegmentWithoutOwnedTurnRefuses(t *testing.T) {
 
 func TestClearSegmentAlternateProfileUsesRawThreadID(t *testing.T) {
 	const rawThread = "019a0000-2000-7000-8000-333333333312"
-	customHome := sessionScopePath(t.TempDir())
+	customHome := sessionScopePathIn(t.TempDir(), nil)
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	p, c, f := newFakeCodex(t, n, t.TempDir())
+	p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{ResumeHome: customHome, ResumeThread: rawThread})
 	public := codexSourceID(customHome, rawThread, n.codexHome())
-	c.resumeSource = codexSource{home: customHome, thread: rawThread}
-	n.state.put(public, sessionState{Launcher: "codex", Cwd: p.cwd})
+	recordtest.Put(n.state, public, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd})
 	f.mu.Lock()
 	f.results["initialize"] = map[string]string{"codexHome": customHome}
 	f.results["thread/resume"] = map[string]any{"thread": map[string]string{"id": rawThread}}
 	f.results["thread/backgroundTerminals/list"] = map[string]any{"data": []any{}}
 	f.results["thread/read"] = map[string]any{"thread": map[string]any{"id": rawThread, "status": map[string]string{"type": "active"}}}
 	f.mu.Unlock()
-	if err := c.start(t.Context(), public, p.cwd, true); err != nil {
+	if err := n.openAssistantCodex(t.Context(), c, public, p.StartedWith().Cwd, true); err != nil {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
@@ -214,12 +213,12 @@ func TestClearSegmentRetireRefusesQueuedInputAndPendingCard(t *testing.T) {
 	for _, kind := range []string{"queued input", "pending card"} {
 		t.Run(kind, func(t *testing.T) {
 			n, c, _ := clearSegmentCodex(t)
+			p := n.localSessionProc(testThread)
 			codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "turn-1", "status": "completed"}})
+			var held string
 			switch kind {
 			case "queued input":
-				c.p.mu.Lock()
-				c.p.written = append(c.p.written, assistantInput{queued: true})
-				c.p.mu.Unlock()
+				held = holdsInput(t, p, true, agentexec.ProcessInput{})
 			case "pending card":
 				n.setPendingInteractionSessions([]string{testThread})
 			}
@@ -230,13 +229,11 @@ func TestClearSegmentRetireRefusesQueuedInputAndPendingCard(t *testing.T) {
 			if err := call(); rpcCode(err) != assistantwire.CodeConversationBusy {
 				t.Fatalf("retired with %s: %v", kind, err)
 			}
-			if st, _ := n.state.get(testThread); st.SegmentRetired {
+			if st, _ := recordtest.Get(n.state, testThread); st.SegmentRetired {
 				t.Fatal("refusal retired the segment")
 			}
 			n.setPendingInteractionSessions(nil)
-			c.p.mu.Lock()
-			c.p.written = nil
-			c.p.mu.Unlock()
+			p.CommandLifecycle(held, "cancelled")
 			if err := call(); err != nil {
 				t.Fatalf("retirement retry: %v", err)
 			}
@@ -252,17 +249,15 @@ func TestClearSegmentRechecksTurnAndApprovalAfterInventory(t *testing.T) {
 			if kind == "new approval" {
 				want = "segment_interaction_pending"
 			}
-			c.writeMessage = func(raw []byte) error {
-				var call codexMessage
-				if json.Unmarshal(raw, &call) == nil && call.Method == "thread/read" {
+			f.beforeAnswer(func(call agentexec.CodexMessage) {
+				if call.Method == "thread/read" {
 					if kind == "new turn" {
 						codexEvent(t, c, "turn/started", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "turn-2"}})
 					} else {
 						n.setPendingInteractionSessions([]string{testThread})
 					}
 				}
-				return c.p.write(raw)
-			}
+			})
 			_, err := nodeCall(t, n, "assistant.segment.interrupt", map[string]any{
 				"session_id": testThread, "expected_turn_id": "turn-1", "expires_at": time.Now().Add(time.Minute),
 			})
@@ -273,30 +268,36 @@ func TestClearSegmentRechecksTurnAndApprovalAfterInventory(t *testing.T) {
 	}
 }
 
-func TestClearSegmentRetireRechecksCardAfterRefreshingTasks(t *testing.T) {
-	n, c, _ := clearSegmentCodex(t)
+// endTurnLeavingAStaleTask ends the fixture's turn with a background task still running, which then ends unnoticed.
+func endTurnLeavingAStaleTask(t *testing.T, n *Node, c *nodeassistant.CodexConn, f *fakeAppServer) {
+	t.Helper()
+	runs := func(commands ...map[string]string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.results["thread/backgroundTerminals/list"] = map[string]any{"data": append([]map[string]string{}, commands...)}
+	}
+	runs(map[string]string{"command": "finished background task"})
 	codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "turn-1", "status": "completed"}})
-	// Wait for the completion notification's inventory sync before making the cached list stale.
 	waitFor(t, "completion inventory", func() bool {
-		c.p.mu.Lock()
-		defer c.p.mu.Unlock()
-		return c.p.tasksObserved
+		now := nowOf(n.localSessionProc(testThread))
+		return now.TasksObserved && len(now.Tasks) == 1
 	})
-	c.p.mu.Lock()
-	c.p.tasks = []string{"finished background task"}
-	c.p.mu.Unlock()
-	c.writeMessage = func(raw []byte) error {
-		var call codexMessage
-		if json.Unmarshal(raw, &call) == nil && call.Method == "thread/backgroundTerminals/list" {
+	runs()
+}
+
+func TestClearSegmentRetireRechecksCardAfterRefreshingTasks(t *testing.T) {
+	n, c, f := clearSegmentCodex(t)
+	endTurnLeavingAStaleTask(t, n, c, f)
+	f.beforeAnswer(func(call agentexec.CodexMessage) {
+		if call.Method == "thread/backgroundTerminals/list" {
 			n.setPendingInteractionSessions([]string{testThread})
 		}
-		return c.p.write(raw)
-	}
+	})
 	req := map[string]any{"session_id": testThread, "segment_epoch": 1}
 	if _, err := nodeCall(t, n, "assistant.segment.retire", req); rpcCode(err) != assistantwire.CodeConversationBusy {
 		t.Fatalf("retirement after card arrived: %v", err)
 	}
-	if st, _ := n.state.get(testThread); st.SegmentRetired {
+	if st, _ := recordtest.Get(n.state, testThread); st.SegmentRetired {
 		t.Fatal("retirement sealed while a card was pending")
 	}
 	n.setPendingInteractionSessions(nil)
@@ -318,7 +319,7 @@ func TestClearSegmentTurnAgyAndLocalIdleVsActive(t *testing.T) {
 
 		n.runtimes = newRuntimeRegistry()
 		h := n.runtimes.add(nil)
-		h.ready, h.hello.Runtime = true, runtimeID
+		readyAs(h, runtimeID, "")
 		row.SessionID = agySession
 		if runtimeID == agyRuntimeID {
 			row.Agent = agyAgent
@@ -419,7 +420,7 @@ func TestClearSegmentTurnAgyAndLocalIdleVsActive(t *testing.T) {
 
 	t.Run("known exited local native session reports idle while unknown session stays fail-closed", func(t *testing.T) {
 		n := codexTestNode(t)
-		n.state.put(testThread, sessionState{Launcher: "claude"})
+		recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude"})
 		if got := readTurn(t, n, testThread); got.Status != proto.StatusIdle || got.Reason != "" {
 			t.Fatalf("exited local session got %+v, want idle with empty reason", got)
 		}
@@ -430,13 +431,13 @@ func TestClearSegmentTurnAgyAndLocalIdleVsActive(t *testing.T) {
 
 	t.Run("disconnected runtime session and non-attributable local process stay fail-closed", func(t *testing.T) {
 		n := codexTestNode(t)
-		n.state.put(agySession, sessionState{Launcher: agyAgent})
+		recordtest.Put(n.state, agySession, recordtest.Row{Launcher: agyAgent})
 		if got := readTurn(t, n, agySession); got.Status != proto.StatusUnknown || got.Reason != "segment_turn_unverified" {
 			t.Fatalf("disconnected runtime session got %+v, want unknown + segment_turn_unverified", got)
 		}
-		n.state.put(testThread, sessionState{Launcher: "claude"})
-		proc := &assistantProc{id: testThread, agent: "claude"}
-		proc.reaped.Store(true)
+		recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude"})
+		proc := testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude"})
+		proc.WaitedFor()
 		n.mu.Lock()
 		n.processes.Register(testThread, "", proc)
 		n.mu.Unlock()

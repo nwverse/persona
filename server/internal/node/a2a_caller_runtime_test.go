@@ -14,8 +14,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -138,13 +142,13 @@ func TestA2AAgentCallerRuntimeAgyAndSecurityBoundaries(t *testing.T) {
 	setRuntimeConnPID(t, n, "agy-b", 2000)
 
 	// Mark sessAsst as an assistant conversation so non-assistant callers can never claim it.
-	n.state.put(sessAsst, sessionState{Cwd: identity.AssistantDir(n.home)})
+	recordtest.Put(n.state, sessAsst, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
 	// Register a Codex thread victim so cross-runtime pivoting is tested.
 	n.codices = newCodexRegistry()
 	n.codices.threads[codexVictim] = codexSource{home: "/profiles/codex", thread: codexVictim}
 	// Register a pane owned by another agent above the runtime to verify runtime isolation.
 	n.mu.Lock()
-	n.panes = map[string]string{"w1:p1": "pane-agent"}
+	n.panes = boundPanes(map[string]string{"w1:p1": "pane-agent"})
 	n.mu.Unlock()
 
 	parents := map[int]int{
@@ -286,18 +290,16 @@ func TestA2AAgentCallerManagedCodexAndSpoofRejection(t *testing.T) {
 	n.codices.threads[threadAmbig] = codexSource{home: legacyHome, thread: threadAmbig}
 	n.codices.threads[pubAmbigCustom] = codexSource{home: customHome, thread: threadAmbig}
 
-	n.mu.Lock()
-	n.panes = map[string]string{
+	n.panes = boundPanes(map[string]string{
 		"w1:p1": threadLegacy,
 		"w2:p2": pubCustom,
 		"w3:p3": pubAmbigCustom,
 		"w4:p4": threadUnindex,
 		"w9:p9": "another-agent",
-	}
-	n.agents = map[string]host.Agent{
+	})
+	seedLiveAgents(n, map[string]host.Agent{
 		threadUnindex: {PaneID: "w4:p4", Agent: "codex"},
-	}
-	n.mu.Unlock()
+	})
 
 	parents := map[int]int{
 		// 1. Shared app-server daemon Codex (no pane, CODEX_THREAD_ID in env).
@@ -453,7 +455,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishRuntimeSessions(t, n, agyRt, sessA, sessAsst)
-	n.state.put(sessAsst, sessionState{Cwd: identity.AssistantDir(n.home)})
+	recordtest.Put(n.state, sessAsst, recordtest.Row{Cwd: identity.AssistantDir(n.home)})
 
 	origLineage := nodeLineage
 	t.Cleanup(func() { nodeLineage = origLineage })
@@ -580,7 +582,7 @@ func TestServeSockManagedCodexOverUnixSocket(t *testing.T) {
 	n.codices.config.LegacyHome = "/home/user/.codex"
 	n.codices.threads[thread] = codexSource{home: "/home/user/.codex", thread: thread}
 	n.mu.Lock()
-	n.panes = map[string]string{"w1:p1": thread}
+	n.panes = boundPanes(map[string]string{"w1:p1": thread})
 	n.mu.Unlock()
 
 	origEnv := paneEnvOfPID
@@ -667,7 +669,7 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 	n.hosts = herdrHosts(h)
 
 	n.mu.Lock()
-	n.panes = map[string]string{
+	n.panes = boundPanes(map[string]string{
 		"w1:p1": threadLegacy,
 		"w2:p2": pubCustom,
 		"w3:p3": threadByPID,
@@ -675,16 +677,16 @@ func TestA2AAgentCallerEmptyEnvPanePIDFallbackAndBoundaries(t *testing.T) {
 		"w5:p5": paneAgentID,
 		"w8:p8": asstID,
 		"w9:p9": "another-agent",
-	}
-	n.agents = map[string]host.Agent{
+	})
+	seedLiveAgents(n, map[string]host.Agent{
 		threadLegacy:    {PaneID: "w1:p1", Agent: "codex", ForegroundPID: 3100},
 		"another-agent": {PaneID: "w9:p9", Agent: "claude", ForegroundPID: 3900},
 		asstID:          {PaneID: "w8:p8", Agent: "codex", ForegroundPID: 3800},
-	}
+	})
 	n.codexPanePIDs = map[string]codexPanePID{
 		"w2:p2": {pid: 3200, start: "mark-3200", checked: time.Now()},
 	}
-	n.processes.Register(asstID, "", &assistantProc{})
+	n.processes.Register(asstID, "", testProc(agentexec.ProcessStart{}))
 	n.mu.Unlock()
 
 	origLineage := nodeLineage
@@ -810,7 +812,7 @@ func TestServeSockEmptyEnvCodexOverUnixSocket(t *testing.T) {
 	})
 	n.hosts = herdrHosts(h)
 	n.mu.Lock()
-	n.panes = map[string]string{"w1:p1": thread}
+	n.panes = boundPanes(map[string]string{"w1:p1": thread})
 	n.mu.Unlock()
 
 	origLineage := nodeLineage
@@ -848,5 +850,39 @@ func TestServeSockEmptyEnvCodexOverUnixSocket(t *testing.T) {
 		if call["session_id"] != thread || call["assistant"] != false {
 			t.Fatalf("hub call %d = %+v, want session_id=%s assistant=false", i, call, thread)
 		}
+	}
+}
+
+func TestHarmonyCodexCaller(t *testing.T) {
+	const thread = "01a22c63-1111-7111-8111-111111111111"
+	const other = "01a22c63-2222-7222-8222-222222222222"
+	const pane = "w1:p1"
+	n := &Node{hosts: herdrHosts(&herdr.Client{}), panes: panes.SeededForTest(nil, map[string]host.Agent{
+		thread: {Agent: "codex", PaneID: pane},
+	}, nil)}
+	n.codices = newCodexRegistry()
+	n.codices.threads[thread] = codexSource{thread: thread, home: t.TempDir()}
+	for _, tc := range []struct {
+		pane, thread, claim string
+		verified            bool
+		want                string
+	}{
+		{pane, thread, thread, true, thread},
+		{"", thread, "", true, thread},
+		{pane, thread, "", false, ""},
+		{pane, other, "", true, ""},
+		{pane, thread, other, true, ""},
+		{"w1:p2", thread, "", true, ""},
+	} {
+		got := n.harmonyCodexCaller(tc.pane, tc.thread, tc.claim, func(p string) bool { return p == pane && tc.verified })
+		if got != tc.want {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+	if id := n.harmonyCodexCaller(pane, thread, "", func(string) bool {
+		deleteLiveAgent(n, thread)
+		return true
+	}); id != "" {
+		t.Fatal("accepted a stale pane")
 	}
 }

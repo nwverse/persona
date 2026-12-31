@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,12 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func init() {
-	codexapptest.RunDesktopSeedChild(claudeInitAnswer, codexAppClient)
+	codexapptest.RunDesktopSeedChild(codexAppClient)
 }
 
 func TestWindowsDesktopSeedArguments(t *testing.T) {
@@ -147,10 +148,10 @@ func TestWindowsReadCodexAppModelsAsksTheAppsCodex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := models["gpt-x"]; !reflect.DeepEqual(m.levels, []string{"low", "ultra"}) || m.def != "low" {
+	if m := models["gpt-x"]; !reflect.DeepEqual(m.Levels, []string{"low", "ultra"}) || m.Def != "low" {
 		t.Fatalf("hidden model's efforts = %+v", models)
 	}
-	if m, found := models["gpt-plain"]; !found || len(m.levels) != 0 || m.def != "" || len(models) != 2 {
+	if m, found := models["gpt-plain"]; !found || len(m.Levels) != 0 || m.Def != "" || len(models) != 2 {
 		t.Fatalf("the second model page was not read: %+v", models)
 	}
 	record := codexapptest.ReadWindowsDesktopSeed(t, seen)
@@ -244,15 +245,13 @@ func TestWindowsSeedRetryWithoutFollower(t *testing.T) {
 			n.codices = newCodexRegistry()
 			home, dir := n.codexHome(), t.TempDir()
 			n.configureCodex(proto.CodexConfig{LegacyHome: home})
-			oldCLI := codexDesktopQueueCLI
-			t.Cleanup(func() { codexDesktopQueueCLI = oldCLI })
-			codexDesktopQueueCLI = func(h string) string {
+			useCodexQueueCLI(t, func(h string) string {
 				if h != home {
 					return ""
 				}
 				return cli
-			}
-			openCodexThread = func(thread string) error {
+			})
+			codexdesktop.OpenCodexThread = func(thread string) error {
 				if thread != codexapptest.DesktopSeedThread {
 					t.Fatalf("opened %q", thread)
 				}
@@ -275,17 +274,9 @@ func TestWindowsSeedRetryWithoutFollower(t *testing.T) {
 			count("thread/queue/add", 0)
 			restart := func() {
 				t.Helper()
-				saved, _ := n.state.get(s.SessionID)
-				data, err := json.Marshal(saved)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var restored sessionState
-				if err := json.Unmarshal(data, &restored); err != nil {
-					t.Fatal(err)
-				}
-				n.state = newState()
-				n.state.merge(map[string]sessionState{s.SessionID: restored})
+				saved, _ := recordtest.Get(n.state, s.SessionID)
+				n.state = newRecords()
+				recordtest.Put(n.state, s.SessionID, saved)
 			}
 			restart()
 			retry := func() error { return n.send(t.Context(), s.SessionID, "hello", nil, sendOpts{}) }
@@ -316,7 +307,7 @@ func TestWindowsSeedRetryWithoutFollower(t *testing.T) {
 			if err := retry(); err == nil {
 				t.Fatal("sent with unconfirmed settings after restart")
 			}
-			if got, _ := n.state.get(s.SessionID); got.DesktopSeedRetry == nil || *got.DesktopSeedRetry {
+			if got, _ := recordtest.Get(n.state, s.SessionID); got.DesktopSeedRetry == nil || *got.DesktopSeedRetry {
 				t.Fatal("acknowledged write lost its verification-only state")
 			}
 			count("thread/queue/add", 0)
@@ -336,7 +327,7 @@ func TestWindowsSeedRetryWithoutFollower(t *testing.T) {
 			}
 			count("thread/start", 1)
 			count("thread/queue/add", 1)
-			if got, _ := n.state.get(s.SessionID); got.DesktopSeedRetry != nil || got.DesktopPendingModel != "" || got.DesktopPendingEffort != "" {
+			if got, _ := recordtest.Get(n.state, s.SessionID); got.DesktopSeedRetry != nil || got.DesktopPendingModel != "" || got.DesktopPendingEffort != "" {
 				t.Fatal("verified settings still pending")
 			}
 		})

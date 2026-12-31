@@ -25,25 +25,9 @@ func TestLocalTabName(t *testing.T) {
 		tab := localTabName(tc.prompt)
 		wantDue := tc.want == "persona"
 		c := proto.Session{SessionID: "s1", SpaceKind: "herdr", TabID: "t1", SlotName: tab}
-		if tab != tc.want || unchosenTabName(c) != wantDue || agentnaming.Due(namingPrefs(Settings{}), agentnaming.Record{}, c, time.Now(), c.HerdrTabName()) != wantDue {
-			t.Fatalf("localTabName(%q) = %q (want %q), unchosen=%v due=%v", tc.prompt, tab, tc.want, unchosenTabName(c), agentnaming.Due(namingPrefs(Settings{}), agentnaming.Record{}, c, time.Now(), c.HerdrTabName()))
+		if tab != tc.want || unchosenTabName(c) != wantDue || agentnaming.Due(Settings{}.Naming.Prefs(), agentnaming.Record{}, c, time.Now(), c.HerdrTabName()) != wantDue {
+			t.Fatalf("localTabName(%q) = %q (want %q), unchosen=%v due=%v", tc.prompt, tab, tc.want, unchosenTabName(c), agentnaming.Due(Settings{}.Naming.Prefs(), agentnaming.Record{}, c, time.Now(), c.HerdrTabName()))
 		}
-	}
-}
-
-func TestDefaultTabName(t *testing.T) {
-	for _, n := range []string{"", "persona", "persona-3", "1", "12", "agent-4"} {
-		if !agentnaming.DefaultTabName(n) {
-			t.Errorf("%q should count as nobody's choice", n)
-		}
-	}
-	for _, n := range []string{"leader", "leader-kiro", "ai-person-kiro", "persona-app", "agent"} {
-		if agentnaming.DefaultTabName(n) {
-			t.Errorf("%q was chosen by someone", n)
-		}
-	}
-	if got := uniqueName("fix-login", map[string]bool{"fix-login": true, "fix-login-2": true}); got != "fix-login-3" {
-		t.Errorf("uniqueName = %q", got)
 	}
 }
 
@@ -208,11 +192,14 @@ func TestAgentStartParamsKeepsExplicitPresetModelAndEffort(t *testing.T) {
 
 func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 	for _, tc := range []struct {
-		name, launcher, listed, agent, want string
+		name, launcher, listed, agent string
+		want                          any
 	}{
 		{"default Claude", "", "claude", "claude", "bypassPermissions"},
 		{"aliased Claude", "cc-grok", "cc-grok", "claude", "bypassPermissions"},
-		{"Codex", "codex", "codex", "codex", ""},
+		{"Codex", "codex", "codex", "codex", nil},
+		{"pi runtime", "pi-web", "pi-web", "pi", proto.ModeBypass},
+		{"pi terminal", "pi", "pi", "pi", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -221,18 +208,17 @@ func TestAgentStartClaudeBypassesPermissions(t *testing.T) {
 			if tc.launcher != "" {
 				input["launcher"] = tc.launcher
 			}
-			args, err := json.Marshal(input)
-			if err != nil {
+			if tc.agent == "pi" {
+				input["permission_mode"] = proto.ModeBypass
+				if tc.launcher == "pi-web" {
+					f.launcherList[0].Source, f.launcherList[0].PermissionModes = "pi-files", proto.PermissionModeSetOf("default", "bypassPermissions")
+				}
+			}
+			if _, err := runToolOn(s, "server", "conv1", "agent_start", input); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.runTool(context.Background(), "server", "conv1", "agent_start", args); err != nil {
-				t.Fatal(err)
-			}
-			if len(f.starts) != 1 {
-				t.Fatalf("starts = %v", f.starts)
-			}
-			if got, _ := f.starts[0]["permission_mode"].(string); got != tc.want {
-				t.Fatalf("permission_mode = %q, want %q; start = %v", got, tc.want, f.starts[0])
+			if starts := startsOf(f); len(starts) != 1 || starts[0]["permission_mode"] != tc.want {
+				t.Fatalf("want %s in mode %v; starts = %v", tc.listed, tc.want, starts)
 			}
 		})
 	}

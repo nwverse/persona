@@ -39,8 +39,8 @@ func TestOwnerBuiltinFiveItemsAdvanceCatalogAndSwitchRollback(t *testing.T) {
 		ownerBuiltinInput("persona_settings", map[string]any{"action": "set", "key": "assistant.limit_fallbacks", "value": []string{"gw"}}),
 		ownerBuiltinInput("model_profile_switch", map[string]any{"id": "performance"}),
 	}
-	batch, instruction, cards := prepareOwnerBuiltins(t, s, book, items, true)
-	if len(batch.Items) != 5 || !strings.Contains(instruction, "stop at the first error") {
+	batch, instruction, cards := prepareOwnerBuiltins(t, s, book, items, true, "a reason must not be carried on allow")
+	if len(batch.Items) != 5 || !strings.Contains(instruction, "stop at the first error") || strings.Contains(instruction, "Reason:") {
 		t.Fatalf("five-item approval result: %+v\n%s", batch, instruction)
 	}
 	var batchCard proto.Interaction
@@ -87,7 +87,7 @@ func TestOwnerBuiltinFiveItemsAdvanceCatalogAndSwitchRollback(t *testing.T) {
 	if current, err := s.models().ModelRecord(ctx, "agent.new"); err != nil || current.Binding.Model != "performance-batch" {
 		t.Fatalf("switch did not apply the profile edited earlier in the same batch: %+v %v", current, err)
 	}
-	if got := limitFallbacksOf(s.settings(ctx)); !reflect.DeepEqual(got, []string{"gw"}) {
+	if got := s.settings(ctx).Fallbacks.Launchers(); !reflect.DeepEqual(got, []string{"gw"}) {
 		t.Fatalf("ordinary setting in the batch = %v", got)
 	}
 	stored, _, err := book.Batch(ctx, batch.ID)
@@ -189,9 +189,9 @@ func TestOwnerBuiltinDenialValidationAndRedaction(t *testing.T) {
 			"profile": "performance", "purposes": map[string]any{"agent.new": map[string]any{"provider": "launcher.gw", "model": "denied"}}}}),
 		ownerBuiltinInput("model_profile_switch", map[string]any{"id": "performance"}),
 	}
-	batch, text, _ := prepareOwnerBuiltins(t, s, book, items, false)
-	if !strings.Contains(text, "denied") || !reflect.DeepEqual(before, managedBusinessSnapshot(t, s, st)) {
-		t.Fatalf("denial changed model state: %s", text)
+	batch, text, _ := prepareOwnerBuiltins(t, s, book, items, false, "the profile switch is not needed")
+	if !strings.Contains(text, "denied") || !strings.Contains(text, "not needed") || !reflect.DeepEqual(before, managedBusinessSnapshot(t, s, st)) {
+		t.Fatalf("denial changed model state or lost the reason: %s", text)
 	}
 	for _, item := range batch.Items {
 		if item.State != ownerActionDenied || item.ConsumedAt != nil {
@@ -265,10 +265,7 @@ func TestOwnerBuiltinCommittedSaveWithReadbackConflictIsCompleted(t *testing.T) 
 	}
 	batch, _, _ := prepareOwnerBuiltins(t, s, book, items, true)
 	var hookErr error
-	s.store().(*ownerBuiltinTestStore).afterPutSettings = func(values map[string]any) {
-		if _, ok := values[models.ModelProfilesKey]; !ok {
-			return
-		}
+	hook := func() {
 		var ps models.ModelProfiles
 		if _, err := st.Setting(context.Background(), models.ModelProfilesKey, &ps); err != nil {
 			hookErr = err
@@ -280,6 +277,7 @@ func TestOwnerBuiltinCommittedSaveWithReadbackConflictIsCompleted(t *testing.T) 
 		ps.Revision++
 		hookErr = st.memStore.PutSetting(context.Background(), models.ModelProfilesKey, ps)
 	}
+	s.store().(*ownerBuiltinTestStore).afterPutProfiles.Store(&hook)
 	result := callOwnerBuiltin(t, s, batch.Items[0])
 	if hookErr != nil {
 		t.Fatal(hookErr)

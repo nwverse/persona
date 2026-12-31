@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -38,6 +37,8 @@ const (
 	compatWorkoutIDPath = compatWorkoutsPath + "/{id}"
 	compatMediaPath     = compatPrefix + "/extensions/-health-intake/-/image/{token}"
 
+	compatConversationPreferencesPath = compatPrefix + "/preferences/conversation"
+
 	compatToolsIntakePath   = compatPrefix + "/tools/intake"
 	compatToolsStrengthPath = compatPrefix + "/tools/strength"
 	compatCardsActionPath   = compatPrefix + "/cards/action"
@@ -51,9 +52,9 @@ var (
 	compatAllAccess       = healthapi.AccessFunc(func(healthapi.Capability) bool { return true })
 )
 
-// compatHTTP is the Manager-only compatibility surface. It is intentionally a
-// closed set of exact routes: there is no path/method proxy and no identity or
-// role header here. The Manager authenticates the caller and sets the marker.
+// compatHTTP is the Manager-only compatibility surface with an exact route
+// table. The Manager authenticates the caller and sets the marker before
+// forwarding any route-specific verified device headers.
 func (svc *service) compatHTTP() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+compatItemsPath, svc.compatGetItems)
@@ -62,10 +63,11 @@ func (svc *service) compatHTTP() http.Handler {
 	mux.HandleFunc("POST "+compatIntakePath, svc.compatPostIntake)
 	mux.HandleFunc("DELETE "+compatIntakePath+"/{id}", svc.compatDeleteIntake)
 	mux.HandleFunc("GET "+compatChangesPath, svc.compatIntakeChanges)
-	mux.HandleFunc("POST "+compatUIPath, svc.compatIntakeUI)
+	mux.HandleFunc("POST "+compatUIPath, svc.compatWhenOn("ui", homeUI, svc.compatIntakeUI))
 	mux.HandleFunc("POST "+compatImportPath, svc.compatImportWater)
 	mux.HandleFunc("POST "+compatReminderPath, svc.compatWaterReminder)
-	mux.HandleFunc("POST "+compatTellPath, svc.compatTell)
+	mux.HandleFunc("POST "+compatTellPath, svc.compatWhenOn("shortcuts", quickTell, svc.compatTell))
+	mux.HandleFunc("GET "+compatConversationPreferencesPath, svc.compatGetConversationPreferences)
 	mux.HandleFunc("POST "+compatWorkoutsPath, svc.compatWorkout)
 	mux.HandleFunc("GET "+compatWorkoutIDPath, svc.compatWorkoutReceipt)
 	mux.HandleFunc("GET "+compatMediaPath, svc.compatMedia)
@@ -75,14 +77,28 @@ func (svc *service) compatHTTP() http.Handler {
 	mux.HandleFunc("POST "+compatTellExecutedPath, svc.compatTellExecuted)
 	mux.HandleFunc("POST "+compatWorkoutReportPath, svc.compatWorkoutReport)
 	svc.registerCompatArchiveRoutes(mux)
+	svc.registerCompatOfflineCacheRoutes(mux)
 
+	admitted := svc.admitHTTP(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(compatMarker) != compatMarkerValue {
+		marker := r.Header.Values(compatMarker)
+		if len(marker) != 1 || marker[0] != compatMarkerValue {
 			http.NotFound(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		admitted.ServeHTTP(w, r)
 	})
+}
+
+// compatWhenOn serves an older entry only while the contribution that does the same is on.
+func (svc *service) compatWhenOn(point, id string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !svc.offers(point, id) {
+			compatWriteError(w, http.StatusServiceUnavailable, "unavailable", compatMessage(svc.compatLanguage(r), "compat.error.unavailable"))
+			return
+		}
+		next(w, r)
+	}
 }
 
 func compatWriteJSON(w http.ResponseWriter, status int, value any) {
@@ -111,23 +127,40 @@ func (svc *service) compatLanguage(r *http.Request) string {
 
 func compatMessage(lang, key string) string { return text(lang, key) }
 
-func compatDecodeJSON(r *http.Request, w http.ResponseWriter, limit int64, dst any, disallowUnknown, requireEOF bool) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
-	if disallowUnknown {
-		dec.DisallowUnknownFields()
+func (svc *service) compatGetConversationPreferences(w http.ResponseWriter, r *http.Request) {
+	// The standard GET mux pattern also matches HEAD.
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
 	}
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	if requireEOF {
-		if err := dec.Decode(new(any)); err != io.EOF {
-			if err == nil {
-				return errors.New("multiple JSON values")
-			}
-			return err
+	if store := svc.currentConversationPreferences(); store != nil {
+		prefs, _, err := store.load(r.Context())
+		if err == nil {
+			compatWriteJSON(w, http.StatusOK, prefs)
+			return
 		}
 	}
-	return nil
+	compatWriteError(w, http.StatusServiceUnavailable, "unavailable", compatMessage(svc.compatLanguage(r), "compat.error.unavailable"))
+}
+
+func compatDecodeJSON(r *http.Request, w http.ResponseWriter, limit int64, dst any, disallowUnknown, requireEOF bool) error {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		return err
+	}
+	opts := strictJSONOptions{
+		MaxBytes:              int(limit),
+		DisallowUnknownFields: disallowUnknown,
+		// Exact spelling matters on the strict endpoints; legacy lenient
+		// endpoints keep accepting their historical case-insensitive keys.
+		ExactKeys: disallowUnknown,
+	}
+	if requireEOF {
+		return strictJSONDecode(body, dst, opts)
+	}
+	// The legacy tell endpoint intentionally reads only the first JSON value.
+	return strictJSONDecodeFirst(body, dst, opts)
 }
 
 type compatCatalogItem struct {
@@ -520,6 +553,10 @@ func (svc *service) compatWaterReminder(w http.ResponseWriter, r *http.Request) 
 		compatWriteError(w, http.StatusBadRequest, "invalid_reminder", compatMessage(lang, "compat.error.reminder"))
 		return
 	}
+	if !svc.offers("shortcuts", "reminder_"+req.Action) {
+		compatWriteError(w, http.StatusServiceUnavailable, "unavailable", compatMessage(lang, "compat.error.unavailable"))
+		return
+	}
 	amount := req.Amount
 	if req.Action == string(intake.ReminderLog) {
 		ml, ok := compatLegacyWaterML(amount)
@@ -637,16 +674,12 @@ func (svc *service) compatTell(w http.ResponseWriter, r *http.Request) {
 		compatWriteError(w, http.StatusBadRequest, "bad_request", compatMessage(lang, "compat.error.tell"))
 		return
 	}
-	if !utf8.ValidString(req.Text) || !compatClientIDPattern.MatchString(req.ClientID) {
+	if !utf8.ValidString(req.Text) || !compatClientIDPattern.MatchString(req.ClientID) ||
+		!validFreeText(req.Text, true) {
 		compatWriteError(w, http.StatusBadRequest, "bad_request", compatMessage(lang, "compat.error.tell"))
 		return
 	}
-	req.Text = strings.TrimSpace(strings.Map(func(ch rune) rune {
-		if unicode.IsControl(ch) && ch != '\n' && ch != '\t' {
-			return -1
-		}
-		return ch
-	}, req.Text))
+	req.Text = strings.TrimSpace(req.Text)
 	if req.Text == "" || len(req.Text) > 8<<10 {
 		compatWriteError(w, http.StatusBadRequest, "bad_request", compatMessage(lang, "compat.error.tell"))
 		return
@@ -704,34 +737,36 @@ func (svc *service) compatImportWater(w http.ResponseWriter, r *http.Request) {
 	withConfig := false
 	validateOnly := false
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) == nil {
-		_, hasState := fields["state"]
-		_, hasTopLevelRecords := fields["records"]
-		if hasState && !hasTopLevelRecords {
-			var envelope struct {
-				State        json.RawMessage `json:"state"`
-				Config       json.RawMessage `json:"config"`
-				Version      string          `json:"version"`
-				Enabled      *bool           `json:"enabled"`
-				ValidateOnly bool            `json:"validate_only"`
-			}
-			if err := json.Unmarshal(body, &envelope); err != nil {
-				compatWriteError(w, http.StatusBadRequest, "water_import_failed", compatMessage(lang, "compat.error.import"))
-				return
-			}
-			snapshot.State = envelope.State
-			snapshot.Config = envelope.Config
-			snapshot.Version = envelope.Version
-			// The standard Manager bridge has already stopped the extension and
-			// does not send its prior enabled bit. A present enabled field is
-			// honored; otherwise legacy configured reminders remain eligible.
-			snapshot.Enabled = true
-			if envelope.Enabled != nil {
-				snapshot.Enabled = *envelope.Enabled
-			}
-			withConfig = true
-			validateOnly = envelope.ValidateOnly
+	if err := strictJSONDecode(body, &fields, strictJSONOptions{MaxBytes: compatWaterImportMaxBody}); err != nil {
+		compatWriteError(w, http.StatusBadRequest, "water_import_failed", compatMessage(lang, "compat.error.import"))
+		return
+	}
+	_, hasState := fields["state"]
+	_, hasTopLevelRecords := fields["records"]
+	if hasState && !hasTopLevelRecords {
+		var envelope struct {
+			State        json.RawMessage `json:"state"`
+			Config       json.RawMessage `json:"config"`
+			Version      string          `json:"version"`
+			Enabled      *bool           `json:"enabled"`
+			ValidateOnly bool            `json:"validate_only"`
 		}
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			compatWriteError(w, http.StatusBadRequest, "water_import_failed", compatMessage(lang, "compat.error.import"))
+			return
+		}
+		snapshot.State = envelope.State
+		snapshot.Config = envelope.Config
+		snapshot.Version = envelope.Version
+		// The standard Manager bridge has already stopped the extension and
+		// does not send its prior enabled bit. A present enabled field is
+		// honored; otherwise legacy configured reminders remain eligible.
+		snapshot.Enabled = true
+		if envelope.Enabled != nil {
+			snapshot.Enabled = *envelope.Enabled
+		}
+		withConfig = true
+		validateOnly = envelope.ValidateOnly
 	}
 	var result intake.ImportResult
 	if validateOnly {

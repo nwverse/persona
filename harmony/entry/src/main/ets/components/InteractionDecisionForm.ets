@@ -10,6 +10,8 @@ import { BeautifulApprovalCard } from './BeautifulUI';
 import { Disclosure } from './Disclosure';
 import { CardDetailsFormat, CardDetailsSheet } from './CardDetailsSheet';
 import { HeldMessageCard } from './HeldMessageCard';
+import { ScreenNoticeBody } from './ScreenNoticeBody';
+import type { ScreenNotice } from '../core/ScreenNotice';
 import { ActionBatchApprovalCard } from './ActionBatchApprovalCard';
 import { QuestionContextCard } from './QuestionContextCard';
 import { LengthMetrics } from '@kit.ArkUI';
@@ -78,17 +80,18 @@ import {
   InteractionChoice, InteractionSchemaField, InteractionValidation,
   interactionAgentCardActions, interactionCardAgent, interactionCanHandBack, interactionQuestionHeading,
   interactionQuestionHeader, interactionPermissionTool, interactionPermissionSubject, interactionSessionAllowance, interactionAllowanceScope,
-  recordedPlanMode, interactionCanDefer, interactionCanSubmit, interactionOutwardWrite, interactionSupervisorHeld, interactionToolName, interactionToolInput, interactionRawData,
+  recordedPlanMode, interactionCanDefer, interactionCanSubmit, interactionOutwardCard, interactionSupervisorHeld, interactionToolName, interactionToolInput, interactionRawData,
   interactionIsSecretHandoff, interactionIsSecretRun, interactionOwnerApprovalPhrase, interactionRawScreenText, interactionScreenSecret, interactionReason,
   interactionElicitationDefaults, interactionElicitationMessage,
   interactionElicitationMode, interactionElicitationSupported, interactionElicitationUrl, interactionHistoryResolution,
   interactionPermissionFieldPlaceholder, interactionPlanTitle, interactionQuestionOptions, interactionQuestionPresentation,
-  interactionSchemaFields, interactionSkipReason, interactionScreenCanCancel, interactionScreenMulti, interactionScreenOptions,
+  interactionSchemaFields, interactionSkipReason, interactionScreenCanCancel, interactionScreenMulti, interactionScreenNotice, interactionScreenOptions,
   interactionScreenQuestion, interactionScreenSubmitLabel, validateInteractionElicitation,
   interactionSenderOptions, interactionHasSenderOptions, interactionHasEditableText, interactionEditableText,
   interactionVoiceLintReport, interactionHasVoiceLintHardBlocks,
   interactionOccurrenceKey, interactionSenderState, interactionPermissionOffersAlways,
   interactionCanUseOwnerApprovalPhrase, interactionPermissionAnsweredEcho,
+  interactionOutboundBodyReview, interactionOutboundBodyBlocked, OutboundBodyReview, TRUNCATED_REVIEW_ACK_KEY,
   interactionIsSessionReview, interactionSummary, interactionReviewKind, interactionReviewReport,
   interactionReviewCount, interactionBlockingCount, interactionReviewerLauncher, interactionReviewerModel,
   interactionSessionReviewUid, interactionActionBatchView, interactionIsActionBatchExpired, questionBodyDisclosure
@@ -199,7 +202,7 @@ export struct InteractionDecisionForm {
   }
 
   private isOutwardApproval(): boolean {
-    return interactionOutwardWrite(this.request);
+    return interactionOutwardCard(this.request);
   }
 
   private renderOutwardMarkdown(text: string): string {
@@ -294,6 +297,7 @@ export struct InteractionDecisionForm {
       rawLabel: this.detailsRawLabel,
       rawText: this.detailsRawText,
       hideOriginal: this.detailsHideOriginal,
+      screenNotice: this.request.kind === 'screen' && !this.heldMessageData() ? this.screenNotice() : null,
       requestKey: this.request.id + ':' + this.request.raw,
       onLink: (address: string) => this.openDeliverableLink(address),
       onClose: () => { this.detailsOpen = false; }
@@ -480,6 +484,8 @@ export struct InteractionDecisionForm {
   @Local private editedTextDraft: string = '';
   @Local private editingOutboundText: boolean = false;
   @Local private ackHardBlocks: boolean = false;
+  @Local private ackTruncatedReview: boolean = false;
+  @Local private editablePreviewExpanded: boolean = false;
   @Local private editReason: string = '';
   @Local private activeOccurrenceKey: string = '';
   @Local private reviewReportExpanded: boolean = false;
@@ -503,6 +509,8 @@ export struct InteractionDecisionForm {
   private aiExplanationSeq: number = 0;
   private cachedDiffKey: string = '';
   private cachedDiffValue: PermissionDiff | undefined = undefined;
+  private cachedScreenNoticeKey: string = '';
+  private cachedScreenNoticeValue: ScreenNotice | null = null;
   private cachedStepperKey: string = '';
   private cachedStepperQuestions: ApprovalStepperQuestion[] = [];
 
@@ -541,6 +549,8 @@ export struct InteractionDecisionForm {
     this.editedTextDraft = interactionEditableText(this.request);
     this.editingOutboundText = false;
     this.ackHardBlocks = false;
+    this.ackTruncatedReview = false;
+    this.editablePreviewExpanded = false;
     this.editReason = '';
     this.activeOccurrenceKey = interactionOccurrenceKey(this.request);
     this.reviewReportExpanded = false;
@@ -639,6 +649,8 @@ export struct InteractionDecisionForm {
       this.editedTextDraft = interactionEditableText(this.request);
       this.editingOutboundText = false;
       this.ackHardBlocks = false;
+      this.ackTruncatedReview = false;
+      this.editablePreviewExpanded = false;
       this.editReason = '';
       this.activeOccurrenceKey = currentKey;
     }
@@ -672,6 +684,36 @@ export struct InteractionDecisionForm {
     return this.activeOccurrenceKey === interactionOccurrenceKey(this.request)
       ? this.ackHardBlocks
       : false;
+  }
+
+  private currentAckTruncatedReview(): boolean {
+    return this.activeOccurrenceKey === interactionOccurrenceKey(this.request)
+      ? this.ackTruncatedReview
+      : false;
+  }
+
+  private currentEditablePreviewExpanded(): boolean {
+    return this.activeOccurrenceKey === interactionOccurrenceKey(this.request)
+      ? this.editablePreviewExpanded
+      : false;
+  }
+
+  private truncationReasonLabel(reason: string): string {
+    if (reason === 'transport_cap') return tr('permission_truncation_reason_transport_cap');
+    if (reason === 'preview_cap') return tr('permission_truncation_reason_preview_cap');
+    if (reason === 'summary_cap') return tr('permission_truncation_reason_summary_cap');
+    if (reason === 'card_cap') return tr('permission_truncation_reason_card_cap');
+    return tr('permission_truncation_reason_unknown');
+  }
+
+  private truncationNoticeText(review: OutboundBodyReview): string {
+    const reason = this.truncationReasonLabel(review.truncationReason);
+    if (review.originalRunes > 0) {
+      return tr('permission_body_truncated_meta')
+        .replace('{reason}', reason)
+        .replace('{original}', String(review.originalRunes));
+    }
+    return tr('permission_body_truncated_meta_unknown_length').replace('{reason}', reason);
   }
 
   private supportsVoiceEditReason(): boolean {
@@ -920,6 +962,10 @@ export struct InteractionDecisionForm {
         if (interactionHasVoiceLintHardBlocks(this.request) && this.currentAckHardBlocks()) {
           values['ack_hard_blocks'] = true;
         }
+        const bodyReview = interactionOutboundBodyReview(this.request);
+        if (bodyReview !== null && bodyReview.reviewableTruncation && this.currentAckTruncatedReview()) {
+          values[TRUNCATED_REVIEW_ACK_KEY] = true;
+        }
       }
     } else if (this.request.kind === 'screen') {
       values['options'] = this.screenOptions;
@@ -955,6 +1001,16 @@ export struct InteractionDecisionForm {
   private isRawScreen(): boolean {
     return this.request.kind === 'screen' && !interactionScreenOptions(this.request).length &&
       (!!interactionRawScreenText(this.request) || interactionScreenSecret(this.request) || !!this.request.prompt);
+  }
+
+  private screenNotice(): ScreenNotice | null {
+    if (this.request.kind !== 'screen') return null;
+    const key = this.request.id + '|' + this.request.raw;
+    if (this.cachedScreenNoticeKey !== key) {
+      this.cachedScreenNoticeKey = key;
+      this.cachedScreenNoticeValue = interactionScreenNotice(this.request);
+    }
+    return this.cachedScreenNoticeValue;
   }
 
   private permissionDiff(): PermissionDiff | undefined {
@@ -2080,26 +2136,35 @@ export struct InteractionDecisionForm {
             }
           }
         })
-      } else if (this.isRawScreen()) {
-        this.rawScreenContent()
       } else {
-        ForEach(interactionScreenOptions(this.request), (choice: InteractionChoice) => this.screenChoice(choice), (choice: InteractionChoice) => choice.key)
-        if (interactionScreenMulti(this.request) && this.screenFreeText()) TextInput({ text: this.screenText, placeholder: tr('other') })
-          .width('100%').constraintSize({ minHeight: Tokens.touch })
-          .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyReading'))
-          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
-          .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-          .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other')
-        else if (!interactionScreenMulti(this.request) && this.selectedScreenChoice()?.kind === 'type_something') TextInput({ text: this.screenText, placeholder: tr('other') })
-          .width('100%').constraintSize({ minHeight: Tokens.touch })
-          .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyReading'))
-          .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-          .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
-          .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
-          .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other.single')
+        if (this.screenNotice()) {
+          ScreenNoticeBody({
+            notice: this.screenNotice(),
+            compact: this.docked || this.headerEnvironment.isCompactSlab,
+            requestKey: this.request.id + ':' + this.request.raw
+          })
+        }
+        if (this.isRawScreen()) {
+          this.rawScreenContent()
+        } else {
+          ForEach(interactionScreenOptions(this.request), (choice: InteractionChoice) => this.screenChoice(choice), (choice: InteractionChoice) => choice.key)
+          if (interactionScreenMulti(this.request) && this.screenFreeText()) TextInput({ text: this.screenText, placeholder: tr('other') })
+            .width('100%').constraintSize({ minHeight: Tokens.touch })
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
+            .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
+            .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other')
+          else if (!interactionScreenMulti(this.request) && this.selectedScreenChoice()?.kind === 'type_something') TextInput({ text: this.screenText, placeholder: tr('other') })
+            .width('100%').constraintSize({ minHeight: Tokens.touch })
+            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab) })
+            .fontColor(Colors.ink).placeholderColor(Colors.secondary).caretColor(Colors.action)
+            .enabled(this.canRespond()).onChange((value: string) => this.screenText = value).id('interaction.screen.other.single')
+        }
       }
     } else if (this.request.kind === 'elicitation') {
       if (interactionElicitationMode(this.request) === 'url' && interactionElicitationUrl(this.request)) {
@@ -2648,6 +2713,7 @@ export struct InteractionDecisionForm {
       this.permissionSenderState().canSend &&
       !this.permissionEditedTextBlank() &&
       !this.permissionHasDenyReason() &&
+      !interactionOutboundBodyBlocked(this.request, this.currentAckTruncatedReview()) &&
       !this.request.fields.some((field:DecisionField) => field.required && !(this.textValues[field.key] || '').trim());
   }
   @Builder permissionVoiceLintSection() {
@@ -2720,6 +2786,233 @@ export struct InteractionDecisionForm {
       .id('interaction.permission.edit_reason_group')
     }
   }
+  private visibleMentionLabels(mentions: string[]): string[] {
+    const out: string[] = [];
+    for (const raw of mentions) {
+      const clean = raw.trim().replace(/^@+/, '');
+      if (clean.length > 0) out.push(clean);
+    }
+    return out;
+  }
+
+  @Builder permissionOutboundPreviewSection() {
+    const review: OutboundBodyReview | null = interactionOutboundBodyReview(this.request);
+    if (review !== null) {
+      const hasEditable = review.hasEditableDraft;
+      const targetDisplay = review.targetName || review.targetId;
+      const targetDetail = [review.targetKind, review.targetName && review.targetId ? review.targetId : '']
+        .filter((value: string) => value.length > 0).join(' · ');
+      const mentions = this.visibleMentionLabels(review.mentions);
+      const readonlySender = review.senderLabel || review.senderIdentity || review.senderKey;
+      const readonlySenderDetail = review.senderLabel && review.senderIdentity ? review.senderIdentity : '';
+      const showReadonlySender = !interactionHasSenderOptions(this.request) && readonlySender.length > 0;
+      if (targetDisplay.length > 0 || targetDetail.length > 0 || mentions.length > 0 || review.subject.length > 0 ||
+        review.replyPreview.length > 0 || review.attachments.length > 0 || (review.body.length > 0 && !hasEditable) ||
+        review.textless || review.truncated || showReadonlySender || (review.blocked && !review.reviewableTruncation)) {
+        Column({ space: Tokens.spaceXs }) {
+          if (targetDisplay.length > 0 || targetDetail.length > 0) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('permission_body_to'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+              Column({ space: Tokens.spaceXxs }) {
+                if (targetDisplay.length > 0) {
+                  Text(targetDisplay)
+                    .width('100%')
+                    .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('bodyReading'))
+                    .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                    .fontColor(Colors.ink)
+                }
+                if (targetDetail.length > 0) {
+                  Text(targetDetail)
+                    .width('100%')
+                    .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                }
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            }.width('100%').alignItems(VerticalAlign.Top)
+            .id('interaction.permission.outbound_target')
+          }
+          if (review.subject.length > 0) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('permission_body_subject'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+              Text(review.subject)
+                .layoutWeight(1)
+                .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                .fontColor(Colors.ink)
+            }.width('100%').alignItems(VerticalAlign.Top)
+            .id('interaction.permission.outbound_subject')
+          }
+          if (mentions.length > 0) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('permission_body_mentions'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+              Text(mentions.map((name: string) => '@' + name).join(' '))
+                .layoutWeight(1)
+                .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                .fontColor(Colors.ink)
+            }.width('100%').alignItems(VerticalAlign.Top)
+            .id('interaction.permission.outbound_mentions')
+          }
+          if (showReadonlySender) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('permission_body_sender'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+              Column({ space: Tokens.spaceXxs }) {
+                Text(readonlySender)
+                  .width('100%')
+                  .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyReading'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                  .fontColor(Colors.ink)
+                if (readonlySenderDetail.length > 0) {
+                  Text(readonlySenderDetail)
+                    .width('100%')
+                    .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                }
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            }.width('100%').alignItems(VerticalAlign.Top)
+            .id('interaction.permission.outbound_sender_readonly')
+          }
+          if (review.replyPreview.length > 0) {
+            Row({ space: Tokens.spaceS }) {
+              Text(tr('permission_body_reply'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+              Text(review.replyPreview)
+                .layoutWeight(1)
+                .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                .fontColor(Colors.ink)
+            }.width('100%').alignItems(VerticalAlign.Top)
+            .id('interaction.permission.outbound_reply')
+          }
+          if (review.attachments.length > 0) {
+            Column({ space: Tokens.spaceXs }) {
+              Text(tr('permission_body_attachments'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+              ForEach(review.attachments, (name: string, index: number) => {
+                Text(name)
+                  .width('100%')
+                  .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyReading'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                  .fontColor(Colors.ink)
+              }, (name: string, index: number) => name + index.toString())
+            }.width('100%').alignItems(HorizontalAlign.Start)
+            .id('interaction.permission.outbound_attachments')
+          }
+          if (review.body.length > 0 && !hasEditable) {
+            Text(review.body)
+              .width('100%')
+              .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyReading'))
+              .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
+              .fontColor(Colors.ink)
+              .id('interaction.permission.outbound_body')
+          }
+          if (review.textless) {
+            Text(tr('permission_body_no_text'))
+              .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .id('interaction.permission.outbound_no_body')
+          }
+          if (review.truncated) {
+            Text(this.truncationNoticeText(review) +
+              (review.hasEditableDraft && !review.blocked ? ' ' + tr('permission_body_truncated_editable') : ''))
+              .width('100%')
+              .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(review.reviewableTruncation && !this.currentAckTruncatedReview() ? Colors.needs : Colors.secondary)
+              .id('interaction.permission.outbound_truncation_notice')
+          }
+          if (review.blocked && !review.reviewableTruncation) {
+            Text(tr(review.reasonKey))
+              .width('100%')
+              .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.danger)
+              .id('interaction.permission.outbound_body_blocked')
+          }
+          if (review.reviewableTruncation && !this.readOnly) {
+            Row({ space: Tokens.spaceS }) {
+              Checkbox({ name: 'interaction.permission.truncated_review_box' })
+                .select(this.currentAckTruncatedReview())
+                .selectedColor(Colors.needs)
+                .unselectedColor(Colors.secondary)
+                .accessibilityText(tr('permission_body_truncated_review'))
+                .accessibilitySelected(this.currentAckTruncatedReview())
+                .responseRegion({ x: -Tokens.fine, y: -Tokens.fine, width: Tokens.touch, height: Tokens.touch })
+                .enabled(this.canRespond())
+                .onChange((checked: boolean) => {
+                  if (!this.canRespond()) return;
+                  Haptics.selection();
+                  this.ensureOccurrenceScoped();
+                  this.ackTruncatedReview = checked;
+                })
+                .id('interaction.permission.truncated_review')
+              Text(tr('permission_body_truncated_review'))
+                .fontSize(Tokens.typeSize('caption', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .layoutWeight(1)
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.touch })
+            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .backgroundColor(Colors.surface)
+            .borderRadius(Tokens.radiusBadge)
+            .alignItems(VerticalAlign.Center)
+            .opacity(this.canRespond() ? 1 : 0.58)
+            .enabled(this.canRespond())
+            .id('interaction.permission.truncated_review_row')
+          }
+        }
+        .width('100%')
+        .padding(Tokens.spaceM)
+        .backgroundColor(Colors.subtle)
+        .borderRadius(Tokens.radiusControl)
+        .alignItems(HorizontalAlign.Start)
+      }
+    }
+  }
+
   @Builder permissionOutboundSection() {
     if (interactionHasSenderOptions(this.request)) {
       OutboundSenderPicker({
@@ -2730,6 +3023,7 @@ export struct InteractionDecisionForm {
         onSelect: (key: string) => this.selectPermissionSender(key)
       })
     }
+    this.permissionOutboundPreviewSection()
     if (interactionHasEditableText(this.request)) {
       Column({ space: Tokens.spaceXs }) {
         Row({ space: Tokens.spaceS }) {
@@ -2811,12 +3105,26 @@ export struct InteractionDecisionForm {
             })
             .id('interaction.permission.editable_text')
         } else if (this.isOutwardApproval() && Wire.text(interactionRawData(this.request), 'format') === 'markdown') {
-          Column() {
+          Column({ space: Tokens.spaceXs }) {
             MarkdownText({
-              text: foldCardText(this.renderOutwardMarkdown(this.currentEditedTextDraft()), { maxLines: 4 }).text,
+              text: this.readOnly && this.currentEditablePreviewExpanded()
+                ? this.renderOutwardMarkdown(this.currentEditedTextDraft())
+                : foldCardText(this.renderOutwardMarkdown(this.currentEditedTextDraft()), { maxLines: 4 }).text,
               chatReply: true,
               onLink: (address: string) => this.openDeliverableLink(address)
             })
+            if (this.readOnly && foldCardText(this.renderOutwardMarkdown(this.currentEditedTextDraft()), { maxLines: 4 }).truncated) {
+              Disclosure({
+                open: this.currentEditablePreviewExpanded(),
+                kind: 'full',
+                viewId: 'interaction.permission.editable_preview.toggle',
+                onToggle: () => {
+                  Haptics.tap();
+                  this.ensureOccurrenceScoped();
+                  this.editablePreviewExpanded = !this.currentEditablePreviewExpanded();
+                }
+              })
+            }
           }
             .width('100%')
             .padding(Tokens.spaceM)
@@ -2837,19 +3145,47 @@ export struct InteractionDecisionForm {
             .borderRadius(Tokens.radiusControl)
             .id('interaction.permission.editable_preview.plain')
         } else {
-          Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardPlain(this.currentEditedTextDraft()) : this.currentEditedTextDraft(), { maxLines: 4 }).text)
-            .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('bodyReading'))
-            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
-            .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
-            .fontColor(Colors.ink)
-            .maxLines(4)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Column({ space: Tokens.spaceXs }) {
+            if (this.readOnly && this.currentEditablePreviewExpanded()) {
+              Text(this.isOutwardApproval() ? this.renderOutwardPlain(this.currentEditedTextDraft()) : this.currentEditedTextDraft())
+                .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
+                .fontColor(Colors.ink)
+                .width('100%')
+                .id('interaction.permission.editable_preview.expanded')
+            } else {
+              Text(foldCardText(this.isOutwardApproval() ? this.renderOutwardPlain(this.currentEditedTextDraft()) : this.currentEditedTextDraft(), { maxLines: 4 }).text)
+                .fontSize(Tokens.typeSize('bodyReading', this.headerEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyReading'))
+                .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+                .lineHeight(Tokens.typeLineHeightVp('bodyReading', this.headerEnvironment.fontScale, this.headerEnvironment.isCompactSlab))
+                .fontColor(Colors.ink)
+                .maxLines(4)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+                .id('interaction.permission.editable_preview.folded')
+            }
+            if (this.readOnly && foldCardText(this.isOutwardApproval() ? this.renderOutwardPlain(this.currentEditedTextDraft()) : this.currentEditedTextDraft(), { maxLines: 4 }).truncated) {
+              Disclosure({
+                open: this.currentEditablePreviewExpanded(),
+                kind: 'full',
+                viewId: 'interaction.permission.editable_preview.toggle',
+                onToggle: () => {
+                  Haptics.tap();
+                  this.ensureOccurrenceScoped();
+                  this.editablePreviewExpanded = !this.currentEditablePreviewExpanded();
+                }
+              })
+            }
+          }
             .width('100%')
             .padding(Tokens.spaceM)
             .backgroundColor(Colors.subtle)
             .borderRadius(Tokens.radiusControl)
-            .id('interaction.permission.editable_preview.folded')
+            .alignItems(HorizontalAlign.Start)
+            .id('interaction.permission.editable_preview.section')
         }
 
         if (this.permissionEditedTextBlank()) {
@@ -3387,32 +3723,34 @@ export struct InteractionDecisionForm {
       .fontColor(Colors.danger)
   }
   @Builder agentDecisionCard() {
-    Column({space:12}) {
-      this.taskHeader()
-      if (!this.cardFolded) {
-        Column() { this.agentBody() }.width('100%').alignItems(HorizontalAlign.Start)
-          .onAreaChange((_before:Area,after:Area) => {
-            const h=Number(after.height); if (h>0 && Math.abs(this.inlineBodyHeight-h)>0.5) this.inlineBodyHeight=h;
-          }).id('interaction.body.agent')
-        if (this.agentHasFooter()) Column() { this.agentFooter() }.width('100%')
-          .onAreaChange((_before:Area,after:Area) => {
-            const h=Number(after.height); if (h>0 && Math.abs(this.inlineFooterHeight-h)>0.5) this.inlineFooterHeight=h;
-          })
-        if (Object.keys(this.ruleSuggestionObject()).length > 0) {
-          RuleSuggestionBar({
-            model: this.model,
-            rawSuggestion: this.ruleSuggestionObject(),
-            cardKey: 'card|' + this.request.id,
-            manager: this.ruleSuggestionManager(),
-            onSettled: () => { this.model.refresh().catch(() => undefined); }
-          })
+    Stack({ alignContent: Alignment.Top }) {
+      Column({space:12}) {
+        this.taskHeader()
+        if (!this.cardFolded) {
+          Column() { this.agentBody() }.width('100%').alignItems(HorizontalAlign.Start)
+            .onAreaChange((_before:Area,after:Area) => {
+              const h=Number(after.height); if (h>0 && Math.abs(this.inlineBodyHeight-h)>0.5) this.inlineBodyHeight=h;
+            }).id('interaction.body.agent')
+          if (this.agentHasFooter()) Column() { this.agentFooter() }.width('100%')
+            .onAreaChange((_before:Area,after:Area) => {
+              const h=Number(after.height); if (h>0 && Math.abs(this.inlineFooterHeight-h)>0.5) this.inlineFooterHeight=h;
+            })
+          if (Object.keys(this.ruleSuggestionObject()).length > 0) {
+            RuleSuggestionBar({
+              model: this.model,
+              rawSuggestion: this.ruleSuggestionObject(),
+              cardKey: 'card|' + this.request.id,
+              manager: this.ruleSuggestionManager(),
+              onSettled: () => { this.model.refresh().catch(() => undefined); }
+            })
+          }
         }
-      }
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:12,bottom:16})
+      }.width('100%').alignItems(HorizontalAlign.Start).padding({left:16,right:16,top:12,bottom:16})
+      this.cardSpecularRim()
+    }.width('100%')
       .backgroundColor(this.panelSurface())
       .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .background(this.dockBacklight)
-      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark))
       .id('interaction.card.agent')
@@ -3612,8 +3950,9 @@ export struct InteractionDecisionForm {
   }
 
   @Builder dockPanel() {
-    Column() {
-      if (this.resizeDock && !this.cardFolded) this.dockGrip()
+    Stack({ alignContent: Alignment.Top }) {
+      Column() {
+        if (this.resizeDock && !this.cardFolded) this.dockGrip()
       if (!this.dockHeadingAway()) Column({space:2}) {
         this.taskHeader()
         if (!this.cardFolded && this.dockSource) Text(this.dockSource).fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
@@ -3664,12 +4003,14 @@ export struct InteractionDecisionForm {
           const h=Number(area.height);if (h>=0 && Math.abs(h-this.inlineFooterHeight)>0.5) this.inlineFooterHeight=h;
         })
       }.width('100%').padding({top:this.dockHeadingAway() ? 0 : 12})
-    }.width('100%').padding({left:16,right:16,top:this.resizeDock && !this.cardFolded ? 0 : 12,bottom:16})
-      .alignItems(HorizontalAlign.Start).backgroundColor(this.panelSurface())
+      }.width('100%').padding({left:16,right:16,top:this.resizeDock && !this.cardFolded ? 0 : 12,bottom:16})
+        .alignItems(HorizontalAlign.Start)
+      this.cardSpecularRim()
+    }.width('100%')
+      .backgroundColor(this.panelSurface())
       .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .borderRadius(22)
       .background(this.dockBacklight)
-      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22})
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
@@ -3680,55 +4021,59 @@ export struct InteractionDecisionForm {
   }
   build() {
     Column({ space: 0 }) {
-      if (this.supervisorHeld) Column({space:12}) {
-        this.taskHeader()
-        if (!this.cardFolded) this.supervisorNote()
-      }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
+      if (this.supervisorHeld) Stack({ alignContent: Alignment.Top }) {
+        Column({space:12}) {
+          this.taskHeader()
+          if (!this.cardFolded) this.supervisorNote()
+        }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
+        this.cardSpecularRim()
+      }.width('100%')
         .backgroundColor(this.panelSurface())
         .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
         .background(this.dockBacklight)
-        .overlay(this.cardSpecularRim(), { align: Alignment.Top })
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
         .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card.supervisor')
         .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})
       else if (this.agentCard) this.agentDecisionCard()
       else if (this.docked) this.dockPanel()
-      else if (this.heightLimit > 0) Column({space: 6}) {
-        if (this.docked || this.taskQueue) this.taskHeader()
-        if (!this.cardFolded) Column({space: Tokens.gap}) {
-          if (!this.docked && !this.taskQueue) Row({space: 6}) {
-            Circle().width(7).height(7).fill(this.headerSemanticColor())
-            Text(this.cardHeading())
-              .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(this.headerTitleColor())
-          }
-          if (!this.docked && !this.taskQueue) this.fromLine()
-          if (this.taskQueue && this.request.kind==='plan') this.dockPlanWords()
-          else this.formBody()
-        }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before: Area, area: Area) => {
-          const h = Number(area.height);
-          if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineBodyHeight - h) > 0.5) this.inlineBodyHeight = h;
-        }).id('interaction.body.limited')
-        if (!this.cardFolded) Column() {
-          if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
-          else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
-          if (Object.keys(this.ruleSuggestionObject()).length > 0) {
-            RuleSuggestionBar({
-              model: this.model,
-              rawSuggestion: this.ruleSuggestionObject(),
-              cardKey: 'card|' + this.request.id,
-              manager: this.ruleSuggestionManager(),
-              onSettled: () => { this.model.refresh().catch(() => undefined); }
-            })
-          }
-        }.width('100%').onAreaChange((_before: Area, area: Area) => {
-          const h = Number(area.height);
-          if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineFooterHeight - h) > 0.5) this.inlineFooterHeight = h;
-        })
-      }.width('100%').padding({left:this.docked ? 16 : 14,right:this.docked ? 16 : 14,top:10,bottom:12}).alignItems(HorizontalAlign.Start)
+      else if (this.heightLimit > 0) Stack({ alignContent: Alignment.Top }) {
+        Column({space: 6}) {
+          if (this.docked || this.taskQueue) this.taskHeader()
+          if (!this.cardFolded) Column({space: Tokens.gap}) {
+            if (!this.docked && !this.taskQueue) Row({space: 6}) {
+              Circle().width(7).height(7).fill(this.headerSemanticColor())
+              Text(this.cardHeading())
+                .fontSize(Tokens.typeCaption).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption)).fontWeight(600).fontColor(this.headerTitleColor())
+            }
+            if (!this.docked && !this.taskQueue) this.fromLine()
+            if (this.taskQueue && this.request.kind==='plan') this.dockPlanWords()
+            else this.formBody()
+          }.width('100%').alignItems(HorizontalAlign.Start).onAreaChange((_before: Area, area: Area) => {
+            const h = Number(area.height);
+            if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineBodyHeight - h) > 0.5) this.inlineBodyHeight = h;
+          }).id('interaction.body.limited')
+          if (!this.cardFolded) Column() {
+            if (this.taskQueue && this.request.kind==='plan') this.taskPlanActions()
+            else if (!this.usesBeautifulQuestionStepper()) this.responseFooter()
+            if (Object.keys(this.ruleSuggestionObject()).length > 0) {
+              RuleSuggestionBar({
+                model: this.model,
+                rawSuggestion: this.ruleSuggestionObject(),
+                cardKey: 'card|' + this.request.id,
+                manager: this.ruleSuggestionManager(),
+                onSettled: () => { this.model.refresh().catch(() => undefined); }
+              })
+            }
+          }.width('100%').onAreaChange((_before: Area, area: Area) => {
+            const h = Number(area.height);
+            if (Number.isFinite(h) && h > 0 && Math.abs(this.inlineFooterHeight - h) > 0.5) this.inlineFooterHeight = h;
+          })
+        }.width('100%').padding({left:this.docked ? 16 : 14,right:this.docked ? 16 : 14,top:10,bottom:12}).alignItems(HorizontalAlign.Start)
+        this.cardSpecularRim()
+      }.width('100%')
         .backgroundColor(this.panelSurface())
         .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
         .background(this.dockBacklight)
-        .overlay(this.cardSpecularRim(), { align: Alignment.Top })
         .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
         .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card.limited')
         .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})

@@ -114,12 +114,18 @@ func newAskBook() *askBook {
 }
 
 // SetClock injects the clock (tests).
-func (b *askBook) SetClock(now func() time.Time) { b.now = now }
+func (b *askBook) SetClock(now func() time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.now = now
+}
 
 // SetDedupWindow overrides the identical-question cooldown.
 func (b *askBook) SetDedupWindow(d time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.window = d
-	b.dedup.window = d
+	b.dedup.setWindow(d)
 }
 
 // normalizeQuestion folds and collapses whitespace for fingerprinting.
@@ -181,12 +187,8 @@ func (b *askBook) start(in *liveAsk, now time.Time) (existing *liveAsk, done cha
 			return nil, nil, false, ErrOpIDReused
 		}
 		if a.State == AskFailed {
-			// A failed ask may be retried under the same id: reset it and run
-			// on the same record (no duplicate append).
-			a.State = AskPending
-			a.Error = ""
-			a.Answer = ""
-			a.Attempts = nil
+			// A failed ask may be retried under the same id once capacity and
+			// concurrency gates pass (reset below, no duplicate append).
 			retryOf = a
 			break
 		}
@@ -213,10 +215,16 @@ func (b *askBook) start(in *liveAsk, now time.Time) (existing *liveAsk, done cha
 	}
 	dedupKey := askDedupKey(recordingID, in.QuestionNorm)
 	if retryOf == nil && b.dedup.blocked(dedupKey, now) {
-		// An identical question inside the cooldown: reuse the latest ask
-		// instead of starting a duplicate model answer.
+		// An identical question inside the cooldown: reuse the latest live or
+		// answered ask instead of starting a duplicate model answer. A failed
+		// ask never blocks a fresh attempt with the same question text.
 		if id := b.dedup.latestID(dedupKey); id != "" {
-			if latest := b.findLocked(id, recordingID); latest != nil {
+			if latest := b.findLocked(id, recordingID); latest != nil && latest.State != AskFailed {
+				if runners := b.running[makeAskRunKey(latest.RecordingID, latest.ID)]; len(runners) > 0 {
+					for ch := range runners {
+						return latest, ch, false, nil
+					}
+				}
 				return latest, nil, false, nil
 			}
 		}
@@ -224,6 +232,10 @@ func (b *askBook) start(in *liveAsk, now time.Time) (existing *liveAsk, done cha
 
 	created = retryOf == nil
 	if retryOf != nil {
+		retryOf.State = AskPending
+		retryOf.Error = ""
+		retryOf.Answer = ""
+		retryOf.Attempts = nil
 		in = retryOf
 	} else {
 		b.asks = append(b.asks, in)
@@ -241,7 +253,12 @@ func (b *askBook) start(in *liveAsk, now time.Time) (existing *liveAsk, done cha
 }
 
 // askDedupKey keeps identical-question cooldowns independent per recording.
+// Empty normalized questions (anchor-only heard/caption asks) return "" so
+// distinct time-anchored asks are never collapsed together.
 func askDedupKey(recordingID, questionNorm string) string {
+	if questionNorm == "" {
+		return ""
+	}
 	return recordingID + "\x00" + questionNorm
 }
 
@@ -472,6 +489,16 @@ func newQuestionDedup(window time.Duration) *questionDedup {
 	return &questionDedup{window: window, last: map[string]time.Time{}, latest: map[string]string{}}
 }
 
+func (d *questionDedup) setWindow(window time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.window = window
+}
+
+func isExpired(at, now time.Time, window time.Duration) bool {
+	return !now.Before(at) && (window <= 0 || now.Sub(at) >= window)
+}
+
 func (d *questionDedup) blocked(key string, now time.Time) bool {
 	if key == "" {
 		return false
@@ -479,7 +506,15 @@ func (d *questionDedup) blocked(key string, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	at, ok := d.last[key]
-	return ok && now.Sub(at) < d.window
+	if !ok {
+		return false
+	}
+	if isExpired(at, now, d.window) {
+		delete(d.last, key)
+		delete(d.latest, key)
+		return false
+	}
+	return !now.Before(at)
 }
 
 func (d *questionDedup) note(key, id string, now time.Time) {
@@ -488,6 +523,17 @@ func (d *questionDedup) note(key, id string, now time.Time) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for k, at := range d.last {
+		if isExpired(at, now, d.window) {
+			delete(d.last, k)
+			delete(d.latest, k)
+		}
+	}
+	if d.window <= 0 {
+		delete(d.last, key)
+		delete(d.latest, key)
+		return
+	}
 	d.last[key] = now
 	d.latest[key] = id
 }

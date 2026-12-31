@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -44,21 +45,11 @@ func (h *Hub) channelNoted(id, machine, session string) {
 func (h *Hub) channelsDeviceCall(ctx context.Context, m *Machine, p assistantwire.DeviceCall) (json.RawMessage, bool, error) {
 	switch p.Method {
 	case assistantwire.DeviceSessionSendOnce, assistantwire.DeviceAssistantAnswerAgain:
-		var a map[string]any
-		if err := json.Unmarshal(p.Params, &a); err != nil {
-			return nil, true, rpc.NotSent(err)
-		}
-		if id, _ := a["client_msg_id"].(string); id == "" {
-			return nil, true, rpc.NotSent(errors.New("session.send_once needs client_msg_id"))
+		method, a, err := clientop.ParseChannelSend(p)
+		if err != nil {
+			return nil, true, err
 		}
 		manager, _ := callerOf(ctx)
-		method := "session.send"
-		if p.Method == assistantwire.DeviceAssistantAnswerAgain {
-			method = p.Method
-			if after, _ := a["answer_again_after"].(string); after == "" {
-				return nil, true, rpc.NotSent(errors.New("assistant.answer_again needs the transcript tail"))
-			}
-		}
 		out, err := h.sendOnce(ctx, m, method, a, manager)
 		return out, true, err
 	}
@@ -76,12 +67,19 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 	interactionID, _ := p[assistantwire.ClarificationInteractionParam].(string)
 	delete(p, assistantwire.ClarificationProofParam)
 	delete(p, assistantwire.ClarificationInteractionParam)
+	retire, _ := p["retire_client_msg_id"].(string)
+	if retire != "" && h.store == nil {
+		return nil, rpc.NotSent(errors.New("send retirement requires persistence"))
+	}
 	var settle func(error) error
 	if h.store != nil {
 		if !h.quiesce.begin() {
 			return nil, rpc.NotSent(i18n.Err("hub-selfupdate.err_quiesced"))
 		}
 		defer h.quiesce.end()
+		if retire != "" {
+			return clientop.RetireChannelSend(ctx, h.store, retire, m.cfg.ID, sid)
+		}
 		finish, prior, err := clientop.BeginChannelSend(ctx, h.store, id, m.cfg.ID, sid)
 		if finish == nil {
 			return prior, err
@@ -162,7 +160,7 @@ func isAssistantSocket(r *http.Request) bool {
 
 // managerBotConflicts compares the last reports of installed managers, including offline ones. Reports from
 // removed managers and repeated identities within one manager cannot create a warning.
-func (h *Hub) managerBotConflicts(roster []managerInfo) []managerBotConflict {
+func (h *Hub) managerBotConflicts(roster []federation.ManagerInfo) []federation.ManagerBotConflict {
 	groups := map[extwire.BotIdentity][]string{}
 	for _, m := range roster {
 		if m.Installing != nil {
@@ -182,20 +180,20 @@ func (h *Hub) managerBotConflicts(roster []managerInfo) []managerBotConflict {
 			}
 		}
 	}
-	var out []managerBotConflict
+	var out []federation.ManagerBotConflict
 	for bot, ids := range groups {
 		if len(ids) > 1 {
 			slices.Sort(ids)
-			out = append(out, managerBotConflict{Platform: bot.Kind, Managers: ids})
+			out = append(out, federation.ManagerBotConflict{Platform: bot.Kind, Managers: ids})
 		}
 	}
-	slices.SortFunc(out, func(a, b managerBotConflict) int {
+	slices.SortFunc(out, func(a, b federation.ManagerBotConflict) int {
 		if c := cmp.Compare(a.Platform, b.Platform); c != 0 {
 			return c
 		}
 		return slices.Compare(a.Managers, b.Managers)
 	})
-	return slices.CompactFunc(out, func(a, b managerBotConflict) bool {
+	return slices.CompactFunc(out, func(a, b federation.ManagerBotConflict) bool {
 		return a.Platform == b.Platform && slices.Equal(a.Managers, b.Managers)
 	})
 }
@@ -217,7 +215,7 @@ func (h *Hub) withTerminalAgentTarget(next http.HandlerFunc) http.HandlerFunc {
 				i18n.T(h.requestLang(r), "agent-send.full_device_required"), map[string]any{"delivered": "none"})
 			return
 		}
-		if r.Method == http.MethodPost && !clientOpUUID.MatchString(r.Header.Get("X-Persona-Op-Id")) {
+		if r.Method == http.MethodPost && !clientop.IsUUID(r.Header.Get("X-Persona-Op-Id")) {
 			writeCode(w, http.StatusBadRequest, "operation_id_required",
 				i18n.T(h.requestLang(r), "agent-send.invalid_id"), map[string]any{"delivered": "none"})
 			return

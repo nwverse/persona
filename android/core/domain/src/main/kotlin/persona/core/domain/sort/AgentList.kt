@@ -63,6 +63,15 @@ data class AgentListSettings(
     val hideAgentIntroducedUnreadHubs: Set<String?> = emptySet(),
     /** Per-visit inline override inside Unread to temporarily reveal hidden agent-introduced sessions. */
     val revealAgentIntroducedUnread: Boolean = false,
+    /**
+     * Bot Home Chats left out of the Agents list while the Bots section is shown (#42034):
+     * - [coveredBotHomes]: left out of the rows drawn under the selected quick filter (under Needs you, only waiting
+     *   bots, so a bot without a row there keeps its chat reachable in the list).
+     * - [allCoveredBotHomes]: every bot Home Chat standing in the Bots section on the unfiltered (`All`) page, left out
+     *   of every quick-filter count so the numbers stay the same whichever filter is selected.
+     */
+    val coveredBotHomes: Set<SessionKey> = emptySet(),
+    val allCoveredBotHomes: Set<SessionKey> = coveredBotHomes,
 ) {
     fun hidesAgentIntroducedUnread(session: persona.core.contracts.Session): Boolean =
         !revealAgentIntroducedUnread && (hideAgentIntroducedUnread ||
@@ -75,6 +84,13 @@ data class AgentListSettings(
     /** A closed, unarchived chat still belongs to the workspace its user pinned on the host. */
     fun nativePinned(s: persona.core.contracts.Session): Boolean = grouping == AgentGrouping.Repo &&
         !s.archived && s.repoWorkspaceKey() in nativePinnedWorkspaces
+
+    private val groupedWorkspaces by lazy {
+        workspaces.filter { it.groupedProject != null }.associateBy { it.repoWorkspaceKey }
+    }
+
+    internal fun groupedWorkspace(session: persona.core.contracts.Session): AgentWorkspace? =
+        if (groupedWorkspaces.isEmpty()) null else session.repoWorkspaceKey()?.let(groupedWorkspaces::get)
 }
 
 /**
@@ -228,6 +244,8 @@ data class AgentListGroup(
     val workspace: AgentWorkspace? = null,
     /** The local folder for a heading in By project, when its session rows identify one. */
     val projectFolder: AgentProjectFolder? = null,
+    /** A host project heading describes an existing section and never changes its ID, members or counts. */
+    val workspaceProject: WorkspaceProject? = null,
 ) {
     val heldSeen: List<String> get() = rows.mapNotNull { row -> row.id.takeIf { row.seenPlace != null } }
     val sectionCount: Int get() = totalCount ?: rows.count { it.seenPlace == null }
@@ -303,19 +321,22 @@ fun AgentListSettings.admits(s: persona.core.contracts.Session, pins: AgentPrefe
                              machineNames: Map<String, String> = emptyMap(), now: java.time.Instant = java.time.Instant.now()): Boolean =
     !s.assistant && (machineFilter.isEmpty() || machineFilter == s.machineId) &&
         (query.isEmpty() || s.key.path in queryAncestors ||
-            AgentQuery.parse(query).admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now))
+            AgentQuery.parse(query).admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now, workspace = groupedWorkspace(s)))
 
 /** The list before the query's words: its conditions still scope it, but no word alone moves a project heading. */
 private fun AgentListSettings.scopeAdmits(s: persona.core.contracts.Session, query: AgentQuery?, pins: AgentPreferences,
                                           machineNames: Map<String, String>, now: java.time.Instant): Boolean =
     !s.assistant && (machineFilter.isEmpty() || machineFilter == s.machineId) &&
         (query == null || s.key.path in queryAncestors ||
-            query.admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now, words = false))
+            query.admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now, words = false, workspace = groupedWorkspace(s)))
 
 private fun AgentListSettings.admitsWords(s: persona.core.contracts.Session, query: AgentQuery?, pins: AgentPreferences,
                                           machineNames: Map<String, String>, now: java.time.Instant): Boolean =
     query == null || s.key.path in queryAncestors ||
-        query.admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now)
+        query.admits(s, s.key.path in pins.sessions, machineNames[s.machineId], now, workspace = groupedWorkspace(s))
+
+private fun AgentListSettings.drawsUncovered(row: AgentSession, pins: AgentPreferences): Boolean =
+    row.id in pins.sessions || row.isLive || nativePinned(row.session) || includeCodexHistory && row.session.isCodexTask
 
 /**
  * Whether the list of running sessions draws [row], its search, quick filter and botmux switch aside: pinned (under
@@ -323,7 +344,7 @@ private fun AgentListSettings.admitsWords(s: persona.core.contracts.Session, que
  * subtask among them needs one of them above it to hang under ([codexTaskForest]).
  */
 fun AgentListSettings.draws(row: AgentSession, pins: AgentPreferences): Boolean =
-    row.id in pins.sessions || row.isLive || nativePinned(row.session) || includeCodexHistory && row.session.isCodexTask
+    !row.session.isCoveredBotHome(coveredBotHomes) && drawsUncovered(row, pins)
 
 fun buildAgentList(
     sessions: List<AgentSession>, machines: List<Machine> = emptyList(),
@@ -371,25 +392,28 @@ fun buildFlatAgentList(
     val machineNames = machines.associate { it.id to it.name }
     val roots = foldRows(sessions, settings.hierarchy)
     val query = settings.query.takeIf(String::isNotEmpty)?.let { AgentQuery.parse(it) }
-    val scoped = roots.filter {
+    val admitted = roots.filter {
         settings.scopeAdmits(it.session, query, pins, machineNames, settings.now) &&
             !(settings.hideBotmux && it.session.isBotmux)
     }
-    val base = scoped.filter { settings.admitsWords(it.session, query, pins, machineNames, settings.now) }
+    val scoped = admitted.filterNot { it.session.isCoveredBotHome(settings.coveredBotHomes) }
+    val base = admitted.filter { settings.admitsWords(it.session, query, pins, machineNames, settings.now) }
     var agentIntroducedUnreadCount = 0; var hiddenAgentIntroducedUnreadCount = 0
     val counts = AgentQuickFilter.entries.filter { it != AgentQuickFilter.All }.associateWith { 0 }.toMutableMap()
     val filtered = ArrayList<AgentSession>(base.size)
     for (row in base) {
         val hides = settings.hidesAgentIntroducedUnread(row.session)
-        if (!row.isNestedSubtask) {
+        if (!row.isNestedSubtask && !row.session.isCoveredBotHome(settings.allCoveredBotHomes)) {
             if (row.session.isAgentIntroduced && AgentQuickFilter.Unread.matches(row)) {
                 agentIntroducedUnreadCount++
                 if (settings.hideAgentIntroducedUnread || GroupKeys.namespaceOf(row.session.machineId) in settings.hideAgentIntroducedUnreadHubs) hiddenAgentIntroducedUnreadCount++
             }
-            for (f in AgentQuickFilter.entries) if (f != AgentQuickFilter.All && f.matches(row, hides) && (f != AgentQuickFilter.Feishu || settings.grouping == AgentGrouping.Recent || settings.draws(row, pins))) counts[f] = (counts[f] ?: 0) + 1
+            for (f in AgentQuickFilter.entries) if (f != AgentQuickFilter.All && f.matches(row, hides) && (f != AgentQuickFilter.Feishu || settings.grouping == AgentGrouping.Recent || settings.drawsUncovered(row, pins))) counts[f] = (counts[f] ?: 0) + 1
         }
-        val placed = row.placingSeenRow(settings.heldSeen[row.id], mutes)
-        if (settings.quick.matches(placed, hides) || placed.id in settings.kept || settings.quick == AgentQuickFilter.Unread && placed.seenPlace == AgentSeenPlace.Unread) filtered += placed
+        if (!row.session.isCoveredBotHome(settings.coveredBotHomes)) {
+            val placed = row.placingSeenRow(settings.heldSeen[row.id], mutes)
+            if (settings.quick.matches(placed, hides) || placed.id in settings.kept || settings.quick == AgentQuickFilter.Unread && placed.seenPlace == AgentSeenPlace.Unread) filtered += placed
+        }
     }
     val pinned = filtered.filter { it.id in pins.sessions }.sortedBy { pins.sessions.indexOf(it.id) }
     val live = filtered.filter { it.id !in pins.sessions && settings.draws(it, pins) }
@@ -484,11 +508,18 @@ fun buildFlatAgentList(
                     workspace = tree?.workspace?.takeIf { carriesWorkspace })
             }
             val shownWorkspaces = live.mapNotNull { it.session.repoWorkspaceKey() }.toSet()
-            val catalog = settings.workspaces.filter { w ->
+            val catalogRows = settings.workspaces.filter { w ->
                 (w.inRepositoryCatalog || w.isPinnedOrcaWorktree) && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
                     ((!quick && settings.query.isEmpty()) || w.repoWorkspaceKey in shownWorkspaces)
             }
-            val knownRows = roots.filter { !it.session.assistant && !it.session.archived }.groupBy { it.session.machineId }
+            // A project search can also find an empty tree. A quick filter still requires a matching session.
+            val grouped = settings.workspaces.filter { w ->
+                w.isGroupedOrcaWorktree && (settings.machineFilter.isEmpty() || w.machineId == settings.machineFilter) &&
+                    ((!quick && (query == null || query.matchesWorkspace(w))) || w.repoWorkspaceKey in shownWorkspaces)
+            }
+            val catalog = if (grouped.isEmpty()) catalogRows else (catalogRows + grouped).distinctBy { it.repoWorkspaceKey }
+            val knownRows = roots.filter { !it.session.assistant && !it.session.archived && !it.session.isCoveredBotHome(settings.coveredBotHomes) }
+                .groupBy { it.session.machineId }
             val known = machines + (live.map { it.session.machineId } + catalog.map { it.machineId }).distinct()
                 .filter { id -> machines.none { it.id == id } }.map { Machine(it, "") }
             val machineGroups = known.sortedBy { !it.online }.mapNotNull { machine ->
@@ -497,25 +528,45 @@ fun buildFlatAgentList(
                 if (members.isEmpty() && workspaces.isEmpty()) return@mapNotNull null
                 val machineFolded = "machine/${machine.id}" in settings.folded
                 // "Recently updated": the busy repositories by their latest agent (iOS `RepoTree` under `AgentSort.updated`).
-                val repos = agentRepos(members, workspaces, mapOf(machine.id to machine.home), knownRows[machine.id].orEmpty()).let { all ->
+                val sorted = agentRepos(members, workspaces, mapOf(machine.id to machine.home), knownRows[machine.id].orEmpty()).let { all ->
                     if (latest) all.sortedWith(compareBy(PinsFirst) { it: AgentRepo -> it.pin }.thenBy { quiet(it.members) }
                         .thenByDescending { repo -> repo.members.mapNotNull { it.sortDate }.maxOrNull() }.thenBy { it.id })
                     else all.sortedWith(compareBy(PinsFirst) { it: AgentRepo -> it.pin }.thenBy { quiet(it.members) })
                 }
-                if (repos.isEmpty()) return@mapNotNull null
+                if (sorted.isEmpty()) return@mapNotNull null
+                // Activity and host pins keep precedence. Do not claim a group when a path spans different projects.
+                val projects = sorted.associate { repo ->
+                    val catalogRows = repo.worktrees.mapNotNull { it.workspace } +
+                        repo.members.mapNotNull { settings.groupedWorkspace(it.session) }
+                    repo.id to catalogRows.filter { it.groupedProject != null }
+                        .distinctBy { it.groupedProject }.singleOrNull()
+                }
+                fun idleHeading(repo: AgentRepo): Boolean = repo.pin == null && quiet(repo.members) && repo.worktrees.none {
+                    it.workspace?.source == "herdr" || it.members.isEmpty() && it.workspace?.isGroupedOrcaWorktree == true
+                }
+                val repos = if (projects.values.none { it != null }) sorted else {
+                    val (pinnedRepos, rest) = sorted.partition { it.pin != null }
+                    val (idle, active) = rest.partition(::idleHeading)
+                    pinnedRepos + active.inProjectGroups(structural) { projects[it.id]?.groupedProject } +
+                        idle.inProjectGroups(structural) { projects[it.id]?.groupedProject }
+                }
                 val groups = repos.flatMap { repo ->
                     // A quiet repository opens to all its sessions in one list, as iOS's "Idle repositories" does. A repository with only
                     // its main checkout is drawn as one level but keeps the checkout's id, so a session opened under a quick
                     // filter stays in the same group when a second working tree appears or goes (retainOpenedRows).
+                    val project = projects[repo.id]
+                    val name = if (project?.workspaceKind == "git") project.projectName else project?.title
+                    val title = repoTitle(name?.takeIf(String::isNotBlank) ?: repo.name)
+                    val placement = project?.groupedProject
                     if (repo.flat) {
                         val tree = repo.worktrees.single()
-                        listOf(section(tree.id, repoTitle(repo.name), repo.members, RepoLevel.Repository, null, machineFolded,
-                            tree = tree.takeIf { it.workspace?.source == "herdr" }, online = machine.online))
-                    } else if (repo.pin == null && repo.worktrees.none { it.workspace?.source == "herdr" } && quiet(repo.members)) {
-                        listOf(section(repo.id, repoTitle(repo.name), repo.members, RepoLevel.Repository, null, machineFolded))
-                    } else listOf(AgentListGroup(repo.id, repoTitle(repo.name), emptyList(), emptyList(), repo.id in settings.folded,
+                        listOf(section(tree.id, title, repo.members, RepoLevel.Repository, null, machineFolded,
+                            tree = tree.takeIf { it.workspace?.source == "herdr" }, online = machine.online).copy(workspaceProject = placement))
+                    } else if (idleHeading(repo)) {
+                        listOf(section(repo.id, title, repo.members, RepoLevel.Repository, null, machineFolded).copy(workspaceProject = placement))
+                    } else listOf(AgentListGroup(repo.id, title, emptyList(), emptyList(), repo.id in settings.folded,
                         stateCounts = stateCounts(repo.members.filter { it.seenPlace == null }),
-                        repo = RepoLevel.Repository, waitingInBackground = waiting(repo.members))) +
+                        repo = RepoLevel.Repository, waitingInBackground = waiting(repo.members), workspaceProject = placement)) +
                         repo.worktrees.map { tree ->
                             section(tree.id, repoTitle(tree.name), tree.members, if (tree.main) RepoLevel.MainCheckout else RepoLevel.Worktree, repo.id, machineFolded,
                                 tree, online = machine.online || machines.none { it.id == machine.id })
@@ -736,14 +787,18 @@ fun buildFlatAgentList(
                         .takeIf { it > 0 }?.let { listOf(CoreText.of(Key.CountIdle, it)) }.orEmpty()
                 // Its idle agents, for the "Hide N Idle" row that folds them again once opened (a quiet space folds whole).
                 val idle = if (isQuiet || quick || settings.query.isNotEmpty()) emptyList() else rows.filterNot(::stays)
+                val placement = rows.mapNotNull { settings.groupedWorkspace(it.session)?.groupedProject }.distinct().singleOrNull()
                 return AgentListGroup(space.id, CoreText.plain(space.name), rows, visible, folded,
                     if (isQuiet) "quiet" else null, stateCounts, CoreText.joined(CoreText.of(Key.ListSeparator), spoken),
                     idleFold = idle.takeIf { it.isNotEmpty() }?.let { IdleFold(it, open = space.id in settings.expandedIdle) },
                     waitingInBackground = waiting(rows),
+                    workspaceProject = placement,
                     projectFolder = projectFolders[space.id] ?: space.looseFolder?.let { AgentProjectFolder(space.machineId, it) })
             }
-            result += active.map { spaceGroup(it, false) }
-            result += quiet.map { spaceGroup(it, true) }
+            val (pinnedSpaces, ordinary) = active.partition(::leading)
+            result += pinnedSpaces.map { spaceGroup(it, false) }
+            result += ordinary.map { spaceGroup(it, false) }.inProjectGroups(structural) { it.workspaceProject }
+            result += quiet.map { spaceGroup(it, true) }.inProjectGroups(structural) { it.workspaceProject }
         }
     }
     return AgentListResult(counts, result, filtered.filter { it.state == AgentState.Unread }.map { it.id }, quietTitle,

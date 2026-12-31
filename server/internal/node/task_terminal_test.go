@@ -4,11 +4,15 @@ package node
 import (
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,8 +38,8 @@ func taskTerminalFixture(t *testing.T) (*Node, *fakeHerdr, devicewire.TaskTermin
 	if target.Process == "" {
 		t.Skip("the platform does not expose a process start identity")
 	}
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, Pane: target.PaneID})
-	n.bindPane(target.PaneID, sidA)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, Pane: target.PaneID})
+	n.bindPaneSeen(target.PaneID, sidA, time.Now)
 	f.reply("session.snapshot", taskTerminalSnapshot(target, cwd, "eligible"))
 	taskTerminalForeground(f, target.PID)
 	f.setScreen(target.PaneID, "Fixture finished.\n\n❯ \n")
@@ -89,6 +93,18 @@ func askTaskTerminalClose(t *testing.T, n *Node, target devicewire.TaskTerminal)
 	return n.closeTaskTerminal(t.Context(), target, func() bool { return true })
 }
 
+// staysBound fails unless sidA's closed terminal kept its binding, its record and grants: only the grace period's close
+// of a Herdr terminal ends them, after any other the next scan ends the grants.
+func staysBound(t *testing.T, n *Node, pane string, grants ...string) {
+	t.Helper()
+	if st, _ := recordtest.Get(n.state, sidA); boundTo(n, pane) != sidA || st.Pane != pane || st.ReclaimedHerdr {
+		t.Fatalf("%s is bound to %q, record in %q, reclaimed: %v", pane, boundTo(n, pane), st.Pane, st.ReclaimedHerdr)
+	}
+	if slices.ContainsFunc(grants, func(grant string) bool { return !n.readonlyReports.Make().Has(grant) }) {
+		t.Fatalf("%s lost its grant with the close", pane)
+	}
+}
+
 func TestTaskTerminalClosePreservesTranscriptAndWorkspace(t *testing.T) {
 	n, f, target, cwd, transcript := taskTerminalFixture(t)
 	before, err := os.ReadFile(transcript)
@@ -104,9 +120,11 @@ func TestTaskTerminalClosePreservesTranscriptAndWorkspace(t *testing.T) {
 			f.reply("session.snapshot", taskTerminalSnapshot(target, cwd, "replacement"))
 		}
 	})
+	grant := bindReadonlyReport(t, n, target.PaneID, sidA)
 	if result := askTaskTerminalClose(t, n, target); result != devicewire.TaskTerminalClosed {
 		t.Fatalf("eligible cleanup = %s, calls: %v", result, f.trace())
 	}
+	staysBound(t, n, target.PaneID, grant)
 	if result := askTaskTerminalClose(t, n, target); result != devicewire.TaskTerminalSkipped {
 		t.Fatalf("repeated cleanup of a replacement = %s", result)
 	}
@@ -136,6 +154,7 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 	for _, scenario := range []string{
 		"replacement", "different session", "split", "last tab", "focused", "unknown focus", "working", "blocked",
 		"process replaced", "live child", "draft", "viewer", "rebound", "split during check", "focus during check", "disconnect during check",
+		"input in flight", "resume under way", "launcher switch under way",
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			n, f, target, cwd, _ := taskTerminalFixture(t)
@@ -151,10 +170,16 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 				f.setScreen(target.PaneID, "❯ Owner draft")
 			case "viewer":
 				n.mu.Lock()
-				n.terms = map[string]*termStream{panePrefix + target.PaneID: {}}
+				n.terms.Set(panePrefix+target.PaneID, &termStream{})
 				n.mu.Unlock()
 			case "rebound":
-				n.bindPane(target.PaneID, sidB)
+				n.bindPaneSeen(target.PaneID, sidB, time.Now)
+			case "input in flight":
+				defer n.execution().Writes().Take(sidA)()
+			case "resume under way":
+				defer n.execution().Recovery().Take(sidA)()
+			case "launcher switch under way":
+				defer n.markSwitching(sidA)()
 			case "split during check", "focus during check", "disconnect during check":
 				f.after(func(c herdrCall) {
 					if c.Method != "pane.process_info" {
@@ -178,16 +203,6 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 			closesNothing(t, f)
 		})
 	}
-}
-
-func TestTaskTerminalCloseKeepsInFlightOwnerInput(t *testing.T) {
-	n, f, target, _, _ := taskTerminalFixture(t)
-	unlock := n.execution().Writes().Take(target.SessionID)
-	defer unlock()
-	if result := askTaskTerminalClose(t, n, target); result != devicewire.TaskTerminalSkipped {
-		t.Fatalf("cleanup with input in flight = %s", result)
-	}
-	closesNothing(t, f)
 }
 
 func TestTaskTerminalCloseChecksAuthorizationAtTheNode(t *testing.T) {
@@ -215,3 +230,29 @@ func TestTaskTerminalReceiptRequiresSpecificNewPane(t *testing.T) {
 		t.Fatalf("new pane receipt = %+v, want %+v", got, target)
 	}
 }
+
+// The pane owns an idle foreground process. The package test runner may have
+// children from unrelated tests, which are live work to the real cleanup check.
+func idleTaskTerminalPID(t *testing.T) int {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestTaskTerminalFixtureProcess$")
+	cmd.Env = append(os.Environ(), "PERSONA_TEST_IDLE_TASK_TERMINAL=1")
+	cmd.SysProcAttr = osproc.DetachedAttr()
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		input.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		input.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
+	return cmd.Process.Pid
+}
+
+const taskTerminalTestToken = "838e2748-4eee-46e2-9bcb-69bc5f760512"

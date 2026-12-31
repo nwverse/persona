@@ -430,6 +430,7 @@ func (s *Store) ReadProjection(now time.Time) *State {
 	s.S.ensureReadCacheLocked()
 	out := s.S.ReadProjection(now)
 	out.readOnlyProjection = true
+	out.fastSeenSaveSeq = s.saveSeq
 	if out.Graph != nil {
 		out.Graph.SealSnapshot()
 	}
@@ -437,6 +438,17 @@ func (s *Store) ReadProjection(now time.Time) *State {
 	if s.HasItemsSidecar() {
 		out.Items = map[string]*Item{}
 	}
+	return out
+}
+
+// ReadProjectionNoPublish returns a read-only projection without advancing publishedGen, tagged with
+// Store.saveSeq (used by RunFast when no published Live snapshot exists yet). Call with the store's lock held.
+func (s *Store) ReadProjectionNoPublish(now time.Time) *State {
+	if s == nil || s.S == nil {
+		return &State{Version: Version}
+	}
+	out := s.S.ReadProjection(now)
+	out.fastSeenSaveSeq = s.saveSeq
 	return out
 }
 
@@ -477,6 +489,7 @@ func proposalSummary(p *Proposal) *Proposal {
 	cp := *p
 	cp.Change = nil
 	cp.Detail = ""
+	cp.LastEvidenceAt = max(p.LastEvidenceAt, EvidenceDay(p.Evidence))
 	cp.Evidence = nil
 	cp.ApplyLog = ""
 	return &cp
@@ -501,9 +514,11 @@ func (s *Store) MutateEntry(id string) *entry.Entry {
 	s.HydrateEntryFullLocked(id)
 	e = s.S.Entries[id]
 	if s.publishedGen == 0 || e.Gen() > s.publishedGen {
+		e.ClearFullTextPrivacyHints()
 		return e
 	}
 	cp := e.Clone()
+	cp.ClearFullTextPrivacyHints()
 	cp.SetGen(s.publishedGen + 1)
 	s.S.Entries[id] = cp
 	s.propagateEntryLazyPtrLocked(id, e, cp)
@@ -517,6 +532,7 @@ func (s *Store) PutNewEntry(e *entry.Entry) {
 		return
 	}
 	s.deleteEntryLazyKeysLocked(e.ID)
+	e.ClearFullTextPrivacyHints()
 	if s.publishedGen > 0 {
 		e.SetGen(s.publishedGen + 1)
 	}
@@ -666,6 +682,7 @@ func (s *State) ReadProjection(now time.Time) *State {
 		SeedImports:             cloneSeedImports(s.SeedImports),
 		Entries:                 maps.Clone(s.Entries),
 		Tombstones:              slices.Clone(s.Tombstones),
+		WrongLineages:           s.WrongLineages, // immutable slice, replaced on mark/restore
 		ActiveDays:              slices.Clone(s.ActiveDays),
 		Switches:                maps.Clone(s.Switches),
 		DirtyRecordings:         maps.Clone(s.DirtyRecordings),
@@ -675,8 +692,9 @@ func (s *State) ReadProjection(now time.Time) *State {
 		ForgetEpoch:             s.ForgetEpoch,
 		ForgottenSources:        maps.Clone(s.ForgottenSources),
 		AuthoritativeReadEpochs: maps.Clone(s.AuthoritativeReadEpochs),
-		SessionBackfillVersion:  s.SessionBackfillVersion,
 		ProvenanceCacheVersion:  s.ProvenanceCacheVersion,
+		DomainRelabelVersion:    s.DomainRelabelVersion,
+		privacyIdx:              s.privacyIdx,
 		Readings:                slices.Clone(s.Readings),
 		Exits:                   CloneExits(s.Exits),
 		Contacts:                s.Contacts,

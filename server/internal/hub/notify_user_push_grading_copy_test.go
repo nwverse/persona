@@ -32,7 +32,8 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 	// database. Each run starts and ends with the switch off and nothing held.
 	h.push.store = hubDB
 	resetGrading := func() {
-		for _, k := range []string{gradingSwitchSettingKey, heldPushesSettingKey, pushSentSettingKey} {
+		_ = hubDB.SetPushGradingSwitch(context.Background(), pushGradingBaseSettingKey, gradingSwitchMirrorKey, false)
+		for _, k := range []string{heldPushesSettingKey, pushSentSettingKey} {
 			_ = hubDB.PutSetting(context.Background(), k, nil)
 		}
 	}
@@ -50,7 +51,7 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 	})
 	n.known["main-1"], n.known["side-2"] = true, true
 	n.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: ownerAskedNotice, TS: now}} // once per conversation
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "UTC"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	// The Feishu bot, paired with its pushes switch on: it records the cards it is asked to post.

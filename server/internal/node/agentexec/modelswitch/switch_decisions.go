@@ -80,25 +80,34 @@ func CheckSwitchConfigDir(id, transcriptPath, launcher, dir string, known bool, 
 		return ""
 	}
 	mine := filepath.Join(dir, "projects", filepath.Base(project), filepath.Base(transcriptPath))
-	if FileExists(mine) && HoldsNewestCopy(mine, transcriptPath) {
+	if fileExists(mine) && holdsNewestCopy(mine, transcriptPath) {
 		return ""
 	}
 	return fmt.Sprintf("launcher %s runs Claude Code with the config directory %s, and this conversation is in %s",
 		launcher, dir, filepath.Dir(projects))
 }
 
-// FileExists reports whether path exists.
-func FileExists(p string) bool {
+// fileExists reports whether path exists.
+func fileExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
 }
 
-// HoldsNewestCopy reports whether copy's mod time is at least newest's.
-func HoldsNewestCopy(copy, newest string) bool {
+// holdsNewestCopy reports whether copy's mod time is at least newest's.
+func holdsNewestCopy(copy, newest string) bool {
 	c, err := os.Stat(copy)
 	if err != nil {
 		return false
 	}
 	m, err := os.Stat(newest)
 	return err != nil || !m.ModTime().After(c.ModTime())
+}
+
+// SwitchTargetModel is the model and effort an engine switch gives a target session that has none: for Codex the model
+// the switch carries and the effort a fresh session gets. Another engine's session keeps what it has.
+func SwitchTargetModel(to, carried, freshEffort string) (model, effort string) {
+	if to != "codex" {
+		return "", ""
+	}
+	return carried, freshEffort
 }

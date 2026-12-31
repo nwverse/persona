@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,11 +73,11 @@ func homeSpaceAmong(on any, spaces []host.Space) string {
 }
 
 // homeSpaceIn is the home space of l, host h's kept layout (homeSpaceAmong): "" on a host that keeps none.
-func homeSpaceIn(h host.Host, l layout) string {
+func homeSpaceIn(h host.Host, l panes.Layout) string {
 	if !keepsHomeSpace(h) {
 		return ""
 	}
-	return homeSpaceAmong(h, slices.Collect(maps.Values(l.spaces)))
+	return homeSpaceAmong(h, slices.Collect(l.SpaceValues()))
 }
 
 // keepsHomeSpace says whether host h keeps the home space: the classic herdr host, with its own server to make it on.
@@ -167,14 +168,15 @@ func (n *Node) homeFolder() string {
 // pane. ok is false when the space has no such tab.
 func (n *Node) newestHomeShell(snap *host.Layout, ws string) (pane, tab string, ok bool) {
 	n.mu.Lock()
-	sessionOf := n.paneSessionsLocked()
+	v := n.panes.View()
+	sessionOf := paneSessions(v)
 	byTab := map[string][]string{}
 	plain := map[string]bool{}
 	for _, p := range snap.Panes {
 		if p.PaneID == "" || p.RestoreFailed || p.WorkspaceID != ws || p.TabID == "" {
 			continue
 		}
-		shell := n.plainShellLocked(p, sessionOf)
+		shell := n.plainShellLocked(v, p, sessionOf)
 		if before, seen := plain[p.TabID]; seen {
 			shell = shell && before
 		}

@@ -17,6 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -144,22 +147,22 @@ func TestCodexAppSettingsChangeSupersedesPendingSetup(t *testing.T) {
 			n, bus, _, _ := codexAppNode(t)
 			n.codices = newCodexRegistry()
 			n.configureCodex(proto.CodexConfig{LegacyHome: n.codexHome()})
-			withCodexAppModels(t, n.codexHome(), map[string]codexModelEfforts{
-				"gpt-x": {levels: []string{"low", "high"}}, "gpt-y": {levels: []string{"low", "high"}},
-				"gpt-low": {levels: []string{"low"}, def: "low"}, "gpt-plain": {},
+			withCodexAppModels(t, n.codexHome(), map[string]agentexec.CodexModelEfforts{
+				"gpt-x": {Levels: []string{"low", "high"}}, "gpt-y": {Levels: []string{"low", "high"}},
+				"gpt-low": {Levels: []string{"low"}, Def: "low"}, "gpt-plain": {},
 			})
 			thread := newUUID()
 			path := writeCodexAppRollout(t, n.codexHome(), thread, codexAppClient, t.TempDir())
 			bus.later = thread
 			id := n.codexPublicID(n.codexHome(), thread)
-			n.state.put(id, sessionState{Launcher: codexAppLauncher, Cwd: filepath.Dir(path),
+			recordtest.Put(n.state, id, recordtest.Row{Launcher: codexAppLauncher, Cwd: filepath.Dir(path),
 				DesktopPendingModel: "gpt-x", DesktopPendingEffort: "high"})
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			err := n.codexDesktopModes(ctx, id, codexSource{home: n.codexHome(), thread: thread, path: path}, tc.model, "", tc.effort)
-			state, _ := n.state.get(id)
+			state, _ := recordtest.Get(n.state, id)
 			if tc.refused {
-				if err == nil || state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" || n.codexAppPickOf(id) != nil {
+				if err == nil || state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" || n.codexAppPickOf(id) != (modelpool.DesktopPick{}) {
 					t.Fatalf("incompatible patch changed pending or confirmed settings: %+v, %v", state, err)
 				}
 				if len(bus.settings) != 0 {
@@ -186,7 +189,7 @@ func TestCodexAppSettingsChangeSupersedesPendingSetup(t *testing.T) {
 			if len(bus.settings) != 0 {
 				t.Fatal("first message replayed superseded settings")
 			}
-			if pick := n.codexAppPickOf(id); pick == nil || pick.model != tc.wantModel || pick.effort != tc.wantEffort {
+			if pick := n.codexAppPickOf(id); pick.Model() != tc.wantModel || pick.Effort() != tc.wantEffort {
 				t.Fatalf("first message changed the confirmed choice: %+v", pick)
 			}
 		})
@@ -197,17 +200,17 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	n, bus, seed, _ := codexAppNode(t)
 	n.codices = newCodexRegistry()
 	n.configureCodex(proto.CodexConfig{LegacyHome: n.codexHome()})
-	withCodexAppModels(t, n.codexHome(), map[string]codexModelEfforts{
-		"gpt-x": {levels: []string{"low", "high"}, def: "low"},
+	withCodexAppModels(t, n.codexHome(), map[string]agentexec.CodexModelEfforts{
+		"gpt-x": {Levels: []string{"low", "high"}, Def: "low"},
 	})
 	var persisted []byte
-	n.state.persist = func(_ string, state sessionState) {
+	recordtest.OnSave(n.state, func(_ string, state recordtest.Row) {
 		var err error
 		persisted, err = json.Marshal(state)
 		if err != nil {
 			t.Fatal(err)
 		}
-	}
+	})
 	bus.mu.Lock()
 	bus.refuse = "thread-stream-owner-unavailable"
 	bus.mu.Unlock()
@@ -224,20 +227,20 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	if !errors.As(err, &re) || !strings.Contains(string(re.Data), `"first_message_delivered":"none"`) {
 		t.Fatalf("settings failure claimed a possible first message: %v", err)
 	}
-	if s.Model != "" || s.Effort != "" || n.codexAppPickOf(s.SessionID) != nil {
+	if s.Model != "" || s.Effort != "" || n.codexAppPickOf(s.SessionID) != (modelpool.DesktopPick{}) {
 		t.Fatalf("unconfirmed settings were reported as applied: %+v", s)
 	}
 	// The shared creation response and a node restart must keep setup intent on this native ID.
-	_, _ = n.creationResult(s, err, "", "creation", "incarnation")
-	var saved sessionState
+	_, _ = n.creationResultWithTodo(s, err, "", "creation", "incarnation", "")
+	var saved recordtest.Row
 	if err := json.Unmarshal(persisted, &saved); err != nil {
 		t.Fatal(err)
 	}
 	if saved.DesktopPendingModel != "gpt-x" || saved.DesktopPendingEffort != "high" {
 		t.Fatalf("initial setup was not persisted: %+v", saved)
 	}
-	n.state = newState()
-	n.state.merge(map[string]sessionState{s.SessionID: saved})
+	n.state = newRecords()
+	recordtest.Load(n.state, map[string]recordtest.Row{s.SessionID: saved})
 	if err := n.send(ctx, s.SessionID, "hello", nil, sendOpts{}); refusalCode(err) != "codex_refused" {
 		t.Fatalf("retry ignored the failed initial setup: %v", err)
 	}
@@ -246,7 +249,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 		t.Fatalf("message reached the desktop before settings were confirmed: %v", turn)
 	default:
 	}
-	if state, _ := n.state.get(s.SessionID); state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" {
+	if state, _ := recordtest.Get(n.state, s.SessionID); state.DesktopPendingModel != "gpt-x" || state.DesktopPendingEffort != "high" {
 		t.Fatalf("failed retry erased setup intent: %+v", state)
 	}
 	bus.mu.Lock()
@@ -278,11 +281,34 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("retry sent no first message")
 	}
-	if state, _ := n.state.get(s.SessionID); state.DesktopPendingModel != "" || state.DesktopPendingEffort != "" {
+	if state, _ := recordtest.Get(n.state, s.SessionID); state.DesktopPendingModel != "" || state.DesktopPendingEffort != "" {
 		t.Fatalf("confirmed setup was left pending: %+v", state)
 	}
-	if pick := n.codexAppPickOf(s.SessionID); pick == nil || pick.model != "gpt-x" || pick.effort != "high" {
+	if pick := n.codexAppPickOf(s.SessionID); pick.Model() != "gpt-x" || pick.Effort() != "high" {
 		t.Fatalf("confirmed settings were not exposed: %+v", pick)
+	}
+}
+
+// A confirmation for the pair read before a newer pending selection was recorded must not erase that selection. The
+// driver reads the pair first and applies settings outside the record lock, so a late answer can meet a newer row.
+func TestCodexAppConfirmationKeepsANewerPendingSelection(t *testing.T) {
+	n, _, _, _ := codexAppNode(t)
+	id := newUUID()
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: codexAppLauncher, Cwd: t.TempDir(),
+		DesktopPendingModel: "gpt-y", DesktopPendingEffort: "low"})
+
+	// Late confirmation of the previous pair (gpt-x/high).
+	n.state.ConfirmDesktopPending(id, "gpt-x", "high")
+	got, _ := recordtest.Get(n.state, id)
+	if got.DesktopPendingModel != "gpt-y" || got.DesktopPendingEffort != "low" || got.DesktopSeedRetry != nil {
+		t.Fatalf("stale confirmation erased the newer selection: %+v", got)
+	}
+
+	// The confirmation matching the current pair clears it.
+	n.state.ConfirmDesktopPending(id, "gpt-y", "low")
+	got, _ = recordtest.Get(n.state, id)
+	if got.DesktopPendingModel != "" || got.DesktopPendingEffort != "" {
+		t.Fatalf("matching confirmation left the pending pair: %+v", got)
 	}
 }
 
@@ -409,7 +435,7 @@ func TestPersonasAppChatsAreTheAppsChats(t *testing.T) {
 	if codexDesktopChat(codexSource{home: home, thread: "aaaaaaaa-0000-4000-8000-000000000002", path: assistant}) {
 		t.Error("the assistant's thread taken for the App's")
 	}
-	if o := readCodexOrigin(sub); !o.desktop || o.parent == "" || codexDesktopChat(codexSource{home: home, thread: "sub", path: sub}) {
+	if o := readCodexOriginIn(sub, nil); !o.Desktop() || o.Parent() == "" || codexDesktopChat(codexSource{home: home, thread: "sub", path: sub}) {
 		t.Errorf("subagent origin %+v", o)
 	}
 }
@@ -500,19 +526,6 @@ wait
 		t.Fatal("initialize stayed blocked on the wrapper child's stdout")
 	}
 	waitFor(t, "wrapper child to exit", func() bool { return !osproc.Alive(child) })
-}
-
-func TestCodexAppSlugIsTheTitlesASCIIWords(t *testing.T) {
-	for _, c := range []struct{ title, want string }{
-		{"Fix the CSV export!", "fix-the-csv-export"},
-		{"修复 CSV 导出的编码", "csv"},
-		{"整理周报", "chat"},
-		{strings.Repeat("abcdefghij ", 6), "abcdefghij-abcdefghij-abcdefghij"},
-	} {
-		if got := codexAppSlug(c.title); got != c.want {
-			t.Errorf("%q: %q, want %q", c.title, got, c.want)
-		}
-	}
 }
 
 type codexStdioTestInput struct{ bytes.Buffer }

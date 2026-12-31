@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -49,11 +51,9 @@ func TestRetiredAgentRowUsesSessionHost(t *testing.T) {
 				writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 					`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 					`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
-				n.agents[sidA] = host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone}
+				seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: "w1:p1", TabID: "w1:t1", WorkspaceID: "w1", AgentStatus: proto.StatusDone})
 				if remembered == "state" {
-					n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
-				} else {
-					n.lastPanes = map[string]string{sidA: "w1:p1"}
+					recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
 				}
 				quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 				res, err := request(t, n, "session.retire", map[string]any{"session_id": sidA})
@@ -83,12 +83,12 @@ func TestStoppedRuntimeRowIsUnchanged(t *testing.T) {
 					`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`,
 					`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`)
 				// A runtime takeover can leave the old terminal in the node's state.
-				n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
+				recordtest.Put(n.state, sidA, recordtest.Row{Pane: "w1:p1", Launcher: "cc", Cwd: cwd})
 				n.runtimes = newRuntimeRegistry()
 				if ownership == "known" {
 					n.runtimes.known[sidA] = knownSession{runtime: proto.EnginePaseo, label: "Paseo", at: time.Now()}
 				} else {
-					n.runtimes.unlisted = map[string]unlistedOf{proto.EnginePaseo: {set: map[string]bool{sidA: true}}}
+					n.runtimes.unlisted = map[string]runtimereg.Unlisted{proto.EnginePaseo: {Set: map[string]bool{sidA: true}}}
 				}
 				row := byID(listSessions(t, n))[sidA]
 				if row.SessionID != sidA || row.Status != proto.StatusOffline || row.Capabilities != nil || row.ReadOnlyReason != "" {
@@ -106,7 +106,7 @@ func keptAgent(t *testing.T) (*Node, *fakeHerdr, string) {
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 		`{"type":"user","cwd":"`+cwd+`","message":{"role":"user","content":"hi"},"uuid":"u1"}`)
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)}))
 	f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{
 		map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}})

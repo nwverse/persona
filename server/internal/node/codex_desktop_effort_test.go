@@ -16,11 +16,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // withCodexAppModels has the App's codex list models for home, as read just now.
-func withCodexAppModels(t *testing.T, home string, models map[string]codexModelEfforts) {
+func withCodexAppModels(t *testing.T, home string, models map[string]agentexec.CodexModelEfforts) {
 	t.Helper()
 	codexAppModelLists.Lock()
 	codexAppModelLists.at[home], codexAppModelLists.got[home] = time.Now(), models
@@ -62,7 +64,7 @@ func appEffortChatOwned(t *testing.T, owned, later string) (n *Node, id string, 
 	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
 	id = n.registerCodex(home, appChat, rollout)
 	src, _ := n.codexSource(id) // the home as the node spells it
-	withCodexAppModels(t, src.home, map[string]codexModelEfforts{"gpt-x": {levels: []string{"low", "high", "ultra"}, def: "low"}})
+	withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low", "high", "ultra"}, Def: "low"}})
 	return n, id, bus, rollout
 }
 
@@ -113,7 +115,7 @@ func TestCodexAppChatEffortIsSetInTheOwningWindowForItsNextTurn(t *testing.T) {
 	at := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
 	appendLines(t, rollout, `{"timestamp":"`+at+`","type":"turn_context","payload":{"model":"gpt-x","effort":"low"}}`)
 	n.mu.Lock()
-	clear(n.metas) // read again now, not after metaMinInterval
+	n.transcriptMetaCache.Metas().Clear() // read again now, not after metaMinInterval
 	n.mu.Unlock()
 	if s := appChatRow(t, n); s.Effort != "low" {
 		t.Fatalf("after a later turn the row shows %q, want the turn's", s.Effort)
@@ -171,10 +173,10 @@ func TestCodexAppChatEffortNotConfirmedIsNotShown(t *testing.T) {
 func TestCodexAppChatSwitchesModelAndEffort(t *testing.T) {
 	n, id, bus, rollout := appEffortChat(t)
 	src, _ := n.codexSource(id)
-	withCodexAppModels(t, src.home, map[string]codexModelEfforts{
-		"gpt-x":          {levels: []string{"low", "high", "ultra"}, def: "low"},
-		"acme/gpt-5-pro": {levels: []string{"low", "medium"}, def: "medium"},
-		"beta/gpt-5-pro": {levels: []string{"low", "high", "xhigh"}, def: "high"},
+	withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{
+		"gpt-x":          {Levels: []string{"low", "high", "ultra"}, Def: "low"},
+		"acme/gpt-5-pro": {Levels: []string{"low", "medium"}, Def: "medium"},
+		"beta/gpt-5-pro": {Levels: []string{"low", "high", "xhigh"}, Def: "high"},
 	})
 	if s := appChatRow(t, n); s.Capabilities.Model == nil || !*s.Capabilities.Model {
 		t.Fatalf("row should advertise model capability: %+v", s.Capabilities)
@@ -219,7 +221,7 @@ func TestCodexAppChatSwitchesModelAndEffort(t *testing.T) {
 	at := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
 	appendLines(t, rollout, `{"timestamp":"`+at+`","type":"turn_context","payload":{"model":"gpt-x"}}`)
 	n.mu.Lock()
-	clear(n.metas)
+	n.transcriptMetaCache.Metas().Clear()
 	n.mu.Unlock()
 	if s := appChatRow(t, n); s.Model != "gpt-x" {
 		t.Fatalf("after later turn_context model=%q, want gpt-x", s.Model)
@@ -229,14 +231,16 @@ func TestCodexAppChatSwitchesModelAndEffort(t *testing.T) {
 // A chat no window has loaded is opened in the App first, as for a message; one the App does not load is refused.
 func TestCodexAppChatEffortOpensAChatTheAppHasNotLoaded(t *testing.T) {
 	n, id, bus, _ := appEffortChatOwned(t, "another-thread", appChat)
-	defer func(f func(string) error, w time.Duration) { openCodexThread, codexDesktopLoadWait = f, w }(openCodexThread, codexDesktopLoadWait)
-	codexDesktopLoadWait = 2 * time.Second
-	openCodexThread = func(string) error { return nil } // the App does not load it
+	defer func(f func(string) error, w time.Duration) {
+		codexdesktop.OpenCodexThread, codexdesktop.CodexDesktopLoadWait = f, w
+	}(codexdesktop.OpenCodexThread, codexdesktop.CodexDesktopLoadWait)
+	codexdesktop.CodexDesktopLoadWait = 2 * time.Second
+	codexdesktop.OpenCodexThread = func(string) error { return nil } // the App does not load it
 	if code, _ := refusalOf(t, modesCall(t, n, id, map[string]any{"effort": "ultra"})); code != "codex_desktop_not_loaded" {
 		t.Fatalf("refusal %s", code)
 	}
 	var opened string
-	openCodexThread = func(thread string) error { opened = thread; bus.opened.Store(true); return nil }
+	codexdesktop.OpenCodexThread = func(thread string) error { opened = thread; bus.opened.Store(true); return nil }
 	if err := modesCall(t, n, id, map[string]any{"effort": "ultra"}); err != nil || opened != appChat {
 		t.Fatalf("%v, opened %q", err, opened)
 	}
@@ -249,11 +253,13 @@ func TestCodexAppChatEffortOpensAChatTheAppHasNotLoaded(t *testing.T) {
 // model the App does not list; none for a model that takes no effort, and then the row offers no change.
 func TestCodexAppEffortsAreTheModelsOnTheAppsCodex(t *testing.T) {
 	home := t.TempDir()
-	defer func(f func(context.Context, string) (map[string]codexModelEfforts, error)) { readCodexAppModels = f }(readCodexAppModels)
+	defer func(f func(context.Context, string) (map[string]agentexec.CodexModelEfforts, error)) {
+		readCodexAppModels = f
+	}(readCodexAppModels)
 	asked := make(chan string, 4)
-	readCodexAppModels = func(_ context.Context, h string) (map[string]codexModelEfforts, error) {
+	readCodexAppModels = func(_ context.Context, h string) (map[string]agentexec.CodexModelEfforts, error) {
 		asked <- h
-		return map[string]codexModelEfforts{"gpt-x": {levels: []string{"low", "ultra"}}, "gpt-plain": {levels: []string{}}}, nil
+		return map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low", "ultra"}}, "gpt-plain": {Levels: []string{}}}, nil
 	}
 	t.Cleanup(func() {
 		codexAppModelLists.Lock()
@@ -281,7 +287,7 @@ func TestCodexAppEffortsAreTheModelsOnTheAppsCodex(t *testing.T) {
 		t.Fatalf("a model without efforts: %v", got)
 	}
 	s := proto.Session{SessionID: "x", Model: "gpt-plain", Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexDesktopEffortRow(&s, codexSource{home: home}, quickMeta{model: "gpt-plain"})
+	n.codexDesktopEffortRowIn(&s, codexSource{home: home}, quickMeta{model: "gpt-plain"}, nil)
 	if s.Efforts != nil || s.Effort != "" {
 		t.Fatalf("a model without efforts offers %v (%q)", s.Efforts, s.Effort)
 	}
@@ -317,7 +323,7 @@ read l4
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := models["gpt-x"]; !slices.Equal(m.levels, []string{"low", "ultra"}) || m.def != "low" {
+	if m := models["gpt-x"]; !slices.Equal(m.Levels, []string{"low", "ultra"}) || m.Def != "low" {
 		t.Fatalf("models = %+v", models)
 	}
 	b, _ := os.ReadFile(seen)
@@ -332,11 +338,15 @@ read l4
 // (#9845): again only when it changes, or after a read that worked.
 func TestCodexAppModelListFailureIsLoggedOnce(t *testing.T) {
 	home := t.TempDir()
-	defer func(f func(context.Context, string) (map[string]codexModelEfforts, error)) { readCodexAppModels = f }(readCodexAppModels)
+	defer func(f func(context.Context, string) (map[string]agentexec.CodexModelEfforts, error)) {
+		readCodexAppModels = f
+	}(readCodexAppModels)
 	var mu sync.Mutex
-	answer := func() (map[string]codexModelEfforts, error) { return nil, errors.New("codex not found in PATH") }
+	answer := func() (map[string]agentexec.CodexModelEfforts, error) {
+		return nil, errors.New("codex not found in PATH")
+	}
 	asks := 0
-	readCodexAppModels = func(context.Context, string) (map[string]codexModelEfforts, error) {
+	readCodexAppModels = func(context.Context, string) (map[string]agentexec.CodexModelEfforts, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		asks++
@@ -352,7 +362,7 @@ func TestCodexAppModelListFailureIsLoggedOnce(t *testing.T) {
 	n := remoteTestNode(t)
 	var logs syncBuffer
 	n.logger = log.New(&logs, "", 0)
-	read := func(want int, answering func() (map[string]codexModelEfforts, error)) {
+	read := func(want int, answering func() (map[string]agentexec.CodexModelEfforts, error)) {
 		t.Helper()
 		mu.Lock()
 		answer = answering
@@ -372,8 +382,8 @@ func TestCodexAppModelListFailureIsLoggedOnce(t *testing.T) {
 			return asks == want && ok && time.Since(at) < codexAppModelsTTL
 		})
 	}
-	failing := func(msg string) func() (map[string]codexModelEfforts, error) {
-		return func() (map[string]codexModelEfforts, error) { return nil, errors.New(msg) }
+	failing := func(msg string) func() (map[string]agentexec.CodexModelEfforts, error) {
+		return func() (map[string]agentexec.CodexModelEfforts, error) { return nil, errors.New(msg) }
 	}
 	logged := func() int { return strings.Count(logs.String(), home) } // lines about this home, in whatever words
 	read(1, failing("codex not found in PATH"))
@@ -389,8 +399,8 @@ func TestCodexAppModelListFailureIsLoggedOnce(t *testing.T) {
 	if got := logged(); got != 2 {
 		t.Fatalf("a different failure was not logged (%d lines):\n%s", got, logs.String())
 	}
-	read(5, func() (map[string]codexModelEfforts, error) {
-		return map[string]codexModelEfforts{"gpt-x": {levels: []string{"low"}}}, nil
+	read(5, func() (map[string]agentexec.CodexModelEfforts, error) {
+		return map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low"}}}, nil
 	})
 	if got := n.codexAppEfforts(home, "gpt-x"); !slices.Equal(got, []string{"low"}) {
 		t.Fatalf("levels after a read that worked = %v, want [low]", got)
@@ -406,11 +416,11 @@ func TestCodexAppModelListFailureIsLoggedOnce(t *testing.T) {
 func TestCodexAppModelSwitchReconcilesEffortAfterNoEffortModel(t *testing.T) {
 	n, id, bus, rollout := appEffortChat(t)
 	src, _ := n.codexSource(id)
-	withCodexAppModels(t, src.home, map[string]codexModelEfforts{
-		"gpt-x":          {levels: []string{"low", "high", "ultra"}, def: "low"},
-		"gpt-plain":      {levels: []string{}},
-		"acme/gpt-5-pro": {levels: []string{"low", "medium"}, def: "medium"},
-		"beta/gpt-5-pro": {levels: []string{"low", "high", "xhigh"}, def: "low"},
+	withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{
+		"gpt-x":          {Levels: []string{"low", "high", "ultra"}, Def: "low"},
+		"gpt-plain":      {Levels: []string{}},
+		"acme/gpt-5-pro": {Levels: []string{"low", "medium"}, Def: "medium"},
+		"beta/gpt-5-pro": {Levels: []string{"low", "high", "xhigh"}, Def: "low"},
 	})
 
 	// Pick an effort on gpt-x so the App holds "ultra", then switch to a no-effort model.
@@ -460,16 +470,12 @@ func TestCodexAppModelSwitchReconcilesEffortAfterNoEffortModel(t *testing.T) {
 	}
 	<-bus.settings
 	n.mu.Lock()
-	if m := n.modes[id]; m.App != nil {
-		earlier := time.Now().Add(-2 * time.Second)
-		m.App.modelAt, m.App.effortAt = earlier, earlier
-		n.modes[id] = m
-	}
+	n.settings.PickDesktop(id, "gpt-plain", "", true, false, time.Now().Add(-2*time.Second))
 	n.mu.Unlock()
 	at := time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)
 	appendLines(t, rollout, `{"timestamp":"`+at+`","type":"turn_context","payload":{"model":"gpt-x","effort":"high"}}`)
 	n.mu.Lock()
-	clear(n.metas)
+	n.transcriptMetaCache.Metas().Clear()
 	n.mu.Unlock()
 	bus.mu.Lock()
 	bus.effort = nil
@@ -490,9 +496,9 @@ func TestCodexAppModelSwitchReconcilesEffortAfterNoEffortModel(t *testing.T) {
 func TestCodexAppModelOnlySwitchRecordsReadbackEffort(t *testing.T) {
 	n, id, bus, _ := appEffortChat(t)
 	src, _ := n.codexSource(id)
-	withCodexAppModels(t, src.home, map[string]codexModelEfforts{
-		"gpt-x": {levels: []string{"low", "high", "ultra"}, def: "low"},
-		"gpt-y": {levels: []string{"low", "medium", "high"}, def: "medium"},
+	withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{
+		"gpt-x": {Levels: []string{"low", "high", "ultra"}, Def: "low"},
+		"gpt-y": {Levels: []string{"low", "medium", "high"}, Def: "medium"},
 	})
 	readback := "medium"
 	bus.mu.Lock()

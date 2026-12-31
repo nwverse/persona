@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/cards"
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/clean"
@@ -68,6 +70,9 @@ func (p *Plugin) proposeSave(ctx context.Context, s state, a saveArgs, proposalI
 	if a.Reason == "" {
 		return "", "", coded("invalid_params", "reason is required")
 	}
+	if a.RollbackTo < 0 {
+		return "", "", coded("invalid_params", "rollback_to must be at least 1")
+	}
 	if a.RollbackTo > 0 && (len(a.Drafts) > 0 || len(a.Cards) > 0 || a.Bindings != nil || len(a.Retire) > 0) {
 		return "", "", coded("invalid_params", "rollback_to comes alone")
 	}
@@ -79,9 +84,22 @@ func (p *Plugin) proposeSave(ctx context.Context, s state, a saveArgs, proposalI
 	callCtx, cancel := context.WithTimeout(ctx, saveTimeout)
 	defer cancel()
 	p.refreshPendingLocked(callCtx, s)
-	if n := len(waiting(loadPending(s.st))); n >= maxWaiting {
+	pending, err := loadPendingErr(s.st)
+	if err != nil {
+		return "", "", err
+	}
+	if n := len(waiting(pending)); n >= maxWaiting {
 		// The hub refuses a third waiting proposal of one extension (tone_busy): say so before asking.
 		return "", "", coded("tone_busy", s.t("save_busy"))
+	}
+	return p.proposeSaveLocked(callCtx, s, a, proposalIDs, nil)
+}
+
+// proposeSaveLocked executes style.propose and persists pending/draft updates while the caller holds pendingMu.
+func (p *Plugin) proposeSaveLocked(callCtx context.Context, s state, a saveArgs, proposalIDs []string, onCommitted func(approvalID string)) (string, string, error) {
+	a.Reason = strings.TrimSpace(a.Reason)
+	if a.Reason == "" {
+		return "", "", coded("invalid_params", "reason is required")
 	}
 	var last error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -89,7 +107,7 @@ func (p *Plugin) proposeSave(ctx context.Context, s state, a saveArgs, proposalI
 		if err != nil {
 			return "", "", err
 		}
-		prop, how, drafts, err := buildProposal(s, set, a)
+		prop, how, drafts, newDrafts, err := buildProposal(s, set, a, p.now())
 		if err != nil {
 			return "", "", err
 		}
@@ -112,16 +130,47 @@ func (p *Plugin) proposeSave(ctx context.Context, s state, a saveArgs, proposalI
 		if err := addPending(s.st, ps); err != nil {
 			return "", "", err
 		}
-		for _, e := range a.Cards {
-			if slices.Contains(cards.Keys, e.ID) && strings.TrimSpace(e.Rules) != "" {
-				if d, _ := loadDraft(s.st, e.ID); d != nil {
-					d.RulesText = strings.TrimSpace(e.Rules)
-					if len(e.Examples) > 0 {
-						d.Examples = cards.CleanExamples(e.Examples)
-					}
-					_ = s.st.Save(store.Card(e.ID), d)
+		for _, nd := range newDrafts {
+			draft := nd
+			_ = p.mergeDraft(s.st, draft.Key, func(old *cards.Draft) (*cards.Draft, bool) {
+				if old != nil && draft.Saved == "" {
+					draft.Saved = old.Saved
 				}
+				return draft, true
+			})
+		}
+		for _, e := range a.Cards {
+			if !slices.Contains(cards.Keys, e.ID) {
+				continue
 			}
+			visName := cards.VisibleLine(strings.TrimSpace(e.Name))
+			visRules := strings.TrimSpace(cards.Visible(strings.TrimSpace(e.Rules)))
+			hasExamples := e.Examples != nil
+			if visName == "" && visRules == "" && !hasExamples {
+				continue
+			}
+			var visExamples []cards.Example
+			if hasExamples {
+				visExamples = cleanVisibleExamples(e.Examples)
+			}
+			_ = p.mergeDraft(s.st, e.ID, func(d *cards.Draft) (*cards.Draft, bool) {
+				if d == nil {
+					return nil, false
+				}
+				if visName != "" {
+					d.Name = visName
+				}
+				if visRules != "" {
+					d.RulesText = visRules
+				}
+				if hasExamples {
+					d.Examples = visExamples
+				}
+				return d, true
+			})
+		}
+		if onCommitted != nil {
+			onCommitted(ps.ApprovalID)
 		}
 		if status.Status == "applied" {
 			p.refreshPendingLocked(callCtx, s)
@@ -194,18 +243,20 @@ func errCodeOr(err error, fallback string) string {
 }
 
 // buildProposal turns the arguments into one proposal on set. how names what kind of change it is; drafts are the
-// draft keys it saves.
-func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, string, []string, error) {
+// draft keys it saves; newDrafts are hand-written drafts to persist only after style.propose succeeds.
+func buildProposal(s state, set wire.StyleSet, a saveArgs, now time.Time) (wire.StyleProposal, string, []string, []*cards.Draft, error) {
 	prop := wire.StyleProposal{Base: set.Revision, Reason: clean.Clip(a.Reason, 500), Conversation: wire.StyleConversation(strings.TrimSpace(a.Conversation))}
 	if a.RollbackTo > 0 {
 		if a.RollbackTo >= set.Revision {
-			return prop, "", nil, coded("invalid_params", s.t("rollback_not_earlier", i18n.Args{"revision": fmt.Sprint(set.Revision)}))
+			return prop, "", nil, nil, coded("invalid_params", s.t("rollback_not_earlier", i18n.Args{"revision": fmt.Sprint(set.Revision)}))
 		}
 		prop.RollbackTo = a.RollbackTo
-		return prop, "rollback", nil, nil
+		return prop, "rollback", nil, nil, nil
 	}
 	how := "edit"
 	var drafts []string
+	var newDrafts []*cards.Draft
+	newByKey := map[string]*cards.Draft{}
 	byID := map[string]wire.StyleCard{}
 	for _, c := range set.Cards {
 		byID[string(c.ID)] = c
@@ -231,15 +282,15 @@ func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, 
 	}
 	draftKeys, bad := cards.Expand(a.Drafts)
 	if len(bad) > 0 {
-		return prop, "", nil, coded("invalid_params", "drafts are to_owner, as_owner (both outward cards), as_owner_casual or as_owner_formal")
+		return prop, "", nil, nil, coded("invalid_params", "drafts are to_owner, as_owner (both outward cards), as_owner_casual or as_owner_formal")
 	}
 	for _, key := range draftKeys {
 		d, err := loadDraft(s.st, key)
 		if err != nil {
-			return prop, "", nil, err
+			return prop, "", nil, nil, err
 		}
 		if d == nil {
-			return prop, "", nil, coded("not_found", s.t("no_draft", i18n.Args{"key": key}))
+			return prop, "", nil, nil, coded("not_found", s.t("no_draft", i18n.Args{"key": key}))
 		}
 		add(draftCard(set, d))
 		drafts = append(drafts, key)
@@ -248,27 +299,56 @@ func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, 
 	for _, e := range a.Cards {
 		var c wire.StyleCardDraft
 		if e.ID == cards.AsOwner {
-			return prop, "", nil, coded("invalid_params", s.t("bind_as_owner_one"))
+			return prop, "", nil, nil, coded("invalid_params", s.t("bind_as_owner_one"))
 		}
+		var visName, visRules string
+		if n := strings.TrimSpace(e.Name); n != "" {
+			visName = cards.VisibleLine(n)
+			if visName == "" {
+				return prop, "", nil, nil, coded("invalid_params", s.t("save_invalid", i18n.Args{"why": "name empty after removing invisible characters"}))
+			}
+			if utf8.RuneCountInString(visName) > cards.MaxNameRunes {
+				return prop, "", nil, nil, coded("invalid_params", s.t("save_invalid", i18n.Args{"why": fmt.Sprintf("name exceeds %d characters", cards.MaxNameRunes)}))
+			}
+		}
+		if r := strings.TrimSpace(e.Rules); r != "" {
+			visRules = strings.TrimSpace(cards.Visible(r))
+			if visRules == "" {
+				return prop, "", nil, nil, coded("invalid_params", s.t("save_invalid", i18n.Args{"why": "rules empty after removing invisible characters"}))
+			}
+			if utf8.RuneCountInString(visRules) > cards.MaxRulesRunes {
+				return prop, "", nil, nil, coded("invalid_params", s.t("rules_too_long"))
+			}
+		}
+		var visExamples []cards.Example
+		if e.Examples != nil {
+			visExamples = cleanVisibleExamples(e.Examples)
+		}
+		var d *cards.Draft
+		unsavedDraft := false
 		if slices.Contains(cards.Keys, e.ID) {
-			d, err := loadDraft(s.st, e.ID)
-			if err != nil {
-				return prop, "", nil, err
+			d = newByKey[e.ID]
+			if d == nil {
+				var err error
+				d, err = loadDraft(s.st, e.ID)
+				if err != nil {
+					return prop, "", nil, nil, err
+				}
 			}
 			if d == nil {
-				// A card written in the chat (the interview, a template): it becomes a hand-written draft.
-				if strings.TrimSpace(e.Rules) == "" {
-					return prop, "", nil, coded("not_found", s.t("no_draft", i18n.Args{"key": e.ID}))
+				// A card written in the chat (the interview, a template): deferred until style.propose succeeds so a
+				// refused or invalid save never leaves a ghost draft on disk.
+				if visRules == "" {
+					return prop, "", nil, nil, coded("not_found", s.t("no_draft", i18n.Args{"key": e.ID}))
 				}
 				d = &cards.Draft{Key: e.ID, Name: cards.NameOf(e.ID, s.lang), Lang: string(s.lang), Source: "hand_written",
-					DefaultUse: cards.DefaultUseOf(e.ID), RulesText: strings.TrimSpace(e.Rules), Examples: cards.CleanExamples(e.Examples),
-					Baseline: cards.IsOutward(e.ID), At: time.Now()}
-				if n := strings.TrimSpace(e.Name); n != "" {
-					d.Name = clean.Clip(n, cards.MaxNameRunes)
+					DefaultUse: cards.DefaultUseOf(e.ID), RulesText: visRules, Examples: visExamples,
+					Baseline: cards.IsOutward(e.ID), At: now}
+				if visName != "" {
+					d.Name = visName
 				}
-				if err := s.st.Save(store.Card(e.ID), d); err != nil {
-					return prop, "", nil, err
-				}
+				newByKey[e.ID] = d
+				newDrafts = append(newDrafts, d)
 			}
 			if sid := savedID(set, d); sid != "" {
 				// Already saved on the hub: start from the hub's card verbatim so edits change only what the caller named.
@@ -276,23 +356,30 @@ func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, 
 				c = wire.StyleCardDraft{ID: old.ID, Name: old.Name, Rules: old.Rules, Examples: old.Examples, Voice: old.Voice, Source: old.Source, DefaultUse: old.DefaultUse}
 			} else {
 				c = draftCard(set, d)
+				unsavedDraft = true
 			}
 			drafts = append(drafts, e.ID)
 		} else {
 			old, ok := byID[e.ID]
 			if !ok {
-				return prop, "", nil, coded("not_found", s.t("no_card", i18n.Args{"id": e.ID}))
+				return prop, "", nil, nil, coded("not_found", s.t("no_card", i18n.Args{"id": e.ID}))
 			}
 			c = wire.StyleCardDraft{ID: old.ID, Name: old.Name, Rules: old.Rules, Examples: old.Examples, Voice: old.Voice, Source: old.Source, DefaultUse: old.DefaultUse}
 		}
-		if n := strings.TrimSpace(e.Name); n != "" {
-			c.Name = cards.VisibleLine(n)
+		if visName != "" {
+			c.Name = visName
 		}
-		if r := strings.TrimSpace(e.Rules); r != "" {
-			c.Rules = cards.Visible(r)
+		if visRules != "" {
+			if unsavedDraft && d != nil && d.Baseline {
+				edited := *d
+				edited.RulesText = visRules
+				c.Rules = cards.Visible(edited.Text())
+			} else {
+				c.Rules = visRules
+			}
 		}
 		if e.Examples != nil {
-			c.Examples = sanitizeExamples(styleExamples(cards.CleanExamples(e.Examples)))
+			c.Examples = styleExamples(visExamples)
 		}
 		add(c)
 	}
@@ -301,12 +388,15 @@ func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, 
 		if slices.Contains(cards.Keys, id) {
 			sid, err := idOf(id)
 			if err != nil {
-				return prop, "", nil, err
+				return prop, "", nil, nil, err
 			}
 			id = sid
 		}
 		if _, ok := byID[id]; !ok {
-			return prop, "", nil, coded("not_found", s.t("no_card", i18n.Args{"id": id}))
+			return prop, "", nil, nil, coded("not_found", s.t("no_card", i18n.Args{"id": id}))
+		}
+		if retired[id] {
+			continue
 		}
 		retired[id] = true
 		prop.Retire = append(prop.Retire, wire.StyleCardID(id))
@@ -318,15 +408,15 @@ func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, 
 		for _, b := range *a.Bindings {
 			card := strings.TrimSpace(b.Card)
 			if card == cards.AsOwner {
-				return prop, "", nil, coded("invalid_params", s.t("bind_as_owner_one"))
+				return prop, "", nil, nil, coded("invalid_params", s.t("bind_as_owner_one"))
 			}
 			if slices.Contains(cards.Keys, card) {
 				id, err := idOf(card)
 				if err != nil {
-					return prop, "", nil, err
+					return prop, "", nil, nil, err
 				}
 				if id == "" {
-					return prop, "", nil, coded("invalid_params", s.t("bind_unsaved", i18n.Args{"key": card}))
+					return prop, "", nil, nil, coded("invalid_params", s.t("bind_unsaved", i18n.Args{"key": card}))
 				}
 				card = id
 			}
@@ -351,7 +441,7 @@ func buildProposal(s state, set wire.StyleSet, a saveArgs) (wire.StyleProposal, 
 		}
 		prop.Bindings = &wire.StyleBindingsChange{Bindings: kept}
 	}
-	return prop, how, drafts, nil
+	return prop, how, drafts, newDrafts, nil
 }
 
 // savedID is the id of the saved card a draft became: the one recorded when its save was allowed, else a card of
@@ -386,6 +476,16 @@ func draftCard(set wire.StyleSet, d *cards.Draft) wire.StyleCardDraft {
 	return c
 }
 
+func cleanVisibleExamples(in []cards.Example) []cards.Example {
+	var cleaned []cards.Example
+	for _, e := range cards.CleanExamples(in) {
+		if text := strings.TrimSpace(cards.Visible(e.Text)); text != "" {
+			cleaned = append(cleaned, cards.Example{Lang: e.Lang, Text: text})
+		}
+	}
+	return cleaned
+}
+
 func sanitizeExamples(in []wire.StyleExample) []wire.StyleExample {
 	if len(in) == 0 {
 		return in
@@ -417,7 +517,10 @@ func styleExamples(in []cards.Example) []wire.StyleExample {
 }
 
 func addPending(st *store.Store, ps pendingSave) error {
-	all := loadPending(st)
+	all, err := loadPendingErr(st)
+	if err != nil {
+		return err
+	}
 	all = append(all, ps)
 	if len(all) > 50 {
 		all = all[len(all)-50:]
@@ -455,16 +558,34 @@ func (p *Plugin) refreshPendingLocked(ctx context.Context, s state) {
 	if !s.styleOK || !s.granted["style.write"] {
 		return
 	}
-	all := loadPending(s.st)
+	all, err := loadPendingErr(s.st)
+	if err != nil {
+		return
+	}
 	changed := false
 	for i, ps := range all {
-		if ps.Status != "pending" && !(ps.Status == "applied" && ps.Revision > 0 && !logged(s.st, ps.Revision)) {
+		if ps.Status == "applied" {
+			if ps.Logged || ps.Revision == 0 {
+				continue
+			}
+			if versionRecordedOrEvicted(s.st, ps.Revision) {
+				p.markProposalsApplied(s.st, ps.Proposals)
+				all[i].Logged, changed = true, true
+				continue
+			}
+			if p.applied(ctx, s, all[i]) {
+				all[i].Logged, changed = true, true
+			}
+			continue
+		}
+		if ps.Status != "pending" {
 			continue
 		}
 		st, err := styleProposal(ctx, s.hub, wire.StyleApprovalID(ps.ApprovalID))
 		if err != nil {
 			if errCode(err) == "not_found" {
 				all[i].Status, changed = "expired", true
+				p.reopenProposals(s.st, ps.Proposals)
 			}
 			continue
 		}
@@ -474,9 +595,11 @@ func (p *Plugin) refreshPendingLocked(ctx context.Context, s state) {
 		all[i].Status, all[i].Revision, all[i].Reason, changed = string(st.Status), st.Revision, st.Reason, true
 		switch st.Status {
 		case "applied":
-			p.applied(ctx, s, all[i])
+			if p.applied(ctx, s, all[i]) {
+				all[i].Logged = true
+			}
 		case "declined", "expired", "failed":
-			reopenProposals(s.st, ps.Proposals)
+			p.reopenProposals(s.st, ps.Proposals)
 		}
 	}
 	if changed {
@@ -488,14 +611,61 @@ func logged(st *store.Store, revision int64) bool {
 	return slices.ContainsFunc(loadVersions(st), func(v versionEntry) bool { return v.Revision == revision })
 }
 
-// applied records an allowed save: the version log, the drafts' card ids, the proposals it carried.
-func (p *Plugin) applied(ctx context.Context, s state, ps pendingSave) {
-	if ps.Revision == 0 || logged(s.st, ps.Revision) {
+// versionRecordedOrEvicted reports whether revision is already in the local version log or older than the full
+// rolling maxVersions window, so already-applied entries never spin or downgrade when old hub approvals are pruned.
+func versionRecordedOrEvicted(st *store.Store, revision int64) bool {
+	vs := loadVersions(st)
+	if slices.ContainsFunc(vs, func(v versionEntry) bool { return v.Revision == revision }) {
+		return true
+	}
+	if len(vs) >= maxVersions {
+		minRev := vs[0].Revision
+		for _, v := range vs[1:] {
+			if v.Revision < minRev {
+				minRev = v.Revision
+			}
+		}
+		if revision < minRev {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Plugin) markProposalsApplied(st *store.Store, ids []string) {
+	if len(ids) == 0 {
 		return
+	}
+	p.propMu.Lock()
+	defer p.propMu.Unlock()
+	all, err := loadProposalsErr(st)
+	if err != nil {
+		return
+	}
+	changed := false
+	for i := range all.Items {
+		if slices.Contains(ids, all.Items[i].ID) && all.Items[i].Status != "applied" {
+			all.Items[i].Status = "applied"
+			changed = true
+		}
+	}
+	if changed {
+		_ = st.Save(store.Proposals, all)
+	}
+}
+
+// applied records an allowed save: the version log, the drafts' card ids, the proposals it carried.
+func (p *Plugin) applied(ctx context.Context, s state, ps pendingSave) bool {
+	if ps.Revision == 0 {
+		return false
+	}
+	if versionRecordedOrEvicted(s.st, ps.Revision) {
+		p.markProposalsApplied(s.st, ps.Proposals)
+		return true
 	}
 	set, err := styleCurrent(ctx, s.hub, ps.Revision)
 	if err != nil {
-		return
+		return false
 	}
 	entry := versionEntry{Revision: set.Revision, At: set.At, How: ps.How, Summary: ps.Summary, ApprovalID: ps.ApprovalID}
 	if entry.At.IsZero() {
@@ -504,29 +674,32 @@ func (p *Plugin) applied(ctx context.Context, s state, ps pendingSave) {
 	for _, c := range set.Cards {
 		entry.Cards = append(entry.Cards, cardRef{ID: string(c.ID), Name: c.Name, Version: c.Version})
 	}
-	vs := append(loadVersions(s.st), entry)
-	slices.SortStableFunc(vs, func(a, b versionEntry) int { return int(a.Revision - b.Revision) })
+	vs, err := loadVersionsErr(s.st)
+	if err != nil {
+		return false
+	}
+	if !slices.ContainsFunc(vs, func(v versionEntry) bool { return v.Revision == entry.Revision }) {
+		vs = append(vs, entry)
+	}
+	slices.SortStableFunc(vs, func(a, b versionEntry) int { return cmp.Compare(a.Revision, b.Revision) })
 	if len(vs) > maxVersions {
 		vs = vs[len(vs)-maxVersions:]
 	}
-	_ = s.st.Save(store.Versions, vs)
+	if err := s.st.Save(store.Versions, vs); err != nil {
+		return false
+	}
 	for _, key := range ps.Drafts {
-		d, _ := loadDraft(s.st, key)
-		if d == nil {
-			continue
-		}
-		if id := savedID(set, d); id != "" && d.Saved != id {
-			d.Saved = id
-			_ = s.st.Save(store.Card(key), d)
-		}
-	}
-	if len(ps.Proposals) > 0 {
-		all := loadProposals(s.st)
-		for i := range all.Items {
-			if slices.Contains(ps.Proposals, all.Items[i].ID) {
-				all.Items[i].Status = "applied"
+		_ = p.mergeDraft(s.st, key, func(d *cards.Draft) (*cards.Draft, bool) {
+			if d == nil {
+				return nil, false
 			}
-		}
-		_ = s.st.Save(store.Proposals, all)
+			if id := savedID(set, d); id != "" && d.Saved != id {
+				d.Saved = id
+				return d, true
+			}
+			return d, false
+		})
 	}
+	p.markProposalsApplied(s.st, ps.Proposals)
+	return true
 }

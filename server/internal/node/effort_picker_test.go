@@ -16,23 +16,13 @@ func effortSlider330(footer string) string {
 		"\n\n" + footer + "\n"
 }
 
-// fastEffortPicker shortens the picker's settle and the stale-block retry for a test.
-func fastEffortPicker(t *testing.T) {
+func effortPickerSession(t *testing.T, grace time.Duration) testkit.EffortPicker {
 	t.Helper()
-	settle, poll, blockSettle, blockPoll := effortPickerSettle, effortPickerPoll, staleBlockSettle, staleBlockPoll
-	effortPickerSettle, effortPickerPoll, staleBlockSettle, staleBlockPoll = 100*time.Millisecond, 20*time.Millisecond, time.Second, 20*time.Millisecond
-	t.Cleanup(func() {
-		effortPickerSettle, effortPickerPoll, staleBlockSettle, staleBlockPoll = settle, poll, blockSettle, blockPoll
-	})
-}
-
-func effortPickerSession(t *testing.T, submitGrace time.Duration) testkit.EffortPicker {
-	t.Helper()
-	fastEffortPicker(t)
-	if submitGrace != 0 {
-		withSubmitGrace(t, submitGrace)
-	}
 	n, hc := hcSession(t)
+	n.claudeTiming.StaleSettle, n.claudeTiming.StalePoll = time.Second, 20*time.Millisecond
+	if grace != 0 {
+		n.claudeTiming.Grace = grace
+	}
 	return testkit.EffortPicker{
 		SessionID:    sidA,
 		Handle:       hc.handle,

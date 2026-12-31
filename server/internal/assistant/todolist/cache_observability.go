@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +71,11 @@ type Version struct {
 // NewVersion names one cache version snapshot.
 func NewVersion(rows, categories, view uint64, store string) Version {
 	return Version{rows: rows, categories: categories, view: view, store: store}
+}
+
+func (v Version) validatorKey() string {
+	return strconv.FormatUint(v.rows, 10) + "|" + strconv.FormatUint(v.categories, 10) +
+		"|" + strconv.FormatUint(v.view, 10) + "|" + v.store
 }
 
 // CacheSkipReason classifies a request that must build without entering the response cache. Role values are not
@@ -167,7 +173,13 @@ func WithInputs(ctx context.Context, inputs *Inputs) context.Context {
 // InputsFromContext returns the dependency recorder attached to ctx.
 func InputsFromContext(ctx context.Context) (*Inputs, bool) {
 	inputs, ok := ctx.Value(inputsKey{}).(*Inputs)
-	return inputs, ok
+	return inputs, ok && inputs != nil
+}
+
+// ObservingInputs reports whether ctx has an active, non-validating cache observer.
+func ObservingInputs(ctx context.Context) bool {
+	inputs, ok := InputsFromContext(ctx)
+	return ok && !inputs.validating
 }
 
 // ObserveInput records observed and re-reads it on a later lookup. A validation read does not append another check.
@@ -175,6 +187,57 @@ func ObserveInput[Value any](ctx context.Context, observed Value, read func(cont
 	if inputs, ok := InputsFromContext(ctx); ok && !inputs.validating {
 		inputs.checks = append(inputs.checks, func(ctx context.Context) bool {
 			return reflect.DeepEqual(observed, read(ctx))
+		})
+	}
+}
+
+// ObserveInFlight reads which open rows currently have an in-flight Agent start and records a cache check on ctx
+// so cached list responses invalidate when a launch starts or settles.
+func ObserveInFlight[Row any](ctx context.Context, rows []Row, openID func(Row) (string, bool), active func(string) bool) map[string]bool {
+	var ids []string
+	for i := range rows {
+		if id, ok := openID(rows[i]); ok {
+			ids = append(ids, id)
+		}
+	}
+	read := func(context.Context) map[string]bool {
+		var out map[string]bool
+		for _, id := range ids {
+			if active(id) {
+				if out == nil {
+					out = map[string]bool{}
+				}
+				out[id] = true
+			}
+		}
+		return out
+	}
+	got := read(ctx)
+	if len(ids) != 0 {
+		ObserveInput(ctx, got, read)
+	}
+	return got
+}
+
+// ObserveDirectionAliases records the canonical machine names resolved from implicit supervisor directions
+// so cached list responses invalidate when a machine alias changes.
+func ObserveDirectionAliases[Row any](ctx context.Context, rows []Row, machineOf func(Row) (string, bool), canonical func(string) string) {
+	if _, ok := InputsFromContext(ctx); !ok {
+		return
+	}
+	aliases := make(map[string]string)
+	for i := range rows {
+		if machine, ok := machineOf(rows[i]); ok {
+			aliases[machine] = canonical(machine)
+		}
+	}
+	if len(aliases) != 0 {
+		ObserveInput(ctx, aliases, func(context.Context) map[string]string {
+			current := make(map[string]string, len(aliases))
+			for machine := range aliases {
+				current[machine] = canonical(machine)
+			}
+			return current
 		})
 	}
 }

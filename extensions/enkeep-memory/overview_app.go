@@ -106,8 +106,17 @@ func (a *app) onPublish(st *store.State) {
 		a.syncWirePlaceIndexProjectsSync(st)
 	}
 	// Publish runs after the primary state save; this also covers daily/weekly checkpoints and
-	// people/contact writes that change the memory projection.
-	a.invalidateMemoryCaches("curate")
+	// people/contact writes that change the memory projection. Only an explicitly marked pure
+	// background curation commit may keep serving the old input set while the new one is built.
+	background := false
+	if snap := a.c.Live.Snapshot(); snap != nil && snap.State == st {
+		background = snap.Background
+	}
+	if background {
+		a.servedChanged(false, "curate")
+	} else {
+		a.invalidateMemoryCaches("curate")
+	}
 	if a == nil || st == nil {
 		return
 	}
@@ -119,7 +128,61 @@ func (a *app) onPublish(st *store.State) {
 		a.pubMu.Unlock()
 		return
 	}
-	if a.pubNextStartup {
+	launch := a.enqueuePublishLocked(st, true, !background)
+	a.pubMu.Unlock()
+	if launch {
+		go a.runPublishWorker()
+	}
+}
+
+// scheduleConfigPublishRefresh queues the newest published state for an overview/portrait
+// refresh after a refresh-relevant config change. Live.Snapshot is read while holding pubMu:
+// Publish swaps Live.mu before calling onPublish, so a concurrent publish is either observed
+// here or queues its newer callback after this critical section. An older snapshot can never
+// overwrite a newer pubLatest through this path. Lock order is pubMu -> Live.mu; Live.Snapshot
+// only takes and releases Live.mu and never calls back into pubMu.
+func (a *app) scheduleConfigPublishRefresh() bool {
+	if a == nil || a.c == nil || a.c.Live == nil || a.c.OnPublish == nil {
+		return false
+	}
+	a.cancelIdleReclaim()
+	a.pubMu.Lock()
+	if a.pubClosed {
+		a.pubNextStartup = false
+		a.pubStartupState = nil
+		a.pubMu.Unlock()
+		return false
+	}
+	if hook := a.onCfgPublishSnap; hook != nil {
+		hook()
+	}
+	snap := a.c.Live.Snapshot()
+	if snap == nil || snap.State == nil {
+		a.pubMu.Unlock()
+		return false
+	}
+	launch := a.enqueuePublishLocked(snap.State, false, true)
+	a.pubMu.Unlock()
+	if launch {
+		go a.runPublishWorker()
+	}
+	return true
+}
+
+// enqueuePublishLocked performs the common coalescing, debounce and singleflight
+// worker-launch tail for onPublish and config-triggered refreshes. pubMu must be
+// held. The returned bool tells the caller to launch runPublishWorker after unlocking.
+func (a *app) enqueuePublishLocked(st *store.State, fromPublish, immediate bool) bool {
+	// A late callback from an older publish must not roll the pending state back
+	// after a newer Publish already swapped Live. Reading Live under pubMu pins the
+	// queue to at least the newest published snapshot; if Publish swaps after this
+	// read, its onPublish callback is the next owner of pubMu and queues the newer state.
+	if a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			st = snap.State
+		}
+	}
+	if fromPublish && a.pubNextStartup {
 		a.pubNextStartup = false
 		a.pubStartupState = st
 		a.pubStartupCfgGen = a.pubCfgGen
@@ -128,10 +191,10 @@ func (a *app) onPublish(st *store.State) {
 	}
 	a.pubLatest = st
 	a.pubDirty = true
+	a.pubImmediate = a.pubImmediate || immediate
 	a.pubGenQueued++
 	if a.isDraining() {
-		a.pubMu.Unlock()
-		return
+		return false
 	}
 	if !a.pubRunning && a.pubTimer == nil {
 		delay := a.pubDebounce
@@ -144,12 +207,10 @@ func (a *app) onPublish(st *store.State) {
 			a.pubRunning = true
 			a.pubWG.Add(1)
 			a.drain.activePub.Add(1)
-			a.pubMu.Unlock()
-			go a.runPublishWorker()
-			return
+			return true
 		}
 	}
-	a.pubMu.Unlock()
+	return false
 }
 
 func (a *app) notifyPubWaitersLocked() {
@@ -174,9 +235,41 @@ func (a *app) kickPublishWorker() {
 	go a.runPublishWorker()
 }
 
+// kickStartupPublishWorker flushes startup work and schedules recall when publish is idle.
+func (a *app) kickStartupPublishWorker() {
+	if a == nil {
+		return
+	}
+	a.pubMu.Lock()
+	if a.pubClosed || a.isDraining() {
+		a.pubMu.Unlock()
+		return
+	}
+	if a.pubTimer != nil {
+		a.pubTimer.Stop()
+		a.pubTimer = nil
+	}
+	if a.pubRunning || !a.pubDirty {
+		running := a.pubRunning
+		a.pubMu.Unlock()
+		if !running {
+			a.scheduleRecallIndexBuild()
+		}
+		return
+	}
+	a.pubRunning = true
+	a.pubWG.Add(1)
+	a.drain.activePub.Add(1)
+	a.pubMu.Unlock()
+	go a.runPublishWorker()
+}
+
 func (a *app) runPublishWorker() {
 	defer a.drain.activePub.Add(-1)
 	defer a.pubWG.Done()
+	if hook := a.onPublishWorkerStart; hook != nil {
+		hook()
+	}
 	for {
 		a.pubMu.Lock()
 		if a.pubClosed || !a.pubDirty || a.isDraining() {
@@ -187,6 +280,8 @@ func (a *app) runPublishWorker() {
 		}
 		st := a.pubLatest
 		gen := a.pubGenQueued
+		immediate := a.pubImmediate
+		a.pubImmediate = false
 		hook := a.onPublishRefreshHook
 		isStartup := st != nil && st == a.pubStartupState
 		startCfgGen := a.pubStartupCfgGen
@@ -195,7 +290,7 @@ func (a *app) runPublishWorker() {
 		a.pubDirty = false
 		a.pubMu.Unlock()
 
-		a.runPublishRefreshWithMode(st, isStartup, startCfgGen)
+		a.runPublishRefreshWithMode(st, isStartup, startCfgGen, immediate)
 		if hook != nil {
 			hook(st)
 		}
@@ -225,11 +320,7 @@ func (a *app) runPublishWorker() {
 	}
 }
 
-func (a *app) runPublishRefresh(st *store.State) {
-	a.runPublishRefreshWithMode(st, false, 0)
-}
-
-func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64) {
+func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64, immediate bool) {
 	if a.isClosed() || st == nil {
 		return
 	}
@@ -250,17 +341,14 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if startupInitial && a.startupCfgChanged(startCfgGen) {
 		startupInitial = false
 	}
-	// On the initial startup publish right after init() loaded fresh, config-consistent
-	// persisted files, skip redundant overview/portrait refreshes when none of the sidecar
-	// files changed on disk and no refresh-relevant UpdateConfig arrived. This preserves
-	// immutable snapshot pointers so the first memory.entries RPC and warmMemoryPoolForSnapshot
-	// coalesce in extrasSF and poolViewSF instead of racing a double build.
+	// Skip redundant startup sidecar refreshes when their persisted files and
+	// refresh-relevant configuration are unchanged.
 	if !startupInitial || ledChanged || ovDiskChanged || ptDiskChanged {
-		a.overviewRefreshCore(st, false)
+		a.overviewRefreshCore(st, false, !immediate)
 		if a.isClosed() {
 			return
 		}
-		a.portraitRefreshLightCore(st, false)
+		a.portraitRefreshLightCore(st, false, !immediate)
 		if a.isClosed() {
 			return
 		}
@@ -269,13 +357,7 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() {
 		return
 	}
-	// Rebuild the bounded unified-recall hot projection from the effective
-	// (space/scope-resolved) state BEFORE warming the pool so the warm
-	// nucleus4k page can inject the fresh Seg 4 catalog. Read-only O(N) gate
-	// projection; swaps atomically.
-	eff := a.effectiveState(st)
-	a.rebuildRecallIndexAfterPublish(eff)
-	a.warmMemoryPoolForSnapshot(st)
+	a.triggerRecallIndexBuild(st)
 }
 
 func (a *app) reloadOverviewChanged() bool {
@@ -304,7 +386,7 @@ func (a *app) DrainPublish() {
 		return
 	}
 	a.drainPublishContext(nil)
-	a.warmWG.Wait()
+	a.waitWarmPool()
 }
 
 // drainPublishContext flushes any debounced or in-flight async onPublish refresh and waits for
@@ -367,7 +449,7 @@ func (a *app) drainPublishContext(ctx context.Context) bool {
 	}
 	warmDone := make(chan struct{})
 	go func() {
-		a.warmWG.Wait()
+		a.waitWarmPool()
 		close(warmDone)
 	}()
 	select {
@@ -379,8 +461,8 @@ func (a *app) drainPublishContext(ctx context.Context) bool {
 }
 
 // overviewRefresh is L3 on a published snapshot.
-func (a *app) overviewRefresh(st *store.State) {
-	a.overviewRefreshCore(st, true)
+func (a *app) overviewRefresh(st *store.State, background ...bool) {
+	a.overviewRefreshCore(st, true, background...)
 }
 
 // correctionLogStatForRefresh returns (size, modTimeUnixNano) of
@@ -394,7 +476,8 @@ func (a *app) correctionLogStatForRefresh(claimsRead string) (int64, int64) {
 	return statCorrectionsFile(a.stateDir(), a.statCorrectionLog)
 }
 
-func (a *app) overviewRefreshCore(st *store.State, checkDisk bool) {
+func (a *app) overviewRefreshCore(st *store.State, checkDisk bool, background ...bool) {
+	bg := len(background) > 0 && background[0]
 	if a.readOnly || a.ov == nil || st == nil {
 		return
 	}
@@ -442,7 +525,11 @@ func (a *app) overviewRefreshCore(st *store.State, checkDisk bool) {
 		a.ovRefreshMu.Lock()
 		a.ovRefreshValid = false
 		a.ovRefreshMu.Unlock()
-		a.invalidateMemoryCaches("curate")
+		if bg {
+			a.servedChanged(false, "curate")
+		} else {
+			a.invalidateMemoryCaches("curate")
+		}
 		return
 	}
 	if st.IsProjection() && a.ov.Snapshot() == key.ov {
@@ -517,6 +604,16 @@ func (a *app) monthDue(monday time.Time, lastWeek string) string {
 	return month
 }
 
+type backgroundCurationCtxKey struct{}
+
+func withBackgroundCuration(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundCurationCtxKey{}, true)
+}
+
+func isBackgroundCuration(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(backgroundCurationCtxKey{}) == true
+}
+
 // runOverview runs one overview pass of kind for period on the last snapshot.
 func (a *app) runOverview(ctx context.Context, kind, period string) error {
 	if a.ov == nil {
@@ -560,10 +657,15 @@ func (a *app) commit(ctx context.Context, n *overview.State) error {
 	}
 	// Holder.Update has durably persisted the overview state. Notify even when legacy refresh/portrait work
 	// below reports "unchanged" or skips, because the explicit patterns themselves feed memory.entries.
-	a.invalidateMemoryCaches("curate")
+	background := isBackgroundCuration(ctx)
+	if background {
+		a.servedChanged(false, "curate")
+	} else {
+		a.invalidateMemoryCaches("curate")
+	}
 	if st, err := a.snapshotState(); err == nil {
-		a.syncOverviewSingleSource(st) // v0.7 single mode: new patterns reach the standing set through the ledger
-		a.overviewRefresh(st)
+		a.syncOverviewSingleSource(st, background) // v0.7 single mode: new patterns reach the standing set through the ledger
+		a.overviewRefresh(st, background)
 		a.overviewProfile(ctx, st)
 		a.overviewPortrait(ctx, st)
 	}
@@ -590,8 +692,7 @@ func (a *app) overviewPortrait(ctx context.Context, st *store.State) {
 		return
 	}
 	if pt != nil {
-		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true)
-		a.warmMemoryPoolAsync()
+		a.commitRefreshedPortrait(a.c.St.Dir, pt, fp, saved, true, isBackgroundCuration(ctx))
 	}
 }
 
@@ -747,6 +848,28 @@ func addDay(day string, n int) string {
 		return day
 	}
 	return t.AddDate(0, 0, n).Format("2006-01-02")
+}
+
+func (a *app) nucleus4KStandingSummary() (memsrc.Nucleus4KStandingSummary, bool) {
+	res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: memsrc.MaxLimit})
+	if err != nil {
+		return memsrc.Nucleus4KStandingSummary{}, false
+	}
+	return memsrc.SummarizeNucleus4KEntries(res.Entries), true
+}
+
+func (a *app) writeNucleus4KStatus(b *strings.Builder, pending memsrc.PendingCorrectionSummary) {
+	s, ok := a.nucleus4KStandingSummary()
+	if !ok {
+		b.WriteString("\nNucleus standing: unavailable (memory page read failed).")
+		return
+	}
+	fmt.Fprintf(b, "\nNucleus standing: count=%d, bytes=%d/%d (over=%t); other_count=%d, other_bytes=%d/%d (over_other=%t); catalog=%d/%dB (over_catalog=%t).",
+		s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
+		s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther,
+		s.CatalogCount, s.CatalogBytes, s.OverCatalog)
+	fmt.Fprintf(b, "\nPending corrections: total=%d sent=%d blocked=%d over_10=%t reasons=%v.",
+		pending.Total, pending.Sent, pending.Blocked, pending.Total > memsrc.PendingCorrectionWarnCount, pending.Reasons)
 }
 
 // overviewStatus is enkeep_overview_status's text without a violation window.
@@ -913,10 +1036,17 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 		if rb := a.cfg().ResidentBytes; rb > 0 {
 			room = memsrc.ClampResidentBytes(rb)
 		}
-		cands, traces := a.exitTraces(st)
+		st = a.effectiveState(st)
+		cands, traces := a.exitTracesOnEffective(st)
 		topExcl := memsrc.TopExcludedTraces(traces, 20)
-		fmt.Fprintf(b, "\nExitTrace (resident_budget=%dB, standing=%d, traced=%d, top_excluded=%d):",
-			room, len(cands), len(traces), len(topExcl))
+		if a.standingProfile() == memsrc.StandingProfileNucleus4K {
+			pending := memsrc.SummarizePendingCorrections(st, traces)
+			a.writeNucleus4KStatus(b, pending)
+			fmt.Fprintf(b, "\nExitTrace (standing=%d, traced=%d, top_excluded=%d):", len(cands), len(traces), len(topExcl))
+		} else {
+			fmt.Fprintf(b, "\nExitTrace (resident_budget=%dB, standing=%d, traced=%d, top_excluded=%d):",
+				room, len(cands), len(traces), len(topExcl))
+		}
 		if len(topExcl) == 0 {
 			b.WriteString("\n- (none)")
 		}

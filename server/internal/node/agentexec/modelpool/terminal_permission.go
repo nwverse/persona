@@ -169,7 +169,7 @@ func (n TerminalEdits) applyTerminalPermission(ctx context.Context, id string) {
 		settle(proto.ModeRestartDropped, proto.ModeRestartReasonProcessReplaced)
 		return
 	}
-	guest := n.port.GuestInfo(id).IsGuest()
+	guest := n.port.IsGuest(id)
 	if guest || n.port.IsDispatchReadonly(id) || !n.port.ModelQueuePane(id, a.PaneID, a.Agent) || pick.mode == proto.ModeBypass && n.port.NeedsRestart(id, pick.mode) {
 		settle(proto.ModeRestartFailed, "")
 		return
@@ -180,15 +180,6 @@ func (n TerminalEdits) applyTerminalPermission(ctx context.Context, id string) {
 	if err != nil {
 		if !changed && editErrorCode(err) == screen.DialogOpen {
 			return
-		}
-		if changed {
-			// The cycle may have stopped at an intermediate mode. Never
-			// substitute the requested target for the observed footer.
-			if text, readErr := n.port.ReadPane(ctx, pick.pane, "visible", 60); readErr == nil && !n.port.TerminalInputHeld(text) {
-				if actual := TuiMode(text); actual != "" {
-					n.port.NoteModes(id, actual, "")
-				}
-			}
 		}
 		n.port.Logf("session %s: queued permission change failed: %v", id, err)
 		settle(proto.ModeRestartFailed, "")

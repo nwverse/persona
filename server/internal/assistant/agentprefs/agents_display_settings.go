@@ -38,7 +38,7 @@ const agentsRowStyleKey = "agents.row_style"
 const agentsHideAgentIntroducedUnreadKey = "agents.hide_agent_introduced_unread"
 
 // Keep conversation-dispatched Agents attached only under their owning conversations/tasks, hiding them from the
-// Agents list (#40686): off by default until the user opts in.
+// Agents list (#40686, #49948): on by default until the user turns it off.
 const AgentsHideDispatchedAgentsKey = "agents.hide_dispatched_agents"
 
 // Separate list-only Unread quiet preferences. Turning them off restores previous behavior without changing read marks.
@@ -60,7 +60,7 @@ func (c *Component) LoadBackgroundUnread(ctx context.Context) {
 			c.localKeepSeen.Store(keepSeen)
 			c.keepSeenLoaded.Store(true)
 		}
-		var hideDisp bool
+		hideDisp := true
 		if _, err := st.Setting(ctx, AgentsHideDispatchedAgentsKey, &hideDisp); err == nil {
 			c.localHideDisp.Store(hideDisp)
 			c.hideDispLoaded.Store(true)
@@ -68,6 +68,8 @@ func (c *Component) LoadBackgroundUnread(ctx context.Context) {
 		c.backgroundMu.Unlock()
 	}
 	c.LoadPromoted(ctx)
+	c.LoadSnoozes(ctx)
+	c.LoadHiddenSessions(ctx)
 	c.deliveryMu.Lock()
 	defer c.deliveryMu.Unlock()
 	_ = c.loadDeliveriesLocked(ctx) // Missing evidence leaves rows visible. Retry on reconnect or a receipt.
@@ -81,11 +83,15 @@ func (c *Component) KeepSeenUnread() bool {
 	return c.localKeepSeen.Load()
 }
 
-// HideDispatchedAgents reports the lock-free cached effective opt-in setting that hides conversation-dispatched Agents
-// from the Agents list while keeping them under their owning conversations and tasks (#40686).
+// HideDispatchedAgents reports the lock-free cached effective setting that hides conversation-dispatched Agents
+// from the Agents list while keeping them under their owning conversations and tasks (#40686, #49948).
+// Defaults to true until an explicit false is loaded from the store or shared snapshot.
 func (c *Component) HideDispatchedAgents() bool {
 	if s := c.sharedHideDisp.Load(); s != 0 {
 		return s == 2
+	}
+	if !c.hideDispLoaded.Load() {
+		return true
 	}
 	return c.localHideDisp.Load()
 }
@@ -302,11 +308,12 @@ func (c *Component) saveQuietSetting(ctx context.Context, st platform.Store, key
 func (c *Component) ReadDisplay(ctx context.Context) (assistantwire.AgentsDisplay, error) {
 	agents := c.host.Hello(ctx).Agents
 	out := assistantwire.AgentsDisplay{
-		ShowBotmux:          true,
-		SortByActivity:      agents.SortByActivity != nil && *agents.SortByActivity,
-		ShowFilter:          agents.ShowFilter != nil && *agents.ShowFilter,
-		UnreadQuietOrigins:  []string{},
-		UnreadQuietPrefixes: []string{},
+		ShowBotmux:           true,
+		HideDispatchedAgents: true,
+		SortByActivity:       agents.SortByActivity != nil && *agents.SortByActivity,
+		ShowFilter:           agents.ShowFilter != nil && *agents.ShowFilter,
+		UnreadQuietOrigins:   []string{},
+		UnreadQuietPrefixes:  []string{},
 	}
 	st := c.host.Store()
 	if st == nil {
@@ -429,9 +436,11 @@ func (c *Component) UseHerdrTabName(ctx context.Context) bool {
 	return false
 }
 
-// Routes serves Agents display settings, Unread promotion and per-version delivery receipts.
+// Routes serves Agents display settings, Unread promotion, session snooze and per-version delivery receipts.
 func (c *Component) Routes() {
 	c.promoteRoutes()
+	c.snoozeRoutes()
+	c.sessionHideRoutes()
 	c.host.Handle("POST /api/v1/sessions/{mid}/{sid}/unread-delivery", c.unreadDelivery)
 	c.host.Handle("GET /api/v1/agents/display-settings", func(w http.ResponseWriter, r *http.Request) {
 		out, err := c.ReadDisplay(r.Context())
@@ -723,7 +732,7 @@ func (c *Component) HideAgentIntroducedUnread(ctx context.Context) bool {
 		if _, err := st.Setting(ctx, agentsKeepSeenUnreadKey, &keep); err == nil {
 			localKeep = &keep
 		}
-		var disp bool
+		disp := true
 		if _, err := st.Setting(ctx, AgentsHideDispatchedAgentsKey, &disp); err == nil {
 			localDisp = &disp
 		}

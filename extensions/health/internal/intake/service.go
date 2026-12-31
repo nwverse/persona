@@ -198,15 +198,35 @@ func (in *Intake) SaveSettings(ctx context.Context, settings Settings) error {
 	}
 	in.commandMu.Lock()
 	defer in.commandMu.Unlock()
+	return in.saveSettings(ctx, settings)
+}
+
+// UpdateSettings merges and validates an incremental change under the same
+// command lock as a complete save. An unchanged patch does not save or wake
+// the scheduler.
+func (in *Intake) UpdateSettings(ctx context.Context, patch func(*Settings) error) (bool, error) {
+	in.commandMu.Lock()
+	defer in.commandMu.Unlock()
+	current, err := in.loadSettings(ctx)
+	if err != nil {
+		return false, err
+	}
+	next := current
+	if err := patch(&next); err != nil {
+		return false, err
+	}
+	if err := next.Validate(); err != nil || next == current {
+		return false, err
+	}
+	err = in.saveSettings(ctx, next)
+	return err == nil, err
+}
+
+func (in *Intake) saveSettings(ctx context.Context, settings Settings) error {
 	in.sendMu.Lock()
 	defer in.sendMu.Unlock()
 	if err := in.store.SaveSettings(ctx, settings); err != nil {
 		return err
-	}
-	if !settings.Water.Remind {
-		if err := in.clearPendingReminder(ctx, ReasonNone); err != nil {
-			return err
-		}
 	}
 	in.wakeScheduler()
 	return nil
@@ -232,7 +252,7 @@ func (in *Intake) Log(ctx context.Context, command AddEntry) (Entry, bool, error
 	if !validEntryID(command.ID) || !command.Kind.Valid() || !command.Amount.ValidFor(command.Kind) {
 		return Entry{}, false, ErrInvalidEntry
 	}
-	if len(command.Note) > 4096 || strings.ContainsRune(command.Note, '\x00') {
+	if len(command.Note) > 4096 || !validFreeText(command.Note, true) {
 		return Entry{}, false, ErrInvalidEntry
 	}
 	now := in.clock.Now()
@@ -360,6 +380,10 @@ func (in *Intake) DashboardAt(ctx context.Context, now time.Time, loc *time.Loca
 }
 
 func (in *Intake) dashboard(ctx context.Context, now time.Time, loc *time.Location, days int) (Dashboard, error) {
+	return in.dashboardEndingOn(ctx, localDate(now, loc), loc, days)
+}
+
+func (in *Intake) dashboardEndingOn(ctx context.Context, end time.Time, loc *time.Location, days int) (Dashboard, error) {
 	if in.store == nil {
 		return Dashboard{}, ErrUnavailable
 	}
@@ -367,12 +391,15 @@ func (in *Intake) dashboard(ctx context.Context, now time.Time, loc *time.Locati
 	if err != nil {
 		return Dashboard{}, err
 	}
-	from, until := dayRange(now, loc, days)
-	entries, err := in.store.EntriesBetween(ctx, from, until)
-	if err != nil {
-		return Dashboard{}, err
+	from, until := rangeEndingOn(end, loc, days)
+	var entries []Entry
+	if until.After(from) {
+		entries, err = in.store.EntriesBetween(ctx, from, until)
+		if err != nil {
+			return Dashboard{}, err
+		}
 	}
-	return summarize(entries, settings, now, loc, days), nil
+	return summarizeEndingOn(entries, settings, end, loc, days), nil
 }
 
 func (in *Intake) locationFor(req *ext.UIRequest) *time.Location {

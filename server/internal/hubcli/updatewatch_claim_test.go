@@ -177,3 +177,89 @@ func TestClaimWatchRollbackOrdinaryChecksJournal(t *testing.T) {
 		}
 	})
 }
+
+// legacyClaimWatchRollback is the gate as it was before the shared recovery decision (#42316). It is the reference of
+// TestClaimWatchRollbackMatchesLegacy: do not edit it with the code.
+func legacyClaimWatchRollback(journal upgrade.InstallState, attempt string) error {
+	if attempt == "" {
+		return journal.CheckRollback("")
+	}
+	id, err := upgrade.ParseAttemptID(attempt)
+	if err != nil {
+		return upgrade.ErrInstallState
+	}
+	verdict, err := journal.ClaimRollback(id)
+	if err != nil {
+		return errors.Join(upgrade.ErrInstallState, err)
+	}
+	if verdict == upgrade.RollbackBlocked() {
+		return upgrade.ErrInstallState
+	}
+	return nil
+}
+
+func TestClaimWatchRollbackMatchesLegacy(t *testing.T) {
+	t.Parallel()
+	for _, phase := range []string{"absent", "damaged", "prepared", "quiesced", "rolling_back", "may_commit", "committed", "commit_unknown", "resolved"} {
+		for _, binding := range []string{"ordinary", "matching", "other", "invalid"} {
+			t.Run(phase+"/"+binding, func(t *testing.T) {
+				t.Parallel()
+				root := t.TempDir()
+				journal := upgrade.InstallStateAt(root)
+				path := filepath.Join(root, "controlled-upgrade", "attempt.json")
+				attempt := map[string]string{"matching": "00112233445566778899aabbccddeeff", "other": "0123456789abcdef0123456789abcdef", "invalid": "x"}[binding]
+				var start []byte
+				switch phase {
+				case "absent":
+				case "damaged":
+					start = []byte("{")
+				default:
+					intent, err := upgrade.NewSwitchIntent(upgrade.NewCandidateID(), filepath.Join(root, "backup"), []string{"hub"}, []string{filepath.Join(root, "prev")})
+					if err != nil {
+						t.Fatal(err)
+					}
+					id, err := journal.Begin(intent)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if binding == "matching" {
+						attempt = id.String()
+					}
+					raw, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var record map[string]any
+					if err := json.Unmarshal(raw, &record); err != nil {
+						t.Fatal(err)
+					}
+					record["phase"] = phase
+					if phase == "may_commit" || phase == "committed" || phase == "commit_unknown" {
+						record["block_reason"] = phase
+					}
+					if start, err = json.Marshal(record); err != nil {
+						t.Fatal(err)
+					}
+				}
+				run := func(claim func(upgrade.InstallState, string) error) (bool, bool, string) {
+					if start != nil {
+						if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(path, start, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					err := claim(journal, attempt)
+					after, _ := os.ReadFile(path)
+					return err == nil, errors.Is(err, upgrade.ErrInstallState), string(after)
+				}
+				granted, held, after := run(legacyClaimWatchRollback)
+				nowGranted, nowHeld, nowAfter := run(claimWatchRollback)
+				if granted != nowGranted || held != nowHeld || after != nowAfter {
+					t.Fatalf("legacy granted=%t held=%t\n%s\ncurrent granted=%t held=%t\n%s", granted, held, after, nowGranted, nowHeld, nowAfter)
+				}
+			})
+		}
+	}
+}

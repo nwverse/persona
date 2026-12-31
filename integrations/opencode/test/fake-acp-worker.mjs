@@ -73,6 +73,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         result = { configOptions: optionsOf(params.sessionId) }
         break
       case 'session/set_config_option':
+        if (process.env.FAKE_OPENCODE_FAIL_CONFIG && existsSync(process.env.FAKE_OPENCODE_FAIL_CONFIG)) {
+          write({ id, error: { code: -32603, message: 'fake session/set_config_option failure' } })
+          return
+        }
         sessions.get(params.sessionId)[params.configId] = params.value
         result = { configOptions: optionsOf(params.sessionId) }; break
       case 'session/prompt': {
@@ -90,6 +94,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           record({ toolResult: response, sessionId: params.sessionId })
         }
         if (text.startsWith('foreign:')) update(text.slice('foreign:'.length), 'must not cross sessions')
+        if (text.startsWith('title:')) write({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'session_info_update', title: text.slice('title:'.length) } } })
         update(params.sessionId, 'finished')
         result = { stopReason: 'end_turn' }
         record({ ended: params.sessionId })

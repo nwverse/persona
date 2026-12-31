@@ -208,7 +208,8 @@ export struct HealthToday {
           .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
           .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-          .width(this.goalWidth(this.goal(kind))).textAlign(TextAlign.Center).margin({top:3})
+          .maxLines(1).minFontSize('10vp').maxFontSize(Tokens.cappedFontVp('label', this.env.fontScale, this.env.isCompactSlab))
+          .textOverflow({overflow:TextOverflow.Ellipsis}).width('100%').textAlign(TextAlign.Center).margin({top:3})
       }.alignItems(HorizontalAlign.Center)
     }.padding(0).backgroundColor(Color.Transparent).buttonStyle(ButtonStyleMode.TEXTUAL)
       .accessibilityText(this.title(kind)).accessibilityDescription(this.ratioLabel(kind))
@@ -221,7 +222,7 @@ export struct HealthToday {
         .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
         .fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium).fontColor(Colors.link)
         .maxLines(1).minFontSize('11vp').maxFontSize(Tokens.cappedFontVp('label', this.env.fontScale, this.env.isCompactSlab)).textAlign(TextAlign.Center)
-    }.layoutWeight(1).width('100%').constraintSize({minHeight:this.metric(58,71.7)}).padding({left:4,right:4})
+    }.layoutWeight(1).width('100%').constraintSize({minHeight:this.metric(44,54)}).padding({left:6,right:6})
       .backgroundColor(Colors.healthActionSurface).border({width:0.6,color:Colors.hairlineGlass})
       .onClick(() => {
         if (id==='water') {
@@ -232,12 +233,12 @@ export struct HealthToday {
       }).id('health.intake.log.'+id)
   }
   @Builder water() {
-    Column({space:18}) {
+    Column({space:14}) {
       this.ring('water')
       if (this.env.fontScale>=1.25) Column({space:8}) {
         this.action('water','intake_cup','water')
         this.action('water','intake_other','water-amount')
-      }.width('100%').constraintSize({minHeight:this.metric(58,71.7)*2+8})
+      }.width('100%').constraintSize({minHeight:this.metric(44,54)*2+8})
       else Row({space:6}) {
         this.action('water','intake_cup','water')
         this.action('water','intake_other','water-amount')
@@ -248,7 +249,7 @@ export struct HealthToday {
       .shadow(PhoneStyle.cardElevation(this.env.dark))
   }
   @Builder protein() {
-    Column({space:18}) {
+    Column({space:14}) {
       this.ring('protein')
       Row() { this.action('protein','intake_log_grams','protein') }.width('100%')
     }.width('100%').alignItems(HorizontalAlign.Center).padding({left:12,right:12,top:16,bottom:14})
@@ -263,7 +264,7 @@ export struct HealthToday {
     }.width('100%').enabled(this.model.demo || !this.intake.busy).id('health.intake.today')
   }
   @Builder feedback() {
-    if (this.intake.notice || this.intake.error) Row({space:8}) {
+    if (this.intake.data && (this.intake.notice || this.intake.error)) Row({space:8}) {
       Text(tr(this.intake.error || this.intake.notice))
         .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -273,20 +274,16 @@ export struct HealthToday {
         .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
         .constraintSize({minHeight:Tokens.controlBar})
         .onClick(() => { Haptics.tap(); this.intake.act(this.intake.actionId); }).id('health.intake.feedback.action')
-      else if (this.intake.error && !this.intake.data && this.intake.supported) Button(tr('retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
-        .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-        .constraintSize({minHeight:Tokens.controlBar})
-        .onClick(() => { Haptics.tap(); this.intake.refresh(); }).id('health.intake.retry')
     }.width('100%').padding({left:14,right:10,top:8,bottom:8}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.env.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.env.dark)).animation(Motion.state(this.env.reduceMotion)).id('health.intake.feedback')
-    if (this.intake.refreshError) Row({space:8}) {
-      Text(tr(this.intake.refreshError))
+    if (this.intake.readError) Row({space:8}) {
+      Text(tr(this.intake.readError))
         .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(Colors.secondary).layoutWeight(1)
-      Button(tr('retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
+        .fontColor(this.intake.data ? Colors.secondary : Colors.danger).layoutWeight(1)
+      if (this.intake.supported) Button(tr('retry')).buttonStyle(ButtonStyleMode.TEXTUAL)
+        .enabled(!this.intake.loading && !this.intake.busy && this.intake.available && this.model.connected)
         .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
         .constraintSize({minHeight:Tokens.controlBar})
@@ -320,7 +317,10 @@ export struct HealthToday {
       } else if (this.intake.data) {
         this.totals()
       }
-      this.feedback()
+      if (!this.model.demo && this.model.connected && this.model.features.includes('health_intake') &&
+        (this.intake.available || this.resolving)) {
+        this.feedback()
+      }
     }.width('100%').alignItems(HorizontalAlign.Start)
       .bindSheet($$this.detail,this.detailPage(),{height:SheetSize.LARGE,dragBar:true,showClose:false,onDisappear:() => {this.detail=false;this.detailClient=undefined;if(this.mounted)this.intake.refresh();}})
   }

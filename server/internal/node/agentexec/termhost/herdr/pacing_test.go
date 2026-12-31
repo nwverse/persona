@@ -11,7 +11,7 @@ import (
 // The list is rebuilt at most every ListEvery on events, but a card's change
 // (into or out of blocked) goes after settle alone, also when it comes while an
 // ordinary change waits. This lives in the core package so it overrides the
-// LIVE core var ListEvery that Pace/NextChange read; a node copy of the var
+// LIVE core var ListEvery that pace/NextChange read; a node copy of the var
 // would not be an alias and the override would be silently ignored.
 func TestACardSkipsThePacing(t *testing.T) {
 	old := ListEvery
@@ -32,7 +32,7 @@ func TestACardSkipsThePacing(t *testing.T) {
 		t.Fatalf("an ordinary change went after %v, inside the pacing", d)
 	}
 	sig.Poke(true)
-	if d := took(time.Now()); d < Settle || d > 300*time.Millisecond {
+	if d := took(time.Now()); d < settle || d > 300*time.Millisecond {
 		t.Fatalf("a card's change went after %v", d)
 	}
 	if sig.Urgent() {

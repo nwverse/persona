@@ -24,7 +24,6 @@ const (
 	LauncherModesProceed = iota
 	LauncherModesStale
 	LauncherModesCancel
-	LauncherModesBack
 )
 
 // DecideLauncherModes applies the exact stale/cancel/back predicates from

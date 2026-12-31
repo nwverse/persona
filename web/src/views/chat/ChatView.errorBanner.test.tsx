@@ -4,7 +4,7 @@
 // is the record in the chat, without Retry. Retry puts the banner away at once; the same error again is a new banner.
 import { act, useEffect, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { LEGACY_SCHEME } from "../../lib/compatibility";
 import type { Item, Session } from "../../lib/types";
 
@@ -86,6 +86,9 @@ vi.mock("../../ui/atoms", async (importOriginal) => ({
 }));
 
 const { ChatView } = await import("../shell/chat/ChatView");
+const { turnErrorHelp } = await import("../after-paint");
+// what a page asks for right after its first render
+beforeAll(async () => { await turnErrorHelp.load(); });
 const { toast } = await import("../../ui/atoms");
 const { onModelPicker } = await import("../../lib/model-switch");
 const { onPermissionPicker } = await import("../../lib/permissions-command");
@@ -924,6 +927,7 @@ describe("a turn the safeguards refused in a Persona chat", () => {
   it.each([
     ["a 429's code", "API Error: 429 Sample's safeguards flagged this session.", { turn_error_code: "rate_limited" }],
     ["another service", "API Error: This request has been flagged for possible cybersecurity risk.", {}],
+    ["Gemini prohibited content guidelines", "API Error: 400 Request blocked due to prohibited content guidelines. Please modify your input and retry.", {}],
     ["no error on the session yet", REFUSED, { turn_error: undefined }],
   ])("sends the message, never \"continue\": %s", async (_, text, over) => {
     refused({ turn_error: text, ...over });

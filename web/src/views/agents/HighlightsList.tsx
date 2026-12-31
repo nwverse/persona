@@ -2,6 +2,7 @@
 // Renders server-ranked needs_you / focused / recent_quiet groups reusing SessionRow, Section, NeedsCount, ShowMoreRow, and AgentRowMenu.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { t } from "../../i18n";
+import { isOmittedBotHome } from "../../lib/agent-bot";
 import {
   cachedAgentsHighlights,
   fetchAgentsHighlights,
@@ -31,16 +32,14 @@ import { StatusMark } from "../../ui/StatusMark";
 import { useNow } from "../../ui/atoms";
 import { AgentRowMenu } from "../AgentMenus";
 import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
-import { lazyDialog } from "../LazyOverlay";
 import { LinkTodoDialog } from "../LinkTodoDialog";
-
-const MoveToDirectionDialog = lazyDialog(() => import("../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 import { type GoFn, GroupCount, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "../SidebarParts";
 import { useSidebarRows } from "../sidebar-rows-surface";
 import { NeedsCount, ShowMoreRow } from "../SidebarSection";
 import { ListLoading } from "../../ui/ListError";
 import { spaceLabel } from "../../lib/space-name";
 import { useAgentSelection } from "../../lib/agent-selection-context";
+import { useSidebarBotHomes } from "./bot-homes";
 
 const REFRESH_THROTTLE_MS = 5_000;
 
@@ -222,7 +221,6 @@ export function HighlightsList({
   const [renaming, setRenaming] = useState<Session | null>(null);
   const [deleting, setDeleting] = useState<Session | null>(null);
   const [linkTarget, setLinkTarget] = useState<Session | null>(null);
-  const [moveTarget, setMoveTarget] = useState<Session | null>(null);
   const onRowMenu = useCallback<RowMenuFn>((s, anchor, at, readSource) => {
     setRowMenu((m) => (!at && m?.anchor === anchor ? null : { s, anchor, at, readSource }));
   }, []);
@@ -292,7 +290,15 @@ export function HighlightsList({
     };
   }, [load]);
 
-  const rawGroups = data?.groups ?? [];
+  const botHomeKeys = useSidebarBotHomes(true);
+  const rawGroups = useMemo(() => {
+    const groups = data?.groups ?? [];
+    if (!botHomeKeys.size || !groups.length) return groups;
+    return groups.flatMap((g) => {
+      const items = g.items.filter((it) => !isOmittedBotHome(resolveHighlightSession(it, liveByMachine, summaries), botHomeKeys));
+      return items.length ? [{ ...g, items }] : [];
+    });
+  }, [data?.groups, botHomeKeys, liveByMachine, summaries]);
   const stabilizedGroups = useMemo(() => {
     if (engaged && lockedRef.current.length > 0) {
       return lockHighlightGroupsOrder(lockedRef.current, rawGroups);
@@ -413,7 +419,6 @@ export function HighlightsList({
           onRename={setRenaming}
           onDelete={setDeleting}
           onLinkTodo={setLinkTarget}
-          onMoveToDirection={setMoveTarget}
           onSelectRow={selection?.enter}
         />
       )}
@@ -427,7 +432,6 @@ export function HighlightsList({
         />
       )}
       <LinkTodoDialog open={Boolean(linkTarget)} session={linkTarget ?? undefined} onClose={() => setLinkTarget(null)} />
-      <MoveToDirectionDialog open={Boolean(moveTarget)} session={moveTarget ?? undefined} onClose={() => setMoveTarget(null)} />
     </div>
   );
 }

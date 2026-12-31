@@ -407,7 +407,7 @@ func TestExtensionSelfMarketRefreshStaysOnTokenManager(t *testing.T) {
 func TestEveryExtensionRouteIsBounded(t *testing.T) {
 	bounded := map[string]string{
 		"GET /api/v1/kb/{kind}": "manager", "GET /api/v1/kb/{kind}/{id}": "manager", "GET /api/v1/kb/chats/{id}/context": "manager",
-		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager",
+		"GET /api/v1/kb/chats/{id}/days/{day}": "manager", "GET /api/v1/kb/moments/{id}": "manager", "GET /api/v1/kb-search": "manager", "GET /api/v1/kb/recent": "manager", // relayed to the token's own manager; kb.read gates it and the read hides restricted entries
 		"PUT /api/v1/kb/{kind}/{id}": "manager", "PUT /api/v1/kb/docs/{id}/content": "manager",
 		"GET /api/v1/inbox": "manager", "GET /api/v1/inbox/done": "manager", "GET /api/v1/inbox/done/days": "manager", "GET /api/v1/inbox/{id}": "manager", "GET /api/v1/inbox/mutes": "manager",
 		"GET /api/v1/inbox/policies": "manager", "POST /api/v1/inbox/done": "manager", "POST /api/v1/inbox/bulk": "manager",
@@ -444,15 +444,15 @@ func TestEveryExtensionRouteIsBounded(t *testing.T) {
 		"POST /api/v1/sessions/{mid}/{sid}/queue/send-now": "path",
 		"POST /api/v1/sessions/{mid}/{sid}/seen":           "path", "POST /api/v1/sessions/{mid}/{sid}/unread-promote": "path", // promote: promoted=true on extension-opened session
 		"POST /api/v1/sessions/{mid}/{sid}/rename":       "path",
-		"POST /api/v1/sessions/{mid}/{sid}/archive-idle": "path",
-		"GET /api/v1/sessions/archive-idle/audit":        "manager",
-		"POST /api/v1/sessions/{mid}/{sid}/modes":        "path", // and only of a conversation its extension opened (extensionModeRefused)
-		"POST /api/v1/interactions/{id}/choose":          "path",
-		"POST /api/v1/interactions/{id}/resolve":         "path",
-		"POST /api/v1/interactions/{id}/reanswer":        "path", // pending: its card; no longer pending: its manager
-		"POST /api/v1/agents/sessions/{id}/messages":     "manager",
-		"POST /api/v1/agents/sessions/{id}/read":         "manager",
-		"GET /api/v1/machines":                           "own",
+		"POST /api/v1/sessions/{mid}/{sid}/archive-idle": "path", "POST /api/v1/sessions/{mid}/{sid}/hide": "path", "POST /api/v1/sessions/{mid}/{sid}/unhide": "path",
+		"GET /api/v1/sessions/archive-idle/audit": "manager", "GET /api/v1/sessions/hidden": "manager",
+		"POST /api/v1/sessions/{mid}/{sid}/modes":    "path", // and only of a conversation its extension opened (extensionModeRefused)
+		"POST /api/v1/interactions/{id}/choose":      "path",
+		"POST /api/v1/interactions/{id}/resolve":     "path",
+		"POST /api/v1/interactions/{id}/reanswer":    "path", // pending: its card; no longer pending: its manager
+		"POST /api/v1/agents/sessions/{id}/messages": "manager",
+		"POST /api/v1/agents/sessions/{id}/read":     "manager",
+		"GET /api/v1/machines":                       "own",
 		// The launcher list names nothing in the path: the relay's requestManager holds the extension to its own manager, whose manager answers for its own machines, and the manager redacts the extension's answer.
 		"GET /api/v1/launchers":              "manager",
 		"GET /api/v1/machines/{id}/metrics":  "path",

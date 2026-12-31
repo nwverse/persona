@@ -419,19 +419,22 @@ object TaskWorkspaceOkrProjection {
     }
 
     /**
-     * Returns true only when [series] carries a real current measurement rather than the server's
-     * baseline or zero fallback when no current observation exists.
+     * Returns true only when [series] carries a real current measurement rather than an absent
+     * server value (or a legacy server's baseline/zero fallback when no comparable current
+     * observation exists, including definition-migration fallbacks without a backing observation).
      */
     fun hasCurrentMeasurement(series: OkrSeriesStateWire): Boolean {
+        val current = series.current
+        if (current == null || !current.isFinite()) return false
         if (series.measurementTrust == OkrMeasurementTrust.Missing) return false
         if (series.targetStatus == OkrTargetStatus.NoMeasurement ||
             series.targetStatus == OkrTargetStatus.NoBaseline
         ) {
             return false
         }
-        if (series.measurementTrust == OkrMeasurementTrust.Untrusted &&
-            series.currentObservationId.isNullOrBlank() &&
-            series.freshnessState == OkrFreshnessState.Missing
+        if ((series.measurementTrust == OkrMeasurementTrust.Untrusted ||
+                series.measurementTrust == OkrMeasurementTrust.DefinitionChanged) &&
+            series.currentObservationId.isNullOrBlank()
         ) {
             return false
         }
@@ -460,10 +463,13 @@ object TaskWorkspaceOkrProjection {
         series: OkrSeriesStateWire,
         unit: String?,
         locale: Locale = Locale.getDefault(),
-    ): String = if (hasCurrentMeasurement(series)) {
-        formatValue(series.current, unit, locale)
-    } else {
-        UNAVAILABLE_VALUE
+    ): String {
+        val current = series.current
+        return if (hasCurrentMeasurement(series) && current != null) {
+            formatValue(current, unit, locale)
+        } else {
+            UNAVAILABLE_VALUE
+        }
     }
 
     fun formatBaselineValue(
@@ -482,10 +488,13 @@ object TaskWorkspaceOkrProjection {
         series: OkrSeriesStateWire,
         unit: String?,
         locale: Locale = Locale.getDefault(),
-    ): String = if (hasCurrentMeasurement(series) && hasBaselineValue(metric, series)) {
-        formatDelta(series.netChange, unit, locale)
-    } else {
-        UNAVAILABLE_VALUE
+    ): String {
+        val delta = series.netChange
+        return if (hasCurrentMeasurement(series) && hasBaselineValue(metric, series) && delta != null) {
+            formatDelta(delta, unit, locale)
+        } else {
+            UNAVAILABLE_VALUE
+        }
     }
 
     fun formatValue(value: Double, unit: String?, locale: Locale = Locale.getDefault()): String {

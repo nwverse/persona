@@ -18,7 +18,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -108,18 +107,6 @@ func decodeNonNullJSONString(raw json.RawMessage) (string, bool) {
 	return *sv, true
 }
 
-// claudeEffortOptions is the verbatim effortLevel enum from the shared Claude
-// settings catalog ("auto" plus low/medium/high/xhigh; "max" is deliberately
-// not accepted from settings.json).
-var claudeEffortOptions = func() []string {
-	for _, spec := range claude.SettingsCatalog() {
-		if spec.Key() == "effortLevel" {
-			return spec.Options()
-		}
-	}
-	return []string{EffortAuto, "low", "medium", "high", "xhigh"}
-}()
-
 // ClaudeSettingsModel finds a default declared by an explicit settings file,
 // including env-only profiles.
 func ClaudeSettingsModel(model, envModel string) string {
@@ -134,8 +121,8 @@ func ClaudeSettingsModel(model, envModel string) string {
 // effort precedence to its native catalog. It returns the catalog (possibly
 // with the selected row's Default/DefaultEffort projected) and the selected
 // index, or -1 when the configuration cannot establish a unique default. The
-// input catalog is never mutated.
-func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[string]string, args []string, models []proto.AgentModel) ([]proto.AgentModel, int) {
+// input catalog is never mutated. effortLevels are the values Claude Code accepts for settings.effortLevel.
+func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, effortLevels []string, inherited map[string]string, args []string, models []proto.AgentModel) ([]proto.AgentModel, int) {
 	model := ClaudeSettingsModel(settings.Model, settings.Env["ANTHROPIC_MODEL"])
 	if model == "" {
 		return models, -1
@@ -143,9 +130,9 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 	env := make(map[string]string, len(inherited)+len(settings.Env))
 	maps.Copy(env, inherited)
 	maps.Copy(env, settings.Env)
-	override := ModelArg(args)
+	override := strings.TrimSpace(ModelArg(args))
 	if override == "" {
-		override = env["ANTHROPIC_MODEL"]
+		override = strings.TrimSpace(env["ANTHROPIC_MODEL"])
 	}
 	if override != "" && override != model {
 		return models, -1 // the effective command or environment declares another default
@@ -158,7 +145,7 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 	// permission to display the lower-priority setting; keep the native catalog's effort in that case.
 	effort := env["CLAUDE_CODE_EFFORT_LEVEL"]
 	if effort == "" {
-		effort = ClaudeCatalogEffortArg(args)
+		effort = claudeCatalogEffortArg(args)
 	}
 	if effort == "" {
 		// A saved per-model level beats effortLevel in the same file. Native matching also covers aliases, dated
@@ -168,8 +155,8 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 				return out, selected
 			}
 		}
-		if configured := settings.EffortLevel; configured != EffortAuto {
-			if slices.Contains(claudeEffortOptions, configured) {
+		if configured := settings.EffortLevel; configured != effortAuto {
+			if slices.Contains(effortLevels, configured) {
 				effort = configured
 			}
 		}
@@ -180,15 +167,15 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 	return out, selected
 }
 
-// ClaudeCatalogEffortArg reads --effort flags from argv up to the prompt
+// claudeCatalogEffortArg reads --effort flags from argv up to the prompt
 // separator. Only flags before the separator affect the invocation.
-func ClaudeCatalogEffortArg(args []string) string {
+func claudeCatalogEffortArg(args []string) string {
 	var effort string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--":
 			return effort
-		case a == "--effort" && i+1 < len(args):
+		case a == "--effort" && i+1 < len(args) && args[i+1] != "--":
 			i++
 			effort = args[i]
 		case strings.HasPrefix(a, "--effort="):
@@ -254,8 +241,8 @@ func CodexCatalogConfig(argv, env []string, home string) (codexHome, model, effo
 	if err != nil {
 		return "", "", "", ""
 	}
-	home = cmp.Or(EnvValue(env, "HOME"), EnvValue(env, "USERPROFILE"), home)
-	codexHome = cmp.Or(EnvValue(env, "CODEX_HOME"), filepath.Join(home, ".codex"))
+	home = cmp.Or(envValue(env, "HOME"), envValue(env, "USERPROFILE"), home)
+	codexHome = cmp.Or(envValue(env, "CODEX_HOME"), filepath.Join(home, ".codex"))
 	model, _ = config["model"].(string)
 	effort, _ = config["model_reasoning_effort"].(string)
 	if override := ModelArg(argv); override != "" {
@@ -264,6 +251,3 @@ func CodexCatalogConfig(argv, env []string, home string) (codexHome, model, effo
 	raw, _ := json.Marshal(config)
 	return codexHome, model, effort, fmt.Sprintf("%x", sha256.Sum256(raw))
 }
-
-// EnvValue is k's value in an KEY=VALUE environment list, first entry wins.
-func EnvValue(env []string, k string) string { return modelhttp.CodexEnvValue(env, k) }

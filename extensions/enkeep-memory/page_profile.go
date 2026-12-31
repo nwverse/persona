@@ -14,13 +14,9 @@ import (
 // profileSnapshot returns the profile summary for the page without taking the store's lock.
 func (a *app) profileSnapshot(st *store.State) *profile.Summary {
 	if snap := a.c.Live.Snapshot(); snap != nil && snap.Profile != nil {
-		return snap.Profile
+		return a.c.ProfileForSnapshot(snap)
 	}
-	lang := a.cfg().Language
-	if lang == "" {
-		lang = a.c.Lang
-	}
-	return profile.BuildWith(st, a.c.ProfileInput, time.Now(), lang)
+	return profile.BuildWith(st, a.c.ProfileInput, time.Now(), a.prefLang())
 }
 
 // profileCard keeps the collaboration summary reachable from Topics.
@@ -41,27 +37,19 @@ const (
 // profilePage renders the mobile-friendly collaboration preferences & six-facet overview subpage (Open: "profile").
 func (a *app) profilePage(t tr, st *store.State, sum *profile.Summary) *wire.View {
 	if sum == nil {
-		sum = profile.BuildWith(st, a.c.ProfileInput, time.Now(), a.c.Lang)
+		sum = profile.BuildWith(st, a.c.ProfileInput, time.Now(), a.prefLang())
 	}
 	v := &wire.View{Title: t.s("协作偏好与六面概览", "Collaboration preferences & six-facet overview")}
 
-	// Header meta & refresh button (shows real sum.Day).
-	updated := t.s("尚未生成", "not generated yet")
-	if len(sum.GeneratedAt) >= 16 {
-		updated = strings.Replace(sum.GeneratedAt[:16], "T", " ", 1) + " UTC"
-	}
+	// Header meta & refresh button: content date always comes from the last finished daily run.
 	modeLabel := t.s("条目直出", "entry summary")
 	if sum.Mode == profile.ModeModel {
 		modeLabel = t.s("每日整理归纳", "daily synthesis")
 	}
-	dayPart := ""
-	if strings.TrimSpace(sum.Day) != "" {
-		dayPart = t.f("数据日期 %s · ", "data day %s · ", sum.Day)
-	}
 	headItems := []wire.Component{
-		secondary(dayPart + t.f("覆盖 %d/6 个方面 · 来源 %d 条稳定条目 · %s · 更新于 %s",
-			"%d/6 facets covered · %d settled entries · %s · updated %s",
-			sum.CoveredCount, sum.SourceCount, modeLabel, updated)),
+		secondary(a.curationStatus(t, st) + " · " + t.f("覆盖 %d/6 个方面 · 来源 %d 条稳定条目 · %s",
+			"%d/6 facets covered · %d settled entries · %s",
+			sum.CoveredCount, sum.SourceCount, modeLabel)),
 		button(t.s("立即刷新汇总", "Refresh summary"), "profile:refresh", ""),
 	}
 	v.Sections = append(v.Sections, wire.Section{Items: headItems})

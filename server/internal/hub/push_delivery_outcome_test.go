@@ -76,7 +76,7 @@ func newOutcomeTestEnv(t *testing.T, apnsHandler http.Handler, deadAPNs bool) *o
 	h.store = store
 	p := newPusher(t.TempDir(), store, t.Logf)
 	p.quiesce = &h.quiesce
-	p.revoked = h.isDeviceRevoked
+	p.revoked = h.devtok.devices.Revoked
 	p.hubID = h.hubID
 	p.retryWaits = nil
 	h.push = p
@@ -451,21 +451,21 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 
 		wpSrv := newFakePushService(t)
 		w := env.h.push.web
-		w.client = wpSrv.srv.Client()
+		w.SetHTTPClient(wpSrv.srv.Client())
 		host, _ := url.Parse(wpSrv.srv.URL)
-		w.check = func(raw string) (string, error) {
+		w.SetEndpointChecker(func(raw string) (string, error) {
 			if u, err := url.Parse(raw); err == nil && u.Host == host.Host {
 				return u.Hostname(), nil
 			}
 			return webpush.CheckEndpoint(raw)
-		}
-		w.retryWaits = nil
+		})
+		w.SetRetryWaits(nil)
 		b := wpSrv.browser(t, "/push/browser-1")
-		keys, err := w.key(context.Background())
+		keys, err := w.Key(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.subscribe(webSub{
+		if err := w.Subscribe(webSub{
 			Device:   "browser-1",
 			Endpoint: b.Sub.Endpoint,
 			P256DH:   b.Sub.P256DH,
@@ -679,7 +679,7 @@ func ownerAskedPushHub(t *testing.T, device, token, session string) (*Hub, *http
 	p := newPusher(t.TempDir(), hubDB, t.Logf)
 	t.Cleanup(p.sends.Wait)
 	p.quiesce = &h.quiesce
-	p.revoked = h.isDeviceRevoked
+	p.revoked = h.devtok.devices.Revoked
 	p.hubID = h.hubID
 	p.onZeroAccepted = h.pushZeroAccepted
 	p.retryWaits = nil
@@ -704,7 +704,7 @@ func ownerAskedPushHub(t *testing.T, device, token, session string) (*Hub, *http
 		return []proto.Session{{SessionID: session, Cwd: convDir, Title: "Main", UpdatedAt: time.Now().UTC()}}
 	})
 	n.known[session] = true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: session, Timezone: "UTC"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: session, Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	dialAssistant(t, h, srv.URL, false)

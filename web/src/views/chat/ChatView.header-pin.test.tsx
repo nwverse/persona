@@ -94,18 +94,18 @@ afterEach(() => {
 });
 
 describe("conversation header pin", () => {
-  it("toggles ordinary pins independently of Agent pins, with menu feedback and reconciliation", async () => {
+  it("toggles ordinary pins independently of Agent pins without success toast, with reconciliation", async () => {
     render();
     await open();
     for (const label of [t("chat-chatview.mute"), "Git", t("chat-chatview.review_changes")]) expect(row(label)).toBeUndefined();
     await click(row(t("chat-chatview.pin"))!);
     expect(pins()).toEqual([{ conversation_id: "trip", machine_id: "hub" }]);
     expect(mark()).toBeNull();
-    expect(mocks.toast).toHaveBeenCalledWith(t("conversation-menu.pinned", { title: "Trip" }), "ok");
+    expect(mocks.toast).not.toHaveBeenCalled();
     await open();
     await click(row(t("chat-chatview.unpin"))!);
     expect(pins()).toEqual([]);
-    expect(mocks.toast).toHaveBeenCalledWith(t("conversation-menu.unpinned", { title: "Trip" }), "ok");
+    expect(mocks.toast).not.toHaveBeenCalled();
     expect(writes).toEqual(["POST /api/v1/assistant/conversations/trip/pin", "DELETE /api/v1/assistant/conversations/trip/pin"]);
     expect(store.refreshAssistant).toHaveBeenCalledTimes(2);
     expect(mocks.flipPin).not.toHaveBeenCalled();
@@ -137,7 +137,7 @@ describe("conversation header pin", () => {
   ])("hides both actions for %s", async (_, changes, info, readOnly) => {
     render({ ...chat, ...changes }, info, readOnly);
     await open();
-    for (const label of [t("chat-chatview.pin"), t("chat-chatview.unpin"), t("conversation-menu.convert_to_pin")]) {
+    for (const label of [t("chat-chatview.pin"), t("chat-chatview.unpin")]) {
       expect(row(label)).toBeUndefined();
       expect(button(label)).toBeNull();
     }
@@ -151,26 +151,20 @@ describe("conversation header pin", () => {
     expect(store.getState().assistant?.leaders).toEqual(["trip"]);
   });
 
-  it("requires inline confirmation before unpinning and ending a pinned direction from the header (#40229)", async () => {
+  it("unpins a pinned conversation immediately without confirmation (#44826)", async () => {
     render(chat, {
       leaders: ["trip"],
       pinned_conversations: [{ conversation_id: "trip", machine_id: "hub" }],
       conversation_pins_orthogonal: true,
     }, false, true);
     await open();
-    const unpinRow = row(t("conversation-menu.unpin_direction"))!;
+    const unpinRow = row(t("chat-chatview.unpin"))!;
     expect(unpinRow).toBeDefined();
-    // First click arms inline confirmation without sending DELETE yet.
     await click(unpinRow);
-    expect(writes).toEqual([]);
-    // Second click confirms unpin + end direction.
-    const confirmRow = rows().find((el) => el.textContent?.includes(t("conversation-menu.unpin_direction_confirm")))!;
-    expect(confirmRow).toBeDefined();
-    await click(confirmRow);
     expect(writes).toEqual(["DELETE /api/v1/assistant/conversations/trip/pin"]);
     expect(store.getState().assistant?.pinned_conversations).toEqual([]);
     expect(store.getState().assistant?.leaders).toEqual([]);
-    expect(mocks.toast).toHaveBeenCalledWith(t("conversation-menu.unpinned_direction", { title: "Trip" }), "ok");
+    expect(mocks.toast).not.toHaveBeenCalled();
   });
 
   it("rejects a stale menu click before loading the write action", async () => {

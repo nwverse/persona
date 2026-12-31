@@ -16,9 +16,9 @@ var (
 	errInvalidDrain = &ext.Error{Code: "invalid_params", Message: "unknown drain action"}
 )
 
-// loopGeneration is one running pair of background workers. stop asks the
+// loopGeneration is one set of running background workers. stop asks the
 // workers to finish the operation they already started and then exit; it never
-// cancels a durable write. done is closed after both workers have returned.
+// cancels a durable write. done is closed after all workers have returned.
 type loopGeneration struct {
 	stop     chan struct{}
 	wakeTell chan struct{}
@@ -65,6 +65,32 @@ func (g *loopGeneration) wait(ctx context.Context) bool {
 	}
 }
 
+func (g *loopGeneration) waitBoth(ctx, runCtx context.Context) error {
+	if g == nil {
+		return nil
+	}
+	select {
+	case <-g.done:
+		return nil
+	default:
+	}
+	var ctxDone, runDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	if runCtx != nil {
+		runDone = runCtx.Done()
+	}
+	select {
+	case <-g.done:
+		return nil
+	case <-ctxDone:
+		return ctx.Err()
+	case <-runDone:
+		return runCtx.Err()
+	}
+}
+
 func stopRequested(stop <-chan struct{}) bool {
 	if stop == nil {
 		return false
@@ -107,6 +133,7 @@ func (svc *service) startLoops(ctx context.Context) {
 	generation := newLoopGeneration()
 	in := svc.intake
 	dev := svc.devices
+	cache := svc.offlineCache
 	reminderWorker := svc.reminderWorker
 	tellWorker := svc.tellWorker
 	if reminderWorker == nil && in.HasNotifier() {
@@ -117,7 +144,7 @@ func (svc *service) startLoops(ctx context.Context) {
 			tellWorker = func(ctx context.Context, stop <-chan struct{}) { svc.runTellLoop(ctx, generation, tell) }
 		}
 	}
-	if reminderWorker == nil && tellWorker == nil {
+	if reminderWorker == nil && tellWorker == nil && cache == nil {
 		return
 	}
 
@@ -134,6 +161,13 @@ func (svc *service) startLoops(ctx context.Context) {
 		go func() {
 			defer generation.workers.Done()
 			tellWorker(ctx, generation.stop)
+		}()
+	}
+	if cache != nil {
+		generation.workers.Add(1)
+		go func() {
+			defer generation.workers.Done()
+			svc.runOfflineCachePrune(ctx, generation.stop, cache)
 		}()
 	}
 	go func() {
@@ -176,8 +210,8 @@ func (svc *service) runTellLoop(ctx context.Context, generation *loopGeneration,
 			continue
 		}
 		// One attempt per round keeps stop responsive and preserves oldest-first
-		// ordering: DeliverPending skips completed entries and stops on the first
-		// unresolved delivery. A failure backs off without a second scheduler.
+		// ordering: DeliverPending skips completed entries, goes on past one that
+		// ends as failed and stops on the first unresolved delivery. A failure backs off without a second scheduler.
 		_, err := tell.DeliverPending(ctx, 1)
 		delay := interval
 		if err != nil {
@@ -224,6 +258,7 @@ func (svc *service) drainResult(resumed bool) wire.DrainResult {
 
 func (svc *service) pauseBackground() wire.DrainResult {
 	svc.runtimeMu.Lock()
+	svc.drainEpoch++
 	svc.loopsPaused = true
 	generation := svc.loops
 	svc.runtimeMu.Unlock()
@@ -231,27 +266,67 @@ func (svc *service) pauseBackground() wire.DrainResult {
 	return svc.drainResult(false)
 }
 
-// resumeBackground waits for the old workers to exit, gives Intake a fresh
-// instance (its Run guard is one-shot), and only then starts the replacement.
-func (svc *service) resumeBackground(ctx context.Context) (wire.DrainResult, error) {
+// resumeDrain waits for the old workers to exit before reopening business
+// admission, gives Intake a fresh instance (its Run guard is one-shot), and
+// fences against any concurrent Drain(drain) or re-initialization that arrived
+// while waiting.
+func (svc *service) resumeDrain(ctx context.Context, gate func(context.Context, wire.DrainParams) (wire.DrainResult, error), req wire.DrainParams) (wire.DrainResult, error) {
 	svc.lifecycleMu.Lock()
 	defer svc.lifecycleMu.Unlock()
 
+	svc.drainMu.Lock()
 	svc.runtimeMu.Lock()
+	epoch := svc.drainEpoch
 	runCtx := svc.runContext
-	qualified := svc.runtimeQualified
+	paused := svc.loopsPaused
 	generation := svc.loops
 	svc.runtimeMu.Unlock()
-	if runCtx != nil {
-		ctx = runCtx
+	if !paused && generation != nil && !generation.stopped() {
+		business, err := gate(ctx, req)
+		loop := svc.drainResult(true)
+		svc.drainMu.Unlock()
+		if err != nil {
+			return wire.DrainResult{}, err
+		}
+		return combineDrain(loop, business), nil
 	}
-	if generation != nil && !generation.wait(ctx) {
-		return svc.drainResult(false), context.DeadlineExceeded
+	svc.drainMu.Unlock()
+
+	if hook := svc.beforeResumeWait; hook != nil {
+		hook()
+	}
+	if err := generation.waitBoth(ctx, runCtx); err != nil {
+		return wire.DrainResult{}, err
 	}
 
+	svc.drainMu.Lock()
+	defer svc.drainMu.Unlock()
+
 	svc.runtimeMu.Lock()
+	superseded := svc.drainEpoch != epoch || svc.runContext != runCtx
+	if superseded {
+		svc.runtimeMu.Unlock()
+		business, err := gate(ctx, wire.DrainParams{Action: wire.DrainActionStatus})
+		if err != nil {
+			return wire.DrainResult{}, err
+		}
+		return combineDrain(svc.drainResult(false), business), nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		svc.runtimeMu.Unlock()
+		return wire.DrainResult{}, ctx.Err()
+	}
 	svc.loopsPaused = false
+	qualified := svc.runtimeQualified
 	svc.runtimeMu.Unlock()
+
+	business, err := gate(ctx, req)
+	if err != nil {
+		svc.runtimeMu.Lock()
+		svc.loopsPaused = true
+		svc.runtimeMu.Unlock()
+		return wire.DrainResult{}, err
+	}
 
 	if qualified && runCtx != nil && runCtx.Err() == nil {
 		if current := svc.currentIntake(); current != nil {
@@ -261,5 +336,5 @@ func (svc *service) resumeBackground(ctx context.Context) (wire.DrainResult, err
 		}
 		svc.startLoops(runCtx)
 	}
-	return svc.drainResult(true), nil
+	return combineDrain(svc.drainResult(true), business), nil
 }

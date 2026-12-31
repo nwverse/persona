@@ -45,8 +45,8 @@ func TestManifestContributionsAndReadOnlyPackaging(t *testing.T) {
 		}
 	}
 	contributes, _ := source["contributes"].(map[string]any)
-	if len(contributes) != 2 {
-		t.Fatalf("contributions = %+v, want ui.home and scoped shortcuts; device tools are host-managed", contributes)
+	if len(contributes) != 3 || contributes["mcp_tools"] == nil {
+		t.Fatalf("contributions = %+v, want ui.home, Health tools and scoped shortcuts", contributes)
 	}
 	ui, _ := contributes["ui"].([]any)
 	if len(ui) != 1 {
@@ -57,7 +57,7 @@ func TestManifestContributionsAndReadOnlyPackaging(t *testing.T) {
 		t.Fatalf("home contribution = %+v", page)
 	}
 	shortcuts, _ := contributes["shortcuts"].([]any)
-	if len(shortcuts) != 7 {
+	if len(shortcuts) != 8 {
 		t.Fatalf("shortcut contributions = %+v", shortcuts)
 	}
 	for _, point := range []string{"schedules", "tools", "device_relay", "app_endpoints"} {
@@ -76,7 +76,7 @@ func TestManifestContributionsAndReadOnlyPackaging(t *testing.T) {
 	if err := json.Unmarshal(manifest, &program); err != nil {
 		t.Fatal(err)
 	}
-	if program.ID != "health" || program.Version != "0.1.2" {
+	if program.ID != "health" || program.Version != "0.1.3" {
 		t.Fatalf("program identity %+v", program)
 	}
 }

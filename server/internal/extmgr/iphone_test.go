@@ -411,13 +411,13 @@ func TestIPhoneApprovalsEnd(t *testing.T) {
 	}
 }
 
-// A node from before phone control (no built-in program iphone) is never asked: its computer's page says so, and a
-// call is refused as not sent.
+// A node too old to list its built-in programs is never asked: its computer's page says so, and a call is refused as
+// not sent. One that lists them without iphone has no phone control at all (TestIPhoneFollowsNodeAdvertisedPrograms).
 func TestIPhoneOldNode(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	ctx := context.Background()
 	m, seen := iphoneMac(t, h, "old", []proto.IPhoneDevice{testIPhone}, nil)
-	m.info.BuiltinPrograms = []string{"cua", "ego"}
+	m.info.BuiltinPrograms = nil
 	if err := h.extensions.reg.SetEnabled(ctx, iphoneExtensionID, true, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -450,25 +450,6 @@ func TestIPhoneSystems(t *testing.T) {
 	}
 	if h.iphoneOf(lin) == nil || h.iphoneOf(win) != nil {
 		t.Fatal("darwin and linux only")
-	}
-}
-
-// The manifest is English with its own translations, and its settings are the form the plugin page draws.
-func TestIPhoneManifest(t *testing.T) {
-	h, _ := extensionTestHub(t)
-	p := h.extensions.reg.Snapshot(iphoneExtensionID)
-	if p == nil || p.Manifest.Name != "Phone control" || p.L10n.Name(i18n.ZhHans, p.Manifest.Name) != i18n.T(i18n.ZhHans, "hub-iphone.manifest_name") {
-		t.Fatalf("%+v", p)
-	}
-	var cfg struct {
-		Properties map[string]any `json:"properties"`
-	}
-	if err := json.Unmarshal(p.Manifest.Configuration, &cfg); err != nil || len(cfg.Properties) != 5 {
-		t.Fatalf("%v %s", err, p.Manifest.Configuration)
-	}
-	if order := string(p.Manifest.Configuration); strings.Index(order, `"machines"`) > strings.Index(order, `"phones"`) ||
-		strings.Index(order, `"phones"`) > strings.Index(order, `"confirm"`) {
-		t.Fatal(order)
 	}
 }
 

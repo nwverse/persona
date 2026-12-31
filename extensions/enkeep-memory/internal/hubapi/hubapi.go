@@ -97,6 +97,9 @@ type ItemsQuery struct {
 	From    int // from_seq
 	Through int // through_seq
 	Limit   int
+	// Split, with a folded forward read, ends the stretch of work open at this seq: what was done after it is a fold
+	// of its own (0: none).
+	Split int
 }
 
 // Item kinds as the curator sees them. The hub's items have role and kind (text, thinking, tool_use, tool_result,
@@ -125,7 +128,11 @@ type Item struct {
 	Fold *Fold     `json:"fold,omitempty"`
 	// Notice: what made a user-role text not the user's (injected kind, source kind, "paste", "persona"…).
 	Notice string `json:"notice,omitempty"`
-	Cut    bool   `json:"cut,omitempty"` // the text was cut by the hub (full_size): the rest is not read
+	// Origin and SenderKind are optional per-message transport credentials when the Hub exposes them.
+	// They are not inferred from the session; an absent pair leaves a user-role item unresolved.
+	Origin     string `json:"origin,omitempty"`
+	SenderKind string `json:"sender_kind,omitempty"`
+	Cut        bool   `json:"cut,omitempty"` // the text was cut by the hub (full_size): the rest is not read
 	// Call pairs a tool call with its result (the tool_use id on both).
 	Call string `json:"call,omitempty"`
 }

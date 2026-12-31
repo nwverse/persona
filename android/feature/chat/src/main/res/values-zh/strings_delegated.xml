@@ -31,7 +31,7 @@
     <string name="chat_delegate_recommended">助手推荐</string>
     <string name="chat_delegate_supervisor_held">督办者处理中</string>
     <string name="chat_delegate_supervisor_held_hint">此请求由任务督办者决定，需要你处理时会转交给你。</string>
-    <string name="chat_card_answer_in_app">这个版本的 %1$s 只接受在 %1$s 里回答：请在电脑上的 %1$s 或它的手机 App 里回答。</string>
+    <string name="chat_card_answer_in_app">这条请求只能在 %1$s 里回答。请打开电脑版或手机版 %1$s。</string>
     <string name="chat_card_terminal_only">当前会话无法在此回复，请在电脑上处理。</string>
     <string name="chat_card_terminal_only_hooks">请在原 Codex 终端审阅这些 hooks。</string>
     <string name="chat_card_questions_title">Agent 有几个问题</string>

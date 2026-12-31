@@ -49,6 +49,7 @@ type parsed struct {
 	url        string
 	enumKey    string
 	enumVals   []string
+	enumChoice string // only a validated default or the sole option
 	fields     []proto.Field
 	fieldTypes map[string]string
 }
@@ -174,7 +175,10 @@ func Kind(params json.RawMessage) string { return parse(params).kind }
 // the permission card has one "always" button; every other confirmation is a permission card, the same one as
 // app approval and "ask before acting".
 func Card(params json.RawMessage) proto.Interaction {
-	p := parse(params)
+	return card(parse(params))
+}
+
+func card(p parsed) proto.Interaction {
 	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "操控电脑", SessionTitle: "Persona", Summary: summary(p)}
 	if p.warning != "" {
 		ix.Reason = rewrite(p.warning)
@@ -278,6 +282,9 @@ func Answer(params json.RawMessage, res proto.Resolution) map[string]any {
 
 func nativeAnswer(p parsed, res proto.Resolution, autonomous bool) map[string]any {
 	if p.kind == KindNative && has(p.scopes, choiceSession) && has(p.scopes, choiceAlways) {
+		if autonomous && len(res.Answers) != 0 && choiceLabel(res) != "允许一次" {
+			return cancel()
+		}
 		if autonomous && len(res.Answers) == 0 && res.Allow != nil && *res.Allow {
 			return accept(map[string]any{})
 		}
@@ -312,6 +319,9 @@ func nativeAnswer(p parsed, res proto.Resolution, autonomous bool) map[string]an
 }
 
 func enumAnswer(p parsed, res proto.Resolution) map[string]any {
+	if res.AnsweredBy == proto.AnsweredByAssistant && len(res.Answers) == 0 && res.Allow != nil && *res.Allow && p.enumChoice != "" {
+		return accept(map[string]any{p.enumKey: p.enumChoice})
+	}
 	label := choiceLabel(res)
 	if label == "" || label == "拒绝" {
 		if label == "拒绝" {
@@ -382,7 +392,7 @@ func summary(p parsed) string {
 		}
 		msg += "\n点允许也会取消这次请求。"
 	}
-	if p.risk == "high" {
+	if strings.EqualFold(strings.TrimSpace(p.risk), "high") {
 		msg = "高风险。\n" + msg
 	}
 	msg = strings.TrimSpace(msg)
@@ -440,8 +450,11 @@ func parse(raw json.RawMessage) parsed {
 		}
 		return parsed{kind: KindOther, message: in.Message, risk: risk, warning: warning}
 	}
-	if n, ok := native(in.Mode, in.Message, in.RequestedSchema, meta); ok {
-		return n
+	if isNativeRequest(meta) {
+		if n, ok := native(in.Mode, in.Message, in.RequestedSchema, meta); ok {
+			return n
+		}
+		return parsed{kind: KindOther, message: in.Message, risk: risk, warning: warning}
 	}
 	p := schemaCard(in.Mode, in.Message, in.RequestedSchema)
 	p.risk, p.warning = risk, warning
@@ -520,11 +533,15 @@ func hasUnsafeDisplayRune(s string) bool {
 	return false
 }
 
-func native(mode, message string, schema json.RawMessage, meta map[string]json.RawMessage) (parsed, bool) {
+func isNativeRequest(meta map[string]json.RawMessage) bool {
 	var kind, connector string
 	_ = json.Unmarshal(meta["codex_approval_kind"], &kind)
 	_ = json.Unmarshal(meta["connector_id"], &connector)
-	if mode != "form" || strings.TrimSpace(message) == "" || kind != "mcp_tool_call" || connector != "computer-use" {
+	return kind == "mcp_tool_call" && connector == "computer-use"
+}
+
+func native(mode, message string, schema json.RawMessage, meta map[string]json.RawMessage) (parsed, bool) {
+	if mode != "form" || strings.TrimSpace(message) == "" || !isNativeRequest(meta) {
 		return parsed{}, false
 	}
 	var sch struct {
@@ -601,9 +618,10 @@ func schemaCard(mode, message string, schema json.RawMessage) parsed {
 	if len(sch.Properties) == 1 {
 		for key, raw := range sch.Properties {
 			var prop struct {
-				Type  string          `json:"type"`
-				Enum  json.RawMessage `json:"enum"`
-				Const json.RawMessage `json:"const"`
+				Type    string          `json:"type"`
+				Enum    json.RawMessage `json:"enum"`
+				Default json.RawMessage `json:"default"`
+				Const   json.RawMessage `json:"const"`
 			}
 			if json.Unmarshal(raw, &prop) != nil {
 				return p
@@ -617,6 +635,12 @@ func schemaCard(mode, message string, schema json.RawMessage) parsed {
 					return p
 				}
 				p.kind, p.enumKey, p.enumVals = KindEnum, key, vals
+				var def string
+				if len(vals) == 1 {
+					p.enumChoice = vals[0]
+				} else if json.Unmarshal(prop.Default, &def) == nil && slices.Contains(vals, def) {
+					p.enumChoice = def
+				}
 				return p
 			}
 		}

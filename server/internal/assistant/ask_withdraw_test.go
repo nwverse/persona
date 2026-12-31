@@ -12,6 +12,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -187,9 +188,7 @@ func TestAskUserWithdrawRejectsCrossOriginAndUserOwnedCards(t *testing.T) {
 		{ID: "ix_agent_q", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", CanCancel: true, Questions: []proto.Question{{Question: "Agent question?"}}, ExpiresAt: time.Now().Add(time.Hour)},
 	}
 	for _, ix := range otherCards {
-		ft.s.fleet.mu.Lock()
-		ft.s.ixMapLocked()[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-		ft.s.fleet.mu.Unlock()
+		pendCard(ft.s, cardbooktest.Card{Ix: ix})
 		if _, err := runAskWithdraw(ft.s, "mac", "s1", map[string]any{"interaction_id": ix.ID, "reason": "obsolete"}); err == nil {
 			t.Errorf("withdrawal of %s (%s/%s) succeeded, want rejection", ix.ID, ix.Kind, ix.ToolName)
 		}
@@ -357,7 +356,7 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 			ExpiresAt: time.Now().Add(time.Hour),
 		}
 		done := startPreparedInteraction(t, ft, ix, approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) { return "applied", nil }})
-		if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), ix.ID, "Why?", "owner-restart-summary", nil, nil); err != nil {
+		if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), ix.ID, "Why?", "owner-restart-summary", nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		awaitPreparedTest(t, done)
@@ -518,6 +517,9 @@ func TestRestartInvalidationDeliversSafeContextForAskUserAndApproval(t *testing.
 		s2.FleetUp(context.Background())
 		s2.approvals.Recover(journalPort(s2), context.Background())
 
+		waitFor(t, "the first result", func() bool { return f2.sentTo("s1") == 1 })
+		s2.drainRelays("mac", []proto.Session{{MachineID: "mac", SessionID: "s1", Assistant: true, Status: proto.StatusWorking}}) // the other goes in after this turn
+		s2.drainRelays("mac", []proto.Session{sess})
 		applyingResult := waitFakeApprovalResult(t, f2, applyingIx.ID)
 		for _, want := range []string{applyingIx.ID, "Update morning routine time", "uncertain"} {
 			if !strings.Contains(applyingResult, want) {

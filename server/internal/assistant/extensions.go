@@ -11,10 +11,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/appointments"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -89,7 +89,7 @@ func (s *Service) startReviewConversation(ctx context.Context, review assistantw
 	if strings.TrimSpace(brief) == "" {
 		return "", ""
 	}
-	sess, err := s.startConversation(ctx, startParams{Text: brief, Origin: OriginWeeklyReview, OriginRef: string(review),
+	sess, err := s.startConversation(ctx, startParams{Text: brief, Origin: conversationhistory.OriginWeeklyReview, OriginRef: string(review),
 		Source: &proto.MessageSource{Kind: proto.SourceWeeklyReview, Title: topic}})
 	if err != nil {
 		s.logf("assistant: the review meeting's conversation for %s: %v", review, err)
@@ -102,11 +102,11 @@ func (s *Service) startReviewConversation(ctx context.Context, review assistantw
 func (host appointmentHost) request(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	store, _ := host.service.store().(appointments.Store)
 	cfg := host.service.settings(ctx)
-	return appointments.Request(ctx, method, params, host, store, cfg.todosV2QuietHours(), zoneOf(cfg.Timezone), host.service.lang(ctx))
+	return appointments.Request(ctx, method, params, host, store, cfg.todosV2QuietHours(), cfg.Zone.Location(), host.service.lang(ctx))
 }
 
 func (host appointmentHost) Ask(ctx context.Context, summary string, raw json.RawMessage) (string, error) {
-	card, err := host.service.ownerSettingsCard(ctx, appointments.CardPrefix, summary, raw, proto.DecisionOwnerKnows)
+	card, err := host.service.OwnerSettingsCard(ctx, appointments.CardPrefix, summary, raw, proto.DecisionOwnerKnows)
 	if err == nil {
 		host.service.tellApps(card)
 	}
@@ -174,7 +174,7 @@ type domainTrackKinds interface {
 // extTranscribe makes the transcription component on the Service's current jobs and contributions. It holds no state
 // of its own, so each use makes it, also for a Service a test builds as a literal.
 func (s *Service) extTranscribe() *exttranscribe.Component {
-	return assembly.NewExtTranscribe(s, transcriptionInfoTimeout, assembly.ExtTranscribePorts{
+	return assembly.NewExtTranscribe(s, exttranscribe.InfoTimeout, assembly.ExtTranscribePorts{
 		Jobs:         func() *exttranscribe.Jobs { return &s.extTr },
 		Transcribers: func() exttranscribe.Transcribers { return s.trans },
 		TranscriptionTarget: func(ctx context.Context) (string, error) {
@@ -193,8 +193,7 @@ func (s *Service) transcriptionRequest(ctx context.Context, method string, param
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
 	s.extEvents.jobs.Bind(e)
-	history, _ := e.(knowledge.HistoryProvider)
-	s.knowledge.BindHistory(history)
+	s.knowledge.BindExtensions(e)
 	aliases, _ := e.(settings.ModuleAliases)
 	s.moduleChanges.BindAliases(aliases)
 	s.moduleChanges.InvalidateHealthProjection()
@@ -210,7 +209,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	if started, ok := e.(interface{ Started() <-chan struct{} }); ok && s.repoExt != nil {
 		s.repoStarted = started.Started()
 	}
-	s.transcriptionReadinessReset()
+	s.transcriptionReady.Reset()
 	s.setMemorySources(e) // the memory extensions' entries (memory_extension_source.go)
 	s.approvalDurable().SetExtensions(e)
 }
@@ -282,7 +281,7 @@ func (b *BusHub) askPreparedHub(ctx context.Context, ix proto.Interaction, repla
 func (s *Service) mainMachine(ctx context.Context) string { return s.settings(ctx).MachineID }
 
 // userTZ is the user's time zone by name, "" while it is not known.
-func (s *Service) userTZ() string { return s.settings(context.Background()).Timezone }
+func (s *Service) userTZ() string { return s.settings(context.Background()).Zone.Name() }
 
 // toolsNow are the assistant's tools (a connector's may not shadow one).
 func (s *Service) toolsNow() []proto.Tool {

@@ -6,14 +6,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
-
-// The bounded skill inspection core moved to node/localext (W8-1b #33387).
-// The thin wrappers below keep the root's white-box tests and callers on the
-// old lowercase entry points; the platform-specific root opener stays here.
-const skillInspectFileLimit = localext.SkillInspectFileLimit
 
 // The skills.inspect node RPC (#28794). Not bound to a session, so it is answered from the method table
 // (node_methods.go), not a case in Node.handleMethod.
@@ -68,7 +64,7 @@ func (n *Node) inspectSkill(ctx context.Context, in assistantwire.SkillInspectRe
 }
 
 func inspectDiskSkill(ctx context.Context, dir, file string, out *assistantwire.SkillInspection) {
-	localext.InspectDiskSkill(ctx, dir, file, out, openNoBlockInRoot)
+	localext.InspectDiskSkill(ctx, dir, file, out, localpath.OpenNoBlockInRoot)
 }
 
 func inspectSkillFiles(ctx context.Context, files fs.FS, open func(string) (fs.File, error), file string, out *assistantwire.SkillInspection) {

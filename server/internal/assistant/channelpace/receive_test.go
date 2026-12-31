@@ -45,7 +45,7 @@ func TestReceiveGate(t *testing.T) {
 	} {
 		for _, text := range []string{"North", "/status"} {
 			tc.m.ID, tc.m.Text = "m1", text
-			_, handled, err := Receive(t.Context(), tc.book, NewBinding("c", "", 0, 0, 0), tc.m, "action", ReceiveHooks{})
+			_, handled, err := Receive(t.Context(), tc.book, nil, NewBinding("c", "", 0, 0, 0), tc.m, "action", ReceiveHooks{})
 			var retry *Retry
 			if err == nil || handled || errors.As(err, &retry) != tc.retry {
 				t.Errorf("%s, %q: handled=%v err=%v, want retry=%v", name, text, handled, err, tc.retry)
@@ -79,6 +79,25 @@ func TestReceiveMessageValidatesPurposeAndTargetOverride(t *testing.T) {
 	} {
 		if _, err := ReceiveMessage(json.RawMessage(raw)); err == nil {
 			t.Errorf("expected error for %s", raw)
+		}
+	}
+}
+
+func TestUnverifiedIMCannotIssueCommandsOrAnswerCards(t *testing.T) {
+	book := gateBook{view: channel.View{ID: "c", Kind: channel.KindIM}}
+	for _, text := range []string{" /stop", "approve"} {
+		forwarded := false
+		hooks := ReceiveHooks{forward: func(m channel.Message, _ channel.View) (*channel.Run, error) {
+			forwarded = true
+			if m.VerifiedOwner() {
+				t.Fatal("missing attestation acquired owner authority")
+			}
+			return nil, nil
+		}}
+		m := channel.Message{ID: "m1", Text: text}
+		_, handled, err := Receive(t.Context(), book, nil, NewBinding("c", "", 0, 0, 0), m, "action", hooks)
+		if handled || forwarded != (text == "approve") || (err != nil) != (text == " /stop") {
+			t.Errorf("%q: handled=%v forwarded=%v err=%v", text, handled, forwarded, err)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -122,7 +123,7 @@ func MissingVisitorCapability(info NodeInfo, params any) string {
 		return info.Protocol > 0 && slices.Contains(info.Capabilities, capability)
 	}
 	isolation, binding, given := has(nodeproto.VisitorIsolation), has(nodeproto.VisitorBinding), has(nodeproto.VisitorGivenID)
-	if isolation && binding && given {
+	if isolation && binding && given && has(nodeproto.VisitorOpencode) {
 		return ""
 	}
 	visitor, start, runtime := visitorParams(params)
@@ -132,8 +133,8 @@ func MissingVisitorCapability(info NodeInfo, params any) string {
 	if !binding && start != "" {
 		return nodeproto.VisitorBinding
 	}
-	if !given && runtime != "" {
-		return nodeproto.VisitorGivenID
+	if needs := cmp.Or(VisitorRuntimeCapability(runtime), nodeproto.VisitorGivenID); runtime != "" && !has(needs) {
+		return needs
 	}
 	return ""
 }

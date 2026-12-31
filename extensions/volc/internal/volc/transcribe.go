@@ -88,15 +88,17 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
+	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	info := wire.TranscriptionInfo{Protocol: wire.TranscriptionProtocol,
 		Features: []string{wire.TranscriptionLive, wire.TranscriptionReplay, wire.TranscriptionInterim, wire.TranscriptionExactTimes}}
-	if speakerModel(pl.form.asrModel()) {
+	if speakerModel(cfg.form.asrModel()) {
 		info.Features = append(info.Features, wire.TranscriptionSpeakers)
 	}
 	switch {
-	case !pl.cred.set():
+	case !cfg.cred.set():
 		info.Setup = setupKey
-	case pl.keyRejected(serviceASR):
+	case pl.keyRejected(print, serviceASR):
 		info.Setup = setupKeyRejected
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -107,12 +109,15 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // the extension's own socket
+	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	c.SetReadLimit(1 << 20)
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	// A job outlives the HTTP request (the socket is hijacked), but not the
+	// program: when the hub stops the extension, the job closes its upstream
+	// sessions and the manager's socket instead of leaking them.
+	ctx, cancel := context.WithCancel(pl.lifeCtx())
 	j := &job{pl: pl, id: pl.jobs.Add(1), c: c, ctx: ctx, cancel: cancel, began: time.Now(),
 		in: make(chan inMsg, 64), evs: make(chan sessEv, 64), ups: make(chan dialed)}
 	j.run()
@@ -233,6 +238,11 @@ type job struct {
 	c      *websocket.Conn
 	ctx    context.Context
 	cancel context.CancelFunc
+	// generation captured at start: one job uses the settings/key it began with
+	form   Form
+	cred   credentials
+	key    string
+	print  string
 	began  time.Time
 	in     chan inMsg
 	evs    chan sessEv
@@ -289,6 +299,15 @@ func (j *job) run() {
 	defer j.dialWG.Wait()
 	defer j.closeAll()
 	defer j.cancel()
+	defer func() {
+		if r := recover(); r != nil {
+			j.logf("job panic: %s", limitRunes(redactSecrets(fmt.Sprint(r), j.key), 200))
+			j.fail(wire.TEUpstreamFailed, "transcription stopped")
+			if j.fatal != nil {
+				_ = j.send(*j.fatal)
+			}
+		}
+	}()
 	go j.read()
 	tick := time.NewTicker(jobTick)
 	defer tick.Stop()
@@ -386,22 +405,45 @@ func (j *job) send(f wire.TranscriptionFrame) error {
 	return j.c.Write(ctx, websocket.MessageText, b)
 }
 
+// safe scrubs credentials and caps the message before it leaves the job.
+func (j *job) safe(msg string) string {
+	return limitRunes(redactSecrets(msg, j.key), 200)
+}
+
 func (j *job) fail(code, msg string) {
 	if j.fatal == nil {
-		j.fatal = &wire.TranscriptionFrame{Type: wire.TFError, Code: code, Message: msg, Fatal: true}
+		j.fatal = &wire.TranscriptionFrame{Type: wire.TFError, Code: code, Message: j.safe(msg), Fatal: true}
 	}
 }
 
 func (j *job) warn(code, msg string) {
 	j.warnings++
+	msg = j.safe(msg)
 	j.logf("warning %s: %s", code, msg)
 	_ = j.send(wire.TranscriptionFrame{Type: wire.TFWarning, Code: code, Message: msg})
 }
 
 func (j *job) live() bool { return j.mode == wire.TranscriptionLive }
 
+// frameKnownKeys are the exact spellings of the manager frame's fields. An
+// additive unknown key is tolerated; a case/fold variant of a known one is
+// rejected so it cannot silently bind.
+var frameKnownKeys = []string{
+	"type", "mode", "speed", "language", "glossary", "speakers", "at", "from", "to",
+	"start", "end", "text", "speaker", "features", "kept", "seconds", "sessions",
+	"code", "message", "fatal",
+}
+
 // onFrame handles one text frame of the manager's.
 func (j *job) onFrame(raw []byte) {
+	if err := checkStrictJSONObject(raw, maxFrameBytes); err != nil {
+		j.fail(wire.TEBadFrame, "a text frame that is not a single bounded JSON object")
+		return
+	}
+	if err := validateExactKeys(raw, frameKnownKeys); err != nil {
+		j.fail(wire.TEBadFrame, "a text frame with an unknown spelling of a known field")
+		return
+	}
 	var f wire.TranscriptionFrame
 	if err := json.Unmarshal(raw, &f); err != nil {
 		j.fail(wire.TEBadFrame, "a text frame that is not JSON")
@@ -438,6 +480,13 @@ func (j *job) onFrame(raw []byte) {
 }
 
 func (j *job) onStart(f wire.TranscriptionFrame) {
+	cfg := j.pl.snapshot()
+	j.form, j.cred, j.key = cfg.form, cfg.cred, cfg.cred.key
+	j.print = fingerprint(cfg.cred, cfg.form)
+	// The job's clock starts with the manager's start frame: the ready
+	// deadline ("within 30 seconds of start") and the done log count from it,
+	// not from when the socket happened to be opened.
+	j.began = time.Now()
 	j.started = true
 	j.mode = wire.TranscriptionLive
 	if f.Mode == wire.TranscriptionReplay {
@@ -459,7 +508,7 @@ func (j *job) onStart(f wire.TranscriptionFrame) {
 	j.ring = ring{at: at, most: most}
 	j.hot = hotwords(f.Glossary, j.live())
 	j.usageAt = time.Now()
-	j.model = j.pl.form.asrModel()
+	j.model = j.form.asrModel()
 	switch {
 	case !f.Speakers || j.live():
 	case !speakerModel(j.model):
@@ -471,7 +520,7 @@ func (j *job) onStart(f wire.TranscriptionFrame) {
 	}
 	j.logf("%s at %.1f, language %s, %d glossary terms (%d as hotwords), model %s%s", j.mode, at, firstNonEmpty(f.Language, "-"),
 		len(f.Glossary), len(j.hot), j.model, map[bool]string{true: ", speakers", false: ""}[j.speakers])
-	if !j.pl.cred.set() {
+	if !j.cred.set() {
 		j.fail(wire.TENoUpstream, "no Volcengine key is saved")
 		return
 	}
@@ -589,7 +638,7 @@ func (j *job) open(ss *sess, first bool) {
 	}
 	ss.ask = asrAsk{speakers: j.speakers, ssd: j.ssd}
 	base := asrBase
-	cred, model, hot, ask := j.pl.cred, j.model, j.hot, ss.ask
+	cred, model, hot, ask := j.cred, j.model, j.hot, ss.ask
 	j.dialWG.Add(1)
 	go func() {
 		defer j.dialWG.Done()
@@ -631,7 +680,7 @@ func (j *job) onDialed(d dialed) {
 		}
 		switch kindOf(d.err) {
 		case failForbidden, failNotEnabled, failVoice:
-			j.pl.board.set(serviceASR, d.err, 0, sourceUse)
+			j.pl.board.recordIfCurrent(j.print, serviceASR, d.err, 0, sourceUse)
 			j.fail(wire.TEUpstreamForbidden, d.err.Error())
 			return
 		}
@@ -641,7 +690,7 @@ func (j *job) onDialed(d dialed) {
 	ss.s = d.s
 	ss.paceSvc, ss.paceT = ss.svc, time.Now()
 	if ss.n == 1 { // the page's word on recognition: it works (once a job: not on every session)
-		j.pl.board.set(serviceASR, nil, 0, sourceUse)
+		j.pl.board.recordIfCurrent(j.print, serviceASR, nil, 0, sourceUse)
 	}
 	j.logf("session %d (%s) at %.1f%s", ss.n, ss.why, ss.at, logidNote(d.s.logid))
 	if ss.until < 0 {

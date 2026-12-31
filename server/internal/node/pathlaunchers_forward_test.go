@@ -1,11 +1,12 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -98,13 +99,12 @@ export ANTHROPIC_BASE_URL=https://gateway.example.com
 func TestInferLauncherRejectsSharedDefaultConfigDir(t *testing.T) {
 	const id = "example-session"
 	dir := t.TempDir()
-	n := &Node{cdirs: &claudeDirs{
-		bySession: map[string]procEnv{id: {ConfigDir: dir}},
-		scanned:   time.Now(),
-	}}
-	n.managed.byID = map[string]proto.ManagedLauncher{
+	n := &Node{}
+	testSeedBySession(n, map[string]claude.ProcEnv{id: {ConfigDir: dir}})
+
+	setManagedEntries(n, map[string]proto.ManagedLauncher{
 		"managed": {Name: "managed", Env: "CLAUDE_CONFIG_DIR=" + dir},
-	}
+	})
 	shellLaunchersOf(t, proto.Launcher{Name: "claude-work", ConfigDir: dir})
 	if got := n.inferLauncher(id); got != "" {
 		t.Errorf("matched %q despite two launchers sharing the directory", got)

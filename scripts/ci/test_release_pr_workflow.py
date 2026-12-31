@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PR = ROOT / ".github/workflows/release-pr.yml"
+ANDROID_RELEASE = ROOT / ".github/workflows/android-release.yml"
 IOS_RELEASE = ROOT / ".github/workflows/ios-release.yml"
 PUBLISH = ROOT / ".github/workflows/release-publish.yml"
 SCHEDULE = ROOT / ".github/workflows/release-schedule.yml"
@@ -26,6 +28,7 @@ CLI_WEB_RELEASE = ROOT / ".github/workflows/cli-web-release.yml"
 class ReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.pr = yaml.load(PR.read_text(), Loader=yaml.BaseLoader)
+        self.android_release = yaml.load(ANDROID_RELEASE.read_text(), Loader=yaml.BaseLoader)
         self.ios_release = yaml.load(IOS_RELEASE.read_text(), Loader=yaml.BaseLoader)
         self.publish = yaml.load(PUBLISH.read_text(), Loader=yaml.BaseLoader)
 
@@ -148,7 +151,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("required: true", workflow)
         self.assertEqual(yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]["android"]["with"]["commit"], "${{ github.sha }}")
         self.assertIn("ref: ${{ inputs.commit || github.sha }}", workflow)
-        self.assertIn("lane: [lint-build-test-0, test-1]", workflow)
+        self.assertIn("lane: [lint-core-module, lint-feature-heavy, lint-feature-other, lint-app, lint-platform-spacepro, build-apk, build-guards, test-feature-chat, test-feature-settings, test-feature-assistant-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug, test-app-release, test-platform-spacepro, core-alone-test, core-alone-lint, hub-edition-core-only, hub-edition-full]", workflow)
         self.assertIn("android-source-receipt-${{ inputs.commit || github.sha }}-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
         self.assertIn("JOB_STATUS: ${{ job.status }}", workflow)
         self.assertIn("scripts/ci/android_result.py bind", workflow)
@@ -532,7 +535,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         gate_job = self.publish["jobs"]["darwin-sign-gate"]
         self.assertEqual(gate_job["needs"], ["source", "authorize"])
-        self.assertEqual(gate_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate_job["runs-on"], "persona-linux-fast")
         self.assertEqual(gate_job["timeout-minutes"], "5")
         self.assertEqual(gate_job["environment"], "persona-desktop-release")
         self.assertEqual(gate_job["outputs"], {"enabled": "${{ steps.gate.outputs.enabled }}"})
@@ -676,6 +679,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(stable['if'], "needs.authorize.outputs.channel == 'release'")
         self.assertIn('--manifest release/downloads/latest.json', stable['run'])
 
+    def test_beta_pointer_publication_keeps_ancestry_history_and_origin_main(self):
+        steps = self.publish["jobs"]["cli-web"]["steps"]
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+        self.assertEqual(checkout["with"].get("fetch-depth"), "0")
+        self.assertEqual(checkout["with"].get("filter"), "blob:none")
+        beta = next(step for step in steps
+                    if step.get("name") == "Advance only the authenticated beta pointer")
+        self.assertEqual(beta["if"], "needs.authorize.outputs.channel == 'beta'")
+        self.assertIn("git fetch --no-tags origin main", beta["run"])
+        self.assertLess(beta["run"].index("git fetch --no-tags origin main"),
+                        beta["run"].index("beta_channel_release.py"))
+
     def test_schedule_pins_newest_full_green_ci_commit_and_keeps_merge_vs_target_distinct(self):
         schedule_text = SCHEDULE.read_text()
         schedule = yaml.load(schedule_text, Loader=yaml.BaseLoader)
@@ -711,14 +726,22 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_ios_testflight_release_workflows_use_xcode_27_for_duo_sdk(self):
         self.assertEqual(self.pr["jobs"]["cli-web"]["runs-on"], "macos-latest")
         cases = (
-            ("release-pr.yml", self.pr["jobs"]["apple"], "Archive, export and upload the formal iPhone/Watch build"),
+            (
+                "release-pr.yml",
+                self.pr["jobs"]["apple"],
+                "Archive and export the formal iPhone/Watch IPA",
+                "Persist the exported signed IPA before ASC upload",
+                "Upload the formal iPhone/Watch IPA to TestFlight",
+            ),
             (
                 "ios-release.yml",
                 self.ios_release["jobs"]["ios-testflight-release"],
-                "Archive, export and upload the formal iPhone/Watch build to TestFlight",
+                "Archive and export the formal iPhone/Watch IPA",
+                "Persist the exported signed IPA before ASC upload",
+                "Upload the signed iPhone/Watch IPA to TestFlight",
             ),
         )
-        for workflow_name, job, archive_step_name in cases:
+        for workflow_name, job, archive_step_name, persist_step_name, upload_step_name in cases:
             with self.subTest(workflow=workflow_name):
                 self.assertEqual(job["runs-on"], "xcode-27")
                 steps = job["steps"]
@@ -726,7 +749,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     step for step in steps if step.get("name") == "Select and verify Xcode 27 for native iPhone Duo SDK"
                 )
                 archive_step = next(step for step in steps if step.get("name") == archive_step_name)
+                persist_step = next(step for step in steps if step.get("name") == persist_step_name)
+                upload_step = next(step for step in steps if step.get("name") == upload_step_name)
                 self.assertLess(steps.index(select_step), steps.index(archive_step))
+                self.assertLess(steps.index(archive_step), steps.index(persist_step))
+                self.assertLess(steps.index(persist_step), steps.index(upload_step))
                 script = select_step["run"]
                 self.assertIn("/Applications/Xcode_27.2.app/Contents/Developer", script)
                 self.assertIn("/Applications/Xcode.app/Contents/Developer", script)
@@ -1023,7 +1050,7 @@ else:
         # the run: the upload output is teed into the evidence artifact and
         # merged into ios-testflight.json (#34601).
         steps = self.ios_release["jobs"]["ios-testflight-release"]["steps"]
-        upload = next(s for s in steps if s.get("name") == "Archive, export and upload the formal iPhone/Watch build to TestFlight")
+        upload = next(s for s in steps if s.get("name") == "Upload the signed iPhone/Watch IPA to TestFlight")
         self.assertIn("tee release-evidence/asc-upload.log", upload["run"])
         self.assertIn("pipefail", upload["run"])
         record = next(s for s in steps if s.get("name") == "Record the store verification evidence")
@@ -1044,9 +1071,129 @@ else:
         paths = artifact["with"]["path"]
         self.assertIn("release-evidence/asc-upload.log", paths)
 
+    def test_android_release_workflows_resolve_rustup_from_cargo_home_and_path(self):
+        targets = (
+            ("android-release.yml", self.android_release["jobs"]["android-signed-release"]),
+            ("release-pr.yml", self.pr["jobs"]["android"]),
+        )
+        bash_exe = shutil.which(host_bash.bash()) or host_bash.bash()
+        rustup_stub = (
+            f"#!{bash_exe}\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$*\" >> \"$MOCK_RUSTUP_LOG\"\n"
+            "if [[ \"${1:-}\" == 'toolchain' && \"${2:-}\" == 'list' ]]; then\n"
+            "  printf '%s' \"${MOCK_TOOLCHAINS:-}\"\n"
+            "fi\n"
+        )
+        scenarios = (
+            ("custom_cargo_home_preinstalled", True, False, "1.98.0-x86_64-unknown-linux-gnu (default)\n", False, False),
+            ("custom_cargo_home_missing_toolchain", True, False, "stable-x86_64-unknown-linux-gnu (default)\n", False, True),
+            ("default_home_on_path", False, True, "1.98.0-x86_64-unknown-linux-gnu (default)\n", False, False),
+            ("default_home_fresh_install", False, False, "1.98.0-x86_64-unknown-linux-gnu (default)\n", True, False),
+        )
+        for workflow_name, job in targets:
+            step = next(s for s in job["steps"]
+                        if s.get("name") == "Install the reviewed Android SDK, NDK and Rust targets")
+            script = step["run"]
+            self.assertNotIn('"$HOME/.cargo/bin/rustup"', script, workflow_name)
+            self.assertNotIn('printf \'%s\\n\' "$HOME/.cargo/bin"', script, workflow_name)
+            self.assertIn('CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"', script, workflow_name)
+
+            for name, use_custom_cargo, on_path, toolchains, expect_curl, expect_install in scenarios:
+                with self.subTest(workflow=workflow_name, scenario=name), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    fake_home = root / "home"
+                    fake_home.mkdir()
+                    android_home = root / "android-sdk"
+                    ndk_dir = android_home / "ndk/29.0.14206865"
+                    ndk_dir.mkdir(parents=True)
+                    (ndk_dir / "source.properties").write_text("Pkg.Revision = 29.0.14206865\n")
+
+                    stub_bin = root / "stub-bin"
+                    stub_bin.mkdir()
+                    for cmd in ("bash", "cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh"):
+                        found = shutil.which(cmd)
+                        self.assertIsNotNone(found, f"missing host command {cmd}")
+                        (stub_bin / cmd).symlink_to(found)
+                    sdkmanager = stub_bin / "sdkmanager"
+                    sdkmanager.write_text(f"#!{bash_exe}\nexit 0\n")
+                    sdkmanager.chmod(0o755)
+
+                    cargo_home = (root / "opt-cargo") if use_custom_cargo else (fake_home / ".cargo")
+                    expected_bin = cargo_home / "bin"
+                    curl_log = root / "curl.log"
+                    rustup_log = root / "rustup.log"
+                    github_env = root / "github.env"
+                    github_path = root / "github.path"
+                    github_env.write_text("")
+                    github_path.write_text("")
+
+                    curl_stub = stub_bin / "curl"
+                    curl_stub.write_text(
+                        f"#!{bash_exe}\n"
+                        "set -euo pipefail\n"
+                        "printf '%s\\n' \"$*\" >> \"$MOCK_CURL_LOG\"\n"
+                        "cat <<'INSTALLER'\n"
+                        "set -eu\n"
+                        "mkdir -p \"${CARGO_HOME:-$HOME/.cargo}/bin\"\n"
+                        "cp \"$MOCK_RUSTUP_TEMPLATE\" \"${CARGO_HOME:-$HOME/.cargo}/bin/rustup\"\n"
+                        "chmod +x \"${CARGO_HOME:-$HOME/.cargo}/bin/rustup\"\n"
+                        "INSTALLER\n"
+                    )
+                    curl_stub.chmod(0o755)
+
+                    rustup_template = root / "rustup-template"
+                    rustup_template.write_text(rustup_stub)
+                    rustup_template.chmod(0o755)
+
+                    if not expect_curl:
+                        expected_bin.mkdir(parents=True)
+                        rustup_path = expected_bin / "rustup"
+                        rustup_path.write_text(rustup_stub)
+                        rustup_path.chmod(0o755)
+
+                    path_entries = [str(stub_bin)]
+                    if on_path:
+                        path_entries.insert(0, str(expected_bin))
+
+                    env = {
+                        "HOME": str(fake_home),
+                        "PATH": ":".join(path_entries),
+                        "ANDROID_HOME": str(android_home),
+                        "GITHUB_ENV": str(github_env),
+                        "GITHUB_PATH": str(github_path),
+                        "MOCK_CURL_LOG": str(curl_log),
+                        "MOCK_RUSTUP_LOG": str(rustup_log),
+                        "MOCK_RUSTUP_TEMPLATE": str(rustup_template),
+                        "MOCK_TOOLCHAINS": toolchains,
+                    }
+                    if use_custom_cargo:
+                        env["CARGO_HOME"] = str(cargo_home)
+
+                    result = subprocess.run(
+                        [bash_exe, "-e", "-c", script],
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(curl_log.exists(), expect_curl)
+                    rustup_calls = rustup_log.read_text().splitlines()
+                    if expect_install:
+                        self.assertIn("toolchain install 1.98.0 --profile minimal", rustup_calls)
+                    else:
+                        self.assertNotIn("toolchain install 1.98.0 --profile minimal", rustup_calls)
+                    self.assertIn(
+                        "target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android",
+                        rustup_calls,
+                    )
+                    self.assertIn(str(expected_bin), github_path.read_text().splitlines())
+
     def test_workflows_lint(self):
-        result = subprocess.run(["actionlint", str(PR), str(IOS_RELEASE), str(PUBLISH), str(SCHEDULE),
-                                 str(CLI_WEB_RELEASE)], capture_output=True, text=True)
+        result = subprocess.run(["actionlint", str(PR), str(ANDROID_RELEASE), str(IOS_RELEASE), str(PUBLISH),
+                                 str(SCHEDULE), str(CLI_WEB_RELEASE)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

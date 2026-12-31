@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -141,7 +142,8 @@ func TestAgentStartIsATaskFromAnyConversation(t *testing.T) {
 	}{{"conv2", startToldMain, "conv1"}, {"lead1", startToldHere, "lead1"}, {"conv1", startToldHere, "conv1"}} {
 		s, _ := newQuietService(t)
 		setSettings(t, s, func(v *Settings) {
-			v.AgentTasks, v.MainTasksQuiet, v.Leaders = new(true), new(false), []string{"lead1"}
+			v.AgentTasks, v.Leaders = new(true), []string{"lead1"}
+			v.TaskQuiet.Turn(false)
 		})
 		res, err := s.runTool(ctx, "server", c.conv, "agent_start", args)
 		if err != nil {
@@ -198,7 +200,7 @@ func TestAsideDispatchBelongsToSource(t *testing.T) {
 			f.mu.Lock()
 			f.sessions["server"] = append(f.sessions["server"], proto.Session{SessionID: "aside-test", Assistant: true, Status: proto.StatusIdle})
 			f.mu.Unlock()
-			s.originSet(t.Context(), "server", "aside-test", OriginAside, "conv1", "")
+			s.originSet(t.Context(), "server", "aside-test", conversationhistory.OriginAside, "conv1", "")
 			f.answerNode(DeviceSessionItems, func(_ string, raw json.RawMessage) (any, error) {
 				var p struct {
 					Session string `json:"session_id"`
@@ -215,7 +217,7 @@ func TestAsideDispatchBelongsToSource(t *testing.T) {
 			if entry == "Tool" {
 				res = s.Tool(t.Context(), ToolCall{MachineID: "server", SessionID: "aside-test", Name: "agent_start", Arguments: args})
 			} else {
-				res = s.mcpCallWithOrigin(t.Context(), "server", "aside-test", "agent_start", args, true, OriginAside)
+				res = s.mcpCallWithOrigin(t.Context(), "server", "aside-test", "agent_start", args, true, conversationhistory.OriginAside)
 			}
 			if res.IsError {
 				t.Fatalf("side dispatch: %+v", res)
@@ -227,7 +229,7 @@ func TestAsideDispatchBelongsToSource(t *testing.T) {
 			if feedKinds(s, "aside-test") != "" || feedKinds(s, "conv1") != "task" {
 				t.Fatalf("task feed: side=%q source=%q", feedKinds(s, "aside-test"), feedKinds(s, "conv1"))
 			}
-			brief, ok := s.briefOfTodo(todo.ID)
+			brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 			if !ok || brief.Conversation != "conv1" || brief.Request == nil || brief.Request.Conversation != "aside-test" || brief.Request.MessageID != "side-request" || brief.Request.Text != "Please run the check requested in the side" {
 				t.Fatalf("side dispatch lost its actual owner request: %+v", brief)
 			}

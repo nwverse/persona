@@ -77,7 +77,7 @@ object SpatialHubManagersPolicy {
 
     private val CONTROL_CHARS_REGEX = Regex("[\\u0000-\\u001F\\u007F-\\u009F]")
     private val BEARER_OR_TOKEN_REGEX = Regex(
-        "(?i)(bearer\\s+\\S+|(?:token|code|secret|password)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;]+|(?:token|code|secret|password)\\s+[A-Za-z0-9._~+/=-]{4,})",
+        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:authorization|cookie|set-cookie)[\"']?\\s*[:=]\\s*[^\\r\\n]+|(?:token|code|secret|password|api[_-]?key|apikey)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+|(?:token|code|secret|password)\\s+[A-Za-z0-9._~+/=-]{4,})",
     )
 
     /** Strips control characters and unpaired UTF-16 surrogates, then trims surrounding whitespace. */

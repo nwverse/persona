@@ -16,6 +16,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,7 +35,7 @@ func TestReviewCardlessWaitGoesBackOnce(t *testing.T) {
 	holdDigest(s)
 	ctx := context.Background()
 	waitsForReview(t, s, f, todo.ID, "做完了，你看下要不要这样发布。")
-	if got := todoNow(s, todo.ID).Supervision.State; got != reviewPending {
+	if got := todoNow(s, todo.ID).Supervision.State; got != todobook.ReviewPending {
 		t.Fatalf("state = %q, want pending_review", got)
 	}
 	// Inside the settle window: nothing yet.
@@ -83,7 +88,7 @@ func TestReviewCardlessWaitSkipsOpenAsk(t *testing.T) {
 	waitsForReview(t, s, f, todo.ID, "做完了。")
 	// In the fake hub the bot card send fails, but the ask is still kept in the acceptance book (as the undecidable
 	// tests rely on): the book is what the backstop reads.
-	s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Reason: "要不要发布", Recommend: "发布"})
+	s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 	if a := askOf(s, todo.ID); a == nil {
 		t.Fatal("the conclusion ask was not kept")
 	}
@@ -105,17 +110,17 @@ func TestReviewCardlessWaitRearmsOnNewRound(t *testing.T) {
 		t.Fatalf("first round not handed back: %v", pendingKinds(s, todo.ID))
 	}
 	// A rework leaves pending_review; the next done judgment starts a fresh review round.
-	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewRework, "note": "补上错误处理"}); err != nil {
+	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": todobook.ReviewRework, "note": "补上错误处理"}); err != nil {
 		t.Fatal(err)
 	}
-	if cur := todoNow(s, todo.ID); cur.Supervision.CardlessToldAt != nil || cur.Supervision.State != reviewRework {
+	if cur := todoNow(s, todo.ID); cur.Supervision.CardlessToldAt != nil || cur.Supervision.State != todobook.ReviewRework {
 		t.Fatalf("the marker was not cleared when the round ended: %+v", cur.Supervision)
 	}
 	forgetSignals(t, s)
 	holdDigest(s)
 	waitsForReview(t, s, f, todo.ID, "补上了，再看。")
 	cur := todoNow(s, todo.ID)
-	if cur.Supervision.State != reviewPending || cur.Supervision.CardlessToldAt != nil {
+	if cur.Supervision.State != todobook.ReviewPending || cur.Supervision.CardlessToldAt != nil {
 		t.Fatalf("the new round did not start clean: %+v", cur.Supervision)
 	}
 	s.superviseWatch(ctx, time.Now().Add(cardlessSettle+time.Minute))
@@ -154,7 +159,7 @@ func TestReviewCardlessWaitSurvivesRestart(t *testing.T) {
 	holdDigest(again)
 	requireSupervisionOK(t, again.ensureTodosLoaded(ctx))
 	cur := todoNow(again, todo.ID)
-	if cur.Supervision.CardlessToldAt == nil || cur.Supervision.State != reviewPending {
+	if cur.Supervision.CardlessToldAt == nil || cur.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("the marker did not survive the restart: %+v", cur.Supervision)
 	}
 	again.superviseWatch(ctx, time.Now().Add(2*time.Hour))
@@ -187,7 +192,7 @@ func TestCardlessWorkersStopped(t *testing.T) {
 }
 
 func TestOwnerWaitCardlessSupervisionGoesBackOnce(t *testing.T) {
-	for _, state := range []string{"", reviewRework} {
+	for _, state := range []string{"", todobook.ReviewRework} {
 		t.Run(cmp.Or(state, "going_on"), func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			quietDigest(s)
@@ -233,18 +238,6 @@ func TestOwnerWaitCardlessSupervisionGoesBackOnce(t *testing.T) {
 	}
 }
 
-func TestOwnerWaitCloneCopiesCardlessStampAndNotifiedAt(t *testing.T) {
-	notified, told := time.Now().UTC(), time.Now().Add(time.Minute).UTC()
-	wantNotified, wantTold := notified, told
-	origNotified, origTold := notified, told
-	v := &Supervision{Waits: &OwnerWait{NotifiedAt: &origNotified, CardlessToldAt: &origTold}}
-	clone := v.clone()
-	failSupervisionIf(t, clone.Waits.NotifiedAt == v.Waits.NotifiedAt || clone.Waits.CardlessToldAt == v.Waits.CardlessToldAt, "cloning an owner wait aliased one of its timestamp pointers")
-	*clone.Waits.NotifiedAt = clone.Waits.NotifiedAt.Add(time.Hour)
-	*clone.Waits.CardlessToldAt = clone.Waits.CardlessToldAt.Add(time.Hour)
-	failSupervisionIf(t, !v.Waits.NotifiedAt.Equal(wantNotified) || !v.Waits.CardlessToldAt.Equal(wantTold), "cloning an owner wait shared one of its timestamps")
-}
-
 func TestOwnerWaitCardlessSupervisionGuards(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -253,21 +246,21 @@ func TestOwnerWaitCardlessSupervisionGuards(t *testing.T) {
 	}{
 		{name: "inside_settle", at: func(t Todo) time.Time { return t.Supervision.Waits.At.Add(cardlessSettle - time.Minute) }},
 		{name: "needs_user", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true }); err != nil {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 				t.Error(err)
 			}
 		}},
 		{name: "parked", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				v.State = reviewParked
-				v.Reviews = append(v.Reviews, TaskReview{Verdict: reviewParked, At: time.Now().UTC(), Until: time.Now().Add(time.Hour).UTC()})
+				v.State = todobook.ReviewParked
+				v.Reviews = append(v.Reviews, TaskReview{Verdict: todobook.ReviewParked, At: time.Now().UTC(), Until: time.Now().Add(time.Hour).UTC()})
 				return true
 			}); err != nil {
 				t.Error(err)
 			}
 		}},
 		{name: "open_ask", at: pastOwnerWait, edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Reason: "要不要发布", Recommend: "发布"})
+			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 		}},
 		{name: "worker_working", at: pastOwnerWait, edit: func(_ context.Context, _ *Service, f *fakeHub, _ Todo) {
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
@@ -332,7 +325,7 @@ func TestOwnerWaitCardlessDigestDropsStaleClaim(t *testing.T) {
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking})
 		}},
 		{name: "open_ask", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Reason: "要不要发布", Recommend: "发布"})
+			s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 		}},
 		{name: "wait_cleared", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Waits = nil; return true }); err != nil {
@@ -340,7 +333,7 @@ func TestOwnerWaitCardlessDigestDropsStaleClaim(t *testing.T) {
 			}
 		}},
 		{name: "reviewed", edit: func(ctx context.Context, s *Service, _ *fakeHub, todo Todo) {
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true }); err != nil {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 				t.Error(err)
 			}
 		}},
@@ -438,7 +431,7 @@ func TestCardlessDigestDropsWhenACardAppears(t *testing.T) {
 		t.Fatal("the card-less entry did not render while still card-less")
 	}
 	// An owner-answerable ask now stands; the same queued entry must be suppressed on the next render.
-	s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Reason: "要不要发布", Recommend: "发布"})
+	s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Reason: "要不要发布", Recommend: "发布"})
 	failSupervisionIf(t, askOf(s, todo.ID) == nil, "the conclusion ask was not kept")
 	if _, ok := s.digestEntry(ctx, g, ""); ok {
 		t.Fatal("the stale card-less entry rendered after an owner card appeared")
@@ -458,7 +451,7 @@ func TestCardlessDigestDropsWhenAWorkerResumes(t *testing.T) {
 	g := pendingCardlessSignal(t, s, todo.ID)
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	if cur := todoNow(s, todo.ID).Supervision; cur.state(todoNow(s, todo.ID)) != reviewPending {
+	if cur := todoNow(s, todo.ID).Supervision; cur.StateOf(todoNow(s, todo.ID)) != todobook.ReviewPending {
 		t.Fatalf("the direct session edit must leave the ledger in pending_review: %+v", cur)
 	}
 	if _, ok := s.digestEntry(ctx, g, ""); ok {
@@ -495,16 +488,14 @@ func TestReviewCardlessWaitHoldsWhenAcceptBookUnreadable(t *testing.T) {
 	ctx := context.Background()
 	waitsForReview(t, s, f, todo.ID, "做完了。")
 	s.stopSuperviseTimers()
-	// Force the next acceptance-book read to fail rather than report an empty map.
+	// Drop the copy the first snapshot cached, so the next acceptance-book read fails rather than report an empty map.
 	st.fail.Store(true)
+	rereadAsks(s)
 	s.superviseWatch(ctx, time.Now().Add(cardlessSettle+time.Hour))
 	failSupervisionIf(t, slices.Contains(pendingKinds(s, todo.ID), sigCardlessWait), "the hand-back fired while the acceptance book was unreadable")
 	failSupervisionIf(t, todoNow(s, todo.ID).Supervision.CardlessToldAt != nil, "the round marker was stamped while the acceptance book was unreadable")
 	// Once the book reads again, the same review round is handed back normally.
 	st.fail.Store(false)
-	s.accept.mu.Lock()
-	s.accept.loaded = false
-	s.accept.mu.Unlock()
 	s.superviseWatch(ctx, time.Now().Add(cardlessSettle+2*time.Hour))
 	if !slices.Contains(pendingKinds(s, todo.ID), sigCardlessWait) {
 		t.Fatalf("the hand-back did not fire after the acceptance book recovered: %v", pendingKinds(s, todo.ID))
@@ -527,17 +518,13 @@ func TestCardlessDigestRetriesWhenAcceptBookUnreadable(t *testing.T) {
 		t.Fatal("the card-less entry did not render while the book was readable and card-less")
 	}
 	st.fail.Store(true)
-	s.accept.mu.Lock()
-	s.accept.loaded = false
-	s.accept.mu.Unlock()
+	rereadAsks(s)
 	failSupervisionIf(t, !s.cardlessDigestShouldRetry(g), "an unreadable acceptance book should mark the card-less entry for delivery retry")
 	if _, ok, deferRetry := s.digestEntryChecked(ctx, g, ""); ok || !deferRetry {
 		t.Fatalf("unreadable book: got ok=%v deferRetry=%v, want ok=false deferRetry=true", ok, deferRetry)
 	}
 	st.fail.Store(false)
-	s.accept.mu.Lock()
-	s.accept.loaded = false
-	s.accept.mu.Unlock()
+	rereadAsks(s)
 	failSupervisionIf(t, s.cardlessDigestShouldRetry(g), "a readable acceptance book must not mark the entry for retry")
 	if _, ok := s.digestEntry(ctx, g, ""); !ok {
 		t.Fatal("the card-less entry did not render after the acceptance book recovered")
@@ -552,7 +539,7 @@ type acceptReadFailStore struct {
 }
 
 func (s *acceptReadFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == acceptanceKey && s.fail.Load() {
+	if key == acceptancetest.Key && s.fail.Load() {
 		return false, errors.New("synthetic acceptance store outage")
 	}
 	return s.Store.Setting(ctx, key, out)
@@ -580,7 +567,7 @@ func TestReportedOwnerWaitWithoutJudgeGetsCardlessBackstop(t *testing.T) {
 				failSupervisionIf(t, got.Supervision.Waits != nil, "an answerable worker card was duplicated")
 				return
 			}
-			failSupervisionIf(t, got.Supervision.Waits == nil || !got.Supervision.Waits.Work.Equal(got.runtimeAt), "raw owner wait has no durable supervisor handoff")
+			failSupervisionIf(t, got.Supervision.Waits == nil || !got.Supervision.Waits.Work.Equal(got.RuntimeAt), "raw owner wait has no durable supervisor handoff")
 			s.signalCardlessWait(t.Context(), got, []proto.Session{c}, lists, got.Supervision.Waits.At.Add(cardlessSettle+time.Second))
 			failSupervisionIf(t, !slices.Contains(pendingKinds(s, task.ID), sigCardlessWait), "raw owner wait never reaches existing cardless backstop")
 		})
@@ -680,7 +667,7 @@ func restartCardlessClaim(t *testing.T, store Store) (*Service, *fakeHub) {
 func restartCardlessClaimWithManualDigest(t *testing.T, store *cardlessClaimStore) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub().withMachine()
-	f.settings = &Settings{Main: "conv1", Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Main: "conv1", Zone: timezone.Named("Asia/Shanghai")}
 	f.known["conv1"] = true
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusIdle, State: "idle"})
@@ -705,8 +692,8 @@ func drainMainRelays(t *testing.T, s *Service) {
 	waitFor(t, "the main conversation's relay queue to go out", func() bool {
 		b := &s.relays
 		b.mu.Lock()
-		queued := len(b.st.Queue["conv1"])
-		draining := b.draining["conv1"]
+		queued := len(queueIn(b.st.Queue, "conv1"))
+		draining := b.sending.Sending("conv1")
 		b.mu.Unlock()
 		if queued == 0 && !draining {
 			return true
@@ -763,7 +750,7 @@ func queueAndDeliverCardlessDigest(s *Service, g superviseSignal) bool {
 func legacyLedgerRow(v *Supervision, todoID string, stamp time.Time) db.TodoSupervisionRow {
 	stored := v.UpdatedAt
 	v.UpdatedAt = stamp
-	row := v.row(todoID)
+	row := v.Row(todoID)
 	row.StateGuard.PriorAt = &stored
 	return row
 }
@@ -854,7 +841,7 @@ func TestCardlessClaimRecoveredPendingDeliversOnce(t *testing.T) {
 				t.Fatalf("a delivered round was repeated after another restart: %d", got)
 			}
 			if mode == "marker_failure" {
-				if _, err := reviewErr(third, todo.ID, map[string]any{"verdict": reviewRework, "note": "Add the missing regression."}); err != nil {
+				if _, err := reviewErr(third, todo.ID, map[string]any{"verdict": todobook.ReviewRework, "note": "Add the missing regression."}); err != nil {
 					t.Fatal(err)
 				}
 				waitsForReview(t, third, thirdHub, todo.ID, "The regression is ready.")
@@ -893,7 +880,7 @@ func TestCardlessClaimRecoveryRechecksRoundUnderWriteLock(t *testing.T) {
 		done <- [2]bool{valid, retry}
 	}()
 	waitForSuperviseMutex(t, "completeCardlessClaim", &again.supervise.writeMu)
-	for _, state := range []string{reviewRework, reviewPending} {
+	for _, state := range []string{todobook.ReviewRework, todobook.ReviewPending} {
 		if _, _, err := again.updateSupervisionLockedAt(context.Background(), todo.ID, time.Now().Add(time.Minute), func(v *Supervision) bool {
 			v.State = state
 			return true
@@ -927,7 +914,7 @@ func TestCardlessClaimLegacyCompletedMarker(t *testing.T) {
 			turnsQuiet(t, s, todo.ID)
 			stopCardlessManager(s)
 			stamp := time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond)
-			v := todoNow(s, todo.ID).Supervision.clone()
+			v := todoNow(s, todo.ID).Supervision.Clone()
 			v.PendingSince, v.CardlessToldAt = nil, &stamp
 			requireSupervisionOK(t, store.DB.PutTodoSupervision(context.Background(), legacyLedgerRow(v, todo.ID, stamp)))
 			again, nextHub := restartCardlessClaimWithManualDigest(t, store)
@@ -1068,7 +1055,7 @@ func TestCardlessClaimRetrySurvivesDigestAcknowledgment(t *testing.T) {
 			g := pendingCardlessSignal(t, s, todo.ID)
 			list := []superviseSignal{g}
 			if mode != "all_retry" {
-				sibling := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "review-sibling", At: time.Now()}
+				sibling := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review-sibling", At: time.Now()}
 				if mode == "deduplicated_sibling" {
 					failSupervisionIf(t, !queueAndDeliverCardlessDigest(s, sibling), "the sibling's first real delivery failed")
 					rearmDigest(s) // the real timer races the delivery under test, as in the other modes

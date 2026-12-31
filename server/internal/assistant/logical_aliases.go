@@ -57,7 +57,7 @@ func (s *Service) logicalSessionRoot(ctx context.Context, session string) string
 
 func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {
 	var dirMachine string
-	if d := s.directionOf(sid); d != nil && d.Outside == nil {
+	if d := s.directions().Of(sid); d != nil && d.Outside == nil {
 		dirMachine = d.MachineID
 	}
 	return logicalrow.ExplicitOwner(sid, cfg.Main, cfg.mainRouteMachine(), cfg.BackgroundSupervisor, cfg.BackgroundSupervisorMachineID, cfg.MachineID, dirMachine)
@@ -67,12 +67,12 @@ func (s *Service) listsAssistantSession(machine, sid string) bool {
 	if machine == "" || sid == "" || s.devs == nil {
 		return false
 	}
-	m, ok := s.fleetMachine(machine)
+	m, ok := s.fleetMachineByID(machine, false)
 	if !ok {
 		return false
 	}
 	sess, listed := s.nodeSession(machine, sid)
-	return listed && (sess.Assistant || m.isAssistant(sess))
+	return listed && (sess.Assistant || fleetIsAssistant(m, sess))
 }
 
 func (s *Service) dedupeAssistantConversations(cfg Settings, rows []proto.Session) []proto.Session {
@@ -93,8 +93,8 @@ func (s *Service) shadowedAssistantKeys(cfg Settings, machine string, rows []pro
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if s.devs != nil {
 		if c, ok := s.logicalHistory().PhysicalDevices().Session(machine, sid); ok {
-			if m, exists := s.fleetMachine(machine); exists {
-				c.Assistant = m.isAssistant(c)
+			if m, exists := s.fleetMachineByID(machine, false); exists {
+				c.Assistant = fleetIsAssistant(m, c)
 			}
 			return c, true
 		}
@@ -120,8 +120,8 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 		return c.Assistant && c.PaneID == ""
 	}
 	if c, ok := s.durableHistory().Quiet(machine, sid); ok { // its machine lists it no more: judged as a listed one
-		m, known := s.fleetMachine(machine)
-		return c.PaneID == "" && (known && m.isAssistant(c) || !known && c.Assistant)
+		m, known := s.fleetMachineByID(machine, false)
+		return c.PaneID == "" && (known && fleetIsAssistant(m, c) || !known && c.Assistant)
 	}
 	return sid == cfg.Main && machine == cfg.mainRouteMachine()
 }

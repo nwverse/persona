@@ -578,38 +578,55 @@ internal fun WorkItem.Folded.stepCount(): Int = item.fold?.let { it.tools + it.t
  * what the header says, "Waiting for you", with no time: nothing is at work.
  */
 internal fun workSummary(res: Resources, line: ChatLine.Work, recordedDuration: Long?, now: Instant? = null,
-    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): String {
+    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): String =
+    workLineLabel(res, line, recordedDuration, now, waiting, names, awaitingSteps).text
+
+/** Keep a measured tail separate from command text, which can itself contain separators and times. */
+internal data class WorkLineLabel(val words: String, val end: String = "") {
+    val text: String get() = if (end.isEmpty()) words else "$words · $end"
+}
+
+internal fun workLineLabel(res: Resources, line: ChatLine.Work, recordedDuration: Long?, now: Instant? = null,
+    waiting: Boolean = false, names: ToolNames = ToolNames(), awaitingSteps: Set<String> = emptySet()): WorkLineLabel {
     val awaitingTools = if (awaitingSteps.isEmpty()) 0 else line.steps.count { it is WorkItem.Tool && it.call.id in awaitingSteps }
-    if (line.live && awaitingTools > 0) return res.getString(R.string.chat_approval_step_waiting)
-    if (line.live && waiting) return res.getString(R.string.chat_chrome_status_needs_you)
+    if (line.live && awaitingTools > 0) return WorkLineLabel(res.getString(R.string.chat_approval_step_waiting))
+    if (line.live && waiting) return WorkLineLabel(res.getString(R.string.chat_chrome_status_needs_you))
     // As iOS's work line (#4339 C5): while it runs, the step it is on ("Reading a.kt +2 - 39 s"), else "Working 39 s -
     // Tools 2 - Thinking 1"; done, "Tools 3 - Thinking 1 - 1m 20s".
-    val counts = workCounts(res, line.steps)
     if (line.live) {
-        val elapsed = now?.let { n -> line.start?.let { workDuration(res, java.time.Duration.between(it, n).seconds) } }
-        workNow(res, line.steps, names)?.let { (words, more) ->
-            val lead = if (more > 0) " +$more" else ""
-            return if (elapsed == null) words + lead else "$words$lead \u00b7 $elapsed"
-        }
-        return (listOf(elapsed?.let { res.getString(R.string.chat_work_working_for, it) } ?: res.getString(R.string.chat_work_working)) + counts)
-            .joinToString(" \u00b7 ")
+        return runningWorkLabel(res, line.steps, names).at(res, now?.let(line::elapsedSeconds))
     }
-    val parts = counts + listOfNotNull(recordedDuration?.takeIf { it >= 0 }?.let { workDuration(res, it) })
-    var summary = if (parts.isEmpty()) {
-        if (awaitingTools > 0) res.getString(R.string.chat_approval_step_waiting) else res.getString(R.string.chat_work_done)
-    } else parts.joinToString(" \u00b7 ")
+    val parts = workCounts(res, line.steps) + listOfNotNull(recordedDuration?.takeIf { it >= 0 }?.let { workDuration(res, it) })
+    var end = parts.lastOrNull() ?: res.getString(if (awaitingTools > 0) R.string.chat_approval_step_waiting else R.string.chat_work_done)
     val deniedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.isApprovalDenied() }
     val failedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.failed && !it.call.isApprovalDenied() }
     val unresolvedTools = line.steps.count { it is WorkItem.Tool && it.call.id !in awaitingSteps && it.call.running }
     if (awaitingTools > 0 && parts.isNotEmpty())
-        summary = res.getQuantityString(R.plurals.chat_approval_work_waiting, awaitingTools, summary, awaitingTools)
+        end = res.getQuantityString(R.plurals.chat_approval_work_waiting, awaitingTools, end, awaitingTools)
     if (deniedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_approval_work_declined, deniedTools, summary, deniedTools)
+        end = res.getQuantityString(R.plurals.chat_approval_work_declined, deniedTools, end, deniedTools)
     if (failedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_work_failed, failedTools, summary, failedTools)
+        end = res.getQuantityString(R.plurals.chat_work_failed, failedTools, end, failedTools)
     if (unresolvedTools > 0)
-        summary = res.getQuantityString(R.plurals.chat_work_unresolved, unresolvedTools, summary, unresolvedTools)
-    return summary
+        end = res.getQuantityString(R.plurals.chat_work_unresolved, unresolvedTools, end, unresolvedTools)
+    return if (parts.size <= 1) WorkLineLabel(end) else WorkLineLabel(parts.dropLast(1).joinToString(" · "), end)
+}
+
+/** Resolve tool names and count steps only when the work changes. A clock tick only formats the elapsed time. */
+internal class RunningWorkLabel(private val action: String?, private val counts: List<String>) {
+    fun text(res: Resources, seconds: Long?): String = at(res, seconds).text
+
+    fun at(res: Resources, seconds: Long?): WorkLineLabel {
+        val elapsed = seconds?.let { workDuration(res, it) }
+        if (action != null) return WorkLineLabel(action, elapsed.orEmpty())
+        val working = elapsed?.let { res.getString(R.string.chat_work_working_for, it) } ?: res.getString(R.string.chat_work_working)
+        return WorkLineLabel((listOf(working) + counts).joinToString(" · "))
+    }
+}
+
+internal fun runningWorkLabel(res: Resources, steps: List<WorkItem>, names: ToolNames): RunningWorkLabel {
+    val action = workNow(res, steps, names)?.let { (words, more) -> if (more > 0) "$words +$more" else words }
+    return RunningWorkLabel(action, if (action == null) workCounts(res, steps) else emptyList())
 }
 
 /** "Tools 3", "Thinking 1", "Replies 1": what a work line did, a fold counted as what it stands for (iOS `WorkSummary`). */

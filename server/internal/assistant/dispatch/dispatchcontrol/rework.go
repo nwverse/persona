@@ -23,6 +23,9 @@ const reworkKindExternalInput = "external_input"
 // It is the cycle/kind-aware replacement for reading Supervision.Round, which
 // accumulates every rework across the task's whole history.
 func KeepReworkRounds(reopenedAt *time.Time, n int, read func(i int) (at time.Time, verdict, kind string, userCheck bool)) int {
+	if n <= 0 || read == nil {
+		return 0
+	}
 	count := 0
 	for i := n - 1; i >= 0; i-- {
 		at, verdict, kind, userCheck := read(i)
@@ -44,6 +47,9 @@ func KeepReworkRounds(reopenedAt *time.Time, n int, read func(i int) (at time.Ti
 // folded to an accepted verdict, the same boundary Quality() uses, so a reopened
 // task never carries its previous cycle's reworks into the new ladder window.
 func LadderHistory(read func(int) ReworkReview, n int, reopenedAt *time.Time) (verdicts, kinds []string) {
+	if n <= 0 || read == nil {
+		return []string{}, []string{}
+	}
 	verdicts, kinds = make([]string, n), make([]string, n)
 	for i := 0; i < n; i++ {
 		rv := read(i)
@@ -54,6 +60,31 @@ func LadderHistory(read func(int) ReworkReview, n int, reopenedAt *time.Time) (v
 		verdicts[i], kinds[i] = rv.verdict, LadderKind(rv)
 	}
 	return verdicts, kinds
+}
+
+// QualityReworkCount counts quality-attributed rework rounds in the current acceptance
+// cycle, including the review being recorded. The cycle ends at the latest accepted
+// review or at ReopenedAt, matching Quality; unlike CountQualityFailures it counts
+// repeated rounds of the same defect, because the reminder targets repeated
+// single-point fixes rather than distinct defect identities.
+func QualityReworkCount(reopenedAt *time.Time, n int, read func(int) ReworkReview) int {
+	if n <= 0 || read == nil {
+		return 0
+	}
+	count := 0
+	for i := n - 1; i >= 0; i-- {
+		rv := read(i)
+		if reopenedAt != nil && rv.at.Before(*reopenedAt) {
+			break
+		}
+		if rv.verdict == ReworkAcceptedVerdict {
+			break
+		}
+		if LadderKind(rv) == "quality_defect" {
+			count++
+		}
+	}
+	return count
 }
 
 // ReworkReview is the dispatch-relevant projection of one supervision review.
@@ -71,13 +102,10 @@ func NewReworkReview(verdict, reworkKind string, qualityDefect bool, round int, 
 	return ReworkReview{verdict: verdict, reworkKind: reworkKind, qualityDefect: qualityDefect, round: round, at: at, checks: checks}
 }
 
-// ReworkEscalate runs the original supervisor rework path: the shadow quality
-// observation, then the opt-in escalation ladder, labeling the context for
-// the ordinary send when the ladder does not handle delivery. It returns the
-// ladder action taken (for the receipt note), whether it handled delivery or an
-// owner handoff, and the context for a fallback ordinary send. It is the
-// component home of the root Service.reworkEscalate orchestration; the host
-// supplies the ladder dependencies and the root review projection.
+// ReworkEscalate runs the shadow quality observation and the opt-in escalation
+// ladder, labeling the context for the ordinary send when the ladder does not
+// handle delivery. It returns the ladder action, whether it handled delivery,
+// and that context; the host supplies the review projection and dependencies.
 func ReworkEscalate(
 	ctx context.Context,
 	store any,
@@ -90,6 +118,10 @@ func ReworkEscalate(
 	publishSamples bool,
 	logf func(string, ...any),
 ) (action string, done bool, retryCtx context.Context) {
+	if read == nil {
+		n = 0
+	}
+	ctx = r.WithQualityReworkCount(ctx, QualityReworkCount(reopenedAt, n, read))
 	var samples any
 	if publishSamples {
 		samples = store
@@ -101,7 +133,7 @@ func ReworkEscalate(
 		}
 		return rv.verdict, LadderKind(rv), rv.round, rv.at, rv.checks
 	})
-	if observeErr != nil {
+	if observeErr != nil && logf != nil {
 		logf("dispatch review observation unavailable: %T", observeErr)
 	}
 	cfg, err := r.Load(ctx, asSettingStore(store))
@@ -110,7 +142,7 @@ func ReworkEscalate(
 	}
 	vs, ks := LadderHistory(read, n, reopenedAt)
 	action, done, err = r.NewBridge(deps).Run(ctx, cfg, id, "", kind, text, vs, ks)
-	if err != nil {
+	if err != nil && logf != nil {
 		logf("task %s: rework escalation fell back to ordinary send: %v", id, err)
 	}
 	return action, done, RetryContext(ctx, store, id, action, err)

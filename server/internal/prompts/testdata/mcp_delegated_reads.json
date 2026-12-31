@@ -107,7 +107,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
         },
         "tier": {
           "type": "string"
@@ -226,7 +227,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
         },
         "tier": {
           "type": "string"
@@ -345,7 +347,8 @@
             "plan",
             "workspace",
             "full"
-          ]
+          ],
+          "description": "subagent capability ceiling (capped at your own level); omitting both capability and permission_mode defaults to readonly/plan; for writable subagents, pass full under full access or workspace to narrow to acceptEdits"
         },
         "tier": {
           "type": "string"
@@ -358,7 +361,7 @@
   },
   "agent_start/en": {
     "Name": "agent_start",
-    "Description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -471,6 +474,17 @@
             "plan",
             "workspace",
             "full"
+          ],
+          "description": "Omit to inherit; narrow: permission_mode=acceptEdits"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
           ]
         },
         "launcher": {
@@ -531,7 +545,7 @@
         },
         "model_aliases": {
           "type": "object",
-          "description": "New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.",
+          "description": "Claude only: sonnet/haiku/opus/fable/subagent_model IDs",
           "additionalProperties": {
             "type": "string"
           }
@@ -545,7 +559,7 @@
   },
   "agent_start/ja": {
     "Name": "agent_start",
-    "Description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -658,6 +672,17 @@
             "plan",
             "workspace",
             "full"
+          ],
+          "description": "Omit to inherit; narrow: permission_mode=acceptEdits"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
           ]
         },
         "launcher": {
@@ -718,7 +743,7 @@
         },
         "model_aliases": {
           "type": "object",
-          "description": "New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.",
+          "description": "Claude only: sonnet/haiku/opus/fable/subagent_model IDs",
           "additionalProperties": {
             "type": "string"
           }
@@ -732,7 +757,7 @@
   },
   "agent_start/zh-Hans": {
     "Name": "agent_start",
-    "Description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
+    "Description": "Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved refs (op://vault/item/field), never values. Only this Agent gets them; check receipt, never print; \u003c16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -845,6 +870,17 @@
             "plan",
             "workspace",
             "full"
+          ],
+          "description": "Omit to inherit; narrow: permission_mode=acceptEdits"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypassPermissions"
           ]
         },
         "launcher": {
@@ -905,7 +941,7 @@
         },
         "model_aliases": {
           "type": "object",
-          "description": "New Claude Code terminal session only: sonnet_model, haiku_model, opus_model, fable_model, subagent_model → concrete IDs; omitted inherit.",
+          "description": "Claude only: sonnet/haiku/opus/fable/subagent_model IDs",
           "additionalProperties": {
             "type": "string"
           }
@@ -1024,7 +1060,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -1059,9 +1095,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -1069,7 +1106,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -1226,7 +1263,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -1261,9 +1298,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -1271,7 +1309,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -1428,7 +1466,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "capability ceiling"
+                "description": "optional capability ceiling (capped at your own level); omit on routine writable tasks to inherit global tier (bare workspace inherits Full access; pass permission=\"acceptEdits\" to narrow)"
               },
               "launcher": {
                 "type": "string",
@@ -1463,9 +1501,10 @@
                 "type": "string",
                 "enum": [
                   "bypassPermissions",
+                  "acceptEdits",
                   "plan"
                 ],
-                "description": "legacy mode; empty: default"
+                "description": "explicit mode; empty: default"
               },
               "multi_issue_report": {
                 "type": "boolean",
@@ -1473,7 +1512,7 @@
               },
               "readonly": {
                 "type": "boolean",
-                "description": "true when the worker only reads (no project file edits); false when it writes files"
+                "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
               },
               "done_when": {
                 "type": "array",
@@ -1525,7 +1564,7 @@
   },
   "task_plan/en": {
     "Name": "task_plan",
-    "Description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -1546,6 +1585,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
+          "description": "English title≤19,why(dir/model),goal(readonly)",
           "items": {
             "type": "object",
             "required": [
@@ -1602,8 +1642,7 @@
                 }
               },
               "title": {
-                "type": "string",
-                "description": "English ≤19 chars"
+                "type": "string"
               },
               "context": {
                 "type": "string"
@@ -1623,8 +1662,7 @@
                 "description": "default false; no project/direction memory in prompt"
               },
               "machine": {
-                "type": "string",
-                "description": "omit=auto"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -1685,12 +1723,21 @@
                   },
                   "required_skill_fingerprint": {
                     "type": "string"
+                  },
+                  "resource_lock": {
+                    "type": "string"
                   }
+                }
+              },
+              "tool_env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
                 }
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/; Space opt"
+                "description": "abs/~/ req unless scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -1836,7 +1883,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit; narrow: permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -1917,8 +1965,7 @@
                 ]
               },
               "why": {
-                "type": "string",
-                "description": "English dir/model"
+                "type": "string"
               },
               "done_when": {
                 "type": "array",
@@ -1926,11 +1973,10 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable English"
+                "description": "string[] Checkable English"
               },
               "goal": {
-                "type": "string",
-                "description": "English outcome; readonly"
+                "type": "string"
               },
               "out_of_bounds": {
                 "type": "array",
@@ -1938,12 +1984,11 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advisory prompt-only English; enforce via boundary_constraints"
+                "description": "Advice. See boundary_constraints"
               },
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Enforced runtime bounds",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -2045,8 +2090,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -2067,7 +2111,7 @@
   },
   "task_plan/ja": {
     "Name": "task_plan",
-    "Description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2088,6 +2132,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
+          "description": "日本語でタイトル（20文字未満）、ディレクトリとモデルの理由、読み取り専用なら目標も記入。",
           "items": {
             "type": "object",
             "required": [
@@ -2144,8 +2189,7 @@
                 }
               },
               "title": {
-                "type": "string",
-                "description": "カードに表示する日本語のタイトル（20文字未満）。"
+                "type": "string"
               },
               "context": {
                 "type": "string"
@@ -2165,8 +2209,7 @@
                 "description": "default false; no project/direction memory in prompt"
               },
               "machine": {
-                "type": "string",
-                "description": "omit=auto"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -2227,12 +2270,21 @@
                   },
                   "required_skill_fingerprint": {
                     "type": "string"
+                  },
+                  "resource_lock": {
+                    "type": "string"
                   }
+                }
+              },
+              "tool_env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
                 }
               },
               "cwd": {
                 "type": "string",
-                "description": "絶対パスか ~/（Space は省略可）"
+                "description": "絶対パスか ~/ が必須（scratch/backend/container/Space を除く）"
               },
               "workspace": {
                 "type": [
@@ -2378,7 +2430,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit; narrow: permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -2459,8 +2512,7 @@
                 ]
               },
               "why": {
-                "type": "string",
-                "description": "ディレクトリ・モデルの理由（日本語）。"
+                "type": "string"
               },
               "done_when": {
                 "type": "array",
@@ -2468,11 +2520,10 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "検証可能な完了条件（日本語）。"
+                "description": "string[] 検証可能な完了条件（日本語）。"
               },
               "goal": {
-                "type": "string",
-                "description": "得られる結果（日本語）。読み取り専用タスクは必須。"
+                "type": "string"
               },
               "out_of_bounds": {
                 "type": "array",
@@ -2485,7 +2536,6 @@
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Enforced runtime bounds",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -2587,8 +2637,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset"
+                "type": "string"
               },
               "speed": {
                 "type": "string",
@@ -2609,7 +2658,7 @@
   },
   "task_plan/zh-Hans": {
     "Name": "task_plan",
-    "Description": "Main/lead,readonly,user_requested,preapproved start now; others/owner_step need 开始. Queued≠started. Edits:readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2630,6 +2679,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
+          "description": "Chinese title≤19,why(dir/model),goal(readonly)",
           "items": {
             "type": "object",
             "required": [
@@ -2686,8 +2736,7 @@
                 }
               },
               "title": {
-                "type": "string",
-                "description": "Chinese ≤19 chars"
+                "type": "string"
               },
               "context": {
                 "type": "string"
@@ -2707,8 +2756,7 @@
                 "description": "default false; no project/direction memory in prompt"
               },
               "machine": {
-                "type": "string",
-                "description": "omit=auto"
+                "type": "string"
               },
               "machine_policy": {
                 "type": "string",
@@ -2769,12 +2817,21 @@
                   },
                   "required_skill_fingerprint": {
                     "type": "string"
+                  },
+                  "resource_lock": {
+                    "type": "string"
                   }
+                }
+              },
+              "tool_env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
                 }
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/; Space opt"
+                "description": "abs/~/ req unless scratch/backend/container/Space"
               },
               "workspace": {
                 "type": [
@@ -2920,7 +2977,8 @@
                   "plan",
                   "workspace",
                   "full"
-                ]
+                ],
+                "description": "Omit to inherit; narrow: permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -3001,8 +3059,7 @@
                 ]
               },
               "why": {
-                "type": "string",
-                "description": "Chinese dir/model"
+                "type": "string"
               },
               "done_when": {
                 "type": "array",
@@ -3010,11 +3067,10 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Checkable Chinese"
+                "description": "string[] Checkable Chinese"
               },
               "goal": {
-                "type": "string",
-                "description": "Chinese outcome; readonly"
+                "type": "string"
               },
               "out_of_bounds": {
                 "type": "array",
@@ -3022,12 +3078,11 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advisory prompt-only Chinese; enforce via boundary_constraints"
+                "description": "Advice. See boundary_constraints"
               },
               "boundary_constraints": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Enforced runtime bounds",
                 "properties": {
                   "no_file_writes": {
                     "type": "boolean"
@@ -3129,8 +3184,7 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string",
-                "description": "preset"
+                "type": "string"
               },
               "speed": {
                 "type": "string",

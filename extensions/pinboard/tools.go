@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 )
@@ -24,86 +22,111 @@ var readTools = []tool{
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"tags": tagSchema, "start": map[string]any{"type": "integer", "minimum": 0}}}},
 	{Name: "pinboard_tags", Description: "List the current user's Pinboard tags with usage counts, useful for choosing a documented tag filter or new bookmark tags.",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}}},
+	focusTool(),
 }
 
 var actionTools = []tool{
-	{Name: "pinboard_add", Description: "Add a private read-later Pinboard bookmark after explicit confirmation. replace=no prevents overwriting an existing URL; shared=no and toread=yes are explicit.",
+	{Name: "pinboard_add", Description: "Add a private read-later Pinboard bookmark. replace=no prevents overwriting an existing URL; shared=no and toread=yes are explicit. This tool can modify remote Pinboard data and is listed under confirm_always in the extension manifest; the runtime orchestration tier and the hub gate decide whether an approval prompt is shown.",
 		InputSchema: map[string]any{"type": "object", "required": []string{"url", "title"}, "properties": map[string]any{
 			"url": map[string]any{"type": "string", "format": "uri"}, "title": map[string]any{"type": "string", "minLength": 1, "maxLength": maxTitleChars},
 			"notes": map[string]any{"type": "string", "maxLength": 65536}, "tags": map[string]any{"type": "string", "maxLength": 1000, "description": "Space-separated tags: at most 100, each at most 255 characters, without commas"},
 		}}},
 }
 
-func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
-		raw = json.RawMessage(`{}`)
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(out); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
-	}
-	if dec.More() {
-		return errors.New("invalid arguments: trailing JSON value")
-	}
-	return nil
-}
-
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	var in struct {
-		Tags  string `json:"tags"`
-		Start int    `json:"start"`
+	if name == "pinboard_focus" {
+		return a.focusTool(ctx, raw)
 	}
-	if err := decode(raw, &in); err != nil {
-		return "", err
+	c, _, _ := a.snapshot()
+	if c == nil {
+		return "", errNotConfigured
 	}
 	switch name {
 	case "pinboard_recent":
-		items, err := a.client.recent(ctx, in.Tags)
-		a.record(err)
+		var in struct {
+			Tags string `json:"tags"`
+		}
+		if err := decodeStrictObject(raw, maxArgsBytes, &in, true, "tags"); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		items, err := c.recent(ctx, in.Tags)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
-		return clipText(formatBookmarks(items), 90000), nil
+		text := redactSecretsMultiline(formatBookmarks(items, c.token), c.token)
+		return clipFocusOutput(text, maxFocusOutputRunes, maxFocusOutputBytes), nil
 	case "pinboard_all":
-		items, err := a.client.all(ctx, in.Tags, in.Start)
-		a.record(err)
+		var in struct {
+			Tags  string `json:"tags"`
+			Start int    `json:"start"`
+		}
+		if err := decodeStrictObject(raw, maxArgsBytes, &in, true, "tags", "start"); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		items, err := c.all(ctx, in.Tags, in.Start)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
 		var b strings.Builder
-		b.WriteString(formatBookmarks(items))
-		if len(items) == 50 {
-			fmt.Fprintf(&b, "\nNext start: %d\n", in.Start+len(items))
+		b.WriteString(formatBookmarks(items, c.token))
+		if len(items) == pageSize {
+			if in.Start+len(items) <= maxArchiveStart {
+				fmt.Fprintf(&b, "\nNext start: %d\n", in.Start+len(items))
+			} else {
+				b.WriteString("\nArchive limit reached; narrow the tags or use search to find older bookmarks.\n")
+			}
 		}
-		return clipText(b.String(), 90000), nil
+		text := redactSecretsMultiline(b.String(), c.token)
+		return clipFocusOutput(text, maxFocusOutputRunes, maxFocusOutputBytes), nil
 	case "pinboard_tags":
-		items, err := a.client.tags(ctx)
-		a.record(err)
+		var in struct{}
+		if err := decodeStrictObject(raw, maxArgsBytes, &in, true); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		items, err := c.tags(ctx)
+		a.record(c, err)
 		if err != nil {
 			return "", err
 		}
 		var b strings.Builder
 		for _, item := range items {
-			fmt.Fprintf(&b, "- %s: %d\n", clipText(item.Tag, 255), item.Count)
+			tag := clipText(redactedInline(item.Tag, c.token), 255)
+			fmt.Fprintf(&b, "- %s: %d\n", tag, item.Count)
 		}
 		if len(items) == 0 {
 			b.WriteString("No tags.\n")
 		}
-		return clipText(b.String(), 90000), nil
+		text := redactSecretsMultiline(b.String(), c.token)
+		return clipFocusOutput(text, maxFocusOutputRunes, maxFocusOutputBytes), nil
 	}
 	return "", fmt.Errorf("no tool %s", name)
 }
 
-func formatBookmarks(items []bookmark) string {
+// formatBookmarks renders recent/all bookmarks. Every dynamic field is
+// normalized and redacted with the configured token before clipText bounds it,
+// so a credential crossing a 500 or 1000 rune clip boundary cannot leave a
+// recognizable prefix behind. A URL that carries credentials is dropped.
+func formatBookmarks(items []bookmark, tokens ...string) string {
 	if len(items) == 0 {
 		return "No bookmarks in this view.\n"
 	}
+	token := ""
+	if len(tokens) > 0 {
+		token = tokens[0]
+	}
 	var b strings.Builder
 	for _, item := range items {
-		fmt.Fprintf(&b, "- %s\n  URL: %s\n  Tags: %s | read later: %s | saved: %s\n", clipText(item.Description, 500), safeBookmarkLink(item.Href), item.Tags, item.ToRead, item.Time)
+		description := clipText(redactedInline(item.Description, token), 500)
+		href := safeBookmarkDisplayLink(item.Href, token)
+		tags := redactedInline(item.Tags, token)
+		toRead := redactedInline(item.ToRead, token)
+		saved := redactedInline(item.Time, token)
+		fmt.Fprintf(&b, "- %s\n  URL: %s\n  Tags: %s | read later: %s | saved: %s\n", description, href, tags, toRead, saved)
 		if item.Extended != "" {
-			b.WriteString("  Notes: " + clipText(item.Extended, 1000) + "\n")
+			notes := clipText(redactedMultiline(item.Extended, token), 1000)
+			b.WriteString("  Notes: " + notes + "\n")
 		}
 	}
 	return b.String()

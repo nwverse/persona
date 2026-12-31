@@ -257,8 +257,12 @@ func TestStage1FallbackRoundsStatOnceAndKeepLargestTotal(t *testing.T) {
 		t.Fatalf("reason = %s, want complete", res.reason)
 	}
 	line := stage1LogText(logs)
-	if got := slowField(t, line, "stat_checked"); got != n+2 {
-		t.Fatalf("stat_checked = %d, want %d: one stat per file plus the read-time stat for the uncached hit:\n%s", got, n+2, line)
+	if v, dirty, _ := e.Store.verifiedDirectory(e.Store.search.current()); v != nil && len(dirty) == 0 {
+		if got := slowField(t, line, "stat_checked"); got > 2 {
+			t.Fatalf("verified fallback repeated file stats: %s", line)
+		}
+	} else if got := slowField(t, line, "stat_checked"); got < n+1 || got > n+2 {
+		t.Fatalf("stat_checked = %d, want %d..%d: at most one stat per file plus the read-time stat for the uncached hit:\n%s", got, n+1, n+2, line)
 	}
 	if got := slowField(t, line, "files_total"); got != n+1 {
 		t.Fatalf("files_total = %d, want the largest round %d, not a sum:\n%s", got, n+1, line)

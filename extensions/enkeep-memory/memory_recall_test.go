@@ -63,6 +63,7 @@ func TestMemoryRPC_RecallTurnOpenEndToEnd(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-recall-1", Trigger: "turn_open",
@@ -114,6 +115,7 @@ func TestMemoryRPC_RecallToolErrorAndAntiRepeat(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	call := func() *memsrc.RecallResponse {
 		raw, _ := json.Marshal(memsrc.RecallRequest{
@@ -144,6 +146,7 @@ func TestMemoryRPC_RecallMissRetryWritesContentFreeFeedback(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-miss-1", Trigger: "miss_retry",
@@ -441,14 +444,15 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 	c.Cfg.StanceLayer = curate.StanceLayerOn
 	c.Publish()
 
-	// Pre-populate a startup state-only index (IncludesSidecars == false), matching
-	// what recallCatalogDataForState builds if it races Publish.
+	// Pre-populate a state-only index (IncludesSidecars == false). Querying it
+	// must serve without triggering a rebuild; publish/startup triggers the
+	// background upgrade to sidecars + live inverted index.
 	snap := c.Live.Snapshot()
 	stateOnlyIdx := BuildRecallIndexFromState(snap.State, nil, memsrc.DefaultRecallIndexOptions())
 	if stateOnlyIdx.IncludesSidecars() {
 		t.Fatal("state-only index must report IncludesSidecars=false")
 	}
-	a.recallIndex.Store(stateOnlyIdx)
+	a.recallIndex.Store(&recallIndexBundle{hot: stateOnlyIdx})
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-upgrade-1", Trigger: "turn_open",
@@ -466,10 +470,15 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected RPC to upgrade state-only cache and return st:st-rpc-1, got %+v", resp.Items)
+		t.Fatalf("expected RPC to serve st:st-rpc-1 while state-only bundle is installed, got %+v", resp.Items)
 	}
-	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() {
-		t.Fatal("cached index should now report IncludesSidecars=true")
+	if cur := a.recallIndex.Load(); cur == nil || cur.IncludesSidecars() {
+		t.Fatal("memory.recall must not trigger a background sidecar rebuild on the query path")
+	}
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() || cur.live == nil {
+		t.Fatal("cached index should now report IncludesSidecars=true with live inverted index installed after publish/startup build")
 	}
 }
 
@@ -516,6 +525,7 @@ func TestMemoryRPC_LiveQueryLookupFindsOverflowEntriesWithPrivacyWall(t *testing
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	// Work query must never see the life entry or health entry.
 	rawWork, _ := json.Marshal(memsrc.RecallRequest{
@@ -677,6 +687,8 @@ func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
 		}
 	}
 	in := RecallProjectionInputs{State: &store.State{Entries: entries}}
+	derived := buildRecallSnapshotDerived(in, recallSnapshotKey{state: in.State})
+	inv := buildRecallLiveIndexCtx(context.Background(), in.State, derived.entityNames, derived.excluded, 1, 0, 1)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.NowDay = "2026-12-25"
 	req := memsrc.RecallRequest{
@@ -690,7 +702,7 @@ func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
-		items, stats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+		items, stats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, derived, req, opts)
 		if len(items) == 0 || stats == nil || stats.TotalDocs == 0 {
 			b.Fatalf("expected non-empty matches and corpus stats, got items=%d stats=%+v", len(items), stats)
 		}
@@ -1285,9 +1297,6 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 					if hasID(idx.Items(), ic.targetID) {
 						t.Fatalf("%s: blocked item %s must not enter hot index", modeName, ic.targetID)
 					}
-					if cat := idx.Catalog(); cat.ProjectCount != 0 {
-						t.Fatalf("%s: blocked item %s leaked into catalog projects: %+v", modeName, ic.targetID, cat)
-					}
 					missReq := memsrc.RecallRequest{
 						Trigger:             memsrc.RecallTriggerMissRetry,
 						Domain:              memsrc.WireDomainLife,
@@ -1359,6 +1368,7 @@ func TestReviewR1_Regressions_StanceLayerAndExpiredGraph(t *testing.T) {
 		defer a.Close()
 		a.dataDir = dir
 		a.c = c
+		a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 		raw, _ := json.Marshal(memsrc.RecallRequest{
 			Contribution: memorySourceID, SessionID: sess, Trigger: "turn_open",
 			Domain: memsrc.WireDomainGeneral, Query: "prismtrade decision principle",
@@ -1559,6 +1569,7 @@ func TestReviewR1_Regressions_ConcurrentClusterEvidenceAndCancellation(t *testin
 	defer a.Close()
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -1724,25 +1735,7 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 	opts.NowDay = "2026-12-25"
 	opts.IncludesSidecars = true
 
-	// Baseline with life switch on: life entries & counts are present, health is still blocked.
-	restoreOn := memsrc.SetRecallAllowLifeDomainForTest(true)
-	idxOn := BuildRecallIndexFromInputs(in, opts)
-	restoreOn()
-	catOn := idxOn.Catalog()
-	if catOn.KeyPeopleCount != 1 || catOn.VerifiedStance != 4 || catOn.PortraitDims != 2 {
-		t.Fatalf("life_on baseline unexpected catalog counts: %+v", catOn)
-	}
-	var hasPersonalBucket bool
-	for _, b := range catOn.WorkflowBuckets {
-		if b.Name == "personal-affair" {
-			hasPersonalBucket = true
-		}
-	}
-	if !hasPersonalBucket {
-		t.Fatalf("life_on baseline missing personal-affair bucket: %+v", catOn.WorkflowBuckets)
-	}
-
-	// Switch off: life items do not enter hot index, and life labels/counts vanish from catalog.
+	// Switch off: life items do not enter the hot index.
 	defer memsrc.SetRecallAllowLifeDomainForTest(false)()
 	idx := BuildRecallIndexFromInputs(in, opts)
 	for _, it := range idx.Items() {
@@ -1750,29 +1743,7 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 			t.Fatalf("life_off leaked life/health item into hot index: %+v", it)
 		}
 	}
-	cat := idx.Catalog()
-	if cat.KeyPeopleCount != 0 {
-		t.Fatalf("life_off catalog KeyPeopleCount=%d, want 0", cat.KeyPeopleCount)
-	}
-	if cat.VerifiedStance != 2 {
-		t.Fatalf("life_off catalog VerifiedStance=%d, want 2", cat.VerifiedStance)
-	}
-	if cat.PortraitDims != 1 {
-		t.Fatalf("life_off catalog PortraitDims=%d, want 1", cat.PortraitDims)
-	}
-	if cat.ProjectCount != 1 {
-		t.Fatalf("life_off catalog ProjectCount=%d, want 1 (projects=%v)", cat.ProjectCount, cat.TopProjects)
-	}
-	for _, b := range cat.WorkflowBuckets {
-		if b.Name == "personal-affair" {
-			t.Fatalf("life_off catalog leaked workflow bucket %+v", b)
-		}
-	}
-	for _, p := range cat.TopProjects {
-		if p == "home-remodel" {
-			t.Fatalf("life_off catalog leaked life project %q", p)
-		}
-	}
+
 }
 
 func TestLiveRecall_UnifiedMatchFieldsAndAliases(t *testing.T) {
@@ -1955,7 +1926,7 @@ func TestRecallDerivedSnapshotCache_ReuseAndInvalidation(t *testing.T) {
 	}
 
 	// 7. invalidateLocalMemoryCaches clears recallDerived immediately and bumps memGen.
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	if got := a.recallDerived.Load(); got != nil {
 		t.Fatalf("invalidateLocalMemoryCaches must clear recallDerived immediately, got %p", got)
 	}
@@ -1965,7 +1936,7 @@ func TestRecallDerivedSnapshotCache_ReuseAndInvalidation(t *testing.T) {
 	}
 	// Stale pre-invalidation memGen must not overwrite the cache after a concurrent bump.
 	staleGen := a.memCacheGeneration()
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 	_ = a.recallDerivedFor(inTomb, 2, staleGen)
 	if got := a.recallDerived.Load(); got != nil {
 		t.Fatalf("stale memGen writeback must not populate recallDerived after invalidation, got %p", got)
@@ -2105,7 +2076,7 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"Chances": true, "Sessions": true, "Seed": true, "User": true,
 		"Pinned": true, "Deleted": true, "Verdicts": true, "Export": true,
 		"Leverage": true, "GuardrailExempt": true, "MemberSummary": true,
-		"Claims": true, "gen": true,
+		"Claims": true, "gen": true, "privacyHints": true, "MapSuggestion": true,
 	}
 
 	phrases := []string{
@@ -2154,9 +2125,6 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		if mustBlock {
 			if len(respHot.Items) != 0 {
 				t.Fatalf("%s: blocked entry leaked into hot index recall: %+v", label, respHot.Items)
-			}
-			if rawCat, _ := json.Marshal(idx.Catalog()); strings.Contains(strings.ToLower(string(rawCat)), lowPhrase) {
-				t.Fatalf("%s: blocked health phrase leaked into hot catalog: %s", label, string(rawCat))
 			}
 		} else if strings.Contains(strings.ToLower(string(rawHot)), lowPhrase) {
 			t.Fatalf("%s: non-returned field leaked phrase into hot response: %s", label, string(rawHot))

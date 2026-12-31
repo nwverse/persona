@@ -2,7 +2,7 @@
 // (TokenUsagePage.tsx) and a project's breakdown (TokenProjects.tsx) both show it. Its strings are the calendar's.
 import { t } from "../../i18n";
 import { Button } from "../../ui/atoms";
-import { Empty } from "./parts";
+import { Empty } from "./empty";
 
 /** The numbers could not be read: said in their place, with Retry (they are also read again when the tab comes back
  *  to the front). */

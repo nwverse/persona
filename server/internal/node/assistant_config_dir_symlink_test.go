@@ -3,6 +3,9 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -21,12 +24,12 @@ func TestAssistantProfileFollowsSymlinkedProjects(t *testing.T) {
 			n := f.n
 			n.home = os.Getenv("HOME")
 			n.dir = filepath.Join(n.home, ".persona")
-			n.cdirs = newClaudeDirs()
-			n.cdirs.scan = func() map[int]procEnv { return nil }
+			testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			os.Unsetenv("CLAUDE_CONFIG_DIR")
 			profile := filepath.Join(n.home, ".config", "claude-code", "profiles", "work")
 			writeFile(t, filepath.Join(n.home, ".zshrc"), `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
+			settleFile(t, filepath.Join(n.home, ".zshrc"))
 			home := filepath.Join(n.home, ".claude")
 			link := func(target, name string) {
 				t.Helper()
@@ -63,11 +66,11 @@ func TestAssistantProfileFollowsSymlinkedProjects(t *testing.T) {
 				t.Fatalf("transcript found at %q, want it under %s as on the reported machine", got, home)
 			}
 			raw, _ := json.Marshal(map[string]any{"launcher": "work", "cwd": cwd})
-			var st sessionState
+			var st recordtest.Row
 			if err := json.Unmarshal(raw, &st); err != nil {
 				t.Fatal(err)
 			}
-			n.state.put(id, st)
+			recordtest.Put(n.state, id, st)
 			params := map[string]any{"launcher": "work", "cwd": cwd, "text": "hello", "session_id": id, "model_fingerprint": "symlink-test"}
 			_, err := nodeCall(t, n, "assistant.send", params)
 			if refused {
@@ -80,10 +83,10 @@ func TestAssistantProfileFollowsSymlinkedProjects(t *testing.T) {
 				t.Fatalf("resume refused: %v", err)
 			}
 			p := f.proc(id)
-			if got := envValue(p.cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
+			if got := envValue(nowOf(p).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
 				t.Fatalf("process profile %q, want %q", got, profile)
 			}
-			if st, _ := n.state.get(id); st.ConfigDir != profile {
+			if st, _ := recordtest.Get(n.state, id); st.ConfigDir != profile {
 				t.Fatalf("recorded profile %q, want %q", st.ConfigDir, profile)
 			}
 		})

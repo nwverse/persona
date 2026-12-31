@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -359,18 +362,30 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 		}
 		n, fh, _, work := newBypassScriptPolicyTestNode(t, policy, proto.ModeBypass, true)
 		fh.answer = answerYes
+		api := newFakeAPI(t)
+		n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env[c.Gates[0].BaseEnv] = api.URL })
+		t.Cleanup(n.gates().Close)
 		res := autoApproveCheck(t, n, work, `ol POST /conversations/c1/messages '{"text":"hi"}'`)
 		if res.decision != "allow" || len(fh.interactions()) != 1 {
 			t.Fatalf("proxied confirm: decision=%q cards=%d, want allow after 1 card", res.decision, len(fh.interactions()))
 		}
-		var prefix string
-		for _, gate := range n.policyConfig().Gates {
-			if gate.Command == "ol" {
-				prefix = gate.PathPrefix
-			}
+		if got := n.gates().Pending(); len(got) != 1 {
+			t.Fatalf("%d one-use proxy grants after custom confirm approval, want 1", len(got))
 		}
-		if _, _, _, ok := n.gates().take(&n.policy, n.policy.Snapshot(), gateKey{command: "ol", session: testThread}, larkCall{Method: "POST", Path: prefix + "/conversations/c1/messages"}, []byte(`{"text":"hi"}`), true); !ok {
-			t.Fatal("expected one-use proxy grant to be minted after custom confirm approval")
+		base, release, err := n.gates().OpenIn("ol", testThread, true, false) // in a space only this conversation's grant counts
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		path := n.policyConfig().Gates[0].PathPrefix + "/conversations/c1/messages"
+		if code, _ := send(t, "POST", base+path, `{"text":"hi"}`); code != http.StatusOK {
+			t.Fatalf("the approved write: %d", code)
+		}
+		if got := api.requests(); len(got) != 1 || got[0].Method != "POST" || got[0].Path != path || got[0].Body != `{"text":"hi"}` {
+			t.Fatalf("the API got %+v", got)
+		}
+		if got := n.gates().Pending(); len(got) != 0 {
+			t.Fatalf("%d grants left after the approved write", len(got))
 		}
 	})
 
@@ -426,19 +441,19 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 
 		// Remote runtime
 		nRemote, fhRemote, _, workRemote := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
-		nRemote.gates().markRemote(testThread)
+		nRemote.gates().MarkRemote(testThread)
 		assertClampedDefault(t, "remote", nRemote, fhRemote, workRemote)
 
 		// Guest
 		nGuest, fhGuest, _, workGuest := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
-		st, _ := nGuest.state.get(testThread)
+		st, _ := recordtest.Get(nGuest.state, testThread)
 		st.Guest = []string{"kb_search"}
-		nGuest.state.put(testThread, st)
+		recordtest.Put(nGuest.state, testThread, st)
 		assertClampedDefault(t, "guest", nGuest, fhGuest, workGuest)
 
 		// Inbox
 		nInbox, fhInbox, _, workInbox := newBypassScriptPolicyTestNode(t, policy, proto.ModeDefault, false)
-		nInbox.processes.Session(testThread).origin = originInbox
+		nInbox.processes.Session(testThread).TakenFor(originInbox)
 		assertClampedDefault(t, "inbox", nInbox, fhInbox, workInbox)
 
 		// Invalidated gate cache fails closed
@@ -562,7 +577,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		}
 
 		// 4. Static allow in default mode returns explicit PreToolUse permissionDecision=allow.
-		n.persistModes(testThread, proto.ModeDefault, "")
+		n.writeModes(testThread, "", proto.ModeDefault, "", false, false)
 		out, err = callHook(n, work, `mycli status`)
 		if err != nil {
 			t.Fatal(err)
@@ -710,9 +725,7 @@ func TestCustomRulesThreeEngines(t *testing.T) {
 		n := codexTestNode(t)
 		fh := withFakeHub(t, n)
 		cwd := t.TempDir()
-		p, c, f := newFakeCodex(t, n, cwd)
-		p.id = testThread
-		c.threadID = testThread
+		p, _, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 		n.processes.Register(testThread, "", p)
 		cfg := olCfg()
 		cfg.Policy = rulesPolicy

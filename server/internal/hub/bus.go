@@ -156,6 +156,7 @@ type busState struct {
 	handover       bus.HandoverHold
 	childProbation hubedge.ChildProbationTracker
 	moduleHold     taskcaps.ModuleHold
+	features       taskcaps.FeatureNotifier // tells the apps of features other than their hello's (hello.go)
 }
 
 // busConn is one service connection.
@@ -189,6 +190,10 @@ type busConn struct {
 	// devicesHelloPending: number of in-flight managerHello calls on c that have accepted c into bus.current
 	// and are still preparing its initial devices config.
 	devicesHelloPending atomic.Int32
+	// helloReplyPending: number of in-flight managerHello calls on c whose reply has not been returned yet.
+	// While > 0, the manager's BusHub.request() is still blocked on waitHello, so reverse RPCs (such as
+	// extensions.hub_call for a cold look bundle) must not synchronously call back into c.
+	helloReplyPending atomic.Int32
 
 	// proofKey authenticates extension requests relayed by this connection.
 	proofKey string
@@ -229,7 +234,7 @@ type busPresence struct {
 	Since    time.Time `json:"since"`
 	// component is the immutable declaration from a component's latest hello.
 	component *componentInfo
-	// tasksKernel is the opt-in from the latest accepted snapshot on this connection.
+	// tasksKernel starts with the manager hello opt-in and follows accepted snapshots.
 	tasksKernel bool
 	writerEpoch int64
 	probation   bool
@@ -500,8 +505,10 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 	helloPending := false
 	if c.ident.Role == bus.RoleManager {
 		c.devicesHelloPending.Add(1)
+		c.helloReplyPending.Add(1)
 		helloPending = true
 		defer func() {
+			c.helloReplyPending.Add(-1)
 			if helloPending {
 				c.devicesHelloPending.Add(-1)
 			}
@@ -636,6 +643,7 @@ func (h *Hub) swapActiveBusConnLocked(c *busConn, p busPresence, epoch int64) (o
 	if old == c {
 		p.Since, p.tasksKernel = prev.Since, prev.tasksKernel
 	} else if c.ident.Role == bus.RoleManager {
+		p.tasksKernel = slices.Contains(p.Capabilities, assistantwire.CapabilityTaskKernelReady)
 		// Bind reports and disconnects to the accepted epoch before exposing the new connection.
 		h.beginDeviceConnection(c.ident.ID, epoch)
 	}
@@ -1001,7 +1009,9 @@ func (h *Hub) busEnded(c *busConn) {
 	if current {
 		delete(h.bus.current, c.ident.ID)
 		if c.ident.Role == bus.RoleManager && !c.tokenRevoked.Load() {
-			h.bus.moduleHold.Hold(c.ident.ID, c.presence.Features)
+			if kept := h.bus.moduleHold.Hold(c.ident.ID, c.presence.Features); kept > 0 {
+				time.AfterFunc(kept, h.featuresChanged) // the hello leaves them out from then on
+			}
 		}
 	}
 	if h.bus.probation[c.ident.ID] == c {
@@ -1054,6 +1064,12 @@ func (h *Hub) busConnOf(id string) *busConn {
 	return c
 }
 
+// busHelloReplyPending reports whether identity id's current connection is still building its manager.hello reply.
+func (h *Hub) busHelloReplyPending(id string) bool {
+	c := h.busConnOf(id)
+	return c != nil && c.helloReplyPending.Load() > 0
+}
+
 // busRoster is who is connected now, by id.
 func (h *Hub) busRoster() []busPresence {
 	h.bus.mu.Lock()
@@ -1073,7 +1089,22 @@ func (h *Hub) clearModuleHold(id string, revoke bool) {
 	h.bus.moduleHold.Clear(id)
 	h.bus.mu.Unlock()
 }
-func (h *Hub) defaultManagerFeaturesState(id string) (busPresence, bool, []string) {
+
+// defaultManagerFeaturesState is who the default manager is and its live hello. Apps' hellos and phone calls wait for
+// it, so a store that does not answer within 3 seconds, or fails, leaves no id and the manager offline.
+func (h *Hub) defaultManagerFeaturesState() (id string, hello busPresence, online bool, held []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	id, err := h.defaultOwnerOrErr(ctx)
+	if err != nil {
+		return "", busPresence{}, false, nil
+	}
+	hello, online, held = h.liveManagerHello(id)
+	return id, hello, online, held
+}
+
+// liveManagerHello is manager id's live hello, or the module flags held for it while it is away.
+func (h *Hub) liveManagerHello(id string) (hello busPresence, online bool, held []string) {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	if c := h.bus.current[id]; c != nil && !c.tokenRevoked.Load() {

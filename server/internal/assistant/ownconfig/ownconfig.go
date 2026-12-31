@@ -86,6 +86,8 @@ type Config struct {
 	} `json:"assistant"`
 	Agents *assistantwire.AgentsConfig `json:"agents"`
 	KB     *struct {
+		ChatCompressionOff bool `json:"chat_compression_off,omitempty"`
+
 		ReadOnly       bool                           `json:"read_only"`
 		Enabled        *bool                          `json:"enabled"`
 		TextDays       int                            `json:"text_days"`
@@ -121,7 +123,8 @@ type Config struct {
 			Machine *string `json:"machine"`
 		} `json:"agent"`
 	} `json:"inbox"`
-	HookTimeoutMinutes *int `json:"hook_timeout_minutes"`
+	HookTimeoutMinutes *int                       `json:"hook_timeout_minutes"`
+	Todos              *assistantwire.TodosConfig `json:"todos,omitempty"`
 }
 
 // ProjectReviewConfig is manager.json's project_review section: whether the project review runs, the session it
@@ -237,7 +240,10 @@ func (c Config) Over(h assistantwire.Hello) assistantwire.Hello {
 	h.Assistant.AutoApproveReversibleSettings = c.Assistant != nil && c.Assistant.AutoApproveReversibleSettings
 	h.Assistant.InternalFleetAutonomy = c.Assistant != nil && c.Assistant.InternalFleetAutonomy
 	if a := c.Assistant; a != nil {
-		h.Assistant.MemoryDreaming = a.MemoryDreaming != nil && *a.MemoryDreaming
+		if a.MemoryDreaming != nil {
+			h.Assistant.MemoryDreaming = *a.MemoryDreaming
+			h.Assistant.MemoryDreamingOff = !*a.MemoryDreaming
+		}
 		h.Assistant.OutboundVoiceGate = a.OutboundVoiceGate
 		h.Assistant.OutboundComposeMode = a.OutboundComposeMode
 		h.Assistant.OutboundDocBriefMode = a.OutboundDocBriefMode
@@ -283,7 +289,7 @@ func (c Config) Over(h assistantwire.Hello) assistantwire.Hello {
 		h.Agents = *c.Agents
 	}
 	if k := c.KB; k != nil {
-		h.KB = &assistantwire.KBSettings{Off: k.Enabled != nil && !*k.Enabled, ReadOnly: k.ReadOnly, TextDays: k.TextDays,
+		h.KB = &assistantwire.KBSettings{Off: k.Enabled != nil && !*k.Enabled, ReadOnly: k.ReadOnly, ChatCompressionOff: k.ChatCompressionOff, TextDays: k.TextDays,
 			AttachmentDays: k.AttachmentDays, TrashDays: k.TrashDays, SelectDays: k.SelectDays, ExtraDirs: k.ExtraDirs, RemoteFolders: k.RemoteFolders, AttachmentDaysBySource: positiveDays(k.AttachmentDaysBySource), History: k.History,
 			LarkMinutes: k.LarkMinutes, ImportProvider: k.ImportProvider, ProjectsExistingOnly: k.ProjectsExistingOnly, AliasExpand: k.AliasExpand}
 		h.Models.KBAI = k.AI
@@ -312,6 +318,9 @@ func (c Config) Over(h assistantwire.Hello) assistantwire.Hello {
 			minutes = 30
 		}
 		h.Notify.HookTimeoutMS = (time.Duration(minutes) * time.Minute).Milliseconds()
+	}
+	if c.Todos != nil {
+		h.Todos = c.Todos.Clone()
 	}
 	h.Assistant.WorkMachines = nil
 	if h.KB == nil { // no kb section anywhere: the knowledge base with its defaults (the hub always said so)

@@ -72,6 +72,8 @@ The `fs` subview opens Files on the addressed computer. Switching computers star
   `connectors` → `connector`, `sources` → `state`, `extensions` → `extension`, `integrations` → `integration`. An
   extension's settings are `/settings?tab=extensions&extension=<id>`. An unknown tab opens Settings. The iPhone opens
   the page it has for a tab, else Settings.
+- A push's link has no query (`assistantwire.PushLinkOK`), so it names Integrations as `/settings/integrations` and an
+  extension in a market as `/settings/integrations/-market/<market>/<extension>`; the iPhone, Android and the web open both.
 - The assistant's pages (Dashboards, `docs/assistant/dashboards.md`) are an extension's pages under the reserved id
   `-pages`: the Dashboards index is `/extension/-pages/index`, one page `/extension/-pages/pg_0123456789abcdef`
   (`persona://open/extension/-pages/pg_0123456789abcdef`). The apps draw them over HTTP only, never the native page
@@ -92,6 +94,7 @@ These name the same pages and are read wherever links are read. Nothing new writ
 | `/t/<machine>/<space>/<slot>/<session>` | that Agent's conversation |
 | `/todos?id=<id>` | that to-do |
 | `/settings/sent`, `/settings?tab=sent` | `/settings?tab=connectors&connector=-sent` |
+| `/settings/extensions/-market/<market>/<extension>` (the iPhone and the web) | `/settings/integrations/-market/<market>/<extension>` |
 | `/plugin/<extension>/<ui>` | that extension's page |
 | `persona://open?route=<escaped path>` | the path (the desktop app's first form) |
 | `persona://open?machine=<m>&session=<s>` | `/s/<m>/<s>` (the Live Activity's rows) |
@@ -156,7 +159,7 @@ checks; none of them is ever written by the hub's link builder.
 
 | Link | What it does | Checks |
 | --- | --- | --- |
-| `persona://pair?url=&token=` | pairs the app with a hub | asks "Connect to <host>?" first (#9929) |
+| `persona://pair?url=&token=` | pairs the app with a hub | asks "Connect to <host>?" first (#9929); the desktop app fills in its setup page and waits for **Connect**, except for the hub it already uses |
 | `persona://link?…`, `persona://peer?…`, `persona://connector?…` | a computer's, a linked hub's, a connector's pairing | not for this device; pasted where they belong |
 | `persona://password-login?state=&code=` | finishes a sign-in | its `state` |
 | `persona://browser-login?hub=&request=` | a browser asks to sign in (the web sign-in page's code) | read only by the app's own scanner in device settings (Settings › Devices & Persona Server › Devices & Pairing › Devices on Apple; Settings › Advanced › Devices on Android); opened as a link it signs nothing in ([protocol.md](protocol.md) "Browser QR sign-in") |
@@ -203,7 +206,8 @@ checks; none of them is ever written by the hub's link builder.
   An app link's `hub` selects its paired group; the page opens after that group's session is ready. Action links keep
   their own parsers (#9932).
 - **The hub**: one builder writes every path in the table, and the web link from `public_url` (#9927). Push payloads
-  keep their typed keys (`machine_id`, `session_id`, `todo`, …), which each app maps to the same pages.
+  keep their typed keys (`machine_id`, `session_id`, `todo`, …), which each app maps to the same pages; one with a
+  `link` opens that path (on the iPhone a module that claims it comes first, then the app's own page).
 
 ## Shared cases
 

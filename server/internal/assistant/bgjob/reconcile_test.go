@@ -2,11 +2,14 @@ package bgjob
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
 )
@@ -18,6 +21,9 @@ type reconcileFixture struct {
 	eligible  map[string]bool
 	saves     int
 	readError error
+	// uniqueActive refuses a second enabled, uncompleted job with the same dedup key as Postgres's unique index does
+	// (supervised_jobs, db.TestSupervisedJobsEpochAndUniqueSource): with code 23505.
+	uniqueActive bool
 }
 
 func newReconcileFixture(snapshots ...w.JobSnapshot) *reconcileFixture {
@@ -34,7 +40,7 @@ func newReconcileFixture(snapshots ...w.JobSnapshot) *reconcileFixture {
 
 func (f *reconcileFixture) JobStore() Store { return f }
 
-func (f *reconcileFixture) HistorySupervisedJobs(context.Context) ([]w.Job, error) {
+func (f *reconcileFixture) SupervisedJobsByProbe(context.Context, string, string) ([]w.Job, error) {
 	if f.readError != nil {
 		return nil, f.readError
 	}
@@ -55,6 +61,13 @@ func (f *reconcileFixture) Setting(_ context.Context, key string, out any) (bool
 }
 
 func (f *reconcileFixture) SaveSupervisedJob(_ context.Context, j w.Job) error {
+	if f.uniqueActive && j.Enabled && j.ObservedState != w.StateCompleted {
+		for id, other := range f.jobs {
+			if id != string(j.ID) && other.DedupKey == j.DedupKey && other.Enabled && other.ObservedState != w.StateCompleted {
+				return &pgconn.PgError{Code: "23505"}
+			}
+		}
+	}
 	cur, ok := f.jobs[string(j.ID)]
 	if ok && cur.Revision != j.Revision {
 		return errors.New("revision conflict")
@@ -110,7 +123,7 @@ func TestReconcileCreatesUnavailableHistoryOnce(t *testing.T) {
 	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	f := newReconcileFixture(w.JobSnapshot{JobKey: "source-a", State: w.StateUnavailable})
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if len(f.jobs) != 1 {
 		t.Fatalf("created %d jobs, want 1", len(f.jobs))
 	}
@@ -125,7 +138,7 @@ func TestReconcileCreatesUnavailableHistoryOnce(t *testing.T) {
 		t.Fatalf("identity/scheduling not initialized: %+v", j)
 	}
 	saves := f.saves
-	m.reconcileHistorySources(t.Context(), f, now.Add(3*time.Minute))
+	m.reconcileSources(t.Context(), f, now.Add(3*time.Minute))
 	if len(f.jobs) != 1 || f.saves != saves {
 		t.Fatalf("second pass duplicated or rewrote the row: jobs=%d saves=%d", len(f.jobs), f.saves-saves)
 	}
@@ -149,7 +162,7 @@ func TestReconcileTransfersOwnerWithoutResettingIncident(t *testing.T) {
 	f.jobs[string(j.ID)] = j
 	f.profile.BackgroundSupervisor = "gone"
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	got := f.jobs[string(j.ID)]
 	if got.SupervisorID != "main" {
 		t.Fatalf("owner = %q, want main", got.SupervisorID)
@@ -168,8 +181,10 @@ func TestReconcileTransfersOwnerWithoutResettingIncident(t *testing.T) {
 func TestReconcileRespectsOperatorDisableAndCompletedRow(t *testing.T) {
 	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	disabled := w.Job{ID: "off", SupervisorID: "bg", ManagementMode: "managed", Enabled: false,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "off"}, ObservedState: w.StatePaused, Revision: 1}
 	completed := w.Job{ID: "done", SupervisorID: "bg", ManagementMode: "managed", Enabled: true,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "done"}, ObservedState: w.StateCompleted, Revision: 1}
 	f := newReconcileFixture(
 		w.JobSnapshot{JobKey: "off", State: w.StateRunning},
@@ -177,7 +192,7 @@ func TestReconcileRespectsOperatorDisableAndCompletedRow(t *testing.T) {
 	)
 	f.jobs["off"], f.jobs["done"] = disabled, completed
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if got := f.jobs["off"]; got.Enabled || got.ReconcileSuspended {
 		t.Fatalf("operator disable was overwritten: %+v", got)
 	}
@@ -191,11 +206,12 @@ func TestReconcileDetectsDuplicateCandidates(t *testing.T) {
 	f := newReconcileFixture(w.JobSnapshot{JobKey: "source-a", State: w.StateRunning})
 	for _, id := range []string{"a", "b"} {
 		f.jobs[id] = w.Job{ID: w.JobID(id), SupervisorID: "bg", ManagementMode: "managed", Enabled: true,
+			ProbeKind: "builtin", ProbeTarget: "kb_history",
 			ProbeSpec: w.ProbeSpec{Source: "source-a"}, ObservedState: w.StateFailed, Revision: 1}
 	}
 	m := reconcileModule(f)
 	saves := f.saves
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if f.saves != saves {
 		t.Fatal("duplicate candidates must not be silently rewritten")
 	}
@@ -207,17 +223,18 @@ func TestReconcileDetectsDuplicateCandidates(t *testing.T) {
 func TestReconcileGlobalDisableAndReenable(t *testing.T) {
 	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	j := w.Job{ID: "job-1", SupervisorID: "bg", ManagementMode: "managed", Enabled: true,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "source-a"}, ObservedState: w.StateRunning, Revision: 1}
 	f := newReconcileFixture(w.JobSnapshot{State: w.StateUnavailable, Expected: true, ReasonCode: "intentional_stop"})
 	f.jobs["job-1"] = j
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if got := f.jobs["job-1"]; got.Enabled || !got.ReconcileSuspended {
 		t.Fatalf("global disable did not suspend the managed row: %+v", got)
 	}
 
 	f.snapshots = []w.JobSnapshot{{JobKey: "source-a", State: w.StateRunning}}
-	m.reconcileHistorySources(t.Context(), f, now.Add(3*time.Minute))
+	m.reconcileSources(t.Context(), f, now.Add(3*time.Minute))
 	if got := f.jobs["job-1"]; !got.Enabled || got.ReconcileSuspended {
 		t.Fatalf("re-enable did not restore the row: %+v", got)
 	}
@@ -226,19 +243,20 @@ func TestReconcileGlobalDisableAndReenable(t *testing.T) {
 func TestReconcileRemovedSourceGrace(t *testing.T) {
 	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	j := w.Job{ID: "job-1", SupervisorID: "bg", ManagementMode: "managed", Enabled: true,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "removed"}, ObservedState: w.StateRunning, Revision: 1}
 	f := newReconcileFixture()
 	f.jobs["job-1"] = j
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if got := f.jobs["job-1"]; !got.Enabled {
 		t.Fatal("source disabled before the grace period")
 	}
-	m.reconcileHistorySources(t.Context(), f, now.Add(2*time.Minute))
+	m.reconcileSources(t.Context(), f, now.Add(2*time.Minute))
 	if got := f.jobs["job-1"]; !got.Enabled {
 		t.Fatal("early repeat disabled the source")
 	}
-	m.reconcileHistorySources(t.Context(), f, now.Add(removedSourceGrace+time.Minute))
+	m.reconcileSources(t.Context(), f, now.Add(removedSourceGrace+time.Minute))
 	if got := f.jobs["job-1"]; got.Enabled || !got.ReconcileSuspended {
 		t.Fatalf("removed source was not suspended after grace: %+v", got)
 	}
@@ -253,15 +271,18 @@ func TestHistoryCoverageStatusReportsGapsWithoutProbePayloads(t *testing.T) {
 	)
 	for _, id := range []string{"dup-a", "dup-b"} {
 		f.jobs[id] = w.Job{ID: w.JobID(id), SupervisorID: "bg", ManagementMode: "managed",
+			ProbeKind: "builtin", ProbeTarget: "kb_history",
 			Enabled: true, ProbeSpec: w.ProbeSpec{Source: "dup-source"}, ObservedState: w.StateFailed}
 	}
 	f.jobs["ok"] = w.Job{ID: "ok", SupervisorID: "bg", ManagementMode: "adopted", Enabled: true,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "ok-source"}, ObservedState: w.StateRunning}
 	f.jobs["orphan"] = w.Job{ID: "orphan", SupervisorID: "gone", ManagementMode: "managed",
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		Enabled: false, ReconcileSuspended: true, ProbeSpec: w.ProbeSpec{Source: "removed-source"},
 		ObservedState: w.StatePaused, UpdatedAt: now}
 	m := reconcileModule(f)
-	report, err := m.historyCoverage(t.Context(), f)
+	report, err := m.sourceCoverage(t.Context(), f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,21 +337,21 @@ func TestReconcileRetriesFailedReadAndForcedWakeBypassesThrottle(t *testing.T) {
 	f := newReconcileFixture(w.JobSnapshot{JobKey: "source-a", State: w.StateRunning})
 	f.readError = errors.New("temporary read failure")
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if m.reconcileLast != (time.Time{}) {
 		t.Fatal("failed read advanced the throttle")
 	}
 	f.readError = nil
-	m.reconcileHistorySources(t.Context(), f, now.Add(time.Second))
+	m.reconcileSources(t.Context(), f, now.Add(time.Second))
 	if len(f.jobs) != 1 || m.reconcileLast.IsZero() {
 		t.Fatal("retry did not converge after a failed read")
 	}
 	reads := f.reads
-	m.reconcileHistorySources(t.Context(), f, now.Add(2*time.Second))
+	m.reconcileSources(t.Context(), f, now.Add(2*time.Second))
 	if f.reads != reads {
 		t.Fatal("ordinary repeat was throttled")
 	}
-	m.reconcileHistorySources(t.Context(), f, now.Add(3*time.Second), true)
+	m.reconcileSources(t.Context(), f, now.Add(3*time.Second), true)
 	if f.reads == reads {
 		t.Fatal("forced source wake did not bypass the throttle")
 	}
@@ -340,9 +361,10 @@ func TestReconcileGlobalStopDoesNotCountOrphans(t *testing.T) {
 	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	f := newReconcileFixture(w.JobSnapshot{State: w.StateUnavailable, Expected: true, ReasonCode: "intentional_stop"})
 	f.jobs["manual"] = w.Job{ID: "manual", SupervisorID: "bg", ManagementMode: "manual", Enabled: true,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "removed"}, ObservedState: w.StateFailed}
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if !strings.Contains(m.lastCoverage, "orphaned=0") {
 		t.Fatalf("global stop counted an orphan: %q", m.lastCoverage)
 	}
@@ -352,9 +374,10 @@ func TestHistoryCoverageOmitsCompletedFromActionableLists(t *testing.T) {
 	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	f := newReconcileFixture()
 	f.jobs["done"] = w.Job{ID: "done", SupervisorID: "gone", ManagementMode: "managed", Enabled: false,
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
 		ProbeSpec: w.ProbeSpec{Source: "removed"}, ObservedState: w.StateCompleted, UpdatedAt: now}
 	m := reconcileModule(f)
-	r, err := m.historyCoverage(t.Context(), f)
+	r, err := m.sourceCoverage(t.Context(), f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,9 +391,10 @@ func TestReconcileMatchesSourceByCanonicalDedupKey(t *testing.T) {
 	source := " source|a% "
 	f := newReconcileFixture(w.JobSnapshot{JobKey: source, State: w.StateRunning})
 	f.jobs["existing"] = w.Job{ID: "existing", SupervisorID: "bg", ManagementMode: "managed", Enabled: true,
-		DedupKey: historyIdentity(source), ProbeSpec: w.ProbeSpec{Source: source}, ObservedState: w.StateRunning}
+		ProbeKind: "builtin", ProbeTarget: "kb_history",
+		DedupKey: sourceIdentity("builtin", "kb_history", source), ProbeSpec: w.ProbeSpec{Source: source}, ObservedState: w.StateRunning}
 	m := reconcileModule(f)
-	m.reconcileHistorySources(t.Context(), f, now)
+	m.reconcileSources(t.Context(), f, now)
 	if len(f.jobs) != 1 || f.saves != 0 {
 		t.Fatalf("canonical identity did not adopt the existing row: jobs=%d saves=%d", len(f.jobs), f.saves)
 	}
@@ -384,3 +408,29 @@ func equalTime(a, b *time.Time) bool {
 }
 
 const day = 24 * time.Hour
+
+// A source the history reconcile has registered refuses a second, manual registration of it: the unique index answers
+// 23505, bgjob_register reports job_already_registered, and the reconcile's registration stays as it was. This is why
+// waitcheck.Probe registers its job before the background loops (and their reconcile) start.
+func TestManualRegistrationOfAReconciledSourceIsAlreadyRegistered(t *testing.T) {
+	now := time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC)
+	f := newReconcileFixture(w.JobSnapshot{JobKey: "logs", State: w.StateUnavailable})
+	f.uniqueActive = true
+	f.caller = w.Caller{Session: "main", Leader: true, Trusted: true}
+	m := reconcileModule(f)
+	m.reconcileSources(t.Context(), f, now)
+	if len(f.jobs) != 1 {
+		t.Fatalf("reconcile registered %d jobs, want 1", len(f.jobs))
+	}
+	before := make(map[string]w.Job, len(f.jobs))
+	for id, j := range f.jobs {
+		before[id] = j
+	}
+	args := json.RawMessage(`{"title":"probe logs","probe_kind":"builtin","probe_target":"kb_history","probe_spec":{"source":"logs"}}`)
+	if _, err := m.call(t.Context(), "bgjob_register", args); err == nil || err.Error() != "job_already_registered" {
+		t.Fatalf("manual registration of a reconciled source: %v, want job_already_registered", err)
+	}
+	if !reflect.DeepEqual(f.jobs, before) {
+		t.Fatalf("the refused registration changed the reconcile's: %+v, was %+v", f.jobs, before)
+	}
+}

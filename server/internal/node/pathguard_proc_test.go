@@ -1,12 +1,15 @@
 package node
 
 import (
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // Linux's /proc and /sys (#4172): every process's own folder and the kernel's secrets are refused, by any spelling
@@ -22,7 +25,7 @@ func TestPathGuardProcAndSys(t *testing.T) {
 		"/sys/firmware/efi/efivars/Boot0000-8be4df61", "/sys/kernel/debug/x", "/sys/kernel/security/lsm",
 		"/sys/kernel/tracing/trace", "/sys/firmware",
 	} {
-		if err := n.offLimits(p); err != errOffLimits {
+		if err := n.offLimits(p); err != localpath.ErrOffLimits {
 			t.Errorf("%s: %v, want refused", p, err)
 		}
 	}
@@ -49,7 +52,7 @@ func TestPathGuardLinkIntoProc(t *testing.T) {
 		t.Skip("symlinks:", err)
 	}
 	for _, p := range []string{"~/env", "~/me/environ", "~/me/root/etc/hostname"} {
-		_, err := n.readFile(p, "", 0, false)
+		_, err := n.filesService().ReadFile(p, "", 0, false, n.fileReadDeps)
 		if err == nil || runtime.GOOS == "linux" && !strings.Contains(err.Error(), "secrets") {
 			t.Errorf("%s: %v, want refused", p, err)
 		}
@@ -60,10 +63,10 @@ func TestPathGuardLinkIntoProc(t *testing.T) {
 func TestReadFileDeviceIsNotRead(t *testing.T) {
 	n := &Node{home: t.TempDir()}
 	done := make(chan error, 1)
-	var fc *FileContent
+	var fc *filelocal.FileContent
 	go func() {
 		var err error
-		fc, err = n.readFile("/dev/zero", "", 0, false)
+		fc, err = n.filesService().ReadFile("/dev/zero", "", 0, false, n.fileReadDeps)
 		done <- err
 	}()
 	select {
@@ -86,14 +89,14 @@ func TestReadFileProcOnLinux(t *testing.T) {
 		t.Skip("/proc is Linux's")
 	}
 	n := &Node{home: t.TempDir()}
-	fc, err := n.readFile("/proc/version", "", 0, false)
+	fc, err := n.filesService().ReadFile("/proc/version", "", 0, false, n.fileReadDeps)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(fc.Text, "Linux version") || fc.Size != int64(len(fc.Text)) || fc.Truncated {
 		t.Fatalf("/proc/version: size %d, truncated %v, %q", fc.Size, fc.Truncated, fc.Text)
 	}
-	if _, err := n.readFile("/proc/self/environ", "", 0, false); err == nil {
+	if _, err := n.filesService().ReadFile("/proc/self/environ", "", 0, false, n.fileReadDeps); err == nil {
 		t.Fatal("/proc/self/environ was read")
 	}
 }

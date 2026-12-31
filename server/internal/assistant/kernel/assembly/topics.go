@@ -39,7 +39,7 @@ type topicsPorts struct {
 	PhysicalSameMachine        func(a string, b string) bool
 	RecoverySpace              func(ctx context.Context, p assistantwire.ContextParams) (string, bool)
 	RequestMachine             func(ctx context.Context, id string) string
-	SourceExecutionIdentity    func(ctx context.Context, machine string, row proto.Session, listed bool) string
+	SourceExecutionIdentity    func(ctx context.Context, machine string, row proto.Session, listed bool) (engine, launcher string)
 	SpaceConversationOnMachine func(ctx context.Context, machine string, id string, in *string) (proto.Session, error)
 	TodoJourney                func(ctx context.Context, todoID string) (topicprogress.JourneyInput, error)
 	TodoOpen                   func(ctx context.Context, todoID string) bool
@@ -49,6 +49,36 @@ type topicsPorts struct {
 
 // NewTopics constructs the conversation topics component on the root's narrow ports.
 func NewTopics(base platform.Base, routes platform.Routes, p TopicsPorts, opts ...topics.BridgeOption) *topics.Component {
+	requirePorts("NewTopics",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ConversationLink", p.ConversationLink != nil},
+		portCheck{"AutoOn", p.AutoOn != nil},
+		portCheck{"ContextOn", p.ContextOn != nil},
+		portCheck{"ConversationEvent", p.ConversationEvent != nil},
+		portCheck{"HistoryEligible", p.HistoryEligible != nil},
+		portCheck{"HistorySession", p.HistorySession != nil},
+		portCheck{"IsBackgroundSession", p.IsBackgroundSession != nil},
+		portCheck{"IsGuest", p.IsGuest != nil},
+		portCheck{"KnowledgeModel", p.KnowledgeModel != nil},
+		portCheck{"LogicalChanged", p.LogicalChanged != nil},
+		portCheck{"LogicalConversationSpace", p.LogicalConversationSpace != nil},
+		portCheck{"LogicalFullItem", p.LogicalFullItem != nil},
+		portCheck{"LogicalHistoryPage", p.LogicalHistoryPage != nil},
+		portCheck{"NoteSpace", p.NoteSpace != nil},
+		portCheck{"Persistent", p.Persistent != nil},
+		portCheck{"PhysicalAliases", p.PhysicalAliases != nil},
+		portCheck{"PhysicalHistoryCall", p.PhysicalHistoryCall != nil},
+		portCheck{"PhysicalSameMachine", p.PhysicalSameMachine != nil},
+		portCheck{"RecoverySpace", p.RecoverySpace != nil},
+		portCheck{"RequestMachine", p.RequestMachine != nil},
+		portCheck{"SourceExecutionIdentity", p.SourceExecutionIdentity != nil},
+		portCheck{"SpaceConversationOnMachine", p.SpaceConversationOnMachine != nil},
+		portCheck{"TodoJourney", p.TodoJourney != nil},
+		portCheck{"TodoOpen", p.TodoOpen != nil},
+		portCheck{"TodoViews", p.TodoViews != nil},
+		portCheck{"WithRequestDeviceMemo", p.WithRequestDeviceMemo != nil},
+	)
 	return topics.New(topicsHost{Base: base, Routes: routes, topicsPorts: p}, opts...)
 }
 
@@ -132,7 +162,7 @@ func (h topicsHost) RequestMachine(ctx context.Context, id string) string {
 	return h.topicsPorts.RequestMachine(ctx, id)
 }
 
-func (h topicsHost) SourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) string {
+func (h topicsHost) SourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
 	return h.topicsPorts.SourceExecutionIdentity(ctx, machine, row, listed)
 }
 

@@ -74,14 +74,28 @@ export function stripAnsiEscapes(input: string): string {
       i++;
       while (i < input.length) {
         const c = input.charCodeAt(i);
+        if (c < 0x30 || c > 0x3f) break;
         i++;
-        if (c >= 0x40 && c <= 0x7e) break;
       }
-    } else if (next === ']') {
+      while (i < input.length) {
+        const c = input.charCodeAt(i);
+        if (c < 0x20 || c > 0x2f) break;
+        i++;
+      }
+      if (i < input.length) {
+        const c = input.charCodeAt(i);
+        if (c >= 0x40 && c <= 0x7e) {
+          i++;
+        }
+      }
+    } else if (next === ']' || next === 'P' || next === 'X' || next === '^' || next === '_') {
       i++;
       while (i < input.length) {
         const c = input.charCodeAt(i);
-        if (c === 0x07) {
+        if (c === 0x0a || c === 0x0d) {
+          break;
+        }
+        if (c === 0x07 || c === 0x9c) {
           i++;
           break;
         }
@@ -91,10 +105,18 @@ export function stripAnsiEscapes(input: string): string {
         }
         i++;
       }
-    } else if (next === '(' || next === ')' || next === '*' || next === '+') {
-      i = Math.min(input.length, i + 2);
     } else {
-      i++;
+      while (i < input.length) {
+        const c = input.charCodeAt(i);
+        if (c < 0x20 || c > 0x2f) break;
+        i++;
+      }
+      if (i < input.length) {
+        const c = input.charCodeAt(i);
+        if (c >= 0x30 && c <= 0x7e) {
+          i++;
+        }
+      }
     }
   }
   return out;
@@ -123,6 +145,68 @@ const URL_ATTR_NAMES: readonly string[] = [
   'xlink:href'
 ];
 
+const SAFE_NOTEBOOK_DATA_IMAGE_RE: RegExp =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon)[;,]/;
+
+function isHtmlAsciiSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
+}
+
+function findNotebookTagEnd(html: string, start: number): number {
+  const len = html.length;
+  let i = start + 1;
+  while (i < len && isHtmlAsciiSpace(html.charCodeAt(i))) i++;
+  if (i < len && html[i] === '/') {
+    i++;
+    while (i < len && isHtmlAsciiSpace(html.charCodeAt(i))) i++;
+  }
+  while (i < len && !isHtmlAsciiSpace(html.charCodeAt(i)) && html[i] !== '>' && html[i] !== '/') {
+    i++;
+  }
+  while (i < len) {
+    while (i < len && isHtmlAsciiSpace(html.charCodeAt(i))) i++;
+    if (i >= len) return -1;
+    if (html[i] === '>') return i;
+    if (html[i] === '/') {
+      i++;
+      continue;
+    }
+    while (
+      i < len &&
+      !isHtmlAsciiSpace(html.charCodeAt(i)) &&
+      html[i] !== '=' &&
+      html[i] !== '>' &&
+      html[i] !== '/'
+    ) {
+      i++;
+    }
+    while (i < len && isHtmlAsciiSpace(html.charCodeAt(i))) i++;
+    if (i < len && html[i] === '=') {
+      i++;
+      while (i < len && isHtmlAsciiSpace(html.charCodeAt(i))) i++;
+      if (i < len && (html[i] === '"' || html[i] === "'")) {
+        const quote = html[i];
+        i++;
+        while (i < len && html[i] !== quote) i++;
+        if (i >= len) return -1;
+        i++;
+      } else {
+        while (i < len && !isHtmlAsciiSpace(html.charCodeAt(i)) && html[i] !== '>') i++;
+      }
+    }
+  }
+  return -1;
+}
+
+function findNotebookClosingTagEnd(html: string, from: number, lowerTag: string): number {
+  const closeRe = new RegExp('<\\s*\\/\\s*' + lowerTag + '(?=[\\s/>]|$)', 'gi');
+  closeRe.lastIndex = from;
+  const match = closeRe.exec(html);
+  if (!match) return html.length;
+  const closeEnd = findNotebookTagEnd(html, match.index);
+  return closeEnd >= 0 ? closeEnd + 1 : html.length;
+}
+
 function isUnsafeNotebookAttrUrl(rawValue: string): boolean {
   const decoded = rawValue
     .replace(/&#x([0-9a-f]+);?/gi, (_m: string, hex: string): string => {
@@ -132,16 +216,19 @@ function isUnsafeNotebookAttrUrl(rawValue: string): boolean {
     .replace(/&#(\d+);?/g, (_m: string, dec: string): string => {
       const cp = parseInt(dec, 10);
       return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
-    });
+    })
+    .replace(/&colon;/gi, ':')
+    .replace(/&tab;/gi, '\t')
+    .replace(/&newline;/gi, '\n');
   const compact = decoded.replace(/[\u0000-\u0020\u007f]+/g, '').toLowerCase();
   if (compact.startsWith('javascript:') || compact.startsWith('vbscript:')) return true;
-  if (compact.startsWith('data:') && !compact.startsWith('data:image/')) return true;
+  if (compact.startsWith('data:') && !SAFE_NOTEBOOK_DATA_IMAGE_RE.test(compact)) return true;
   return false;
 }
 
-function sanitizeNotebookOpeningTag(tag: string, tagName: string): string {
+function sanitizeNotebookOpeningTag(tag: string, tagName: string, nameEndOffset: number): string {
   const selfClosing = /\/\s*>$/.test(tag);
-  const innerStart = 1 + tagName.length;
+  const innerStart = nameEndOffset;
   const innerEnd = selfClosing ? tag.lastIndexOf('/') : tag.length - 1;
   if (innerStart >= innerEnd) return tag;
   const attrSource = tag.slice(innerStart, innerEnd);
@@ -199,21 +286,56 @@ function sanitizeNotebookOpeningTag(tag: string, tagName: string): string {
 function sanitizeNotebookHtmlBody(html: string): string {
   let current = html || '';
   for (let pass = 0; pass < 3; pass++) {
-    const next = current
-      .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
-      .replace(/<(script|iframe|object)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\b[^>]*>|$)/gi, '')
-      .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, (tag: string): string => {
-        const closingMatch = /^<\s*\/\s*([a-zA-Z][a-zA-Z0-9:-]*)\b/.exec(tag);
-        if (closingMatch) {
+    let next = '';
+    let i = 0;
+    const len = current.length;
+    while (i < len) {
+      const lt = current.indexOf('<', i);
+      if (lt < 0) {
+        next += current.slice(i);
+        break;
+      }
+      next += current.slice(i, lt);
+      if (current.startsWith('<!--', lt)) {
+        const commentEnd = current.indexOf('-->', lt + 4);
+        i = commentEnd >= 0 ? commentEnd + 3 : len;
+        continue;
+      }
+      const head = current.slice(lt, lt + 128);
+      const closingMatch = /^<\s*\/\s*([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(head);
+      if (closingMatch) {
+        const tagEnd = findNotebookTagEnd(current, lt);
+        if (tagEnd >= 0) {
           const lower = closingMatch[1].toLowerCase();
-          return STRIPPED_NOTEBOOK_TAGS.includes(lower) ? '' : tag;
+          if (!STRIPPED_NOTEBOOK_TAGS.includes(lower)) {
+            next += current.slice(lt, tagEnd + 1);
+          }
+          i = tagEnd + 1;
+          continue;
         }
-        const openMatch = /^<\s*([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(tag);
-        if (!openMatch) return tag;
-        const name = openMatch[1];
-        if (STRIPPED_NOTEBOOK_TAGS.includes(name.toLowerCase())) return '';
-        return sanitizeNotebookOpeningTag(tag, name);
-      });
+      }
+      const openMatch = /^<\s*([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(head);
+      if (openMatch) {
+        const tagEnd = findNotebookTagEnd(current, lt);
+        if (tagEnd >= 0) {
+          const name = openMatch[1];
+          const lower = name.toLowerCase();
+          if (lower === 'script' || lower === 'iframe' || lower === 'object') {
+            i = findNotebookClosingTagEnd(current, tagEnd + 1, lower);
+            continue;
+          }
+          if (STRIPPED_NOTEBOOK_TAGS.includes(lower)) {
+            i = tagEnd + 1;
+            continue;
+          }
+          next += sanitizeNotebookOpeningTag(current.slice(lt, tagEnd + 1), name, openMatch[0].length);
+          i = tagEnd + 1;
+          continue;
+        }
+      }
+      next += '<';
+      i = lt + 1;
+    }
     if (next === current) break;
     current = next;
   }
@@ -221,13 +343,62 @@ function sanitizeNotebookHtmlBody(html: string): string {
 }
 
 export function stripNotebookHtmlToText(html: string): string {
-  let s = html
-    .replace(/<style\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/style\b[^>]*>|$)/gi, '')
-    .replace(/<script\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/script\b[^>]*>|$)/gi, '')
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-  s = s.replace(/<br\s*\/?>|<\/(p|div|tr|h[1-6]|li)\b[^>]*>/gi, '\n');
-  s = s.replace(/<\/t[dh]\b[^>]*>/gi, '\t');
-  s = s.replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, '');
+  let s = '';
+  let i = 0;
+  const len = html.length;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) {
+      s += html.slice(i);
+      break;
+    }
+    s += html.slice(i, lt);
+    if (html.startsWith('<!--', lt)) {
+      const commentEnd = html.indexOf('-->', lt + 4);
+      i = commentEnd >= 0 ? commentEnd + 3 : len;
+      continue;
+    }
+    const head = html.slice(lt, lt + 128);
+    const closingMatch = /^<\s*\/\s*([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(head);
+    if (closingMatch) {
+      const tagEnd = findNotebookTagEnd(html, lt);
+      if (tagEnd >= 0) {
+        const lower = closingMatch[1].toLowerCase();
+        if (/^(?:p|div|tr|h[1-6]|li)$/.test(lower)) {
+          s += '\n';
+        } else if (lower === 'td' || lower === 'th') {
+          s += '\t';
+        }
+        i = tagEnd + 1;
+        continue;
+      }
+    }
+    const openMatch = /^<\s*([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/.exec(head);
+    if (openMatch) {
+      const tagEnd = findNotebookTagEnd(html, lt);
+      if (tagEnd >= 0) {
+        const lower = openMatch[1].toLowerCase();
+        if (lower === 'style' || lower === 'script') {
+          i = findNotebookClosingTagEnd(html, tagEnd + 1, lower);
+          continue;
+        }
+        if (lower === 'br') {
+          s += '\n';
+        }
+        i = tagEnd + 1;
+        continue;
+      }
+    }
+    if (lt + 1 < len && (html[lt + 1] === '!' || html[lt + 1] === '?')) {
+      const declEnd = html.indexOf('>', lt + 2);
+      if (declEnd >= 0) {
+        i = declEnd + 1;
+        continue;
+      }
+    }
+    s += '<';
+    i = lt + 1;
+  }
   s = s
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
@@ -239,9 +410,15 @@ export function stripNotebookHtmlToText(html: string): string {
   return s.trim();
 }
 
+function hasOwn(obj: Record<string, Object>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 export function foldNotebookOutputLines(text: string, maxLines: number = NOTEBOOK_FOLDED_LINES): FoldedLinesResult {
-  const limit = maxLines > 0 ? maxLines : NOTEBOOK_FOLDED_LINES;
-  const normalized = text.endsWith('\n') ? text.slice(0, -1) : text;
+  const parsedLimit = Number.isFinite(maxLines) ? Math.floor(maxLines) : 0;
+  const limit = parsedLimit > 0 ? parsedLimit : NOTEBOOK_FOLDED_LINES;
+  const lf = text.replace(/\r\n?/g, '\n');
+  const normalized = lf.endsWith('\n') ? lf.slice(0, -1) : lf;
   if (!normalized) {
     return { text: '', totalLines: 0, folded: false };
   }
@@ -285,7 +462,7 @@ function parseOutput(rawOutput: Object): NotebookOutput | undefined {
     return {
       kind: 'stream',
       streamName: name,
-      text: asText(obj['text']),
+      text: stripAnsiEscapes(asText(obj['text'])),
       html: '',
       plainText: '',
       mime: '',
@@ -297,7 +474,7 @@ function parseOutput(rawOutput: Object): NotebookOutput | undefined {
   }
   if (outputType === 'error') {
     const ename = typeof obj['ename'] === 'string' ? obj['ename'] as string : 'Error';
-    const evalue = typeof obj['evalue'] === 'string' ? obj['evalue'] as string : '';
+    const evalue = typeof obj['evalue'] === 'string' ? stripAnsiEscapes(obj['evalue'] as string) : '';
     const traceRaw = Array.isArray(obj['traceback']) ? obj['traceback'] as Object[] : [];
     const traceLines: string[] = [];
     for (let i = 0; i < traceRaw.length; i++) {
@@ -324,7 +501,7 @@ function parseOutput(rawOutput: Object): NotebookOutput | undefined {
     const imageMimes: string[] = ['image/png', 'image/jpeg', 'image/gif'];
     for (let i = 0; i < imageMimes.length; i++) {
       const mime = imageMimes[i];
-      if (data[mime] !== undefined) {
+      if (hasOwn(data, mime) && data[mime] !== undefined && data[mime] !== null) {
         const b64 = asText(data[mime]).replace(/[\r\n\s]+/g, '');
         if (b64) {
           return {
@@ -342,37 +519,43 @@ function parseOutput(rawOutput: Object): NotebookOutput | undefined {
         }
       }
     }
-    const plain = data['text/plain'] !== undefined ? asText(data['text/plain']) : '';
-    if (data['text/html'] !== undefined) {
+    const hasPlain = hasOwn(data, 'text/plain') && data['text/plain'] !== undefined && data['text/plain'] !== null;
+    const plain = hasPlain ? stripAnsiEscapes(asText(data['text/plain'])) : '';
+    if (hasOwn(data, 'text/html') && data['text/html'] !== undefined && data['text/html'] !== null) {
       const html = asText(data['text/html']);
-      return {
-        kind: 'html',
-        streamName: '',
-        text: '',
-        html: html,
-        plainText: plain || stripNotebookHtmlToText(html),
-        mime: 'text/html',
-        base64: '',
-        errorName: '',
-        errorValue: '',
-        traceback: ''
-      };
+      if (html.trim().length > 0) {
+        return {
+          kind: 'html',
+          streamName: '',
+          text: '',
+          html: html,
+          plainText: plain.trim().length > 0 ? plain : stripNotebookHtmlToText(html),
+          mime: 'text/html',
+          base64: '',
+          errorName: '',
+          errorValue: '',
+          traceback: ''
+        };
+      }
     }
-    if (data['text/markdown'] !== undefined) {
-      return {
-        kind: 'text',
-        streamName: '',
-        text: asText(data['text/markdown']),
-        html: '',
-        plainText: '',
-        mime: 'text/markdown',
-        base64: '',
-        errorName: '',
-        errorValue: '',
-        traceback: ''
-      };
+    if (hasOwn(data, 'text/markdown') && data['text/markdown'] !== undefined && data['text/markdown'] !== null) {
+      const md = asText(data['text/markdown']);
+      if (md.trim().length > 0) {
+        return {
+          kind: 'text',
+          streamName: '',
+          text: md,
+          html: '',
+          plainText: '',
+          mime: 'text/markdown',
+          base64: '',
+          errorName: '',
+          errorValue: '',
+          traceback: ''
+        };
+      }
     }
-    if (data['text/plain'] !== undefined) {
+    if (hasPlain) {
       return {
         kind: 'text',
         streamName: '',
@@ -409,10 +592,9 @@ export function parseNotebook(rawJson: string): NotebookDocument {
   const metadata = asRecord(root['metadata']);
   const langInfo = metadata ? asRecord(metadata['language_info']) : undefined;
   const kernelspec = metadata ? asRecord(metadata['kernelspec']) : undefined;
-  const language =
-    (langInfo && typeof langInfo['name'] === 'string' && (langInfo['name'] as string)) ||
-    (kernelspec && typeof kernelspec['language'] === 'string' && (kernelspec['language'] as string)) ||
-    'python';
+  const langInfoName = langInfo && typeof langInfo['name'] === 'string' ? (langInfo['name'] as string).trim() : '';
+  const kernelLang = kernelspec && typeof kernelspec['language'] === 'string' ? (kernelspec['language'] as string).trim() : '';
+  const language = langInfoName || kernelLang || 'python';
 
   const rawCells = root['cells'] as Object[];
   const cells: NotebookCell[] = [];

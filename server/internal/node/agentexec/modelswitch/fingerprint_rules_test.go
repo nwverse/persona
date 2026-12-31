@@ -99,3 +99,25 @@ func TestCodexProcessKeysUseEffectiveSource(t *testing.T) {
 		}
 	}
 }
+
+// A send's exec is the spec the turn runs: the runtime gets its wire model,
+// never the canonical one, and the fingerprint stays what the model and effort
+// make it. Moved verbatim from internal/node/model_exec_test.go (W13-2H).
+func TestSendExecCarriesTheSpecAndItsWireModel(t *testing.T) {
+	t.Setenv(modelhttp.SourceHostsEnv, "")
+	base := modelswitch.Execution{Model: "gemini-4-neon-xhigh"}
+	if got := base.WithExec(nil); got.Exec != nil || got.Model != "gemini-4-neon-xhigh" {
+		t.Fatalf("no exec = %+v", got)
+	}
+	exec := &proto.ExecTurn{
+		Spec:      proto.ExecutionSpec{Runtime: "claude", Channel: "ag", Model: "gemini-4-neon", Effort: "xhigh"},
+		WireModel: "gemini-4-neon-xhigh",
+	}
+	got := (modelswitch.Execution{Model: "gemini-4-neon"}).WithExec(exec)
+	if got.Exec == nil || got.Exec.Spec.Model != "gemini-4-neon" || got.Model != "gemini-4-neon-xhigh" {
+		t.Fatalf("with exec = %+v", got)
+	}
+	if fingerprintOf(got, true, proto.ManagedLauncher{}, false) != fingerprintOf(base, true, proto.ManagedLauncher{}, false) {
+		t.Fatal("exec changed the execution fingerprint")
+	}
+}

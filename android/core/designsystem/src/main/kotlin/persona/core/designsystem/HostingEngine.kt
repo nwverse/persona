@@ -88,6 +88,13 @@ sealed interface HostingEngine {
     }
 }
 
+/** Static artwork next to a label that already names the engine. */
+@Composable
+fun JHostingEngineMark(engine: KnownHostingEngine, size: Dp, modifier: Modifier = Modifier) {
+    val res = if (PersonaTheme.darkTheme) engine.darkDrawable else engine.lightDrawable
+    Image(painterResource(res), null, modifier.size(size), contentScale = ContentScale.Fit)
+}
+
 private const val CustomLetterScale = 0.85f
 
 /**
@@ -97,13 +104,9 @@ private const val CustomLetterScale = 0.85f
 @Composable
 fun JHostingEngineBadge(engine: HostingEngine, size: Dp, modifier: Modifier = Modifier) {
     val palette = PersonaTheme.palette
-    val dark = PersonaTheme.darkTheme
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
         when (engine) {
-            is HostingEngine.Known -> {
-                val res = if (dark) engine.known.darkDrawable else engine.known.lightDrawable
-                Image(painterResource(res), null, Modifier.size(size), contentScale = ContentScale.Fit)
-            }
+            is HostingEngine.Known -> JHostingEngineMark(engine.known, size)
             is HostingEngine.Custom -> {
                 val letterSize = with(LocalDensity.current) { (size * CustomLetterScale).toSp() }
                 Text(

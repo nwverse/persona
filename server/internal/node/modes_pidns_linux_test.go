@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,15 +33,16 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 
 	withPIDNS := func(t *testing.T, pidNS map[int]string, nspids map[int][]int, running map[int]bool) {
 		t.Helper()
-		oldSelf, oldNS, oldNSpids, oldRunning := readSelfPIDNS, readProcPIDNS, readProcNSpids, runningPIDs
-		resetNSPIDCache()
-		readSelfPIDNS = func() string { return hostNS }
-		readProcPIDNS = func(pid int) string { return pidNS[pid] }
-		readProcNSpids = func(pid int) []int { return nspids[pid] }
+		restorePIDNS := hostproc.SetPIDNSReadersForTest(
+			func() string { return hostNS },
+			func(pid int) string { return pidNS[pid] },
+			func(pid int) []int { return nspids[pid] },
+		)
+		oldRunning := runningPIDs
 		runningPIDs = func() map[int]bool { return running }
 		t.Cleanup(func() {
-			readSelfPIDNS, readProcPIDNS, readProcNSpids, runningPIDs = oldSelf, oldNS, oldNSpids, oldRunning
-			resetNSPIDCache()
+			runningPIDs = oldRunning
+			restorePIDNS()
 		})
 	}
 
@@ -92,18 +94,13 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if str(ans["applied"]) != "restart" {
 			t.Fatalf("applied = %q, want restart", str(ans["applied"]))
 		}
-		if gotPID, _ := n.switches().restartProcess(sidA); gotPID != hostPID {
+		if gotPID := n.switches().restartTicket(sidA).Proc().PID(); gotPID != hostPID {
 			t.Fatalf("queued restart pid = %d, want host pid %d", gotPID, hostPID)
 		}
 
 		// While the agent is working, the first try puts itself off until the turn ends.
 		sh := n.switches()
-		waitFor(t, "first try backed off while working", func() bool {
-			sh.mu.Lock()
-			defer sh.mu.Unlock()
-			r := sh.restarts[sidA]
-			return r != nil && !r.applying && !r.retryAt.IsZero()
-		})
+		putOff(t, n, "first try backed off while working")
 
 		// Once the turn ends and the pane becomes idle, the node quits via herdr and resumes in bypassPermissions.
 		quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA), func() {
@@ -118,11 +115,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 			return strings.Contains(typed, "--resume "+sidA) && strings.Contains(typed, "--permission-mode "+proto.ModeBypass)
 		})
 		f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
-		sh.mu.Lock()
-		if r := sh.restarts[sidA]; r != nil {
-			r.retryAt = time.Time{}
-		}
-		sh.mu.Unlock()
+		repick(sh, sidA, time.Now())
 		n.tryModeRestart(sidA)
 		waitFor(t, "restarted in bypass", func() bool { return restartTyped(f) != "" && n.switches().restartMode(sidA) == "" })
 		waitFor(t, "restart settled", func() bool { return !n.switches().inFlight(sidA) })
@@ -187,8 +180,8 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		})
 
 		gotProc := n.liveClaudeProcessInfo(context.Background(), sidA)
-		if gotProc.pid != hostPID {
-			t.Fatalf("liveClaudeProcessInfo pid = %d, want translated host pid %d (colliding pid %d)", gotProc.pid, hostPID, containerPID)
+		if gotProc.PID() != hostPID {
+			t.Fatalf("liveClaudeProcessInfo pid = %d, want translated host pid %d (colliding pid %d)", gotProc.PID(), hostPID, containerPID)
 		}
 
 		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
@@ -241,7 +234,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		})
 		f.setScreen("w1:p1", "────────────\n❯ \n────────────\n? for shortcuts\n")
 		f.after(func(c herdrCall) {
-			if isKeys("shift+tab")(c) && str(c.Params["pane_id"]) == "w1:p1" {
+			if c.String() == shiftTab("w1:p1") {
 				f.setScreen("w1:p1", "────────────\n❯ \n────────────\n⏵⏵ bypass permissions on (shift+tab to cycle)\n")
 			}
 		})
@@ -345,7 +338,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		if pids, err := n.paneProcesses(context.Background(), "w1:p1"); err != nil || len(pids) != 0 {
 			t.Fatalf("paneProcesses in unknown NS = %v, %v; want empty (never colliding host PID)", pids, err)
 		}
-		if proc := n.liveClaudeProcessInfo(context.Background(), sidA); proc.known() {
+		if proc := n.liveClaudeProcessInfo(context.Background(), sidA); proc.Known() {
 			t.Fatalf("liveClaudeProcessInfo in unknown NS without argv = %+v, want unverified", proc)
 		}
 		if p, s := translatePeerPID(0, collidingPID, "linux:1"); p != 0 || s != "" {
@@ -376,7 +369,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 			return strings.Contains(typed, "--permission-mode "+proto.ModeBypass)
 		})
 		proc := n.liveClaudeProcessInfo(context.Background(), sidA)
-		if proc.pid != 0 || proc.pane != "w1:p1" || proc.panePID != collidingPID {
+		if proc.PID() != 0 || proc.Pane() != "w1:p1" || proc.PanePID() != collidingPID {
 			t.Fatalf("unknown NS with matching argv = %+v, want pid=0 pane=w1:p1 panePID=%d", proc, collidingPID)
 		}
 		ans, err := request(t, n, "session.modes", map[string]any{"session_id": sidA, "permission_mode": proto.ModeBypass})
@@ -449,7 +442,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		}
 		writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
-		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour)})
+		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-time.Hour)})
 
 		hostPID := os.Getpid()
 		const innerPID = 1802888
@@ -499,10 +492,10 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 		}
 	})
 
-	t.Run("claudeSessionFile resolves container sessions/<inner-pid>.json via NSpid and parseStatusNSpid parses /proc/status", func(t *testing.T) {
-		got := parseStatusNSpid([]byte("Name:\tclaude\nPid:\t3981990\nNSpid:\t3981990\t1802499\nUid:\t1000\n"))
+	t.Run("claudeSessionFile resolves container sessions/<inner-pid>.json via NSpid and ParseStatusNSpid parses /proc/status", func(t *testing.T) {
+		got := hostproc.ParseStatusNSpid([]byte("Name:\tclaude\nPid:\t3981990\nNSpid:\t3981990\t1802499\nUid:\t1000\n"))
 		if len(got) != 2 || got[0] != 3981990 || got[1] != 1802499 {
-			t.Fatalf("parseStatusNSpid = %v, want [3981990 1802499]", got)
+			t.Fatalf("ParseStatusNSpid = %v, want [3981990 1802499]", got)
 		}
 
 		n, _, home := herdrNode(t)
@@ -516,7 +509,7 @@ func TestBypassAcrossPIDNamespaces(t *testing.T) {
 			map[int][]int{hostPID: {hostPID, containerPID}},
 			map[int]bool{hostPID: true},
 		)
-		sf := n.claudeSessionFile(hostPID)
+		sf := n.claudeDirsOwner().SessionFile(hostPID)
 		if readClaudeSessionID(sf) != sidA {
 			t.Fatalf("claudeSessionFile(%d) = %q (sid=%q), want session %s from container pid file", hostPID, sf, readClaudeSessionID(sf), sidA)
 		}

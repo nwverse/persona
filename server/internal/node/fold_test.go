@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -37,8 +38,9 @@ func TestSessionItemsFoldWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	const sid = "s1"
-	n := &Node{home: t.TempDir(), paths: map[string]string{}, files: map[string]*transcript.File{sid: transcript.NewFile(path)},
-		agents: map[string]host.Agent{}, state: &stateFile{Sessions: map[string]sessionState{}}}
+	n := &Node{home: t.TempDir(),
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords()}
+	n.localTranscripts.Files().Put(sid, transcript.NewFile(path))
 	call := func(params string) (res struct {
 		Items   []proto.Item `json:"items"`
 		More    bool         `json:"more"`
@@ -115,7 +117,7 @@ func TestCodexTurnOverOverridesWorking(t *testing.T) {
 		}
 		return p
 	}
-	n := &Node{paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	now := time.Now()
 	for _, tc := range []struct {
 		events []string
@@ -130,13 +132,13 @@ func TestCodexTurnOverOverridesWorking(t *testing.T) {
 		{[]string{"task_started", "task_complete", "task_started", "context_compacted"}, 2 * time.Hour, false},
 		{nil, 2 * time.Hour, false}, // the tail says nothing about turns
 	} {
-		id := fmt.Sprintf("%08d-0000-0000-0000-000000000000", len(n.paths))
+		id := fmt.Sprintf("%08d-0000-0000-0000-000000000000", n.localTranscripts.Paths().Count())
 		p := write(id+".jsonl", tc.events...)
 		if err := os.Chtimes(p, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
 			t.Fatal(err)
 		}
-		n.paths[id] = p
-		if got := n.codexTurnOver(id, now); got != tc.over {
+		n.localTranscripts.Paths().SetNow(id, p)
+		if got := n.codexTurnOverIn(id, now, nil); got != tc.over {
 			t.Fatalf("%v written %v ago: turn over %v, want %v", tc.events, tc.age, got, tc.over)
 		}
 	}

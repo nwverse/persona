@@ -110,6 +110,95 @@ func RelayInDoubt(err error) bool {
 		errors.As(err, &re) && callerror.Delivered(err) == "yes" && (retryableStartup(re.Code) || OriginUnavailable(err))
 }
 
+// OrdinaryAnswerRows rejects aliases and protected rows on either side of a lookup.
+func OrdinaryAnswerRows(to string, listed, current proto.Session, assistant func(proto.Session) bool) bool {
+	for _, row := range []proto.Session{listed, current} {
+		if row.SessionID != to || row.Assistant || assistant(row) || row.LogicalPlaceholder || row.Origin != "" || row.IsDeleted() || row.Archived {
+			return false
+		}
+	}
+	return true
+}
+
+// An ordinary Agent can terminate an answer attempt without accepting it.
+// Keep the original diagnostic code, but distinguish this local queue decision
+// from an assistant refusal or a transport error that still needs a lookup.
+type agentAnswerRefusal struct{ code string }
+
+func (e agentAnswerRefusal) Error() string     { return e.code }
+func (e agentAnswerRefusal) RelayCode() string { return e.code }
+
+var (
+	AnswerExpired     = agentAnswerRefusal{CodeExpired}
+	AnswerStopped     = agentAnswerRefusal{proto.CodeAgentStopped}
+	AnswerUnconfirmed = agentAnswerRefusal{assistantwire.CodeChannelSendInDoubt}
+)
+
+const (
+	MoveAnswer = iota
+	KeepApproval
+	NotifyOwner
+	NotifyApprovalUnconfirmed
+)
+
+// IsApprovalAnswer also protects restored records that carry only the marker or continuation.
+func IsApprovalAnswer[R, C any](msg *db.RelayMessage[R, C], prefix string) bool {
+	return strings.HasPrefix(msg.From, prefix) || msg.ApprovalResultMarker != "" || msg.Continuation || msg.ContinuationDigest != ""
+}
+
+// AnswerFallback keeps approval results and retry authority in their original conversation.
+func AnswerFallback[R, C any](msg *db.RelayMessage[R, C], err error, runtimeRefused bool, approvalPrefix string) int {
+	if IsApprovalAnswer(msg, approvalPrefix) {
+		if err == AnswerUnconfirmed {
+			return NotifyApprovalUnconfirmed
+		}
+		if runtimeRefused || err == AnswerStopped || err == AnswerExpired {
+			return NotifyOwner
+		}
+		return KeepApproval
+	}
+	if err == AnswerUnconfirmed ||
+		(err == AnswerStopped || err == AnswerExpired) && (!msg.DoubtedAt.IsZero() || !msg.TriedAt.IsZero()) {
+		msg.Text = prompts.RenderUnconfirmedAnswer(msg.Text)
+	}
+	return MoveAnswer
+}
+
+// Keep the node receipt for delivery checks and scope the wait to session.send_once.
+type agentAnswerWait struct{ error }
+
+func (e agentAnswerWait) Unwrap() error { return e.error }
+
+// EndRefusal retains the distinction between an expired terminal wait and
+// other refusals for which a session-bound approval must stay queued.
+func EndRefusal(code string, err error) error {
+	if _, waiting := err.(agentAnswerWait); waiting && code == CodeExpired {
+		return AnswerExpired
+	}
+	return &rpc.Error{Code: code, Message: err.Error()}
+}
+
+// RelaySendError scopes ordinary refusals to session.send_once. A retry follows the
+// transcript checks. The hub cannot dispatch an uncertain identity again.
+func RelaySendError(err error, ordinary, retry bool) error {
+	if !ordinary {
+		return WithWriterRefusal(err)
+	}
+	code, _ := ErrorCode(err)
+	switch {
+	case code == "input_draft" || code == "dialog_open":
+		// Older nodes report just the pre-write code.
+		if delivered := callerror.Delivered(err); delivered == "none" || delivered == "" && !RelayInDoubt(err) {
+			return agentAnswerWait{err}
+		}
+	case code == proto.CodeAgentStopped && !RelayInDoubt(err):
+		return AnswerStopped
+	case code == assistantwire.CodeChannelSendInDoubt && retry:
+		return AnswerUnconfirmed
+	}
+	return WithWriterRefusal(err)
+}
+
 // CardSessionMissing reports err deterministically proves a routed card's reviewer session is gone
 // (session_not_found, a deleted conversation): cardpolicy.CardSessionMissing for a failed relay send, which first
 // excludes a send in doubt (it may have landed).
@@ -166,7 +255,7 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 	if TerminalInputRefusal(err, code) {
 		return FailureRefused
 	}
-	if retryableStartup(code) {
+	if _, waiting := err.(agentAnswerWait); waiting || retryableStartup(code) {
 		return FailureNotNow
 	}
 	if strings.Contains(err.Error(), "is gone") {
@@ -200,10 +289,23 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 		return FailureNotNow
 	case slices.Contains(RelayBusyCodes, code):
 		return FailureBusy
-	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code):
+	case slices.Contains(RelayWaitCodes, code):
+		return FailureNotNow
+	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code), code == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired:
 		return FailureSetup
 	}
 	return FailureRefused
+}
+
+// refusalReason is the reason in err's data.
+func refusalReason(err error) string {
+	var data struct {
+		Reason string `json:"reason"`
+	}
+	if re, ok := errors.AsType[*rpc.Error](err); ok {
+		_ = json.Unmarshal(re.Data, &data)
+	}
+	return data.Reason
 }
 
 // SendNotTaken reports whether a failed relay send provably did not reach its conversation.
@@ -232,6 +334,8 @@ func SendNotTaken(err error, failure int, code, machineOfflineCode string) bool 
 // RefusedBodyKey returns the i18n key for a permanent relay refusal notification body.
 func RefusedBodyKey(tool, superviseTool, code string, runtimeRefusal bool) string {
 	switch {
+	case code == CodeExpired:
+		return "assistant-conversations.relay_expired"
 	case code == proto.CodeAgyChannelRequired:
 		return "assistant-conversations.relay_sign_in_changed"
 	case code == proto.CodeOrchestratorOverrideUnsupported:
@@ -563,102 +667,6 @@ func RelayHoldWith(
 	return 0, false
 }
 
-// RelayCandidate summarizes one queued message for priority/fairness selection in PickRelayIndex.
-type RelayCandidate struct {
-	hold        time.Duration
-	stuck       bool
-	owner       bool
-	urgentConv  bool
-	rank        int
-	queuedSince time.Time
-}
-
-// NewRelayCandidate constructs a RelayCandidate for PickRelayIndex.
-func NewRelayCandidate(hold time.Duration, stuck, owner, urgentConv bool, rank int, queuedSince time.Time) RelayCandidate {
-	return RelayCandidate{
-		hold: hold, stuck: stuck, owner: owner, urgentConv: urgentConv, rank: rank, queuedSince: queuedSince,
-	}
-}
-
-// PickRelayIndex chooses the next eligible queued message index (-1 when all are held) and
-// the shortest wait duration until a held message becomes eligible.
-func PickRelayIndex(items []RelayCandidate, now time.Time, maxWait time.Duration, urgentRelay bool) (idx int, wait time.Duration) {
-	normalize := func(m RelayCandidate) RelayCandidate {
-		if !urgentRelay {
-			m.urgentConv = false
-			if m.rank == RankUrgentP0 || m.rank == RankUrgent {
-				m.rank = RankOther
-			}
-		}
-		return m
-	}
-	idx = -1
-	stuck := -1
-	for j, m := range items {
-		if m.hold > 0 {
-			if wait == 0 || m.hold < wait {
-				wait = m.hold
-			}
-			continue
-		}
-		if m.stuck && stuck < 0 && (m.queuedSince.IsZero() || now.Sub(m.queuedSince) < maxWait) {
-			stuck = j
-			continue
-		}
-		m = normalize(m)
-		if idx < 0 {
-			idx = j
-			continue
-		}
-		picked := normalize(items[idx])
-		if m.owner != picked.owner {
-			if m.owner {
-				idx = j
-			}
-			continue
-		}
-		// Priority overtakes routine work, not a pending owner decision or answer.
-		if min(m.rank, picked.rank) <= RankDecision && m.rank != picked.rank {
-			if m.rank < picked.rank {
-				idx = j
-			}
-			continue
-		}
-		// Once anything reaches the aging limit, the oldest eligible message goes first.
-		// This keeps a steady stream of urgent work from starving routine reports forever.
-		aged := !m.queuedSince.IsZero() && now.Sub(m.queuedSince) >= maxWait
-		pickedAged := !picked.queuedSince.IsZero() && now.Sub(picked.queuedSince) >= maxWait
-		if aged || pickedAged {
-			if aged && (!pickedAged || m.queuedSince.Before(picked.queuedSince)) {
-				idx = j
-			}
-			continue
-		}
-		if m.urgentConv != picked.urgentConv {
-			if m.urgentConv {
-				idx = j
-			}
-			continue
-		}
-		if m.urgentConv && m.rank != picked.rank {
-			if m.rank < picked.rank {
-				idx = j
-			}
-			continue
-		}
-		if m.rank < picked.rank {
-			idx = j
-		}
-	}
-	if idx < 0 {
-		idx = stuck
-	}
-	if idx >= 0 {
-		wait = 0
-	}
-	return idx, wait
-}
-
 // RenderRelayQueueTimeout renders the one-shot localized queue-wait timeout reminder for a queued conversation_send.
 func RenderRelayQueueTimeout(
 	lang i18n.Lang, promptLang string, loc *time.Location,
@@ -679,44 +687,20 @@ func RenderRelayQueueTimeout(
 // Origin refusals share the local retry limit and never consume a permanent failure.
 const relayRetryLimit = 30 * time.Minute
 
-// RelayRetryDelay advances one message's consecutive retry delay. Local errors
-// never consume the permanent failure budget or retire a recoverable message.
-// The caller holds the queue lock and drops both records on success.
-func RelayRetryDelay(permanentFails *map[string]int, id string, failure int, permanent bool, gap, previous time.Duration) (time.Duration, int) {
+// RelayRetryDelay is how long a message waits after an error that came after a wait of previous. finals is how many errors in
+// a row no retry mends, this one, when permanent, among them; mended: this one ends such a row. Local errors never use up
+// those tries or retire a recoverable message.
+func RelayRetryDelay(finals int, permanent, mended bool, failure int, gap, previous time.Duration) time.Duration {
 	if permanent {
-		if *permanentFails == nil {
-			*permanentFails = make(map[string]int)
-		}
-		(*permanentFails)[id]++
-		n := (*permanentFails)[id]
-		return SetupDelay(gap, math.MaxInt64, n), n
-	}
-	if (*permanentFails)[id] > 0 {
-		delete(*permanentFails, id)
-		previous = 0
+		return SetupDelay(gap, math.MaxInt64, finals)
 	}
 	if (failure != FailureLocal && failure != FailureOriginUnavailable) || gap <= 0 {
-		return 0, 0
-	}
-	return max(gap, 2*min(previous, relayRetryLimit/2)), 0
-}
-
-// MsgBackoff returns how long a queued relay still waits under setup backoff or per-message retry backoff.
-func MsgBackoff(setupWait, retryGap, perMsgBackoff time.Duration, isStuck bool, stuckFailedAt, msgFailedAt, now time.Time) time.Duration {
-	if retryGap <= 0 {
 		return 0
 	}
-	if setupWait > 0 {
-		return setupWait
+	if mended {
+		previous = 0
 	}
-	want := max(retryGap, perMsgBackoff)
-	if isStuck && !stuckFailedAt.IsZero() {
-		return max(want-now.Sub(stuckFailedAt), 0)
-	}
-	if !msgFailedAt.IsZero() {
-		return max(want-now.Sub(msgFailedAt), 0)
-	}
-	return 0
+	return max(gap, 2*min(previous, relayRetryLimit/2))
 }
 
 // CountRelayTurns counts direction reversals between forward and backward sends after since, including a new forward send at now.
@@ -777,7 +761,7 @@ func RelayMessageSource(
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: fromTitle}
 	case assistantwire.DaemonAlertTool:
-		return &proto.MessageSource{Kind: proto.SourceExtension, Title: cmp.Or(strings.TrimSpace(fromTitle), "local-daemon")}
+		return &proto.MessageSource{Kind: proto.SourceExtension, Title: cmp.Or(strings.TrimSpace(fromTitle), "local-daemon"), Origin: proto.MessageOriginAlert}
 	case externalQuietTool:
 		if state == "extension" || strings.HasPrefix(from, "external:ext:") {
 			return &proto.MessageSource{Kind: proto.SourceExtension, Title: fromTitle}
@@ -846,11 +830,12 @@ func CollectSentWindow(sent map[[2]string][]time.Time, from, to string, now time
 // RelayRateDue returns when the rate window has room again (zero if immediately eligible) along with the limiting count, limit, and description.
 func RelayRateDue(pairTs, fromTs []time.Time, window time.Duration, pairMax, fromMax int, exemptFrom bool) (due time.Time, count, limit int, what string) {
 	over := func(ts []time.Time, lim int) time.Time {
-		if len(ts) < lim {
+		if lim <= 0 || len(ts) < lim {
 			return time.Time{}
 		}
-		slices.SortFunc(ts, time.Time.Compare)
-		return ts[len(ts)-lim].Add(window)
+		sorted := slices.Clone(ts)
+		slices.SortFunc(sorted, time.Time.Compare)
+		return sorted[len(sorted)-lim].Add(window)
 	}
 	due, count, limit, what = over(pairTs, pairMax), len(pairTs), pairMax, "messages to that conversation"
 	if !exemptFrom {
@@ -859,6 +844,70 @@ func RelayRateDue(pairTs, fromTs []time.Time, window time.Duration, pairMax, fro
 		}
 	}
 	return due, count, limit, what
+}
+
+// RenderWorkerSupervise keeps task leader diagnostics within the legacy field limits.
+// Spend any remaining inline space on report text after reserving delivery evidence and instructions.
+func RenderWorkerSupervise(entries []prompts.SuperviseEntry, maxBytes int) string {
+	bounded := legacyEvidencePreviews(entries)
+	text := prompts.RenderWorkerSupervise(bounded)
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	const reportHeaderBytes = len("\n   It said:\n")
+	out, reports := slices.Clone(bounded), 0
+	for i, e := range bounded {
+		if e.Said != "" {
+			out[i].Said = ""
+			reports++
+		}
+	}
+	if reports == 0 {
+		return text
+	}
+	remaining := maxBytes - len(prompts.RenderWorkerSupervise(out))
+	if remaining <= 0 {
+		return text // Keep the bounded reports when protected content alone needs the relay's overflow handling.
+	}
+	for i, e := range bounded {
+		if e.Said == "" {
+			continue
+		}
+		room := remaining/reports - reportHeaderBytes
+		reports--
+		if evidenceBytes(e.Said) <= room {
+			out[i].Said = e.Said
+		} else {
+			out[i].Said = workerReportExcerpt(entries[i].Said, min(len(e.Said), room), room)
+		}
+		if out[i].Said == "" {
+			return text // Let the relay handle overflow with every report present.
+		}
+		remaining -= evidenceBytes(out[i].Said) + reportHeaderBytes
+	}
+	if preview := prompts.RenderWorkerSupervise(out); len(preview) <= maxBytes {
+		return preview
+	}
+	return text
+}
+
+func workerReportExcerpt(report string, maxBytes, room int) string {
+	var best string
+	for lo, hi := 1, maxBytes; lo <= hi; {
+		mid := lo + (hi-lo)/2
+		excerpt := legacyDiagnosticExcerpt(report, "agent report", mid)
+		if evidenceBytes(excerpt) > room {
+			hi = mid - 1
+			continue
+		}
+		lo = mid + 1
+		body := strings.TrimSpace(excerpt)
+		if body != "" && body != "…" &&
+			!(strings.HasPrefix(body, "… [agent report truncated: ") && !strings.Contains(body, "\n")) {
+			best = excerpt
+		}
+	}
+	return best
 }
 
 // RenderSuperviseDigest renders a sorted, coalesced supervision entry list with all kind-derived header flags populated.
@@ -870,7 +919,7 @@ func RenderSuperviseDigest(
 	sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided,
 	sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox string,
 ) string {
-	return prompts.RenderSupervise(prompts.Supervise{
+	spec := prompts.Supervise{
 		Level: level, Entries: entries, Leader: leader, Background: background,
 		PromptContextDedup: promptContextDedup, Fresh: fresh, Side: side, Escalated: escalated,
 		BackgroundEscalated: slices.ContainsFunc(entries, func(e prompts.SuperviseEntry) bool { return e.Kind == sigEscalated && e.Background }),
@@ -885,43 +934,42 @@ func RenderSuperviseDigest(
 		Asked:       asked,
 		AskMinutes:  askMinutes,
 		PushGrading: asked && quietMode,
-	})
-}
-
-// SetNested stores (*m)[outer][inner] = v, initializing both map levels on demand.
-func SetNested[V any](m *map[string]map[string]V, outer, inner string, v V) {
-	if *m == nil {
-		*m = map[string]map[string]V{}
 	}
-	per := (*m)[outer]
-	if per == nil {
-		per = map[string]V{}
-		(*m)[outer] = per
-	}
-	per[inner] = v
-}
-
-// DeleteNested deletes m[outer][inner] and prunes m[outer] if it becomes empty.
-func DeleteNested[V any](m map[string]map[string]V, outer, inner string) {
-	if per := m[outer]; per != nil {
-		delete(per, inner)
-		if len(per) == 0 {
-			delete(m, outer)
+	spec.Entries = legacyEvidencePreviews(entries)
+	base := prompts.RenderSupervise(spec)
+	if !side {
+		if preview := compactEvidencePreview(entries, promptContextDedup); preview != nil {
+			spec.Entries = preview
+			if text := prompts.RenderSupervise(spec); len(text) <= len(base) {
+				return text
+			}
 		}
 	}
+	return base
 }
 
 // MissingSupervisors distinguishes an absent conversation from a failed inventory read.
 // A logical conversation may move between its home and its current execution node.
 func MissingSupervisors(ctx context.Context, primary string, machines, ids []string, sessions func(context.Context, string) ([]proto.Session, error), canonical func(string) string, resolve func(string) (string, string)) ([]proto.Session, map[string]bool) {
+	list, missing, _ := SupervisorRows(ctx, primary, machines, ids, sessions, canonical, resolve)
+	return list, missing
+}
+
+// SupervisorRows resolves missing status and the authoritative proto.Session row for each id
+// by matching both canonical machine identity and session ID. It prefers the resolved execution
+// machine over the home machine and never lets an unrelated machine's same-ID row shadow it.
+func SupervisorRows(ctx context.Context, primary string, machines, ids []string, sessions func(context.Context, string) ([]proto.Session, error), canonical func(string) string, resolve func(string) (string, string)) ([]proto.Session, map[string]bool, map[string]proto.Session) {
 	list, err := sessions(ctx, primary)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
+	primaryKey := canonical(primary)
+	byMachine := map[string][]proto.Session{primaryKey: list}
 	listed := map[string]bool{}
 	for _, row := range list {
-		listed[row.SessionID] = row.Status != proto.StatusOffline
+		listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
 	}
+	machines = slices.Clone(machines)
 	homes := map[string][2]string{}
 	for _, id := range ids {
 		if _, ok := homes[id]; ok {
@@ -934,7 +982,7 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 			machines = append(machines, execution)
 		}
 	}
-	seen := map[string]bool{canonical(primary): true}
+	seen := map[string]bool{primaryKey: true}
 	unknown := map[string]bool{}
 	for _, mid := range machines {
 		key := canonical(mid)
@@ -947,15 +995,34 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 			unknown[key] = !errors.Is(err, apierr.ErrOffline)
 			continue
 		}
+		byMachine[key] = rows
 		for _, row := range rows {
 			listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
 		}
 	}
-	missing := map[string]bool{}
-	for id, pair := range homes {
-		missing[id] = !listed[id] && !unknown[pair[0]] && !unknown[pair[1]]
+	findOnline := func(machineKey, id string) (proto.Session, bool) {
+		for _, row := range byMachine[machineKey] {
+			if row.SessionID == id && row.Status != proto.StatusOffline && (row.MachineID == "" || canonical(row.MachineID) == machineKey) {
+				return row, true
+			}
+		}
+		return proto.Session{}, false
 	}
-	return list, missing
+	missing := map[string]bool{}
+	authRows := map[string]proto.Session{}
+	for id, pair := range homes {
+		homeKey, execKey := pair[0], pair[1]
+		missing[id] = !listed[id] && !unknown[homeKey] && !unknown[execKey]
+		homeRow, hasHome := findOnline(homeKey, id)
+		if execKey != homeKey && hasHome && canonical(string(homeRow.ExecutionMachineID())) == execKey {
+			authRows[id] = homeRow
+		} else if row, ok := findOnline(execKey, id); ok {
+			authRows[id] = row
+		} else if hasHome {
+			authRows[id] = homeRow
+		}
+	}
+	return list, missing, authRows
 }
 
 // ReviewRefusalRetryable requires evidence about all attempts, including a

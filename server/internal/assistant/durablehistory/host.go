@@ -59,8 +59,24 @@ type PendingInteractionsFunc func(machine, sid string) []proto.Interaction
 // means no open-plan protection beyond transcript-intrinsic boundaries.
 type OpenPlanIDsFunc func(ctx context.Context, machine, sid string) []string
 
+// AfterHistorySyncFunc runs after durable history persists or confirms a synced conversation page. The root supplies
+// it so Space conversations whose first durable page was missing at registration are adopted once synced. A nil
+// function skips post-sync hooks.
+type AfterHistorySyncFunc func(ctx context.Context, st PageStore, machine string, c proto.Session)
+
 // Option configures a Component at construction.
 type Option func(*Component)
+
+// WithReconnectGrace identifies machines shown from a retained snapshot while their node reconnects.
+func WithReconnectGrace(f func(string) bool) Option {
+	return func(c *Component) { c.reconnectGrace = f }
+}
+
+// WithConnected tells the machines whose node is connected to this process now, past any reconnect grace, so a read of
+// one of them does not ask the hub whether it is offline. A machine it does not vouch for is still looked up there.
+func WithConnected(f func(machine string) bool) Option {
+	return func(c *Component) { c.connected = f }
+}
 
 // WithPendingInteractions supplies the live fleet interactions used to keep active approval/decision/plan rounds
 // visible during background folding.
@@ -73,21 +89,38 @@ func WithOpenPlanIDs(f OpenPlanIDsFunc) Option {
 	return func(c *Component) { c.openPlanIDs = f }
 }
 
+// WithAfterHistorySync supplies the post-sync callback run after sweep or delta sync confirms a conversation's durable
+// page.
+func WithAfterHistorySync(f AfterHistorySyncFunc) Option {
+	return func(c *Component) { c.afterHistorySync = f }
+}
+
 // Component is durable conversation history, with its book: what changed, what was read, the probes, the retries and
 // the stores in flight; and the manager's origin book as Booked reads it.
 type Component struct {
+	reconnectGrace      func(string) bool
+	connected           func(string) bool
 	host                Host
 	history             conversationHistoryBook
 	booked              conversationhistory.Book[struct{}]
 	pendingInteractions PendingInteractionsFunc
 	openPlanIDs         OpenPlanIDsFunc
+	afterHistorySync    AfterHistorySyncFunc
 }
 
 // New is durable history on h, with an empty book.
 func New(h Host, opts ...Option) *Component {
 	c := &Component{host: h}
 	for _, opt := range opts {
-		opt(c)
+		if opt != nil {
+			opt(c)
+		}
 	}
 	return c
+}
+
+func (c *Component) notifyAfterHistorySync(ctx context.Context, st PageStore, machine string, sess proto.Session) {
+	if c != nil && c.afterHistorySync != nil {
+		c.afterHistorySync(ctx, st, machine, sess)
+	}
 }

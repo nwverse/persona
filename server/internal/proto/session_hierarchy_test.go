@@ -352,6 +352,25 @@ func TestSessionHiddenByDirectoryCopyOnWrite(t *testing.T) {
 	}
 }
 
+// Per-session visibility is sparse and copy-on-write, like HiddenByDirectory.
+func TestSessionHiddenCopyOnWrite(t *testing.T) {
+	var a Session
+	a.SetSessionHidden(false)
+	if a.Hierarchy != nil {
+		t.Fatal("default visibility allocated sparse metadata")
+	}
+	a.SetSessionHidden(true)
+	b := a
+	b.SetSessionHidden(false)
+	if !a.SessionHidden() || !a.IsHidden() || b.SessionHidden() || b.IsHidden() || b.Hierarchy != nil {
+		t.Fatal("session visibility update mutated a shared row")
+	}
+	kept := a.Hierarchy
+	if n := testing.AllocsPerRun(100, func() { a.SetSessionHidden(true) }); n != 0 || a.Hierarchy != kept {
+		t.Fatal("unchanged session visibility allocated")
+	}
+}
+
 // Cross-machine hierarchy fields (folded_under_machine_id, parent_machine_id, a2a_task_id, subagent_origin)
 // live in sparse SessionHierarchy, round-trip cleanly on the wire, remain zero-alloc when unchanged, and omit
 // empty keys for ordinary same-machine rows.
@@ -686,5 +705,59 @@ func TestAStoredCardHasNoTitleItWasLent(t *testing.T) {
 	}
 	if kept := ix.WithOwnTitle("Own").Stored(); kept.SessionTitle != "Own" {
 		t.Errorf("its own title is kept as %q", kept.SessionTitle)
+	}
+}
+
+func TestSessionReportedModelsWire(t *testing.T) {
+	var row Session
+	row.MachineID = "box"
+	row.SessionID = "sess-1"
+	input := map[string]string{
+		"gateway/team-model-alpha-cc": "model-alpha-20261118",
+	}
+	row.SetReportedModels(input)
+	input["gateway/team-model-alpha-cc"] = "mutated" // caller mutation must not affect the stored map
+
+	b, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"reported_models":{"gateway/team-model-alpha-cc":"model-alpha-20261118"}`) {
+		t.Fatalf("session wire missing reported_models: %s", b)
+	}
+	ref, err := json.Marshal(wireOf((*sessionJSON)(&row)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, row) {
+		t.Fatalf("round trip: got=%+v want=%+v (err=%v)", back.Hierarchy, row.Hierarchy, err)
+	}
+
+	// Copy-on-write and zero-alloc on unchanged map.
+	clone := row
+	kept := row.Hierarchy
+	same := map[string]string{"gateway/team-model-alpha-cc": "model-alpha-20261118"}
+	if n := testing.AllocsPerRun(100, func() {
+		row.SetReportedModels(same)
+	}); n != 0 || row.Hierarchy != kept {
+		t.Fatalf("unchanged SetReportedModels allocated %v times", n)
+	}
+	clone.SetReportedModels(nil)
+	if clone.ReportedModels() != nil || clone.Hierarchy != nil || row.ReportedModels()["gateway/team-model-alpha-cc"] != "model-alpha-20261118" {
+		t.Fatalf("clearing clone mutated original or left dangling hierarchy: clone=%+v orig=%+v", clone.Hierarchy, row.Hierarchy)
+	}
+	plainBytes, err := json.Marshal(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "reported_models") {
+		t.Fatalf("empty reported_models must be omitted on wire: %s", plainBytes)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Session{}) > sessionSizeClass-mallocHeader {
+		t.Fatalf("Session exceeded size class: %d > %d", unsafe.Sizeof(Session{}), sessionSizeClass-mallocHeader)
 	}
 }

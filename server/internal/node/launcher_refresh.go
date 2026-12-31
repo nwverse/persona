@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,8 +28,9 @@ func managedClaudeFingerprint(l proto.ManagedLauncher) string {
 	clear := envClearFor(l)
 	slices.Sort(clear)
 	effort := launcherDefaultEffort(l)
+	modelEfforts := modelswitch.ModelEffortDefaultsFor(l)
 	var noEffort []string
-	if effort != "" {
+	if effort != "" || len(modelEfforts) > 0 {
 		noEffort = noEffortModels(l)
 		slices.Sort(noEffort)
 	}
@@ -37,13 +39,15 @@ func managedClaudeFingerprint(l proto.ManagedLauncher) string {
 		Settings                   map[string]string
 		OutputLimits               map[string]int
 		Model, Effort              string
+		ModelDefaultEfforts        modelswitch.ModelEffortDefaults `json:",omitempty"`
 		MergeNoProxy               bool
 		DisableOneMillionSuffix    bool   `json:",omitempty"`
 		Local                      bool   `json:",omitempty"`
 		Program                    string `json:",omitempty"`
 	}{
 		Env: managedEnv(l), Clear: slices.Compact(clear), Args: append([]string(nil), l.Args...), NoEffort: noEffort,
-		Settings: managedSettingsEnv(l), OutputLimits: outputLimits(l), Model: l.Model, Effort: effort, MergeNoProxy: mergesNoProxy(l),
+		Settings: managedSettingsEnv(l), OutputLimits: outputLimits(l), Model: l.Model, Effort: effort,
+		ModelDefaultEfforts: modelEfforts, MergeNoProxy: mergesNoProxy(l),
 		DisableOneMillionSuffix: l.DisableOneMillionSuffix, Local: l.Local, Program: l.Program,
 	})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
@@ -65,16 +69,16 @@ func managedLaunchStamp(name, config, settings, nodeDir string) string {
 }
 
 func (n *Node) readyManagedLauncher(ctx context.Context, name string) (proto.ManagedLauncher, error) {
-	l, _ := n.managedLauncher(name)
+	l, _ := n.managed.Launcher(name)
 	if !l.Withheld {
 		return l, nil
 	}
 	if err := n.ensureManaged(ctx, name); err != nil {
 		return proto.ManagedLauncher{}, err
 	}
-	l, ok := n.managedLauncher(name)
+	l, ok := n.managed.Launcher(name)
 	if !ok || l.Withheld {
-		return proto.ManagedLauncher{}, errManagerAway(name)
+		return proto.ManagedLauncher{}, machineops.ManagerAwayError(name)
 	}
 	return l, nil
 }
@@ -93,7 +97,7 @@ func parseProcessEnviron(raw []byte) map[string]string {
 }
 
 func (n *Node) managedLauncherProcess(id string) (pid int, start string) {
-	pid, start = n.agentProcess(id)
+	pid, start = n.agentProcessIn(id, nil)
 	if pid > 0 && start == "" { // older session files do not record a platform-specific process start
 		start = procStartMark(pid)
 	}
@@ -107,9 +111,9 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	if n.restarting(id) {
 		return false, nil
 	}
-	st, had := n.state.get(id)
-	if st.Launcher != "" {
-		if _, ok := n.managedCatalog(st.Launcher); !ok {
+	st, had := n.state.Get(id)
+	if st.Launcher() != "" {
+		if _, ok := n.managed.Catalog(st.Launcher()); !ok {
 			return false, nil
 		}
 	}
@@ -124,12 +128,12 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	name, fingerprints, stamped := strings.Cut(env[managedLaunchConfigEnv], ":")
 	if !stamped {
 		// A record's launcher alone does not name the process: a bare Claude can resume that conversation too.
-		if run, ok := n.sessionRun(id); !ok || run.PID != pid || run.Start != start || !mcpConfigsHold(run.MCPConfig, n.agentMCPConfig()) {
+		if run, ok := n.claudeDirsOwner().SessionRun(id); !ok || run.RunPID() != pid || run.RunStart() != start || !mcpConfigsHold(run.RunMCPConfig(), n.agentMCPConfig()) {
 			return false, nil
 		}
-		name = st.Launcher
+		name = st.Launcher()
 	}
-	l, ok := n.managedLauncher(name)
+	l, ok := n.managed.Launcher(name)
 	if !ok || l.AgentType() != "claude" {
 		return false, nil
 	}
@@ -170,9 +174,9 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	if cwd == "" {
 		return false, refusal(notDelivered, "Cannot find the conversation's folder to resume it with updated provider settings.", nil)
 	}
-	execution := n.ranExecution(id, st)
+	execution := n.ranExecution(id, st.LaunchRestore())
 	if _, _, err := n.checkSwitchLauncher(pctx, id, name, execution.Model); err != nil {
-		return false, asSwitchError(err, switchUnsupported)
+		return false, modelswitch.AsSwitchError(err, modelswitch.SwitchUnsupported)
 	}
 	if err := n.refreshHosts(pctx, h); err != nil {
 		return false, refusal(notDelivered, "Cannot verify that the terminal is idle to apply updated provider settings.", nil)
@@ -194,7 +198,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 		return false, refusal(notDelivered, err.Error(), nil)
 	}
 	// A revision arriving during preparation will be checked on the next send if the process remains the same.
-	if latest, ok := n.managedLauncher(name); !ok || latest.Withheld || latest.AgentType() != "claude" ||
+	if latest, ok := n.managed.Launcher(name); !ok || latest.Withheld || latest.AgentType() != "claude" ||
 		managedClaudeFingerprint(latest) != config {
 		return false, refusal(notDelivered, "The provider settings changed again. Send the message again to use the latest settings.", nil)
 	}
@@ -203,7 +207,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 		Starting: true, StartedByPersona: had, UpdatedAt: time.Now().UTC(), WorkspaceID: a.WorkspaceID}
 	row.SetPendingChanges(n.pendingSwitch(id), nil)
 	if !n.switches().begin(id, row) {
-		return false, switchUnderWay()
+		return false, modelswitch.SwitchUnderWay()
 	}
 	defer func() {
 		if serving := n.switches().end(id); serving != nil && serving != n {

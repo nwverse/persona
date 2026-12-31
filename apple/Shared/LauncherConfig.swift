@@ -456,11 +456,17 @@ nonisolated struct LauncherPreset: Decodable, Hashable, Sendable, Identifiable {
     var signupURL: String?
     /// The name in the request's language (「智谱 GLM」); `name` stays the plain one (built-in presets).
     var displayName: String?
+    /// Presets sharing a group are offered as one row, then their variants (built-in presets).
+    var group: String?
+    var groupName: String?
+    var groupDescription: String?
+    var variantName: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, plugin, name, description, kind, api, model, models, auth
+        case id, plugin, name, description, kind, api, model, models, auth, group
         case baseURL = "base_url", smallModel = "small_model", keyHint = "key_hint", modelsError = "models_error"
         case signupURL = "signup_url", displayName = "display_name"
+        case groupName = "group_name", groupDescription = "group_description", variantName = "variant_name"
     }
 
     /// The hub's built-in presets' plugin.
@@ -468,6 +474,10 @@ nonisolated struct LauncherPreset: Decodable, Hashable, Sendable, Identifiable {
     var isBuiltin: Bool { plugin == Self.builtinPlugin }
     /// What it is called: the display name, else the name.
     var title: String { displayName.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? name }
+    /// What the group is called in the picker, and what this preset is called inside it.
+    var groupTitle: String { groupName.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? group ?? "" }
+    var groupDetail: String? { groupDescription.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } }
+    var variantTitle: String { variantName.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 } ?? title }
     /// 「Key 从哪拿」's page: the signup URL when it is a web address.
     var signup: URL? {
         guard let s = signupURL?.trimmingCharacters(in: .whitespaces), let u = URL(string: s),

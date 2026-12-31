@@ -57,7 +57,11 @@ func TestPulledSpanRules(t *testing.T) {
 		{"an uppercase trace id", func(s *proto.RelaySpan) { s.TraceID = proto.RelayTraceID(strings.ToUpper(nodeTrace)) }, false},
 		{"a trace id of zeros", func(s *proto.RelaySpan) { s.TraceID = proto.RelayTraceID(strings.Repeat("0", 32)) }, false},
 		{"a short span id", func(s *proto.RelaySpan) { s.SpanID = "b7ad6b71" }, false},
+		{"node session.items RPC span", func(s *proto.RelaySpan) { s.Name = SpanNodeSessionItems }, true},
+		{"node session.info RPC span", func(s *proto.RelaySpan) { s.Name = SpanNodeSessionInfo }, true},
+		{"node machine.herdr RPC span", func(s *proto.RelaySpan) { s.Name = SpanNodeMachineHerdr }, true},
 		{"the hub's span name", func(s *proto.RelaySpan) { s.Name = "message.send" }, false},
+		{"unlisted node rpc name", func(s *proto.RelaySpan) { s.Name = "session.send" }, false},
 		{"a name of its own", func(s *proto.RelaySpan) { s.Name = "Send to Grace" }, false},
 		{"another kind", func(s *proto.RelaySpan) { s.Kind = "page" }, false},
 		{"no kind", func(s *proto.RelaySpan) { s.Kind = "" }, false},
@@ -194,6 +198,64 @@ func TestNodeResources(t *testing.T) {
 	var m nodeResources
 	if got := resourceText(m.of(own, "C:\\Users\\grace")); got != "service.name=persona-node" {
 		t.Errorf("a version that is no token left: %s", got)
+	}
+}
+
+// builtVersions are what the builds make of a version: git describe's and the minute of the build, or a channel's.
+var builtVersions = []string{
+	"v0.27.0", "v0.27.0-beta.1", "v0.27.0-beta.12-202612260559",
+	"v0.27.0-beta.1-903-g5ba965eb08e-202612250711",
+	"v0.27.0-beta.1-1321-g202a39ab297-202612260559", // the first of 32 characters after the last dot
+	"v0.27.0-beta.1-1321-g202a39ab29f-202612260559",
+	"v0.27.0-beta.1-10000-g1234567890-202701010000",
+	"v0.27.0-beta.1-10000-gabcdefabcd-dirty-202701010000",
+	"web-dev-202a39ab297c-202612260559", "master-202a39ab297c-202612260559",
+}
+
+// Everything a program sends says which build sent it, however many commits it is past its tag. A node's spans say the
+// node's.
+func TestBuiltVersionLeaves(t *testing.T) {
+	none := newSettings(nil, func(string) string { return "" })
+	for _, version := range builtVersions {
+		var r Run
+		if got, _ := r.resource("persona-hub", version, "", none).Set().Value("service.version"); got.AsString() != version {
+			t.Errorf("the hub's own %s leaves as %q", version, got.AsString())
+		}
+		var n nodeResources
+		if got := resourceText(n.of(resource.NewSchemaless(), version)); got != "service.name=persona-node,service.version="+version {
+			t.Errorf("a node's %s leaves as %q", version, got)
+		}
+	}
+	// Nothing else gets through by looking like one, or as another key.
+	e := NewEgress(hostName, userName)
+	long := builtVersions[4]
+	for _, key := range []string{"service.version", "deployment.environment.name", "persona.extension.id", "persona.bus.name"} {
+		if e.String(key, long) {
+			t.Errorf("%s = %s left as text from anywhere", key, long)
+		}
+	}
+	named := newSettings(nil, func(name string) string {
+		if name == envResource {
+			return "deployment.environment.name=" + long
+		}
+		return ""
+	})
+	if got, ok := new(Run).resource("persona-hub", "v1.2.3", "", named).Set().Value("deployment.environment.name"); ok {
+		t.Errorf("an environment's name left as a version: %s", got.AsString())
+	}
+	if got := e.Text("asked for " + long); strings.Contains(got, "g202a39ab297") {
+		t.Errorf("free text left with it: %q", got)
+	}
+	for _, not := range []string{long + "-" + userName, long + "-13800138000", "v0.27.0-1321-gsk1234567890abcdef-202612260559",
+		"0.27.0-beta.1-1321-g202a39ab297-202612260559", "nightly-202a39ab297c-202612260559"} {
+		var r Run
+		if got, ok := r.resource("persona-hub", not, "", none).Set().Value("service.version"); ok {
+			t.Errorf("%q left as the hub's version %q", not, got.AsString())
+		}
+		var n nodeResources
+		if got := resourceText(n.of(resource.NewSchemaless(), not)); got != "service.name=persona-node" {
+			t.Errorf("%q left as a node's version: %s", not, got)
+		}
 	}
 }
 

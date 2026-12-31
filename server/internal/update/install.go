@@ -46,9 +46,19 @@ func copyFile(from, to string) error {
 // new binary next) leaves the old file or the whole new one, never an empty or partial one. A failure removes the
 // temp file.
 func replaceFile(path string, perm os.FileMode, write func(*os.File) error) error {
-	tmp := path + ".new"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	return replaceFileBy(os.Rename, path, perm, write)
+}
+
+// replaceFileBy is replaceFile with the step that puts the synced temp file in path's place.
+func replaceFileBy(place func(tmp, path string) error, path string, perm os.FileMode, write func(*os.File) error) error {
+	out, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.new")
 	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	if err := out.Chmod(perm); err != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	err = write(out)
@@ -59,7 +69,7 @@ func replaceFile(path string, perm os.FileMode, write func(*os.File) error) erro
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp, path)
+		err = place(tmp, path)
 	}
 	if err != nil {
 		os.Remove(tmp)
@@ -276,4 +286,33 @@ func Save(path string, v any) error {
 		_, err := out.Write(b)
 		return err
 	})
+}
+
+// SaveExisting rewrites a marker only while it is still at path, and fails with os.ErrNotExist once a supervisor has
+// claimed it (ClaimPending) or a confirmation has retired it. The exchange is one step, so a claim comes either before
+// it (nothing is written) or after it (the claim takes the new content). A plain Save would create the marker again.
+func SaveExisting(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return replaceFileBy(replaceExisting, path, 0o600, func(out *os.File) error {
+		_, err := out.Write(b)
+		return err
+	})
+}
+
+func replaceExisting(tmp, path string) error {
+	err := exchange(tmp, path)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// No exchange on this system or file system: a claim between these two calls is not seen.
+		if _, err := os.Lstat(path); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+	if err == nil {
+		_ = os.Remove(tmp) // the content before
+	}
+	return err
 }

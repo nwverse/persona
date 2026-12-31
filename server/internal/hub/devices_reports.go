@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -65,6 +67,7 @@ func (h *Hub) startDevices(ctx context.Context) {
 			if !w.Until.IsZero() && w.Until.Before(until) {
 				m.warmUntil = w.Until
 			}
+			m.indexWarmUntil = m.warmUntil
 			n++
 		}
 		h.machines = append(h.machines, m)
@@ -98,7 +101,8 @@ func (h *Hub) newManagedMachine(mc MachineConfig) *Machine {
 func (h *Hub) retryMachineAssignments(ctx context.Context) bool {
 	d := &h.devices
 	d.mu.Lock()
-	ownersRead, keptRead := d.assignRead, d.keptRead
+	ownersRead := h.devices.owners.Ready()
+	keptRead := d.keptRead
 	d.mu.Unlock()
 	if ownersRead && keptRead {
 		return true
@@ -167,8 +171,7 @@ func markedUnknown(list []proto.Session) []proto.Session {
 	return list
 }
 
-// devicesUp: the carrier is connected and has reported its machines (devicesUpFor): hub.json's machines nobody moved,
-// and what names no machine.
+// devicesUp reports readiness of the configured carrier.
 func (h *Hub) devicesUp() bool { return h.devicesUpFor(h.devicesOwner()) }
 
 // devicesUpFor: manager owner is connected and has reported its machines.
@@ -184,20 +187,15 @@ func (d *devicesState) upChanLocked(owner string) chan struct{} {
 	if d.up == nil {
 		d.up, d.upOpen = map[string]chan struct{}{}, map[string]bool{}
 	}
-	up, ok := d.up[owner]
-	if !ok {
-		up = make(chan struct{})
-		d.up[owner] = up
+	if d.up[owner] == nil {
+		d.up[owner] = make(chan struct{})
 	}
-	return up
+	return d.up[owner]
 }
 
-// waitDevicesFor returns nil once manager owner is up; errManagerOffline at once while it is not, unless the hub just
-// started (its machines shown as before) and owner has not reported since: then a call waits for it that long. A
-// manager of the roster that is away is waited for like the carrier; a machine nobody is known to carry
-// (unknownMachineOwner: the ownership could not be read, ownership.go) is offline at once.
+// Only a known owner awaiting its first inventory gets the ordinary warm-start wait.
 func (h *Hub) waitDevicesFor(ctx context.Context, owner string) error {
-	if owner == unknownMachineOwner {
+	if owner == assignment.Unavailable {
 		return errManagerOffline
 	}
 	d := &h.devices
@@ -206,24 +204,23 @@ func (h *Hub) waitDevicesFor(ctx context.Context, owner string) error {
 		d.mu.Unlock()
 		return nil
 	}
-	up, until := d.upChanLocked(owner), d.warmUntil
-	if d.reportedSince[owner] { // its start is over: from now on a call without it fails at once
-		until = time.Time{}
-	}
-	d.mu.Unlock()
-	if !time.Now().Before(until) {
+	if d.reportedSince[owner] || !time.Now().Before(d.warmUntil) {
+		d.mu.Unlock()
 		return errManagerOffline
 	}
-	t := time.NewTimer(time.Until(until))
-	defer t.Stop()
-	select {
-	case <-up:
-		return nil
-	case <-t.C:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	return errManagerOffline
+	up, until := d.upChanLocked(owner), d.warmUntil
+	d.mu.Unlock()
+	return hubedge.WaitManagerSignal(ctx, up, nil, until, errManagerOffline)
+}
+
+// The old inventory can outlive its bus connection until devicesGone runs.
+func (h *Hub) linkManagerReady() bool {
+	h.bus.mu.Lock()
+	defer h.bus.mu.Unlock()
+	h.devices.mu.Lock()
+	defer h.devices.mu.Unlock()
+	c := h.bus.current[busAssistant]
+	return c != nil && !c.replaced && h.devices.upOpen[busAssistant] && !h.devices.fresh[busAssistant]
 }
 
 // awaitManager is awaitManagerFor the carrier.
@@ -231,8 +228,7 @@ func (h *Hub) awaitManager(ctx context.Context, limit time.Duration) bool {
 	return h.awaitManagerFor(ctx, h.devicesOwner(), limit)
 }
 
-// awaitManagerFor is waitDevicesFor what cannot wait long (a WebSocket handshake, a peer's request): at most limit.
-// True once manager owner is up.
+// awaitManagerFor caps the warm-start wait for a WebSocket handshake or a peer request.
 func (h *Hub) awaitManagerFor(ctx context.Context, owner string, limit time.Duration) bool {
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -334,8 +330,8 @@ func (h *Hub) applyDeviceReport(owner string, generation int64, st devicewire.St
 		was := m.online || m.warmLocked(now)
 		wasConn, wasAt := m.connected, m.connectedAt
 		snap := s.Machine
-		// online is the node connected now, as it was when the hub connected it (self-update waits for it, the node
-		// updates go to it); the manager's warm start is warmUntil, as the hub's own was (the apps see both as online).
+		// online is the manager's Connected: a call would go out now. It is true during the manager's warm start too, while
+		// its node is still away (#5356); warmUntil is zero once the node is really back (hubActivity.Offline).
 		m.snap, m.info, m.online, m.err = &snap, s.Info, s.Connected, s.Machine.Error
 		m.setName(name)
 		if s.Machine.LastSeen.After(m.lastSeen) {
@@ -434,6 +430,9 @@ func (h *Hub) applyDeviceReport(owner string, generation int64, st devicewire.St
 	fresh := d.fresh[owner]
 	delete(d.fresh, owner)
 	d.mu.Unlock()
+	if fresh && owner == busAssistant {
+		h.slot.ManagerReadChanged()
+	}
 	for _, m := range gone {
 		m.mu.Lock()
 		if h.deviceGeneration(owner) == generation && cmp.Or(m.owner, h.devicesOwner()) == owner {

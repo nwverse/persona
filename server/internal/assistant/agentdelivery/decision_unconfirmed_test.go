@@ -1,7 +1,10 @@
 package agentdelivery
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -187,6 +190,83 @@ func TestReplacedKeepsEveryAnswerOnItsWay(t *testing.T) {
 			}
 		}
 	})
+}
+
+// An answer that did not arrive is kept until the link its Agent was given for it is released, however long that takes.
+func TestReplacedKeepsAnAnswerWhoseLinkIsNotReleased(t *testing.T) {
+	r := decisionAnswerReceipt{DecisionAskedAt: time.Now().Add(-26 * time.Hour), Delivery: "none", ProbeMachine: "box", ProbeSession: "s1",
+		ProbePhase: proto.SessionDeliveryRejected, UpdatedAt: time.Now().Add(-25 * time.Hour), TemporaryLinkedAt: time.Now().Add(-26 * time.Hour)}
+	var b Replaced
+	if !b.Set("t1", r) || len(b.Left()["t1"]) != 1 || !r.Follows() {
+		t.Fatalf("forgotten with its link: %+v", b.Left())
+	}
+	saves := 0
+	was := r
+	r.TemporaryLinkedAt = time.Time{}
+	if changed, err := b.Settle("t1", was, r, func() error { saves++; return errors.New("not saved") }); changed || err == nil || !slices.Contains(b.Left()["t1"], was) {
+		t.Fatalf("a release that was not saved is taken as done (%v, %v): %+v", changed, err, b.Left())
+	}
+	if changed, err := b.Settle("t1", was, r, func() error { saves++; return nil }); !changed || err != nil || saves != 2 || len(b.Left()) != 0 {
+		t.Fatalf("nothing is left to do for it (%v, %v, %d saves): %+v", changed, err, saves, b.Left())
+	}
+}
+
+// The link an Agent was given for an answer may serve a newer one by the time the older turns out not to have arrived.
+func TestReplacedKeepsALinkANewerAnswerNeeds(t *testing.T) {
+	old := decisionAnswerReceipt{DecisionAskedAt: time.Now().Add(-time.Hour), Delivery: "none", ProbeMachine: "box", ProbeSession: "s1",
+		Resume: decisionResume{Entity: "e1"}, TemporaryLinkedAt: time.Now().Add(-time.Hour)}
+	for _, tc := range []struct {
+		name           string
+		newer          decisionAnswerReceipt
+		keeps, forgets bool
+	}{
+		{"on its way to the same Agent", decisionAnswerReceipt{Delivery: "pending", ProbeSession: "s1"}, true, false},
+		{"being confirmed", decisionAnswerReceipt{Delivery: Verifying, ProbeSession: "s1"}, true, false},
+		{"its Agent is not chosen yet", decisionAnswerReceipt{Delivery: "pending"}, true, false},
+		{"refused, and the owner may send it again", decisionAnswerReceipt{Delivery: "blocked", ProbeSession: "s1"}, true, false},
+		{"arrived at the same Agent", decisionAnswerReceipt{Delivery: "sent", ProbeSession: "s1"}, true, true},
+		{"arrived at it under its other address", decisionAnswerReceipt{Delivery: "sent", ProbeSession: "pane-1", Resume: decisionResume{Entity: "e1"}}, true, true},
+		{"may have arrived at it", decisionAnswerReceipt{Delivery: "none", ProbeSession: "s1", HandbackReason: handbackUnconfirmed}, true, true},
+		{"did not arrive either", decisionAnswerReceipt{Delivery: "none", ProbeSession: "s1", HandbackReason: supervisorHandoff}, false, false},
+		{"on its way to another Agent", decisionAnswerReceipt{Delivery: "pending", ProbeSession: "s2"}, false, false},
+		{"arrived at another Agent", decisionAnswerReceipt{Delivery: "sent", ProbeSession: "s2"}, false, false},
+		{"left with a new Agent", decisionAnswerReceipt{Delivery: "sent", ProbeSession: "s1", WithSuccessor: true}, false, false},
+		{"may have left with a new Agent", decisionAnswerReceipt{Delivery: "none", ProbeSession: "s1", WithSuccessor: true, HandbackReason: handbackSuccessor}, false, false},
+		{"an older one that arrived", decisionAnswerReceipt{Delivery: "sent", ProbeSession: "s1", DecisionAskedAt: old.DecisionAskedAt.Add(-time.Hour)}, false, false},
+	} {
+		for i := range 4 { // whether the round of that one was replaced as well, and whether the task is over
+			replaced, over := i&1 != 0, i&2 != 0
+			t.Run(fmt.Sprintf("%s/replaced=%v/over=%v", tc.name, replaced, over), func(t *testing.T) {
+				r := tc.newer
+				r.DecisionAskedAt, r.ProbeMachine, r.UpdatedAt = cmp.Or(r.DecisionAskedAt, time.Now()), "box", time.Now()
+				var b Replaced
+				if b.Loaded("t1", []DecisionAnswerReceipt{old}); replaced {
+					b.Set("t1", r)
+				} else {
+					b.Saving("t1", r.DecisionAskedAt, time.Time{}, &r)
+				}
+				got := old
+				if keeps := b.KeepsLink("t1", &got, over); keeps != tc.keeps || got.TemporaryLinkedAt.IsZero() != (tc.forgets || over && tc.keeps) {
+					t.Fatalf("keeps %v, forgets %v", keeps, got.TemporaryLinkedAt.IsZero())
+				}
+			})
+		}
+	}
+	var b Replaced
+	b.Loaded("t1", []DecisionAnswerReceipt{old})
+	if got := old; b.KeepsLink("t1", &got, false) || b.KeepsLink("t1", &got, true) || got != old {
+		t.Fatal("kept, though no newer answer needs it")
+	}
+	unresolved := decisionAnswerReceipt{DecisionAskedAt: time.Now(), Delivery: "pending", ProbeMachine: "box", ProbeSession: "agy-2", BindingPending: true}
+	b.Set("t1", unresolved)
+	if got := old; b.KeepsLink("t1", &got, false) {
+		t.Fatal("kept for an answer to another Agent")
+	}
+	got := old
+	got.ProbeSession, got.Resume.Entity, got.BindingPending = "agy-1", "", true
+	if b.KeepsLink("t1", &got, false) {
+		t.Fatal("two Agents nobody has identified yet are taken for one")
+	}
 }
 
 // An answer that waited for a day before answers had a limit is left alone while its task goes on, and does not outlive it.

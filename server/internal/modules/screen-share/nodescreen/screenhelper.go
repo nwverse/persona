@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -96,7 +96,7 @@ func (r *helperResolver) helper(ctx context.Context, logf func(string, ...any)) 
 	if screenport.IsOfficialSigned(ctx, source) {
 		return source
 	}
-	bundleID := nodekit.PlistString(ctx, filepath.Join(source, "Contents", "Info.plist"), "CFBundleIdentifier")
+	bundleID := osproc.PlistString(ctx, filepath.Join(source, "Contents", "Info.plist"), "CFBundleIdentifier")
 	signer, err := screenport.MacHelperSigner(bundleID)
 	if err != nil {
 		logf("screen helper: node signing setting: %v", err)
@@ -229,8 +229,13 @@ func (c *permissionCache) get(ctx context.Context, helper string) string {
 	if c.helper == helper && time.Since(c.at) < c.ttl && c.value != "" {
 		return c.value
 	}
-	c.helper, c.at, c.value = helper, time.Now(), screenPreflight(ctx, helper)
-	return c.value
+	v := screenPreflight(ctx, helper)
+	if ctx.Err() == nil && v != "" && v != "unknown" {
+		c.helper, c.at, c.value = helper, time.Now(), v
+	} else {
+		c.helper, c.at, c.value = "", time.Time{}, ""
+	}
+	return v
 }
 
 // current is the helper to run, as helper says, and the installed helper's version (its stamp; "" when unreadable).

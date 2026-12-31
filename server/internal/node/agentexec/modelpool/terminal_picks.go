@@ -8,7 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -20,6 +21,7 @@ type TerminalPicks struct {
 	permissions map[string]terminalPermission
 	efforts     map[string]effortChange
 	confirmed   map[string]terminalEffort
+	left        map[string]*leftMode // by pane
 }
 
 // TerminalPort supplies the process, input and storage effects for one node
@@ -46,7 +48,7 @@ type terminalHost interface {
 
 type terminalModes interface {
 	ReportModeRestart(id, mode, outcome, reason string)
-	GuestInfo(string) GuestInfo
+	IsGuest(string) bool
 	IsDispatchReadonly(string) bool
 	Refuse(string, string, json.RawMessage) error
 	RefuseI18n(context.Context, string, string, json.RawMessage) error
@@ -96,16 +98,16 @@ type terminalEffortDriver interface {
 	StrayPicker(context.Context, string) (bool, error)
 	PaneDialogRefusal(context.Context, string) error
 	DriveEffort(context.Context, string, string, string) error
-	PersistEffort(id, effort string)
+	ConfirmModelEffort(id, effort string)
 }
 
 type terminalQueue interface {
-	QueuedModel(string) *modelswitch.QueuedModel
-	PutQueuedModel(string, *modelswitch.QueuedModel)
+	QueuedModel(string) *recordwire.QueuedModel
+	PutQueuedModel(string, *recordwire.QueuedModel)
 	StartRetry(id string, at time.Time, status string)
 	ClearRetry(string)
-	Backoff(string, *modelswitch.QueuedModel)
-	ApplyModel(context.Context, string, string, string, *modelswitch.QueuedModel) (bool, string, error)
+	Backoff(string, *recordwire.QueuedModel)
+	ApplyModel(context.Context, string, string, string, *recordwire.QueuedModel) (bool, string, error)
 }
 
 // TerminalEdits coordinates the session's three interdependent choices.
@@ -154,6 +156,80 @@ func (s *TerminalPicks) setPermission(id string, pick terminalPermission) {
 		s.permissions = make(map[string]terminalPermission)
 	}
 	s.permissions[id] = pick
+}
+
+// ModeSite is where a mode is pressed: one run of a session in one pane, on one connection to the manager. Two of them
+// are equal only for the same run on the same connection.
+type ModeSite struct {
+	id, pane    string
+	connection  uint64
+	launch      record.PaneRun // the launch this node confirmed, the zero one when it confirmed none
+	started     int64
+	incarnation string
+	pid         int
+	process     string
+}
+
+// NewModeSite names the run of session id in pane: what its record says of the start, and the process its hooks name.
+func NewModeSite(id, pane string, connection uint64, launch record.PaneRun, started time.Time, incarnation string, pid int, process string) ModeSite {
+	return ModeSite{id, pane, connection, launch, started.UnixNano(), incarnation, pid, process}
+}
+
+// leftMode is one change of mode that failed after a key, and the mode the terminal showed last. Each failure is one of
+// its own, also when it shows what the one before it did.
+type leftMode struct {
+	site  ModeSite
+	shown string
+}
+
+// FinishDrive records how a change of mode at site ended. One that pressed nothing says nothing about the failure before
+// it.
+func (s *TerminalPicks) FinishDrive(site ModeSite, shown string, changed bool, err error) {
+	if !changed {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		delete(s.left, site.pane)
+		return
+	}
+	if s.left == nil {
+		s.left = make(map[string]*leftMode)
+	}
+	s.left[site.pane] = &leftMode{site: site, shown: shown}
+}
+
+// ModeRead is a read of a pane that began after the failure it can settle. The zero ModeRead settles none.
+type ModeRead struct{ failure *leftMode }
+
+// BeforeRead is taken before pane is read, for only a screen read after a change failed says where it left the terminal.
+func (s *TerminalPicks) BeforeRead(pane string) ModeRead {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ModeRead{s.left[pane]}
+}
+
+// Correction is the session whose mode text corrects, and that mode: "" for a screen that settles nothing.
+func (r ModeRead) Correction(text string) (id, mode string) {
+	if r.failure == nil {
+		return "", ""
+	}
+	if mode = TuiMode(text); mode == "" || mode == r.failure.shown {
+		return "", ""
+	}
+	return r.failure.site.id, mode
+}
+
+// Consume settles the failure r was taken after, if it still stands and now is the run it happened in.
+func (s *TerminalPicks) Consume(r ModeRead, now ModeSite) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.failure == nil || r.failure.site != now || s.left[now.pane] != r.failure {
+		return false
+	}
+	delete(s.left, now.pane)
+	return true
 }
 
 // effortChange keeps a busy Claude Code's requested effort separate from its confirmed effort.

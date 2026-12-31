@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
 const (
@@ -52,6 +54,19 @@ type prFeedbackBook struct {
 
 	timerMu sync.Mutex
 	timers  map[string]*prFeedbackTimer
+}
+
+// announceDelivered has deliver announce obs unless the window already holds it, and records it only once deliver says
+// it went out: a failed delivery's churn cannot suppress its own retry (#34981), and the other channel's echo still
+// coalesces. It is false when obs was coalesced and deliver did not run.
+func (b *prFeedbackBook) announceDelivered(obs coalesce.PRObservation, deliver func() bool) bool {
+	if b.prWindow.Peek(obs) != coalesce.VerdictEmit {
+		return false
+	}
+	if deliver() {
+		b.prWindow.Commit(obs)
+	}
+	return true
 }
 
 type prFeedbackTimer struct {
@@ -247,8 +262,8 @@ func (s *Service) prFeedbackTarget(ctx context.Context, todoID, url, head string
 	return t, p != nil && p.HeadOID == head && p.CheckedAt.Equal(checkedAt) && s.stagePRDelivers(ctx, todoID, url)
 }
 
-func (s *Service) prFeedbackBinding(t Todo, url string) *TodoPRStatus {
-	if !taskOpen(t) || t.PRURL != url || s.stagePR(t.ID) != url {
+func (s *Service) prFeedbackBinding(t Todo, url string) *stages.TodoPRStatus {
+	if !taskOpen(t) || t.PRURL != url || s.stages().PR(t.ID) != url {
 		return nil
 	}
 	p := t.PRStatus
@@ -258,11 +273,11 @@ func (s *Service) prFeedbackBinding(t Todo, url string) *TodoPRStatus {
 	return p
 }
 
-func (s *Service) routePRFeedback(ctx context.Context, todoID string, status TodoPRStatus, g githubForge, feedback prFeedback) error {
+func (s *Service) routePRFeedback(ctx context.Context, todoID string, status stages.TodoPRStatus, g githubForge, feedback prFeedback) error {
 	return s.routePRFeedbackAt(ctx, todoID, status, g, feedback, status.CheckedAt)
 }
 
-func (s *Service) routePRFeedbackAt(ctx context.Context, todoID string, status TodoPRStatus, g githubForge, feedback prFeedback, now time.Time) error {
+func (s *Service) routePRFeedbackAt(ctx context.Context, todoID string, status stages.TodoPRStatus, g githubForge, feedback prFeedback, now time.Time) error {
 	key := prFeedbackKey(todoID, status.URL)
 	s.prFeedback.locks.acquire(key)
 	defer s.prFeedback.locks.release(key)
@@ -394,7 +409,7 @@ func (s *Service) routePRFeedbackAt(ctx context.Context, todoID string, status T
 	return inputErr
 }
 
-func (f *prFeedback) candidates(ctx context.Context, status TodoPRStatus, g githubForge, stream string, items []prFeedbackItem, now time.Time) ([]prFeedbackCandidate, error) {
+func (f *prFeedback) candidates(ctx context.Context, status stages.TodoPRStatus, g githubForge, stream string, items []prFeedbackItem, now time.Time) ([]prFeedbackCandidate, error) {
 	var candidates []prFeedbackCandidate
 	reviews := stream == prFeedbackReviews
 	for _, item := range items {
@@ -445,8 +460,8 @@ func (f *prFeedback) candidates(ctx context.Context, status TodoPRStatus, g gith
 	return candidates, nil
 }
 
-func (s *Service) discardStalePRFeedback(ctx context.Context, todoID string, previous *TodoPRStatus, status TodoPRStatus) {
-	if !ciPRURL.MatchString(status.URL) {
+func (s *Service) discardStalePRFeedback(ctx context.Context, todoID string, previous *stages.TodoPRStatus, status stages.TodoPRStatus) {
+	if !todobook.CiPRURL.MatchString(status.URL) {
 		return
 	}
 	head := status.HeadOID
@@ -464,7 +479,7 @@ func (s *Service) discardStalePRFeedback(ctx context.Context, todoID string, pre
 	s.prFeedback.locks.acquire(key)
 	defer s.prFeedback.locks.release(key)
 	t, ok := s.todoNow(todoID)
-	p := prFacts(t, status.URL)
+	p := todobook.PrFacts(t, status.URL)
 	if !ok || p == nil || p.State != status.State || p.HeadOID != status.HeadOID || !p.CheckedAt.Equal(status.CheckedAt) {
 		return
 	}
@@ -514,7 +529,7 @@ func (b *prFeedbackBook) setTimer(key string, at time.Time, fire func()) {
 }
 
 // A deadline needs its own read: the ordinary PR status sweep can be farther away than the batch window.
-func (s *Service) schedulePRFeedback(key, todoID string, status TodoPRStatus, g githubForge, at time.Time) {
+func (s *Service) schedulePRFeedback(key, todoID string, status stages.TodoPRStatus, g githubForge, at time.Time) {
 	if s.running.Load() == nil || s.runCtx().Err() != nil {
 		return
 	}
@@ -537,7 +552,7 @@ func (s *Service) refreshPRFeedback(ctx context.Context, todoID, url, head strin
 		return nil
 	}
 	status := s.prFeedbackBinding(t, url)
-	match := ciPRURL.FindStringSubmatch(url)
+	match := todobook.CiPRURL.FindStringSubmatch(url)
 	if status == nil || status.HeadOID != head || match == nil || !s.stagePRDelivers(ctx, todoID, url) {
 		return nil
 	}

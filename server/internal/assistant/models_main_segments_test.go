@@ -5,6 +5,8 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -160,7 +162,10 @@ func TestSendParamsSegmentedSessionPolicies(t *testing.T) {
 				proto.Session{SessionID: "physical", Assistant: true, Agent: "codex", Launcher: "codex"})
 			setSettings(t, s, func(cfg *Settings) {
 				cfg.Main, cfg.MainMachineID = "another-chat", "server"
-				cfg.InterjectBackground, cfg.ClaudeInteractive = tc.preferences, tc.preferences
+				if tc.preferences != nil {
+					cfg.Process.Turn(processpolicy.InterjectKey, *tc.preferences)
+					cfg.Process.Turn(processpolicy.InteractiveKey, *tc.preferences)
+				}
 				switch tc.role {
 				case "main":
 					cfg.Main = "main"
@@ -210,7 +215,8 @@ func TestSendModelSegmentedSessionPolicyError(t *testing.T) {
 	setSettings(t, s, func(cfg *Settings) {
 		on := true
 		cfg.Main, cfg.Leaders = "another-chat", []string{"main"}
-		cfg.InterjectBackground, cfg.ClaudeInteractive = &on, &on
+		cfg.Process.Turn(processpolicy.InterjectKey, on)
+		cfg.Process.Turn(processpolicy.InteractiveKey, on)
 	})
 	ctx := t.Context()
 	params := map[string]any{"model": "invalid model", "interject_background": false}
@@ -224,12 +230,13 @@ func TestSendModelLarkAgentSessionPolicies(t *testing.T) {
 	s, f, _ := modelService(t)
 	ctx := t.Context()
 	f.setSessions("server", proto.Session{SessionID: "lark-chat", Assistant: true, Agent: "claude", Launcher: "claude"})
-	s.originSet(ctx, "server", "lark-chat", OriginChannel, "larkx", "larkx")
+	s.originSet(ctx, "server", "lark-chat", conversationhistory.OriginChannel, "larkx", "larkx")
 	setModel(t, s, models.PurposeLarkAgent, ModelBinding{Provider: "launcher.claude", Model: "lark-model"})
 	setSettings(t, s, func(cfg *Settings) {
 		on := true
 		cfg.Leaders = []string{"lark-chat"}
-		cfg.InterjectBackground, cfg.ClaudeInteractive = &on, &on
+		cfg.Process.Turn(processpolicy.InterjectKey, on)
+		cfg.Process.Turn(processpolicy.InteractiveKey, on)
 	})
 	params := map[string]any{}
 	if err := s.sendModel(ctx, "server", "lark-chat", params, s.lang(ctx)); err != nil {
@@ -254,7 +261,7 @@ func TestPageTapSegmentedSessionDoesNotInterject(t *testing.T) {
 	s, _, _ := newMemLogicalFixture(t, reloadSegment("two", 2, "physical", "claude", "claude", "active"))
 	setSettings(t, s, func(cfg *Settings) {
 		on := true
-		cfg.InterjectBackground = &on
+		cfg.Process.Turn(processpolicy.InterjectKey, on)
 	})
 	params, err := s.viewsComp().PageTapParams(t.Context(), "server", "main", &db.AssistantPageActionRow{
 		MessageID: "tap", Text: "Continue",

@@ -1,6 +1,11 @@
 package persona.core.data
 
 import persona.core.contracts.SessionKey
+import persona.core.contracts.Session
+import persona.core.contracts.generated.AgentPhase
+import persona.core.contracts.generated.AgentView
+import persona.core.contracts.generated.ReasonUnseen
+import persona.core.domain.tasks.buildOverviewSnapshot
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -91,7 +96,8 @@ class HubPreferencesRepositoryTest {
         override suspend fun markRead(session: SessionKey) { sent += "read:${session.sessionId}" }
         /** What the hub answers an automatic seen: false, `recorded: false` (the switch went on in the meantime). */
         var recordsLooks = true
-        override suspend fun look(session: SessionKey): Boolean { seen(session); return recordsLooks }
+        var response: CompletableDeferred<Boolean>? = null
+        override suspend fun look(session: SessionKey): Boolean { seen(session); return response?.await() ?: recordsLooks }
         override suspend fun readSettings() = settings
         override suspend fun putReadSettings(manual: Boolean): ReadSettings {
             sent += "put:$manual"
@@ -144,7 +150,7 @@ class HubPreferencesRepositoryTest {
         val hub = ReadHub(ReadSettings(manual = true, canWrite = true))
         val repository = HubPreferencesRepository(hub, backgroundScope)
         repository.refresh()
-        val receipt = chatScrollSeen(repository) { null }
+        val receipt = chatScrollSeen(repository, backgroundScope) { null }
         receipt(SessionKey("machine", "s1")) // the newest reply settled on screen
         assertTrue(hub.sent.isEmpty()) // neither a manual mark nor a seen
         assertNull(repository.preferences.value.seen["machine/s1"])
@@ -153,6 +159,49 @@ class HubPreferencesRepositoryTest {
         receipt(SessionKey("machine", "s1"))
         assertEquals(listOf("seen:s1"), hub.sent)
         assertEquals("", repository.preferences.value.seen["machine/s1"])
+    }
+
+    @Test fun backToOverviewDoesNotCancelAVisibleReplyReceiptOrHideTheNextReply() = runTest {
+        val hub = ReadHub()
+        val preferences = HubPreferencesRepository(hub, backgroundScope)
+        preferences.refresh()
+        var row = Session("machine", "chat", state = "unread", updatedAt = "2026-12-03T09:45:00Z", rev = 7,
+            view = AgentView(AgentPhase.Done, ReasonUnseen(), rank = 20))
+        val receipt = chatScrollSeen(preferences, backgroundScope) { row }
+        fun unread() = buildOverviewSnapshot(emptyList(), listOf(row), emptyList(),
+            seenAgentVersions = preferences.preferences.value.seen).unread.size
+
+        hub.settings = ReadSettings(manual = true)
+        receipt(row.key)
+        assertEquals(1, unread())
+        assertTrue(hub.sent.isEmpty())
+        hub.settings = ReadSettings(manual = false)
+        val accepted = CompletableDeferred<Boolean>()
+        hub.response = accepted
+        val page = launch { receipt(row.key) }
+        runCurrent()
+        assertEquals(0, unread())
+        page.cancel()
+        runCurrent()
+        accepted.complete(true)
+        runCurrent()
+        assertEquals(0, unread())
+        assertEquals(listOf("seen:chat"), hub.sent)
+
+        row = row.copy(rev = 8)
+        assertEquals(1, unread())
+        val refused = CompletableDeferred<Boolean>()
+        hub.response = refused
+        val next = launch { receipt(row.key) }
+        runCurrent()
+        assertEquals(0, unread())
+        next.cancel()
+        refused.completeExceptionally(java.io.IOException("offline"))
+        runCurrent()
+        assertEquals(1, unread())
+        val failure = runCatching { receipt(row.key) }.exceptionOrNull()
+        assertTrue(failure is java.io.IOException)
+        assertEquals(1, unread())
     }
 
     @Test fun aLookTheHubDidNotRecordIsNotKeptAsRead() = runTest {

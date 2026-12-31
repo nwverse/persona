@@ -1,0 +1,20 @@
+{
+  "name": "飞书",
+  "description": "接替内置飞书模块的候选扩展，尚未启用。其中的收件箱使用这台电脑上 lark-cli 已登录的飞书账号，读取允许的聊天和关注文档的评论，并保存同步进度。发送消息仍由 Persona 在你确认后执行。除非你为它开启沙箱，否则它以你的用户权限在这台电脑上运行。",
+  "configuration": {
+    "app_id": {
+      "title": "App ID",
+      "description": "机器人使用的飞书或 Lark 应用。"
+    },
+    "domain": {
+      "title": "服务器地址",
+      "description": "仅私有化部署需要填写，使用飞书或 Lark 时留空。"
+    }
+  },
+  "secrets": {
+    "app_secret": {
+      "title": "App Secret",
+      "description": "同一个应用的密钥，只保存在这个扩展里。Persona 需要令牌时，由它向飞书或 Lark 换取。"
+    }
+  }
+}

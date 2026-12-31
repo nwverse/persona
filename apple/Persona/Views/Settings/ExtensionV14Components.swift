@@ -1,4 +1,5 @@
 import PersonaWire
+import PersonaExtensionWire
 import SwiftUI
 
 // Native SwiftUI renderers for UI v14 declarative primitives in the canonical v3.5 Editorial Borderless Seamless Flat
@@ -243,8 +244,14 @@ struct ExtensionMatrixGridView: View {
                         Text(label)
                             .font(EditorialV35.matrixHeaderFont)
                             .foregroundStyle(EditorialV35.ink3)
-                            .lineLimit(1)
-                            .frame(width: EditorialV35.matrixRowLabelWidth, alignment: .trailing)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                            // At a large text size the grid offers the tiles' height, too low for two lines, and too little width.
+                            .minimumScaleFactor(0.8)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .scaledWidthCap(EditorialV35.matrixRowLabelMaxWidth)
+                            .frame(minWidth: EditorialV35.matrixRowLabelWidth, alignment: .trailing)
+                            .gridColumnAlignment(.trailing)
                     }
                     ForEach(0..<cols, id: \.self) { c in
                         let idx = r * cols + c

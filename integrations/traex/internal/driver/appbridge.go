@@ -12,7 +12,6 @@ import (
 	runtimesdk "github.com/nwverse/persona/integrations/runtime-sdk-go"
 
 	"github.com/nwverse/persona/integrations/traex/internal/apprun"
-	"github.com/nwverse/persona/integrations/traex/internal/traexstore"
 )
 
 var errDriverClosed = errors.New("driver: closed")
@@ -48,6 +47,7 @@ func (d *Driver) ensureAppGen(ctx context.Context) (*apprun.Server, uint64, erro
 			d.app = nil
 			d.appMu.Unlock()
 			d.turns.closeGeneration(gen)
+			d.forgetFinishedTurns()
 			_ = app.Close()
 		} else {
 			d.appMu.Unlock()
@@ -93,8 +93,9 @@ func (d *Driver) ensureAppGen(ctx context.Context) (*apprun.Server, uint64, erro
 		}
 		d.app = app
 		gen := d.turns.installApp(app)
-		d.appMu.Unlock()
+		// Register the watcher before Close can take appMu and wait.
 		d.watchAppExit(app, gen)
+		d.appMu.Unlock()
 		return app, gen, nil
 	}
 }
@@ -107,13 +108,15 @@ func (d *Driver) watchAppExit(app *apprun.Server, gen uint64) {
 		return
 	}
 	done := client.Done()
+	d.wg.Add(1)
 	go func() {
+		defer d.wg.Done()
 		select {
 		case <-done:
-			d.turns.closeGeneration(gen)
 		case <-d.closed:
-			d.turns.closeGeneration(gen)
 		}
+		d.turns.closeGeneration(gen)
+		d.forgetFinishedTurns()
 	}()
 }
 
@@ -211,6 +214,7 @@ func (d *Driver) handleAppEvent(method string, p *appserver.EventParams) {
 		turnID := eventTurnID(p)
 		// Resolve the interrupt settlement before emitting the boundary.
 		d.turns.complete(turnID)
+		d.forgetFinishedTurns()
 		// Empty delta is the stream-end boundary the node uses to clear the
 		// live buffer; then push a completion marker so the transcript has a
 		// terminal record.
@@ -225,6 +229,19 @@ func (d *Driver) handleAppEvent(method string, p *appserver.EventParams) {
 				ID:   turnMarkerID(turnID),
 				Kind: kind, Role: "system",
 			})
+		}
+	}
+}
+
+// forgetFinishedTurns drops the recorded turn id of every session whose turn has
+// ended, so a later interrupt cannot take that old turn for the running one.
+// Call it after settling turns in d.turns; the lock order is d.mu, then turns.mu.
+func (d *Driver) forgetFinishedTurns() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, st := range d.sessions {
+		if d.turns.finished(st.turnID) {
+			st.turnID = ""
 		}
 	}
 }
@@ -374,17 +391,18 @@ func (d *Driver) emitLiveItem(sid string, item runtimesdk.SessionItem) {
 	d.mu.Unlock()
 	d.syncDisk(st, sid, canonical)
 
+	// A poller must not reset the book between assigning a live sequence
+	// and appending it to that generation's log.
+	st.diskMu.Lock()
+	defer st.diskMu.Unlock()
 	seq, dup := st.book.assignItem(item)
 	if dup {
 		return
 	}
 	item.Seq = seq
-	curHistory := ""
-	if canonical != "" {
-		if path, err := d.store.PathFor(canonical); err == nil {
-			curHistory = traexstore.HistoryToken(path)
-		}
-	}
+	// Use the generation syncDisk actually accepted. A second read could
+	// observe a later rewrite, or a transient error, before we append.
+	curHistory := st.book.historyToken()
 	d.mu.Lock()
 	if curHistory != "" {
 		if st.logHistory != "" && st.logHistory != curHistory {

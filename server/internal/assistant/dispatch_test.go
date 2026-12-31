@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -312,12 +313,12 @@ func TestDispatchedTaskIsSupervisedByTheMainConversation(t *testing.T) {
 		t.Fatalf("message:\n%s", n)
 	}
 	t.Logf("supervision message to the main conversation:\n%s", f.notices()[0])
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "失败已列出"})
 	if res, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err != nil || !strings.Contains(res, "accepted and closed") {
 		t.Fatalf("task_review: %s %v", res, err)
 	}
-	if done := todoNow(s, todo.ID); done.DoneAt == nil || done.Supervision.State != reviewAccepted {
+	if done := todoNow(s, todo.ID); done.DoneAt == nil || done.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("accepted: %+v", done.Supervision)
 	}
 	// The caller still reads the result itself.
@@ -342,12 +343,14 @@ func TestDispatchWithoutMainConversationMakesNoTodo(t *testing.T) {
 // not list (nothing is guessed or swapped).
 func TestDispatchClaudeBypassesPermissions(t *testing.T) {
 	for _, tc := range []struct {
-		name, launcher, listed, agent, want string
+		name, launcher, listed, agent string
+		want                          any
 	}{
 		{"default Claude", "", "claude", "claude", "bypassPermissions"},
 		{"aliased Claude", "cc-relay", "cc-relay", "claude", "bypassPermissions"},
-		{"Codex", "codex", "codex", "codex", ""},
-		{"not listed", "elsewhere", "claude", "claude", ""},
+		{"Codex", "codex", "codex", "codex", nil},
+		{"not listed", "elsewhere", "claude", "claude", nil},
+		{"pi runtime", "pi-companion", "pi-companion", "pi", proto.ModeBypass},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, _ := newDispatchService(t, true)
@@ -356,16 +359,12 @@ func TestDispatchClaudeBypassesPermissions(t *testing.T) {
 			if tc.launcher != "" {
 				input["launcher"] = tc.launcher
 			}
-			args, err := json.Marshal(input)
-			if err != nil {
-				t.Fatal(err)
+			if tc.agent == "pi" {
+				f.launcherList, input["capability"] = piModeLaunchers(), "full"
 			}
-			r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", string(args))
-			if len(f.starts) != 1 {
-				t.Fatalf("start: %q; starts %v", resultText(r), f.starts)
-			}
-			if got, _ := f.starts[0]["permission_mode"].(string); got != tc.want {
-				t.Fatalf("permission_mode = %q, want %q; start = %v", got, tc.want, f.starts[0])
+			r := dispatchCall(s, "mac", "caller-0001", "dispatch_start", managedJSON(t, input))
+			if starts := startsOf(f); r.IsError || len(starts) != 1 || starts[0]["permission_mode"] != tc.want {
+				t.Fatalf("start: %q; want mode %v, starts %v", resultText(r), tc.want, starts)
 			}
 		})
 	}
@@ -454,6 +453,7 @@ func TestDispatchReadLookupErrors(t *testing.T) {
 	}{
 		{"missing computer", ErrNoDevice, "computer removed"},
 		{"lookup failed", errors.New("fixture lookup failed"), "not read"},
+		{"lookup timed out", context.DeadlineExceeded, "not read"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, _ := newDispatchService(t, true)

@@ -1,11 +1,11 @@
 /**
- * Pure TypeScript ordinary conversation pins parsing, role mutual-exclusion,
- * local sidebarConfig reconciliation, and endpoint path/error helpers aligned
- * with `server/internal/assistantwire/conversation_pins.go`.
+ * Pure TypeScript unified conversation pin parsing, local sidebarConfig
+ * reconciliation, and endpoint path/error helpers aligned with
+ * `server/internal/assistantwire/conversation_pins.go`.
  * Zero ArkUI dependencies so host `node --test` suites can import directly.
  */
 
-export const CONVERSATION_PINS_MAX: number = 50;
+export const CONVERSATION_PINS_MAX: number = 100;
 
 export interface ConversationPin {
   readonly conversation_id: string;
@@ -45,22 +45,11 @@ export function conversationPinPath(conversationId: string): string {
   return '/api/v1/assistant/conversations/' + encodeURIComponent(conversationId.trim()) + '/pin';
 }
 
-export function directionMakePath(conversationId: string): string {
-  return '/api/v1/assistant/directions/' + encodeURIComponent(conversationId.trim()) + '/make';
-}
-
-export function directionEndPath(conversationId: string): string {
-  return '/api/v1/assistant/directions/' + encodeURIComponent(conversationId.trim()) + '/end';
-}
-
-export function directionEndAndPinPath(conversationId: string): string {
-  return '/api/v1/assistant/directions/' + encodeURIComponent(conversationId.trim()) + '/end-and-pin';
-}
-
 /**
  * Decodes `conversation_pins_supported` and ordered `pinned_conversations` from
  * an Assistant profile or `sidebarConfig` record. Deduplicates by `conversation_id`
- * preserving first appearance and caps at `CONVERSATION_PINS_MAX`.
+ * preserving first appearance without truncating server-returned pins (migration
+ * and Ungroup restoration may exceed the manual `CONVERSATION_PINS_MAX` cap).
  */
 export function readConversationPins(record: Record<string, Object>): ConversationPinsSnapshot {
   const supported = record['conversation_pins_supported'] === true;
@@ -70,7 +59,6 @@ export function readConversationPins(record: Record<string, Object>): Conversati
   const seen = new Set<string>();
   if (Array.isArray(raw)) {
     for (const item of raw as Object[]) {
-      if (pins.length >= CONVERSATION_PINS_MAX) break;
       let conversationId = '';
       let machineId = '';
       if (typeof item === 'string') {
@@ -92,7 +80,6 @@ export function serializeConversationPins(pins: readonly ConversationPin[]): Rec
   const out: Record<string, Object>[] = [];
   const seen = new Set<string>();
   for (const pin of pins) {
-    if (out.length >= CONVERSATION_PINS_MAX) break;
     const conversationId = (pin.conversation_id || '').trim();
     if (!conversationId || seen.has(conversationId)) continue;
     seen.add(conversationId);
@@ -118,33 +105,100 @@ export function isDirectionLeader(config: Record<string, Object>, conversationId
   return stringList(config, 'leaders').includes(clean);
 }
 
+function conversationGroupTags(config: Record<string, Object>): string[] {
+  const raw = config['conversation_groups'];
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw as Object[]) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const tag = textField(asRecord(item), 'tag');
+    if (tag && !out.includes(tag)) out.push(tag);
+  }
+  return out;
+}
+
+export function isConversationGrouped(
+  config: Record<string, Object>,
+  tags: readonly string[],
+  extraGroupTags?: readonly string[]
+): boolean {
+  if (!tags.length) return false;
+  const groupTags = extraGroupTags && extraGroupTags.length ? extraGroupTags : conversationGroupTags(config);
+  if (!groupTags.length) return false;
+  return groupTags.some((tag: string): boolean => tags.includes(tag));
+}
+
+export function stripConversationGroupTags(
+  config: Record<string, Object>,
+  tags: readonly string[],
+  extraGroupTags?: readonly string[]
+): string[] {
+  if (!tags.length) return [];
+  const groupTags = new Set<string>(conversationGroupTags(config));
+  if (extraGroupTags) {
+    for (const tag of extraGroupTags) {
+      const clean = (tag || '').trim();
+      if (clean) groupTags.add(clean);
+    }
+  }
+  if (!groupTags.size) return tags.slice();
+  return tags.filter((tag: string): boolean => !groupTags.has(tag));
+}
+
 /**
- * Returns effective pinned entries after excluding `main`, `background_supervisor`,
- * and — on legacy hubs without `conversation_pins_orthogonal` — active `leaders`.
+ * Returns unified pinned entries after excluding `main` and `background_supervisor`.
+ * Explicit `pinned_conversations` keep their order first; legacy `leaders` not yet
+ * listed in `pinned_conversations` are merged in so older hubs stay unified under Pin.
+ * When `pinned_conversations` is explicitly present, resident leaders belonging to a
+ * custom sidebar group (`groupedIds`) stay in their custom group rather than Pinned.
  */
-export function effectiveConversationPins(config: Record<string, Object>): ConversationPin[] {
+export function effectiveConversationPins(
+  config: Record<string, Object>,
+  groupedIds?: ReadonlySet<string>
+): ConversationPin[] {
   const mainId = textField(config, 'main');
   const background = textField(config, 'background_supervisor');
-  const leaders = conversationPinsOrthogonal(config) ? new Set<string>() : new Set<string>(stringList(config, 'leaders'));
-  return readConversationPins(config).pins.filter((pin: ConversationPin): boolean =>
-    pin.conversation_id !== mainId &&
-    pin.conversation_id !== background &&
-    !leaders.has(pin.conversation_id)
-  );
+  const hasExplicitPins = Array.isArray(config['pinned_conversations']);
+  const out: ConversationPin[] = [];
+  const seen = new Set<string>();
+  for (const pin of readConversationPins(config).pins) {
+    if (pin.conversation_id === mainId || pin.conversation_id === background || seen.has(pin.conversation_id)) continue;
+    seen.add(pin.conversation_id);
+    out.push(pin);
+  }
+  for (const leaderId of stringList(config, 'leaders')) {
+    if (leaderId === mainId || leaderId === background || seen.has(leaderId)) continue;
+    if (hasExplicitPins && groupedIds?.has(leaderId)) continue;
+    seen.add(leaderId);
+    out.push({ conversation_id: leaderId, machine_id: '' });
+  }
+  return out;
 }
 
-export function pinnedConversationIds(config: Record<string, Object>): string[] {
-  return effectiveConversationPins(config).map((pin: ConversationPin): string => pin.conversation_id);
+export function pinnedConversationIds(
+  config: Record<string, Object>,
+  groupedIds?: ReadonlySet<string>
+): string[] {
+  return effectiveConversationPins(config, groupedIds).map((pin: ConversationPin): string => pin.conversation_id);
 }
 
-export function isConversationPinned(config: Record<string, Object>, conversationId: string): boolean {
+export function isConversationPinned(
+  config: Record<string, Object>,
+  conversationId: string,
+  rowTags?: readonly string[],
+  extraGroupTags?: readonly string[]
+): boolean {
   const clean = (conversationId || '').trim();
   if (!clean) return false;
-  return effectiveConversationPins(config).some((pin: ConversationPin): boolean => pin.conversation_id === clean);
+  let groupedIds: ReadonlySet<string> | undefined;
+  if (rowTags && rowTags.length && isConversationGrouped(config, rowTags, extraGroupTags)) {
+    groupedIds = new Set<string>([clean]);
+  }
+  return effectiveConversationPins(config, groupedIds).some((pin: ConversationPin): boolean => pin.conversation_id === clean);
 }
 
 /**
- * Matches a logical conversation row or filed session against the effective ordinary pins.
+ * Matches a logical conversation row against the effective pins.
  * When both sides carry a machine ID, require them to agree so same-ID sessions on
  * another computer are never hidden or misattributed.
  */
@@ -172,6 +226,7 @@ export function applyPinChangeToSidebarConfig(
   const cleanMachine = (machineId || '').trim();
   const next: Record<string, Object> = { ...config };
   const existing = readConversationPins(config).pins;
+  const leaders = stringList(config, 'leaders');
   let updated: ConversationPin[];
   if (pinned) {
     if (existing.some((entry: ConversationPin): boolean => entry.conversation_id === cleanId)) {
@@ -183,59 +238,14 @@ export function applyPinChangeToSidebarConfig(
     } else {
       updated = [{ conversation_id: cleanId, machine_id: cleanMachine }].concat(existing).slice(0, CONVERSATION_PINS_MAX);
     }
+    if (cleanId && !leaders.includes(cleanId)) {
+      next['leaders'] = leaders.concat([cleanId]);
+    }
   } else {
     updated = existing.filter((entry: ConversationPin): boolean => entry.conversation_id !== cleanId);
+    next['leaders'] = leaders.filter((id: string): boolean => id !== cleanId);
   }
   next['pinned_conversations'] = serializeConversationPins(updated);
-  return next;
-}
-
-export function applyMakeDirectionToSidebarConfig(
-  config: Record<string, Object>,
-  conversationId: string,
-  machineId: string = ''
-): Record<string, Object> {
-  const cleanId = (conversationId || '').trim();
-  const cleanMachine = (machineId || '').trim();
-  const next: Record<string, Object> = { ...config };
-  const leaders = stringList(config, 'leaders').filter((id: string): boolean => id !== cleanId);
-  if (cleanId) leaders.push(cleanId);
-  next['leaders'] = leaders;
-  const existing = readConversationPins(config).pins;
-  if (conversationPinsOrthogonal(config)) {
-    if (cleanId && !existing.some((entry: ConversationPin): boolean => entry.conversation_id === cleanId) &&
-      existing.length < CONVERSATION_PINS_MAX) {
-      next['pinned_conversations'] = serializeConversationPins(
-        [{ conversation_id: cleanId, machine_id: cleanMachine }].concat(existing)
-      );
-    } else if (cleanId && cleanMachine) {
-      next['pinned_conversations'] = serializeConversationPins(existing.map((entry: ConversationPin): ConversationPin =>
-        entry.conversation_id === cleanId && !entry.machine_id
-          ? { conversation_id: cleanId, machine_id: cleanMachine }
-          : entry
-      ));
-    } else {
-      next['pinned_conversations'] = serializeConversationPins(existing);
-    }
-    return next;
-  }
-  const remaining = existing.filter((entry: ConversationPin): boolean => entry.conversation_id !== cleanId);
-  next['pinned_conversations'] = serializeConversationPins(remaining);
-  return next;
-}
-
-export function applyEndDirectionToSidebarConfig(
-  config: Record<string, Object>,
-  conversationId: string,
-  pinAfter: boolean,
-  machineId: string = ''
-): Record<string, Object> {
-  const cleanId = (conversationId || '').trim();
-  const next: Record<string, Object> = { ...config };
-  next['leaders'] = stringList(config, 'leaders').filter((id: string): boolean => id !== cleanId);
-  if (pinAfter && cleanId) {
-    return applyPinChangeToSidebarConfig(next, cleanId, machineId, true);
-  }
   return next;
 }
 
@@ -248,6 +258,114 @@ export function removeConversationFromSidebarConfig(
   next['leaders'] = stringList(config, 'leaders').filter((id: string): boolean => id !== cleanId);
   const remaining = readConversationPins(config).pins.filter((entry: ConversationPin): boolean => entry.conversation_id !== cleanId);
   next['pinned_conversations'] = serializeConversationPins(remaining);
+  return next;
+}
+
+/**
+ * Reconciles `sidebarConfig` for a single-slot conversation group transition:
+ * - Moving into a custom group (`grouped === true`): removes `conversationId` from
+ *   `pinned_conversations` (preserving all other pins) and keeps/promotes it in `leaders`.
+ * - Leaving all custom groups (`grouped === false`): if not explicitly pinned, removes
+ *   `conversationId` from `leaders` so it returns cleanly to Recent.
+ */
+export function applyGroupMoveToSidebarConfig(
+  config: Record<string, Object>,
+  conversationId: string,
+  grouped: boolean,
+  groupedIds?: ReadonlySet<string>
+): Record<string, Object> {
+  const cleanId = (conversationId || '').trim();
+  const next: Record<string, Object> = { ...config };
+  if (!cleanId) return next;
+  const leaders = stringList(config, 'leaders');
+  if (grouped) {
+    const existingPins = Array.isArray(config['pinned_conversations'])
+      ? readConversationPins(config).pins
+      : effectiveConversationPins(config, groupedIds);
+    const remaining = existingPins.filter((entry: ConversationPin): boolean => entry.conversation_id !== cleanId);
+    next['pinned_conversations'] = serializeConversationPins(remaining);
+    if (!leaders.includes(cleanId)) {
+      next['leaders'] = leaders.concat([cleanId]);
+    }
+  } else {
+    const explicitPins = readConversationPins(config).pins;
+    const stillPinned = explicitPins.some((entry: ConversationPin): boolean => entry.conversation_id === cleanId);
+    if (!stillPinned && leaders.includes(cleanId)) {
+      next['leaders'] = leaders.filter((id: string): boolean => id !== cleanId);
+    }
+  }
+  return next;
+}
+
+/**
+ * Reverts only `conversationId`'s `leaders` and `pinned_conversations` membership in `current`
+ * back to its state in `previous`, preserving concurrent changes to other conversations.
+ */
+export function rollbackConversationInSidebarConfig(
+  current: Record<string, Object>,
+  previous: Record<string, Object>,
+  conversationId: string
+): Record<string, Object> {
+  const cleanId = (conversationId || '').trim();
+  if (!cleanId) return { ...current };
+  const cleared = removeConversationFromSidebarConfig(current, cleanId);
+  return restoreConversationToSidebarConfig(cleared, previous, cleanId);
+}
+
+/**
+ * Copies `current` without object spread in ArkTS callers, optionally merging fresh pin/leader
+ * fields from `result` and replacing or clearing `conversation_groups`.
+ */
+export function syncSidebarConfigGroups(
+  current: Record<string, Object>,
+  groups: readonly Record<string, Object>[] | undefined,
+  result?: Record<string, Object>
+): Record<string, Object> {
+  const next: Record<string, Object> = { ...current };
+  if (result) {
+    // Full GET /api/v1/assistant responses use `omitempty` for empty `leaders` and `pinned_conversations`
+    // arrays. When `result` advertises pin support (or carries full profile metadata alongside
+    // `conversation_groups_conditional`), treat omitted `leaders` / `pinned_conversations` as empty `[]`
+    // so Undo or Ungroup clearing the last pin/leader does not leave stale entries in `sidebarConfig`.
+    const hasPinProtocol =
+      Object.prototype.hasOwnProperty.call(result, 'conversation_pins_supported') ||
+      Object.prototype.hasOwnProperty.call(result, 'conversation_pins_orthogonal');
+    const authoritativeProfile = hasPinProtocol || Object.prototype.hasOwnProperty.call(result, 'main');
+    if (Object.prototype.hasOwnProperty.call(result, 'leaders')) {
+      next['leaders'] = stringList(result, 'leaders');
+    } else if (authoritativeProfile) {
+      next['leaders'] = [];
+    }
+    if (Object.prototype.hasOwnProperty.call(result, 'pinned_conversations')) {
+      next['pinned_conversations'] = serializeConversationPins(readConversationPins(result).pins);
+    } else if (hasPinProtocol) {
+      next['pinned_conversations'] = [];
+    }
+    if (Object.prototype.hasOwnProperty.call(result, 'conversation_pins_supported')) {
+      next['conversation_pins_supported'] = result['conversation_pins_supported'] === true;
+    }
+    if (Object.prototype.hasOwnProperty.call(result, 'conversation_pins_orthogonal')) {
+      next['conversation_pins_orthogonal'] = result['conversation_pins_orthogonal'] === true;
+    }
+  }
+  if (groups !== undefined) {
+    next['conversation_groups'] = groups.slice();
+  } else if (result && Object.prototype.hasOwnProperty.call(result, 'conversation_groups')) {
+    delete next['conversation_groups'];
+  }
+  return next;
+}
+
+export function restoreSidebarConfigGroups(
+  current: Record<string, Object>,
+  previous: Record<string, Object>
+): Record<string, Object> {
+  const next: Record<string, Object> = { ...current };
+  if (Object.prototype.hasOwnProperty.call(previous, 'conversation_groups')) {
+    next['conversation_groups'] = previous['conversation_groups'];
+  } else {
+    delete next['conversation_groups'];
+  }
   return next;
 }
 
@@ -265,7 +383,7 @@ function relativeInsertionIndex(previousOrder: readonly string[], currentOrder: 
 }
 
 /**
- * Restores only `conversationId`'s sidebar membership (direction leadership and pin) from a previous
+ * Restores only `conversationId`'s sidebar membership (pin and resident status) from a previous
  * snapshot into the current config, preserving its relative order. Other conversations' later changes,
  * such as a concurrent archive removing another pin, stay intact.
  */
@@ -306,10 +424,7 @@ export function mapConversationPinErrorCode(code: string, status: number, pinRou
   if (clean === 'conversation_role_conflict') return 'phone_chat_pin_role_conflict';
   if (clean === 'conversation_archived') return 'phone_chat_pin_archived';
   if (clean === 'conversation_deleted' || status === 410) return 'conversation_deleted_notice';
-  if (clean === 'not_a_direction') return 'phone_chat_not_a_direction';
   if (clean === 'configuration_conflict') return 'request_updated';
-  if (clean === 'direction_full') return 'phone_chat_direction_full';
-  if (clean === 'direction_supervised_task') return 'phone_chat_direction_supervised';
   if (pinRoute && (status === 404 || status === 405) &&
     !['session_not_found', 'machine_not_found', 'direction_not_found', 'conversation_not_found'].includes(clean)) {
     return 'phone_chat_pins_unavailable';

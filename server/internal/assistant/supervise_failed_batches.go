@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Failed starts for different tasks of one leader conversation share a cooldown after the first failure is reserved
@@ -91,7 +93,7 @@ func (s *Service) failedStartBatchKey(ctx context.Context, to string, g supervis
 		return "", false
 	}
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil || t.Supervision.Supervisor != to || !s.supervisionRoleOf(ctx, to).IsLeader() || t.Supervision.state(t) == reviewNeedsUser {
+	if !ok || t.Supervision == nil || t.Supervision.Supervisor != to || !s.supervisionRoleOf(ctx, to).IsLeader() || t.Supervision.StateOf(t) == todobook.ReviewNeedsUser {
 		return "", false
 	}
 	machine := g.Machine
@@ -515,7 +517,7 @@ func (s *Service) revalidateFailedStartDeferrals(ctx context.Context) {
 	for _, g := range list {
 		to := s.digestTarget(ctx, cfg, g)
 		_, eligible := s.failedStartBatchKey(ctx, to, g)
-		if eligible && to == g.Recipient {
+		if eligible && to == g.Recipient || s.independentFollowup(cfg, g) {
 			continue
 		}
 		b.mu.Lock()

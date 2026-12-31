@@ -137,7 +137,10 @@ func bundleError(err error) error {
 	}
 }
 
-func (app *vaultApp) bundleQuery(_ context.Context, r *ext.QueryRequest) (*wire.UIQueryResult, error) {
+func (app *vaultApp) bundleQuery(ctx context.Context, r *ext.QueryRequest) (*wire.UIQueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	open, locale := app.snapshot()
 	rawLocale := cmp.Or(r.Locale, locale, "zh-Hans")
 	l := langFor(rawLocale)
@@ -177,8 +180,10 @@ func (app *vaultApp) bundleQuery(_ context.Context, r *ext.QueryRequest) (*wire.
 		return nil, err
 	}
 	// Background queries must not extend the idle unlock window.
-	if current, _ := app.snapshot(); current.service != open.service {
-		return nil, bundleError(store.ErrLocked)
+	if open.service != nil {
+		if current, _ := app.snapshot(); current.service != open.service {
+			return nil, bundleError(store.ErrLocked)
+		}
 	}
 	return &wire.UIQueryResult{Data: data}, nil
 }
@@ -217,6 +222,14 @@ func (app *vaultApp) bundleOverview(open openResult, l uiLang, rawLocale string)
 		return o, err
 	}
 	o.Version, o.Subjects, o.ExpiryAlerts = data.Version, data.Subjects, data.Alerts
+	for i := range o.ExpiryAlerts {
+		alert := &o.ExpiryAlerts[i]
+		if alert.TemplateID == "document" {
+			alert.Title = l.t("证件到期", "Document expiry")
+		} else {
+			alert.Title = l.fieldLabelFor(alert.TemplateID, alert.FieldKey, alert.Title)
+		}
+	}
 	o.CopyPreferences = data.CopyPreferences
 	o.CustomTypes = data.CustomTypes
 	for _, t := range vault.BuiltinTemplates() {
@@ -241,7 +254,16 @@ func (app *vaultApp) bundleOverview(open openResult, l uiLang, rawLocale string)
 	}
 	for _, key := range []string{"name", "gender", "display_name", "phone", "email"} {
 		if f, ok := cardField(data.OwnerState, card, key); ok {
-			o.MyCard.Fields = append(o.MyCard.Fields, projectField(f, l, ""))
+			field := projectField(f, l, "")
+			if f.EffectiveSensitivity == vault.L3 {
+				field.Display = "****"
+			}
+			// A masked name or display name still has a public greeting
+			// (display name, alias or salutation) shown as the card title.
+			if (key == "name" || key == "display_name") && field.Display == "****" && card.PublicName != "" {
+				field.Display = card.PublicName
+			}
+			o.MyCard.Fields = append(o.MyCard.Fields, field)
 		}
 	}
 	return o, nil
@@ -297,6 +319,9 @@ func recordSummary(r vault.RecordInfo) bundleSummary {
 		preview = append(preview, val)
 	}
 	for _, f := range r.Fields {
+		if f.EffectiveSensitivity == vault.L3 && f.Type == vault.Phone {
+			continue
+		}
 		if f.MaskedValue != "****" {
 			add(f.MaskedValue)
 		} else if f.PublicValue != "" {
@@ -346,9 +371,13 @@ func projectCopyFields(keys []string, available map[string]vault.FieldInfo) ([]s
 
 func projectField(f vault.FieldInfo, l uiLang, templateID string) bundleField {
 	sensitive := requiresProtectedCopy(f.EffectiveSensitivity)
+	display := cmp.Or(f.PublicValue, f.MaskedValue)
+	if sensitive && f.Type == vault.Phone {
+		display = "****"
+	}
 	return bundleField{
 		Key: f.Key, Label: bundleFieldLabel(l, templateID, f.Key, f.Label), Level: f.EffectiveSensitivity,
-		Display:  cmp.Or(f.PublicValue, f.MaskedValue),
+		Display:  display,
 		Copyable: !sensitive, Sensitive: sensitive,
 	}
 }

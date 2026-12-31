@@ -4,6 +4,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatActions
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.SessionFiles
+import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.SessionRenamer
 import persona.core.navigation.DecisionSource
 import dagger.hilt.EntryPoint
@@ -29,6 +30,8 @@ data class ChatChromeBindings(
      */
     val stoppedResume: persona.core.domain.sort.StoppedAgentResumeCoordinator? = null,
     val onOpenSession: ((SessionKey) -> Unit)? = null,
+    /** The bots of this chat's hub, for a chat of one of them; null where there is no hub. */
+    val bots: ChatBotBindings? = null,
     /** Opens a subagent's full detail view without redirecting back to its parent. */
     val onOpenSubagent: ((SessionKey) -> Unit)? = null,
     /** Opens Session Overview focused on its Subagents section (e.g. from parent-row rollup tap). */
@@ -57,6 +60,7 @@ data class ChatChromeBindings(
     val files: SessionFiles? = null,
     /** The hub group identity for scoping local machine-file caches across multi-hub sessions. */
     val hubScope: String = "",
+    val reactions: ReactionService? = null,
     /** Opens the session's machine's ports on the phone (docs/operations/ports.md); null: port links open as plain pages. */
     val ports: persona.core.contracts.api.PortOpener? = null,
     /**
@@ -88,6 +92,8 @@ data class ChatChromeBindings(
      * rounds fold like the main conversation's. Empty from an older hub or a non-assistant surface.
      */
     val leaderConversations: Set<String> = emptySet(),
+    /** The owner's muted sessions and spaces: a card a muted conversation passed up stays out of the main chat. */
+    val mutes: AgentPreferences = AgentPreferences(),
     /** Parent/child rows resolved for a cold link outside the root page; not list membership. */
     val lookupRows: List<persona.core.contracts.Session> = emptyList(),
     /** Fork copies into a new session without mutating the source, so a stopped history preview may still provide it. */

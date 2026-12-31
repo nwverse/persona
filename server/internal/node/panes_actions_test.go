@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -185,10 +186,7 @@ func TestRunAgentInAShellPane(t *testing.T) {
 			if f.trace("pane.close", "tab.close") != nil {
 				t.Errorf("the pane was closed: %v", f.trace("pane.close", "tab.close"))
 			}
-			n.mu.Lock()
-			bound := n.panes["w1:p2"]
-			n.mu.Unlock()
-			if bound != id {
+			if bound := boundTo(n, "w1:p2"); bound != id {
 				t.Errorf("the pane is bound to %q, not %q", bound, id)
 			}
 		})
@@ -253,7 +251,7 @@ func TestGitOpsNeverForce(t *testing.T) {
 	if err != nil || res.Op != "fetch" || res.Outcome != proto.GitOutcomeFetched {
 		t.Fatalf("fetch = %+v, %v", res, err)
 	}
-	if st, _ := f.node.gitStatus(ctx, f.local); st.Behind != 1 {
+	if st, _ := gitopsService(f.node).GitStatus(ctx, f.local); st.Behind != 1 {
 		t.Errorf("behind after fetch = %d", st.Behind)
 	}
 
@@ -308,7 +306,7 @@ func TestGitUpstreamGone(t *testing.T) {
 	runPullGit(t, f.local, "fetch", "-q", "--prune")
 	f.commit(t, f.local, "feature.txt", "after the merge\n")
 
-	st, err := f.node.gitStatus(ctx, f.local)
+	st, err := gitopsService(f.node).GitStatus(ctx, f.local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,14 +320,14 @@ func TestGitUpstreamGone(t *testing.T) {
 	if got := runPullGit(t, f.seed, "ls-remote", "origin", "refs/heads/feature"); !strings.HasPrefix(got, runPullGit(t, f.local, "rev-parse", "HEAD")) {
 		t.Fatalf("the remote branch is %q", got)
 	}
-	if st, _ = f.node.gitStatus(ctx, f.local); st.Gone || st.Ahead != 0 {
+	if st, _ = gitopsService(f.node).GitStatus(ctx, f.local); st.Gone || st.Ahead != 0 {
 		t.Fatalf("after the push: gone %v ahead %d", st.Gone, st.Ahead)
 	}
 
 	// the Git panel's push publishes it again the same way
 	runPullGit(t, f.seed, "push", "-q", "origin", "--delete", "feature")
 	runPullGit(t, f.local, "fetch", "-q", "--prune")
-	w, err := f.node.gitPush(ctx, f.local, false)
+	w, err := gitopsService(f.node).GitPush(ctx, f.local, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,8 +347,8 @@ func TestParseStatusV2Upstream(t *testing.T) {
 		{"gone", "# branch.head feature\x00# branch.upstream origin/feature\x00? new.txt\x00", true, 0, 0},
 		{"none", "# branch.head feature\x00", false, 0, 0},
 	} {
-		st := &GitStatus{}
-		parseStatusV2(c.out, st)
+		st := &gitops.GitStatus{}
+		gitops.ParseStatusV2(c.out, st)
 		if st.Gone != c.gone || st.Ahead != c.ahead || st.Behind != c.behind {
 			t.Errorf("%s: gone %v ahead %d behind %d", c.name, st.Gone, st.Ahead, st.Behind)
 		}

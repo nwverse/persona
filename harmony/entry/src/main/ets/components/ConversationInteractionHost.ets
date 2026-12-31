@@ -300,7 +300,7 @@ export struct ConversationItemsLoadErrorBanner {
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.danger)
+            .fontColor(Colors.ink)
             .width('100%')
             .id('chat.items.error.headline')
           if (this.model.itemsPageErrorDetail) {
@@ -326,15 +326,17 @@ export struct ConversationItemsLoadErrorBanner {
         .alignItems(HorizontalAlign.Start)
 
         Button(tr(this.model.itemsRetrying ? 'items_retrying' : 'retry'), { type: ButtonType.Capsule })
-          .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.danger)
+          .fontColor(Colors.ink)
           .backgroundColor(Colors.surface)
-          .constraintSize({ minHeight: Tokens.controlBar })
+          .constraintSize({ minHeight: 34 })
+          .responseRegion(ButtonStyles.barTouchRegion(34))
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.hairlineGlass, radius: Tokens.radiusCapsule })
           .enabled(!this.model.itemsRetrying && this.model.connected)
           .onClick(() => {
             Haptics.tap();

@@ -55,6 +55,9 @@ func TestDispatchReadScope(t *testing.T) {
 		check(alias, strings.ReplaceAll(cmd, "DIR", "'"+root+"'"), true, false)
 	}
 	check(root, "cat ../shared/missing", true, false)
+	check(root, "grep needle ../shared/missing", true, false)
+	check(root, "rg needle ../shared/not-yet/missing.sql", true, false)
+	check(root, "rg needle ../shared/.env", false, false)
 	for _, cmd := range []string{
 		"git --version",
 		"git version",
@@ -204,6 +207,9 @@ func TestDispatchProtectedPaths(t *testing.T) {
 		deny(root, cmd)
 	}
 	deny(root, "ls ../keys -R")
+	deny(root, "grep x state/missing")
+	deny(root, "rg x ../runtime/missing")
+	deny(root, "grep x link/missing")
 	for _, dir := range []string{"/", "../home", "../keys", "../runtime", "../.."} {
 		for _, cmd := range []string{
 			"grep -rn '' ",
@@ -283,6 +289,7 @@ func TestDispatchCustomSpaces(t *testing.T) {
 	}
 	check(base, "rg text .", false)
 	check(plain, "cat ../first/a/notes", false)
+	check(plain, "rg needle ../first/a/missing", false)
 	check(plain, "find ../first -print", false)
 	for _, cwd := range []string{plain, a} {
 		for _, cmd := range []string{"cat 'DIR/b/notes'", "rg text 'DIR/b'", "grep -r text 'DIR'", "find 'DIR' -print"} {
@@ -785,6 +792,85 @@ func TestDispatchManagedScratchWorkspace(t *testing.T) {
 	t.Run("default_dot_persona_symlinked_home", func(t *testing.T) {
 		runCase(t, ".persona", true)
 	})
+	// Alternate lexical aliases to the same physical scratch root (for example two symlinks
+	// to the same home directory, or macOS /var -> /private/var + symlinked $HOME) must be
+	// masked without weakening symlink-escape or nested-credential checks.
+	t.Run("alternate_symlink_alias", func(t *testing.T) {
+		base := t.TempDir()
+		realHome := filepath.Join(base, "real-home")
+		aliasA := filepath.Join(base, "alias-a")
+		aliasB := filepath.Join(base, "alias-b")
+		rogueHome := filepath.Join(base, "rogue-home")
+		outsideDir := filepath.Join(base, "outside")
+		scratchRel := filepath.Join(".persona", "scratch", "todo_alpha123")
+		otherRel := filepath.Join(".persona", "scratch", "todo_other456")
+		for _, d := range []string{
+			filepath.Join(realHome, scratchRel, "sub"),
+			filepath.Join(realHome, scratchRel, ".persona"),
+			filepath.Join(realHome, otherRel),
+			filepath.Join(realHome, ".persona", "logs"),
+			filepath.Join(rogueHome, scratchRel),
+			outsideDir,
+		} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(realHome, aliasA); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realHome, aliasB); err != nil {
+			t.Fatal(err)
+		}
+		for p, body := range map[string]string{
+			filepath.Join(realHome, scratchRel, "note.txt"):             "hello\n",
+			filepath.Join(realHome, scratchRel, "sub", "data.txt"):      "sub\n",
+			filepath.Join(realHome, scratchRel, ".persona", "hub.json"): "{}\n",
+			filepath.Join(realHome, otherRel, "other.txt"):              "other\n",
+			filepath.Join(realHome, ".persona", "logs", "node.log"):     "log\n",
+			filepath.Join(rogueHome, scratchRel, "note.txt"):            "rogue\n",
+			filepath.Join(outsideDir, "outside.txt"):                    "outside\n",
+		} {
+			if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(filepath.Join(outsideDir, "outside.txt"), filepath.Join(realHome, scratchRel, "link_outside")); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", aliasA)
+		t.Setenv("PERSONA_HOME", "")
+
+		cwd := filepath.Join(aliasA, scratchRel)
+		state := filepath.Join(aliasA, ".persona")
+		eval := func(cmd string) Verdict {
+			raw, _ := json.Marshal(map[string]string{"command": cmd})
+			return EvaluateForDispatch(raw, cwd, nil, state)
+		}
+
+		for _, cmd := range []string{
+			"cat '" + filepath.Join(aliasB, scratchRel, "note.txt") + "'",
+			"cat '" + filepath.Join(aliasB, scratchRel, "sub", "data.txt") + "'",
+			"cat '" + filepath.Join(realHome, scratchRel, "note.txt") + "'",
+		} {
+			if v := eval(cmd); !v.Allowed {
+				t.Errorf("EvaluateForDispatch(%q, %q) = %+v, want allowed", cmd, cwd, v)
+			}
+		}
+
+		for _, cmd := range []string{
+			"cat '" + filepath.Join(aliasB, scratchRel, "link_outside") + "'",
+			"cat '" + filepath.Join(aliasB, scratchRel, ".persona", "hub.json") + "'",
+			"cat '" + filepath.Join(aliasB, otherRel, "other.txt") + "'",
+			"cat '" + filepath.Join(aliasB, scratchRel) + "/../todo_other456/other.txt'",
+			"cat '" + filepath.Join(aliasB, ".persona", "logs", "node.log") + "'",
+			"cat '" + filepath.Join(rogueHome, scratchRel, "note.txt") + "'",
+		} {
+			if v := eval(cmd); v.Allowed {
+				t.Errorf("EvaluateForDispatch(%q, %q) = allowed, want denied", cmd, cwd)
+			}
+		}
+	})
 	t.Run("custom_state_dir", func(t *testing.T) {
 		runCase(t, "custom-state", false)
 	})
@@ -831,4 +917,81 @@ func TestDispatchManagedScratchWorkspace(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestDispatchToolResult(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	const results = "/.claude/projects/demo/session/tool-results/"
+	dir := home + results
+	if err := os.MkdirAll(dir+"nested", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{dir + "output.txt", dir + "credentials.json", dir + "key.pem", dir + "nested/output.txt",
+		home + "/.claude/.credentials.json", home + "/.claude/settings.json", home + "/.claude/projects/demo/session.jsonl"} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("output.txt", dir+"link"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, home+"/.claude/projects/alias"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root+"/session/tool-results", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/session/tool-results/output.txt", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for want, commands := range map[bool][]string{
+		true: {
+			"cat '" + dir + "output.txt'", "jq -r . ~" + results + "output.txt",
+			"grep x '" + dir + "output.txt'", "head ~" + results + "output.txt 2>&1 | head -n 40",
+		},
+		false: {
+			"cat " + home + "/.claude/.credentials.json", "cat " + home + "/.claude/settings.json",
+			"cat " + home + "/.claude/projects/demo/session.jsonl", "cat " + home + "/.claude/hooks/run",
+			"cat " + dir + "missing", "cat " + dir + "link", "cat " + dir + "credentials.json", "cat " + dir + "key.pem",
+			"cat " + dir + "nested/output.txt", "cat " + dir + "nested/../output.txt", "rg x " + dir,
+			"cat " + home + "/.claude/projects/alias/session/tool-results/output.txt", "cat '~" + results + "output.txt'",
+		},
+	} {
+		for _, cmd := range commands {
+			raw, _ := json.Marshal(map[string]string{"command": cmd})
+			if v := EvaluateForDispatch(raw, root, nil); v.Allowed != want || WorkspaceRead(raw, root) || Safe(raw, root) {
+				t.Errorf("%q: dispatch %+v, want %v and no card access", cmd, v, want)
+			}
+		}
+	}
+	raw, _ := json.Marshal(map[string]string{"command": "cat " + dir + "output.txt"})
+	if SafeForDispatch(raw, root, dir) {
+		t.Fatal("allowed a result under a state directory")
+	}
+}
+
+func TestDispatchGatedHelp(t *testing.T) {
+	root := t.TempDir()
+	gate := func(cmd string, _ []string, _ string) (bool, bool) { return cmd == "demo-cli", false }
+	for want, commands := range map[bool][]string{
+		true: {
+			"demo-cli --version", "demo-cli -h", "demo-cli docs +media-download --help 2>&1 | head -n 40",
+			"cd . && demo-cli docs +media-download -h",
+		},
+		false: {
+			"demo-cli docs +media-download", "demo-cli docs +media-download file --help",
+			"demo-cli --output file --help", "demo-cli -ofile -h", "demo-cli --write --help",
+			"demo-cli exec --help", "demo-cli +exec -h", "demo-cli write file --help",
+			"demo-cli POST /items --help", "demo-cli docs '*' --help",
+			"demo-cli .env --help", "demo-cli id_rsa --help", "demo-cli --help && demo-cli write",
+		},
+	} {
+		for _, cmd := range commands {
+			raw, _ := json.Marshal(map[string]string{"command": cmd})
+			if v := EvaluateForDispatch(raw, root, gate); v.Allowed != want {
+				t.Errorf("%q: %+v, want allowed %v", cmd, v, want)
+			}
+		}
+	}
 }

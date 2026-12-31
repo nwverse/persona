@@ -189,8 +189,12 @@ func checkReceiptRequest(p *assistantwire.RolePipeline, in assistantwire.RolePip
 		}
 	}
 	if in.SeatStartKey != "" {
-		seat := findSeat(p, index, in.Receipt.SeatRole)
-		if seat == nil || seat.StartKey != in.SeatStartKey {
+		if in.Receipt.SeatRole != "" {
+			seat := findSeat(p, index, in.Receipt.SeatRole)
+			if seat == nil || seat.StartKey != in.SeatStartKey {
+				return ErrConflict
+			}
+		} else if findSeatByStartKey(p, index, in.SeatStartKey) == nil {
 			return ErrConflict
 		}
 	}
@@ -206,6 +210,14 @@ func applyReceiptRequest(ctx context.Context, h RouteHost, id string, in assista
 		p, err := h.Load(ctx, id)
 		if err != nil {
 			return nil, empty, err
+		}
+		if in.SeatStartKey != "" && in.Receipt.SeatRole == "" && p != nil {
+			// A REST receipt may name only its seat's unique start key and omit
+			// the optional seat_role. Bind the effective seat before replay,
+			// CAS and delivery checks so it can never claim a sibling seat.
+			if seat := findSeatByStartKey(p, in.Receipt.StageIndex, in.SeatStartKey); seat != nil {
+				in.Receipt.SeatRole = seat.Role
+			}
 		}
 		if in.SeatStartKey != "" && p != nil && p.ArchivedAt.IsZero() && matchesFinalReport(p, in.Receipt) {
 			seat := findSeat(p, in.Receipt.StageIndex, in.Receipt.SeatRole)
@@ -381,7 +393,7 @@ func MergeVerifyRework(seats []assistantwire.RolePipelineVerifySeat) ([]string, 
 			add(seat.Role, "verification did not complete")
 		}
 		if summary := strings.TrimSpace(seat.Summary); summary != "" {
-			summaries = append(summaries, fmt.Sprintf("[%s] %s", seat.Role, clipText(summary, 300)))
+			summaries = append(summaries, fmt.Sprintf("[%s] %s", seat.Role, clipText(summary, 500)))
 		}
 	}
 	out := make([]string, 0, len(entries))
@@ -439,7 +451,7 @@ func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 	}
 	attempt := assistantwire.RolePipelineAttempt{
 		StageIndex: p.Current, Role: seat.Role, Kind: in.Kind, Round: p.ReworkRounds + 1,
-		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary, Findings: in.Findings, At: now,
+		Head: in.Head, ArtifactRef: in.ArtifactRef, Verdict: in.Verdict, Summary: in.Summary, Findings: in.Findings, Supervisor: in.Supervisor, At: now,
 	}
 	refuse := func(reason string) (assistantwire.RolePipelineDecision, error) {
 		attempt.Accepted, attempt.Reason = false, reason
@@ -551,11 +563,13 @@ func settleParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 		decision.Accepted = true
 		if p.Current == len(p.Stages)-1 {
 			p.State = assistantwire.RolePipelinePendingReview
+			p.HandoffPending = false
 			decision.State, decision.NextStage, decision.WaitReview = p.State, p.Current, true
 			return decision, true
 		}
 		p.Current++
 		p.State = assistantwire.RolePipelineRunning
+		p.HandoffPending = len(p.Stages[p.Current].ParallelRoles) == 0
 		reserveParallelStage(p, p.Current, now)
 		decision.NextStage, decision.State = p.Current, p.State
 		return decision, true
@@ -564,6 +578,7 @@ func settleParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 		merged, summary := MergeVerifyRework(st.VerifySeats)
 		if p.ReworkRounds >= p.MaxReworkRounds {
 			p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+			p.HandoffPending = false
 			decision.State, decision.Reason = p.State, "rework budget exhausted"
 			return decision, true
 		}
@@ -575,11 +590,13 @@ func settleParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 		})
 		p.Current = to
 		p.State = assistantwire.RolePipelineStateRework
+		p.HandoffPending = len(p.Stages[to].ParallelRoles) == 0
 		decision.Accepted, decision.Rework = true, true
 		decision.NextStage, decision.State, decision.ReworkRound = to, p.State, p.ReworkRounds
 		return decision, true
 	}
 	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+	p.HandoffPending = false
 	decision.State, decision.Reason = p.State, "verification seat failed or timed out"
 	return decision, true
 }
@@ -595,6 +612,26 @@ func findSeat(p *assistantwire.RolePipeline, index int, role assistantwire.Colla
 		}
 	}
 	return nil
+}
+
+// findSeatByStartKey locates the one seat in the stage whose start key matches.
+// A shared or unknown key identifies no seat.
+func findSeatByStartKey(p *assistantwire.RolePipeline, index int, key proto.StartIdempotencyKey) *assistantwire.RolePipelineVerifySeat {
+	if p == nil || index < 0 || index >= len(p.Stages) || key == "" {
+		return nil
+	}
+	var found *assistantwire.RolePipelineVerifySeat
+	for i := range p.Stages[index].VerifySeats {
+		seat := &p.Stages[index].VerifySeats[i]
+		if seat.StartKey != key {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = seat
+	}
+	return found
 }
 
 func cleanSeatSummary(s string) string {

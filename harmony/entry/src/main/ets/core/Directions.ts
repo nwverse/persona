@@ -13,8 +13,15 @@ export interface DirectionCounts {
   readonly stuck: number;
   readonly review: number;
   readonly user_check: number;
+  /** Briefing-held owner decisions (Can wait), listed low-emphasis and never counted in needs_you (U8). */
+  readonly can_wait: number;
   readonly planned: number;
   readonly done: number;
+}
+
+export interface DirectionDeferredTask {
+  readonly id: string;
+  readonly title: string;
 }
 
 export interface DirectionAgentNode {
@@ -67,6 +74,8 @@ export interface DirectionNode {
   readonly counts: DirectionCounts;
   readonly running: boolean;
   readonly tasks: DirectionTaskNode[];
+  /** Deferred owner decisions (counts.can_wait) listed for the low-emphasis preview; absent from older hubs. */
+  readonly deferred_tasks: DirectionDeferredTask[];
   readonly external: boolean;
   readonly machine_id: string;
   readonly session_id: string;
@@ -142,6 +151,7 @@ function parseCounts(raw: Object | undefined): DirectionCounts {
     stuck: num(rec, 'stuck'),
     review: num(rec, 'review'),
     user_check: num(rec, 'user_check'),
+    can_wait: num(rec, 'can_wait'),
     planned: num(rec, 'planned'),
     done: num(rec, 'done')
   };
@@ -230,6 +240,13 @@ function parseDirectionNodes(raw: Object | undefined): DirectionNode[] {
       const parsedSession = parseFiledSession(sessionItem);
       if (parsedSession) sessions.push(parsedSession);
     }
+    const rawDeferred = Array.isArray(rec['deferred_tasks']) ? (rec['deferred_tasks'] as Object[]) : [];
+    const deferredTasks: DirectionDeferredTask[] = [];
+    for (const item of rawDeferred) {
+      const d = asRecord(item);
+      const taskId = str(d, 'id');
+      if (taskId) deferredTasks.push({ id: taskId, title: str(d, 'title') });
+    }
     nodes.push({
       id,
       name: str(rec, 'name'),
@@ -237,6 +254,7 @@ function parseDirectionNodes(raw: Object | undefined): DirectionNode[] {
       counts,
       running,
       tasks,
+      deferred_tasks: deferredTasks,
       external: bool(rec, 'external', false),
       machine_id: str(rec, 'machine_id'),
       session_id: str(rec, 'session_id'),
@@ -268,11 +286,21 @@ export function directionNodeForHome(tree: DirectionTreeData, home: DirectionHom
 }
 
 export function directionHasChildren(node: DirectionNode | undefined): boolean {
-  return node !== undefined && (node.tasks.length > 0 || node.sessions.length > 0);
+  return node !== undefined && node.tasks.length > 0;
 }
 
 export function directionAttentionCount(node: DirectionNode): number {
   return node.counts.needs_you;
+}
+
+/** Deferred owner decisions listed low-emphasis for this direction (U8 listed-not-counted, never in attentionCount). */
+export function directionDeferredCount(node: DirectionNode): number {
+  return Math.max(node.counts.can_wait, node.deferred_tasks.length);
+}
+
+/** Short tooltip/accessibility summary for the deferred badge: the deferred task titles, bounded for a row label. */
+export function directionDeferredTitles(node: DirectionNode): string[] {
+  return node.deferred_tasks.map((task: DirectionDeferredTask) => task.title.trim()).filter((title: string) => title.length > 0);
 }
 
 export function parseDirectionDetailResponse(raw: Record<string, Object>): DirectionDetailRead {
@@ -341,6 +369,35 @@ export function directionTaskAgents(task: DirectionTaskNode, placed: Set<string>
 
 export function directionTaskSingleAgent(lines: readonly DirectionAgentLine[]): DirectionAgentNode | undefined {
   return lines.length === 1 ? lines[0].node : undefined;
+}
+
+function directionAgentUrgencyRank(state: string): number {
+  const normalized = (state || '').trim().toLowerCase();
+  if (normalized === 'needs_you' || normalized === 'blocked') return 0;
+  if (normalized === 'waiting') return 1;
+  if (normalized === 'unread') return 2;
+  if (normalized === 'working' || normalized === 'running' || normalized === 'starting' || normalized === 'not_started') return 3;
+  if (normalized === 'idle') return 4;
+  return 5;
+}
+
+/**
+ * Picks the most urgent launchable Agent for a sidebar direction task row.
+ * Returns `undefined` when no line carries both `machine_id` and `session_id`.
+ */
+export function directionTaskLeadAgent(lines: readonly DirectionAgentLine[]): DirectionAgentNode | undefined {
+  let best: DirectionAgentNode | undefined = undefined;
+  let bestRank = Number.MAX_SAFE_INTEGER;
+  for (const line of lines) {
+    const node = line.node;
+    if (!node.machine_id.trim() || !node.session_id.trim()) continue;
+    const rank = directionAgentUrgencyRank(node.state);
+    if (!best || rank < bestRank) {
+      best = node;
+      bestRank = rank;
+    }
+  }
+  return best;
 }
 
 function filedSessionOrderRank(state: string): number {

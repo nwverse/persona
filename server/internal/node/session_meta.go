@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelretry"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -99,6 +98,8 @@ type quickMeta struct {
 	// latest reply that wrote to the cache reported (transcript.Meta.ContextAt / CacheTTL; Session.PromptCache, #18249).
 	// contextAt is carried over with contextTokens; cacheTTL on its own, when the tail's replies only read the cache.
 	contextAt                 time.Time
+	contextCompacted          bool
+	lastCompactAt             time.Time
 	codexContextTotal         int64
 	cacheTTL                  proto.PromptCacheTTL
 	contextStats              transcript.ContextStats
@@ -180,9 +181,9 @@ const metaMinInterval = 3 * time.Second
 // of a few seconds ago must not make (metaMinInterval).
 func (n *Node) metaNow(path string, st os.FileInfo) quickMeta {
 	n.mu.Lock()
-	if prev, ok := n.metas[path]; ok {
+	if prev, ok := n.transcriptMetaCache.Metas().Get(path); ok {
 		prev.readAt = time.Time{}
-		n.metas[path] = prev
+		n.transcriptMetaCache.Metas().Put(path, prev)
 	}
 	n.mu.Unlock()
 	return n.meta(path, st)
@@ -199,7 +200,7 @@ func (n *Node) metaQuick(path string, st os.FileInfo) quickMeta {
 
 func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 	n.mu.Lock()
-	m, ok := n.metas[path]
+	m, ok := n.transcriptMetaCache.Metas().Get(path)
 	n.mu.Unlock()
 	if len(m.rewound) == 0 {
 		if rw := n.persistedRewindLines(path); len(rw) > 0 {
@@ -223,9 +224,9 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 			n.mergeModelFallback(path, &m)
 			n.mergeNamingMetadata(path, &m)
 			n.mu.Lock()
-			current := n.metas[path]
+			current := n.transcriptMetaCache.Metas().Value(path)
 			m.toolLoop = current.toolLoop
-			n.metas[path] = m
+			n.transcriptMetaCache.Metas().Put(path, m)
 			n.mu.Unlock()
 		}
 		if m.size != st.Size() || !m.mtime.Equal(st.ModTime()) {
@@ -261,9 +262,9 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 		m.bgWait = true // a subsequent full n.meta call will populate bgScan state
 	}
 	n.mu.Lock()
-	current := n.metas[path]
+	current := n.transcriptMetaCache.Metas().Value(path)
 	m.toolLoop = current.toolLoop
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	return m
 }
@@ -336,6 +337,8 @@ func (m quickMeta) toTail() transcripttail.QuickMeta {
 		ContextTokens:     m.contextTokens,
 		ContextWindow:     m.contextWindow,
 		ContextAt:         m.contextAt,
+		ContextCompacted:  m.contextCompacted,
+		LastCompactAt:     m.lastCompactAt,
 		CodexContextTotal: m.codexContextTotal,
 		CacheTTL:          m.cacheTTL,
 		ContextStats:      m.contextStats,
@@ -408,6 +411,8 @@ func quickMetaFromTail(t transcripttail.QuickMeta) quickMeta {
 		contextTokens:     t.ContextTokens,
 		contextWindow:     t.ContextWindow,
 		contextAt:         t.ContextAt,
+		contextCompacted:  t.ContextCompacted,
+		lastCompactAt:     t.LastCompactAt,
 		codexContextTotal: t.CodexContextTotal,
 		cacheTTL:          t.CacheTTL,
 		contextStats:      t.ContextStats,
@@ -491,14 +496,7 @@ func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, age
 // task_started the moment a turn begins; herdr reads "working" off the screen and can be a moment ahead of it.
 const codexStaleWorking = 30 * time.Second
 
-// codexTurnOver reports whether a Codex session herdr calls working has in fact finished: its rollout ends with the
-// turn complete and nothing has been written for a while. herdr has said so for hours-old turns (2026-10-30: a turn
-// finished two days earlier showed "working for 45 hours" for eight minutes, the rollout untouched).
-func (n *Node) codexTurnOver(id string, now time.Time) bool {
-	return n.codexTurnOverIn(id, now, nil)
-}
-
-func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bool {
+func (n *Node) codexTurnOverIn(id string, now time.Time, pass *listRound) bool {
 	// Paginated history can contain only older completed turns while a continuation runs. The live owner's
 	// cached observation wins even when this node joined after turn/started and has not observed a turn ID.
 	if _, thread, err := n.codexOwner(id); err == nil &&
@@ -509,7 +507,7 @@ func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bo
 	if p == "" {
 		return false
 	}
-	st, err := pass.stat(p)
+	st, err := pass.files().stat(p)
 	if err != nil {
 		return false
 	}
@@ -534,7 +532,7 @@ func (m quickMeta) putQuietEnd(s *proto.Session) {
 	s.SetQuietEnd(quiet, m.saidAt)
 	if quiet {
 		s.LastText = cmp.Or(snippet(m.lastText), s.LastText)
-		s.Asks, s.AsksRead = m.asks, true
+		s.Asks, s.AsksRead = transcripttail.QuietAsks(s, m.asks), true
 	}
 }
 
@@ -584,10 +582,4 @@ func promptTitle(first string) string {
 		r = append(r[:40], '…')
 	}
 	return string(r)
-}
-
-// lastTranscriptPermissionMode scans backwards from EOF for the newest
-// non-sidechain user or permission-mode record carrying a top-level permissionMode.
-func lastTranscriptPermissionMode(path string, size int64) (string, time.Time) {
-	return claude.LastTranscriptPermissionMode(path, size)
 }

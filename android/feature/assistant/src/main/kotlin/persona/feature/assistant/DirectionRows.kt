@@ -45,7 +45,6 @@ import persona.core.designsystem.JDirectionTreeRow
 import persona.core.designsystem.JDisclosureButton
 import persona.core.designsystem.JGroupItem
 import persona.core.designsystem.JIcon
-import persona.core.designsystem.JIconButton
 import persona.core.designsystem.JStatusDot
 import persona.core.designsystem.LocalHomeDrawer
 import persona.core.designsystem.PersonaPalette
@@ -113,7 +112,6 @@ internal sealed interface DirectionLine {
         val depth: Int,
         val open: Boolean,
         override val guides: List<JDirectionTreeGuide> = emptyList(),
-        val backingTask: DirectionTask? = null,
     ) : DirectionLine {
         override val key get() = "agent/$task/${agent.key.path}"
         override fun withOuterGuide(guide: JDirectionTreeGuide): DirectionLine =
@@ -126,24 +124,18 @@ private fun List<DirectionLine>.spannedAt(level: Int): List<DirectionLine> =
         line.withOuterGuide(JDirectionTreeGuide(level = level, first = index == 0, last = index == lastIndex))
     }
 
-internal enum class SidebarTreeMode { Pinned, Main, Conversation }
+internal fun Direction?.hasSidebarChildren(): Boolean = this != null && tasks.isNotEmpty()
 
-internal fun Direction?.hasSidebarChildren(
-    mode: SidebarTreeMode = SidebarTreeMode.Conversation,
-    hiddenFiledKeys: Set<SessionKey> = emptySet(),
-): Boolean = this != null && (tasks.isNotEmpty() || (mode != SidebarTreeMode.Pinned && sessions.any { it.key !in hiddenFiledKeys }))
-
-/** The visible lines for an expanded home, using the task and agent order the hub supplied. */
+/** The visible lines for an expanded direction, using the task and agent order the hub supplied. */
 internal fun directionLines(
     direction: Direction,
     open: Set<String>,
-    mode: SidebarTreeMode = SidebarTreeMode.Pinned,
     hiddenFiledKeys: Set<SessionKey> = emptySet(),
 ): List<DirectionLine> {
-    fun agents(task: String, list: List<DirectionAgent>, depth: Int, backingTask: DirectionTask? = null): List<DirectionLine> = buildList {
+    fun agents(task: String, list: List<DirectionAgent>, depth: Int): List<DirectionLine> = buildList {
         for (agent in list) {
             val opened = directionAgentFoldKey(task, agent.key) in open
-            add(DirectionLine.Agent(task, agent, depth, opened, backingTask = backingTask))
+            add(DirectionLine.Agent(task, agent, depth, opened))
             if (opened && agent.children.isNotEmpty()) {
                 addAll(agents(task, agent.children, depth + 1).spannedAt(level = 2 + depth))
             }
@@ -151,25 +143,36 @@ internal fun directionLines(
     }
     return buildList {
         for (task in direction.tasks) {
-            val shortcut = task.agents.singleOrNull()?.takeIf { root ->
-                root.flatten().count { !it.isSubagent } == 1
-            }
-            if (mode == SidebarTreeMode.Conversation && shortcut != null) {
-                addAll(agents(task.id, listOf(shortcut), depth = -1, backingTask = task))
-            } else {
-                val opened = directionTaskFoldKey(direction.id, task.id) in open
-                add(DirectionLine.Task(direction.id, task, opened))
-                if (opened && task.agents.isNotEmpty()) {
-                    addAll(agents(task.id, task.agents, 0).spannedAt(level = 1))
-                }
+            val opened = directionTaskFoldKey(direction.id, task.id) in open
+            add(DirectionLine.Task(direction.id, task, opened))
+            if (opened && task.agents.isNotEmpty()) {
+                addAll(agents(task.id, task.agents, 0).spannedAt(level = 1))
             }
         }
-        if (mode != SidebarTreeMode.Pinned) {
+        // Legacy filed sessions are retired from sidebar trees (#44826); keep the dedupe filter shape until full retirement.
+        if (false) {
             val taskAgents = direction.tasks.flatMap { it.agents }.flatMap { it.flatten() }.mapTo(HashSet()) { it.key }
             val filed = direction.sessions.distinctBy { it.key }.filterNot { it.key in taskAgents || it.key in hiddenFiledKeys }
             addAll(agents(direction.id, filed, depth = -1))
         }
     }.spannedAt(level = 0)
+}
+
+/**
+ * Resolves the primary Agent session to open when tapping a sidebar direction subtask row:
+ * tasks awaiting review (`DirectionTaskState.Review`, which carries `user_check` in the direction tree) stay on their
+ * task page; all other tasks open their most urgent launchable Agent directly (needs_you > working > unread > idle >
+ * others, skipping blank keys).
+ */
+internal fun primaryDirectionTaskAgent(task: DirectionTask): DirectionAgent? {
+    if (task.state == DirectionTaskState.Review) return null
+    val candidates = task.agents.flatMap { it.flatten() }.filter {
+        val openKey = it.openKey
+        openKey.machineId.isNotBlank() && openKey.sessionId.isNotBlank()
+    }
+    return candidates.minByOrNull { agent ->
+        AgentState.of(agent.state.ifEmpty { null }, null).priority
+    }
 }
 
 /**
@@ -186,12 +189,10 @@ internal fun DirectionLeadRows(
     onOpenTodo: ((String) -> Unit)?, onOpenAgent: ((SessionKey) -> Unit)?,
     shadedPlace: String?,
     compact: Boolean = false,
-    mode: SidebarTreeMode = SidebarTreeMode.Pinned,
     onOpenConversation: ((SessionKey) -> Unit)? = null,
-    hiddenFiledKeys: Set<SessionKey> = emptySet(),
     row: @Composable (position: GroupPosition, disclosure: (@Composable () -> Unit)?) -> Unit,
 ) {
-    if (direction == null || !direction.hasSidebarChildren(mode, hiddenFiledKeys)) {
+    if (direction == null || !direction.hasSidebarChildren()) {
         row(position, null)
         return
     }
@@ -199,7 +200,7 @@ internal fun DirectionLeadRows(
     val folds = remember(context) { DirectionFolds.of(context) }
     val foldKey = directionFoldKey(direction.id)
     val open = foldKey in folds.open
-    val lines = if (open) directionLines(direction, folds.open, mode, hiddenFiledKeys) else emptyList()
+    val lines = if (open) directionLines(direction, folds.open) else emptyList()
     val drawer = LocalHomeDrawer.current
     val untitled = conversationWords().untitled
     Column {
@@ -213,7 +214,12 @@ internal fun DirectionLeadRows(
                 when (line) {
                     is DirectionLine.Task -> {
                         val onToggle = { folds.toggle(directionTaskFoldKey(line.direction, line.task.id)) }
-                        val onOpen = onOpenTodo?.let { openTodo -> { openTodo(line.task.id) } }
+                        val primaryAgent = primaryDirectionTaskAgent(line.task)
+                        val navigateAgent = primaryAgent?.let { agent ->
+                            val target = if (agent.assistant) onOpenConversation else onOpenAgent
+                            target?.let { openAgent -> { openAgent(agent.openKey) } }
+                        }
+                        val onOpen = navigateAgent ?: onOpenTodo?.let { openTodo -> { openTodo(line.task.id) } }
                         if (compact) CompactDirectionTaskRow(line.task, line.open, line.guides, onToggle, onOpen)
                         else TaskRow(line.task, line.open, line.guides, onToggle, onOpen)
                     }
@@ -222,17 +228,8 @@ internal fun DirectionLeadRows(
                         val navigate = if (line.agent.assistant) onOpenConversation else onOpenAgent
                         val onOpen = navigate?.let { openAgent -> { openAgent(line.agent.openKey) } }
                         val isSelected = shadedPlace == AssistantSidebarShade.agent(line.agent.key)
-                        val backing = line.backingTask?.let { task ->
-                            onOpenTodo?.let { openTodo ->
-                                @Composable {
-                                    JIconButton(PersonaIcons.todo, stringResource(R.string.assistant_sidebar_tree_open_task, task.title),
-                                        { openTodo(task.id) }, raised = false)
-                                }
-                            }
-                        }
-                        val waiting = line.backingTask?.state == DirectionTaskState.NeedsYou
-                        if (compact) CompactDirectionAgentRow(line.agent, line.depth, line.open, line.guides, onToggle, onOpen, untitled, isSelected, waiting, backing)
-                        else AgentRow(line.agent, line.depth, line.open, line.guides, onToggle, onOpen, untitled, isSelected, waiting, backing)
+                        if (compact) CompactDirectionAgentRow(line.agent, line.depth, line.open, line.guides, onToggle, onOpen, untitled, isSelected)
+                        else AgentRow(line.agent, line.depth, line.open, line.guides, onToggle, onOpen, untitled, isSelected)
                     }
                 }
             }
@@ -292,11 +289,9 @@ private fun AgentRow(
     onOpen: (() -> Unit)?,
     untitled: String,
     selected: Boolean,
-    waiting: Boolean,
-    backing: (@Composable () -> Unit)?,
 ) {
     val title = agent.title.ifBlank { agent.agent.ifBlank { untitled } }
-    val status = if (waiting) Status.NeedsYou else AgentState.of(agent.state.ifEmpty { null }, null).drawerStatus
+    val status = AgentState.of(agent.state.ifEmpty { null }, null).drawerStatus
     JDirectionTreeRow(
         title = title,
         icon = if (depth <= 0) PersonaIcons.terminal else PersonaIcons.forkChat,
@@ -306,16 +301,13 @@ private fun AgentRow(
         selected = selected,
         isAgent = true,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            backing?.invoke()
-            RowEnd(
-                foldable = agent.children.isNotEmpty(),
-                open = open,
-                onToggle = onToggle,
-                label = stringResource(R.string.assistant_direction_agents_of, title),
-                state = if (status != null) ({ StatusLabel(status) }) else null,
-            )
-        }
+        RowEnd(
+            foldable = agent.children.isNotEmpty(),
+            open = open,
+            onToggle = onToggle,
+            label = stringResource(R.string.assistant_direction_agents_of, title),
+            state = if (status != null) ({ StatusLabel(status) }) else null,
+        )
     }
 }
 
@@ -405,13 +397,11 @@ private fun CompactDirectionAgentRow(
     onOpen: (() -> Unit)?,
     untitled: String,
     selected: Boolean,
-    waiting: Boolean,
-    backing: (@Composable () -> Unit)?,
 ) {
     val palette = PersonaTheme.palette
     val slotWidth = compactDisclosureSlotWidth()
     val title = agent.title.ifBlank { agent.agent.ifBlank { untitled } }
-    val status = if (waiting) Status.NeedsYou else AgentState.of(agent.state.ifEmpty { null }, null).drawerStatus
+    val status = AgentState.of(agent.state.ifEmpty { null }, null).drawerStatus
     val click = onOpen ?: onToggle.takeIf { agent.children.isNotEmpty() }
     val indent = Tokens.Space.xl + Tokens.Space.l * (1 + depth)
     Row(
@@ -444,6 +434,5 @@ private fun CompactDirectionAgentRow(
                 color = if (selected) palette.ink else palette.ink2,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        backing?.invoke()
     }
 }

@@ -53,6 +53,28 @@ test('failed dispatch and foreign snapshots leave both memory and disk unchanged
   assert.equal(snapshot(), prior)
 })
 
+test('markers and receipts change in one write, also right after a restart and without a queue', () => {
+  const { open, snapshot, failing } = fixture()
+  const a = { text: 'A', images: [], clientMsgId: 'a' }, b = { text: 'B', images: [], clientMsgId: 'b' }
+  const queue = open()
+  queue.replace('s', [], [a, b])
+  queue.dispatch('s', a, { cursor: 1 })
+  const next = open(), [first, second] = next.restore('s')
+  next.remark('s', new Map([[first, { cursor: 2 }], [second, { cursor: 3 }]]), [{ onceId: 'note' }])
+  const [one, two] = open().restore('s')
+  assert.deepEqual([one.dispatch, two.dispatch], [{ cursor: 2 }, undefined], 'only a dispatched input has a marker to change')
+  const prior = snapshot()
+  failing(true)
+  assert.throws(() => next.remark('s', new Map()))
+  failing(false)
+  assert.equal(snapshot(), prior)
+  const empty = fixture()
+  empty.open().remark('s', new Map(), [{ onceId: 'note' }])
+  const reopened = empty.open()
+  assert.deepEqual(reopened.restore('s'), [])
+  assert.deepEqual(reopened.state('s').receipts, [{ onceId: 'note' }])
+})
+
 test('the first edit after a restart cannot overwrite an unread queue or another owner', () => {
   const { open, snapshot } = fixture()
   const first = { text: 'First', images: [], clientMsgId: 'one' }
@@ -183,4 +205,62 @@ test('mixed v1 receipts migrate on save and share one FIFO limit across restarts
   const invalid = fixture({ ...disk, onceReceipts: [...disk.onceReceipts, disk.onceReceipts[0]] }).open()
   invalid.restore('s')
   assert.equal(invalid.unavailable('s'), true)
+})
+
+test('only a proven waiting identity can be dismissed across restart', () => {
+  for (const dispatchFirst of [true, false]) {
+    const { open, failing } = fixture()
+    const q = open()
+    q.replace('s', [], [
+      { text: 'new', images: [], onceId: 'relay-new', waitingOnly: true },
+      { text: 'old', images: [], onceId: 'relay-old' },
+    ])
+    const restored = open()
+    const rows = restored.restore('s')
+    const dispatch = () => restored.dispatch('s', rows[0], { cursor: 1 })
+    if (dispatchFirst) dispatch()
+    failing(true)
+    assert.throws(() => restored.clear('s'), /disk full/)
+    assert.equal(restored.lookup('s', undefined, 'relay-new'), dispatchFirst ? 'uncertain' : 'waiting')
+    failing(false)
+    restored.clear('s')
+    if (!dispatchFirst) assert.throws(dispatch, /withdrawn/)
+    const restart = open()
+    assert.deepEqual(restart.restore('s'), [])
+    assert.equal(restart.lookup('s', undefined, 'relay-new'), dispatchFirst ? 'withdrawn' : 'dismissed')
+    assert.equal(restart.lookup('s', undefined, 'relay-old'), 'withdrawn')
+  }
+})
+
+test('failed remark rolls back live dispatch markers and rejects invalid receipts before write', () => {
+  const { open, snapshot, failing } = fixture()
+  const queue = open()
+  const a = { text: 'First', images: [], clientMsgId: 'one' }
+  const b = { text: 'Second', images: [], clientMsgId: 'two' }
+  queue.replace('s', [], [a, b])
+  queue.dispatch('s', a, { cursor: 1 })
+  queue.dispatch('s', b, { cursor: 2 })
+  const prior = snapshot()
+
+  // Disk write failure must restore all live markers in memory.
+  failing(true)
+  assert.throws(() => queue.remark('s', new Map([[a, { cursor: 10 }], [b, { cursor: 20 }]])), /disk full/)
+  failing(false)
+  assert.deepEqual(a.dispatch, { cursor: 1 })
+  assert.deepEqual(b.dispatch, { cursor: 2 })
+  assert.equal(snapshot(), prior)
+
+  // Invalid marker validation failure must also roll back previously mutated inputs.
+  assert.throws(() => queue.remark('s', new Map([[a, { cursor: 11 }], [b, { cursor: 'bad' }]])), /Invalid queue/)
+  assert.deepEqual(a.dispatch, { cursor: 1 })
+  assert.deepEqual(b.dispatch, { cursor: 2 })
+  assert.equal(snapshot(), prior)
+
+  // Invalid receipt must fail closed before writing a corrupt snapshot that fails restore().
+  assert.throws(() => queue.remark('s', new Map([[a, { cursor: 12 }]]), [{ notAReceipt: true }]), /Invalid queue/)
+  assert.deepEqual(a.dispatch, { cursor: 1 })
+  assert.equal(snapshot(), prior)
+  const reopened = open()
+  assert.equal(reopened.restore('s').length, 2)
+  assert.equal(reopened.unavailable('s'), false)
 })

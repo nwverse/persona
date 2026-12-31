@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // The RSSHub instance and the sources a user subscribes to: a route of the instance (/github/issue/owner/repo) or the
@@ -32,12 +34,18 @@ var errAddress = errors.New("RSSHub 实例要是 https 网址；同一台机器�
 
 // isLoopbackHost reports whether h names this machine's loopback: 127.0.0.1 (any 127/8), localhost or ::1.
 func isLoopbackHost(h string) bool {
-	h = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(h), "[]"), "."))
+	h = ext.CanonicalHost(h)
 	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return true
 	}
 	ip := net.ParseIP(h)
 	return ip != nil && ip.IsLoopback()
+}
+
+// isSandboxHost reports whether h is the hub's sandbox egress host, ignoring a
+// trailing root dot.
+func isSandboxHost(h string) bool {
+	return ext.CanonicalHost(h) == sandboxHost
 }
 
 // instance is the RSSHub instance the settings name.
@@ -172,7 +180,15 @@ func parseSource(raw string, base *url.URL) (source, error) {
 		u.Host = strings.ToLower(u.Host)
 		u.Fragment = ""
 		if base != nil && u.Host == base.Host && (base.Path == "" || u.Path == base.Path || strings.HasPrefix(u.Path, base.Path+"/")) {
-			return routeSource(strings.TrimPrefix(u.EscapedPath(), base.Path), u.RawQuery)
+			rel := u.EscapedPath()
+			if base.Path != "" {
+				if trimmed, ok := strings.CutPrefix(rel, base.EscapedPath()); ok {
+					rel = trimmed
+				} else {
+					rel = strings.TrimPrefix(u.Path, base.Path)
+				}
+			}
+			return routeSource(rel, u.RawQuery)
 		}
 		if err := feedAddressOK(u); err != nil {
 			return source{}, err
@@ -192,7 +208,11 @@ func routeSource(path, query string) (source, error) {
 		return source{}, errors.New("路由不能是空的，要写成 /github/issue/nwverse/persona 这样")
 	}
 	for _, seg := range strings.Split(path[1:], "/") {
-		if seg == "" || seg == "." || seg == ".." {
+		unescaped, err := url.PathUnescape(seg)
+		if err != nil {
+			return source{}, fmt.Errorf("路由「%s」不对", clip(path, 80))
+		}
+		if seg == "" || seg == "." || seg == ".." || unescaped == "." || unescaped == ".." {
 			return source{}, fmt.Errorf("路由「%s」里有空的或 .. 的一段", clip(path, 80))
 		}
 	}
@@ -221,7 +241,7 @@ func feedAddressOK(u *url.URL) error {
 		return fmt.Errorf("订阅源只能是 http(s) 网址")
 	}
 	h := u.Hostname()
-	if isLoopbackHost(h) || strings.EqualFold(h, sandboxHost) {
+	if isLoopbackHost(h) || isSandboxHost(h) {
 		return errors.New("本机的订阅源要通过设置里的「RSSHub 服务地址」来读")
 	}
 	if ip := net.ParseIP(h); ip != nil && blockedIP(ip) {
@@ -260,6 +280,10 @@ func (in instance) url(src source) (*url.URL, error) {
 		return u, nil
 	}
 	path, query, _ := strings.Cut(src.Route, "?")
+	parsed, err := url.ParseRequestURI(path)
+	if err != nil {
+		return nil, err
+	}
 	q, _ := url.ParseQuery(query)
 	if in.json && q.Get("format") == "" {
 		q.Set("format", "json")
@@ -272,8 +296,11 @@ func (in instance) url(src source) (*url.URL, error) {
 		}
 	}
 	u := *in.base
-	u.Path = in.base.Path + path
+	u.Path = in.base.Path + parsed.Path
 	u.RawPath = ""
+	if rawPath := in.base.EscapedPath() + parsed.EscapedPath(); rawPath != u.EscapedPath() {
+		u.RawPath = rawPath
+	}
 	u.RawQuery = q.Encode()
 	return &u, nil
 }

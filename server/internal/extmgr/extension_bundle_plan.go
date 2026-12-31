@@ -263,7 +263,7 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 		if claimsGitHub(pv.Manifest) && (pv.Market == "" || !githubHandoff(pv.Manifest)) {
 			return nil, extension.ErrIdentity
 		}
-		if claimsRecording(pv.Manifest) && (pv.Market == "" || !recordingHandoffShape(pv.Manifest)) {
+		if h.breaksPackageContract(pv.Manifest, pv.Market != "") {
 			return nil, extension.ErrIdentity
 		}
 	}
@@ -292,7 +292,18 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 			return fail(err)
 		}
 		if old := h.extensions.reg.SnapshotExact(pv.Manifest.ID); old != nil && (h.extensions.reg.CanHandoffBuiltin(pv.Manifest.ID) || old.Record.BuiltinPredecessor) {
-			if !h.builtinMarketUpgrade(rec, entry) || !extension.ManifestsEqual(entry.Parsed, pv.Manifest) {
+			d := h.extensions.handoffDecision(old, entry.Parsed)
+			if d.block != nil {
+				return fail(d.block)
+			}
+			if d.revisions != nil {
+				pkg := entry.PackageFor(extension.Platform())
+				if pkg == nil || pkg.SHA256 != pv.PackageSHA256 || entry.VerifiedProvenance(rec) != extension.OfficialSigned() ||
+					!maps.Equal(pv.HandoffSettings, d.revisions) {
+					return fail(extension.ErrSettingsMoved)
+				}
+			}
+			if !h.builtinMarketUpgradePolicy(rec, entry, false) || !extension.ManifestsEqual(entry.Parsed, pv.Manifest) {
 				return fail(i18n.Err("extension-identity.invalid"))
 			}
 		}
@@ -303,7 +314,7 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 				return fail(i18n.Err("extension-identity.invalid"))
 			}
 		}
-		if (pv.Manifest.ID == githubwire.ID || pv.Manifest.ID == mailID || pv.Manifest.ID == recordingExtensionID) && pv.VerifiedProvenance(rec) != extension.OfficialSigned() {
+		if (pv.Manifest.ID == githubwire.ID || pv.Manifest.ID == mailID || h.packageContract(pv.Manifest.ID) != nil) && pv.VerifiedProvenance(rec) != extension.OfficialSigned() {
 			return fail(extension.ErrIdentity)
 		}
 		if !pv.VerifiedProvenance(rec).Valid() {
@@ -313,17 +324,36 @@ func (h *Manager) guardExtensionPlan(ctx context.Context, previews []*extension.
 	return ms.mu.Unlock, nil
 }
 
-func (h *Manager) stageBundle(ctx context.Context, pv *extension.Preview, market string) {
-	reg := h.extensions.reg
-	choices, unresolved := h.chooseBundle(ctx, pv.Manifest, market)
-	pv.Unresolved = append(pv.Unresolved, unresolved...)
-	var candidates []*extension.Manifest
-	for _, id := range slices.Sorted(maps.Keys(choices)) {
-		if choice := choices[id]; !choice.installed {
-			candidates = append(candidates, choice.manifest)
+// bundlePlan is what installing one package from a market takes, before anything is downloaded.
+type bundlePlan struct {
+	choices    map[string]bundleChoice
+	candidates []*extension.Manifest // what goes in, the package itself included
+	unresolved []string
+	graphErr   error
+}
+
+// alone reports whether the package goes in by itself: its preview will have no bundle and nothing unresolved.
+func (plan bundlePlan) alone() bool {
+	return len(plan.candidates) == 1 && len(plan.unresolved) == 0 && plan.graphErr == nil
+}
+
+func (h *Manager) planBundle(ctx context.Context, root *extension.Manifest, market string) bundlePlan {
+	var plan bundlePlan
+	plan.choices, plan.unresolved = h.chooseBundle(ctx, root, market)
+	for _, id := range slices.Sorted(maps.Keys(plan.choices)) {
+		if choice := plan.choices[id]; !choice.installed {
+			plan.candidates = append(plan.candidates, choice.manifest)
 		}
 	}
-	graphErr := reg.ValidateDependencyGraph(candidates...)
+	plan.graphErr = h.extensions.reg.ValidateDependencyGraph(plan.candidates...)
+	return plan
+}
+
+func (h *Manager) stageBundle(ctx context.Context, pv *extension.Preview, market string) {
+	reg := h.extensions.reg
+	plan := h.planBundle(ctx, pv.Manifest, market)
+	choices, candidates, graphErr := plan.choices, plan.candidates, plan.graphErr
+	pv.Unresolved = append(pv.Unresolved, plan.unresolved...)
 	if graphErr != nil {
 		pv.Unresolved = append(pv.Unresolved, graphErr.Error())
 	}

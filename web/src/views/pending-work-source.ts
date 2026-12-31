@@ -1,4 +1,4 @@
-import { requestRoute } from "../lib/card-focus";
+import { requestRoute } from "../lib/request-route";
 import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATURE, SESSIONS_HIERARCHY_FEATURE } from "../lib/child-sessions";
 import { defaultManager } from "../lib/manager-choice";
 import { stateOf } from "../lib/format";
@@ -30,7 +30,7 @@ export async function readPendingWorkSessions(manager: string | undefined, signa
   const listed = new Set(pending.sessions.map((s) => key(s)));
   const missing = new Set<string>();
   for (const child of pending.sessions) {
-    if (!child.folded_under || child.hidden_by_directory) continue;
+    if (!child.folded_under || child.hidden_by_directory || child.session_hidden) continue;
     const id = key(child, requestHomeMachine(child), requestHome(child));
     if (!listed.has(id)) missing.add(id);
   }

@@ -65,7 +65,7 @@ func TestDesktopSideForkAndScheduledTaskParents(t *testing.T) {
 	writeIndexEntryFixture(t, third, run2, run2, false, nil, task("daily", 200))
 	writeIndexEntryFixture(t, third, archived, archived, true, nil, task("daily", 300))
 
-	idx := ReadIndexDirs([]string{third})
+	idx := readIndexDirs([]string{third})
 	ids := []string{parent, side, fork, other, both, detached, loopA, loopB, self, run1, run2}
 	rows := make([]proto.Session, len(ids))
 	for i, id := range ids {
@@ -126,7 +126,7 @@ func TestDesktopSideParentFollowsNewestEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	idx := ReadIndexDirs([]string{third})
+	idx := readIndexDirs([]string{third})
 	if got := idx.Parents[lateS]; got != late {
 		t.Fatalf("lateS parent = %q, want %q", got, late)
 	}

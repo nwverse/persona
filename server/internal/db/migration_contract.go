@@ -42,6 +42,17 @@ var historicalContractAllowlist = map[string]bool{
 	"manager/20261130121000_todo_topology.sql": true,
 }
 
+// n1SafeCheckIns lists CHECK-IN constraints that cannot reject an N-1 writer because every
+// writer for the table/column has always used the sole allowed value. Keep this exact and
+// mirror scripts/ci/migration_contract_check.py.
+var n1SafeCheckIns = map[string]map[string]map[string]map[string]bool{
+	"manager": {
+		"dispatch_wait_wake_outbox": {
+			"outcome": {"hit": true},
+		},
+	},
+}
+
 const (
 	sqlTableNamePat = `((?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*))?)`
 	sqlIdentPat     = `("[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)`
@@ -58,6 +69,7 @@ var (
 	reInlineCheck    = lazyre.New(`(?i)\b(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
 	reCheckIn        = lazyre.New(`(?is)^\s*(?:\(\s*)*` + sqlIdentPat + `\s+in\s*\(([^)]*)\)\s*(?:\)\s*)*$`)
 	reStringLiteral  = lazyre.New(`'((?:[^']|'')*)'`)
+	reCheckNotValid  = lazyre.New(`(?i)\bnot\s+valid\b`)
 	reLeadingWord    = lazyre.New(`^([A-Za-z_]*)`)
 	rePlpgsqlWrap    = lazyre.New(`(?is)^(?:declare\b.*?\bbegin|begin|else|loop|end\s+if|end\s+loop|if\b.*?\bthen)\s+`)
 	reColDef         = lazyre.New(`(?s)^\s*` + sqlIdentPat + `\s+(.*)$`)
@@ -88,9 +100,9 @@ var (
 	reDropRoutines    = lazyre.New(`(?is)^\s*drop\s+(?:function|procedure)\s+(?:if\s+exists\s+)?(.*?)(?:\s+(?:cascade|restrict))?\s*$`)
 	reRoutineRef      = lazyre.New(`(?s)^\s*` + sqlTableNamePat + `\s*(?:\(.*\))?\s*$`)
 	reDropTrigger     = lazyre.New(`(?is)^\s*drop\s+trigger\s+(?:if\s+exists\s+)?` + sqlIdentPat + `\s+on\s+(?:only\s+)?` + sqlTableNamePat + `(?:\s+(?:cascade|restrict))?\s*$`)
+	reInsertInto      = lazyre.New(`(?is)^\s*insert\s+into\s+(?:only\s+)?` + sqlTableNamePat)
 	reDeleteFrom      = lazyre.New(`(?is)^\s*delete\s+from\s+(?:only\s+)?` + sqlTableNamePat)
 	reUpdateStmt      = lazyre.New(`(?is)^\s*update\s+(?:only\s+)?` + sqlTableNamePat + `\s+set\s+(.*)$`)
-	reUpdateClauseEnd = lazyre.New(`(?i)\b(?:where|from|returning)\b`)
 	reAssignColumn    = lazyre.New(`(?s)^\s*` + sqlIdentPat + `\s*=`)
 )
 
@@ -220,6 +232,7 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []M
 		})
 	}
 	addedCols := map[tableCol]bool{} // (table, col) added by ADD COLUMN in this file: an UPDATE may set them
+	dmlTables := map[string]bool{}   // table names modified by INSERT/UPDATE/DELETE earlier in this file
 	// oldTable: gap rules apply and N-1 may already read the table (it is not created by a gap-checked migration).
 	oldTable := func(table string) bool {
 		t := c.tables[table]
@@ -381,17 +394,24 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []M
 				return
 			}
 		}
+		if m := reInsertInto.FindStringSubmatch(code); m != nil {
+			dmlTables[sqlBare(m[1])] = true
+			return
+		}
 		if m := reDeleteFrom.FindStringSubmatch(code); m != nil {
-			if oldTable(sqlBare(m[1])) {
-				add("data_delete", fmt.Sprintf("DELETE FROM %s removes rows N-1 reads", sqlBare(m[1])))
+			delTable := sqlBare(m[1])
+			dmlTables[delTable] = true
+			if oldTable(delTable) {
+				add("data_delete", fmt.Sprintf("DELETE FROM %s removes rows N-1 reads", delTable))
 			}
 			return
 		}
 		if m := reUpdateStmt.FindStringSubmatch(code); m != nil {
 			updTable := sqlBare(m[1])
+			dmlTables[updTable] = true
 			clause := m[2]
-			if end := reUpdateClauseEnd.FindStringIndex(sqlBlankQuotes(clause)); end != nil {
-				clause = clause[:end[0]]
+			if end := sqlUpdateClauseEnd(clause); end >= 0 {
+				clause = clause[:end]
 			}
 			for _, part := range sqlSplitTop(clause) {
 				assign := reAssignColumn.FindStringSubmatch(part)
@@ -434,6 +454,10 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []M
 			return
 		}
 		tname := sqlBare(alter[1])
+		if dmlTables[tname] && oldTable(tname) {
+			add("dml_before_alter_table",
+				fmt.Sprintf("ALTER TABLE %s after INSERT/UPDATE/DELETE on %s in the same migration can fail with SQLSTATE 55006 when deferred triggers exist", tname, tname))
+		}
 		table := c.table(tname)
 		for _, action := range sqlSplitTop(alter[2]) {
 			unquoted := sqlBlankQuotes(action)
@@ -512,10 +536,15 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []M
 			}
 			if m := reAddCheck.FindStringSubmatchIndex(action); m != nil {
 				replacedCheckIn := false
+				var parsed sqlCheckIn
+				notValid := false
 				op := m[1] - 1
 				cl := sqlMatchingParen(action, op)
 				if cl > op {
-					if parsed, ok := sqlParseCheckIn(action[op+1 : cl]); ok {
+					notValid = sqlHasNotValidClause(action[cl+1:])
+					var ok bool
+					parsed, ok = sqlParseCheckIn(action[op+1 : cl])
+					if ok {
 						cname := table.defaultCheckName(parsed.col)
 						if m[2] >= 0 && m[3] > m[2] {
 							cname = sqlIdent(action[m[2]:m[3]])
@@ -544,7 +573,19 @@ func (c *sqlContractChecker) checkFile(part, name, sqlText string, gap bool) []M
 						table.checkIns[cname] = parsed
 					}
 				}
-				if oldTable(tname) && !replacedCheckIn {
+				n1Safe := false
+				if notValid && len(parsed.values) > 0 {
+					if allowed, ok := n1SafeCheckIns[part][tname][parsed.col]; ok && len(allowed) == len(parsed.values) {
+						n1Safe = true
+						for value := range parsed.values {
+							if !allowed[value] {
+								n1Safe = false
+								break
+							}
+						}
+					}
+				}
+				if oldTable(tname) && !replacedCheckIn && !n1Safe {
 					add("add_check_constraint", fmt.Sprintf("ALTER TABLE %s ADD CHECK can reject N-1 writes", tname))
 				}
 				continue
@@ -694,6 +735,25 @@ func sqlBlankQuotes(s string) string {
 	return out.String()
 }
 
+func sqlHasNotValidClause(s string) bool {
+	code := sqlBlankQuotes(sqlStripComments(s))
+	var unquoted strings.Builder
+	unquoted.Grow(len(code))
+	for i := 0; i < len(code); {
+		if code[i] == '"' {
+			end := sqlQuoteEnd(code, i, '"')
+			for range end - i {
+				unquoted.WriteByte(' ')
+			}
+			i = end
+		} else {
+			unquoted.WriteByte(code[i])
+			i++
+		}
+	}
+	return reCheckNotValid.MatchString(unquoted.String())
+}
+
 func sqlSplitStatements(s string) []string {
 	var stmts []string
 	var cur strings.Builder
@@ -767,6 +827,20 @@ func sqlSplitTop(s string) []string {
 			i = end
 			continue
 		}
+		if c == '$' {
+			if tag := sqlDollarTag(s, i); tag != "" {
+				end := strings.Index(s[i+len(tag):], tag)
+				if end < 0 {
+					cur.WriteString(s[i:])
+					i = len(s)
+				} else {
+					next := i + len(tag) + end + len(tag)
+					cur.WriteString(s[i:next])
+					i = next
+				}
+				continue
+			}
+		}
 		if c == '(' {
 			depth++
 		} else if c == ')' {
@@ -786,6 +860,75 @@ func sqlSplitTop(s string) []string {
 		parts = append(parts, part)
 	}
 	return parts
+}
+
+func sqlIsWordByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// sqlUpdateClauseEnd returns the byte offset where an UPDATE ... SET clause ends at a top-level
+// WHERE, FROM, or RETURNING keyword (parenthesis depth 0, outside quotes and comments), or -1 if none.
+func sqlUpdateClauseEnd(s string) int {
+	depth := 0
+	for i := 0; i < len(s); {
+		switch {
+		case strings.HasPrefix(s[i:], "--"):
+			nl := strings.IndexByte(s[i:], '\n')
+			if nl < 0 {
+				return -1
+			}
+			i += nl
+		case strings.HasPrefix(s[i:], "/*"):
+			cdepth := 1
+			i += 2
+			for i < len(s) && cdepth > 0 {
+				switch {
+				case strings.HasPrefix(s[i:], "/*"):
+					cdepth++
+					i += 2
+				case strings.HasPrefix(s[i:], "*/"):
+					cdepth--
+					i += 2
+				default:
+					i++
+				}
+			}
+		case s[i] == '\'' || s[i] == '"':
+			i = sqlQuoteEnd(s, i, s[i])
+		case s[i] == '$':
+			if tag := sqlDollarTag(s, i); tag != "" {
+				end := strings.Index(s[i+len(tag):], tag)
+				if end < 0 {
+					return -1
+				}
+				i += len(tag) + end + len(tag)
+			} else {
+				i++
+			}
+		case s[i] == '(':
+			depth++
+			i++
+		case s[i] == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case sqlIsWordByte(s[i]):
+			start := i
+			for i < len(s) && (sqlIsWordByte(s[i]) || (s[i] == '$' && sqlDollarTag(s, i) == "")) {
+				i++
+			}
+			if depth == 0 {
+				word := s[start:i]
+				if strings.EqualFold(word, "where") || strings.EqualFold(word, "from") || strings.EqualFold(word, "returning") {
+					return start
+				}
+			}
+		default:
+			i++
+		}
+	}
+	return -1
 }
 
 func sqlMatchingParen(s string, start int) int {

@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"strings"
 
@@ -89,6 +90,9 @@ func actionData(data any, toast string) (*wire.UIBundleActionResult, error) {
 // Register only with a privileged bundle declaring biometric_or_confirm
 // for copy_sensitive and reveal_sensitive. The host owns the challenge.
 func (app *vaultApp) bundleAction(ctx context.Context, r *ext.UIRequest) (*wire.UIBundleActionResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	open, locale := app.snapshot()
 	l := langFor(cmp.Or(r.Locale, locale, "zh-Hans"))
 	switch r.Action {
@@ -196,14 +200,18 @@ func bundleWrite(svc *vault.Service, r *ext.UIRequest) (bundleReceipt, error) {
 		result.Invalidate = []string{"overview"}
 	case "save_copy_preference":
 		var p struct {
-			Version    uint64   `json:"version"`
-			TemplateID string   `json:"template_id"`
-			Fields     []string `json:"fields"`
+			Version    uint64         `json:"version"`
+			TemplateID string         `json:"template_id"`
+			Fields     jsontext.Value `json:"fields"`
 		}
 		if !bundleParams(r.Params, &p) || p.Fields == nil {
 			return result, vault.ErrInvalid
 		}
-		result.Version, err = svc.SetCopyPreference(vault.ActorOwnerUI, p.Version, p.TemplateID, p.Fields)
+		var fields []string
+		if json.Unmarshal(p.Fields, &fields) != nil {
+			return result, vault.ErrInvalid
+		}
+		result.Version, err = svc.SetCopyPreference(vault.ActorOwnerUI, p.Version, p.TemplateID, fields)
 		result.Invalidate = []string{"overview"}
 	case "save_mycard":
 		var p cardParams

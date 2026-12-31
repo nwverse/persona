@@ -120,6 +120,26 @@ class AppStyleStore(context: Context) {
         currentTerminalNativeVt.value = enabled
     }
 
+    /**
+     * Settings › Labs › This Device: opt-in compact-phone **Chats first** trial (#49077, aligned with iOS
+     * `labs.phoneChats` #42803 / #43491). Off by default; stored on this device only; turning it off restores
+     * the previous layout without rewriting shared navigation preferences.
+     */
+    private val currentPhoneChats = MutableStateFlow(readPhoneChats())
+    val phoneChats: StateFlow<Boolean> = currentPhoneChats.asStateFlow()
+    fun setPhoneChats(enabled: Boolean) {
+        preferences.edit().apply {
+            if (enabled) putBoolean(KEY_PHONE_CHATS, true) else remove(KEY_PHONE_CHATS)
+        }.apply()
+        currentPhoneChats.value = enabled
+    }
+
+    private fun readPhoneChats(): Boolean = try {
+        preferences.getBoolean(KEY_PHONE_CHATS, false)
+    } catch (_: ClassCastException) {
+        false
+    }
+
     /** Settings › Connectors › Lark: the optional Messages place on this device, independent of the current hub. */
     private val currentLarkHomeMessages = MutableStateFlow(preferences.getBoolean(KEY_LARK_HOME_MESSAGES, false))
     val larkHomeMessages: StateFlow<Boolean> = currentLarkHomeMessages.asStateFlow()
@@ -214,68 +234,6 @@ class AppStyleStore(context: Context) {
         SidebarIconMode.fromKey(preferences.getString(KEY_SIDEBAR_ICON_MODE, null))
     } catch (_: ClassCastException) {
         SidebarIconMode.Default
-    }
-
-    /**
-     * Settings › Appearance: show conversation task trees on this device, on by default for fresh installs (#40317).
-     * Pre-upgrade profiles whose old default-off setter removed [KEY_SIDEBAR_CONVERSATION_TREE] on disable keep off
-     * once migrated via [KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED].
-     */
-    private val currentSidebarConversationTree = MutableStateFlow(readSidebarConversationTree())
-    val sidebarConversationTreeEnabled: StateFlow<Boolean> = currentSidebarConversationTree.asStateFlow()
-
-    fun setSidebarConversationTreeEnabled(enabled: Boolean) {
-        preferences.edit().apply {
-            if (enabled) remove(KEY_SIDEBAR_CONVERSATION_TREE) else putBoolean(KEY_SIDEBAR_CONVERSATION_TREE, false)
-            putBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, true)
-        }.apply()
-        currentSidebarConversationTree.value = enabled
-    }
-
-    private fun readSidebarConversationTree(): Boolean {
-        if (preferences.contains(KEY_SIDEBAR_CONVERSATION_TREE)) {
-            if (!preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, false)) {
-                preferences.edit().putBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, true).apply()
-            }
-            return try {
-                preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE, true)
-            } catch (_: ClassCastException) {
-                true
-            }
-        }
-        if (preferences.getBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, false)) {
-            return true
-        }
-        val upgradedInstall = isUpgradedAppInstall()
-        val hasLegacyProfile = upgradedInstall ||
-            preferences.all.keys.any {
-                it != KEY_SIDEBAR_CONVERSATION_TREE && it != KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED
-            } ||
-            hasModernHubData() ||
-            app.getSharedPreferences("pairing", Context.MODE_PRIVATE).all.isNotEmpty()
-        if (hasLegacyProfile) {
-            preferences.edit()
-                .putBoolean(KEY_SIDEBAR_CONVERSATION_TREE, false)
-                .putBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, true)
-                .apply()
-            return false
-        }
-        // Pin fresh installs as migrated on first boot so saving other appearance settings later
-        // (style, accent, density, etc.) never reclassifies this install as pre-upgrade.
-        preferences.edit()
-            .putBoolean(KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED, true)
-            .apply()
-        return true
-    }
-
-    private fun isUpgradedAppInstall(): Boolean {
-        val info = runCatching { app.packageManager.getPackageInfo(app.packageName, 0) }.getOrNull() ?: return false
-        return info.firstInstallTime > 0L && info.lastUpdateTime > info.firstInstallTime
-    }
-
-    private fun hasModernHubData(): Boolean {
-        val hubDir = java.io.File(app.noBackupFilesDir, "hub-data")
-        return java.io.File(hubDir, "groups.enc").exists() || java.io.File(hubDir, "active.enc").exists()
     }
 
     /**
@@ -537,14 +495,13 @@ class AppStyleStore(context: Context) {
         const val KEY_DENSITY = "layout-density"
         const val KEY_NATIVE_INBOX_CHATS = "native-inbox-chats"
         const val KEY_TERMINAL_NATIVE_VT = "terminal-native-vt"
+        const val KEY_PHONE_CHATS = "labs-phone-chats"
         const val KEY_LARK_HOME_MESSAGES = "integrations.lark.enabled"
         const val KEY_NEEDS_YOU_AUTO_OPEN = "needs_you_auto_open"
         const val KEY_RETURN_KEY_SENDS = "return_key_sends"
         const val KEY_AGENT_ICON_BACKDROP = "agent_icon_backdrop"
         const val KEY_AGENT_ENGINE_BADGE = "agent_engine_badge"
         const val KEY_SIDEBAR_ICON_MODE = "sidebar_icons"
-        const val KEY_SIDEBAR_CONVERSATION_TREE = "sidebar_conversation_tree"
-        const val KEY_SIDEBAR_CONVERSATION_TREE_MIGRATED = "sidebar_conversation_tree_v2"
         const val KEY_SIDEBAR_DIRECTIONS_MAX_VISIBLE = "sidebar_directions_max_visible"
         const val KEY_ASSISTANT_TOKEN_SPEED = "assistant_token_speed"
         const val KEY_SCREENSHOT_BANNER = "screenshot_banner"

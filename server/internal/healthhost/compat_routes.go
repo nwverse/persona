@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // CompatTransport performs one authenticated host-to-extension HTTP request. The implementation is in extmgr: it
@@ -30,6 +31,14 @@ type compatRoute struct {
 	waterImport bool
 }
 
+// pattern is the static route template (never carrying a path id) for telemetry.RelayedRoute.
+func (r compatRoute) pattern() string {
+	if r.prefix {
+		return r.method + " " + r.path + "{id}"
+	}
+	return r.method + " " + r.path
+}
+
 // The access values are the closed permission classes, not a domain value object.
 const (
 	compatFull = iota
@@ -43,7 +52,7 @@ const (
 // workouts are deliberately absent: history is permanently owned by R, and workouts pass through the legacy upload
 // validator and durable task path before the plugin receipt is committed.
 func CompatRoutes() []compatRoute {
-	return slices.Concat(intakeCompatRoutes(), archiveCompatRoutes(), strengthCompatRoutes(), offlineCacheCompatRoutes())
+	return slices.Concat(intakeCompatRoutes(), archiveCompatRoutes(), offlineCacheCompatRoutes())
 }
 
 // Compat serves an enumerated CLAIMED Health route without the legacy Water migration adapter.
@@ -59,18 +68,14 @@ func CompatWithWater(w http.ResponseWriter, r *http.Request, projection func() P
 	if !ok {
 		return false
 	}
-	var state Projection
-	if projection != nil {
-		state = projection()
-	} else {
-		state = Projection{Authority: AuthorityLegacy, Legacy: true, Feature: true, Writes: true}
-	}
+	state := projection()
 	switch state.Authority {
 	case AuthorityLegacy:
 		return false
 	case AuthorityClaimed:
-		// Continue below.
+		telemetry.RelayedRoute(r.Context(), route.pattern())
 	default:
+		telemetry.RelayedRoute(r.Context(), route.pattern())
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return true
 	}

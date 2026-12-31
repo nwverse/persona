@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +30,10 @@ func TestAssistantLauncherProbeFailureClosesStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTest(t)
 			n := f.n
-			n.home, n.managed.byID = os.Getenv("HOME"), map[string]map[string]proto.ManagedLauncher{"listed": {}}[tc.listed]
+			n.home = os.Getenv("HOME")
+			if tc.listed == "listed" {
+				setManagedEntries(n, map[string]proto.ManagedLauncher{"listed": {}})
+			}
 			old := launcherProbeTimeout
 			if tc.name == "timeout" {
 				launcherProbeTimeout = 100 * time.Millisecond
@@ -169,7 +174,7 @@ func TestLauncherProbeFailureIsNotCached(t *testing.T) {
 		t.Fatalf("canceled caller reused cached agent: %q, %v", agent, err)
 	}
 	id := sendFirst(t, f, map[string]any{"launcher": "probe_failure", "cwd": filepath.Join(n.dir, "assistant"), "text": "hello", "model_fingerprint": "probe-test"})
-	if st, _ := n.state.get(id); st.ConfigDir != want {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != want {
 		t.Fatalf("successful empty profile started in %q, want %q", st.ConfigDir, want)
 	}
 }
@@ -212,13 +217,13 @@ func TestLauncherProbeMissingCommandAndShellFailures(t *testing.T) {
 					n := &Node{home: home}
 					_, err := n.launcherProbe(t.Context(), "probe_missing")
 					if tc.status == 0 {
-						if !errors.Is(err, errProbeUnseen) {
-							t.Fatalf("completed probe = %v, want errProbeUnseen", err)
+						if !errors.Is(err, usagequota.ErrProbeUnseen) {
+							t.Fatalf("completed probe = %v, want usagequota.ErrProbeUnseen", err)
 						}
 						return
 					}
 					var exit *exec.ExitError
-					if errors.Is(err, errProbeUnseen) || !errors.As(err, &exit) || exit.ExitCode() != tc.status {
+					if errors.Is(err, usagequota.ErrProbeUnseen) || !errors.As(err, &exit) || exit.ExitCode() != tc.status {
 						t.Fatalf("failed probe = %v, want exit status %d", err, tc.status)
 					}
 				})
@@ -230,7 +235,7 @@ func TestLauncherProbeMissingCommandAndShellFailures(t *testing.T) {
 func TestAssistantResumeLauncherProbeFailurePreservesSelection(t *testing.T) {
 	n := kindTestNode(t)
 	cachedAssistantProbe(t, "broken", proto.LauncherDetail{Error: "probe failed"})
-	got, switched, err := n.assistantResumeLauncher(t.Context(), claudeConversation, "broken", sessionState{Launcher: "claude"})
+	got, switched, err := n.assistantResumeLauncher(t.Context(), claudeConversation, "broken", recordtest.View(t, claudeConversation, recordtest.Row{Launcher: "claude"}))
 	if got != "" || switched || err == nil || !strings.Contains(err.Error(), "probe did not answer") {
 		t.Fatalf("failed probe changed launcher: %q, %v, %v", got, switched, err)
 	}

@@ -65,7 +65,7 @@ object SpatialHubOpsBackupsPolicy {
     const val ERROR_REQUEST_FAILED = "request_failed"
 
     private val SECRET_REGEX = Regex(
-        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:authorization|cookie|set-cookie)[\"']?\\s*[:=]\\s*[^\\r\\n,;]+|(?:token|secret|password|code|api[_-]?key)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+)",
+        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:authorization|cookie|set-cookie)[\"']?\\s*[:=]\\s*[^\\r\\n]+|(?:token|secret|password|code|api[_-]?key|apikey)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+)",
     )
 
     fun busyApplyBackup(backupId: String): String = "apply_backup:$backupId"
@@ -214,6 +214,25 @@ object SpatialHubOpsBackupsReducer {
             restoreInProgressBackupId = if (status.working) backupId else null,
             errorKey = null,
             errorDetail = null,
+        )
+    }
+
+    fun applyUpdateStatus(
+        state: SpatialHubOpsBackupsState,
+        hubGeneration: Long,
+        status: HubUpdateStatus,
+    ): SpatialHubOpsBackupsState {
+        if (state.hubGeneration != hubGeneration) return state
+        if (status.working) return state.copy(lastApplyStatus = status)
+        // Clear pending restore only on terminal outcomes, not unrelated idle/checking/available broadcasts.
+        if (status.state !in setOf("updated", "rolled_back", "failed")) {
+            return state
+        }
+        val prevKey = state.restoreInProgressBackupId?.let { SpatialHubOpsBackupsPolicy.busyApplyBackup(it) }
+        return state.copy(
+            busyKeys = if (prevKey != null) state.busyKeys - prevKey else state.busyKeys,
+            lastApplyStatus = status,
+            restoreInProgressBackupId = null,
         )
     }
 

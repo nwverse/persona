@@ -10,6 +10,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -34,6 +36,19 @@ func sampleNativeIx(at time.Time) proto.Interaction {
 		Questions:             []proto.Question{{Question: "Color?"}},
 		CreatedAt:             at,
 		ExpiresAt:             at.Add(time.Hour),
+	}
+}
+
+func TestFoldedQuestionDeliveryTargetsChild(t *testing.T) {
+	ix := sampleNativeIx(time.Now())
+	ix.FoldedUnder = "parent"
+	ix.NodeQuestionID = "cxq_child"
+	for _, answer := range []string{"Green", "Green, Blue", "Use a softer green"} {
+		params := DeliveryParams(ix, proto.Resolution{Answers: map[string]string{"Color?": answer}})
+		if params["session_id"] != ix.SessionID || params["id"] != string(ix.NodeQuestionID) || params["created_at"] != ix.CreatedAt ||
+			params["allow_native_question"] != true || params["resolution"].(proto.Resolution).Answers["Color?"] != answer {
+			t.Fatalf("wrong codex.answer for a folded question: %v", params)
+		}
 	}
 }
 
@@ -133,11 +148,11 @@ func TestHandleQueuedResolveAndInterrupt(t *testing.T) {
 	var delivery proto.AnswerDelivery
 	var intent *db.CodexQuestionIntent
 	var waitReason string
-	var intCh, recheckCh chan struct{}
+	var intCh, recheckCh, slot chan struct{}
 	var intReq bool
 	var stopped bool
 	st := NewPendingState(ix, true, true, func() { stopped = true },
-		&delivery, &intent, &waitReason, &intCh, &recheckCh, &intReq)
+		&delivery, &intent, &waitReason, &intCh, &recheckCh, &slot, &intReq)
 	persist := func(_ context.Context, _ proto.Interaction, in *db.CodexQuestionIntent) error { return nil }
 
 	// Source unknown returns localized ErrUnavailable.
@@ -187,17 +202,17 @@ func TestNewPendingStateKeepsCodexAndSourceApart(t *testing.T) {
 	var delivery proto.AnswerDelivery
 	var intent *db.CodexQuestionIntent
 	var waitReason string
-	var intCh, recheckCh chan struct{}
+	var intCh, recheckCh, slot chan struct{}
 	var intReq bool
 	persist := func(context.Context, proto.Interaction, *db.CodexQuestionIntent) error { return nil }
 	answer := proto.Resolution{Answers: map[string]string{"Color?": "Blue"}}
 
-	unknown := NewPendingState(ix, false, true, func() {}, &delivery, &intent, &waitReason, &intCh, &recheckCh, &intReq)
+	unknown := NewPendingState(ix, false, true, func() {}, &delivery, &intent, &waitReason, &intCh, &recheckCh, &slot, &intReq)
 	if handled, deliver, err := HandleQueuedResolve(context.Background(), unknown, answer, "owner", false, persist); !handled || deliver || !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("source unknown, not Codex: handled=%v deliver=%v err=%v", handled, deliver, err)
 	}
 	plain := NewPendingState(ix, false, false, func() { t.Fatal("a card that is not Codex stopped its reminder") },
-		&delivery, &intent, &waitReason, &intCh, &recheckCh, &intReq)
+		&delivery, &intent, &waitReason, &intCh, &recheckCh, &slot, &intReq)
 	if handled, deliver, err := HandleQueuedResolve(context.Background(), plain, answer, "owner", false, persist); handled || deliver || err != nil {
 		t.Fatalf("not Codex: handled=%v deliver=%v err=%v", handled, deliver, err)
 	}
@@ -212,8 +227,14 @@ type deliveryFuncs struct {
 	LogWaitF     func(reason string)
 	MarkFailureF func(ctx context.Context, code string)
 	FinishF      func(r proto.Resolution, by, failure string)
+	RestedF      func() // nil: nothing waits for the attempts
 }
 
+func (d deliveryFuncs) Rested() {
+	if d.RestedF != nil {
+		d.RestedF()
+	}
+}
 func (d deliveryFuncs) IsCurrent() bool { return d.IsCurrentF() }
 func (d deliveryFuncs) Show()           { d.ShowF() }
 func (d deliveryFuncs) CallNode(ctx context.Context, params map[string]any) error {
@@ -235,7 +256,7 @@ func TestDeliverRetryInterruptAndNativeGone(t *testing.T) {
 	var markedGone atomic.Bool
 	var lastWait string
 
-	Deliver(context.Background(), ix, proto.Resolution{Answers: map[string]string{"Color?": "Blue"}}, "owner", time.Second, intCh, make(chan struct{}, 1), deliveryFuncs{
+	Deliver(context.Background(), ix, proto.Resolution{Answers: map[string]string{"Color?": "Blue"}}, "owner", time.Second, intCh, make(chan struct{}, 1), nil, deliveryFuncs{
 		IsCurrentF: func() bool { return true },
 		ShowF:      func() {},
 		CallNodeF: func(_ context.Context, params map[string]any) error {
@@ -265,7 +286,7 @@ func TestDeliverRetryInterruptAndNativeGone(t *testing.T) {
 
 	// Verify InputDraft stays distinguishable from non-preflight errors.
 	var gotCode string
-	Deliver(context.Background(), ix, proto.Resolution{Answers: map[string]string{"Color?": "Blue"}}, "owner", time.Second, nil, make(chan struct{}, 1), deliveryFuncs{
+	Deliver(context.Background(), ix, proto.Resolution{Answers: map[string]string{"Color?": "Blue"}}, "owner", time.Second, nil, make(chan struct{}, 1), nil, deliveryFuncs{
 		IsCurrentF:   func() bool { return true },
 		ShowF:        func() {},
 		CallNodeF:    func(context.Context, map[string]any) error { return &rpc.Error{Code: screen.InputDraft} },
@@ -373,7 +394,7 @@ func TestDeliverBusyBackoff(t *testing.T) {
 				}
 				hooks.LogWaitF = func(reason string) { waits = append(waits, reason) }
 				hooks.FinishF = func(_ proto.Resolution, _, code string) { finishedAt, failure = time.Since(start), code }
-				Deliver(context.Background(), ix, proto.Resolution{}, "owner", time.Minute, interruptCh, recheckCh, hooks)
+				Deliver(context.Background(), ix, proto.Resolution{}, "owner", time.Minute, interruptCh, recheckCh, nil, hooks)
 				if n := len(attempts); n < tc.minCalls || n > tc.maxCalls {
 					t.Fatalf("attempts = %d, want %d–%d", n, tc.minCalls, tc.maxCalls)
 				}
@@ -435,7 +456,7 @@ func TestDeliverInterruptWakesAndResetsBackoff(t *testing.T) {
 					}
 					finishedAt = time.Since(start)
 				}
-				Deliver(context.Background(), sampleNativeIx(start), proto.Resolution{}, "owner", time.Minute, interruptCh, recheckCh, hooks)
+				Deliver(context.Background(), sampleNativeIx(start), proto.Resolution{}, "owner", time.Minute, interruptCh, recheckCh, nil, hooks)
 				want := []time.Duration{tc.signalAt}
 				if tc.retry {
 					want = append(want, tc.signalAt+time.Second)
@@ -488,7 +509,7 @@ func TestQueuedCodexAnswerWakesOnIdle(t *testing.T) {
 				}
 				finished := false
 				hooks.FinishF = func(_ proto.Resolution, _, failure string) { finished = failure == "" }
-				Deliver(t.Context(), ix, answer, "owner", time.Minute, nil, recheck, hooks)
+				Deliver(t.Context(), ix, answer, "owner", time.Minute, nil, recheck, nil, hooks)
 				want := []time.Duration{0, time.Second, 3 * time.Second, 7 * time.Second, 15 * time.Second, 31 * time.Second, idleAt}
 				if tc.stillBusy {
 					want = append(want, idleAt+time.Second)
@@ -548,7 +569,7 @@ func TestDeliverRecheckFinishesOnPromptChanged(t *testing.T) {
 			return busy
 		}
 		hooks.FinishF = func(_ proto.Resolution, _, code string) { finishedAt, failure = time.Since(start), code }
-		Deliver(context.Background(), ix, proto.Resolution{}, "owner", time.Minute, interruptCh, recheckCh, hooks)
+		Deliver(context.Background(), ix, proto.Resolution{}, "owner", time.Minute, interruptCh, recheckCh, nil, hooks)
 		want := []time.Duration{0, 5 * time.Minute, recheckAt}
 		if !slices.Equal(attempts, want) || failure != screen.PromptChanged || finishedAt != recheckAt {
 			t.Fatalf("attempts at %v, finished with %q at %v, want attempts at %v and %q at %v", attempts, failure, finishedAt, want, screen.PromptChanged, recheckAt)
@@ -647,9 +668,57 @@ func changesOf(d ReconcileOutcome) []reconcileChange {
 }
 
 func TestStripNodeOwnedFieldsDropsReadOnlyProof(t *testing.T) {
-	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ReadOnlyCommand: true, LoopPathsVerified: true, WorkspaceWriteVerified: true, ReadPathsVerified: true, ExternalReadVerified: true, ReadPathsUnconfirmed: true,
+	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ReadOnlyCommand: true, RequiresReview: true, LoopPathsVerified: true, WorkspaceWriteVerified: true, ReadPathsVerified: true, ExternalReadVerified: true, ReadPathsUnconfirmed: true,
 		PlanSelfEntered: true, DecisionClass: proto.DecisionOwnerKnows, ToolInput: json.RawMessage(`{"command":"rm -rf build"}`)}
-	if got := StripNodeOwnedFields(ix); got.LoopPathsVerified || got.WorkspaceWriteVerified || got.ReadPathsVerified || got.ExternalReadVerified || got.ReadPathsUnconfirmed || got.ReadOnlyCommand || got.PlanSelfEntered || got.DecisionClass != "" {
+	if got := StripNodeOwnedFields(ix); got.LoopPathsVerified || got.WorkspaceWriteVerified || got.ReadPathsVerified || got.ExternalReadVerified || got.ReadPathsUnconfirmed || got.ReadOnlyCommand || got.RequiresReview || got.PlanSelfEntered || got.DecisionClass != "" {
 		t.Fatalf("a node's read-only claim survived: %+v", got)
+	}
+}
+
+type localHooksStub struct {
+	err       error
+	dismissed int
+	ended     int
+	reopened  int
+}
+
+func (h *localHooksStub) OnDismiss(context.Context)                      { h.dismissed++ }
+func (h *localHooksStub) CallNode(context.Context, map[string]any) error { return h.err }
+func (h *localHooksStub) MarkEnded(time.Time)                            { h.ended++ }
+func (h *localHooksStub) Reopen()                                        { h.reopened++ }
+
+func TestAnswerLocalDismissOnOfflineOrGoneSessionSucceeds(t *testing.T) {
+	ix := sampleNativeIx(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	dismiss := proto.Resolution{Dismiss: true}
+	answer := proto.Resolution{Answers: map[string]string{"Color?": "Blue"}}
+	unexpected := errors.New("unexpected failure")
+	for _, tc := range []struct {
+		name         string
+		r            proto.Resolution
+		nodeErr      error
+		wantErr      bool
+		wantReopened int
+	}{
+		{"dismiss offline ErrNoDevice", dismiss, assistantwire.ErrNoDevice, false, 0},
+		{"dismiss offline ErrOffline", dismiss, apierr.ErrOffline, false, 0},
+		{"dismiss offline rpc closed", dismiss, rpc.ErrClosed, false, 0},
+		{"dismiss prompt changed", dismiss, &rpc.Error{Code: screen.PromptChanged}, false, 0},
+		{"dismiss codex answer gone", dismiss, &rpc.Error{Code: proto.CodexAnswerGone}, false, 0},
+		{"dismiss machine_offline rpc", dismiss, &rpc.Error{Code: "machine_offline"}, false, 0},
+		{"dismiss no_device rpc", dismiss, &rpc.Error{Code: "no_device"}, false, 0},
+		{"dismiss unexpected error stays error", dismiss, unexpected, true, 0},
+		{"answer offline still fails and reopens", answer, assistantwire.ErrNoDevice, true, 1},
+		{"answer prompt changed still reports error without reopen", answer, &rpc.Error{Code: screen.PromptChanged}, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &localHooksStub{err: tc.nodeErr}
+			err := AnswerLocal(t.Context(), ix, tc.r, time.Second, time.Minute, h)
+			if (err != nil) != tc.wantErr || h.reopened != tc.wantReopened {
+				t.Fatalf("AnswerLocal = %v (reopened=%d), wantErr=%t reopened=%d", err, h.reopened, tc.wantErr, tc.wantReopened)
+			}
+			if tc.r.Dismiss && h.dismissed != 1 {
+				t.Fatalf("OnDismiss called %d times, want 1", h.dismissed)
+			}
+		})
 	}
 }

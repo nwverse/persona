@@ -12,8 +12,8 @@ import { sessionRowKey } from "../lib/child-sessions";
 import { enabledNavItems, moduleOn, useModuleStates } from "../core/module-host";
 import { NAV_PAGES, extensionNavKey, sidebarActiveKey, sidebarRoute } from "../lib/persona-nav";
 import { handoffFrom, sidebarPageOf } from "../lib/handoff";
-import { arrangeSections, readSidebarOmitted, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
-import { useHiddenNavPages, useSyncedSidebarVisibility } from "../lib/sidebar-display";
+import { arrangeSections, projectLegacyHealthEnabled, projectLegacyHealthOmitted, readSidebarEnabled, readSidebarOmitted, useSidebarEnabled, useSidebarOmitted, useSidebarPrefs } from "../lib/sidebar-pages";
+import { useHiddenNavPages, useLegacySidebarVisibility, useLocalEnabledNavPages, useNegotiatedSidebarVisibilityV2, useSyncedSidebarVisibility, useSyncedSidebarVisibilityV2 } from "../lib/sidebar-display";
 import { useStartPageCheck } from "../lib/start-page";
 import { useExtensionSlot } from "../lib/extension-slots";
 import type { UIPlace } from "../lib/extension-ui-slots";
@@ -24,10 +24,12 @@ import { BADGE_TONE, navIcon, pageRoute } from "./extensions/ExtensionSlots";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { href, inWorkView, navigate, parse, type Route } from "../lib/router";
 import { scoped, useScope } from "../lib/current-assistant";
+import { currentCountsHub, todosNeedsYouCount } from "../lib/counts-view";
+import { useRoster } from "../lib/managers";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
 import { useOverviewActions as useScopedCounts } from "./overview/use-overview-actions";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
-import { PERSONAL_TODOS_PAGE, useTodosSplit } from "../lib/todos-split";
+import { PERSONAL_TODOS_PAGE, useTodosSplit, useTodosSplitReadOnly } from "../lib/todos-split";
 import { runtimeIdentity } from "../lib/runtime-list";
 import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
@@ -56,7 +58,8 @@ function tabRows(s: Pick<State, "sessions" | "sessionSummaries">, mid: string): 
   const complete = s.sessions[mid] ?? [];
   const seen = new Set(complete.map((row) => row.session_id));
   const combined = [...complete, ...s.sessionSummaries.filter((row) => row.machine_id === mid && !seen.has(row.session_id))];
-  const visible = combined.some((row) => row.hidden_by_directory) ? combined.filter((row) => !row.hidden_by_directory) : combined;
+  const dirVisible = combined.some((row) => row.hidden_by_directory) ? combined.filter((row) => !row.hidden_by_directory) : combined;
+  const visible = dirVisible.some((row) => row.session_hidden) ? dirVisible.filter((row) => !row.session_hidden) : dirVisible;
   return foldRows(visible).filter((row) => !row.assistant);
 }
 
@@ -66,9 +69,10 @@ function tabRows(s: Pick<State, "sessions" | "sessionSummaries">, mid: string): 
 export function useActiveKey(route: Route): string {
   const work = inWorkView(route);
   const shown = work ? route : sidebarRoute(route, sidebarPageOf(handoffFrom()));
+  const todosSplit = useTodosSplitReadOnly();
   return useStore((s) => {
     if (work) return "terminal";
-    if (shown.name !== "tab") return sidebarActiveKey(shown, s.assistant?.main);
+    if (shown.name !== "tab") return sidebarActiveKey(shown, s.assistant?.main, undefined, todosSplit);
     const pane = resolveTab(tabRows(s, shown.mid), shown);
     if (pane) return rowKey(pane);
     return shown.sid ? rowKey({ machine_id: shown.mid, session_id: shown.sid }) : "";
@@ -165,7 +169,7 @@ export function buildSidebarPages({
     starred: stars != null && { k: "starred", to: { name: "starred" }, icon: "star", label: t("starred.title"), badge: stars || undefined, badgeLabel: t("starred.count", { count: stars }), title: stars ? t("starred.count", { count: stars }) : undefined },
     "workspace-board": board === true && { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: t("sidebar.nav_board"), short: t("sidebar.nav_board_short") },
     todos: todosSupported !== false && !split && { k: "todos", to: { name: "todos" }, icon: "todo", label: t("sidebar.nav_todos"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: todosBadgeLabel, title: todosBadgeLabel },
-    tasks: split && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), top: true, badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel },
+    tasks: split && { k: "tasks", to: { name: "tasks" }, icon: "target", label: t("sidebar.nav_tasks"), badge: todosBadge || undefined, badgeTone: "attention", badgeLabel: tasksBadgeLabel, title: tasksBadgeLabel },
     routines: { k: "routines", to: { name: "routines" }, icon: "clock", label: t("sidebar.nav_routines"), short: t("sidebar.nav_routines_short") },
     kb: { k: "kb", to: { name: "kb" }, icon: "book", label: t("sidebar.nav_kb"), short: t("sidebar.nav_kb_short") },
     machines: { k: "machines", to: { name: "machines" }, icon: "machine", label: t("sidebar.nav_machines"), short: t("sidebar.nav_machines_short"), hint: total ? `${online}/${total}` : undefined, title: total ? t("sidebar.computers_online", { online, total, count: total }) : undefined },
@@ -199,8 +203,13 @@ export function buildSidebarPages({
         })
       : []),
     ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "review-center" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),
-    ...modulePages.filter((m) => m.after === k).map((m) => tint({ k: m.key, modulePage: true, to: parse(m.path), icon: m.icon, label: m.label(), short: m.short?.(), ...(split && m.key === PERSONAL_TODOS_PAGE && { top: true }) }, m.color)),
+    ...modulePages.filter((m) => m.after === k).map((m) => tint({ k: m.key, modulePage: true, to: parse(m.path), icon: m.icon, label: m.label(), short: m.short?.() }, m.color)),
   ]);
+}
+
+function useLegacyTodoBadge(layoutReady: boolean, boardCount: number | undefined, enabled: boolean) {
+  const legacyNeeds = useOwnerNeeds(enabled && layoutReady && boardCount === undefined);
+  return boardCount ?? legacyNeeds.size;
 }
 
 /** The sidebar's pages ("Overview" … "Settings", the extensions' pages) and the connection, shared by the sidebar and its rail. */
@@ -216,8 +225,11 @@ export function useNavPages(readInboxBadge = true) {
   const todosSupported = useStore((s) => s.todosSupported);
   const todoScope = useScope("installed");
   const { layout, board: todoBoard } = useTodoRead(todoScope);
-  const legacyNeeds = useOwnerNeeds(layout !== null && !todoBoard);
-  const todosBadge = todoBoard?.counts.needs_you ?? legacyNeeds.size;
+  // The workspace board counts every request for filtering, including quiet and recheck rows.
+  const roster = useRoster();
+  const attention = useStore((s) => s.readOnlySession ? undefined : todosNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, todoScope.id));
+  const legacyBadge = useLegacyTodoBadge(layout !== null, todoBoard?.counts.needs_you, attention === undefined);
+  const todosBadge = attention ?? legacyBadge;
   const counts = useScopedCounts();
   const grading = useStore((s) => s.pushGrading);
   // Keep every request on the page. Only the navigation alert follows push grading.
@@ -233,7 +245,7 @@ export function useNavPages(readInboxBadge = true) {
   const sidePanels = useMemo(() => sidePanelPlaces.map((p) => ({ ...p, ...(slotManager ? { manager: slotManager } : {}) })), [sidePanelPlaces, slotManager]);
   // Colored sidebar icons (#10822): a built-in page's color, an extension's page the one its manifest names; none otherwise
   const colored = useSidebarIconMode() === "colored";
-  // off unless turned on in Settings › General › Agent (#2475); null until the hub answered
+  // off unless turned on in Settings › Capabilities › Agents (#2475); null until the hub answered
   const board = useWorkspaceBoardSetting().enabled;
   const stars = useStarredCount(useStore((s) => s.features.includes("starred_messages")));
   useModuleStates();
@@ -252,21 +264,30 @@ export function useNavPages(readInboxBadge = true) {
 
   // as arranged in Settings › General › Sidebar pages: the list, and the pages that wait under More (docs/web/web.md "The sidebar's pages")
   // and in their groups (#9071): `pages` is every group's in order, for the rail, the drawer and ⌘K.
-  // Entries hidden in Settings › Appearance › Show in sidebar & More (#27527) are omitted from sidebar/More while `all` stays
-  // complete so ⌘K, direct routes, Start page, and Settings › Sidebar pages remain unaffected.
+  // Built-in and extension pages start hidden by default until explicitly enabled in Settings › Appearance › Sidebar
+  // pages or Interface Layout (#44362), while `all` stays complete so ⌘K, direct routes, Start page, and Settings remain unaffected.
   const local = useHiddenNavPages();
   const omitted = useSidebarOmitted();
   const syncedVisibility = useSyncedSidebarVisibility();
-  const hiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
+  const localEnabled = useLocalEnabledNavPages();
+  const sharedEnabled = useSidebarEnabled();
+  const syncedVisibilityV2 = useSyncedSidebarVisibilityV2();
+  const negotiatedVisibilityV2 = useNegotiatedSidebarVisibilityV2();
+  const legacySidebar = useLegacySidebarVisibility();
+  const rawHiddenNavPages = syncedVisibility ? omitted : readSidebarOmitted([...local]);
+  const rawEnabledPages = negotiatedVisibilityV2 ? sharedEnabled : readSidebarEnabled([...localEnabled]);
   const prefs = useSidebarPrefs();
-  const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages);
+  const pageKeys = all.map((p) => p.k);
+  const hiddenNavPages = projectLegacyHealthOmitted(pageKeys, prefs, rawHiddenNavPages) ?? rawHiddenNavPages;
+  const enabledBuiltInPages = projectLegacyHealthEnabled(pageKeys, rawEnabledPages) ?? rawEnabledPages;
+  const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages, enabledBuiltInPages, legacySidebar);
   const pages = sections.flatMap((s) => s.pages);
-  // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts);
+  // the start page this load opened on, if it is not there after all, gives way to New chat (lib/start-page.ts);
   // To-dos split opens Tasks (lib/todos-split.ts)
   const starredKnown = stars !== undefined;
-  useStartPageCheck((k) => all.some((p) => p.k === k) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
+  useStartPageCheck((k) => all.some((p) => p.k === k) || (k === "health" && all.some((p) => p.k === "p:health/home")) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
 
-  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, syncedVisibility, sidePanels };
+  return { phase, online, total, main, pages, sections, more, order, all, prefs, starredKnown, hiddenNavPages, enabledBuiltInPages, rawHiddenNavPages, rawEnabledPages, syncedVisibility, syncedVisibilityV2, legacySidebar, sidePanels };
 }
 
 /** The pages under "More" as menu rows (the phone's grid, the rail): a choice opens the page, then `onNavigate`
@@ -583,7 +604,7 @@ export function useSidebarGlide(
         shownKey.current = openRowKey(rows.current, activeKey, lastKey.current);
         lastKey.current = activeKey;
         clearPendingScroll();
-        // a move from the pinned chip leaves the list's scroll alone (lib/sidebar-api.ts holdSidebarScroll)
+        // a move from the pinned chip, a bot row, Labs keep-place, or a sidebar todo/task entry leaves the list's scroll alone (lib/sidebar-api.ts)
         following.current = !sidebarScrollHeld(activeKey);
       }
     }

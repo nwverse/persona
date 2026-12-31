@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"image"
 	"image/color"
 	"image/png"
@@ -23,6 +24,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -54,19 +57,8 @@ type fakeForge struct {
 	issueState    string            // default issue state ("open" when empty)
 	issueStates   map[string]string // optional per-issue states keyed by "owner/repo#number"
 	issueStateErr error
-	// ownedPRs maps "owner/repo#number" to whether the viewer opened it; a missing key means ownership is unknown
-	// (known=false), so the gate keeps its conservative delivery default.
-	ownedPRs     map[string]bool
-	calls        int
-	compareCalls int
-}
-
-// PROwnedByViewer is githubForge.PROwnedByViewer in tests; a missing key reads as unknown, never foreign.
-func (f *fakeForge) PROwnedByViewer(_ context.Context, repo string, number int) (bool, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	owned, known := f.ownedPRs[repo+"#"+strconv.Itoa(number)]
-	return owned, known, nil
+	calls         int
+	compareCalls  int
 }
 
 func (f *fakeForge) IssueState(_ context.Context, repo string, number int) (string, error) {
@@ -200,7 +192,7 @@ func pendingPRMerged(s *Service, id, url string) (superviseSignal, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range b.pending {
-		if g.Todo == id && g.Kind == sigPRMerged && normalizePRKey(g.PRURL) == normalizePRKey(url) {
+		if g.Todo == id && g.Kind == sigPRMerged && taskapp.NormalizePRURL(g.PRURL) == taskapp.NormalizePRURL(url) {
 			return g, true
 		}
 	}
@@ -395,12 +387,12 @@ func (s *feedbackTestFaultStore) UpdateSetting(ctx context.Context, key string, 
 
 type statusForge struct {
 	fakeForge
-	status      TodoPRStatus
+	status      stages.TodoPRStatus
 	statusErr   error
 	statusCalls int
 }
 
-func (f *statusForge) PRStatus(context.Context, string, int) (TodoPRStatus, error) {
+func (f *statusForge) PRStatus(context.Context, string, int) (stages.TodoPRStatus, error) {
 	f.statusCalls++
 	return f.status, f.statusErr
 }
@@ -418,7 +410,7 @@ func pendingReviewSignal(s *Service, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, signal := range b.pending {
-		if signal.Todo == id && signal.Kind == sigReview {
+		if signal.Todo == id && signal.Kind == supervisequeue.SigReview {
 			return true
 		}
 	}
@@ -430,10 +422,7 @@ func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	ctx := context.Background()
-	task, err := s.createTodo(ctx, "Resolve merge conflicts", "Keep the current task PR mergeable.", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	task := mustCreateTodo(t, ctx, s, "Resolve merge conflicts", "Keep the current task PR mergeable.")
 	s.superviseTodo(ctx, task.ID, "conv1", []string{"The task PR is merged."}, 0)
 	s.setTaskStage(ctx, task.ID, "review", "https://github.com/example/app/pull/12")
 	return s, f, todoNow(s, task.ID)
@@ -476,11 +465,11 @@ func sendPendingPRConflicts(t testing.TB, s *Service) {
 // prsForge answers each PR from its own facts, by number.
 type prsForge struct {
 	fakeForge
-	byNumber map[int]TodoPRStatus
+	byNumber map[int]stages.TodoPRStatus
 	calls    map[int]int
 }
 
-func (f *prsForge) PRStatus(_ context.Context, _ string, n int) (TodoPRStatus, error) {
+func (f *prsForge) PRStatus(_ context.Context, _ string, n int) (stages.TodoPRStatus, error) {
 	if f.calls == nil {
 		f.calls = map[int]int{}
 	}
@@ -654,6 +643,6 @@ func waitOnPR(s *Service, id, pr string, since time.Time) {
 	s.todos.mu.Lock()
 	defer s.todos.mu.Unlock()
 	w := s.todos.todos[id]
-	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
+	w.Phase, w.RuntimeAt = assistantwire.TaskPhaseWaiting, since
 	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
 }

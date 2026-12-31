@@ -18,6 +18,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -32,10 +35,8 @@ import (
 // scopeHistory writes what to-do id's run sid was told in the main conversation.
 func scopeHistory(t *testing.T, e *todoEnv, id, sid string) {
 	t.Helper()
-	if _, err := e.s.appendFeedAt(context.Background(), "conv1", feedRouted, id, map[string]string{"text": scopeTold,
-		"machine_id": "server", "session_id": sid}, time.Now().UTC().Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", feedRouted, id, map[string]string{"text": scopeTold,
+		"machine_id": "server", "session_id": sid}, time.Now().UTC().Add(time.Minute))
 }
 
 // The probes of #10941 and of its review: an extension's list and items carry nothing of a to-do whose run works in
@@ -111,8 +112,8 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := e.s.putTaskBrief(ctx, briefRecord{Request: &BriefRequest{Text: asked, At: time.Now().UTC(), Conversation: "h0"},
-			StartedBy: briefByOwner, Conversation: "h0", Goal: clinic}, handed.ID); err != nil {
+		if _, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{Request: &briefs.BriefRequest{Text: asked, At: time.Now().UTC(), Conversation: "h0"},
+			StartedBy: briefs.ByOwner, Conversation: "h0", Goal: clinic}, handed.ID); err != nil {
 			t.Fatal(err)
 		}
 		if database != nil {
@@ -525,13 +526,13 @@ func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
 	untoldHealth := e.leaderTask("Check blood panel", "conv_lead_a")
 	e.linkUnlisted(untoldHealth, "server", "h9")
 
-	e.review(hiddenTask, reviewNeedsUser, scopeAsk)
-	e.review(plainTask, reviewAccepted, "All paperwork verified")
-	e.review(untoldPlain, reviewAccepted, "Invoices sorted")
-	e.review(untoldHealth, reviewNeedsUser, "Repeat the lab test?")
+	e.review(hiddenTask, todobook.ReviewNeedsUser, scopeAsk)
+	e.review(plainTask, todobook.ReviewAccepted, "All paperwork verified")
+	e.review(untoldPlain, todobook.ReviewAccepted, "Invoices sorted")
+	e.review(untoldHealth, todobook.ReviewNeedsUser, "Repeat the lab test?")
 
 	// Health-space leader progress report must also be dropped.
-	if _, err := e.s.leaderProgressReport(context.Background(), "h0", leaderProgress{Reached: scopeTold, At: time.Now().UTC()}); err != nil {
+	if _, err := e.s.leaderProgressReport(context.Background(), "h0", assistantwire.LeaderProgressSnapshot{Reached: scopeTold, At: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -654,26 +655,24 @@ func TestTodoBriefFromHealthChatHidesHandmadeTodo(t *testing.T) {
 		e.sessions("server", scopeListed()...)
 
 		byConv := e.create("Refill prescription").ID
-		if _, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Conversation: "h0", Goal: "Refill sleep prescription"}, byConv); err != nil {
+		if _, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{StartedBy: briefs.ByOwner, Conversation: "h0", Goal: "Refill sleep prescription"}, byConv); err != nil {
 			t.Fatal(err)
 		}
 		byReq := e.create("Bring chart").ID
-		if _, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Request: &BriefRequest{Text: scopeTold, At: time.Now().UTC(), Conversation: "h0"}, Goal: "Bring health chart"}, byReq); err != nil {
+		if _, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{StartedBy: briefs.ByOwner, Request: &briefs.BriefRequest{Text: scopeTold, At: time.Now().UTC(), Conversation: "h0"}, Goal: "Bring health chart"}, byReq); err != nil {
 			t.Fatal(err)
 		}
 		byLog := e.create("Follow up lab").ID
-		briefLog, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Conversation: "conv1", Goal: "Follow up results"}, byLog)
+		briefLog, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{StartedBy: briefs.ByOwner, Conversation: "conv1", Goal: "Follow up results"}, byLog)
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.s.tbriefs.mu.Lock()
-		e.s.tbriefs.briefs[briefLog.ID].st.Log = append(e.s.tbriefs.briefs[briefLog.ID].st.Log, BriefEvent{
-			At: time.Now().UTC(), Kind: briefEventScope, Todo: byLog, By: "h0", Change: "Include resting heart rate",
+		briefstest.AppendEvent(t, &e.s.tbriefs, e.s, briefLog.ID, briefs.BriefEvent{
+			At: time.Now().UTC(), Kind: briefs.EventScope, Todo: byLog, By: "h0", Change: "Include resting heart rate",
 		})
-		e.s.tbriefs.mu.Unlock()
 
 		plain := e.create("Renew passport").ID
-		if _, err := e.s.putTaskBrief(ctx, briefRecord{StartedBy: briefByOwner, Conversation: "conv1", Goal: "Renew passport"}, plain); err != nil {
+		if _, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{StartedBy: briefs.ByOwner, Conversation: "conv1", Goal: "Renew passport"}, plain); err != nil {
 			t.Fatal(err)
 		}
 
@@ -862,10 +861,13 @@ func TestTodoTakeOfAnExtensionByComputer(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	e.sessions("server", scopeListed()...)
 	e.f.mu.Lock()
-	e.f.sessions["laptop"], e.f.sessions["desk"] = nil, nil
+	e.f.sessions["laptop"], e.f.sessions["desk"], e.f.sessions["slow"] = nil, nil, nil
 	e.f.down = map[string]bool{"laptop": true}
 	// desk's read fails as the hub answers a computer that is not connected; every other is read as the fake does.
 	e.f.nodes = map[string]nodeAnswer{DeviceSessionGet: func(machine string, params json.RawMessage) (any, error) {
+		if machine == "slow" {
+			return nil, context.DeadlineExceeded
+		}
 		if machine == "desk" {
 			return nil, apierr.ErrOffline
 		}
@@ -894,6 +896,7 @@ func TestTodoTakeOfAnExtensionByComputer(t *testing.T) {
 		{"nowhere", "machine_not_found", http.StatusNotFound, false},
 		{"laptop", "machine_offline", http.StatusServiceUnavailable, true},
 		{"desk", "machine_offline", http.StatusServiceUnavailable, true},
+		{"slow", "status_unavailable", http.StatusServiceUnavailable, true},
 		{"server", "agent_not_listed", http.StatusConflict, true},
 	} {
 		w := e.doAs(roleExtension, "PUT", "/api/v1/todos/"+own.Todo.ID+"/agents/"+c.machine+"/gone", "")

@@ -108,7 +108,7 @@ type recoveryTodoWrites interface {
 	UnlinkTodoAgent(context.Context, string, string, string) error
 	UpdateTodoAgentSnapshot(context.Context, string, string, string, string) error
 	CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error)
-	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error)
+	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error)
 	ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error)
 	SetTodoThread(context.Context, string, db.TodoThread, time.Time) error
 	ClearTodoThread(context.Context, string, time.Time) (bool, error)
@@ -234,6 +234,42 @@ func writeTestBin(t *testing.T, dir, name, script string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestStartupProfileSkipsCLIAndOrdinaryProfileStillProbes(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "probed")
+	t.Setenv("PROBE_MARKER", marker)
+	t.Setenv(githubdiag.CLIPathEnv, writeTestBin(t, dir, "gh", `#!/bin/sh
+: > "$PROBE_MARKER"
+echo 'https://github.com/cli/cli'
+`))
+	st := &platformtest.MemStore{}
+	svc := assistant.New(assistant.Options{
+		ID: "assistant", Hub: &statusTestHub{}, Store: func() assistant.Store { return st },
+		RepositoryConfig: filepath.Join(dir, "manager.json"), Modules: []modapi.Module{},
+		Logf: func(string, ...any) {},
+	})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant?startup=1", nil)
+	req.Header.Set(assistantwire.ManagerHeader, "assistant")
+	req.Header.Set(assistantwire.RoleHeader, "full")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	var fields map[string]json.RawMessage
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &fields) != nil ||
+		fields["conversations"] == nil || fields["github_auth_status"] != nil {
+		t.Fatalf("unexpected startup projection, status %d", rec.Code)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("startup ran the CLI")
+	}
+	full, view := getAssistantProfile(t, svc, "full", "", "")
+	if full.Code != http.StatusOK || view.GitHubAuthStatus.State != assistantwire.GitHubAuthReady {
+		t.Fatalf("normal profile lost its diagnostic: %+v", view.GitHubAuthStatus)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("expected ordinary profile to run the CLI")
+	}
 }
 
 func TestAssistantEndpointExposesGitHubAuthStatusForUIAndExtensions(t *testing.T) {
@@ -467,5 +503,54 @@ func TestTaskReviewAuthMissingReworkAndRecoveryAcceptance(t *testing.T) {
 	st.mu.Unlock()
 	if !done {
 		t.Fatal("task was not closed after GitHub auth recovery and acceptance")
+	}
+}
+
+type routeProfileHub struct {
+	statusTestHub
+	lists int
+}
+
+func (h *routeProfileHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistantwire.DeviceSessionsList {
+		h.lists++
+	}
+	return h.statusTestHub.DeviceCall(ctx, call)
+}
+
+func TestStartupProfileRouteSkipsInventory(t *testing.T) {
+	st := &platformtest.MemStore{}
+	if err := st.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "current", "main_machine_id": "server", "main_background_folded": false, "notes": "private"}); err != nil {
+		t.Fatal(err)
+	}
+	hub := &routeProfileHub{}
+	svc := assistant.New(assistant.Options{ID: "assistant", Hub: hub, Store: func() assistant.Store { return st }, RepositoryConfig: filepath.Join(t.TempDir(), "manager.json"), Modules: []modapi.Module{}, Logf: func(string, ...any) {}})
+	read := func(query, role, extension string) map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant?"+query, nil)
+		req.Header.Set(assistantwire.ManagerHeader, "assistant")
+		req.Header.Set(assistantwire.RoleHeader, role)
+		if extension != "" {
+			req.Header.Set(assistantwire.ExtensionHeader, extension)
+		}
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		var out map[string]any
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("profile status %d", rec.Code)
+		}
+		return out
+	}
+	const query = "startup=1&view=main-route"
+	out := read(query, "full", "")
+	if len(out) != 6 || out["startup_route"] != true || out["manager"] != "assistant" || out["main"] != "current" || out["main_machine_id"] != "server" || out["main_background_folded"] != false || out["notes"] != nil || out["conversations"] != nil || hub.lists != 0 {
+		t.Fatalf("expected only the main hint, got %d fields and %d inventory reads", len(out), hub.lists)
+	}
+	for _, q := range []string{"startup=1", query + "&archived=1", query + "&tag=a"} {
+		if full := read(q, "full", ""); full["startup_route"] != nil || full["conversations"] == nil {
+			t.Fatalf("lost full profile for %s", q)
+		}
+	}
+	if read(query, "full", "extension")["startup_route"] != nil || read(query, "answer", "")["startup_route"] != nil {
+		t.Fatal("scoped request received the owner hint")
 	}
 }

@@ -179,6 +179,13 @@ export struct ComputerScreenPage {
 
   @Monitor('model.connected') connectionChanged(): void { if (!this.model.connected) this.dismissForOwnerChange(); }
 
+  /** A hello and a roster update can each bring the module switch. */
+  @Monitor('model.features', 'model.managers') modulesChanged(): void {
+    if (!this.isVisible()) return;
+    this.screen.endIfModuleOff();
+    this.screen.offerAfterModuleOn();
+  }
+
   @Monitor('model.machines') machinesChanged(): void {
     const machine: ResourceRow | undefined = this.model.machines.find((candidate: ResourceRow) => this.sameMachine(candidate));
     if (!machine || !Wire.bool(machine.data(), 'online') || !this.screen.validateOwner()) this.dismissForOwnerChange();
@@ -197,10 +204,14 @@ export struct ComputerScreenPage {
     if (!this.screen.hasFrame && !this.screen.switchingDisplay && !this.screen.videoShowing) this.clearFrame();
   }
 
-  @Monitor('screen.videoShowing', 'screen.videoLink.width', 'screen.videoLink.height')
+  // The link itself is stable. Its traced dimensions can change without a new frame or visibility event.
+  @Computed private get videoAspect(): number { return this.screen.displayAspect(); }
+  @Computed private get reducedMotion(): boolean { return this.env.reduceMotion; }
+
+  @Monitor('screen.videoShowing', 'videoAspect')
   videoDisplayChanged(): void {
     if (this.screen.videoShowing) {
-      const aspect = this.screen.displayAspect();
+      const aspect = this.videoAspect;
       if (aspect > 0) {
         this.frameRatio = aspect;
         this.viewport.layout(this.frameAreaWidth, this.frameAreaHeight, this.frameRatio);
@@ -209,7 +220,7 @@ export struct ComputerScreenPage {
     this.syncLoadingOverlay();
   }
 
-  @Monitor('screen.phase', 'screen.hasFrame', 'framePixels', 'screen.switchingDisplay', 'env.reduceMotion', 'env.foreground')
+  @Monitor('screen.phase', 'screen.hasFrame', 'framePixels', 'screen.switchingDisplay', 'reducedMotion', 'env.foreground')
   loadingStateChanged(): void {
     if (!this.screen.isLive()) {
       this.lockedInlineHeight = 0;
@@ -1511,7 +1522,7 @@ export struct ComputerScreenPage {
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
               .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
               .fontColor(this.fullscreen ? Colors.secondaryGlassInk : Colors.secondary).textAlign(TextAlign.Center)
-            Button(tr('computer_screen_connect')).id('screen.retry').attributeModifier(ButtonStyles.secondary).onClick(() => { Haptics.tap(); this.open(); })
+            if (!this.screen.moduleOff()) Button(tr('computer_screen_connect')).id('screen.retry').attributeModifier(ButtonStyles.secondary).onClick(() => { Haptics.tap(); this.open(); })
           }.align(Alignment.Center).width('100%').padding(Tokens.page)
         }
         if (this.fullscreen) {

@@ -5,15 +5,18 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // What a runtime that is a machine's engine needs beyond listing and driving its sessions (Paseo, docs/integrations/paseo.md):
@@ -54,65 +57,32 @@ const (
 	maxLauncherDisplayName = 64
 )
 
-func clipLauncherText(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if r := []rune(s); len(r) > n {
-		return string(r[:n])
-	}
-	return s
-}
-
 func cleanLauncherModels(in []proto.AgentModel) []proto.AgentModel {
-	clip := func(s string) string { return clipLauncherText(s, maxLauncherText) }
-	models := make([]proto.AgentModel, 0, min(len(in), maxLauncherModels))
-	for _, m := range in {
-		if len(models) == maxLauncherModels {
-			break
-		}
-		if m.ID = clip(m.ID); m.ID == "" {
-			continue
-		}
-		m.Name, m.Description, m.Resolved, m.DefaultEffort = clip(m.Name), clip(m.Description), clip(m.Resolved), clip(m.DefaultEffort)
-		efforts := m.Efforts[:0:0]
-		for _, e := range m.Efforts {
-			if e != "" && validModes("", e) == nil {
-				efforts = append(efforts, e)
-			}
-		}
-		m.Efforts = efforts
-		models = append(models, m)
-	}
-	return models
+	return runtimeextras.CleanLauncherModels(in, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
 }
 
 // cleanLaunchers keeps unique runtime launchers with shell or runtime-id names, valid agents, clipped text and bounded
 // lists. Permission modes are Persona's once read (proto.PermissionModeSet).
 func cleanLaunchers(list []runtimeLauncher) []runtimeLauncher {
-	out := make([]runtimeLauncher, 0, len(list))
-	seen := map[string]bool{}
-	for _, l := range list {
-		if len(out) == maxRuntimeLaunchers {
-			break
-		}
-		if (!shellcmd.NameRe.MatchString(l.Name) && !runtimeIDRe.MatchString(l.Name)) || seen[l.Name] || l.Agent != "" && !runtimeIDRe.MatchString(l.Agent) {
-			continue
-		}
-		seen[l.Name] = true
-		l.Model = clipLauncherText(l.Model, maxLauncherText)
-		l.DisplayName = clipLauncherText(l.DisplayName, maxLauncherDisplayName)
-		if !shellcmd.NameRe.MatchString(l.AssistantFor) { // a launcher's name, or none
-			l.AssistantFor = ""
-		}
-		l.Models = cleanLauncherModels(l.Models)
-		out = append(out, l)
-	}
-	return out
+	return runtimeextras.FilterLaunchers(list, maxRuntimeLaunchers, shellcmd.NameRe.MatchString, runtimeIDRe.MatchString,
+		func(l runtimeLauncher) (string, string) { return l.Name, l.Agent },
+		func(l *runtimeLauncher) {
+			l.Model = runtimeextras.ClipText(l.Model, maxLauncherText)
+			l.DisplayName = runtimeextras.ClipText(l.DisplayName, maxLauncherDisplayName)
+			if !shellcmd.NameRe.MatchString(l.AssistantFor) { // a launcher's name, or none
+				l.AssistantFor = ""
+			}
+			l.Models = cleanLauncherModels(l.Models)
+		})
 }
 
 // launcherList is every launcher h offers: hello's launcher, then its launchers.
 func (h *runtimeConn) launcherList() []runtimeLauncher {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.launcherListLocked()
+}
+func (h *runtimeConn) launcherListLocked() []runtimeLauncher {
 	var out []runtimeLauncher
 	if h.hello.Launcher != "" {
 		entry := runtimeLauncher{Name: h.hello.Launcher, Model: h.hello.LauncherModel}
@@ -149,6 +119,7 @@ func (h *runtimeConn) launcherNamed(name string) (runtimeLauncher, bool) {
 func (h *runtimeConn) setLaunchers(list []runtimeLauncher) {
 	h.mu.Lock()
 	h.hello.Launchers = list
+	h.capGen++
 	h.mu.Unlock()
 }
 
@@ -167,7 +138,7 @@ func (n *Node) modelCatalogRuntime(name string) *runtimeConn {
 	if name != piAgent {
 		return nil
 	}
-	if _, managed := n.managedLauncher(name); managed {
+	if _, managed := n.managed.Launcher(name); managed {
 		return nil
 	}
 	return n.runtimes.piModelCatalog()
@@ -197,16 +168,16 @@ func launcherModelsOf(h *runtimeConn, name string) (proto.LauncherModels, bool) 
 
 // runtimeStartParams are what session.start passes to a runtime.
 type runtimeStartParams struct {
-	Cwd, Prompt, Launcher         string
-	Model, PermissionMode, Effort string
-	PlanThen                      string // mode after approval for a Claude Desktop plan start
-	Orchestrator                  *proto.OrchestratorConfig
-	ModelSource                   modelhttp.Source
-	ClientMsgID                   string
-	Images                        []proto.Image
-	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
-	DesktopProjectID              string // the exact native desktop project selected in the project board
-	Resume                        string // the Claude session to take over and continue (caps.resume)
+	Cwd, Prompt, Launcher                string
+	Model, PermissionMode, Effort, Title string // Title: explicit caller-supplied session title (omitted for placeholders)
+	PlanThen                             string // mode after approval for a Claude Desktop plan start
+	Orchestrator                         *proto.OrchestratorConfig
+	ModelSource                          modelhttp.Source
+	ClientMsgID                          string
+	Images                               []proto.Image
+	WorkspaceID                          string // a space of the runtime's to start in (one of its sessions' space_id)
+	DesktopProjectID                     string // the exact native desktop project selected in the project board
+	Resume                               string // the Claude session to take over and continue (caps.resume)
 	// SessionID: the id the hub named for a new session (session.start's session_id, #8130): the manager finds a
 	// start whose answer it lost by it. A runtime that can give its session that id does (Paseo); one that cannot
 	// picks its own, and the manager looks among the sessions Persona started instead (started_by_persona).
@@ -218,11 +189,14 @@ type runtimeStartParams struct {
 	// DeferMCP asks an Antigravity Companion to return its real session id before attaching MCP or sending the first
 	// prompt. The manager activates that starting row with an ordinary send after linking the task role. Older nodes and
 	// Companions ignore the field; only an answer that actually says Starting is activated again.
-	DeferMCP        bool `json:"defer_mcp"`
-	EnforceReadonly bool `json:"enforce_readonly,omitempty"`
-	Visitor         bool // manager-vouched private-DM visitor session
-	Shell           bool // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
-	OpenElsewhere   bool // a running claude has Resume open: only a runtime running it may take it
+	DeferMCP         bool   `json:"defer_mcp"`
+	EnforceReadonly  bool   `json:"enforce_readonly,omitempty"`
+	TaskInstructions string `json:"task_instructions,omitempty"`
+	TaskAttachments  string `json:"-"`
+	ContinueFollowUp bool   `json:"-"`
+	Visitor          bool   // manager-vouched private-DM visitor session
+	Shell            bool   // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
+	OpenElsewhere    bool   // a running claude has Resume open: only a runtime running it may take it
 }
 
 // engineRuntimes maps the engines that are a runtime to that runtime's id (engine.go).
@@ -304,7 +278,7 @@ func (n *Node) startOnEngineRuntime(ctx context.Context, p runtimeStartParams) (
 			p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
 		} else {
 			p.Shell = true
-			if h.id() == t3codeRuntimeID { // T3 Code's bridge picks its provider of that kind (t3codebridge_models.go)
+			if h.id() == t3code.RuntimeID { // T3 Code's bridge picks its provider of that kind (t3codebridge_models.go)
 				p.AgentType = n.agentKindOf(p.Launcher, p.AgentType)
 			}
 		}
@@ -334,9 +308,9 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 	// What the session ran with, for what the takeover leaves out: its directory, and its launcher — a branch's is the
 	// provider of the session it was branched from (fork.go), so the runtime continues it on the same account rather
 	// than on whichever provider ran last (#8130).
-	st, _ := n.state.get(p.Resume)
-	p.Cwd = cmp.Or(p.Cwd, st.Cwd)
-	p.Launcher = cmp.Or(p.Launcher, st.Launcher)
+	st, _ := n.state.Get(p.Resume)
+	p.Cwd = cmp.Or(p.Cwd, st.Cwd())
+	p.Launcher = cmp.Or(p.Launcher, st.Launcher())
 	if p.Cwd == "" {
 		if path := n.transcriptPath(p.Resume); path != "" {
 			if fi, err := os.Stat(path); err == nil {
@@ -370,16 +344,15 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 // (runtimeTranscriptCall). Without this the open chat showed no live text until it was opened again (#8130). Asked
 // before the takeover answers, so the runtime follows the session before the message that follows it starts a turn.
 func (n *Node) watchTakenOver(h *runtimeConn, id string) {
+	book := n.hubWatches()
 	n.mu.Lock()
-	w := n.watches[id]
+	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
-	if w == nil || w.parent == nil || w.ctx.Err() != nil || n.runtimes.watchedOn(h, id) {
+	if w == nil || w.parent == nil || w.ctx.Err() != nil || book.On(h.serial, id) {
 		return
 	}
-	attempt := n.runtimes.watch(h, id, 0, "", w.parent)
-	if err := n.runtimeWatch(h, id, attempt.since); err != nil {
-		n.runtimes.watchFailed(h, id, attempt.token)
-	}
+	attempt, _ := book.Watch(h.serial, id, 0, "", w.parent)
+	n.runtimeWatch(h, id, attempt)
 }
 
 // continueInRuntime is a message to a Claude session not running anywhere on a machine whose engine is a runtime: the
@@ -399,7 +372,18 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	if h == nil {
 		return n.engineRuntimeAway(ctx)
 	}
-	s, err := n.takeOverInRuntime(ctx, h, runtimeStartParams{Resume: id})
+	var clearTaskChannel bool
+	wireText := text
+	if !h.supportsTaskInstructions() && n.state != nil {
+		if st, ok := n.state.Get(id); ok && st.TaskInstructions() != "" && st.TaskInstructionChannel() != "" {
+			var err error
+			if wireText, err = nodekit.TaskResumeFallback(ctx, wireText, st.TaskInstructions(), true, st.TaskInstructionChannel()); err != nil {
+				return err
+			}
+			clearTaskChannel = true
+		}
+	}
+	s, err := n.takeOverInRuntime(ctx, h, runtimeStartParams{Resume: id, ContinueFollowUp: true})
 	if err != nil {
 		return err
 	}
@@ -409,22 +393,22 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
-	sendParams := map[string]any{"session_id": to, "text": text, "client_msg_id": clientMsgID}
-	if len(images) > 0 {
-		sendParams["images"] = images
-	}
+	wireText = n.attachOriginalImageNotes(wireText, images)
+	req := agentexec.SendRequest{Delivery: agentexec.Delivery{ClientMsgID: wireids.ClientMsgID(clientMsgID), Text: wireText, Images: images}, EmptyID: true}
 	n.invalidateRuntimeReadFlights(to)
 	defer n.invalidateRuntimeReadFlights(to)
 	if id != "" && id != to {
 		n.invalidateRuntimeReadFlights(id)
 		defer n.invalidateRuntimeReadFlights(id)
 	}
-	err = h.peer.Call(runtimeextras.PropagateRuntimeTrace(cctx), "session.send", sendParams, nil)
+	_, err = h.sender().Send(runtimeextras.PropagateRuntimeTrace(cctx), agentexec.SessionBinding(to), req)
 	if err != nil {
 		if !isRPCError(err) {
 			err = fmt.Errorf("%s: %w", h.label(), err)
 		}
 		n.logRuntimeSendErr(h, "session.send", to, err)
+	} else if clearTaskChannel && n.state != nil {
+		n.state.ClearTaskInstructionChannel(id)
 	}
 	return err
 }

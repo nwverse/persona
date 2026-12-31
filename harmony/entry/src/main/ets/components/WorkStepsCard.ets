@@ -207,7 +207,7 @@ export struct WorkStepTimeline {
             .padding(0)
             .backgroundColor(Colors.surface)
             .borderRadius(Tokens.radiusControl)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: step.failed ? Colors.danger : PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusControl })
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: step.failed ? Colors.danger : (this.env.dark && !Colors.styleEdge ? Color.Transparent : PhoneStyle.cardBorder(this.env.dark)), radius: Tokens.radiusControl })
             .onClick(() => {
               if (step.inputPreview || step.outputPreview) this.toggleStep(step.id);
               else if (step.filePath) { Haptics.tap(); this.onOpenFile(step.filePath); }
@@ -269,7 +269,7 @@ export struct WorkStepTimeline {
               .padding(10)
               .backgroundColor(Colors.codeCanvas)
               .borderRadius(Tokens.radiusControl)
-              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusControl })
+              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.env.dark && !Colors.styleEdge ? Color.Transparent : PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusControl })
               .transition(Motion.slideFade(this.env.reduceMotion, -4))
             }
           }.width('100%')

@@ -39,6 +39,19 @@ func (m *Manifest) Connectors() []ConnectorItem {
 	return out
 }
 
+// OutboundItems decodes the effective outbound contribution items. The
+// effective Manifest has contributions the user switched off removed, so both
+// installation discovery and live adaptation read from it; Full remains the
+// installed record used for validation and signatures.
+func (p *Extension) OutboundItems() []wire.OutboundItem {
+	if p == nil || p.Manifest == nil {
+		return nil
+	}
+	var out []wire.OutboundItem
+	_ = json.Unmarshal(p.Manifest.Contributes["outbound"], &out)
+	return out
+}
+
 // SendsAsUser are the connectors that say they send messages in the user's name on their own (ConnectorItem.SendsAsUser).
 func (m *Manifest) SendsAsUser() []ConnectorItem {
 	var out []ConnectorItem
@@ -239,8 +252,8 @@ func (m *Manifest) LarkTokenKinds() []string {
 
 // RepositoryProviders are the manifest's contributions to repository_providers that hold to the point's rules. Parse
 // refuses a manifest with any other, but a stored one that no longer parses is loaded loosely (fromRow), unchecked: its
-// items that break a rule (a built-in GitHub or GitLab host, an upper-case one) claim nothing, so the registry's
-// lookups, the install's clash checks and the permission digest never see them.
+// items that break a rule (an upper-case host; a reserved one, which fromRow takes out) claim nothing, so the
+// registry's lookups, the install's clash checks and the permission digest never see them.
 func (m *Manifest) RepositoryProviders() []RepositoryProviderItem {
 	var items []RepositoryProviderItem
 	_ = json.Unmarshal(m.Contributes["repository_providers"], &items)
@@ -253,7 +266,8 @@ func (m *Manifest) RepositoryProviders() []RepositoryProviderItem {
 	return out
 }
 
-// RepositoryHosts are the hosts the manifest's repository_providers contributions claim.
+// RepositoryHosts are the hosts the manifest's repository_providers contributions declare: exact names, and
+// "config:<field>" for the host of an address in the settings. repositoryHostsWith has the hosts claimed.
 func (m *Manifest) RepositoryHosts() []string {
 	var out []string
 	for _, p := range m.RepositoryProviders() {

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -121,30 +122,28 @@ func (s *Service) clearOwnerActionCardWait(ix proto.Interaction) {
 // hasPendingOwnerOnlyCard reports whether there is already an active (unclaimed) owner-only timed
 // card pending for todo or sessionID, in which case the user already has a card to act on.
 func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	for _, p := range s.fleet.interactions {
-		if p.claimed {
+	for _, v := range s.fleet.cards.Views() {
+		if v.Claimed() {
 			continue
 		}
-		if todo != nil && p.route != nil && p.route.todo == todo.ID && (p.told || p.route.wakeInFlight) {
+		if todo != nil && v.Routed() && v.RouteTodo() == todo.ID && (v.Told() || v.RouteWaking()) {
 			return true
 		}
-		if !ownerOnlyTimedCard(p.ix) {
+		if !ownerOnlyTimedCard(v.Ix()) {
 			continue
 		}
-		if sessionID != "" && p.ix.SessionID == sessionID {
+		if sessionID != "" && v.SessionID() == sessionID {
 			return true
 		}
 		if todo != nil {
-			if p.ix.SessionID == todo.Origin {
+			if v.SessionID() == todo.Origin {
 				return true
 			}
-			if todo.Supervision != nil && todo.Supervision.Supervisor != "" && p.ix.SessionID == todo.Supervision.Supervisor {
+			if todo.Supervision != nil && todo.Supervision.Supervisor != "" && v.SessionID() == todo.Supervision.Supervisor {
 				return true
 			}
 			for _, a := range todo.Agents {
-				if a.active() && a.MachineID == p.ix.MachineID && a.SessionID == p.ix.SessionID {
+				if a.Active() && a.MachineID == v.MachineID() && a.SessionID == v.SessionID() {
 					return true
 				}
 			}
@@ -155,21 +154,7 @@ func (s *Service) hasPendingOwnerOnlyCard(todo *Todo, sessionID string) bool {
 
 // The acceptance book and fleet track different kinds of pending owner cards.
 func (s *Service) ownerCardAlreadyPending(t Todo) bool {
-	return s.currentDecisionCardPending(t) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
-}
-
-func (s *Service) currentDecisionCardPending(t Todo) bool {
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(context.Background()) {
-		return true // Cannot establish that the task needs a new card.
-	}
-	a := b.asks[t.ID]
-	if a != nil && a.prepared != nil {
-		a = a.prepared
-	}
-	return a != nil && decisionOpen(a, t) && !acceptAskEnded(a, t)
+	return s.accept.DecisionPending(t.ID, taskFacts(t)) || s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor)
 }
 
 // ownerAppeared is called when the hub observes that the user is present (an app came online or
@@ -262,7 +247,7 @@ func ownerPresentCardDetail(w ownerActionWait) string {
 // action, returning its deduplication key and a short detail line.
 func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 	v := t.Supervision
-	if v == nil || t.DoneAt != nil || t.Cancelled() || v.state(t) == reviewUserCheck {
+	if v == nil || t.DoneAt != nil || t.Cancelled() || v.StateOf(t) == todobook.ReviewUserCheck {
 		return "", "", false
 	}
 	if v.Waits != nil {
@@ -270,9 +255,9 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 		detail = clip(oneLine(v.Waits.Reason), 160)
 		return key, detail, true
 	}
-	if v.state(t) == reviewNeedsUser && len(v.Reviews) > 0 {
+	if v.StateOf(t) == todobook.ReviewNeedsUser && len(v.Reviews) > 0 {
 		r := v.Reviews[len(v.Reviews)-1]
-		if r.Verdict == reviewNeedsUser && r.WhyOwner == whyOnlyOwnerKnow {
+		if r.Verdict == todobook.ReviewNeedsUser && r.WhyOwner == whyOnlyOwnerKnow {
 			key = "todo:" + t.ID + ":only_owner:" + r.At.UTC().Format(time.RFC3339Nano)
 			detail = clip(oneLine(cmp.Or(r.Reason, r.Note)), 160)
 			return key, detail, true
@@ -283,7 +268,7 @@ func ownerPresentTodoWait(t Todo) (key, detail string, ok bool) {
 
 // ownerPresentStillHolds revalidates a sigOwnerPresent signal at digest delivery time.
 func (s *Service) ownerPresentStillHolds(t Todo, g superviseSignal) bool {
-	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.state(t) == reviewUserCheck {
+	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		return false
 	}
 	if s.ownerCardAlreadyPending(t) {

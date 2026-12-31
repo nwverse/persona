@@ -13,6 +13,7 @@ import (
 
 type multiStageFollowHost struct {
 	*roleLaunchTestHost
+	stubConversationPolicyPort
 	acrossAgents bool
 	logical      []db.LogicalConversation
 	byKey        map[[2]string]*db.LogicalConversation
@@ -116,6 +117,7 @@ func TestConversationPicksAndPlanFollowMultiStageAndRuntime(t *testing.T) {
 		return nil, assistantwire.ErrNoDevice
 	})
 	c.host = h
+	c.policy = h
 	ctx := t.Context()
 
 	// Seed an external-adapter pick alongside the multi-stage conversation.

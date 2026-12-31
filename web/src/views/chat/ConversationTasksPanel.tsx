@@ -11,7 +11,7 @@ import { reportText } from "../../lib/supervision-more";
 import { mostUrgentAgent, type Todo } from "../../lib/todos";
 import { Button, Loading } from "../../ui/atoms";
 import { PanelHeader } from "../../ui/PanelHeader";
-import { Empty } from "../assistant/parts";
+import { Empty } from "../assistant/empty";
 import { progressOf, statusOf, TaskMark, useTaskLookup } from "../assistant/Tasks";
 import { NeedsYouBody, taskStateLook } from "../assistant/TaskRows";
 import { TaskRowFrame, TaskRowLine } from "../assistant/TaskRowFrame";

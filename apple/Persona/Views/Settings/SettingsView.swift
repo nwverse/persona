@@ -13,10 +13,15 @@ struct SettingsView: View {
     @Environment(\.shell) private var shell
     /// Shown as a sheet without the shell (the iPad's, `PadRoutes`): the same × to close it.
     @Environment(\.settingsSheet) private var inSheet
+    @Environment(\.horizontalSizeClass) private var widthClass
     @Environment(AppModel.self) private var model
     @State private var confirmUnpair = false
     @State private var showPair = false
+    #if os(iOS)
+    @State private var settingsFitsBeside = true
+    #endif
     @State private var search = ""
+    @State private var activePage: AnyHashable?
     #if os(iOS) && canImport(PersonaIntegrations)
     @State private var integrationsHost = IntegrationsHost()
     #endif
@@ -37,9 +42,10 @@ struct SettingsView: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("SettingsView")
         #endif
-        // By value, every page: in the split (the iPad's sheet) they open beside the list, not inside its column, through
-        // `settingsPath` (`SettingsListLink`, #12035).
-        SplitNavigation(path: Bindable(model).settingsPath, destinations: SettingsDestinations()) {
+        // By value, every page: in the split (the iPad's sheet & unfolded iPhone Duo) they open beside the list, not
+        // inside its column, through `settingsPath` (`SettingsListLink`, #12035).
+        SplitNavigation(path: Bindable(model).settingsPath, listKey: "settings.list", destinations: SettingsDestinations(),
+                        keepSidebarOpenWhenEmpty: true) {
             Group {
                 #if os(iOS)
                 SettingsV2Home(search: $search, showPair: $showPair)
@@ -47,14 +53,21 @@ struct SettingsView: View {
                 legacySettingsList
                 #endif
             }
+            #if os(iOS)
+            .environment(\.settingsActivePage, activePage)
+            .environment(\.settingsSelectPage) { activePage = $0 }
+            .modifier(PhoneSettingsPage())
+            #endif
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
+                activePage = nil
                 #if !os(iOS)
                 plugins = nil
                 #endif
             }
             .onChange(of: model.hub?.id) {
                 model.settingsPath = NavigationPath()
+                activePage = nil
                 #if !os(iOS)
                 plugins = nil
                 #endif
@@ -84,17 +97,66 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showPair) { PairView() }
         } empty: {
+            #if os(iOS)
+            if settingsFitsBeside {
+                SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
+                    .navigationBarTitleDisplayMode(.large)
+            } else {
+                Color.clear
+                    .themedPage()
+                    .toolbar {
+                        if shell != nil || inSheet {
+                            SheetClose(id: "settings-detail-close") {
+                                model.shellSettings = false
+                            }
+                        }
+                    }
+            }
+            #else
             SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
-                #if os(iOS)
-                // Under the pages the list opens (#12035): they keep their large titles, as on the phone, unless a page
-                // asks for an inline one.
-                .navigationBarTitleDisplayMode(.large)
-                #endif
+            #endif
         }
+        #if os(iOS)
+        // Auto-select the first category ONLY when side-by-side split fits (`fitsBeside`), never on portrait overlay
+        // where collapsing the sidebar immediately hides the category list (P0-5).
+        .onGeometryChange(for: Bool.self) { SplitColumns.fitsBeside(width: $0.size.width) } action: { fitsBeside in
+            settingsFitsBeside = fitsBeside
+            if fitsBeside {
+                autoSelectDefaultPageIfNeeded(widthClass: widthClass)
+            }
+        }
+        #endif
         #if os(iOS) && canImport(PersonaIntegrations)
         .environment(integrationsHost)
         #endif
     }
+
+    #if os(iOS)
+    /// On regular-width split layouts (unfolded iPhone Duo landscape & iPad), automatically open the first category
+    /// when `settingsPath` is empty so the detail column immediately shows live Settings content instead of a blank
+    /// placeholder (matching Web Settings).
+    private func autoSelectDefaultPageIfNeeded(widthClass: UserInterfaceSizeClass?) {
+        guard widthClass == .regular, model.settingsPath.isEmpty else { return }
+        #if DEBUG
+        let d = UserDefaults.standard
+        let hasDebugTarget = d.string(forKey: "openAssistantPage") != nil
+            || d.bool(forKey: "openStorage")
+            || d.bool(forKey: "openNotificationSettings")
+            || d.bool(forKey: "openMachines")
+            || d.bool(forKey: "openDevices")
+            || d.bool(forKey: "openHubUpdate")
+            || d.bool(forKey: "openManagers")
+            || d.bool(forKey: "openSentAsYou")
+            || d.bool(forKey: "openSkills")
+            || d.bool(forKey: "openExtensions")
+            || d.bool(forKey: "openChannels")
+        if hasDebugTarget { return }
+        #endif
+        let initial: SettingsPage = .models
+        activePage = AnyHashable(initial)
+        model.settingsPath = NavigationPath([initial])
+    }
+    #endif
 
     /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
     /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
@@ -443,6 +505,7 @@ enum SettingsPage: Hashable {
     case meetingTapes
     /// Settings › Session Triage (docs/assistant/agent-work.md「Switches」).
     case triage
+    case inboxTwin(manager: String? = nil)
     /// Assistant Profile › Standing Authorizations (#7002): the go-aheads Persona answers for the owner, each revocable.
     case standingAuthorizations
     /// Assistant Profile › Agent Follow-Up (#7005): how Persona starts and follows up the work it hands out.
@@ -480,8 +543,10 @@ enum SettingsPage: Hashable {
     /// Inbox Sources' relationship view (#5741), pushed from its Source Relationships row.
     case sourcesGraph
     /// Settings › Extensions › Extension Market, one plugin of a market, and the markets (docs/extensions/extensions.md「Extension marketplace」).
+    /// `pluginMarketFor(manager:)` and `marketExtension(..., manager:)` target a specific assistant instead of the current one.
     case pluginMarket
-    case marketExtension(market: String, id: String)
+    case pluginMarketFor(manager: String)
+    case marketExtension(market: String, id: String, manager: String? = nil)
     case pluginMarkets
     /// Settings › Channels, and one channel by its id (docs/extensions/channels.md).
     case channels
@@ -516,27 +581,55 @@ enum SettingsPage: Hashable {
 /// (MachineDetailRoute), and a machine's page its agents (SessionKey).
 private struct SettingsDestinations: ViewModifier {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.shell) private var shell
+    @Environment(\.settingsSheet) private var inSheet
+    @Environment(\.splitDetail) private var split
+    #endif
+
+    private func detailPage<V: View>(_ view: V) -> some View {
+        #if os(iOS)
+        view.splitDetailPage()
+            .toolbar {
+                // On regular-width Settings sheets (especially expanded portrait overlay where the sidebar collapses),
+                // always provide a leading close button so the user is never trapped on a detail page (P0-5).
+                if (shell != nil || inSheet), split != nil {
+                    SheetClose(id: "settings-detail-close") {
+                        model.shellSettings = false
+                    }
+                }
+            }
+        #else
+        view.splitDetailPage()
+        #endif
+    }
 
     func body(content: Content) -> some View {
         content
-            .navigationDestination(for: SettingsPage.self) { destination($0).splitDetailPage() }
+            .navigationDestination(for: SettingsPage.self) { page in
+                #if os(iOS)
+                detailPage(destination(page).modifier(PhoneSettingsPage(destination: page)))
+                #else
+                detailPage(destination(page))
+                #endif
+            }
             #if os(iOS) && canImport(PersonaIntegrations)
             .navigationDestination(for: IntegrationDetailRoute.self) { route in
-                IntegrationDetailDestinationView(route: route).splitDetailPage()
+                detailPage(IntegrationDetailDestinationView(route: route))
             }
             #endif
-            .navigationDestination(for: AssistantProfileRoute.self) { $0.destination.splitDetailPage() }
-            .navigationDestination(for: MachineListRoute.self) { r in MachinesView(settingsScope: true, initialSection: r.section).splitDetailPage() }
-            .navigationDestination(for: ModelLaunchersRoute.self) { r in ModelLaunchersView(route: r).splitDetailPage() }
-            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in DiscoveredToolsView().splitDetailPage() }
-            .navigationDestination(for: ModelPurposeRoute.self) { r in ModelPurposeEditorView(purposeID: r.id).splitDetailPage() }
-            .navigationDestination(for: ModelLauncherRoute.self) { r in ModelLauncherDetailView(name: r.name).splitDetailPage() }
-            .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
-            .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
-            .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
-            .navigationDestination(for: HomeTerminalRoute.self) { r in HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal).splitDetailPage() }
-            .navigationDestination(for: MessagesChatsRoute.self) { r in MessagesChatListView(manager: r.manager).splitDetailPage() }
-            .navigationDestination(for: MessagesThreadRoute.self) { r in MessagesThreadView(id: r.id, name: r.name, manager: r.manager).splitDetailPage() }
+            .navigationDestination(for: AssistantProfileRoute.self) { detailPage($0.destination) }
+            .navigationDestination(for: MachineListRoute.self) { r in detailPage(MachinesView(settingsScope: true, initialSection: r.section)) }
+            .navigationDestination(for: ModelLaunchersRoute.self) { r in detailPage(ModelLaunchersView(route: r)) }
+            .navigationDestination(for: DiscoveredToolsRoute.self) { _ in detailPage(DiscoveredToolsView()) }
+            .navigationDestination(for: ModelPurposeRoute.self) { r in detailPage(ModelPurposeEditorView(purposeID: r.id)) }
+            .navigationDestination(for: ModelLauncherRoute.self) { r in detailPage(ModelLauncherDetailView(name: r.name)) }
+            .navigationDestination(for: MachineDetailRoute.self) { r in detailPage(MachineDetailView(ref: r.ref)) }
+            .navigationDestination(for: MachineUsageMapRoute.self) { r in detailPage(UsageMapView(route: r)) }
+            .navigationDestination(for: TerminalsRoute.self) { r in detailPage(TerminalsView(only: r.machine)) }
+            .navigationDestination(for: HomeTerminalRoute.self) { r in detailPage(HomeTerminalView(initialMachine: r.machine, initialTerminal: r.terminal)) }
+            .navigationDestination(for: MessagesChatsRoute.self) { r in detailPage(MessagesChatListView(manager: r.manager)) }
+            .navigationDestination(for: MessagesThreadRoute.self) { r in detailPage(MessagesThreadView(id: r.id, name: r.name, manager: r.manager)) }
             .navigationDestination(for: SessionKey.self) { key in ChatView(key: key).id(key).splitDetailPage(ownsBack: true) }
             .extensionPushDestination()
     }
@@ -569,11 +662,11 @@ private struct SettingsDestinations: ViewModifier {
             #else
             EmptyView()
             #endif
-        case .mail(let manager): MailSettingsGate { MailAccountsView(inSheet: false, manager: manager) }
+        case .mail(let manager): MailSettingsGate(manager: manager) { MailAccountsView(inSheet: false, manager: manager) }
         case .feishu(let manager): FeishuConnectorView(manager: manager)
         case .connector(let id, let manager):
             if id == "mail" {
-                MailSettingsGate { MailAccountsView(inSheet: false, manager: manager) }
+                MailSettingsGate(manager: manager) { MailAccountsView(inSheet: false, manager: manager) }
             } else if id == "imessage" {
                 MessagesConnectorView(manager: manager ?? model.assistantManagerID)
             } else {
@@ -584,7 +677,15 @@ private struct SettingsDestinations: ViewModifier {
         case .health:
             if model.loadsHealth { WorkoutReportSettingsView() } else { Text("Health is switched off.") }
         case .meetings:
-            if RecordingModule.allowance.offersWrites { MeetingSettingsView() } else { Text("Meeting recording is off on this hub.") }
+            if RecordingModule.allowance.offersWrites {
+                MeetingSettingsView()
+            } else {
+                ModuleOffPage(
+                    title: String(localized: "Meetings"),
+                    line: String(localized: "Meeting recording is off on this hub."),
+                    installExtensionID: "recording"
+                )
+            }
         case .alarms: AlarmsPage()
         case .v2Category(let category): SettingsV2CategoryView(category: category)
         case .repositories: RepositoriesCatalogPage()
@@ -599,13 +700,14 @@ private struct SettingsDestinations: ViewModifier {
         case .storage: StorageView()
         case .translation: TranslationSettingsView()
         case .triage: TriageSettingsView()
+        case .inboxTwin(let manager): InboxTwinSettingsView(manager: manager)
         case .standingAuthorizations: StandingAuthorizationsView()
         case .agentFollowUp: AgentFollowUpView()
         case .modelConfiguration: ModelConfigurationView()
         case .hubs, .sshTunnel, .inAppTunnel, .localProxy, .cloudflareAccess, .hubAddresses, .managers, .manager,
              .integrations, .connectors, .sent, .hub, .sharingLinks, .publishedPages, .skills, .plugins, .plugin,
              .extensionSlot, .pluginPage, .subscriptions, .inboxSources, .sourcesGraph, .pluginMarket,
-             .marketExtension, .pluginMarkets, .channels, .channel:
+             .pluginMarketFor, .marketExtension, .pluginMarkets, .channels, .channel:
             servicePage(page)
         }
     }
@@ -709,7 +811,8 @@ private struct SettingsDestinations: ViewModifier {
             ExtensionPageView(plugin: SubscriptionsUI.id, ui: SubscriptionsUI.page, title: String(localized: "Inbox Sources"), manager: model.assistantManagerID)
         case .sourcesGraph: SourcesGraphView(manager: model.assistantManagerID)
         case .pluginMarket: ExtensionMarketView()
-        case .marketExtension(let market, let id): MarketExtensionDetailView(market: market, id: id)
+        case .pluginMarketFor(let manager): ExtensionMarketView(manager: manager)
+        case .marketExtension(let market, let id, let manager): MarketExtensionDetailView(market: market, id: id, manager: manager)
         case .pluginMarkets: ExtensionMarketsView()
         case .channels: ChannelsView()
         case .channel(let id, let manager):
@@ -743,7 +846,7 @@ struct PhoneDataView: View {
             if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
-                ForEach(PhoneDataSource.onThisDevice.filter { $0 != .health || model.loadsHealth }) { s in
+                ForEach(Self.visibleSources(allowsPhoneHealth: model.allowsPhoneHealth)) { s in
                     HStack(spacing: Theme.Space.m) {
                         SourceIcon(source: s)
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -841,9 +944,14 @@ struct PhoneDataView: View {
         }
         // Re-read if background HealthKit lost-flag recovery restores access while this page is open.
         .onReceive(NotificationCenter.default.publisher(for: .phoneAccessAnswered)) { _ in refresh() }
+        .onChange(of: model.allowsPhoneHealth) { refresh() }
         .onReceive(NotificationCenter.default.publisher(for: .healthRelayConsentChanged)) { _ in
             Task { await reloadRelayConsent() }
         }
+    }
+
+    static func visibleSources(allowsPhoneHealth: Bool) -> [PhoneDataSource] {
+        PhoneDataSource.onThisDevice.filter { $0 != .health || allowsPhoneHealth }
     }
 
     private var relayConsentPreview: Bool {
@@ -881,7 +989,7 @@ struct PhoneDataView: View {
     }
 
     private func refresh() {
-        for s in PhoneDataSource.onThisDevice where s != .health || model.loadsHealth { statuses[s] = PhoneAuthorization.status(s) }
+        for s in Self.visibleSources(allowsPhoneHealth: model.allowsPhoneHealth) { statuses[s] = PhoneAuthorization.status(s) }
     }
 
     @MainActor
@@ -905,7 +1013,7 @@ struct PhoneDataView: View {
     }
 
     private func set(_ s: PhoneDataSource, _ on: Bool) async {
-        guard s != .health || model.loadsHealth else { return }
+        guard s != .health || model.allowsPhoneHealth else { return }
         defer {
             model.registerPhone() // what the hub may call follows the switch
             #if os(iOS)
@@ -935,7 +1043,7 @@ struct PhoneDataView: View {
             asking = nil
             statuses[s] = st
         }
-        guard s != .health || model.loadsHealth else { return }
+        guard s != .health || model.allowsPhoneHealth else { return }
         if st.isUsable {
             s.isEnabled = true
             enabled[s] = true
@@ -1039,7 +1147,7 @@ private struct RemindersImportSection: View {
         var now = picked ?? Set(lists.map(\.id))
         if on { now.insert(id) } else { now.remove(id) }
         picked = now
-        UserDefaults.standard.set(Array(now).sorted(), forKey: RemindersImport.listsKey)
+        UserDefaults.standard.setPref(Array(now).sorted(), for: .remindersImportLists)
         RemindersImporter.shared.sync(model, force: true)
     }
 }
@@ -1132,11 +1240,15 @@ struct AppGlyph: View {
     var size: CGFloat
     /// Scaled with the text size, as a mark in a row (`BrandMark`); the headers' are a fixed size.
     var scaled = false
+    @State private var loadedFace: (key: String, image: UIImage)?
 
     var body: some View {
         let p = model.persona
+        let faceKey = "\(p.id)|\(p.rev)|\(Int(size))|\(Int(displayScale))|\(model.personas.pictures)"
+        let cached = p.isBuiltin ? nil : model.personas.cachedAvatar(p, points: size, scale: displayScale)
+        let face = cached ?? (loadedFace?.key == faceKey ? loadedFace?.image : nil)
         Group {
-            if !p.isBuiltin, let face = model.personas.avatar(p, points: size, scale: displayScale) {
+            if !p.isBuiltin, let face {
                 Image(uiImage: face).resizable().interpolation(.high).scaledToFill()
             } else {
                 let icon = p.appIcon
@@ -1150,6 +1262,11 @@ struct AppGlyph: View {
         .clipShape(AppIconShape())
         .overlay(AppIconShape().stroke(Theme.cardStroke, lineWidth: scaled ? Theme.Size.hairline : Theme.Size.line))
         .accessibilityHidden(true) // decoration: Persona's name is beside it
+        .task(id: faceKey) {
+            guard !p.isBuiltin, model.personas.cachedAvatar(p, points: size, scale: displayScale) == nil else { return }
+            guard let decoded = await model.personas.loadAvatar(p, points: size, scale: displayScale), !Task.isCancelled else { return }
+            loadedFace = (faceKey, decoded)
+        }
     }
 
     /// Under Match System the page's look (read here so the glyph redraws when the system's changes); else the screen's.
@@ -1774,9 +1891,48 @@ struct MachinesSettingsRow: View {
     }
 }
 
+/// The native links and switches keep their own disclosure indicator, value and interaction.
+/// Reserve one column for the mark, not a tile. Align the separator to the first word at any text size.
+struct PhoneSettingsLabel<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let symbol: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        HStack(spacing: Theme.Space.m) {
+            ThemedIcon(Theme.Icon.outline(symbol), fitted: true)
+                .symbolRenderingMode(.monochrome)
+                .scaledFrame(width: Theme.Size.iconS, height: Theme.Size.iconS)
+                .scaledFrame(width: Theme.Size.iconL)
+                .foregroundStyle(Theme.PhoneChats.ink(scheme))
+                .accessibilityHidden(true)
+            content
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+        }
+        .padding(.vertical, Theme.Space.s)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
+    }
+}
+
+/// The title uses the phone shell's text step. Values and footnotes stay at the secondary level.
+struct PhoneSettingsTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(Theme.Font.body)
+            .dynamicTypeSize(...Theme.interfaceLargestTypeSize)
+            .shellScaled()
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// A row of Settings' list: the system's label, with what it is set to on the right; in the BeautifulUI style its list
 /// row (a tinted tile, the name, the value) at the height the other styles' rows have.
 struct SettingsRow: View {
+    @Environment(\.phoneSettings) private var phoneSettings
     enum ValueLook { case plain, code, oneLine, digits }
     var title: String
     var symbol: String
@@ -1789,25 +1945,48 @@ struct SettingsRow: View {
     var iconURL: String? = nil
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIListRow(title, value: value.flatMap { $0.isEmpty ? nil : $0 }) {
-                if let iconURL, ExtensionImageCache.url(iconURL) != nil {
-                    ExtensionLogo(url: iconURL, side: Theme.Size.iconL)
-                } else if let brand { SettingsBrandMark(asset: brand) } else { IconTile(symbol, tint: tint) }
-            }
-        } else if let value {
-            LabeledContent {
-                switch look {
-                case .plain: Text(value)
-                case .code: Text(value).font(Theme.Font.body.monospaced())
-                case .oneLine: Text(value).lineLimit(1)
-                case .digits: Text(value).monospacedDigit()
+        if phoneSettings, brand == nil, iconURL == nil {
+            PhoneSettingsLabel(symbol: symbol) {
+                if let value, !value.isEmpty {
+                    BesideOrUnder(gap: Theme.Space.s) {
+                        PhoneSettingsTitle(title: title)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        valueText(value)
+                            .font(Theme.Font.secondary)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+                } else {
+                    PhoneSettingsTitle(title: title)
                 }
-            } label: {
-                Label(title, systemImage: symbol)
             }
         } else {
-            Label(title, systemImage: symbol)
+            StyleAdaptiveView {
+                BUIListRow(title, value: value.flatMap { $0.isEmpty ? nil : $0 }) {
+                    if let iconURL, ExtensionImageCache.url(iconURL) != nil {
+                        ExtensionLogo(url: iconURL, side: Theme.Size.iconL)
+                    } else if let brand { SettingsBrandMark(asset: brand) } else { IconTile(symbol, tint: tint) }
+                }
+            } plain: {
+                if let value {
+                    LabeledContent {
+                        valueText(value)
+                    } label: {
+                        Label(title, systemImage: symbol)
+                    }
+                } else {
+                    Label(title, systemImage: symbol)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func valueText(_ value: String) -> some View {
+        switch look {
+        case .plain: Text(value)
+        case .code: Text(value).font(Theme.Font.body.monospaced())
+        case .oneLine: Text(value).lineLimit(1)
+        case .digits: Text(value).monospacedDigit()
         }
     }
 }
@@ -1817,6 +1996,7 @@ struct SettingsRow: View {
 /// rows and the rows that open a page start with the same mark. `tint` is the tile's, `iconColor` the bare symbol's in the
 /// other styles (nil leaves it the list's).
 struct SettingsSwitchRow: View {
+    @Environment(\.phoneSettings) private var phoneSettings
     var title: String
     var detail: String? = nil
     var symbol: String
@@ -1833,17 +2013,40 @@ struct SettingsSwitchRow: View {
     @Binding var isOn: Bool
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI {
-            BUIListRow(title, detail: detail, detailLines: .max,
-                       marks: stage.map { [BUIPill($0.text, tone: $0.inDevelopment ? .orange : .accent)] } ?? [],
-                       markSymbol: ownChoiceLabel == nil ? nil : Theme.Icon.user, markLabel: ownChoiceLabel) {
-                IconTile(symbol, tint: tint)
-            } trailing: {
-                Toggle(title, isOn: $isOn).labelsHidden().accessibilityIdentifier(accessibilityID ?? "")
-            }
-            .accessibilityElement(children: .contain)
+        if phoneSettings {
+            plainToggle
         } else {
-            Toggle(isOn: $isOn) {
+            StyleAdaptiveView {
+                BUIListRow(title, detail: detail, detailLines: .max,
+                           marks: stage.map { [BUIPill($0.text, tone: $0.inDevelopment ? .orange : .accent)] } ?? [],
+                           markSymbol: ownChoiceLabel == nil ? nil : Theme.Icon.user, markLabel: ownChoiceLabel) {
+                    IconTile(symbol, tint: tint)
+                } trailing: {
+                    Toggle(title, isOn: $isOn).labelsHidden().accessibilityIdentifier(accessibilityID ?? "")
+                }
+                .accessibilityElement(children: .contain)
+            } plain: {
+                plainToggle
+            }
+        }
+    }
+
+    private var plainToggle: some View {
+        Toggle(isOn: $isOn) {
+            if phoneSettings {
+                PhoneSettingsLabel(symbol: symbol) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        PhoneSettingsTitle(title: title)
+                        if stage != nil || ownChoiceLabel != nil { marks }
+                        if let detail {
+                            Text(detail)
+                                .font(Theme.Font.secondary)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+            } else {
                 Label {
                     if let detail {
                         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
@@ -1858,8 +2061,8 @@ struct SettingsSwitchRow: View {
                     if let iconColor { ThemedIcon(symbol).foregroundStyle(iconColor) } else { ThemedIcon(symbol) }
                 }
             }
-            .accessibilityIdentifier(accessibilityID ?? "")
         }
+        .accessibilityIdentifier(accessibilityID ?? "")
     }
 }
 
@@ -1892,7 +2095,7 @@ extension View {
     /// so the list adds no inset above and below it on top (77.7 pt rows instead of the 52.3 pt the other styles have).
     /// Apply it to the rows (a `Group` of them), not the `Section`: on the section it takes the header's padding too, and
     /// not on a row inside a `NavigationLink`'s label (it does not reach the list there). Other styles keep the list's insets.
-    func bareListRow() -> some View { listRowVerticalInsets(AppStyle.current.usesBeautifulUI ? 0 : nil) }
+    func bareListRow() -> some View { bareListRowInsets() }
 
     /// A row of Settings' list that opens `value`: on the Mac it stays selected while that page is open beside the list
     /// (`MacSettingsRowSelection`, #2318). Nothing elsewhere.
@@ -1907,9 +2110,18 @@ extension View {
 /// do: a value link there showed its page by the split's own selection, outside the path, and no row on that page
 /// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set. The Bots page's rows
 /// that open an Agent's chat use it too (`PersonalAgentListView`): the Agent console has that page in a split's column.
+#if os(iOS)
+extension EnvironmentValues {
+    @Entry var settingsActivePage: AnyHashable? = nil
+    @Entry var settingsSelectPage: ((AnyHashable) -> Void)? = nil
+}
+#endif
+
 struct SettingsListLink<Value: Hashable, Label: View>: View {
     #if os(iOS)
     @Environment(\.splitOpen) private var splitOpen
+    @Environment(\.settingsActivePage) private var activePage
+    @Environment(\.settingsSelectPage) private var selectPage
     #endif
     let value: Value
     let label: Label
@@ -1922,9 +2134,23 @@ struct SettingsListLink<Value: Hashable, Label: View>: View {
     var body: some View {
         #if os(iOS)
         if let splitOpen {
+            let selected = activePage == AnyHashable(value)
             // The label as a link draws it, and the whole width of the row to tap.
-            Button { splitOpen.open(value) } label: {
-                label.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
+            Button {
+                selectPage?(AnyHashable(value))
+                splitOpen.open(value)
+            } label: {
+                label
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        if selected {
+                            RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+                                .fill(Theme.accentTint)
+                                .padding(.horizontal, -Theme.Space.s)
+                                .padding(.vertical, -Theme.Space.xs)
+                        }
+                    }
+                    .contentShape(.rect)
             }
             .buttonStyle(.plain)
         } else {
@@ -1938,58 +2164,51 @@ struct SettingsListLink<Value: Hashable, Label: View>: View {
 
 /// A section's title in Settings: the list's own; in the BeautifulUI style its heading.
 struct SettingsHeading: View {
+    @Environment(\.phoneSettings) private var phoneSettings
     var text: String
     init(_ text: String) { self.text = text }
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { BUISectionHeading(text).textCase(nil) } else { Text(text) }
+        if phoneSettings {
+            Text(text)
+                .font(Theme.Font.secondaryMedium)
+                .foregroundStyle(.secondary)
+                .textCase(nil)
+                .accessibilityAddTraits(.isHeader)
+        } else {
+            SettingsSectionTitle(text)
+        }
     }
 }
 
 /// Settings' buttons that are rows: the list's tinted button; in the BeautifulUI style a plain row (its tile carries the color).
 struct SettingsButtonLook: ViewModifier {
     func body(content: Content) -> some View {
-        if AppStyle.current.usesBeautifulUI { content.buttonStyle(.plain) } else { content }
+        content.plainButtonInBeautifulUI()
     }
 }
 
 extension EnvironmentValues {
     /// Settings is a sheet of its own (the iPad's, docs/apple/ios.md「iPad」): its × closes it, as over the shell.
     @Entry var settingsSheet = false
+    /// Opted in by the Chats-first settings list and its category pages only.
+    @Entry var phoneSettings = false
 }
 
-/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
-/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo or DEBUG
+/// `-sideBars YES`) to prevent UIKit's collapsible drawer search bar from entering a safe-area layout loop during
+/// interactive back-swipes (#12777).
 struct SettingsSearchable: ViewModifier {
     @Binding var text: String
     let prompt: String
 
-    #if compiler(>=6.4) && os(iOS)
-    @available(iOS 27.1, *)
-    private struct VerticalEdgeAware: ViewModifier {
-        @Environment(\.toolbarVerticalEdge) private var edge
-        @Binding var text: String
-        let prompt: String
-
-        func body(content: Content) -> some View {
+    func body(content: Content) -> some View {
+        WithVerticalBars { sideBars in
             content.pageSearchable(
                 text: $text,
-                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                placement: SettingsView.searchPlacement(verticalBars: sideBars),
                 prompt: prompt
             )
         }
-    }
-    #endif
-
-    func body(content: Content) -> some View {
-        #if compiler(>=6.4) && os(iOS)
-        if #available(iOS 27.1, *) {
-            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
-        } else {
-            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
-        }
-        #else
-        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
-        #endif
     }
 }

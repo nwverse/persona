@@ -2,6 +2,7 @@ package assistantwire
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,6 +22,9 @@ import (
 const (
 	// MethodChannelReceive: ChannelReceive → {}: the owner's message from a plugin's channel, taken (not its turn).
 	MethodChannelReceive = "channels.receive"
+	// MethodChannelPress: ChannelPress → wire.ChannelPressResult: the owner pressed a button of a question in a plugin's
+	// channel. The hub never sends it twice.
+	MethodChannelPress = "channels.press"
 	// MethodChannelUnbound: ChannelUnbound → {}: clear the channel's pending turns and text questions before
 	// signing out finishes, including a connector that revoked its own authorization.
 	MethodChannelUnbound = "channels.unbound"
@@ -187,9 +191,11 @@ const (
 	// ChannelsList: {} → {channels: [channel.View]}: every channel without what is the assistant's (targets, the
 	// plugin channels' features); the Feishu bot's features are its switches.
 	ChannelsList = "channels.list"
-	// ChannelsSend: {channel, ref, text, kind, reply_to?} → {message_id?}: one piece to the owner (retried with the same
-	// ref); CodeCannotSend when there is nowhere to send to yet.
+	// ChannelsSend: {channel, ref, text, kind, reply_to?, ask?} → {message_id?}: one piece to the owner (retried with the same
+	// ref, but not with ask, a question's buttons); CodeCannotSend when there is nowhere to send to yet.
 	ChannelsSend = "channels.send"
+	// ChannelsEdit: {channel, work_receipt} to finish an indicator, or {channel, message_id, text} → {}: the text of a message sent before, without its buttons (tried again).
+	ChannelsEdit = "channels.edit"
 	// ChannelsTyping: {channel, on} → {}.
 	ChannelsTyping = "channels.typing"
 	// ChannelsEnable: {channel, on} → {}: the plugin (and its connector), or the Feishu bot, switched.
@@ -212,9 +218,13 @@ const (
 	// can't be switched on before the inbox's triage model is set (409 to the app).
 	CodeCannotSend       = "cannot_send"
 	CodeNeedsTriageModel = "needs_triage_model"
+	// CodeNoButtons: a question with buttons was not sent, since the chat app takes none (channel.CodeNoButtons).
+	CodeNoButtons = "no_buttons"
 	// CodeTryAgain: the assistant could not take an owner's message now (what it needs of the hub did not answer):
 	// the hub hands it over again, as after a cut-off call.
 	CodeTryAgain = "try_again"
+	// CodeNotChannelOwner: the call came from a program that does not own the channel any more. Nothing was kept or answered.
+	CodeNotChannelOwner = "permission_denied"
 )
 
 // ChannelReceive is channels.receive's params.
@@ -223,6 +233,25 @@ type ChannelReceive struct {
 	Message json.RawMessage `json:"message"` // channel.Message
 	// Action is the owner's action: what answers a card with this message passes it (InteractionsResolve).
 	Action string `json:"action,omitempty"`
+	// OwnerGeneration is the capability owner's generation (capabilitywire.Tenure) the program that made the call was
+	// started under. Only the manager sets it, for a channel with a declared successor. It has nothing to do with the
+	// conversation generation a receipt keeps.
+	OwnerGeneration int64 `json:"owner_generation,omitempty"`
+}
+
+// ChannelMessageID is a chat app's id of a message sent to a plugin's channel.
+type ChannelMessageID string
+
+// ChannelPress is channels.press's params. Action is the owner's action for the one card Token names (InteractionsResolve).
+type ChannelPress struct {
+	Channel   string           `json:"channel"`
+	MessageID ChannelMessageID `json:"message_id"`
+	Token     string           `json:"token"`
+	Button    string           `json:"button"`
+	Confirmed bool             `json:"confirmed,omitempty"`
+	Action    string           `json:"action"`
+	// OwnerGeneration is ChannelReceive's.
+	OwnerGeneration int64 `json:"owner_generation,omitempty"`
 }
 
 type ChannelChatID string
@@ -233,7 +262,11 @@ type ChannelAnchor struct {
 	ReplyTo      string         `json:"reply_to"`
 	ChatID       ChannelChatID  `json:"chat_id,omitempty"`
 	TopicID      ChannelTopicID `json:"topic_id,omitempty"`
-	Sequence     int64          `json:"sequence"`
+	// Private records whether the original request satisfied channel.PrivateReply
+	// (answers visible only to the owner). Legacy persisted anchors omit it and
+	// default to false (fail-closed).
+	Private  bool  `json:"private,omitempty"`
+	Sequence int64 `json:"sequence"`
 }
 
 type ChannelStartID string
@@ -319,8 +352,25 @@ type FeishuMessage struct {
 	// (#11803); FeishuFromGroupMention is the owner's top-level "@bot …" (empty thread_id) in an opted-in ordinary group;
 	// FeishuFromTopicAnswer is an unmentioned owner reply in a topic of a require_owner_mention group admitted solely to
 	// settle a waiting single-question card. "" for the usual two.
-	From string `json:"from,omitempty"`
+	From string             `json:"from,omitempty"`
+	Wake *FeishuMentionWake `json:"wake,omitempty"`
 }
+
+// FeishuMentionWake carries the owner question and untrusted data read by the mention connector.
+type FeishuMentionWake struct {
+	Question    string         `json:"question"`
+	LarkxChatID FeishuChatID   `json:"larkx_chat_id"`
+	ThreadID    FeishuThreadID `json:"thread_id,omitempty"` // verified open-platform thread, set by the hub
+	Quote       string         `json:"quote,omitempty"`
+	Context     string         `json:"context,omitempty"`
+	Images      []proto.Image  `json:"images,omitempty"`
+}
+
+// FeishuFromMentionWake is the paired owner's structured mention from LarkAgentX.
+const FeishuFromMentionWake = "mention_wake"
+
+// FeishuMentionWakeSynthetic identifies a read source with no open-platform anchor.
+func FeishuMentionWakeSynthetic(id string) bool { return strings.HasPrefix(id, "bw_") }
 
 // OwnerApprovalProof is the hub-authenticated location and exact text of an
 // owner's direct reply. It is returned only after the matching one-use owner
@@ -475,14 +525,15 @@ type FeishuRecalled struct {
 
 // FeishuFeatures are the Feishu bot's switches (settings bots.feishu, the hub's with its credentials).
 type FeishuFeatures struct {
-	Main     bool `json:"main"`
-	Cards    bool `json:"cards"`
-	AllCards bool `json:"all_cards"`
-	Pushes   bool `json:"pushes"`
-	Sync     bool `json:"sync"`
-	Agents   bool `json:"agents"`
-	Reports  bool `json:"reports"` // the main conversation's tasks are told in the chat (#2768)
-	Board    bool `json:"board"`   // /tasks keeps one standing "waiting for you" card, edited in place (#6052)
+	Main         bool `json:"main"`
+	Cards        bool `json:"cards"`
+	PersonaCards bool `json:"persona_cards"`
+	AllCards     bool `json:"all_cards"`
+	Pushes       bool `json:"pushes"`
+	Sync         bool `json:"sync"`
+	Agents       bool `json:"agents"`
+	Reports      bool `json:"reports"` // the main conversation's tasks are told in the chat (#2768)
+	Board        bool `json:"board"`   // /tasks keeps one standing "waiting for you" card, edited in place (#6052)
 	// Workbench: /home, /today and /inbox, the standing board drawn as a pinned home card, a workbench button on every
 	// card, a permission field in /start and the companion bots' hooks (#1961).
 	Workbench bool `json:"workbench"`
@@ -582,8 +633,8 @@ type InteractionAnnounced struct {
 	Interaction proto.Interaction `json:"interaction"`
 }
 
-// InteractionEnded is interaction.ended's params: Resolution when it was answered (how, for its cards), nil when it
-// ended otherwise (withdrawn, expired, answered and gone).
+// InteractionEnded is interaction.ended's params: Resolution when it was answered (how, for its cards) or put away
+// (proto.DismissedUnreadable), nil when it ended otherwise (withdrawn, expired, answered and gone).
 type InteractionEnded struct {
 	Interaction proto.Interaction `json:"interaction"`
 	Resolution  *proto.Resolution `json:"resolution,omitempty"`

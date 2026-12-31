@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,10 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func briefingCompiled() bool {
-	_, compiled := builtinext.LookupProgram(briefingadapt.ID)
-	return compiled
-}
+func briefingCompiled() bool { _, ok := builtinext.LookupProgram(briefingadapt.ID); return ok }
 func needsBriefingModule(t testing.TB) {
 	t.Helper()
 	if !briefingCompiled() {
@@ -58,6 +57,19 @@ func ownSettingKeys(s *Service) []string {
 	}
 	return keys
 }
+
+func TestServiceNewWiresCoreComponents(t *testing.T) {
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t), Modules: []modapi.Module{}})
+	for name, ok := range map[string]bool{
+		"a2aHop": s.a2aHop != nil, "models": s.modelsComponent.Load() != nil, "agentNaming": s.agentNames.Load() != nil, "views": s.viewsComponent.Load() != nil, "logicalHistory": s.branches.Load() != nil, "durableHistory": s.history.Load() != nil, "convswitch": s.convswitchComponent.Load() != nil, "searchIndex": s.search.Load() != nil,
+		"healthTell": s.healthTells.Load() != nil, "notifyLog": s.notifs.log.Load() != nil, "memoryDreams": s.backgroundComponents.memoryDream.Load() != nil, "topics": s.topicsComponent.Load() != nil, "ownerstyle": s.ownerstyleComponent.Load() != nil, "repoMirrors": s.repomirrorsComponent.Load() != nil, "urgentcall": s.urgentcallComponent.Load() != nil, "northStar": s.northstarComponent.Load() != nil,
+		"readiness": s.readinessComponent.Load() != nil, "availability": s.avail.c.Load() != nil, "convAttention": s.convAttention.Load() != nil, "fleetLive": s.fleet.live.component.Load() != nil, "suggestNext": s.nextSug.Load() != nil, "rulebooks": s.rulebooksComponent.Load() != nil, "tonecards": s.rulebooksComponent.tone.Load() != nil, "inboxtranslate": s.inbox.translation.Load() != nil,
+	} {
+		if !ok {
+			t.Errorf("Service.New did not eagerly wire %s", name)
+		}
+	}
+}
 func TestBriefingModuleIsLoadedByDefault(t *testing.T) {
 	needsBriefingModule(t)
 	s := newTestService(t, newFakeHub().withMachine())
@@ -74,19 +86,14 @@ func TestSwitchedOffBriefingModuleIsAbsent(t *testing.T) {
 	needsBriefingModule(t) // switching off needs it compiled in; TestBuildWithoutBriefingLoadsNone covers the rest
 	ctx := context.Background()
 	st := &memStore{}
-	if err := st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{"briefing"}}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: []string{"briefing"}}))
 	stored := json.RawMessage(`{"stalled_minutes":25,"silent_minutes":150,"orphan_minutes":12,"card_minutes":4,"max_rows":7}`)
-	if err := st.PutSetting(ctx, settingsKey, Settings{BriefingWaits: moduleValue(stored)}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.PutSetting(ctx, settingsKey, Settings{Modules: savedtest.BriefingWaits(string(stored))}))
 	off := ReadModuleSwitch(ctx, st, t.Logf)
 	if !slices.Equal(off, withOptIn()) {
 		t.Fatalf("switch read as %v", off)
 	}
-	f := newFakeHub().withMachine()
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: off})
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t), ModulesOff: off})
 	if s.moduleRuntime.Current().Kernel().Loaded("briefing") || s.briefingOn() {
 		t.Fatalf("loaded %+v, skipped %q", s.moduleRuntime.Current().Kernel().Modules(), s.moduleRuntime.Current().Kernel().Skipped("briefing"))
 	}
@@ -94,15 +101,13 @@ func TestSwitchedOffBriefingModuleIsAbsent(t *testing.T) {
 	if _, err := s.updateSettings(ctx, func(v *Settings) error { note := "kept apart"; v.Notes = &note; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.settings(ctx).BriefingWaits; string(got) != string(stored) {
+	if got := s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey); string(got) != string(stored) {
 		t.Fatalf("the switched-off module's setting was not kept: %s", got)
 	}
 }
 
 func TestCoreWithoutModulesHasNoBriefing(t *testing.T) {
-	f := newFakeHub().withMachine()
-	st := &memStore{}
-	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{}})
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t), Modules: []modapi.Module{}})
 	if len(s.moduleRuntime.Current().Kernel().Modules()) != 0 {
 		t.Fatalf("modules loaded from an empty list: %+v", s.moduleRuntime.Current().Kernel().Modules())
 	}
@@ -117,21 +122,15 @@ func assertBriefingAbsent(t *testing.T, s *Service) {
 	if _, err := s.moduleSettingGet("assistant.briefing_waits")(ctx); err == nil {
 		t.Error("the hidden setting answered a get")
 	}
-	for _, tc := range []struct {
-		path   string
-		status int
-	}{
-		{"/api/v1/later/old/handled", http.StatusConflict},     // still served: the owner can close stored questions
-		{"/api/v1/todos/review/accept", http.StatusBadRequest}, // still served: requires asked_at
-	} {
+	for path, status := range map[string]int{"/api/v1/later/old/handled": http.StatusConflict, "/api/v1/todos/review/accept": http.StatusBadRequest} {
 		w := httptest.NewRecorder()
-		s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, tc.path, nil))
-		if w.Code != tc.status {
-			t.Errorf("POST %s = %d, want %d", tc.path, w.Code, tc.status)
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		if w.Code != status {
+			t.Errorf("POST %s = %d, want %d", path, w.Code, status)
 		}
 	}
 	// The filtered Hub catalog is available even with a stored Labs opt-out.
-	setSettings(t, s, func(v *Settings) { v.SettingsV2.state = labsOff })
+	setSettings(t, s, func(v *Settings) { v.Retired = savedtest.Retired("settings_v2", false) })
 	f := s.hub.(*fakeHub)
 	f.answerAppBlocking(AppSettings, assistantwire.SettingsListFiltered, func(json.RawMessage) (any, error) {
 		return map[string]any{"settings": []Setting{{Key: "notifications.low_distraction"}}}, nil
@@ -197,14 +196,12 @@ func TestMorningRoutineRunsWithoutTheBriefingModule(t *testing.T) {
 func TestHistoricalBriefingReadableWithoutModule(t *testing.T) {
 	body := json.RawMessage(`{"title":"Earlier briefing","waiting":[]}`)
 	st := &sideFeedStore{}
-	if err := st.AppendFeed(t.Context(), db.FeedRow{ID: "old", Conversation: "chat", Kind: "brief", At: time.Now(), Body: body}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.AppendFeed(t.Context(), db.FeedRow{ID: "old", Conversation: "chat", Kind: "brief", At: time.Now(), Body: body}))
 	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, ModulesOff: []string{"briefing"}, Logf: testLogf(t)})
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/conversations/chat/feed", nil))
 	var out struct {
-		Items []FeedItem `json:"items"`
+		Items []assistantwire.FeedItem `json:"items"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK || len(out.Items) != 1 ||
 		out.Items[0].ID != "old" || out.Items[0].Kind != "brief" || string(out.Items[0].Body) != string(body) {

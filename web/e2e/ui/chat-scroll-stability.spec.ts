@@ -137,6 +137,12 @@ const test = base.extend<{ openLongChat: OpenLongChatFn }>({
         if (/\/file(?:\/|$)/.test(apiPath)) {
           return route.fulfill({ status: 200, contentType: "image/png", body: PNG_1X1 });
         }
+        if (apiPath === "/auth/url-sign") { // a picture under a reply is asked for by a signed address
+          const { urls } = route.request().postDataJSON() as { urls: string[] };
+          return route.fulfill({ json: {
+            urls: urls.map((url) => `${url}${url.includes("?") ? "&" : "?"}sig=e2e`), expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+          } });
+        }
         if (route.request().method() !== "GET") {
           return route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
         }
@@ -221,7 +227,7 @@ const test = base.extend<{ openLongChat: OpenLongChatFn }>({
 
       await page.routeWebSocket("**/api/v1/ws**", (ws) => {
         wsConn = ws;
-        ws.send(JSON.stringify({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: [] }));
+        ws.send(JSON.stringify({ type: "hello", server_version: "demo", hub_name: "Demo hub", features: ["url_sign"] }));
         ws.send(JSON.stringify({ type: "machines", machines: [MACHINE] }));
         ws.send(JSON.stringify({ type: "sessions", machine_id: MACHINE.id, sessions: [MAIN_SESSION] }));
         ws.onMessage((msg) => {
@@ -496,7 +502,7 @@ test.describe("main chat history scroll anchor", () => {
       await expect(scroller.getByText("Recent activity already loaded")).toBeAttached();
       await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
       await scrollToReadingPosition(scroller, 180);
-      await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
+      await expect(scroller.page().locator("[data-loading-earlier]")).toBeVisible();
 
       if (withNewMessage) {
         ctrl.pushWs({
@@ -517,7 +523,7 @@ test.describe("main chat history scroll anchor", () => {
       await expect(scroller.getByText("Question 3:", { exact: false })).toBeInViewport();
       older.release();
       await expect.poll(() => virtualCount(scroller)).toBeGreaterThanOrEqual(olderNotices.length + 1 + 5);
-      await expect(scroller.locator("[data-loading-earlier]")).toHaveCount(0);
+      await expect(scroller.page().locator("[data-loading-earlier]")).toHaveCount(0);
       expect(ctrl.beforeSeqRequests).toContain(9);
       await expect.poll(async () => Math.abs(await messageOffset(scroller, "u3#0") - offset)).toBeLessThan(1);
     });
@@ -533,7 +539,7 @@ test.describe("main chat history scroll anchor", () => {
     const scroller = page.locator("[data-chat-scroll]");
     await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
     await scrollToReadingPosition(scroller, 40);
-    await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
+    await expect(scroller.page().locator("[data-loading-earlier]")).toBeVisible();
     const offsetBeforePage = await messageOffset(scroller, "u3#0");
     older.release();
     await expect(scroller.getByText("Question 1:", { exact: false })).toBeAttached();
@@ -558,7 +564,7 @@ test.describe("main chat history scroll anchor", () => {
     await expect.poll(() => virtualCount(scroller)).toBeGreaterThanOrEqual(55);
     await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
     await scrollToReadingPosition(scroller, 100);
-    await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
+    await expect(scroller.page().locator("[data-loading-earlier]")).toBeVisible();
     await expect(scroller.getByText("Question 11:", { exact: false })).toBeInViewport();
     const offset = await messageOffset(scroller, "u11#0");
     older.release();
@@ -587,7 +593,7 @@ test.describe("main chat history scroll anchor", () => {
       await expect(scroller.getByText("Recent activity already loaded")).toBeAttached();
       await expect.poll(() => bottomGap(scroller)).toBeLessThanOrEqual(1);
       await scrollToReadingPosition(scroller, 40);
-      await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
+      await expect(scroller.page().locator("[data-loading-earlier]")).toBeVisible();
       const offset = await messageOffset(scroller, "u3#0");
       const transcriptCount = () => virtualCount(scroller);
       const beforeCards = await transcriptCount();
@@ -687,7 +693,7 @@ test.describe("main chat history scroll anchor", () => {
       loadOlder: async (items) => { await older.ready; return items; },
     });
     const scroller = page.locator("[data-chat-scroll]");
-    await expect(scroller.locator("[data-loading-earlier]")).toBeVisible();
+    await expect(scroller.page().locator("[data-loading-earlier]")).toBeVisible();
     expect(await scroller.evaluate((el) => el.scrollHeight - el.clientHeight)).toBe(0);
     older.release();
     await expect(scroller.getByText("Question 1:", { exact: false })).toBeAttached();

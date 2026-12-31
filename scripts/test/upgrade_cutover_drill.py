@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from functools import partial
 import gzip
 import hashlib
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,7 @@ import signal
 import socket
 import stat
 import subprocess
+import ssl
 import sys
 import tempfile
 import threading
@@ -41,17 +42,41 @@ FIXTURE = HERE / "testdata/upgrade_cutover_drill"
 WEBDEV_HELPER = Path("server/internal/update/webdev.py")
 # The parent of #19911, before personad could fence writes by database generation.
 LEGACY_REVISION = "32c1e23dd28bfcb3558960190800c81f199568cf"
-SCENARIOS = ("normal", "fresh-install", "controlled", "pre-commit-rollback", "post-commit-restore",
+# Updates without a controlled migration.
+ORDINARY = ("normal", "edge-rollback", "node-missing-rollback", "watchdog-rollback")
+PROBE_CYCLE = "probe-cycle"
+SCENARIOS = (*ORDINARY, "fresh-install", "controlled", "pre-commit-rollback", "post-commit-restore",
              "legacy-backup", "plain-packages", "release-confirm-restart", "dev-confirm-restart")
+PROBE_PHASES = ("seed", "after-upgrade", "after-restart", "after-rollback", "after-rollback-reupgrade")
+PREVIOUS = "v0.16.0"
+HISTORY = (PREVIOUS, "v0.17.0", "v0.18.0")
+VARIANTS = {"history": ("fresh", *HISTORY, "install-v0.17.0", "install-v0.18.0"),
+            "post-commit-restore": ("hub", "external"),
+            "legacy-backup": ("generation-1", "generation-4"),
+            "client-compat": ("cutover", "watchdog"),
+            "client-protocol-3": ("bridge", "skip", "watchdog")}
 DATABASES = {"hub": "hub", "hub_manager": "manager", "external": "manager"}
 COMPANIONS = ("persona-hub", "persona-manager")
 POLICY = {"format": 1, "hub_from_generation": 3, "manager_from_generation": 3,
           "config": [{"path": "token", "warning": True}]}
 UPDATE = "/api/v1/hub/update"
 READ_SETTINGS = "/api/v1/read-settings"
-PREVIOUS = "v0.16.0"
+# What the drill says it speaks, as a current app does. The Hub refuses an app below proto.MinClientProtocol.
+CLIENT_PROTOCOL = 2
+# Each scenario raises the oldest accepted app protocol to this floor, from one protocol below it.
+CLIENT_FLOORS = {"client-compat": 2, "client-protocol-3": 3}
+# The stable release client-protocol-3 starts from unless --from-bin supplies another one.
+STABLE = "v0.26.0"
+NATIVE_PLATFORMS = ("ios", "macos", "android", "harmony")
 INSTALL_COMMAND = 'curl -fsSL "$bridge/install.sh" | PERSONA_DL="$bridge" sh -s -- --hub'
-HISTORY = (PREVIOUS, "v0.17.0", "v0.18.0")
+# The longest Unix socket path in a case: a built-in extension of the external Manager. PostgreSQL uses TCP only.
+LONGEST_SOCKET = "manager/extensions/knowledge-history.sock"
+SOCKET_LIMIT = 107  # Linux gives sun_path 108 bytes, one of them for the terminating NUL.
+# What the Hub logs when a confirmed update keeps its record because a last step failed.
+UNFINISHED = "is confirmed but not finished"
+# What the Hub logs when it gives an update to the Edge, and what the Edge logs when that update is not confirmed in time.
+HANDING_OVER = "update: handing over to "
+NOT_CONFIRMED = "was not confirmed within"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -61,18 +86,32 @@ class DrillError(Exception):
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--scenario", choices=("all", *SCENARIOS, "history", "client-compat"), default="all",
-                        help="history builds all stable tags since v0.16.0 and the bridge. client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
-                             "waits for the real 15-minute confirmation expiry and Watchdog rollback")
+    parser.add_argument("--scenario", choices=("all", *SCENARIOS, PROBE_CYCLE, "history", *CLIENT_FLOORS), default="all",
+                        help="history builds the v0.16.0, v0.17.0 and v0.18.0 stable tags and the bridge release built from this checkout. "
+                             "Check a release from v0.19.0 onward one at a time with --scenario normal --from-bin <release binary>. "
+                             "client-compat is opt-in: requires v0.16.0, npm ci in web/ and Chromium (CHROME_BIN); "
+                             "waits for the real 15-minute confirmation expiry and Watchdog rollback. "
+                             "client-protocol-3 is opt-in: raises the client minimum from 2 to 3, with the same npm and Chromium needs")
     parser.add_argument("--from-bin", type=Path, help="trusted predecessor personad release binary")
     parser.add_argument("--to-bin", type=Path,
                         help="trusted candidate for the selected scenario (controlled release candidate for all)")
+    parser.add_argument("--bridge-bin", type=Path,
+                        help="client-protocol-3 only: stable personad release to use as the bridge instead of this checkout")
+    parser.add_argument("--probe", help="external probe command; invoked with each lifecycle phase as its last argument")
+    parser.add_argument("--market-dir", type=Path,
+                        help="local signed extension market mirror served through the sandbox HTTPS proxy")
     parser.add_argument("--keep-on-fail", action="store_true", help="keep private sandbox files after a failed run")
     args = parser.parse_args(argv)
     if args.scenario == "history" and (args.from_bin or args.to_bin):
         parser.error("history requires the actual tagged sources and the current checkout")
-    if args.scenario == "client-compat" and args.to_bin:
-        parser.error("client-compat builds its own protocol-2 candidate")
+    if args.scenario in CLIENT_FLOORS and args.to_bin:
+        parser.error(f"{args.scenario} builds its own protocol-{CLIENT_FLOORS[args.scenario]} candidate")
+    if args.bridge_bin and args.scenario != "client-protocol-3":
+        parser.error("--bridge-bin needs --scenario client-protocol-3")
+    if args.probe and args.scenario not in ("normal", PROBE_CYCLE):
+        parser.error("--probe requires --scenario normal or probe-cycle")
+    if args.market_dir and not args.market_dir.is_dir():
+        parser.error("--market-dir must be a directory")
     return args
 
 
@@ -183,12 +222,12 @@ def command(args, log, *, cwd, env, timeout=30, capture=False):
         return raw.decode() if capture else None
 
 
-def overlay(root, *, client=False):
+def overlay(root, *, client=None):
     # Replace complete declarations. Keep validation, planning, authorization
     # and the historical Hub transform identical to the production build.
     internal = ROOT / "server/internal"
     if client:
-        files = {"proto/features_protocol.go": FIXTURE / "protocol.go"}
+        files = {"proto/features_protocol.go": FIXTURE / {2: "protocol.go", 3: "protocol3.go"}[client]}
     else:
         policy = root / "hub-preflight.json"
         write_json(policy, POLICY)
@@ -223,7 +262,7 @@ def bridge_notes(version):
             .replace("vX.Y.Z", version).strip())
 
 
-def release_manifest(root, run, role, build, *, notes=""):
+def release_manifest(root, run, role, build, *, notes="", supersedes=()):
     directory = root / (role + "-release")
     directory.mkdir()
     archive = directory / f"personad-{platform_name()}.gz"
@@ -233,7 +272,8 @@ def release_manifest(root, run, role, build, *, notes=""):
     manifest = directory / "latest.json"
     run("manifest-" + role, [binary, "release", "manifest", "--dir", directory, "--out", manifest,
                              "--version", build["version"], "--build", str(build["build"]),
-                             "--commit", build["commit"], "--notes", notes], timeout=120)
+                             "--commit", build["commit"], "--notes", notes,
+                             *(f"--supersedes={pin['version']}={pin['commit']}" for pin in supersedes)], timeout=120)
     run("verify-" + role, [binary, "release", "verify", "--dir", directory], timeout=120)
     declaration = json.loads(run("export-" + role, [binary, "hub", "preflight", "--export"], capture=True))
     published = read_json(manifest)
@@ -262,7 +302,26 @@ def local_binary(run, binary):
     return {"commit": commit}
 
 
+def stable_release(run, binary, commit):
+    """The identity of a supplied stable release, which must be the build of its own published tag."""
+    version, detail = run("release-identity", [binary, "version", "-v"], capture=True).splitlines()
+    build = re.fullmatch(r"channel release, build (\d{12})", detail)
+    require(build and re.fullmatch(r"v?\d+\.\d+\.\d+", version), "client-protocol-3 starts from stable releases only")
+    tag = "v" + version.removeprefix("v")
+    tagged = run("release-tag", ["git", "-C", ROOT, "rev-parse", f"refs/tags/{tag}^{{commit}}"], capture=True).strip()
+    require(tagged == commit, f"the supplied {tag} was not built from its tag")
+    return build_metadata(version, build[1], commit)
+
+
 def prepare(root, args, scenarios):
+    # Its bridge is this checkout, and its warnings are about clients that the bridge still accepts.
+    if "client-compat" in scenarios:
+        floor = client_floor()
+        require(floor == 0, f"client-compat needs a checkout that accepts every client; this one refuses clients below protocol {floor}")
+    if "client-protocol-3" in scenarios:
+        floor, bridge = client_floor(), CLIENT_FLOORS["client-protocol-3"] - 1
+        require(args.bridge_bin or floor == bridge,
+                f"this checkout's client floor is {floor}, but the bridge needs {bridge}; supply a stable bridge with --bridge-bin")
     host = os.environ
     env = clean_environment(host)
     # Resolve build caches before moving HOME. Only the compiler uses those
@@ -285,15 +344,16 @@ def prepare(root, args, scenarios):
                CGO_ENABLED="0")
     commit = run("source-commit", ["git", "-C", ROOT, "rev-parse", "HEAD"], capture=True).strip()
     client = "client-compat" in scenarios
+    floor = CLIENT_FLOORS.get(args.scenario)
     history = "history" in scenarios
     run("runtime-packages", ["go", "generate", "./internal/runtimepkg"], timeout=120)
     supplied = {}
-    for role, binary in (("from", args.from_bin), ("to", args.to_bin)):
+    for role, binary in (("from", args.from_bin), ("bridge", args.bridge_bin), ("to", args.to_bin)):
         if binary is not None:
             path = binary.resolve(strict=True)
             supplied[role] = (path, local_binary(run, path))
     variants = {"old": build_metadata("v0.0.1", 200001010000, commit)}
-    if "normal" in scenarios:
+    if any(scenario in (*ORDINARY, PROBE_CYCLE) for scenario in scenarios):
         variants["normal"] = build_metadata("v0.0.2", 209901010000, commit)
     if client:
         previous = run("release-commit", ["git", "-C", ROOT, "rev-parse", PREVIOUS + "^{commit}"], capture=True).strip()
@@ -302,10 +362,27 @@ def prepare(root, args, scenarios):
         variants["old"] = build_metadata(PREVIOUS, 202612010000, previous)
         variants["bridge"] = build_metadata("v0.17.0", 209901010000, commit)
         variants["compat"] = build_metadata("v0.18.0", 209901010002, commit)
-        client_overlay = overlay(root, client=True)
+        client_overlay = overlay(root, client=floor)
         dev_commit = hashlib.sha1((FIXTURE / "protocol.go").read_bytes()).hexdigest()
         variants["web-compat"] = build_metadata(f"web-dev-{dev_commit[:12]}-209901010001", 209901010001, dev_commit)
-    if any(scenario not in ("normal", "dev-confirm-restart", "client-compat") for scenario in scenarios):
+    if "client-protocol-3" in scenarios:
+        client_overlay = overlay(root, client=floor)
+        # Synthetic versions keep a checkout build from passing for a published release.
+        variants["bridge"] = build_metadata("0.98.0", 209901010000, commit)
+        variants["compat"] = build_metadata("0.99.0", 209901010002, commit)
+        origins = {"bridge": "this checkout, not a stable release", "compat": "this checkout with client floor 3"}
+        for kind, role in (("old", "from"), ("bridge", "bridge")):
+            if role in supplied:
+                variants[kind] = stable_release(run, supplied[role][0], supplied[role][1]["commit"])
+                origins[kind] = "supplied stable release"
+        if "from" not in supplied:
+            tagged = run("release-commit", ["git", "-C", ROOT, "rev-parse", STABLE + "^{commit}"], capture=True).strip()
+            variants["old"] = build_metadata(STABLE.removeprefix("v"), 202612230118, tagged)
+            origins["old"] = "built from the stable tag"
+        require(variants["old"]["build"] < variants["bridge"]["build"], "the bridge must be newer than the starting release")
+        for kind, origin in origins.items():
+            emit(phase="provenance", role=kind, origin=origin, version=variants[kind]["version"], commit=variants[kind]["commit"])
+    if any(scenario not in (*ORDINARY, "dev-confirm-restart", *CLIENT_FLOORS, PROBE_CYCLE) for scenario in scenarios):
         variants["controlled"] = build_metadata("v0.0.2", 209901010000, commit)
     if "controlled" in scenarios:
         variants["successor"] = build_metadata("v0.0.3", 209901010002, commit)
@@ -335,11 +412,11 @@ def prepare(root, args, scenarios):
     policy_overlay = None
     for kind, build in variants.items():
         with timing("prepare_binary", binary=kind):
-            source = supplied.get("from" if kind == "old" else "to")
+            source = supplied.get({"old": "from", "bridge": "bridge"}.get(kind, "to"))
             if source and kind != "successor" and (kind in ("old", "controlled") or args.scenario != "all"):
                 copy_program(source[0], root / kind)
-                variants[kind] = source[1]
-            elif (client and kind == "old") or kind in HISTORY:
+                variants[kind] = {**variants[kind], **source[1]} if floor else source[1]
+            elif (floor and kind == "old") or kind in HISTORY:
                 with tempfile.TemporaryDirectory(dir=root) as temporary:
                     archive = Path(temporary) / "source.tar"
                     run("archive-previous", ["git", "-C", ROOT, "archive", "--output", archive, build["commit"],
@@ -363,15 +440,18 @@ def prepare(root, args, scenarios):
                 build_binary(kind, build, extra=extra)
     if history:
         bridge = release_manifest(root, run, "old", variants["old"], notes=bridge_notes(variants["old"]["version"]))
-        check(bridge["hub_preflight"] == {"format": 1} and bridge["min_client_protocol"] == 0,
+        check(declares_policy(bridge["hub_preflight"], {"format": 1}) and bridge["min_client_protocol"] == client_floor(),
               "verified expand-only Bridge release")
     if client:
         for program in (*COMPANIONS, "persona-node"):
             build_binary("web-compat-" + program, variants["web-compat"], extra=("-overlay", client_overlay),
                          program=program)
+    if floor:
         with timing("verify_release_contracts"):
-            for role, minimum in (("bridge", 0), ("compat", 2)):
-                declaration = release_manifest(root, run, role, variants[role])
+            for role, minimum in (("bridge", 0 if client else floor - 1), ("compat", floor)):
+                # A stable release is tagged off main, so its successor names it to be installed automatically.
+                pins = [variants["bridge"]] if role == "compat" and "bridge" in supplied else []
+                declaration = release_manifest(root, run, role, variants[role], supersedes=pins)
                 check(declaration["min_client_protocol"] == minimum, f"{role}: compiled client floor {minimum}")
         shutil.copyfile(ROOT / f"server/internal/compatprobe/testdata/wire-corpus-{PREVIOUS}.json", root / "wire.json")
         env["PLAYWRIGHT_BROWSERS_PATH"] = host.get("PLAYWRIGHT_BROWSERS_PATH", str(Path.home() / ".cache/ms-playwright"))
@@ -400,7 +480,7 @@ def prepare(root, args, scenarios):
             run("legacy-packages", ["go", "generate", "./internal/runtimepkg"], cwd=source / "server", timeout=120)
             build_binary("legacy", variants["legacy"], cwd=source / "server")
             shutil.copyfile(source / WEBDEV_HELPER, root / "legacy-webdev.py")
-    if any(scenario in ("controlled", "plain-packages", "client-compat", "history") for scenario in scenarios):
+    if any(scenario in ("controlled", "plain-packages", "history", *CLIENT_FLOORS) for scenario in scenarios):
         run("build-ws-observer", ["go", "build", "-trimpath", "-buildvcs=false", "-o", root / "watch",
                                   FIXTURE / "watch.go"], timeout=120)
     pg_bin = Path(run("pg-config", ["pg_config", "--bindir"], capture=True).strip()).resolve()
@@ -412,25 +492,99 @@ def prepare(root, args, scenarios):
 def namespace(root, scenario):
     # The allowlisted mounts contain the toolchain and the generated sandbox.
     # The caller's home, service sockets and network routes are unreachable.
+    config = read_json(root / "probe-config.json") if (root / "probe-config.json").exists() else {}
     command = ["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
                "--unshare-uts", "--hostname", "upgrade-drill", "--die-with-parent", "--new-session"]
+    for path in config.get("probe_binds", []):
+        command.extend(["--ro-bind", path, path])
+    if config.get("evidence_dir"):
+        command.extend(["--bind", config["evidence_dir"], config["evidence_dir"]])
     for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64"):
         if Path(path).is_dir():
             command.extend(["--ro-bind", path, path])
-    if scenario == "client-compat":
+    # A Node adds /usr/local/bin to its PATH, so an installed herdr would become its terminal host. No scenario
+    # needs one: cover it with a file that cannot run. A link that leaves these mounts is already broken inside.
+    for folder in ("/usr/local/bin", "/usr/bin", "/bin"):
+        herdr = Path(folder, "herdr")
+        if herdr.is_file() and str(herdr.resolve()).startswith(("/usr/", "/bin/")):
+            command.extend(["--ro-bind", "/dev/null", herdr])
+    if scenario in CLIENT_FLOORS:
         chrome = Path(read_json(root / "chrome.json"))
         command.extend(["--ro-bind", chrome.parent, "/browser"])
+    ssl_bind = []
+    if config.get("market_dir") and Path("/etc/ssl/certs/ca-certificates.crt").is_file():
+        ssl_bind = ["--ro-bind", "/etc/ssl", "/etc/ssl"]
     return [*command, "--proc", "/proc", "--dev", "/dev", "--dir", "/run",
-            "--ro-bind", root / "etc", "/etc", "--bind", root, root, "--ro-bind", HERE, "/drill",
+            "--ro-bind", root / "etc", "/etc", *ssl_bind,
+            "--bind", root, root, "--ro-bind", HERE, "/drill",
             "--chdir", root, "--clearenv", "--setenv", "PYTHONPATH", "/drill", "/usr/bin/python3", "-B",
             "-c", "import upgrade_cutover_drill as drill; drill.sandbox_main()", root, scenario]
+
+
+def case_directory(root, scenario, variant):
+    return root / "-".join(filter(None, ("case", scenario, variant)))
+
+
+def check_socket_paths(root, scenarios):
+    cases = [case_directory(root, scenario, variant) for scenario in scenarios
+             for variant in VARIANTS.get(scenario, ("",))]
+    path = max((str(case / LONGEST_SOCKET) for case in cases), key=len)
+    size = len(os.fsencode(path))
+    require(size <= SOCKET_LIMIT,
+            f"socket path is {size} bytes and the limit is {SOCKET_LIMIT}; choose a shorter TMPDIR: {path}")
+
+
+def write_run_config(root, args):
+    probe_argv = shlex.split(args.probe) if args.probe else []
+    probe_binds = []
+    if probe_argv:
+        mapped = []
+        for token in probe_argv:
+            candidate = Path(token)
+            if not candidate.is_absolute():
+                candidate = (Path.cwd() / candidate)
+            try:
+                candidate = candidate.resolve(strict=False)
+            except (OSError, RuntimeError):
+                mapped.append(token)
+                continue
+            if candidate.is_file() and candidate.is_relative_to(HERE):
+                mapped.append(str(Path("/drill") / candidate.relative_to(HERE)))
+            elif candidate.is_file() and not candidate.is_relative_to(root):
+                parent = candidate.parent
+                if str(parent) not in probe_binds:
+                    probe_binds.append(str(parent))
+                mapped.append(str(candidate))
+            else:
+                mapped.append(token)
+        probe_argv = mapped
+    market_dir = None
+    if args.market_dir:
+        market_dir = root / "market"
+        shutil.copytree(args.market_dir.resolve(), market_dir, dirs_exist_ok=True)
+    evidence_dir = os.environ.get("PERSONA_DRILL_EVIDENCE_DIR", "")
+    if evidence_dir:
+        evidence_path = Path(evidence_dir)
+        evidence_path.mkdir(parents=True, exist_ok=True)
+        evidence_dir = str(evidence_path.resolve())
+    write_json(root / "probe-config.json", {
+        "probe_argv": probe_argv,
+        "probe_binds": probe_binds,
+        "market_dir": str(market_dir) if market_dir else "",
+        "evidence_dir": evidence_dir,
+    })
 
 
 def execute(root, args):
     require(sys.platform == "linux" and os.getuid() != 0 and shutil.which("bwrap"),
             "run as a non-root Linux user with bubblewrap installed")
     scenarios = SCENARIOS if args.scenario == "all" else (args.scenario,)
+    check_socket_paths(root, scenarios)
+    write_run_config(root, args)
     (root / "etc").mkdir()
+    probe_config = read_json(root / "probe-config.json")
+    if probe_config.get("market_dir") and Path("/etc/ssl/certs/ca-certificates.crt").is_file():
+        (root / "etc/ssl/certs").mkdir(parents=True, exist_ok=True)
     (root / "etc/passwd").write_text(f"drill:x:{os.getuid()}:{os.getgid()}:Upgrade drill:{root}:/bin/sh\n")
     (root / "etc/group").write_text(f"drill:x:{os.getgid()}:\n")
     # The Web backup helper discovers libpq through the system library cache.
@@ -444,10 +598,20 @@ def execute(root, args):
             run_sandbox(root, scenario)
 
 
+def sandbox_timeout(root, scenario):
+    timeout = {"client-compat": 1800, "client-protocol-3": 900, "history": 600,
+               "edge-rollback": 480, "node-missing-rollback": 480, "watchdog-rollback": 480,
+               PROBE_CYCLE: 1200}.get(scenario, 240)
+    config_path = root / "probe-config.json"
+    if config_path.exists() and read_json(config_path).get("probe_argv"):
+        timeout = max(timeout, 1200)
+    return timeout
+
+
 def run_sandbox(root, scenario):
     process = start(namespace(root, scenario), root / (scenario + ".log"), cwd=root,
                     env=clean_environment(os.environ), stdout=sys.stdout)
-    timeout = {"client-compat": 1800, "history": 600}.get(scenario, 240)
+    timeout = sandbox_timeout(root, scenario)
     require(finish_command(process, timeout) == 0, "isolated scenario failed")
 
 
@@ -498,11 +662,177 @@ def publish(directory):
             worker.join()
 
 
+MARKET_HOSTS = ("api.github.com", "raw.githubusercontent.com", "github.com", "ghcr.io",
+                "pkg-containers.githubusercontent.com", "objects.githubusercontent.com")
+
+
+def ensure_market_certificate(directory):
+    """Create a short-lived CA and server certificate for the sandbox-only market proxy."""
+    directory.mkdir(parents=True, exist_ok=True)
+    ca = directory / "ca.pem"
+    if ca.is_file():
+        return ca
+    key = directory / "ca.key"
+    server_key = directory / "server.key"
+    server_cert = directory / "server.pem"
+    csr = directory / "server.csr"
+    ext = directory / "server.ext"
+    hosts = ",".join("DNS:" + host for host in MARKET_HOSTS)
+    ext.write_text("subjectAltName=" + hosts + "\n", encoding="utf-8")
+    openssl = shutil.which("openssl") or "openssl"
+    # The sandbox bind-mounts a minimal /etc, so OpenSSL must not read the host's openssl.cnf.
+    openssl_env = {**os.environ, "OPENSSL_CONF": "/dev/null"}
+    common = [openssl, "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-sha256",
+              "-days", "2", "-subj", "/CN=Persona drill market CA", "-keyout", str(key),
+              "-out", str(ca)]
+    subprocess.run(common, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=openssl_env)
+    subprocess.run([openssl, "req", "-new", "-nodes", "-newkey", "rsa:2048", "-subj",
+                    "/CN=persona-drill-market", "-keyout", str(server_key), "-out", str(csr)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=openssl_env)
+    subprocess.run([openssl, "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(key),
+                    "-CAcreateserial", "-out", str(server_cert), "-days", "2", "-extfile", str(ext)],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=openssl_env)
+    for path in (key, csr, ext, directory / "ca.srl"):
+        with suppress(FileNotFoundError):
+            path.unlink()
+    return ca
+
+
+class MarketRequestHandler(BaseHTTPRequestHandler):
+    directory = None
+
+    def __init__(self, *args, directory=None, **kwargs):
+        if directory is not None:
+            self.directory = directory
+        super().__init__(*args, **kwargs)
+
+    def log_message(self, message, *args):
+        pass
+
+    def _send_file(self, path):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            self.send_error(404)
+            return
+        content_type = "application/json" if path.name.endswith(".json") else "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _local_file(self, path):
+        root = self.directory.resolve()
+        relative = urllib.parse.unquote(path.split("?", 1)[0].lstrip("/"))
+        candidates = []
+        if relative.endswith("/persona-extensions.json") or relative.endswith("/contents/persona-extensions.json"):
+            candidates.append(root / "persona-extensions.json")
+        match = re.fullmatch(r"v2/([^/]+(?:/[^/]+)*)/(manifests|blobs)/(sha256:[0-9a-f]{64})(?:\.json)?", relative)
+        if match:
+            repository, kind, digest = match.groups()
+            if kind == "manifests":
+                candidates.extend([root / "oci/manifests" / (digest + ".json"),
+                                   root / "oci/manifests" / digest])
+            else:
+                candidates.append(root / "oci/blobs" / digest)
+        if relative in ("token", "v2/token"):
+            return None
+        candidates.extend([root / relative, root / "files" / relative, root / "packages" / Path(relative).name])
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.is_relative_to(root) and resolved.is_file():
+                return resolved
+        return None
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path in ("/token", "/v2/token"):
+            body = json.dumps({"token": "persona-drill-anonymous", "access_token": "persona-drill-anonymous"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        path = self._local_file(parsed.path)
+        if path is None:
+            self.send_error(404, "market fixture not found: " + parsed.path)
+            return
+        self._send_file(path)
+
+    def do_CONNECT(self):
+        host = self.path.split(":", 1)[0].lower()
+        if host not in MARKET_HOSTS:
+            self.send_error(403, "host is outside the drill market mirror")
+            return
+        self.send_response(200, "Connection established")
+        self.end_headers()
+        self.close_connection = True
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certfile=str(self.server.cert_path), keyfile=str(self.server.key_path))
+        try:
+            tls = context.wrap_socket(self.connection, server_side=True)
+        except OSError:
+            return
+        MarketRequestHandler(tls, self.client_address, self.server, directory=self.directory)
+
+
+class MarketProxy:
+    def __init__(self, directory, port):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.ca_path = ensure_market_certificate(self.directory)
+        self.cert_path = self.directory / "server.pem"
+        self.key_path = self.directory / "server.key"
+        handler = partial(MarketRequestHandler, directory=self.directory)
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        self.server.cert_path = self.cert_path
+        self.server.key_path = self.key_path
+        self.worker = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.started = False
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def start(self):
+        self.worker.start()
+        self.started = True
+        return self
+
+    def stop(self):
+        if self.started:
+            with suppress(Exception):
+                self.server.shutdown()
+            self.worker.join(timeout=5)
+        self.server.server_close()
+
+
 def confirmation_history(records, build):
     # finishConfirmation refreshes the layer summary from the live fleet
     # on retry. The original result, timestamps and all other fields must survive.
     return [{key: value for key, value in row.items() if key != "layers"}
             for row in records if row["to_build"] == build]
+
+
+def declares_policy(preflight, policy=POLICY):
+    """Whether a release declares policy. The program adds its own client floor to what it was built with."""
+    return {key: value for key, value in (preflight or {}).items() if key != "client"} == policy
+
+
+def client_floor():
+    """The oldest client protocol that the checkout's Hub accepts."""
+    source = (ROOT / "server/internal/proto/features_protocol.go").read_text()
+    return int(re.search(r"^\s*MinClientProtocol\s*=\s*(\d+)$", source, re.MULTILINE)[1])
+
+
+def owner_settings(profile):
+    # Each Manager records its own version's feature stages here when it starts (docs/architecture/feature-channels.md).
+    return {key: value for key, value in profile.items() if key not in ("feature_seen_stage", "feature_kept_previous")}
 
 
 def public_event(event, private):
@@ -511,31 +841,38 @@ def public_event(event, private):
             and re.search(r"(?i)postgres(?:ql)?://|(?:^|[\s\x22])/(?!/)[\w.~-]", raw) is None)
 
 
-def warning(view, names):
+def warning(view, names, platforms=("android",)):
     status = view.get("upgrade") or {}
     rows = status.get("affected_clients", [])
     require(status.get("risk") == "client_compat_warning" and status.get("newly_incompatible_count") == len(names)
             and len(rows) == len(names) and {row["name"] for row in rows} == set(names)
-            and all(row["platform"] == "android" and row["version"] == "1.4.7" and row["build"] == "147"
+            and {row["platform"] for row in rows} == set(platforms)
+            and all(row["version"] == "1.4.7" and row["build"] == "147"
                     and not row["previously_incompatible"] for row in rows)
             and view.get("confirm_client_compat"), "expected authorized client warning and exact device inventory")
     return view["confirm_client_compat"]
 
 
-def rejection(frames, build):
+def rejection(frames, build, floor=2):
     return (len(frames) == 3 and frames[0] == {"type": "hello", "build": build["build"],
-            "server_version": build["version"], "protocol": 1, "min_client_protocol": 2, "min_app_build": 0}
+            "server_version": build["version"], "protocol": 1, "min_client_protocol": floor, "min_app_build": 0}
             and frames[1].get("type") == "error" and frames[1].get("code") == "app_too_old"
             and frames[2] == {"close": 1008})
 
 
 class Lab:
-    def __init__(self, root, directory, scenario, source, *, external_fault=False):
+    def __init__(self, root, directory, scenario, source, *, external_fault=False, probe_argv=(), market=False):
         self.root, self.directory, self.scenario, self.source = root, directory, scenario, source
+        self.probe_argv = list(probe_argv)
+        self.market_enabled = market
+        self.market_dir = root / "market"
+        self.market_port = free_port() if market else None
+        self.market = None
         self.builds = read_json(root / "builds.json")
         self.previous = "old"
-        self.candidate = {"normal": "normal", "dev-confirm-restart": "development",
-                          "client-compat": "bridge"}.get(scenario, "controlled")
+        self.candidate = {**dict.fromkeys(ORDINARY, "normal"), PROBE_CYCLE: "normal",
+                          "dev-confirm-restart": "development",
+                          **dict.fromkeys(CLIENT_FLOORS, "bridge")}.get(scenario, "controlled")
         self.controlled = self.candidate != "normal"
         self.publisher_packages = scenario in ("controlled", "pre-commit-rollback", "post-commit-restore")
         self.companions = COMPANIONS if scenario == "controlled" and (root / "old-persona-hub").is_file() else ()
@@ -573,10 +910,24 @@ class Lab:
             else:
                 self.env["CUTOVER_DRILL_FAIL_DATABASE"] = "hub_manager"
 
+    @property
+    def floor(self):
+        """The app protocol the drill speaks, which is also the floor a client scenario raises."""
+        return CLIENT_FLOORS.get(self.scenario, CLIENT_PROTOCOL)
+
+    @property
+    def outdated(self):
+        """The app protocol that the raised floor refuses."""
+        return self.floor - 1
+
     def __enter__(self):
+        if self.market_enabled:
+            self.market = MarketProxy(self.market_dir, self.market_port).start()
         return self
 
     def __exit__(self, *exc):
+        if self.market is not None:
+            self.market.stop()
         for process in reversed(self.processes):
             stop_process(process)
 
@@ -604,17 +955,16 @@ class Lab:
     def dsn(self, database):
         return f"postgres://drill:{self.password}@127.0.0.1:{self.pg_port}/{database}?sslmode=disable&passfile="
 
-    def api(self, path, payload=None, *, method=None, protocol=None, expect=None, raw=False):
+    def api(self, path, payload=None, *, method=None, protocol=None, expect=None, raw=False, token=None):
         data = None if payload is None else json.dumps(payload).encode()
-        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json", "Accept-Language": "en"}
-        if self.scenario == "client-compat":
-            headers.update({"X-Persona-Client-Protocol": str(protocol or 2), "X-Persona-Min-Hub-Protocol": "1",
-                            "X-Persona-Client": "web/1"})
-            if path == "/api/v1/assistant":
-                headers["X-Persona-Manager"] = "assistant"
+        headers = {"Authorization": "Bearer " + (token or self.token), "Content-Type": "application/json", "Accept-Language": "en",
+                   "X-Persona-Client-Protocol": str(protocol or self.floor), "X-Persona-Min-Hub-Protocol": "1",
+                   "X-Persona-Client": "web/1"}
+        if self.scenario in CLIENT_FLOORS and path == "/api/v1/assistant":
+            headers["X-Persona-Manager"] = "assistant"
         request = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
-            timeout = 40 if self.scenario == "client-compat" else 12
+            timeout = 40 if self.scenario in CLIENT_FLOORS else 12
             with HTTP.open(request, timeout=timeout if payload is not None else 2) as response:
                 require(expect is None, f"expected refusal for {path}")
                 return response.read() if raw else json.load(response)
@@ -625,6 +975,9 @@ class Lab:
             with error, (self.directory / "http.log").open("ab") as log:
                 log.write(error.read() + b"\n")
             raise
+
+    def start_node(self):
+        self.node_process = self.spawn("node", [self.node_bin, "node", "--attach", "--supervised"])
 
     def start_hub(self):
         self.hub_process = self.spawn("hub", [self.hub_bin, "hub", "run"])
@@ -662,6 +1015,112 @@ class Lab:
         check(digest(self.node_bin) == digest(self.root / (self.previous if hub == self.old else self.candidate)),
               "Hub, both Managers and resident Node report the expected builds")
 
+    def probe_environment(self):
+        state = self.directory / "probe-state"
+        state.mkdir(exist_ok=True)
+        env = dict(self.env)
+        env.update({
+            "PERSONA_DRILL_URL": self.url,
+            "PERSONA_DRILL_TOKEN": self.token,
+            "PERSONA_DRILL_HUB_DSN": self.dsn("hub"),
+            "PERSONA_DRILL_MANAGER_DSN": self.dsn("hub_manager"),
+            "PERSONA_DRILL_EXTERNAL_MANAGER_DSN": self.dsn("external"),
+            "PERSONA_DRILL_HOME": str(self.home),
+            "PERSONA_DRILL_MANAGER_HOME": str(self.home / "managers/assistant"),
+            "PERSONA_DRILL_EXTERNAL_MANAGER_HOME": str(self.manager),
+            "PERSONA_DRILL_OLD_VERSION": self.old["version"],
+            "PERSONA_DRILL_NEW_VERSION": self.new["version"],
+            "PERSONA_DRILL_STATE_DIR": str(state),
+        })
+        if self.market is not None:
+            env.update({
+                "PERSONA_DRILL_MARKET_DIR": str(self.market_dir),
+                "PERSONA_DRILL_MARKET_URL":
+                    "https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json",
+                "PERSONA_DRILL_MARKET_PROXY": self.market.url,
+                "PERSONA_DRILL_MARKET_CA": str(self.market.ca_path),
+            })
+        return env
+
+    def run_probe(self, phase):
+        if not self.probe_argv:
+            emit(phase="probe", probe_phase=phase, status="SKIP")
+            return
+        log = self.directory / f"probe-{phase}.log"
+        command = [*self.probe_argv, phase]
+        try:
+            result = subprocess.run(command, cwd=self.directory, env=self.probe_environment(),
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600)
+        except subprocess.TimeoutExpired as error:
+            output = (error.stdout or b"")
+            if isinstance(output, bytes):
+                output = output.decode("utf-8", "replace")
+            log.write_text(output, encoding="utf-8")
+            print(f"PROBE FAILED phase={phase}: timed out after 600s\n{output}", flush=True)
+            raise DrillError(f"probe phase {phase} timed out") from error
+        log.write_text(result.stdout or "", encoding="utf-8")
+        if result.returncode != 0:
+            print(f"PROBE FAILED phase={phase} exit={result.returncode}\n{result.stdout or ''}", flush=True)
+            raise DrillError(f"probe phase {phase} exited {result.returncode}; see {log}")
+        emit(phase="probe", probe_phase=phase, status="PASS", log=str(log))
+
+    def restart_fleet(self):
+        stop_process(self.node_process)
+        stop_process(self.manager_process)
+        stop_process(self.hub_process)
+        with suppress(FileNotFoundError):
+            (self.home / "node-attach.sock").unlink()
+        self.start_node()
+        wait("restarted resident Node socket", lambda: (self.home / "node-attach.sock").exists())
+        self.start_hub()
+        wait("restarted Hub", lambda: self.hub_ready(self.new))
+        self.start_manager()
+        self.connected(self.new, self.new)
+        check(True, "Hub, both Managers and Node completed a full restart and reconnected")
+
+    def restore_program(self, target):
+        predecessor = target.with_suffix(".prev")
+        source = self.root / "old"
+        if predecessor.is_file() and digest(predecessor) == digest(source):
+            source = predecessor
+        copy_program(source, target)
+
+    def rollback_previous(self):
+        stop_process(self.node_process)
+        stop_process(self.manager_process)
+        stop_process(self.hub_process)
+        with suppress(FileNotFoundError):
+            (self.home / "node-attach.sock").unlink()
+        self.restore_program(self.hub_bin)
+        self.restore_program(self.manager_bin)
+        # The standalone Manager hands over to the staged build recorded in this state. Removing it makes the restored
+        # predecessor binary start instead of relaunching the candidate.
+        shutil.rmtree(self.manager / "update/development-manager", ignore_errors=True)
+        for marker in (self.manager / ".manager-update-active.json",
+                       self.home / "update/pending.json",
+                       self.home / "update/pending.json.watch"):
+            with suppress(FileNotFoundError):
+                marker.unlink()
+        copy_program(self.root / "old", self.node_bin)
+        self.start_node()
+        wait("rolled-back resident Node socket", lambda: (self.home / "node-attach.sock").exists())
+        self.start_hub()
+        wait("rolled-back Hub", lambda: self.hub_ready(self.old))
+        self.start_manager()
+        self.connected(self.old, self.old)
+        check(True, "the predecessor Hub, both Managers and Node are running again")
+
+    def probe_cycle(self):
+        self.run_probe("seed")
+        self.hot_upgrade(verify_rows=False)
+        self.run_probe("after-upgrade")
+        self.restart_fleet()
+        self.run_probe("after-restart")
+        self.rollback_previous()
+        self.run_probe("after-rollback")
+        self.hot_upgrade(verify_rows=False)
+        self.run_probe("after-rollback-reupgrade")
+
     def boot(self, *, fresh=False):
         self.old, self.new = self.identity(self.previous), self.identity(self.candidate)
         require(self.new["build"] > self.old["build"] and self.new["version"] != self.old["version"],
@@ -695,7 +1154,13 @@ class Lab:
         self.sql("postgres", "CREATE DATABASE external")
         manager_conf = self.home / "managers/assistant/manager.json"
         manager_conf.parent.mkdir(parents=True)
-        write_json(manager_conf, {"database_location": "hub_server"})
+        manager_config = {"database_location": "hub_server"}
+        if self.market is not None:
+            manager_config["extension_market"] = {
+                "proxy": self.market.url,
+                "ca_file": str(self.market.ca_path),
+            }
+        write_json(manager_conf, manager_config)
         self.hub_config = {
             "listen": f"127.0.0.1:{self.health_port}", "public_url": self.url, "token": self.token,
             "database_url": self.dsn("hub"), "update": {"url": self.source}, "auto_update_nodes": True,
@@ -708,7 +1173,7 @@ class Lab:
         if self.scenario == "release-confirm-restart":
             self.hub_config["assistant"] = {"mode": "service"}
         write_json(self.home / "hub.json", self.hub_config)
-        self.spawn("node", [self.node_bin, "node", "--attach", "--supervised"])
+        self.start_node()
         wait("resident Node socket", (self.home / "node-attach.sock").exists)
         self.start_hub()
         starting_build = self.new if fresh else self.old
@@ -723,6 +1188,14 @@ class Lab:
         self.manager_id = invite["manager"]["id"]
         self.run("manager-join", [self.manager_bin, "manager", "join", self.url, invite["code"],
                                   "--dir", self.manager, "--database-url", self.dsn("external")], env=self.manager_env)
+        if self.market is not None:
+            external_conf = self.manager / "manager.json"
+            external_config = read_json(external_conf) if external_conf.exists() else {}
+            external_config["extension_market"] = {
+                "proxy": self.market.url,
+                "ca_file": str(self.market.ca_path),
+            }
+            write_json(external_conf, external_config)
         self.start_manager()
         self.connected(starting_build, starting_build)
         if not fresh:
@@ -743,7 +1216,7 @@ class Lab:
         build = self.identity(role) if successor else self.new
         binary = self.root / role
         version = directory / build["version"]
-        if self.scenario == "client-compat" or (self.scenario == "history" and role == "old"):
+        if self.scenario in CLIENT_FLOORS or (self.scenario == "history" and role == "old"):
             staged = self.root / (role + "-release")
             version.mkdir()
             if self.scenario == "history":
@@ -768,9 +1241,9 @@ class Lab:
         manifest = dict(build, released=datetime.now(timezone.utc).isoformat(),
                         protocol=self.api("/api/v1/health")["protocol"], files={name: add_artifact("personad", binary)})
         exported = self.run("export", [binary, "hub", "preflight", "--export"], capture=True)
-        manifest["hub_preflight"] = json.loads(exported)["hub_preflight"]
+        manifest["hub_preflight"] = self.declared = json.loads(exported)["hub_preflight"]
         if self.controlled:
-            require(manifest["hub_preflight"] == POLICY, "controlled policy matches the compiled candidate")
+            require(declares_policy(manifest["hub_preflight"]), "controlled policy matches the compiled candidate")
         if self.companions:
             manifest["programs"] = {program: {name: add_artifact(program, self.root / f"{role}-{program}")}
                                     for program in self.companions}
@@ -842,13 +1315,18 @@ class Lab:
         }
         helper = "legacy-webdev.py" if role == "legacy" else "webdev.py"
         if role == "development":
-            request["from_hub_preflight"] = POLICY
+            # As the Hub does: what the program itself declares, its own client floor included.
+            exported = self.run("export-saved", [self.root / role, "hub", "preflight", "--export"], capture=True)
+            request["from_hub_preflight"] = json.loads(exported)["hub_preflight"]
+            require(declares_policy(request["from_hub_preflight"]), "saved program declares the drill's policy")
         request_path = self.directory / "snapshot-request.json"
         write_json(request_path, request)
         with request_path.open("rb") as source:
             process = start([sys.executable, self.root / helper], self.directory / "make-backup.log",
                             cwd=self.directory, env=self.env, stdin=source)
-            require(finish_command(process, 30) == 0, "saved program backup creation succeeded")
+            # The historical helper compresses the whole program at gzip's highest level, about 20 seconds of CPU
+            # time. On a computer with a load near 60 that took more than 30 seconds.
+            require(finish_command(process, 120) == 0, "saved program backup creation succeeded")
         backup_id = read_json(result)["id"]
         manifest = read_json(store / backup_id / "manifest.json")
         require(manifest["programs"]["personad"]["sha256"] == digest(self.root / role),
@@ -1013,7 +1491,7 @@ class Lab:
         endpoint = self.url.replace("http:", "ws:") + "/api/v1/ws?" + urllib.parse.urlencode(query)
         hello = dict(self.wire["app.client_hello"], client_protocol=protocol, min_hub_protocol=1)
         if device:
-            hello.update(platform="android", version="1.4.7", build=147, device_id=device["id"])
+            hello.update(platform=device["platform"], version="1.4.7", build=147, device_id=device["id"])
         process = self.spawn(label, [self.root / "watch", endpoint, "" if reject else json.dumps(hello)],
                              dict(self.env, CUTOVER_DRILL_TOKEN=device["token"] if device else self.token))
         if reject:
@@ -1023,12 +1501,20 @@ class Lab:
                                                    for event in self.events(label)), timeout=12)
         return process
 
-    def device(self, label):
+    def device(self, label, platform="android"):
         device = self.api("/api/v1/auth/tokens", {"name": "Drill " + label, "kind": "phone"})
-        process = self.client(label, 1, device=device)
-        wait("persisted client observation", lambda: device["id"] in self.sql(
-            "hub", "SELECT value FROM hub_settings WHERE key = 'hub.client_apps'"))
+        device["platform"] = platform
+        process = self.client(label, self.outdated, device=device)
+        self.wait_recorded(device, self.outdated)
         return device, process
+
+    def wait_recorded(self, device, protocol):
+        """The Hub acknowledges a client_hello before it saves the app's version."""
+        def recorded():
+            apps = json.loads(self.sql("hub", "SELECT value FROM hub_settings WHERE key = 'hub.client_apps'") or "{}")
+            return apps.get(device["id"], {}).get("client_protocol") == protocol
+
+        wait("persisted client observation", recorded)
 
     def read_write(self):
         manual = not self.api(READ_SETTINGS)["manual"]
@@ -1065,15 +1551,16 @@ class Lab:
         (web / "index.html").write_text('<textarea></textarea><script src="/tab.js"></script>')
         chrome = Path("/browser") / Path(read_json(self.root / "chrome.json")).name
         process = self.spawn("browser", [self.root / "node", self.root / "tab.mjs", chrome, self.url],
-                             dict(self.env, HOME=str(self.directory), CUTOVER_DRILL_TOKEN=self.token,
-                                  DRILL_HELLO=json.dumps(hello)))
+                             # Chromium puts a socket in TMPDIR, whose path would be too long inside the sandbox root.
+                             dict(self.env, HOME=str(self.directory), TMPDIR="/run", CUTOVER_DRILL_TOKEN=self.token,
+                                  DRILL_HELLO=json.dumps(hello), DRILL_CLIENT_PROTOCOL=str(self.outdated)))
         if hello is None:
             wait("old Web tab on B", lambda: (self.directory / "tab-ready").exists() or process.poll() is not None)
             require(process.poll() is None, "old Web tab failed to start")
         return process
 
     def automatic_pause(self):
-        observer = self.client("live", 2)
+        observer = self.client("live", self.floor)
         device, old = self.device("tablet")
         names = [device["name"]]
 
@@ -1131,7 +1618,7 @@ class Lab:
                     == "client_compat_warning"]
 
         live = wait("live public warning", lambda: warned("live"))
-        replay = self.client("replay", 2, cursor=self.events("live")[0])
+        replay = self.client("replay", self.floor, cursor=self.events("live")[0])
         missed = wait("replayed public warning", lambda: warned("replay"))
         private = [self.token, self.password, device["token"], device["id"], device["name"], "1.4.7", proof, "affected_clients",
                    "confirm_client_compat", "credential_id"]
@@ -1142,42 +1629,124 @@ class Lab:
         stop_process(replay)
 
     def runtime_admission(self, tab):
-        current = self.client("admitted", 2)
+        current = self.client("admitted", self.floor)
         hello = self.events("admitted")[0]
-        require(hello["min_client_protocol"] == 2 and hello["server_version"] == self.new["version"], "C WS admission")
+        require(hello["min_client_protocol"] == self.floor and hello["server_version"] == self.new["version"], "C WS admission")
         self.read_write()
 
         def changes():
             return [event for event in self.events("admitted") if event.get("type") == "read_settings"]
 
         delivered = wait("replayable business event", changes)
-        self.client("denied", 1, cursor=hello, reject=True)
-        check(rejection(self.events("denied"), self.new),
+        self.client("denied", self.outdated, cursor=hello, reject=True)
+        check(rejection(self.events("denied"), self.new, self.floor),
               "E6: six-field diagnostic hello, app_too_old, close 1008; no subscription or queued replay")
         query = "SELECT xmin, value, updated_at FROM hub_settings WHERE key = 'sessions.read_settings'"
         before = self.sql("hub", query)
         attempted = not self.api(READ_SETTINGS)["manual"]
         for method, body in (("GET", None), ("PUT", {"manual": attempted})):
-            refused = self.api(READ_SETTINGS, body, method=method, protocol=1, expect=409)
+            refused = self.api(READ_SETTINGS, body, method=method, protocol=self.outdated, expect=409)
             require(refused["code"] == "app_too_old", "business admission refusal")
         check(before and self.sql("hub", query) == before and self.api(READ_SETTINGS)["manual"] != attempted
               and changes() == delivered,
-              "E7: protocol-1 GET and PUT denied; PostgreSQL xmin, value and updated_at unchanged, no business event")
+              f"E7: protocol-{self.outdated} GET and PUT denied; PostgreSQL xmin, value and updated_at unchanged, no business event")
         apk = self.home / "apps/android"
         apk.mkdir(parents=True, exist_ok=True)
         payload = secrets.token_bytes(128)
         checksum = hashlib.sha256(payload).hexdigest()
         (apk / (checksum + ".apk")).write_bytes(payload)
         write_json(apk / "latest.json", {"sha256": checksum})
-        download = self.api("/api/v1/app/android/latest", protocol=1)["download_url"]
-        check(self.api("/api/v1/auth/tokens", {"name": "Recovery", "kind": "web"}, protocol=1)["id"]
-              and self.api("/api/v1/health", protocol=1)["ok"] and self.api(UPDATE, protocol=1)["state"]
-              and self.api(download, protocol=1, raw=True) == payload, "E7: auth, diagnostics and APK bytes accessible")
-        (self.directory / "tab-resume").touch()
-        check(finish_command(tab, 60) == 0 and b"tab.js" in self.api("/", protocol=1, raw=True)
-              and before == self.sql("hub", query) and changes() == delivered,
-              "E8: new socket and writes work; Chromium tab open across B -> C stopped writes, kept draft and offered reload")
+        download = self.api("/api/v1/app/android/latest", protocol=self.outdated)["download_url"]
+        check(self.api("/api/v1/auth/tokens", {"name": "Recovery", "kind": "web"}, protocol=self.outdated)["id"]
+              and self.api("/api/v1/health", protocol=self.outdated)["ok"] and self.api(UPDATE, protocol=self.outdated)["state"]
+              and self.api(download, protocol=self.outdated, raw=True) == payload, "E7: auth, diagnostics and APK bytes accessible")
+        if tab:
+            (self.directory / "tab-resume").touch()
+            check(finish_command(tab, 60) == 0 and b"tab.js" in self.api("/", protocol=self.outdated, raw=True)
+                  and before == self.sql("hub", query) and changes() == delivered,
+                  "E8: new socket and writes work; Chromium tab open across B -> C stopped writes, kept draft and offered reload")
         stop_process(current)
+
+    def start_protocol_2(self):
+        """Serve a protocol-3 app from the starting release, whose own floor still accepts protocol 2."""
+        app = self.client("new-on-previous", self.floor)
+        hello = self.events("new-on-previous")[0]
+        self.read_write()
+        check(hello["server_version"] == self.old["version"] and hello.get("min_client_protocol", 0) <= self.outdated
+              and self.api(READ_SETTINGS, protocol=self.outdated)["can_write"],
+              f"stable {self.old['version']} serves protocol-{self.floor} and protocol-{self.outdated} apps")
+        stop_process(app)
+        self.api("/api/v1/assistant", {"notes": "N-1 notes", "timezone": "UTC"}, method="PUT")
+
+    def cross_bridge(self, releases):
+        self.release(releases)
+        view = self.api(UPDATE + "/check", {})
+        require(not (view.get("upgrade") or {}).get("risk"), "the bridge must not refuse any current app")
+        self.api(UPDATE, {"now": True})
+        self.connected(self.new, self.new)
+        self.previous, self.candidate = "bridge", "compat"
+        self.old, self.new = self.new, self.identity("compat")
+        self.release(releases)
+
+    def raise_floor(self, proof):
+        self.api(UPDATE, {"now": True, "confirm_client_compat": proof})
+        self.connected(self.new, self.new)
+        check(not self.pending.exists(), f"confirmed {self.old['version']} -> client floor {self.floor}; Managers and Node reconnected")
+
+    def skip_bridge(self):
+        """Go straight to the raised floor with one outdated app of every native platform signed in."""
+        devices = [self.device(platform, platform)[0] for platform in NATIVE_PLATFORMS]
+        names = [device["name"] for device in devices]
+        self.api(UPDATE + "/check", {})
+        proof = warning(self.api(UPDATE, {"now": True}, expect=409), names, NATIVE_PLATFORMS)
+        check(self.hub_ready(self.old) and not self.pending.exists(),
+              f"{self.old['version']} named every outdated native app and waited for confirmation before skipping the bridge")
+        self.raise_floor(proof)
+        return devices
+
+    def recover(self, devices):
+        """An outdated app reaches only its recovery routes, then works again under the same credential once updated."""
+        for device in devices:
+            label, token = device["platform"], device["token"]
+            self.client(label + "-denied", self.outdated, device=device, reject=True)
+            require(rejection(self.events(label + "-denied"), self.new, self.floor), label + " socket refusal")
+
+            def old_app(path, *args, **kwargs):
+                return self.api(path, *args, protocol=self.outdated, token=token, **kwargs)
+
+            for path in (UPDATE, UPDATE + "/history", "/api/v1/hub/recovery"):
+                old_app(path)
+            require(old_app("/api/v1/auth/tokens") == {"current": device["id"]}, "an outdated app sees only its own credential")
+            for path, body, method in ((UPDATE, {"now": True}, "POST"), (UPDATE + "/check", {}, "POST"),
+                                       (READ_SETTINGS, None, "GET")):
+                require(old_app(path, body, method=method, expect=409)["code"] == "app_too_old", "closed to outdated apps: " + path)
+            self.client(label + "-updated", self.floor, device=device)
+            self.wait_recorded(device, self.floor)
+            require(self.api(READ_SETTINGS, token=token)["can_write"], label + " works after its update")
+        leaving = self.api("/api/v1/auth/tokens", {"name": "Drill sign-out", "kind": "phone"})
+        for target, expect in ((devices[0]["id"], 409), (leaving["id"], None)):
+            self.api("/api/v1/auth/tokens/" + target, method="DELETE", protocol=self.outdated, token=leaving["token"],
+                     expect=expect)
+        self.api(UPDATE, protocol=self.outdated, token=leaving["token"], expect=401)
+        check(True, "an outdated app could sign itself out but not another device")
+        names = ", ".join(device["platform"] for device in devices)
+        check(True, f"outdated {names}: socket and business routes refused, recovery routes open, Hub update closed, "
+                    f"same credential works at protocol {self.floor} (simulated identities)")
+
+    def go_back(self, devices):
+        """Restore the program the update kept, on the databases the raised floor has been writing to."""
+        predecessor = self.hub_bin.with_suffix(".prev")
+        require(digest(predecessor) == digest(self.root / self.previous), "the update kept its exact predecessor")
+        self.profile_round_trip(self.previous, predecessor)
+        for device in devices:
+            self.client(device["platform"] + "-readmitted", self.outdated, device=device)
+            self.wait_recorded(device, self.outdated)
+            require(self.api(READ_SETTINGS, protocol=self.outdated, token=device["token"])["can_write"], "readmitted app")
+        self.client("new-after-return", self.floor)
+        self.api(UPDATE + "/check", {})
+        view = self.api(UPDATE, {"now": True}, expect=409)
+        warning(view, [device["name"] for device in devices], {device["platform"] for device in devices})
+        check(self.hub_ready(self.old), f"back on {self.old['version']}: both app protocols work, and raising the floor needs a new confirmation")
 
     def verify_blocks(self, releases, names, proof):
         def blocked(view, code):
@@ -1244,7 +1813,7 @@ class Lab:
         self.api(UPDATE + "/settings", {"source": "release", "auto": False}, method="PUT")
         warning(self.api(UPDATE + "/check", {}), names)
 
-    def profile_round_trip(self):
+    def profile_round_trip(self, role="old", program=None):
         path = "/api/v1/assistant"
         future = {"future_policy": {"steps": [None, False, 9007199254740993]}, "retired_choice": False}
         self.sql("hub_manager", "UPDATE settings SET value = value || '" + json.dumps(future) + "'::jsonb WHERE key='assistant'")
@@ -1252,7 +1821,7 @@ class Lab:
         def saved():
             return json.loads(self.sql("hub_manager", "SELECT value FROM settings WHERE key='assistant'"))
 
-        require(saved()["notes"] == "N-1 notes" and saved()["timezone"] == "UTC", "upgrade preserved v0.16.0 profile")
+        require(saved()["notes"] == "N-1 notes" and saved()["timezone"] == "UTC", "upgrade preserved the starting profile")
         for label, patch in (("ordinary", {}), ("atomic", {"todos_v2_digest_window_minutes": 60})):
             self.api(path, {"notes": label, **patch}, method="PUT")
             after = saved()
@@ -1261,15 +1830,16 @@ class Lab:
         require(self.api(path)["todos_v2_digest_window_minutes"] == 60, "atomic digest committed")
         stop_process(self.hub_process)
         staged = self.hub_bin.with_suffix(".restore")
-        copy_program(self.root / "old", staged)
+        copy_program(program or self.root / role, staged)
         staged.replace(self.hub_bin)
         self.start_hub()
-        previous = self.identity("old")
+        previous = self.identity(role)
         wait("N-1 on upgraded databases", lambda: self.hub_ready(previous) and self.manager_ready("assistant", previous))
         self.read_write()
         profile = self.api(path)
-        check(profile["notes"] == "atomic" and profile["todos_v2_digest_window_minutes"] == 60 and saved() == after,
-              "E10 round trip: A -> B -> C -> v0.16.0, same databases, full profile and digest intact, core read/write")
+        check(profile["notes"] == "atomic" and profile["todos_v2_digest_window_minutes"] == 60
+              and owner_settings(saved()) == owner_settings(after),
+              f"E10 round trip: back to {previous['version']}, same databases, every owner setting and the digest intact, core read/write")
 
     def watchdog(self):
         device, phone = self.device("watchdog")
@@ -1299,7 +1869,8 @@ class Lab:
         self.read_write()
 
     def watch(self):
-        self.spawn("ws", [self.root / "watch", self.url.replace("http:", "ws:") + "/api/v1/ws"],
+        query = urllib.parse.urlencode({"client_protocol": self.floor, "min_hub_protocol": 1})
+        self.spawn("ws", [self.root / "watch", self.url.replace("http:", "ws:") + "/api/v1/ws?" + query],
                    dict(self.env, CUTOVER_DRILL_TOKEN=self.token))
         wait("WebSocket hello", lambda: {"type": "hello"} in self.events())
 
@@ -1336,7 +1907,28 @@ class Lab:
         require(status["t"] == "status" and status["pid"] > 0, "local serving Edge")
         return status
 
-    def hot_upgrade(self):
+    def node_past_size_limit(self):
+        """Nodes before v0.23.0 refuse a program over 256 MiB: do the one manual upgrade that their card asks for."""
+        def outcome():
+            row = next((m for m in self.api("/api/v1/machines")["machines"] if m["id"] == "drill-node"), {})
+            if "node_update_bootstrap_size_cliff" in (row.get("deploy_error") or ""):
+                return "refused"
+            return row.get("online") and row.get("node_version") == self.new["version"] and "updated"
+
+        if wait("resident Node update or its size refusal", outcome) == "updated":
+            return
+        release = re.match(r"v?(\d+)\.(\d+)\.", self.old["version"])
+        # Synthetic predecessors built from this checkout are v0.0.x, not legacy releases.
+        check(release and (0, 1) <= tuple(map(int, release.groups())) < (0, 23)
+              and (self.root / self.candidate).stat().st_size > 256 << 20 and digest(self.node_bin) == digest(self.root / self.previous),
+              "a Node before v0.23.0 kept its program and its card asks for one manual upgrade")
+        stop_process(self.node_process)
+        staged = self.node_bin.with_name("personad.new")
+        copy_program(self.root / self.candidate, staged)
+        staged.replace(self.node_bin)  # a local relay may still run the old program
+        self.start_node()
+
+    def hot_upgrade(self, *, verify_rows=True):
         before = self.edge_status()
         self.check_release()
         self.update()
@@ -1351,10 +1943,12 @@ class Lab:
             time.sleep(0.1)
         else:
             raise DrillError("hot upgrade did not switch")
+        self.node_past_size_limit()
         self.connected(self.new, self.new)
         self.no_backup()
-        for database in DATABASES:
-            self.verify_data(database, migrated=False)
+        if verify_rows:
+            for database in DATABASES:
+                self.verify_data(database, migrated=False)
         refresh = before.get("edge_refresh", False)
         if refresh:
             wait("idle in-place Edge refresh", lambda: self.edge_status()["edge"] == self.new["version"], timeout=100)
@@ -1482,6 +2076,91 @@ esac
             check(refresh, "the current Edge advertises and performs idle refresh")
         emit(assertion="ordinary rollback and upgrade preserved every seeded row", status="PASS")
 
+    def edge_rollback(self):
+        """The candidate serves but never confirms: the Edge goes back when its three minutes are over."""
+        self.check_release()
+        edge = self.edge_status()
+        self.update()
+        log = self.directory / "hub.log"
+        wait("handover to the Edge", lambda: HANDING_OVER + self.new["version"] in log.read_text())
+        # The candidate's own Node takes over eight seconds later, which leaves time to freeze it unconfirmed.
+        stop_process(self.node_process)
+
+        def unconfirmed():
+            health = self.api("/api/v1/health")
+            return health["build"] == self.new["build"] and health["update"]["confirmed"] is False
+
+        wait("candidate serving unconfirmed", unconfirmed)
+        frozen = self.slot_pid()
+        os.killpg(frozen, signal.SIGSTOP)
+        require(read_json(self.pending)["to_build"] == self.new["build"], "the frozen candidate owns the update")
+        self.start_node()
+        wait("Edge rollback", lambda: self.hub_ready(self.old), timeout=300)
+        text = log.read_text()
+        check(f"the update to build {self.new['build']} {NOT_CONFIRMED}" in text and self.slot_pid() != frozen
+              and self.hub_process.poll() is None and self.edge_status()["edge"] == edge["edge"],
+              "the same Edge replaced the frozen candidate with the previous build")
+        self.went_back()
+
+    def node_missing_rollback(self):
+        """The resident Node never reconnects: the candidate stays unconfirmed and rolls itself back after two minutes."""
+        self.check_release()
+        edge = self.edge_status()
+        self.update()
+        log = self.directory / "hub.log"
+        wait("handover to the Edge", lambda: HANDING_OVER + self.new["version"] in log.read_text())
+        # Freeze the resident before the candidate's Manager connects: it keeps node-attach.sock and its .run lock, so
+        # the new stdio relays wait out the attach window and still cannot reach it. Stopping it would let the relay
+        # serve standalone after eight seconds.
+        os.killpg(self.node_process.pid, signal.SIGSTOP)
+
+        def unconfirmed():
+            health = self.api("/api/v1/health")
+            return health["build"] == self.new["build"] and health["update"]["confirmed"] is False
+
+        wait("candidate serving unconfirmed", unconfirmed)
+        wait("candidate rollback for the missing Node", lambda: self.hub_ready(self.old), timeout=300)
+        text = log.read_text()
+        check(re.search(rf"going back to {re.escape(self.old['version'])}: .*drill-node", text)
+              and NOT_CONFIRMED not in text
+              and self.hub_process.poll() is None and self.edge_status()["edge"] == edge["edge"],
+              "the candidate went back by itself, naming the computer that had not reconnected")
+        os.killpg(self.node_process.pid, signal.SIGCONT)
+        self.went_back()
+
+    def watchdog_rollback(self):
+        """Without an Edge the candidate replaces the Hub's process and cannot start: the watchdog goes back."""
+        self.check_release()
+        # The serving Hub keeps the configuration that it has read.
+        config = self.home / "hub.json"
+        raw = config.read_bytes()
+        config.write_bytes(b"{")
+        try:
+            self.update()
+            require(self.hub_process.wait(timeout=60) != 0, "the candidate failed to start")
+            require(read_json(self.pending)["to_build"] == self.new["build"], "the failed candidate left its update")
+        finally:
+            config.write_bytes(raw)
+        wait("watchdog rollback", lambda: self.hub_ready(self.old), timeout=225)
+        self.went_back()
+
+    def went_back(self):
+        self.connected(self.old, self.old)
+
+        def results():
+            history = self.api(UPDATE + "/history")["history"]
+            return [item["result"] for item in history if item["to_build"] == self.new["build"]]
+
+        wait("recorded rollback", results)
+        latest = self.api(UPDATE + "/check", {})["latest"]
+        check(self.rollback_ready() and not self.pending.with_suffix(".json.watch").exists()
+              and not self.pending.with_name("rolledback.json").exists() and not self.adopting.exists()
+              and not self.attempt.exists() and results() == ["rolled_back"] and latest["bad"],
+              "previous program restored, one rollback recorded, the build refused, no pending state")
+        self.no_backup()
+        for database in DATABASES:
+            self.verify_data(database, migrated=False)
+
     def forward(self):
         if self.scenario == "plain-packages":
             self.sql("external", """CREATE SUBSCRIPTION drill_preflight CONNECTION 'host=127.0.0.1 port=1'
@@ -1496,7 +2175,7 @@ esac
             wait("confirmed Hub package index", lambda: self.hub_ready(self.new))
             index = read_json(self.packages / "package-manifest.json")
             check(self.packages.is_dir() and not self.packages.is_symlink()
-                  and index.get("hub_preflight") == POLICY and index["build"] == self.new["build"],
+                  and index.get("hub_preflight") == self.declared and index["build"] == self.new["build"],
                   "PublishPackages preserved the preflight declaration in the rebuilt plain-directory index")
             wait("the candidate assigns the counted origin to the standalone Manager", lambda:
                  "drill assigned the standalone Manager its package origin" in (self.directory / "hub.log").read_text())
@@ -1647,7 +2326,9 @@ esac
 
         with block_web_cleanup(blocker):
             self.apply_backup(backup_id)
-            wait("post-Resolve Web cleanup", lambda: "update: confirmation Web cleanup:" in hub_log.read_text())
+            retained = f"web-previous-{self.new['build']}"
+            wait("post-Resolve Web cleanup", lambda: any(UNFINISHED in line and retained in line
+                                                         for line in hub_log.read_text().splitlines()))
             resolved = read_json(self.attempt)
             receipt = read_json(self.adopting)
             previous_web = Path(receipt["web_prev"])
@@ -1784,8 +2465,9 @@ esac
               "restored ordinary records and receipts match the predecessor after restart")
 
 
-def run_case(root, scenario, variant):
-    directory = root / "-".join(filter(None, ("case", scenario, variant)))
+def run_case(root, scenario, variant, config=None):
+    config = config or {}
+    directory = case_directory(root, scenario, variant)
     directory.mkdir()
     releases = directory / "release"
     releases.mkdir()
@@ -1794,23 +2476,43 @@ def run_case(root, scenario, variant):
         labels["variant"] = variant
     external_fault = variant == "external"
     refresh = None
-    with publish(releases) as (url, origin), Lab(root, directory, scenario, url, external_fault=external_fault) as lab:
-        if scenario == "client-compat":
+    with publish(releases) as (url, origin), Lab(root, directory, scenario, url, external_fault=external_fault,
+                                                probe_argv=config.get("probe_argv", []),
+                                                market=bool(config.get("market_dir"))) as lab:
+        if scenario in CLIENT_FLOORS:
             lab.wire = read_json(root / "wire.json")
             if variant == "watchdog":
                 lab.previous, lab.candidate = "bridge", "compat"
                 lab.env["PERSONA_HUB_EDGE"] = "0"
+            elif variant == "skip":
+                lab.candidate = "compat"
+        elif scenario == "watchdog-rollback":
+            lab.env["PERSONA_HUB_EDGE"] = "0"
         fresh = scenario == "fresh-install" or variant == "fresh"
         if scenario == "history" and not fresh:
             lab.previous, lab.candidate, lab.controlled = variant.removeprefix("install-"), "old", False
         with timing("start_fleet", **labels):
             lab.boot(fresh=fresh)
-            if not fresh and scenario not in ("dev-confirm-restart", "client-compat") or variant == "watchdog":
+            if not fresh and scenario not in ("dev-confirm-restart", *CLIENT_FLOORS) or variant in ("watchdog", "skip"):
                 lab.release(releases)
         with timing("cutover", **labels):
-            if scenario == "client-compat":
+            if scenario in CLIENT_FLOORS:
                 if variant == "watchdog":
                     lab.watchdog()
+                elif variant == "skip":
+                    lab.start_protocol_2()
+                    devices = lab.skip_bridge()
+                    lab.runtime_admission(None)
+                    lab.recover(devices)
+                    lab.go_back(devices)
+                elif variant == "bridge":
+                    lab.start_protocol_2()
+                    lab.cross_bridge(releases)
+                    names, proof = lab.automatic_pause()
+                    tab = lab.open_tab()
+                    lab.raise_floor(proof)
+                    lab.runtime_admission(tab)
+                    lab.profile_round_trip(lab.previous, lab.hub_bin.with_suffix(".prev"))
                 else:
                     lab.start_bridge(releases)
                     names, proof = lab.automatic_pause()
@@ -1823,7 +2525,16 @@ def run_case(root, scenario, variant):
                     lab.runtime_admission(tab)
                     lab.profile_round_trip()
             elif scenario == "normal":
-                lab.normal()
+                if lab.probe_argv:
+                    lab.probe_cycle()
+                else:
+                    lab.normal()
+            elif scenario == "edge-rollback":
+                lab.edge_rollback()
+            elif scenario == "node-missing-rollback":
+                lab.node_missing_rollback()
+            elif scenario == "watchdog-rollback":
+                lab.watchdog_rollback()
             elif fresh:
                 lab.fresh_install()
                 if scenario == "history":
@@ -1849,10 +2560,32 @@ def run_case(root, scenario, variant):
                 lab.legacy_backup(advanced=variant == "generation-4")
             elif scenario == "release-confirm-restart":
                 lab.release_confirm_restart()
+            elif scenario == PROBE_CYCLE:
+                lab.probe_cycle()
             else:
                 lab.dev_confirm_restart()
+        with suppress(Exception):
+            archive_evidence(directory, config.get("evidence_dir"))
     shutil.rmtree(directory)
     return refresh
+
+
+def archive_evidence(root, target=None):
+    target = target or os.environ.get("PERSONA_DRILL_EVIDENCE_DIR")
+    if not target:
+        return
+    destination = Path(target)
+    destination.mkdir(parents=True, exist_ok=True)
+    os.chmod(destination, 0o700)
+    for source in root.rglob("*"):
+        if not source.is_file():
+            continue
+        relative = source.relative_to(root)
+        if source.suffix == ".log" or relative.name in ("probe-config.json", "builds.json") or \
+                ("probe-state" in relative.parts and source.suffix == ".json"):
+            output = destination / relative
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, output)
 
 
 def main(args):
@@ -1869,6 +2602,8 @@ def main(args):
         reason = str(error) if type(error) is DrillError else type(error).__name__
         emit(phase="driver", status="FAIL", reason=reason)
     finally:
+        with suppress(Exception):
+            archive_evidence(root)
         if status and args.keep_on_fail:
             emit(phase="cleanup", status="retained", evidence=str(root))
         else:
@@ -1881,12 +2616,10 @@ def main(args):
 def sandbox_main():
     os.umask(0o077)
     root, scenario = Path(sys.argv[1]), sys.argv[2]
+    config_path = root / "probe-config.json"
+    config = read_json(config_path) if config_path.exists() else {}
     try:
-        variants = {"history": ("fresh", *HISTORY, "install-v0.17.0", "install-v0.18.0"),
-                    "post-commit-restore": ("hub", "external"),
-                    "legacy-backup": ("generation-1", "generation-4"),
-                    "client-compat": ("cutover", "watchdog")}
-        results = [run_case(root, scenario, variant) for variant in variants.get(scenario, ("",))]
+        results = [run_case(root, scenario, variant, config) for variant in VARIANTS.get(scenario, ("",))]
         if scenario == "history":
             check(False in results, "exercised an Edge without idle refresh")
     except DrillError as failure:

@@ -13,8 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func controlFile(t *testing.T, f *cliFixture, name, contents string) {
@@ -27,7 +32,7 @@ func controlFile(t *testing.T, f *cliFixture, name, contents string) {
 func controlStart(t *testing.T) (*cliFixture, string) {
 	t.Helper()
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "default", "medium", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "default", effort: "medium"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,18 +46,16 @@ func checkControlState(t *testing.T, f *cliFixture, id, mode, effort string) {
 	if s := f.session(t, id); s.PermissionMode != mode || s.Effort != effort {
 		t.Fatalf("shown settings: mode %q effort %q, want %q %q", s.PermissionMode, s.Effort, mode, effort)
 	}
-	st, ok := f.n.state.get(id)
+	st, ok := recordtest.Get(f.n.state, id)
 	if !ok || st.AppMode != mode || st.AppEffort != effort || st.ModelEffort != effort {
 		t.Fatalf("saved settings: mode %q effort %q model effort %q, want %q %q", st.AppMode, st.AppEffort, st.ModelEffort, mode, effort)
 	}
 	p := f.proc(id)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.mode != mode || p.effort != effort || p.model.Effort != effort {
-		t.Fatalf("process settings: mode %q effort %q model effort %q, want %q %q", p.mode, p.effort, p.model.Effort, mode, effort)
+	if nowOf(p).Mode != mode || nowOf(p).Effort != effort || nowOf(p).Model.Effort != effort {
+		t.Fatalf("process settings: mode %q effort %q model effort %q, want %q %q", nowOf(p).Mode, nowOf(p).Effort, nowOf(p).Model.Effort, mode, effort)
 	}
-	if len(p.controls) != 0 {
-		t.Fatalf("completed control requests retained: %d", len(p.controls))
+	if p.EditBlocked() {
+		t.Fatal("completed control requests retained")
 	}
 }
 
@@ -132,7 +135,7 @@ func TestAssistantControlWaitsForMatchingResponse(t *testing.T) {
 	if s := f.session(t, id); s.PermissionMode != "default" {
 		t.Fatalf("unconfirmed mode shown: %q", s.PermissionMode)
 	}
-	if st, _ := f.n.state.get(id); st.AppMode != "default" {
+	if st, _ := recordtest.Get(f.n.state, id); st.AppMode != "default" {
 		t.Fatalf("unconfirmed mode persisted: %q", st.AppMode)
 	}
 	if err := os.Remove(filepath.Join(f.dir, "control-hold")); err != nil {
@@ -160,13 +163,11 @@ func TestAssistantControlExit(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("waited for the caller's deadline after claude exited")
 	}
-	if st, _ := f.n.state.get(id); st.AppMode != "default" {
+	if st, _ := recordtest.Get(f.n.state, id); st.AppMode != "default" {
 		t.Fatalf("mode after exit: %q", st.AppMode)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.mode != "default" || len(p.controls) != 0 {
-		t.Fatalf("process after exit: mode %q, pending %d", p.mode, len(p.controls))
+	if nowOf(p).Mode != "default" || p.EditBlocked() {
+		t.Fatalf("process after exit: mode %q, pending %t", nowOf(p).Mode, p.EditBlocked())
 	}
 }
 
@@ -187,26 +188,22 @@ func TestAssistantControlCancellationStopsProcess(t *testing.T) {
 		t.Fatal("canceled control request did not return")
 	}
 	select {
-	case <-p.exited:
+	case <-p.Exited():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the unconfirmed process could still apply a late setting")
 	}
-	if st, _ := f.n.state.get(id); st.AppEffort != "medium" || st.ModelEffort != "medium" {
+	if st, _ := recordtest.Get(f.n.state, id); st.AppEffort != "medium" || st.ModelEffort != "medium" {
 		t.Fatalf("saved effort after cancellation: %q, model %q", st.AppEffort, st.ModelEffort)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.effort != "medium" || len(p.controls) != 0 {
-		t.Fatalf("process after cancellation: effort %q, pending %d", p.effort, len(p.controls))
+	if nowOf(p).Effort != "medium" || p.EditBlocked() {
+		t.Fatalf("process after cancellation: effort %q, pending %t", nowOf(p).Effort, p.EditBlocked())
 	}
 }
 
 func TestAssistantControlPendingModeThenBypass(t *testing.T) {
 	f, id := controlStart(t)
 	p := f.proc(id)
-	p.mu.Lock()
-	p.busy = true // A restart must wait until this turn ends.
-	p.mu.Unlock()
+	p.HoldTurn() // A restart must wait until this turn ends.
 	controlFile(t, f, "control-hold", "")
 	planDone := make(chan error, 1)
 	go func() { planDone <- f.n.setModes(context.Background(), id, "plan", "") }()
@@ -218,7 +215,7 @@ func TestAssistantControlPendingModeThenBypass(t *testing.T) {
 		t.Fatalf("bypass overtook an unconfirmed mode: %v", err)
 	case <-time.After(30 * time.Millisecond):
 	}
-	if st, _ := f.n.state.get(id); st.AppMode != "default" {
+	if st, _ := recordtest.Get(f.n.state, id); st.AppMode != "default" {
 		t.Fatalf("a queued mode was recorded before the current request finished: %q", st.AppMode)
 	}
 	if err := os.Remove(filepath.Join(f.dir, "control-hold")); err != nil {
@@ -237,13 +234,11 @@ func TestAssistantControlPendingModeThenBypass(t *testing.T) {
 	if mode, _ := f.n.modesOf(id); mode != proto.ModeBypass {
 		t.Fatalf("old ACK replaced the later selection: %q", mode)
 	}
-	if st, _ := f.n.state.get(id); st.AppMode != proto.ModeBypass {
+	if st, _ := recordtest.Get(f.n.state, id); st.AppMode != proto.ModeBypass {
 		t.Fatalf("later bypass selection not saved: %q", st.AppMode)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.mode != "plan" || !p.alive() {
-		t.Fatalf("busy process should keep its acknowledged mode until restart: %q", p.mode)
+	if nowOf(p).Mode != "plan" || !p.Alive() {
+		t.Fatalf("busy process should keep its acknowledged mode until restart: %q", nowOf(p).Mode)
 	}
 	if strings.Contains(f.file("stdin.jsonl"), `"mode":"bypassPermissions"`) {
 		t.Fatal("bypass was sent as an unsupported live control request")
@@ -255,7 +250,7 @@ func TestAssistantControlStartupRefusal(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			f := cliTest(t)
 			controlFile(t, f, "control-"+field+"-error.json", `"Setting refused"`)
-			_, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "acceptEdits", "high", cliExec())
+			_, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high"}, cliExec())
 			checkControlRefusal(t, err, "Setting refused")
 			if strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
 				t.Fatal("sent a user message after refusing its settings")
@@ -282,17 +277,15 @@ func TestAssistantControlStartupRefusal(t *testing.T) {
 // A failed first start restores shown state, but a genuine missing-command retry must still carry the request.
 func TestAssistantControlStartRetryKeepsRequestedSettings(t *testing.T) {
 	f := cliTest(t)
-	shortStartRetries(t, 10*time.Millisecond)
+	f.n.startTries = nodeassistant.NewStartTries(3, 10*time.Millisecond)
 	script := `if [ ! -e "$CLI_FAKE_DIR/retry-ready" ]; then
   : > "$CLI_FAKE_DIR/retry-ready"
   echo 'zsh: command not found: claude' >&2
   exit 127
 fi
 ` + fakeCLI
-	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "bin", "claude"), []byte("#!/bin/sh\n"+script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "acceptEdits", "high")
+	replaceFakeClaude(t, script)
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "acceptEdits", effort: "high"})
 	if err != nil {
 		t.Fatalf("retry with settings: %v", err)
 	}
@@ -304,126 +297,80 @@ fi
 	}
 }
 
-type controlWriteError struct{}
+func TestAssistantMCPStartupCallerEndsBeforeDelivery(t *testing.T) {
+	testkit.CheckClaudeProbeCallerEnds(t, func(t *testing.T, id string) testkit.ClaudeProbe {
+		f := cliTestHome(t, func(t *testing.T, script string) {
+			// Keep servicing other controls but leave the probe unanswered.
+			fakeClaudeHomeBash(t, strings.Replace(script, `*'"type":"control_request"'*)`,
+				`*'"subtype":"mcp_status"'*) continue ;;
+    *'"type":"control_request"'*)`, 1))
+		})
 
-func (controlWriteError) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
-func (controlWriteError) Close() error              { return nil }
-
-func TestAssistantControlWriteFailure(t *testing.T) {
-	p := &assistantProc{stdin: controlWriteError{}, exited: make(chan struct{})}
-	err := p.control(context.Background(), map[string]any{"subtype": "set_permission_mode", "mode": "plan"})
-	if !errors.Is(err, io.ErrClosedPipe) {
-		t.Fatalf("write error = %v", err)
-	}
-	if len(p.controls) != 0 {
-		t.Fatalf("failed write retained %d pending requests", len(p.controls))
-	}
+		return testkit.ClaudeProbe{
+			File:   f.file,
+			Handle: f.n.handle,
+			WaitForProbe: func() <-chan struct{} {
+				cliWait(t, "MCP probe", func() bool { return strings.Contains(f.file("stdin.jsonl"), `"subtype":"mcp_status"`) })
+				if p := f.proc(id); p != nil {
+					return p.Exited()
+				}
+				return nil
+			},
+			HasProcess: func() bool { return f.proc(id) != nil },
+			HasReceipt: func(msg string) bool {
+				r, _ := f.n.execution().Deliveries().Completed(msg)
+				return r != nil
+			},
+			Refusal: func(err error) (string, json.RawMessage) {
+				re, ok := errors.AsType[*rpc.Error](err)
+				if !ok {
+					t.Fatalf("missing coded refusal: %v", err)
+				}
+				return re.Code, re.Data
+			},
+		}
+	}, func() (context.Context, func()) { return newManualDeadlineContext(context.Background()) })
 }
 
-type blockedControlWriter struct {
-	*io.PipeWriter
-	entered, finished chan struct{}
-}
-
-func (w *blockedControlWriter) Write(data []byte) (int, error) {
-	close(w.entered)
-	defer close(w.finished)
-	return w.PipeWriter.Write(data)
-}
-
-func TestAssistantControlCancellationWhileStdinBlocked(t *testing.T) {
-	reader, writer := io.Pipe()
-	sink := &blockedControlWriter{PipeWriter: writer, entered: make(chan struct{}), finished: make(chan struct{})}
-	t.Cleanup(func() {
-		_ = writer.Close()
-		_ = reader.Close()
+func TestAssistantMCPStartupReusedProcessEOF(t *testing.T) {
+	f := cliTestHome(t, func(t *testing.T, script string) {
+		fakeClaudeHomeBash(t, strings.Replace(script, `*'"type":"control_request"'*)`,
+			`*'"subtype":"mcp_status"'*) exit 0 ;;
+    *'"type":"control_request"'*)`, 1))
 	})
-	p := &assistantProc{stdin: sink, exited: make(chan struct{})}
-	ctx, cancel := context.WithCancel(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "plan"}) }()
-	select {
-	case <-sink.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the control request never reached stdin")
+	cwd := t.TempDir()
+	id, err := f.n.admitAssistant(ctx, assistantMessage{cwd: cwd, launcher: "claude", mode: "default", effort: "medium"}, cliExec())
+	if err != nil {
+		t.Fatal(err)
 	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("blocked write cancellation = %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("a blocked stdin write prevented cancellation")
+	p := f.proc(id)
+	if p == nil || strings.Contains(f.file("stdin.jsonl"), "mcp_status") {
+		t.Fatal("expected allocation without a probe")
 	}
-	p.mu.Lock()
-	pending := len(p.controls)
-	p.mu.Unlock()
-	if pending != 0 {
-		t.Fatalf("blocked write left %d pending requests", pending)
+	_, err = f.n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "first", mode: "default", effort: "medium"}, cliExec())
+	if !errors.Is(err, io.EOF) || !sessionexec.ConfirmedNotDelivered(err) ||
+		err.Error() != i18n.T(i18n.From(ctx), "node-assistant-start.not_delivered") {
+		t.Fatalf("want localized non-delivery with EOF cause, got %#v", err)
 	}
-	// The production caller retires the process after an unconfirmed control, closing its stdin.
-	_ = sink.Close()
-	select {
-	case <-sink.finished:
-	case <-time.After(5 * time.Second):
-		t.Fatal("closing stdin did not release the writer")
+	if p.Alive() || f.proc(id) != nil || strings.Contains(f.file("stdin.jsonl"), `"type":"user"`) {
+		t.Fatal("reused process survived or received user input")
 	}
 }
 
-func controlRequestIDs(t *testing.T, sink *lineSink, count int) []string {
-	t.Helper()
-	var ids []string
-	cliWait(t, "control request writes", func() bool {
-		ids = nil
-		for _, line := range strings.Split(strings.TrimSpace(sink.String()), "\n") {
-			var req struct {
-				RequestID string `json:"request_id"`
-			}
-			if json.Unmarshal([]byte(line), &req) == nil && req.RequestID != "" {
-				ids = append(ids, req.RequestID)
-			}
+func TestAssistantMCPStartupExemptions(t *testing.T) {
+	testkit.CheckClaudeMCPStartupExemptions(t, func(t *testing.T, disabled bool) string {
+		f := cliTestBash(t)
+
+		execution := cliExec()
+		execution.TurnResumeToolsDisabled = disabled
+		id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"}, execution)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return len(ids) == count
+		f.idle(t, id)
+		return f.file("stdin.jsonl")
 	})
-	return ids
-}
-
-// Cancellation removes the pending request. Its late response and a duplicate response must not complete a new one.
-func TestAssistantControlCancellationAndLateResponses(t *testing.T) {
-	sink := &lineSink{}
-	p := &assistantProc{stdin: sink, exited: make(chan struct{})}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	request := map[string]any{"subtype": "set_permission_mode", "mode": "plan"}
-	go func() { done <- p.control(ctx, request) }()
-	first := controlRequestIDs(t, sink, 1)[0]
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancellation = %v", err)
-	}
-	p.mu.Lock()
-	pending := len(p.controls)
-	p.mu.Unlock()
-	if pending != 0 {
-		t.Fatalf("cancellation retained %d pending requests", pending)
-	}
-	go func() { done <- p.control(context.Background(), request) }()
-	second := controlRequestIDs(t, sink, 2)[1]
-	if first == second {
-		t.Fatal("request ID reused")
-	}
-	p.controlResponse(assistantControlResponse{RequestID: first, Subtype: "error", Error: "late refusal"})
-	p.controlResponse(assistantControlResponse{RequestID: "unrelated", Subtype: "success"})
-	select {
-	case err := <-done:
-		t.Fatalf("stale response completed the new request: %v", err)
-	default:
-	}
-	p.controlResponse(assistantControlResponse{RequestID: second, Subtype: "success"})
-	p.controlResponse(assistantControlResponse{RequestID: second, Subtype: "error", Error: "duplicate"})
-	if err := <-done; err != nil {
-		t.Fatalf("matching success: %v", err)
-	}
 }

@@ -93,6 +93,8 @@ type staleAcceptHub struct {
 	judgeReply string
 	judgeFail  bool
 	nextSess   int
+	// sendErr makes the next DeviceSessionSend fail before any write is recorded.
+	sendErr error
 }
 
 func newStaleAcceptHub(t *testing.T, initialJudge string) *staleAcceptHub {
@@ -177,6 +179,14 @@ func (d *staleAcceptDevices) Call(ctx context.Context, id, method string, params
 }
 
 func (h *staleAcceptHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == assistantwire.DeviceSessionSend {
+		h.mu.Lock()
+		sendErr := h.sendErr
+		h.mu.Unlock()
+		if sendErr != nil {
+			return nil, sendErr
+		}
+	}
 	if p.Method == assistantwire.DeviceSessionStart {
 		h.mu.Lock()
 		h.nextSess++
@@ -216,15 +226,21 @@ func (h *staleAcceptHub) DeviceCall(ctx context.Context, p assistant.DeviceCall)
 }
 
 type staleTodoDetail struct {
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	DoneAt      *time.Time `json:"done_at"`
+	ID     string     `json:"id"`
+	Title  string     `json:"title"`
+	DoneAt *time.Time `json:"done_at"`
+	Check  *struct {
+		WorkSince time.Time `json:"work_since"`
+	} `json:"check"`
 	Supervision *struct {
 		Supervisor string     `json:"supervisor"`
 		State      string     `json:"state"`
 		Round      int        `json:"round"`
 		ResumedAt  *time.Time `json:"resumed_at"`
-		Reviews    []struct {
+		Waits      *struct {
+			Work time.Time `json:"work"`
+		} `json:"waits"`
+		Reviews []struct {
 			At      string `json:"at"`
 			Verdict string `json:"verdict"`
 		} `json:"reviews"`

@@ -10,7 +10,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +24,7 @@ func TestAssistantAsideForksIdle(t *testing.T) {
 	n, dir, id := forkFixture(t)
 	parentPath := filepath.Join(dir, id+".jsonl")
 	before, _ := os.ReadFile(parentPath)
-	n.state.put(id, sessionState{Cwd: "/work", Launcher: "claude", Model: "opus", AppMode: proto.ModeDefault, AppModeExplicit: true, AppEffort: "high", IsMain: true, FollowsSetting: true,
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: "/work", Launcher: "claude", Model: "opus", AppMode: proto.ModeDefault, AppModeExplicit: true, AppEffort: "high", IsMain: true, FollowsSetting: true,
 		SupervisionInstructions: "supervise everything", Origin: "", OriginKnown: true})
 	sideID := "22222222-3333-4444-8555-666666666666"
 	newID, midTurn, err := n.forkWith(context.Background(), id, "", forkOptions{newID: sideID, title: "Who is blocked?", asideOf: id})
@@ -36,7 +40,7 @@ func TestAssistantAsideForksIdle(t *testing.T) {
 	if got := readUUIDs(t, filepath.Join(dir, sideID+".jsonl"), sideID); !slices.Contains(got, "a4") {
 		t.Fatalf("the side's copy %v: want the whole conversation", got)
 	}
-	st, _ := n.state.get(sideID)
+	st, _ := recordtest.Get(n.state, sideID)
 	if st.Origin != originAside || !st.OriginKnown || st.SideOf != id || st.Cwd != "/work" || st.Model != "opus" || st.AppMode != proto.ModeDefault || !st.AppModeExplicit || st.AppEffort != "high" {
 		t.Fatalf("the side's record %+v", st)
 	}
@@ -58,8 +62,8 @@ func TestAssistantAsideForksMidTurn(t *testing.T) {
 	_, _ = f.WriteString(`{"type":"assistant","uuid":"a5","sessionId":"` + id + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"t9","na`)
 	_ = f.Close()
 	before, _ := os.ReadFile(parentPath)
-	n.state.put(id, sessionState{Cwd: "/work", Launcher: "claude"})
-	n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{})})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: "/work", Launcher: "claude"})
+	n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
 	if _, err := n.fork(context.Background(), id, ""); err == nil {
 		t.Fatal("a Branch of a running turn was made")
 	}
@@ -83,8 +87,8 @@ func TestAssistantAsideForksMidTurn(t *testing.T) {
 // Who can have an assistant side chat, by the node's own record.
 func TestAssistantAsideRefusal(t *testing.T) {
 	n, _ := testNode(t)
-	n.state.put("inbox", sessionState{Origin: originInbox, OriginKnown: true})
-	n.state.put("side", sessionState{Origin: originAside, OriginKnown: true})
+	recordtest.Put(n.state, "inbox", recordtest.Row{Origin: originInbox, OriginKnown: true})
+	recordtest.Put(n.state, "side", recordtest.Row{Origin: originAside, OriginKnown: true})
 	for _, c := range []struct {
 		s     proto.Session
 		agent string
@@ -110,7 +114,7 @@ func TestAssistantAsideRefusal(t *testing.T) {
 	if _, err := n.assistantAsideLinkRPC(context.Background(), assistantAsideLinkParams{SessionID: "side", SideOf: "c1"}); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := n.state.get("side"); st.SideOf != "c1" {
+	if st, _ := recordtest.Get(n.state, "side"); st.SideOf != "c1" {
 		t.Fatalf("link %+v", st)
 	}
 }
@@ -122,7 +126,7 @@ func TestAssistantAsideAgyRuntime(t *testing.T) {
 	n, _ := runtimeNode(t)
 	agy := dialRuntime(t, n, map[string]any{"runtime": "agy", "agent": "agy", "launcher": "agy", "caps": map[string]any{"assistant": true, "start": true}})
 	const id = "agy-11111111-2222-4333-8444-555555555555"
-	n.state.put(id, sessionState{Cwd: "/work", Launcher: "agy", RuntimeAssistant: true})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: "/work", Launcher: "agy", RuntimeAssistant: true})
 	_ = agy.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": id, "assistant": true, "source_kind": "runtime", "agent": "agy", "launcher": "agy", "status": "idle", "cwd": "/work"}}})
 	waitFor(t, "the Antigravity row listed", func() bool {
@@ -163,9 +167,9 @@ func TestAssistantAsideAgyRuntime(t *testing.T) {
 // Side chats have the same built-ins and configured MCP servers as ordinary assistant conversations.
 func TestAssistantAsideClaudeTools(t *testing.T) {
 	n, _ := testNode(t)
-	n.state.put("side", sessionState{Origin: originAside, OriginKnown: true})
-	side := n.claudeAssistantMCPAndToolsFor("side", t.TempDir(), false, "")
-	ordinary := n.claudeAssistantMCPAndToolsFor("ordinary", t.TempDir(), false, "")
+	recordtest.Put(n.state, "side", recordtest.Row{Origin: originAside, OriginKnown: true})
+	side := n.claudeAssistantMCPAndTools("side", t.TempDir())
+	ordinary := n.claudeAssistantMCPAndTools("ordinary", t.TempDir())
 	if argAfter(side, "--tools") != argAfter(ordinary, "--tools") || slices.Contains(side, "--strict-mcp-config") {
 		t.Fatalf("side flags %q ordinary flags %q", side, ordinary)
 	}
@@ -187,7 +191,7 @@ func TestAssistantAsideClaudeTools(t *testing.T) {
 			t.Fatal("side still narrows tools")
 		}
 	}
-	if assistantOriginToolPolicy(originAside) != assistantOriginToolPolicy("") {
+	if modelswitch.AssistantOriginToolPolicy(originAside) != modelswitch.AssistantOriginToolPolicy("") {
 		t.Fatal("side uses another execution policy")
 	}
 }
@@ -197,7 +201,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 		n, _ := runtimeNode(t)
 		agy := dialRuntime(t, n, map[string]any{"runtime": "agy", "agent": "agy", "launcher": "agy", "caps": map[string]any{"assistant": true, "start": true}})
 		const id = "agy-11111111-2222-4333-8444-555555555501"
-		n.state.put(id, sessionState{
+		recordtest.Put(n.state, id, recordtest.Row{
 			Cwd:              "/work/agy",
 			Launcher:         "agy_custom",
 			Model:            "claude-opus-4-6",
@@ -238,7 +242,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 		n, _ := runtimeNode(t)
 		agy := dialRuntime(t, n, map[string]any{"runtime": "agy", "agent": "agy", "launcher": "agy", "caps": map[string]any{"assistant": true, "start": true}})
 		const id = "agy-11111111-2222-4333-8444-555555555502"
-		n.state.put(id, sessionState{Cwd: "/work/agy2", Launcher: "agy", RuntimeAssistant: true})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: "/work/agy2", Launcher: "agy", RuntimeAssistant: true})
 		n.noteModes(id, "acceptEdits", "medium")
 		_ = agy.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 			"session_id":      id,
@@ -280,15 +284,15 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 			t.Fatal(err)
 		}
 		n.mu.Lock()
-		n.paths[id] = rollout
+		n.localTranscripts.Paths().SetNow(id, rollout)
 		n.mu.Unlock()
-		n.state.put(id, sessionState{
+		recordtest.Put(n.state, id, recordtest.Row{
 			Cwd:         "/work/codex",
 			Launcher:    "codex_custom",
 			Model:       "gpt-5.4",
 			ModelEffort: "xhigh",
 		})
-		n.processes.Register(id, "", &assistantProc{id: id, agent: "codex", exited: make(chan struct{})})
+		n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Agent: "codex"}))
 		made, err := n.assistantAsideRPC(context.Background(), assistantAsideParams{SessionID: id, NewSessionID: "unused", Title: "q"})
 		if err != nil {
 			t.Fatal(err)
@@ -310,7 +314,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 	t.Run("claude record fallback preserves mode, effort, launcher, and cwd", func(t *testing.T) {
 		n, _ := testNode(t)
 		const id = "55555555-3333-4444-8555-666666666602"
-		n.state.put(id, sessionState{
+		recordtest.Put(n.state, id, recordtest.Row{
 			Cwd:         "/work/claude",
 			Launcher:    "claude_custom",
 			Model:       "opus",
@@ -318,7 +322,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 			ModelEffort: "high",
 		})
 		// No transcript on disk: forkWith returns fork_unsupported and assistantAsideRPC falls back to a record.
-		n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{})})
+		n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
 		made, err := n.assistantAsideRPC(context.Background(), assistantAsideParams{SessionID: id, NewSessionID: "66666666-3333-4444-8555-666666666602", Title: "q"})
 		if err != nil {
 			t.Fatal(err)
@@ -344,7 +348,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 		n, _ := runtimeNode(t)
 		agy := dialRuntime(t, n, map[string]any{"runtime": "agy", "agent": "agy", "launcher": "agy", "caps": map[string]any{"assistant": true, "start": true}})
 		const id = "agy-11111111-2222-4333-8444-555555555503"
-		n.state.put(id, sessionState{
+		recordtest.Put(n.state, id, recordtest.Row{
 			Cwd:              "/work/agy3",
 			Launcher:         "agy",
 			Model:            "claude-opus-4-6",
@@ -352,7 +356,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 			RuntimeAssistant: true,
 		})
 		n.mu.Lock()
-		n.modes[id] = sessionModes{Effort: "max", agyEffortModel: "claude-opus-4-6"}
+		n.settings.NoteAgy(id, "", "", "claude-opus-4-6", "max", true, time.Now())
 		n.mu.Unlock()
 		_ = agy.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 			"session_id":      id,
@@ -387,7 +391,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 		n, _ := runtimeNode(t)
 		agy := dialRuntime(t, n, map[string]any{"runtime": "agy", "agent": "agy", "launcher": "agy", "caps": map[string]any{"assistant": true, "start": true}})
 		const id = "agy-11111111-2222-4333-8444-555555555504"
-		n.state.put(id, sessionState{
+		recordtest.Put(n.state, id, recordtest.Row{
 			Cwd:              "/work/agy4",
 			Launcher:         "agy",
 			Model:            "claude-opus-4-6",
@@ -422,7 +426,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 	t.Run("claude record fallback skips engine-invalid noted effort and falls back to valid state effort", func(t *testing.T) {
 		n, _ := runtimeNode(t)
 		const id = "55555555-3333-4444-8555-666666666603"
-		n.state.put(id, sessionState{
+		recordtest.Put(n.state, id, recordtest.Row{
 			Cwd:         "/work/claude3",
 			Launcher:    "claude",
 			Model:       "opus",
@@ -430,9 +434,9 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 			ModelEffort: "high",
 		})
 		n.mu.Lock()
-		n.modes[id] = sessionModes{Effort: "ultra"} // Codex-only, invalid on Claude
+		n.settings.Note(id, "", "ultra", time.Now()) // Codex-only, invalid on Claude
 		n.mu.Unlock()
-		n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{})})
+		n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
 		made, err := n.assistantAsideRPC(context.Background(), assistantAsideParams{SessionID: id, NewSessionID: "66666666-3333-4444-8555-666666666603", Title: "q"})
 		if err != nil {
 			t.Fatal(err)
@@ -447,7 +451,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 		agy := dialRuntime(t, n, map[string]any{"runtime": "agy", "agent": "agy", "launcher": "agy", "caps": map[string]any{"assistant": true, "start": true}})
 		const idSwitched = "agy-11111111-2222-4333-8444-555555555505"
 		const idInvalidApp = "agy-11111111-2222-4333-8444-555555555506"
-		n.state.put(idSwitched, sessionState{
+		recordtest.Put(n.state, idSwitched, recordtest.Row{
 			Cwd:              "/work/agy5",
 			Launcher:         "agy",
 			Model:            "claude-opus-4-6",
@@ -455,7 +459,7 @@ func TestAssistantAsidePreservesModeEffortLauncherAndCwd(t *testing.T) {
 			ModelEffort:      "high",
 			RuntimeAssistant: true,
 		})
-		n.state.put(idInvalidApp, sessionState{
+		recordtest.Put(n.state, idInvalidApp, recordtest.Row{
 			Cwd:              "/work/agy6",
 			Launcher:         "agy",
 			Model:            "gemini-4-neon-low",

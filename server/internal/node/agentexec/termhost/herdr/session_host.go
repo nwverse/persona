@@ -14,6 +14,7 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	herdrapi "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -343,3 +344,13 @@ func SnapshotListsPTY(snap sessionhost.Snapshot) bool {
 // it over only checks the pane and closes the stream; it is never rebuilt as a
 // headless runtime nor released by the stdio host.
 func IsPTYEntry(e sessionhost.Hosted) bool { return e.HostImpl.Kind() == sessionhost.KindPTY }
+
+// handoverTargetPTY records whether the image the next hot exit hands over to
+// takes herdr panes over.
+var handoverTargetPTY atomic.Bool
+
+// SetHandoverTargetPTY records whether the hot-exit target supports pty_handover.
+func SetHandoverTargetPTY(ok bool) { handoverTargetPTY.Store(ok) }
+
+// HandoverTargetPTY reports whether the hot-exit target supports pty_handover.
+func HandoverTargetPTY() bool { return handoverTargetPTY.Load() }

@@ -70,20 +70,7 @@ export interface Manifest {
    */
   tools?: ToolSpec[];
   auth?: AuthSpec;
-  /**
-   * Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-   * executable; writes and arbitrary command lines are not part of this contract.
-   */
-  host_integrations?: HostIntegrationSpec[];
   upgrade?: UpgradeSpec;
-}
-
-/**
- * A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.
- */
-export interface HostIntegrationSpec {
-  id: string;
-  version: string;
 }
 
 /**
@@ -203,8 +190,10 @@ export interface Dependency {
 }
 
 /**
- * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"] and depend
- * on it.
+ * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+ * Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+ * or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+ * is listed in depends, those same cases block the contributor with needs_setup as before.
  */
 export interface Exports {
   extension_points: ExportedPoint[];
@@ -299,20 +288,13 @@ export interface NodeRuntime {
 }
 
 /**
- * What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
- * permissions, or to register agents through the computer's runtime socket.
+ * What the program on computers asks for there: hosts it reaches, files outside its data directory, or macOS's
+ * privacy permissions.
  */
 export interface NodePermissions {
   network?: string[];
   files?: boolean;
   macos_privacy?: boolean;
-  /**
-   * Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-   * socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-   * runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-   * extension-namespaced runtime id and cannot claim a built-in family.
-   */
-  agent_runtimes?: boolean;
 }
 
 export interface SecretSpec {
@@ -870,7 +852,11 @@ export interface RepositoryProviderItem {
   name: string;
   /**
    * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-   * not an IP address, and not a host the built-in GitHub and GitLab read.
+   * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+   * from the official market (the hub checks its signature). config:<field> is the host of the https address the user
+   * writes in configuration field <field> (format uri, no default, also in permissions.network): one that is reserved
+   * or that another extension claims is not saved, and changing the address deletes the extension's secrets and
+   * switches it off until the user turns it on again. Hubs before it refuse the manifest.
    */
   hosts: string[];
   /**
@@ -1114,6 +1100,29 @@ export interface OutboundItem {
    * in outbound.schema.json.
    */
   surfaces: string[];
+  /**
+   * Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+   * neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared surface
+   * returns that code; Core never derives it from the provider response. A code omitted here carries no card
+   * suggestion. The message categories require the message surface and the document category requires the document
+   * surface.
+   */
+  annotation_hints?: OutboundAnnotationHint[];
+}
+
+/**
+ * One provider annotation code bound to a neutral card hint category for one outbound surface. Codes are
+ * provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The hub rejects a hint
+ * whose surface mismatch with the declaring item and duplicate codes for the same surface.
+ */
+export interface OutboundAnnotationHint {
+  /** The annotation code this extension returns in outbound.prepare results. */
+  code: string;
+  /**
+   * Neutral card category: missing_decision_ask and dialect_residual bind to the message surface,
+   * referenced_doc_stale to the document surface.
+   */
+  hint: string;
 }
 
 /**
@@ -1388,6 +1397,12 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+   * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+   * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+   */
+  local_file_args?: string[];
   /**
    * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
    * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
@@ -1722,7 +1737,7 @@ export interface UIItem {
   fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
-  /** nav_page only. */
+  /** A nav_page, or a side_panel opened from a conversation (conversation). */
   icon?: NavIcon;
   /**
    * nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
@@ -1746,6 +1761,12 @@ export interface UIItem {
   web_bundle?: WebBundle;
   /** Full pages and side panels only: the files a button of this page (action.upload) may take from the user. */
   upload?: UIUpload;
+  /**
+   * Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which
+   * conversation is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for
+   * Agent sessions.
+   */
+  conversation?: boolean;
 }
 
 /**
@@ -1881,6 +1902,10 @@ export interface ChannelCapabilities {
    */
   images_out?: boolean;
   files_in?: boolean;
+  /**
+   * It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text.
+   */
+  files_out?: boolean;
   voice_in?: boolean;
   format?: string;
   max_text?: number;
@@ -2232,6 +2257,61 @@ export interface UIParams {
   item?: UIInboxItem;
   /** ui.action only, for an action with upload: the files the user picked, in the order picked. */
   files?: UIFile[];
+  /**
+   * Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+   * kind.
+   */
+  conversation?: UIConversation;
+}
+
+/**
+ * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+ */
+export type UIConversationKind = "assistant" | "agent";
+export const UICONVERSATION_KINDS: readonly UIConversationKind[] = ["assistant", "agent"];
+
+/** A UIConversationKind this app does not know, kept as it came. */
+export interface UnknownUIConversationKind {
+  unknown: string;
+}
+
+/** A raw UIConversationKind: one this app knows, or UnknownUIConversationKind with the raw value. */
+export function parseUIConversationKind(raw: string): UIConversationKind | UnknownUIConversationKind {
+  const known = UICONVERSATION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIConversationKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A conversation's id (assistant.conversations), or an Agent session's.
+ */
+export type UIConversationID = string & { readonly __brand: "UIConversationID" };
+/** A UIConversationID from its raw string. */
+export function uIConversationID(raw: string): UIConversationID {
+  return raw as UIConversationID;
+}
+
+/**
+ * The computer an Agent session is on.
+ */
+export type UIConversationMachineID = string & { readonly __brand: "UIConversationMachineID" };
+/** A UIConversationMachineID from its raw string. */
+export function uIConversationMachineID(raw: string): UIConversationMachineID {
+  return raw as UIConversationMachineID;
+}
+
+/**
+ * The conversation a side panel is shown beside (docs "Opened from a conversation"): only what names it, never its
+ * title or messages.
+ */
+export interface UIConversation {
+  kind: UIConversationKind;
+  id: UIConversationID;
+  /** agent only. */
+  machine_id?: UIConversationMachineID;
 }
 
 /**
@@ -4779,8 +4859,9 @@ export interface Action {
   reply?: string;
   /**
    * Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-   * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https
-   * URL or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+   * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a side
+   * panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated persona
+   * session, task, terminal, ext-terminal, kb or file target, opened inside the app.
    */
   open?: string;
   /** Assistant only: return one page within the card. */

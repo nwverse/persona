@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 )
 
 type reviewShareStore interface {
@@ -46,8 +47,20 @@ func (h *Hub) reviewOwnerDeps() reviewshares.OwnerDeps {
 	}
 }
 
+func (h *Hub) externalReviewDisabledFor(id string) bool {
+	if id == "" {
+		id = h.defaultOwner(context.Background())
+	}
+	for _, m := range h.busRoster() {
+		if m.ID == id {
+			return !taskcaps.ExternalReviewModuleAllowed(true, m.Features, h.managerModuleFeatures(m))
+		}
+	}
+	return true
+}
+
 type reviewRuntimeState struct {
-	ingress       shareIngress
+	ingress       publicshare.Ingress
 	access        publicshare.Access
 	inviteKeyOnce sync.Once
 	inviteKey     []byte
@@ -99,7 +112,7 @@ func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
 type reviewHost struct{ hub *Hub }
 
 func (host reviewHost) Admit(w http.ResponseWriter, r *http.Request, tokenHash string, now time.Time) (string, func(), bool) {
-	sourceKey, release, admitted := host.hub.admitShareIngress(&host.hub.review.ingress, w, r, tokenHash, now)
+	sourceKey, release, admitted := publicshare.AdmitReviewIngress(sharingHost{h: host.hub}.Config(), &host.hub.review.ingress, w, r, tokenHash, now)
 	ipHash := host.hub.review.access.IPHash(sourceKey, host.hub.hubID)
 	return ipHash, release, admitted
 }

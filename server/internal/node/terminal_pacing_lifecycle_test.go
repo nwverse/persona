@@ -10,16 +10,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-var pacingTestHome = newTestSize(120, 40)
+var pacingTestHome = termhost.NewSize(120, 40)
 
 // pacingLifecycleHost provides both ways to watch a pane without starting an external process.
 type pacingLifecycleHost struct {
 	bareHost
 	streams  chan func(host.Frame)
-	released chan termSize
+	released chan termhost.Size
 }
 
 func (h *pacingLifecycleHost) CanObserve() bool { return true }
@@ -36,7 +38,7 @@ func (h *pacingLifecycleHost) Observe(ctx context.Context, _ host.PaneRef, _, _ 
 }
 
 func (h *pacingLifecycleHost) Control(_ context.Context, _ host.PaneRef, cols, rows int, _ bool, put func(host.Frame)) (host.Control, error) {
-	c := &pacingLifecycleControl{fakeTermControl: fakeTermControl{done: make(chan struct{})}, size: newTestSize(cols, rows)}
+	c := &pacingLifecycleControl{fakeTermControl: fakeTermControl{done: make(chan struct{})}, size: termhost.NewSize(cols, rows)}
 	c.onClose = func() {
 		// A same-size or restoring resize can emit a final redraw while control releases the pane.
 		put(lifecycleFrame("restoring redraw", true))
@@ -48,11 +50,11 @@ func (h *pacingLifecycleHost) Control(_ context.Context, _ host.PaneRef, cols, r
 
 type pacingLifecycleControl struct {
 	fakeTermControl
-	size termSize
+	size termhost.Size
 }
 
 func (c *pacingLifecycleControl) CloseAt(cols, rows int) {
-	c.size = newTestSize(cols, rows)
+	c.size = termhost.NewSize(cols, rows)
 	c.Close()
 }
 
@@ -66,9 +68,9 @@ func pacingLifecycleWire(t *testing.T) (*pacingLifecycleHost, *rpc.Peer, <-chan 
 	h := &pacingLifecycleHost{
 		bareHost: bareHost{kind: host.Herdr},
 		streams:  make(chan func(host.Frame), 2),
-		released: make(chan termSize, 2),
+		released: make(chan termhost.Size, 2),
 	}
-	n := &Node{hosts: host.NewRegistry(h), agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, state: newState()}
+	n := &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), state: newRecords()}
 	nodeReads, hubWrites := io.Pipe()
 	hubReads, nodeWrites := io.Pipe()
 	n.peer = rpc.New("node", nodeWrites)
@@ -151,7 +153,7 @@ func watchPacingControl(t *testing.T, hub *rpc.Peer, pace string) {
 	}
 }
 
-func expectPacingSizeRestored(t *testing.T, released <-chan termSize) {
+func expectPacingSizeRestored(t *testing.T, released <-chan termhost.Size) {
 	t.Helper()
 	select {
 	case got := <-released:

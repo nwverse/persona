@@ -70,3 +70,34 @@ func TestCheckpointForkInheritsSourceModelSourceWhenParentTodoEmpty(t *testing.T
 		t.Fatalf("checkpoint fork inherited model_source = %+v, want task_agent/todo_inherited_7/routine_sched_3", got.ModelSource)
 	}
 }
+
+func TestCheckpointForkMarksExplicitTitleNonPlaceholder(t *testing.T) {
+	h, n := fixture(t, 1)
+	register(t, h)
+
+	w := do(t, h, assistantwire.RouteSessionCheckpointFork, http.MethodPost,
+		"/api/v1/sessions/mac/s1/checkpoints/fork",
+		map[string]string{"mid": "mac", "sid": "s1"},
+		`{"turn":1,"title":"fix-login"}`,
+		nil,
+	)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fork status = %d %s", w.Code, w.Body.String())
+	}
+
+	starts := n.callsOf(assistantwire.DeviceSessionStart)
+	if len(starts) != 1 {
+		t.Fatalf("expected 1 session.start call, got %d (%+v)", len(starts), n.methods())
+	}
+	var got struct {
+		Title            string `json:"title"`
+		TabName          string `json:"tab_name"`
+		TitlePlaceholder *bool  `json:"title_placeholder"`
+	}
+	if err := json.Unmarshal([]byte(starts[0].Raw), &got); err != nil {
+		t.Fatalf("unmarshal start params: %v", err)
+	}
+	if got.Title != "fix-login" || got.TabName != "fix-login" || got.TitlePlaceholder == nil || *got.TitlePlaceholder {
+		t.Fatalf("checkpoint fork start params = %+v, want title=fix-login tab_name=fix-login title_placeholder=false", got)
+	}
+}

@@ -6,9 +6,10 @@
 extensions/github/internal/wire
 extensions/imessage/reader/internal/wire
 extensions/lark/botcodec/internal/wire
+extensions/lark/internal/wire
 extensions/lark/larkauth/internal/wire
+extensions/lark/larkcli/internal/wire
 extensions/lark/syncalgo/internal/wire
-extensions/knowledge-history/bgjobwire
 extensions/mail/internal/wire
 extensions/recording/echo/wire
 extensions/recording/livealgo/wire
@@ -28,6 +29,7 @@ internal/timelinewire
 internal/bgjobwire
 internal/node/hooks/hookwire
 internal/buswire
+internal/capabilitywire
 internal/captureswire
 internal/changelogwire
 internal/cliwire
@@ -54,6 +56,7 @@ internal/modapi
 internal/modelretry/httpstatus
 internal/modules/task-workspace/okr/okrwire
 internal/node/agentexec
+internal/node/sessionexec/record/recordwire
 internal/node/agentexec/codex/focusbox/outboxwire
 internal/node/agentexec/termhost/orcahost/orcawire
 internal/nodegraphwire

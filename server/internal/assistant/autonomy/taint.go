@@ -3,6 +3,7 @@ package autonomy
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy/taint"
@@ -72,9 +73,42 @@ func (e *Engine) NoteExternalDataEchoJSON(machine, method string, params json.Ra
 	e.tracker().NoteExternalDataEchoJSON(machine, method, params)
 }
 
-// NoteNodeTurnJSON is taint.Tracker.NoteNodeTurnJSON.
-func (e *Engine) NoteNodeTurnJSON(machine string, p json.RawMessage) {
+// NodeTurnObserver receives the node's session.turn report after the taint
+// tracker consumed it. It is a generic event seam: observers implement it without
+// the autonomy engine depending on their business package.
+type NodeTurnObserver interface {
+	ObserveNodeTurn(machine, sessionID, clientMsgID, process string, turn uint64, ended bool)
+}
+
+// NoteNodeTurnJSON is taint.Tracker.NoteNodeTurnJSON. Additional observers receive
+// the same report for their own turn bookkeeping; a malformed report moves nothing.
+func (e *Engine) NoteNodeTurnJSON(machine string, p json.RawMessage, observers ...NodeTurnObserver) {
 	e.tracker().NoteNodeTurnJSON(machine, p)
+	if len(observers) == 0 {
+		return
+	}
+	var r struct {
+		SessionID   string `json:"session_id"`
+		ClientMsgID string `json:"client_msg_id"`
+		Process     string `json:"process"`
+		Turn        uint64 `json:"turn"`
+		Ended       bool   `json:"ended"`
+		Held        bool   `json:"held"`
+		Queued      bool   `json:"queued"`
+	}
+	if json.Unmarshal(p, &r) != nil {
+		return
+	}
+	// Held/queued inputs wait behind a running turn and must not be attributed to
+	// that turn; the taint tracker keeps its own queue state, observers do not.
+	if r.Held || r.Queued {
+		return
+	}
+	r.ClientMsgID = strings.TrimSpace(r.ClientMsgID)
+	r.Process = strings.TrimSpace(r.Process)
+	for _, observer := range observers {
+		observer.ObserveNodeTurn(machine, r.SessionID, r.ClientMsgID, r.Process, r.Turn, r.Ended)
+	}
 }
 
 // TrackInputQueued is taint.Tracker.TrackInputQueued.
@@ -110,6 +144,14 @@ func (e *Engine) ClearExternalDataTurn(machine, session string) {
 // ClearExternalDataTurnForHumanSend is taint.Tracker.ClearExternalDataTurnForHumanSend.
 func (e *Engine) ClearExternalDataTurnForHumanSend(machine, session, clientMsgID, text string, now time.Time) {
 	e.tracker().ClearExternalDataTurnForHumanSend(machine, session, clientMsgID, text, now)
+}
+
+// PrepareOwnerSend applies the same owner boundary to the tracker and the
+// outgoing message. Forward any retained content instead of clearing it on the node.
+func (e *Engine) PrepareOwnerSend(machine, session, id, text string, params map[string]any, now time.Time) {
+	e.ClearExternalDataTurnForHumanSend(machine, session, id, text, now)
+	taint.PutContentTaint(params, e.ContentTaintFor(machine, session, now))
+	taint.AttachOwnerClearParam(params, text)
 }
 
 // ClearExternalDataTurnForMessage is taint.Tracker.ClearExternalDataTurnForMessage.

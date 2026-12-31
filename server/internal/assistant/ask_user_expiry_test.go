@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mcpserver"
@@ -136,9 +137,7 @@ func TestUserWritingLeavesOtherCardsAlone(t *testing.T) {
 	go func() { _, _ = a.s.toolAskUser(ctx, "mac", "s2", json.RawMessage(askUserArgs)) }()
 	agentQ := proto.Interaction{ID: "ix_agent_q", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
 		Questions: []proto.Question{{Question: "Which branch?"}}}
-	a.s.fleet.mu.Lock()
-	a.s.fleet.interactions[agentQ.ID] = &pending{ix: agentQ, done: make(chan proto.Resolution, 1)}
-	a.s.fleet.mu.Unlock()
+	pendCard(a.s, cardbooktest.Card{Ix: agentQ})
 	var otherChat string
 	waitFor(t, "the other cards on the queue", func() bool {
 		for _, q := range a.s.pendingQuestions() {
@@ -224,7 +223,7 @@ func TestExpiredAskUserCardIsEndedForGood(t *testing.T) {
 	short.ID = "ix_expiring"
 	short.CreatedAt = time.Now().UTC()
 	short.ExpiresAt = short.CreatedAt.Add(300 * time.Millisecond)
-	keepChatCard(a.s, short.ID, &botCard{MessageID: "om_" + short.ID, Thread: "om_run", Ix: short, At: a.now})
+	keepChatCard(a.s, short.ID, &botCard{MessageID: "om_" + short.ID, Thread: "om_run", Ix: short, At: *a.now.Load()})
 	res, err := a.s.waitInteraction(context.Background(), short)
 	if err != nil || !res.Dismiss {
 		t.Fatalf("expired card resolved with %+v, %v; want a dismiss", res, err)

@@ -17,7 +17,7 @@ type Record = record
 // format and must stay byte-compatible with older stores; wrote is the in-memory archive write stamp and never
 // serialized.
 type record struct {
-	Session       proto.Session `json:"session"`
+	Session       storedSession `json:"session"`
 	Archived      bool          `json:"archived"`
 	ReadOnlyCodex bool          `json:"read_only_codex,omitempty"`
 	ChangedAt     time.Time     `json:"changed_at"`
@@ -67,7 +67,22 @@ func (r record) Active(s proto.Session, mark uint64) bool {
 	if r.wrote > mark {
 		return false
 	}
-	return s.UpdatedAt.After(r.ActiveAfter()) || ArchiveBusy(s) && (r.ClosedAt.IsZero() || s.Status != proto.StatusBlocked)
+	return s.UpdatedAt.After(r.ActiveAfter()) || ArchiveBusy(s) && (r.ClosedAt.IsZero() || !r.staleClosedWait(s))
+}
+
+// staleClosedWait reports whether s is a stale pre-close wait snapshot that must not undo a close fence or completed
+// close: a blocked confirmation row, or a non-working Codex row force-archived while its pending cxq_ question card is
+// being cleared. Any actual running work (working, starting, or background tasks) still restores the session.
+func (r record) staleClosedWait(s proto.Session) bool {
+	if s.Starting || s.Status == proto.StatusWorking || s.State == proto.StateWorking ||
+		s.BackgroundWorking || s.BackgroundWaiting || todoruntime.BackgroundRunning(s) {
+		return false
+	}
+	if s.Status == proto.StatusBlocked {
+		return true
+	}
+	return r.Source != nil && r.Source.Action == proto.ArchiveActionForceArchive &&
+		s.Agent == "codex" && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone)
 }
 
 // PersonaOnly reports an automatic archive Persona owns alone: the tool that owns the session is not asked to archive
@@ -102,6 +117,9 @@ func ArchiveBusy(s proto.Session) bool {
 	}
 	return false
 }
+
+// OfBot reports whether the record says that its session is a bot's chat.
+func (r record) OfBot() bool { return r.Session.Hierarchy != nil && r.Session.Hierarchy.Bot != nil }
 
 // SplitTail splits keys by their records' Archived flag, preserving key order: restored first, archived second.
 func SplitTail(records map[string]Record, keys []string) (restored, archived []string) {

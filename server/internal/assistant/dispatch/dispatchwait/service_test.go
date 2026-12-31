@@ -352,3 +352,368 @@ func TestValidationRejectsBadConditions(t *testing.T) {
 		}
 	}
 }
+
+// hookStore wraps a Store so tests can deterministically inject a concurrent transition between Load and UpdateCAS.
+type hookStore struct {
+	Store
+	mu          sync.Mutex
+	onUpdateCAS func(key string)
+}
+
+func (h *hookStore) UpdateCAS(ctx context.Context, key string, expect time.Time, mutate func(*Record) (bool, error)) (*Record, bool, error) {
+	h.mu.Lock()
+	fn := h.onUpdateCAS
+	h.onUpdateCAS = nil
+	h.mu.Unlock()
+	if fn != nil {
+		fn(key)
+	}
+	return h.Store.UpdateCAS(ctx, key, expect, mutate)
+}
+
+func TestExpirePreservesTerminalOutcomeAndDuplicateFlag(t *testing.T) {
+	ctx := context.Background()
+
+	// Already hit: Expire must report OutcomeHit, preserve WakeEventID, and mark Duplicate.
+	rHit := &fakeReader{obs: Observation{Cursor: "c-1", Value: "merged"}}
+	sHit, _, clHit := newTestService(t, rHit)
+	regHit, err := sHit.Register(ctx, baseRequest())
+	if err != nil || regHit.Wake == nil {
+		t.Fatalf("register hit = %+v err=%v", regHit, err)
+	}
+	clHit.t = baseRequest().Deadline.Add(time.Minute)
+	expHit, err := sHit.Expire(ctx, regHit.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expHit.Woke || !expHit.Duplicate || expHit.Outcome != OutcomeHit || expHit.EventID != regHit.Wake.EventID {
+		t.Fatalf("expire after hit = %+v, want Woke=false Duplicate=true Outcome=%q EventID=%q",
+			expHit, OutcomeHit, regHit.Wake.EventID)
+	}
+
+	// Already cancelled: Expire must report OutcomeCancelled and mark Duplicate.
+	rCancel := &fakeReader{obs: Observation{Cursor: "c-1", Value: "open"}}
+	sCancel, _, clCancel := newTestService(t, rCancel)
+	regCancel, err := sCancel.Register(ctx, baseRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := sCancel.Cancel(ctx, regCancel.Key); err != nil || !changed {
+		t.Fatalf("cancel changed=%v err=%v", changed, err)
+	}
+	clCancel.t = baseRequest().Deadline.Add(time.Minute)
+	expCancel, err := sCancel.Expire(ctx, regCancel.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if expCancel.Woke || !expCancel.Duplicate || expCancel.Outcome != OutcomeCancelled {
+		t.Fatalf("expire after cancel = %+v, want Woke=false Duplicate=true Outcome=%q", expCancel, OutcomeCancelled)
+	}
+
+	// Already timed out: second Expire must mark Duplicate.
+	rTimeout := &fakeReader{obs: Observation{Cursor: "c-1", Value: "open"}}
+	sTimeout, _, clTimeout := newTestService(t, rTimeout)
+	regTimeout, err := sTimeout.Register(ctx, baseRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clTimeout.t = baseRequest().Deadline.Add(time.Minute)
+	firstExp, err := sTimeout.Expire(ctx, regTimeout.Key)
+	if err != nil || firstExp.Duplicate || firstExp.Outcome != OutcomeTimeout {
+		t.Fatalf("first expire = %+v err=%v", firstExp, err)
+	}
+	secondExp, err := sTimeout.Expire(ctx, regTimeout.Key)
+	if err != nil || !secondExp.Duplicate || secondExp.Outcome != OutcomeTimeout {
+		t.Fatalf("second expire = %+v err=%v, want Duplicate=true Outcome=%q", secondExp, err, OutcomeTimeout)
+	}
+}
+
+func TestResumePastDeadlineRacingHitDoesNotDuplicateWake(t *testing.T) {
+	ctx := context.Background()
+	cl := &clock{t: time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)}
+	mem := NewMemoryStore()
+	hs := &hookStore{Store: mem}
+	s, err := New(hs, WithReader(&fakeReader{obs: Observation{Cursor: "c-1", Value: "open"}}), WithClock(cl.now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := baseRequest()
+	reg, err := s.Register(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Move past deadline. During the unsatisfied Resume's non-terminal UpdateCAS, a concurrent
+	// satisfied Resume commits open->hit so the subsequent expire() call loses its CAS.
+	cl.t = req.Deadline.Add(time.Minute)
+	var winnerRes *ResumeResult
+	var winnerErr error
+	hs.mu.Lock()
+	hs.onUpdateCAS = func(key string) {
+		winnerRes, winnerErr = s.Resume(ctx, Event{
+			Key: key, Generation: 1, SourceEventID: "cb-hit-wins",
+			Observation: Observation{Cursor: "c-hit", Value: "merged"},
+		})
+	}
+	hs.mu.Unlock()
+
+	loserRes, err := s.Resume(ctx, Event{
+		Key: reg.Key, Generation: 1, SourceEventID: "cb-open-late",
+		Observation: Observation{Cursor: "c-open", Value: "open"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if winnerErr != nil || winnerRes == nil || !winnerRes.Woke {
+		t.Fatalf("winning hit = %+v err=%v, want Woke=true", winnerRes, winnerErr)
+	}
+	if loserRes.Woke {
+		t.Fatalf("unsatisfied expired resume returned duplicate Woke=true: %+v", loserRes)
+	}
+	if loserRes.Outcome != OutcomeHit || loserRes.EventID != "cb-hit-wins" {
+		t.Fatalf("loser result = %+v, want Outcome=%q EventID=cb-hit-wins", loserRes, OutcomeHit)
+	}
+}
+
+func TestExpireSucceedsAcrossConcurrentNonTerminalUpdate(t *testing.T) {
+	ctx := context.Background()
+	cl := &clock{t: time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)}
+	mem := NewMemoryStore()
+	hs := &hookStore{Store: mem}
+	s, err := New(hs, WithReader(&fakeReader{obs: Observation{Cursor: "c-1", Value: "open"}}), WithClock(cl.now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := baseRequest()
+	reg, err := s.Register(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a concurrent non-terminal update (such as recordReadFault) bumping UpdatedAt
+	// right before Expire commits UpdateCAS. Expire must still transition open->timeout.
+	cl.t = req.Deadline.Add(time.Minute)
+	hs.mu.Lock()
+	hs.onUpdateCAS = func(key string) {
+		_, _, _ = mem.UpdateCAS(ctx, key, time.Time{}, func(cur *Record) (bool, error) {
+			cur.LastFault = "transient read timeout"
+			cur.UpdatedAt = cl.t.Add(time.Millisecond)
+			return true, nil
+		})
+	}
+	hs.mu.Unlock()
+
+	res, err := s.Expire(ctx, reg.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != OutcomeTimeout || res.Duplicate {
+		t.Fatalf("expire across non-terminal update = %+v, want Outcome=%q Duplicate=false", res, OutcomeTimeout)
+	}
+	rec, err := mem.Load(ctx, reg.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Outcome != OutcomeTimeout {
+		t.Fatalf("stored outcome = %q, want %q", rec.Outcome, OutcomeTimeout)
+	}
+}
+
+func TestChangedTriggerRecoversBaselineAfterRegisterFault(t *testing.T) {
+	ctx := context.Background()
+
+	newChangedReq := func(now time.Time) RegisterRequest {
+		return RegisterRequest{
+			TodoID: "todo-chg-fault", Revision: "rev-1", ActionKey: "act-1", AttemptID: "att-1", Generation: 1,
+			Condition: Condition{Kind: KindBackground, Reference: "task-99", Trigger: TriggerChanged},
+			Deadline:  now.Add(2 * time.Hour),
+		}
+	}
+
+	t.Run("recover establishes baseline then wakes on change", func(t *testing.T) {
+		r := &fakeReader{err: errors.New("transient read fault")}
+		s, st, cl := newTestService(t, r)
+		reg, err := s.Register(ctx, newChangedReq(cl.t))
+		if err != nil || reg.State != "waiting" {
+			t.Fatalf("register with fault = %+v err=%v, want waiting", reg, err)
+		}
+		rec, err := st.Load(ctx, reg.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.BaselineValue != "" || rec.LastFault == "" {
+			t.Fatalf("post-fault record = %+v, want empty BaselineValue and nonempty LastFault", rec)
+		}
+
+		// First valid Recover observation establishes BaselineValue without spuriously firing.
+		r.err = nil
+		r.obs = Observation{Cursor: "c-1", Value: "running"}
+		wakes, err := s.Recover(ctx)
+		if err != nil || len(wakes) != 0 {
+			t.Fatalf("first recover after fault = %d wakes err=%v, want 0", len(wakes), err)
+		}
+		rec, err = st.Load(ctx, reg.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Outcome != OutcomeOpen || rec.BaselineValue != "running" || rec.Cursor != "c-1" {
+			t.Fatalf("record after baseline recovery = %+v, want open BaselineValue=running Cursor=c-1", rec)
+		}
+
+		// Repeated unchanged value still does not wake.
+		r.obs = Observation{Cursor: "c-2", Value: "running"}
+		wakes, err = s.Recover(ctx)
+		if err != nil || len(wakes) != 0 {
+			t.Fatalf("unchanged recover = %d wakes err=%v, want 0", len(wakes), err)
+		}
+
+		// Changed value wakes once.
+		r.obs = Observation{Cursor: "c-3", Value: "completed"}
+		wakes, err = s.Recover(ctx)
+		if err != nil || len(wakes) != 1 || wakes[0].Key != reg.Key {
+			t.Fatalf("changed recover = %+v err=%v, want 1 wake for %q", wakes, err, reg.Key)
+		}
+		rec, err = st.Load(ctx, reg.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Outcome != OutcomeHit {
+			t.Fatalf("stored outcome = %q, want %q", rec.Outcome, OutcomeHit)
+		}
+
+		// Subsequent Recover finds no open record and never wakes twice.
+		wakes, err = s.Recover(ctx)
+		if err != nil || len(wakes) != 0 {
+			t.Fatalf("post-hit recover = %d wakes err=%v, want 0", len(wakes), err)
+		}
+	})
+
+	t.Run("resume establishes baseline then wakes on change", func(t *testing.T) {
+		r := &fakeReader{err: errors.New("transient read fault")}
+		s, st, cl := newTestService(t, r)
+		reg, err := s.Register(ctx, newChangedReq(cl.t))
+		if err != nil || reg.State != "waiting" {
+			t.Fatalf("register with fault = %+v err=%v, want waiting", reg, err)
+		}
+
+		// First Resume observation establishes BaselineValue without spuriously waking.
+		res1, err := s.Resume(ctx, Event{
+			Key: reg.Key, Generation: 1, SourceEventID: "cb-base",
+			Observation: Observation{Cursor: "c-1", Value: "running"},
+		})
+		if err != nil || res1.Woke || res1.Outcome != OutcomeOpen {
+			t.Fatalf("first resume after fault = %+v err=%v, want Woke=false Outcome=%q", res1, err, OutcomeOpen)
+		}
+		rec, err := st.Load(ctx, reg.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.BaselineValue != "running" {
+			t.Fatalf("BaselineValue = %q, want running", rec.BaselineValue)
+		}
+
+		// Unchanged Resume observation stays open.
+		res2, err := s.Resume(ctx, Event{
+			Key: reg.Key, Generation: 1, SourceEventID: "cb-same",
+			Observation: Observation{Cursor: "c-2", Value: "running"},
+		})
+		if err != nil || res2.Woke || res2.Outcome != OutcomeOpen {
+			t.Fatalf("unchanged resume = %+v err=%v, want Woke=false Outcome=%q", res2, err, OutcomeOpen)
+		}
+
+		// Changed Resume observation wakes once.
+		res3, err := s.Resume(ctx, Event{
+			Key: reg.Key, Generation: 1, SourceEventID: "cb-done",
+			Observation: Observation{Cursor: "c-3", Value: "completed"},
+		})
+		if err != nil || !res3.Woke || res3.Outcome != OutcomeHit || res3.EventID != "cb-done" {
+			t.Fatalf("changed resume = %+v err=%v, want Woke=true Outcome=%q EventID=cb-done", res3, err, OutcomeHit)
+		}
+
+		// Duplicate Resume does not wake again.
+		res4, err := s.Resume(ctx, Event{
+			Key: reg.Key, Generation: 1, SourceEventID: "cb-done",
+			Observation: Observation{Cursor: "c-3", Value: "completed"},
+		})
+		if err != nil || res4.Woke || !res4.Duplicate {
+			t.Fatalf("duplicate resume = %+v err=%v, want Woke=false Duplicate=true", res4, err)
+		}
+	})
+
+	t.Run("resume rereads reader after register fault", func(t *testing.T) {
+		r := &fakeReader{err: errors.New("transient read fault")}
+		s, st, cl := newTestService(t, r)
+		reg, err := s.Register(ctx, newChangedReq(cl.t))
+		if err != nil || reg.State != "waiting" {
+			t.Fatalf("register with fault = %+v err=%v, want waiting", reg, err)
+		}
+
+		// Callback carries no value, so Resume re-reads the now-healthy reader to establish baseline.
+		r.err = nil
+		r.obs = Observation{Cursor: "c-1", Value: "running"}
+		res1, err := s.Resume(ctx, Event{Key: reg.Key, Generation: 1, SourceEventID: "cb-probe-1"})
+		if err != nil || res1.Woke || res1.Outcome != OutcomeOpen {
+			t.Fatalf("probe resume = %+v err=%v, want Woke=false Outcome=%q", res1, err, OutcomeOpen)
+		}
+		rec, err := st.Load(ctx, reg.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.BaselineValue != "running" {
+			t.Fatalf("BaselineValue = %q, want running", rec.BaselineValue)
+		}
+
+		r.obs = Observation{Cursor: "c-2", Value: "completed"}
+		res2, err := s.Resume(ctx, Event{Key: reg.Key, Generation: 1, SourceEventID: "cb-probe-2"})
+		if err != nil || !res2.Woke || res2.Outcome != OutcomeHit {
+			t.Fatalf("changed reread resume = %+v err=%v, want Woke=true Outcome=%q", res2, err, OutcomeHit)
+		}
+	})
+
+	t.Run("register without reader establishes baseline on first resume", func(t *testing.T) {
+		s, st, cl := newTestService(t, nil)
+		reg, err := s.Register(ctx, newChangedReq(cl.t))
+		if err != nil || reg.State != "waiting" {
+			t.Fatalf("register without reader = %+v err=%v, want waiting", reg, err)
+		}
+
+		res1, err := s.Resume(ctx, Event{
+			Key: reg.Key, Generation: 1, SourceEventID: "cb-1",
+			Observation: Observation{Cursor: "c-1", Value: "v1"},
+		})
+		if err != nil || res1.Woke || res1.Outcome != OutcomeOpen {
+			t.Fatalf("first resume without reader = %+v err=%v, want Woke=false Outcome=%q", res1, err, OutcomeOpen)
+		}
+		rec, err := st.Load(ctx, reg.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.BaselineValue != "v1" {
+			t.Fatalf("BaselineValue = %q, want v1", rec.BaselineValue)
+		}
+
+		res2, err := s.Resume(ctx, Event{
+			Key: reg.Key, Generation: 1, SourceEventID: "cb-2",
+			Observation: Observation{Cursor: "c-2", Value: "v2"},
+		})
+		if err != nil || !res2.Woke || res2.Outcome != OutcomeHit {
+			t.Fatalf("second resume without reader = %+v err=%v, want Woke=true Outcome=%q", res2, err, OutcomeHit)
+		}
+	})
+
+	t.Run("explicit changed observation with cursor wakes immediately without prior baseline", func(t *testing.T) {
+		r := &fakeReader{err: errors.New("transient read fault")}
+		s, _, cl := newTestService(t, r)
+		reg, err := s.Register(ctx, newChangedReq(cl.t))
+		if err != nil || reg.State != "waiting" {
+			t.Fatalf("register with fault = %+v err=%v, want waiting", reg, err)
+		}
+
+		r.err = nil
+		r.obs = Observation{Cursor: "c-2", Value: "completed", Changed: true}
+		wakes, err := s.Recover(ctx)
+		if err != nil || len(wakes) != 1 || wakes[0].Key != reg.Key {
+			t.Fatalf("explicit changed recover = %+v err=%v, want 1 wake for %q", wakes, err, reg.Key)
+		}
+	})
+}

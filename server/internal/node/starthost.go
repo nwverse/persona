@@ -116,17 +116,15 @@ func hostCapFor[C any](n *Node, kind string) (C, error) {
 // recordedTerminalHost keeps Resume on the original host after a verified
 // reclaim. A newer pane always wins.
 func (n *Node) recordedTerminalHost(id string) string {
-	st, _ := n.state.get(id)
-	pane := st.Pane
+	st, _ := n.state.Get(id)
+	pane := st.Pane()
 	if pane == "" {
-		n.mu.Lock()
-		pane = n.lastPanes[id]
-		n.mu.Unlock()
+		pane = n.panes.View().LastPane(id)
 	}
 	if pane != "" {
 		return host.ParsePane(pane).Kind
 	}
-	if st.ReclaimedHerdr {
+	if st.ReclaimedHerdr() {
 		return host.Herdr
 	}
 	return ""

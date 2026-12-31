@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/md5"
 	"database/sql"
 	"encoding/hex"
@@ -68,6 +69,15 @@ const (
 	maxCursorCLIMessages   = 5000
 )
 
+// Bounds of the connector files read into memory (vars for tests).
+var (
+	maxConnectorTranscriptBytes = int64(64 << 20) // Gemini CLI and Antigravity transcripts
+	maxConnectorSidecarBytes    = int64(1 << 20)  // workspace.json and metadata.json
+	maxAntigravityArtifactBytes = int64(4 << 20)  // task.md, plan and walkthrough artifacts
+	maxCursorKVValueBytes       = int64(64 << 20) // one Cursor database value
+	maxCursorMetaBytes          = int64(1 << 20)  // Cursor CLI meta row
+)
+
 // harnessLabels names the supported coding agents.
 var harnessLabels = map[string]string{
 	"claude-code": "Claude Code",
@@ -124,9 +134,17 @@ func connectorSources() []string {
 }
 
 func newestFirst(recs []*SessionRecord) []*SessionRecord {
+	out, _ := newestFirstChecked(recs)
+	return out
+}
+
+func newestFirstChecked(recs []*SessionRecord) ([]*SessionRecord, bool) {
 	recs = slices.DeleteFunc(recs, func(r *SessionRecord) bool { return r == nil || len(r.Turns) == 0 })
 	slices.SortFunc(recs, func(a, b *SessionRecord) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
-	return recs[:min(len(recs), maxConnectorSessions)]
+	if len(recs) > maxConnectorSessions {
+		return recs[:maxConnectorSessions], true
+	}
+	return recs, false
 }
 
 // finishRecord fills what every parser derives the same way: counts, title, project and files.
@@ -229,14 +247,17 @@ func openReadOnly(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-// fileStamp is a database and its write-ahead log as one change marker.
+// fileStamp is a database and its write-ahead log as one change marker. Symlinks and non-regular files are refused.
 func fileStamp(path string) (string, bool) {
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return "", false
 	}
 	s := fmt.Sprintf("%d/%d", fi.Size(), fi.ModTime().UnixNano())
-	if wi, err := os.Stat(path + "-wal"); err == nil {
+	if wi, err := os.Lstat(path + "-wal"); err == nil {
+		if wi.Mode()&os.ModeSymlink != 0 || !wi.Mode().IsRegular() {
+			return "", false
+		}
 		s += fmt.Sprintf("+%d/%d", wi.Size(), wi.ModTime().UnixNano())
 	}
 	return s, true
@@ -249,22 +270,23 @@ type stampCache struct {
 }
 
 type stampEntry struct {
-	stamp string
-	at    time.Time // when recs were parsed
-	seen  time.Time // when the source was last asked for; unseen for parseCacheIdle drops the entry
-	recs  []*SessionRecord
+	stamp      string
+	at         time.Time // when recs were parsed
+	seen       time.Time // when the source was last asked for; unseen for parseCacheIdle drops the entry
+	recs       []*SessionRecord
+	incomplete bool
 }
 
 var connCache = &stampCache{m: map[string]stampEntry{}}
 
 func (c *stampCache) get(key, stamp string, every time.Duration, parse func() []*SessionRecord) []*SessionRecord {
-	recs, _ := c.getChecked(key, stamp, every, func() ([]*SessionRecord, bool) {
-		return parse(), true
+	recs, _ := c.getChecked(key, stamp, every, func() ([]*SessionRecord, bool, bool) {
+		return parse(), false, true
 	})
 	return recs
 }
 
-func (c *stampCache) getChecked(key, stamp string, every time.Duration, parse func() ([]*SessionRecord, bool)) ([]*SessionRecord, bool) {
+func (c *stampCache) getChecked(key, stamp string, every time.Duration, parse func() (recs []*SessionRecord, incomplete bool, ok bool)) ([]*SessionRecord, bool) {
 	now := time.Now()
 	c.mu.Lock()
 	e, ok := c.m[key]
@@ -274,11 +296,11 @@ func (c *stampCache) getChecked(key, stamp string, every time.Duration, parse fu
 	}
 	c.mu.Unlock()
 	if !ok || (e.stamp != stamp && time.Since(e.at) >= every) {
-		recs, complete := parse()
-		if !complete {
-			return nil, false
+		recs, incomplete, parsed := parse()
+		if !parsed {
+			return nil, true
 		}
-		e = stampEntry{stamp: stamp, at: time.Now(), seen: now, recs: recs}
+		e = stampEntry{stamp: stamp, at: time.Now(), seen: now, recs: recs, incomplete: incomplete}
 		c.mu.Lock()
 		c.m[key] = e
 		for k, old := range c.m {
@@ -292,7 +314,7 @@ func (c *stampCache) getChecked(key, stamp string, every time.Duration, parse fu
 	for i, r := range e.recs {
 		out[i] = copyRecord(r)
 	}
-	return out, true
+	return out, e.incomplete
 }
 
 // ---- Cursor (editor) ----
@@ -323,14 +345,13 @@ func cursorSessionsChecked(home string) ([]*SessionRecord, bool) {
 	var out []*SessionRecord
 	incomplete := false
 	if stamp, ok := fileStamp(global); ok {
-		recs, complete := connCache.getChecked("cursor:"+global, stamp, cursorRescanEvery, func() ([]*SessionRecord, bool) {
+		recs, inc := connCache.getChecked("cursor:"+global, stamp, cursorRescanEvery, func() ([]*SessionRecord, bool, bool) {
 			return parseCursorGlobalChecked(global, cursorWorkspaces(filepath.Join(user, "workspaceStorage")))
 		})
-		if !complete {
+		if inc {
 			incomplete = true
-		} else {
-			out = append(out, recs...)
 		}
+		out = append(out, recs...)
 	}
 	// Cursor agent transcripts (Claude Code shaped JSONL).
 	root := filepath.Join(home, ".cursor", "projects")
@@ -351,7 +372,7 @@ func cursorSessionsChecked(home string) ([]*SessionRecord, bool) {
 			incomplete = true
 			return nil
 		}
-		if fi.Size() == 0 {
+		if !fi.Mode().IsRegular() || fi.Size() == 0 {
 			return nil
 		}
 		rec := cachedParseFile(fileEntry{path: path, mod: fi.ModTime(), size: fi.Size()})
@@ -371,7 +392,8 @@ func cursorSessionsChecked(home string) ([]*SessionRecord, bool) {
 	}); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		incomplete = true
 	}
-	return newestFirst(append(out, recs...)), incomplete
+	trimmed, capped := newestFirstChecked(append(out, recs...))
+	return trimmed, incomplete || capped
 }
 
 // cursorProjectName is the project folder name Cursor encodes in ~/.cursor/projects/<Users-me-src-app>.
@@ -396,7 +418,7 @@ func cursorWorkspaces(dir string) map[string]string {
 		if !e.IsDir() {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, e.Name(), "workspace.json"))
+		raw, err := readRegularFileBounded(filepath.Join(dir, e.Name(), "workspace.json"), maxConnectorSidecarBytes)
 		if err != nil {
 			continue
 		}
@@ -410,12 +432,16 @@ func cursorWorkspaces(dir string) map[string]string {
 		if u, err := url.Parse(ws.Folder); err == nil && u.Scheme == "file" {
 			folder = u.Path
 		}
-		db, err := openReadOnly(filepath.Join(dir, e.Name(), "state.vscdb"))
+		dbPath := filepath.Join(dir, e.Name(), "state.vscdb")
+		if _, ok := fileStamp(dbPath); !ok {
+			continue
+		}
+		db, err := openReadOnly(dbPath)
 		if err != nil {
 			continue
 		}
 		var val string
-		if db.QueryRow(`SELECT value FROM ItemTable WHERE key = 'composer.composerData'`).Scan(&val) == nil {
+		if db.QueryRow(`SELECT value FROM ItemTable WHERE key = 'composer.composerData' AND length(CAST(value AS BLOB)) <= ?`, maxCursorKVValueBytes).Scan(&val) == nil {
 			var cd struct {
 				AllComposers []struct {
 					ComposerID string `json:"composerId"`
@@ -482,14 +508,14 @@ func (b cursorBubble) role() string {
 }
 
 func parseCursorGlobal(path string, workspaces map[string]string) []*SessionRecord {
-	recs, _ := parseCursorGlobalChecked(path, workspaces)
+	recs, _, _ := parseCursorGlobalChecked(path, workspaces)
 	return recs
 }
 
-func parseCursorGlobalChecked(path string, workspaces map[string]string) ([]*SessionRecord, bool) {
+func parseCursorGlobalChecked(path string, workspaces map[string]string) (recs []*SessionRecord, incomplete bool, ok bool) {
 	db, err := openReadOnly(path)
 	if err != nil {
-		return nil, false
+		return nil, true, false
 	}
 	defer db.Close()
 	// Pick the newest composers by their timestamps alone (SQLite reads them; Go decodes nothing), then fully
@@ -497,11 +523,12 @@ func parseCursorGlobalChecked(path string, workspaces map[string]string) ([]*Ses
 	rows, err := db.Query(`SELECT key FROM (
 		SELECT key, CAST(value AS TEXT) AS v FROM cursorDiskKV
 		WHERE key >= 'composerData:' AND key < 'composerData;' AND value IS NOT NULL
+			AND length(CAST(value AS BLOB)) <= ?
 	) WHERE json_valid(v)
 	ORDER BY max(coalesce(json_extract(v, '$.lastUpdatedAt'), 0), coalesce(json_extract(v, '$.createdAt'), 0)) DESC
-	LIMIT ?`, maxConnectorSessions+1)
+	LIMIT ?`, maxCursorKVValueBytes, maxConnectorSessions+1)
 	if err != nil {
-		return nil, false
+		return nil, true, false
 	}
 	var keys []string
 	for rows.Next() {
@@ -512,17 +539,17 @@ func parseCursorGlobalChecked(path string, workspaces map[string]string) ([]*Ses
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, false
+		return nil, true, false
 	}
 	rows.Close()
-	incomplete := len(keys) > maxConnectorSessions
+	incomplete = len(keys) > maxConnectorSessions
 	if incomplete {
 		keys = keys[:maxConnectorSessions]
 	}
 	var comps []cursorComposer
 	for _, key := range keys {
 		var val []byte
-		if db.QueryRow(`SELECT value FROM cursorDiskKV WHERE key = ?`, key).Scan(&val) != nil {
+		if db.QueryRow(`SELECT value FROM cursorDiskKV WHERE key = ? AND length(CAST(value AS BLOB)) <= ?`, key, maxCursorKVValueBytes).Scan(&val) != nil {
 			continue
 		}
 		var c cursorComposer
@@ -543,21 +570,26 @@ func parseCursorGlobalChecked(path string, workspaces map[string]string) ([]*Ses
 		if len(c.Headers) > 0 {
 			byID := map[string]cursorBubble{}
 			prefix := "bubbleId:" + c.ComposerID + ":"
-			brows, err := db.Query(`SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? AND value IS NOT NULL`, prefix, "bubbleId:"+c.ComposerID+";")
-			if err == nil {
-				for brows.Next() {
-					var key string
-					var val []byte
-					if brows.Scan(&key, &val) != nil {
-						continue
-					}
-					var b cursorBubble
-					if json.Unmarshal(val, &b) == nil {
-						byID[strings.TrimPrefix(key, prefix)] = b
-					}
-				}
-				brows.Close()
+			brows, err := db.Query(`SELECT key, value FROM cursorDiskKV WHERE key >= ? AND key < ? AND value IS NOT NULL AND length(CAST(value AS BLOB)) <= ?`, prefix, "bubbleId:"+c.ComposerID+";", maxCursorKVValueBytes)
+			if err != nil {
+				return nil, true, false
 			}
+			for brows.Next() {
+				var key string
+				var val []byte
+				if brows.Scan(&key, &val) != nil {
+					continue
+				}
+				var b cursorBubble
+				if json.Unmarshal(val, &b) == nil {
+					byID[strings.TrimPrefix(key, prefix)] = b
+				}
+			}
+			if err := brows.Err(); err != nil {
+				brows.Close()
+				return nil, true, false
+			}
+			brows.Close()
 			for _, h := range c.Headers {
 				if b, ok := byID[h.BubbleID]; ok {
 					bubbles = append(bubbles, b)
@@ -607,7 +639,7 @@ func parseCursorGlobalChecked(path string, workspaces map[string]string) ([]*Ses
 		}
 		out = append(out, finishRecord(rec))
 	}
-	return out, !incomplete
+	return out, incomplete, true
 }
 
 // ---- Cursor CLI ----
@@ -640,28 +672,28 @@ func cursorCLISessionsChecked(home string) ([]*SessionRecord, bool) {
 			if !ok {
 				continue
 			}
-			recs, complete := connCache.getChecked("cursor-cli:"+path, stamp, 0, func() ([]*SessionRecord, bool) {
+			recs, inc := connCache.getChecked("cursor-cli:"+path, stamp, 0, func() ([]*SessionRecord, bool, bool) {
 				r := parseCursorCLI(path, c.Name())
 				if r == nil {
-					return nil, false
+					return nil, true, false
 				}
-				return []*SessionRecord{r}, true
+				return []*SessionRecord{r}, false, true
 			})
-			if !complete {
+			if inc {
 				incomplete = true
-				continue
 			}
 			out = append(out, recs...)
 		}
 	}
-	return newestFirst(out), incomplete
+	trimmed, capped := newestFirstChecked(out)
+	return trimmed, incomplete || capped
 }
 
 // storeBytes is the size of a SQLite database and its write-ahead log.
 func storeBytes(path string) int64 {
 	var n int64
 	for _, p := range []string{path, path + "-wal"} {
-		if fi, err := os.Stat(p); err == nil {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
 			n += fi.Size()
 		}
 	}
@@ -678,7 +710,7 @@ func parseCursorCLI(path, id string) *SessionRecord {
 	}
 	defer db.Close()
 	var hexMeta string
-	if db.QueryRow(`SELECT value FROM meta WHERE key = '0'`).Scan(&hexMeta) != nil {
+	if db.QueryRow(`SELECT value FROM meta WHERE key = '0' AND length(CAST(value AS BLOB)) <= ?`, maxCursorMetaBytes).Scan(&hexMeta) != nil {
 		return nil
 	}
 	rawMeta, err := hex.DecodeString(strings.TrimSpace(hexMeta))
@@ -733,7 +765,7 @@ func parseCursorCLI(path, id string) *SessionRecord {
 		walk(meta.Root, 0)
 	}
 	if len(msgs) == 0 { // no tree: every JSON blob in storage order
-		rows, err := db.Query(`SELECT data FROM blobs WHERE hex(substr(data, 1, 1)) = '7B'`)
+		rows, err := db.Query(`SELECT data FROM blobs WHERE hex(substr(data, 1, 1)) = '7B' AND length(data) <= ?`, budget)
 		if err != nil {
 			return nil
 		}
@@ -867,21 +899,21 @@ func antigravitySessionsChecked(home string) ([]*SessionRecord, bool) {
 				continue
 			}
 			id, layout := e.Name(), base
-			recs, complete := connCache.getChecked("agy:"+dir, stamp, 0, func() ([]*SessionRecord, bool) {
+			recs, inc := connCache.getChecked("agy:"+dir, stamp, 0, func() ([]*SessionRecord, bool, bool) {
 				r := parseAntigravity(dir, id, layout)
 				if r == nil {
-					return nil, false
+					return nil, true, false
 				}
-				return []*SessionRecord{r}, true
+				return []*SessionRecord{r}, false, true
 			})
-			if !complete {
+			if inc {
 				incomplete = true
-				continue
 			}
 			out = append(out, recs...)
 		}
 	}
-	return newestFirst(out), incomplete
+	trimmed, capped := newestFirstChecked(out)
+	return trimmed, incomplete || capped
 }
 
 var agyArtifacts = []string{"task.md", "implementation_plan.md", "walkthrough.md"}
@@ -890,7 +922,7 @@ var agyArtifacts = []string{"task.md", "implementation_plan.md", "walkthrough.md
 func dirStamp(dir string) string {
 	var b strings.Builder
 	for _, p := range append([]string{filepath.Join(".system_generated", "logs", "transcript.jsonl")}, agyArtifacts...) {
-		if fi, err := os.Stat(filepath.Join(dir, p)); err == nil {
+		if fi, err := os.Lstat(filepath.Join(dir, p)); err == nil && fi.Mode().IsRegular() {
 			fmt.Fprintf(&b, "%s:%d/%d;", p, fi.Size(), fi.ModTime().UnixNano())
 		}
 	}
@@ -912,14 +944,14 @@ func parseAntigravity(dir, id, layout string) *SessionRecord {
 		ToolCalls []map[string]any `json:"tool_calls"`
 	}
 	var steps []step
-	if f, err := os.Open(filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl")); err == nil {
-		_ = eachLine(f, maxSessionFileBytes, func(line []byte) {
+	if f, err := openRegularFile(filepath.Join(dir, ".system_generated", "logs", "transcript.jsonl")); err == nil {
+		_ = eachLine(io.LimitReader(f, maxConnectorTranscriptBytes), maxSessionFileBytes, func(line []byte) {
 			var s step
 			if json.Unmarshal(line, &s) == nil {
 				steps = append(steps, s)
 			}
 		})
-		f.Close()
+		_ = f.Close()
 	}
 	slices.SortStableFunc(steps, func(a, b step) int { return cmp.Compare(a.Index, b.Index) })
 	for _, s := range steps {
@@ -972,7 +1004,7 @@ func parseAntigravity(dir, id, layout string) *SessionRecord {
 			Summary   string `json:"summary"`
 			UpdatedAt string `json:"updatedAt"`
 		}
-		if m, err := os.ReadFile(path + ".metadata.json"); err == nil && json.Unmarshal(m, &meta) == nil {
+		if m, err := readRegularFileBounded(path+".metadata.json", maxConnectorSidecarBytes); err == nil && json.Unmarshal(m, &meta) == nil {
 			at = cmp.Or(parseRFC3339(meta.UpdatedAt), at)
 		}
 		text := "[" + name + "] " + string(raw)
@@ -991,28 +1023,50 @@ func parseAntigravity(dir, id, layout string) *SessionRecord {
 	return finishRecord(rec)
 }
 
-// readFileWithMod reads a file and its modification time through one handle (it may vanish in between).
+// readFileWithMod reads a bounded regular file and its modification time through one handle (it may vanish in
+// between).
 func readFileWithMod(path string) ([]byte, time.Time, error) {
-	f, err := os.Open(path)
+	f, err := openRegularFile(path)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, withoutPath(err)
 	}
-	raw, err := io.ReadAll(f)
-	return raw, fi.ModTime(), err
+	if fi.Size() > maxAntigravityArtifactBytes {
+		return nil, time.Time{}, errFileTooLarge
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAntigravityArtifactBytes+1))
+	if err != nil {
+		return nil, time.Time{}, withoutPath(err)
+	}
+	if int64(len(raw)) > maxAntigravityArtifactBytes {
+		return nil, time.Time{}, errFileTooLarge
+	}
+	return raw, fi.ModTime(), nil
 }
 
 // eachLine calls fn with every line of r (without its line ending) of at most maxLine bytes; a longer line is
 // skipped and reading goes on after it.
 func eachLine(r io.Reader, maxLine int, fn func([]byte)) error {
+	return eachLineContext(context.Background(), r, maxLine, func(_ int, line []byte) {
+		fn(line)
+	})
+}
+
+// eachLineContext is eachLine with cooperative context cancellation and 1-based physical line numbering
+// (including skipped overlong lines so subsequent turns keep their true line numbers).
+func eachLineContext(ctx context.Context, r io.Reader, maxLine int, fn func(lineNo int, line []byte)) error {
 	br := bufio.NewReaderSize(r, 64<<10)
 	var buf []byte
 	over := false
+	lineNo := 0
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		chunk, err := br.ReadSlice('\n')
 		if !over {
 			if len(buf)+len(chunk) > maxLine+1 { // +1: the newline
@@ -1024,8 +1078,11 @@ func eachLine(r io.Reader, maxLine int, fn func([]byte)) error {
 		if err == bufio.ErrBufferFull {
 			continue
 		}
-		if !over && len(buf) > 0 {
-			fn(bytes.TrimRight(buf, "\r\n"))
+		if over || len(buf) > 0 {
+			lineNo++
+			if !over {
+				fn(lineNo, bytes.TrimRight(buf, "\r\n"))
+			}
 		}
 		buf, over = buf[:0], false
 		if err != nil {
@@ -1071,8 +1128,11 @@ func geminiCLISessionsChecked(home string) ([]*SessionRecord, bool) {
 				incomplete = true
 				continue
 			}
-			if fi.Size() == 0 || fi.Size() > 64<<20 {
-				if fi.Size() > 64<<20 {
+			if !fi.Mode().IsRegular() {
+				continue
+			}
+			if fi.Size() == 0 || fi.Size() > maxConnectorTranscriptBytes {
+				if fi.Size() > maxConnectorTranscriptBytes {
 					incomplete = true
 				}
 				continue
@@ -1086,7 +1146,8 @@ func geminiCLISessionsChecked(home string) ([]*SessionRecord, bool) {
 			out = append(out, rec)
 		}
 	}
-	return newestFirst(out), incomplete
+	trimmed, capped := newestFirstChecked(out)
+	return trimmed, incomplete || capped
 }
 
 type geminiMessage struct {
@@ -1112,7 +1173,7 @@ type geminiSession struct {
 }
 
 func parseGeminiCLI(path string, mod time.Time) *SessionRecord {
-	raw, err := os.ReadFile(path)
+	raw, err := readRegularFileBounded(path, maxConnectorTranscriptBytes)
 	if err != nil {
 		return nil
 	}

@@ -111,50 +111,42 @@ func NewA2AHop(base platform.Base, sessions platform.SessionLookup, wakes *a2aho
 
 func requireA2AHopPorts(base platform.Base, sessions platform.SessionLookup, wakes *a2ahop.WakeBook,
 	inTurn *inturn.Book[a2ahop.Note], p A2AHopPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"SessionLookup", sessions != nil},
-		{"WakeBook", wakes != nil},
-		{"InTurnBook", inTurn != nil},
-		{"Settings", p.Settings != nil},
-		{"TrackPolicy", p.TrackPolicy != nil},
-		{"MachineByName", p.MachineByName != nil},
-		{"MachineKnown", p.MachineKnown != nil},
-		{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
-		{"GuestOf", p.GuestOf != nil},
-		{"SelfSpace", p.SelfSpace != nil},
-		{"IsA2ASubagent", p.IsA2ASubagent != nil},
-		{"ArchivedRow", p.ArchivedRow != nil},
-		{"DeletedConversation", p.DeletedConversation != nil},
-		{"ConversationAvailable", p.ConversationAvailable != nil},
-		{"HiddenByDirectory", p.HiddenByDirectory != nil},
-		{"MachinePending", p.MachinePending != nil},
-		{"CredentialRevoked", p.CredentialRevoked != nil},
-		{"CallerCapabilityCeiling", p.CallerCapabilityCeiling != nil},
-		{"CheckDispatchCapacity", p.CheckDispatchCapacity != nil},
-		{"A2ACanSendMessage", p.A2ACanSendMessage != nil},
-		{"AdmitA2ALaunchBudget", p.AdmitA2ALaunchBudget != nil},
-		{"AdmitA2AStopLoss", p.AdmitA2AStopLoss != nil},
-		{"PropagateA2ATaint", p.PropagateA2ATaint != nil},
-		{"RecordSessionContentTaint", p.RecordSessionContentTaint != nil},
-		{"RecordA2ASubagent", p.RecordA2ASubagent != nil},
-		{"ForgetA2ASubagent", p.ForgetA2ASubagent != nil},
-		{"CheckHop", p.CheckHop != nil},
-		{"ConsumeHopAnswer", p.ConsumeHopAnswer != nil},
-		{"RecordDeliveredHop", p.RecordDeliveredHop != nil},
-		{"OwnerTurnActive", p.OwnerTurnActive != nil},
-		{"RefusalStops", p.RefusalStops != nil},
-		{"StartResultUnknown", p.StartResultUnknown != nil},
-		{"SendUnknown", p.SendUnknown != nil},
-	}
-	for _, c := range checks {
-		if !c.ok {
-			panic("assembly.NewA2AHop: missing required port " + c.name)
-		}
-	}
+	requirePorts("NewA2AHop",
+		portCheck{"Base", base != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"WakeBook", wakes != nil},
+		portCheck{"InTurnBook", inTurn != nil},
+		portCheck{"Settings", p.Settings != nil},
+		portCheck{"TrackPolicy", p.TrackPolicy != nil},
+		portCheck{"MachineByName", p.MachineByName != nil},
+		portCheck{"MachineKnown", p.MachineKnown != nil},
+		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
+		portCheck{"GuestOf", p.GuestOf != nil},
+		portCheck{"SelfSpace", p.SelfSpace != nil},
+		portCheck{"IsA2ASubagent", p.IsA2ASubagent != nil},
+		portCheck{"ArchivedRow", p.ArchivedRow != nil},
+		portCheck{"DeletedConversation", p.DeletedConversation != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"HiddenByDirectory", p.HiddenByDirectory != nil},
+		portCheck{"MachinePending", p.MachinePending != nil},
+		portCheck{"CredentialRevoked", p.CredentialRevoked != nil},
+		portCheck{"CallerCapabilityCeiling", p.CallerCapabilityCeiling != nil},
+		portCheck{"CheckDispatchCapacity", p.CheckDispatchCapacity != nil},
+		portCheck{"A2ACanSendMessage", p.A2ACanSendMessage != nil},
+		portCheck{"AdmitA2ALaunchBudget", p.AdmitA2ALaunchBudget != nil},
+		portCheck{"AdmitA2AStopLoss", p.AdmitA2AStopLoss != nil},
+		portCheck{"PropagateA2ATaint", p.PropagateA2ATaint != nil},
+		portCheck{"RecordSessionContentTaint", p.RecordSessionContentTaint != nil},
+		portCheck{"RecordA2ASubagent", p.RecordA2ASubagent != nil},
+		portCheck{"ForgetA2ASubagent", p.ForgetA2ASubagent != nil},
+		portCheck{"CheckHop", p.CheckHop != nil},
+		portCheck{"ConsumeHopAnswer", p.ConsumeHopAnswer != nil},
+		portCheck{"RecordDeliveredHop", p.RecordDeliveredHop != nil},
+		portCheck{"OwnerTurnActive", p.OwnerTurnActive != nil},
+		portCheck{"RefusalStops", p.RefusalStops != nil},
+		portCheck{"StartResultUnknown", p.StartResultUnknown != nil},
+		portCheck{"SendUnknown", p.SendUnknown != nil},
+	)
 }
 
 type a2aHopHost struct {

@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +28,7 @@ const handoffTestValue = "synthetic-handoff-value-5b1e9d"
 func handoffTestNode() *Node {
 	n := launchKeyTestNode()
 	n.secrets = newSecretStage()
-	n.keeperState = newAssistantKeeper() // resident: only such a node takes hand-offs
+	residentOf(n) // resident: only such a node takes hand-offs
 	return n
 }
 
@@ -206,30 +205,6 @@ func TestSecretEnvOverTheSocket(t *testing.T) {
 	}
 }
 
-// The connection's line filter hides values only once there are some, framed or not.
-func TestScrubFilter(t *testing.T) {
-	s := nodekit.NewSecretScrubber()
-	line := []byte(`{"result":{"text":"` + handoffTestValue + `"}}` + "\n")
-	if got := s.Filter(line); string(got) != string(line) {
-		t.Fatalf("nothing staged: %s", got)
-	}
-	s.Add([]byte(handoffTestValue))
-	if got := s.Filter(line); strings.Contains(string(got), handoffTestValue) || !strings.HasSuffix(string(got), "}}\n") {
-		t.Fatalf("staged: %s", got)
-	}
-	for _, framed := range []bool{false, true} {
-		var out syncBuffer
-		p := rpc.New("t", &out)
-		p.LineFilter = s.Filter
-		_, end := servePeer(t, p, framed)
-		_ = p.Notify("session.items", map[string]any{"items": []any{map[string]any{"text": handoffTestValue}}})
-		end()
-		if !strings.Contains(out.String(), "session.items") || strings.Contains(out.String(), handoffTestValue) {
-			t.Fatalf("framed=%t sent: %q", framed, out.String())
-		}
-	}
-}
-
 // Staging hides the values in what the node sends from then on, a terminal frame's base64 included, at any offset.
 func TestStagedValuesAreHidden(t *testing.T) {
 	launchKeyHome(t)
@@ -237,12 +212,12 @@ func TestStagedValuesAreHidden(t *testing.T) {
 	if _, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue)); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.scrubBytes([]byte("out: " + handoffTestValue)); string(got) != "out: "+proto.Redacted {
+	if got := n.handoffs().scrub.Bytes([]byte("out: " + handoffTestValue)); string(got) != "out: "+proto.Redacted {
 		t.Fatalf("terminal bytes: %q", got)
 	}
 	for _, lead := range []string{"", "a", "ab"} { // every base64 alignment
 		frame := base64.StdEncoding.EncodeToString([]byte("\x1b[1m" + lead + handoffTestValue + "\r\n"))
-		dec, err := base64.StdEncoding.DecodeString(n.scrubB64(frame))
+		dec, err := base64.StdEncoding.DecodeString(n.handoffs().scrub.Base64(frame))
 		if err != nil || bytes.Contains(dec, []byte(handoffTestValue)) || !bytes.Contains(dec, []byte(lead+proto.Redacted)) {
 			t.Fatalf("frame with %q in front: %v %q", lead, err, dec)
 		}
@@ -329,15 +304,9 @@ func TestSecretStartCommand(t *testing.T) {
 // withListedLaunchers has the launcher list hold list, with scripts where they are, for one test.
 func withListedLaunchers(t *testing.T, list []proto.Launcher, scripts map[string]string) {
 	t.Helper()
-	launcherCache.Lock()
-	oldList, oldScripts := launcherCache.list, launcherCache.scripts
-	launcherCache.list, launcherCache.scripts = list, scripts
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.scripts = oldList, oldScripts
-		launcherCache.Unlock()
-	})
+	saveAndRestoreNodeLauncherState(t)
+	tkSetDiscoveryList(list)
+	tkSetDiscoveryScripts(scripts)
 }
 
 // A launcher script on PATH and a function or alias of the login shell take a hand-off too (#20563, owner decision
@@ -421,7 +390,7 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 	if caps := (&Node{}).capabilities(); slices.Contains(caps, nodeproto.SecretEnv) || !slices.Contains(caps, nodeproto.SecretRun) {
 		t.Fatalf("one connection's node: %v", caps)
 	}
-	if caps := (&Node{keeperState: newAssistantKeeper()}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
+	if caps := (&Node{handsOn: newResidentShare().kept}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
 		t.Fatalf("a resident node: %v", caps)
 	}
 }
@@ -429,7 +398,7 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 // A node that serves one connection takes no hand-off: it would forget what it hides with that connection.
 func TestSecretStageNeedsAResidentNode(t *testing.T) {
 	n := handoffTestNode()
-	n.keeperState = nil
+	n.handsOn = nil
 	if _, err := n.secretStageCall(json.RawMessage(`{"check":true}`)); err == nil || !strings.Contains(err.Error(), "resident") {
 		t.Fatalf("one connection's node: %v", err)
 	}

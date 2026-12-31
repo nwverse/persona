@@ -390,6 +390,7 @@ func (u *usageWindowsHub) mergeLocked(sources []usageSource, now time.Time) []pr
 			acct := sample.UsageAccount
 			// what a node says of where it came from is not taken: it is this machine, by the name it has now
 			acct.Local, acct.Machines, acct.MachineIDs, acct.MachineLaunchers, acct.Sources, acct.Problem, acct.Ref = true, []string{name}, []wireids.MachineID{wireids.MachineID(id)}, nil, nil, "", ""
+			acct.Seats = nil
 			acct.Origin = id + "/" + strconv.Itoa(n)
 			acct.CodexAccountKey, acct.Details = sample.AccountKey, sample.Details
 			if acct.ReadingSource == proto.UsageReadingLocalFile && !validLocalFileUsageSource(sample.SourceKey) {
@@ -434,10 +435,14 @@ func (u *usageWindowsHub) mergeLocked(sources []usageSource, now time.Time) []pr
 // dropped, and the remaining samples are marked stale according to their source. Accounts show where they were seen
 // and the gateway's name when available. The most used accounts come first, stale ones last.
 func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAccount {
+	supersededRollouts := supersededCodexRollouts(in, now)
 	var live, passed []proto.UsageAccount
 	fileAccounts := map[string]proto.UsageAccount{}
 	for _, a := range in {
 		if now.Sub(a.SampledAt) > usageHubMaxAge {
+			continue
+		}
+		if supersededRollouts[a.Origin] && a.ReadingSource == proto.UsageReadingRollout {
 			continue
 		}
 		if a.Pass { // an extension's row stands as it was sent
@@ -812,6 +817,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		claudeDetails := naming < 0 && namedLocal >= 0 && provider == "claude"
 		if naming >= 0 {
 			acct.Name, acct.Plan = members[naming].Name, members[naming].Plan
+			acct.Forwarded = members[naming].Forwarded
 		} else if claudeDetails {
 			// A Claude persona_account sample owns its plan exclusively via Details.Plan; ignore any
 			// heuristic top-level Name/Plan from local samples (including legacy/restored nodes).
@@ -835,6 +841,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		}
 		latestSnapshotOnly := acct.Provider == "codex" || (provider == antigravityUsageProvider && hasAccountKey)
 		var sources, machines []string
+		var seats []proto.UsageSeat
 		var machineIDs []wireids.MachineID
 		for i, m := range members {
 			if !claudeDetails && acct.AccountLabel == "" {
@@ -859,6 +866,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			acct.LocalReadings = append(acct.LocalReadings, m.LocalReadings...)
 			acct.Local = acct.Local || m.Local
 			sources = append(sources, m.Sources...)
+			seats = append(seats, m.Seats...)
 			machines = append(machines, m.Machines...)
 			if len(m.MachineIDs) > 0 {
 				machineIDs = append(machineIDs, m.MachineIDs...)
@@ -896,6 +904,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		if acct.Windows == nil {
 			acct.Windows = []proto.UsageWindow{} // a JSON list, not null: clients filter it as one
 		}
+		acct.Seats = usageSeatsBySource(seats)
 		acct.Sources, acct.Machines, acct.MachineIDs = uniqueSorted(sources), uniqueSorted(machines), uniqueSortedMachineIDs(machineIDs)
 		acct.HasAccountDetails = acct.Details != nil
 		acct.Ref, acct.Origin = firstOf(members, func(m proto.UsageAccount) string { return m.Ref }), firstOf(members, func(m proto.UsageAccount) string { return m.Origin })
@@ -954,6 +963,75 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 	}
 	sortUsageAccounts(out)
 	return append(out, passed...) // an extension's rows last, in the order it gave them
+}
+
+// supersededCodexRollouts identifies stale fallback readings that a machine has clearly replaced with one verified
+// live Codex account. Rollout samples have no account key, so this is deliberately per machine and all-or-nothing:
+// multiple account keys or any additional unidentified local source leaves every historical reading available.
+// Matching plan windows provide the final correspondence check; machines, gateways and unidentified team readings
+// never collapse into one another merely because their reset seconds agree.
+func supersededCodexRollouts(in []proto.UsageAccount, now time.Time) map[string]bool {
+	type machineState struct {
+		rollouts     []proto.UsageAccount
+		current      []proto.UsageAccount
+		unidentified int
+		keys         map[string]bool
+	}
+	byMachine := map[wireids.MachineID]*machineState{}
+	for _, a := range in {
+		if now.Sub(a.SampledAt) > usageHubMaxAge || a.Pass || !a.Local || len(a.Sources) > 0 || a.Provider != "codex" || a.Origin == "" {
+			continue
+		}
+		// Origins are authoritative machine-scoped keys even when the canonical wire machine-ID helper rejects
+		// punctuation for MachineIDs. Only the first segment is needed to compare samples from the same hub source.
+		machineID, _, ok := strings.Cut(a.Origin, "/")
+		if !ok || machineID == "" {
+			continue
+		}
+		machine := wireids.MachineID(machineID)
+		state := byMachine[machine]
+		if state == nil {
+			state = &machineState{keys: map[string]bool{}}
+			byMachine[machine] = state
+		}
+		if a.CodexAccountKey == "" {
+			// Count every retained unidentified local source before classifying freshness or ReadingSource. Another
+			// fresh rollout, stale keyless runtime sample or registered file can own a different account/home.
+			state.unidentified++
+		}
+		switch {
+		case a.ReadingSource == proto.UsageReadingRollout && a.CodexAccountKey == "" && now.Sub(a.SampledAt) > usageHubStaleAfter:
+			state.rollouts = append(state.rollouts, a)
+		case a.ReadingSource == "" && now.Sub(a.SampledAt) <= usageHubStaleAfter:
+			state.current = append(state.current, a)
+		}
+		if a.Provider == "codex" && a.CodexAccountKey != "" {
+			state.keys[a.CodexAccountKey] = true
+		}
+	}
+
+	superseded := map[string]bool{}
+	for _, state := range byMachine {
+		if len(state.rollouts) != 1 || state.unidentified != 1 || len(state.keys) != 1 {
+			continue
+		}
+		old := state.rollouts[0]
+		oldWindows := indexPassWindows(old, now)
+		if len(oldWindows.plan) == 0 || len(oldWindows.multiPlan) > 0 {
+			continue
+		}
+		var newest proto.UsageAccount
+		for _, a := range state.current {
+			if a.SampledAt.After(newest.SampledAt) {
+				newest = a
+			}
+		}
+		if !newest.SampledAt.After(old.SampledAt) || !passWindowsMatch(oldWindows, indexPassWindows(newest, now)) {
+			continue
+		}
+		superseded[old.Origin] = true
+	}
+	return superseded
 }
 
 // normalizeGatewayUsageTitle changes display metadata after account identity has been determined.
@@ -2173,7 +2251,7 @@ func usageWindowsAnswer(accounts []proto.UsageAccount, hidden []string, now time
 		accounts = []proto.UsageAccount{}
 	}
 	// can_refresh announces Refresh now (POST /api/v1/usage/windows/refresh): a manager from before it says nothing.
-	out := map[string]any{"accounts": publicUsageAccounts(reconcileAntigravityUsage(accounts, now)), "checked_at": now.UTC(), "can_refresh": true}
+	out := map[string]any{"accounts": publicUsageAccounts(DisplayUsageAccounts(accounts, now)), "checked_at": now.UTC(), "can_refresh": true}
 	if len(hidden) > 0 {
 		out["hidden_providers"] = hidden
 	}

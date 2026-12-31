@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { placeMenu, placePickerCard, placeSubmenu, trapTab } from "./overlay";
+import { placeMenu, placeSubmenu, trapTab } from "./overlay";
+import { placePickerCard } from "./picker-card-place";
 
 describe("Tab inside a dialog", () => {
   it("wraps from the last control to the first and back", () => {

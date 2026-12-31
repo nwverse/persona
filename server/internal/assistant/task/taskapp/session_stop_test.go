@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"pgregory.net/rapid"
 )
 
 func TestProbeSessionStop(t *testing.T) {
@@ -72,7 +74,7 @@ func TestProbeSessionStop(t *testing.T) {
 			if ok != tc.park || (row != nil) != tc.read || row != nil && (row.MachineID != "box" || !ProvenStoppedRow(*row)) {
 				t.Fatalf("got row=%+v stopped=%v", row, ok)
 			}
-			if SessionConfirmedMissing(tc.err) != tc.missing || inboxreconcile.SessionInfoConfirmedMissing(tc.err) != tc.missing {
+			if SessionConfirmedMissing(tc.err) != tc.missing {
 				t.Fatal("proof of a stop changed missing-session semantics")
 			}
 		})
@@ -162,5 +164,74 @@ func TestParkPresenceKeepsNewWorkAfterReport(t *testing.T) {
 		if _, busy := ParkPresence([]proto.Session{row}, row.SessionID, report); busy != tc.busy {
 			t.Errorf("%+v: busy=%v", tc, busy)
 		}
+	}
+}
+
+// Only rows their node confirmed stopped let a new start replace the session an earlier one opened, whatever else the
+// machine lists and in whatever order.
+func TestStartedRowTakesProofOfTheStop(t *testing.T) {
+	readOnly := &proto.SessionCapabilities{Read: true, Terminal: true}
+	stopped := proto.Session{SessionID: "worker", Status: proto.StatusOffline, Capabilities: readOnly}
+	alias := proto.Session{SessionID: "pane", Status: proto.StatusWorking}
+	alias.SetAliases([]string{"worker"})
+	rows := []struct {
+		name                 string
+		row                  proto.Session
+		names, proof, usable bool
+	}{
+		{"stopped", stopped, true, true, false},
+		{"interrupted", proto.Session{SessionID: "worker", Status: proto.StatusInterrupted, Capabilities: readOnly}, true, true, false},
+		{"idle", proto.Session{SessionID: "worker", Status: proto.StatusIdle}, true, false, true},
+		{"live under an alias", alias, true, false, true},
+		{"runtime disconnected", proto.Session{SessionID: "worker", SourceKind: proto.SourceRuntime, Status: proto.StatusOffline, Capabilities: readOnly}, true, false, true},
+		{"offline without capabilities", proto.Session{SessionID: "worker", Status: proto.StatusOffline}, true, false, true},
+		{"archived only", proto.Session{SessionID: "worker", Status: proto.StatusIdle, Archived: true}, true, false, false},
+		{"another session", proto.Session{SessionID: "other", Status: proto.StatusWorking}, false, false, false},
+	}
+	check := func(t interface{ Fatalf(string, ...any) }, picked []int, current, missing bool) {
+		var list []proto.Session
+		wantListed, wantStopped, usable := false, true, false
+		for _, i := range picked {
+			list = append(list, rows[i].row)
+			wantListed, usable = wantListed || rows[i].names, usable || rows[i].usable
+			wantStopped = wantStopped && (rows[i].proof || !rows[i].names)
+		}
+		if !wantListed {
+			wantStopped = missing
+		}
+		if !current { // neither the rows nor the machine's word on a session count
+			wantListed, wantStopped, usable = false, false, false
+		}
+		asked := false
+		row, stopped := StartedRow(list, current, "worker", outboundonce.StoppedAgent, func() bool { asked = true; return missing })
+		if stopped != wantStopped || asked != (current && !wantListed) {
+			t.Fatalf("rows %v, current=%t missing=%t: stopped=%t asked=%t, want stopped=%t", picked, current, missing, stopped, asked, wantStopped)
+		}
+		if wantListed != proto.SessionNamesID(row, "worker") || usable && (row.Archived || outboundonce.StoppedAgent(row) && row.Capabilities != nil) {
+			t.Fatalf("rows %v, current=%t: got row %+v", picked, current, row)
+		}
+	}
+	for i, r := range rows {
+		t.Run(r.name, func(t *testing.T) { check(t, []int{i}, true, false) })
+	}
+	t.Run("confirmed missing", func(t *testing.T) { check(t, nil, true, true) })
+	t.Run("absence unconfirmed", func(t *testing.T) { check(t, nil, true, false) })
+	t.Run("stopped in a list that is not current", func(t *testing.T) { check(t, []int{0}, false, true) })
+	t.Run("any rows", rapid.MakeCheck(func(t *rapid.T) {
+		check(t, rapid.SliceOfN(rapid.IntRange(0, len(rows)-1), 0, 5).Draw(t, "rows"), rapid.Bool().Draw(t, "current"), rapid.Bool().Draw(t, "missing"))
+	}))
+}
+
+func TestStopErrSaysSessionGoneLegacyForm(t *testing.T) {
+	const ompID = "omp-w1-p2"
+	legacy := &rpc.Error{Message: fmt.Sprintf("invalid session id %q", ompID)}
+	if StopErrSaysSessionGone(legacy, ompID) {
+		t.Fatal("legacy invalid-id text must not be forgiven for a non-agy id")
+	}
+	if !StopErrSaysSessionGone(&rpc.Error{Code: proto.CodeNotFound, Message: "gone"}, ompID) {
+		t.Fatal("typed not_found must remain authoritative for every id form")
+	}
+	if !LegacyAgyPaneID("agy-ab12cd34") || LegacyAgyPaneID("agy-11111111-2222-3333-4444-555555555555") || LegacyAgyPaneID(ompID) {
+		t.Fatal("LegacyAgyPaneID must accept a short agy pane id and reject companion uuid / non-agy ids")
 	}
 }

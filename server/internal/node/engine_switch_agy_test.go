@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,7 +70,7 @@ func TestEngineSwitchClaudeToAgyOnNextMessage(t *testing.T) {
 	agyPaneID := otherSession(host.Agent{Agent: agyAgent, PaneID: "w1:p1"})
 	rows := listSessions(t, n)
 	if findRow(rows, sidA) != nil {
-		t.Fatalf("old Claude session %s should be hidden by joinStretches", sidA)
+		t.Fatalf("old Claude session %s should be hidden by modelswitch.JoinStretches", sidA)
 	}
 	got := findRow(rows, agyPaneID)
 	if got == nil {
@@ -109,6 +111,26 @@ func TestEngineSwitchClaudePlanToAgyDoesNotEscalateBypass(t *testing.T) {
 	}
 }
 
+// An Antigravity start takes no read-only binding of its own: the mode the switch gives it is all that keeps a read-only
+// task whose record says bypassPermissions from running there without asking.
+func TestEngineSwitchReadonlyCodexToAgyDoesNotEscalateBypass(t *testing.T) {
+	n, f, _, cwd, _ := codexSwitchNode(t)
+	withAgyLauncher(t)
+	recordtest.Edit(n.state, sidB, func(v *recordtest.Row) bool {
+		v.AppMode, v.DispatchReadonly = proto.ModeBypass, true
+		return true
+	})
+	n.state.QueueLauncher(sidB, &proto.PendingSwitch{Launcher: "agy", Agent: agyAgent, Model: "gemini-4-neon-high", At: time.Now()})
+	quitsOn(f, "w1:p1", sidB, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidB))
+	cmds := agyComesUp(t, f, cwd, agySwitchConv, true)
+	f.reply("agent.prompt", map[string]any{})
+	f.reply("agent.get", map[string]any{"agent": agyAgentRow(proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, agySwitchConv)})
+	mustNoErr(t, tellTo(t, n, sidB, "audit only"))
+	if got := cmds(); len(got) != 1 || strings.Contains(got[0], "--dangerously-skip-permissions") {
+		t.Fatalf("a read-only task was started with %q", got)
+	}
+}
+
 func TestEngineSwitchAgyToClaudeReadsTranscriptAndServesParkedItems(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	withAgyLauncher(t)
@@ -133,7 +155,7 @@ func TestEngineSwitchAgyToClaudeReadsTranscriptAndServesParkedItems(t *testing.T
 			"content":    "Updated border propagation in layout.ts.",
 		},
 	)
-	n.state.put(agyPaneID, sessionState{Launcher: "agy", Cwd: cwd, Model: "gemini-4-neon-high", StartedAt: now.Add(-3 * time.Minute)})
+	recordtest.Put(n.state, agyPaneID, recordtest.Row{Launcher: "agy", Cwd: cwd, Model: "gemini-4-neon-high", StartedAt: now.Add(-3 * time.Minute)})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{agyAgentRow(proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, agySwitchConv)}, nil))
 	f.setScreens("w1:p1", "? for shortcuts\n", "? for shortcuts\n")
 	listSessions(t, n)
@@ -207,8 +229,8 @@ func TestEngineSwitchBackToParkedAgyResumesConversationWithDelta(t *testing.T) {
 		},
 	)
 	parkedID := agyAgent + "-" + agySwitchConv
-	n.state.put(parkedID, sessionState{Launcher: "agy", Cwd: cwd, StartedAt: until.Add(-5 * time.Minute)})
-	n.state.setEngineHistory(sidA, []proto.EngineLeg{{SessionID: parkedID, Agent: agyAgent, Until: until}})
+	recordtest.Put(n.state, parkedID, recordtest.Row{Launcher: "agy", Cwd: cwd, StartedAt: until.Add(-5 * time.Minute)})
+	n.state.TransferEngineHistory(sidA, []proto.EngineLeg{{SessionID: parkedID, Agent: agyAgent, Until: until}})
 
 	if err := pick(t, n, map[string]any{"launcher": "agy", "model": "gemini-4-neon-high"}); err != nil {
 		t.Fatal(err)
@@ -229,6 +251,9 @@ func TestEngineSwitchBackToParkedAgyResumesConversationWithDelta(t *testing.T) {
 		t.Fatalf("prompts = %d, want 1", len(prompts))
 	}
 	checkHandoffBlock(t, prompts[0], "claude", "agy", "gemini-4-neon-high", true, "back to agy")
+	if strings.Contains(prompts[0], "initial agy turn") {
+		t.Fatalf("the resumed conversation is handed its own turns again:\n%s", prompts[0])
+	}
 }
 
 func TestEngineSwitchAgyFailureRollsBackToClaude(t *testing.T) {
@@ -274,9 +299,8 @@ func findRow(rows []proto.Session, id string) *proto.Session {
 func TestEngineSwitchToRemoteAgyDoesNotResumeLocalConversation(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	withAgyLauncher(t)
-	launcherCache.Lock()
-	launcherCache.list = append(launcherCache.list, builtinAgyRemoteRow())
-	launcherCache.Unlock()
+	rows := append(mprobe.DefaultDiscovery.List(), builtinAgyRemoteRow())
+	tkSetDiscoveryList(rows)
 
 	until := time.Now().Add(-30 * time.Minute).UTC().Truncate(time.Second)
 	writeAgySwitchTranscript(t, home, agySwitchConv,
@@ -290,8 +314,8 @@ func TestEngineSwitchToRemoteAgyDoesNotResumeLocalConversation(t *testing.T) {
 		},
 	)
 	parkedID := agyAgent + "-" + agySwitchConv
-	n.state.put(parkedID, sessionState{Launcher: "agy", Cwd: cwd, StartedAt: until.Add(-5 * time.Minute)})
-	n.state.setEngineHistory(sidA, []proto.EngineLeg{{SessionID: parkedID, Agent: agyAgent, Until: until}})
+	recordtest.Put(n.state, parkedID, recordtest.Row{Launcher: "agy", Cwd: cwd, StartedAt: until.Add(-5 * time.Minute)})
+	n.state.TransferEngineHistory(sidA, []proto.EngineLeg{{SessionID: parkedID, Agent: agyAgent, Until: until}})
 
 	if err := pick(t, n, map[string]any{"launcher": agyRemoteCLILauncher, "model": "gemini-4-neon-high"}); err != nil {
 		t.Fatal(err)
@@ -332,19 +356,20 @@ func TestAgyParkedAndQuitStillOpenUseExtraAccountRoot(t *testing.T) {
 		return agyLockMissing
 	}
 
-	gotCwd, why := n.agyParked(t.Context(), agyAgent+"-"+conv, cwd)
+	c, plan := agyCLI{plainCLI{n}}, &enginePlan{cwd: cwd}
+	gotCwd, _, why := c.parked(t.Context(), plan, agyAgent+"-"+conv)
 	if why != "" || gotCwd != cwd {
-		t.Fatalf("agyParked(extra root, unlocked) = (%q, %q), want (%q, \"\")", gotCwd, why, cwd)
+		t.Fatalf("parked(extra root, unlocked) = (%q, %q), want (%q, \"\")", gotCwd, why, cwd)
 	}
-	if err := n.quitStillOpen(agyAgent+"-"+conv, agyAgent); err != nil {
-		t.Fatalf("quitStillOpen(extra root, unlocked) = %v, want nil", err)
+	if err := c.stillOpen(agyAgent + "-" + conv); err != nil {
+		t.Fatalf("stillOpen(extra root, unlocked) = %v, want nil", err)
 	}
 
 	held = true
-	if _, why := n.agyParked(t.Context(), agyAgent+"-"+conv, cwd); why != "an Antigravity process has it open" {
-		t.Fatalf("agyParked(extra root, locked) why = %q, want open refusal", why)
+	if _, _, why := c.parked(t.Context(), plan, agyAgent+"-"+conv); why != "an Antigravity process has it open" {
+		t.Fatalf("parked(extra root, locked) why = %q, want open refusal", why)
 	}
-	if err := n.quitStillOpen(agyAgent+"-"+conv, agyAgent); err == nil {
-		t.Fatal("quitStillOpen(extra root, locked) = nil, want open-conversation error")
+	if err := c.stillOpen(agyAgent + "-" + conv); err == nil {
+		t.Fatal("stillOpen(extra root, locked) = nil, want open-conversation error")
 	}
 }

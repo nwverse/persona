@@ -3,11 +3,16 @@
 package node
 
 import (
+	"encoding/json"
 	"log"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // What the node does with a round's process (#7315, assistant_round.go) when it did not settle in time, or settled
@@ -19,7 +24,7 @@ const statusLine = `{"type":"system","subtype":"status","status":null}`
 
 // keepPrinting has p print statusLine now and every 50 ms after, as a process that writes without working, until
 // done() holds or stop closes. The channel it returns closes once p printed its last line.
-func keepPrinting(n *Node, p *assistantProc, done func() bool, stop <-chan struct{}) <-chan struct{} {
+func keepPrinting(n *Node, p *nodeassistant.Process, done func() bool, stop <-chan struct{}) <-chan struct{} {
 	feedAssistant(n, p, statusLine) // before anything looks at p
 	quiet := make(chan struct{})
 	go func() {
@@ -64,9 +69,7 @@ func TestARoundKeptAsBusyJoinsTheRoundProcess(t *testing.T) {
 		}
 		waitFor(t, "the round in a process", func() bool { return len(roundInputs(t, input)) == 2 })
 		stillRound(t, n, round, argv, 1)
-		round.mu.Lock()
-		retire := round.retire
-		round.mu.Unlock()
+		retire := round.Retiring()
 		if retire {
 			t.Fatal("the round's own message marked its process to retire")
 		}
@@ -86,9 +89,9 @@ func TestARoundKeptAsBusyJoinsTheRoundProcess(t *testing.T) {
 			t.Fatalf("%d starts: %q", len(all), all)
 		}
 		everyToolStart(t, all[1])
-		waitFor(t, "the round's process to end", func() bool { return !round.alive() })
+		waitFor(t, "the round's process to end", func() bool { return !round.Alive() })
 		waitFor(t, "the round in the new process", func() bool { return len(roundInputs(t, input)) == 2 })
-		if p := roundProc(n); p == round || p.round {
+		if p := roundProc(n); p == round || p.StartedWith().Round {
 			t.Fatal("the round went to a round's process")
 		}
 	})
@@ -102,15 +105,8 @@ func TestLettingARetiredRoundProcessGoKeepsItsReplacementsTasks(t *testing.T) {
 	var logs syncBuffer
 	n.logger = log.New(&logs, "", 0)
 	round := roundThenIdle(t, n)
-	armed := func() bool {
-		round.mu.Lock()
-		defer round.mu.Unlock()
-		return round.settleArmed
-	}
-	waitFor(t, "the looks the round's lines armed to end", func() bool { return !armed() })
-	round.mu.Lock()
-	round.retire, round.settleArmed = true, true // a message joined it while it worked, and the look is on its way
-	round.mu.Unlock()
+	waitFor(t, "the looks the round's lines armed to end", round.ArmSettle)
+	retires(t, n, round) // a message joined it while it worked, and the look is on its way: the one below
 
 	unlock := n.assistantExec().Life().Take(roundConversation) // a send has the conversation
 	looked := make(chan struct{})
@@ -118,24 +114,28 @@ func TestLettingARetiredRoundProcessGoKeepsItsReplacementsTasks(t *testing.T) {
 		defer close(looked)
 		n.roundSettled(round)
 	}()
-	waitFor(t, "the look to find the process settled", func() bool { return !armed() }) // it now waits for the lock
+	waitFor(t, "the look to find the process settled", func() bool { // it waits for the lock now
+		return goroutineAt("", "node.(*Node).letRetiredGo(")
+	})
 	// The send replaces it with a plain process, which starts a background task.
 	n.stopAssistantProcess(roundConversation)
-	waitFor(t, "the round's process to end", func() bool { return !round.alive() })
-	st, _ := n.state.get(roundConversation)
+	waitFor(t, "the round's process to end", func() bool { return !round.Alive() })
+	st, _ := recordtest.Get(n.state, roundConversation)
 	next, err := n.spawnAssistant(roundConversation, st.Cwd, "claude", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tasks := []string{"a background command"}
-	n.rememberTasks(roundConversation, tasks)
+	if _, _, err := n.recordBackgroundTasksChanged(next, json.RawMessage(`[{"description":"a background command"}]`)); err != nil {
+		t.Fatal(err)
+	}
 	unlock()
 	<-looked
 
-	if st, _ := n.state.get(roundConversation); !slices.Equal(st.Tasks, tasks) {
+	if st, _ := recordtest.Get(n.state, roundConversation); !slices.Equal(st.Tasks, tasks) {
 		t.Fatalf("the new process's background tasks remembered: %q", st.Tasks)
 	}
-	if roundProc(n) != next || !next.alive() {
+	if roundProc(n) != next || !next.Alive() {
 		t.Fatal("the new process was stopped")
 	}
 	if strings.Contains(logs.String(), "let go") {

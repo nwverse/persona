@@ -262,6 +262,7 @@ extension AppModel {
             chat(key).pending[i].switchDispatched = true
             chat(key).pending[i].dispatched = true
             writeOutbox() // before the request leaves, as `pendingDelivery` does
+            CacheWrites.hurry()
             await CacheWrites.drain()
         }
 
@@ -276,7 +277,7 @@ extension AppModel {
         let holds = false
         #endif
         let sendBody = APIClient.SendBody(
-            text: HubNaming.outbound(msg.text, canonical: api.personaNaming),
+            text: msg.text,
             images: msg.images.isEmpty ? nil : msg.images,
             launcher: assistantLaunchers[key],
             model: assistantModels[key],

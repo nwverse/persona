@@ -71,7 +71,7 @@ func TestRecordNodeDocWriteDocRefAndCommentSeparation(t *testing.T) {
 	sh := newStubHost(t)
 	sh.telemetryDir = t.TempDir()
 	host := &docBriefCaptureHost{docBriefStubHost: &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce}}
-	comp := New(host, WithClock(func() time.Time { return now }))
+	comp := New(host, WithDocPolicy(host), WithClock(func() time.Time { return now }))
 
 	// 1. POST /open-apis/docx/v1/documents with DocRef records newly created doc.
 	createParams := json.RawMessage(`{"command":"ex","method":"POST","path":"/open-apis/docx/v1/documents","doc_ref":"doxcnCreated101"}`)
@@ -197,7 +197,7 @@ func TestDocBriefAudienceRegisterAndTimeout(t *testing.T) {
 	src.set(prov)
 	sh := newStubHost(t)
 	host := &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeEnforce}
-	comp := New(host, WithHookProviders(src), WithLegacyHookFallbackForTest())
+	comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 
 	engReq := NewDocBriefRequest(
 		"m", "s", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, bodyWithSymbols,
@@ -257,7 +257,7 @@ func TestHandleDocBriefPrepareHTTPContract(t *testing.T) {
 			return prov.Prepare(ctx, req)
 		},
 	})
-	comp := New(host, WithHookProviders(src), WithLegacyHookFallbackForTest())
+	comp := New(host, WithDocPolicy(host), WithHookProviders(src), WithLegacyHookFallbackForTest())
 
 	var registeredPattern string
 	var handler http.HandlerFunc
@@ -466,7 +466,7 @@ func TestHandleDocBriefPrepareControlledDocIntentConflictAndReadbackHTTP(t *test
 			false, "doc-core-v1", 80, 32,
 		), nil
 	}}
-	comp := New(host, WithCompleter(completer))
+	comp := New(host, WithDocPolicy(host), WithCompleter(completer))
 
 	var handler http.HandlerFunc
 	RegisterDocBriefRoute(func(_ string, fn http.HandlerFunc) { handler = fn }, func() *Component { return comp })
@@ -595,7 +595,7 @@ func TestDocBriefPass1ReviewHardeningHTTPAndLedger(t *testing.T) {
 			false, "doc-v1", 80, 30,
 		), nil
 	}}
-	comp := New(host, WithCompleter(completer))
+	comp := New(host, WithDocPolicy(host), WithCompleter(completer))
 
 	var handler http.HandlerFunc
 	RegisterDocBriefRoute(func(_ string, fn http.HandlerFunc) { handler = fn }, func() *Component { return comp })
@@ -696,7 +696,7 @@ func TestDocBriefPass1ReviewHardeningHTTPAndLedger(t *testing.T) {
 		t.Fatalf("refs-only partial intent wiped raw_body from CoreCompose prompt: %s", gotPrompt)
 	}
 	// Verify degraded path (nil completer) also preserves raw_body.
-	compDegrade := New(host)
+	compDegrade := New(host, WithDocPolicy(host))
 	var degradeHandler http.HandlerFunc
 	RegisterDocBriefRoute(func(_ string, fn http.HandlerFunc) { degradeHandler = fn }, func() *Component { return compDegrade })
 	rawPartialJSON, _ := json.Marshal(assistantwire.OutboundDocBriefRequest{
@@ -797,7 +797,7 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 			), nil
 		}}
 		// Production setup: NO WithLegacyHookFallbackForTest().
-		comp := New(host, WithClock(clock), WithActionLedger(ledger), WithCompleter(completer))
+		comp := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(ledger), WithCompleter(completer))
 
 		docURL := "https://team.feishu.cn/docx/doxcnShadowProd1"
 		rawDraft := adaptProposalBody + "\nP99 stays at 10~20ms across canary shards. See https://docs.example.com/plan.\n"
@@ -921,7 +921,7 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 			outboundreceipt.WithBreakerCooldown(10*time.Minute),
 		)
 		var calls atomic.Int32
-		comp := New(host, WithClock(clock), WithActionLedger(ledger), WithCompleter(&funcCompleter{
+		comp := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(ledger), WithCompleter(&funcCompleter{
 			fn: func(_ context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 				calls.Add(1)
 				return outboundcompose.NewCompletionResponse(`{"text":"should never run"}`, false, "m", 10, 5), nil
@@ -991,7 +991,7 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 		host := &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeShadow}
 
 		// (d) Production ModeShadow with Completer == nil (no legacyHookFallback).
-		compNil := New(host)
+		compNil := New(host, WithDocPolicy(host))
 		req := NewDocBriefRequest("mac", "s1", visiblewrite.PurposeProposalReview, outboundcompose.DocOpNew, adaptProposalBody)
 		resNil := compNil.PrepareControlledDoc(context.Background(), req)
 		if resNil.Applied() || resNil.FinalDoc() != adaptProposalBody || resNil.DocBriefResult().BriefText() != "" ||
@@ -1009,7 +1009,7 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 		// (e) Production ModeShadow when CoreCompose fails airlock (fabricated URL):
 		//     FinalDoc untouched, BriefText=="", BriefRunes==0, Degraded==true, and discarded
 		//     candidate's pre_send_warnings MUST NOT leak onto ControlledDocResult / HTTP response.
-		compReject := New(host, WithCompleter(&funcCompleter{
+		compReject := New(host, WithDocPolicy(host), WithCompleter(&funcCompleter{
 			fn: func(_ context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 				return outboundcompose.NewCompletionResponse(`{"text":"See https://fabricated.example.com/nope","pre_send_warnings":["DISCARDED_SHADOW_WARNING_DO_NOT_LEAK"]}`, false, "bad-shadow", 40, 15), nil
 			},
@@ -1042,7 +1042,7 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 			outboundreceipt.WithBreakerCooldown(10*time.Minute),
 		)
 		var callNum atomic.Int32
-		comp := New(host, WithClock(clock), WithActionLedger(ledger), WithCompleter(&funcCompleter{
+		comp := New(host, WithDocPolicy(host), WithClock(clock), WithActionLedger(ledger), WithCompleter(&funcCompleter{
 			fn: func(ctx context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 				n := callNum.Add(1)
 				switch {
@@ -1115,7 +1115,7 @@ func TestDocBriefProductionModeShadowCoreComposeBreakerAndTelemetry(t *testing.T
 		sh := newStubHost(t)
 		host := &docBriefStubHost{stubHost: sh, docBriefMode: outboundcompose.ModeShadow}
 		var calls atomic.Int32
-		comp := New(host, WithCompleter(&funcCompleter{
+		comp := New(host, WithDocPolicy(host), WithCompleter(&funcCompleter{
 			fn: func(_ context.Context, _ outboundcompose.CompletionRequest) (outboundcompose.CompletionResponse, error) {
 				calls.Add(1)
 				return outboundcompose.NewCompletionResponse(

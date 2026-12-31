@@ -30,7 +30,8 @@ type ToolRequest struct {
 	Days       int       `json:"days"`
 }
 
-// ToolSet is one requested set with an optional explicit time.
+// ToolSet is one requested set. Plan drafts use Exercise and Reps and accept
+// zero as the placeholder for the host tool's required weight.
 type ToolSet struct {
 	Exercise string     `json:"exercise"`
 	Weight   *float64   `json:"weight"`
@@ -149,8 +150,7 @@ func (s *Strength) toolFind(ctx context.Context, query string) (ToolOutcome, err
 	}
 	out := make([]toolFindItem, 0)
 	for _, exercise := range exercises {
-		hay := exercise.Name + " " + strings.Join(exercise.Aliases, " ") + " " + exercise.Equipment
-		if !toolMatch(hay, query) {
+		if !matchesExercise(exercise, query) {
 			continue
 		}
 		sets, err := s.store.ListSets(ctx, SetFilter{ExerciseID: exercise.ID, ActiveOnly: true})
@@ -175,7 +175,7 @@ func (s *Strength) toolFind(ctx context.Context, query string) (ToolOutcome, err
 				continue
 			}
 			best.Weight = math.Max(best.Weight, set.WeightKg)
-			e1rm := set.WeightKg * (1 + float64(set.Reps)/30)
+			e1rm := EstimatedOneRM(set.WeightKg, set.Reps)
 			best.E1RM = math.Max(best.E1RM, e1rm)
 		}
 		out = append(out, toolFindItem{
@@ -311,7 +311,7 @@ func (s *Strength) validatedToolSets(req ToolRequest, exercises map[ExerciseID]E
 			return nil, errors.New("each set needs a valid exercise id")
 		}
 		exercise, ok := exercises[id]
-		if !ok || exercise.DeletedAt != nil {
+		if !ok || !exercise.selectable() {
 			return nil, errors.New("exercise not found")
 		}
 		if exercise.WeightRule == "" {
@@ -327,6 +327,38 @@ func (s *Strength) validatedToolSets(req ToolRequest, exercises map[ExerciseID]E
 		rows = append(rows, DraftSet{ExerciseID: id, WeightKg: *raw.Weight, Reps: raw.Reps, Warmup: raw.Warmup, At: &at})
 	}
 	return rows, nil
+}
+
+func validatedToolPlanEntries(sets []ToolSet, exercises map[ExerciseID]Exercise) ([]PlanEntry, error) {
+	if len(sets) < 1 || len(sets) > maxDraftSets {
+		return nil, errors.New("provide 1 to 40 sets")
+	}
+	entries := make([]PlanEntry, 0, len(sets))
+	for _, raw := range sets {
+		if raw.Weight != nil && *raw.Weight != 0 {
+			return nil, fmt.Errorf("%w: target weight is unsupported in plan drafts. Use weight 0", ErrInvalidPlan)
+		}
+		if raw.Warmup || raw.At != nil {
+			return nil, fmt.Errorf("%w: leave warmup and at unset for plan drafts", ErrInvalidPlan)
+		}
+		entry := PlanEntry{
+			ExerciseID: ExerciseID(strings.ToLower(strings.TrimSpace(raw.Exercise))),
+			Sets:       1,
+			Reps:       raw.Reps,
+		}
+		// Fold only adjacent identical sets to preserve the prescribed order.
+		if n := len(entries); n > 0 && entries[n-1].ExerciseID == entry.ExerciseID && entries[n-1].Reps == entry.Reps {
+			entries[n-1].Sets++
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	for _, entry := range entries {
+		if err := validatePlanEntry(entry, exercises); err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
 }
 
 func (s *Strength) toolLogSets(ctx context.Context, req ToolRequest) (ToolOutcome, error) {
@@ -365,40 +397,43 @@ func (s *Strength) toolDraft(ctx context.Context, req ToolRequest, conversationI
 	if err != nil {
 		return ToolOutcome{}, err
 	}
-	rows, err := s.validatedToolSets(req, exercises, s.clock.Now().UTC())
-	if err != nil {
-		return ToolOutcome{}, err
-	}
+	now := s.clock.Now()
 	kind := DraftWorkout
+	var body DraftBody
 	var planDay *time.Time
 	if req.Plan {
 		kind = DraftPlan
-		day := s.clock.Now().In(s.location)
+		body.PlanEntries, err = validatedToolPlanEntries(req.Sets, exercises)
+		day := now.In(s.location)
 		y, m, d := day.Date()
 		midnight := time.Date(y, m, d, 0, 0, 0, 0, s.location)
 		planDay = &midnight
+	} else {
+		body.Sets, err = s.validatedToolSets(req, exercises, now.UTC())
+	}
+	if err != nil {
+		return ToolOutcome{}, err
 	}
 	draftID := DraftID(newOpaqueID("draft"))
 	cardID := CardID("health-strength-" + string(draftID))
-	now := s.clock.Now()
 	draft := Draft{
 		ID: draftID, Kind: kind, Status: DraftOpen, Revision: 1,
-		Body: DraftBody{Sets: rows}, PlanDay: planDay,
+		Body: body, PlanDay: planDay,
 		Card: CardReference{
 			ID: cardID, ConversationID: conversationID, Version: 1, Revision: 1,
 		},
 		CreatedAt: now, UpdatedAt: now,
 	}
-	if _, err := s.store.CreateDraft(ctx, draft); err != nil {
+	view, err := s.cardView(draft, exercises, lang)
+	if err != nil {
 		return ToolOutcome{}, err
 	}
-	view, err := s.cardView(draft, nil, lang)
-	if err != nil {
+	if _, err := s.store.CreateDraft(ctx, draft); err != nil {
 		return ToolOutcome{}, err
 	}
 	return ToolOutcome{
 		Data: map[string]any{
-			"draft": string(draftID), "card": string(cardID), "sets": len(rows),
+			"draft": string(draftID), "card": string(cardID), "sets": len(req.Sets),
 			"message": "The card is in the conversation. Wait for the owner to tap; do not ask again.",
 		},
 		Draft: &ToolDraftView{
@@ -477,13 +512,20 @@ func (s *Strength) toolShow(ctx context.Context, id, conversationID, lang string
 	if conversationID != "" && draft.Card.ConversationID != "" && draft.Card.ConversationID != conversationID {
 		return ToolOutcome{}, ErrToolConversation
 	}
-	view, err := s.cardView(*draft, nil, lang)
+	view, err := s.loadCardView(ctx, *draft, lang)
 	if err != nil {
 		return ToolOutcome{}, err
 	}
+	sets := len(draft.Body.Sets)
+	if draft.Kind == DraftPlan && !draft.IsLegacyOpenDraft() {
+		sets = 0
+		for _, entry := range draft.Body.PlanEntries {
+			sets += entry.Sets
+		}
+	}
 	return ToolOutcome{
 		Data: map[string]any{
-			"draft": string(draft.ID), "card": string(draft.Card.ID), "sets": len(draft.Body.Sets),
+			"draft": string(draft.ID), "card": string(draft.Card.ID), "sets": sets,
 			"message": "The card is in the conversation. Wait for the owner to tap; do not ask again.",
 		},
 		Draft: &ToolDraftView{
@@ -502,7 +544,7 @@ func (s *Strength) CardSettlementView(ctx context.Context, cardID CardID, lang s
 	if draft == nil {
 		return nil, nil, nil
 	}
-	view, err := s.CardView(ctx, draft.ID, lang)
+	view, err := s.loadCardView(ctx, *draft, lang)
 	if err != nil {
 		return draft, nil, err
 	}

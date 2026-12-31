@@ -29,18 +29,23 @@ import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
+import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { settingsV2StateStore } from '../models/SettingsV2State';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { HttpFailure } from '../platform/HubTransport';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { PhoneChatsLabPreview } from './settings/PhoneFirstTrialViews';
 
 @ComponentV2
 export struct LabsSettingsPage {
   @Require @Param model: ClientModel;
   @Param active: boolean = true;
+  @Param look: DeviceLook | undefined = undefined;
+  @Param onPhoneChatsToggle: ((enabled: boolean) => Promise<boolean>) | undefined = undefined;
 
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private phoneChatsSaving: boolean = false;
   @Local private loading: boolean = false;
   @Local private loadError: string = '';
   @Local private quietHoursDraft: string = '';
@@ -55,24 +60,80 @@ export struct LabsSettingsPage {
 
   private mounted: boolean = false;
   private loadSeq: number = 0;
+  private triageSeq: number = 0;
+  private verifyDrawerReadSeq: number = 0;
+  private verifyDrawerWriteSeq: number = 0;
+  private lastScope: string = '';
+  private pendingTriageScope: string = '';
+  private pendingTriagePrev: boolean = false;
   private inFlightLoadKey: string = '';
   private inFlightLoadPromise: Promise<void> | undefined = undefined;
 
+  private rollbackPendingTriage(targetScope?: string): void {
+    if (!this.pendingTriageScope) return;
+    if (targetScope === undefined || this.pendingTriageScope === targetScope) {
+      this.ownerWordsTriageEnabled = this.pendingTriagePrev;
+      this.pendingTriageScope = '';
+    }
+  }
+
   aboutToAppear(): void {
     this.mounted = true;
+    this.lastScope = this.model.scope();
+    this.loading = false;
+    this.ownerWordsTriageSaving = false;
+    this.verifyDrawerSaving = false;
+    this.pendingTriageScope = '';
+    this.loadSeq++;
+    this.triageSeq++;
+    this.verifyDrawerReadSeq++;
+    this.verifyDrawerWriteSeq++;
     this.syncQuietHoursFromModel();
     this.loadAndMarkSeen();
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.rollbackPendingTriage(this.model.scope());
     this.loadSeq++;
+    this.triageSeq++;
+    this.verifyDrawerReadSeq++;
+    this.verifyDrawerWriteSeq++;
+    this.loading = false;
+    this.ownerWordsTriageSaving = false;
+    this.verifyDrawerSaving = false;
     this.inFlightLoadKey = '';
     this.inFlightLoadPromise = undefined;
   }
 
   @Monitor('active', 'model.connected', 'model.profile')
   onScopeChanged(): void {
+    const scope = this.model.scope();
+    if (scope !== this.lastScope) {
+      this.lastScope = scope;
+      this.pendingTriageScope = '';
+      this.loadSeq++;
+      this.triageSeq++;
+      this.verifyDrawerReadSeq++;
+      this.verifyDrawerWriteSeq++;
+      this.loading = false;
+      this.ownerWordsTriageSaving = false;
+      this.verifyDrawerSaving = false;
+      this.ownerWordsTriageSupported = false;
+      this.ownerWordsTriageEnabled = false;
+      this.ownerWordsTriageError = '';
+      this.verifyDrawerEnabled = false;
+      this.inFlightLoadKey = '';
+      this.inFlightLoadPromise = undefined;
+    } else if (!this.active || (!this.model.connected && !this.model.demo)) {
+      this.rollbackPendingTriage(scope);
+      this.loadSeq++;
+      this.triageSeq++;
+      this.loading = false;
+      this.ownerWordsTriageSaving = false;
+      this.inFlightLoadKey = '';
+      this.inFlightLoadPromise = undefined;
+    }
     if (!this.mounted || !this.active) return;
     this.quietHoursDirty = false;
     this.syncQuietHoursFromModel();
@@ -91,7 +152,9 @@ export struct LabsSettingsPage {
   }
 
   private loadAndMarkSeen(): void {
+    if (!this.mounted || !this.active) return;
     if (!this.model.connected && !this.model.demo) {
+      this.loadSeq++;
       this.loadError = tr('offline');
       this.loading = false;
       this.inFlightLoadKey = '';
@@ -107,11 +170,12 @@ export struct LabsSettingsPage {
       return;
     }
     const seq = ++this.loadSeq;
+    const verifySeq = ++this.verifyDrawerReadSeq;
     this.loading = true;
     this.loadError = '';
-    this.readVerifyDrawerPref(owner, seq, generation, scope);
+    this.readVerifyDrawerPref(owner, verifySeq, generation, scope);
     const work = owner.refreshAssistantSettings().then((assistant: Record<string, Object>) => {
-      if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!this.mounted || !this.active || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.loading = false;
       this.loadError = '';
       if (!this.quietHoursDirty) this.syncQuietHoursFromModel();
@@ -123,13 +187,16 @@ export struct LabsSettingsPage {
         owner.markLabsSeen(seenToMark).catch(() => undefined);
       }
     }).catch(() => {
-      if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!this.mounted || !this.active || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.loading = false;
       this.loadError = tr('failed');
     }).finally(() => {
-      if (this.inFlightLoadKey === loadKey && seq === this.loadSeq) {
-        this.inFlightLoadKey = '';
-        this.inFlightLoadPromise = undefined;
+      if (seq === this.loadSeq) {
+        this.loading = false;
+        if (this.inFlightLoadKey === loadKey) {
+          this.inFlightLoadKey = '';
+          this.inFlightLoadPromise = undefined;
+        }
       }
     });
     this.inFlightLoadKey = loadKey;
@@ -143,7 +210,8 @@ export struct LabsSettingsPage {
   private readVerifyDrawerPref(owner: ClientModel, seq: number, generation: number, scope: string): void {
     if (owner.profile?.id && typeof owner.captureView === 'function') {
       owner.captureView(VERIFY_DRAWER_STORAGE_KEY).read().then((raw: string) => {
-        if (!this.mounted || seq !== this.loadSeq || owner !== this.model || !owner.owns(generation, scope)) return;
+        if (!this.mounted || this.verifyDrawerSaving || seq !== this.verifyDrawerReadSeq ||
+          owner !== this.model || !owner.owns(generation, scope)) return;
         this.verifyDrawerEnabled = parseVerifyDrawerEnabled(raw);
       }).catch(() => {});
     }
@@ -158,21 +226,23 @@ export struct LabsSettingsPage {
   }
 
   private async toggleTimelineHighlights(nextValue: boolean): Promise<void> {
-    if (!this.model.timelineHighlightsSupported || this.model.timelineHighlightsSaving || nextValue === this.model.timelineHighlights) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration(), scope = owner.scope();
+    if (!this.mounted || !owner.timelineHighlightsSupported || owner.timelineHighlightsSaving || nextValue === owner.timelineHighlights) return;
     Haptics.tap();
-    const ok = await this.model.setTimelineHighlights(nextValue);
-    if (!this.mounted) return;
+    const ok = await owner.setTimelineHighlights(nextValue);
+    if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
     if (ok) {
       toastCenter.success(tr('labs_timeline_highlights_saved'));
-    } else if (!this.model.timelineHighlightsConflict) {
-      toastCenter.error(trError(this.model.timelineHighlightsError || 'failed'));
+    } else if (!owner.timelineHighlightsConflict) {
+      toastCenter.error(trError(owner.timelineHighlightsError || 'failed'));
     }
   }
 
   private async toggleCollaborationRoles(enabled: boolean): Promise<void> {
     const owner = this.model;
     const generation = owner.connectionGeneration(), scope = owner.scope();
-    if (!owner.collaborationRolesSupported || owner.collaborationRolesSaving || enabled === owner.collaborationRolesEnabled) return;
+    if (!this.mounted || !owner.collaborationRolesSupported || owner.collaborationRolesSaving || enabled === owner.collaborationRolesEnabled) return;
     Haptics.tap();
     const ok = await owner.setCollaborationRoles(enabled);
     if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
@@ -181,40 +251,56 @@ export struct LabsSettingsPage {
   }
 
   private async toggleIntelligentUIV1(nextValue: boolean): Promise<void> {
-    if (!this.model.intelligentUIV1Supported || this.model.intelligentUIV1Saving || nextValue === this.model.intelligentUIV1) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration(), scope = owner.scope();
+    if (!this.mounted || !owner.intelligentUIV1Supported || owner.intelligentUIV1Saving || nextValue === owner.intelligentUIV1) return;
     Haptics.tap();
-    const ok = await this.model.setIntelligentUIV1(nextValue);
-    if (!this.mounted) return;
+    const ok = await owner.setIntelligentUIV1(nextValue);
+    if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
     if (ok) {
       toastCenter.success(tr('labs_visual_answers_saved'));
-    } else if (!this.model.intelligentUIV1Conflict) {
-      toastCenter.error(trError(this.model.intelligentUIV1Error || 'failed'));
+    } else if (!owner.intelligentUIV1Conflict) {
+      toastCenter.error(trError(owner.intelligentUIV1Error || 'failed'));
     }
   }
 
   private async selectVisualAnswersDensity(density: VisualAnswersDensity): Promise<void> {
-    if (!this.model.visualAnswersDensitySupported || this.model.visualAnswersDensitySaving || density === this.model.visualAnswersDensity) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration(), scope = owner.scope();
+    if (!this.mounted || !owner.visualAnswersDensitySupported || owner.visualAnswersDensitySaving || density === owner.visualAnswersDensity) return;
     Haptics.selection();
-    const ok = await this.model.setVisualAnswersDensity(density);
-    if (!this.mounted) return;
+    const ok = await owner.setVisualAnswersDensity(density);
+    if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
     if (ok) {
       toastCenter.success(tr('labs_visual_answers_saved'));
-    } else if (!this.model.visualAnswersDensityConflict) {
-      toastCenter.error(trError(this.model.visualAnswersDensityError || 'failed'));
+    } else if (!owner.visualAnswersDensityConflict) {
+      toastCenter.error(trError(owner.visualAnswersDensityError || 'failed'));
     }
   }
 
   private async toggleOwnerWordsTriage(nextValue: boolean): Promise<void> {
-    if (!this.ownerWordsTriageSupported || this.ownerWordsTriageSaving || nextValue === this.ownerWordsTriageEnabled) return;
+    if (!this.mounted || !this.ownerWordsTriageSupported || this.ownerWordsTriageSaving ||
+      nextValue === this.ownerWordsTriageEnabled || (!this.model.connected && !this.model.demo)) return;
     const owner = this.model;
     const generation = owner.connectionGeneration();
     const scope = owner.scope();
     const manager = this.activeManagerId();
     const prev = this.ownerWordsTriageEnabled;
+    const seq = ++this.triageSeq;
+    const admit = (): boolean =>
+      this.mounted && seq === this.triageSeq && owner === this.model && owner.owns(generation, scope);
+
+    // Supersede any pre-mutation assistant load so it cannot overwrite the saved toggle.
+    this.loadSeq++;
+    this.loading = false;
+    this.inFlightLoadKey = '';
+    this.inFlightLoadPromise = undefined;
 
     Haptics.tap();
     this.ownerWordsTriageSaving = true;
     this.ownerWordsTriageError = '';
+    this.pendingTriageScope = scope;
+    this.pendingTriagePrev = prev;
     this.ownerWordsTriageEnabled = nextValue;
     try {
       const repo = owner.repo();
@@ -223,14 +309,20 @@ export struct LabsSettingsPage {
         'PATCH',
         buildOwnerWordsTriageTogglePayload(nextValue),
         '',
-        undefined,
+        admit,
         false,
         undefined,
         false,
         undefined,
         managerHeader(manager)
       );
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) {
+        if (owner === this.model && owner.scope() === scope) {
+          this.rollbackPendingTriage(scope);
+        }
+        return;
+      }
+      this.pendingTriageScope = '';
       const confirmed = typeof result['owner_words_triage_enabled'] === 'boolean'
         ? result['owner_words_triage_enabled'] === true
         : nextValue;
@@ -239,37 +331,53 @@ export struct LabsSettingsPage {
       toastCenter.success(tr('labs_owner_words_triage_saved'));
       owner.refreshAssistantSettings().catch(() => undefined);
     } catch (error) {
-      if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
+      if (!admit()) {
+        if (owner === this.model && owner.scope() === scope) {
+          this.rollbackPendingTriage(scope);
+        }
+        return;
+      }
+      this.pendingTriageScope = '';
       this.ownerWordsTriageEnabled = prev;
       const msg = error instanceof HttpFailure ? (error.userMessage || error.code) : (error instanceof Error ? error.message : 'failed');
       this.ownerWordsTriageError = msg || 'failed';
       toastCenter.error(trError(this.ownerWordsTriageError));
     } finally {
-      if (this.mounted && owner === this.model && owner.owns(generation, scope)) {
+      if (seq === this.triageSeq) {
+        if (owner === this.model && owner.scope() === scope) {
+          this.rollbackPendingTriage(scope);
+        }
         this.ownerWordsTriageSaving = false;
       }
     }
   }
 
   private async toggleVerifyDrawer(nextValue: boolean): Promise<void> {
-    if (this.verifyDrawerSaving || nextValue === this.verifyDrawerEnabled) return;
+    if (!this.mounted || this.verifyDrawerSaving || nextValue === this.verifyDrawerEnabled) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
     const prev = this.verifyDrawerEnabled;
+    this.verifyDrawerReadSeq++;
+    const writeSeq = ++this.verifyDrawerWriteSeq;
     Haptics.selection();
     this.verifyDrawerSaving = true;
     this.verifyDrawerEnabled = nextValue;
     notifyVerifyDrawerChange(nextValue);
     try {
-      if (this.model.profile?.id && typeof this.model.captureView === 'function') {
-        await this.model.captureView(VERIFY_DRAWER_STORAGE_KEY).write(serializeVerifyDrawerEnabled(nextValue));
+      if (owner.profile?.id && typeof owner.captureView === 'function') {
+        await owner.captureView(VERIFY_DRAWER_STORAGE_KEY).write(serializeVerifyDrawerEnabled(nextValue));
       }
     } catch (_) {
-      notifyVerifyDrawerChange(prev);
-      if (this.mounted) {
-        this.verifyDrawerEnabled = prev;
-        toastCenter.error(tr('failed'));
+      if (writeSeq === this.verifyDrawerWriteSeq && owner === this.model && owner.scope() === scope) {
+        notifyVerifyDrawerChange(prev);
+        if (this.mounted) {
+          this.verifyDrawerEnabled = prev;
+          if (owner.owns(generation, scope)) toastCenter.error(tr('failed'));
+        }
       }
     } finally {
-      if (this.mounted) {
+      if (writeSeq === this.verifyDrawerWriteSeq) {
         this.verifyDrawerSaving = false;
       }
     }
@@ -290,18 +398,22 @@ export struct LabsSettingsPage {
   }
 
   private async applyAttentionPatch(patch: Record<string, Object>): Promise<void> {
-    if (this.model.todosV2Saving) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration(), scope = owner.scope();
+    if (!this.mounted || owner.todosV2Saving) return;
     Haptics.selection();
-    const ok = await this.model.saveTodosV2AttentionPrefs(patch);
-    if (!this.mounted) return;
+    const ok = await owner.saveTodosV2AttentionPrefs(patch);
+    if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
     if (ok) {
       toastCenter.success(tr('labs_todos_v2_saved'));
     } else {
-      toastCenter.error(trError(this.model.todosV2Error || 'failed'));
+      toastCenter.error(trError(owner.todosV2Error || 'failed'));
     }
   }
 
   private async saveQuietHours(clear: boolean = false): Promise<void> {
+    const owner = this.model;
+    const generation = owner.connectionGeneration(), scope = owner.scope();
     const candidate = clear ? '' : this.quietHoursDraft.trim();
     if (!isValidTodosV2QuietHours(candidate)) {
       this.quietHoursError = tr('labs_todos_v2_quiet_hours_invalid');
@@ -310,8 +422,8 @@ export struct LabsSettingsPage {
     this.quietHoursError = '';
     const patch = buildTodosV2AttentionPatchPayload({ todos_v2_quiet_hours: candidate });
     await this.applyAttentionPatch(patch);
-    if (this.mounted) {
-      this.quietHoursDraft = this.model.todosV2Prefs.todos_v2_quiet_hours;
+    if (this.mounted && owner === this.model && owner.owns(generation, scope)) {
+      this.quietHoursDraft = owner.todosV2Prefs.todos_v2_quiet_hours;
       this.quietHoursDirty = false;
     }
   }
@@ -450,6 +562,76 @@ export struct LabsSettingsPage {
     .width('100%')
   }
 
+  @Builder phoneChatsTrialSection() {
+    ListItem() {
+      Column({ space: 0 }) {
+        PersonaSectionLabel({ text: tr('labs_this_device_title') })
+        Column({ space: 0 }) {
+          Row({ space: Tokens.spaceM }) {
+            Column({ space: Tokens.spaceXxs }) {
+              Text(tr('labs_phone_chats_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontWeight(600)
+                .fontColor(Colors.ink)
+              Text(tr('labs_phone_chats_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Toggle({ type: ToggleType.Switch, isOn: (this.look || deviceLook).phoneChatsEnabled })
+              .selectedColor(Colors.positive)
+              .enabled(!this.phoneChatsSaving)
+              .accessibilityText(tr('labs_phone_chats_title'))
+              .onChange((isOn: boolean) => {
+                const targetLook = this.look || deviceLook;
+                if (!this.mounted || this.phoneChatsSaving || isOn === targetLook.phoneChatsEnabled) return;
+                Haptics.selection();
+                this.phoneChatsSaving = true;
+                const work = this.onPhoneChatsToggle
+                  ? this.onPhoneChatsToggle(isOn)
+                  : targetLook.setPhoneChatsEnabled(isOn);
+                work.then((ok: boolean) => {
+                  if (!this.mounted) return;
+                  if (!ok) toastCenter.error(tr('failed'));
+                }).catch(() => {
+                  if (this.mounted) toastCenter.error(tr('failed'));
+                }).finally(() => {
+                  if (this.mounted) this.phoneChatsSaving = false;
+                });
+              })
+              .id('settings.labs.phone_chats')
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding(Tokens.spaceL)
+
+          PhoneChatsLabPreview({ enabled: (this.look || deviceLook).phoneChatsEnabled })
+
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+          Column({ space: Tokens.spaceS }) {
+            this.detailLine(tr('labs_scope_label'), tr('labs_phone_chats_scope'))
+            this.detailLine(tr('labs_activation_label'), tr('labs_phone_chats_activation'))
+            this.detailLine(tr('labs_rollback_label'), tr('labs_phone_chats_rollback'))
+          }
+          .width('100%')
+          .padding(Tokens.spaceL)
+        }
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+      }
+      .width('100%')
+    }
+  }
+
   build() {
     List({ space: Tokens.spaceL }) {
       ListItem() {
@@ -462,6 +644,8 @@ export struct LabsSettingsPage {
           .width('100%')
           .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
       }
+
+      this.phoneChatsTrialSection()
 
       if (this.model.timelineHighlightsConflict ||
         this.model.intelligentUIV1Conflict || this.model.visualAnswersDensityConflict || this.model.collaborationRolesConflict) {

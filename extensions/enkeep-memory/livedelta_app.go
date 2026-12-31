@@ -120,6 +120,7 @@ func (a *app) onLiveDeltaTombstoneLocked(ev store.LiveDeltaEvent) {
 					if ledgerRef == "" {
 						ledgerRef = portrait.ClaimLedgerRef(cl)
 					}
+					addEv(cl.ID)
 					for _, eid := range portrait.ClaimBaseEvidenceIDs(cl) {
 						addEv(eid)
 					}
@@ -143,7 +144,7 @@ func (a *app) onLiveDeltaTombstoneLocked(ev store.LiveDeltaEvent) {
 		if err != nil {
 			a.logf("enkeep-memory: stage ledger rejection: %v", err)
 		}
-		a.invalidateLocalMemoryCaches()
+		a.servedChanged(true, "local")
 	} else {
 		a.syncLedgerRejection(ledgerRef, evIDs, textFP, by, day, ev.Reason, "")
 	}
@@ -220,7 +221,7 @@ func (a *app) onLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) {
 	})
 	// Runs inside the primary drain transaction: drop local projections only. The outer caller notifies after
 	// state.json has been saved and published successfully.
-	a.invalidateLocalMemoryCaches()
+	a.servedChanged(true, "local")
 }
 
 // buildLiveDeltaTombstoneEvents resolves target lineages strictly lock-free (never acquiring c.runMu or c.St.Lock())
@@ -255,6 +256,7 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 			ledgerRef string
 			evIDs     []string
 			textFP    string
+			nearScope string
 			found     bool
 		)
 		addEv := func(s string) {
@@ -271,6 +273,7 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 				}
 				ledgerRef = strings.TrimSpace(e.LedgerRef)
 				textFP = strings.TrimSpace(e.Text)
+				nearScope = store.EntryObjectScope(e)
 			}
 		}
 		if ls != nil {
@@ -293,12 +296,56 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 				if ledgerRef == "" {
 					ledgerRef = portrait.ClaimLedgerRef(cl)
 				}
+				addEv(cl.ID)
 				for _, eid := range portrait.ClaimBaseEvidenceIDs(cl) {
 					addEv(eid)
 				}
 				if textFP == "" {
 					textFP = strings.TrimSpace(cl.Shown())
 				}
+			}
+		}
+		if !found && a.ov != nil {
+			if ovSnap := a.ov.Snapshot(); ovSnap != nil {
+				if p := ovSnap.Patterns[id]; p != nil && p.Used() && p.Withdrawn == "" {
+					found = true
+					if ledgerRef == "" {
+						ledgerRef = p.ID
+					}
+					addEv(p.ID)
+					for _, eid := range p.EvidenceIDs {
+						addEv(eid)
+					}
+					if textFP == "" {
+						textFP = overviewPatternText(p)
+					}
+				}
+			}
+		}
+		if !found && a.c != nil {
+			if views, _ := a.c.StancesSnapshot(); len(views) > 0 {
+				for i := range views {
+					if views[i].ID == id {
+						found = true
+						if ledgerRef == "" {
+							ledgerRef = views[i].ID
+						}
+						addEv(views[i].ID)
+						if textFP == "" {
+							textFP = strings.TrimSpace(views[i].Text)
+						}
+						break
+					}
+				}
+			}
+		}
+		if !found && eff != nil && eff.Graph != nil {
+			if ga := eff.Graph.Assertions[id]; ga != nil && ga.Status == "active" && strings.TrimSpace(ga.ValidTo) == "" {
+				found = true
+				if ledgerRef == "" {
+					ledgerRef = ga.ID
+				}
+				addEv(ga.ID)
 			}
 		}
 		if !found {
@@ -322,6 +369,7 @@ func (a *app) buildLiveDeltaTombstoneEvents(kind store.LiveDeltaKind, ids []stri
 			LedgerRef:       ledgerRef,
 			EvidenceIDs:     entry.NormalizeLineageIDs(evIDs),
 			TextFingerprint: textFP,
+			NearScope:       nearScope,
 			MarkedBy:        markedBy,
 			Reason:          strings.TrimSpace(reason),
 		})
@@ -498,10 +546,13 @@ func (a *app) drainLiveDeltaPrimaryLocked(ctx context.Context) error {
 		return nil
 	}
 	hasTombstone := false
+	var restoredIDs []string
 	for _, ev := range pending {
 		if ev.Kind == store.LiveDeltaMarkWrong {
 			hasTombstone = true
-			break
+		} else if ev.Kind == store.LiveDeltaRestore {
+			restoredIDs = append(restoredIDs, ev.TargetIDs...)
+			restoredIDs = append(restoredIDs, ev.EvidenceIDs...)
 		}
 	}
 	a.c.St.BeginEventBatch()
@@ -520,11 +571,13 @@ func (a *app) drainLiveDeltaPrimaryLocked(ctx context.Context) error {
 		return err
 	}
 	a.c.Publish()
+	if len(restoredIDs) > 0 {
+		a.noteRecallRestoredToolIDs(restoredIDs...)
+	}
 	if err := a.c.TruncateLiveDeltaAfterPublish(drainSeq); err != nil {
 		return err
 	}
 	a.invalidateMemoryCaches("delta")
-	a.warmMemoryPoolAsync()
 	if a.hub != nil {
 		_ = a.hub.Invalidate("enkeep-memory")
 		_ = a.hub.Invalidate("enkeep-memory-today")

@@ -2,7 +2,7 @@
 // preview of every change (current → new, what is skipped and why) → Apply in one tap, Share → a link that opens the
 // same preview on another Persona (`/settings?tab=general&template=…`), and Import for such a link or a template's JSON.
 // The last template applied here is remembered in this browser so its row says In use.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { currentLanguage, t } from "../../i18n";
 import { api, ApiError } from "../../lib/api";
 import { extensionDetail, setExtensionConfigPreservingEntries, setExtensionEnabled, type JsonObject } from "../../lib/extensions";
@@ -11,7 +11,8 @@ import { phoneNavMode, setPhoneNavMode, type PhoneNavMode } from "../../lib/phon
 import { setSidebarIconMode, sidebarIconMode, type SidebarIconMode } from "../../lib/sidebar-icons";
 import { getSidebarPrefs, resetSidebarPrefs } from "../../lib/sidebar-pages";
 import { restoreSidebarPrefs } from "../../lib/sidebar-page-more";
-import { saveStartPage, startPage } from "../../lib/start-page";
+import { startPage } from "../../lib/start-page";
+import { saveStartPage } from "../../lib/start-page-choice";
 import {
   applyTemplate, builtInTemplates, localized, planTemplate, readTemplateInput, TEMPLATE_KEY, templateLink,
   type PersonaTemplate, type TemplateHost, type TemplateItem, type TemplateSetting,
@@ -92,6 +93,7 @@ export function templateHost(): TemplateHost {
       off: tt("off"),
       startPage: tt("item_start_page"),
       startDefault: tt("start_default"),
+      startMain: t("settings.start_page_main"),
       sidebarPages: tt("item_sidebar_pages"),
       pagesDefault: tt("pages_default"),
       pagesUnderMore: (n) => tt("pages_under_more", { count: n }),
@@ -113,6 +115,7 @@ interface Open {
   result?: TemplateItem[];
   error?: string;
   busy?: boolean;
+  applying?: boolean;
 }
 
 export function TemplatesGroup({ collapsible = false }: { collapsible?: boolean } = {}) {
@@ -122,14 +125,36 @@ export function TemplatesGroup({ collapsible = false }: { collapsible?: boolean 
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState("");
   const lang = currentLanguage();
+  const mountedRef = useRef(true);
+  const dialogEpochRef = useRef(0);
+  const applyingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dialogEpochRef.current++;
+      applyingRef.current = false;
+    };
+  }, []);
+
+  const closeDialog = () => {
+    if (applyingRef.current) return;
+    dialogEpochRef.current++;
+    setOpen(null);
+  };
 
   const preview = async (template: PersonaTemplate, builtIn: boolean, fromLink: boolean) => {
+    if (applyingRef.current || !mountedRef.current) return;
+    const epoch = ++dialogEpochRef.current;
     setOpen({ template, builtIn, fromLink, busy: true });
     try {
       const items = await planTemplate(template, templateHost());
-      setOpen((o) => (o && o.template === template ? { ...o, items, busy: false } : o));
+      if (!mountedRef.current || epoch !== dialogEpochRef.current) return;
+      setOpen((o) => (o ? { ...o, items, busy: false } : o));
     } catch (e) {
-      setOpen((o) => (o && o.template === template ? { ...o, error: e instanceof Error ? e.message : String(e), busy: false } : o));
+      if (!mountedRef.current || epoch !== dialogEpochRef.current) return;
+      setOpen((o) => (o ? { ...o, error: e instanceof Error ? e.message : String(e), busy: false } : o));
     }
   };
 
@@ -148,16 +173,26 @@ export function TemplatesGroup({ collapsible = false }: { collapsible?: boolean 
   }, []);
 
   const apply = async () => {
-    if (!open) return;
+    if (!open || open.busy || open.result || applyingRef.current || !mountedRef.current) return;
     const { template } = open;
-    setOpen({ ...open, busy: true });
-    const result = await applyTemplate(template, templateHost());
-    const name = localized(template.name, lang);
-    keepApplied(template, name);
-    setApplied({ id: template.id, name });
-    setOpen((o) => (o ? { ...o, result, busy: false } : o));
-    const failed = result.filter((i) => i.status === "failed").length;
-    toast(failed ? tt("applied_with_failures", { name, count: failed }) : tt("applied", { name }), failed ? "error" : "ok");
+    const epoch = ++dialogEpochRef.current;
+    applyingRef.current = true;
+    setOpen((o) => (o ? { ...o, busy: true, applying: true, error: undefined } : o));
+    try {
+      const result = await applyTemplate(template, templateHost());
+      if (!mountedRef.current || epoch !== dialogEpochRef.current) return;
+      const name = localized(template.name, lang);
+      keepApplied(template, name);
+      setApplied({ id: template.id, name });
+      setOpen((o) => (o ? { ...o, result, busy: false, applying: false } : o));
+      const failed = result.filter((i) => i.status === "failed").length;
+      toast(failed ? tt("applied_with_failures", { name, count: failed }) : tt("applied", { name }), failed ? "error" : "ok");
+    } catch (e) {
+      if (!mountedRef.current || epoch !== dialogEpochRef.current) return;
+      setOpen((o) => (o ? { ...o, error: e instanceof Error ? e.message : String(e), busy: false, applying: false } : o));
+    } finally {
+      if (epoch === dialogEpochRef.current) applyingRef.current = false;
+    }
   };
 
   const share = (template: PersonaTemplate, builtIn: boolean) => void copyText(templateLink(location.origin, template, builtIn), { done: tt("link_copied") });
@@ -203,12 +238,12 @@ export function TemplatesGroup({ collapsible = false }: { collapsible?: boolean 
 
       <Dialog
         open={open !== null}
-        onClose={() => setOpen(null)}
+        onClose={closeDialog}
         title={open ? localized(open.template.name, lang) : ""}
         width={520}
         footer={open && (
           <div className="flex flex-wrap justify-end gap-2">
-            <Button tone="quiet" onClick={() => setOpen(null)}>{open.result ? tt("done") : tt("cancel")}</Button>
+            <Button tone="quiet" disabled={Boolean(open.applying)} onClick={closeDialog}>{open.result ? tt("done") : tt("cancel")}</Button>
             {!open.result && (
               <Button tone="primary" busy={open.busy} disabled={open.busy || !open.items?.some((i) => i.status === "change")} onClick={() => void apply()}>{tt("apply")}</Button>
             )}

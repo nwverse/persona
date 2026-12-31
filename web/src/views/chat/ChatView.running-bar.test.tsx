@@ -504,6 +504,9 @@ describe("the Persona conversation says its foreground turn exactly once (#6230)
 
   it("closes the task tray before Escape can interrupt a foreground turn", async () => {
     captured.session = { ...captured.session, status: "working", state: "working", capabilities: { send: true, interrupt: true } };
+    // A pending question from a session folded under this chat gives the dock its Needs you capsule.
+    const store = await import("../../lib/store");
+    Object.assign(store.getState(), { interactions: [{ id: "ix_w1", machine_id: "hub", session_id: "w1", folded_under: "c1", session_title: "Worker", kind: "question", questions: [{ question: "Proceed?", header: "Confirm", options: [{ label: "Yes", description: "Proceed" }] }], created_at: "2026-11-13T01:00:00Z" }] });
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
     await flush();
     const entry = host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!;
@@ -546,7 +549,7 @@ describe("the Persona conversation says its foreground turn exactly once (#6230)
   });
 
   it("shows Processing feedback on a brand-new working Persona conversation before its first transcript item arrives", async () => {
-    const { noteSent } = await import("../../lib/outbox");
+    const { noteSent } = await import("../../lib/outbox-ask");
     transcript.items = [];
     noteSent("hub", "c1", { text: "Inspect the current workspace" });
     captured.session = { machine_id: "hub", session_id: "c1", title: "", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z" } as Session;
@@ -734,7 +737,8 @@ describe("Agent chats never render duplicate competing Working… timers (#12380
     await flush();
     expect(dockBar()).toBeNull();
     expect(sendFeedback()).toBeNull();
-    const loaders = [...host.querySelectorAll('[role="status"]')];
+    const header = host.querySelector("[data-chat-header]");
+    const loaders = [...host.querySelectorAll('[role="status"]')].filter((el) => !header?.contains(el));
     expect(loaders).toHaveLength(1);
     expect(loaders[0]?.textContent).toContain("正在加载对话");
     expect(host.textContent).not.toContain("处理中…");

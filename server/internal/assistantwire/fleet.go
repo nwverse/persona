@@ -27,6 +27,9 @@ const (
 	// never see. EventFleetSessions then leaves them out. Told when they change, and once per machine after each
 	// handshake; the hub reads them wherever it read the manager's list, except what the apps get (#6836).
 	EventFleetArchived = "fleet.archived"
+	// EventFleetArchivedPatch is an incremental add/update/remove patch against a machine's last complete
+	// EventFleetArchived baseline (FleetArchivedPatch), sent to a hub whose hello says Hello.ArchivedPatch.
+	EventFleetArchivedPatch = "fleet.archived_patch"
 	// EventFleetInteraction is a pending interaction that is new or shown again (FleetInteraction).
 	EventFleetInteraction = "fleet.interaction"
 	// EventFleetResolved is an interaction that is over (FleetResolved).
@@ -40,8 +43,10 @@ const (
 
 // Hub → manager, one way.
 const (
-	// EventFleetSessionsResync asks for a machine's whole list after a patch did not apply.
+	// EventFleetSessionsResync asks for a fresh whole list after a delivery gap.
 	EventFleetSessionsResync = "fleet.sessions_resync"
+	// EventFleetArchivedResync asks for a machine's whole archived list after an archived patch did not apply.
+	EventFleetArchivedResync = "fleet.archived_resync"
 	// EventClients is what the hub's connected apps can take now (Clients), after every change.
 	EventClients = "fleet.clients"
 	// EventMutes is the muted spaces / agents (FleetMutes), the hub's: once after each handshake (on the manager's
@@ -58,6 +63,12 @@ const (
 	EventSeen = "fleet.seen"
 	// EventInteractionSeen: an app displayed a pending interaction card to the user (FleetInteractionSeen).
 	EventInteractionSeen = "fleet.interaction_seen"
+	// EventPhoneToolsChanged notifies managers that the hub's phone tool catalog changed so their
+	// event-invalidated phonetools caches invalidate immediately.
+	EventPhoneToolsChanged = "fleet.phone_tools_changed"
+	// EventDevicesChanged notifies managers that the hub's device inventory (machines, phone_online,
+	// or client apps) changed so their event-invalidated devicelist caches invalidate immediately.
+	EventDevicesChanged = "fleet.devices_changed"
 )
 
 // The hub's apps the manager calls for what is still the hub's to run (app.call).
@@ -73,6 +84,23 @@ const (
 // → {}, kind the card's in the queue; an error: refused).
 // Answered in the manager's process (internal/extmgr channels_bus.go).
 const InteractionsOwnerAction = "interactions.owner_action"
+
+// MethodFleetSessionLookup reads one public session missing from the hub's index.
+const MethodFleetSessionLookup = "fleet.session_lookup"
+
+var FleetSessionLookupMethod = buswire.Method[FleetSessionLookupParams, FleetSessionLookupResult]{Name: MethodFleetSessionLookup}
+
+type FleetSessionLookupParams struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+}
+
+// Archived identifies an Agent row that requires include_archived.
+type FleetSessionLookupResult struct {
+	Session  *proto.Session `json:"session,omitempty"`
+	Found    bool           `json:"found"`
+	Archived bool           `json:"archived,omitempty"`
+}
 
 // MethodFleetAsk is a card one of the hub's own features asks the user (a mail send, Cua's apps, persona_settings):
 // {interaction} → proto.Resolution, when it is answered, expires or the call ends.
@@ -241,6 +269,26 @@ type FleetArchived struct {
 	MachineID  wireids.MachineID `json:"machine_id"`
 	Sessions   []proto.Session   `json:"sessions"`
 	Incomplete bool              `json:"incomplete,omitempty"`
+	// Withheld are the sessions of the machine that nobody is given a row of, listed or archived, all of them: the hub lets go of what it
+	// has kept or frozen of one. Nil when they are those told before, or from a manager that does not say them.
+	Withheld *[]wireids.SessionID `json:"withheld,omitempty"`
+}
+
+// FleetArchivedPatch is EventFleetArchivedPatch's params: incremental upserts and removals applied against the
+// machine's last complete EventFleetArchived baseline. Base counts patches since that baseline (zero for the first
+// patch). Upsert adds new archived rows or replaces existing ones by session_id; Remove drops rows by session_id.
+type FleetArchivedPatch struct {
+	MachineID wireids.MachineID   `json:"machine_id"`
+	Base      *int                `json:"base"`
+	Upsert    []proto.Session     `json:"upsert,omitempty"`
+	Remove    []wireids.SessionID `json:"remove,omitempty"`
+	// Withheld is FleetArchived's.
+	Withheld *[]wireids.SessionID `json:"withheld,omitempty"`
+}
+
+// FleetArchivedResync is EventFleetArchivedResync's params.
+type FleetArchivedResync struct {
+	MachineID wireids.MachineID `json:"machine_id"`
 }
 
 // FleetInteraction is EventFleetInteraction's params.
@@ -467,7 +515,11 @@ type FleetItem struct {
 	Progress             *FleetProgress `json:"progress,omitempty"`
 	Interaction          string         `json:"interaction,omitempty"`          // what "Allow" / "Deny" / "Approve" resolve
 	InteractionCreatedAt string         `json:"interactionCreatedAt,omitempty"` // exact occurrence those buttons displayed
-	Since                float64        `json:"since,omitempty"`
+	// AllowBlocked withholds quick Allow / Approve on the Live Activity because the card needs in-app input or
+	// full-card review (apple/Shared/FleetState.swift allowBlocked; Interaction.requiresInput). The interaction id
+	// stays for review-gated cards so permission rows keep Deny; omitted when false.
+	AllowBlocked bool    `json:"allowBlocked,omitempty"`
+	Since        float64 `json:"since,omitempty"`
 }
 
 // FleetProgress is a background workflow's agents done of those it started so far, as Detail prints them ("169/185"):

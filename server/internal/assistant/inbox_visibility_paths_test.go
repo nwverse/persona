@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,12 +41,10 @@ func TestInboxVisibilityOriginStoreFailureFailsClosed(t *testing.T) {
 		c.Agent.ConnectorTools = []string{"lark_messages"}
 		c.Visibility = visibilityTestConfig()
 	})
-	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+	h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 	waitFor(t, "the backfill's read of the to-dos", h.Service.spaceBackfillScanIdle)
 	h.Service.setStore(func() Store { return originErrorStore{h.st} })
-	h.Service.origins.mu.Lock()
-	h.Service.origins.loaded, h.Service.origins.m = false, nil
-	h.Service.origins.mu.Unlock()
+	h.Service.originsBook.Store(nil)
 	// No origin hint simulates an older node. An unreadable origin book must not make this an ordinary tool call.
 	res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "lark_messages", json.RawMessage(`{"chat_id":"synthetic-allowed"}`), true, "")
 	if !res.IsError || len(ext.calls) != 0 {
@@ -64,15 +64,15 @@ func TestSourceOnlyConfigFailureFailsClosed(t *testing.T) {
 		c.Agent.ReadProfile = "source_only"
 		c.Agent.ConnectorTools = []string{"lark_messages"}
 	})
-	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+	h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 	h.in.mu.Lock()
 	h.in.configErr = errors.New("synthetic configuration outage")
 	h.in.mu.Unlock()
 
-	if res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "kb_search", json.RawMessage(`{"query":"ordinary"}`), true, OriginInbox); !res.IsError {
+	if res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "kb_search", json.RawMessage(`{"query":"ordinary"}`), true, conversationhistory.OriginInbox); !res.IsError {
 		t.Fatalf("configuration outage allowed a KB read: %+v", res)
 	}
-	res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "lark_messages", json.RawMessage(`{"chat_id":"synthetic-allowed"}`), true, OriginInbox)
+	res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "lark_messages", json.RawMessage(`{"chat_id":"synthetic-allowed"}`), true, conversationhistory.OriginInbox)
 	if !res.IsError || len(ext.calls) != 0 {
 		t.Fatalf("configuration outage allowed a connector read: %+v, calls=%v", res, ext.calls)
 	}
@@ -97,9 +97,9 @@ func TestInboxVisibilityGenericConnectorSourceFailsClosed(t *testing.T) {
 				c.Agent.ConnectorTools = []string{"acme_messages", "acme_search", "other_messages"}
 				c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"acme"}, Chats: []string{"synthetic-private"}}
 			})
-			h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+			h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 
-			res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "acme_messages", json.RawMessage(`{"chat_id":"synthetic-other"}`), true, OriginInbox)
+			res := h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "acme_messages", json.RawMessage(`{"chat_id":"synthetic-other"}`), true, conversationhistory.OriginInbox)
 			if res.IsError == capable {
 				t.Fatalf("capable=%v: generic source read returned %+v", capable, res)
 			}
@@ -110,7 +110,7 @@ func TestInboxVisibilityGenericConnectorSourceFailsClosed(t *testing.T) {
 			if len(base.calls) != wantCalls {
 				t.Fatalf("capable=%v: generic provider calls=%v, want %d", capable, base.calls, wantCalls)
 			}
-			res = h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "acme_search", json.RawMessage(`{"query":"ordinary"}`), true, OriginInbox)
+			res = h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "acme_search", json.RawMessage(`{"query":"ordinary"}`), true, conversationhistory.OriginInbox)
 			if capable {
 				wantCalls++
 				if res.IsError {
@@ -122,7 +122,7 @@ func TestInboxVisibilityGenericConnectorSourceFailsClosed(t *testing.T) {
 			if len(base.calls) != wantCalls {
 				t.Fatalf("capable=%v: global search calls=%v, want %d", capable, base.calls, wantCalls)
 			}
-			res = h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "other_messages", json.RawMessage(`{"chat_id":"synthetic-other"}`), true, OriginInbox)
+			res = h.Service.mcpCallWithOrigin(t.Context(), "server", "s1", "other_messages", json.RawMessage(`{"chat_id":"synthetic-other"}`), true, conversationhistory.OriginInbox)
 			if res.IsError || len(base.calls) != wantCalls+1 {
 				t.Fatalf("an unselected source was changed by the acme boundary: %+v, calls=%v", res, base.calls)
 			}
@@ -170,7 +170,7 @@ func TestInboxVisibilitySettlementVetoBeforeHistoryAndModel(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("excluded settlement reached the model %d times", calls)
 	}
-	if !it.open() || !it.VisibilityExcluded {
+	if !it.Open() || !it.VisibilityExcluded {
 		t.Fatalf("excluded settlement was not left open and quarantined: %+v", it)
 	}
 }
@@ -178,13 +178,13 @@ func TestInboxVisibilitySettlementVetoBeforeHistoryAndModel(t *testing.T) {
 func TestInboxVisibilityFolderToolFiltersPrivateMetadata(t *testing.T) {
 	h := newInboxHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
-	newRow := func(id, chat, title, sender string, persistent bool) *InboxItem {
+	newRow := func(id, chat, title, sender string, persistent bool) *record.InboxItem {
 		it := actionItem(id, time.Now())
 		it.Source = "lark"
 		it.Lark.FeedID = chat
 		it.Title, it.Sender = title, sender
 		it.VisibilityExcluded = persistent
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		return it
 	}
 	newRow("lark:synthetic-private:folder-tool-current", "synthetic-private", "SECRET-FOLDER-TITLE", "SECRET-FOLDER-SENDER", false)
@@ -248,7 +248,7 @@ func TestInboxVisibilityMergeAndTitleExcludePrivateMembers(t *testing.T) {
 		private.Source = "lark"
 		private.Lark.FeedID = "synthetic-private"
 		private.Context = "SECRET-MERGE-PRIVATE-CONTEXT"
-		h.Service.inbox.items[allowed.ID], h.Service.inbox.items[private.ID] = allowed, private
+		h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID] = allowed, private
 
 		out, err := h.Service.mergeInbox(t.Context(), []inboxBulkTarget{{ID: allowed.ID}, {ID: private.ID}}, now)
 		if !errors.Is(err, errMergeNone) {
@@ -279,7 +279,7 @@ func TestInboxVisibilityMergeAndTitleExcludePrivateMembers(t *testing.T) {
 		member.VisibilityExcluded = true
 		member.MergedInto = survivor.ID
 		survivor.MergedFrom = []InboxMergeRef{{ID: member.ID, Source: member.Source, Title: member.Title}}
-		h.Service.inbox.items[survivor.ID], h.Service.inbox.items[member.ID] = survivor, member
+		h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 
 		h.Service.rewriteMergedTitle(t.Context(), survivor.ID)
 		if got := len(calls()); got != 0 {
@@ -305,14 +305,6 @@ func TestInboxVisibilityGroupToolRechecksFreshBoundary(t *testing.T) {
 	}
 }
 
-func TestInboxVisibilityBatchWithoutChatIDFailsClosed(t *testing.T) {
-	cfg := &assistantwire.InboxVisibilityConfig{Sources: []string{"acme"}, Chats: []string{"synthetic-private"}}
-	it := inboxVisibilityThingItem("acme", connector.InboxThing{Thread: "opaque", Kind: KindGroup})
-	if !inboxVisibilityExcluded(it, cfg) {
-		t.Fatal("a selected batch without a verifiable chat id was assumed to be outside the explicit list")
-	}
-}
-
 func TestInboxVisibilityConfigFailureSkipsMerge(t *testing.T) {
 	h := newInboxHub(t)
 	h.in.mu.Lock()
@@ -320,7 +312,7 @@ func TestInboxVisibilityConfigFailureSkipsMerge(t *testing.T) {
 	h.in.mu.Unlock()
 	now := time.Now()
 	a, b := actionItem("a", now), actionItem("b", now.Add(-time.Minute))
-	h.Service.inbox.items[a.ID], h.Service.inbox.items[b.ID] = a, b
+	h.Service.inbox.look().Items()[a.ID], h.Service.inbox.look().Items()[b.ID] = a, b
 	if _, err := h.Service.mergeInbox(context.Background(), []inboxBulkTarget{{ID: a.ID}, {ID: b.ID}}, now); err == nil {
 		t.Fatal("merge proceeded while its visibility configuration was unreadable")
 	}

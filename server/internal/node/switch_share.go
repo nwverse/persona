@@ -8,9 +8,13 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/keyqueue"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,25 +28,15 @@ import (
 // memory) survive the reconnect. A node that serves one connection has a share of its own.
 
 // switchShare is what a node's Nodes share of launcher switches. Its lock is never held while calling into a Node.
-type switchEndpoint interface {
-	notifySessions()
-	notifySessionsSoon() <-chan struct{}
-	noteModes(string, string, string)
-	noteSwitchedModel(string, proto.PendingSwitch)
-	adoptSwitch(string, sessionState)
-}
-
-func (n *Node) adoptSwitch(id string, v sessionState) { n.state.adoptSwitch(id, v) }
-
 type switchShare struct {
 	sessions assistant.Sessions
 	mu       sync.Mutex
-	titles   map[string]string  // custom titles awaiting a transcript (rename.go); titleMu before mu
-	starts   startreceipt.Store // resident start-idempotency waiters; the disk receipt stays authoritative
+	titles   claude.PendingTitles // custom titles awaiting a transcript (agentexec/claude)
+	starts   startreceipt.Store   // resident start-idempotency waiters; the disk receipt stays authoritative
 	// pending: the switches waiting for a message, of sessions with no state record (a recorded session keeps its own
 	// in the record).
 	pending      map[string]proto.PendingSwitch
-	queuedModels map[string]*queuedModel // model picks of sessions without a state record
+	queuedModels map[string]*recordwire.QueuedModel // model picks of sessions without a state record
 	modelRetries map[string]queuedModelRetry
 	// late: the switches to Codex whose thread is looked for still (watchLateCodex), the latest last: listed and kept as
 	// under way meanwhile (decorateIn, listed, keep), as that thread may yet take the conversation.
@@ -58,13 +52,29 @@ type switchShare struct {
 	// held: the records a switch wrote that its Node could no longer send its hub (its connection had ended), until a
 	// Node whose state has loaded takes them (to); delivering while drain gives them to it, one batch after another,
 	// so a record written meanwhile goes after the ones before it.
-	// restarts: the restarts in another permission mode waiting for a session's turn to end (mode_restart.go).
-	restarts map[string]*modeRestart
+	// restarts: the Claude mode-restart queue owned by agentexec/claude (mode_restart.go).
+	restarts claude.Restarts
 	modelpool.TerminalPicks
-	modesInput sessionexec.Queue // serializes terminal mode and effort changes across hub connections
-	held       map[string]sessionState
-	to         sessionexec.ConnectionRef[switchEndpoint]
+	modesInput keyqueue.Queue // serializes terminal mode and effort changes across hub connections
+	held       map[string]record.Saved
+	to         sessionexec.ConnectionRef[switchRecipient]
 	delivering bool
+}
+
+// switchRecipient is the connection whose state has loaded: the store that takes the records switches write, and the Node
+// serving it.
+type switchRecipient struct {
+	records *record.Store
+	node    switchEndpoint
+}
+
+// switchEndpoint is what a switch, or a review that outlived its connection, asks of the Node serving the hub now.
+type switchEndpoint interface {
+	notifySessions()
+	notifySessionsSoon() <-chan struct{}
+	noteModes(id, mode, effort string)
+	noteSwitchedModel(id string, ps proto.PendingSwitch)
+	whileConnected() *Node
 }
 
 // lateSwitch: its session's row, its stretch's id in the thread's history (an Antigravity pane's names its conversation).
@@ -224,7 +234,7 @@ func (s *switchShare) end(id string) (serving switchEndpoint) {
 	s.mu.Lock()
 	f := s.flights[id]
 	delete(s.flights, id)
-	serving = s.to.Load()
+	serving = s.to.Load().node
 	s.mu.Unlock()
 	if f != nil {
 		close(f.done)
@@ -236,7 +246,7 @@ func (s *switchShare) end(id string) (serving switchEndpoint) {
 func (s *switchShare) serving() switchEndpoint {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.to.Load()
+	return s.to.Load().node
 }
 
 // inFlight: session id's switch is under way (past its checks).
@@ -289,32 +299,28 @@ func (s *switchShare) listed(seen map[string]bool) []proto.Session {
 	return out
 }
 
-// keep takes the record v of session id that Node from could not send its hub, when a switch of it is under way or
+// keep takes the record v that Node from could not send its hub, when a switch of it is under way or
 // its thread looked for late, or v is the record of the session a switch to the other engine starts or of the stretch
 // it leaves (an Antigravity pane's conversation; written by the switch, or its look for a late thread, which outlived
 // from's connection): for the Node whose state has loaded now,
 // after what it is being given already, or held until one has. A record its own Node could not send is held for the
 // next one: that Node's connection has gone too, and it takes no more. false: not a switch's, not taken.
-func (s *switchShare) keep(from *Node, id string, v sessionState) bool {
+func (s *switchShare) keep(from switchEndpoint, v record.Saved) bool {
 	s.mu.Lock()
 	// A switch to the other engine (engine_switch.go) writes the record of the session it starts too, under another id:
 	// that record names the switch's session as the stretch it continues.
-	var leg string
-	if k := len(v.EngineHistory); k > 0 {
-		leg = v.EngineHistory[k-1].SessionID
-	}
-	if !s.carries(id) && !s.carries(leg) {
+	if !s.carries(v.ID()) && !s.carries(v.LastLeg()) {
 		s.mu.Unlock()
 		return false
 	}
-	if s.to.Load() == from {
+	if s.to.Load().node == from {
 		s.to.Snapshot().Release()
 	}
 	if s.held == nil {
-		s.held = map[string]sessionState{}
+		s.held = map[string]record.Saved{}
 	}
-	s.held[id] = v // the latest word of that session
-	start := s.to.Load() != nil && !s.delivering
+	s.held[v.ID()] = v // the latest word of that session
+	start := s.to.Load().node != nil && !s.delivering
 	s.delivering = s.delivering || start
 	s.mu.Unlock()
 	if start {
@@ -333,7 +339,7 @@ func (s *switchShare) carries(id string) bool {
 // those held meanwhile.
 func (s *switchShare) receive(n *Node) {
 	s.mu.Lock()
-	s.to.Bind(n)
+	s.to.Bind(switchRecipient{records: n.state, node: n})
 	start := len(s.held) > 0 && !s.delivering
 	s.delivering = s.delivering || start
 	s.mu.Unlock()
@@ -342,22 +348,22 @@ func (s *switchShare) receive(n *Node) {
 	}
 }
 
-// drain gives the held records to the Node that takes them, a batch at a time, until none is left or no Node takes
-// them; one kept while a batch is given goes in the next. Only the call that set delivering drains; no lock is held
-// while a Node takes a record (adoptSwitch writes it through that Node's hub, and may keep it back here).
+// drain gives the held records to the connection's record owner, a batch at a time, until none is left or no owner
+// takes them; one kept while a batch is given goes in the next. Only the call that set delivering drains; no lock is
+// held while the owner takes a record (AdoptSwitch writes it through that connection's hub, and may keep it back here).
 func (s *switchShare) drain() {
 	for {
 		s.mu.Lock()
 		to, held := s.to.Load(), s.held
-		if to == nil || len(held) == 0 {
+		if to.node == nil || len(held) == 0 {
 			s.delivering = false
 			s.mu.Unlock()
 			return
 		}
 		s.held = nil
 		s.mu.Unlock()
-		for id, v := range held {
-			to.adoptSwitch(id, v) // over what that Node loaded, the fields the switch owns
+		for _, v := range held {
+			to.records.AdoptSwitch(v) // over what that connection loaded, the fields the switch owns
 		}
 	}
 }
@@ -365,7 +371,7 @@ func (s *switchShare) drain() {
 // leave: n's connection has ended; records go to the next Node from now on.
 func (s *switchShare) leave(n *Node) {
 	s.mu.Lock()
-	if s.to.Load() == n {
+	if s.to.Load().node == n {
 		s.to.Snapshot().Release()
 	}
 	s.mu.Unlock()

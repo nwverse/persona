@@ -18,7 +18,7 @@ import (
 )
 
 // holdAcceptanceWriteStore stops the first acceptance book write after it is armed until release. The manager holds
-// s.accept.mu across that write, as it does across every write of the book.
+// the book's lock across that write, as it does across every write of the book.
 type holdAcceptanceWriteStore struct {
 	*db.DB
 	armed   atomic.Bool
@@ -79,10 +79,10 @@ func createTodo(s *assistant.Service, title string) (id <-chan string, done <-ch
 	return ids, finished
 }
 
-// While the acceptance book is being written (s.accept.mu held), a to-do write that recounts the conversations' work
+// While the acceptance book is being written (its lock held), a to-do write that recounts the conversations' work
 // waits for the book's held decisions before it takes s.todos.mu, never under it, so another to-do write can still
 // take s.todos.mu: the order that keeps a write of the book that then takes s.todos.mu (an outside decision with an
-// action) from deadlocking against it (#39237). loadedTodoReport reads that work through the same withTodoWorkSource.
+// action) from deadlocking against it (#39237). loadedTodoReport reads that work through the same todoBook.workSource.
 func TestTodoWritesWaitForTheAcceptanceBookOutsideTheTodoLock(t *testing.T) {
 	database := openIsolatedManagerDB(t)
 	if err := database.PutSetting(t.Context(), "assistant", map[string]any{"machine_id": "server", "main": "main0001", "done_delay_ms": 1}); err != nil {
@@ -111,8 +111,8 @@ func TestTodoWritesWaitForTheAcceptanceBookOutsideTheTodoLock(t *testing.T) {
 
 	firstID, firstDone := createTodo(s, "First to-do while the book is written")
 	first := blockedStack(t, "the first to-do write", <-firstID)
-	if !strings.Contains(first, "briefingHolds") || strings.Contains(first, "todoWorkSource") {
-		t.Fatalf("the first to-do write waits for the acceptance book under s.todos.mu:\n%s", first)
+	if !strings.Contains(first, "briefingHolds") {
+		t.Fatalf("the first to-do write does not wait for the acceptance book's held decisions:\n%s", first)
 	}
 	secondID, secondDone := createTodo(s, "Second to-do while the book is written")
 	if second := blockedStack(t, "the second to-do write", <-secondID); strings.Contains(second, "sync.(*RWMutex).Lock") {

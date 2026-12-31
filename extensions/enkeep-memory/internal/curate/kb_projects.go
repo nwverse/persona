@@ -143,17 +143,25 @@ func (c *Curator) MarkKBProjectsDirty(id string) {
 
 // kbProjects returns the projects used by exit compilation. A failed list read falls back to the last state list.
 func (c *Curator) kbProjects(ctx context.Context) []entry.KBProject {
-	out, _ := c.fetchKBProjects(ctx, false, true, "exits")
+	out, _ := c.kbProjectsWithBudget(ctx)
+	return out
+}
+
+func (c *Curator) kbProjectsWithBudget(ctx context.Context) ([]entry.KBProject, error) {
+	out, err := c.fetchKBProjects(ctx, false, true, "exits")
+	if err != nil && (errors.Is(err, ErrDailyStage1ReadTimeout) || (ctx != nil && ctx.Err() != nil)) {
+		return nil, err
+	}
 	if out == nil {
 		if last := c.lastProjects(); len(last) > 0 {
-			return last // preserve the authoritative exit snapshot used before the cache existed
+			return last, nil // preserve the authoritative exit snapshot used before the cache existed
 		}
 		if cached := c.cachedKBProjects(); len(cached) > 0 {
-			return cached
+			return cached, nil
 		}
-		return nil
+		return nil, nil
 	}
-	return out
+	return out, nil
 }
 
 // cachedKBProjects returns the active entries already resolved in memory. It is used only when a list/read
@@ -316,19 +324,22 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 	}
 
 	es, err := src.List(ctx, "projects")
+	if ctx != nil && ctx.Err() != nil {
+		if !strict {
+			c.logf("%s: knowledge-base projects not read: %v", logPrefix, ctx.Err())
+			return c.lastProjects(), ctx.Err()
+		}
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, ErrDailyStage1ReadTimeout) {
+		return nil, err
+	}
 	if err != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, err)
 			return c.lastProjects(), nil
 		}
 		return nil, err
-	}
-	if cerr := ctx.Err(); cerr != nil {
-		if !strict {
-			c.logf("%s: knowledge-base projects not read: %v", logPrefix, cerr)
-			return c.lastProjects(), nil
-		}
-		return nil, cerr
 	}
 
 	// Re-snapshot cache state after List in case concurrent MarkKBProjectsDirty calls arrived.
@@ -373,7 +384,7 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 	if cerr := ctx.Err(); cerr != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, cerr)
-			return c.lastProjects(), nil
+			return c.lastProjects(), cerr
 		}
 		return nil, cerr
 	}
@@ -437,6 +448,9 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		out[job.idx] = entry.KBProject{ID: le.ID, Name: le.Name}
 	}
 	stats.Failures = failures
+	if err := stage1TrackerErr(ctx); err != nil {
+		return nil, err
+	}
 
 	// Prune entries that disappeared from the list and merge only successful refreshes into the newest in-memory
 	// generation. A change event that arrived during the fetch leaves its ids dirty for the next pass.
@@ -527,7 +541,7 @@ func (c *Curator) fetchKBProjectsTargeted(
 	if cerr := ctx.Err(); cerr != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, cerr)
-			return c.lastProjects(), true, nil
+			return c.lastProjects(), true, cerr
 		}
 		return nil, true, cerr
 	}
@@ -579,6 +593,9 @@ func (c *Curator) fetchKBProjectsTargeted(
 		}
 	}
 	stats.Failures = failures
+	if err := stage1TrackerErr(ctx); err != nil {
+		return nil, true, err
+	}
 
 	c.kbMu.Lock()
 	rt := c.kbRuntimeLocked()
@@ -680,9 +697,15 @@ func (c *Curator) getKBProjectDetails(ctx context.Context, src kbsrc.Source, job
 								return
 							}
 						}
-						gctx, cancel := context.WithTimeout(ctx, kbProjectsGetTimeout)
+						gctx := ctx
+						var cancel context.CancelFunc
+						if b, hasBudget := stage1ReadBudgetOf(ctx); !hasBudget || b.timeout > kbProjectsGetTimeout {
+							gctx, cancel = context.WithTimeout(ctx, kbProjectsGetTimeout)
+						}
 						d, err := src.Get(gctx, "projects", job.listEntry.ID)
-						cancel()
+						if cancel != nil {
+							cancel()
+						}
 						lim.note(err)
 						lim.release()
 						oc := kbGetOutcome{idx: job.idx, err: err}
@@ -809,7 +832,7 @@ func kbTransientGetError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, kbsrc.ErrNotFound) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDailyStage1ReadTimeout) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())

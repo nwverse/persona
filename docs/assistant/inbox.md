@@ -73,7 +73,7 @@ or the manager restarts and retries). A previous interrupted send (hub stopped o
   iOS / Mac keep the list and show the error only while the list is empty. A source that fails inside a round that ran is not this: that round answers `200` and names
   the source in `triage.sources[].read_error`.
 - Readable store, but an item's row cannot be written during a collection round: what the round changed in that item (new items, new messages or mail, a mail's text, items filed as
-  over, read elsewhere, settled, muted or superseded) is undone to what the row holds, and nothing is announced for it (`inbox_rollback.go`, #91), unless something else moved the item
+  over, read elsewhere, settled, muted or superseded) is undone to what the row holds, and nothing is announced for it (`inbox/ledger/rollback.go`, #91), unless something else moved the item
   meanwhile (that move's own save writes the row). It comes back with the next round, because the sources hand in the same things again: connectors answer `inbox.collect` from their
   memory, mail rounds read each account's newest page, settling connectors are asked every round. Triage, admission and translation undo their failed rows the same way.
 - Immediately after restart, before a round lists sources, the manager still knows plugin-provided connectors (`extensions` in `inbox.config`). Their items still have no fallback and must wait for the model;
@@ -118,7 +118,11 @@ it to another task, and a mail about no such object counts the pull and merge re
 task delivering one of them before any task waiting on it, and never reaches a task through an issue its text links (`docs/assistant/todos.md`, "Parked tasks"). A comment on a pull request
 or a change from another connector reaches the supervisor for verification while the matched task is parked.
 It does not restart the worker or end parking. Active work may receive relevant updates directly; a stopped Agent
-or failed delivery falls back to the supervisor. If neither delivery can be arranged, the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
+or failed delivery falls back to the supervisor for blocking events (conflicts, failed CI, deployment skips,
+changes requested, terminal states), explicit wait hits and owner decisions. Ordinary read-only PR activity
+(discussion, review requests, assignments, "your PR moved") stays in the Inbox instead of waking the supervisor
+when no Agent can take it; unsupported hosts keep the conservative fallback. If neither delivery can be arranged,
+the item stays in Needs you. Existing Lark topic links keep their verified topic routing.
 
 After exact links, forwarding can also use a recent outbound message from a task's Agent in the same Lark chat.
 This follows the chat reply relay setting, mutes, and owner takeover. The Inbox's existing task judge comes last.
@@ -129,6 +133,12 @@ visibility, self-message and delivery-receipt guards still apply. Bare numbers w
 are insufficient. Chat background history cannot supply a new event link; only the newest source messages qualify.
 A cached older mail body is not reused for a newer mailbox event. A connector must publish the relevant event into the Inbox before matching can occur; source
 filtering is separate from task routing.
+
+When the built-in Lark connector marks background history in a message's context, a pull request or issue link there does
+not send the item to a task. The companion connector's context has no such mark, so all of it counts and an old link can
+still send the item. A mention that both Lark connectors report goes to one task once, by the evidence under
+"Duplicate group mentions from Lark connectors", even after its row was filed, renamed or hidden. Rows that match
+different tasks each go to their own.
 
 With forwarding enabled, a high-confidence match requires evidence from the task and a quote from the Inbox item.
 A lower-confidence match remains visible as a related task. The judgement belongs to that version of the event.
@@ -229,8 +239,8 @@ they are not listed. No relational table or connector acknowledgement protocol i
   Exception: Reopen (single `done:false`, bulk `reopen` / Undo) does not check whether a newer item exists for the thread; it reopens the old one anyway, yielding two unhandled items.
   Later messages always merge into the newest (`UpdatedAt`, ties by ID, `threadIndex.openFor`, #3796); the old item stays unchanged.
 - Included Lark messages: gateway `unread` scope (Lark Unread, excluding muted chats) + `mentions` scope (mentions of me in muted groups still count).
-  When `lark.cli` is enabled and is the primary source (or the gateway is absent / unavailable), the built-in `larkcli` connector polls `im +messages-search --start … --as user` every two minutes (minimum one minute, with a bounded page count). It keeps messages that mention me or @all, messages in direct chats, and replies in topics where I posted, replied or was mentioned; my own messages never create an item. Overlapping pages are deduplicated by `message_id`, consecutive messages in one chat/topic are one row, and context comes from `+chat-messages-list` / `+threads-messages-list`, which `contextFor` renders through `prompts/inbox/larkcli_context.md` (#9789): a line saying only the current messages are new activity, a `Current messages (new activity):` section with the round's new messages, then, if there is background, a `Background history (context only, not new requests):` section with at most 10 earlier messages from the 24 hours before the first new one, but always the last 3 however old, so a short answer keeps its question (#9865). Each section is in time order; each message starts on a new line with its time in brackets as RFC 3339 in UTC (`[2026-11-05T04:00:00Z]`), and a background message is cut to 300 characters, a current one to 2000. The larkcli kinds' prompt (`prompts/inbox/kinds/larkcli.md`) tells the models to judge by the current section and to read the background only as context. The chat's page of 40 used to come whole, weeks-old messages and cards of thousands of characters included, into every triage of a chat with a new message. Each context line marks whom its message @'s with the tier criteria's `（@了我）` / `（@所有人）` after the sender (both when it @'s the owner and everyone), taken from the message's structured mention ids, never from a display name another person may share (#9124). A later message from me marks that row replied. The cursor and topic set are kept in Postgres settings, not files under `~/.persona`.
-  Search indexes most messages at once but some only minutes later (a direct message was seen arriving in search about ten minutes after it was sent), and a message indexed after the cursor passed its time used to be lost. So the cursor stays 10 minutes behind the newest message it saw. Each round also reads up to 10 direct chats from their own history since two hours ago (`+chat-messages-list --start`), rotating through the 50 most recently active direct chats (`+chat-list --types p2p --sort active_time`), which has no indexing delay; the `message_id` ledger drops what was already collected. The window leaves room to recover a missed conversation more than an hour after it was sent, including time spent investigating and rotating through the candidates; each chat read is still capped at 50 messages. Mentions in group chats still rely on search and its 10-minute overlap. A failed direct-chat read keeps what search found that round and reports the error (`server/internal/modules/lark/connector/larkcli/inbox.go`, `sweepDirectChats`).
+  When `lark.cli` is enabled and is the primary source (or the gateway is absent / unavailable), the built-in `larkcli` connector polls `im +messages-search --start … --as user` every two minutes (minimum one minute, with a bounded page count). It keeps messages that mention me or @all, messages in direct chats, and replies in topics where I posted, replied or was mentioned; my own messages never create an item. Overlapping pages are deduplicated by `message_id`, consecutive messages in one chat/topic are one row, and context comes from `+chat-messages-list` / `+threads-messages-list`, which `contextFor` lays out with `formats.InboxContext` (#9789): a line saying only the current messages are new activity, a `Current messages (new activity):` section with the round's new messages, then, if there is background, a `Background history (context only, not new requests):` section with at most 10 earlier messages from the 24 hours before the first new one, but always the last 3 however old, so a short answer keeps its question (#9865). Each section is in time order; each message starts on a new line with its time in brackets as RFC 3339 in UTC (`[2026-11-05T04:00:00Z]`), and a background message is cut to 300 characters, a current one to 2000. The larkcli kinds' prompt (`prompts/inbox/kinds/larkcli.md`) tells the models to judge by the current section and to read the background only as context. The chat's page of 40 used to come whole, weeks-old messages and cards of thousands of characters included, into every triage of a chat with a new message. Each context line marks whom its message @'s with the tier criteria's `（@了我）` / `（@所有人）` after the sender (both when it @'s the owner and everyone), taken from the message's structured mention ids, never from a display name another person may share (#9124). A later message from me marks that row replied. The cursor and topic set are kept in Postgres settings, not files under `~/.persona`.
+  Search indexes most messages at once but some only minutes later (a direct message was seen arriving in search about ten minutes after it was sent), and a message indexed after the cursor passed its time used to be lost. So the cursor stays 10 minutes behind the newest message it saw. Each round also reads up to 10 direct chats from their own history since two hours ago (`+chat-messages-list --start`), rotating through the 50 most recently active direct chats (`+chat-list --types p2p --sort active_time`), which has no indexing delay; the `message_id` ledger drops what was already collected. The window leaves room to recover a missed conversation more than an hour after it was sent, including time spent investigating and rotating through the candidates; each chat read is still capped at 50 messages. Mentions in group chats still rely on search and its 10-minute overlap. A failed direct-chat read keeps what search found that round and reports the error (`server/extensions/lark/inboxread/collector.go`, `sweepDirectChats`).
   An explicit mention of the connected bot is matched by its bound application ID or its verified bot open ID, never its display name or group membership. The latter comes from the bound bot's public info and is cached per application binding: search and thread history can use different IDs for the same bot. My own bot mention creates a separate FYI `bot_handoff` record per message and hands the original message and topic context to the main conversation through the existing Hand to AI path. When the thread list omits its root, a raw message read resolves the root ID and `+messages-mget` reads the card as context, both as the user. It never starts a second processing Agent or counts as Needs You merely for being handed off. The saved handoff and message-derived operation ID prevent repeat delivery; a failed handoff stays for retry on a later collection. Another sender's bot mention is Needs You by rule. An interactive card that explicitly mentions my user ID, or has an exact on-call/owner/assignee field naming the current CLI user, is also Needs You by rule; a name elsewhere in a card is not enough. A reply remains a suggestion until I confirm it, then the connected bot sends it to the original chat/topic.
   Handing a card to the bot does not answer it: an on-call card and my later bot mention in the same topic remain separate, open records.
   Operators can recover specific missed messages through the authenticated `POST /api/v1/inbox/refresh` route with `{"lark_replay":{"chat_id":"oc_example","start":"2030-01-01T00:00:00Z","end":"2030-01-01T00:30:00Z","message_ids":["om_example"]}}`. This reads at most five search pages in one chat and a window of at most one hour, admitting only the 1-10 explicit IDs through the usual Inbox collection and handoff path. It does not rewind or change the live cursor, pagination token, seen ledger, topic set or connector snapshot. Other history stays context and cannot supersede the selected activity. Existing Inbox deduplication, newer-move protection, handled state and the seven-day admission window still apply; recovery does not reopen an already handled item. Missing IDs, a pending undelivered round, an unavailable source or malformed input fail without falling back to a full refresh. Empty-body refresh retains its existing behavior.
@@ -295,7 +305,10 @@ visible on its own, and the original is still accessible by its ID.
 Different groups or people with identical display names can send identical
 text in the same minute. Without a shared upstream ID, the manager cannot tell
 these cases apart when only one candidate per source is present. The match
-therefore affects list visibility only and keeps each original record.
+keeps each original record. Besides list visibility, it affects only automatic
+forwarding to a task: when both rows go to the same task, the text is sent there
+once. In such a collision the task gets the identical text from one of the two
+senders, and both rows' records remain.
 
 ## Docs: mentions in sheets, bases, and documents (2026-10-31)
 
@@ -350,8 +363,8 @@ new comment on it is missed until someone edits or opens it.
 The existing document block is used for the detail page (`doc.url`, `doc.link`, `doc.type`, `doc.notice_id`), while the
 quoted passage and comment text are in the item's context. An unreadable watched document appears as a warning in the
 connector's Settings status and can be removed from the watch list there. The comment poller and state live in
-`server/internal/modules/lark/connector/larkcli/doc_comments.go`; the parallel L4 chat poller should be joined in that connector's
-manifest and lifecycle, with its own files and state kept separate to avoid making either poller own the other's cursor.
+`server/extensions/lark/inboxread/documents.go`, beside the chat poller in the same collector. Each keeps its own state, so
+neither owns the other's cursor.
 
 ## AI triage
 
@@ -370,21 +383,36 @@ a summary up to 40 characters, and a short reason:
   (the user's original words, such as Lark-plugin Triage rules `triage_rules`; `docs/protocol/connector-protocol.md`). The item **uses only its own rules**, with no global `inbox.rules` appended.
   Only items without rules use global ones. Default tier criteria above are unchanged; user rules remain last and authoritative. Rules are stored with the item (not listed), updated from each new version when activity arrives,
   up to 4000 characters. The assistant can change plugin-source rules (`inbox.rules.<plugin>` in `persona_settings`, confirmed on the phone; `docs/assistant/assistant.md`). Built-in GitHub and Messages connectors do not yet have their own rules (the Telegram extension has `triage_rules`).
-- **Needs you is what is aimed at the owner** (#7986). The criteria list what is *not* Needs you: requests that @ someone
-  else or a bot / on-call assistant / agent, group discussions that neither @ nor name the owner, automated alerts, monitoring
-  and capacity reports, on-call and ticket notices (unless one assigns the owner to act now), @all notices, small talk, threads
+- **Needs you is what is aimed at the owner, or what falls on them** (#7986). Either ground is enough:
+  1. Someone needs the owner: a person's question, request, review or approval, or work assigned to them.
+  2. The consequence falls on the owner: something of their own or in their charge (an account, device or service, money, an order
+     or trip, documents or compliance, important work they own) has an anomaly, a risk, a material change or a limit coming up,
+     and leaving it means a security risk, lost money, an interrupted service or a missed deadline that costs them something.
+     Who bears it decides, not how the notice was sent: an automated, bulk or @all one counts even though nobody expects a reply, while someone
+     else's matter (a notice whose text names them, say) or a team's in general does not, however serious.
+
+  The criteria list what is *not* Needs you: requests that @ someone
+  else or a bot / on-call assistant / agent, group discussions that neither @ nor name the owner, routine automated alerts, monitoring
+  and capacity reports, on-call and ticket notices (unless one assigns the owner to act now or meets ground 2; a repeat alone is no
+  reason), routine @all notices (they address everyone, so ground 1 does not apply, and a due date alone, even today, is no
+  consequence; one saying that whoever does not act bears a ground 2 consequence does count), receipts and announcements of
+  normal results, marketing and scams that borrow urgency, small talk, threads
   already answered or closed (or answered by the owner), and Persona's own Lark bot pushes and cards ("要你批准", "在问你",
   "请验收", "任务进展" and the like, which the app handles). When unsure, Needs you requires naming specifically who is
-  waiting and for what; "maybe relevant" is FYI (it used to be "will someone wait or something slip" — too easy to answer
-  yes to anything). @me no longer makes something Needs you by itself.
+  waiting and for what, or what of the owner's would be harmed and how; "maybe relevant" is FYI (it used to be "will someone wait
+  or something slip" — too easy to answer yes to anything). @me no longer makes something Needs you by itself.
   A real person's direct message stays Needs you by default, even without a question, unless it is plainly small talk.
   The tier criteria (`tiers.md`, shared by triage and grouping) spell out what the `（@了我）` / `（@所有人）` markers mean:
   a message marked with both counts as @-ing the owner; a Lark group message (the Feishu plugin's batches and the `larkcli`
   connector's context) without them did not @ the owner, and a name @'d in the text is someone else. Only this marker, or an
   explicit line stating the owner themselves is the one named, counts as an @mention; other sources write no markers at all,
-  so their absence there defaults to FYI rather than assuming a personal mention (#9124). A reply that directly answers the
+  so their absence there defaults to FYI rather than assuming a personal mention (#9124), unless ground 2 applies. A reply that directly answers the
   owner, quotes them or names them is addressed to them; merely continuing the same topic or thread the owner took part in
-  earlier is not, and defaults to FYI on its own. Grouping's input names the other side of a direct chat in
+  earlier is not, and defaults to FYI on its own. In a group message that does not @ the owner, "you" and "please confirm"
+  mean whoever the message names, @s or replies to: unless that is the owner, it is someone else's matter and never Needs you
+  for its wording alone. Triage and grouping are given the owner's names for this: `assistant.owner` plus `owner_aliases` (up
+  to 8; anything shaped like a contact handle is left out). With neither set, the prompt says the name is not configured and
+  must not be guessed, rather than calling the owner "you". Grouping's input names the other side of a direct chat in
   the connector's kind words (`group_input.md`: a person, a bot or an app), so a bot's "在问你" isn't read as a person asking.
   The user's own rules are unchanged and still come last and win.
   For a `larkcli` human DM, the triage input also names the newest message's preview separately from the conversation.
@@ -399,7 +427,8 @@ a summary up to 40 characters, and a short reason:
   unless it is provisional: below). Each triage pass also takes up to 8 open Needs you items tiered under an older revision (newest activity first): Lark and
   mail items and connectors' events, skipping anything the AI twin or a follow-up touched (handling, a suggestion, a due check, an
   agent record) and tiers a policy sets, and asks the model again with `triage.md`. A new tier records a `triaged` chain entry as
-  usual (an FYI one the owner already read elsewhere is then filed as read, like any FYI item). A model error leaves the item as it
+  usual (an FYI one the owner already read elsewhere is then filed as read, like any FYI item). Only Needs you items are asked again, so a change
+  that only widens Needs you (ground 2 above) leaves the revision alone. A model error leaves the item as it
   was (no rule tier replaces the model's) and it is tried once a run; a model that is held, missing or too slow gives the try
   back for a later pass.
 - If the model cannot triage (unconfigured, no quota / concurrency full, error, timeout), use fallback rules (private chat → action; a Lark group mention → action only with an actual @me, else fyi — including an everyone-only mention; a document notice → action only when it is a mention of the owner, else fyi — a reply, a comment or a share may not even be about them; group → fyi; direct mail → fyi; others → noise), with reason "Rule-based."
@@ -412,7 +441,8 @@ a summary up to 40 characters, and a short reason:
   its tier. A standalone pending suggestion stays available while later activity is triaged. The AI twin and policies
   treat a provisional rule tier like a triaged one (`tiered()`). With no model set up, or a held connection, the rule tier stays as before.
   Connector items use their rule-provided fallback (`tier`). Model-triaged items (empty `tier`) from hub-owned connectors (GitHub, Telegram, Messages) still fall back to noise.
-  **Plugin-provided connectors have no fallback**: noise would silently hide items the user must see (below).
+  **Plugin-provided connectors have no fallback**: noise would silently hide items the user must see (below). With triage
+  switched off by the owner, their new items come in as FYI instead of waiting (below).
 - **Scope (requested 2026-11-04)**: "Triage before admission" and "No admission without fallback" below **apply only to plugin-provided connectors** (installed plugins or plugins in the manager's manager.json, not bundled personad connectors;
   currently the Lark extension). Hub-owned mail, GitHub, Telegram, and Messages behave unchanged: new items appear immediately, then triage in the background; timing and fallback (no rule tier means noise) remain as before.
   Identify by plugin ownership (`extensionConnectors`, recorded when hub starts a plugin connector and passed each round as `InboxSource.extension`), not name.
@@ -421,6 +451,12 @@ a summary up to 40 characters, and a short reason:
 - **Triage before admission (#1644)**: hold new plugin-connector items aside for a collection round (`inbox_admit.go`). After collection, triage in the background; only then write to the database and list them:
   - Model succeeds: use its tier and summary.
   - Model fails, fallback exists: admit by fallback with "Rule-based." When the model errored or was too slow that tier is provisional and retried as above (`rule_of`, #8298); under no model or a held connection it is final.
+  - The owner switched automatic Inbox triage off (`inbox_triage_enabled: false`): no model is called and there is no
+    answer to wait for, so an item with no fallback comes in as FYI with "Rule-based." (`inboxcontext.AdmitTier`), one
+    with a fallback in that tier, and neither counts as waiting in the triage status. Mutes, the privacy boundary and
+    policies apply as usual. An item held by its backoff (below) comes in the next round. The tier is final: switching
+    triage back on does not sort these items again until they get new activity. Only the switch does this
+    (`models.IsPurposeDisabled`); a model that is not set up is the next case.
   - Model fails, no fallback: **do not write this round**. Do not store hidden rows (hard to inspect). The connector answers `inbox.collect` from its own memory and resubmits next round, naturally retrying until the model works.
     A failed or slow call is asked again the next round once, then backs off (see "Triage pacing" below): the item stays
     held with its last failure in the triage status meanwhile. No model or a held connection makes no call and does not back off.
@@ -821,7 +857,7 @@ with a chronological **handling chain**. Additive only: IDs, sources, existing f
 | Field | Meaning |
 | --- | --- |
 | `status` | Manager-derived section for unhandled items: `action` Needs you · `working` Working (new, between Needs you and FYI) · `fyi` FYI · `noise` Collapsed; absent when done. `tier` keeps its meaning, so old Apps show Working under Needs you |
-| `urgent` | Urgent: triage (`triage.md` and grouping `group.md` also return `urgent`) says someone is waiting or a deadline is near (action only). Urgent items stay in Needs you while the manager prepares advice, with "AI is preparing a suggestion" on the card |
+| `urgent` | Urgent: triage (`triage.md` and grouping `group.md` also return `urgent`) says someone is waiting, a deadline is near, or harm to something of the owner's is under way or about to happen (action only). Urgent items stay in Needs you while the manager prepares advice, with "AI is preparing a suggestion" on the card |
 | `recap` | Manager-written summary: background, progress, blockers; plain text, up to 600 characters |
 | `handling` | Bound handling chat: `{owner: "manager", state, machine_id?, session_id?, since, error?}`; `state` is `looking` (AI reviewing) / `agent` (its sub-chat working) / `waiting` (confirmed action sent, awaiting response) / `done` (turn finished with suggestion or conclusion) / `failed` (failure / timeout, returns to Needs you without suggestion) |
 | `suggestion` | At most one current suggestion (see "Handling chats and suggestions") |
@@ -972,6 +1008,8 @@ bound to that item (`handling` on the item; chat source `inbox`, `origin_ref` = 
 `inbox_handle.go` (chat notifications), `inbox_suggest.go` (suggestion tool), `inbox_suggestion_api.go` (confirmation API). Actions visible to others **produce suggestions only**; code executes them verbatim after your confirmation. With the switch off, the manager stops automatic promotion, new handling chats, and chat notifications; chain recording continues.
 
 - **Change the switch in Web Settings › Assistant profile › Inbox handling.** Each assistant keeps its own `inbox.agent.enabled` override in its settings database. With no override, it uses the value from `manager.json`. The full-access `GET /api/v1/settings/inbox-twin` reports `enabled`, `source` (`config` or `database`), `writable` and `restart_required: false`. `PUT` on the same path accepts `{"enabled": true}` or `{"enabled": false}` and returns the saved state. The Hub relays these requests to the extension manager. Without a settings database, the file value is read-only. The `persona_settings` tool uses the same key and asks for approval before saving.
+- **Choose a computer in Settings › Automation › AI twin.** The same endpoint returns `machine`. Omit it on `PUT` to leave it unchanged, send an empty string to follow the assistant default, or send a computer ID owned by this manager. `persona_settings` changes `inbox.agent.machine` only after phone approval. Changes apply to new starts without a restart. The connection test uses the selected computer or the assistant default.
+- **When the computer is physically offline**, a new run can immediately use the first online computer in `assistant.machine_fallbacks` with a compatible, healthy launcher. Without one, normal retry timing applies. Recent chats are reused only on the resolved computer; the handling event records its ID. This does not migrate running chats.
 - **Turning the twin off releases unfinished work**: the extension manager notifies the assistant as soon as the setting is saved, so it refreshes its settings and returns open `looking` / `agent` items, queued or running, to Needs you with `handling.state = failed` and the localized reason "The AI twin is off". Queued messages and start retries are discarded, so later messages can be triaged normally. The release is saved and announced through the normal item-change path. The handling pass also releases unfinished work, including after a restart or failed release write.
 - **Re-enabling resumes only work interrupted by the off transition**: that release persists an internal `agent.interrupted_by_disable` marker, which is not exposed on listed items. The next enabled handling pass lets the marked item through the existing escalation, delivery and start paths once, then clears the marker; repeated passes and a manager reload do not duplicate the turn. Nothing runs while the switch remains off. A genuine processing failure clears or leaves the marker false and stays failed rather than being retried automatically.
 - Existing completed suggestions remain available. Rejecting, adding instructions, or confirming a handback while the twin is off returns the item to Needs you immediately with the same reason, without waking or starting its handling chat. Confirmed replies already `waiting` on the other side retain that state. Explicitly handed-off conversations keep their separate workflow. Turning off the twin does not terminate processes already running on a computer.
@@ -1151,6 +1189,22 @@ To-dos do not store a separate tree. Code: `assistant/inbox_parent.go`.
 - A reply by me in Lark (latest chat message is mine, newer than the item) handles it (`done_by=replied`).
 - Lark collection reads messages without holding a lock. If an item is marked done during the read (manually or in bulk), newly read messages create another item rather than merge into the done one (previously swallowed and invisible, #1105).
 - What the owner handled elsewhere is filed too: see "Handled elsewhere" below.
+
+## Closing an item with evidence
+
+By default, the assistant cannot mark an Inbox item done while a reply or follow-up is due, a suggestion awaits
+confirmation, or your response awaits review. If you often finish conversations elsewhere, ask the assistant to
+turn on `inbox.reconcile_override` through the settings tool. Each change needs your confirmation, even in
+autonomous mode. Set it back to `false` to restore these checks. This setting does not send a reply, accept a
+suggestion, or change automatic filing.
+
+Only the owner's own assistant conversations can use `inbox_reconcile`. A closure still requires a reason,
+an evidence URL or reference, the current item version and a resolution time at or after the latest update.
+The item must be open and visible, with no merge, external routing, pending filing write or active handling turn.
+The ledger checks these conditions under its lock. If any of the three pending-work checks would have blocked
+closure, the done entry starts its detail with `override=true`. Closure clears pending suggestions, the pending
+response and scheduled follow-up checks. Use `action=undo` with the returned `reconcile_id` to reopen that
+exact closure. Reopening does not restore discarded drafts or reminders.
 
 ## Handled elsewhere (2026-11-15, #7986)
 
@@ -1580,7 +1634,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
 
 - **What an item offers is the manager's** (#19151): every listed item carries `can_reply` and `can_draft`, its suggestion
   `actions`, and the item's page `handoff` (presets and eligible destinations). The rules are `server/internal/assistant/inboxoffer` (a
-  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox.go` (item offers and reply routes) and `assistant/inbox_handoff.go` (handoff offers); the wire shapes are
+  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox/record` (item offers and reply routes) and `assistant/inbox_handoff.go` (handoff offers); the wire shapes are
   `schema/wire/inbox-offers.schema.json` and the shared cases `spec/fixtures/inbox-offers`. Fields are in
   `docs/protocol/protocol.md` ("Item offers"). A suggestion's actions end with `later` (#24104), which puts the card
   aside where a conversation shows it, on that device only, except on a reply whose target conversation changed.
@@ -1750,7 +1804,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   - **Key:** the item's source plus its most specific mute option (`repo`, else `chat`, else `sender`), in the hub group.
   - **Next item from that source:** starts on that target, marked **Last time**. Nothing is sent until the user sends. An item without one of those options starts as before (the bar's last target, the sheet's Main Chat).
   - **The remembered Agent can't take it now** (it has ended, can't take messages or its computer is offline: the same test as the Agents offered): Main Chat stands in, with a line saying so.
-  - **Visible Mark as Done:** on iPhone, iPad and the Mac, a preselected Agent leaves Mark as Done off, like every other default target; only the user's explicit choice turns it on. The bar's toast says "· marking done" / "· marked done" only for that choice, and the sheet shows its toggle.
+  - **Visible Mark as Done:** on iPhone, iPad and the Mac, a preselected Agent leaves Mark as Done off, like every other default target; only the user's explicit choice turns it on. The bar's toast says "· marking done" / "· marked done" only for that choice, and the sheet shows its toggle. When the Agent can't take the message now and the assistant keeps it to send later (#10194), nothing is marked done, whatever the choice: the toast says that it will be handed over automatically and that the item is not marked done.
   - **Storage:** local to the device, ids only, the 200 most recent sources, not synced, and forgotten with the group (`forgetGroups`, `unpair`).
   iOS and Mac (`InboxHandOffModel`) send it with one `client_id` per hand-off. Whenever the answer leaves open whether the text went (no answer or a timeout, the connection lost
   midway, a 5xx without a `code` from something in front of the hub or from the hub unable to keep its receipt, `assistant_in_doubt`, `delivered: unknown` or `yes`, the node lost

@@ -1,7 +1,8 @@
 // Choose Agents first. Optional assignments keep their existing @ handles. Peers use local, non-identifying handles.
 // The hub adds the owner. A new group receives neither conversation history nor permission to start work.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { botRowKeys, omitListedBotHomes } from "../../lib/agent-bot";
 import { providerLabel, refreshAgentSessions, useAgentList, type AgentSession } from "../../lib/agents";
 import { errorText } from "../../lib/api";
 import { COLLAB_SEATS, createCollabGroup, type CollabMemberInput, type CollabSeatId } from "../../lib/collab";
@@ -33,11 +34,20 @@ export function seatCandidate(s: Session, kind: "persona" | "coding"): SeatCandi
   return { key: `${kind}:${s.machine_id}/${s.session_id}`, kind, label: sessionTitle({ ...s, cwd: "" }), machine: s.machine_id, session: s.session_id };
 }
 
+function omitBotHomeKeysFor(personal: readonly AgentSession[], keepKey?: string): ReadonlySet<string> {
+  return botRowKeys(personal.filter((s) => {
+    if (!s.id || !s.canSend) return false;
+    if (keepKey && s.bot?.machineId && s.bot.sessionId && `coding:${s.bot.machineId}/${s.bot.sessionId}` === keepKey) return false;
+    return true;
+  }));
+}
+
 export function seatCandidates(
   conversations: readonly Session[],
   sessions: Record<string, Session[]>,
   personal: readonly AgentSession[] = [],
   summaries: readonly Session[] = [],
+  keepKey?: string,
 ): SeatCandidate[] {
   const out: SeatCandidate[] = [];
   const seen = new Set<string>();
@@ -49,12 +59,15 @@ export function seatCandidates(
   };
   for (const s of conversations) if (!s.deleted && !s.archived) add(s, "persona");
   const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
-  for (const s of collectCodingSessions(sessions, summaries)) {
+  const ensembleBotKeys = omitBotHomeKeysFor(personal, keepKey);
+  for (const s of omitListedBotHomes(collectCodingSessions(sessions, summaries), ensembleBotKeys)) {
     if (s.machine_id && !persona.has(`${s.machine_id}/${s.session_id}`)) add(s, "coding");
   }
   for (const s of personal) {
     const key = `ensemble:${s.id}`;
     if (!s.id || !s.canSend || seen.has(key)) continue;
+    const codingHomeKey = s.bot?.machineId && s.bot.sessionId ? `coding:${s.bot.machineId}/${s.bot.sessionId}` : "";
+    if (codingHomeKey && codingHomeKey === keepKey && seen.has(codingHomeKey)) continue;
     seen.add(key);
     const provider = providerLabel(s.provider);
     const label = s.title && s.title !== provider ? `${provider} · ${s.title}` : provider;
@@ -115,29 +128,65 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
   useEffect(() => {
     if (open && !personal.loaded) void refreshAgentSessions(false);
   }, [open, personal.loaded]);
-  const candidates = useMemo(() => seatCandidates(conversations, sessions, personal.sessions, summaries),
-    [conversations, sessions, personal.sessions, summaries]);
+  const candidates = useMemo(() => seatCandidates(conversations, sessions, personal.sessions, summaries, initialMemberKey),
+    [conversations, sessions, personal.sessions, summaries, initialMemberKey]);
   const [name, setName] = useState("");
   const [topic, setTopic] = useState("");
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Selection[]>(() => initialMemberKey ? [{ key: initialMemberKey }] : []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  const scopeEpochRef = useRef(0);
+  const busyRef = useRef(false);
+  const onCreatedRef = useRef(onCreated);
+
+  useLayoutEffect(() => {
+    openRef.current = open;
+    onCreatedRef.current = onCreated;
+  });
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+    };
+  }, []);
 
   // What is typed also asks the hub for the Agents the page does not hold (#39431): its finds come after the matches
   // shown, and one picked stays a candidate when the search changes.
   const hub = useHubAgentSearch({ query: search, on: open });
   const [kept, setKept] = useState<SeatCandidate[]>([]);
+
+  useLayoutEffect(() => {
+    scopeEpochRef.current += 1;
+    busyRef.current = false;
+    setBusy(false);
+    setError("");
+    setName("");
+    setTopic("");
+    setSearch("");
+    setKept([]);
+    setSelected(open && initialMemberKey ? [{ key: initialMemberKey }] : []);
+    return () => {
+      scopeEpochRef.current += 1;
+      busyRef.current = false;
+    };
+  }, [open, initialMemberKey]);
   const listed = useMemo(() => {
     const keys = new Set(candidates.map((c) => c.key));
     return [...candidates, ...kept.filter((c) => !keys.has(c.key))];
   }, [candidates, kept]);
   const found = useMemo(() => {
     const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
-    return eligibleCodingSessions(hub.finds.map((f) => f.s))
+    const ensembleBotKeys = omitBotHomeKeysFor(personal.sessions, initialMemberKey);
+    return omitListedBotHomes(eligibleCodingSessions(hub.finds.map((f) => f.s)), ensembleBotKeys)
       .filter((s) => s.machine_id && !persona.has(`${s.machine_id}/${s.session_id}`))
       .map((s) => seatCandidate(s, "coding"));
-  }, [hub.finds, conversations]);
+  }, [hub.finds, conversations, personal.sessions, initialMemberKey]);
   const byKey = useMemo(() => new Map([...found, ...listed].map((c) => [c.key, c])), [found, listed]);
   const query = search.trim().toLowerCase();
   const visible = useMemo(() => {
@@ -172,28 +221,37 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
   const stale = selected.length !== members.length;
   const canCreate = name.trim() !== "" && members.length > 0 && !stale && !busy;
 
+  const isCurrent = (epoch: number) => mountedRef.current && openRef.current && scopeEpochRef.current === epoch;
+
   const create = async () => {
-    if (!canCreate) return;
+    if (!canCreate || !openRef.current || busyRef.current) return;
+    const epoch = scopeEpochRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError("");
     try {
       const d = await createCollabGroup({ name: name.trim(), topic: topic.trim() || undefined, members });
+      if (!isCurrent(epoch)) return;
       setName("");
       setTopic("");
       setSelected([]);
+      setKept([]);
       setSearch("");
-      onCreated(d.group.id);
+      onCreatedRef.current(d.group.id);
     } catch (e) {
-      setError(errorText(e));
+      if (isCurrent(epoch)) setError(errorText(e));
     } finally {
-      setBusy(false);
+      if (scopeEpochRef.current === epoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   };
 
   return (
     <Dialog
       open={open}
-      onClose={() => { if (!busy) onClose(); }}
+      onClose={() => { if (!busyRef.current && !busy) onClose(); }}
       title={t("messages.collab_new_group")}
       width={740}
       footer={(
@@ -206,20 +264,20 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
       <fieldset disabled={busy} className="flex min-w-0 flex-col gap-3">
         <div className="grid min-w-0 gap-3 sm:grid-cols-2">
           <label className="flex min-w-0 flex-col gap-1">
-            <span className="text-submeta text-ink-2">{t("messages.collab_group_name")}</span>
+            <span className="text-label text-ink-2">{t("messages.collab_group_name")}</span>
             <input value={name} onChange={(e) => setName(e.target.value)}
-              className="min-w-0 rounded-control bg-field px-3 py-2 text-tree-row text-ink placeholder:text-ink-3"
+              className="min-h-8 min-w-0 rounded-control bg-field px-3 py-2 text-sm leading-[1.57] text-ink placeholder:text-ink-3"
               placeholder={t("messages.collab_group_name_placeholder")} />
           </label>
           <label className="flex min-w-0 flex-col gap-1">
-            <span className="text-submeta text-ink-2">{t("messages.collab_group_topic")}</span>
+            <span className="text-label text-ink-2">{t("messages.collab_group_topic")}</span>
             <input value={topic} onChange={(e) => setTopic(e.target.value)}
-              className="min-w-0 rounded-control bg-field px-3 py-2 text-tree-row text-ink placeholder:text-ink-3" />
+              className="min-h-8 min-w-0 rounded-control bg-field px-3 py-2 text-sm leading-[1.57] text-ink placeholder:text-ink-3" />
           </label>
         </div>
         <div className="grid min-w-0 divide-y divide-line rounded-card border border-line sm:grid-cols-2 sm:divide-x sm:divide-y-0">
           <div className="flex min-w-0 flex-col gap-2 p-3">
-            <label className="flex h-8 shrink-0 items-center gap-2 rounded-control bg-field px-2.5 focus-within:ring-1 focus-within:ring-accent">
+            <label className="flex min-h-8 shrink-0 items-center gap-2 rounded-control bg-field px-2.5 py-1 focus-within:ring-1 focus-within:ring-accent">
               <Icon name="search" size={14} className="shrink-0 text-ink-3" />
               <input type="search" value={search} onChange={(e) => setSearch(e.target.value)}
                 aria-label={t("messages.collab_search")} placeholder={t("messages.collab_search")}
@@ -250,9 +308,9 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
             </div>
           </div>
           <div className="flex min-w-0 flex-col gap-2 p-3">
-            <div className="flex items-center justify-between gap-2 sm:h-8">
+            <div className="flex items-center justify-between gap-2 sm:min-h-8">
               <span className="text-tree-row font-semibold text-ink" aria-live="polite">{t("messages.collab_selected", { count: selected.length })}</span>
-              <span className="text-submeta text-ink-2">{t("messages.collab_optional_roles")}</span>
+              <span className="text-label text-ink-2">{t("messages.collab_optional_roles")}</span>
             </div>
             <div className="max-h-40 overflow-y-auto sm:h-64 sm:max-h-64">
               {!selected.length && (
@@ -278,7 +336,7 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
                     </div>
                     <select value={seat ?? ""} disabled={!c} onChange={(e) => assign(key, e.target.value)}
                       aria-label={t("messages.collab_assign_role", { name: label })}
-                      className="max-w-1/2 rounded-control bg-field px-2 py-1.5 text-submeta text-ink">
+                      className="min-h-7 max-w-1/2 rounded-control bg-field px-2 py-1 text-label text-ink">
                       <option value="">{t("messages.collab_peer")}</option>
                       {roles.map((c) => (
                         <option key={c.key} value={c.key} disabled={c.disabled}>{c.label}</option>
@@ -291,13 +349,13 @@ export function CollabGroupModal({ open, initialMemberKey, onClose, onCreated }:
             </div>
           </div>
         </div>
-        <div className="space-y-1 text-submeta text-ink-2">
+        <div className="space-y-1 text-label text-ink-2">
           <p>{t("messages.collab_seats_hint")}</p>
           {members.some((m) => m.kind === "personal_agent") && <p>{t("messages.collab_relay_hint")}</p>}
           {selected.length >= MAX_MEMBERS && <p role="status">{t("messages.collab_member_limit", { count: MAX_MEMBERS })}</p>}
           {stale && <p role="alert" className="text-red">{t("messages.collab_member_unavailable")}</p>}
         </div>
-        {error && <p role="alert" className="text-submeta text-red">{error}</p>}
+        {error && <p role="alert" className="text-label text-red">{error}</p>}
       </fieldset>
     </Dialog>
   );

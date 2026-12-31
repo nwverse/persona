@@ -16,8 +16,11 @@ import { agentRowKey, agentRowLabel, agentRowMark, agentRowStopped, agentRowTone
 import type { NeedsYouItem, RunningTask } from "../../lib/assistant-entries";
 import { field, hasDeferredPlanTasks, startFailure, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
 import { removeTask, retryKey, retryTask } from "../../lib/feed-actions";
-import { backgroundWorkLine, type BackgroundWork } from "../../lib/background-work";
-import { acceptedAtRest, askOptions, awaitsReview, dockAgents, type DockAgent, heldDelivery, isRemovable, mostUrgentAgent, openAsk, orphanedLine, personalVerificationAsk, type SessionLookup, stoppedReason, todoSupervisorLabel, TODO_STATUS_INFO, waitingLine, type Todo, type TodoStatus } from "../../lib/todos";
+import { type BackgroundWork } from "../../lib/background-work";
+import { backgroundWorkLine } from "../../lib/background-work-line";
+import { acceptedAtRest, askOptions, awaitsReview, dockAgents, type DockAgent, heldDelivery, mostUrgentAgent, openAsk, type SessionLookup, todoSupervisorLabel, TODO_STATUS_INFO, type Todo, type TodoStatus } from "../../lib/todos";
+import { isRemovable, orphanedLine, waitingLine } from "../../lib/todo-lines";
+import { personalVerificationAsk, stoppedReason } from "../../lib/todos-ask";
 import { updateTodo, updateTodoReply } from "../../lib/todo-writes";
 import { sayStillRunning } from "../../lib/still-running";
 import { ApiError, errorText } from "../../lib/api";
@@ -38,6 +41,7 @@ import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard } from "../chat/Interactions";
 import { safeWebURL, sessionTitle } from "../../lib/format";
+import { botCardName } from "../../lib/interaction-title";
 import { answeredLookup, answeredSessions } from "./answered-lookup";
 import { lazyPage } from "../../lib/lazy-page";
 import { byTime } from "../../lib/times";
@@ -55,7 +59,7 @@ import { ROW_END_HIDDEN, TaskRowFrame } from "./TaskRowFrame";
 import { DisclosureBody } from "../../ui/DisclosureSection";
 import { DisclosureChevron } from "../../ui/Disclosure";
 import { taskStory } from "../../lib/task-story";
-import { TaskStoryLatestChange } from "./TaskStory";
+import { hasTaskStoryLine, TaskStoryLatestChange } from "./TaskStory";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
@@ -190,7 +194,15 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   else if (todo?.done_at && todo.supervision?.state === "cancelled") state = "cancelled";
   else if (reporting) state = "waiting";
   else if (!todo && card.plan_id && plans[card.plan_id]?.state === "dismissed") state = "cancelled";
+  // A task can hold a pipeline while its last lead still looks busy.
+  const pipeline = todo?.role_pipeline;
+  const pipelineState = pipeline?.effective_state ?? pipeline?.state;
+  const pipelineWaiting = pipelineState === "task_waiting" ||
+    (todo?.phase === "waiting" && (pipelineState === "running" || pipelineState === "rework" || pipelineState === "ready"));
   if (queued) state = "queued";
+  else if (pipelineWaiting && !todo?.done_at && (state === "working" || state === "not_started" || state === "waiting")) {
+    state = todo?.wait && todo.wait.kind !== "todo_handoff" ? "waiting" : "queued";
+  }
   const placementWait = !todo?.done_at ? taskPlacementWait(planned) : undefined;
   if (placementWait && state === "not_started") state = "waiting";
   const finished = state === "done" || state === "accepted";
@@ -201,9 +213,11 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   // a report says the step its Agent is on; without one, the count is its Agent's checklist, which counts the items done
   // (docs/integrations/agent-goal.md "Plan"): each is worded for what it counts
   const checklistMeter = !!ownMeter && !taskMeter(todo);
-  const meter: TaskMeter | undefined = childSteps?.length
+  const hubSubtaskMeter = todo && steps ? taskSubtaskMeter(todo, []) : undefined;
+  const localSubtaskMeter: TaskMeter | undefined = childSteps?.length
     ? { source: "children", value: childSteps.filter((step) => step.state === "done").length, total: childSteps.length }
-    : ownMeter ?? (todo && steps ? taskSubtaskMeter(todo, []) : undefined);
+    : undefined;
+  const meter: TaskMeter | undefined = hubSubtaskMeter ?? localSubtaskMeter ?? ownMeter;
   const activeSubtask = sanitizeOneLine(childSteps?.find((step) => step.state === "working")?.title ??
     (meter?.source === "children" && todo?.view?.phase === "working" ? todo.view.line?.args?.step : undefined));
   const subtaskLine = activeSubtask && !ownMeter ? t("assistant-tasks.overview_active_step", { title: activeSubtask }) : undefined;
@@ -223,7 +237,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   // parked by its supervisor (#3804): the row says so, until when and why, ahead of what its agent last did
   const parked = todo?.wait != null || active || finished || state === "cancelled" ? undefined : parkedLine(todo);
   // the status column is the Agent's own state, drawn with the Agents' marks; the to-do's own state is its chip (#6492)
-  const agentKey = reporting ? "waiting" : agentRowKey({ live: !!liveWork, status: state, lead: task?.lead, todo: !!todo, starting });
+  const agentKey = reporting ? "waiting" : agentRowKey({ live: !!liveWork && !pipelineWaiting, status: state, lead: task?.lead, todo: !!todo, starting });
   const rowIsFinished = !!inFinished || finished;
   // a Finished row nobody has opened since it finished (#10922): Just finished's mark and word in the unread green, as the
   // To-dos page and the Agents list name it, whatever it ended as (its chip says that); once seen, the finished row's own
@@ -348,10 +362,12 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
         : undefined}
     />
   );
-  const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: clock }) : undefined;
-  const storyLine = story && todo ? (
+  // the time now, not the mount-time `clock`: a row open for days would take a new review for one from the future
+  const storyNow = Date.now();
+  const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: storyNow, reviewSteps: true }) : undefined;
+  const storyLine = story && todo && hasTaskStoryLine(story) ? (
     <div className="pr-3 pb-2.5 pl-10" data-task-story-row={todo.id}>
-      <TaskStoryLatestChange story={story} todo={todo} now={clock} />
+      <TaskStoryLatestChange story={story} todo={todo} now={storyNow} />
     </div>
   ) : null;
   const waitInfo = todo && (todo.wait != null || todo.result_report) ? (
@@ -363,10 +379,15 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   // The rail carries its own swap control, so it sits beside the row button rather than inside it.
   const pipelineRail = rolesOn && todo?.role_pipeline && (
     <div className="px-3 pb-2.5 pl-10">
-      <Suspense fallback={null}><RolePipelineMiniRail todo={todo} className="mt-0" /></Suspense>
+      <Suspense fallback={null}>
+        <RolePipelineMiniRail className="mt-0" todo={pipelineWaiting
+          ? { ...todo, role_pipeline: { ...todo.role_pipeline, effective_state: "task_waiting" } }
+          : todo} />
+      </Suspense>
     </div>
   );
-  if (!waitInfo && !opens) return pipelineRail || storyLine ? (
+  // an unfinished row keeps its wrapper before it has a story line, so the first one never remounts (and unfocuses) the row
+  if (!waitInfo && !opens) return pipelineRail || story ? (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}
@@ -381,7 +402,13 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>
-          <RowStepsBody todoId={todo.id} steps={steps} original={original} hasSession={taskChatAgents(todo).length > 0} />
+          <RowStepsBody
+            todoId={todo.id}
+            steps={steps}
+            original={original}
+            hasSession={taskChatAgents(todo).length > 0}
+            subtaskCount={hubSubtaskMeter ? { done: hubSubtaskMeter.value, total: hubSubtaskMeter.total } : undefined}
+          />
         </DisclosureBody>
       )}
     </div>
@@ -516,9 +543,11 @@ export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerConten
 /** The whole card of a Needs you row, or the one line it is. `nested`: inside its opened row, which carries the row's key.
  *  `calmVerify`: rendered from the calm To verify tray (#15680), so a verification with no Pass round yet offers the
  *  one-click Pass fallback instead of the urgent Needs-you tray's open-task line (#16002). */
-/** A waiting session's title: the background supervisor's own name for the assistant's session (#17066), else its title. */
-export function waitingSessionTitle(session: Session): string {
-  return session.assistant ? backgroundSupervisorTitle(session) : sessionTitle(session);
+/** A waiting session's title: the background supervisor's own name for the assistant's session (#17066), else its title.
+ *  Over `card`, a bot's, the name that comes with the card (#50607). */
+export function waitingSessionTitle(session: Session, card?: Interaction): string {
+  const own = card && botCardName(card, session);
+  return own ? own : session.assistant ? backgroundSupervisorTitle(session) : sessionTitle(session);
 }
 
 /** Opens a waiting session: the assistant's (the background supervisor) as its conversation page, an Agent's chat. */
@@ -529,8 +558,19 @@ export function openWaitingSession(session: Session): void {
   } else openAgent(session.machine_id, session.session_id);
 }
 
-export function NeedsYouBody({ item, nested = false, step = false, calmVerify = false, onOpenChat, tray = false }: { item: NeedsYouItem; nested?: boolean; /** A step whose title is not the expanded row's heading. */ step?: boolean; calmVerify?: boolean; onOpenChat?: () => void; /** Drawn by the Needs you tray: a decision offers Later and Don't handle only there (#24222). */ tray?: boolean }) {
+/** The pending cards of a row the hub lists while none of them is the owner's yet. One its supervisor holds is read-only;
+ *  a question the assistant is still looking at can be answered here (lib/supervisor-held.ts). None where the row has a decision, a delivery, a verification or a retry of its own to draw. */
+export function heldCards(item: NeedsYouItem): Interaction[] {
+  if (item.kind !== "task" || !item.held || item.asks.length || item.status === "failed" || item.status === "interrupted") return [];
+  const { todo } = item;
+  return ownerDeliveryApproval(todo) || isDecision(todo) || openAsk(todo) || reviewState(todo) === "user_check" ? [] : item.held;
+}
+
+export function NeedsYouBody({ item: row, nested = false, step = false, calmVerify = false, onOpenChat, tray = false, collapsible = false }: { item: NeedsYouItem; nested?: boolean; /** A step whose title is not the expanded row's heading. */ step?: boolean; calmVerify?: boolean; onOpenChat?: () => void; /** Drawn by the Needs you tray: a decision offers Later and Don't handle only there (#24222). */ tray?: boolean; collapsible?: boolean }) {
   const rpgIcons = useRpgRoleIcons();
+  // held cards are drawn as the row's asks are: each card itself decides whether it can be answered
+  const held = heldCards(row);
+  const item = held.length && row.kind === "task" ? { ...row, asks: held } : row;
   const rowKey = nested ? undefined : item.key;
   if (item.kind === "plan") return <div><PlanCard plan={item.plan} /><OpenEntry title={t("assistant-tasks.needs_group_another")} onOpen={() => navigate(conversationPage(item.plan.conversation, undefined, item.plan.manager))} /></div>;
   if (item.kind === "message") return <MessageCard item={item.item} />;
@@ -546,7 +586,7 @@ export function NeedsYouBody({ item, nested = false, step = false, calmVerify = 
   let agentCards: ReactNode = null;
   if (item.asks.length) {
     const title = item.kind === "agent"
-      ? waitingSessionTitle(item.session)
+      ? waitingSessionTitle(item.session, item.asks[0])
       : item.kind === "task"
         ? item.todo.title
         : "";
@@ -605,7 +645,7 @@ export function NeedsYouBody({ item, nested = false, step = false, calmVerify = 
     return (
       <>{agentCards}
         <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className="truncate rounded-control bg-field px-3 py-2.5 text-label text-ink-2">{todo.title}</div>}>
-          <NeedsYouPart key={todo.id + (item.todo.supervision?.reviews?.at(-1)?.at || todo.decision_review?.review_at || ask?.asked_at)} rowKey={rowKey} hideTitle={nested && !(step && hasOptions)} decision={item.todo} onOpenChat={onOpenChat} aside={tray} />
+          <NeedsYouPart key={todo.id + (item.todo.supervision?.reviews?.at(-1)?.at || todo.decision_review?.review_at || ask?.asked_at)} rowKey={rowKey} hideTitle={nested && !(step && hasOptions)} decision={item.todo} onOpenChat={onOpenChat} aside={tray} collapsible={collapsible} />
         </Suspense>
       </>
     );
@@ -625,7 +665,7 @@ export function NeedsYouBody({ item, nested = false, step = false, calmVerify = 
   return (
     <>{agentCards}
       <Suspense fallback={<div data-needs-row={rowKey} {...taskOpenAttr} className={cx("truncate rounded-control px-3 py-2 text-sm", item.status === "failed" ? "bg-danger-wash" : "bg-field")}>{item.todo.title}</div>}>
-        <NeedsYouPart task={todo} status={status} delivery={delivery ? item.todo : undefined} rowKey={rowKey} hideTitle={nested && !(step && status === "interrupted")} countsOpenAttr={taskOpenAttr} onOpenChat={onOpenChat} aside={tray} />
+        <NeedsYouPart task={todo} status={status} delivery={delivery ? item.todo : undefined} rowKey={rowKey} hideTitle={nested && !(step && status === "interrupted")} countsOpenAttr={taskOpenAttr} onOpenChat={onOpenChat} aside={tray} collapsible={collapsible} />
       </Suspense>
     </>
   );
@@ -689,9 +729,9 @@ export const TaskQuestions = memo(function TaskQuestions({ conversation }: { con
 const DOCK_RANK: Partial<Record<TodoStatus, number>> = { needs_you: 0, interrupted: 0, usage_limit: 0, working: 1, waiting: 1, queued: 1, not_started: 1, unread: 2 };
 
 /** The dock's task pills, waiting first: each task going on, its status and what it waits on (#3463). */
-function dockTasksIn(s: State, conversation: string, plans: Record<string, TaskPlan>, manager?: string): { t: Todo; st: TodoStatus; ask?: string; limit?: string; supervisorLabel?: string }[] {
+function dockTasksIn(s: State, conversation: string, plans: Record<string, TaskPlan>, deferred: Record<string, boolean>, manager?: string): { t: Todo; st: TodoStatus; ask?: string; limit?: string; supervisorLabel?: string }[] {
   const interactions = manager ? s.interactions.filter((ix) => sameManager(ix.manager, manager)) : s.interactions;
-  const lookup = answeredLookup(taskSessionLookup(s), interactions, s.answered);
+  const lookup = answeredLookup(taskSessionLookup(s), interactions, s.answered, deferred);
   return s.todos
     .filter((t) => taskInConversation(t, conversation) && (!manager || sameManager(t.manager, manager)))
     .map((t) => ({ t, st: statusOf(t, lookup, plans) }))
@@ -727,7 +767,8 @@ export const TaskDock = memo(function TaskDock({ conversation }: { conversation:
     conversation,
     s.assistant?.main,
   ));
-  const going = useStoreRows((s) => dockTasksIn(s, conversation, plans, manager));
+  const deferred = useFeed((s) => s.later);
+  const going = useStoreRows((s) => dockTasksIn(s, conversation, plans, deferred, manager));
   const mine = useStore((s) => s.todos.filter((t) => taskInConversation(t, conversation) && sameManager(t.manager, manager)).length);
   if (mine === 0 && agents.length === 0) return null;
   const capsule = DOCK_CAPSULE;

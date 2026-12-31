@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 )
 
 // Every tab Persona opens for an agent is marked with personaTabToken (herdr keeps a pane's metadata tokens until the
@@ -145,7 +146,9 @@ func (n *Node) updatePersonaTabOnSessionMove(ctx context.Context, hh *herdrHost,
 	}
 	owned := false
 	n.mu.Lock()
-	for _, p := range n.layouts[host.Herdr].panes {
+	v := n.panes.View()
+	l, _ := v.LayoutOf(host.Herdr)
+	for p := range l.Panes() {
 		if p.PaneID == pane && p.Tokens[personaTabToken] != "" {
 			owned = true
 			break
@@ -162,7 +165,7 @@ func (n *Node) updatePersonaTabOnSessionMove(ctx context.Context, hh *herdrHost,
 		n.mu.Unlock()
 	}
 	if !owned && validID(prevID) {
-		if st, ok := n.state.get(prevID); ok && st.PersonaTab && st.Pane == pane {
+		if st, ok := n.state.Get(prevID); ok && st.PersonaTab() && st.Pane() == pane {
 			owned = true
 		}
 	}
@@ -171,13 +174,7 @@ func (n *Node) updatePersonaTabOnSessionMove(ctx context.Context, hh *herdrHost,
 	}
 	n.restorePersonaTab(ctx, hh, pane, newID)
 	if n.state != nil {
-		n.state.update(newID, func(st *sessionState) bool {
-			if st.Pane != pane || st.PersonaTab {
-				return false
-			}
-			st.PersonaTab = true
-			return true
-		})
+		n.state.MarkHerdrTab(newID, pane)
 	}
 }
 
@@ -185,7 +182,7 @@ func (n *Node) updatePersonaTabOnSessionMove(ctx context.Context, hh *herdrHost,
 // the start did not know it yet, "" for a pane the user opened. herdr's persona_tab token, else the node's own record
 // on an engine that keeps no marks. On Orca a matching creation receipt can restore the mark after a node restart.
 // n.mu is held.
-func (n *Node) personaTabLocked(p host.Agent) string {
+func (n *Node) personaTabLocked(v panes.View, p host.Agent) string {
 	if id := p.Tokens[personaTabToken]; id != "" {
 		return id
 	}
@@ -193,7 +190,7 @@ func (n *Node) personaTabLocked(p host.Agent) string {
 	if host.ParsePane(p.PaneID).Kind != host.Orca {
 		return id
 	}
-	bound := n.panes[p.PaneID]
+	bound := v.Session(p.PaneID)
 	if id == "" {
 		// After a node restart there is no live mark; only a matching receipt
 		// may restore one. A binding alone never owns a terminal.
@@ -221,13 +218,7 @@ func (n *Node) namePersonaTab(ctx context.Context, pane, id string) {
 	if host.ParsePane(pane).Kind == host.Orca {
 		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
 			if owner := h.claimTerminalOwner(pane, id); owner != nil {
-				n.state.update(id, func(st *sessionState) bool {
-					if st.Pane != pane || st.OrcaTerminal != nil {
-						return false
-					}
-					st.OrcaTerminal = owner
-					return true
-				})
+				n.state.MarkOrcaTab(id, pane, *owner)
 			}
 		}
 		return
@@ -238,8 +229,8 @@ func (n *Node) namePersonaTab(ctx context.Context, pane, id string) {
 	}
 	n.mu.Lock()
 	mark, found := "", false
-	for _, l := range n.layouts {
-		for _, p := range l.panes {
+	for _, l := range n.panes.View().Layouts() {
+		for p := range l.Panes() {
 			if p.PaneID == pane {
 				mark, found = p.Tokens[personaTabToken], true
 			}
@@ -258,7 +249,7 @@ func (n *Node) namePersonaTab(ctx context.Context, pane, id string) {
 				}
 			}
 			if !repair {
-				if st, ok := n.state.get(id); ok && st.PersonaTab && st.Pane == pane {
+				if st, ok := n.state.Get(id); ok && st.PersonaTab() && st.Pane() == pane {
 					repair = true
 				}
 			}
@@ -322,12 +313,14 @@ func (n *Node) closeWorktreeShells(ctx context.Context, launch host.Launcher, ws
 	_, marks := h.(host.MetadataReporter)
 	var shells []host.Agent
 	n.mu.Lock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.agents {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
-	for _, p := range n.layouts[h.Kind()].panes {
-		if p.WorkspaceID == ws && p.PaneID != "" && p.PaneID != keep && n.worktreeShellLocked(p, marks, inUse) {
+	l, _ := v.LayoutOf(h.Kind())
+	for p := range l.Panes() {
+		if p.WorkspaceID == ws && p.PaneID != "" && p.PaneID != keep && n.worktreeShellLocked(v, p, marks, inUse) {
 			shells = append(shells, p)
 		}
 	}

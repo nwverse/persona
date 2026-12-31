@@ -93,6 +93,9 @@ func (p *Plugin) toolGet(ctx context.Context, s state, raw json.RawMessage, _ st
 	if err := decodeArgs(raw, &a); err != nil {
 		return "", err
 	}
+	if a.Revision < 0 {
+		return "", coded("invalid_params", "revision must be at least 1")
+	}
 	var b strings.Builder
 	if a.Revision > 0 {
 		if !s.styleOK || !s.granted["style.read"] {
@@ -123,7 +126,7 @@ func (p *Plugin) toolGet(ctx context.Context, s state, raw json.RawMessage, _ st
 	}
 	for _, key := range cards.Keys {
 		if d, _ := loadDraft(s.st, key); d != nil {
-			b.WriteString("\n" + describeDraft(s.lang, d))
+			b.WriteString("\n" + describeDraft(s.lang, s.tz, d))
 		}
 	}
 	if n := len(pendingProposals(loadProposals(s.st))); n > 0 {
@@ -204,27 +207,43 @@ func (p *Plugin) toolScan(ctx context.Context, s state, raw json.RawMessage, _ s
 			return "", coded("invalid_params", "cards are to_owner, as_owner (both outward cards), as_owner_casual or as_owner_formal")
 		}
 	}
+	if a.Months < 0 {
+		return "", coded("invalid_params", "months must be between 1 and 6")
+	}
 	months := s.cfg.Months
 	if a.Months > 0 {
 		months = min(a.Months, 6)
 	}
-	p.mu.Lock()
-	job := p.job
-	p.mu.Unlock()
+	var job *scanJob
 	if action == "start" {
-		job = p.startScan(s, months, keys)
+		var err error
+		job, err = p.startScan(s, months, keys)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		p.mu.Lock()
+		job = p.job
+		p.mu.Unlock()
 	}
 	if job == nil {
 		var rep scanReport
 		if err := s.st.Load(store.Scan, &rep); err != nil || rep.Started.IsZero() {
 			return s.t("scan_none"), nil
 		}
-		return p.scanResult(s, rep, nil), nil
+		var err error
+		if rep.Phase == "failed" {
+			err = errors.New(rep.Error)
+		}
+		return p.scanResult(s, rep, err), nil
 	}
+	timer := time.NewTimer(scanWait)
+	defer timer.Stop()
 	select {
 	case <-job.done:
-	case <-time.After(scanWait):
+	case <-timer.C:
 	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 	rep, err, done := job.snapshot()
 	if !done {
@@ -242,7 +261,7 @@ func (p *Plugin) scanResult(s state, rep scanReport, err error) string {
 	}
 	for _, key := range rep.Cards {
 		if d, _ := loadDraft(s.st, key); d != nil {
-			b.WriteString("\n" + describeDraft(s.lang, d))
+			b.WriteString("\n" + describeDraft(s.lang, s.tz, d))
 		}
 	}
 	b.WriteString("\n" + s.t("scan_next"))

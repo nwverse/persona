@@ -75,6 +75,7 @@ export struct ConversationTranscriptList {
   @Require @Param firstUnreadLineId: string;
   @Require @Param sessionIssue: AgentEventDisplay | undefined;
   @Require @Param issueEchoId: string;
+  @Param stuckRewindItemId: string = '';
   @Require @Param handPref: NativeHandPreference;
   @Require @Param edgeScrubMarks: EdgeScrubMark[];
   @Require @Param readingHeader: AgentReadingHeader | undefined;
@@ -94,6 +95,7 @@ export struct ConversationTranscriptList {
   @Event jumpToEdgeMark: (mark: EdgeScrubMark) => void = (): void => {};
   @Event onPreviewMark: (mark: EdgeScrubMark) => void = (): void => {};
   @Event onPickBranch: () => void = (): void => {};
+  @Event onRewindStuckTurn: (itemId: string) => void = (_itemId: string): void => {};
   @Event onReanswer: (answer: DelegatedAnswer) => void = (): void => {};
   @BuilderParam notice: () => void;
   @BuilderParam welcome: () => void;
@@ -168,14 +170,11 @@ export struct ConversationTranscriptList {
         Text(tr('loading')).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page).id('chat.history.loading')
       }
       ListItem() { this.notice() }
-      if (this.model.selected.kind === 'conversation' || (this.model.selected.kind === 'session' && !this.lines.length &&
+      if (!this.lines.length && ((this.model.selected.kind === 'conversation' && this.showWelcome()) || (this.model.selected.kind === 'session' &&
         !this.model.chatHistoryLoading && !this.model.error && !this.model.itemsPageError && !this.reading.readingFailed &&
-        this.isCodexWaiting())) ListItem() {
+        this.isCodexWaiting()))) ListItem() {
         if (this.model.selected.kind === 'conversation') {
-          if (this.showWelcome()) {
-            this.welcome()
-          } else if (!this.viewingHistory) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow): void => this.onOpenResource(row), dockOnly: true, onOpenCard: (itemId: string, kind: string): void => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow): void => this.onOpenResource(row),
-            onOpenTodo: (row: ResourceRow): void => this.onOpenResource(row), onOpenInbox: (row: ResourceRow): void => this.onOpenResource(row), onLink: (address: string): void => this.onLink(address), onScopedLink: (address: string, manager: string): void => this.forwardScopedLink(address, manager) })
+          this.welcome()
         } else {
           PersonaEmptyState({
             symbol: $r('sys.symbol.computer'), title: tr('codex_waiting_empty_title').replace('{computer}', (): string => this.codexWaitingComputer()),
@@ -254,7 +253,7 @@ export struct ConversationTranscriptList {
           ListItem() {
             Column() {
               this.message(entry)
-            }.width('100%')
+            }.width('100%').alignItems(HorizontalAlign.Start)
           }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
             .onSizeChange((): void => this.reading.followReading())
         }, { cachedCount: 3 })
@@ -325,7 +324,7 @@ export struct ConversationTranscriptList {
               if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow): void => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string): void => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow): void => this.onOpenResource(row),
                 onOpenTodo: (row: ResourceRow): void => this.onOpenResource(row), onOpenInbox: (row: ResourceRow): void => this.onOpenResource(row), onLink: (address: string): void => this.onLink(address), onScopedLink: (address: string, manager: string): void => this.forwardScopedLink(address, manager) })
               if (this.cardReplyAttached(entry.item.id).length > 0) CardReplyAttachedList({ items: this.cardReplyAttached(entry.item.id), cardId: entry.item.id })
-            }.width('100%')
+            }.width('100%').alignItems(HorizontalAlign.Start)
           }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
             .onSizeChange((): void => this.reading.followReading())
         }, { cachedCount: 4 })
@@ -360,11 +359,12 @@ export struct ConversationTranscriptList {
           reusable: true,
           memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
         })
-      if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
+      if (!this.viewingHistory && ((this.tailDisclosure !== null && this.tailDisclosure.count > 0) || this.stuckRewindItemId.length > 0)) ListItem() {
         RewoundTailRow({
           count: this.tailDisclosure?.count ?? 0,
           enabledState: !this.revisions.branchLoading && this.revisions.editState === 'idle',
           rowId: 'chat.branch.tail_disclosure',
+          stuckRewindItemId: this.stuckRewindItemId,
           onOpen: (): void => {
             if (this.model.tailBranches.length > 1) {
               this.onPickBranch();
@@ -372,7 +372,8 @@ export struct ConversationTranscriptList {
               const firstBranchId = this.tailDisclosure?.branch_ids?.[0];
               if (firstBranchId) void this.revisions.openTailBranch(firstBranchId);
             }
-          }
+          },
+          onRewindStuckTurn: (itemId: string): void => this.onRewindStuckTurn(itemId),
         })
       }
       if (this.active && !this.viewingHistory && this.model.sendFeedbackPhase()) ListItem() {
@@ -407,7 +408,7 @@ export struct ConversationTranscriptList {
       if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
         AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
       }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
-    }.cachedCount(this.model.listCachedCount('transcript', this.environment.activePaneCount)).contentEndOffset(this.reading.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
+    }.cachedCount(this.model.listCachedCount('transcript', this.environment.activePaneCount)).scrollBar(BarState.Off).contentEndOffset(this.reading.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
       .onAreaChange((_old: Area, area: Area): void => this.reading.transcriptViewportChanged(Number(area.height)))
       .maintainVisibleContentPosition(!this.reading.atEnd || this.photoOpen)
       .onScrollStart((): void => this.reading.startScroll())
@@ -428,11 +429,28 @@ export struct ConversationTranscriptList {
       this.transcriptList()
       if (this.active && this.edgeScrubMarks.length >= 2) {
         ChatEdgeScrubOverlay({ marks: this.edgeScrubMarks, viewportHeight: this.reading.transcriptHeight, side: this.handPref.effectiveSide,
+          gestureScope: JSON.stringify([this.model.connectionGeneration(), this.model.scope(), this.model.target(),
+            this.model.transcriptHistory(), this.revisions.selectedBranchId, this.reading.readingEpoch, this.model.timelineHighlights]),
+          currentScope: (): string => JSON.stringify([this.model.connectionGeneration(), this.model.scope(), this.model.target(),
+            this.model.transcriptHistory(), this.revisions.selectedBranchId, this.reading.readingEpoch, this.model.timelineHighlights]),
           timelineHighlightsEnabled: this.model.timelineHighlights, activeLineIndex: Math.max(-1, this.reading.firstVisibleIndex - this.reading.readingPrefix()),
           onJump: (mark: EdgeScrubMark): void => this.jumpToEdgeMark(mark),
           onPreviewMark: (mark: EdgeScrubMark): void => this.onPreviewMark(mark) })
       }
       if (!this.legacyInterface && !Colors.stylePage) {
+        Row()
+          .width('100%')
+          .height(20)
+          .position({ x: 0, y: 0 })
+          .linearGradient({
+            direction: GradientDirection.Bottom,
+            colors: [
+              [Colors.canvas, 0],
+              [Colors.canvasFogStart, 1]
+            ]
+          })
+          .hitTestBehavior(HitTestMode.None)
+          .accessibilityLevel('no')
         Row()
           .width('100%')
           .height(22)

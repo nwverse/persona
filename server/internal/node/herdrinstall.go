@@ -35,10 +35,9 @@ var herdrRelease = struct {
 }
 
 // herdrInstallWait bounds how long Start waits for a background install; herdrInstallTimeout bounds one download (core uses the same 15-minute job bound).
-var (
-	herdrInstallWait    = 15 * time.Second
-	herdrInstallTimeout = 15 * time.Minute
-)
+var herdrInstallWait = 15 * time.Second
+
+const herdrInstallTimeout = 15 * time.Minute
 
 // herdrInstallDir is the install target; tests replace it.
 var herdrInstallDir = func() (string, error) {
@@ -54,9 +53,6 @@ var errHerdrInstalling = errors.New("正在安装 herdr " + herdrRelease.Version
 
 // herdrInstaller is the single-flight install state machine (termhost/herdr/installer.go); the node keeps release config and install/start callbacks.
 type herdrInstaller = herdr.Installer
-
-// setHerdrAutoinstall is the hub's word (node.configure herdr_autoinstall).
-func (n *Node) setHerdrAutoinstall(on bool) { n.hinstall.SetAuto(on) }
 
 // herdrInstalling says whether an install runs now and why the last one failed ("" when it did not): herdr.server.status.
 func (n *Node) herdrInstalling() (bool, string) {

@@ -117,125 +117,29 @@ func CheckLiveSwitchClearsEffortBackToAuto(t *testing.T, newHarness func(*testin
 	})
 }
 
-// SupervisionProcState snapshots a live process and persisted session state for supervision isolation checks.
+// SupervisionProcState snapshots process identity and persisted session state for supervision delivery checks.
 type SupervisionProcState struct {
-	SameProc         bool
 	Supervision      bool
-	Protected        bool
-	FollowsSetting   bool
-	SourceRole       string
-	SourceSession    string
-	NotedEffort      string
+	ToolSearchOff    bool
 	PersistedModel   string
 	PersistedFP      string
 	PersistedFollows bool
 	PersistedEffort  string
-	ToolSearchOff    bool
 }
 
-// SupervisionReuseHarness adapts a live Claude process fixture for busy/idle supervision reuse and liveSwitch checks.
-type SupervisionReuseHarness struct {
-	PrepareBusySupervision func()
-	PrepareIdleSupervision func(model, role, session string)
-	MarkBusy               func(bool)
-	ClearEffortState       func()
-	SendRPC                func(payload map[string]any) error
-	SendTurn               func(supervision bool, text, model, effort, fp string, follows bool, role, session string) error
-	RecordEffort           func(effort string)
-	Inspect                func() SupervisionProcState
-}
-
-// CheckBusySupervisionProcReuse verifies busy supervision/ordinary process adoption in both directions.
-func CheckBusySupervisionProcReuse(t *testing.T, h SupervisionReuseHarness) {
-	t.Helper()
-	h.PrepareBusySupervision()
-	if err := h.SendRPC(map[string]any{
-		"text": "ordinary user message", "model": "claude-opus-4-6", "effort": "high", "follows_setting": true,
-		"exec": map[string]any{"spec": map[string]any{"effort": "high"}}, "style_instructions": "Be concise.",
-	}); err != nil {
-		t.Fatalf("ordinary reuse send: %v", err)
-	}
-	st := h.Inspect()
-	if !st.SameProc {
-		t.Fatal("expected busy process reuse for ordinary turn")
-	}
-	if st.Supervision {
-		t.Fatal("ordinary turn reusing busy supervision process left p.model.supervision=true")
-	}
-	if st.NotedEffort != "high" {
-		t.Fatalf("ordinary turn reusing busy supervision process lost noteEffort: got %q, want high", st.NotedEffort)
-	}
-	if !st.PersistedFollows || st.PersistedEffort != "high" {
-		t.Fatalf("ordinary turn reusing busy supervision process was treated as supervision in persistence: %+v", st)
-	}
-
-	h.MarkBusy(true)
-	if err := h.SendRPC(map[string]any{
-		"text": "supervision check", "model": "claude-opus-4-6", "effort": "high", "follows_setting": false,
-		"exec": map[string]any{"spec": map[string]any{"effort": "high"}}, "message_source": map[string]any{"kind": "supervision"},
-	}); err != nil {
-		t.Fatalf("supervision reuse send: %v", err)
-	}
-	st = h.Inspect()
-	if !st.SameProc {
-		t.Fatal("expected busy ordinary process reuse for same-turn supervision")
-	}
-	if st.Supervision {
-		t.Fatal("same-turn supervision reusing busy ordinary process marked p.model.supervision=true")
-	}
-	if !st.PersistedFollows {
-		t.Fatalf("same-turn supervision reusing busy ordinary process overwrote FollowsSetting: %+v", st)
-	}
-}
-
-// CheckLiveSwitchAndSameTurnIdleSupervisionReuse verifies both L0 liveSwitch from supervision back to ordinary
-// (restoring FollowsSetting and Source) and same-turn supervision reuse of an idle ordinary process (arming supervision).
-func CheckLiveSwitchAndSameTurnIdleSupervisionReuse(t *testing.T, h SupervisionReuseHarness) {
-	t.Helper()
-	// Direction A: idle supervision process L0 live-switched back to an ordinary turn must restore FollowsSetting & Source.
-	h.PrepareIdleSupervision("m2", "main", "sup-session")
-	if err := h.SendTurn(false, "ordinary after sup", "m1", "", "fp-m1", true, "main", "owner-session"); err != nil {
-		t.Fatalf("ordinary liveSwitch send: %v", err)
-	}
-	st := h.Inspect()
-	if !st.SameProc {
-		t.Fatal("expected L0 liveSwitch on same process")
-	}
-	if st.Supervision || !st.FollowsSetting || st.SourceRole != "main" || st.SourceSession != "owner-session" {
-		t.Fatalf("liveSwitch from supervision to ordinary lost owner flags: %+v", st)
-	}
-
-	// Direction B: idle ordinary process reused by a same-model/same-turnEffort supervision turn must arm supervision.
-	h.ClearEffortState()
-	if err := h.SendTurn(true, "same-model supervision", "m1", "", "fp-m1", true, "main", "sup-session"); err != nil {
-		t.Fatalf("same-turn supervision send: %v", err)
-	}
-	st = h.Inspect()
-	if !st.SameProc {
-		t.Fatal("expected same-process reuse for same-turn supervision")
-	}
-	if !st.Supervision || !st.Protected {
-		t.Fatalf("idle ordinary process reused by same-turn supervision did not arm supervision protection: %+v", st)
-	}
-	h.RecordEffort("high")
-	st = h.Inspect()
-	if st.PersistedEffort != "" || st.NotedEffort != "" {
-		t.Fatalf("non-explicit effort on reused idle supervision process leaked: persisted=%q noted=%q", st.PersistedEffort, st.NotedEffort)
-	}
-}
-
-// ToolSearchSupervisionHarness adapts a tool-search refusal CLI fixture for supervision retry isolation checks.
+// ToolSearchSupervisionHarness adapts a tool-search refusal CLI fixture for supervision retry identity checks.
 type ToolSearchSupervisionHarness struct {
 	StartOwner        func() error
 	ResetLogs         func() error
+	Prepare           func()
 	SendSupervision   func() error
 	WaitForResendIdle func()
-	RecordEffort      func(effort string)
 	Inspect           func() SupervisionProcState
 }
 
-// CheckToolSearchRefusalOnSupervisionTurn verifies that an automatic same-model tool-search retry keeps supervision
-// context intact so the supervision model, fingerprint, FollowsSetting, and effort never leak into owner state.
+// CheckToolSearchRefusalOnSupervisionTurn verifies that an automatic same-model tool-search retry keeps the supervision
+// delivery identity (process flag and forced tool-search-off restart). Since PR #41500 the manager sends the conversation's
+// own execution for existing sessions, so the persisted owner model, fingerprint, FollowsSetting and effort are unchanged.
 func CheckToolSearchRefusalOnSupervisionTurn(t *testing.T, h ToolSearchSupervisionHarness) {
 	t.Helper()
 	if err := h.StartOwner(); err != nil {
@@ -243,6 +147,9 @@ func CheckToolSearchRefusalOnSupervisionTurn(t *testing.T, h ToolSearchSupervisi
 	}
 	if err := h.ResetLogs(); err != nil {
 		t.Fatal(err)
+	}
+	if h.Prepare != nil {
+		h.Prepare()
 	}
 	if err := h.SendSupervision(); err != nil {
 		t.Fatal(err)
@@ -256,10 +163,6 @@ func CheckToolSearchRefusalOnSupervisionTurn(t *testing.T, h ToolSearchSupervisi
 		t.Fatal("tool-search retry lost p.model.supervision=true on restarted process")
 	}
 	if st.PersistedModel != "claude-owner" || st.PersistedFP != "owner-fp" || !st.PersistedFollows || st.PersistedEffort != "" {
-		t.Fatalf("supervision tool-search retry leaked into owner state: %+v", st)
-	}
-	h.RecordEffort("high")
-	if after := h.Inspect(); after.PersistedEffort != "" {
-		t.Fatalf("non-explicit recordAssistantMode after supervision tool-search retry persisted effort: %+v", after)
+		t.Fatalf("supervision tool-search retry changed the conversation's persisted execution: %+v", st)
 	}
 }

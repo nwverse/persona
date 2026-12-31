@@ -21,6 +21,12 @@ type extTranscribePorts struct {
 
 // NewExtTranscribe constructs the extensions' transcription jobs on the root's narrow ports.
 func NewExtTranscribe(base platform.Base, infoTimeout time.Duration, p ExtTranscribePorts) *exttranscribe.Component {
+	requirePorts("NewExtTranscribe",
+		portCheck{"Base", base != nil},
+		portCheck{"Jobs", p.Jobs != nil},
+		portCheck{"Transcribers", p.Transcribers != nil},
+		portCheck{"TranscriptionTarget", p.TranscriptionTarget != nil},
+	)
 	return exttranscribe.New(extTranscribeHost{Base: base, extTranscribePorts: p}, infoTimeout)
 }
 

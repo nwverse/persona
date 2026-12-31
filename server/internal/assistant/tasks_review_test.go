@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,13 +31,13 @@ func TestTaskReceiptReview(t *testing.T) {
 		{name: "awaiting without criteria", verdict: verdictDone, wantReview: true},
 		{name: "ordinary task", ordinary: true, verdict: verdictDone},
 		{name: "unfinished", verdict: verdictNotDone, wantReview: true},
-		{name: "rework", state: reviewRework, verdict: verdictNotDone, wantReview: true},
-		{name: "needs user", state: reviewNeedsUser, verdict: verdictNeedsUser},
-		{name: "reopened accepted", state: reviewAccepted, verdict: verdictNotDone, wantReview: true},
-		{name: "reopened cancelled", state: reviewCancelled, verdict: verdictNotDone, wantReview: true},
+		{name: "rework", state: todobook.ReviewRework, verdict: verdictNotDone, wantReview: true},
+		{name: "needs user", state: todobook.ReviewNeedsUser, verdict: turns.VerdictNeedsUser},
+		{name: "reopened accepted", state: todobook.ReviewAccepted, verdict: verdictNotDone, wantReview: true},
+		{name: "reopened cancelled", state: todobook.ReviewCancelled, verdict: verdictNotDone, wantReview: true},
 		{name: "judge unavailable", wantReview: true},
-		{name: "interrupted", state: reviewPending, interrupted: true},
-		{name: "silent", state: reviewPending, silent: true},
+		{name: "interrupted", state: todobook.ReviewPending, interrupted: true},
+		{name: "silent", state: todobook.ReviewPending, silent: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := newTaskService(t)
@@ -77,7 +80,7 @@ func TestTaskReceiptReview(t *testing.T) {
 				if reads == 2 && !receipted {
 					t.Fatal("the judge started reading the turn before the receipt was written")
 				}
-			}, receipt: func(FeedItem) {
+			}, receipt: func(assistantwire.FeedItem) {
 				receipted = true
 				f.mu.Lock()
 				judged := f.judged
@@ -113,7 +116,7 @@ func TestTaskReceiptReview(t *testing.T) {
 			}
 			if c.wantReview {
 				wantReviewState := "checking"
-				if c.state == reviewPending {
+				if c.state == todobook.ReviewPending {
 					wantReviewState = "awaiting"
 				}
 				if body.Review == nil || body.Review.State != wantReviewState || body.Review.Criteria != len(c.criteria) {
@@ -137,7 +140,7 @@ func TestTaskReceiptReview(t *testing.T) {
 }
 
 func TestTaskReceiptReviewUsesLatestTodo(t *testing.T) {
-	for _, state := range []string{"completed", reviewNeedsUser} {
+	for _, state := range []string{"completed", todobook.ReviewNeedsUser} {
 		t.Run(state, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			agentTurn(s, f, proto.StatusWorking, "", 0)

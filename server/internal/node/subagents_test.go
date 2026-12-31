@@ -11,13 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestBackgroundAgentStop(t *testing.T) {
 	n, parent, dir := subagentTree(t)
-	n.bgScans = map[string]*bgScan{}
-	path := n.paths[parent]
+	n.transcriptMetaCache.Scans().Replace(map[string]*bgScan{})
+	path := n.localTranscripts.Paths().Path(parent)
 	writeSubagent(t, dir, "child", `{"toolUseId":"start","requestShape":"background"}`, time.Minute)
 	writeFile(t, path, `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Agent","id":"start","input":{}}]}}
 {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"start","content":[{"type":"text","text":"Async agent launched\nagentId: child"}]}]},"toolUseResult":{"agentId":"child","isAsync":true,"status":"async_launched"}}
@@ -97,7 +98,9 @@ func subagentTree(tb testing.TB) (*Node, string, string) {
 	if err := os.WriteFile(tp, []byte("{}\n"), 0o600); err != nil {
 		tb.Fatal(err)
 	}
-	return &Node{home: home, paths: map[string]string{parent: tp}}, parent, dir
+	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
+	return n, parent, dir
 }
 
 // writeSubagent writes agent-<id>.jsonl, last touched age ago, and its meta.
@@ -381,7 +384,7 @@ func TestSubagentEdgesAppendedRepliesKeepUsage(t *testing.T) {
 
 func TestSubagentEdgesSkipOversizedLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent-test.jsonl")
-	body := `{"type":"user","timestamp":"2026-01-01T00:00:00Z"}` + "\n" + strings.Repeat("x", usageMaxLine+1) + "\n" +
+	body := `{"type":"user","timestamp":"2026-01-01T00:00:00Z"}` + "\n" + strings.Repeat("x", usageledger.MaxLine+1) + "\n" +
 		edgeReply("after", "2026-01-01T00:01:00Z", "model-a", `[{"type":"tool_use","id":"a","name":"Read","input":{}}]`, `{"input_tokens":10}`)
 	st := writeBody(t, path, body)
 	if got := subagentEdgesCached(path, st, true); got.calls != 1 || got.tokens != 10 || got.model != "model-a" {
@@ -415,7 +418,8 @@ func TestSubagentListsStepsLastToolAndContentTime(t *testing.T) {
 	if os.WriteFile(jp, []byte(lines), 0o600) != nil || os.WriteFile(filepath.Join(dir, "agent-s1.meta.json"), []byte(`{"agentType":"general-purpose","description":"示例：跑测试","toolUseId":"toolu_p1"}`), 0o600) != nil {
 		t.Fatal("write subagent files")
 	}
-	n := &Node{home: home, paths: map[string]string{parent: tp}}
+	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
 	subs := n.subagents(parent)
 	if len(subs) != 1 {
 		t.Fatalf("listed %+v", subs)
@@ -585,7 +589,7 @@ func TestSubagentEdgesLastWordsBeforeOversizedLine(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agent-test.jsonl")
 	body := `{"type":"user","timestamp":"2026-01-01T00:00:00Z"}` + "\n" +
 		edgeReply("a", "2026-01-01T00:00:01Z", "model-a", `[{"type":"text","text":"Before the picture"}]`, "") +
-		strings.Repeat("x", usageMaxLine+1) + "\n" + `{"type":"system","timestamp":"2026-01-01T00:00:02Z"}` + "\n"
+		strings.Repeat("x", usageledger.MaxLine+1) + "\n" + `{"type":"system","timestamp":"2026-01-01T00:00:02Z"}` + "\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +694,8 @@ func TestSubagentHandbackIsNoStep(t *testing.T) {
 	if os.WriteFile(filepath.Join(dir, "agent-h1.jsonl"), []byte(lines), 0o600) != nil || os.WriteFile(filepath.Join(dir, "agent-h1.meta.json"), []byte(`{"agentType":"general-purpose","description":"run two commands","toolUseId":"toolu_p2"}`), 0o600) != nil {
 		t.Fatal("write subagent files")
 	}
-	n := &Node{home: home, paths: map[string]string{parent: tp}}
+	n := &Node{home: home}
+	n.localTranscripts.Paths().Replace(map[string]string{parent: tp}, nil)
 	subs := n.subagents(parent)
 	if len(subs) != 1 {
 		t.Fatalf("listed %+v", subs)

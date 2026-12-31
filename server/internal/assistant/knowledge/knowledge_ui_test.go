@@ -3,7 +3,10 @@ package knowledge
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -12,23 +15,26 @@ import (
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 )
 
-// toolUI is the knowledge-history module's layer answering its tools with the tool's name.
-type toolUI struct{ knowledgeuihost.Layer }
+// This caller has user controls only, with no execution capability.
+type toolUI struct{ knowledgeuihost.Controls }
 
-func (toolUI) Call(_ context.Context, name string, _ json.RawMessage) (string, error) {
+func (toolUI) Call(_ context.Context, _ knowledgeuihost.Installation, name string, _ json.RawMessage) (string, error) {
 	return "ran " + name, nil
 }
 
-// Without the module's layer its tools are unknown; with it, they are the layer's.
-func TestHistoryToolIsTheLayers(t *testing.T) {
+// User tools require a live installation and never touch a runner.
+func TestHistoryToolHasNoRunner(t *testing.T) {
 	ctx := context.Background()
 	c := newKBService(t, newFakeHub())
 	if _, err := c.HistoryTool(ctx, "kb_history_status", json.RawMessage(`{}`)); err == nil || err.Error() != "unknown tool kb_history_status" {
 		t.Fatalf("without the module: %v", err)
 	}
-	c.ui = toolUI{}
-	if out, err := c.HistoryTool(ctx, "kb_history_status", json.RawMessage(`{}`)); err != nil || out != "ran kb_history_status" {
-		t.Fatalf("with the module: %q, %v", out, err)
+	c.controls = toolUI{}
+	c.BindHistory(activeHistory)
+	for _, name := range []string{"kb_history_plan", "kb_history_resume", "kb_history_stop", "kb_history_status"} {
+		if out, err := c.HistoryTool(ctx, name, json.RawMessage(`{}`)); err != nil || out != "ran "+name {
+			t.Fatalf("with the module: %q, %v", out, err)
+		}
 	}
 }
 
@@ -133,4 +139,65 @@ func TestUIHostPressureReportsForegroundPoolAndActivity(t *testing.T) {
 	if active != 0 {
 		t.Fatalf("after foreground release active = %d, want 0", active)
 	}
+}
+
+func TestMissingInstallationCannotAuthorizeHistory(t *testing.T) {
+	h := newKBCheckpointHarness(t)
+	h.s.controls = toolUI{}
+	if h.s.HistoryAvailable(t.Context()) {
+		t.Fatal("an unbound control granted access")
+	}
+}
+
+// A stopped process, disabled installation and missing package all fail to
+// bind. Each wake must resolve the installation again, even after a restart.
+func TestHistoryLoopRequiresLiveInstallation(t *testing.T) {
+	h := newKBCheckpointHarness(t)
+	synctest.Test(t, func(t *testing.T) {
+		h.s.kbHistoryInit()
+		var bound, dispatched atomic.Int32
+		var live atomic.Bool
+		live.Store(true)
+		h.s.BindHistory(func(ctx context.Context) (context.Context, context.CancelFunc, knowledgeuihost.Installation, error) {
+			bound.Add(1)
+			if !live.Load() {
+				return nil, nil, nil, context.Canceled
+			}
+			return activeHistory(ctx)
+		})
+		h.s.dispatch = func(ctx context.Context, slot knowledgeuihost.Installation, bindErr error) error {
+			dispatched.Add(1)
+			return nil
+		}
+		start := func() context.CancelFunc {
+			ctx, cancel := context.WithCancel(t.Context())
+			go h.s.historyLoop(ctx)
+			synctest.Wait()
+			return cancel
+		}
+		stop := start()
+		if bound.Load() != 1 || dispatched.Load() != 1 {
+			t.Fatal("no startup wake", bound.Load(), dispatched.Load())
+		}
+		live.Store(false)
+		time.Sleep(kbHistoryPoll) // sleep-ok: advance the virtual clock to the first automatic wake
+		synctest.Wait()
+		h.s.HistoryWake()
+		synctest.Wait()
+		time.Sleep(kbHistoryPoll) // sleep-ok: advance the virtual clock through one idle poll
+		synctest.Wait()
+		stop()
+		synctest.Wait()
+		stop = start()
+		if bound.Load() != 5 || dispatched.Load() != 1 {
+			t.Fatalf("after losing the installation: binds=%d calls=%d", bound.Load(), dispatched.Load())
+		}
+		live.Store(true)
+		h.s.HistoryWake()
+		synctest.Wait()
+		stop()
+		if bound.Load() != 6 || dispatched.Load() != 2 {
+			t.Fatal("replacement did not run on approval", bound.Load(), dispatched.Load())
+		}
+	})
 }

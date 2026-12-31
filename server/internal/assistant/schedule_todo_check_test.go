@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -173,7 +176,7 @@ func TestScheduledTodoNoProgressReasonIsEvidence(t *testing.T) {
 			}
 			cur, _ := s.todoNow(todo.ID)
 			review := cur.Supervision.Reviews[len(cur.Supervision.Reviews)-1]
-			if review.Verdict != reviewNeedsUser || !strings.HasPrefix(review.Reason, second.Reason) ||
+			if review.Verdict != todobook.ReviewNeedsUser || !strings.HasPrefix(review.Reason, second.Reason) ||
 				strings.Contains(review.Note, "working normally") || !strings.Contains(review.Note, second.Reason) {
 				t.Fatalf("the owner's question or its note is not the evidence: %+v", review)
 			}
@@ -199,19 +202,17 @@ func TestScheduledTodoAskWaitsForTheFloor(t *testing.T) {
 		t.Fatalf("the first no-progress run did not tell the supervisor: %+v", got)
 	}
 	_, second := assessTodoRun(t, s, task.ID, nil)
-	if cur, _ = s.todoNow(todo.ID); second.NoProgress != 2 || cur.Supervision.State == reviewNeedsUser {
+	if cur, _ = s.todoNow(todo.ID); second.NoProgress != 2 || cur.Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatalf("a 90-minute task went to the owner after two short windows: %+v %+v", second, cur.Supervision)
 	}
-	if supervisepure.SpinAfter(90) != 135*time.Minute || s.scheduleAskAfter(cur) != 135*time.Minute {
-		t.Fatalf("the floor is not the no_progress signal's: %v", s.scheduleAskAfter(cur))
-	}
+	// The ask-after floor (SpinAfter/ExpectMinutes) is covered by the schedule package's askAfter unit test.
 	// 136 minutes without progress.
 	sc := s.schedule().LoadSchedule(t.Context())
 	sc.Mu.Lock()
 	sc.Tasks[sc.IndexLocked(task.ID)].TodoProgress.Since = time.Now().Add(-136 * time.Minute)
 	sc.Mu.Unlock()
 	_, third := assessTodoRun(t, s, task.ID, nil)
-	if cur, _ = s.todoNow(todo.ID); third.NoProgress != 3 || cur.Supervision.State != reviewNeedsUser {
+	if cur, _ = s.todoNow(todo.ID); third.NoProgress != 3 || cur.Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("a stall past the floor did not reach the owner: %+v %+v", third, cur.Supervision)
 	}
 }
@@ -288,7 +289,7 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 			ctx := context.Background()
 			s.superviseTimes.gather = time.Hour
 			task, a := checkAskedTwice(t, s, todo.ID)
-			if a == nil || !decideAsk(a) || a.Check != task.ID || len(a.Options) != 2 {
+			if a == nil || !a.IsDecision() || a.Check != task.ID || len(a.Options) != 2 {
 				t.Fatalf("the check's decision is not marked as the check's: %+v", a)
 			}
 			agentAtWork(f, todo)
@@ -311,7 +312,7 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 			if got := sentToAgent(f)[sent:]; len(got) != 0 {
 				t.Fatalf("the owner's answer to the check went to the Agent at work: %q", got)
 			}
-			if st := todoNow(s, todo.ID).Supervision.State; st == reviewNeedsUser {
+			if st := todoNow(s, todo.ID).Supervision.State; st == todobook.ReviewNeedsUser {
 				t.Fatal("the to-do still waits on the owner")
 			}
 			s.supervise.mu.Lock()
@@ -365,7 +366,7 @@ func TestScheduledTodoCheckDecisionToldGoesToSupervisor(t *testing.T) {
 			if ok, err := s.decisionTold(ctx, todo.ID, label, ag.MachineID, ag.SessionID, label); err != nil || !ok {
 				t.Fatalf("the owner's answer was not taken: %v %v", ok, err)
 			}
-			if st := todoNow(s, todo.ID).Supervision.State; st == reviewNeedsUser {
+			if st := todoNow(s, todo.ID).Supervision.State; st == todobook.ReviewNeedsUser {
 				t.Fatal("the to-do still waits on the owner")
 			}
 			s.supervise.mu.Lock()
@@ -479,7 +480,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 				if w.Code != http.StatusOK {
 					t.Fatalf("conversation answer: %d %s", w.Code, w.Body)
 				}
-				var response struct{ Item *FeedItem }
+				var response struct{ Item *assistantwire.FeedItem }
 				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Item == nil || response.Item.ID != "" {
 					t.Errorf("an answer for the supervisor should have no routed feed item: %s (%v)", w.Body, err)
 				}
@@ -508,7 +509,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 			if !ok || g.Detail != words || g.Told || g.Decision == nil {
 				t.Errorf("the supervisor was not handed the owner's words: %+v", g)
 			}
-			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != decisionTextRecorded {
+			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != acceptance.TextRecorded {
 				t.Errorf("the answer was not closed as recorded for the supervisor: %+v", got)
 			}
 		})

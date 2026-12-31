@@ -143,6 +143,11 @@ func (h *recoveryFixture) TaskFacts(context.Context, string) TaskFacts {
 	defer h.mu.Unlock()
 	return h.facts
 }
+func (h *recoveryFixture) Supervisor(context.Context, string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.facts.SupervisorSession
+}
 func (h *recoveryFixture) sideEffectFor(action assistantwire.RolePipelineRecoveryAction) error {
 	if h.sideEffect != nil {
 		return h.sideEffect(action)
@@ -221,7 +226,7 @@ func (h *recoveryFixture) setSideEffect(fn func(assistantwire.RolePipelineRecove
 func stoppedStagePipeline(t *testing.T, now time.Time) *assistantwire.RolePipeline {
 	t.Helper()
 	p := testPipeline(t, 2)
-	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 0, MachineID: "box", SessionID: "s1", At: now}}
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 0, MachineID: "box", SessionID: "s1", At: now.Add(-receiptStartupGrace)}}
 	return p
 }
 

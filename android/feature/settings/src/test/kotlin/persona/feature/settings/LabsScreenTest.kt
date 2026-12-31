@@ -1,6 +1,12 @@
 package persona.feature.settings
 
+import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.onRoot
+import java.io.File
+import org.robolectric.annotation.GraphicsMode
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -283,6 +289,36 @@ class LabsScreenTest {
         rule.onNodeWithText("Integrations & Extensions").assertIsDisplayed()
     }
 
+    @Test
+    @Config(sdk = [35], qualifiers = "zh-rCN-w400dp-h860dp-xhdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun highlightsExplainsTheGroupingMenuAndUpdatesTheAssistant() {
+        val repo = FakeAssistantRepo(AssistantSnapshot(agentsHighlights = false))
+        val management = FakeAssistantManagement(mutableMapOf("assistant" to AssistantConfig(
+            manager = "assistant", agentsHighlights = false, timelineHighlights = false,
+        )))
+        val svc = services(assistant = repo, management = management)
+        var night by mutableStateOf(false)
+        rule.setContent {
+            PersonaTheme(darkTheme = night, reduceMotion = true) {
+                LabsPage(services = svc, assistant = currentAssistantOf("assistant", "Persona"), connection = ConnectionState.Online, onBack = {})
+            }
+        }
+        val toggle = rule.onNodeWithTag("labs-toggle-agents_highlights")
+        toggle.assertIsOff().performClick()
+        rule.waitForIdle()
+        toggle.assertIsOn()
+        assertTrue(repo.assistant.value.agentsHighlightsEnabled)
+        for (dark in listOf(false, true)) {
+            rule.runOnIdle { night = dark }
+            rule.onNodeWithText(rule.activity.getString(R.string.settings_labs_agents_highlights_subtitle)).assertIsDisplayed()
+            val dir = File("build/labs-highlights").apply { mkdirs() }
+            File(dir, "labs-$dark.png").outputStream().use {
+                rule.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+        }
+    }
+
     @Test fun conflict409RefreshesAndDisplaysNonSilentConflictNotice() {
         val configs = mutableMapOf(
             "assistant" to AssistantConfig(
@@ -487,7 +523,62 @@ class LabsScreenTest {
                 rule.onNodeWithTag("labs-toggle-agents_highlights").assertIsOn()
                 rule.onNodeWithTag("labs-toggle-native_inbox_chats").assertExists()
                 rule.onNodeWithTag("labs-toggle-terminal_native_vt").assertExists()
+                rule.onNodeWithTag("labs-toggle-phone_chats").assertExists()
+                rule.onNodeWithTag("settings-preview-phone-chats").assertExists()
             }
         }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun phoneChatsSwitchDefaultsOffUpdatesPreviewAndHidesOnRegularWindows() {
+        val styleStore = AppStyleStore(rule.activity)
+        styleStore.setPhoneChats(false)
+        var regular by mutableStateOf(false)
+        var night by mutableStateOf(false)
+        rule.setContent {
+            CompositionLocalProvider(
+                LocalAppStyleStore provides styleStore,
+                persona.core.designsystem.LocalWindowLayout provides persona.core.designsystem.WindowLayout(regular = regular),
+            ) {
+                PersonaTheme(darkTheme = night, reduceMotion = true) {
+                    LabsPage(
+                        services = services(),
+                        assistant = currentAssistantOf("assistant", "Persona"),
+                        connection = ConnectionState.Online,
+                        onBack = {},
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        val toggle = rule.onNodeWithTag("labs-toggle-phone_chats")
+        toggle.assertIsDisplayed().assertIsOff()
+        rule.onNodeWithTag("settings-preview-phone-chats").assertIsDisplayed()
+
+        toggle.performClick()
+        rule.waitForIdle()
+        toggle.assertIsOn()
+        assertTrue(styleStore.phoneChats.value)
+
+        for (dark in listOf(false, true)) {
+            rule.runOnIdle { night = dark }
+            rule.waitForIdle()
+            val dir = File("build/labs-phone-chats").apply { mkdirs() }
+            File(dir, "labs-phone-chats-${if (dark) "dark" else "light"}.png").outputStream().use {
+                rule.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+        }
+
+        // Switching off restores default state cleanly.
+        toggle.performClick()
+        rule.waitForIdle()
+        toggle.assertIsOff()
+        assertFalse(styleStore.phoneChats.value)
+
+        // Regular (tablet / unfolded foldable) windows hide the compact-phone trial switch.
+        rule.runOnIdle { regular = true }
+        rule.waitForIdle()
+        rule.onNodeWithTag("labs-toggle-phone_chats").assertDoesNotExist()
+        rule.onNodeWithTag("settings-preview-phone-chats").assertDoesNotExist()
     }
 }

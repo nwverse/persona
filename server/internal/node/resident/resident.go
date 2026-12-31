@@ -14,7 +14,7 @@
 // Lock-order contract (every compound section must still take locks in this
 // order):
 //
-//	Node.mu -> assistantKeeper.mu -> assistantrecovery.Registry.mu
+//	Node.mu -> assistant.Resident.mu -> assistant.Recoveries.mu
 //	Output.Order.mu -> Node.mu
 //	Node.mu -> state.mu
 //	titleMu -> switchShare.mu
@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
@@ -51,6 +52,10 @@ type Resident struct {
 	// observe the same pending questions. Its zero value is ready; New builds
 	// one explicitly for the shared kernel.
 	activeAsks hooks.ActiveAsks
+
+	// keptAnswers has the approvals of owners that Codex has not confirmed yet, across Node generations.
+	keptAnswers  codexask.KeptAnswers
+	archiveWatch codexask.ArchiveWatch
 
 	// metricsEpoch issues a process-monotonic connection epoch for node metrics samples.
 	metricsEpoch atomic.Uint64
@@ -110,6 +115,19 @@ func (r *Resident) ActiveAsks() *hooks.ActiveAsks {
 		return &hooks.ActiveAsks{}
 	}
 	return &r.activeAsks
+}
+
+// KeptAnswers returns the process-long answers that Codex has not confirmed yet; an empty table for a nil kernel.
+func (r *Resident) KeptAnswers() *codexask.KeptAnswers {
+	if r == nil {
+		return &codexask.KeptAnswers{}
+	}
+	return &r.keptAnswers
+}
+
+// QuestionArchives keeps the published question deadlines when the resident reconnects.
+func (r *Resident) QuestionArchives() *codexask.ArchiveWatch {
+	return &r.archiveWatch
 }
 
 // NextMetricsEpoch advances and returns the process-monotonic connection epoch for metrics samples.

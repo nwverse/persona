@@ -124,7 +124,8 @@ func TestWeeklyMarketLifecycle(test *testing.T) {
 	putLegacy(test, database, "assistant", json.RawMessage(`{"weekly_review":`+custom+`}`))
 	putLegacy(test, database, "weekly_review.review.2026-W40", assistantwire.WeeklyReview{ID: "2026-W40", State: "ready", Version: 2,
 		Pages: []assistantwire.WeeklyReviewPage{{Kind: "summary", Lead: lead}}})
-	due := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	savedFrom := time.Date(2026, time.October, 5, 0, 0, 0, 0, time.UTC)
+	due := time.Date(2026, time.October, 11, 18, 0, 0, 0, time.UTC)
 	todo := appointments.PersonalTodo("Meeting", "", due)
 	checkWeekly(test, database.CreateTodo(ctx, todo))
 	call := urgentcall.NewReviewCall("2026-W41", "Meeting", "Review", due)
@@ -132,7 +133,7 @@ func TestWeeklyMarketLifecycle(test *testing.T) {
 	checkWeekly(test, database.InsertUrgentCall(ctx, call))
 	putLegacy(test, database, "weekly_review.meeting", meetingClock{Review: "2026-W41", At: due.Format(time.RFC3339), Call: wire.AppointmentCallReceipt(call.ID)})
 	putLegacy(test, database, "weekly_review.review.2026-W41", assistantwire.WeeklyReview{
-		ID: "2026-W41", State: "preparing", Version: 7, From: due.AddDate(0, 0, -6).Format(time.RFC3339), To: due.Format(time.RFC3339),
+		ID: "2026-W41", State: "preparing", Version: 7, From: savedFrom.Format(time.RFC3339), To: due.Format(time.RFC3339),
 		Meeting: &assistantwire.WeeklyReviewMeeting{State: "booked", TodoID: wireids.TodoID(todo.ID), At: due.Format(time.RFC3339), Minutes: 30},
 	})
 	host := &cutoverHost{phone: &cutoverPhone{replayPhone: replayPhone{database: database}}, zone: time.UTC, reading: make(chan struct{}), resume: make(chan struct{})}
@@ -142,6 +143,11 @@ func TestWeeklyMarketLifecycle(test *testing.T) {
 		case <-host.reading:
 		case <-time.After(15 * time.Second):
 			test.Fatal("preparation did not start")
+		}
+		if !host.firstFrom.Equal(savedFrom) || !host.firstTo.Equal(due) {
+			test.Fatalf("first read window %s..%s, want saved %s..%s",
+				host.firstFrom.Format(time.RFC3339), host.firstTo.Format(time.RFC3339),
+				savedFrom.Format(time.RFC3339), due.Format(time.RFC3339))
 		}
 		var review assistantwire.WeeklyReview
 		checkWeekly(test, json.Unmarshal(client.send(test, "GET", collection+"/2026-W41", "", "answer", 200), &review))
@@ -228,7 +234,7 @@ func TestWeeklyMarketLifecycle(test *testing.T) {
 		client.admin(test, "POST", weeklyAdmin+"rollback", `{}`, 200)
 		rolledBack := checkLive(extension.SourceBuiltin, "16:20")
 		checkRetired(test, database, installed)
-		checkWeekly(test, client.Switch(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "disabled"}, "test"))
+		checkWeekly(test, client.manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "disabled"}, "test"))
 		checkRetired(test, database, rolledBack)
 		for _, source := range []string{extension.SourceBuiltin, extension.SourceInstalled} {
 			if source == extension.SourceInstalled {
@@ -270,7 +276,7 @@ func TestWeeklyMarketLifecycle(test *testing.T) {
 			test.Fatal("restore changed the saved entries or oversized pages")
 		}
 		client.admin(test, "PUT", weeklyAdmin+"sandbox", `{"enabled":false}`, 200)
-		checkWeekly(test, client.Switch(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
+		checkWeekly(test, client.manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
 		checkSettings("16:20")
 		checkHistory()
 		client.readyReview(test, started.ID.String())
@@ -295,7 +301,7 @@ func TestWeeklyMarketLifecycle(test *testing.T) {
 		}
 		client.handoff(test)
 		client.admin(test, "PUT", weeklyAdmin+"sandbox", `{"enabled":false}`, 200)
-		checkWeekly(test, client.Switch(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
+		checkWeekly(test, client.manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
 		weeklyRow(test, database, extension.SourceInstalled, true)
 		var list assistantwire.WeeklyReviewList
 		var settings assistantwire.WeeklyReviewSettings
@@ -350,7 +356,7 @@ func TestWeeklyMarketRollbackDuringCall(test *testing.T) {
 	}
 	client := startWeeklyAt(test, database, time.UTC, request, weeklyHome(test), ca)
 	client.handoff(test)
-	checkWeekly(test, client.Switch(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
+	checkWeekly(test, client.manager.SwitchModuleAlias(ctx, assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
 	var call admittedCall
 	select {
 	case call = <-accepted:
@@ -462,7 +468,7 @@ func TestWeeklyPurgeRetainedOffline(test *testing.T) {
 					client.handoff(test)
 					offline()
 					client.admin(test, "PUT", weeklyAdmin+"sandbox", `{"enabled":false}`, 200)
-					checkWeekly(test, client.Switch(test.Context(), assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
+					checkWeekly(test, client.manager.SwitchModuleAlias(test.Context(), assistantwire.ModuleSwitchUpdate{Module: WeeklyID, State: "enabled"}, "test"))
 					client.send(test, "PUT", weeklySettingsPath, custom, "full", 200)
 					live := weeklyRow(test, database, extension.SourceInstalled, true)
 					scope := weeklyScope(test, database, live)

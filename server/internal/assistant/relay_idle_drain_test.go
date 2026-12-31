@@ -13,7 +13,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -193,7 +196,7 @@ func TestConversationSendTurningIdleDuringEnqueueDrainsImmediately(t *testing.T)
 	})
 }
 
-// When a turn starts and finishes while b.draining[id] is still active for the preceding message, the next queued
+// When a turn starts and finishes while b.sending.Sending(id) is still active for the preceding message, the next queued
 // message must drain immediately once the in-flight drain finishes rather than waiting forever for another list edge.
 func TestFastTurnEndingDuringDrainDrainsNextQueuedMessage(t *testing.T) {
 	s, f := newQuietService(t)
@@ -283,13 +286,13 @@ func TestDrainHeldRelaysPreservesSpokeWhenRetractionUnavailable(t *testing.T) {
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	queueStrandedRelay(t, s, "Research", "wait")
 
-	st.FailKey(taskTurnsKey, errors.New("db unavailable"))
+	st.FailKey(turns.Key, errors.New("db unavailable"))
 	s.drainHeldRelays(ctx, time.Now().Add(time.Minute))
 	if f.sentTo("conv1") != 0 || s.queuedFor("conv1") != 1 {
 		t.Fatalf("drained despite unreadable task turns store: sent=%d queued=%d", f.sentTo("conv1"), s.queuedFor("conv1"))
 	}
 
-	st.FailKey(taskTurnsKey, nil)
+	st.FailKey(turns.Key, nil)
 	checkStrandedRelay(t, s, f, time.Now().Add(time.Minute))
 }
 
@@ -363,7 +366,7 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			ctx := context.Background()
 			row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 			f.setSessions("server", row)
-			if err := s.applyPRStatus(ctx, task, TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-idle-relay", Conflicts: true, CheckedAt: time.Now()}); err != nil {
+			if err := s.applyPRStatus(ctx, task, stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-idle-relay", Conflicts: true, CheckedAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			g, ok := pendingPRConflict(s, task.ID)
@@ -378,8 +381,8 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			// All three have already waited: newly generated automatic traffic
 			// must not consume the idle boundaries ahead of the original batch.
 			s.relays.mu.Lock()
-			for i := range s.relays.st.Queue["conv1"] {
-				s.relays.st.Queue["conv1"][i].QueuedAt = time.Now().Add(-6 * time.Minute)
+			for i := range queueIn(s.relays.st.Queue, "conv1") {
+				queueIn(s.relays.st.Queue, "conv1")[i].QueuedAt = time.Now().Add(-6 * time.Minute)
 			}
 			s.relays.mu.Unlock()
 			countOriginal := func() int {
@@ -467,7 +470,7 @@ func TestRefusalClosesAssistantConversationsOnly(t *testing.T) {
 		{SessionID: "agent", Cwd: "/home/u/trip", TurnError: "The model's safeguards flagged this request."}})
 	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	stopHolds(t, s)
-	s.originSet(t.Context(), "server", "own-folder", OriginUser, "", "")
+	s.originSet(t.Context(), "server", "own-folder", conversationhistory.OriginUser, "", "")
 	if own, agent := s.refusalCloses(t.Context(), "server", "own-folder"), s.refusalCloses(t.Context(), "server", "agent"); !own || agent {
 		t.Fatalf("closed: the conversation in its own folder %v, the ordinary Agent %v", own, agent)
 	}

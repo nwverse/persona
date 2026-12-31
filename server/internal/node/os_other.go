@@ -14,10 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
-// progName is a command line's program as the scans compare it (isClaudeCmd, agentOfCmd): its base name.
+// progName is a command line's program as the scans compare it (claude.IsClaudeCmd, orca.AgentOf): its base name.
 func progName(argv0 string) string { return filepath.Base(argv0) }
 
 // msysCmdLine: only Windows passes a command line to a program as one string (shell_windows.go).
@@ -27,12 +28,10 @@ func windowsLoginShell() (string, error) {
 }
 func checkedClassicPowerShell(path string) (string, error) { return path, nil }
 
-// scanOrcaProcsOS and scanClaudeProcessesOS are Windows' scans; macOS and Linux use ps and /proc.
-func scanOrcaProcsOS() (map[string][]orcaProc, error) { return nil, errors.New("no process scan here") }
-
-func scanClaudeProcessesOS() map[int]procEnv { return map[int]procEnv{} }
-
-func scanClaudeProcessesOSChecked() (map[int]procEnv, bool) { return map[int]procEnv{}, false }
+// scanOrcaProcsOS is a Windows-only scan; macOS and Linux use ps and /proc.
+func scanOrcaProcsOS() (map[string][]orca.Proc, error) {
+	return nil, errors.New("no process scan here")
+}
 
 // scanCodexProcessesOS and scanOpenRolloutsOS are Windows' (codex_procs_windows.go); macOS and Linux use ps, lsof and
 // /proc.

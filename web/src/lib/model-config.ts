@@ -44,6 +44,8 @@ export interface ModelProvider {
   /** Explicit permission modes supported by a runtime launcher when not using the standard set. */
   permission_modes?: string[];
   machines?: string[];
+  /** Agent-default detail only: the catalog reader to confirm when saving an explicit runtime model. */
+  runtime_machine?: string;
   hidden?: boolean;
   has_key?: boolean;
 }
@@ -123,6 +125,10 @@ export interface ModelPurpose {
   circuit?: PurposeModelHealth;
   /** Optional node execution pool reference saved on this purpose (#26948), omitted when unset or when pools are off. */
   pool?: string;
+  /** The owner may switch this use off on its own; absent on other uses and on older hubs. */
+  can_disable?: boolean;
+  /** It is switched off: the hub asks no model for it. */
+  disabled?: boolean;
 }
 
 /** What a purpose's last failed call ran into, as the hub tells it from the error (`assistantwire.PurposeFailureKind`). */
@@ -220,6 +226,9 @@ export function runtimeLabel(id: string | undefined, agent?: string): string {
   return RUNTIMES.find((r) => r.id === (id || "cli"))?.label ?? id!;
 }
 
+/** Switches a use with `can_disable` off or back on; nothing else of it changes. */
+export const switchModelPurpose = (p: ModelPurpose, disabled: boolean, manager?: string) =>
+  api<ModelPurposeBody>(`/model-config/purposes/${enc(p.id)}`, { method: "PATCH", json: { revision: p.revision, disabled }, headers: manager ? { [MANAGER_HEADER]: manager } : undefined });
 export const modelPurpose = (id: string, manager?: string) => api<ModelPurposeBody>(`/model-config/purposes/${enc(id)}`, { headers: manager ? { [MANAGER_HEADER]: manager } : undefined });
 
 /** A provider's name for the page: its own, or nothing for one of the hub's old built-in ones (`legacy.*`) that is not

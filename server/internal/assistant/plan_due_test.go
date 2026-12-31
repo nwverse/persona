@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue/integration"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,7 +46,7 @@ func deadlineFixture(t *testing.T) integration.Deadline {
 		Edit: func(at *time.Time) {
 			updated, err := s.editTodo(ctx, id, db.TodoEdit{SetDue: true, DueAt: at})
 			mustDo(t, err)
-			if at != nil && !updated.overdue(*at, time.UTC) {
+			if at != nil && !updated.Overdue(*at, time.UTC) {
 				t.Fatal("due instant excluded")
 			}
 		},
@@ -80,19 +83,17 @@ func deadlineFixture(t *testing.T) integration.Deadline {
 				s.ownerWaits.cards["card"] = ownerActionWait{TodoID: id}
 				s.ownerWaits.mu.Unlock()
 			case "decision":
-				s.accept.mu.Lock()
-				s.accept.asks[id] = &acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: now}
-				s.accept.mu.Unlock()
+				acceptancetest.Put(s.accept, id, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now})
 			default:
 				s.todos.mu.Lock()
 				defer s.todos.mu.Unlock()
 				task := s.todos.todos[id]
-				v := task.Supervision.clone()
+				v := task.Supervision.Clone()
 				task.Supervision = v
 				switch state {
 				case "parked":
-					v.State = reviewParked
-					v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(5 * time.Hour), WaitingOn: parkSomeoneElse, Parks: 1})
+					v.State = todobook.ReviewParked
+					v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(5 * time.Hour), WaitingOn: todobook.ParkSomeoneElse, Parks: 1})
 				case "closed":
 					task.DoneAt = &now
 				case "cancelled":

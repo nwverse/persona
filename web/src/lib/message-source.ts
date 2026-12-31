@@ -3,7 +3,7 @@ import { findLeadingContextBlocks } from "./compatibility";
 import type { Injected, Item, MessageSource } from "./types";
 
 const RELAY_TITLE = /\btitle="来自对话「(.*?)」"/u; // i18n-ignore: canonical relay template
-const RELAY_BODY = /^这条消息不是用户本人发的，是 Persona 的另一段对话（([^\s（）]+)）用 ([a-z][a-z0-9_]*) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$/u; // i18n-ignore: canonical relay template
+export const RELAY_BODY = /^这条消息不是用户本人发的，是 Persona 的另一段对话（([^\s（）]+)）用 ([a-z][a-z0-9_]*) 发来的，第 ([0-9]+) 跳（最多 ([0-9]+) 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$/u; // i18n-ignore: canonical relay template
 const A2A_DELIVERY_PREFIX = "persona-a2a-";
 const SEGMENT_ONCE_PREFIX = "segment-once:";
 const SEGMENT_ONCE_RELAY_PREFIX = "segment-once:relay-";
@@ -24,6 +24,7 @@ function sourceMetadata(raw: string): { found: boolean; source?: MessageSource; 
       if (meta.author === "user" || typeof meta.kind !== "string" || !meta.kind.trim()) return { found: true };
       return { found: true, relayId: typeof meta.relay_id === "string" ? meta.relay_id : undefined, source: {
         kind: meta.kind,
+        ...(typeof meta.reaction_id === "string" ? { reaction_id: meta.reaction_id } : {}),
         ...(typeof meta.conversation_id === "string" ? { conversation_id: meta.conversation_id } : {}),
         ...(typeof meta.title === "string" ? { title: meta.title } : {}),
         ...(typeof meta.push === "string" ? { push: meta.push } : {}),
@@ -58,12 +59,6 @@ export function legacyConversationSource(raw: string): MessageSource | undefined
     const body = RELAY_BODY.exec(context.text);
     if (/\bkind="context"/.test(context.attrs) && title && body && body[1] === body[5]) return { kind: "conversation", conversation_id: body[1], title: unescape(title[1]) };
   }
-}
-
-/** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
-export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
-  const body = RELAY_BODY.exec(context.text.trim());
-  return context.kind === "context" && /^来自对话「.*」$/u.test(context.title ?? "") && Boolean(body && body[1] === body[5]); // i18n-ignore: canonical relay title
 }
 
 // The quote block the hub renders right after a relay's own context (prompts.ParseRelayQuoteID): its attributes carry
@@ -108,13 +103,17 @@ export function sourceOf(item: Item, injected: Injected | null): MessageSource |
     if (item.client_msg_id.startsWith(SEGMENT_ONCE_RELAY_PREFIX)) {
       const metadata = sourceMetadata(raw);
       if (metadata.found && metadata.source && (!metadata.relayId || item.client_msg_id === `${SEGMENT_ONCE_PREFIX}${metadata.relayId}`)
-          && (metadata.source.kind === "supervision" || Boolean(metadata.relayId) && metadata.source.kind === "notice" && metadata.source.owner_subscribed === true)) {
+          && (metadata.source.kind === "supervision" || Boolean(metadata.relayId) && (
+            metadata.source.kind === "notice" && metadata.source.owner_subscribed === true ||
+            metadata.source.kind === "reaction" && metadata.source.reaction_id === metadata.relayId
+          ))) {
         return metadata.source;
       }
     }
     return sourceFromInjected(item.injected);
   }
   const metadata = sourceMetadata(raw);
+  if (metadata.source?.kind === "reaction" && metadata.relayId && metadata.source.reaction_id !== metadata.relayId) return undefined;
   if (metadata.found) return metadata.source;
   return sourceFromInjected(injected) ?? legacyConversationSource(raw);
 }

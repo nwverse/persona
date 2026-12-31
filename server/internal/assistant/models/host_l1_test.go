@@ -178,7 +178,7 @@ func errorOfL1(t *testing.T, body []byte) string {
 	return out.Error
 }
 
-// withFreshGatewayCatalogL1 is the root's withFreshGatewayCatalog (testkit_models): launcher as a gateway that has
+// withFreshGatewayCatalogL1 is launcher as a gateway that has
 // already reported its models, so a configuration read shows it without starting discovery against its synthetic
 // address.
 func withFreshGatewayCatalogL1(t *testing.T, launcher StoredLauncher) StoredLauncher {

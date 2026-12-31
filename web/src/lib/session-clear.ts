@@ -7,6 +7,7 @@ import { stripBase } from "./base";
 import { askConfirm } from "./node-ask";
 import { getPanel, openPanel, type Panel } from "./panel";
 import { navigate, parse, type Route } from "./router";
+import { replaceSplitStageSession } from "./split-stage";
 import { refresh } from "./store";
 
 export interface SessionClearResult {
@@ -47,16 +48,39 @@ function currentRoute(): Route | undefined {
   return parse(stripBase(location.pathname), location.search, location.hash);
 }
 
+function matchesClearedSessionRoute(mid: string, oldSid: string, current?: Route, sourceRoute?: Route): boolean {
+  if (!current) return false;
+  if (current.name === "tab" && current.mid === mid) {
+    if (current.sid) return current.sid === oldSid;
+    return (
+      sourceRoute?.name === "tab"
+      && sourceRoute.mid === mid
+      && sourceRoute.space === current.space
+      && sourceRoute.slot === current.slot
+    );
+  }
+  if (current.name === "session" && current.mid === mid && current.sid === oldSid) return true;
+  if (current.name === "messages" && current.path?.[0] === "coding" && current.path[1] === mid && current.path[2] === oldSid) return true;
+  return false;
+}
+
 /** Navigates to the replacement session ID returned by `POST /api/v1/sessions/{mid}/{sid}/clear`, preserving
- *  the current route, tab, or side-panel context. */
+ *  the current route, tab, split pane, or side-panel context. */
 export function navigateClearedSession(
   mid: string,
   oldSid: string,
   nextSid: string,
   sourcePanel?: Panel | null,
+  sourceRoute?: Route,
 ): void {
   if (sourcePanel === undefined) {
-    navigate(clearedSessionRoute(mid, oldSid, nextSid, currentRoute()), true);
+    const current = currentRoute();
+    if (current?.name === "split" || sourceRoute?.name === "split") {
+      replaceSplitStageSession(mid, oldSid, nextSid);
+      if (current?.name === "split") return;
+    }
+    if (!matchesClearedSessionRoute(mid, oldSid, current, sourceRoute)) return;
+    navigate(clearedSessionRoute(mid, oldSid, nextSid, current), true);
     return;
   }
   // The user may have closed the panel or selected a different chat while the node was restarting.
@@ -90,6 +114,7 @@ export async function clearTerminalSession(
   const key = `${mid}/${sid}`;
   if (inFlight.has(key)) return true;
   inFlight.add(key);
+  const sourceRoute = opts.panel === undefined ? currentRoute() : undefined;
   try {
     if (opts.confirm) {
       const confirmed = await askConfirm(
@@ -116,7 +141,7 @@ export async function clearTerminalSession(
     }
     const nextSid = typeof res?.session_id === "string" && res.session_id ? res.session_id : sid;
     if (nextSid !== sid) {
-      navigateClearedSession(mid, sid, nextSid, opts.panel);
+      navigateClearedSession(mid, sid, nextSid, opts.panel, sourceRoute);
     } else {
       opts.onInPlaceReset?.();
     }

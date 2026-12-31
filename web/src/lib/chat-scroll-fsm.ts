@@ -52,12 +52,15 @@ export interface AutoLoadEarlierGuard {
   hasPendingEarlierRead: boolean;
 }
 
+/** How near the top, in px, older history pages in by itself. */
+export const EARLIER_REACH = 300;
+
 /** Preconditions for automatically paging older history when the reader scrolls near the top. */
 export function canAutoLoadEarlier(args: AutoLoadEarlierGuard): boolean {
   if (args.mode === "jumping_to_end" || args.mode === "disclosure_anchored") return false;
   if (
     args.detached ||
-    args.scrollTop >= 300 ||
+    args.scrollTop >= EARLIER_REACH ||
     !args.hasMore ||
     args.loadingEarlier ||
     args.loading ||

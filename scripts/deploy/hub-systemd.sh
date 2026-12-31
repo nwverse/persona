@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the existing hub unit using the same resolved root as the deployed binary (Linux: systemd user service;
-# Mac: restart the launchd agent that already runs it). personad hub setup (server/internal/hub/setup_service.go)
+# Mac: restart the launchd agent that already runs it). personad hub setup (server/internal/hub/setupservice)
 # writes the same units: keep the two in step.
 #
 # The program the hub's service runs stays the one it runs (docs/server/server.md "Programs"): <root>/bin/persona-hub
@@ -204,7 +204,7 @@ if [ -n "$runs" ] && [ "$runs" = "$(python3 -c 'import os, sys; print(os.path.re
   use_split_hub
 fi
 PERSONA_HUB_SOCKET="${PERSONA_HUB_SOCKET:-1}" _PERSONA_HUB_RUNS="$BIN" python3 - <<'PY'
-import json, os, re
+import glob, json, os, re, shlex, subprocess
 from pathlib import Path
 root = os.environ['PERSONA_HOME']
 unit_name = os.environ['_PERSONA_HUB_UNIT']
@@ -215,6 +215,20 @@ command = ' run' if split else ' hub'
 description = 'Persona hub (persona-hub)' if split else 'Persona hub (personad)'
 legacy_home = os.environ['_PERSONA_LEGACY_HOME_KEY']
 legacy_edge = os.environ['_PERSONA_LEGACY_EDGE_KEY']
+def systemd_major():
+    try:
+        out = subprocess.check_output(['systemctl', '--version'], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        parts = out.splitlines()[0].split() if out.splitlines() else []
+        if len(parts) >= 2 and parts[0] == 'systemd':
+            return int(parts[1])
+    except Exception:
+        pass
+    return 0
+sd_major = systemd_major()
+protect = (
+    (['OOMPolicy=continue'] if (sd_major == 0 or sd_major >= 243) else [])
+    + ['MemoryLow=1536M', 'CPUWeight=1000', 'IOWeight=1000', 'OOMScoreAdjust=100']
+)
 def quote(value):
     return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
 def stream(addr):
@@ -233,11 +247,53 @@ unit_dir = Path(os.environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config'
 # across deploys until it is given again (PERSONA_HUB_EDGE=1 goes back to the edge).
 edge = os.environ.get('PERSONA_HUB_EDGE')
 if edge is None:
-    try:
-        m = re.search(r'(?:PERSONA_HUB_EDGE|' + re.escape(legacy_edge) + r')=([^"\s]*)', (unit_dir / (unit_name + '.service')).read_text())
-        edge = m.group(1) if m else ''
-    except OSError:
-        edge = ''
+    service_path = unit_dir / (unit_name + '.service')
+    edge_keys = ('PERSONA_HUB_EDGE', legacy_edge)
+    values, unset = {}, []
+    for path in [str(service_path)] + sorted(glob.glob(glob.escape(str(service_path)) + '.d/*.conf')):
+        try:
+            lines = Path(path).read_text().splitlines()
+        except OSError:
+            continue
+        section, continued = '', ''
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith(('#', ';')):
+                continue
+            line = continued + line
+            if line.endswith('\\'):
+                continued = line[:-1] + ' '
+                continue
+            continued = ''
+            if line.startswith('['):
+                section = line
+                continue
+            if section != '[Service]':
+                continue
+            setting, sep, text = line.partition('=')
+            setting = setting.strip()
+            if not sep or setting not in ('Environment', 'UnsetEnvironment'):
+                continue
+            try:
+                entries = shlex.split(text)
+            except ValueError:
+                continue
+            if setting == 'UnsetEnvironment':
+                if not entries:
+                    unset.clear()
+                unset.extend(entries)
+                continue
+            if not entries:
+                values.clear()
+            for entry in entries:
+                k, eq, v = entry.partition('=')
+                if eq and k in edge_keys:
+                    values[k] = v
+    for entry in unset:
+        k, eq, v = entry.partition('=')
+        if k in values and (not eq or values[k] == v):
+            del values[k]
+    edge = values.get('PERSONA_HUB_EDGE', values.get(legacy_edge, ''))
 # Keep an explicit enabling value in an upgrade drop-in so it overrides an older disabling value.
 unit_dir.mkdir(parents=True, exist_ok=True)
 unit = [
@@ -249,6 +305,7 @@ unit += [
     '', '[Service]',
     'ExecStart=' + quote(binary).replace('$', '$$') + command,
     'Restart=always', 'RestartSec=3', 'TimeoutStopSec=20',
+    *protect,
     'Environment=' + quote('PERSONA_HOME=' + root),
     'Environment=' + quote(legacy_home + '=' + root),
     'Environment=PATH=%h/.local/bin:%h/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin',
@@ -263,6 +320,7 @@ if service.exists() and service.read_text() != '\n'.join(unit):
     dropin.write_text('\n'.join([
         '[Service]', 'ExecStart=',
         'ExecStart=' + quote(binary).replace('$', '$$') + command,
+        *protect,
         *['Environment=' + quote(key + '=' + root) for key in ('PERSONA_HOME', legacy_home)],
         *(['Environment=' + quote(key + '=' + edge) for key in ('PERSONA_HUB_EDGE', legacy_edge)] if edge else []), '',
     ]))
@@ -274,7 +332,7 @@ if use_socket:
         '[Unit]', "Description=Persona hub's listening sockets (docs/operations/hub-restart.md)", '', '[Socket]',
         *['ListenStream=' + stream(a) for a in listens],
         # An address-bound listener (personad hub setup binds TLS to the LAN address) comes up even while that
-        # address is gone (DHCP) instead of failing the socket and the plaintext port with it. Same as hub/setup_service.go.
+        # address is gone (DHCP) instead of failing the socket and the plaintext port with it. Same as hub/setupservice.
         'Backlog=4096', 'NoDelay=true', *(['FreeBind=true'] if any(not a.startswith(':') for a in listens) else []),
         'Service=' + unit_name + '.service', '',
         '[Install]', 'WantedBy=sockets.target', '',

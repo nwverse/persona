@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy/taint"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -246,7 +247,7 @@ func (f ListFilter) WithReversible(v bool) ListFilter {
 // RollbackHooks binds target-specific dirty-write-checked rollback callbacks from the manager.
 type RollbackHooks struct {
 	layout        *uiplacementshttp.Setting
-	trustMu       *sync.Mutex
+	trust         *settings.TrustWriter
 	restoreSwitch interface {
 		RestoreScopedSwitch(context.Context, string, string, bool) error
 	}
@@ -260,9 +261,9 @@ type RollbackHooks struct {
 	restoreSchedule        func(ctx context.Context, action, taskID string, beforeRaw json.RawMessage, expectedAfterDigest string) error
 }
 
-// WithLayout binds the public layout's revision-checked rollback.
-func (h RollbackHooks) WithLayout(layout uiplacementshttp.Setting, trustMu *sync.Mutex) RollbackHooks {
-	h.layout, h.trustMu = &layout, trustMu
+// WithLayout binds the public layout's revision-checked rollback and the trust writer that guards its side row.
+func (h RollbackHooks) WithLayout(layout uiplacementshttp.Setting, trust *settings.TrustWriter) RollbackHooks {
+	h.layout, h.trust = &layout, trust
 	return h
 }
 
@@ -384,7 +385,7 @@ func (e *Engine) recordLocked(ctx context.Context, st SettingStore, doc auditDoc
 		GrantID:         assistantwire.ScopedGrantID(grantID),
 		ID:              e.nextID(),
 		RecordedAt:      e.nowUTC(),
-		Tier:            settings.NormalizeOrchestrationPolicy(in.caller.Policy()),
+		Tier:            permissions.NormalizeOrchestrationPolicy(in.caller.Policy()),
 		CallerRole:      in.caller.Role(),
 		OriginTaint:     in.caller.OriginTaint(),
 		CallerMachineID: wireids.MachineID(in.caller.MachineID()),
@@ -573,15 +574,22 @@ func executeRollback(ctx context.Context, p rollbackPayload, h RollbackHooks) (s
 		}
 		edit, err := h.layout.PrepareRestore(ctx, p.BeforeRaw)
 		if err != nil {
+			if errors.Is(err, uiplacementshttp.ErrLayoutChanged) {
+				return "", ErrRollbackConflict
+			}
 			return "", err
 		}
 		if p.TargetKind == rollbackTargetLayout {
-			return edit.Apply(ctx)
+			text, err := edit.Apply(ctx)
+			if errors.Is(err, uiplacementshttp.ErrLayoutChanged) {
+				return "", ErrRollbackConflict
+			}
+			return text, err
 		}
-		if h.restoreSettings == nil || p.TrustChange && h.trustMu == nil {
+		if h.restoreSettings == nil || p.TrustChange && h.trust == nil {
 			return "", ErrRollbackUnavailable
 		}
-		restore := ProfileRollback{payload: p, stage: edit.Stage, trustMu: h.trustMu}
+		restore := ProfileRollback{payload: p, stage: edit.Stage, trust: h.trust}
 		if err := h.restoreSettings(ctx, restore); err != nil {
 			if errors.Is(err, settings.ErrProfileConflict) {
 				return "", ErrRollbackConflict
@@ -634,7 +642,7 @@ func executeRollback(ctx context.Context, p rollbackPayload, h RollbackHooks) (s
 type ProfileRollback struct {
 	payload rollbackPayload
 	stage   func(context.Context, func(string, json.RawMessage, json.RawMessage) error) error
-	trustMu *sync.Mutex
+	trust   *settings.TrustWriter
 }
 
 // Mutate verifies that the fields being restored still match the audited values.
@@ -670,17 +678,7 @@ func SaveProfileRollback[T any](r ProfileRollback) func(context.Context, setting
 			return err
 		}
 		if r.payload.TrustChange {
-			r.trustMu.Lock()
-			defer r.trustMu.Unlock()
-			var current []string
-			if err := write.ReadGuarded(ctx, "tasks.trust", &current); err != nil {
-				return err
-			}
-			slices.Sort(current)
-			if !slices.Equal(slices.Compact(current), r.payload.TrustAfter) {
-				return ErrRollbackConflict
-			}
-			rows["tasks.trust"] = append([]string{}, r.payload.TrustBefore...)
+			return r.trust.RestoreProfileTrust(ctx, write, rows, r.payload.TrustAfter, r.payload.TrustBefore, ErrRollbackConflict)
 		}
 		return write.Put(ctx, rows)
 	}

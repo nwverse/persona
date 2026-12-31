@@ -97,7 +97,10 @@ import UIKit
         sync.onDayEvent = { @Sendable envelope in intake.receive(event: envelope) }
         sync.onDayErased = { [weak self] answer in Task { await self?.watchErased(answer) } }
         sync.onDayDeleted = { [weak self] answer in Task { await self?.watchDeleted(answer) } }
-        sync.onDayWatchState = { [summaries] state in summaries.receive(watch: state) }
+        sync.onDayWatchState = { [summaries] state in
+            summaries.receive(watch: state)
+            RecordingDaySync.shared.receive(watch: state)
+        }
         sync.onDayReachable = { [weak self] in self?.resendRequests() }
         // What the watch gets at the session's activation (WatchSync keeps it until then).
         capabilities.start()
@@ -258,6 +261,9 @@ import UIKit
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { @Sendable _ in
             MainActor.assumeIsolated { self.flushInBackground() }
+        }
+        center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { @Sendable [store] _ in
+            store.flushAllSync()
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { @Sendable _ in
             MainActor.assumeIsolated {

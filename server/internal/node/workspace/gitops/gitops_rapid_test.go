@@ -20,31 +20,33 @@ func TestRapidHunkStartSideArithmetic(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		start := rapid.IntRange(0, 1<<20).Draw(t, "start")
 		if rapid.Bool().Draw(t, "zeroCount") {
-			if got := HunkStart(strconv.Itoa(start), "0"); got != start+1 {
+			if got := hunkStart(strconv.Itoa(start), "0"); got != start+1 {
 				t.Fatalf("zero-count side start = %d, want %d", got, start+1)
 			}
 			return
 		}
 		count := rapid.IntRange(1, 1<<20).Draw(t, "count")
-		if got := HunkStart(strconv.Itoa(start), strconv.Itoa(count)); got != start {
+		if got := hunkStart(strconv.Itoa(start), strconv.Itoa(count)); got != start {
 			t.Fatalf("side start = %d, want header start %d", got, start)
 		}
 	})
 }
 
-// HeaderNames recognizes both the raw new-side suffix and the quoted suffix Git writes for odd paths. GitQuote must
-// make the quoted form match for every generated path, including quotes, backslashes and control bytes.
+// Git quotes each side independently, and the escaped path must round-trip.
 func TestRapidHeaderNamesAndQuoteRoundTrip(t *testing.T) {
 	pattern := `[A-Za-z0-9 ._:/"\-\\\t\n\x01é]{1,40}`
 	rapid.Check(t, func(t *rapid.T) {
 		path := rapid.StringMatching(pattern).Draw(t, "path")
-		rawLine := "diff --git a/" + path + " b/" + path
-		if !HeaderNames(rawLine, path) {
-			t.Fatalf("raw suffix not recognized for %q", path)
+		want := "diff --git a/x b/" + path
+		if strings.ContainsAny(path, "\"\\\t\n\x01") {
+			quoted := `"b/` + gitQuote(path) + `"`
+			if got, err := strconv.Unquote(quoted); err != nil || got != "b/"+path {
+				t.Fatalf("cannot round-trip %q as %s", path, quoted)
+			}
+			want = "diff --git a/x " + quoted
 		}
-		quotedLine := `diff --git a/x "b/` + GitQuote(path) + `"`
-		if !HeaderNames(quotedLine, path) {
-			t.Fatalf("quoted suffix not recognized for %q (quoted %q)", path, GitQuote(path))
+		if got := diffHeaderLine("x", path); got != want {
+			t.Fatalf("got %q, want %q", got, want)
 		}
 	})
 }

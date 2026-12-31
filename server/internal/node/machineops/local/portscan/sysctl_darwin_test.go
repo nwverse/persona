@@ -3,13 +3,18 @@
 package portscan
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
+	"os"
+	"os/exec"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
-// kinfoOne is one kern.proc entry as the kernel fills it, for what SysctlProcs reads.
+// kinfoOne is one kern.proc entry as the kernel fills it, for what sysctlProcs reads.
 func kinfoOne(pid, ppid int, start int64, comm string, tty int32) unix.KinfoProc {
 	var kp unix.KinfoProc
 	kp.Proc.P_pid = int32(pid)
@@ -113,7 +118,7 @@ func TestProcNamesKeptPerProcess(t *testing.T) {
 	live := kinfoOne(30, 1, old, "2.1.330", -1)
 	list(live)
 	zombie := live
-	zombie.Proc.P_stat = DarwinZombie
+	zombie.Proc.P_stat = darwinZombie
 	if got := list(zombie)[30].Cmd(); got != "<defunct>" {
 		t.Fatalf("zombie = %q", got)
 	}
@@ -147,5 +152,87 @@ func TestProcNamesTerminals(t *testing.T) {
 	dev[7] = "ttys007"
 	if got := list(kinfoOne(14, 1, 0, "e", 7)); got[14].TTY() != "ttys007" || scans != 2 {
 		t.Fatalf("new terminal %+v after %d scans", got[14], scans)
+	}
+}
+
+func darwinProcArgvForTest(pid int) ([]string, error) {
+	data, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 4 {
+		return nil, errors.New("incomplete process arguments")
+	}
+	argc := int(binary.NativeEndian.Uint32(data[:4]))
+	if argc < 1 || argc > len(data)-4 {
+		return nil, errors.New("incomplete process arguments")
+	}
+	data = data[4:]
+	end := bytes.IndexByte(data, 0)
+	if end < 1 {
+		return nil, errors.New("incomplete process arguments")
+	}
+	data = bytes.TrimLeft(data[end:], "\x00")
+	args := make([]string, 0, argc)
+	for range argc {
+		end = bytes.IndexByte(data, 0)
+		if end < 0 {
+			return nil, errors.New("incomplete process arguments")
+		}
+		args = append(args, string(data[:end]))
+		data = data[end+1:]
+	}
+	return args, nil
+}
+
+// On this Mac: a child started with its own argv[0] is listed by that name, under this process,
+// exactly as ps lists it; and the table agrees with ps for every process of this user that did not
+// change between two listings.
+func TestSysctlProcsMatchesPs(t *testing.T) {
+	cmd := &exec.Cmd{Path: "/bin/sleep", Args: []string{"/no/such/dir/claude", "60"}}
+	if err := cmd.Start(); err != nil { // Start returns once the child has exec'd
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	child := cmd.Process.Pid
+
+	before, err := sysctlProcs(darwinProcArgvForTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, err := psProcs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := sysctlProcs(darwinProcArgvForTest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := before[child]; p.cmd != "claude" || p.ppid != os.Getpid() || p != ps[child] {
+		t.Fatalf("child: sysctl %+v, ps %+v (want claude under %d)", p, ps[child], os.Getpid())
+	}
+	mine, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	same, differ := 0, 0
+	for i := range mine {
+		pid := int(mine[i].Proc.P_pid)
+		p, q := before[pid], ps[pid]
+		if _, ok := ps[pid]; !ok || after[pid] != p {
+			continue // started, exited or changed between the listings
+		}
+		if p == q {
+			same++
+			continue
+		}
+		differ++
+		if differ <= 5 {
+			t.Logf("pid %d: sysctl %+v, ps %+v", pid, p, q)
+		}
+	}
+	// A process may rename itself after its name was kept (procNameSettle), so one may differ now and then.
+	if same == 0 || differ > same/100 {
+		t.Fatalf("%d processes agree with ps, %d differ", same, differ)
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -284,7 +285,7 @@ func TestOrcaFindsANewTerminalOrcaReKeyed(t *testing.T) {
 		t.Fatalf("typed %+v", w)
 	}
 
-	procs.set(created.Pane.ID, orcaProc{pid: 4242, agent: "claude", cwd: outside})
+	procs.set(created.Pane.ID, orca.NewProc(4242, "claude", outside, time.Time{}, ""))
 	o.SetScreen(handle, "? for shortcuts\n")
 	a, err := n.waitReady(context.Background(), created.Pane.String(), nil)
 	if err != nil || a.Agent != "claude" {
@@ -292,7 +293,7 @@ func TestOrcaFindsANewTerminalOrcaReKeyed(t *testing.T) {
 	}
 
 	procs.set(created.Pane.ID)
-	procs.set(newKey, orcaProc{pid: 4242, agent: "claude", cwd: outside})
+	procs.set(newKey, orca.NewProc(4242, "claude", outside, time.Time{}, ""))
 	h.mu.Lock()
 	h.procsAt = time.Time{}
 	h.mu.Unlock()
@@ -565,7 +566,7 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 	n, _, o, c, root := keptOrcaStart(t, true)
 	var bound atomic.Bool
 	o.Handle("worktree.ps", func(map[string]any) any {
-		n.bindPane(c.Pane.String(), sidA)
+		n.bindPaneSeen(c.Pane.String(), sidA, time.Now)
 		bound.Store(true)
 		return map[string]any{"worktrees": []any{orcarttest.Worktree("wt-proj", root, "refs/heads/main")}, "totalCount": 1, "truncated": false}
 	})

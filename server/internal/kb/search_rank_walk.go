@@ -24,7 +24,7 @@ func (e *Engine) rankedFilesContext(ctx context.Context, kind string, messages b
 		return o
 	}
 	defer c.walkMu.Unlock()
-	c.walkGen++
+	c.beginWalkLocked()
 	workers := min(8, runtime.GOMAXPROCS(0))
 	dirs := []*dirEnt{{}}
 	for depth := 0; len(dirs) > 0; depth++ {
@@ -39,13 +39,18 @@ func (e *Engine) rankedFilesContext(ctx context.Context, kind string, messages b
 			}
 			d := dirs[i]
 			paths[i] = d.fullPath(e.Store.Dir)
-			listings[i] = c.probeDir(paths[i], d.rel)
+			listings[i] = e.probeDir(paths[i], d.rel)
 		})
 		if ctx.Err() != nil {
 			return o
 		}
 		var next []*dirEnt
 		for i, l := range listings {
+			if l.failed {
+				searchStatsFromContext(ctx).noteInterrupted()
+				c.dropWalkLocked()
+				return searchOrder{}
+			}
 			if c.keepDir(paths[i], l) {
 				c.walked = false
 			}
@@ -109,7 +114,8 @@ func searchSubdir(d *dirEnt, depth int, kind string, messages bool) bool {
 			return d.name == "posts"
 		}
 	case 2:
-		return messages && root == KindChat && d.name == "messages"
+		return (messages && root == KindChat && d.name == "messages") ||
+			(root == KindProject && d.name == projectLogArchiveDir)
 	}
 	return false
 }

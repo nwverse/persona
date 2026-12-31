@@ -3,6 +3,7 @@ import { ApiError, errorText } from "../lib/api";
 import { pair } from "../lib/auth";
 import { checkSignInInput } from "../lib/login-link";
 import { here, rememberHub } from "../lib/hubs";
+import { hubToRemember } from "../lib/desktop-hub-rosters";
 import { Button, cx, Spinner } from "../ui/atoms";
 import { DisclosureSection } from "../ui/DisclosureSection";
 import { Icon } from "../ui/icons";
@@ -22,7 +23,8 @@ const formError = "text-center text-[12.5px] leading-snug text-red";
 // The platform paths the Help panel lists for the copy-a-sign-in-link flow (step 1): each uses the menu names of
 // that platform's current Settings (web lists Devices at the top of Settings, Android nests it under Advanced; Apple's
 // link flow is Devices & Persona Server › Devices & Pairing › Devices › Connect New Device › Browser). The QR scan
-// hint instead uses the separate login.path_apple_scan_signin key for Apple's one-tap Settings-root scanner row (#26595).
+// hint instead uses the unified login.path_scan_signin key for the one-tap Settings-root scanner row shared across
+// iPhone/iPad, Android, and HarmonyOS.
 const PLATFORM_PATHS: readonly (readonly [string, string])[] = [
   ["login.platform_web", "login.path_web_devices"],
   ["login.platform_apple", "login.path_apple_devices"],
@@ -56,7 +58,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
         const name = s.hub_name?.trim().slice(0, 64) ?? "";
         if (name) {
           setHubName(name);
-          void rememberHub(here(), name);
+          void rememberHub(hubToRemember(), name);
         }
       })
       .catch(() => {});
@@ -64,7 +66,7 @@ export function Login({ onDone, error: linkError = "" }: { onDone: () => void; e
       live = false;
     };
   }, []);
-  useEffect(() => void rememberHub(here()), []);
+  useEffect(() => void rememberHub(hubToRemember()), []);
 
   const [link, setLink] = useState("");
   const [master, setMaster] = useState("");

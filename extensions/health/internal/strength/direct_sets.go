@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -94,6 +94,21 @@ func (s *Strength) UndoSet(ctx context.Context, id SetID) (*Set, bool, error) {
 	return writer.UndoSet(ctx, id, s.clock.Now().UTC())
 }
 
+// UndoToolSet returns the legacy tool result and whether it tombstoned a set.
+func (s *Strength) UndoToolSet(ctx context.Context, id string) (ToolOutcome, bool, error) {
+	if s.store == nil {
+		return ToolOutcome{}, false, ErrUnavailable
+	}
+	if !validRecordID(id, 128) {
+		return ToolOutcome{}, false, ErrToolInvalidID
+	}
+	set, changed, err := s.UndoSet(ctx, SetID(strings.ToLower(id)))
+	if err != nil || set == nil {
+		return ToolOutcome{}, false, err
+	}
+	return ToolOutcome{Data: toolSetDTOFrom(*set)}, changed, nil
+}
+
 func validLogWeight(weight float64) bool {
 	return !math.IsNaN(weight) && !math.IsInf(weight, 0) && weight >= 0 && weight <= 1000 &&
 		math.Abs(weight*100-math.Round(weight*100)) <= 1e-8
@@ -135,7 +150,7 @@ func (s *RecordStore) AddSets(ctx context.Context, incoming []Set) ([]Set, error
 			if err != nil {
 				return nil, err
 			}
-			if !found || exercise.DeletedAt != nil {
+			if !found || !exercise.selectable() {
 				return nil, ErrInvalidSet
 			}
 			if !checkedExercises[set.ExerciseID] {
@@ -254,28 +269,7 @@ func (s *RecordStore) setsInInputOrder(ctx context.Context, incoming []Set) ([]S
 }
 
 func (s *RecordStore) workoutWindows(ctx context.Context) ([]Workout, error) {
-	records, _, err := recordio.Scan(ctx, s.hub, wire.RecordsScanParams{Collection: colWorkouts, Order: "sort_asc"})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Workout, 0, len(records))
-	for _, record := range records {
-		if len(record.Key) < len(workoutKeyPrefix) || record.Key[:len(workoutKeyPrefix)] != workoutKeyPrefix {
-			continue
-		}
-		dto, err := decodeJSON[workoutDTO](record)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, Workout{ID: dto.ID, Start: dto.Start, End: dto.End})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Start.Equal(out[j].Start) {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].Start.After(out[j].Start)
-	})
-	return out, nil
+	return s.WorkoutsBetween(ctx, time.Time{}, time.Time{}, 0)
 }
 
 func eligibleWorkoutID(workouts []Workout, at time.Time) WorkoutID {

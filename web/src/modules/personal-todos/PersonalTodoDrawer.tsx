@@ -2,9 +2,9 @@
 // replaces the centered EditPersonalTodoDialog with low-friction in-place editing, auto-save on blur/click,
 // quick due-date capsules, inline Enter-to-add checklist, recorded hand-off history, linked Core Task cards,
 // and an Inbox-style Hand-off bar anchored at the bottom.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { formatDate, t } from "../../i18n";
-import { errorText } from "../../lib/api";
+import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { href, onLinkClick } from "../../lib/router";
 import { Button, IconButton, Pill, Spinner, cx, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -12,7 +12,6 @@ import { useEscapeClose } from "../../ui/overlay";
 import { inputClass } from "../../views/assistant/parts";
 import {
   PERSONAL_TODO_CHECKLIST_MAX,
-  PERSONAL_TODO_SECTION_MAX,
   buildDueFields,
   checklistProgress,
   clearPersonalTodoSomeday,
@@ -38,6 +37,7 @@ import {
 } from "./api";
 import { handoffRecordLabel, handoffRecordRoute } from "./handoff";
 import { PersonalTodoHandOffBar } from "./PersonalTodoHandOff";
+import { clampSectionName } from "./sections";
 
 type SaveState = "idle" | "saving" | "saved" | "error";
 
@@ -93,6 +93,7 @@ export function PersonalTodoDrawer({
   onDelete: (item: PersonalTodo) => void;
   deleting: boolean;
 }) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const flushRef = useRef<() => void>(() => {});
   const handleClose = useCallback(() => {
     flushRef.current();
@@ -119,7 +120,7 @@ export function PersonalTodoDrawer({
         className="personal-todo-drawer"
       >
         <PersonalTodoDrawerContent
-          key={item.id}
+          key={`${owner}\0${manager}\0${item.id}`}
           item={item}
           now={now}
           manager={manager}
@@ -190,10 +191,17 @@ function PersonalTodoDrawerContent({
   const [saveError, setSaveError] = useState("");
   const inFlightRef = useRef(0);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const writeSeqRef = useRef(0);
+  const confirmedRefreshCalendarRef = useRef(false);
+  const mountOwnerRef = useRef(credentialOwner());
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mountedRef = useRef(true);
   const latestItemRef = useRef(item);
-  latestItemRef.current = item;
+  const confirmedItemRef = useRef(item);
+  if (inFlightRef.current === 0) {
+    latestItemRef.current = item;
+    confirmedItemRef.current = item;
+  }
 
   const notesInputRef = useRef<HTMLTextAreaElement>(null);
   const sectionInputRef = useRef<HTMLInputElement>(null);
@@ -281,6 +289,7 @@ function PersonalTodoDrawerContent({
 
   const markError = useCallback((err: unknown) => {
     inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+    if (credentialOwner() !== mountOwnerRef.current) return;
     const msg = errorText(err);
     if (mountedRef.current) {
       setSaveState("error");
@@ -295,23 +304,39 @@ function PersonalTodoDrawerContent({
       optimistic?: (cur: PersonalTodo) => PersonalTodo,
       opts?: { refreshCalendar?: boolean },
     ) => {
+      const startOwner = mountOwnerRef.current;
       const targetId = latestItemRef.current.id;
       const before = latestItemRef.current;
+      const seq = ++writeSeqRef.current;
       if (optimistic) {
         const next = optimistic(before);
         latestItemRef.current = next;
         onItemChange(next, { refreshCalendar: false });
       }
       if (mountedRef.current) markSaving();
+      else inFlightRef.current += 1;
       writeQueueRef.current = writeQueueRef.current.then(async () => {
+        if (credentialOwner() !== startOwner) return;
         try {
           const saved = await editPersonalTodo(targetId, patch, manager);
-          latestItemRef.current = saved;
-          onItemChange(saved, opts);
-          if (mountedRef.current) markSaved();
+          if (credentialOwner() !== startOwner) return;
+          confirmedItemRef.current = saved;
+          if (opts?.refreshCalendar) confirmedRefreshCalendarRef.current = true;
+          if (seq === writeSeqRef.current) {
+            latestItemRef.current = saved;
+            const refreshCalendar = confirmedRefreshCalendarRef.current;
+            confirmedRefreshCalendarRef.current = false;
+            onItemChange(saved, { refreshCalendar });
+          }
+          markSaved();
         } catch (err) {
-          latestItemRef.current = before;
-          onItemChange(before, { refreshCalendar: false });
+          if (credentialOwner() !== startOwner) return;
+          if (seq === writeSeqRef.current) {
+            const refreshCalendar = confirmedRefreshCalendarRef.current;
+            confirmedRefreshCalendarRef.current = false;
+            latestItemRef.current = confirmedItemRef.current;
+            onItemChange(confirmedItemRef.current, { refreshCalendar });
+          }
           markError(err);
         }
       });
@@ -349,7 +374,7 @@ function PersonalTodoDrawerContent({
     setSectionEditing(false);
     const cur = latestItemRef.current;
     if (cur.schedule_only) return;
-    const trimmed = rawValue.trim().slice(0, PERSONAL_TODO_SECTION_MAX);
+    const trimmed = clampSectionName(rawValue);
     const prev = cur.section ?? "";
     setSectionDraft(trimmed);
     if (trimmed === prev) return;
@@ -357,26 +382,47 @@ function PersonalTodoDrawerContent({
   };
 
   const commitPriority = (next: PersonalTodoPriority) => {
-    const curPriority = (item.priority as PersonalTodoPriority) || "";
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
+    const curPriority = (cur.priority as PersonalTodoPriority) || "";
     if (next === curPriority) return;
-    commitPatch({ priority: next }, (cur) => ({ ...cur, priority: next || undefined }));
+    commitPatch({ priority: next }, (existing) => ({ ...existing, priority: next || undefined }));
   };
 
   const handleToggleSomeday = () => {
+    const startOwner = mountOwnerRef.current;
     const targetId = latestItemRef.current.id;
     const currentlySomeday = isItemSomeday(latestItemRef.current, now);
+    const optimisticSomedayUntil = currentlySomeday ? null : new Date(now + 30 * 24 * 60 * 60 * 1000).toISOString();
+    latestItemRef.current = { ...latestItemRef.current, someday_until: optimisticSomedayUntil };
+    const seq = ++writeSeqRef.current;
     markSaving();
     writeQueueRef.current = writeQueueRef.current.then(async () => {
+      if (credentialOwner() !== startOwner) return;
       try {
         const saved = currentlySomeday
           ? await clearPersonalTodoSomeday(targetId, manager)
           : await markPersonalTodoSomeday(targetId, undefined, manager);
-        if (!mountedRef.current) return;
-        latestItemRef.current = saved;
-        onItemChange(saved, { refreshCalendar: true });
+        if (credentialOwner() !== startOwner) return;
+        confirmedItemRef.current = saved;
+        confirmedRefreshCalendarRef.current = true;
+        if (seq === writeSeqRef.current) {
+          latestItemRef.current = saved;
+          confirmedRefreshCalendarRef.current = false;
+          onItemChange(saved, { refreshCalendar: true });
+        }
         markSaved();
-        toast(currentlySomeday ? t("personal-todos.someday_cleared_toast") : t("personal-todos.someday_toast"));
+        if (mountedRef.current) {
+          toast(currentlySomeday ? t("personal-todos.someday_cleared_toast") : t("personal-todos.someday_toast"));
+        }
       } catch (err) {
+        if (credentialOwner() !== startOwner) return;
+        if (seq === writeSeqRef.current) {
+          const refreshCalendar = confirmedRefreshCalendarRef.current;
+          confirmedRefreshCalendarRef.current = false;
+          latestItemRef.current = confirmedItemRef.current;
+          onItemChange(confirmedItemRef.current, { refreshCalendar });
+        }
         markError(err);
       }
     });
@@ -509,16 +555,18 @@ function PersonalTodoDrawerContent({
   const progress = checklistProgress(steps);
 
   const commitChecklist = (nextSteps: PersonalTodoStep[]) => {
-    if (item.schedule_only) return;
+    if (latestItemRef.current.schedule_only) return;
     commitPatch({ checklist: nextSteps }, (cur) => ({ ...cur, checklist: nextSteps }));
   };
 
   const handleAddStep = () => {
-    if (item.schedule_only) return;
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
+    const curSteps = cur.checklist ?? [];
     const trimmed = newStepTitle.trim();
-    if (!trimmed || steps.length >= PERSONAL_TODO_CHECKLIST_MAX) return;
+    if (!trimmed || curSteps.length >= PERSONAL_TODO_CHECKLIST_MAX) return;
     const nextSteps: PersonalTodoStep[] = [
-      ...steps,
+      ...curSteps,
       { id: createChecklistStepId(), title: trimmed, done: false },
     ];
     setNewStepTitle("");
@@ -527,14 +575,18 @@ function PersonalTodoDrawerContent({
   };
 
   const handleToggleStep = (stepId: string) => {
-    if (item.schedule_only) return;
-    const nextSteps = steps.map((s) => (s.id === stepId ? { ...s, done: !s.done } : s));
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
+    const curSteps = cur.checklist ?? [];
+    const nextSteps = curSteps.map((s) => (s.id === stepId ? { ...s, done: !s.done } : s));
     commitChecklist(nextSteps);
   };
 
   const handleDeleteStep = (stepId: string) => {
-    if (item.schedule_only) return;
-    const nextSteps = steps.filter((s) => s.id !== stepId);
+    const cur = latestItemRef.current;
+    if (cur.schedule_only) return;
+    const curSteps = cur.checklist ?? [];
+    const nextSteps = curSteps.filter((s) => s.id !== stepId);
     if (editingStepId === stepId) setEditingStepId(null);
     commitChecklist(nextSteps);
   };
@@ -759,7 +811,6 @@ function PersonalTodoDrawerContent({
                       <input
                         ref={sectionInputRef}
                         type="text"
-                        maxLength={PERSONAL_TODO_SECTION_MAX}
                         value={sectionDraft}
                         placeholder={t("personal-todos.section_placeholder")}
                         aria-label={t("personal-todos.section_label")}

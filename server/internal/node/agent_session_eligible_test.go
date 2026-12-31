@@ -45,8 +45,9 @@ func TestClaudeCandidateAllowed(t *testing.T) {
 
 	t.Run("another platform's run is excluded", func(t *testing.T) {
 		n, _ := claudeHome(t)
-		n.setAgentFilters(platformFilters)
-		t.Cleanup(func() { n.setAgentFilters(nil) })
+		n.listPolicy.SetFilters(platformFilters)
+		forgetOfflineScan()
+		t.Cleanup(func() { n.listPolicy.SetFilters(nil); forgetOfflineScan() })
 		const id = "aaaaaaaa-0000-0000-0000-000000000002"
 		dir := t.TempDir()
 		writeClaudeTranscript(t, dir, id, "You are running as an agent in a bot workspace chat.\n\nChat ID: c1", nil, 0)
@@ -64,8 +65,9 @@ func TestClaudeCandidateAllowed(t *testing.T) {
 
 	t.Run("a fork is spared the platform filter", func(t *testing.T) {
 		n, _ := claudeHome(t)
-		n.setAgentFilters(platformFilters)
-		t.Cleanup(func() { n.setAgentFilters(nil) })
+		n.listPolicy.SetFilters(platformFilters)
+		forgetOfflineScan()
+		t.Cleanup(func() { n.listPolicy.SetFilters(nil); forgetOfflineScan() })
 		const id = "aaaaaaaa-0000-0000-0000-000000000003"
 		dir := t.TempDir()
 		writeClaudeTranscript(t, dir, id, "You are running as an agent in a bot workspace chat.\n\nChat ID: c1", nil, 0)
@@ -146,7 +148,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		path := filepath.Join(dir, id+".jsonl")
 		st := statFile(t, path, "{}\n")
 		m := quickMeta{start: ""} // unknown start: decided a check's until the head is read
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		title, cwd, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if ok || title != "" || cwd != "" {
 			t.Errorf("claudeAgentEligible = (%q, %q, %v), want (\"\", \"\", false)", title, cwd, ok)
@@ -160,7 +162,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "-src-app", id+".jsonl")
 		st := statFile(t, path, "{}\n")
 		m := quickMeta{surface: transcript.SurfaceDesktop, cwd: "/src/app"}
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{Deleted: map[string]bool{id: true}}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{Deleted: map[string]bool{id: true}}}
 		_, _, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if ok {
 			t.Error("a session deleted in the desktop app is listed")
@@ -176,7 +178,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		st := statFile(t, path, "{}\n")
 		outside := filepath.Join(t.TempDir(), "elsewhere")
 		m := quickMeta{cwd: outside, lastText: "hi"}
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		title, cwd, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if ok {
 			t.Error("a directory outside the session scope is listed")
@@ -194,7 +196,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "-src-app", id+".jsonl")
 		st := statFile(t, path, "{}\n")
 		m := quickMeta{cwd: filepath.Join(other, "assistant"), lastText: "hi"}
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		_, _, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if ok {
 			t.Error("another Persona's assistant conversation is listed")
@@ -205,12 +207,12 @@ func TestClaudeAgentEligible(t *testing.T) {
 		n, _ := claudeHome(t)
 		own := n.lazyOwnPersona()
 		blockedRoot := t.TempDir()
-		n.setBlockedAgentDirs([]string{blockedRoot})
+		testSetBlockedAgent(n, []string{blockedRoot})
 		const id = "bbbbbbbb-0000-0000-0000-000000000005"
 		path := filepath.Join(t.TempDir(), "-src-app", id+".jsonl")
 		st := statFile(t, path, "{}\n")
 		m := quickMeta{cwd: filepath.Join(blockedRoot, "proj"), lastText: "hi"}
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		_, _, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if ok {
 			t.Error("a session in a blocked Agent folder is listed")
@@ -224,7 +226,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "-src-app", id+".jsonl")
 		st := statFile(t, path, "{}") // tiny, read whole, no title and no words
 		m := quickMeta{cwd: "/src/app"}
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		_, _, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if ok {
 			t.Error("a hook probe with no output is listed")
@@ -239,7 +241,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		st := statFile(t, path, "{}") // tiny and silent, but counted in the desktop app's own bucket
 		m := quickMeta{}
 		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{},
-			desktop: claudeDesktopIndex{About: map[string]desktop.ClaudeDesktopAbout{id: {Title: "Desktop Title", Cwd: "/d/c"}}}}
+			desktop: desktop.ClaudeDesktopIndex{About: map[string]desktop.ClaudeDesktopAbout{id: {Title: "Desktop Title", Cwd: "/d/c"}}}}
 		title, cwd, ok := n.claudeAgentEligible(elig, id, path, st, m, false, true)
 		if !ok || title != "Desktop Title" || cwd != "/d/c" {
 			t.Errorf("claudeAgentEligible = (%q, %q, %v), want (\"Desktop Title\", \"/d/c\", true)", title, cwd, ok)
@@ -253,7 +255,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "-src-app", id+".jsonl")
 		st := statFile(t, path, "{}\n")
 		m := quickMeta{cwd: "/src/app", title: "Fix the bug", lastText: "done"}
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		title, cwd, ok := n.claudeAgentEligible(elig, id, path, st, m, false, false)
 		if !ok || title != "Fix the bug" || cwd != "/src/app" {
 			t.Errorf("claudeAgentEligible = (%q, %q, %v), want (\"Fix the bug\", \"/src/app\", true)", title, cwd, ok)
@@ -268,7 +270,7 @@ func TestClaudeAgentEligible(t *testing.T) {
 		path := filepath.Join(t.TempDir(), base, id+".jsonl")
 		st := statFile(t, path, "{}\n")
 		m := quickMeta{lastText: "hi"} // no cwd of its own yet
-		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: claudeDesktopIndex{}}
+		elig := eligCtx{own: own, keep: map[string]bool{}, forked: map[string]bool{}, desktop: desktop.ClaudeDesktopIndex{}}
 		_, cwd, ok := n.claudeAgentEligible(elig, id, path, st, m, true, false)
 		if !ok || cwd != identity.AssistantDir(n.home) {
 			t.Errorf("claudeAgentEligible cwd = %q, ok = %v, want %q, true", cwd, ok, identity.AssistantDir(n.home))
@@ -282,8 +284,9 @@ func TestClaudeAgentEligible(t *testing.T) {
 func TestCodexAgentEligible(t *testing.T) {
 	t.Run("another platform's run is excluded", func(t *testing.T) {
 		n, _ := claudeHome(t)
-		n.setAgentFilters(platformFilters)
-		t.Cleanup(func() { n.setAgentFilters(nil) })
+		n.listPolicy.SetFilters(platformFilters)
+		forgetOfflineScan()
+		t.Cleanup(func() { n.listPolicy.SetFilters(nil); forgetOfflineScan() })
 		path := filepath.Join(t.TempDir(), "rollout-filtered.jsonl")
 		statFile(t, path, `{"type":"session_meta","payload":{"originator":"codex-bot","source":"vscode","cwd":"/home/me"}}`+"\n")
 		if n.codexAgentEligible("codex-id-1", path, "/home/me", map[string]bool{}) {
@@ -293,8 +296,9 @@ func TestCodexAgentEligible(t *testing.T) {
 
 	t.Run("a kept session is spared the platform filter", func(t *testing.T) {
 		n, _ := claudeHome(t)
-		n.setAgentFilters(platformFilters)
-		t.Cleanup(func() { n.setAgentFilters(nil) })
+		n.listPolicy.SetFilters(platformFilters)
+		forgetOfflineScan()
+		t.Cleanup(func() { n.listPolicy.SetFilters(nil); forgetOfflineScan() })
 		path := filepath.Join(t.TempDir(), "rollout-kept.jsonl")
 		statFile(t, path, `{"type":"session_meta","payload":{"originator":"codex-bot","source":"vscode","cwd":"/home/me"}}`+"\n")
 		if !n.codexAgentEligible("codex-id-2", path, "/home/me", map[string]bool{"codex-id-2": true}) {

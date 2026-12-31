@@ -54,6 +54,9 @@ func TestHerdrCoreStatusAndAgent(t *testing.T) {
 	if got := stripSpinner("✳ fix the build"); got != "fix the build" {
 		t.Errorf("stripSpinner = %q", got)
 	}
+	if got := stripSpinner("a fix"); got != "a fix" {
+		t.Errorf("stripSpinner = %q", got)
+	}
 }
 
 func TestHerdrCoreOSC7501Metadata(t *testing.T) {
@@ -88,7 +91,24 @@ func TestHerdrCoreOSC7501Metadata(t *testing.T) {
 			if got := agents[0].OSC7501; got == nil || *got != want {
 				t.Fatalf("OSC 7501 = %+v, want %+v", got, want)
 			}
+			if tc.foreground != "claude" && (agents[0].Agent != tc.foreground || agents[0].AgentStatus != proto.StatusUnknown) {
+				t.Fatalf("an old report overrode the new foreground: %+v", agents[0])
+			}
 		})
+	}
+	for _, foreground := range []string{"claude", "zsh", "herdr", ""} {
+		terminal := hcTerminal("t1", "claude-code", "blocked", 4242, foreground, hcCwd, "", "", "")
+		switch foreground {
+		case "claude":
+			terminal["status"] = nil // cleared while the agent is still in the foreground
+		case "":
+			delete(terminal, "foreground")
+		}
+		hc.setTerminals(terminal)
+		layout, err := h.Snapshot(t.Context())
+		if err != nil || len(layout.Panes) != 1 || layout.Panes[0].OSC7501 != nil {
+			t.Fatalf("foreground %q: stale report in layout %+v, err %v", foreground, layout, err)
+		}
 	}
 }
 
@@ -197,6 +217,9 @@ func TestHerdrCoreWrapperForegroundOnUnix(t *testing.T) {
 	}
 	if a := fromTerminal(idle[1]); a.Agent != "" {
 		t.Errorf("idle interactive shell with background claude claimed agent %q", a.Agent)
+	}
+	if a := fromTerminal(idle[2]); a.Agent != "" {
+		t.Errorf("nested herdr claimed agent %q", a.Agent)
 	}
 
 	ts := []herdrcore.Terminal{

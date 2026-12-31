@@ -10,10 +10,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -23,8 +24,8 @@ import (
 // overview card. It is the union of the four high-leverage kinds and high-risk proposals,
 // so a proposal is counted once even when both hold. Later (shelved) proposals never join.
 // It is the Priority group of the shared review classification.
-func proposalPriority(st *store.State) []*store.Proposal {
-	return reviewGroupsClassify(st).Priority
+func (a *app) proposalPriority(st *store.State) []*store.Proposal {
+	return a.reviewGroupsClassify(st).Priority
 }
 
 // lastDailyDay skips previews and unfinished runs, as Curator.Publish does.
@@ -40,38 +41,109 @@ func lastDailyDay(st *store.State) string {
 	return ""
 }
 
-// Live.Profile can be generated on startup with today's date, even in an empty store.
-func (a *app) lastUpdatedDay(st *store.State) string {
-	if d := lastDailyDay(st); d != "" {
-		return d
+func (a *app) lastUpdatedDay(st *store.State) string { return lastDailyDay(st) }
+
+func lastDailyFinished(st *store.State) time.Time {
+	var latest time.Time
+	if st == nil {
+		return latest
 	}
-	if a.c != nil && a.c.St != nil && a.c.St.Dir != "" {
-		if sum, err := profile.Load(a.c.St.Dir); err == nil && sum != nil && sum.Day != "" {
-			return sum.Day
+	for _, r := range st.Runs {
+		if r == nil || r.Kind != "daily" || r.DryRun || r.Finished == "" {
+			continue
+		}
+		if finished, err := time.Parse(time.RFC3339, r.Finished); err == nil && finished.After(latest) {
+			latest = finished
 		}
 	}
-	return ""
+	return latest
 }
 
-// homeHeader is the top summary: one short portrait line and the day the understanding
-// was last curated through. The date comes from a finished run or a persisted summary.
+func (a *app) curationRunning() bool {
+	if a.c != nil && a.c.Live != nil {
+		if _, ok := a.c.Live.Progress(); ok {
+			return true
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.running != ""
+}
+
+func (a *app) curationStatus(t tr, st *store.State) string {
+	dailyAt := ""
+	paused := false
+	now := time.Now()
+	if a.c != nil {
+		cfg := a.c.Config()
+		dailyAt, paused = cfg.DailyAt, cfg.PauseBackground
+		if a.c.Loc != nil {
+			now = now.In(a.c.Loc)
+		}
+	}
+	return curationStatusAt(t, st, dailyAt, paused, a.curationRunning(), now)
+}
+
+func curationStatusAt(t tr, st *store.State, dailyAt string, paused, running bool, now time.Time) string {
+	day := lastDailyDay(st)
+	finished := lastDailyFinished(st)
+	expected := expectedDailyPeriod(now, dailyAt)
+	behind := day == "" || (expected != "" && day < expected)
+	state := t.s("自动整理开着", "automatic curation is on")
+	switch {
+	case running:
+		state = t.s("正在整理", "curating now")
+	case paused:
+		state = t.s("自动整理现在暂停着", "automatic curation is paused")
+	case dailyAt == "":
+		state = t.s("自动整理现在关着", "automatic curation is off")
+	case modelPauseActive(st):
+		state = t.s("自动整理在等模型恢复", "automatic curation is waiting for the model")
+	case day == "":
+		state = t.s("还没整理过，等下一次自动整理", "no daily run yet; waiting for the next automatic run")
+	case now.Sub(finished) > 36*time.Hour:
+		state = t.s("自动整理现在停着", "automatic curation has stalled")
+	case behind:
+		state = t.s("自动整理开着，还差前面几天", "automatic curation is on; earlier days are still catching up")
+	}
+	if day == "" {
+		return state
+	}
+	date := day
+	if !t.en {
+		if d, err := time.Parse("2006-01-02", day); err == nil {
+			date = fmt.Sprintf("%d月%d日", d.Month(), d.Day())
+		}
+	}
+	return t.f("内容整理到 %s，%s", "Curated through %s; %s", date, state)
+}
+
+func expectedDailyPeriod(now time.Time, at string) string {
+	h, m, ok := strings.Cut(at, ":")
+	hour, errH := strconv.Atoi(h)
+	minute, errM := strconv.Atoi(m)
+	if !ok || errH != nil || errM != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return ""
+	}
+	runAt := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
+	period := now.AddDate(0, 0, -1)
+	if now.Before(runAt) {
+		period = period.AddDate(0, 0, -1)
+	}
+	return period.Format("2006-01-02")
+}
+
+// homeHeader is the top summary and the single user-facing curation-progress sentence.
 func (a *app) homeHeader(t tr, st *store.State) wire.Component {
 	title := t.s("助手如何理解我", "How I understand you")
 	sub := t.s("还没有形成概述：日常对话和确认记忆后，这里会出现一段简短描述。",
 		"No summary yet: a short description appears as chats and confirmed memories accumulate.")
-	day := a.lastUpdatedDay(st)
-	// portraitSnapshot prefers the loaded portrait.json (including the test-injected
-	// snapshot); its bio is the person's own overview and wins over the deterministically
-	// built collaboration summary.
 	if pt := a.portraitSnapshot(st); pt != nil && strings.TrimSpace(pt.BioOverview) != "" {
 		sub = short(pt.BioOverview, 120)
 	} else if sum := a.profileSnapshot(st); sum != nil && strings.TrimSpace(sum.Overview) != "" {
 		sub = short(sum.Overview, 120)
 	}
-	facts := []wire.Fact{}
-	if day != "" {
-		facts = append(facts, wire.Fact{Label: t.s("整理至", "Updated"), Value: day})
-	}
+	facts := []wire.Fact{{Label: t.s("整理进度", "Progress"), Value: a.curationStatus(t, st)}}
 	return wire.Component{Type: wire.ComponentHeader, Title: title, Subtitle: sub, Facts: facts}
 }
 
@@ -97,7 +169,7 @@ func (a *app) homeEntryGrid(t tr, st *store.State) wire.Component {
 		portraitBadge.Text = fmt.Sprint(portraitPending)
 	}
 
-	hard, active, _, _, promoteDue := ledgerCounts(a.ledgerSnapshot())
+	hard, active, _, _, promoteDue := ledgerCounts(a.reviewLedger())
 	ruleSub := t.s("查看和修改助手应遵守的要求", "Review and change what the assistant should follow")
 	ruleValue := ""
 	if hard+active > 0 {
@@ -126,7 +198,7 @@ func (a *app) homeEntryGrid(t tr, st *store.State) wire.Component {
 // prioritySection is the single "review first" reminder. It disappears when there is
 // nothing high-impact, so a quiet state does not manufacture an alert.
 func (a *app) prioritySection(t tr, st *store.State) wire.Section {
-	n := len(proposalPriority(st))
+	n := len(a.proposalPriority(st))
 	if n == 0 {
 		return wire.Section{}
 	}
@@ -208,13 +280,13 @@ func (a *app) homeSections(ctx context.Context, t tr, st *store.State) []wire.Se
 // sections and twelve components, so the whole card stays at one header plus one stat grid
 // and an optional open entry.
 func (a *app) todayCard(t tr, st *store.State, version int) *wire.View {
-	priority := len(proposalPriority(st))
-	updated := a.lastUpdatedDay(st)
+	priority := len(a.proposalPriority(st))
+	updated := lastDailyDay(st)
 	if updated == "" {
 		updated = t.s("还没运行", "not run yet")
 	}
 	head := wire.Component{Type: wire.ComponentHeader, Title: t.s("enkeep 记忆", "enkeep memory"),
-		Subtitle: t.s("助手如何理解你", "How the assistant understands you")}
+		Subtitle: a.curationStatus(t, st)}
 	stats := []wire.Stat{
 		{Label: t.s("建议先看", "Review first"), Value: fmt.Sprint(priority), Tone: toneForCount(priority)},
 		{Label: t.s("最近整理", "Updated"), Value: updated},

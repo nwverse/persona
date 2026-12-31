@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +27,7 @@ func pendingReviewNudgeKey(since time.Time) string {
 
 func (s *Service) signalPendingReviewNudge(ctx context.Context, t Todo, agents []proto.Session, lists machineSessions, now time.Time) {
 	v := t.Supervision
-	if ctx.Err() != nil || v == nil || t.DoneAt != nil || v.state(t) != reviewPending {
+	if ctx.Err() != nil || v == nil || t.DoneAt != nil || v.StateOf(t) != todobook.ReviewPending {
 		return
 	}
 	if deliveryverify.SuppressAuthBlockedReviewWake(todoDeliveryVerification(t), func() bool { return s.githubAuthReady(ctx) }) {
@@ -46,9 +47,9 @@ func (s *Service) signalPendingReviewNudge(ctx context.Context, t Todo, agents [
 	if age < nudgeAfter || age >= escalateAfter {
 		return
 	}
-	if a, readable, ok := s.askCopyReadable(t.ID); !readable {
+	if a, readable, ok := s.accept.Read(t.ID); !readable {
 		return
-	} else if ok && !acceptAskStale(&a, t) && a.AcceptedAt.IsZero() {
+	} else if ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero() {
 		return
 	}
 	if !cardlessAgentsReachable(t, lists) || !cardlessWorkersStopped(agents) {

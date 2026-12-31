@@ -1,6 +1,7 @@
 {
   "can_attach_receipt": true,
   "terminal_only": true,
+  "answer_in": "interaction.AnswerIn",
   "node_question_id": "interaction.NodeQuestionID",
   "native_question_indices": [
     36
@@ -83,9 +84,11 @@
   "loop_paths_verified": true,
   "workspace_write_verified": true,
   "read_paths_verified": true,
+  "external_read_verified": true,
   "read_only_command": true,
   "read_paths_unconfirmed": true,
   "plan_then": "interaction.PlanThen",
+  "plan_self_entered": true,
   "editable_text": "interaction.EditableText",
   "sender_options": [
     {

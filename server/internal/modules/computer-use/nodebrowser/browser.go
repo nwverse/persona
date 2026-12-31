@@ -27,10 +27,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/browsersite"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/modules/computer-use/internal/jobslot"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen/capture"
+	secretscrub "github.com/nwverse/persona/server/internal/secretref/scrub"
 )
 
 const (
@@ -45,6 +48,8 @@ const (
 	egoBootstrapFailure    = "Failed to connect to ego_cli bootstrap"
 	egoTouchIDMessage      = "ego lite 起不来：这台 Mac 的触控 ID 系统服务（biometrickitd）没有响应，ego lite 启动时要等它。重启这台 Mac（或在终端运行 sudo killall biometrickitd）后再试" // i18n-ignore: canonical node text localized by hub-browser.rpc_ego_touch_id
 	egoNotAnsweringMessage = "ego lite 没有响应：它在运行，但它的浏览器服务一直没起来。在这台 Mac 上退出 ego lite（不响应就强制退出）再试；还不行就重启这台 Mac"                                    // i18n-ignore: canonical node text localized by hub-browser.rpc_ego_not_answering
+	egoDesktopAwayMessage  = "这台 Mac 的桌面无人登录（停留在登录界面），ego lite 无法启动。请到这台 Mac 本机或通过屏幕共享登录桌面后再试"                                                   // i18n-ignore: canonical node text localized by hub-browser.rpc_desktop_away
+	egoDesktopAwayCallErr  = "cannot run the browser: no one is logged in to this Mac's desktop (login window), so ego lite cannot start. Log in to the desktop at the Mac or through Screen Sharing, then try again"
 	// touchIDWait is how long bioutil may take to read the Touch ID settings before the service counts as stuck.
 	touchIDWait = 5 * time.Second
 )
@@ -84,6 +89,9 @@ var macOSProductVersion = func(ctx context.Context) string {
 	}
 	return strings.TrimSpace(string(out))
 }
+
+// consoleDesktop reads the macOS console desktop state (active | locked | away | ""); tests override it.
+var consoleDesktop = osproc.ConsoleDesktop
 
 // egoDMG is the official DMG for this Mac's chip (the download link the project's README gives).
 var egoDMG = func() string {
@@ -181,7 +189,7 @@ func openBrowserDownload(filename string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	f, err := nodekit.OpenNoBlock(path)
+	f, err := localpath.OpenNoBlock(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open %q in Persona browser downloads: %w", filename, err)
 	}
@@ -197,8 +205,8 @@ func checkBrowserDownload(f *os.File, info os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if !nodekit.SameFileRead(info, current) {
-		return nodekit.ErrFileChanged
+	if !localpath.SameFileRead(info, current) {
+		return localpath.ErrFileChanged
 	}
 	return nil
 }
@@ -221,7 +229,7 @@ func browserDownloadInfo(params json.RawMessage) (proto.BrowserDownloadInfo, err
 		return proto.BrowserDownloadInfo{}, fmt.Errorf("read %q in Persona browser downloads: %w", p.Filename, err)
 	}
 	if size != info.Size() {
-		return proto.BrowserDownloadInfo{}, nodekit.ErrFileChanged
+		return proto.BrowserDownloadInfo{}, localpath.ErrFileChanged
 	}
 	if err := checkBrowserDownload(f, info); err != nil {
 		return proto.BrowserDownloadInfo{}, err
@@ -258,7 +266,7 @@ func browserDownloadChunk(params json.RawMessage) (proto.BrowserDownloadChunk, e
 		return proto.BrowserDownloadChunk{}, fmt.Errorf("read %q in Persona browser downloads: %w", p.Filename, err)
 	}
 	if n != len(data) {
-		return proto.BrowserDownloadChunk{}, nodekit.ErrFileChanged
+		return proto.BrowserDownloadChunk{}, localpath.ErrFileChanged
 	}
 	if err := checkBrowserDownload(f, info); err != nil {
 		return proto.BrowserDownloadChunk{}, err
@@ -292,8 +300,9 @@ func egoData() string {
 	return filepath.Join(egoHome(), "Library", "Application Support", "Citro Labs", egoName)
 }
 
-// egoJob is ego lite's one background install/open job; the shared slot lives in node/nodekit.
-var egoJob nodekit.JobSlot
+// egoJob is ego lite's one background install/open job; it is the browser
+// module's own slot, separate from the Cua Driver slot.
+var egoJob jobslot.Slot
 
 // egoProbe is the last read-only probe through ego-browser, kept a minute: status is asked often, and the probe starts Node.
 var egoProbe struct {
@@ -314,13 +323,16 @@ func Status(ctx context.Context) proto.Browser {
 	app := egoApp()
 	if app != "" {
 		b.Installed = true
-		b.Version = plistString(ctx, filepath.Join(app, "Contents", "Info.plist"), "CFBundleShortVersionString")
+		b.Version = osproc.PlistString(ctx, filepath.Join(app, "Contents", "Info.plist"), "CFBundleShortVersionString")
 	}
 	b.SetUp, b.Imported, b.Analytics = egoSetUp()
+	if browserOS == "darwin" {
+		b.Desktop = consoleDesktop(ctx)
+	}
 	if cur, req, bad := egoUnsupportedOS(ctx, app); bad {
 		b.Note = fmt.Sprintf(egoUnsupportedOSMessage, cur, req)
 	} else {
-		if b.Installed && b.SetUp && egoBin() != "" {
+		if b.Installed && b.SetUp && egoBin() != "" && b.Desktop != "away" {
 			b.Ready, b.Note = probeEgo(ctx)
 		}
 		b.Note = browserNote(b, b.Note)
@@ -372,7 +384,7 @@ func probeEgo(ctx context.Context) (bool, string) {
 	}
 	note := ""
 	if !ok {
-		note = "ego-browser 没跑通：" + nodekit.OneLine(string(out), 2)
+		note = "ego-browser 没跑通：" + osproc.OutputLine(string(out), 2)
 		timedOut := errors.Is(pctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && strings.TrimSpace(string(out)) == ""
 		if why := egoUnreachable(ctx, string(out), timedOut); why != "" {
 			note = why
@@ -391,18 +403,14 @@ func browserNote(b proto.Browser, probe string) string {
 		return "这台 Mac 上没有装 ego lite"
 	case !b.SetUp:
 		return "ego lite 还没做完首次设置"
+	case b.Desktop == "away":
+		return egoDesktopAwayMessage
 	case probe != "":
 		return probe
 	case !b.Ready:
 		return "还不知道 ego-browser 能不能用"
 	}
 	return ""
-}
-
-// plistString reads one key from a macOS plist; the shared reader is in nodekit because the node's screen/input
-// status helpers read the same kind of plist.
-func plistString(ctx context.Context, plist, key string) string {
-	return nodekit.PlistString(ctx, plist, key)
 }
 
 // versionLess compares dotted numeric versions, treating omitted components as zero.
@@ -432,7 +440,7 @@ func egoUnsupportedOS(ctx context.Context, app string) (cur, req string, unsuppo
 		return "", "", false
 	}
 	if app != "" {
-		req = plistString(ctx, filepath.Join(app, "Contents", "Info.plist"), "LSMinimumSystemVersion")
+		req = osproc.PlistString(ctx, filepath.Join(app, "Contents", "Info.plist"), "LSMinimumSystemVersion")
 	}
 	if req == "" {
 		req = egoMinMacOS
@@ -467,7 +475,7 @@ func installEgo(ctx context.Context, step func(string)) error {
 	step("装进「应用程序」")
 	dest := filepath.Join("/Applications", egoName+".app")
 	if out, err := exec.CommandContext(ctx, "/usr/bin/ditto", app, dest).CombinedOutput(); err != nil {
-		return fmt.Errorf("没装进「应用程序」：%s", nodekit.OneLine(string(out), 2))
+		return fmt.Errorf("没装进「应用程序」：%s", osproc.OutputLine(string(out), 2))
 	}
 	if err := verifyEgoApp(ctx, dest); err != nil {
 		_ = os.RemoveAll(dest)
@@ -493,7 +501,7 @@ var fetchEgo = func(ctx context.Context, step func(string)) (app string, done fu
 	mount := filepath.Join(dir, "mnt")
 	if out, err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, dmg).CombinedOutput(); err != nil {
 		os.RemoveAll(dir)
-		return "", nil, fmt.Errorf("打不开安装包：%s", nodekit.OneLine(string(out), 2))
+		return "", nil, fmt.Errorf("打不开安装包：%s", osproc.OutputLine(string(out), 2))
 	}
 	done = func() {
 		_ = exec.Command("/usr/bin/hdiutil", "detach", "-force", mount).Run()
@@ -511,7 +519,7 @@ var fetchEgo = func(ctx context.Context, step func(string)) (app string, done fu
 // codesign's --strict: it fails on a Finder attribute inside the shipped app (2026-11-04, 0.6.2).
 var verifyEgoApp = func(ctx context.Context, app string) error {
 	if out, err := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--deep", app).CombinedOutput(); err != nil {
-		return fmt.Errorf("签名校验没通过：%s", nodekit.OneLine(string(out), 2))
+		return fmt.Errorf("签名校验没通过：%s", osproc.OutputLine(string(out), 2))
 	}
 	info, _ := exec.CommandContext(ctx, "/usr/bin/codesign", "-dv", "--verbose=2", app).CombinedOutput()
 	if !strings.Contains(string(info), "TeamIdentifier="+egoTeam) {
@@ -519,7 +527,7 @@ var verifyEgoApp = func(ctx context.Context, app string) error {
 	}
 	gk, _ := exec.CommandContext(ctx, "/usr/sbin/spctl", "-a", "-vv", "-t", "exec", app).CombinedOutput()
 	if !strings.Contains(string(gk), "accepted") || !strings.Contains(string(gk), "Notarized") {
-		return fmt.Errorf("没有通过公证检查：%s", nodekit.OneLine(string(gk), 2))
+		return fmt.Errorf("没有通过公证检查：%s", osproc.OutputLine(string(gk), 2))
 	}
 	return nil
 }
@@ -556,9 +564,12 @@ func openEgo(ctx context.Context, step func(string)) error {
 	if cur, req, bad := egoUnsupportedOS(ctx, app); bad {
 		return fmt.Errorf(egoUnsupportedOSMessage, cur, req)
 	}
+	if browserOS == "darwin" && consoleDesktop(ctx) == "away" {
+		return errors.New(egoDesktopAwayMessage)
+	}
 	step("在那台 Mac 上打开 ego lite")
 	if out, err := exec.CommandContext(ctx, "/usr/bin/open", app).CombinedOutput(); err != nil {
-		return fmt.Errorf("打不开 ego lite：%s", nodekit.OneLine(string(out), 2))
+		return fmt.Errorf("打不开 ego lite：%s", osproc.OutputLine(string(out), 2))
 	}
 	return nil
 }
@@ -626,6 +637,9 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		p.AllowedSites = sites
 	default:
 		return nil, errors.New("browser.call: site_policy must be legacy or allowlist")
+	}
+	if browserOS == "darwin" && consoleDesktop(ctx) == "away" {
+		return nil, errors.New(egoDesktopAwayCallErr)
 	}
 	var dlDir string
 	if !p.Look {
@@ -696,7 +710,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		browserFillMemory.SetUnclear(p.Session, clearErr != nil)
 	}
 	scrub := browserFillMemory.Scrubber(p.Session)
-	text, result := splitBrowserOutput(scrubText(scrub, out.String()))
+	text, result := splitBrowserOutput(secretscrub.String(scrub, out.String()))
 	if result == nil {
 		if cctx.Err() != nil {
 			return nil, fmt.Errorf("超时（%s）", timeout)
@@ -704,7 +718,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		if why := egoUnreachable(ctx, text, false); why != "" {
 			return nil, errors.New(why)
 		}
-		if detail := nodekit.OneLine(text, 4); detail != "" {
+		if detail := osproc.OutputLine(text, 4); detail != "" {
 			return nil, fmt.Errorf("ego-browser：%s", withStaleRefHint(detail))
 		}
 		if runErr != nil {
@@ -737,7 +751,7 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		raw = scrub.Line(raw)
 	}
 	res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
-	res.Image = nodekit.ScreenshotImage(shot)
+	res.Image = capture.ScreenshotImage(shot)
 	return res, nil
 }
 

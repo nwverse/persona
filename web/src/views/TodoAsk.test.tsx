@@ -9,7 +9,8 @@ import { registerComposer } from "../lib/links";
 import { ApiError } from "../lib/api";
 import { getState } from "../lib/store";
 import { boardSectionOf } from "../lib/task-board";
-import { askTake, askTone, awaitsReview, openAsk, sortTodos, type Todo, type TodoAsk } from "../lib/todos";
+import { awaitsReview, openAsk, sortTodos, type Todo, type TodoAsk } from "../lib/todos";
+import { askTake, askTone } from "../lib/todos-ask";
 import { getFeedState, setRoute } from "../lib/feed";
 
 vi.hoisted(() => {

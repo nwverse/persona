@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,8 +29,8 @@ func TestNotReadySkipsNeitherCountNorEndAStreak(t *testing.T) {
 			setTasks(s, schedule.Task{ID: "p", Title: "Patrol", Repeat: schedule.RepeatDaily, Time: "02:00", Enabled: true})
 			outcome(s, "p", schedule.RunFailed, "API Error: 503")
 			outcome(s, "p", schedule.RunSkipped, "missed")
-			for _, why := range []error{errNotReady, fmt.Errorf("readiness: %w", errNotReady), errNotReady, errNotReady} {
-				if err := s.schedule().SkipRun(schedule.ScheduleRun{Kind: "routine", RefID: "p"}, why); !errors.Is(err, errNotReady) {
+			for _, why := range []error{schedule.ErrNotReady, fmt.Errorf("readiness: %w", schedule.ErrNotReady), schedule.ErrNotReady, schedule.ErrNotReady} {
+				if err := s.schedule().SkipRun(schedule.ScheduleRun{Kind: "routine", RefID: "p"}, why); !errors.Is(err, schedule.ErrNotReady) {
 					t.Fatal(err)
 				}
 				if p := f.pushed(); len(p) != 0 {
@@ -61,7 +62,7 @@ func TestNotReadySkipsNeitherCountNorEndAStreak(t *testing.T) {
 func TestScheduleStoreForgetsEarlierSettings(t *testing.T) {
 	first := scheduleStore(t)
 	f := newFakeHub()
-	f.settings = &Settings{Timezone: "UTC", Main: "main-left-behind"}
+	f.settings = &Settings{Zone: timezone.Named("UTC"), Main: "main-left-behind"}
 	newServiceOn(t, f, first)
 	s := newServiceOn(t, newFakeHub(), scheduleStore(t))
 	if got := s.settings(context.Background()).Main; got != "" {

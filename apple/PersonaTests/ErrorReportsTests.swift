@@ -1,7 +1,9 @@
 import Foundation
+import os
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// Errors and crashes for the hub's error reports (#5621, docs/protocol/protocol.md "Error reports"): the queue on disk, the
 /// feature gate, batching and what each answer does to the batch.
@@ -45,6 +47,33 @@ struct ErrorReportsTests {
         q.write(report("kept"))
         let again = ErrorReportQueue(directory: dir, now: { now })
         #expect(again.pending().map(\.report.id) == ["kept"])
+    }
+
+    /// A page's report is written off the main thread, and is on disk once the call returns.
+    @MainActor @Test func aPagesReportIsWrittenOffTheMainThread() async {
+        let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
+        let dir = URL.temporaryDirectory.appending(path: "error-reports-" + UUID().uuidString)
+        let at = now
+        let q = ErrorReportQueue(directory: dir, now: {
+            onMain.withLock { $0.append(Thread.isMainThread) } // asked for while the queue's files are pruned
+            return at
+        })
+        #expect(await q.writeInBackground(report("page")))
+        #expect(onMain.withLock { !$0.isEmpty && !$0.contains(true) })
+        #expect(ErrorReportQueue(directory: dir, now: { at }).pending().map(\.report.id) == ["page"])
+    }
+
+    /// What the crash handler wrote past the limit goes with the next write, not only with the next read.
+    @Test func theNextWritePrunesWhatTheCrashHandlerLeft() throws {
+        let (q, dir) = queue()
+        q.write(report("old", at: now.addingTimeInterval(-ErrorReportQueue.maxAge - 60)))
+        for i in 0..<(ErrorReportQueue.maxReports + 5) {
+            q.write(report(String(format: "r%02d", i), at: now.addingTimeInterval(Double(i - 100))))
+        }
+        #expect(q.writeAndPrune(report("last")))
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".json") }
+        #expect(files.count == ErrorReportQueue.maxReports)
+        #expect(files.contains { $0.hasSuffix("-last.json") } && !files.contains { $0.hasSuffix("-old.json") || $0.hasSuffix("-r05.json") })
     }
 
     // MARK: Gate

@@ -73,6 +73,9 @@ func (s *Executor) checkedDispatchBrief(ctx context.Context, x Execution, c Conf
 // The serving path is observation only. An isolated run still uses the normal
 // takeover, source, permission, workspace, persistence and launch checks.
 func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordinary Commit) (Proposal, error) {
+	if s == nil || s.profile == nil {
+		return Proposal{}, ErrRejected
+	}
 	q := x.snapshot
 	c, err := Parse([]byte(raw))
 	if err != nil || c.Mode == "off" || c.Mode == "live" && !x.isolated || q.Phase != "execution" || q.Policy != "v1" || q.Key != WithActionKey(q).Key {
@@ -95,7 +98,7 @@ func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordina
 	if c.Mode == "shadow" {
 		return Apply(ctx, q, reply, Gate{Mode: "shadow"}, nil)
 	}
-	if x.lease == nil || x.session == "" || x.machine == "" || x.gate.Lease != Digest(x.machine, x.session, q.Attempt) {
+	if x.lease == nil || x.session == "" || x.machine == "" || x.gate.Lease != Digest(x.machine, x.session, q.Attempt) || s.getDispatchMode == nil || s.readTodoRun == nil || s.criteria == nil {
 		return Proposal{}, ErrRejected
 	}
 	g := x.gate
@@ -121,6 +124,9 @@ func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordina
 				return "", ErrRejected
 			}
 			return g.Lease, ordinary(ctx, q, p, g, key)
+		}
+		if s.routing == nil || s.handoff == nil {
+			return "", ErrRejected
 		}
 		latest, err := s.profile(ctx)
 		if err != nil || latest == nil || Initial(Snapshot{Kind: q.Kind}, c, latest, nil).Revision != allowed.Revision {
@@ -153,6 +159,9 @@ func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordina
 		if err != nil {
 			return "", err
 		}
+		if machine == "" || session == "" {
+			return "", ErrRejected
+		}
 		return Digest(machine, session, q.Attempt), nil
 	})
 }
@@ -160,6 +169,9 @@ func (s *Executor) Evaluate(ctx context.Context, x Execution, raw string, ordina
 // Reserve is entered only by the manager's private checked handoff path.
 // No field from a posted owner request enables it.
 func (s *Executor) Reserve(ctx context.Context, h assistantwire.TodoContextHandoff, check func(context.Context) error) (context.Context, error) {
+	if s == nil || s.readTodoRun == nil {
+		return ctx, ErrRejected
+	}
 	st, ok := s.store.(interface {
 		DispatchRequirements(context.Context, string) (string, error)
 		ReserveDispatch(context.Context, string, string, string, string, string, string, db.TodoRun) (context.Context, error)
@@ -182,7 +194,14 @@ func (s *Executor) Reserve(ctx context.Context, h assistantwire.TodoContextHando
 	return st.ReserveDispatch(ctx, todo, string(h.ID), string(h.SourceMachine), string(h.SourceSession), h.BriefRevision, requirements, *run)
 }
 
+func recoverableHandoff(h *assistantwire.TodoContextHandoff) bool {
+	return h != nil && h.TodoID != "" && h.ID != "" && h.TargetMachine != "" && h.TargetSession != ""
+}
+
 func Recover(ctx context.Context, store any, h *assistantwire.TodoContextHandoff) error {
+	if !recoverableHandoff(h) {
+		return ErrRejected
+	}
 	st, ok := store.(interface {
 		RecoverDispatch(context.Context, string, string, string, string) error
 	})
@@ -205,9 +224,9 @@ func HandoffTarget(h *assistantwire.TodoContextHandoff, err error) (string, stri
 }
 
 // NeedsRecover reports whether a dispatch-checked handoff hit an existing
-// non-accepted but targeted row that recovery can reconcile.
+// non-accepted row with complete recovery identity and target fields.
 func NeedsRecover(dispatchCheck func(context.Context) error, claimOK bool, h *assistantwire.TodoContextHandoff) bool {
-	return dispatchCheck != nil && claimOK && h != nil && h.DeliveryStatus != "accepted" && h.TargetSession != ""
+	return dispatchCheck != nil && claimOK && recoverableHandoff(h) && h.DeliveryStatus != "accepted"
 }
 
 // RecoveredHandoff recovers an existing dispatch handoff row and re-reads it
@@ -215,6 +234,9 @@ func NeedsRecover(dispatchCheck func(context.Context) error, claimOK bool, h *as
 // not be re-read (the host answers 503); otherwise a non-nil error is a
 // recovery failure (409).
 func RecoveredHandoff(ctx context.Context, store any, existing *assistantwire.TodoContextHandoff, get func(context.Context, string, string) (*assistantwire.TodoContextHandoff, error), todoID, op string) (h *assistantwire.TodoContextHandoff, unavailable bool, err error) {
+	if get == nil {
+		return nil, false, ErrRejected
+	}
 	if err = Recover(ctx, store, existing); err != nil {
 		return nil, false, err
 	}

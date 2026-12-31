@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -39,12 +41,11 @@ func (n *Node) recoverUltracodeLost(id string, previousSince, previousAt, bounda
 		}
 		n.mu.Lock()
 		u := n.ultracodeLocked(id)
-		if !u.Since.Equal(boundary) || u.LostDismissed || u.LostAt != nil || (u.Value != nil && *u.Value) {
+		if !u.Since.Equal(boundary) || u.LostDismissed || u.LostAt != nil || (u.Value != nil && bool(*u.Value)) {
 			n.mu.Unlock()
 			return
 		}
-		lost := boundary
-		u.LostAt = &lost
+		u.LostAt = &recordwire.UltracodeLoss{Time: boundary}
 		n.mu.Unlock()
 		n.persistUltracode(id)
 		n.notifySessions()
@@ -67,7 +68,7 @@ func readUltracodeHistory(r io.Reader, since, until time.Time) (*bool, time.Time
 		if err != nil {
 			return m.Ultracode, m.UltracodeAt // an incomplete final line is not evidence
 		}
-		if !long && len(line) <= 64<<10 && containsAny(line, transcript.UltracodeMarkers) {
+		if !long && len(line) <= 64<<10 && nodeassistant.ContainsAny(line, transcript.UltracodeMarkers) {
 			var stamp struct {
 				Timestamp time.Time `json:"timestamp"`
 			}

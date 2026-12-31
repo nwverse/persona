@@ -7,8 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"net/url"
@@ -22,78 +22,12 @@ import (
 // nextActorExternal is the evidence.next_actor of a wait on a third party, a system or a date: no owner action.
 const nextActorExternal = "external"
 
-// ParkEvidence records the supervisor's source-backed account of an external wait. It is not a provider receipt
-// fetched by the hub: the supervisor must inspect the linked source before recording it. nil means a legacy park
-// without recorded evidence, not a verified contact. RecordedBy is set by task_review, never trusted from its input.
-type ParkEvidence struct {
-	Kind   string     `json:"kind"`
-	Watch  *parkWatch `json:"watch,omitempty"`
-	Target string     `json:"target"`
-	URL    string     `json:"url,omitempty"`
-	Wake   string     `json:"wake"`
-	// NextActor is required on admission. Old reviews can have typed evidence without it.
-	NextActor string `json:"next_actor,omitempty"`
-	// WatchFallback records a timed recheck whose command watch required approval.
-	WatchFallback assistantwire.WatchFallbackReason `json:"watch_fallback,omitempty"`
-	// InteractionID names an existing pending owner request.
-	InteractionID string                        `json:"interaction_id,omitempty"`
-	Deploy        *parkDeployment               `json:"deploy_contains,omitempty"`
-	PREvent       string                        `json:"pr_event,omitempty"`
-	Contact       *ParkContact                  `json:"contact,omitempty"`
-	Ready         bool                          `json:"ready,omitempty"`
-	RecordedBy    string                        `json:"recorded_by,omitempty"`
-	Reply         *connectorwire.LarkReplyWatch `json:"reply,omitempty"`
-	WakeOn        *schedule.TaskWakeOn          `json:"wake_on,omitempty"`
-	// SupervisorInitiated marks an explicit supervisor park (#33522); automatic parks keep the strict #15578 rule. Transient.
-	SupervisorInitiated bool `json:"-"`
-}
-
-func (e *ParkEvidence) isScheduledRecheck() bool {
-	return e != nil && e.WatchFallback == assistantwire.WatchFallbackApprovalRequired
-}
-
-// ParkContact names an already sent request, not a draft, a proposed reminder or a send whose outcome is unknown.
-type ParkContact struct {
-	Channel string    `json:"channel"`
-	URL     string    `json:"url"`
-	Sender  string    `json:"sender"`
-	SentAt  time.Time `json:"sent_at"`
-	Request string    `json:"request"`
-	Status  string    `json:"status"`
-}
-
-func (e *ParkEvidence) clone() *ParkEvidence {
-	if e == nil {
-		return nil
-	}
-	out := *e
-	if e.Watch != nil {
-		w := *e.Watch
-		w.MatchAny = slices.Clone(w.MatchAny)
-		out.Watch = &w
-	}
-	out.WakeOn = e.WakeOn.Clone()
-	if e.Contact != nil {
-		c := *e.Contact
-		out.Contact = &c
-	}
-	if e.Deploy != nil {
-		d := *e.Deploy
-		out.Deploy = &d
-	}
-	if e.Reply != nil {
-		w := *e.Reply
-		out.Reply = &w
-	}
-	return &out
-}
-
 // readParkEvidence checks structure and sent-outcome consistency, without network reads or any state changes.
 func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Time, deployAdmission parkDeploymentAdmission) (*ParkEvidence, []string) {
 	if input == nil {
-		return nil, []string{"evidence (person_reply, merge_review, external_event or date, with its source and wake condition)", parkEvidenceContract("")}
+		return nil, []string{"evidence (person_reply, merge_review, external_event or date, with its source and wake condition)", taskapp.ParkEvidenceContract("")}
 	}
-	e := input.clone()
+	e := input.Clone()
 	e.Kind, e.Target, e.URL, e.Wake = strings.TrimSpace(e.Kind), strings.TrimSpace(e.Target), strings.TrimSpace(e.URL), strings.TrimSpace(e.Wake)
 	e.InteractionID = strings.TrimSpace(e.InteractionID)
 	e.NextActor = strings.TrimSpace(e.NextActor)
@@ -101,7 +35,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	if e.Kind == "external_event" && e.InteractionID != "" && len(e.InteractionID) <= 200 && e.URL == "" &&
 		(e.NextActor == "" || e.NextActor == "owner") && e.PREvent == "" && e.Deploy == nil &&
 		e.Watch == nil && e.WakeOn == nil && e.Reply == nil && e.Contact == nil && !e.Ready &&
-		waitingOn == parkExternalEvent {
+		waitingOn == todobook.ParkExternalEvent {
 		e.NextActor = "owner"
 		return e, nil
 	}
@@ -132,7 +66,7 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 	want := ""
 	switch e.Kind {
 	case "person_reply", "merge_review":
-		want = parkSomeoneElse
+		want = todobook.ParkSomeoneElse
 		if c := e.Contact; c == nil {
 			missing = append(missing, "evidence.contact (the request already sent: channel, url, sender, sent_at, request and status sent)")
 		} else {
@@ -163,12 +97,12 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 			missing = append(missing, "evidence.url and ready apply to merge_review or an external-event object, not person_reply")
 		}
 	case "external_event":
-		want = parkExternalEvent
+		want = todobook.ParkExternalEvent
 		if e.Deploy == nil && !parkwatch.SourceURL(e.URL) {
 			missing = append(missing, "evidence.url (the observable external object)")
 		}
 	case "watch":
-		want = parkExternalEvent
+		want = todobook.ParkExternalEvent
 		if err := readParkWatch(e.Watch); err != nil {
 			missing = append(missing, err.Error())
 		}
@@ -206,40 +140,20 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 			e.WakeOn = w
 		}
 	}
-	if msg := prwait.PREventIssue(e.Kind, e.PREvent, githubParkPRURL(e.URL) != "",
+	if msg := prwait.PREventIssue(e.Kind, e.PREvent, todobook.GithubParkPRURL(e.URL) != "",
 		schedule.BareMergeRequestURL(e.URL), repository.OtherReviewLink(e.URL)); msg != "" {
 		missing = append(missing, msg)
 	}
 	if d := e.Deploy; d != nil {
 		d.Commit = strings.ToLower(strings.TrimSpace(d.Commit))
-		if !deployAdmission.Allows(*d) || e.Kind != parkExternalEvent || e.URL != "" || e.PREvent != "" || e.InteractionID != "" {
+		if !deployAdmission.Allows(*d) || e.Kind != todobook.ParkExternalEvent || e.URL != "" || e.PREvent != "" || e.InteractionID != "" {
 			missing = append(missing, deployAdmission.Requirement(*d))
 		}
 	}
 	if len(missing) > 0 {
-		missing = append(missing, parkEvidenceContract(e.Kind))
+		missing = append(missing, taskapp.ParkEvidenceContract(e.Kind))
 	}
 	return e, missing
-}
-
-// parkEvidenceContract summarizes the accepted field matrix for one evidence kind. It is appended to every validation
-// failure so a supervisor can correct all fields in one retry instead of discovering mutual-exclusion rules one field
-// at a time (#40662). It names fields only and never echoes submitted values.
-func parkEvidenceContract(kind string) string {
-	switch kind {
-	case "person_reply":
-		return `evidence contract for kind "person_reply": waiting_on="someone_else"; required: target, wake, next_actor="external", contact{channel,url,sender,sent_at,request,status="sent"}; optional: reply or wake_on (mutually exclusive); forbidden: url, ready, pr_event, deploy_contains, watch, interaction_id; minimal evidence: {"kind":"person_reply","next_actor":"external","target":"...","wake":"...","contact":{"channel":"...","url":"https://...","sender":"...","sent_at":"<RFC3339>","request":"...","status":"sent"}}`
-	case "merge_review":
-		return `evidence contract for kind "merge_review": waiting_on="someone_else"; required: target, wake, next_actor="external", contact{channel,url,sender,sent_at,request,status="sent"}, ready=true, url (the ready PR/MR link); optional: pr_event="merged" for any PR/MR, or "terminal_or_review" only for a bare /merge_requests/<n> link (GitHub review/terminal events use external_event); "terminal" is external_event-only, wake_on; forbidden: deploy_contains, watch, reply, interaction_id; minimal evidence: {"kind":"merge_review","next_actor":"external","target":"...","wake":"...","ready":true,"url":"https://...","contact":{"channel":"...","url":"https://...","sender":"...","sent_at":"<RFC3339>","request":"...","status":"sent"}}`
-	case "external_event":
-		return `evidence contract for kind "external_event": waiting_on="external_event"; required: target, wake, next_actor="external", and one observable binding: url OR deploy_contains (deploy_contains is the sole binding: no url, pr_event or interaction_id alongside it); optional: pr_event="merged", "terminal" or "terminal_or_review" with the matching GitHub PR or bare /merge_requests/<n> url (other review hosts accept merged/terminal only; terminal_or_review on a GitHub PR belongs here), interaction_id for an existing pending owner request; forbidden: watch, reply, wake_on, contact, ready; minimal evidence: {"kind":"external_event","next_actor":"external","target":"...","wake":"...","url":"https://..."}`
-	case "watch":
-		return `evidence contract for kind "watch": waiting_on="external_event"; required: target, wake, next_actor="external", watch{machine,command,trigger}; trigger is exit_code, changed, match, match_any or match_regex; watch must be the sole external binding; forbidden: url, pr_event, deploy_contains, wake_on, reply, contact, ready, interaction_id; minimal evidence: {"kind":"watch","next_actor":"external","target":"...","wake":"...","watch":{"machine":"...","command":"...","trigger":"exit_code"}}`
-	case "date":
-		return `evidence contract for kind "date": waiting_on="date"; required: target, wake, next_actor="external" (or internal with the owner consent card), until as RFC 3339; optional: url as the date's source; forbidden: watch, pr_event, deploy_contains, contact, ready, reply, wake_on, interaction_id; minimal evidence: {"kind":"date","next_actor":"external","target":"...","wake":"..."} with until="<RFC3339>"`
-	default:
-		return `evidence.kind must be one of: person_reply (waiting_on="someone_else"), merge_review (waiting_on="someone_else"), external_event (waiting_on="external_event"), watch (waiting_on="external_event"), date (waiting_on="date")`
-	}
 }
 
 // verifyParkInteraction binds a park only to a live request of its own worker. Releasing the worker does not resolve

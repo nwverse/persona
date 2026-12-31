@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -170,6 +171,34 @@ func pathTakenError(ctx context.Context, p string) error {
 // Within: p is dir or lies under it (both clean).
 func Within(p, dir string) bool {
 	return p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))
+}
+
+// MatchesWorkspace reports whether cwd is root or lies inside root, normalizing
+// Windows verbatim prefixes, slash direction, and case while preserving realPath
+// resolution on Unix filesystems.
+func MatchesWorkspace(cwd, root string) bool {
+	cwd = localpath.StripWinExtendedPath(cwd)
+	root = localpath.StripWinExtendedPath(root)
+	if cwd == "" || root == "" {
+		return false
+	}
+	if proto.WindowsPath(cwd) && proto.WindowsPath(root) {
+		cwdKey, rootKey := proto.NodeKey(cwd), proto.NodeKey(root)
+		if cwdKey == rootKey {
+			return true
+		}
+		prefix := rootKey
+		if !strings.HasSuffix(prefix, `\`) {
+			prefix += `\`
+		}
+		if strings.HasPrefix(cwdKey, prefix) {
+			return true
+		}
+	}
+	if managedworkspace.SamePath(cwd, root) {
+		return true
+	}
+	return Within(realPath(filepath.Clean(cwd)), realPath(root))
 }
 
 // CreateFixedWorktree leaves native host creation intact. When the node is
@@ -433,14 +462,20 @@ func gitCause(lines []string) string {
 	return cause
 }
 
-// clip keeps the end of long output (where git says why it stopped).
+// ClipGitOutput keeps the end of long output (where git says why it stopped) as valid UTF-8.
 func ClipGitOutput(s string) string {
 	if len(s) <= maxGitOutput {
-		return s
+		if utf8.ValidString(s) {
+			return s
+		}
+		return strings.ToValidUTF8(s, "\uFFFD")
 	}
 	s = s[len(s)-maxGitOutput:]
-	for !utf8.ValidString(s) && len(s) > 0 {
+	for skipped := 0; len(s) > 0 && skipped < utf8.UTFMax-1 && !utf8.RuneStart(s[0]); skipped++ {
 		s = s[1:]
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
 	}
 	return "…" + s
 }

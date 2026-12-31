@@ -57,11 +57,11 @@ func usageText(prog string) string {
 // Main runs `personad ops …` / `persona-node ops …` against the local machine
 // and returns the process exit code (0 ok, 1 runtime error, 2 usage error).
 func Main(ctx context.Context, version string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return MainWithProvider(ctx, version, NewLocalProvider(), args, stdin, stdout, stderr)
+	return mainWithProvider(ctx, version, newLocalProvider(), args, stdin, stdout, stderr)
 }
 
-// MainWithProvider runs the ops CLI against the given Provider (used by tests).
-func MainWithProvider(ctx context.Context, version string, provider Provider, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+// mainWithProvider runs the ops CLI against the given provider (used by tests).
+func mainWithProvider(ctx context.Context, version string, p provider, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prog := programName()
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, usageText(prog))
@@ -75,28 +75,28 @@ func MainWithProvider(ctx context.Context, version string, provider Provider, ar
 	switch sub {
 	case "storage":
 		return runNoFlagDiagnostic(ctx, prog, "storage", rest, stdout, stderr, storageTimeout, func(c context.Context) (any, error) {
-			return provider.Storage(c)
+			return p.Storage(c)
 		})
 	case "hotspots":
-		return runHotspots(ctx, prog, provider, rest, stdout, stderr)
+		return runHotspots(ctx, prog, p, rest, stdout, stderr)
 	case "toolchain":
-		return runToolchain(ctx, prog, provider, rest, stdout, stderr)
+		return runToolchain(ctx, prog, p, rest, stdout, stderr)
 	case "network":
 		return runNoFlagDiagnostic(ctx, prog, "network", rest, stdout, stderr, networkTimeout, func(c context.Context) (any, error) {
-			return provider.Network(c)
+			return p.Network(c)
 		})
 	case "ports":
-		return runPorts(ctx, prog, provider, rest, stdout, stderr)
+		return runPorts(ctx, prog, p, rest, stdout, stderr)
 	case "processes":
-		return runProcesses(ctx, prog, provider, rest, stdout, stderr)
+		return runProcesses(ctx, prog, p, rest, stdout, stderr)
 	case "services":
 		return runNoFlagDiagnostic(ctx, prog, "services", rest, stdout, stderr, servicesTimeout, func(c context.Context) (any, error) {
-			return provider.Services(c)
+			return p.Services(c)
 		})
 	case "service-logs":
-		return runServiceLogs(ctx, prog, provider, rest, stdout, stderr)
+		return runServiceLogs(ctx, prog, p, rest, stdout, stderr)
 	case "mcp":
-		return runMCP(ctx, prog, version, provider, rest, stdin, stdout, stderr)
+		return runMCP(ctx, prog, version, p, rest, stdin, stdout, stderr)
 	case "skill":
 		return runSkill(prog, rest, stdout, stderr)
 	default:
@@ -164,7 +164,7 @@ func runNoFlagDiagnostic(ctx context.Context, prog, sub string, args []string, s
 	return exitOK
 }
 
-func runHotspots(ctx context.Context, prog string, provider Provider, args []string, stdout, stderr io.Writer) int {
+func runHotspots(ctx context.Context, prog string, p provider, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet(prog, "hotspots", stdout, stderr)
 	timeoutMS := fs.Int("timeout-ms", 0, "optional scan budget in milliseconds (clamped to node bounds)")
 	maxDepth := fs.Int("max-depth", 0, "optional maximum walk depth (clamped to node bounds)")
@@ -178,7 +178,7 @@ func runHotspots(ctx context.Context, prog string, provider Provider, args []str
 	}
 	tctx, cancel := context.WithTimeout(ctx, storageHotspotsTimeout)
 	defer cancel()
-	out, err := provider.StorageHotspots(tctx, params)
+	out, err := p.StorageHotspots(tctx, params)
 	if err != nil {
 		return writeErrLine(stderr, err)
 	}
@@ -188,7 +188,7 @@ func runHotspots(ctx context.Context, prog string, provider Provider, args []str
 	return exitOK
 }
 
-func runToolchain(ctx context.Context, prog string, provider Provider, args []string, stdout, stderr io.Writer) int {
+func runToolchain(ctx context.Context, prog string, p provider, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet(prog, "toolchain", stdout, stderr)
 	refresh := fs.Bool("refresh", false, "bypass the 60-second in-process cache")
 	if code, ok := parseFlags(fs, args, stdout, stderr); !ok {
@@ -196,7 +196,7 @@ func runToolchain(ctx context.Context, prog string, provider Provider, args []st
 	}
 	tctx, cancel := context.WithTimeout(ctx, toolchainTimeout)
 	defer cancel()
-	out, err := provider.Toolchain(tctx, proto.MachineToolchainParams{Refresh: *refresh})
+	out, err := p.Toolchain(tctx, proto.MachineToolchainParams{Refresh: *refresh})
 	if err != nil {
 		return writeErrLine(stderr, err)
 	}
@@ -206,7 +206,7 @@ func runToolchain(ctx context.Context, prog string, provider Provider, args []st
 	return exitOK
 }
 
-func runPorts(ctx context.Context, prog string, provider Provider, args []string, stdout, stderr io.Writer) int {
+func runPorts(ctx context.Context, prog string, p provider, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet(prog, "ports", stdout, stderr)
 	protocol := fs.String("protocol", "", "optional protocol filter: tcp or udp")
 	if code, ok := parseFlags(fs, args, stdout, stderr); !ok {
@@ -219,7 +219,7 @@ func runPorts(ctx context.Context, prog string, provider Provider, args []string
 	}
 	tctx, cancel := context.WithTimeout(ctx, portsTimeout)
 	defer cancel()
-	out, err := provider.Ports(tctx, params)
+	out, err := p.Ports(tctx, params)
 	if err != nil {
 		return writeErrLine(stderr, err)
 	}
@@ -229,7 +229,7 @@ func runPorts(ctx context.Context, prog string, provider Provider, args []string
 	return exitOK
 }
 
-func runProcesses(ctx context.Context, prog string, provider Provider, args []string, stdout, stderr io.Writer) int {
+func runProcesses(ctx context.Context, prog string, p provider, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet(prog, "processes", stdout, stderr)
 	sortBy := fs.String("sort", "", "sort key: cpu (default), memory, or uptime")
 	query := fs.String("query", "", "case-insensitive filter on name, cmdline, user, or PID")
@@ -260,7 +260,7 @@ func runProcesses(ctx context.Context, prog string, provider Provider, args []st
 	}
 	tctx, cancel := context.WithTimeout(ctx, processesTimeout)
 	defer cancel()
-	out, err := provider.Processes(tctx, params)
+	out, err := p.Processes(tctx, params)
 	if err != nil {
 		return writeErrLine(stderr, err)
 	}
@@ -270,7 +270,7 @@ func runProcesses(ctx context.Context, prog string, provider Provider, args []st
 	return exitOK
 }
 
-func runServiceLogs(ctx context.Context, prog string, provider Provider, args []string, stdout, stderr io.Writer) int {
+func runServiceLogs(ctx context.Context, prog string, p provider, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet(prog, "service-logs", stdout, stderr)
 	kind := fs.String("kind", "", "service manager kind: systemd, launchd, or docker")
 	id := fs.String("id", "", "validated systemd unit name, launchd label, or Docker container ID/name")
@@ -293,7 +293,7 @@ func runServiceLogs(ctx context.Context, prog string, provider Provider, args []
 	}
 	tctx, cancel := context.WithTimeout(ctx, serviceLogsTimeout)
 	defer cancel()
-	out, err := provider.ServiceLogs(tctx, params)
+	out, err := p.ServiceLogs(tctx, params)
 	if err != nil {
 		return writeErrLine(stderr, err)
 	}
@@ -303,12 +303,12 @@ func runServiceLogs(ctx context.Context, prog string, provider Provider, args []
 	return exitOK
 }
 
-func runMCP(ctx context.Context, prog, version string, provider Provider, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func runMCP(ctx context.Context, prog, version string, p provider, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := newFlagSet(prog, "mcp", stdout, stderr)
 	if code, ok := parseFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
-	if err := ServeMCP(ctx, version, provider, stdin, stdout); err != nil {
+	if err := serveMCP(ctx, version, p, stdin, stdout); err != nil {
 		return writeErrLine(stderr, err)
 	}
 	return exitOK

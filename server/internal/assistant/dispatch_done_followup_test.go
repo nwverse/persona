@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +28,7 @@ func TestDoneAgentFollowupWithoutSemanticMatch(t *testing.T) {
 				}
 				f.setSessions("box", proto.Session{MachineID: "box", SessionID: sid, Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: state, Capabilities: &proto.SessionCapabilities{Read: true, Send: true, StopCause: proto.StopTaskCompleted}})
 				title := "Extend the chart comparison"
-				var distinct []TaskDistinctFrom
+				var distinct []briefs.TaskDistinctFrom
 				if match == "declared conflict" || match == "matched done Agent" {
 					title = "Add the next chart comparison"
 				}
@@ -39,7 +41,7 @@ func TestDoneAgentFollowupWithoutSemanticMatch(t *testing.T) {
 				// An explicit request already finds the original task even in the old guard.
 				// This case independently exposes the done-availability bypass.
 				if match == "matched done Agent" {
-					err := s.checkDispatchReuse(t.Context(), "conv1", PlanTask{Title: title, DistinctFrom: distinct}, &BriefRequest{Text: todo.ID})
+					err := s.checkDispatchReuse(t.Context(), "conv1", PlanTask{Title: title, DistinctFrom: distinct}, &briefs.BriefRequest{Text: todo.ID})
 					if err == nil || !strings.Contains(err.Error(), sid) {
 						t.Fatalf("done Agent not reusable: %v", err)
 					}
@@ -86,7 +88,7 @@ func TestDoneAgentFollowupAfterUserCheckAndSendTask(t *testing.T) {
 		t.Fatalf("scope expansion failed: %v %s", refused, got)
 	}
 	cur := todoNow(s, todo.ID)
-	if cur.Supervision.state(cur) == reviewUserCheck || len(cur.Supervision.DoneWhen) != len(criteria) {
+	if cur.Supervision.StateOf(cur) == todobook.ReviewUserCheck || len(cur.Supervision.DoneWhen) != len(criteria) {
 		t.Fatalf("not reopened: %+v", cur)
 	}
 	startsBefore := len(f.started())
@@ -131,8 +133,8 @@ func TestDispatchSeparationDoesNotHideOtherWork(t *testing.T) {
 					f.dispatchMatch = similarityReply
 				}
 				f.mu.Unlock()
-				request := BriefRequest{Text: "Reproduce the landscape login crash", Conversation: "conv1", MessageID: "m1"}
-				over := map[string]any{"title": "Reproduce the landscape login crash", "prompt": "Reproduce the landscape login crash", "distinct_from": []TaskDistinctFrom{{TodoID: cleared.ID, Reason: "Independent validation in a separate checkout"}}}
+				request := briefs.BriefRequest{Text: "Reproduce the landscape login crash", Conversation: "conv1", MessageID: "m1"}
+				over := map[string]any{"title": "Reproduce the landscape login crash", "prompt": "Reproduce the landscape login crash", "distinct_from": []briefs.TaskDistinctFrom{{TodoID: cleared.ID, Reason: "Independent validation in a separate checkout"}}}
 				switch match {
 				case "inbox":
 					item := taskInboxItem(t, s, "example:dispatch-separation", "server", "conv1")
@@ -141,7 +143,7 @@ func TestDispatchSeparationDoesNotHideOtherWork(t *testing.T) {
 					s.todos.mu.Unlock()
 					over["inbox_item"] = item.ID
 				case "request":
-					s.briefFor(t.Context(), briefRecord{Request: &request, StartedBy: briefByOwner}, blocked, nil, 0)
+					s.briefFor(t.Context(), briefs.BriefRecord{Request: &request, StartedBy: briefs.ByOwner}, blocked, nil, 0)
 				}
 				got, refused := tool(t, s, "task_plan", briefTask(over))
 				if !refused || !strings.Contains(got, blocked.ID) || !strings.Contains(got, "blocked-session") {

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,21 +35,8 @@ func (s *Service) knownTodoSessionIDs(ctx context.Context, machine string) (map[
 		return nil, false
 	}
 	eff := s.effectiveBoardMachine(machine)
-	var pairs [][2]string
-	s.todos.mu.RLock()
-	for key := range s.todos.activeBySession {
-		pairs = append(pairs, key)
-	}
-	for _, td := range s.todos.todos {
-		for _, a := range td.Agents {
-			if a.SessionID != "" {
-				pairs = append(pairs, [2]string{a.MachineID, a.SessionID})
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
 	out := make(map[string]bool)
-	for _, p := range pairs {
+	for _, p := range s.todos.knownSessions() {
 		if p[0] == machine || s.effectiveBoardMachine(p[0]) == eff {
 			out[p[1]] = true
 		}
@@ -56,15 +45,21 @@ func (s *Service) knownTodoSessionIDs(ctx context.Context, machine string) (map[
 }
 
 // knownBefore supplies the manager's snapshots to both visitor attestation and answer checks.
-func (s *Service) knownBefore(ctx context.Context, machine, prebound string) (func(string) (bool, error), error) {
+func (s *Service) knownBefore(ctx context.Context, machine, prebound, visitorRoot string) (func(string) (bool, error), error) {
 	m, at, cfg := s.canonical(machine), time.Now(), s.settings(ctx)
 	todos, read := s.knownTodoSessionIDs(ctx, m)
-	origins, noted := s.conversationOrigins()
+	opened, noted := s.origins().All(context.Background())
 	return larkxComponent(s).KnownBefore(todos, read, noted, func() ([]proto.Session, bool, bool) {
 		return nodeSessionsSnapshot(s, m, nil, false)
 	}, func(id string) (bool, error) {
-		_, known := origins[id]
-		known = known && !(prebound == id && s.origins.holds.Fresh(id))
+		o, known := opened[id]
+		if known && prebound == id {
+			if s.origins().Fresh(id) {
+				known = false
+			} else if visitorRoot != "" && o.VisitorTree() == visitorRoot && larkxComponent(s).VisitorAllowsRawRetry(ctx, visitorRoot, id) {
+				known = false
+			}
+		}
 		known = known || id == cfg.Main || id == cfg.BackgroundSupervisor || s.isRoom(id)
 		if st := s.custodyStore(); st != nil {
 			r, err := st.Custody(ctx, m, id)
@@ -72,22 +67,6 @@ func (s *Service) knownBefore(ctx context.Context, machine, prebound string) (fu
 		}
 		return known, nil
 	})
-}
-
-// sessionMatchesTaskDir reports whether sess runs in cwd on the target machine,
-// folding symlinked home spellings through dirKey.
-func sessionMatchesTaskDir(dirKey func(string) string, sess proto.Session, cwd string) bool {
-	if cwd == "" {
-		return false
-	}
-	want := dirKey(cwd)
-	if want == "" {
-		return false
-	}
-	if sess.Cwd != "" && dirKey(sess.Cwd) == want {
-		return true
-	}
-	return sess.WorkspaceCwd != "" && dirKey(sess.WorkspaceCwd) == want
 }
 
 // adoptStartedSession finds the session an unanswered start created.
@@ -122,7 +101,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 	// Use m's home directly without extra devices.list RPCs, and only resolve
 	// wantAgent lazily when matching a managed Antigravity launcher whose
 	// companion row reports launcher="agy".
-	dirKey := func(dir string) string { return homeDirKey(dir, m.Home, m.HomeReal) }
+	dirKey := func(dir string) string { return managedworkspace.HomeDirKey(dir, m.Home, m.HomeReal) }
 	wantAgentResolved := false
 	wantAgent := ""
 	for attempt := 0; attempt < 2; attempt++ {
@@ -172,7 +151,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 				launcherMatch = wantAgent == "agy"
 			}
 			if knownIDs[sess.SessionID] || !sess.StartedByPersona || sess.Assistant || !launcherMatch ||
-				!sessionMatchesTaskDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
+				!taskapp.SessionInDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
 				continue
 			}
 			if time.Since(sess.UpdatedAt) > agentStartAdoptWindow || found && !sess.UpdatedAt.After(best.UpdatedAt) {

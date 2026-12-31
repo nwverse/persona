@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/github/internal/archive"
 	"github.com/nwverse/persona-extensions/extensions/github/internal/connector"
 )
 
@@ -69,15 +70,29 @@ type notification struct {
 func (c *Connector) Watch(ctx context.Context, changed func(connector.Scope)) error {
 	for {
 		wait := pollDefault
-		if c.signedIn() {
-			w, moved, err := c.poll(ctx)
-			if err != nil {
-				return err
+		if finish, ok := c.beginWork(); ok {
+			var pollErr error
+			func() {
+				defer finish()
+				if c.signedIn() {
+					w, moved, err := c.poll(ctx)
+					if err != nil {
+						pollErr = err
+						return
+					}
+					if moved {
+						changed(connector.ScopeInbox)
+					}
+					wait = max(w, pollDefault)
+				}
+			}()
+			if pollErr != nil {
+				return pollErr
 			}
-			if moved {
-				changed(connector.ScopeInbox)
-			}
-			wait = max(w, pollDefault)
+		} else {
+			// Draining for package replacement: skip this poll (including its cursor save), keep watching, and
+			// retry at the default interval after resume. The timer below is deliberately outside the gate.
+			wait = pollDefault
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -166,7 +181,7 @@ func (c *Connector) poll(ctx context.Context) (time.Duration, bool, error) {
 	switch {
 	case code == http.StatusNotModified:
 		st.lastPoll = started
-	case (complete && !moreDetails) || (full && err == nil):
+	case !moreDetails && (complete || (full && err == nil)):
 		st.lastPoll, st.lastModified = started, h.Get("Last-Modified")
 		if full {
 			st.fullAt = started
@@ -284,7 +299,14 @@ func (c *Connector) applyNotifications(ctx context.Context, ns []notification, w
 			thing, err = c.describe(ctx, n, me, last)
 		}
 		if err != nil {
-			continue // read again next time
+			if c.ratesLow() || !isPermanentDetailError(err) {
+				moreDetails = true
+			} else {
+				// Skip unchanged notifications on permanent detail refusals so they
+				// cannot keep consuming the detail budget; a newer updated_at retries.
+				seen[n.ID] = stamp
+			}
+			continue
 		}
 		thing.Thread, thing.Kind, thing.Label = thread, kind, label
 		if thing.Last == "" { // describe's newest comment or review names a PR's or issue's move; else the notification
@@ -377,6 +399,33 @@ func (st *inboxState) pruneInboxThings(now time.Time, unread map[string]bool, wh
 		}
 	}
 	return moved
+}
+
+// isPermanentDetailError reports whether a thread-detail read failed with a non-retryable 4xx refusal
+// (such as a deleted PR or permanently inaccessible repo), so transient 5xx/rate-limit/network failures
+// keep the poll watermark for immediate retry while permanent 4xx errors do not stall the inbox.
+func isPermanentDetailError(err error) bool {
+	if err == nil || archive.RateLimited(nil, err) {
+		return false
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "GitHub ") {
+		return false
+	}
+	_, rest, ok := strings.Cut(msg, ": ")
+	if !ok {
+		return false
+	}
+	codeStr, _, _ := strings.Cut(rest, " ")
+	code, parseErr := strconv.Atoi(codeStr)
+	if parseErr != nil {
+		return false
+	}
+	return code >= 400 && code < 500 &&
+		code != http.StatusUnauthorized &&
+		code != http.StatusProxyAuthRequired &&
+		code != http.StatusRequestTimeout &&
+		code != http.StatusTooManyRequests
 }
 
 var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
@@ -659,7 +708,14 @@ func (c *Connector) Collect(context.Context) ([]connector.InboxThing, error) {
 	for _, t := range st.things {
 		out = append(out, c.stamped(*t))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	// Equal timestamps need a fixed order: the things live in a map, so without
+	// a tie-break Collect could hand the same inbox rows in different orders.
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].At.Equal(out[j].At) {
+			return out[i].At.Before(out[j].At)
+		}
+		return out[i].Thread < out[j].Thread
+	})
 	return out, nil
 }
 

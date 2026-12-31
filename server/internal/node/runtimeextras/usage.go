@@ -88,11 +88,14 @@ func (u *UsageReports) Record(serial int, session, request string, now, at time.
 	b.Add(session, true, proto.UsageCounts{Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, Requests: p.Requests})
 	u.pending[bucketKey] = b
 	u.appendLiveLocked(liveObservation{
-		atNanos:  at.UnixNano(),
-		session:  session,
-		model:    p.Model,
-		launcher: p.Launcher,
-		output:   p.Output,
+		atNanos:    at.UnixNano(),
+		session:    session,
+		model:      p.Model,
+		launcher:   p.Launcher,
+		input:      p.Input,
+		cacheWrite: p.CacheWrite,
+		cacheRead:  p.CacheRead,
+		output:     p.Output,
 	})
 }
 
@@ -473,9 +476,16 @@ type FirstTokenReader func(id string, now time.Time, promptID string) (int64, bo
 // LogFirstToken records the first streaming token and logs TTFT with runtime
 // and process generation when the tracker reports it.
 func LogFirstToken(first FirstTokenReader, logger *log.Logger, id, runtime, generation string) {
+	if first == nil {
+		return
+	}
 	ms, ok := first(id, time.Now(), "")
 	if !ok || logger == nil {
 		return
 	}
-	logger.Printf("assistant %s: first token ttft_ms=%d runtime=%s generation=%s", id[:8], ms, runtime, generation)
+	shortID := id
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	logger.Printf("assistant %s: first token ttft_ms=%d runtime=%s generation=%s", shortID, ms, runtime, generation)
 }

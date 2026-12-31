@@ -10,6 +10,7 @@ import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoListSection
 import persona.core.contracts.generated.TodoReason
 import persona.core.contracts.parseTime
+import persona.core.contracts.withLocalAgentRead
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.InboxTier
 import persona.core.domain.sort.AgentPreferences
@@ -108,7 +109,11 @@ data class OverviewSnapshot(
     val decisions: List<OverviewDecisionItem> = emptyList(),
     val unread: List<OverviewUnreadItem> = emptyList(),
     val active: List<OverviewActiveItem> = emptyList(),
-)
+) {
+    /** A quiet hub may have no updates when the next completion ages out. */
+    val nextFinishExpiryMs: Long? = unread.asSequence().filterIsInstance<OverviewUnreadItem.TodoFinished>()
+        .minOfOrNull { it.sortTimeMs + JUST_DONE_MS }
+}
 
 private fun epochMs(iso: String?): Long = parseTime(iso)?.toEpochMilli() ?: 0L
 
@@ -203,6 +208,7 @@ fun buildOverviewSnapshot(
     conversationTitles: Map<String, String> = emptyMap(),
     nowMs: Long = System.currentTimeMillis(),
     zone: ZoneId = ZoneId.systemDefault(),
+    seenAgentVersions: Map<String, String> = emptyMap(),
 ): OverviewSnapshot {
     val byKey = sessions.associateBy { it.key }
     val lookup: (SessionKey) -> Session? = byKey::get
@@ -221,6 +227,7 @@ fun buildOverviewSnapshot(
 
     val unreadAgents = sessions
         .asSequence()
+        .map { it.withLocalAgentRead(seenAgentVersions) }
         .filter { session ->
             isVisibleUnmutedAgent(session) &&
                 (session.agentState == AgentState.Unread || (session.children?.sidesUnread ?: 0) > 0)
@@ -256,7 +263,8 @@ fun buildOverviewSnapshot(
 
     val unreadTodos = todos
         .asSequence()
-        .filter { !it.quiet && !it.isCancelled }
+        // Personal to-dos have no completion inbox or seen endpoint.
+        .filter { !it.quiet && !it.isCancelled && it.itemType != "personal" }
         .mapNotNull { todo ->
             val triage = todo.triage(lookup, nowMs, zone = zone, pendingCards = pendingCards)
             if (todo.showsJustFinished(triage, nowMs)) {

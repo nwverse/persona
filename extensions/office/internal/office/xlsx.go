@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // A workbook from JSON or CSV. JSON: {"sheets":[{"name":"Sales","header":["Month","Revenue"],"rows":[["Jan",1200],["Total","=SUM(B2:B2)"]],
@@ -40,37 +41,377 @@ type csvText string
 
 // Xlsx is the workbook JSON src describes.
 func Xlsx(src []byte, title string) ([]byte, error) {
-	dec := json.NewDecoder(bytes.NewReader(src))
-	dec.UseNumber()
-	var spec workbookSpec
-	if err := dec.Decode(&spec); err != nil {
-		return nil, fmt.Errorf("the workbook's JSON: %w", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("unexpected trailing JSON value")
-		}
+	spec, err := decodeWorkbookSpec(src)
+	if err != nil {
 		return nil, fmt.Errorf("the workbook's JSON: %w", err)
 	}
 	return writeXlsx(spec, title)
+}
+
+func decodeWorkbookSpec(src []byte) (workbookSpec, error) {
+	if !utf8.Valid(src) {
+		return workbookSpec{}, errors.New("invalid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return workbookSpec{}, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return workbookSpec{}, errors.New("expected a JSON object")
+	}
+	var spec workbookSpec
+	var seenSheets bool
+	totalCells, totalRows := 0, 0
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return workbookSpec{}, err
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return workbookSpec{}, errors.New("expected an object key")
+		}
+		if key != "sheets" {
+			return workbookSpec{}, fmt.Errorf("unknown field %q", key)
+		}
+		if seenSheets {
+			return workbookSpec{}, fmt.Errorf("duplicate field %q", key)
+		}
+		seenSheets = true
+		sheets, err := decodeSheetsArray(dec, &totalCells, &totalRows)
+		if err != nil {
+			return workbookSpec{}, err
+		}
+		spec.Sheets = sheets
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return workbookSpec{}, err
+	}
+	if d, ok := end.(json.Delim); !ok || d != '}' {
+		return workbookSpec{}, errors.New("expected end of JSON object")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing JSON value")
+		}
+		return workbookSpec{}, err
+	}
+	return spec, nil
+}
+
+func decodeSheetsArray(dec *json.Decoder, totalCells, totalRows *int) ([]sheetSpec, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil, errors.New("sheets must be an array")
+	}
+	var sheets []sheetSpec
+	for dec.More() {
+		if len(sheets) >= maxWriteSheets {
+			return nil, fmt.Errorf("too many sheets (limit %d): %w", maxWriteSheets, errCheckLimitExceeded)
+		}
+		sh, err := decodeSheetSpec(dec, totalCells, totalRows)
+		if err != nil {
+			return nil, err
+		}
+		sheets = append(sheets, sh)
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := end.(json.Delim); !ok || d != ']' {
+		return nil, errors.New("expected end of sheets array")
+	}
+	return sheets, nil
+}
+
+func decodeSheetSpec(dec *json.Decoder, totalCells, totalRows *int) (sheetSpec, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return sheetSpec{}, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return sheetSpec{}, errors.New("each sheet must be an object")
+	}
+	var s sheetSpec
+	var seenName, seenHeader, seenRows, seenWidths, seenFormats, seenFreeze bool
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return sheetSpec{}, err
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return sheetSpec{}, errors.New("expected a sheet field name")
+		}
+		switch key {
+		case "name":
+			if seenName {
+				return sheetSpec{}, fmt.Errorf("duplicate sheet field %q", key)
+			}
+			seenName = true
+			v, err := dec.Token()
+			if err != nil {
+				return sheetSpec{}, err
+			}
+			str, ok := v.(string)
+			if !ok {
+				return sheetSpec{}, errors.New("sheet name must be a string")
+			}
+			s.Name = str
+		case "header":
+			if seenHeader {
+				return sheetSpec{}, fmt.Errorf("duplicate sheet field %q", key)
+			}
+			seenHeader = true
+			header, err := decodeStringArray(dec, "header", 0)
+			if err != nil {
+				return sheetSpec{}, err
+			}
+			*totalCells += len(header)
+			if *totalCells > maxWriteCells {
+				return sheetSpec{}, fmt.Errorf("too many cells (limit %d): %w", maxWriteCells, errCheckLimitExceeded)
+			}
+			s.Header = header
+		case "rows":
+			if seenRows {
+				return sheetSpec{}, fmt.Errorf("duplicate sheet field %q", key)
+			}
+			seenRows = true
+			rows, err := decodeRowsArray(dec, totalCells, totalRows)
+			if err != nil {
+				return sheetSpec{}, err
+			}
+			s.Rows = rows
+		case "widths":
+			if seenWidths {
+				return sheetSpec{}, fmt.Errorf("duplicate sheet field %q", key)
+			}
+			seenWidths = true
+			widths, err := decodeWidthsArray(dec)
+			if err != nil {
+				return sheetSpec{}, err
+			}
+			s.Widths = widths
+		case "formats":
+			if seenFormats {
+				return sheetSpec{}, fmt.Errorf("duplicate sheet field %q", key)
+			}
+			seenFormats = true
+			formats, err := decodeStringArray(dec, "formats", maxCols)
+			if err != nil {
+				return sheetSpec{}, err
+			}
+			s.Formats = formats
+		case "freeze":
+			if seenFreeze {
+				return sheetSpec{}, fmt.Errorf("duplicate sheet field %q", key)
+			}
+			seenFreeze = true
+			v, err := dec.Token()
+			if err != nil {
+				return sheetSpec{}, err
+			}
+			if v != nil {
+				b, ok := v.(bool)
+				if !ok {
+					return sheetSpec{}, errors.New("freeze must be a boolean")
+				}
+				s.Freeze = &b
+			}
+		default:
+			return sheetSpec{}, fmt.Errorf("unknown sheet field %q", key)
+		}
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return sheetSpec{}, err
+	}
+	if d, ok := end.(json.Delim); !ok || d != '}' {
+		return sheetSpec{}, errors.New("expected end of sheet object")
+	}
+	return s, nil
+}
+
+func decodeStringArray(dec *json.Decoder, field string, limit int) ([]string, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil, fmt.Errorf("%s must be an array", field)
+	}
+	var out []string
+	for dec.More() {
+		if limit > 0 && len(out) >= limit {
+			return nil, fmt.Errorf("%s exceeds %d entries: %w", field, limit, errCheckLimitExceeded)
+		}
+		v, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		str, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s entries must be strings", field)
+		}
+		out = append(out, str)
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := end.(json.Delim); !ok || d != ']' {
+		return nil, fmt.Errorf("expected end of %s array", field)
+	}
+	return out, nil
+}
+
+func decodeWidthsArray(dec *json.Decoder) ([]float64, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil, errors.New("widths must be an array")
+	}
+	var out []float64
+	for dec.More() {
+		if len(out) >= maxCols {
+			return nil, fmt.Errorf("widths exceeds %d entries: %w", maxCols, errCheckLimitExceeded)
+		}
+		v, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		n, ok := v.(json.Number)
+		if !ok {
+			return nil, errors.New("widths entries must be non-negative numbers")
+		}
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Signbit(f) {
+			return nil, fmt.Errorf("invalid column width %s", n)
+		}
+		out = append(out, f)
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := end.(json.Delim); !ok || d != ']' {
+		return nil, errors.New("expected end of widths array")
+	}
+	return out, nil
+}
+
+func decodeRowsArray(dec *json.Decoder, totalCells, totalRows *int) ([][]any, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok == nil {
+		return nil, nil
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil, errors.New("rows must be an array")
+	}
+	var rows [][]any
+	for dec.More() {
+		if *totalRows >= maxRows {
+			return nil, fmt.Errorf("%d rows, an Excel sheet holds at most %d: %w", *totalRows+1, maxRows, errCheckLimitExceeded)
+		}
+		*totalRows++
+		rtok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if d, ok := rtok.(json.Delim); !ok || d != '[' {
+			return nil, errors.New("each row must be an array")
+		}
+		row := make([]any, 0)
+		for dec.More() {
+			v, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			switch v.(type) {
+			case nil, bool, json.Number, string:
+				*totalCells++
+				if *totalCells > maxWriteCells {
+					return nil, fmt.Errorf("too many cells (limit %d): %w", maxWriteCells, errCheckLimitExceeded)
+				}
+				row = append(row, v)
+			default:
+				return nil, errors.New("a cell is text, a number, true / false or null")
+			}
+		}
+		rend, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if d, ok := rend.(json.Delim); !ok || d != ']' {
+			return nil, errors.New("expected end of row array")
+		}
+		rows = append(rows, row)
+	}
+	end, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := end.(json.Delim); !ok || d != ']' {
+		return nil, errors.New("expected end of rows array")
+	}
+	return rows, nil
 }
 
 // XlsxFromCSV is a one-sheet workbook of CSV src, its first row the header. Integers stay
 // numeric only when serialization keeps them exact, decimals when it changes no more than
 // 15-digit rounding; IDs like 007 stay text. A field that starts with = stays text: formulas come only from JSON.
 func XlsxFromCSV(src []byte, name, title string) ([]byte, error) {
+	if !utf8.Valid(src) {
+		return nil, errors.New("the CSV: invalid UTF-8")
+	}
 	r := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(src, []byte("\xef\xbb\xbf"))))
 	r.FieldsPerRecord = -1
-	recs, err := r.ReadAll()
-	if err != nil {
-		return nil, fmt.Errorf("the CSV: %w", err)
-	}
-	if len(recs) == 0 {
-		return nil, errEmpty
-	}
-	s := sheetSpec{Name: name, Header: recs[0], csv: true}
-	for _, rec := range recs[1:] {
+	s := sheetSpec{Name: name, csv: true}
+	totalRows, totalCells := 0, 0
+	for {
+		rec, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("the CSV: %w", err)
+		}
+		totalRows++
+		if totalRows > maxRows {
+			return nil, fmt.Errorf("sheet %q: %d rows, an Excel sheet holds at most %d (the header included)", name, totalRows, maxRows)
+		}
+		if len(rec) > maxCols {
+			return nil, fmt.Errorf("sheet %q: %s: row %d has %d cells, an Excel row holds at most %d (A to XFD)", name, cellRef(maxCols, totalRows-1), totalRows, len(rec), maxCols)
+		}
+		totalCells += len(rec)
+		if totalCells > maxWriteCells {
+			return nil, fmt.Errorf("the CSV: too many cells (limit %d): %w", maxWriteCells, errCheckLimitExceeded)
+		}
+		if totalRows == 1 {
+			s.Header = rec
+			continue
+		}
 		row := make([]any, len(rec))
 		for i, v := range rec {
 			row[i] = v
@@ -79,6 +420,9 @@ func XlsxFromCSV(src []byte, name, title string) ([]byte, error) {
 			}
 		}
 		s.Rows = append(s.Rows, row)
+	}
+	if totalRows == 0 {
+		return nil, errEmpty
 	}
 	return writeXlsx(workbookSpec{Sheets: []sheetSpec{s}}, title)
 }
@@ -92,14 +436,19 @@ func writeXlsx(spec workbookSpec, title string) ([]byte, error) {
 	if len(spec.Sheets) == 0 {
 		return nil, errors.New(`the workbook has no sheets: {"sheets":[{"name":…,"header":[…],"rows":[[…]]}]}`)
 	}
+	if len(spec.Sheets) > maxWriteSheets {
+		return nil, fmt.Errorf("%d sheets exceeds the %d limit: %w", len(spec.Sheets), maxWriteSheets, errCheckLimitExceeded)
+	}
 	st := &xlsxStyles{fmts: map[string]int{}}
 	book := &xbook{sheets: map[string]*xsheet{}}
 	used := map[string]bool{}
+	next := map[string]int{}
 	names := make([]string, len(spec.Sheets))
 	grids := make([]*grid, len(spec.Sheets))
+	totalCells := 0
 	for i, s := range spec.Sheets {
-		names[i] = sheetName(s.Name, i, used)
-		g, err := buildGrid(s, st)
+		names[i] = sheetNameWithHint(s.Name, i, used, next)
+		g, err := buildGrid(s, st, &totalCells)
 		if err != nil {
 			return nil, fmt.Errorf("sheet %q: %w", names[i], err)
 		}
@@ -137,6 +486,10 @@ func writeXlsx(spec workbookSpec, title string) ([]byte, error) {
 // sheetName is a name Excel takes: at most 31 UTF-16 code units, none of []:*?/\ or control characters,
 // no leading/trailing ' or surrounding whitespace, not History, and unique case-insensitively.
 func sheetName(name string, i int, used map[string]bool) string {
+	return sheetNameWithHint(name, i, used, nil)
+}
+
+func sheetNameWithHint(name string, i int, used map[string]bool, next map[string]int) string {
 	name = strings.Map(func(r rune) rune {
 		switch {
 		case strings.ContainsRune(`[]:*?/\`, r):
@@ -154,10 +507,19 @@ func sheetName(name string, i int, used map[string]bool) string {
 		name = fmt.Sprintf("Sheet%d", i+1)
 	}
 	base := name
-	for n := 2; used[strings.ToLower(name)]; n++ {
+	key := strings.ToLower(base)
+	n := 2
+	if next != nil && next[key] > n {
+		n = next[key]
+	}
+	for used[strings.ToLower(name)] {
 		suffix := fmt.Sprintf(" (%d)", n)
 		prefix := trimSheetEdges(trimExcelLen(base, max(31-len(suffix), 0)))
 		name = strings.TrimSpace(prefix + suffix)
+		n++
+	}
+	if next != nil {
+		next[key] = n
 	}
 	used[strings.ToLower(name)] = true
 	return name
@@ -204,10 +566,13 @@ type gcell struct {
 // Excel's limits (Microsoft's "Excel specifications and limits"). Past them Excel reports a problem with the file
 // and cuts or drops what does not fit, so a workbook that needs more is refused rather than written.
 const (
-	maxCellChars    = 32767   // characters of text in a cell, counted in UTF-16 as Excel does
-	maxFormulaChars = 8192    // characters of a formula after its = (MS-OI29500 on ST_Formula)
-	maxCols         = 16384   // columns, A to XFD
-	maxRows         = 1048576 // rows, the header included
+	maxCellChars    = 32767          // characters of text in a cell, counted in UTF-16 as Excel does
+	maxFormulaChars = 8192           // characters of a formula after its = (MS-OI29500 on ST_Formula)
+	maxCols         = 16384          // columns, A to XFD
+	maxRows         = 1048576        // rows, the header included
+	maxWriteSheets  = maxCheckSheets // stay within the archive verification bound
+	maxWriteCells   = 500000         // cap total generated cells to prevent multi-GiB expansion from compact JSON/CSV
+	maxWriteNumFmts = 4096           // well below Excel's 65,490 cellXfs specification limit
 )
 
 // excelLen is how many characters Excel counts in s: UTF-16 code units, so one outside the BMP counts two.
@@ -219,7 +584,7 @@ func excelLen(s string) int {
 	return n
 }
 
-func buildGrid(s sheetSpec, st *xlsxStyles) (*grid, error) {
+func buildGrid(s sheetSpec, st *xlsxStyles, totalCells *int) (*grid, error) {
 	g := &grid{header: len(s.Header) > 0, sheet: &xsheet{cells: map[[2]int]*xcell{}}}
 	var rows [][]any
 	if g.header {
@@ -237,6 +602,10 @@ func buildGrid(s sheetSpec, st *xlsxStyles) (*grid, error) {
 		if len(r) > maxCols {
 			return nil, fmt.Errorf("%s: row %d has %d cells, an Excel row holds at most %d (A to XFD)", cellRef(maxCols, ri), ri+1, len(r), maxCols)
 		}
+		*totalCells += len(r)
+		if *totalCells > maxWriteCells {
+			return nil, fmt.Errorf("too many cells (limit %d): %w", maxWriteCells, errCheckLimitExceeded)
+		}
 		row := make([]gcell, len(r))
 		for ci, v := range r {
 			if str, ok := v.(string); ok && s.csv {
@@ -251,7 +620,11 @@ func buildGrid(s sheetSpec, st *xlsxStyles) (*grid, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", cellRef(ci, ri), err)
 			}
-			row[ci] = gcell{cell: c, style: st.style(header, format)}
+			styleID, err := st.style(header, format)
+			if err != nil {
+				return nil, err
+			}
+			row[ci] = gcell{cell: c, style: styleID}
 			if c != nil {
 				g.sheet.cells[[2]int{ci, ri}] = c
 			}
@@ -276,6 +649,9 @@ func cellOf(v any, format string) (*xcell, error) {
 		}
 		return &xcell{v: num(f)}, nil
 	case float64:
+		if math.IsInf(v, 0) || math.IsNaN(v) {
+			return nil, fmt.Errorf("%v is not a number Excel can hold", v)
+		}
 		return &xcell{v: num(v)}, nil
 	case csvText:
 		return textCell(string(v))
@@ -470,19 +846,22 @@ type xlsxStyles struct {
 	order []string
 }
 
-func (s *xlsxStyles) style(header bool, format string) int {
+func (s *xlsxStyles) style(header bool, format string) (int, error) {
 	if header {
-		return 1
+		return 1, nil
 	}
 	if format == "" {
-		return 0
+		return 0, nil
 	}
 	if i, ok := s.fmts[format]; ok {
-		return i
+		return i, nil
+	}
+	if len(s.order) >= maxWriteNumFmts {
+		return 0, fmt.Errorf("too many number formats (limit %d): %w", maxWriteNumFmts, errCheckLimitExceeded)
 	}
 	s.order = append(s.order, format)
 	s.fmts[format] = len(s.order) + 1
-	return s.fmts[format]
+	return s.fmts[format], nil
 }
 
 func (s *xlsxStyles) xml() string {

@@ -35,11 +35,11 @@ func TestAgentIntroducedDetectorsAndCodexStartedAt(t *testing.T) {
 	rollout := filepath.Join(dir, "rollout-agent.jsonl")
 	_ = os.WriteFile(rollout, []byte(`{"timestamp":"2026-11-28T00:00:00Z","type":"session_meta","payload":{"id":"t1","originator":"Codex Desktop","source":"vscode","thread_source":"agent_created_thread"}}`+"\n"), 0o600)
 	s := proto.Session{SessionID: "t1", Agent: "codex"}
-	(&Node{}).decorateCodexSession(&s, codexSource{thread: "t1", path: rollout}, "", nil)
+	(&Node{}).decorateCodexSessionIn(&s, codexSource{thread: "t1", path: rollout}, "", nil, nil)
 	if !s.AgentIntroduced() || s.IsSubagent || s.StartedAt().IsZero() {
 		t.Fatalf("codex: intro=%v sub=%v started=%v", s.AgentIntroduced(), s.IsSubagent, s.StartedAt())
 	}
-	if !(codexAppThread{Source: "vscode", ThreadSource: "agent_created_thread"}).origin().agentCreated || !(codexAppThread{Source: "cli", Originator: "codex_exec"}).origin().exec || (codexAppThread{Source: "vscode", ThreadSource: "user"}).origin().agentCreated {
+	if !(codexAppThread{Source: "vscode", ThreadSource: "agent_created_thread"}).origin().AgentCreated() || !(codexAppThread{Source: "cli", Originator: "codex_exec"}).origin().Exec() || (codexAppThread{Source: "vscode", ThreadSource: "user"}).origin().AgentCreated() {
 		t.Fatal("codexAppThread.origin mismatch")
 	}
 	for _, tc := range []struct {

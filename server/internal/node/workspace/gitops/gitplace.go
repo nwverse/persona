@@ -191,12 +191,12 @@ func readGitPlace(cwd string) gitPlace {
 			case st.IsDir():
 				return gitPlace{root: dir, worktree: dir, branch: headBranch(dotGit)}
 			case st.Mode().IsRegular():
-				gitDir := PointedGitDir(dotGit, dir)
+				gitDir := pointedGitDir(dotGit, dir)
 				if gitDir == "" {
 					return gitPlace{}
 				}
 				root := dir
-				if common := CommonDir(gitDir); common != "" {
+				if common := commonDir(gitDir); common != "" {
 					root = mainCheckout(common)
 				}
 				return gitPlace{root: root, worktree: dir, branch: headBranch(gitDir)}
@@ -238,8 +238,8 @@ func physicalGitPlace(cwd string) gitPlace {
 	return p
 }
 
-// PointedGitDir reads a .git file ("gitdir: <path>", relative to the folder it is in).
-func PointedGitDir(file, dir string) string {
+// pointedGitDir reads a .git file ("gitdir: <path>", relative to the folder it is in).
+func pointedGitDir(file, dir string) string {
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return ""
@@ -255,9 +255,9 @@ func PointedGitDir(file, dir string) string {
 	return filepath.Clean(path)
 }
 
-// CommonDir is a linked worktree's shared git dir (its "commondir" file, relative to gitDir); "" for a submodule or a
+// commonDir is a linked worktree's shared git dir (its "commondir" file, relative to gitDir); "" for a submodule or a
 // main checkout, which have none.
-func CommonDir(gitDir string) string {
+func commonDir(gitDir string) string {
 	b, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
 	if err != nil {
 		return ""

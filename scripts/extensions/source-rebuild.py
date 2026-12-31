@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild registered migration profiles on a fresh hosted runner, never a local HOME."""
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -10,19 +11,54 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY_EXAMPLES = {"hackernews", "showcase"}
 MAX_BUNDLE = 8 << 20
+MAX_ARCHIVE_MEMBERS = 4096
+MAX_ARCHIVE_BYTES = 64 << 20
+MAX_METADATA_BYTES = 256 << 10
+COPY_CHUNK = 64 << 10
+
+
+def _write_bytes_atomic(path, data):
+    target = Path(path)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.chmod(temporary_path, 0o644)
+        os.replace(temporary_path, target)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
 
 
 def contained(root, name, required=True):
-    if not isinstance(name, str) or not name or "\\" in name:
+    if (not isinstance(name, str) or not name or "\\" in name
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in name)):
         raise ValueError("invalid contained path")
+    root_path = Path(root)
+    if root_path.is_symlink():
+        raise ValueError("source symlinks are forbidden")
     path = PurePosixPath(name)
-    if path.is_absolute() or any(part in {".", ".."} for part in name.split("/")):
+    if path.is_absolute() or any(part in {"", ".", ".."} for part in name.split("/")):
         raise ValueError("path is not contained")
-    current = root
+    current = root_path
     for part in path.parts:
         current = current / part
         if current.is_symlink():
@@ -30,6 +66,22 @@ def contained(root, name, required=True):
     if required and not current.is_file():
         raise ValueError("required source file is missing: " + name)
     return current
+
+
+def _read_bounded(path, limit, message):
+    if type(limit) is not int or limit < 0:
+        raise ValueError(message)
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(message)
+    return data
+
+
+def _paths_overlap(first, second):
+    left = PurePosixPath(first).parts
+    right = PurePosixPath(second).parts
+    return left[:len(right)] == right or right[:len(left)] == left
 
 
 def tracked_files(root):
@@ -56,15 +108,18 @@ def profiles(root, tracked):
             raise ValueError("rebuild profile has no source build: " + extension)
         config = json.loads(contained(root, descriptor).read_text())
         fields = {"version", "bundle", "build", "output", "archive", "extracted_extension", "extracted_sdk"}
-        if set(config) != fields or type(config["version"]) is not int or config["version"] != 1:
+        if not isinstance(config, dict) or set(config) != fields or type(config["version"]) is not int or config["version"] != 1:
             raise ValueError("invalid source rebuild profile: " + extension)
         if config["build"] not in {"build:source", "pack:source"} or config["build"] not in scripts:
             raise ValueError("source build script is missing")
-        reference = f"extensions/{extension}/{config['bundle']}"
-        if reference not in tracked or not config["bundle"].startswith("source-reference/"):
+        bundle_rel = config["bundle"]
+        if not isinstance(bundle_rel, str):
+            raise ValueError("invalid contained path")
+        reference = f"extensions/{extension}/{bundle_rel}"
+        if reference not in tracked or not bundle_rel.startswith("source-reference/"):
             raise ValueError("reference bundle must be committed separately from build output")
-        data = contained(root, reference).read_bytes()
-        if not data or len(data) > MAX_BUNDLE:
+        data = _read_bounded(contained(root, reference), MAX_BUNDLE, "invalid reference bundle size")
+        if not data:
             raise ValueError("invalid reference bundle size")
         # The bundle embeds the manifest: one changed without regenerating the bundle (a version bump) fails here,
         # locally and before the hosted rebuild's byte comparison.
@@ -75,47 +130,141 @@ def profiles(root, tracked):
                              f"regenerate {reference} (npm ci --ignore-scripts, npm run {config['build']}, Node 22 or 24)")
         for field in ("output", "archive", "extracted_extension", "extracted_sdk"):
             contained(root, config[field], required=False)
+        if _paths_overlap(bundle_rel, config["output"]):
+            raise ValueError("build output must differ from reference bundle")
+        if _paths_overlap(config["extracted_extension"], config["extracted_sdk"]):
+            raise ValueError("extracted extension and sdk paths must not overlap")
         result[extension] = config
     return result
 
 
 def compare(reference, rebuilt, label):
-    actual = rebuilt.read_bytes()
+    message = label + " differs byte-for-byte from the committed bundle"
+    actual = _read_bounded(rebuilt, len(reference), message)
     if actual != reference:
-        raise ValueError(label + " differs byte-for-byte from the committed bundle")
+        raise ValueError(message)
     return {"bytes": len(actual), "sha256": hashlib.sha256(actual).hexdigest()}
+
+
+class _ScanBudget:
+    def __init__(self, stream, limit):
+        self.stream, self.left = stream, limit
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            want = self.left + 1
+        else:
+            want = min(size, self.left + 1)
+        data = self.stream.read(want)
+        self.left -= len(data)
+        if self.left < 0:
+            raise ValueError("authoring archive exceeds decompressed scan budget")
+        return data
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    @classmethod
+    def frombuf(cls, *args):
+        member = super().frombuf(*args)
+        if member.type in (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.GNUTYPE_LONGNAME,
+                           tarfile.GNUTYPE_LONGLINK) and member.size > MAX_METADATA_BYTES:
+            raise ValueError("authoring archive metadata exceeds scan budget")
+        return member
 
 
 def extract(archive, destination):
     """Extract only bounded regular authoring files into a newly created directory."""
-    seen = set()
+    if Path(destination).is_symlink():
+        raise ValueError("source symlinks are forbidden")
+    seen_files = set()
+    seen_dirs = set()
     total = 0
-    with tarfile.open(archive, "r:gz") as handle:
-        for number, member in enumerate(handle, 1):
-            if number > 4096:
-                raise ValueError("too many authoring archive members")
-            name = member.name
-            while name.startswith("./"):
-                name = name[2:]
-            name = name.rstrip("/")
-            if not name or name == ".":
-                if not member.isdir():
-                    raise ValueError("invalid archive root")
-                continue
-            target = contained(destination, name, required=False)
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            if not member.isfile() or name in seen:
-                raise ValueError("nonregular or duplicate authoring archive member")
-            seen.add(name)
-            total += member.size
-            if member.size < 0 or total > 64 << 20:
-                raise ValueError("authoring archive exceeds its byte bound")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source = handle.extractfile(member)
-            with source, target.open("xb") as output:
-                shutil.copyfileobj(source, output)
+    max_tar_bytes = MAX_ARCHIVE_BYTES + MAX_ARCHIVE_MEMBERS * 1024 + 10240
+    try:
+        with gzip.GzipFile(filename=archive, mode="rb") as compressed:
+            budget = _ScanBudget(compressed, max_tar_bytes)
+            with tarfile.open(fileobj=budget, mode="r|", tarinfo=_BoundedTarInfo) as handle:
+                for number, member in enumerate(handle, 1):
+                    if number > MAX_ARCHIVE_MEMBERS:
+                        raise ValueError("too many authoring archive members")
+                    name = member.name
+                    if (not isinstance(name, str) or not name or "\\" in name
+                            or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in name)):
+                        raise ValueError("invalid contained path")
+                    while name.startswith("./"):
+                        name = name[2:]
+                    if name.startswith("/"):
+                        raise ValueError("path is not contained")
+                    if member.isdir() and name.endswith("/"):
+                        name = name[:-1]
+                    if not name or name == ".":
+                        if not member.isdir():
+                            raise ValueError("invalid archive root")
+                        if member.size != 0:
+                            raise ValueError("authoring archive directory is not empty: .")
+                        if hasattr(handle, "members"):
+                            handle.members.clear()
+                        continue
+                    target = contained(destination, name, required=False)
+                    posix = PurePosixPath(name)
+                    canonical = posix.as_posix()
+                    ancestors = [parent.as_posix() for parent in posix.parents if parent != PurePosixPath(".")]
+                    if member.isdir():
+                        if member.size != 0:
+                            raise ValueError("authoring archive directory is not empty: " + canonical)
+                        if canonical in seen_files or any(parent in seen_files for parent in ancestors):
+                            raise ValueError("conflicting authoring archive path: " + canonical)
+                        seen_dirs.add(canonical)
+                        seen_dirs.update(ancestors)
+                        target.mkdir(parents=True, exist_ok=True)
+                        if hasattr(handle, "members"):
+                            handle.members.clear()
+                        continue
+                    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.sparse is not None:
+                        raise ValueError("nonregular authoring archive member: " + canonical)
+                    if canonical in seen_files:
+                        raise ValueError("duplicate authoring archive member: " + canonical)
+                    if canonical in seen_dirs or any(parent in seen_files for parent in ancestors):
+                        raise ValueError("conflicting authoring archive path: " + canonical)
+                    if type(member.size) is not int or member.size < 0 or total + member.size > MAX_ARCHIVE_BYTES:
+                        raise ValueError("authoring archive exceeds its byte bound")
+                    source = handle.extractfile(member)
+                    if source is None:
+                        raise ValueError("unreadable authoring archive member: " + canonical)
+                    seen_files.add(canonical)
+                    seen_dirs.update(ancestors)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    written = 0
+                    created = False
+                    try:
+                        with source:
+                            with target.open("xb") as output:
+                                created = True
+                                while True:
+                                    remaining = MAX_ARCHIVE_BYTES - total
+                                    chunk = source.read(min(COPY_CHUNK, remaining + 1))
+                                    if not chunk:
+                                        break
+                                    written += len(chunk)
+                                    total += len(chunk)
+                                    if total > MAX_ARCHIVE_BYTES:
+                                        raise ValueError("authoring archive exceeds its byte bound")
+                                    if written > member.size:
+                                        raise ValueError("authoring archive member size mismatch: " + canonical)
+                                    output.write(chunk)
+                        if written != member.size:
+                            raise ValueError("authoring archive member size mismatch: " + canonical)
+                    except BaseException:
+                        if created:
+                            target.unlink(missing_ok=True)
+                        raise
+                    if hasattr(handle, "members"):
+                        handle.members.clear()
+            # Drain trailing tar/gzip bytes under the same budget and verify gzip trailer integrity.
+            while budget.read(COPY_CHUNK):
+                pass
+    except (EOFError, zlib.error) as error:
+        raise ValueError("invalid or truncated authoring archive") from error
 
 
 def build(extension, sdk, script, workspace):
@@ -133,9 +282,11 @@ def check_source_assets(root, extension, unpacked, config):
     """Both the install root and extracted authoring closure preserve source assets."""
     source = contained(root, f"extensions/{extension}/persona-extension.json")
     manifest = json.loads(source.read_text())
+    extracted_extension = contained(unpacked, config["extracted_extension"], required=False)
+    contained(unpacked, config["extracted_sdk"], required=False)
     if "icon" not in manifest:
         return
-    assets = root / "extensions" / extension / "assets"
+    assets = contained(root, f"extensions/{extension}/assets", required=False)
     if not assets.is_dir() or assets.is_symlink():
         raise ValueError("source icon assets directory is missing or linked")
     for file in assets.rglob("*"):
@@ -144,9 +295,11 @@ def check_source_assets(root, extension, unpacked, config):
         if not file.is_file():
             continue
         name = file.relative_to(assets.parent).as_posix()
-        expected = contained(assets.parent, name).read_bytes()
-        for package_root in (unpacked, unpacked / config["extracted_extension"]):
-            actual = contained(package_root, name).read_bytes()
+        expected = _read_bounded(contained(assets.parent, name), MAX_BUNDLE,
+                                 "source asset exceeds size bound: " + name)
+        for package_root in (unpacked, extracted_extension):
+            actual = _read_bounded(contained(package_root, name), len(expected),
+                                   "source archive assets differ from trusted source: " + name)
             if actual != expected:
                 raise ValueError("source archive assets differ from trusted source: " + name)
 
@@ -154,7 +307,13 @@ def check_source_assets(root, extension, unpacked, config):
 def rebuild(root, extension, config, tracked, parent):
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError("standalone rebuild is restricted to a fresh GitHub-hosted runner")
-    reference = contained(root, f"extensions/{extension}/{config['bundle']}").read_bytes()
+    reference = _read_bounded(
+        contained(root, f"extensions/{extension}/{config['bundle']}"),
+        MAX_BUNDLE,
+        "invalid reference bundle size",
+    )
+    if not reference:
+        raise ValueError("invalid reference bundle size")
     work = Path(tempfile.mkdtemp(prefix=extension + "-", dir=parent))
     seed = work / "authoring"
     seed.mkdir()
@@ -175,8 +334,8 @@ def rebuild(root, extension, config, tracked, parent):
     unpacked.mkdir()
     extract(archive, unpacked)
     check_source_assets(root, extension, unpacked, config)
-    extracted_extension = unpacked / config["extracted_extension"]
-    extracted_sdk = unpacked / config["extracted_sdk"]
+    extracted_extension = contained(unpacked, config["extracted_extension"], required=False)
+    extracted_sdk = contained(unpacked, config["extracted_sdk"], required=False)
     contained(extracted_extension, "package.json")
     contained(extracted_sdk, "package.json")
     contained(extracted_extension, "package-lock.json")
@@ -185,7 +344,7 @@ def rebuild(root, extension, config, tracked, parent):
     second = compare(reference, contained(extracted_extension, config["output"]), "extracted authoring rebuild")
     report = {"extension": extension, "verdict": "PASS", "runner": "github-hosted", "home_substituted": False,
               "dependency_cache_restored": False, "isolated_source": first, "extracted_authoring": second}
-    (parent / (extension + ".json")).write_text(json.dumps(report, indent=2) + "\n")
+    _write_bytes_atomic(parent / (extension + ".json"), (json.dumps(report, indent=2) + "\n").encode("utf-8"))
     print(json.dumps(report))
 
 

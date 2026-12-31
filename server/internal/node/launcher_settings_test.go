@@ -19,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -236,58 +239,6 @@ func TestClaudeSettingsMergesTheLaunchers(t *testing.T) {
 	}
 }
 
-func TestPluginWorktreeCwd(t *testing.T) {
-	home := t.TempDir()
-	n := &Node{home: home, dir: filepath.Join(home, "state")}
-	root := filepath.Join(n.dir, nodePluginsDir)
-	cwd := mkdir(t, filepath.Join(root, "plugin", "worktree"))
-	outside := mkdir(t, filepath.Join(home, "project"))
-	outsideChild := mkdir(t, filepath.Join(outside, "child"))
-	escapeChild := filepath.Join(root, "escape-child")
-	links := map[string]string{
-		filepath.Join(root, "escape"): outside,
-		filepath.Join(home, "alias"):  cwd,
-		filepath.Join(home, "root"):   root,
-		escapeChild:                   outsideChild,
-	}
-	for name, target := range links {
-		if err := os.Symlink(target, name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, tc := range []struct {
-		name, cwd string
-		want      bool
-	}{
-		{"empty", "", false},
-		{"inside", cwd, true},
-		{"root itself", root, false},
-		{"symlink to root itself", filepath.Join(home, "root"), false},
-		{"prefix sibling", filepath.Join(root+"-backup", "plugin"), false},
-		{"ordinary directory", outside, false},
-		{"symlink out of root", filepath.Join(root, "escape"), false},
-		{"parent segment after a symlink", escapeChild + string(filepath.Separator) + filepath.FromSlash("../child"), false},
-		{"symlink into root", filepath.Join(home, "alias"), true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := n.pluginWorktreeCwd(tc.cwd); got != tc.want {
-				t.Errorf("pluginWorktreeCwd(%q) = %v, want %v", tc.cwd, got, tc.want)
-			}
-		})
-	}
-	t.Run("symlinked plugin root and data directory fallback", func(t *testing.T) {
-		state := mkdir(t, filepath.Join(home, "fallback"))
-		t.Setenv("PERSONA_HOME", state)
-		if err := os.Symlink(root, filepath.Join(state, nodePluginsDir)); err != nil {
-			t.Fatal(err)
-		}
-		n := &Node{home: home}
-		if !n.pluginWorktreeCwd(cwd) || n.pluginWorktreeCwd(root) {
-			t.Error("resolved plugin root must contain its descendants and exclude itself")
-		}
-	})
-}
-
 func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
 	if err := os.Symlink(t.TempDir(), home); err != nil {
@@ -295,7 +246,7 @@ func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 	}
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	ctx := context.Background()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	repo := mkdir(t, filepath.Join(home, "project"))
 	n.setManaged([]proto.ManagedLauncher{{Name: "gateway", BaseURL: "https://gateway.example.com"}})
 	withLauncherSettings(t, map[string]string{"work": "project-settings.json"})
@@ -352,7 +303,7 @@ func TestClaudePluginWorktreeSettingsWithoutHooksPlugin(t *testing.T) {
 func TestClaudePluginWorktreeSettingsUseLaunchConfigDir(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	repo := mkdir(t, filepath.Join(home, "project"))
 	defaultProfile := mkdir(t, filepath.Join(home, ".claude"))
 	plainProfile := mkdir(t, filepath.Join(home, ".config", "claude-work"))
@@ -428,7 +379,7 @@ func TestClaudePluginWorktreeSettingsUseLaunchConfigDir(t *testing.T) {
 func TestClaudePluginWorktreeSettingsExcludeAncestorInstructions(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
-	plugins := filepath.Join(n.dir, nodePluginsDir)
+	plugins := filepath.Join(n.dir, program.DirName)
 	parent := filepath.Join(plugins, "plugin", "checkouts")
 	worktree := filepath.Join(parent, "worktree")
 	subdir := filepath.Join(worktree, "subdir")
@@ -518,7 +469,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 		"CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_CUSTOM_MODEL_OPTION", "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
 		"ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION", "CLAUDE_CODE_MODEL_CAPABILITIES",
 	}
-	userEnv := map[string]string{gatewayDiscoveryVar: "1"}
+	userEnv := map[string]string{modelswitch.GatewayDiscoveryVar: "1"}
 	for _, key := range modelVars {
 		userEnv[key] = "other-gateway-model"
 	}
@@ -588,7 +539,7 @@ func TestManagedGatewaySettingsMaskInheritedModels(t *testing.T) {
 					t.Errorf("modelPicker = %s, want an empty options array (error: %v)", raw, err)
 				}
 			}
-			if _, set := env[gatewayDiscoveryVar]; set {
+			if _, set := env[modelswitch.GatewayDiscoveryVar]; set {
 				t.Error("settings unexpectedly overrode gateway discovery")
 			}
 			if hooks := hookCommands(t, s, "Stop"); !slices.Equal(hooks, []string{"personad hook"}) {
@@ -707,7 +658,7 @@ func TestModelAliasSettingsForAManagedLauncher(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
 	n.setManaged([]proto.ManagedLauncher{{Name: "m", BaseURL: "https://gw.example.com", Model: "gateway-model", APIKey: "secret"}})
-	l, ok := n.managedLauncher("m")
+	l, ok := n.managed.Launcher("m")
 	if !ok {
 		t.Fatal("the managed launcher is gone")
 	}
@@ -1375,7 +1326,7 @@ func TestClaudeGatewayTierStartKeepsPresetModel(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			managed, managedHere := n.managedLauncher(launcher.Name)
+			managed, managedHere := n.managed.Launcher(launcher.Name)
 			requested := claudeAliasRequest(tc.execution, managed, managedHere)
 			path, selected, err := n.claudeModelAliasSettings(t.Context(), launcher.Name, home, shared, aliases, requested)
 			if err != nil {
@@ -1409,7 +1360,7 @@ func TestUnnamedModelGatewayDispatchRunsClaudeModel(t *testing.T) {
 			n := &Node{home: home, dir: filepath.Join(home, ".persona")}
 			launcher := proto.ManagedLauncher{Name: "ag", BaseURL: "https://gateway.example.com", Model: "opus", OpusModel: "claude-opus-5-5"}
 			n.setManaged([]proto.ManagedLauncher{launcher})
-			managed, managedHere := n.managedLauncher(launcher.Name)
+			managed, managedHere := n.managed.Launcher(launcher.Name)
 			if !servesClaudeIDs(managed) {
 				t.Fatal("a launcher whose tier alias resolves to a Claude ID should serve Claude IDs")
 			}
@@ -1445,5 +1396,93 @@ func TestNonClaudeDispatchModelInventsNone(t *testing.T) {
 	}
 	if got := nonClaudeDispatchModel("opus", "claude-sonnet-5-5"); got != "claude-sonnet-5-5" {
 		t.Fatalf("got %q, want the Claude ID kept", got)
+	}
+}
+
+// A launcher whose gateway and key are in the env of its --settings file (Claude Code reads it after it starts):
+// the probe must see them, or quota and the launcher's page find no gateway (#1378).
+func TestProbeReadsTheSettingsEnv(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(home+"/.claude", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := `{"env": {"ANTHROPIC_BASE_URL": "https://gw.example.com/v1", "ANTHROPIC_AUTH_TOKEN": "sk-test",
+		"ANTHROPIC_MODEL": "from-settings", "CLAUDE_CODE_MAX_CONTEXT_TOKENS": 200000}}`
+	if err := os.WriteFile(home+"/.claude/settings.work.json", []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claude := func(args ...string) mprobe.Probe {
+		return mprobe.Probe{Agent: "claude", Args: args, Env: map[string]string{"ANTHROPIC_MODEL": "from-shell", "CLAUDE_CODE_EFFORT_LEVEL": "high"}}
+	}
+	for _, args := range [][]string{
+		{"--settings", "~/.claude/settings.work.json", "--dangerously-skip-permissions"},
+		{"--settings=" + home + "/.claude/settings.work.json"},
+		{"--settings", "$HOME/.claude/settings.work.json"},
+		{"--settings", ".claude/settings.work.json"},
+		{"--settings", "missing.json", "--settings", "~/.claude/settings.work.json"},
+	} {
+		p := mprobe.WithSettingsEnv(claude(args...), home, readLauncherSettings)
+		if p.Env["ANTHROPIC_BASE_URL"] != "https://gw.example.com/v1" || p.Env["ANTHROPIC_AUTH_TOKEN"] != "sk-test" {
+			t.Errorf("%v: gateway and key not read: %v", args, p.Env)
+		}
+		if p.Env["ANTHROPIC_MODEL"] != "from-settings" {
+			t.Errorf("%v: settings env must win over the shell's: %q", args, p.Env["ANTHROPIC_MODEL"])
+		}
+		if p.Env["CLAUDE_CODE_EFFORT_LEVEL"] != "high" || p.Env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != "200000" {
+			t.Errorf("%v: env %v", args, p.Env)
+		}
+		if d := mprobe.LauncherDetail(p); d.BaseURL != "https://gw.example.com/v1" || d.Auth != "ANTHROPIC_AUTH_TOKEN" || d.ContextWindow != 200000 {
+			t.Errorf("%v: detail %+v", args, d)
+		}
+	}
+	inline := mprobe.WithSettingsEnv(claude("--settings", `{"env": {"ANTHROPIC_BASE_URL": "https://inline.example.com"}}`), home, readLauncherSettings)
+	if inline.Env["ANTHROPIC_BASE_URL"] != "https://inline.example.com" {
+		t.Errorf("inline settings: %v", inline.Env)
+	}
+	if err := os.WriteFile(home+"/bad.json", []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(home+"/noenv.json", []byte(`{"model": "x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []mprobe.Probe{
+		claude("--dangerously-skip-permissions"),
+		claude("--settings", "~/nope.json"),
+		claude("--settings", "~/bad.json"),
+		claude("--settings", "~/noenv.json"),
+		claude("--settings"),
+		{Agent: "codex", Args: []string{"--settings", "~/.claude/settings.work.json"}, Env: map[string]string{"ANTHROPIC_MODEL": "from-shell"}},
+	} {
+		got := mprobe.WithSettingsEnv(p, home, readLauncherSettings)
+		if _, ok := got.Env["ANTHROPIC_BASE_URL"]; ok || got.Env["ANTHROPIC_MODEL"] != "from-shell" {
+			t.Errorf("%s %v: changed: %v", p.Agent, p.Args, got.Env)
+		}
+	}
+}
+
+// A launcher's --settings with an apiKeyHelper and the gateway in its env (#29714), the shape of a wrapper that clears
+// the key variables and leaves the key to the helper: the probe notes the helper and the page says the key comes from it.
+func TestWithSettingsEnvNotesAPIKeyHelper(t *testing.T) {
+	home := t.TempDir()
+	settings := `{"apiKeyHelper": "/opt/mock/print-key --profile team", "env": {"ANTHROPIC_BASE_URL": "https://gw.example.com"}}`
+	if err := os.WriteFile(home+"/settings.helper.json", []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := mprobe.WithSettingsEnv(mprobe.Probe{Agent: "claude", Args: []string{"--settings", "~/settings.helper.json"}, Env: map[string]string{}}, home, readLauncherSettings)
+	if p.KeyHelper != "/opt/mock/print-key --profile team" || p.Env["ANTHROPIC_BASE_URL"] != "https://gw.example.com" {
+		t.Fatalf("probe: helper %q, env %v", p.KeyHelper, p.Env)
+	}
+	d := mprobe.LauncherDetail(p)
+	if d.BaseURL != "https://gw.example.com" || d.Auth != "apiKeyHelper" {
+		t.Fatalf("detail: %+v", d)
+	}
+	if shown := fmt.Sprintf("%+v", d); strings.Contains(shown, "print-key") {
+		t.Fatalf("the helper's command shows on the page: %s", shown)
+	}
+	if err := os.WriteFile(home+"/helper-only.json", []byte(`{"apiKeyHelper": "print-key"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p := mprobe.WithSettingsEnv(mprobe.Probe{Agent: "claude", Args: []string{"--settings", "~/helper-only.json"}, Env: map[string]string{}}, home, readLauncherSettings); p.KeyHelper != "print-key" {
+		t.Fatalf("helper-only settings: %q", p.KeyHelper)
 	}
 }

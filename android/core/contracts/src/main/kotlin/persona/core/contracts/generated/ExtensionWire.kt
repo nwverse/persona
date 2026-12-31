@@ -104,21 +104,7 @@ data class ExtensionManifest(
      */
     val tools: List<ExtensionToolSpec>? = null,
     val auth: ExtensionAuthSpec? = null,
-    /**
-     * Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-     * executable; writes and arbitrary command lines are not part of this contract.
-     */
-    @SerialName("host_integrations") val hostIntegrations: List<ExtensionHostIntegrationSpec>? = null,
     val upgrade: ExtensionUpgradeSpec? = null,
-)
-
-/**
- * A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.
- */
-@Serializable
-data class ExtensionHostIntegrationSpec(
-    val id: String = "",
-    val version: String = "",
 )
 
 /**
@@ -283,8 +269,10 @@ data class ExtensionDependency(
 )
 
 /**
- * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"] and depend
- * on it.
+ * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+ * Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+ * or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+ * is listed in depends, those same cases block the contributor with needs_setup as before.
  */
 @Serializable
 data class ExtensionExports(
@@ -391,21 +379,14 @@ data class ExtensionNodeRuntime(
 )
 
 /**
- * What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
- * permissions, or to register agents through the computer's runtime socket.
+ * What the program on computers asks for there: hosts it reaches, files outside its data directory, or macOS's
+ * privacy permissions.
  */
 @Serializable
 data class ExtensionNodePermissions(
     val network: List<String>? = null,
     val files: Boolean? = null,
     @SerialName("macos_privacy") val macosPrivacy: Boolean? = null,
-    /**
-     * Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-     * socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-     * runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-     * extension-namespaced runtime id and cannot claim a built-in family.
-     */
-    @SerialName("agent_runtimes") val agentRuntimes: Boolean? = null,
 )
 
 @Serializable
@@ -1321,7 +1302,11 @@ data class ExtensionRepositoryProviderItem(
     val name: String = "",
     /**
      * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-     * not an IP address, and not a host the built-in GitHub and GitLab read.
+     * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+     * from the official market (the hub checks its signature). config:<field> is the host of the https address the
+     * user writes in configuration field <field> (format uri, no default, also in permissions.network): one that is
+     * reserved or that another extension claims is not saved, and changing the address deletes the extension's
+     * secrets and switches it off until the user turns it on again. Hubs before it refuse the manifest.
      */
     val hosts: List<String> = emptyList(),
     /**
@@ -1654,6 +1639,32 @@ data class ExtensionOutboundItem(
      * OutboundSurface in outbound.schema.json.
      */
     val surfaces: List<String> = emptyList(),
+    /**
+     * Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+     * neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared
+     * surface returns that code; Core never derives it from the provider response. A code omitted here carries no
+     * card suggestion. The message categories require the message surface and the document category requires the
+     * document surface.
+     */
+    @SerialName("annotation_hints") val annotationHints: List<ExtensionOutboundAnnotationHint>? = null,
+)
+
+/**
+ * One provider annotation code bound to a neutral card hint category for one outbound surface. Codes are
+ * provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The hub rejects a hint
+ * whose surface mismatch with the declaring item and duplicate codes for the same surface.
+ */
+@Serializable
+data class ExtensionOutboundAnnotationHint(
+    /**
+     * The annotation code this extension returns in outbound.prepare results.
+     */
+    val code: String = "",
+    /**
+     * Neutral card category: missing_decision_ask and dialect_residual bind to the message surface,
+     * referenced_doc_stale to the document surface.
+     */
+    val hint: String = "",
 )
 
 /**
@@ -2005,6 +2016,12 @@ data class ExtensionConnectorItem(
     @SerialName("agent_tools") val agentTools: List<String>? = null,
     val unlisted: List<String>? = null,
     @SerialName("confirm_always") val confirmAlways: List<String>? = null,
+    /**
+     * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+     * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+     * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+     */
+    @SerialName("local_file_args") val localFileArgs: List<String>? = null,
     /**
      * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
      * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
@@ -2411,7 +2428,7 @@ data class ExtensionUIItem(
      */
     val hosts: List<String>? = null,
     /**
-     * nav_page only.
+     * A nav_page, or a side_panel opened from a conversation (conversation).
      */
     val icon: String? = null,
     /**
@@ -2448,6 +2465,12 @@ data class ExtensionUIItem(
      * Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
      */
     val upload: ExtensionUIUpload? = null,
+    /**
+     * Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which
+     * conversation is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for
+     * Agent sessions.
+     */
+    val conversation: Boolean? = null,
 )
 
 /**
@@ -2647,6 +2670,11 @@ data class ExtensionChannelCapabilities(
      */
     @SerialName("images_out") val imagesOut: Boolean? = null,
     @SerialName("files_in") val filesIn: Boolean? = null,
+    /**
+     * It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as
+     * text.
+     */
+    @SerialName("files_out") val filesOut: Boolean? = null,
     @SerialName("voice_in") val voiceIn: Boolean? = null,
     val format: String? = null,
     @SerialName("max_text") val maxText: Int? = null,
@@ -3166,6 +3194,82 @@ data class ExtensionUIParams(
      * ui.action only, for an action with upload: the files the user picked, in the order picked.
      */
     val files: List<ExtensionUIFile>? = null,
+    /**
+     * Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+     * kind.
+     */
+    val conversation: ExtensionUIConversation? = null,
+)
+
+/**
+ * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read). A value this app does
+ * not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionUIConversationKindSerializer::class)
+sealed interface ExtensionUIConversationKind {
+    val raw: String
+
+    data object Assistant : ExtensionUIConversationKind { override val raw: String = "assistant" }
+    data object Agent : ExtensionUIConversationKind { override val raw: String = "agent" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionUIConversationKind
+
+    companion object {
+        val ALL: List<ExtensionUIConversationKind> = listOf(ExtensionUIConversationKind.Assistant, ExtensionUIConversationKind.Agent)
+
+        fun of(raw: String): ExtensionUIConversationKind = when (raw) {
+            "assistant" -> ExtensionUIConversationKind.Assistant
+            "agent" -> ExtensionUIConversationKind.Agent
+            else -> ExtensionUIConversationKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionUIConversationKindSerializer : KSerializer<ExtensionUIConversationKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionUIConversationKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionUIConversationKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionUIConversationKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionUIConversationKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A conversation's id (assistant.conversations), or an Agent session's. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionUIConversationID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The computer an Agent session is on. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionUIConversationMachineID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The conversation a side panel is shown beside (docs "Opened from a conversation"): only what names it, never its
+ * title or messages.
+ */
+@Serializable
+data class ExtensionUIConversation(
+    val kind: ExtensionUIConversationKind = ExtensionUIConversationKind.Unknown(""),
+    val id: ExtensionUIConversationID = ExtensionUIConversationID(""),
+    /**
+     * agent only.
+     */
+    @SerialName("machine_id") val machineId: ExtensionUIConversationMachineID? = null,
 )
 
 /**
@@ -6677,8 +6781,9 @@ data class ExtensionAction(
     val reply: String? = null,
     /**
      * Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-     * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https
-     * URL or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+     * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a
+     * side panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated
+     * persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
      */
     val open: String? = null,
     /**

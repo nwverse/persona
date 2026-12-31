@@ -1,8 +1,10 @@
 // Pure runtime projection for `core/agents.history-actions` (#28869 Phase 5-1).
 // Aligns strictly with server/internal/assistant/uiplacements/uiplacementshttp/recommendation.go.
 // Preserves host-protected navigation, open/view, retry, and pagination paths on History, Archives, and Compare Runs.
+// History pages have no "More" menu (`countRule: "none"`), so a region limit never removes controls.
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedSpecFromDefaults, resolveRegionPlacements, type ReleasedRegionSpec } from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID, WebUIPlacementRegionID } from "../../lib/ui-placements-registry";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -37,7 +39,15 @@ export const agentsHistoryPlacementBinding = {
   entries: AGENTS_HISTORY_DEFAULTS,
 } as const;
 
-const KNOWN_IDS = new Set<string>(AGENTS_HISTORY_ENTRY_IDS);
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedAgentsHistorySpec(): ReleasedRegionSpec<AgentsHistoryEntryID> {
+  return releasedSpecFromDefaults(
+    AGENTS_HISTORY_REGION,
+    "none",
+    AGENTS_HISTORY_ENTRY_IDS,
+    AGENTS_HISTORY_DEFAULTS,
+  );
+}
 
 export interface ProjectedAgentsHistory {
   live: boolean;
@@ -66,69 +76,17 @@ export function projectAgentsHistory(
   formFactor: UIPlacementFormFactor,
 ): ProjectedAgentsHistory {
   if (!placements) return BUNDLED_FALLBACK;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === AGENTS_HISTORY_REGION);
-  if (!bucket?.entries?.length) return BUNDLED_FALLBACK;
-
-  const liveById = new Map<AgentsHistoryEntryID, UIPlacementVisibility>();
-  const liveOrder: AgentsHistoryEntryID[] = [];
-  for (const entry of bucket.entries) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    if (!KNOWN_IDS.has(entry.id)) continue;
-    const id = entry.id as AgentsHistoryEntryID;
-    if (!liveById.has(id)) liveOrder.push(id);
-    liveById.set(id, entry.visibility);
-  }
-  if (!liveOrder.length) return BUNDLED_FALLBACK;
-
-  const order: AgentsHistoryEntryID[] = [];
-  const emitted = new Set<AgentsHistoryEntryID>();
-  let cursor = 0;
-  for (const id of AGENTS_HISTORY_ENTRY_IDS) {
-    if (liveById.has(id)) {
-      while (cursor < liveOrder.length) {
-        const nextId = liveOrder[cursor++]!;
-        if (emitted.has(nextId)) continue;
-        order.push(nextId);
-        emitted.add(nextId);
-        break;
-      }
-    } else if (!emitted.has(id)) {
-      order.push(id);
-      emitted.add(id);
-    }
-  }
-  for (const id of AGENTS_HISTORY_ENTRY_IDS) {
-    if (!emitted.has(id)) {
-      order.push(id);
-      emitted.add(id);
-    }
-  }
-
-  const visibility: Record<AgentsHistoryEntryID, UIPlacementVisibility> = { ...AGENTS_HISTORY_DEFAULTS };
-  for (const [id, vis] of liveById) visibility[id] = vis;
-
-  const limit = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
-  if (limit !== undefined) {
-    let kept = 0;
-    for (const id of order) {
-      if (visibility[id] !== "pinned") continue;
-      if (kept < limit) kept++;
-      else visibility[id] = "more";
-    }
-  }
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedAgentsHistorySpec());
+  if (!resolved.live) return BUNDLED_FALLBACK;
 
   return {
     live: true,
-    visibility,
-    order,
-    showFilter: visibility[AGENTS_HISTORY_FILTER] !== "hidden",
-    showResume: visibility[AGENTS_HISTORY_RESUME] !== "hidden",
-    showRefresh: visibility[AGENTS_HISTORY_REFRESH] !== "hidden",
-    showRestore: visibility[AGENTS_HISTORY_RESTORE] !== "hidden",
-    showCompareRuns: visibility[AGENTS_HISTORY_COMPARE_RUNS] !== "hidden",
+    visibility: resolved.visibility,
+    order: resolved.order,
+    showFilter: resolved.visibility[AGENTS_HISTORY_FILTER] !== "hidden",
+    showResume: resolved.visibility[AGENTS_HISTORY_RESUME] !== "hidden",
+    showRefresh: resolved.visibility[AGENTS_HISTORY_REFRESH] !== "hidden",
+    showRestore: resolved.visibility[AGENTS_HISTORY_RESTORE] !== "hidden",
+    showCompareRuns: resolved.visibility[AGENTS_HISTORY_COMPARE_RUNS] !== "hidden",
   };
 }

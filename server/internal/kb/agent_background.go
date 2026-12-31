@@ -2,11 +2,20 @@ package kb
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+)
+
+const (
+	agentBackgroundSnippetBytes = 1024
+	agentBackgroundTotalBytes   = 8192
 )
 
 type agentBackground struct {
@@ -15,12 +24,23 @@ type agentBackground struct {
 	UpdatedAt time.Time
 }
 
-// SearchAgentBackground only opens summary.md in real project and topic directories.
+// SearchAgentBackground returns bounded excerpts from known non-sensitive projects and topics.
 // The caller has validated scope and query through SearchAgentNotes.
-func SearchAgentBackground(ctx context.Context, archive, scope, query string) (matches []agentBackground, truncated bool) {
+func SearchAgentBackground(ctx context.Context, archive, scope, query string) (matches []agentBackground, truncated bool, err error) {
+	if ctx.Err() != nil {
+		return nil, false, searchFailure(ctx)
+	}
+	defer func() {
+		if ctx.Err() != nil {
+			matches, truncated, err = nil, false, searchFailure(ctx)
+		}
+	}()
 	root, err := os.OpenRoot(archive)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
 	if err != nil {
-		return nil, false
+		return nil, false, ErrSearchIncomplete
 	}
 	defer root.Close()
 	query = strings.ToLower(strings.TrimSpace(query))
@@ -29,50 +49,138 @@ func SearchAgentBackground(ctx context.Context, archive, scope, query string) (m
 			continue
 		}
 		category, err := openAgentNoteDir(root, kind)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		entries, capped := searchAgentBackgroundCategory(ctx, category, kind, query, agentNoteMatches-len(matches))
+		if err != nil {
+			return nil, false, ErrSearchIncomplete
+		}
+		entries, capped, scanErr := searchAgentBackgroundCategory(ctx, category, kind, query, agentNoteMatches-len(matches))
 		category.Close()
+		if scanErr != nil {
+			return nil, false, scanErr
+		}
 		matches = append(matches, entries...)
 		truncated = truncated || capped
-		if len(matches) == agentNoteMatches {
-			break
-		}
 	}
 	slices.SortFunc(matches, func(a, b agentBackground) int { return strings.Compare(a.Path, b.Path) })
+	remaining := agentBackgroundTotalBytes
+	for i, match := range matches {
+		limit := min(remaining, agentBackgroundSnippetBytes)
+		if len(match.Text) > limit {
+			truncated = true
+			matches[i].Text = agentBackgroundSnippet(match.Text, query, limit)
+			if matches[i].Text == "" {
+				return matches[:i], true, nil
+			}
+		}
+		remaining -= len(matches[i].Text)
+	}
 	return
 }
 
-func searchAgentBackgroundCategory(ctx context.Context, category *os.Root, kind, query string, left int) ([]agentBackground, bool) {
+// Keep the hit in view even when lowercasing changes byte offsets. For a
+// slug-only match, show the beginning of the summary.
+func agentBackgroundSnippet(body, query string, limit int) string {
+	start := 0
+	if before, _, found := strings.Cut(strings.ToLower(body), query); found {
+		runes := []rune(body)
+		first := utf8.RuneCountInString(before)
+		hit := len(string(runes[first : first+utf8.RuneCountInString(query)]))
+		if hit > limit {
+			return ""
+		}
+		offset := len(string(runes[:first]))
+		start = min(len(body)-limit, max(0, offset-(limit-hit)/2))
+	}
+	end := start + limit
+	for start < end && !utf8.RuneStart(body[start]) {
+		start++
+	}
+	for end > start && end < len(body) && !utf8.RuneStart(body[end]) {
+		end--
+	}
+	return body[start:end]
+}
+
+func searchAgentBackgroundCategory(ctx context.Context, category *os.Root, kind, query string, left int) ([]agentBackground, bool, error) {
 	dir, err := category.Open(".")
 	if err != nil {
-		return nil, true
+		return nil, false, ErrSearchIncomplete
 	}
 	defer dir.Close()
 	entries, err := dir.ReadDir(agentNoteEntries + 1)
 	if err != nil && err != io.EOF {
-		return nil, true
+		return nil, false, ErrSearchIncomplete
 	}
-	truncated := len(entries) > agentNoteEntries
+	if len(entries) > agentNoteEntries {
+		return nil, false, ErrSearchIncomplete
+	}
+	truncated := false
 	var matches []agentBackground
-	for _, entry := range entries[:min(len(entries), agentNoteEntries)] {
+	for _, entry := range entries {
 		if ctx.Err() != nil {
-			return matches, true
+			return nil, false, searchFailure(ctx)
 		}
 		slug := entry.Name()
 		if !entry.IsDir() || !agentNoteID(slug) {
 			continue
 		}
 		const file = "summary.md"
-		body, updated, err := readAgentPublication(category, slug, file)
-		if err != nil || !strings.Contains(strings.ToLower(slug+"\n"+body), query) {
+		body, updated, ok, err := readAgentBackground(category, kind, slug)
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok || (!strings.Contains(strings.ToLower(slug), query) && !strings.Contains(strings.ToLower(body), query)) {
+			continue
+		}
+		if len(matches) == left {
+			truncated = true
 			continue
 		}
 		matches = append(matches, agentBackground{Path: kind + "/" + slug + "/" + file, Text: body, UpdatedAt: updated})
-		if len(matches) == left {
-			return matches, true
-		}
 	}
-	return matches, truncated
+	return matches, truncated, nil
+}
+
+func readAgentBackground(category *os.Root, kind, slug string) (string, time.Time, bool, error) {
+	// Pin both reads to the same directory even if the slug is replaced.
+	dir, err := openAgentNoteDir(category, slug)
+	if err != nil {
+		return "", time.Time{}, false, ErrSearchIncomplete
+	}
+	defer dir.Close()
+	meta, _, err := readAgentPublication(dir, ".", "meta.json")
+	if errors.Is(err, ErrSearchIncomplete) {
+		return "", time.Time{}, false, err
+	}
+	if err != nil {
+		return "", time.Time{}, false, nil
+	}
+	var tags Tagging
+	switch kind {
+	case KindProject:
+		var p Project
+		if json.Unmarshal([]byte(meta), &p) != nil || p.Slug != slug {
+			return "", time.Time{}, false, nil
+		}
+		tags = p.Tagging
+	case KindTopic:
+		var t Topic
+		if json.Unmarshal([]byte(meta), &t) != nil || t.Slug != slug {
+			return "", time.Time{}, false, nil
+		}
+		tags = t.Tagging
+	default:
+		return "", time.Time{}, false, nil
+	}
+	// Unknown category names must also fail closed.
+	if len(tags.SensitiveCategories) != 0 {
+		return "", time.Time{}, false, nil
+	}
+	body, updated, err := readAgentPublication(dir, ".", "summary.md")
+	if errors.Is(err, ErrSearchIncomplete) {
+		return "", time.Time{}, false, err
+	}
+	return body, updated, err == nil, nil
 }

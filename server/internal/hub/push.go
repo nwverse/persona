@@ -3,18 +3,13 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -23,11 +18,8 @@ import (
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/relayproto"
 )
-
-// errCredentialRevoked is returned when a push registration, prefs update, or web push subscription
-// races with or follows revocation of its authenticating credential.
-var errCredentialRevoked = errors.New("credential revoked")
 
 // Device is an iPhone, a Mac or a Watch that wants push notifications.
 type Device = db.Device
@@ -49,6 +41,9 @@ type Pusher struct {
 	direct *apns.Client
 	// relay posts to the devices' relays over connections kept between pushes (apns.NewTransport, #4800).
 	relay *http.Client
+	// unifiedPush posts HPKE-sealed bytes directly to Android UnifiedPush distributor endpoints with SSRF protection.
+	unifiedPush              *http.Client
+	allowLoopbackUnifiedPush bool // test-only seam for httptest.Server endpoints
 	// privateOnly is office network mode (private_network.go): no relay is ever posted to, the hub's own key pushes only
 	// sealed payloads with the relay's content-free envelope (sealedDirect), and Live Activities, which iOS reads in the
 	// clear, are not pushed.
@@ -80,8 +75,8 @@ type Pusher struct {
 	// devicesChanged runs after a device was registered, forgotten or reloaded, or its settings changed (Hub:
 	// fleet.clients, whether a phone would be pushed an MCP form). It may run under the Pusher's locks: it must not block.
 	devicesChanged func()
-	// revoked reports whether a device credential has been revoked (Hub.isDeviceRevoked).
-	// Must acquire only leaf locks (h.devtok.mu) because callers may hold saveMu or mu.
+	// revoked reports whether a device credential has been revoked (Hub.devtok.devices.Revoked).
+	// Must acquire only leaf locks (the device cache mutex) because callers may hold saveMu or mu.
 	revoked func(credential string) bool
 	// onZeroAccepted runs asynchronously when an alert push targeted at least one APNs/relay device, finished with
 	// zero devices accepting, and no live WebSocket or Web Push delivery took it.
@@ -144,7 +139,7 @@ type Pusher struct {
 	sentMirrorMu   sync.Mutex
 	gradingWriting bool // the one saver goroutine is running
 
-	// gradingSwitch owns the user's hub.ln_mode state group: cached value, TTL
+	// gradingSwitch owns the owner's push grading switch: cached value, TTL
 	// refresh, stale-read generation and serialized writes. gradingEffective is
 	// the versioned base/layer snapshot cache that a successful switch write
 	// invalidates through the same app Cache pointer.
@@ -155,6 +150,7 @@ type Pusher struct {
 	maintenanceDeferred bool
 	regEpochs           pushapp.EpochFence
 	pendingForgets      pushapp.PendingForgets[Device]
+	cardWrites          *pushapp.CardWriter
 }
 
 func (p *Pusher) writeGate() pushapp.WriteGate {
@@ -213,8 +209,10 @@ func (p *Pusher) retryScheduleFor(level string) ([]time.Duration, time.Duration)
 }
 
 func newPusher(dir string, store Store, logf func(string, ...any)) *Pusher {
-	p := &Pusher{dir: dir, store: store, logf: logf, devices: map[string]Device{}, replaced: map[string]string{}, failed: map[string]pushFailure{}, withdrawals: newWithdrawals(), relay: &http.Client{Timeout: 20 * time.Second, Transport: apns.NewTransport()},
-		retryWaits: slices.Clone(defaultRetryWaits), p0RetryBudget: defaultP0RetryBudget, sleep: time.Sleep, now: time.Now, storeTimeout: deviceStoreTimeout,
+	p := &Pusher{dir: dir, store: store, logf: logf, devices: map[string]Device{}, replaced: map[string]string{}, failed: map[string]pushFailure{}, withdrawals: newWithdrawals(),
+		relay:       &http.Client{Timeout: 20 * time.Second, Transport: apns.NewTransport()},
+		unifiedPush: push.NewUnifiedPushClient(),
+		retryWaits:  slices.Clone(defaultRetryWaits), p0RetryBudget: defaultP0RetryBudget, sleep: time.Sleep, now: time.Now, storeTimeout: deviceStoreTimeout,
 		// Web Push in memory here; the hub gives it the store when it starts (hub.go): a test's store may have no settings.
 		web: newWebPusher(nil, logf)}
 	p.gradingRuntimes() // wire the switch owner and effective-config cache before startup reads
@@ -253,23 +251,6 @@ func newPusher(dir string, store Store, logf func(string, ...any)) *Pusher {
 	return p
 }
 
-// validRelayURL: an https URL (the phone's build config; the hub sends the grant and Live Activity contents there),
-// or http to this machine (the end-to-end script's local relay).
-func validRelayURL(s string) bool {
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" || u.RawQuery != "" {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return true
-	case "http":
-		ip := net.ParseIP(u.Hostname())
-		return u.Hostname() == "localhost" || (ip != nil && ip.IsLoopback())
-	}
-	return false
-}
-
 func (p *Pusher) isRevoked(credential string) bool {
 	return p != nil && credential != "" && p.revoked != nil && p.revoked(credential)
 }
@@ -285,17 +266,9 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID) {
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
-	d.RelayURL = strings.TrimRight(d.RelayURL, "/")
-	if d.RelayURL != "" && !validRelayURL(d.RelayURL) {
-		p.logf("device %s: ignoring relay url %q", d.Name, d.RelayURL)
-		d.RelayURL, d.RelayGrant = "", ""
-	}
-	if d.RelayGrant != "" {
-		d.RelayError = ""
-	}
-	d.RelayError = clipRelayError(d.RelayError)
+	push.NormalizeDevicePush(&d, p.allowLoopbackUnifiedPush, p.logf)
 	cleanVoIP(&d)
 	d.Features = cleanFeatures(d.Features)
 	p.mu.Lock()
@@ -310,7 +283,8 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 		}
 	}
 	d.LastPushAt = cur.LastPushAt
-	if d.RelayGrant != "" && d.RelayGrant == p.replaced[d.DeviceID] && d.RelayURL == cur.RelayURL && d.APNSToken == cur.APNSToken {
+	if d.RelayGrant != "" && d.RelayGrant == p.replaced[d.DeviceID] && d.RelayURL == cur.RelayURL &&
+		d.PushService == cur.PushService && d.APNSToken == cur.APNSToken && d.PushToken == cur.PushToken {
 		d.RelayGrant = cur.RelayGrant // the app's cached grant, which the hub already renewed
 	}
 	p.mu.Unlock()
@@ -318,7 +292,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	// A failed enrollment must not expose an unpersisted APNs target to sends.
 	if err := p.writeDeviceIn(ctx, d); err != nil {
 		if p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID) {
-			return errCredentialRevoked
+			return pushapp.ErrCredentialRevoked
 		}
 		return err
 	}
@@ -342,7 +316,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 			p.changed()
 		}
 		p.deleteRow(d)
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	d.Registering = false
 	defer p.changed() // after mu is let go
@@ -388,8 +362,15 @@ func (p *Pusher) writeDeviceIn(parent context.Context, d Device) error {
 	return nil
 }
 
+func (p *Pusher) validUnifiedPushEndpoint(raw string) bool {
+	return push.ValidUnifiedPushEndpointWithLoopback(raw, p.allowLoopbackUnifiedPush)
+}
+
 // directFor selects direct APNs delivery independently of per-push-type token checks.
 func (p *Pusher) directFor(d Device) bool {
+	if d.PushService != "" && d.PushService != relayproto.ServiceAPNs {
+		return false
+	}
 	if p.direct == nil {
 		return false
 	}
@@ -399,13 +380,27 @@ func (p *Pusher) directFor(d Device) bool {
 	return d.Topic == p.direct.Cfg.Topic || d.Topic == "" && d.RelayURL == ""
 }
 
+// unifiedPushed reports whether this device receives HPKE-sealed pushes directly at its UnifiedPush endpoint.
+func (p *Pusher) unifiedPushed(d Device) bool {
+	return !p.privateOnly && d.PushService == relayproto.ServiceUnifiedPush && d.PushEndpoint != "" && d.PushKey != ""
+}
+
 // relayed reports whether this device can be pushed through its registered relay.
 func (p *Pusher) relayed(d Device) bool {
-	return !p.privateOnly && !p.directFor(d) && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
+	if p.privateOnly || d.PushService == relayproto.ServiceUnifiedPush {
+		return false
+	}
+	if d.PushService == relayproto.ServiceFCM {
+		return d.PushToken != "" && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
+	}
+	return !p.directFor(d) && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
 }
 
 // reachable: a push to this device can go anywhere.
 func (p *Pusher) reachable(d Device) bool {
+	if p.unifiedPushed(d) {
+		return true
+	}
 	if p.directFor(d) {
 		return d.APNSToken != ""
 	}
@@ -429,7 +424,9 @@ func (p *Pusher) routed(id string) bool {
 }
 
 func samePushTarget(a, b Device) bool {
-	return a.APNSToken == b.APNSToken && a.RelayURL == b.RelayURL && a.PushKey == b.PushKey &&
+	return a.PushService == b.PushService && a.APNSToken == b.APNSToken &&
+		a.PushToken == b.PushToken && a.PushEndpoint == b.PushEndpoint &&
+		a.RelayURL == b.RelayURL && a.PushKey == b.PushKey &&
 		a.Topic == b.Topic && a.APNSEnv == b.APNSEnv &&
 		a.Credential == b.Credential && a.CredentialID == b.CredentialID
 }
@@ -534,15 +531,15 @@ func (p *Pusher) signedOut(credential string) {
 		}
 	}
 	p.saveMu.Unlock()
-	p.web.signedOut(credential)
+	p.webPusher().SignedOut(credential)
 }
 
-// webPusher is p's Web Push (nil for a nil Pusher).
-func (p *Pusher) webPusher() *webPusher {
-	if p == nil {
+// webPusher is p's Web Push runtime (nil for a nil Pusher or unwired Web Push).
+func (p *Pusher) webPusher() *pushapp.WebPusher {
+	if p == nil || p.web == nil {
 		return nil
 	}
-	return p.web
+	return p.web.WebPusher
 }
 
 // forget drops a device, whatever token it has now (signedOut), with all of its push bookkeeping: a push accepted
@@ -716,7 +713,7 @@ func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	if p.isRevoked(credential) {
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	if p.store != nil {
 		release, ok := p.writeGate().Acquire(parent)
@@ -729,7 +726,7 @@ func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string
 		cancel()
 		if err != nil {
 			if p.isRevoked(credential) {
-				return errCredentialRevoked
+				return pushapp.ErrCredentialRevoked
 			}
 			return err
 		}
@@ -765,7 +762,7 @@ func (p *Pusher) setPrefsByContext(parent context.Context, id, credential string
 		if deleteDB {
 			p.deleteRow(Device{DeviceID: id, Name: id})
 		}
-		return errCredentialRevoked
+		return pushapp.ErrCredentialRevoked
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -866,24 +863,9 @@ type pushFailure struct {
 
 // routeOf is d's way now.
 func (p *Pusher) routeOf(d Device) pushRoute {
-	var r pushRoute
-	switch {
-	case d.APNSToken == "":
-		return pushRoute{Route: pushNone, Reason: pushNoToken}
-	case p.directFor(d):
-		r.Route = pushDirect
-	case p.relayed(d):
-		r.Route = pushRelay
-	case d.RelayError != "":
-		detail := d.RelayError
-		if d.RelayURL != "" {
-			detail += " (relay " + d.RelayURL + ")"
-		}
-		return pushRoute{Route: pushNone, Reason: pushRelayFailed, Detail: detail}
-	case d.RelayURL != "" && d.RelayGrant != "":
-		return pushRoute{Route: pushNone, Reason: pushRelayFailed, Detail: "no push key"}
-	default:
-		return pushRoute{Route: pushNone, Reason: pushNoRelay}
+	r, active := push.RouteFor(d, p.directFor(d), p.relayed(d), p.privateOnly)
+	if !active {
+		return r
 	}
 	p.mu.Lock()
 	f, failed := p.failed[d.DeviceID]
@@ -949,8 +931,10 @@ func (p *Pusher) acceptedLocked(d Device) bool {
 	return true
 }
 
-// settingsOnly marks a preferences-only row that never registered for APNs (#1911).
-func settingsOnly(d Device) bool { return d.APNSToken == "" && d.Kind == "" }
+// settingsOnly marks a preferences-only row that never registered for push (#1911).
+func settingsOnly(d Device) bool {
+	return d.APNSToken == "" && d.PushToken == "" && d.PushEndpoint == "" && d.Kind == ""
+}
 
 // routesByCredential returns the latest registered device route per credential, skipping settings-only rows.
 func (p *Pusher) routesByCredential() map[string]pushRoute {
@@ -1012,9 +996,9 @@ func (h *Hub) pushReady() bool {
 		}
 	}
 	w := h.push.webPusher()
-	if key := w.currentKey(); key != "" {
-		for _, s := range w.list() {
-			if s.Key == key && !w.isRevoked(s.Credential) {
+	if key := w.CurrentKey(); key != "" {
+		for _, s := range w.List() {
+			if s.Key == key && !w.IsRevoked(s.Credential) {
 				return true
 			}
 		}
@@ -1023,14 +1007,4 @@ func (h *Hub) pushReady() bool {
 }
 
 // clipRelayError keeps what a phone or a failed push says to one line of relayErrorMax bytes.
-func clipRelayError(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if len(s) <= relayErrorMax {
-		return s
-	}
-	cut := relayErrorMax
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut] + "…"
-}
+func clipRelayError(s string) string { return push.ClipRelayError(s) }

@@ -106,6 +106,23 @@ interface Op {
   keys?: number[];
   /** When the last key's frame was painted. */
   typedUntil?: number;
+  /** True once this operation adopted Sentry's request trace context from its first traced fetch. */
+  requestBound?: boolean;
+}
+
+/** Active Sentry trace context shared with RUM when both `telemetry_sdk` and `telemetry_rum` run. */
+export interface SdkTraceContext {
+  traceId: string;
+  parentSpanId?: string;
+  sampled?: boolean;
+}
+
+/** Bridge provided by `lib/sentry/sentry-start.ts` so RUM operations, long frames and probes link into Sentry traces. */
+export interface SdkTraceBridge {
+  /** Current Sentry trace context: `"op"` for user operations, `"view"` for view-scoped spans (long_frame, probe). */
+  trace(forKind: "op" | "view"): SdkTraceContext | null;
+  /** Runs the underlying fetch call so Sentry's request span context can be captured synchronously. */
+  captureFetch?<T>(run: () => T): { result: T; trace: SdkTraceContext | null };
 }
 
 interface View {
@@ -113,6 +130,8 @@ interface View {
   span: string;
   sampled: boolean;
   undecided: boolean;
+  /** True when Sentry had no reported route parent for a sampled view-scoped span, so endView emits this page span. */
+  reportFallbackPage: boolean;
   buffer: WebSpan[];
   start: number;
   page: string;
@@ -145,6 +164,8 @@ export interface RumDeps {
   /** Whether the Sentry SDK runs (lib/sentry/sentry-start.ts): it then traces the page loads, navigations and requests
    *  itself, so no page view or request span is sent here and no `traceparent` added; operations and long frames are. */
   sdk?(): boolean;
+  /** Shared trace context bridge while the Sentry SDK runs (lib/sentry/sentry-start.ts). */
+  sdkTrace?: SdkTraceBridge;
   base?: string;
   /** The page's own build (names.ts entryBuild), on every span; none for a development build. */
   build?: string;
@@ -179,6 +200,21 @@ function observeEntries(type: string, fn: (entries: LongFrameEntry[]) => void): 
 }
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
+const HEX32 = /^[0-9a-f]{32}$/;
+const HEX16 = /^[0-9a-f]{16}$/;
+const ZERO32 = "00000000000000000000000000000000";
+const ZERO16 = "0000000000000000";
+const validTraceId = (id: string | undefined): id is string => typeof id === "string" && HEX32.test(id) && id !== ZERO32;
+const validSpanId = (id: string | undefined): id is string => typeof id === "string" && HEX16.test(id) && id !== ZERO16;
+
+function sanitizeSdkTrace(ctx: SdkTraceContext | null | undefined): SdkTraceContext | null {
+  if (!ctx || !validTraceId(ctx.traceId)) return null;
+  return {
+    traceId: ctx.traceId,
+    parentSpanId: validSpanId(ctx.parentSpanId) ? ctx.parentSpanId : undefined,
+    sampled: ctx.sampled,
+  };
+}
 
 function decode(seg: string | undefined): string {
   try {
@@ -264,21 +300,64 @@ export function startRum(deps: RumDeps): () => void {
   let last = here();
   let view: View | null = null;
 
+  function safeSdkTrace(kind: "op" | "view"): SdkTraceContext | null {
+    if (!deps.sdk?.()) return null;
+    try {
+      return sanitizeSdkTrace(deps.sdkTrace?.trace(kind));
+    } catch {
+      return null;
+    }
+  }
+
+  function bindOpTrace(op: Op, ctx: SdkTraceContext | null) {
+    if (!ctx) return;
+    op.trace = ctx.traceId;
+    op.parent = ctx.parentSpanId || undefined;
+    if (typeof ctx.sampled === "boolean") op.sampled = ctx.sampled;
+  }
+
+  /** Promotes the local view span to a reported fallback page span so long_frame/probe never violate the hub's
+   *  non-empty parent_id rule (server/internal/telemetry/web.go) or reference an unsent view.span. */
+  function fallbackViewParent(v: View, sdkCtx: SdkTraceContext | null): { trace: string; parent: string } {
+    if (!v.reportFallbackPage) {
+      v.reportFallbackPage = true;
+      if (sdkCtx?.traceId) v.trace = sdkCtx.traceId;
+    }
+    return { trace: v.trace, parent: v.span };
+  }
+
   function beginView(page: string) {
-    view = { trace: newTraceId(), span: newSpanId(), sampled: ratioKnown && random() < ratio, undecided: !ratioKnown, buffer: [], start: now(), page, longFrames: 0, blocking: 0, ops: 0, net: link.snapshot() };
+    view = { trace: newTraceId(), span: newSpanId(), sampled: ratioKnown && random() < ratio, undecided: !ratioKnown, reportFallbackPage: false, buffer: [], start: now(), page, longFrames: 0, blocking: 0, ops: 0, net: link.snapshot() };
   }
 
   function decideView(v: View) {
     v.undecided = false;
     v.sampled = random() < ratio;
-    if (v.sampled) v.buffer.forEach(emit);
+    if (v.buffer.length === 0) return;
+    const sdkOn = Boolean(deps.sdk?.());
+    if (!sdkOn) {
+      if (v.sampled) v.buffer.forEach(emit);
+      v.buffer = [];
+      return;
+    }
+    const sdkCtx = safeSdkTrace("view");
+    if (sdkCtx?.sampled === false) {
+      v.buffer = [];
+      return;
+    }
+    if (sdkCtx?.parentSpanId) {
+      for (const s of v.buffer) emit({ ...s, trace_id: sdkCtx.traceId, parent_id: sdkCtx.parentSpanId });
+    } else if (typeof sdkCtx?.sampled === "boolean" ? sdkCtx.sampled : v.sampled) {
+      const { trace, parent } = fallbackViewParent(v, sdkCtx);
+      for (const s of v.buffer) emit({ ...s, trace_id: trace, parent_id: parent });
+    }
     v.buffer = [];
   }
 
   function endView(status: Status) {
     const v = view;
     view = null;
-    if (!v || !v.sampled || deps.sdk?.()) return;
+    if (!v || (!v.reportFallbackPage && (deps.sdk?.() || !v.sampled))) return;
     emit({
       trace_id: v.trace,
       span_id: v.span,
@@ -296,14 +375,15 @@ export function startRum(deps: RumDeps): () => void {
   function begin(input: Input, at: number, opts: { name?: string | null; source?: Source; fallback?: string | null; parent?: Op; max?: number; attach?: boolean; page?: string; paint?: boolean }): Op {
     while (open.length >= MAX_OPEN) end(open[0]!, "cancelled");
     const parent = opts.parent;
+    const sdkCtx = parent ? null : safeSdkTrace("op");
     const op: Op = {
       name: opts.name ?? null,
       source: opts.name ? (opts.source ?? "fixed") : "none",
       fallback: opts.fallback ?? null,
-      trace: parent?.trace ?? newTraceId(),
+      trace: parent?.trace ?? sdkCtx?.traceId ?? newTraceId(),
       span: newSpanId(),
-      parent: parent?.span,
-      sampled: parent ? parent.sampled : ratioKnown && random() < ratio,
+      parent: parent ? parent.span : sdkCtx?.parentSpanId || undefined,
+      sampled: parent ? parent.sampled : typeof sdkCtx?.sampled === "boolean" ? sdkCtx.sampled : ratioKnown && random() < ratio,
       start: at,
       page: opts.page ?? view?.page ?? last.page,
       input,
@@ -389,11 +469,20 @@ export function startRum(deps: RumDeps): () => void {
     }, QUIET_MS);
   }
 
+  function markChatSwitch(step: "start" | "ready") {
+    try {
+      performance.mark(`persona.chat.switch.${step}`);
+    } catch {
+      // timing marks must never break RUM
+    }
+  }
+
   function end(op: Op, status: Status, at = now()) {
     if (op.ended) return;
     drop(op);
     op.endAt = at;
     if (!op.name) return; // never named: not an operation
+    if (op.name === "chat.switch" && status === "ok") markChatSwitch("ready");
     if (view) view.ops++;
     recent.push(op);
     const cutoff = at - RECENT_MS;
@@ -557,10 +646,23 @@ export function startRum(deps: RumDeps): () => void {
     }
     const span = newSpanId();
     // the SDK's own request spans and trace context while it runs
-    const traced = op.sampled && !deps.sdk?.();
+    const sdkOn = Boolean(deps.sdk?.());
+    const traced = op.sampled && !sdkOn;
     const headers: Record<string, string> = traced ? { traceparent: traceparent(op.trace, span, true), "X-Client-Request-Id": span } : {};
+    const captureFetch = sdkOn ? deps.sdkTrace?.captureFetch : undefined;
     return {
       headers,
+      wrap: captureFetch
+        ? <T>(run: () => T): T => {
+            const captured = captureFetch(run);
+            const clean = sanitizeSdkTrace(captured.trace);
+            if (clean && !op.requestBound) {
+              bindOpTrace(op, clean);
+              op.requestBound = true;
+            }
+            return captured.result;
+          }
+        : undefined,
       end(status, endAt) {
         tried.end(status, endAt);
         op.pending--;
@@ -616,7 +718,9 @@ export function startRum(deps: RumDeps): () => void {
       beginView(next.page);
       const name = next.chat && !sameChat ? "chat.switch" : "nav";
       const latest = open[open.length - 1];
-      const op = latest && latest.attachUntil >= 0 && at - latest.start <= PRESS_MS ? latest : begin("route", at, { name, source: "route", page: next.page });
+      const reused = Boolean(latest && latest.attachUntil >= 0 && at - latest.start <= PRESS_MS);
+      const op = reused ? latest! : begin("route", at, { name, source: "route", page: next.page });
+      if (reused && !op.requestBound && op.requests === 0) bindOpTrace(op, safeSdkTrace("op"));
       rename(op, name, "route");
       // A switch still waiting for its chat's data when the person goes on never gets it: it ends cancelled now, not
       // at SWITCH_MAX_MS as a timeout that counts a wait nobody had.
@@ -631,6 +735,7 @@ export function startRum(deps: RumDeps): () => void {
         op.chat = next.chat;
         op.waits.add("data");
         limit(op, SWITCH_MAX_MS);
+        markChatSwitch("start");
       }
       paintMark(op, "route_paint");
     }),
@@ -732,9 +837,29 @@ export function startRum(deps: RumDeps): () => void {
         view.longFrames++;
         view.blocking += Number(attrs.blocking) || 0;
       }
-      const span = (trace: string, parent: string): WebSpan => ({ trace_id: trace, span_id: newSpanId(), parent_id: parent, kind: "long_frame", name: "long_frame", start: epoch(e.startTime), duration: ms(e.duration), attrs });
+      const span = (trace: string, parent: string): WebSpan => ({
+        trace_id: trace,
+        span_id: newSpanId(),
+        parent_id: parent,
+        kind: "long_frame",
+        name: "long_frame",
+        start: epoch(e.startTime),
+        duration: ms(e.duration),
+        attrs,
+      });
       if (owner?.sampled) emit(span(owner.trace, owner.span));
-      else if (view?.undecided) {
+      else if (deps.sdk?.()) {
+        const sdkCtx = safeSdkTrace("view");
+        if (sdkCtx?.sampled === false) continue;
+        if (sdkCtx?.parentSpanId) {
+          emit(span(sdkCtx.traceId, sdkCtx.parentSpanId));
+        } else if (view?.undecided) {
+          if (view.buffer.length < MAX_VIEW_BUFFER) view.buffer.push(span(view.trace, view.span));
+        } else if (view && (typeof sdkCtx?.sampled === "boolean" ? sdkCtx.sampled : view.sampled)) {
+          const { trace, parent } = fallbackViewParent(view, sdkCtx);
+          emit(span(trace, parent));
+        }
+      } else if (view?.undecided) {
         if (view.buffer.length < MAX_VIEW_BUFFER) view.buffer.push(span(view.trace, view.span));
       } else if (view?.sampled) emit(span(view.trace, view.span));
     }
@@ -751,7 +876,23 @@ export function startRum(deps: RumDeps): () => void {
   let rules: RuleCounts | null = null;
   const probe = () => {
     const v = view;
-    if (stopped || !v?.sampled || doc.visibilityState === "hidden" || open.some((o) => o.name)) return;
+    if (stopped || !v || doc.visibilityState === "hidden" || open.some((o) => o.name)) return;
+    const sdkOn = Boolean(deps.sdk?.());
+    const sdkCtx = sdkOn ? safeSdkTrace("view") : null;
+    const sampled = typeof sdkCtx?.sampled === "boolean" ? sdkCtx.sampled : v.sampled;
+    if (!sampled) return;
+    let traceId = v.trace;
+    let parentId = v.span;
+    if (sdkOn) {
+      if (sdkCtx?.parentSpanId) {
+        traceId = sdkCtx.traceId;
+        parentId = sdkCtx.parentSpanId;
+      } else {
+        const fallback = fallbackViewParent(v, sdkCtx);
+        traceId = fallback.trace;
+        parentId = fallback.parent;
+      }
+    }
     const at = now();
     const measured = probeLayout(doc, now, true);
     const counted = now();
@@ -759,9 +900,9 @@ export function startRum(deps: RumDeps): () => void {
     const counts = pageCounts(doc);
     const end = now();
     emit({
-      trace_id: v.trace,
+      trace_id: traceId,
       span_id: newSpanId(),
-      parent_id: v.span,
+      parent_id: parentId,
       kind: "probe",
       name: "layout",
       start: epoch(at),
@@ -796,7 +937,11 @@ export function startRum(deps: RumDeps): () => void {
   doc.addEventListener("visibilitychange", onVisibility);
   stops.push(() => doc.removeEventListener("visibilitychange", onVisibility));
   // after the link's own pagehide (a drop still open), whatever is queued goes out before the page does
-  const onPageHide = () => void sender.flush(true);
+  const onPageHide = () => {
+    if (stopped) return;
+    if (view?.reportFallbackPage) endView("hidden");
+    void sender.flush(true);
+  };
   const win = deps.link?.win ?? (typeof window === "undefined" ? undefined : window);
   win?.addEventListener("pagehide", onPageHide);
   stops.push(() => win?.removeEventListener("pagehide", onPageHide));

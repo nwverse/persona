@@ -1,12 +1,18 @@
 package persona.spacepro.state
 
+import persona.core.contracts.AgentState
+import persona.core.contracts.Interaction
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoState
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.parseTime
 import persona.core.contracts.state
+import persona.core.domain.tasks.SessionReviewPresentation
+import persona.core.domain.tasks.isClosedForHistory
+import persona.core.domain.tasks.isSupersededFailedStart
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -18,6 +24,42 @@ enum class GlanceDue { Overdue, Today, Soon, Later }
 data class GlanceDone(val id: String, val title: String, val at: Instant?)
 
 data class GlanceFollow(val id: String, val title: String, val due: GlanceDue?, val dueDay: LocalDate?, val waiting: Boolean)
+
+/** A label for the next review, never its body, commands, answers, or tool input. */
+data class GlanceReview(
+    internal val occurrenceKey: String,
+    internal val hubGeneration: Long,
+    internal val focusEpoch: Long,
+    val kind: String,
+    val title: String?,
+    val computerName: String?,
+    val advances: Boolean,
+) {
+    override fun toString(): String = "GlanceReview(advances=$advances)"
+}
+
+internal fun SpatialUiState.glanceReview(): GlanceReview? {
+    if (workspaceMode.requiresPairingForReview || overviewExcludedByFocus) return null
+    val request = nextReviewRequest ?: return null
+    val sensitive = request.secret == true || request.isSecretRun || request.isSecretHandoff ||
+        request.fields?.any { it.secret } == true
+    val title = request.overviewTitle(sessionByKey[request.sessionKey])
+    val computer = if (sensitive) null else machineById[request.machineId]?.name
+        ?.takeIf { it.isNotBlank() && it != request.machineId && it != title }
+    return GlanceReview(
+        occurrenceKey = SessionReviewPresentation.occurrenceKey(request),
+        hubGeneration = machineTelemetry.hubGeneration,
+        focusEpoch = overviewFocusEpoch,
+        kind = request.kind,
+        title = title,
+        computerName = computer,
+        advances = (subwindowMode as? SubwindowMode.NeedsYouReviewer)?.interactionId != null && needsYouCount > 1,
+    )
+}
+
+internal val WorkspaceMode.requiresPairingForReview: Boolean
+    get() = this == WorkspaceMode.Unpaired || (this is WorkspaceMode.Live &&
+        (connectionState == ConnectionState.Revoked || connectionState == ConnectionState.CertificateMismatch))
 
 /** One computer: online status plus rich live telemetry from the Persona server (null until reported). */
 data class GlanceComputer(
@@ -50,9 +92,10 @@ data class OverviewGlance(
     /** Open overdue to-dos the list has no place for (beyond [MAX_OVERDUE], or overdue longer than [STALE_AFTER_DAYS]). */
     val moreOverdueCount: Int,
     val computers: List<GlanceComputer>,
-    val tokensToday: Long,
-    val tokensYesterday: Long,
+    val tokensToday: Long?,
+    val tokensYesterday: Long?,
     val needsYouCount: Int,
+    val review: GlanceReview? = null,
 ) {
     val onlineCount: Int get() = computers.count { it.online }
     val overdueCount: Int get() = followUps.count { it.due == GlanceDue.Overdue } + moreOverdueCount
@@ -89,17 +132,18 @@ data class OverviewGlance(
                     machineLoads = if (slice.metricsUnsupported) emptyMap() else slice.machineLoads,
                     machineMetrics = if (slice.metricsUnsupported) emptyMap() else slice.machineMetrics,
                 ),
-                tokensToday = slice.tokenUsage.recentDays.firstOrNull { it.date == today.toString() }?.total ?: 0L,
-                tokensYesterday = slice.tokenUsage.recentDays.firstOrNull { it.date == today.minusDays(1).toString() }?.total ?: 0L,
+                tokensToday = slice.tokenUsage.sampleOn(today)?.total,
+                tokensYesterday = slice.tokenUsage.sampleOn(today.minusDays(1))?.total,
                 needsYouCount = slice.needsYouCount,
+                review = slice.review.takeIf { slice.connected && !slice.focusExcluded },
             )
         }
 
-        /** To-dos closed yesterday in [zone], newest first; a cancelled one was not done. */
+        /** A stored completion timestamp alone can also represent a cancelled or failed launch. */
         fun doneYesterday(todos: List<Todo>, today: LocalDate, zone: ZoneId): List<GlanceDone> {
             val yesterday = today.minusDays(1)
             return todos.asSequence()
-                .filter { !it.isCancelled }
+                .filter { !it.isCancelled && it.isClosedForHistory() && !it.isSupersededFailedStart() }
                 .mapNotNull { todo -> todo.done?.let { at -> todo to at } }
                 .filter { (_, at) -> at.atZone(zone).toLocalDate() == yesterday }
                 .sortedByDescending { (_, at) -> at }
@@ -236,5 +280,55 @@ enum class GlanceLoad { Normal, Raised, High;
             percent >= 75 -> Raised
             else -> Normal
         }
+    }
+}
+
+/** What the side micro anchor's status dot shows (one state at a time, highest urgency wins). */
+enum class MicroAnchorAgentState { Disconnected, Pending, Working, Idle }
+
+/**
+ * The anchor's microphone indicator. [Live] is only shown after an actual non-silent audio frame arrived: requesting
+ * the microphone (or receiving silence while the stream holds it) stays [Silenced].
+ */
+enum class MicroAnchorMicState { Off, Live, Silenced }
+
+/** Projection for the resident side micro anchor (160 x 48 dp): pending count, agent state and real audio state. */
+data class MicroAnchorState(
+    val connected: Boolean,
+    val pendingCount: Int,
+    val agentState: MicroAnchorAgentState,
+    val micState: MicroAnchorMicState,
+)
+
+object MicroAnchorProjection {
+    /**
+     * Builds the anchor projection from the cockpit state. [listening] is whether capture was requested; [receivedAudibleFrame]
+     * must be true only when the engine reported a non-silent frame, so a stream that holds the microphone never lights up.
+     */
+    fun from(
+        state: SpatialUiState,
+        listening: Boolean = false,
+        receivedAudibleFrame: Boolean = false,
+    ): MicroAnchorState {
+        val connected = state.workspaceMode != WorkspaceMode.Unpaired
+        val pendingCount = if (connected) state.needsYouCount else 0
+        val working = connected && state.sessions.any { it.foldedState == AgentState.Working }
+        val agentState = when {
+            !connected -> MicroAnchorAgentState.Disconnected
+            pendingCount > 0 -> MicroAnchorAgentState.Pending
+            working -> MicroAnchorAgentState.Working
+            else -> MicroAnchorAgentState.Idle
+        }
+        val micState = when {
+            !listening -> MicroAnchorMicState.Off
+            receivedAudibleFrame -> MicroAnchorMicState.Live
+            else -> MicroAnchorMicState.Silenced
+        }
+        return MicroAnchorState(
+            connected = connected,
+            pendingCount = pendingCount,
+            agentState = agentState,
+            micState = micState,
+        )
     }
 }

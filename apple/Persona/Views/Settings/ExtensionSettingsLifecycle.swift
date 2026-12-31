@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 /// Capabilities follow provenance, never the extension's current running state.
 /// Raw origins may contain local paths or credentials and must not be shown.
@@ -438,7 +439,9 @@ nonisolated struct ExtensionSettingsPolicy {
     func loadOperations() async { await operations.reload(manager: manager) }
 
     private func record(_ error: Error) {
-        if let apiError = error as? APIError, [404, 405, 501].contains(apiError.status) {
+        if ExtensionStorageChoice.matches(error: error) {
+            self.error = ExtensionStorageChoice.guidance()
+        } else if let apiError = error as? APIError, [404, 405, 501].contains(apiError.status) {
             self.error = String(localized: "This assistant does not provide this action.")
         } else { self.error = error.localizedDescription }
     }

@@ -49,9 +49,7 @@ func sameDay(t *testing.T, dir string, calls, wantCalls map[string]int, wantPrin
 			t.Errorf("step %s asked %d times, want %d", step, calls[step], n)
 		}
 	}
-	if got := ckptFingerprint(t, dir); got != wantPrint {
-		t.Errorf("the day left a different state:\n%s\nwant:\n%s", got, wantPrint)
-	}
+	assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, "yielded day")
 }
 
 // lockIsFree fails the test if the store's lock cannot be had: a wait for the host must not keep it.

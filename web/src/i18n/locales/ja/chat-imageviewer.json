@@ -11,8 +11,8 @@
   "close": "閉じる（Esc）",
   "open_in_new_tab": "新しいタブで開く",
   "unreadable": "画像を読み込めません",
-  "zoomed_hint": "ドラッグで移動、ダブルクリックで元に戻す",
-  "zoom_hint": "スクロールまたはダブルクリックで拡大",
+  "zoomed_hint": "ドラッグまたはスクロールで移動、ダブルクリックで元に戻す",
+  "zoom_hint": "ピンチまたはダブルクリックで拡大",
   "add_to_composer": "入力欄に追加",
   "previous": "前へ（←）",
   "next": "次へ（→）"

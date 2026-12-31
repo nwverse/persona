@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -22,9 +24,9 @@ func findingReceiver(t *testing.T, s *Service, title, notes, supervisor, criteri
 	return receiver
 }
 
-func askOwnerToStop(t *testing.T, s *Service, id, recommend string) *acceptAsk {
+func askOwnerToStop(t *testing.T, s *Service, id, recommend string) *acceptance.Ask {
 	reviewTask(t, s, id, map[string]any{
-		"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": reviewNeedsUser,
+		"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": todobook.ReviewNeedsUser,
 		"why_owner": whyPriority, "reason": "Continue the recovery?", "recommend": recommend,
 		"options":         []map[string]string{{"label": "Stop work", "leads_to": "Abandon the recovery"}, {"label": "Continue", "leads_to": "Keep investigating"}},
 		"cost_of_waiting": "No dependent work is blocked",
@@ -69,11 +71,11 @@ func testOwnerCancellation(t *testing.T, scenario string) {
 			t.Fatal("expected a replacement card")
 		}
 	}
-	if _, err := reviewErr(s, receiver.ID, map[string]any{"verdict": reviewCancelled, "note": "Stop work"}); err == nil {
+	if _, err := reviewErr(s, receiver.ID, map[string]any{"verdict": todobook.ReviewCancelled, "note": "Stop work"}); err == nil {
 		t.Fatal("a note alone bypassed the finding guard")
 	}
 	cancel := func(id, decision string) {
-		reviewTask(t, s, id, map[string]any{"verdict": reviewCancelled, "owner_cancel_decision_id": decision, "note": "Stop work"})
+		reviewTask(t, s, id, map[string]any{"verdict": todobook.ReviewCancelled, "owner_cancel_decision_id": decision, "note": "Stop work"})
 	}
 	pending := scenario == "pending" || scenario == "superseded_open"
 	if pending {
@@ -86,7 +88,7 @@ func testOwnerCancellation(t *testing.T, scenario string) {
 	failSupervisionIf(t, !pending && (got.DoneAt == nil || got.DoneBy != db.DoneByCancelled), "not cancelled: %+v", got)
 	f := todoNow(s, parent.ID).Supervision.Investigation.Items[0]
 	failSupervisionIf(t, !reflect.DeepEqual(f.OwnerAbandonments[receiver.ID], d) || f.Disposition.Done != "" ||
-		!slices.Equal(f.Disposition.followUpIDs(), binding.followUpIDs()), "lost binding or decision: %+v", f)
+		!slices.Equal(f.Disposition.FollowUpIDs(), binding.FollowUpIDs()), "lost binding or decision: %+v", f)
 	failSupervisionIf(t, findingActionMet(got.Supervision, f.Next), "abandonment became a completed action")
 	ledgers, err := st.ListTodoSupervision(ctx)
 	requireSupervisionOK(t, err)
@@ -117,7 +119,7 @@ func testOwnerCancellation(t *testing.T, scenario string) {
 		_, err = confirmTestFindings(s, parent.ID, report.Version, binding)
 		requireSupervisionOK(t, err)
 	case "completed":
-		reviewTask(t, s, other.ID, map[string]any{"verdict": reviewAccepted})
+		reviewTask(t, s, other.ID, map[string]any{"verdict": todobook.ReviewAccepted})
 	case "unauthorized":
 		forceCancel(other.ID, "No owner decision")
 	case "reopened", "reopened_open":
@@ -138,14 +140,14 @@ func testOwnerCancellation(t *testing.T, scenario string) {
 	}
 	aggregate := s.investigationAggregateError(ctx, currentParent, currentParent.Supervision, nil)
 	transition := s.investigationTransitionError(ctx, currentParent, currentParent.Supervision, nil)
-	_, review := reviewErr(s, parent.ID, map[string]any{"verdict": reviewAccepted, "note": "Reviewed the findings.", "checks": completeReviewChecks(currentParent)})
+	_, review := reviewErr(s, parent.ID, map[string]any{"verdict": todobook.ReviewAccepted, "note": "Reviewed the findings.", "checks": completeReviewChecks(currentParent)})
 	result := todoNow(s, parent.ID)
 	switch scenario {
 	case "unauthorized", "superseded", "reopened", "pending":
 		failSupervisionIf(t, aggregate == nil || transition == nil || review == nil || result.DoneAt != nil,
 			"invalid closeout: %v / %v / %v", aggregate, transition, review)
 	default:
-		failSupervisionIf(t, aggregate != nil || transition != nil || review != nil || result.DoneAt == nil || result.Supervision.State != reviewAccepted,
+		failSupervisionIf(t, aggregate != nil || transition != nil || review != nil || result.DoneAt == nil || result.Supervision.State != todobook.ReviewAccepted,
 			"blocked closeout: %v / %v / %v", aggregate, transition, review)
 	}
 }
@@ -201,7 +203,7 @@ func TestInvestigationOwnerCancellationRejectsUnverifiedDecisions(t *testing.T) 
 		s.todos.mu.Lock()
 		s.todos.todos[parent.ID].Supervision.Supervisor = "archived-dir"
 		s.todos.mu.Unlock()
-		if _, err := s.setArchived(context.Background(), "server", "archived-dir", true, titleByUser); err != nil {
+		if _, err := s.archive().Set(context.Background(), "server", "archived-dir", true, titleByUser); err != nil {
 			t.Fatal(err)
 		}
 		d := db.TodoDecisionRow{ID: "dec_owner", TodoID: receiver.ID, Question: "Continue?", Choice: "Stop work", Source: db.DecisionCard, SourceMessage: "question-card", SourceMachine: "box", SourceSession: "agent", CreatedAt: time.Now().UTC()}

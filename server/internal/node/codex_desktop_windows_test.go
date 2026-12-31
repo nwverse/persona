@@ -12,28 +12,30 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func resetCodexPipeSeen() { codexPipeSeen = codexdesktop.PipeProbe{} }
+func resetCodexPipeSeen() { codexdesktop.CodexPipeUp = new(codexdesktop.PipeProbe).Up }
 
 func TestCodexDesktopAvailableNeedsThePipeAndTheAppsHome(t *testing.T) {
 	home, _ := startFakeCodexBus(t, "thread-a")
-	if !codexDesktopAvailable(home) {
+	if !codexdesktop.CodexDesktopAvailable(home) {
 		t.Fatal("the App's home is not seen")
 	}
-	if codexDesktopAvailable(t.TempDir()) {
+	if codexdesktop.CodexDesktopAvailable(t.TempDir()) {
 		t.Fatal("a home without the App's state is the App's")
 	}
 	noFakeCodexBus(t)
-	if codexDesktopAvailable(home) {
+	if codexdesktop.CodexDesktopAvailable(home) {
 		t.Fatal("no bus, yet the App is seen")
 	}
 }
@@ -42,8 +44,8 @@ func TestCodexDesktopAvailableNeedsThePipeAndTheAppsHome(t *testing.T) {
 // is waited for and nothing is sent.
 func TestSendCodexDesktopRefusesAtOnceWhenTheLinkCannotOpen(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-a")
-	defer func(f func(string) error) { openCodexThread = f }(openCodexThread)
-	openCodexThread = func(string) error { return fmt.Errorf("codex:// is not registered") }
+	defer func(f func(string) error) { codexdesktop.OpenCodexThread = f }(codexdesktop.OpenCodexThread)
+	codexdesktop.OpenCodexThread = func(string) error { return fmt.Errorf("codex:// is not registered") }
 	n := &Node{dir: t.TempDir()}
 	start := time.Now()
 	err := n.sendCodexDesktop(context.Background(), codexSource{home: home, thread: "thread-b"}, "hello", nil)
@@ -85,7 +87,7 @@ func TestSendCodexDesktopSendsImagesAsLocalFiles(t *testing.T) {
 // The App's chat lists with the App's sidebar on Windows paths too: a project's root and a thread's directory in
 // another case are the same place.
 func TestCodexDesktopProjectRootIgnoresCase(t *testing.T) {
-	a := &codexAppState{projects: map[string]codexAppProject{"p1": newCodexAppProject("Alpha", []string{`C:\Work\Alpha`})}}
+	a := &codexAppState{projects: map[string]appdb.CodexAppProject{"p1": appdb.NewCodexAppProject("Alpha", []string{`C:\Work\Alpha`})}}
 	if id, name := a.project("t", `c:\work\alpha\sub`); id != "p1" || name != "Alpha" {
 		t.Fatalf("project = %q %q", id, name)
 	}
@@ -181,7 +183,7 @@ func TestCodexHeldByARunningCLIIsNotResumable(t *testing.T) {
 	if s.Capabilities == nil || s.Capabilities.Send || s.Status != proto.StatusWorking || !strings.HasPrefix(s.ReadOnlyReason, codexHolderCLI) {
 		t.Fatalf("running CLI's thread: status %q reason %q caps %+v", s.Status, s.ReadOnlyReason, s.Capabilities)
 	}
-	if n.codexResumable(t.Context(), startThread) {
+	if n.codexResumableIn(t.Context(), startThread, nil) {
 		t.Fatal("resumable while a Codex holds its rollout")
 	}
 	// The list's scan may be up to 30 seconds old: a resume looks again.
@@ -247,16 +249,16 @@ func TestPrivateSocketOnWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	if err := privateSocket(socket); err != nil {
+	if err := codexdaemon.PrivateSocket(socket); err != nil {
 		t.Fatalf("a socket only this user may use: %v", err)
 	}
 	if err := grantEveryone(socket); err != nil {
 		t.Fatal(err)
 	}
-	if privateSocket(socket) == nil {
+	if codexdaemon.PrivateSocket(socket) == nil {
 		t.Fatal("a socket everyone may use is private")
 	}
-	if _, _, err := validateCodexEndpoint("unix://" + socket); err == nil {
+	if _, _, err := codexdaemon.ValidateEndpoint("unix://" + socket); err == nil {
 		t.Fatal("an endpoint everyone may use is accepted")
 	}
 }
@@ -277,10 +279,10 @@ func TestValidateCodexEndpointTakesADrivePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
-	if _, _, err := validateCodexEndpoint("unix://" + socket); err != nil {
+	if _, _, err := codexdaemon.ValidateEndpoint("unix://" + socket); err != nil {
 		t.Fatalf("unix://%s: %v", socket, err)
 	}
-	if _, _, err := validateCodexEndpoint("unix://" + socket + "?x=1"); err == nil {
+	if _, _, err := codexdaemon.ValidateEndpoint("unix://" + socket + "?x=1"); err == nil {
 		t.Fatal("a query is accepted")
 	}
 }
@@ -323,64 +325,26 @@ func grantEveryone(path string) error {
 	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
 }
 
-// npm's codex.cmd is never run with a message (cmd.exe would read it as commands): codex-start runs the codex.exe it
-// starts, with the variables its codex.js sets. Another batch file is refused with a message and run without one.
-func TestCodexStartProgramSkipsNpmsBatchShim(t *testing.T) {
-	prefix := t.TempDir()
-	shim := filepath.Join(prefix, "codex.cmd")
-	pkg := filepath.Join(prefix, "node_modules", "@openai", "codex")
-	exe := filepath.Join(pkg, "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
-	for _, p := range []string{shim, filepath.Join(pkg, "bin", "codex.js"), exe} {
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, nil, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	path, env, err := codexstart.StartProgram(shim, true, []string{"A=1", "CODEX_MANAGED_BY_BUN=1"})
-	if err != nil || path != exe {
-		t.Fatalf("ran %q (%v), want %q", path, err, exe)
-	}
-	if !slices.Contains(env, "A=1") || slices.Contains(env, "CODEX_MANAGED_BY_BUN=1") || !slices.Contains(env, "CODEX_MANAGED_BY_NPM=1") ||
-		!slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "CODEX_MANAGED_PACKAGE_ROOT=") }) {
-		t.Fatalf("env = %v", env)
-	}
-	other := filepath.Join(t.TempDir(), "cx.bat")
-	if err := os.WriteFile(other, nil, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := codexstart.StartProgram(other, true, nil); err == nil {
-		t.Fatal("a batch file was given the message")
-	}
-	if path, _, err := codexstart.StartProgram(other, false, nil); err != nil || path != other {
-		t.Fatalf("without a message: %q %v", path, err)
-	}
-	if path, _, err := codexstart.StartProgram(exe, true, nil); err != nil || path != exe {
-		t.Fatalf("an exe: %q %v", path, err)
-	}
-}
-
 func TestWindowsQueueWithoutFollower(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("USERPROFILE", home)
 	profile := filepath.Join(home, ".codex")
 	noFakeCodexBus(t)
-	oldCLI := codexDesktopQueueCLI
-	t.Cleanup(func() { codexDesktopQueueCLI = oldCLI })
+	oldCLI := codexdesktop.CodexDesktopQueueCLI
+	t.Cleanup(func() { codexdesktop.CodexDesktopQueueCLI = oldCLI })
 	probes := 0
-	codexDesktopQueueCLI = func(h string) string {
+	codexdesktop.CodexDesktopQueueCLI = func(h string) string {
 		probes++
 		if h == profile {
 			return "codex.exe"
 		}
 		return ""
 	}
-	if !codexDesktopAvailable(profile) || codexDesktopBusAvailable(profile) || codexDesktopAvailable("") {
+	if !codexdesktop.CodexDesktopAvailable(profile) || codexdesktop.CodexDesktopBusAvailable(profile) || codexdesktop.CodexDesktopAvailable("") {
 		t.Fatal("queue availability must not imply a follower pipe")
 	}
 	const id = "11111111-2222-4333-8444-555555555555"
-	openCodexThread = func(got string) error {
+	codexdesktop.OpenCodexThread = func(got string) error {
 		if got != id {
 			t.Fatal(got)
 		}
@@ -393,18 +357,18 @@ func TestWindowsQueueWithoutFollower(t *testing.T) {
 		t.Fatal("selected a CLI for a different profile")
 	}
 	src := codexSource{home: profile, thread: id}
-	pass := newCodexListPass()
+	pass := newListRound()
 	probes = 0
-	if !pass.desktopQueueAvailable(src) || !pass.desktopQueueAvailable(src) || probes != 1 {
+	if !pass.codex.desktopQueueAvailable(src) || !pass.codex.desktopQueueAvailable(src) || probes != 1 {
 		t.Fatalf("expected one queue probe per home, got %d", probes)
 	}
-	if pass.desktopQueueAvailable(codexSource{home: profile, thread: "invalid"}) {
+	if pass.codex.desktopQueueAvailable(codexSource{home: profile, thread: "invalid"}) {
 		t.Fatal("advertised send for an invalid thread")
 	}
-	if err := openCodexQueueThread(t.Context(), "other.exe", src); err == nil {
+	if err := codexdesktop.OpenCodexQueueThread(t.Context(), "other.exe", toCdxSource(src)); err == nil {
 		t.Fatal("accepted a different installation")
 	}
-	if err := openCodexQueueThread(t.Context(), "codex.exe", src); err != nil {
+	if err := codexdesktop.OpenCodexQueueThread(t.Context(), "codex.exe", toCdxSource(src)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -413,11 +377,11 @@ func TestWindowsQueueWithoutFollower(t *testing.T) {
 // asked to open a thread either: codex:// would reach the user's App.
 func useCodexPipe(t *testing.T, name string) {
 	t.Helper()
-	old, open := codexDesktopPipe, openCodexThread
-	codexDesktopPipe = name
-	openCodexThread = func(string) error { return fmt.Errorf("tests do not open codex:// links") }
+	old, open := codexdesktop.CodexPipeName, codexdesktop.OpenCodexThread
+	codexdesktop.CodexPipeName = func() string { return name }
+	codexdesktop.OpenCodexThread = func(string) error { return fmt.Errorf("tests do not open codex:// links") }
 	resetCodexPipeSeen()
-	t.Cleanup(func() { codexDesktopPipe, openCodexThread = old, open; resetCodexPipeSeen() })
+	t.Cleanup(func() { codexdesktop.CodexPipeName, codexdesktop.OpenCodexThread = old, open; resetCodexPipeSeen() })
 }
 
 func listenFakeCodexBus(t *testing.T) (string, net.Listener) {
@@ -437,10 +401,8 @@ func TestFocusLabGate(t *testing.T) {
 		if kind == "absent" {
 			noFakeCodexBus(t)
 		}
-		openCodexThread = func(string) error { t.Fatal("unexpected wake"); return nil }
-		old := codexDesktopQueueCLI
-		t.Cleanup(func() { codexDesktopQueueCLI = old })
-		codexDesktopQueueCLI = func(string) string { t.Fatal("automatic queue fallback"); return "" }
+		codexdesktop.OpenCodexThread = func(string) error { t.Fatal("unexpected wake"); return nil }
+		useCodexQueueCLI(t, func(string) string { t.Fatal("automatic queue fallback"); return "" })
 		path := writeCodexAppRollout(t, home, id, codexAppClient, t.TempDir())
 		n, _ := testNode(t)
 		n.codices = newCodexRegistry()
@@ -462,12 +424,12 @@ func TestFocusLabDefaultPipe(t *testing.T) {
 	t.Setenv("PERSONA_FOCUS_LAB_DIR", "")
 	id := newUUID()
 	home, bus := startFakeCodexBus(t, id)
-	openCodexThread = func(string) error { t.Fatal("unneeded wake"); return nil }
+	codexdesktop.OpenCodexThread = func(string) error { t.Fatal("unneeded wake"); return nil }
 	n := &Node{dir: t.TempDir()}
 	if _, h, _ := n.focusHold("session.send", id, "ok", sendOpts{}, false, nil); h {
 		t.Fatal("normal mode intercepted")
 	}
-	ctx := context.WithValue(t.Context(), sendTraceKey{}, "stable")
+	ctx := sessionexec.WithSendTrace(t.Context(), "stable")
 	if e := n.sendCodexDesktop(ctx, codexSource{home: home, thread: id}, "ok", nil); e != nil {
 		t.Fatal(e)
 	}
@@ -487,15 +449,13 @@ func TestFocusLabNative(t *testing.T) {
 			return s.call, func() { s.close() }
 		}, func(home, cli string) {
 			noFakeCodexBus(t)
-			openCodexThread = func(string) error { t.Fatal("URI invoked"); return nil }
-			old := codexDesktopQueueCLI
-			t.Cleanup(func() { codexDesktopQueueCLI = old })
-			codexDesktopQueueCLI = func(h string) string {
+			codexdesktop.OpenCodexThread = func(string) error { t.Fatal("URI invoked"); return nil }
+			useCodexQueueCLI(t, func(h string) string {
 				if h == home {
 					return cli
 				}
 				return ""
-			}
+			})
 		}, func(home, id string) (codexapptest.PrivateRequest, focusbox.Client) {
 			n, _ := testNode(t)
 			n.codices = newCodexRegistry()

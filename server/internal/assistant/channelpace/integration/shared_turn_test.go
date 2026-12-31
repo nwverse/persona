@@ -76,7 +76,7 @@ func (h *conversationHub) AppCall(_ context.Context, call assistant.AppCall) (js
 	defer h.mu.Unlock()
 	switch {
 	case call.AppID == assistant.AppChannels && call.Method == assistant.ChannelsList:
-		return json.Marshal(map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM,
+		return json.Marshal(map[string]any{"channels": []channel.View{{ID: channel.Feishu, Kind: channel.KindIM, Source: channel.SourceBuiltin, Installed: true}, {ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM,
 			Source: channel.SourcePlugin, Installed: true, State: channel.StateConnected, Capabilities: channel.Capabilities{MaxText: 4000, Threads: true}}}})
 	case call.AppID == assistant.AppChannels && call.Method == assistant.ChannelsSend:
 		var p struct {
@@ -149,12 +149,17 @@ func waitingOn(t *testing.T, h *conversationHub, messages ...string) *assistant.
 // following starts a service that takes runs up again.
 func following(t *testing.T, h *conversationHub, runs []*channel.Run) *assistant.Service {
 	t.Helper()
+	return followingOn(t, h, runs)
+}
+
+func followingOn(t *testing.T, h assistant.Hub, runs []*channel.Run) *assistant.Service {
+	t.Helper()
 	anchors := channelroute.Anchors{}.With(machine, session, assistantwire.ChannelAnchor{Contribution: "examplechat", ReplyTo: runs[0].ReplyTo, Sequence: 1})
 	raw, err := json.Marshal(map[string]any{"runs": runs, "channel_anchor": anchors})
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &platformtest.MemStore{}
+	store := &platformtest.ChannelStore{}
 	store.SetRaw("channels.state", raw)
 	s := assistant.New(assistant.Options{Hub: h, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
 	t.Cleanup(s.Close)
@@ -181,6 +186,21 @@ func ended(t *testing.T, s *assistant.Service, h *conversationHub, cond func(ask
 			t.Fatalf("still waiting; asked %d times, sent %v", len(asks), sent)
 		}
 	}
+}
+
+// eventually looks every few milliseconds until cond holds, and reports whether it did within d.
+func eventually(t *testing.T, d time.Duration, cond func() bool) bool {
+	t.Helper()
+	tick, end := time.NewTicker(10*time.Millisecond), time.After(d)
+	defer tick.Stop()
+	for !cond() {
+		select {
+		case <-tick.C:
+		case <-end:
+			return cond()
+		}
+	}
+	return true
 }
 
 func asked(n int) func([]map[string]any, map[string][]string) bool {
@@ -369,6 +389,7 @@ func TestAFailedAskLetsTheNextRunAsk(t *testing.T) {
 // A turn that took in the app's message ends without an answer. The turn that answers the ask is the run's own: its
 // steps show on the progress card, after those from before the app's message.
 func TestTheAskedTurnShowsItsSteps(t *testing.T) {
+	skipWithoutLarkModule(t)
 	t.Parallel()
 	step := func(id, command string) []proto.Item {
 		return []proto.Item{{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: id, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"` + command + `"}`)},

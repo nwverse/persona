@@ -2,6 +2,9 @@ import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "rea
 import { t } from "../../i18n";
 import {
   formatToolPayload,
+  handoffPreview,
+  inspectorTurns,
+  recoveryPreview,
   parseContextBlock,
   PREVIEW_LIMIT,
   segmentPreview,
@@ -13,6 +16,8 @@ import {
 import { formatHitRate, type SessionInsights } from "../../lib/session-insights";
 import { formatTokens, USAGE_COLOR } from "../../lib/tokens";
 import { cx } from "../../ui/atoms";
+import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
+import { ErrorDetailsText } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { useModalFocus } from "../../ui/overlay";
@@ -44,7 +49,12 @@ function injectionKindLabel(kind?: InjectionSemanticKind): string | null {
   return t(`chat-sessioninsights.inspector_inj_${kind}`);
 }
 
+const isMemoryIndex = (s: ContextSegment) => s.contextKind === "memory" && s.document?.label === "MEMORY.md";
+const restored = (s: ContextSegment) => s.contextKind === "handoff" || s.contextKind === "recovery";
+
 function segmentLabel(s: ContextSegment) {
+  if (restored(s) || isMemoryIndex(s)) return injectionKindLabel(s.contextKind)!;
+  if (s.primaryRule && s.document) return t(`chat-sessioninsights.inspector_rules_${s.document.scope}`);
   if (s.kind === "runtime") return t(s.id.startsWith("system") ? "chat-sessioninsights.inspector_prompt" : "chat-sessioninsights.inspector_builtin_tools");
   if (s.label === "skills" && !s.document && s.kind === "system") return t("chat-sessioninsights.inspector_skills");
   if (s.label?.startsWith("global ")) return t("chat-sessioninsights.inspector_global", { file: s.label.slice(7) });
@@ -59,28 +69,12 @@ const size = (tokens: number) => t("chat-sessioninsights.inspector_size", { toke
 const counts = (s: ContextSegment) => s.server && t("chat-sessioninsights.inspector_tool_counts", { eager: s.server.eager_tools, lazy: s.server.lazy_tools });
 
 function segmentExcerpt(s: ContextSegment): string | undefined {
-  if (s.document?.description) return s.document.description;
-  if (s.server) return s.server.configured_only ? t("chat-sessioninsights.inspector_configured") : counts(s);
-  if (s.document && s.flag === "INJ") return s.document.preview.slice(0, 200);
-  if (!s.itemId) return undefined;
+  if (s.document && s.bucket === "skills") return s.document.description;
+  if (s.server && !s.server.configured_only) return counts(s);
+  if (!s.itemId || s.flag === "INJ" || s.kind === "tool") return undefined;
   const raw = s.parts[0]?.text;
   if (!raw) return undefined;
-  if (s.flag === "INJ") {
-    const parsed = parseContextBlock(raw);
-    if (parsed) return parsed.body.slice(0, 200);
-    return raw.replace(/^<[^>]+>/, "").replace(/<\/[^>]+>$/, "").trim().slice(0, 200);
-  }
   return raw.slice(0, 200);
-}
-
-function rowScopeTag(s: ContextSegment): string | null {
-  if (s.document && s.bucket === "system_and_rules") return scopeLabel(s);
-  if (s.flag === "INJ" && s.contextKind) {
-    const kindText = injectionKindLabel(s.contextKind);
-    const label = segmentLabel(s);
-    if (kindText && kindText.toLowerCase() !== label.toLowerCase()) return kindText;
-  }
-  return null;
 }
 
 function formatToolSections(segment: ContextSegment): { sections: { label?: string; text: string; isJson: boolean }[]; truncated: boolean } {
@@ -110,40 +104,64 @@ function formatToolSections(segment: ContextSegment): { sections: { label?: stri
   return { sections, truncated };
 }
 
-function Reader({ segment: s, onJumpToItem }: { segment: ContextSegment; onJumpToItem?: (id: string) => void }) {
+function RestoredContext({ body, recovery, filter }: { body: string; recovery: boolean; filter: string }) {
+  const handoff = recovery ? null : handoffPreview(body);
+  const records = recovery ? recoveryPreview(body) : null;
+  const structured = handoff?.turns.length || (records && Object.values(records).some(rows => rows.length));
+  const history = handoff?.history;
+  const contains = (value: string) => Boolean(filter && value.toLowerCase().includes(filter));
+  return <div className="space-y-5 leading-relaxed text-ink-2">
+    <p>{t(recovery ? "chat-sessioninsights.inspector_recovery_hint" : "chat-sessioninsights.inspector_handoff_hint")}</p>
+    {!structured ? <p className="whitespace-pre-wrap">{body}</p> : <>
+      {history && <DisclosureSection header={t("chat-sessioninsights.inspector_history")} lazy
+        key={String(contains(history))} defaultOpen={contains(history)} className="text-submeta text-ink-3">
+        <ErrorDetailsText text={history} />
+      </DisclosureSection>}
+      {handoff?.turns.map(({ role, text, quotes }, i) => <section key={i} className="space-y-1.5">
+        <h4 className="font-semibold text-ink">{t(`chat-sessioninsights.inspector_${role}`)}</h4>
+        {text.trim() && <p className={cx("whitespace-pre-wrap", role === "user" && "border-l-2 border-accent pl-3")}>{text.trim()}</p>}
+        {quotes.length > 0 && <DisclosureSection header={t("chat-sessioninsights.inspector_quote_details")} lazy
+          key={String(quotes.some(contains))} defaultOpen={quotes.some(contains)} className="text-submeta text-ink-3">
+          <ErrorDetailsText text={quotes.join("\n")} />
+        </DisclosureSection>}
+      </section>)}
+      {records && (["pending", "rules", "decisions"] as const).map(key => records[key].length > 0 &&
+        <section key={key} className="space-y-2">
+          <h4 className="font-semibold text-ink">{t(`chat-sessioninsights.inspector_${key}`)}</h4>
+          {records[key].map((value, i) =>
+            <p key={i} className="whitespace-pre-wrap border-l-2 border-line pl-3">{value}</p>)}
+        </section>)}
+    </>}
+  </div>;
+}
+
+function Reader({ segment: s, filter, onJumpToItem }: { segment: ContextSegment; filter: string; onJumpToItem?: (id: string) => void }) {
   const { text, truncated } = segmentPreview(s);
   const server = s.server;
   const parsedBlock = !server && !s.document && s.flag === "INJ" && text ? parseContextBlock(text) : null;
-  const badge = scopeLabel(s) || (server ? t(server.configured_only ? "chat-sessioninsights.inspector_configured" : "chat-sessioninsights.inspector_tools_and_mcp")
-    : s.flag !== "estimated" ? t(`chat-sessioninsights.inspector_label_${s.flag}`) : null);
-  const injKindChip = s.flag === "INJ" && s.contextKind ? injectionKindLabel(s.contextKind) : null;
-  const contextMetaChips = useMemo(() => {
-    const chips: string[] = [];
-    if (injKindChip && injKindChip !== badge) chips.push(injKindChip);
-    const attrs = parsedBlock?.attrs ?? s.contextAttrs;
-    if (attrs?.from && attrs?.to) chips.push(`${attrs.from} → ${attrs.to}`);
-    if (attrs?.model) chips.push(attrs.model);
-    if (s.document?.description && s.flag === "INJ") chips.push(s.document.description);
-    return chips;
-  }, [injKindChip, badge, parsedBlock, s.contextAttrs, s.document?.description, s.flag]);
+  const attrs = parsedBlock?.attrs ?? s.contextAttrs;
+  const source = s.document ? [scopeLabel(s), (s.primaryRule || isMemoryIndex(s)) && s.document.label]
+    : server ? [t(server.configured_only ? "chat-sessioninsights.inspector_configured" : "chat-sessioninsights.inspector_tools_and_mcp")]
+    : s.flag === "estimated" ? [] : [t(`chat-sessioninsights.inspector_label_${s.flag}`)];
+  const meta = [...source, attrs?.from && attrs.to && `${attrs.from} → ${attrs.to}`, attrs?.model, s.tokens > 0 && size(s.tokens)].filter(Boolean);
 
   const toolPayload = s.kind === "tool" ? formatToolSections(s) : null;
   const isMarkdownBody = !server && s.kind !== "tool" && s.kind !== "tools" && s.kind !== "runtime";
   const bodyText = parsedBlock ? parsedBlock.body : text;
+  const rawMatch = Boolean(filter && text.toLowerCase().includes(filter) &&
+    (!bodyText.toLowerCase().includes(filter) || (s.contextKind === "recovery" &&
+      bodyText.split("\n").some(line => line.startsWith("[") && line.toLowerCase().includes(filter)))));
   const displayTruncated = toolPayload ? toolPayload.truncated : truncated;
 
   return <div className="mx-auto max-w-3xl space-y-3 text-label [overflow-wrap:anywhere]" data-inspector-payload>
     <div className="flex flex-wrap items-center gap-1.5 text-submeta text-ink-3">
-      {badge && <span className="rounded-chip bg-hover-2 px-2 py-0.5 text-ink-2">{badge}</span>}
-      {contextMetaChips.map(chip => (
-        <span key={chip} data-inspector-context-chip className="rounded-chip bg-inset px-2 py-0.5 text-ink-2">{chip}</span>
-      ))}
-      {s.tokens > 0 && <span className="tabular-nums">{size(s.tokens)}</span>}
+      <span className="tabular-nums">{meta.join(" · ")}</span>
       {s.itemId && onJumpToItem && <button type="button" onClick={() => onJumpToItem(s.itemId!)}
         className="ml-auto min-h-8 rounded-lg px-2 text-submeta text-accent hover:bg-hover">{t("chat-sessioninsights.inspector_jump")}</button>}
     </div>
-    <h3 className="text-meta font-semibold leading-snug text-ink">{segmentLabel(s)}</h3>
-    {s.document?.description && s.flag !== "INJ" && <p className="text-label leading-relaxed text-ink-2">{s.document.description}</p>}
+    <h3 className="text-lg font-semibold leading-snug text-ink">{segmentLabel(s)}</h3>
+    {s.document?.description && <p className="text-label leading-relaxed text-ink-2">{s.document.description}</p>}
+    {isMemoryIndex(s) && <p className="leading-relaxed text-ink-2">{t("chat-sessioninsights.inspector_memory_hint")}</p>}
     {server ? <>
       <p className="text-submeta text-ink-3">{server.configured_only ? t("chat-sessioninsights.inspector_configured_hint") : counts(s)}</p>
       {(["eager", "lazy"] as const).map(kind => {
@@ -155,7 +173,7 @@ function Reader({ segment: s, onJumpToItem }: { segment: ContextSegment; onJumpT
             <code key={name} className="rounded-md bg-inset px-2 py-0.5 font-mono text-submeta text-ink-2">{name}</code>)}</div>
         </section>;
       })}
-      <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_trim")}</p>
+      {!server.configured_only && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_trim")}</p>}
     </> : toolPayload ? <>
       {toolPayload.sections.length > 0 ? <div className="space-y-2.5">
         {toolPayload.sections.map((section, idx) => (
@@ -170,6 +188,7 @@ function Reader({ segment: s, onJumpToItem }: { segment: ContextSegment; onJumpT
     </> : <>
       {s.kind === "tools" && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_tools_missing")}</p>}
       {bodyText ? (
+        restored(s) ? <RestoredContext body={bodyText} recovery={s.contextKind === "recovery"} filter={filter} /> :
         isMarkdownBody ? (
           <div data-inspector-markdown className="rounded-lg border border-line bg-inset/40 px-3.5 py-3 text-ink-2">
             <MarkdownOnDemand text={bodyText} small compact readOnly />
@@ -182,6 +201,10 @@ function Reader({ segment: s, onJumpToItem }: { segment: ContextSegment; onJumpT
       )}
       {displayTruncated && <p className="text-submeta text-ink-3">{t("chat-sessioninsights.inspector_truncated")}</p>}
     </>}
+    {s.flag === "INJ" && text && <DisclosureSection data-inspector-raw lazy header={t("ui-disclosure.raw")} key={String(rawMatch)} defaultOpen={rawMatch}
+      className="border-t border-line pt-2" headerClassName="flex min-h-8 items-center gap-2 rounded-lg text-submeta text-ink-2 hover:bg-hover">
+      <ErrorDetailsText text={text} />
+    </DisclosureSection>}
   </div>;
 }
 
@@ -210,14 +233,19 @@ export function ContextInspector({ data, selected, title, current: currentTokens
     ...data.buckets.filter(b => history(b.key) && b.key !== selected).map(b => b.key),
     "send_order",
   ]));
+  const [expanded, setExpanded] = useState(() => new Set<string>());
+  const turns = useMemo(() => inspectorTurns(data.sendOrder), [data]);
   const filter = query.trim().toLowerCase();
-  const matches = useMemo(() => (s: ContextSegment) => !filter || [segmentLabel(s), scopeLabel(s), rowScopeTag(s), s.document?.description,
+  const matches = useMemo(() => (s: ContextSegment) => !filter || [segmentLabel(s), scopeLabel(s), s.label, s.document?.label, s.document?.description, injectionKindLabel(s.contextKind),
     s.server?.eager_tool_names?.join(" "), s.server?.lazy_tool_names?.join(" "), segmentPreview(s).text]
     .some(value => value?.toLowerCase().includes(filter)), [filter]);
   const sections = useMemo(() => {
     const bucketSections = data.buckets.map(b => {
       const top = history(b.key) ? data.top.filter(s => s.bucket === b.key && matches(s)) : [];
-      const segments = b.segments.filter(s => !top.includes(s) && matches(s));
+      const segments = b.segments.filter(matches);
+      const rows = b.key === "conversation"
+        ? data.sendOrder.filter(s => (s.bucket === "conversation" || s.bucket === "tool_outputs") && matches(s))
+        : segments;
       const count = (b.key === "skills" || b.key === "tools_and_mcp") ? [...top, ...segments].filter(s => s.document || s.server).length : 0;
       const tok = b.unavailable ? "—" : formatTokens(b.tokens);
       return {
@@ -229,7 +257,7 @@ export function ContextInspector({ data, selected, title, current: currentTokens
         meta: count > 0 ? `${count} · ${tok}` : tok,
         top,
         segments,
-        rows: [...top, ...segments],
+        rows: [...rows, ...top.filter(s => !rows.includes(s))],
       };
     });
     const orderRows = data.sendOrder.filter(matches);
@@ -248,14 +276,21 @@ export function ContextInspector({ data, selected, title, current: currentTokens
   }, [data, matches]);
   const current = sections.find(s => s.key === selected);
   const chosenSection = choice ? sections.find(s => s.key === choice.section) : undefined;
-  const active = (chosenSection && chosenSection.rows.find(s => s.id === choice!.id))
-    || current?.rows[0]
-    || (filter ? sections.find(s => !s.isOrder && s.rows.length)?.rows[0] : undefined);
+  const chosen = chosenSection?.rows.find(s => s.id === choice?.id)
+    ?? (filter && (chosenSection?.key === "conversation" || chosenSection?.key === "turns_and_outputs")
+      ? turns.find(turn => turn.question?.id === choice?.id && turn.replies.some(matches))?.question : undefined);
+  const activeSection = chosen ? chosenSection : current?.rows.length ? current
+    : filter ? sections.find(s => !s.isOrder && s.rows.length) : undefined;
+  const active = chosen ?? activeSection?.rows[0];
   const { context, tokens } = insights;
   const hit = tokens && formatHitRate(tokens.cacheHitRate);
 
   useEffect(() => {
-    if (filter || choice) return;
+    if (filter) {
+      tree.current?.querySelector('[aria-pressed="true"]')?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    if (choice) return;
     tree.current?.querySelector(`[data-inspector-group="${selected}"]`)?.scrollIntoView?.({ block: "start" });
   }, [selected, loading, filter, choice]);
 
@@ -267,34 +302,67 @@ export function ContextInspector({ data, selected, title, current: currentTokens
     onSelect(key);
     tree.current?.querySelector(`[data-inspector-group="${key}"]`)?.scrollIntoView?.({ block: "start" });
   };
-  const row = (s: ContextSegment, sectionKey: string, fallbackKey: InspectorBucketKey, orderIndex?: number) => {
-    const subtitle = segmentExcerpt(s);
-    const scopeTag = rowScopeTag(s);
-    const bucketKey = s.bucket ?? fallbackKey;
-    return <button type="button" data-inspector-segment={s.kind} key={s.id} aria-pressed={active === s}
-      onClick={() => { setChoice({ section: sectionKey, id: s.id }); onSelect(bucketKey); setReading(true); }}
-      className={cx("flex min-h-9 w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-label",
-        active === s ? "bg-hover-2 text-ink" : "text-ink-2 hover:bg-hover")}>
+  const row = (s: ContextSegment, sectionKey: string, orderIndex?: number, turnTokens?: number) => {
+    const bucketKey = s.bucket ?? selected;
+    const excerpt = segmentExcerpt(s);
+    const question = turnTokens !== undefined;
+    const label = question && excerpt?.trim() ? excerpt : segmentLabel(s);
+    const showScope = s.bucket === "system_and_rules" && s.document && !s.primaryRule;
+    const tokens = turnTokens ?? s.tokens;
+    const pressed = active === s && sectionKey === activeSection?.key;
+    return <button type="button" data-inspector-segment={s.kind} key={s.id} aria-pressed={pressed}
+      onClick={() => { setChoice({ section: sectionKey, id: s.id }); onSelect(sectionKey === "conversation" ? "conversation" : bucketKey); setReading(true); }}
+      className={cx("flex min-h-8 min-w-0 w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-label",
+        pressed ? "bg-hover-2 text-ink" : "text-ink-2 hover:bg-hover")}>
       {orderIndex !== undefined && (
-        <span className="mt-0.5 inline-flex shrink-0 items-center gap-1.5 text-submeta tabular-nums text-ink-3">
+        <span className="inline-flex shrink-0 items-center gap-1.5 text-submeta tabular-nums text-ink-3">
           <span aria-hidden className="size-2 rounded-full" style={{ backgroundColor: inspectorColor(bucketKey) }} />
           <span className="w-4 text-right">{orderIndex}</span>
         </span>
       )}
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5">
-          <span className="min-w-0 truncate font-medium">{segmentLabel(s)}</span>
-          {scopeTag && (
-            <span data-inspector-row-tag className="shrink-0 rounded-chip bg-inset px-1.5 py-0.5 text-submeta font-normal text-ink-3">
-              {scopeTag}
-            </span>
-          )}
-        </span>
-        {subtitle && <span className="mt-0.5 line-clamp-2 text-submeta text-ink-3 [overflow-wrap:anywhere]">{subtitle}</span>}
+      <span className="min-w-0 flex-1 truncate">
+        {showScope && <span className="text-ink-3">{scopeLabel(s)} · </span>}
+        <span className="font-medium">{label}</span>
+        {orderIndex !== undefined && s.primaryRule && s.label &&
+          <span className="ml-2 text-submeta text-ink-3">{s.label}</span>}
+        {!question && excerpt && <span className="ml-2 text-submeta text-ink-3">{excerpt}</span>}
       </span>
-      {s.tokens > 0 && <span className="mt-0.5 shrink-0 text-submeta tabular-nums text-ink-3">{formatTokens(s.tokens)}</span>}
+      {(tokens > 0 || question) && <span className="shrink-0 text-submeta tabular-nums text-ink-3"
+        title={question ? t("chat-sessioninsights.inspector_turn_total", { tokens }) : undefined}>
+        {question && !tokens && data.buckets.find(b => b.key === bucketKey)?.unavailable ? "—" : formatTokens(tokens)}
+      </span>}
     </button>;
   };
+
+  const toggleExpanded = (id: string) => {
+    if (filter) return;
+    setExpanded(old => {
+      const next = new Set(old);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const turnRows = (key: string) => turns.map(({ question, replies, tokens }) => {
+    const children = replies.filter(matches);
+    if (!question) return children.map(s => row(s, key));
+    if (!matches(question) && !children.length) return null;
+    const open = filter ? children.length > 0 : expanded.has(question.id);
+    return <div key={question.id} data-inspector-turn>
+      <div className="flex items-center">
+        {children.length > 0 ? <DisclosureHeader open={open}
+          onToggle={() => toggleExpanded(question.id)}
+          className="flex size-8 shrink-0 items-center justify-center rounded-lg text-ink-3 hover:bg-hover">
+          <span className="sr-only">{t("chat-sessioninsights.inspector_replies")}</span>
+        </DisclosureHeader> : <span className="w-8 shrink-0" />}
+        {row(question, key, undefined, tokens)}
+      </div>
+      <DisclosureBody open={open} lazy className="ml-4 border-l border-line pl-2">
+        {children.map(s => row(s, key))}
+      </DisclosureBody>
+    </div>;
+  });
 
   return <div ref={root} role="dialog" tabIndex={-1} aria-labelledby={heading} data-context-inspector
     className="@container absolute inset-0 z-40 flex min-w-0 flex-col overflow-hidden bg-surface text-ink outline-none">
@@ -326,6 +394,8 @@ export function ContextInspector({ data, selected, title, current: currentTokens
         {loading && <p role="status" className="px-2 py-1 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_loading")}</p>}
         {sections.map(b => {
           if (filter && !b.rows.length) return null;
+          const configured = b.segments.filter(s => s.server?.configured_only);
+          const grouped = b.bucketKey === "conversation" || b.bucketKey === "turns_and_outputs";
           const open = !collapsed.has(b.key) || (Boolean(filter) && !b.isOrder);
           return <section
             key={b.key}
@@ -347,15 +417,23 @@ export function ContextInspector({ data, selected, title, current: currentTokens
               <span className="shrink-0 text-submeta font-normal tabular-nums text-ink-3">{b.meta}</span>
             </button>
             {open && <div className="pl-3" data-inspector-order-list={b.isOrder ? "" : undefined}>
-              {b.top.length > 0 && <div data-inspector-top>
-                <p className="px-2.5 py-1 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_top")}</p>
-                {b.top.map(s => row(s, b.key, b.bucketKey ?? selected))}
-              </div>}
-              {b.segments.map((s, index) => <div key={`${b.key}-${s.id}`}>
-                {!b.isOrder && s.document && s.document.scope !== b.segments[index - 1]?.document?.scope &&
-                  <p className="px-2.5 py-1 text-submeta font-medium text-ink-3">{scopeLabel(s)}</p>}
-                {row(s, b.key, b.bucketKey ?? selected, b.isOrder ? index + 1 : undefined)}
-              </div>)}
+              {grouped ? turnRows(b.key) : b.segments.map(s => {
+                if (b.isOrder) return row(s, b.key, data.sendOrder.indexOf(s) + 1);
+                if (!s.server?.configured_only) return row(s, b.key);
+                if (s !== configured[0]) return null;
+                return <DisclosureSection key={filter || "configured"} defaultOpen={Boolean(filter)} lazy
+                  header={<><span className="flex-1">{t("chat-sessioninsights.inspector_configured_group")}</span>
+                    <span className="tabular-nums text-ink-3">{t("chat-sessioninsights.inspector_order_count", { count: configured.length })}</span></>}
+                  headerClassName="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-label text-ink-2 hover:bg-hover">
+                  <p className="px-2.5 py-1 text-submeta leading-relaxed text-ink-3">{t("chat-sessioninsights.inspector_configured_hint")}</p>
+                  {configured.map(service => row(service, b.key))}
+                </DisclosureSection>;
+              })}
+              {b.top.length > 0 && <DisclosureSection data-inspector-top lazy key={filter ? "found" : "top"} defaultOpen={Boolean(filter && b.top.some(s => !b.segments.includes(s)))}
+                header={t("chat-sessioninsights.inspector_top")}
+                headerClassName="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-submeta text-ink-3 hover:bg-hover">
+                {b.top.map(s => row(s, b.key))}
+              </DisclosureSection>}
               {!loading && !b.rows.length && <p className="px-2.5 pb-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_empty")}</p>}
             </div>}
           </section>;
@@ -368,7 +446,7 @@ export function ContextInspector({ data, selected, title, current: currentTokens
         <button type="button" onClick={() => setReading(false)} className="mb-3 inline-flex min-h-8 items-center text-label text-accent @min-[44rem]:hidden">
           <Icon name="chevronLeft" size={14} />{t("chat-sessioninsights.breakdown_section")}
         </button>
-        {active ? <Reader segment={active} onJumpToItem={onJumpToItem} />
+        {active ? <Reader filter={filter} segment={active} onJumpToItem={onJumpToItem} />
           : <p className="text-label text-ink-3">{t(loading ? "chat-sessioninsights.inspector_loading" : filter ? "chat-sessioninsights.inspector_no_results" : "chat-sessioninsights.inspector_empty")}</p>}
       </div>
     </div>

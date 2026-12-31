@@ -10,6 +10,7 @@ import type { TasksPageSlotProps } from "../../core/module-host";
 import { getCachedTaskDetail, taskCompositeKey, taskIdleCue, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { useGroupPreview } from "../../lib/conversation-groups";
 import { sameManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { useUILab } from "../../lib/ui-lab-preferences";
@@ -55,6 +56,11 @@ import { settingsFieldClass } from "../../views/settings/SettingsParts";
 import { useTasksRailCollapsed, useTasksSplitWidth } from "../../views/tasks/tasks-split-layout";
 import { taskRowHover } from "../../views/tasks/TaskRowHover";
 import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
+import {
+  buildDirectionGroupMap,
+  directionGroupCapsuleStyle,
+  directionGroupDotStyle,
+} from "./direction-group-color";
 import { TaskStatusIndicator } from "./TaskStatusMark";
 import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
 import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
@@ -177,6 +183,7 @@ export function TaskWorkspaceBoard({
   refreshTick,
   onSelectTask,
   onSwitchToBasic,
+  requests,
   onRefresh,
   onNewTask,
   onToggleSidebar,
@@ -185,8 +192,12 @@ export function TaskWorkspaceBoard({
 }: TasksPageSlotProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const focused = useUILab("focused_directions", manager);
-  const leaders = useStore(({ assistant }) =>
-    focused && sameManager(assistant?.manager, manager) ? assistant?.leaders : undefined,
+  const assistant = useStore((s) => s.assistant);
+  const groupPreview = useGroupPreview(assistant);
+  const leaders = focused && sameManager(assistant?.manager, manager) ? assistant?.leaders : undefined;
+  const directionGroupById = useMemo(
+    () => buildDirectionGroupMap(assistant, manager, groupPreview),
+    [assistant, manager, groupPreview],
   );
   const currentScope = `${owner}\u0000${manager?.trim() || ""}`;
   const initialSnap = getCachedWorkspaceSnapshot(owner, manager);
@@ -1245,11 +1256,30 @@ export function TaskWorkspaceBoard({
                   {line2Cue.text}
                 </span>
               )}
-              {showDirectionTag && task.direction && (
-                <span className="max-w-28 shrink-0 truncate text-ink-3" data-testid="tw-direction-chip" title={task.direction.label}>
-                  {task.direction.label}
-                </span>
-              )}
+              {showDirectionTag && task.direction && (() => {
+                const dirGroup = directionGroupById.get(task.direction.id);
+                return dirGroup ? (
+                  <span
+                    className="tw-direction-group-pill"
+                    data-testid="tw-direction-chip"
+                    data-group-color={dirGroup.color}
+                    data-group-tag={dirGroup.tag}
+                    style={directionGroupCapsuleStyle(dirGroup.color)}
+                    title={`${task.direction.label} · ${dirGroup.tag}`}
+                  >
+                    <span
+                      className="tw-group-dot"
+                      aria-hidden="true"
+                      style={directionGroupDotStyle(dirGroup.color)}
+                    />
+                    <span className="min-w-0 truncate">{task.direction.label}</span>
+                  </span>
+                ) : (
+                  <span className="max-w-28 shrink-0 truncate text-ink-3" data-testid="tw-direction-chip" title={task.direction.label}>
+                    {task.direction.label}
+                  </span>
+                );
+              })()}
               {showParentHint && task.entry.parent_title && (
                 <span className="inline-flex min-w-0 shrink items-center gap-1 truncate text-ink-3">
                   <Icon name="layers" size={10} stroke={2} className="shrink-0" />
@@ -1417,15 +1447,34 @@ export function TaskWorkspaceBoard({
 
                   {hasContext && (
                     <div className="tw-history-meta" data-testid="tw-history-meta">
-                      {dirLabel && (
-                        <span
-                          className="tw-history-dir-label"
-                          data-testid="tw-history-direction"
-                          title={dirLabel}
-                        >
-                          {dirLabel}
-                        </span>
-                      )}
+                      {dirLabel && (() => {
+                        const histGroup = item.direction_id ? directionGroupById.get(item.direction_id) : undefined;
+                        return histGroup ? (
+                          <span
+                            className="tw-direction-group-pill tw-history-dir-pill"
+                            data-testid="tw-history-direction"
+                            data-group-color={histGroup.color}
+                            data-group-tag={histGroup.tag}
+                            style={directionGroupCapsuleStyle(histGroup.color)}
+                            title={`${dirLabel} · ${histGroup.tag}`}
+                          >
+                            <span
+                              className="tw-group-dot"
+                              aria-hidden="true"
+                              style={directionGroupDotStyle(histGroup.color)}
+                            />
+                            <span className="min-w-0 truncate">{dirLabel}</span>
+                          </span>
+                        ) : (
+                          <span
+                            className="tw-history-dir-label"
+                            data-testid="tw-history-direction"
+                            title={dirLabel}
+                          >
+                            {dirLabel}
+                          </span>
+                        );
+                      })()}
                       {dirLabel && parentTitle && (
                         <span className="shrink-0 opacity-60" aria-hidden="true">
                           ·
@@ -1517,6 +1566,7 @@ export function TaskWorkspaceBoard({
       !normalizedQuery && (foldedDirections[foldKey] ?? (focused && dir.uncategorized));
     const isScopeActive =
       !selectedId && !dir.uncategorized && activeDirectionId === dir.id;
+    const dirGroup = !dir.uncategorized ? directionGroupById.get(dir.id) : undefined;
     const toggleDir = () =>
       setFoldedDirections((prev) => ({ ...prev, [foldKey]: !isFolded }));
 
@@ -1527,6 +1577,8 @@ export function TaskWorkspaceBoard({
         data-testid="tw-direction-section"
         data-direction-id={dir.id}
         data-uncategorized={dir.uncategorized ? "true" : "false"}
+        data-group-color={dirGroup?.color}
+        data-group-tag={dirGroup?.tag}
         aria-label={dir.label}
       >
         <div
@@ -1569,12 +1621,24 @@ export function TaskWorkspaceBoard({
             }
             className="tw-dir-title-btn"
           >
-            <Icon
-              name={dir.uncategorized ? "inbox" : "target"}
-              size={13}
-              stroke={2}
-              className={cx("shrink-0", dir.uncategorized ? "text-ink-3" : "text-ink-2")}
-            />
+            {dirGroup ? (
+              <span
+                className="tw-group-dot"
+                data-testid="tw-direction-group-dot"
+                data-group-color={dirGroup.color}
+                data-group-tag={dirGroup.tag}
+                title={dirGroup.tag}
+                aria-hidden="true"
+                style={directionGroupDotStyle(dirGroup.color)}
+              />
+            ) : (
+              <Icon
+                name={dir.uncategorized ? "inbox" : "target"}
+                size={13}
+                stroke={2}
+                className={cx("shrink-0", dir.uncategorized ? "text-ink-3" : "text-ink-2")}
+              />
+            )}
             <span
               data-testid="tw-direction-title"
               className={cx("min-w-0 flex-1 truncate text-meta", dir.uncategorized ? "font-medium text-ink-2" : "font-semibold text-ink")}
@@ -1650,6 +1714,9 @@ export function TaskWorkspaceBoard({
         canWrite={canWrite}
         loading={isColdLoading}
         board={canvasBoard}
+        query={normalizedQuery}
+        includeOwnerAsks={!!requests && !activeDirectionId && !hasServerFilters}
+        requests={activeDirectionId ? undefined : requests}
         directionHistory={directionDoneCount > 0 && (
           <section className="flex flex-col gap-2" data-testid="tw-direction-history">
             <DisclosureHeader
@@ -1696,6 +1763,7 @@ export function TaskWorkspaceBoard({
         hydratedTitles={hydratedTitles}
         directionByTask={directionByTask}
         directionLabelById={directionLabelById}
+        directionGroupById={directionGroupById}
         directionOptions={directionOptions}
         workspaceTaskOptions={workspaceTaskOptions}
         resolveTitle={resolveBoardTaskTitle}
@@ -1731,7 +1799,7 @@ export function TaskWorkspaceBoard({
             inert={isRailCollapsed || undefined}
             aria-label={t("task-workspace.title")}
           >
-            <header className="tw-header">
+            <header className="tw-header flex h-14 shrink-0 items-center justify-between gap-1.5 border-b border-line px-3 sm:px-4">
               <div className="flex min-w-0 items-center gap-1.5">
                 {onToggleSidebar && (
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
@@ -2055,7 +2123,11 @@ export function TaskWorkspaceBoard({
                     <span className="min-w-0 flex-1 truncate text-meta font-medium">
                       {t("task-workspace.scope_all")}
                     </span>
-                    {board && globalDecisionBadgeCount === 0 && globalConflictBadgeCount === 0 && (
+                    {narrow && requests?.count ? (
+                      <span className="shrink-0 text-submeta text-ink-2 tabular-nums">
+                        {t("tasks-core.filter_needs_you")} {requests.count}
+                      </span>
+                    ) : board && globalDecisionBadgeCount === 0 && globalConflictBadgeCount === 0 && (
                       <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
                         {board.counts.open_total}
                       </span>

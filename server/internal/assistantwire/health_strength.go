@@ -74,6 +74,11 @@ type StrengthCard struct {
 	Version                             int64
 	At                                  time.Time
 	CreatedAt                           time.Time
+	// Optional U7 causal anchor of the card's feed entry (zero for legacy/test cards).
+	TurnID      FeedTurnID
+	AfterItemID FeedAnchorItemID
+	CausalSeq   int64
+	CausalEpoch int64
 }
 
 type HealthToolCall struct {

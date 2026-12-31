@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -120,7 +121,7 @@ func TestRunRecoversTaskStarts(t *testing.T) {
 	defer cancel()
 	hub := newFakeHub()
 	hub.sessions["box"] = nil
-	hub.settings = &Settings{Timezone: "Asia/Shanghai"}
+	hub.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	restarted := newServiceOnOpts(t, hub, database, Options{Hub: stopOnRecoveryPush(hub, cancel)})
 	restarted.Run(ctx)
 	if ctx.Err() != context.Canceled {
@@ -155,11 +156,11 @@ func TestRecoverTaskStartsUsesWorkspaceBudgetAndKeepsLiveStart(t *testing.T) {
 	if err := s.savePlan(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	claim, ok := s.claimTaskStart(live.TodoID)
+	claim, ok := s.tasks.starts.Claim(live.TodoID)
 	if !ok {
 		t.Fatal("could not claim the live start")
 	}
-	t.Cleanup(func() { s.endTaskStart(live.TodoID, claim, proto.Session{}) })
+	t.Cleanup(func() { s.tasks.starts.Finish(claim, proto.Session{}, false) })
 
 	if err := s.recoverTaskStarts(ctx, before); err != nil {
 		t.Fatal(err)

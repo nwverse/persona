@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
+	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 )
 
@@ -26,6 +27,8 @@ type Config struct {
 	DailyAt         string `json:"daily_at"`         // 03:30, local time: digests the day before; "" disables automatic daily
 	WeeklyAt        string `json:"weekly_at"`        // 05:30 on Mondays: the ISO week before; "" disables automatic weekly
 	PauseBackground bool   `json:"pause_background"` // true: pause all automatic background curation (online reads/UI/tools remain available)
+	// CurationConcurrency bounds model calls in daily, weekly, rerun and backfill passes (1..4).
+	CurationConcurrency int `json:"curation_concurrency"`
 
 	DailyTier  string `json:"daily_tier"`  // small (Haiku class)
 	WeeklyTier string `json:"weekly_tier"` // medium (Sonnet class)
@@ -50,7 +53,9 @@ type Config struct {
 
 	AutoApplyKinds        []string `json:"auto_apply_kinds"`         // default ["person_card"] (v0.5 Tier 1 safe writeback)
 	AutoApplyMinPrecision float64  `json:"auto_apply_min_precision"` // 0.95
-	ProposalExpiryDays    int      `json:"proposal_expiry_days"`     // 14
+	ReviewArchiveDays     int      `json:"review_archive_days,omitempty"`
+	ReviewArchiveThrough  string   `json:"review_archive_through,omitempty"`
+	ProposalExpiryDays    int      `json:"proposal_expiry_days"` // 14
 	// v0.5 Focus Roster & dual-channel people portrait defaults.
 	FocusPeopleLimit          int  `json:"focus_people_limit"`           // default 25 (range 5..100)
 	PeoplePortraitDualChannel bool `json:"people_portrait_dual_channel"` // default true
@@ -62,8 +67,8 @@ type Config struct {
 	// "standing_profile"): "" / "legacy" keeps the v05/v06 band allocator byte-identical;
 	// "core15" selects the deterministic <=15-rule core with standing_bytes=8192 and welded
 	// subjects; "applicability" selects the applicability-ordered 32768-byte profile;
-	// "nucleus4k" selects the <=4 KB zero-loss segmented standing nucleus (3800 B content +
-	// 296 B headroom, standing_bytes=4096) with migrated entries preserved in dynamic recall.
+	// "nucleus4k" selects the hard-plus-one-profile zero-loss standing nucleus
+	// (standing_bytes=4096) with migrated entries preserved in dynamic recall.
 	// memory_source.go resolves it with ENKEEP_STANDING_PROFILE env precedence and
 	// memsrc.NormalizeStandingProfile canonicalizes unknown values to legacy.
 	StandingProfile string `json:"standing_profile,omitempty"`
@@ -136,8 +141,18 @@ type Config struct {
 	// ResidentBytes is the room the standing set is chosen for (0.2.0-beta.52): the hub's standing room for the
 	// extension, 1400 while the hub gives 1536 after its ledger; raise it when the hub gives more.
 	ResidentBytes int `json:"resident_bytes"` // 1400
-	// FastMinutes is how often the correction fast path looks at today's assistant conversations (RunFast); 0: off.
-	FastMinutes int `json:"fast_minutes"` // 10
+	// FastMinutes is how often the correction fast path looks at today's assistant conversations (RunFast).
+	// 0 (default) is off. Enable only after the resident pending-correction section ships; enabling starts
+	// a new watermark and never backfills earlier messages. pause_background does not stop this path.
+	FastMinutes int `json:"fast_minutes"`
+	// FastIncludeAgents: the fast path looks at the other agents' sessions (S3) too; nil: true.
+	FastIncludeAgents *bool `json:"fast_include_agents,omitempty"`
+
+	// Sources turns the hub's sources off; IncludeMachines and ExcludeMachines (machine ids) pick the computers whose
+	// agent sessions (S3) are read: every one when IncludeMachines is empty, never one in ExcludeMachines.
+	Sources         SourcesConfig `json:"sources"`
+	IncludeMachines []string      `json:"include_machines"`
+	ExcludeMachines []string      `json:"exclude_machines"`
 
 	// The model route (0.2.0-beta.30, docs/model-routes.md): "chain" tries ModelPrimary in order, then ModelLong for
 	// a call estimated above ModelLongAbove tokens (input and room for the answer), else ModelShort, then ModelFallback
@@ -159,6 +174,21 @@ type Config struct {
 	// HistoryLane is the configuration block for the opt-in KB history backfill lane
 	// (default disabled; see history_config.go and docs/extensions/enkeep-memory.md).
 	HistoryLane HistoryLaneConfig `json:"history_lane"`
+}
+
+// SourcesConfig says which of the hub's sources are read.
+type SourcesConfig struct {
+	Agents *bool `json:"agents,omitempty"` // the other agents' sessions (S3); nil: true
+}
+
+// AgentFilter is which other agents' sessions (S3) are read.
+func (c Config) AgentFilter() srcs.AgentFilter {
+	return srcs.AgentFilter{Off: c.Sources.Agents != nil && !*c.Sources.Agents, Include: c.IncludeMachines, Exclude: c.ExcludeMachines}
+}
+
+// FastAgentsOn says whether the fast path reads the other agents' sessions.
+func (c Config) FastAgentsOn() bool {
+	return c.FastIncludeAgents == nil || *c.FastIncludeAgents
 }
 
 // ValidModelEffort reports whether e is an accepted main-route effort hint.
@@ -404,7 +434,8 @@ func (c Config) ResolvedStanceV2() StanceV2Config {
 func Defaults() Config {
 	return Config{
 		Mode: "auto", ShadowDays: 14, DailyAt: "03:30", WeeklyAt: "05:30",
-		DailyTier: "small", WeeklyTier: "medium",
+		CurationConcurrency: model.LimitConcurrent,
+		DailyTier:           "small", WeeklyTier: "medium",
 		ActivityDays: 3, Tiers: true, EngagedDays: 30, NoiseMembers: 200, MentionWindow: 15, AdmitAllBelowTokens: 20000, AIMinRelevance: 60,
 		Graph: true, BackfillDays: DefaultBackfillDays, AutoApplyKinds: []string{"person_card"}, AutoApplyMinPrecision: 0.95, ProposalExpiryDays: 14,
 		FocusPeopleLimit: people.DefaultFocusLimit, PeoplePortraitDualChannel: true,
@@ -419,7 +450,7 @@ func Defaults() Config {
 		StanceLayer:         StanceLayerOff,
 		StanceV2Mode:        StanceV2Shadow,
 		StanceV2:            StanceV2Config{Mode: StanceV2Shadow},
-		StaleDays:           30, ResidentBytes: 1400, FastMinutes: 10,
+		StaleDays:           30, ResidentBytes: 1400, FastMinutes: 0,
 		ModelRoute: "chain", ModelLong: "",
 		ModelShort: "", ModelLongAbove: 16000, ModelTimeout: 180, ModelEffort: "",
 		HistoryLane: DefaultHistoryLane(),
@@ -452,6 +483,15 @@ func ParseConfig(raw json.RawMessage) (Config, error) {
 			}
 		}
 	}
+	if c.ReviewArchiveDays < 0 || c.ReviewArchiveDays > 3650 {
+		return c, fmt.Errorf("review_archive_days must be between 0 and 3650")
+	}
+	if c.ReviewArchiveThrough != "" {
+		if _, err := time.Parse(time.DateOnly, c.ReviewArchiveThrough); err != nil {
+			return c, fmt.Errorf("review_archive_through: %w", err)
+		}
+	}
+	c.CurationConcurrency = min(max(c.CurationConcurrency, 1), model.LimitConcurrent)
 	if !ValidModelEffort(c.ModelEffort) {
 		return c, fmt.Errorf("model_effort: want one of \"\"|off|low|medium|high|xhigh|max, got %q", c.ModelEffort)
 	}

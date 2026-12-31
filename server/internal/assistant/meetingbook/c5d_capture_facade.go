@@ -12,9 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
-// candidateCaptureFacade is the Manager-lifetime Capture answer in candidate mode. It keeps the Lark callback
+// candidateCaptureFacade is the Manager-lifetime Capture answer. It keeps the Lark callback
 // registrations across process generations, pins an open feed to the bridge that owns it, and overlays durable active
-// captures on a cold candidate's empty in-memory set. It never constructs or contacts the legacy writer.
+// captures on a cold candidate's empty in-memory set.
 type candidateCaptureFacade struct {
 	runtime *RecordingRuntime
 
@@ -75,11 +75,13 @@ func closeCaptureBridge(port CaptureBridgePort) {
 	}
 }
 
-func (f *candidateCaptureFacade) swap(port CaptureBridgePort) {
+// swapLocked exchanges the current bridge and returns a retired bridge with no user reference that the caller must
+// close after releasing the lock. The caller holds f.mu; the exchange and the durable handler registration happen
+// here, and no connection is closed while the lock is held.
+func (f *candidateCaptureFacade) swapLocked(port CaptureBridgePort) *candidateCaptureBridge {
 	if port == nil {
-		return
+		return nil
 	}
-	f.mu.Lock()
 	old := f.current
 	next := &candidateCaptureBridge{port: port}
 	f.current = next
@@ -92,38 +94,32 @@ func (f *candidateCaptureFacade) swap(port CaptureBridgePort) {
 	for kind, fn := range f.waits {
 		port.RegisterWaitStopper(kind, fn)
 	}
-	var closeOld *candidateCaptureBridge
-	if old != nil {
-		old.retired = true
-		f.retired = append(f.retired, old)
-		if old.refs == 0 && !old.closed {
-			old.closed = true
-			closeOld = old
-		}
+	if old == nil {
+		return nil
 	}
-	f.mu.Unlock()
-	if closeOld != nil {
-		closeCaptureBridge(closeOld.port)
+	old.retired = true
+	f.retired = append(f.retired, old)
+	if old.refs == 0 && !old.closed {
+		old.closed = true
+		return old
 	}
+	return nil
 }
 
-func (f *candidateCaptureFacade) clear() {
-	f.mu.Lock()
+// clearLocked detaches the current bridge and returns it when it has no reference to close after unlocking.
+func (f *candidateCaptureFacade) clearLocked() *candidateCaptureBridge {
 	old := f.current
 	f.current = nil
-	var closeOld *candidateCaptureBridge
-	if old != nil {
-		old.retired = true
-		f.retired = append(f.retired, old)
-		if old.refs == 0 && !old.closed {
-			old.closed = true
-			closeOld = old
-		}
+	if old == nil {
+		return nil
 	}
-	f.mu.Unlock()
-	if closeOld != nil {
-		closeCaptureBridge(closeOld.port)
+	old.retired = true
+	f.retired = append(f.retired, old)
+	if old.refs == 0 && !old.closed {
+		old.closed = true
+		return old
 	}
+	return nil
 }
 
 func (f *candidateCaptureFacade) closeAll() {
@@ -206,7 +202,31 @@ func (f *candidateCaptureFacade) UpsertArtifact(ctx context.Context, id string, 
 	if err != nil {
 		return recordingwire.Artifact{}, false, err
 	}
+	if in.UsedOwnerToken {
+		if in, err = f.filterOwnerDocument(ctx, in); err != nil {
+			return recordingwire.Artifact{}, false, err
+		}
+	}
 	return b.port.UpsertArtifact(ctx, id, in)
+}
+
+// filterOwnerDocument is in, a document read with the owner's authorization, as it may be stored: without its content
+// when the knowledge base marks it sensitive, else without private profile lines. The bot only says how it read a
+// document and the extension stores what it is given, so this is the one place it is filtered; without the knowledge
+// base nothing is stored.
+func (f *candidateCaptureFacade) filterOwnerDocument(ctx context.Context, in recordingwire.ArtifactUpsert) (recordingwire.ArtifactUpsert, error) {
+	if f.runtime == nil || f.runtime.ports == nil || f.runtime.ports.knowledge == nil {
+		return in, ErrHostPortUnavailable
+	}
+	e, err := f.runtime.ports.knowledge.Get(ctx)
+	if err != nil {
+		return in, err
+	}
+	var sensitive bool
+	if in.Content, sensitive = e.FilterMeetingDocument(in.Content, in.URL); sensitive {
+		in.UnreadableReason = sensitiveMeetingDocReason
+	}
+	return in, nil
 }
 
 func (f *candidateCaptureFacade) Artifacts(ctx context.Context, id string) ([]recordingwire.Artifact, error) {
@@ -327,6 +347,14 @@ func (f *candidateCaptureFacade) RegisterMinutesHandler(kind recordingwire.Captu
 	if f.current != nil {
 		f.current.port.RegisterMinutesHandler(kind, fn)
 	}
+}
+
+// DispatchMinutes gives minutes to the integration that captured rec's meeting: whether it took them.
+func (f *candidateCaptureFacade) DispatchMinutes(ctx context.Context, rec recordingwire.Recording, minutes recordingwire.Minutes) bool {
+	f.mu.Lock()
+	fn := f.minutes[captureKindOf(rec)]
+	f.mu.Unlock()
+	return fn != nil && fn(ctx, rec, minutes)
 }
 
 func (f *candidateCaptureFacade) RegisterDocReader(kind recordingwire.CaptureKind, fn recordingwire.CaptureDocReader) {

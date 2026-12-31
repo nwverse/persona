@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
@@ -31,7 +32,7 @@ func (n *Node) runtimeUsageReport(h *runtimeConn, params json.RawMessage, now ti
 		return
 	}
 	minute := p.TS.Truncate(time.Minute)
-	if minute.Before(now.Truncate(time.Minute).Add(-usageWindow)) || p.TS.After(now.Add(time.Minute)) || p.Model == "" || len(p.Model) > 256 || len(p.RequestID) > 512 {
+	if minute.Before(now.Truncate(time.Minute).Add(-usageledger.Window)) || p.TS.After(now.Add(time.Minute)) || p.Model == "" || len(p.Model) > 256 || len(p.RequestID) > 512 {
 		return
 	}
 	// Real requests fit comfortably below this ceiling. Reasoning is already in output.
@@ -49,20 +50,20 @@ func (n *Node) runtimeUsageReport(h *runtimeConn, params json.RawMessage, now ti
 	if !runtimeIDRe.MatchString(agent) || usagemeter.FileMetered(agent) {
 		return
 	}
-	st, _ := n.state.get(p.SessionID)
+	st, _ := n.state.Get(p.SessionID)
 	dir := ""
-	if dirs := n.usageDirs.get(); dirs != nil { // a manager that keeps directories (usage_dirs.go)
-		cwd := st.Cwd
+	if dirs := n.usageDirs.Load(); dirs != nil { // a manager that keeps directories (usage_dirs.go)
+		cwd := st.Cwd()
 		if cwd == "" && n.runtimes != nil {
 			if row, _, ok := n.runtimes.rowOf(p.SessionID); ok {
 				cwd = row.Cwd
 			}
 		}
-		dir = n.usageDirKey(cwd, dirs.Temps)
+		dir = usageledger.DirKey(cwd, n.home, dirs.Temps)
 		dirs.Want(dir)
 	}
 	n.runtimeUsage.Record(h.serial, p.SessionID, p.RequestID, now, p.TS, proto.UsageBucket{
-		Minute: minute.Unix(), Model: p.Model, Launcher: st.Launcher, Agent: agent, Dir: dir,
+		Minute: minute.Unix(), Model: p.Model, Launcher: st.Launcher(), Agent: agent, Dir: dir,
 		Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, Requests: 1,
 	})
 }
@@ -71,7 +72,7 @@ func (n *Node) flushRuntimeUsage() {
 	if n.peer == nil {
 		return
 	}
-	dirs := n.usageDirs.get()
+	dirs := n.usageDirs.Load()
 	n.runtimeUsage.Flush(dirs != nil && dirs.Sessions, func(buckets []proto.UsageReportBucket) error {
 		return n.peer.Notify("usage", map[string]any{"add": true, "buckets": buckets})
 	})

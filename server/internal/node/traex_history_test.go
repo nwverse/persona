@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -27,7 +28,7 @@ func TestTraexOfflineTiedRowsKeepIDOrder(t *testing.T) {
 	want := []string{threadMain, threadOld}
 	for range 32 {
 		var ids []string
-		for _, row := range n.traexSessions(map[string]bool{}) {
+		for _, row := range n.traexSessionsIn(map[string]bool{}, nil) {
 			ids = append(ids, row.SessionID)
 		}
 		if !slices.Equal(ids, want) {
@@ -57,8 +58,8 @@ func TestTraexOfflineSessionKeepsThreadModelAndEffort(t *testing.T) {
 		ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;
 		UPDATE threads SET model = 'example-fast', reasoning_effort = 'xhigh';`)
 	invalidateCodexPaginated(n.traexHome())
-	n.state.put(threadMain, sessionState{Launcher: traexAgent, Cwd: identity.AssistantDir(n.home)})
-	rows := n.traexSessions(nil)
+	recordtest.Put(n.state, threadMain, recordtest.Row{Launcher: traexAgent, Cwd: identity.AssistantDir(n.home)})
+	rows := n.traexSessionsIn(nil, nil)
 	if len(rows) != 1 {
 		t.Fatalf("got %d offline sessions, want one", len(rows))
 	}
@@ -74,7 +75,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	if got := rolloutPath(n.traexHome(), threadMain); got != "" {
 		t.Fatalf("fixture unexpectedly has a rollout: %s", got)
 	}
-	rows := n.traexSessions(map[string]bool{})
+	rows := n.traexSessionsIn(map[string]bool{}, nil)
 	if len(rows) != 1 || rows[0].SessionID != threadMain || rows[0].Agent != traexAgent ||
 		rows[0].Title != "Inspect the export" || rows[0].Status != proto.StatusOffline {
 		t.Fatalf("paginated conversation = %+v", rows)
@@ -82,7 +83,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	if fileExists(n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadMain})) {
 		t.Fatal("listing a cold conversation synchronously projected its history")
 	}
-	if got := n.traexSessions(map[string]bool{threadMain: true}); len(got) != 0 {
+	if got := n.traexSessionsIn(map[string]bool{threadMain: true}, nil); len(got) != 0 {
 		t.Fatalf("live conversation listed twice: %+v", got)
 	}
 	f, err := n.file(threadMain)
@@ -97,7 +98,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	if !strings.Contains(text, "user:text:Inspect the export") || !strings.Contains(text, "assistant:text:The export is correct.") {
 		t.Fatalf("conversation not readable: %s", text)
 	}
-	if rows := n.traexSessions(map[string]bool{}); len(rows) != 1 || rows[0].LastText != "The export is correct." {
+	if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 1 || rows[0].LastText != "The export is correct." {
 		t.Fatalf("the summary did not use the already-read transcript: %+v", rows)
 	}
 	if p := n.transcriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
@@ -176,7 +177,7 @@ func TestTraexNonPaginatedRunningTurnCompletesInPlace(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.turn != int64(turn.ordinal) || res.turnID != turn.id || res.status != status {
+		if res.Turn != int64(turn.ordinal) || res.TurnID != turn.id || res.Status != status {
 			t.Fatalf("watermark for %s: %+v", status, res)
 		}
 		items, err := f.Refresh()

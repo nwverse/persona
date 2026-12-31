@@ -7,13 +7,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/prompts"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func enableCoveredByTask(t *testing.T, s *Service) {
 	t.Helper()
 	on := true
-	setSettings(t, s, func(v *Settings) { v.CoveredByTask = &on })
+	setSettings(t, s, func(v *Settings) { v.Features.Try("covered_by_task", &on) })
 }
 
 // seedCoveringTask creates a second open todo carrying an active Agent, so it is a valid cover target.
@@ -65,10 +65,10 @@ func TestCoveredBySettingOnParksWithoutConsentCard(t *testing.T) {
 	if cur.CoveredBy != target.ID {
 		t.Fatalf("CoveredBy = %q, want %s", cur.CoveredBy, target.ID)
 	}
-	if cur.Supervision.State != reviewParked || cur.Supervision.parking() == nil {
+	if cur.Supervision.State != todobook.ReviewParked || cur.Supervision.Parking() == nil {
 		t.Fatalf("source did not park: state=%q", cur.Supervision.State)
 	}
-	if p := cur.Supervision.parking(); p.WaitingOn != parkCoveredBy || !p.Until.IsZero() {
+	if p := cur.Supervision.Parking(); p.WaitingOn != parkCoveredBy || !p.Until.IsZero() {
 		t.Fatalf("cover park shape wrong: %+v", p)
 	}
 	if ask := askOf(s, source.ID); ask != nil {
@@ -112,7 +112,7 @@ func TestCoveredByAcceptedRecordsRelationAndCloses(t *testing.T) {
 	enableCoveredByTask(t, s)
 	target := seedCoveringTask(t, s, "Carries the rest")
 	out := reviewTask(t, s, source.ID, map[string]any{
-		"verdict":            reviewAccepted,
+		"verdict":            todobook.ReviewAccepted,
 		"note":               "Investigation accepted; the landing is covered by the running task.",
 		"covered_by_todo_id": target.ID,
 	})
@@ -165,18 +165,6 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	for _, want := range []string{source.Title, target.Title, target.ID} {
 		if !strings.Contains(e.CoveredByDone, want) {
 			t.Fatalf("look-back text missing %q:\n%s", want, e.CoveredByDone)
-		}
-	}
-}
-
-func TestCoveredByDoneWakeLanguages(t *testing.T) {
-	for locale, language := range map[string]string{"zh-Hans": "Simplified Chinese", "en": "English", "ja": answerLanguage("ja")} {
-		text := prompts.RenderCoveredByDoneWake(prompts.CoveredByDoneWake{
-			Language: answerLanguage(locale), SourceID: "todo_src", SourceTitle: "Investigation",
-			TargetID: "todo_tgt", TargetTitle: "Landing", Outcome: "done",
-		})
-		if !strings.Contains(text, "todo_src") || !strings.Contains(text, "todo_tgt") || !strings.Contains(text, "Use "+language+" for owner-facing text") {
-			t.Fatalf("%s missing task reference or owner language: %q", locale, text)
 		}
 	}
 }

@@ -44,7 +44,7 @@ func TestManifest(t *testing.T) {
 	}
 	ids, custom := declared()
 	want := []string{"aws-ec2", "aws-lightsail", "aws-app-runner", "gcp", "gcp-cloud-run", "oci", "pterodactyl",
-		"solusvm", "solusvm2", "virtualizor", "proxmox", "hetzner", "digitalocean", "vultr", "fly-machines", "render", "custom"}
+		"solusvm", "solusvm2", "virtualizor", "proxmox", "hetzner", "digitalocean", "vultr", "fly-machines", "render", "lightning", "custom"}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("providers %v, want %v", ids, want)
 	}
@@ -95,7 +95,7 @@ func TestManifest(t *testing.T) {
 	// Every secret the program reads is declared, none is required (each provider is optional), and no credential is
 	// a configuration field.
 	names := []string{secretAWS, secretGCP, secretOCIConfig, secretOCIKey, secretPterodactyl, secretSolusVM, secretSolusVM2,
-		secretVirtualizor, secretProxmox, secretHetzner, secretDigitalOcean, secretVultr, secretFly, secretRender, secretCustomToken}
+		secretVirtualizor, secretProxmox, secretHetzner, secretDigitalOcean, secretVultr, secretFly, secretRender, secretLightning, secretCustomToken}
 	var declaredSecrets []string
 	for _, s := range raw.Secrets {
 		declaredSecrets = append(declaredSecrets, s.Name)
@@ -116,7 +116,7 @@ func TestManifest(t *testing.T) {
 		}
 	}
 	for _, host := range []string{"*.amazonaws.com", "compute.googleapis.com", "run.googleapis.com", "oauth2.googleapis.com", "*.oraclecloud.com",
-		"api.hetzner.cloud", "api.digitalocean.com", "api.vultr.com", "api.machines.dev", "api.render.com", "config:pterodactyl_url", "config:solusvm_url",
+		"api.hetzner.cloud", "api.digitalocean.com", "api.vultr.com", "api.machines.dev", "api.render.com", "platform.lightning.ai", "config:pterodactyl_url", "config:solusvm_url",
 		"config:solusvm2_url", "config:virtualizor_url", "config:proxmox_url", "config:custom_webhook_url"} {
 		if !slices.Contains(raw.Permissions.Network, host) {
 			t.Errorf("permissions.network lacks %s", host)
@@ -511,11 +511,14 @@ func TestCustomHostsEndToEnd(t *testing.T) {
 	}
 }
 
-// End-to-end protocol test for all 4 serverless adapters: Google Cloud Run, AWS App Runner, Fly.io Machines and Render.
+// End-to-end protocol test for the serverless adapters: Google Cloud Run, AWS App Runner, Fly.io Machines, Render and
+// Lightning AI Studios.
 func TestServerlessEndToEnd(t *testing.T) {
 	const (
 		flyTok    = "fo1_e2e-fly-token-0001"
 		renderTok = "rnd_e2e-render-key-0001"
+		litKey    = "lit_sa_e2e-lightning-key-0001"
+		litTok    = "e2e-lightning-access-0001"
 		gcpTok    = "ya29.e2e-cloud-run-access-token-0001"
 		awsKey    = "AKIAEXAMPLEEXAMPLE00"
 		awsSec    = "test-e2e-aws-secret-key-0000000000000000"
@@ -646,12 +649,45 @@ func TestServerlessEndToEnd(t *testing.T) {
 	}))
 	defer renderSrv.Close()
 
+	// Mock Lightning AI: the key buys an access token, which every other request carries. Its start echoes that token.
+	litSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		counts["lightning:"+r.Method+" "+r.URL.Path]++
+		if r.URL.Path == "/oidc/token" && r.FormValue("client_secret") == litKey {
+			fmt.Fprint(w, `{"access_token":"`+litTok+`","expires_in":3600}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+litTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		const studio = `{"id":"st1","name":"studio","codeConfig":{"computeConfig":{"name":"cpu-4"}},"codeStatus":{}}`
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/memberships":
+			fmt.Fprint(w, `{"memberships":[{"projectId":"ts1","balance":11.5}]}`)
+		case "GET /v1/projects/ts1":
+			fmt.Fprint(w, `{"id":"ts1"}`)
+		case "GET /v1/projects/ts1/cloudspaces":
+			fmt.Fprint(w, `{"cloudspaces":[`+studio+`]}`)
+		case "GET /v1/projects/ts1/cloudspaces/st1":
+			fmt.Fprint(w, studio)
+		case "POST /v1/projects/ts1/cloudspaces/st1/start":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, `{"message":"no capacity for `+litTok+`"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer litSrv.Close()
+
 	overrides.gcpToken = gcpSrv.URL + "/token"
 	overrides.gcpRun = gcpSrv.URL + "/v2"
 	overrides.aws = func(service, region string) string { return awsSrv.URL }
 	overrides.bases = map[string]string{
 		"fly-machines": flySrv.URL + "/v1",
 		"render":       renderSrv.URL + "/v1",
+		"lightning":    litSrv.URL,
 	}
 	defer func() {
 		overrides.gcpToken = ""
@@ -661,12 +697,13 @@ func TestServerlessEndToEnd(t *testing.T) {
 	}()
 
 	secrets := map[string]string{
-		secretGCP:    string(saRaw),
-		secretAWS:    "[default]\naws_access_key_id = " + awsKey + "\naws_secret_access_key = " + awsSec + "\n",
-		secretFly:    flyTok,
-		secretRender: renderTok,
+		secretGCP:       string(saRaw),
+		secretAWS:       "[default]\naws_access_key_id = " + awsKey + "\naws_secret_access_key = " + awsSec + "\n",
+		secretFly:       flyTok,
+		secretRender:    renderTok,
+		secretLightning: litKey,
 	}
-	allSecrets := []string{flyTok, renderTok, gcpTok, awsKey, awsSec, "kid-e2e-0001"}
+	allSecrets := []string{flyTok, renderTok, litKey, litTok, gcpTok, awsKey, awsSec, "kid-e2e-0001"}
 
 	h := start(t, settings{
 		AWSAppRunnerRegions: []string{"us-east-1"},
@@ -759,13 +796,35 @@ func TestServerlessEndToEnd(t *testing.T) {
 		}
 	}
 
+	// 5. Lightning AI: list + a start without capacity, asked twice and sent once.
+	var litList wire.CloudInstanceList
+	if err := h.Call("cloud.instances", wire.CloudInstancesParams{Contribution: "lightning", Locale: "en", Refresh: true}, &litList); err != nil {
+		t.Fatal(err)
+	}
+	noLeak(t, litList, allSecrets...)
+	if len(litList.Instances) != 1 || litList.Instances[0].ID != "ts1/st1" || litList.Instances[0].State != wire.CloudInstanceStateStopped {
+		t.Fatalf("lightning instances: %+v", litList)
+	}
+	for i := 0; i < 2; i++ {
+		err := h.Call("cloud.action", wire.CloudActionParams{
+			Contribution: "lightning", Locale: "en",
+			Instance: wire.CloudInstanceRef{Account: "default", ID: "ts1/st1"},
+			Action:   wire.CloudActionKindStart, RequestID: "e2e-lit-start",
+		}, nil)
+		if err == nil || !strings.Contains(err.Error(), "no capacity for [redacted]") {
+			t.Fatalf("lightning start: %v", err)
+		}
+		noLeak(t, err.Error(), allSecrets...)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
 	if counts["gcp:PATCH /v2/projects/proj-serverless/locations/us-central1/services/web"] != 1 ||
 		counts["gcp:POST /v2/projects/proj-serverless/locations/us-central1/jobs/etl:run"] != 1 ||
 		counts["aws:AppRunner.StartDeployment"] != 1 ||
 		counts["fly:POST /v1/apps/edge/machines/m001/suspend"] != 1 ||
-		counts["render:POST /v1/services/srv-e2e0001/deploys"] != 1 {
+		counts["render:POST /v1/services/srv-e2e0001/deploys"] != 1 ||
+		counts["lightning:POST /v1/projects/ts1/cloudspaces/st1/start"] != 1 {
 		t.Fatalf("unexpected mutation counts (idempotency violated): %v", counts)
 	}
 }

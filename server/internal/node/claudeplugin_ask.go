@@ -1,6 +1,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/machineops"
 	"path/filepath"
 	"sync"
 	"time"
@@ -130,16 +131,15 @@ func (n *Node) answerPluginAsk(id, pane, rev string, keys []string, k pluginAskK
 func (n *Node) pluginAskSession(id string) (pane string, pid int, dir, why string) {
 	return claude.PluginAskSessionFlow(id,
 		func() (string, string, bool, bool) {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			a, ok := n.agents[id]
-			return a.Agent, a.PaneID, ok, n.onAgentsList[id]
+			v := n.panes.View()
+			a, ok := v.AgentOK(id)
+			return a.Agent, a.PaneID, ok, v.OnAgentsList(id)
 		},
 		n.personaStartedSessionsOnly.Load,
 		func() bool { return n.startedByPersona(&proto.Session{SessionID: id}) },
 		func() (int, string, bool) {
-			run, ok := n.sessionRun(id)
-			return run.PID, run.Start, ok
+			run, ok := n.claudeDirsOwner().SessionRun(id)
+			return run.RunPID(), run.RunStart(), ok
 		},
 		procStartMark, n.pluginAskConfigDir)
 }
@@ -149,7 +149,7 @@ func (n *Node) pluginAskConfigDir(pid int) (string, bool) {
 	if f := n.pluginAsks.configDir; f != nil {
 		return f(pid)
 	}
-	pe, ok := scanClaudeProcesses()[pid]
+	pe, ok := machineops.ScanClaudeProcesses()[pid]
 	if !ok {
 		return "", false
 	}
@@ -173,17 +173,15 @@ func answersPluginAsk(pid int) bool {
 }
 
 func (n *Node) answersPluginAskFor(pid int) bool {
-	n.mu.Lock()
 	var ids []string
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		if a.Agent == "claude" {
 			ids = append(ids, id)
 		}
 	}
-	n.mu.Unlock()
 	return claude.PluginAskAnswersFor(pid, ids, func(id string) (int, bool) {
-		run, ok := n.sessionRun(id)
-		return run.PID, ok
+		run, ok := n.claudeDirsOwner().SessionRun(id)
+		return run.RunPID(), ok
 	}, n.pluginAskSession)
 }
 

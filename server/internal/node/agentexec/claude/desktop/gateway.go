@@ -22,20 +22,14 @@ var profileIDRe = lazyre.New(`^[A-Za-z0-9-]+$`)
 // keeps its own variable for tests and delegates to this default.
 const GatewayModelsTimeout = 5 * time.Second
 
-// ConfiguredModel is one inferenceModels entry of an active gateway profile.
+// configuredModel is one inferenceModels entry of an active gateway profile.
 // Its fields are unexported so the package adds no exported-field record;
 // the JSON wire shape is decoded through a private DTO.
-type ConfiguredModel struct {
+type configuredModel struct {
 	id            string
 	name          string
 	labelOverride string
 }
-
-// ID is the model id (or its name when id is empty) used for matching.
-func (m ConfiguredModel) ID() string { return cmp.Or(m.id, m.name) }
-
-// LabelOverride is the profile's display-name override.
-func (m ConfiguredModel) LabelOverride() string { return m.labelOverride }
 
 type configuredModelWire struct {
 	ID            string `json:"id"`
@@ -44,7 +38,7 @@ type configuredModelWire struct {
 }
 
 // UnmarshalJSON decodes the configLibrary entry wire shape.
-func (m *ConfiguredModel) UnmarshalJSON(b []byte) error {
+func (m *configuredModel) UnmarshalJSON(b []byte) error {
 	var w configuredModelWire
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
@@ -57,26 +51,17 @@ func (m *ConfiguredModel) UnmarshalJSON(b []byte) error {
 type AppConfig struct {
 	baseURL string
 	apiKey  string
-	models  []ConfiguredModel
+	models  []configuredModel
 }
 
-// BaseURL is the trimmed inference gateway base URL.
-func (c AppConfig) BaseURL() string { return c.baseURL }
-
-// APIKey is the trimmed gateway credential; never logged.
-func (c AppConfig) APIKey() string { return c.apiKey }
-
-// Models are the profile's configured inference models.
-func (c AppConfig) Models() []ConfiguredModel { return c.models }
-
-// FindModel returns the configured entry whose id or name matches id.
-func (c AppConfig) FindModel(id string) (ConfiguredModel, bool) {
+// findModel returns the configured entry whose id or name matches id.
+func (c AppConfig) findModel(id string) (configuredModel, bool) {
 	for _, m := range c.models {
 		if cmp.Or(m.id, m.name) == id {
 			return m, true
 		}
 	}
-	return ConfiguredModel{}, false
+	return configuredModel{}, false
 }
 
 type configMetaWire struct {
@@ -86,7 +71,7 @@ type configMetaWire struct {
 type appConfigWire struct {
 	BaseURL string            `json:"inferenceGatewayBaseUrl"`
 	APIKey  string            `json:"inferenceGatewayApiKey"`
-	Models  []ConfiguredModel `json:"inferenceModels"`
+	Models  []configuredModel `json:"inferenceModels"`
 }
 
 // UnmarshalJSON decodes the profile wire shape and trims the credential fields.
@@ -206,7 +191,7 @@ func mapGatewayModels(r io.Reader, cfg AppConfig) []proto.AgentModel {
 		if m.ID == "" {
 			continue
 		}
-		entry, configured := cfg.FindModel(m.ID)
+		entry, configured := cfg.findModel(m.ID)
 		if len(cfg.models) > 0 && !configured {
 			continue
 		}
@@ -223,7 +208,7 @@ func mapGatewayModels(r io.Reader, cfg AppConfig) []proto.AgentModel {
 				defEffort = "high"
 			}
 		}
-		label := cmp.Or(strings.TrimSpace(entry.LabelOverride()), strings.TrimSpace(m.DisplayName), m.ID)
+		label := cmp.Or(strings.TrimSpace(entry.labelOverride), strings.TrimSpace(m.DisplayName), m.ID)
 		if defaultIdx < 0 && m.FamilyDefault && m.FamilyTier == "opus" {
 			defaultIdx = len(out)
 		}

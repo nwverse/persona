@@ -61,7 +61,7 @@ func IndexedRow(mid, id string, row *proto.Session, stamp bool, manager, root, r
 		todo = row.Todo.ID
 	}
 	item := Item{
-		ID: id, Machine: mid, Project: project, Group: group, PaneSource: pane, HiddenByDirectory: row.HiddenByDirectory(),
+		ID: id, Machine: mid, Project: project, Group: group, PaneSource: pane, HiddenByDirectory: row.IsHidden(),
 		State: row.State, BackgroundWaiting: row.BackgroundWaiting, JustFinished: row.Work != nil && row.Work.JustFinished,
 		Source: row.SourceKind, Provider: row.Agent, UpdatedAt: row.UpdatedAt,
 		Fold: IndexedFold(mid, row, root, rootMachine, todo, localKids, indexed.Fold), Private: SpaceSession(row), Assistant: row.Assistant,
@@ -154,6 +154,7 @@ func IndexedFold(mid string, row *proto.Session, root, rootMachine, todo string,
 		BackgroundUnreadSet: row.State == proto.StateUnread && row.Hierarchy != nil && row.Hierarchy.BackgroundUnread != proto.BoolUnset,
 		ListedInAgents:      row.IsListedInAgents(),
 		HiddenInAgents:      row.IsHiddenInAgents(),
+		BotHome:             row.IsBotHome(),
 		BackgroundWaiting:   row.BackgroundWaiting && kids.Working == 0 && kids.NeedsYou == 0,
 	}
 	if kids.Total > 0 && localKids.Total < kids.Total {

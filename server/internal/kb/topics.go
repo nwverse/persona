@@ -152,7 +152,7 @@ func (s *Store) writeTopic(t *Topic, f topicFile, now time.Time) error {
 	if err := writeFile(s.path(KindTopic, t.Slug, topicPointsFile), append(raw, '\n')); err != nil {
 		return err
 	}
-	if err := s.writeTopicSummary(t, f.Points); err != nil {
+	if err := s.saveTopicSummary(t, f.Points); err != nil {
 		return err
 	}
 	t.Points = len(f.Points)
@@ -176,17 +176,30 @@ func (s *Store) writeTopic(t *Topic, f topicFile, now time.Time) error {
 			t.Importance, t.Relevance, t.TaggedAt = imp, rel, now
 		}
 	}
-	return s.putEntity(KindTopic, t.Slug, t, &t.Tagging, false)
+	if err := s.putEntity(KindTopic, t.Slug, t, &t.Tagging, false); err != nil {
+		return err
+	}
+	return s.publishPrivateSummary(KindTopic, t.Slug)
 }
 
 // writeTopicSummary writes summary.md from the points when it changes.
 func (s *Store) writeTopicSummary(t *Topic, points []TopicPoint) error {
+	if err := s.saveTopicSummary(t, points); err != nil {
+		return err
+	}
+	return s.publishPrivateSummary(KindTopic, t.Slug)
+}
+
+func (s *Store) saveTopicSummary(t *Topic, points []TopicPoint) error {
 	path := s.path(KindTopic, t.Slug, "summary.md")
-	next := topicSummary(t, points)
-	if old, _ := os.ReadFile(path); string(old) == next {
+	next := clampSummaryBytes([]byte(topicSummary(t, points)))
+	if old, _ := os.ReadFile(path); string(old) == string(next) {
 		return nil
 	}
-	if err := writeFile(path, []byte(next)); err != nil {
+	s.metaMu.Lock()
+	err := writeFile(path, next)
+	s.metaMu.Unlock()
+	if err != nil {
 		return err
 	}
 	s.notify(KindTopic, t.Slug, "summary")
@@ -422,6 +435,10 @@ func (e *Engine) listTopicsContext(ctx context.Context, has func([]string) bool)
 // a group (topic_organize_group.go), which stays with nothing in it; the slug of a topic removed is returned so its
 // index row goes too. Callers hold neither topicMu nor metaMu.
 func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(string, []string) error) ([]string, error) {
+	return e.forgetTopicSourcesWithPurge(chats, projects, unindex, false)
+}
+
+func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex func(string, []string) error, purge bool) ([]string, error) {
 	if len(chats) == 0 && len(projects) == 0 {
 		return nil, nil
 	}
@@ -431,6 +448,7 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 	gone := func(src TopicSource) bool {
 		return src.Kind == KindChat && slices.Contains(chats, src.ID) || src.Kind == KindProject && slices.Contains(projects, src.ID)
 	}
+	reset := map[TopicSource]bool{}
 	strip := func(list []TopicPoint) ([]TopicPoint, bool) {
 		changed := false
 		var out []TopicPoint
@@ -438,6 +456,14 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 			kept := slices.DeleteFunc(slices.Clone(p.Sources), gone)
 			if len(kept) != len(p.Sources) {
 				changed = true
+				if purge {
+					// The text of a merged point can contain claims
+					// from either source. Redistill the surviving ones.
+					for _, src := range kept {
+						reset[src] = true
+					}
+					continue
+				}
 			}
 			if len(kept) > 0 {
 				p.Sources = kept
@@ -459,6 +485,20 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 		if !a && !b {
 			continue
 		}
+		for src := range reset {
+			if err := s.putTopicMark(src.Kind, src.ID, topicMark{}); err != nil {
+				return removed, err
+			}
+		}
+		clear(reset)
+		if purge && !taggingFieldLocked(&t.Tagging, "note") {
+			t.Note = ""
+		}
+		if purge && unindex != nil {
+			if err := unindex(KindTopic, []string{t.Slug}); err != nil {
+				return removed, err
+			}
+		}
 		if len(f.Points) == 0 && len(f.Pending) == 0 {
 			if heldBy(&t.Tagging, groupField) != "" { // a group stays with nothing in it: topics sit under it (topic_organize_group.go)
 				if err := s.writeTopic(t, f, now); err != nil {
@@ -472,6 +512,9 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 				}
 			}
 			if err := os.RemoveAll(s.path(KindTopic, t.Slug)); err != nil {
+				return removed, err
+			}
+			if err := s.publishPrivateSummary(KindTopic, t.Slug); err != nil {
 				return removed, err
 			}
 			removed = append(removed, t.Slug)

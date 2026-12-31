@@ -3,7 +3,6 @@ package persona.feature.settings
 import android.content.res.Resources
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -14,28 +13,94 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import persona.core.contracts.api.ProviderAdded
 import persona.core.contracts.api.ProviderPreset
 import persona.core.designsystem.*
-import persona.core.designsystem.icons.PhIcons
+import persona.core.designsystem.icons.PersonaIcons
 
 // "New model provider"'s wizard on a hub with built-in presets (docs/assistant/onboarding.md 4.3 "Three routes" B, the web's ProviderWizard):
 // ① the providers to pick from, ② the key, ③ what now runs on it. The state is NewProviderModel.
+
+/** One row of ①: a single preset, or the presets sharing a group, offered as a second step. */
+internal data class ProviderPresetGroup(
+    val id: String,
+    val title: String,
+    val detail: String?,
+    val presets: List<ProviderPreset>,
+) {
+    val isGroup: Boolean get() = presets.size > 1
+}
+
+/** One row per provider group at its first preset's place; ungrouped presets and groups of one stay one row each. */
+internal fun List<ProviderPreset>.pickerGroups(): List<ProviderPresetGroup> {
+    val out = mutableListOf<ProviderPresetGroup>()
+    val at = mutableMapOf<String, Int>()
+    for (p in this) {
+        val g = p.group?.trim().orEmpty()
+        if (g.isEmpty()) {
+            out += ProviderPresetGroup("preset:${p.id}", p.title, p.description, listOf(p))
+        } else {
+            val i = at[g]
+            if (i != null) out[i] = out[i].copy(presets = out[i].presets + p)
+            else {
+                at[g] = out.size
+                out += ProviderPresetGroup("group:$g", p.groupTitle, p.groupDetail, listOf(p))
+            }
+        }
+    }
+    return out.map { g ->
+        if (g.presets.size == 1) {
+            val p = g.presets.single()
+            ProviderPresetGroup("preset:${p.id}", p.title, p.description, listOf(p))
+        } else g
+    }
+}
 
 /** ①: the hub's providers in its order (a built-in one says who it is for; an extension's its kind and host), the gateway typed in last. */
 internal fun LazyListScope.pickStep(
     res: Resources, state: NewProviderState, onPick: (String?) -> Unit,
     onPaste: () -> Unit = {}, onAlias: (FoundAlias) -> Unit = {},
+    expandedGroup: String? = null, onToggleGroup: (String) -> Unit = {},
 ) {
     item("pick-intro") { SettingsCaption(stringResource(R.string.settings_onb_pick_intro), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m)) }
-    val rows = state.presets.size + 1
-    itemsIndexed(state.presets, key = { _, it -> "pick-${it.id}" }) { index, p ->
-        JGroupItem(GroupPosition.of(index, rows)) {
-            JRow(p.title, leadingIcon = if (p.builtin) PhIcons.Sparkle else PhIcons.PuzzlePiece,
-                subtitle = listOfNotNull(p.description?.takeIf { it.isNotBlank() }, presetSubtitle(res, p).takeUnless { p.builtin }).joinToString("\n").ifEmpty { null },
-                subtitleLines = 3, value = if (p.builtin) null else stringResource(R.string.settings_onb_extension_badge), onClick = { onPick(p.id) })
+    val groups = state.presets.pickerGroups()
+    val rows = groups.sumOf { g -> if (g.isGroup && expandedGroup == g.id) g.presets.size + 1 else 1 } + 1
+    var row = 0
+    groups.forEach { g ->
+        if (g.isGroup) {
+            val open = expandedGroup == g.id
+            val groupRow = row++
+            item("pick-group-${g.id}") {
+                JGroupItem(GroupPosition.of(groupRow, rows)) {
+                    JRow(g.title, leadingIcon = PersonaIcons.ai,
+                        subtitle = listOfNotNull(g.detail, g.presets.joinToString(" · ") { it.variantTitle }).joinToString("\n").ifEmpty { null },
+                        subtitleLines = 3,
+                        trailing = { JIcon(if (open) PersonaIcons.collapse else PersonaIcons.expand, null, decorative = true, tint = PersonaTheme.palette.ink3) },
+                        selected = open, onClick = { onToggleGroup(g.id) })
+                }
+            }
+            if (open) {
+                g.presets.forEach { p ->
+                    val childRow = row++
+                    item("pick-${p.id}") {
+                        JGroupItem(GroupPosition.of(childRow, rows)) {
+                            JRow(p.variantTitle, subtitle = p.description?.takeIf { it.isNotBlank() }, subtitleLines = 3, onClick = { onPick(p.id) })
+                        }
+                    }
+                }
+            }
+        } else {
+            val p = g.presets.single()
+            val presetRow = row++
+            item("pick-${p.id}") {
+                JGroupItem(GroupPosition.of(presetRow, rows)) {
+                    JRow(p.title, leadingIcon = if (p.builtin) PersonaIcons.ai else PersonaIcons.skills,
+                        subtitle = listOfNotNull(p.description?.takeIf { it.isNotBlank() }, presetSubtitle(res, p).takeUnless { p.builtin }).joinToString("\n").ifEmpty { null },
+                        subtitleLines = 3, value = if (p.builtin) null else stringResource(R.string.settings_onb_extension_badge), onClick = { onPick(p.id) })
+                }
+            }
         }
     }
     item("pick-custom") {
         JGroupItem(GroupPosition.of(rows - 1, rows)) {
-            JRow(stringResource(R.string.settings_onb_custom), leadingIcon = PhIcons.LinkSimple, subtitle = stringResource(R.string.settings_onb_custom_detail),
+            JRow(stringResource(R.string.settings_onb_custom), leadingIcon = PersonaIcons.link, subtitle = stringResource(R.string.settings_onb_custom_detail),
                 subtitleLines = 3, onClick = { onPick(null) })
         }
     }
@@ -54,7 +119,7 @@ internal fun LazyListScope.keyStep(
     val draft = state.draft
     item("key-preset") {
         JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.m)) {
-            JRow(preset.title, leadingIcon = if (preset.builtin) PhIcons.Sparkle else PhIcons.PuzzlePiece,
+            JRow(preset.title, leadingIcon = if (preset.builtin) PersonaIcons.ai else PersonaIcons.skills,
                 subtitle = if (preset.builtin) presetHost(preset) else stringResource(R.string.settings_src_provider_preset_note, preset.extension))
         }
     }
@@ -74,7 +139,7 @@ internal fun LazyListScope.keyStep(
     preset.signupLink?.let { link ->
         item("key-where") {
             val uri = LocalUriHandler.current
-            JTextButton(stringResource(R.string.settings_onb_where_key), { val _ = runCatching { uri.openUri(link) } }, icon = PhIcons.ArrowSquareOut)
+            JTextButton(stringResource(R.string.settings_onb_where_key), { val _ = runCatching { uri.openUri(link) } }, icon = PersonaIcons.openExternal)
         }
     }
     item("key-test") { KeyTestStatus(state, preset, onRetest) }
@@ -99,7 +164,7 @@ internal fun LazyListScope.keyStep(
         JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.m)) {
             JRow(stringResource(R.string.settings_onb_more_options),
                 value = if (more) null else stringResource(if (state.hubNames) R.string.settings_onb_more_options_badge else R.string.settings_src_provider_default_model),
-                trailing = { JIcon(if (more) PhIcons.CaretUp else PhIcons.CaretDown, null, decorative = true, tint = PersonaTheme.palette.ink3) }, onClick = onMore)
+                trailing = { JIcon(if (more) PersonaIcons.collapse else PersonaIcons.expand, null, decorative = true, tint = PersonaTheme.palette.ink3) }, onClick = onMore)
         }
     }
     if (more) {
@@ -164,7 +229,7 @@ internal fun LazyListScope.doneStep(state: NewProviderState, added: WizardAdded)
         val direct = state.selected?.runsClaude == false
         JEmptyState(stringResource(R.string.settings_onb_done_title, added.result.title),
             if (direct) stringResource(R.string.settings_onb_direct_note)
-            else summary.assigned?.text() ?: stringResource(R.string.settings_onb_done_pick_later), icon = PhIcons.CheckCircle)
+            else summary.assigned?.text() ?: stringResource(R.string.settings_onb_done_pick_later), icon = PersonaIcons.success)
         summary.kept.forEach { SettingsCaption(it.text(), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.xs)) }
         if (!direct && stillNoClaude(added, state.readiness)) {
             val words = when {
@@ -173,7 +238,7 @@ internal fun LazyListScope.doneStep(state: NewProviderState, added: WizardAdded)
                 machine != null -> stringResource(R.string.settings_onb_done_no_claude_kept, machine)
                 else -> stringResource(R.string.settings_onb_done_no_claude_kept_any)
             }
-            JNotice(words, status = Status.NeedsYou, icon = PhIcons.Warning, actionLabel = stringResource(R.string.settings_onb_how_install), onAction = { help = true })
+            JNotice(words, status = Status.NeedsYou, icon = PersonaIcons.error, actionLabel = stringResource(R.string.settings_onb_how_install), onAction = { help = true })
         }
         if (help) ReadinessHelpDialog(ReadinessHelp.InstallClaude, machine, onDismiss = { help = false }, onAction = { help = false }, canConnectModel = false)
     }

@@ -4,12 +4,11 @@
 import { t } from "../i18n";
 import { took } from "./tasks";
 import type { Workflow, WorkflowAgent, WorkflowPhaseStats } from "./types";
-import { agentLabel, agentRunState, ms, workflowStatus, type WorkflowTally } from "./workflow-reads";
+import { ms, type WorkflowTally } from "./workflow-reads";
+import { agentLabel, agentRunState, workflowStatus } from "./workflow-strip";
 
 export {
   activeBackgroundCommands,
-  agentLabel,
-  agentRunState,
   backgroundCommandLine,
   backgroundCount,
   backgroundLine,
@@ -26,17 +25,11 @@ export {
   workflowCalls,
   workflowCallsKey,
   workflowCounts,
-  workflowDurationMs,
   workflowElapsed,
   workflowLine,
   workflowName,
   workflowPhase,
-  workflowProgress,
   workflowShortLine,
-  workflowStatus,
-  workflowStrip,
-  workflowTally,
-  workflowTaskStatus,
   type AgentRunState,
   type BackgroundLine,
   type HeldBackgroundInput,
@@ -46,6 +39,16 @@ export {
   type WorkflowStatus,
   type WorkflowTally,
 } from "./workflow-reads";
+export {
+  agentLabel,
+  agentRunState,
+  workflowDurationMs,
+  workflowProgress,
+  workflowStatus,
+  workflowStrip,
+  workflowTally,
+  workflowTaskStatus,
+} from "./workflow-strip";
 
 /** How long an agent has run (or ran): "2 min"; "" when the hub does not say when it started. */
 export function agentElapsed(a: WorkflowAgent, now: number): string {
@@ -181,6 +184,32 @@ export function workflowCurrent(w: Workflow): { phase: string; agent: string } |
   const lead = agents.find((a) => a.running && (!phase || a.phase === phase)) ?? agents.find((a) => a.running);
   const agent = lead ? agentLabel(lead) : "";
   return phase || agent ? { phase, agent } : null;
+}
+
+/** A phase block's agents by how they stand, for its own bar in Settings › Labs "Workflow progress by phase": the same
+ *  parts and rules as the run's tally (`workflowTally`), over the block's counts from `phase_stats`. */
+export function phaseTally(b: PhaseBlock, running: boolean): WorkflowTally {
+  const started = Math.max(0, b.started);
+  const done = Math.min(started, Math.max(0, b.done));
+  const run = running ? Math.min(started - done, Math.max(0, b.running)) : 0;
+  const failed = Math.min(started - done - run, Math.max(0, b.failed));
+  const stopped = running ? 0 : started - done - run - failed;
+  return { started, done, running: run, failed, stopped };
+}
+
+/** The run's failed agents the hub lists, newest first: what the workflow-progress lab puts above the phases. */
+export function failedAgents(w: Workflow): WorkflowAgent[] {
+  return (w.agents ?? []).filter((a) => agentRunState(a) === "failed").reverse();
+}
+
+/** What an agent's second line says in the workflow-progress lab: a running agent's latest tool, a failed agent's last
+ *  words (else its latest tool); nothing for the others. */
+export function agentNow(a: WorkflowAgent): string {
+  const state = agentRunState(a);
+  const tool = a.latest_tool ? a.latest_tool.summary?.trim() || a.latest_tool.name : "";
+  if (state === "running") return tool;
+  if (state === "failed") return a.last_text?.trim() || tool;
+  return "";
 }
 
 /** The bar's parts in order (done, running, failed, stopped): where each starts and how much of the bar it is (0…1). */

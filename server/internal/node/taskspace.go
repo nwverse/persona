@@ -10,6 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -89,49 +93,17 @@ func (ts *taskSpace) current() string {
 	return ts.id
 }
 
-// putAgentState persists task ownership with every kind of terminal Agent. An adopted or moved shell does not
-// transfer that ownership to its user workspace: only a tab this start actually created updates ts.got.
-func (n *Node) putAgentState(ctx context.Context, launch host.Launcher, id string, state sessionState) {
+// startPlaceOf is what launch proves of the pane a start put session id in. In Orca it claims the tab for the session.
+func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) record.StartPlace {
+	at := recordwire.StartHost{Pane: pane, Adopted: adoptedPane(ctx) != nil, Tabbed: host.ParsePane(pane).Kind == host.Herdr}
 	if ts := taskSpaceIn(ctx, launch); ts != nil {
-		state.TaskID = ts.task
-		if _, ok := launch.(*orcaHost); ok {
-			state.WorkspaceHost = host.Orca
-		}
-		previous, hadPrevious := n.state.get(id)
-		switch {
-		case ts.adopted && hadPrevious && previous.WorkspaceHost == state.WorkspaceHost && previous.TaskID == state.TaskID:
-			// A kept or user-picked shell does not move the task to its current user workspace.
-			state.WorkspaceID, state.WorkspaceLabel = previous.WorkspaceID, previous.WorkspaceLabel
-		case ts.adopted:
-			state.WorkspaceID, state.WorkspaceLabel = "", ts.label
-		default:
-			state.WorkspaceID = ts.current()
-			state.WorkspaceLabel = ts.label
-			if hadPrevious && previous.WorkspaceHost == state.WorkspaceHost && previous.TaskID == state.TaskID {
-				if state.WorkspaceID == "" {
-					state.WorkspaceID = previous.WorkspaceID
-				}
-				if state.WorkspaceLabel == "" {
-					state.WorkspaceLabel = previous.WorkspaceLabel
-				}
-			}
-		}
-	}
-	if host.ParsePane(state.Pane).Kind == host.Herdr {
-		if adoptedPane(ctx) == nil {
-			state.PersonaTab = true
-		} else if prev, ok := n.state.get(id); ok && prev.PersonaTab && prev.Pane == state.Pane {
-			state.PersonaTab = true
-		} else {
-			state.PersonaTab = false
-		}
+		at.Task = &recordwire.StartTask{ID: recordwire.TaskID(ts.task), Label: ts.label, Adopted: ts.adopted, Workspace: ts.current}
 	}
 	if h, ok := launch.(*orcaHost); ok {
-		state.OrcaTerminal = h.claimTerminalOwner(state.Pane, id)
-		state.OrcaBackendWorkspace = localws.LaunchFrom(ctx) != nil
+		at.TaskHost, at.Owner, at.Backend = host.Orca, h.claimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
 	}
-	keepClearMetadata(ctx, &state)
-	n.state.put(id, state)
+	at.Legs, at.SwitchedFrom = modelswitch.EngineHistoryOf(ctx)
+	return record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx))
 }
 
 // tabSpace keeps ordinary directory placement unless a classic herdr or Orca task supplies its placement. A recorded task workspace
@@ -218,7 +190,7 @@ func (n *Node) reopenWorktreeTab(ctx context.Context, h *herdrHost, staleID, cwd
 	if err != nil {
 		return nil, err
 	}
-	created := fromHerdrCreated(target.SessionName(), c)
+	created := classic.FromHerdrCreated(target.SessionName(), c)
 	if created.SlotID != "" {
 		_ = renameSlot(ctx, h, created.SlotID, tabLabel(tabName, nil))
 	}
@@ -240,16 +212,7 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	if session, _ := herdr.SplitID(id); !ok || session != "" {
 		return nil, refusal(notTaskSpace, "only a task workspace on this computer's own herdr is closed", nil)
 	}
-	n.state.mu.Lock()
-	owned := false
-	for _, state := range n.state.Sessions {
-		if state.WorkspaceHost == "" && state.TaskID == task && state.WorkspaceID == id {
-			owned = true
-			break
-		}
-	}
-	n.state.mu.Unlock()
-	if !owned {
+	if !n.state.OwnsTaskSpace(task, id) {
 		return nil, refusal(notTaskSpace, "the workspace is not the one this node recorded for the task", nil)
 	}
 	layout, err := h.Snapshot(ctx)

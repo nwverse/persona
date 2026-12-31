@@ -35,7 +35,7 @@ func TestDesktopTurnUnreadUntilSeen(t *testing.T) {
 	store := &SeenStore{}
 	at := false
 	attended := func() bool { return at }
-	read := func() ClaudeDesktopIndex { return ReadIndexDirs([]string{third}) }
+	read := func() ClaudeDesktopIndex { return readIndexDirs([]string{third}) }
 	x := read()
 
 	for id, want := range map[string]bool{watched: true, beside: true, other: true, opened: false, fresh: false} {
@@ -74,7 +74,7 @@ func TestDesktopTurnUnreadUntilSeen(t *testing.T) {
 
 // What macOS's commands print: lsappinfo's bundle id line and ioreg's idle time in nanoseconds.
 func TestAttendedFromMacOSOutput(t *testing.T) {
-	if id := frontBundleID(`"CFBundleIdentifier"="com.anthropic.claudefordesktop"` + "\n"); id != BundleID {
+	if id := frontBundleID(`"CFBundleIdentifier"="com.anthropic.claudefordesktop"` + "\n"); id != bundleID {
 		t.Errorf("bundle id %q", id)
 	}
 	if id := frontBundleID("ASN:0x0-0x1:\n"); id != "" {
@@ -85,5 +85,18 @@ func TestAttendedFromMacOSOutput(t *testing.T) {
 	}
 	if _, ok := hidIdle("nothing\n"); ok {
 		t.Error("an idle time from nothing")
+	}
+}
+
+func TestOverrideAttendedForTest(t *testing.T) {
+	v := false
+	restore := OverrideAttendedForTest(func() bool { return v })
+	defer restore()
+	if AttendedNow() {
+		t.Fatal("AttendedNow = true, want false")
+	}
+	v = true
+	if !AttendedNow() {
+		t.Fatal("AttendedNow = false, want true")
 	}
 }

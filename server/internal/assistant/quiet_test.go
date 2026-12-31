@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,7 +33,7 @@ func TestQuietFixtureWaitsForAnsweredCardHook(t *testing.T) {
 			ended.Store(true)
 		}
 		ix := parkOwnerPrompt()
-		putPending(s, &pending{ix: ix, done: make(chan proto.Resolution, 1), told: true})
+		pendCard(s, cardbooktest.Card{Ix: ix, Told: true})
 		if err := s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Allow read-only"}}); err != nil {
 			t.Fatal(err)
 		}
@@ -125,7 +127,7 @@ func TestQuietTaskTellsTheMainConversation(t *testing.T) {
 	if !strings.Contains(feedKinds(s, "conv1"), "receipt") {
 		t.Error("no receipt")
 	}
-	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != reviewPending {
+	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("todo = %+v, %+v", now, now.Supervision)
 	}
 	time.Sleep(3 * quietNoticeDelay)
@@ -168,6 +170,7 @@ func TestQuietNoticesMerge(t *testing.T) {
 	s3, f3 := newQuietService(t)
 	startedTask(t, s3, f3)
 	agentTurn(s3, f3, proto.StatusBlocked, "", 1)
+	pendCard(s3, cardbooktest.Card{Ix: ix})
 	s3.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
 	waitFor(t, "the question's notice", func() bool { return len(f3.notices()) == 1 })
 	if n := f3.notices()[0]; !strings.Contains(n, "Agent 在等回答") || !strings.Contains(n, "用户没收到推送") ||
@@ -227,7 +230,7 @@ func TestNotQuietTasksAreNotTold(t *testing.T) {
 		told       bool
 	}{
 		{"side conversation", func(v *Settings) { v.Main = "conv-main" }, "conv1", true},
-		{"setting off", func(v *Settings) { v.MainTasksQuiet = new(false) }, "conv1", true},
+		{"setting off", func(v *Settings) { v.TaskQuiet.Turn(false) }, "conv1", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -302,7 +305,7 @@ func TestAgentStartFromTheMainConversation(t *testing.T) {
 	}{{"conv2", false}, {"conv1", true}} {
 		s, _ := newQuietService(t)
 		if c.off {
-			setSettings(t, s, func(v *Settings) { v.MainTasksQuiet = new(false) })
+			setSettings(t, s, func(v *Settings) { v.TaskQuiet.Turn(false) })
 		}
 		if _, err := s.runTool(context.Background(), "server", c.conv, "agent_start", args); err != nil {
 			t.Fatal(err)
@@ -380,7 +383,7 @@ func TestReportingConversationIsToldItsTasks(t *testing.T) {
 	}
 
 	s2, _ := newQuietService(t)
-	setSettings(t, s2, func(v *Settings) { v.MainTasksQuiet = new(false) }) // the main conversation's setting: not this one's
+	setSettings(t, s2, func(v *Settings) { v.TaskQuiet.Turn(false) }) // the main conversation's setting: not this one's
 	s2.markReporter(ctx, "server", "lark1")
 	args := json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"提个 MR 修掉它"}`)
 	if _, err := s2.runTool(ctx, "server", "lark1", "agent_start", args); err != nil {
@@ -571,7 +574,7 @@ func TestQueuedDoneNoticeSurvivesAnsweredCard(t *testing.T) {
 	waitFor(t, "the done notice to take its place", func() bool {
 		s.relays.mu.Lock()
 		defer s.relays.mu.Unlock()
-		q := s.relays.st.Queue["lark1"]
+		q := queueIn(s.relays.st.Queue, "lark1")
 		return len(q) == 1 && q[0].State == "done"
 	})
 	s.InteractionResolved(ctx, InteractionResolved{Interaction: ix,

@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -91,13 +92,33 @@ func parseForm(raw json.RawMessage) settingsForm {
 	return f
 }
 
-// Plugin is one run of the extension: its settings and key (fixed for the run: the hub restarts it on a change).
+// Form is the upstream name for the bundled settings form.
+type Form = settingsForm
+
+// pluginConfig is one consistent generation of runtime settings. Every
+// request reads it once under the configuration lock so a re-initialization
+// cannot mix old and new form, key, language, active contributions or client
+// within a single call.
+type pluginConfig struct {
+	form   settingsForm
+	cred   credentials
+	lang   string
+	active map[string][]string
+	client *http.Client
+}
+
+// Plugin is one run of the extension: its settings and key (fixed for the run:
+// the hub restarts it on a change).
 type Plugin struct {
-	form    settingsForm
-	cred    credentials
-	lang    string
-	logger  *log.Logger
-	client  *http.Client
+	cfgMu  sync.RWMutex
+	form   settingsForm
+	cred   credentials
+	lang   string
+	logger *log.Logger
+	client *http.Client
+	// life is the program's context (initialize's ctx, which ends with the
+	// program): jobs and read-alouds stop with it.
+	life    context.Context
 	asrBase string
 	ttsURL  string
 	// active are the contributions on this run (initialize's active); nil: all of them.
@@ -106,22 +127,51 @@ type Plugin struct {
 	jobs   atomic.Int64
 	speaks atomic.Int64
 	tests  atomic.Int64
+	// selfTested is closed once the startup test (startupTest) is over or was not needed; nil before start.
+	selfTested chan struct{}
+}
+
+func (pl *Plugin) snapshot() pluginConfig {
+	pl.cfgMu.RLock()
+	defer pl.cfgMu.RUnlock()
+	return pluginConfig{
+		form:   pl.form,
+		cred:   pl.cred,
+		lang:   pl.lang,
+		active: pl.active,
+		client: pl.client,
+	}
 }
 
 // newPlugin is a run with form and key, speaking lang to the owner.
 func newPlugin(form settingsForm, key string, lang string, logger *log.Logger) *Plugin {
-	return &Plugin{form: form, cred: form.cred(key), lang: language(lang, "zh-Hans"), logger: logger, client: &http.Client{},
-		asrBase: asrBase, ttsURL: ttsURL}
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	cred := form.cred(key)
+	return &Plugin{form: form, cred: cred, lang: language(lang, "zh-Hans"), logger: logger, client: newAPIClient(),
+		life: context.Background(), asrBase: asrBase, ttsURL: ttsURL, board: board{print: fingerprint(cred, form)}}
+}
+
+// lifeCtx is the context the program lives in: it ends when the hub stops the program.
+func (pl *Plugin) lifeCtx() context.Context {
+	pl.cfgMu.RLock()
+	defer pl.cfgMu.RUnlock()
+	if pl.life == nil {
+		return context.Background()
+	}
+	return pl.life
 }
 
 func (pl *Plugin) logf(format string, args ...any) { pl.logger.Printf(format, args...) }
 
 // on says whether contribution cid of point is on for this run.
 func (pl *Plugin) on(point, cid string) bool {
-	if pl.active == nil {
+	cfg := pl.snapshot()
+	if cfg.active == nil {
 		return true
 	}
-	return slices.Contains(pl.active[point], cid)
+	return slices.Contains(cfg.active[point], cid)
 }
 
 // Handler serves the contributions' routes on the program's socket (GET /health is the SDK's).
@@ -173,16 +223,30 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// requestLang is the language a request's caller reads, else the hub's.
+func (pl *Plugin) requestLang(r *http.Request) string {
+	return language(r.Header.Get(wire.HeaderLang), pl.snapshot().lang)
+}
+
+// Program is the extension program run by the hub: initialize applies settings,
+// settings.check validates them, the status page renders, and contributions
+// are served on the hub's socket.
 func Program() ext.Program {
 	pl := newPlugin(settingsForm{}, "", "zh-Hans", log.New(io.Discard, "", 0))
 	return ext.Program{
 		ID: ExtensionID, Version: "1.0.0", Manifest: Manifest,
-		Init: func(ctx context.Context, init *ext.Init, hub *ext.Hub) (map[string]any, error) {
-			pl.form = parseForm(init.InitializeParams.Config)
-			pl.cred = pl.form.cred(init.InitializeParams.Secrets[SecretKey])
-			pl.lang = language(init.Hub.Locale, pl.lang)
-			pl.active = init.InitializeParams.Active
-			pl.board.load(ext.Env().Data, fingerprint(pl.cred, pl.form))
+		Init: func(ctx context.Context, init *ext.Init, _ *ext.Hub) (map[string]any, error) {
+			if init == nil {
+				pl.clearRuntime()
+				return nil, &ext.Error{Code: "invalid_params", Message: "missing initialization parameters"}
+			}
+			dir := init.Info().DataDir
+			if dir == "" {
+				dir = ext.Env().Data
+			}
+			if err := pl.start(ctx, init.InitializeParams, dir); err != nil {
+				return nil, err
+			}
 			return nil, nil
 		},
 		Namespaces: map[string]ext.Handler{"settings": pl.settings},
@@ -191,6 +255,8 @@ func Program() ext.Program {
 	}
 }
 
+// Run is the process entry the hub starts: `manifest` prints the embedded
+// manifest; otherwise the extension program speaks the protocol on the socket.
 func Run(_ context.Context, _ string) error {
 	if len(os.Args) > 1 && os.Args[1] == "manifest" {
 		_, err := os.Stdout.Write(Manifest)
@@ -203,18 +269,103 @@ func Run(_ context.Context, _ string) error {
 	return nil
 }
 
+// start applies one initialization generation: its settings, key, language and
+// active contributions. A malformed configuration or credential atomically
+// clears the previous generation (including its status and HTTP connections)
+// instead of leaving the old run reachable. It returns an error for the hub to
+// report.
+func (pl *Plugin) start(ctx context.Context, p wire.InitializeParams, dataDir string) error {
+	form, err := decodeForm(p.Config)
+	if err != nil {
+		pl.clearRuntime()
+		return &ext.Error{Code: "invalid_params", Message: "invalid volc settings"}
+	}
+	key := strings.TrimSpace(p.Secrets[SecretKey])
+	if err := validSecret(key); err != nil {
+		pl.clearRuntime()
+		return &ext.Error{Code: "invalid_params", Message: "invalid API key"}
+	}
+	cred := form.cred(key)
+	lang := language(p.Hub.Locale, pl.snapshot().lang)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	print := fingerprint(cred, form)
+	pl.cfgMu.Lock()
+	oldClient := pl.client
+	client := newAPIClient()
+	pl.form = form
+	pl.cred = cred
+	pl.lang = lang
+	pl.active = p.Active
+	pl.client = client
+	pl.life = ctx
+	tested := make(chan struct{})
+	pl.selfTested = tested
+	// The board generation is swapped under the same lock as the settings it
+	// belongs to, so no request can observe new settings with the old status.
+	pl.board.load(dataDir, print)
+	// The startup snapshot is captured together with the fields it describes,
+	// so the startup probe cannot observe a concurrent initialization.
+	cfg := pluginConfig{form: form, cred: cred, lang: lang, active: p.Active, client: client}
+	pl.cfgMu.Unlock()
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
+
+	switch {
+	case !cred.set():
+		pl.logf("no key yet: nothing transcribes or reads aloud until one is saved")
+	default:
+		pl.logf("ready: recognition %s, voice %s, reading answers %v", form.asrModel(), form.voice(), form.readAnswers())
+	}
+	go func() {
+		defer close(tested)
+		pl.startupTest(ctx, cfg, print)
+	}()
+	return nil
+}
+
+// clearRuntime removes the credentials, settings, active contributions and
+// cached status of a rejected initialization and replaces the HTTP client so
+// no connection from the previous generation is kept.
+func (pl *Plugin) clearRuntime() {
+	pl.cfgMu.Lock()
+	oldClient := pl.client
+	pl.form = settingsForm{}
+	pl.cred = credentials{}
+	pl.active = nil
+	pl.client = newAPIClient()
+	pl.board.reset()
+	pl.cfgMu.Unlock()
+	if oldClient != nil {
+		oldClient.CloseIdleConnections()
+	}
+}
+
 // settings answers settings.check: the settings about to be saved are tried on the service (checkSettings).
 func (pl *Plugin) settings(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if method != "check" {
 		return nil, ext.UnknownMethod("settings." + method)
 	}
 	var p wire.SettingsCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid_params", Message: err.Error()}
+	if err := decodeObjectStrict(raw, maxConfigBytes, &p, "config", "secrets", "proxy"); err != nil {
+		return nil, &ext.Error{Code: "invalid_params", Message: "invalid settings.check parameters"}
+	}
+	form, err := decodeForm(p.Config)
+	if err != nil {
+		return nil, &ext.Error{Code: "invalid_params", Message: "invalid volc settings"}
+	}
+	key := strings.TrimSpace(p.Secrets[SecretKey])
+	if err := validSecret(key); err != nil {
+		return nil, &ext.Error{Code: "invalid_params", Message: "invalid API key"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, checkMost)
 	defer cancel()
-	return pl.checkSettings(ctx, parseForm(p.Config), p.Secrets[SecretKey], ext.SettingsCheckClient(p)), nil
+	client := guardRedirects(ext.SettingsCheckClient(p))
+	defer client.CloseIdleConnections()
+	return pl.checkSettings(ctx, form, key, client), nil
 }
 
 // since is how long ago t was, rounded for a log line.

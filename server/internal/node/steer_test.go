@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -148,7 +150,7 @@ func TestSteerRuntime(t *testing.T) {
 				if json.Unmarshal(calls[0], &sent) != nil || (sent["steer"] == true) != tc.wantNative || sent["context"] != nil || sent["text"] != "next" {
 					t.Fatalf("runtime input = %s", calls[0])
 				}
-				if !tc.wantNative && !tc.wantInterrupt && !runtimeAnswerFlag(out, "queued") {
+				if !tc.wantNative && !tc.wantInterrupt && string(out) != `{"ok":true,"queued":true}` {
 					t.Fatalf("queue receipt = %s", out)
 				}
 			}
@@ -217,7 +219,6 @@ func (h *steerHost) Prompt(_ context.Context, _ host.PaneRef, text string) error
 }
 
 func TestSteerClaudeAgent(t *testing.T) {
-	withSubmitGrace(t, 0)
 	const empty = "────────────\n❯ \n────────────\n  ? for shortcuts"
 	const thinking = `{"type":"assistant","uuid":"k","parentUuid":"u","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}`
 	reply := assistantLine("a", time.Now(), "working")
@@ -239,8 +240,9 @@ func TestSteerClaudeAgent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &steerHost{t: t, screenHost: screenHost{bareHost: bareHost{kind: host.Herdr}, screen: empty}}
 			n := remoteTestNode(t)
+			n.claudeTiming.Grace = 0
 			n.hosts = host.NewRegistry(h)
-			n.agents = map[string]host.Agent{"s1": {Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: "w1:p1"}}
+			seedLiveAgents(n, map[string]host.Agent{"s1": {Agent: "claude", AgentStatus: proto.StatusWorking, PaneID: "w1:p1"}})
 			if tc.name != "unknown" {
 				h.path = writeRefusalTranscript(t, n, "s1", userLine("u", time.Now(), "start"), tc.output)
 			}
@@ -259,7 +261,7 @@ func TestSteerClaudeAgent(t *testing.T) {
 	}
 	t.Run("outside", func(t *testing.T) {
 		env := newOwnerTmuxTestNode(t, "busy", empty, empty, false, false)
-		if !env.n.canSteerClaude(sidA) {
+		if !canSteerClaude(env.n, sidA) {
 			t.Fatal("expected an open turn with a reply before the screen check")
 		}
 		env.pane.unconfirmed = "new unanswered prompt" // arrives while checking the screen
@@ -290,10 +292,9 @@ func TestSteerAssistantCodex(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := codexTestNode(t)
-			p, c, f := newFakeCodex(t, n, t.TempDir())
-			p.id, c.threadID, c.turnID = testThread, testThread, "active"
+			_, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread, Turn: "active"}, func(s *procNow) { s.ID = testThread })
 			if tc.approval {
-				c.asks["approval"] = func() {}
+				pendingAsk(c, "approval")
 			}
 			f.mu.Lock()
 			f.results["thread/queue/add"] = map[string]any{"queuedSubmission": map[string]string{"id": "held"}}
@@ -303,9 +304,9 @@ func TestSteerAssistantCodex(t *testing.T) {
 			f.mu.Unlock()
 			ctx, queued := withSendQueued(t.Context())
 			if choice, ok := tc.choice.(bool); ok {
-				ctx = withRuntimeInterject(ctx, choice)
+				ctx = sessionassistant.WithInterject(ctx, choice)
 			}
-			err := c.deliver(ctx, "", "next", nil)
+			err := askCodex(ctx, n, c, "", "next", nil)
 			if (err != nil) != tc.rejected || (tc.rejected && !maybeDelivered(err)) {
 				t.Fatalf("delivery error = %v", err)
 			}

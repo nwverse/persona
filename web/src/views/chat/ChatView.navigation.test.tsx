@@ -7,7 +7,7 @@ import { t } from "../../i18n";
 import { jumpWhenOpen } from "../../lib/forward";
 import { getFeedState } from "../../lib/feed";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { setMainChatReturnPosition } from "../../lib/main-chat-return";
+import { setMainChatReturnPosition } from "../../lib/main-chat-return-choice";
 import { applyCompleteSessions, getState, reset } from "../../lib/store";
 import type { Item, Session } from "../../lib/types";
 import { forgetExpanded } from "./expanded";
@@ -388,6 +388,50 @@ it("pages back to a direction’s saved row after the first read and yields to a
   expect(scroller().scrollTop).toBe(540);
   await open("two");
   await open("one", latest.id);
+  await imports();
+  await advance(800);
+  expect(hit()?.textContent).toContain(latest.text);
+  expect(scroller().scrollTop).not.toBe(540);
+});
+
+it("remembers an ordinary assistant conversation’s reading position across sidebar switches", async () => {
+  const { open, read } = directionChats("ordinary-latest");
+  await imports();
+  await open("ordinary-one");
+  read(430);
+  await open("ordinary-two");
+  await open("ordinary-one");
+  await imports();
+  const back = [...host.querySelectorAll("button")].find((button) =>
+    button.textContent === t("chat-chatview.return_to_reading_position"));
+  expect(scroller().scrollTop).not.toBe(430);
+  expect(back).toBeDefined();
+  await act(async () => back!.click());
+  await advance(800);
+  expect(scroller().scrollTop).toBe(430);
+  await imports();
+});
+
+it("restores an ordinary assistant conversation automatically when return position is restore and waits for firstRead on explicit links", async () => {
+  setMainChatReturnPosition("restore");
+  const { open, read } = directionChats("ordinary-restore");
+  await open("ordinary-a");
+  read(540);
+  await open("ordinary-b");
+  Object.assign(transcript, { items: [latest], hasMore: true, firstRead: false });
+  await open("ordinary-a");
+  await imports();
+  expect(transcript.loadEarlier).not.toHaveBeenCalled();
+  transcript.firstRead = true;
+  await open("ordinary-a");
+  await imports();
+  expect(transcript.loadEarlier).toHaveBeenCalledOnce();
+  Object.assign(transcript, { items: [question, latest], hasMore: false });
+  await open("ordinary-a");
+  await advance(100);
+  expect(scroller().scrollTop).toBe(540);
+  await open("ordinary-b");
+  await open("ordinary-a", latest.id);
   await imports();
   await advance(800);
   expect(hit()?.textContent).toContain(latest.text);

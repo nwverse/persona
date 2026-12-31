@@ -57,6 +57,7 @@ import persona.core.designsystem.DecisionVisualEvidenceSection
 import persona.core.designsystem.TodoCardLinks
 import persona.core.designsystem.ExecutionPermissionBox
 import persona.core.designsystem.ExecutionPermissionChoice
+import persona.core.designsystem.ExecutionPermissionSurface
 import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.formatExecutionRuntimeLine
 import persona.core.designsystem.GroupPosition
@@ -534,6 +535,7 @@ internal fun CoreTaskAskCard(
                             machineName = machineName,
                             launcher = ep.launcher?.takeIf(String::isNotBlank),
                             unverifiedCause = ep.unverifiedCause?.raw,
+                            surface = ExecutionPermissionSurface.Decision,
                         )
                     }
                 }

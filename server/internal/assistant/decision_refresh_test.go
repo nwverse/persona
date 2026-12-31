@@ -14,6 +14,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -113,14 +118,14 @@ func requireRefreshNotOwnerFacing(t *testing.T, s *Service, id string) {
 }
 
 // recheckPendingDecision creates a complete decision and ages it into its one recheck hand-back with the sweep's clock. It returns the old round and the recheck time; no wall-clock waiting is involved.
-func recheckPendingDecision(t *testing.T, s *Service, f *fakeHub, todo Todo, args map[string]any) (acceptAsk, time.Time) {
+func recheckPendingDecision(t *testing.T, s *Service, f *fakeHub, todo Todo, args map[string]any) (acceptance.Ask, time.Time) {
 	t.Helper()
 	waitsForReview(t, s, f, todo.ID, "The prepared work is ready for the owner's decision.")
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
 	requireRefreshOwnerFacing(t, s, todo.ID)
-	old, ok := s.askCopy(todo.ID)
+	old, ok := s.accept.Ask(todo.ID)
 	if !ok {
 		t.Fatal("the decision has no stored round")
 	}
@@ -221,7 +226,7 @@ func TestDecisionRefreshRecheckCannotTakeDefault(t *testing.T) {
 	if a == nil || !a.AskedAt.Equal(old.AskedAt) || !a.AcceptedAt.IsZero() || a.ByDefault || !a.DueAt.IsZero() {
 		t.Errorf("the stale deadline handled the round: %+v", a)
 	}
-	if got := todoNow(s, todo.ID).Supervision.State; got != reviewNeedsUser {
+	if got := todoNow(s, todo.ID).Supervision.State; got != todobook.ReviewNeedsUser {
 		t.Errorf("the stale default ended needs_user: %q", got)
 	}
 }
@@ -287,7 +292,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	recheckPendingDecision(t, s, f, todo, dropTableDecision())
-	ageDecision(s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
+	ageDecision(t, s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
 	back := func(when string, want bool) {
 		t.Helper()
 		s.sweepDecisionDeadlines(time.Now())
@@ -298,9 +303,12 @@ func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	back("while its Agent works", false)
 	agentTurn(s, f, proto.StatusDone, "The export is ready.", 0)
-	waitFor(t, "the turn's end", func() bool { e, _ := s.turnOf(t.Context(), todo.ID); return time.Since(e.At) < time.Hour })
+	waitFor(t, "the turn's end", func() bool {
+		e, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		return time.Since(e.At) < time.Hour
+	})
 	back("as its turn ended", false)
-	ageDecision(s, todo.ID, decisionRecheckAfter)
+	ageDecision(t, s, todo.ID, decisionRecheckAfter)
 	back("a day after its turn", true)
 }
 
@@ -350,12 +358,10 @@ func TestDecisionRefreshRaiseAgainRefreshesStoryNotice(t *testing.T) {
 	s, f, todo := newSupervisedServiceOn(t, st)
 	_, recheckedAt := recheckPendingDecision(t, s, f, todo, rolloutDecision())
 	const oldGoal, freshGoal = "Old rollout goal", "Fresh rollout goal after supervision"
-	s.accept.mu.Lock()
-	a := s.accept.asks[todo.ID]
-	a.Story = storyNotice(t, storyFields{Goal: oldGoal, WhyNow: "Old facts", Impact: "Old impact", SourceRevision: "old-revision"})
-	a.Messages = []string{"om_raise_again_story"}
-	s.saveAcceptLocked(t.Context())
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) {
+		a.Story = storyNotice(t, storyFields{Goal: oldGoal, WhyNow: "Old facts", Impact: "Old impact", SourceRevision: "old-revision"})
+		a.Messages = []string{"om_raise_again_story"}
+	})
 	relinkStoryBrief(t, s, todo.ID, freshGoal, "New facts are available")
 	updates := updatedCards(f)
 
@@ -416,11 +422,7 @@ func TestDecisionRefreshRaiseAgainRefreshesStoryNotice(t *testing.T) {
 		t.Fatalf("recovery did not redraw the existing card with the current story: %v", cards)
 	}
 	fields = storyFieldsOf(t, recovered.Story)
-	s.accept.mu.Lock()
-	resolved := s.accept.asks[todo.ID]
-	resolved.AcceptedAt = time.Now().UTC()
-	s.saveAcceptLocked(t.Context())
-	s.accept.mu.Unlock()
+	acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt = time.Now().UTC() })
 	s.updateRaisedAskCards(t.Context(), todo.ID, *got)
 	if after := askOf(s, todo.ID); after == nil || after.AcceptedAt.IsZero() || storyFieldsOf(t, after.Story) != fields || len(recoveryCards) != len(cards) {
 		t.Fatalf("stale pending redraw overtook the resolved round: after=%+v cards=%d", after, len(recoveryCards))
@@ -441,7 +443,7 @@ func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
 		t.Fatalf("not answerable: %d %s", rec.Code, rec.Body.String())
 	}
-	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+	if state := todoNow(s, todo.ID).Supervision.State; state == todobook.ReviewNeedsUser {
 		t.Fatal("still waits for the owner after the answer")
 	}
 }
@@ -459,14 +461,14 @@ func TestDecisionRefreshUndecidableLeavesOwnerQueues(t *testing.T) {
 			waitsForReview(t, s, f, todo.ID, "The work is ready, but there is no owner-only decision.")
 			old := time.Now().Add(-92 * time.Hour).UTC()
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				v.State = reviewNeedsUser
-				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: reviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
+				v.State = todobook.ReviewNeedsUser
+				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
 				return true
 			}); err != nil {
 				t.Fatal(err)
 			}
 			if withAsk {
-				s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Note: "A prepared draft waits with no decision to take"})
+				s.askConclusion(ctx, todoNow(s, todo.ID), conclusionInput{Outcome: acceptance.OutcomeDecide, Note: "A prepared draft waits with no decision to take"})
 			}
 			before := len(f.notices())
 			s.superviseWatch(ctx, time.Now())
@@ -551,10 +553,10 @@ func TestDecisionRefreshBackgroundNamesOrigins(t *testing.T) {
 	origins := []struct {
 		by, en, zhHans, ja string
 	}{
-		{briefByAssistant, "the assistant", "助理", "アシスタント"},
-		{briefByLeader, "a leader conversation", "负责人对话", "リーダーの会話"},
-		{briefByRoutine, "a routine", "例行任务", "定期タスク"},
-		{briefByHub, "Persona itself", "Persona ", "Persona "},
+		{briefs.ByAssistant, "the assistant", "助理", "アシスタント"},
+		{briefs.ByLeader, "a leader conversation", "负责人对话", "リーダーの会話"},
+		{briefs.ByRoutine, "a routine", "例行任务", "定期タスク"},
+		{briefs.ByHub, "Persona itself", "Persona ", "Persona "},
 	}
 	langs := []struct {
 		name          string
@@ -582,17 +584,17 @@ func TestDecisionRefreshBackgroundNamesOrigins(t *testing.T) {
 						phrase = origin.ja
 					}
 					want := strings.Replace(lang.assistantWant, lang.originPhrase, phrase, 1)
-					ask := &acceptAsk{From: &askFrom{Main: true, At: at, ByAssistant: true, StartedBy: origin.by}, Stands: "Closeout approved"}
+					ask := &acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Main: true, At: at, ByAssistant: true, StartedBy: origin.by}, Stands: "Closeout approved"}
 					if got := backgroundText(lang.lang, time.UTC, ask); got != want {
 						t.Errorf("background %q, want %q", got, want)
 					}
 				})
 			}
-			owner := &acceptAsk{From: &askFrom{Main: true, At: at, Message: "Prepare the release", StartedBy: briefByOwner}, Stands: "Closeout approved"}
+			owner := &acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Main: true, At: at, Message: "Prepare the release", StartedBy: briefs.ByOwner}, Stands: "Closeout approved"}
 			if got := backgroundText(lang.lang, time.UTC, owner); got != lang.ownerWant {
 				t.Errorf("owner background changed: %q, want %q", got, lang.ownerWant)
 			}
-			unknown := &acceptAsk{From: &askFrom{Main: true, At: at, ByAssistant: true, StartedBy: briefByUnknown}, Stands: "Closeout approved"}
+			unknown := &acceptance.Ask{From: &assistantwire.TodoDecisionOrigin{Main: true, At: at, ByAssistant: true, StartedBy: briefs.ByUnknown}, Stands: "Closeout approved"}
 			if got := backgroundText(lang.lang, time.UTC, unknown); got != lang.assistantWant {
 				t.Errorf("unknown-origin fallback changed: %q, want %q", got, lang.assistantWant)
 			}

@@ -35,10 +35,11 @@ func (s *Store) updatePerson(id string, manual bool, create func() *Person, f fu
 	if !f(p) {
 		return p, false, nil
 	}
-	if err := s.putEntity(KindPerson, id, p, &p.Tagging, manual, replay...); err != nil {
+	written, err := s.putEntityWritten(KindPerson, id, p, &p.Tagging, manual, replay...)
+	if err != nil {
 		return p, false, err
 	}
-	return p, true, nil
+	return p, written, nil
 }
 
 // externalPeople is a roster view; it never removes historical associations from metadata.
@@ -54,10 +55,15 @@ func (e *Engine) externalPeople(ids []string) []string {
 }
 
 func (e *Engine) notePersonNote(c *Chat, name, note string) {
+	_, _ = e.notePersonNoteWritten(c, name, note)
+}
+
+func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (string, bool) {
 	name, note = strings.TrimSpace(name), strings.TrimSpace(note)
 	if name == "" || note == "" {
-		return
+		return "", false
 	}
+	normalized := oneLine(note)
 	for _, pid := range c.People {
 		named := false
 		p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
@@ -65,17 +71,22 @@ func (e *Engine) notePersonNote(c *Chat, name, note string) {
 				return false
 			}
 			if named = p.Name == name; named {
-				p.Note = oneLine(note)
+				if p.Note == normalized {
+					return false
+				}
+				p.Note = normalized
 			}
 			return named
 		})
 		if named {
 			if written {
 				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+				return p.ID, true
 			}
-			return
+			return p.ID, false
 		}
 	}
+	return "", false
 }
 
 // WritePersonSummary renders people/<id>/summary.md from what is known (no model call): who, where, which projects,
@@ -84,7 +95,23 @@ func (e *Engine) WritePersonSummary(pid string) {
 	_ = e.writePersonSummary(pid)
 }
 
+// refreshGroupMemberSummaries updates existing summary.md files for people in a group whose name or presence on disk
+// just changed. Callers must not hold chatMu or personMu.
+func (e *Engine) refreshGroupMemberSummaries(people []string) {
+	for _, pid := range people {
+		if fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
+			e.WritePersonSummary(pid)
+		}
+	}
+}
+
 func (e *Engine) writePersonSummary(pid string) error {
+	return e.savePersonSummary(pid, true)
+}
+
+func (e *Engine) savePersonSummary(pid string, retain bool) error {
+	e.Store.personMu.Lock()
+	defer e.Store.personMu.Unlock()
 	p, ok, err := e.Store.PersonStrict(pid)
 	if err != nil {
 		return err
@@ -96,6 +123,10 @@ func (e *Engine) writePersonSummary(pid string) error {
 	if err != nil {
 		return err
 	}
+	return e.Store.saveSummary(KindPerson, pid, e.renderPersonSummary(p, profiles), false, retain)
+}
+
+func (e *Engine) renderPersonSummary(p *Person, profiles map[string]storedProfile) string {
 	var b strings.Builder
 	lang := e.ownerLang()
 	owner := strings.TrimSpace(e.ownerName())
@@ -152,7 +183,7 @@ func (e *Engine) writePersonSummary(pid string) error {
 			}
 		}
 	}
-	return e.Store.PutSummary(KindPerson, pid, b.String())
+	return b.String()
 }
 
 func prefixed(p, s string) string {

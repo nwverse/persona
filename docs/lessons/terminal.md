@@ -67,7 +67,7 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - xterm's DOM renderer adjusts letter spacing by measuring a character repeated 32 times. The browser's `text-spacing-trim: normal` (default in Chrome 123+) compresses adjacent full-width punctuation to half-width: `「「「…` measures as one cell, but is two cells between Chinese characters. The computed letter spacing makes `「` take 2.97 cells, shifting everything after it (row borders in lines containing `「」（）、，：；！？` shift by 1–3 cells, making neighboring pane borders jagged). `.xterm { text-spacing-trim: space-all }` fixes it (`text-autospace: no-autospace` similarly); this has nothing to do with fonts, line height, or scaling in `cjk.ts`. Do not get sidetracked by "font issues": use Range to measure each `│` position minus its buffer column; this is faster than inspecting screenshots (section 27 of `docs/integrations/terminal.md`, #2751).
 - herdr writes `ESC[r;cH` before every wide character, so disagreements between xterm's width table and herdr do not misalign buffer columns; they leave stale cells. herdr assumes an emoji takes two cells and does not write the second, while xterm's default Unicode 6 assigns one, leaving old content in the second cell. Use `@xterm/addon-unicode-graphemes` (an exact version; loading it activates `15-graphemes` automatically). Scanning 8266 characters found 1283 differences from herdr for Unicode 6, 160 for Unicode 11, 99 for Unicode 15, and 85 with grapheme clusters (characters added after Unicode 15). Do not guess herdr's width table: capture PTY output from `herdr session attach <temporary-session>`; the column to which the immediately following marker character moves gives the width. When reading bytes, do not take only a character's first occurrence (it may also appear in the sidebar), or a wide character can be measured as one cell.
 - In an e2e test for "a frame failed to clear cells from the preceding frame", the second frame must not send `ESC[2J` again (herdr redraws only changed cells), or a clear-screen hides stale cells and the check always passes.
-- herdr's focus events do not identify who changed focus (the entire event schema in 0.9.5 has no client field). A focus change always emits three events (`workspace_focused` / `tab_focused` / `pane_focused`; unchanged focus emits none). Web "Follow" needs node's heuristic attribution (a full client just typed into / a focus change we just requested), or any activity in a computer window makes the page follow it. Exclude mouse movement (herdr enables all-motion reporting; moving the mouse in the browser sends `ESC[<35;x;yM`) and page responses to herdr (colors, DA1, dimensions, focus `CSI I/O`) when detecting "just typed", or it stays permanently true (`node/focus.go`, section 28 of `docs/integrations/terminal.md`).
+- herdr's focus events do not identify who changed focus (the entire event schema in 0.9.5 has no client field). A focus change always emits three events (`workspace_focused` / `tab_focused` / `pane_focused`; unchanged focus emits none). Web "Follow" needs node's heuristic attribution (a full client just typed into / a focus change we just requested), or any activity in a computer window makes the page follow it. Exclude mouse movement (herdr enables all-motion reporting; moving the mouse in the browser sends `ESC[<35;x;yM`) and page responses to herdr (colors, DA1, dimensions, focus `CSI I/O`) when detecting "just typed", or it stays permanently true (`node/agentexec/termhost/fullclient/focus.go`, section 28 of `docs/integrations/terminal.md`).
 - herdr 0.9.5 has `pane.focus {pane_id}` over the socket, but CLI `herdr pane focus` has only `--direction`; focus by ID must use the socket. Old documentation claiming "herdr cannot focus by pane ID" applies only to older versions.
 - Share the full client for a computer: routing between sessions unmounts and remounts the page, so one client per page closes and reopens it every time (also losing the `xterm` screen). Keep the shared feed briefly after the last page unmounts (`LINGER_MS` in `full-registry.ts`) for the next page to take over. Also delay releasing the client when yielding (`YIELD_MS`), or it is released and reconnects between "unmount old page → mount new page".
 - To move xterm to another container, `appendChild` its `term.element` into the new container, then `fit` + `refresh`. Reattach size, drop, and paste listeners to the new container; do not call `term.open` twice. Hidden (`inert`) pages must not claim the feed: mount-time `unseen` has not been computed yet, so check `closest("[inert]")` directly.
@@ -133,6 +133,23 @@ a wrapped line or pasted lines keep their other rows. Offer a clear only for a d
 draft gives each row, a wrapped one's too, a line of its own), and confirm the box empty or showing only the suggestion
 before typing after it (#19340, [orca.md](../integrations/orca.md), "Clearing a draft (#19340)").
 
+## Orca project groups and worktree identity (#43704)
+
+Two projects can have the same label and several standalone folders can have one synthetic repository ID.
+Use the group and project IDs for placement and the individual folder ID for a standalone folder. A child
+can have an explicit parent in a different group. A partial list proves nothing about a missing target, and
+the same checkout path may be reused between lookup and removal. Carry the instance selector through dispatch.
+
+The prefix `folder:` alone is ambiguous (#43832). A repository called `folder` has checkout IDs beginning with
+`folder::`. Look for the project separator before choosing the standalone folder API. When Git makes the checkout
+and Orca registers it later, retain the parent selector from before creation. A fresh lookup by path could attach
+the child to a replacement workspace.
+
+Orca 1.4.323 can accept a missing parent on group creation and silently ungroup a project moved to an unknown
+destination (#43899). Confirm both IDs against the host's complete current lists. Deleting a group can also
+drop descendant groups and standalone folder registrations. An empty worktree list cannot prove a group is
+empty. Keep the delete decision and membership count together on the host adapter.
+
 ## Orca's schema is not its behavior: fences, folders and tab names (#17043)
 
 On Orca 1.4.277's local socket, `terminal.split` and `terminal.closeTab` accept `expectedIncarnationId` but do not
@@ -146,6 +163,28 @@ schema in Orca's bundle says what it accepts, not what it does.
 ## A visible Codex composer does not prove takeover readiness
 
 Codex can draw an empty input box before its folder-trust dialog arrives. A takeover must wait for the original thread to be loaded and joined on the shared app-server, not merely for a running process, a visible composer, or an HTTP success. Test the late dialog after a transient composer, and send a real follow-up from the client. Keep the pending client action mounted when session discovery changes the history row into a live row, or a later failure and its continuation-only fallback can disappear before the request completes (#5739).
+
+## A row that says "blocked" is a memory, not a reading (#42193)
+
+A terminal host that stopped or hangs leaves its rows as they were, so a card that goes only by the row stays up, and
+counted, long after its question is gone. What decides about a question on a screen has to read that screen again, and what
+one read shows is not enough either way: a screen caught half drawn, Codex's transcript over the dialog, or a list scrolled
+to its footer all look as though the question were gone. A read that fails says only that nobody can tell. Put the card
+away then, say so, and take it back as the same one: "answered elsewhere" would be a lie, and a second push a nuisance.
+
+## A screen that did not change does not say the key was lost (#45688)
+
+- herdr 0.8.0 reads a full-screen program's history (`--source recent`, plain) by scrolling it page by page, about 4 s
+  for 100 lines and up to about 15 s. Keys arrive at once meanwhile, but `--source visible` gives the picture from before
+  the read began. The mode switch pressed shift+tab again whenever the footer had not changed after 350 ms, so after
+  somebody scrolled back it went past the target: accept edits to plan ended in auto, with accept edits still listed.
+- After a key, wait for its effect and only then decide on the next one; when the effect stays unseen, stop, say the
+  outcome is unknown, and take the state from the next screen that shows another one (`modelpool.DriveTuiMode`,
+  `SeeMode`). Pressing again is right only for a key that does nothing the second time.
+- The same picture passes a check made before a key: dialog A's revision still matched after A was answered at the
+  computer and B had come up, so the answer went to B. Compare with what the node knows without the screen (the waiting
+  hooks, `hooks.ActiveAsks.Replaced`) and hold the typing lock from the check to the key. A dialog no hook reports has
+  no second source: that risk stays.
 
 ## A terminal with no session row, and a wait with no end (#6327)
 

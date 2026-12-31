@@ -278,7 +278,7 @@ func TestReadonlyReportToolApprovals(t *testing.T) {
 func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 	reg := New()
 	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	token, err := reg.Issue(peerBinary, presence)
+	token, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 	if !strings.HasPrefix(token, reg.Epoch()) || len(token) != 64 {
 		t.Fatalf("token %q does not carry epoch %q", token, reg.Epoch())
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("bind failed")
 	}
 	view, status = reg.Check(token, presence)
@@ -297,11 +297,11 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 		t.Fatalf("bound grant = %+v status=%s", view, status)
 	}
 	// Same pane/session rebinding revokes the previous grant.
-	next, err := reg.Issue(peerBinary, presence)
+	next, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(next, testPane, testSess1, false) {
+	if !reg.bind(next, testPane, testSess1, false, 0) {
 		t.Fatal("rebind failed")
 	}
 	if reg.Has(token) {
@@ -314,7 +314,7 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 	// Different identified Codex session in the pane kills liveness immediately; the
 	// old grant is revoked on check.
 	reused := readyPresence(map[string]string{testPane: testSess2}, map[string]host.Agent{testSess2: codexAgent(testPane, testSess2)})
-	_ = reg.Bind(next, testPane, testSess1, false)
+	_ = reg.bind(next, testPane, testSess1, false, 0)
 	if _, status := reg.Check(next, reused); status != StatusDead {
 		t.Fatalf("pane reused by another session status = %s", status)
 	}
@@ -355,17 +355,17 @@ func TestGrantLifecycleDiscoveryAndLiveness(t *testing.T) {
 func TestGrantWaitingPendingAndPrune(t *testing.T) {
 	reg := New()
 	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	token, err := reg.Issue(peerBinary, presence)
+	token, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, true) {
+	if !reg.bind(token, testPane, testSess1, true, 0) {
 		t.Fatal("waiting bind failed")
 	}
 	if view, status := reg.Check(token, presence); status != StatusLive || view.Ready() == nil {
 		t.Fatalf("waiting grant = %+v status=%s", view, status)
 	}
-	reg.RebindPane(testPane, testSess1, testSess2)
+	reg.RebindPane(testPane, testSess1, testSess2, nil)
 	if view, ok := reg.Grant(token); !ok || view.Session() != testSess2 || view.Ready() != nil {
 		t.Fatalf("rebound waiting grant = %+v ok=%v", view, ok)
 	}
@@ -375,23 +375,23 @@ func TestGrantWaitingPendingAndPrune(t *testing.T) {
 	if _, status := reg.Check(token, pending); status != StatusPending || !reg.Has(token) {
 		t.Fatalf("pending status kept=%v", reg.Has(token))
 	}
-	reg.Prune(pending)
+	reg.Prune(pending, nil)
 	if !reg.Has(token) {
 		t.Fatal("Prune dropped a grant before the host snapshot was ready")
 	}
 	// Once ready and the session is gone (empty committed snapshot), Prune drops it.
 	dead := BuildPresence(map[string]string{}, nil, map[string]host.Agent{}, nil, true)
-	reg.Prune(dead)
+	reg.Prune(dead, nil)
 	if reg.Has(token) {
 		t.Fatal("Prune kept a grant whose session exited")
 	}
 
 	// Unbound grants survive pruning.
-	unbound, err := reg.Issue(peerBinary, readyPresence(nil, nil))
+	unbound, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.Prune(readyPresence(nil, nil))
+	reg.Prune(readyPresence(nil, nil), nil)
 	if !reg.Has(unbound) {
 		t.Fatal("Prune dropped an unbound grant")
 	}
@@ -399,12 +399,11 @@ func TestGrantWaitingPendingAndPrune(t *testing.T) {
 
 func TestRegistryCarryAndRestart(t *testing.T) {
 	shared := NewShared()
-	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	token, err := shared.Issue(peerBinary, presence)
+	token, err := shared.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	shared.Bind(token, testPane, testSess1, false)
+	shared.bind(token, testPane, testSess1, false, 0)
 	// A new Node generation in the same resident process adopts the same Registry.
 	nextPresence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
 	if view, status := shared.Check(token, nextPresence); status != StatusLive || view.Session() != testSess1 {
@@ -431,11 +430,11 @@ func TestRegistryCarryAndRestart(t *testing.T) {
 		t.Fatalf("fabricated message = %q", got)
 	}
 	standalone := New()
-	tok, err := standalone.Issue(peerBinary, presence)
+	tok, err := standalone.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	standalone.Bind(tok, testPane, testSess1, false)
+	standalone.bind(tok, testPane, testSess1, false, 0)
 	if standalone.RevokeAllOwned() != 1 || standalone.Has(tok) {
 		t.Fatal("standalone Serve end kept grants")
 	}
@@ -460,12 +459,11 @@ func TestPeerTrustBinaryIdentityAndSubcommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := New()
-	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	token, err := reg.Issue(link, presence)
+	token, err := reg.Issue(link)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.Bind(token, testPane, testSess1, false)
+	reg.bind(token, testPane, testSess1, false, 0)
 	peer := func(execPath string, argv []string) bool {
 		return reg.PeerTrusted(token, 4242, newBin, Peer{
 			execPath: func(int) (string, error) { return execPath, nil },
@@ -550,11 +548,11 @@ func (h *reportHost) CallTool(_ context.Context, name, session string, guest boo
 func TestHandleRPCToolGate(t *testing.T) {
 	reg := New()
 	presence := readyPresence(map[string]string{testPane: testSess1}, map[string]host.Agent{testSess1: codexAgent(testPane, testSess1)})
-	token, err := reg.Issue(peerBinary, presence)
+	token, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("bind failed")
 	}
 	h := &reportHost{reg: reg, presence: presence, answer: proto.TextResult("recorded", false)}
@@ -626,17 +624,17 @@ func TestHandleRPCToolGate(t *testing.T) {
 func TestGrantStartupWindowSurvivesCheckAndPrune(t *testing.T) {
 	reg := New()
 	presence := BuildPresence(map[string]string{testPane: testSess1}, nil, nil, map[string]bool{testPane: true}, true)
-	token, err := reg.Issue(peerBinary, presence)
+	token, err := reg.Issue(peerBinary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reg.Bind(token, testPane, testSess1, false) {
+	if !reg.bind(token, testPane, testSess1, false, 0) {
 		t.Fatal("bind failed")
 	}
 	if _, status := reg.Check(token, presence); status != StatusLive || !reg.Has(token) {
 		t.Fatalf("startup grant status = %s has=%v", status, reg.Has(token))
 	}
-	reg.Prune(presence)
+	reg.Prune(presence, nil)
 	if !reg.Has(token) {
 		t.Fatal("Prune revoked a grant while its resumed Codex was still starting")
 	}

@@ -116,7 +116,7 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 			if got := activeMainPID(t.Context(), true, unit); got != cmd.Process.Pid {
 				t.Fatalf("fixture MainPID = %d, want %d", got, cmd.Process.Pid)
 			}
-			if err := syncLocalNode(t.Context(), root, service, &update.Manifest{Version: "v1", Build: build - 1}); err != nil {
+			if err := syncLocalNode(t.Context(), root, service, update.Build{Version: "v1", Number: build - 1, Channel: update.Release}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := os.Stat(filepath.Join(root, "node.hup")); !os.IsNotExist(err) {
@@ -125,10 +125,10 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 
 			h := newTestHub(t)
 			h.version = "v2"
-			h.build = update.Build{Version: h.version, Number: build}
+			h.build = update.Build{Version: h.version, Number: build, Channel: update.Release}
 			h.cfg.AutoUpdateNodes = true
-			h.upd.services = service
-			p := update.Pending{FromVersion: "v1", ToVersion: "v2", ToBuild: build, Target: target, Started: time.Now()}
+			h.upd.Services = service
+			p := update.Pending{FromVersion: "v1", ToVersion: "v2", ToBuild: build, Target: target, Started: time.Now(), InstallComplete: true}
 			if mode == "split-node" {
 				p.Nodes = t.TempDir()
 				pkg := filepath.Join(p.Nodes, update.PackageName(installed, "linux-"+runtime.GOARCH))
@@ -138,10 +138,10 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 			} else if err := update.InstallPrepared(target, new); err != nil {
 				t.Fatal(err)
 			}
-			if err := update.Save(update.PendingPath(h.upd.dir), p); err != nil {
+			if err := update.Save(update.PendingPath(h.upd.Dir), p); err != nil {
 				t.Fatal(err)
 			}
-			h.upd.confirm(t.Context(), p)
+			h.upd.Confirm(t.Context(), p)
 			if exe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", cmd.Process.Pid)); !strings.HasSuffix(exe, " (deleted)") {
 				t.Fatalf("fixture must still drain on the old inode: %q", exe)
 			}
@@ -149,7 +149,7 @@ func TestConfirmedUpdateRequestsOneManagedResidentHandover(t *testing.T) {
 				data, _ := os.ReadFile(filepath.Join(root, "node.hup"))
 				return string(data) == "HUP\n"
 			})
-			if err := SyncLocalNode(t.Context(), p.ToVersion, p.ToBuild); err != nil {
+			if err := SyncLocalNode(t.Context(), h.build); err != nil {
 				t.Fatal(err)
 			}
 			if b, _ := os.ReadFile(filepath.Join(root, "node.hup")); string(b) != "HUP\n" {

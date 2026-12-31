@@ -50,11 +50,13 @@ type statusView struct {
 	ConfirmClientCompat string                              `json:"confirm_client_compat,omitempty"`
 	Layers              *assistantwire.RedactedUpdateLayers `json:"layers,omitempty"`
 
-	UpdateURL    string      `json:"update_url,omitempty"`
-	UpdateFrom   string      `json:"update_url_from,omitempty"`
-	UpdateProxy  string      `json:"update_proxy,omitempty"`
-	SourceBehind bool        `json:"source_behind,omitempty"`
-	Process      ProcessView `json:"process"`
+	UpdateURL    string `json:"update_url,omitempty"`
+	UpdateFrom   string `json:"update_url_from,omitempty"`
+	UpdateProxy  string `json:"update_proxy,omitempty"`
+	SourceBehind bool   `json:"source_behind,omitempty"`
+	// What the hub's front process waits for before it is replaced; absent when it does not, and from an older hub.
+	FrontProcessWait *FrontWaitView `json:"front_process_wait,omitempty"`
+	Process          ProcessView    `json:"process"`
 }
 
 // ImageView is the Docker image reference the app shows for a pinned tag.
@@ -81,6 +83,9 @@ type latestView struct {
 	Newer     bool       `json:"newer"`
 	Bad       bool       `json:"bad"`
 	Held      string     `json:"held,omitempty"`
+	// BuiltinExtensions are the standard extensions this newer release still carries (update.Manifest); absent when it
+	// does not say. The app asks the manager which features in use that leaves out.
+	BuiltinExtensions []string `json:"builtin_extensions,omitzero"`
 }
 
 // DevelopmentView is the web-development source section of the status view.

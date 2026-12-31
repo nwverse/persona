@@ -13,15 +13,17 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	for _, tc := range []struct {
 		name     string
@@ -52,7 +54,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, hub := runtimeNode(t)
-			t.Cleanup(func() { n.gates().close() })
+			t.Cleanup(func() { n.gates().Close() })
 			assistantHub(hub)
 			_ = prepareRuntimeAssistantEnvironment(t, n, false)
 			n.mu.Lock()
@@ -108,7 +110,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 				t.Fatalf("assistant.send failed: %v", err)
 			}
 
-			st, ok := n.state.get(tc.sid)
+			st, ok := recordtest.Get(n.state, tc.sid)
 			if !ok || !st.RuntimeAssistant {
 				t.Fatalf("state for %s = (%+v, %v), want RuntimeAssistant=true", tc.sid, st, ok)
 			}
@@ -120,15 +122,15 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 			}
 
 			// Persisted RuntimeAssistant survives partial put and state.load merge.
-			n.state.put(tc.sid, sessionState{Launcher: tc.launcher, Cwd: customCwd, AppMode: proto.ModeBypass})
-			if stAfter, _ := n.state.get(tc.sid); !stAfter.RuntimeAssistant {
-				t.Fatalf("stateFile.put cleared RuntimeAssistant: %+v", stAfter)
+			recordtest.Put(n.state, tc.sid, recordtest.Row{Launcher: tc.launcher, Cwd: customCwd, AppMode: proto.ModeBypass})
+			if stAfter, _ := recordtest.Get(n.state, tc.sid); !stAfter.RuntimeAssistant {
+				t.Fatalf("a whole write cleared RuntimeAssistant: %+v", stAfter)
 			}
-			reloaded := newState()
-			reloaded.put(tc.sid, sessionState{Launcher: tc.launcher, Cwd: customCwd})
-			reloaded.merge(map[string]sessionState{tc.sid: {Launcher: tc.launcher, Cwd: customCwd, RuntimeAssistant: true}})
-			if stMerged, _ := reloaded.get(tc.sid); !stMerged.RuntimeAssistant {
-				t.Fatalf("stateFile.merge dropped RuntimeAssistant: %+v", stMerged)
+			reloaded := newRecords()
+			recordtest.Put(reloaded, tc.sid, recordtest.Row{Launcher: tc.launcher, Cwd: customCwd})
+			recordtest.Load(reloaded, map[string]recordtest.Row{tc.sid: {Launcher: tc.launcher, Cwd: customCwd, RuntimeAssistant: true}})
+			if stMerged, _ := recordtest.Get(reloaded, tc.sid); !stMerged.RuntimeAssistant {
+				t.Fatalf("a load dropped RuntimeAssistant: %+v", stMerged)
 			}
 
 			ask := func(t *testing.T, sid, command string) (proto.Resolution, []proto.Interaction) {
@@ -206,7 +208,7 @@ func TestCustomCwdRuntimeAssistantCommandGateAndBypass(t *testing.T) {
 				if err != nil {
 					t.Fatalf("forkOnRuntime failed: %v", err)
 				}
-				forkState, ok := n.state.get(forkID)
+				forkState, ok := recordtest.Get(n.state, forkID)
 				if !ok || !forkState.RuntimeAssistant {
 					t.Fatalf("forked state = (%+v, %v), want RuntimeAssistant=true", forkState, ok)
 				}
@@ -228,7 +230,7 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 	}
 
 	const asstSID = "agy-custom-cwd-mcp-1"
-	n.state.put(asstSID, sessionState{
+	recordtest.Put(n.state, asstSID, recordtest.Row{
 		Launcher:         agyAgent,
 		Cwd:              customCwd,
 		Origin:           "user",
@@ -238,8 +240,8 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 
 	h := n.runtimes.add(nil)
 	h.ready = true
-	h.hello.Runtime = agyRuntimeID
-	h.hello.Agent = agyAgent
+	h.hello.Runtime, h.hello.Agent = agyRuntimeID, agyAgent
+	saidHello(h)
 	h.hello.Caps.Assistant = true
 	h.pid = 100
 	n.runtimes.setSessions(h, []proto.Session{
@@ -278,7 +280,7 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 	// Runtime socket mcp.call also preserves assistant=true for custom-cwd runtime assistants.
 	host := dialRuntime(t, n, agyCompanionHello())
 	const liveSID = "agy-custom-cwd-sock-1"
-	n.state.put(liveSID, sessionState{
+	recordtest.Put(n.state, liveSID, recordtest.Row{
 		Launcher:         agyAgent,
 		Cwd:              customCwd,
 		Origin:           "user",
@@ -318,14 +320,14 @@ func TestCustomCwdRuntimeAssistantMCPIdentity(t *testing.T) {
 }
 
 func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
-	oldCtx := larkContextFromCLI
-	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {
-		return larkCardContext{}
+	oldCtx := larkgate.LarkContextFromCLI
+	larkgate.LarkContextFromCLI = func(context.Context, larkgate.RelayPeer, proto.AssistantLark, larkgate.LarkCall) larkgate.LarkCardContext {
+		return larkgate.LarkCardContext{}
 	}
-	t.Cleanup(func() { larkContextFromCLI = oldCtx })
+	t.Cleanup(func() { larkgate.LarkContextFromCLI = oldCtx })
 
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().close() })
+	t.Cleanup(func() { n.gates().Close() })
 	n.dir = filepath.Join(n.home, ".persona")
 	assistantHub(hub)
 	_ = prepareRuntimeAssistantEnvironment(t, n, false)
@@ -365,16 +367,14 @@ func TestRuntimeAssistantIdentitySecurityBoundaries(t *testing.T) {
 		inboxSID        = "agy-inbox-custom-1"
 	)
 
-	n.state.put(regularAgentSID, sessionState{Launcher: agyAgent, Cwd: customCwd})
-	n.state.put(livePaneSID, sessionState{Launcher: agyAgent, Cwd: customCwd, RuntimeAssistant: true})
-	n.mu.Lock()
-	n.agents[livePaneSID] = host.Agent{PaneID: "w1:p1", Cwd: customCwd}
-	n.mu.Unlock()
-	n.state.put(statePaneSID, sessionState{Launcher: agyAgent, Cwd: customCwd, Pane: "w1:p2", RuntimeAssistant: true})
-	n.state.put(taskOnlySID, sessionState{Launcher: agyAgent, Cwd: customCwd, TaskExecution: true})
-	n.state.put(extGuestSID, sessionState{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}})
-	n.state.put(rtGuestSID, sessionState{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}, RuntimeAssistant: true})
-	n.state.put(inboxSID, sessionState{Launcher: agyAgent, Cwd: customCwd, AppMode: proto.ModeDefault, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
+	recordtest.Put(n.state, regularAgentSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd})
+	recordtest.Put(n.state, livePaneSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, RuntimeAssistant: true})
+	seedLiveAgent(n, livePaneSID, host.Agent{PaneID: "w1:p1", Cwd: customCwd})
+	recordtest.Put(n.state, statePaneSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, Pane: "w1:p2", RuntimeAssistant: true})
+	recordtest.Put(n.state, taskOnlySID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, TaskExecution: true})
+	recordtest.Put(n.state, extGuestSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}})
+	recordtest.Put(n.state, rtGuestSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, Guest: []string{"agent_read"}, RuntimeAssistant: true})
+	recordtest.Put(n.state, inboxSID, recordtest.Row{Launcher: agyAgent, Cwd: customCwd, AppMode: proto.ModeDefault, Origin: originInbox, OriginKnown: true, RuntimeAssistant: true})
 	n.noteModes(regularAgentSID, proto.ModeBypass, "")
 	n.noteModes(rtGuestSID, proto.ModeBypass, "")
 	n.noteModes(inboxSID, proto.ModeDefault, "")

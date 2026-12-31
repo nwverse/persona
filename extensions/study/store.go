@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/pluginkit"
 	fsrs "github.com/open-spaced-repetition/go-fsrs/v4"
 )
 
@@ -37,6 +40,15 @@ const (
 	maxAttempts  = 5000
 	maxExercises = 100
 	maxGuides    = 100
+	// Sized above a full-capacity serialized CJK deck (maxCards full-length cards plus drafts,
+	// reviews, attempts, exercises, and guides) and enforced symmetrically on save and load.
+	maxStateBytes = 256 << 20
+)
+
+var (
+	errStateTooLarge   = errors.New("复习记录超出大小上限")
+	errStateUnreadable = errors.New("复习记录文件没法读")
+	errStateUnwritable = errors.New("复习记录写不进去")
 )
 
 // Source says where a card or draft came from.
@@ -138,18 +150,61 @@ func (s state) clone() state {
 }
 
 func loadState(path string) (state, error) {
+	return loadStateWithLimit(path, maxStateBytes)
+}
+
+func loadStateWithLimit(path string, limit int) (state, error) {
 	if path == "" {
 		return emptyState(), nil
 	}
-	data, err := os.ReadFile(path)
+	if limit < 0 {
+		return state{}, errStateTooLarge
+	}
+	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return emptyState(), nil
 	}
 	if err != nil {
-		return state{}, err
+		return state{}, errStateUnreadable
 	}
+	if !fi.Mode().IsRegular() {
+		return state{}, errors.New("复习记录文件损坏，没法读")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return state{}, errStateUnreadable
+	}
+	defer f.Close()
+	fi2, err := f.Stat()
+	if err != nil {
+		return state{}, errStateUnreadable
+	}
+	if !os.SameFile(fi, fi2) || !fi2.Mode().IsRegular() {
+		return state{}, errors.New("复习记录文件损坏，没法读")
+	}
+	if fi2.Size() > int64(limit) {
+		return state{}, errStateTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return state{}, errStateUnreadable
+	}
+	if len(data) > limit {
+		return state{}, errStateTooLarge
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return state{}, errors.New("复习记录文件损坏，没法读")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	var s state
-	if err := json.Unmarshal(data, &s); err != nil {
+	if err := dec.Decode(&s); err != nil {
+		return state{}, errors.New("复习记录文件损坏，没法读")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return state{}, errors.New("复习记录文件损坏，没法读")
+	}
+	if s.Version < 0 {
 		return state{}, errors.New("复习记录文件损坏，没法读")
 	}
 	if s.Version > stateVersion {
@@ -173,15 +228,27 @@ func loadState(path string) (state, error) {
 	if s.Guides == nil {
 		s.Guides = map[string]*Guide{} // a state written before 0.3.0 has none
 	}
+	if len(s.Cards) > maxCards {
+		return state{}, errors.New("复习记录里有无效的卡片")
+	}
 	for id, c := range s.Cards {
-		if c == nil || c.ID != id {
+		if c == nil || id == "" || len(id) > 64 || c.ID != id {
 			return state{}, errors.New("复习记录里有无效的卡片")
 		}
 	}
 	for id, e := range s.Exercises {
-		if e == nil || e.ID != id || !e.valid() {
+		if e == nil || id == "" || len(id) > 64 || e.ID != id || !e.valid() {
 			delete(s.Exercises, id) // an exercise is a cache: one that does not hold together is dropped, not trusted
+			continue
 		}
+		if e.Served < 0 {
+			e.Served = 0
+		} else if e.Served > len(e.Hints) {
+			e.Served = len(e.Hints)
+		}
+	}
+	for len(s.Exercises) > maxExercises {
+		delete(s.Exercises, s.oldestExercise())
 	}
 	for id, g := range s.Guides {
 		if g == nil || g.ID != id || !g.valid() || !g.tidy() {
@@ -195,36 +262,32 @@ func loadState(path string) (state, error) {
 	return s, nil
 }
 
-// saveState writes atomically: a temporary file in the same directory, then a rename.
+// saveState writes atomically: a temporary file in the same directory, synced, then renamed over path.
 func saveState(path string, s state) error {
+	return saveStateWithLimit(path, s, maxStateBytes)
+}
+
+func saveStateWithLimit(path string, s state, limit int) error {
 	if path == "" {
 		return nil
+	}
+	if limit < 0 {
+		return errStateTooLarge
 	}
 	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
+	if len(data) > limit {
+		return errStateTooLarge
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+		return errStateUnwritable
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".study-*.json")
-	if err != nil {
-		return err
+	if err := pluginkit.WriteFileAtomic(path, data, 0o600); err != nil {
+		return errStateUnwritable
 	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, path)
+	return nil
 }
 
 // cardID is stable for the same source and question, so importing a note twice does not duplicate its cards.
@@ -238,12 +301,15 @@ func normalize(s string) string { return strings.Join(strings.Fields(strings.ToL
 // addCard adds a new card; it reports false when the card already exists or the collection is full.
 func (s *state) addCard(front, back, topic string, src Source, now time.Time) (*Card, bool) {
 	front, back = clip(strings.TrimSpace(front), maxFront), clip(strings.TrimSpace(back), maxBack)
-	if front == "" || back == "" || len(s.Cards) >= maxCards {
+	if front == "" || back == "" {
 		return nil, false
 	}
 	id := cardID(src, front)
 	if old, ok := s.Cards[id]; ok {
 		return old, false
+	}
+	if len(s.Cards) >= maxCards {
+		return nil, false
 	}
 	c := &Card{ID: id, Front: front, Back: back, Topic: cleanTopic(topic), Source: src, Created: now.UTC(), FSRS: fsrs.NewCard(now.UTC())}
 	s.Cards[id] = c
@@ -273,7 +339,8 @@ func (s *state) addDrafts(items []cardText, src Source, now time.Time) int {
 	return n
 }
 
-// keepDraft turns a draft into a card; ids empty keeps them all.
+// keepDraft turns a draft into a card; ids empty keeps them all. Valid drafts that cannot be added because the
+// collection is full stay in Drafts rather than being discarded.
 func (s *state) keepDrafts(ids []string, now time.Time) int {
 	want := map[string]bool{}
 	for _, id := range ids {
@@ -282,8 +349,16 @@ func (s *state) keepDrafts(ids []string, now time.Time) int {
 	kept, rest := 0, s.Drafts[:0:0]
 	for _, d := range s.Drafts {
 		if len(ids) == 0 || want[d.ID] {
-			if _, ok := s.addCard(d.Front, d.Back, d.Topic, d.Source, now); ok {
+			c, ok := s.addCard(d.Front, d.Back, d.Topic, d.Source, now)
+			if ok {
 				kept++
+				continue
+			}
+			if c != nil {
+				continue
+			}
+			if clip(strings.TrimSpace(d.Front), maxFront) != "" && clip(strings.TrimSpace(d.Back), maxBack) != "" {
+				rest = append(rest, d)
 			}
 			continue
 		}
@@ -323,15 +398,25 @@ func (s *state) putExercise(e Exercise) {
 		s.Exercises = map[string]*Exercise{}
 	}
 	s.Exercises[e.ID] = &e
+	// The exercise just stored stays, whatever the clock said when the others were made.
 	for len(s.Exercises) > maxExercises {
-		oldest := ""
-		for id, x := range s.Exercises {
-			if oldest == "" || x.Created.Before(s.Exercises[oldest].Created) || x.Created.Equal(s.Exercises[oldest].Created) && id < oldest {
-				oldest = id
-			}
-		}
-		delete(s.Exercises, oldest)
+		delete(s.Exercises, s.oldestExerciseBut(e.ID))
 	}
+}
+
+func (s *state) oldestExercise() string { return s.oldestExerciseBut("") }
+
+func (s *state) oldestExerciseBut(keep string) string {
+	oldest := ""
+	for id, x := range s.Exercises {
+		if id == keep {
+			continue
+		}
+		if oldest == "" || x.Created.Before(s.Exercises[oldest].Created) || x.Created.Equal(s.Exercises[oldest].Created) && id < oldest {
+			oldest = id
+		}
+	}
+	return oldest
 }
 
 // putGuide stores a lesson, dropping the oldest beyond maxGuides.

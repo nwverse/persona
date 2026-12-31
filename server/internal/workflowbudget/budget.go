@@ -33,7 +33,6 @@ const (
 	maxDigestPending         = 256
 	maxChargedChildren       = 4096
 	maxShadowWarnEntries     = 1024
-	shadowWarnCooldown       = 10 * time.Minute
 )
 
 type (
@@ -233,7 +232,19 @@ func NewUsageDelta(in, out, cr, cw int64, costUSD float64, releaseReserved int64
 	}
 	return UsageDelta{inTok: max(in, 0), outTok: max(out, 0), crTok: max(cr, 0), cwTok: max(cw, 0), costMicro: micro, relRes: max(releaseReserved, 0)}
 }
-func (u UsageDelta) TotalTokens() int64 { return u.inTok + u.outTok + u.crTok + u.cwTok }
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
+func (u UsageDelta) TotalTokens() int64 {
+	return satAddInt64(satAddInt64(u.inTok, u.outTok), satAddInt64(u.crTok, u.cwTok))
+}
 
 type Snapshot struct {
 	dto assistantwire.WorkflowBudgetSnapshot
@@ -325,6 +336,11 @@ func (e DigestEntry) Dimension() Dimension                 { return e.dimension 
 func (e DigestEntry) Reason() string                       { return e.reason }
 func (e DigestEntry) At() time.Time                        { return e.at }
 
+type pendingDigestEntry struct {
+	entry DigestEntry
+	seq   uint64
+}
+
 type Digest struct {
 	flushMu     sync.Mutex
 	mu          sync.Mutex
@@ -332,11 +348,12 @@ type Digest struct {
 	interval    time.Duration
 	lastFlushed time.Time
 	loaded      bool
-	pending     map[assistantwire.WorkflowID]DigestEntry
+	nextSeq     uint64
+	pending     map[assistantwire.WorkflowID]pendingDigestEntry
 }
 
 func NewDigest(store DigestStore, interval time.Duration) *Digest {
-	return &Digest{store: store, interval: cmp.Or(max(interval, 0), time.Hour), pending: map[assistantwire.WorkflowID]DigestEntry{}}
+	return &Digest{store: store, interval: cmp.Or(max(interval, 0), time.Hour), pending: map[assistantwire.WorkflowID]pendingDigestEntry{}}
 }
 func (d *Digest) Record(mode Mode, e DigestEntry) {
 	if d == nil || mode != ModeEnforce || e.workflow == "" {
@@ -347,13 +364,14 @@ func (d *Digest) Record(mode Mode, e DigestEntry) {
 		var oldestWF assistantwire.WorkflowID
 		var oldestAt time.Time
 		for wf, cur := range d.pending {
-			if oldestWF == "" || cur.at.Before(oldestAt) || (cur.at.Equal(oldestAt) && wf < oldestWF) {
-				oldestWF, oldestAt = wf, cur.at
+			if oldestWF == "" || cur.entry.at.Before(oldestAt) || (cur.entry.at.Equal(oldestAt) && wf < oldestWF) {
+				oldestWF, oldestAt = wf, cur.entry.at
 			}
 		}
 		delete(d.pending, oldestWF)
 	}
-	d.pending[e.workflow] = e
+	d.nextSeq++
+	d.pending[e.workflow] = pendingDigestEntry{entry: e, seq: d.nextSeq}
 	d.mu.Unlock()
 }
 func (d *Digest) PendingCount() int {
@@ -394,15 +412,15 @@ func (d *Digest) FlushDue(ctx context.Context, now time.Time) ([]DigestEntry, bo
 		d.mu.Unlock()
 	}
 	d.mu.Lock()
-	if len(d.pending) == 0 || (!d.lastFlushed.IsZero() && now.Sub(d.lastFlushed) < d.interval) {
+	if len(d.pending) == 0 || (!d.lastFlushed.IsZero() && now.Sub(d.lastFlushed) >= 0 && now.Sub(d.lastFlushed) < d.interval) {
 		d.mu.Unlock()
 		return nil, false
 	}
 	out := make([]DigestEntry, 0, len(d.pending))
-	flushed := make(map[assistantwire.WorkflowID]time.Time, len(d.pending))
+	flushed := make(map[assistantwire.WorkflowID]uint64, len(d.pending))
 	for wf, e := range d.pending {
-		out = append(out, e)
-		flushed[wf] = e.at
+		out = append(out, e.entry)
+		flushed[wf] = e.seq
 	}
 	d.mu.Unlock()
 	slices.SortFunc(out, func(a, b DigestEntry) int {
@@ -414,8 +432,8 @@ func (d *Digest) FlushDue(ctx context.Context, now time.Time) ([]DigestEntry, bo
 		}
 	}
 	d.mu.Lock()
-	for wf, at := range flushed {
-		if cur, ok := d.pending[wf]; ok && !cur.at.After(at) {
+	for wf, seq := range flushed {
+		if cur, ok := d.pending[wf]; ok && cur.seq == seq {
 			delete(d.pending, wf)
 		}
 	}
@@ -456,16 +474,20 @@ type breakerCacheEntry struct {
 	revision int64
 }
 
+type clearedRevEntry struct {
+	revision int64
+	seq      uint64
+}
+
 type shadowWarnKey struct {
 	workflow  assistantwire.WorkflowID
 	dimension Dimension
 }
 
 type shadowWarnEntry struct {
-	lastEmitted time.Time
 	lastTouched time.Time
 	suppressed  uint64
-	emitted     bool
+	revision    int64
 }
 
 type Controller struct {
@@ -479,7 +501,8 @@ type Controller struct {
 	digestInterval  time.Duration
 	digest          *Digest
 	breakers        map[assistantwire.WorkflowID]breakerCacheEntry
-	clearedRev      map[assistantwire.WorkflowID]int64
+	clearedRev      map[assistantwire.WorkflowID]clearedRevEntry
+	clearedRevSeq   uint64
 	chargedChildren map[string]struct{}
 	shadowWarnings  map[shadowWarnKey]shadowWarnEntry
 }
@@ -489,7 +512,7 @@ func NewController(store Store, opts ...Option) *Controller {
 		store: store, mode: ParseMode(os.Getenv("PERSONA_WORKFLOW_BUDGET_MODE")),
 		limits: DefaultLimits(), clock: time.Now, log: slog.Default(),
 		breakers:        map[assistantwire.WorkflowID]breakerCacheEntry{},
-		clearedRev:      map[assistantwire.WorkflowID]int64{},
+		clearedRev:      map[assistantwire.WorkflowID]clearedRevEntry{},
 		chargedChildren: map[string]struct{}{},
 		shadowWarnings:  map[shadowWarnKey]shadowWarnEntry{},
 	}
@@ -522,6 +545,10 @@ func (c *Controller) MarkChildCharged(todoID string) {
 		return
 	}
 	c.mu.Lock()
+	if _, exists := c.chargedChildren[todoID]; exists {
+		c.mu.Unlock()
+		return
+	}
 	if len(c.chargedChildren) >= maxChargedChildren {
 		clear(c.chargedChildren)
 	}
@@ -529,7 +556,7 @@ func (c *Controller) MarkChildCharged(todoID string) {
 	c.mu.Unlock()
 }
 
-func (c *Controller) reconcileBreakersForModeLocked() {
+func (c *Controller) reconcileBreakersForModeLocked() []shadowSummary {
 	switch c.mode {
 	case ModeOff:
 		clear(c.breakers)
@@ -546,6 +573,10 @@ func (c *Controller) reconcileBreakersForModeLocked() {
 			}
 		}
 	}
+	if c.mode != ModeShadow {
+		return c.takeShadowSummariesLocked(true)
+	}
+	return nil
 }
 
 func (c *Controller) Mode() Mode {
@@ -562,8 +593,9 @@ func (c *Controller) SetMode(m Mode) {
 	}
 	c.mu.Lock()
 	c.mode = ParseMode(m.String())
-	c.reconcileBreakersForModeLocked()
+	summaries := c.reconcileBreakersForModeLocked()
 	c.mu.Unlock()
+	c.logShadowSummaries(summaries, "mode_change")
 }
 func (c *Controller) Digest() *Digest {
 	if c == nil {
@@ -637,8 +669,9 @@ func (c *Controller) SetPolicy(p assistantwire.WorkflowBudgetPolicy) error {
 	c.mu.Lock()
 	c.mode = ParseMode(string(norm.Mode))
 	c.limits = NewLimits(norm, time.Time{})
-	c.reconcileBreakersForModeLocked()
+	summaries := c.reconcileBreakersForModeLocked()
 	c.mu.Unlock()
+	c.logShadowSummaries(summaries, "mode_change")
 	return nil
 }
 
@@ -662,11 +695,39 @@ func (c *Controller) dbScope(sc Scope, mode Mode, defaults Limits) db.WorkflowBu
 	return db.WorkflowBudgetScope{WorkflowID: sc.workflow, LineageID: sc.lineage, RootTodoID: sc.rootTodo, OriginConversation: sc.originConv, ScopeKind: assistantwire.BudgetScopeKind(sc.scopeKind.String()), Policy: pol, DeadlineAt: eff.deadline}
 }
 
+func (c *Controller) recordClearedRevLocked(wf assistantwire.WorkflowID, rev int64) {
+	if wf == "" {
+		return
+	}
+	if cur, ok := c.clearedRev[wf]; ok {
+		if rev < cur.revision {
+			return
+		}
+		c.clearedRevSeq++
+		c.clearedRev[wf] = clearedRevEntry{revision: rev, seq: c.clearedRevSeq}
+		return
+	}
+	if len(c.clearedRev) >= breakerreg.DefaultMaxActive {
+		var oldestWF assistantwire.WorkflowID
+		var oldestSeq uint64
+		for k, e := range c.clearedRev {
+			if oldestWF == "" || e.seq < oldestSeq || (e.seq == oldestSeq && k < oldestWF) {
+				oldestWF, oldestSeq = k, e.seq
+			}
+		}
+		if oldestWF != "" {
+			delete(c.clearedRev, oldestWF)
+		}
+	}
+	c.clearedRevSeq++
+	c.clearedRev[wf] = clearedRevEntry{revision: rev, seq: c.clearedRevSeq}
+}
+
 func (c *Controller) putBreakerLocked(wf assistantwire.WorkflowID, entry breakerCacheEntry) {
 	if prev, ok := c.breakers[wf]; ok && entry.revision < prev.revision {
 		return
 	}
-	if minRev, ok := c.clearedRev[wf]; ok && entry.revision <= minRev {
+	if minRev, ok := c.clearedRev[wf]; ok && entry.revision <= minRev.revision {
 		return
 	}
 	delete(c.clearedRev, wf)
@@ -684,34 +745,76 @@ func (c *Controller) putBreakerLocked(wf assistantwire.WorkflowID, entry breaker
 	}
 }
 
-func (c *Controller) logShadowBreach(workflow assistantwire.WorkflowID, dim Dimension) {
+type shadowSummary struct {
+	key        shadowWarnKey
+	suppressed uint64
+}
+
+func (c *Controller) logShadowSummaries(summaries []shadowSummary, reason string) {
+	for _, summary := range summaries {
+		c.log.Info("workflow budget shadow summary", "workflow_id", summary.key.workflow,
+			"dimension", summary.key.dimension.String(), "suppressed", summary.suppressed, "reason", reason)
+	}
+}
+
+// FlushShadowWarnings reports only new suppressions. A flush does not rearm an active warning.
+func (c *Controller) FlushShadowWarnings() {
 	if c == nil {
 		return
 	}
-	now := time.Now().UTC()
-	if c.clock != nil {
-		now = c.clock().UTC()
-	}
-
 	c.mu.Lock()
-	logger := c.log
-	if logger == nil {
-		c.mu.Unlock()
-		return
+	summaries := c.takeShadowSummariesLocked(false)
+	c.mu.Unlock()
+	c.logShadowSummaries(summaries, "flush")
+}
+
+func (c *Controller) takeShadowSummariesLocked(closeWindows bool) []shadowSummary {
+	var summaries []shadowSummary
+	for key, entry := range c.shadowWarnings {
+		if entry.suppressed > 0 {
+			summaries = append(summaries, shadowSummary{key, entry.suppressed})
+			entry.suppressed = 0
+			c.shadowWarnings[key] = entry
+		}
 	}
-	if c.shadowWarnings == nil {
-		c.shadowWarnings = make(map[shadowWarnKey]shadowWarnEntry)
+	if closeWindows {
+		clear(c.shadowWarnings)
 	}
-	key := shadowWarnKey{workflow: workflow, dimension: dim}
-	entry, exists := c.shadowWarnings[key]
-	if exists && entry.emitted && now.Sub(entry.lastEmitted) < shadowWarnCooldown {
+	return summaries
+}
+
+// The store reports the first failing dimension. Another breach cannot establish
+// recovery. A successful check clears only the dimensions it actually evaluated.
+var reservationDimensions = []Dimension{DimDeadline, DimDepth, DimChildren, DimAttempts, DimTokens, DimCostUSD}
+var usageDimensions = []Dimension{DimDeadline, DimTokens, DimCostUSD}
+
+func (c *Controller) recoverShadowLocked(wf assistantwire.WorkflowID, revision int64, checked []Dimension) []shadowSummary {
+	var summaries []shadowSummary
+	for _, dim := range checked {
+		key := shadowWarnKey{wf, dim}
+		if entry, ok := c.shadowWarnings[key]; ok && revision >= entry.revision {
+			delete(c.shadowWarnings, key)
+			if entry.suppressed > 0 {
+				summaries = append(summaries, shadowSummary{key, entry.suppressed})
+			}
+		}
+	}
+	return summaries
+}
+
+func (c *Controller) recordShadowBreachLocked(key shadowWarnKey, revision int64, now time.Time) (bool, []shadowSummary) {
+	if cleared, ok := c.clearedRev[key.workflow]; ok && revision <= cleared.revision {
+		return false, nil
+	}
+	if entry, exists := c.shadowWarnings[key]; exists {
 		entry.suppressed++
 		entry.lastTouched = now
+		entry.revision = max(entry.revision, revision)
 		c.shadowWarnings[key] = entry
-		c.mu.Unlock()
-		return
+		return false, nil
 	}
-	if !exists && len(c.shadowWarnings) >= maxShadowWarnEntries {
+	var evicted []shadowSummary
+	if len(c.shadowWarnings) >= maxShadowWarnEntries {
 		var oldestKey shadowWarnKey
 		var oldest shadowWarnEntry
 		var haveOldest bool
@@ -724,40 +827,63 @@ func (c *Controller) logShadowBreach(workflow assistantwire.WorkflowID, dim Dime
 		}
 		if haveOldest {
 			delete(c.shadowWarnings, oldestKey)
+			if oldest.suppressed > 0 {
+				evicted = append(evicted, shadowSummary{oldestKey, oldest.suppressed})
+			}
 		}
 	}
-	suppressed := entry.suppressed
-	c.shadowWarnings[key] = shadowWarnEntry{lastEmitted: now, lastTouched: now, emitted: true}
-	c.mu.Unlock()
-
-	attrs := []any{"workflow_id", workflow, "dimension", dim.String()}
-	if suppressed > 0 {
-		attrs = append(attrs, "suppressed", suppressed)
-	}
-	logger.Warn("workflow budget shadow breach", attrs...)
+	c.shadowWarnings[key] = shadowWarnEntry{lastTouched: now, revision: revision}
+	return true, evicted
 }
 
-func (c *Controller) afterMutation(mode Mode, s assistantwire.WorkflowBudgetSnapshot, dim Dimension, shadowBreached, justPaused bool) {
+func (c *Controller) afterMutation(mode Mode, res db.WorkflowBudgetResult, checked []Dimension) {
+	s, dim := res.Snapshot, ParseDimension(string(res.BreachedDimension))
 	if s.WorkflowID != "" {
+		var now time.Time
+		if res.ShadowBreached {
+			now = c.clock().UTC()
+		}
+		var first bool
+		var summaries []shadowSummary
+		reason := "recovered"
 		c.mu.Lock()
 		if c.mode != ModeOff {
 			switch {
-			case s.State == assistantwire.BudgetStatePaused:
+			case c.mode == ModeEnforce && mode == ModeEnforce && s.State == assistantwire.BudgetStatePaused:
 				c.putBreakerLocked(s.WorkflowID, breakerCacheEntry{state: breakerreg.StatePaused, since: s.PausedAt, reason: cmp.Or(string(s.PausedDimension), "budget_paused"), revision: s.Revision})
 			case c.mode == ModeShadow && mode == ModeShadow && s.ShadowBreachCount > 0:
 				c.putBreakerLocked(s.WorkflowID, breakerCacheEntry{state: breakerreg.StateDegraded, since: s.ShadowLastAt, reason: "shadow:" + cmp.Or(string(s.ShadowLastDimension), "limit"), revision: s.Revision})
-			default:
+			case c.mode == ModeEnforce && mode == ModeEnforce && s.State != assistantwire.BudgetStatePaused:
 				if prev, ok := c.breakers[s.WorkflowID]; !ok || s.Revision >= prev.revision {
 					delete(c.breakers, s.WorkflowID)
 				}
+				c.recordClearedRevLocked(s.WorkflowID, s.Revision)
+			case c.mode == ModeShadow && mode == ModeShadow && s.State != assistantwire.BudgetStatePaused && s.ShadowBreachCount == 0:
+				if prev, ok := c.breakers[s.WorkflowID]; !ok || s.Revision >= prev.revision {
+					delete(c.breakers, s.WorkflowID)
+				}
+				c.recordClearedRevLocked(s.WorkflowID, s.Revision)
+			}
+		}
+		if mode == ModeShadow && c.mode == ModeShadow && c.log != nil {
+			switch {
+			case s.State == assistantwire.BudgetStateCompleted:
+				summaries = c.recoverShadowLocked(s.WorkflowID, s.Revision, reservationDimensions)
+				reason = "completed"
+			case res.ShadowBreached:
+				first, summaries = c.recordShadowBreachLocked(shadowWarnKey{s.WorkflowID, dim}, s.Revision, now)
+				reason = "evicted"
+			default:
+				summaries = c.recoverShadowLocked(s.WorkflowID, s.Revision, checked)
 			}
 		}
 		c.mu.Unlock()
+		c.logShadowSummaries(summaries, reason)
+		if first {
+			c.log.Warn("workflow budget shadow breach", "workflow_id", s.WorkflowID, "dimension", dim.String())
+		}
 	}
-	if shadowBreached {
-		c.logShadowBreach(s.WorkflowID, dim)
-	}
-	if justPaused {
+	if res.JustPaused {
 		c.digest.Record(mode, NewDigestEntry(s.WorkflowID, dim, s.PausedReason, cmp.Or(s.PausedAt, c.clock().UTC())))
 	}
 }
@@ -780,7 +906,7 @@ func (c *Controller) Reserve(ctx context.Context, req ReservationRequest) (Reser
 		return ReservationResult{}, err
 	}
 	snap, dim := Snapshot{dto: res.Snapshot}, ParseDimension(string(res.BreachedDimension))
-	c.afterMutation(mode, res.Snapshot, dim, res.ShadowBreached, res.JustPaused)
+	c.afterMutation(mode, res, reservationDimensions)
 	out := ReservationResult{allowed: res.Allowed, shadowBreached: res.ShadowBreached, justPaused: res.JustPaused, dimension: dim, snapshot: snap}
 	if !res.Allowed {
 		return out, &PausedError{workflow: res.Snapshot.WorkflowID, dimension: dim, reason: cmp.Or(res.Reason, res.Snapshot.PausedReason), snapshot: snap}
@@ -818,7 +944,12 @@ func (c *Controller) recordUsage(ctx context.Context, sc Scope, src string, m wi
 	if err != nil {
 		return Snapshot{}, err
 	}
-	c.afterMutation(mode, res.Snapshot, ParseDimension(string(res.BreachedDimension)), res.ShadowBreached, res.JustPaused)
+	// Replays and pure releases skip the ceiling check in the store.
+	var checked []Dimension
+	if res.AppliedTokens > 0 || res.AppliedCostMicroUSD > 0 {
+		checked = usageDimensions
+	}
+	c.afterMutation(mode, res, checked)
 	return Snapshot{dto: res.Snapshot}, nil
 }
 
@@ -841,7 +972,7 @@ func (c *Controller) HydratePaused(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
-	if c.mode != ModeOff {
+	if c.mode == ModeEnforce {
 		for _, r := range rows {
 			if r.State == assistantwire.BudgetStatePaused {
 				c.putBreakerLocked(r.WorkflowID, breakerCacheEntry{state: breakerreg.StatePaused, since: r.PausedAt, reason: cmp.Or(string(r.PausedDimension), "budget_paused"), revision: r.Revision})
@@ -862,12 +993,13 @@ func (c *Controller) Resume(ctx context.Context, wf assistantwire.WorkflowID, re
 	snap, ok, err := c.store.ResumeWorkflowBudget(ctx, wf, req)
 	if err == nil && ok {
 		c.mu.Lock()
-		delete(c.breakers, wf)
-		if len(c.clearedRev) >= breakerreg.DefaultMaxActive {
-			clear(c.clearedRev)
+		if prev, exists := c.breakers[wf]; !exists || snap.Revision >= prev.revision {
+			delete(c.breakers, wf)
 		}
-		c.clearedRev[wf] = snap.Revision
+		c.recordClearedRevLocked(wf, snap.Revision)
+		summaries := c.recoverShadowLocked(wf, snap.Revision, reservationDimensions)
 		c.mu.Unlock()
+		c.logShadowSummaries(summaries, "resumed")
 	}
 	return Snapshot{dto: snap}, ok, err
 }

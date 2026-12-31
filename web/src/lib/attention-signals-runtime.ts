@@ -3,6 +3,7 @@
 // `notify` i18n namespace in client-rest is in before this module runs).
 import { moduleOn } from "../core/module-host";
 import { t } from "../i18n";
+import { isHideAgentIntroducedUnread } from "./agents-display";
 import {
   answeredTags,
   attentionSoundEnabled,
@@ -21,10 +22,11 @@ import {
   type Turn,
 } from "./attention";
 import { stripBase } from "./base";
-import { requestRoute } from "./card-focus";
+import { requestRoute } from "./request-route";
 import { homeKey } from "./folded-rows";
 import { interactionCanAnswer } from "./answer-target";
-import { attentionReason, sessionTitle, activityOf } from "./format";
+import { attentionReason, cardChatName, sessionTitle, activityOf, unnamedCardChat } from "./format";
+import { botCardName } from "./interaction-title";
 import { hubNotice } from "./hub-notify";
 import { defaultManager } from "./manager-choice";
 import { failedTagsOver, listenForNotificationClicks } from "./notification-answer";
@@ -39,6 +41,7 @@ import {
   markFront,
   notificationText,
   notifyPrefs,
+  onNotifyPrefsChange,
   onSystemNotifyChange,
   otherTabInFront,
   postNotification,
@@ -49,9 +52,10 @@ import {
   wants,
 } from "./notify";
 import { agentKey } from "./pins";
+import { applyPwaBadge, computePwaBadge, hasElectronDesktopBridge, samePwaBadgeState, type PwaBadgeState } from "./pwa-badge";
 import { confirmationEnabled } from "./approval-confirmation";
 import { approvalImpact } from "./approval-impact";
-import { needsFieldValues } from "./quick-answers";
+import { needsFieldValues, requiresReview } from "./quick-answers";
 import { href, navigate, parse } from "./router";
 import { isMuted } from "./session-actions";
 import {
@@ -129,16 +133,19 @@ const unannounced = () => !systemNotifyAllowed({ here: inFront(), other: otherTa
  *  the open tabs. Clicking it opens the agent's conversation. `card` is the new
  *  card of a session that was already "Needs you" (#4058): it replaces the agent's earlier "Needs you" one (same tag), and the tabs
  *  share it by the card, so a transition just posted does not keep it back. Undefined when it was not posted, else
- *  the card a "Needs you" one is about. */
-function notify(s: Session | undefined, kind: "needs" | "finished", card?: Interaction): { about?: string } | undefined {
+ *  the card a "Needs you" one is about, and whether it names the chat of a bot's card. */
+function notify(s: Session | undefined, kind: "needs" | "finished", card?: Interaction): { about?: string; named?: boolean } | undefined {
   if (unannounced()) return;
   if (!s && card?.session_id !== "") return;
   const tag = `${s ? agentKey(s) : `card:${card!.id}`}#${kind}`;
   if (!claimNotification(card ? `${tag}@${card.id}` : tag)) return;
   // "Needs you": what the card asks, not the agent's last words (#4056); the hub tells the card before the session's state
   const waiting = kind === "needs" ? { ix: card ?? (s ? waitingCard(getState().interactions, s) : undefined), reason: s ? attentionReason(s) : undefined } : {};
+  // a bot's card is called what it says itself, whatever its chat's row is called (#50607)
+  const botCard = waiting.ix && botCardName(waiting.ix, s);
   const { title, body } = notificationText(
-    s ?? { title: card?.agent_label || card?.session_title || "", cwd: card?.cwd ?? "", last_text: "" },
+    botCard ? { title: botCard, cwd: "", last_text: s?.last_text ?? "" }
+      : s ?? { title: card?.agent_label || (card && cardChatName(card)) || "", cwd: card?.cwd ?? "", last_text: "" },
     kind,
     {
       needs: (name) => t("notify.needs_title", { name }),
@@ -149,16 +156,23 @@ function notify(s: Session | undefined, kind: "needs" | "finished", card?: Inter
     },
     waiting,
   );
-  const route = card ? requestRoute(card) : { name: "session", mid: s!.machine_id, sid: s!.session_id } as const;
+  const askCard = card ?? waiting.ix;
+  const awaitingReply = kind === "needs" && !!s && (!!waiting.reason || s.awaits_reply === true);
+  const route = askCard
+    ? requestRoute(askCard)
+    : awaitingReply && s
+      ? { name: "session", mid: s.machine_id, sid: s.session_id, view: "chat" } as const
+      : { name: "session", mid: s!.machine_id, sid: s!.session_id } as const;
   const icon = currentIcon();
   // a permission card's gets Allow / Deny (#4464), when the session can be answered from here and nothing has to be
   // filled in first (fields: as the hub's push and the overview's quick answers); the rest need the conversation
-  // (never on a card a task's supervisor holds: it is not the user's to answer, lib/supervisor-held.ts)
-  const answerable = waiting.ix?.kind === "permission" && !supervisorHeld(waiting.ix) && !needsFieldValues(waiting.ix) && interactionCanAnswer(waiting.ix, s) ? waiting.ix : undefined;
+  // (never on a card a task's supervisor holds: it is not the user's to answer, lib/supervisor-held.ts). A
+  // requires_review card still gets a Deny action, while its Allow is rendered as "open the card" (#44271).
+  const answerable = waiting.ix?.kind === "permission" && !supervisorHeld(waiting.ix) && (!needsFieldValues(waiting.ix) || requiresReview(waiting.ix)) && interactionCanAnswer(waiting.ix, s) ? waiting.ix : undefined;
   const ix = answerable?.id;
   // inside quiet hours a "Needs you" one comes without a sound (a finished one doesn't come at all: wants)
-  postNotification({ title, body, tag, url: href(route), icon, ix, created_at: answerable?.created_at, review: !!answerable && confirmationEnabled() && !!approvalImpact(answerable), silent: inQuietHours(notifyPrefs()) }, () => navigate(route));
-  return { about: waiting.ix?.id };
+  postNotification({ title, body, tag, url: href(route), icon, ix, created_at: answerable?.created_at, review: !!answerable && (requiresReview(answerable) || (confirmationEnabled() && !!approvalImpact(answerable))), silent: inQuietHours(notifyPrefs()) }, () => navigate(route));
+  return { about: waiting.ix?.id, named: botCard !== undefined && unnamedCardChat(waiting.ix!, s) === undefined };
 }
 
 /** The tag of the one notification for several finished turns (#4945): the next batch replaces it. */
@@ -184,6 +198,7 @@ function notifyBatch(keys: readonly string[], names: readonly string[], more: bo
 
 export interface AttentionSnapshot {
   pane: { mid: string; sid: string } | undefined;
+  needs?: number;
   sessions: Session[];
   interactions: Interaction[];
   loaded: boolean;
@@ -204,7 +219,7 @@ export interface AttentionRuntimeOptions {
 export interface AttentionRuntime {
   setPane: (pane: { mid: string; sid: string } | undefined) => void;
   syncLoaded: (loaded: boolean) => void;
-  update: (sessions: Session[], interactions: Interaction[], loaded: boolean, pushGrading: boolean) => void;
+  update: (sessions: Session[], interactions: Interaction[], loaded: boolean, pushGrading: boolean, needs?: number) => void;
   replayHubNotify: (msg: Record<string, unknown>, at: number) => void;
   dispose: () => void;
 }
@@ -252,10 +267,17 @@ function startDesktopLifecycle(sawHello: boolean): () => void {
   return () => { offHello(); offPresence(); offNotifications(); offNotification(); };
 }
 
-function startFrontBeat(): () => void {
+function startFrontBeat(onPresence?: (becameVisible: boolean) => void): () => void {
   // Tells the other tabs whether this one is in front (notify: none of them posts then).
-  const mark = () => markFront(inFront());
-  mark();
+  let wasVisible = document.visibilityState === "visible";
+  const mark = () => {
+    const visible = document.visibilityState === "visible";
+    const becameVisible = !wasVisible && visible;
+    wasVisible = visible;
+    markFront(inFront());
+    onPresence?.(becameVisible);
+  };
+  markFront(inFront());
   const beat = setInterval(() => inFront() && markFront(true), FRONT_BEAT_MS);
   const away = () => markFront(false);
   window.addEventListener("focus", mark);
@@ -273,12 +295,11 @@ function startFrontBeat(): () => void {
 }
 
 /** Starts the background attention-signals subsystem (desktop lifecycle, SW clicks, front-tab heartbeat,
- *  session/card transitions, and hub `notify` events). Returns a controller for the thin shell hook. */
+ *  installed PWA Badging API reconciliation, session/card transitions, and hub `notify` events). Returns a controller for the thin shell hook. */
 export function createAttentionRuntime(initial: AttentionSnapshot, opts: AttentionRuntimeOptions = {}): AttentionRuntime {
   const offDesktop = startDesktopLifecycle(Boolean(opts.sawHello));
   // Allow / Deny clicked on a permission card's notification: the service worker hands it to this page (#4464)
   const offSwClicks = listenForNotificationClicks();
-  const offFront = startFrontBeat();
   const playSound = (kind: "needs" | "finished") => playOnContext(opts.getAudioContext?.(), kind);
 
   let viewing = paneKey(initial.pane);
@@ -286,11 +307,46 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
   let turns: ReadonlyMap<string, Turn> = new Map();
   const allow = rateLimiter();
   let latest = initial.sessions;
+  let latestNeeds = initial.needs;
+  let latestLoaded = initial.loaded;
+  let lastPwaBadge: PwaBadgeState | undefined;
   const timers = new Set<ReturnType<typeof setTimeout>>();
+
+  const syncPwaBadge = (force = false) => {
+    if (hasElectronDesktopBridge() || latestNeeds === undefined) return;
+    const safeNeeds = Number.isFinite(latestNeeds) && latestNeeds > 0 ? Math.floor(latestNeeds) : 0;
+    if (!latestLoaded && safeNeeds === 0) {
+      if (lastPwaBadge && lastPwaBadge.kind !== "clear") {
+        lastPwaBadge = { kind: "clear" };
+        applyPwaBadge(lastPwaBadge);
+      }
+      return;
+    }
+    const nextBadge = computePwaBadge({
+      needs: safeNeeds,
+      sessions: latest,
+      mutes: getState().mutes ?? { spaces: [], sessions: [], allowed: [] },
+      prefs: notifyPrefs(),
+      defaultManager: defaultManager(),
+      viewing: { key: viewing, focused: inFront() },
+      hideQuietUnread: isHideAgentIntroducedUnread(),
+    });
+    if (!force && samePwaBadgeState(lastPwaBadge, nextBadge)) return;
+    lastPwaBadge = nextBadge;
+    applyPwaBadge(nextBadge);
+  };
+
+  const offFront = startFrontBeat((becameVisible) => syncPwaBadge(becameVisible));
+  const offPrefs = onNotifyPrefsChange(() => syncPwaBadge());
+  // On reconnect (`hello`), reconcile the OS badge with authoritative hub state (e.g. overriding any badge set by SW while offline).
+  // Skip on Electron desktop hosts where startDesktopLifecycle owns the native Dock badge and its `onHello` hook.
+  const offBadgeHello = hasElectronDesktopBridge() ? () => {} : onHello(() => syncPwaBadge(true));
   // the card occurrence keys seen pending (undefined before the first run), the card each "Needs you" notification is about, and the
   // sessions whose "Needs you" came before any card (its first card is the same wait, CardEvent.follows)
   let cards: ReadonlyMap<string, number> | undefined = undefined;
   const announced = new Map<string, string>();
+  // of these, the ones on screen that name the chat of a bot's card
+  const named = new Set<string>();
   const bare = new Set<string>();
   // finished turns gathering for one notification (#4945), and the agents the finished notification on screen names
   let batch: { keys: string[]; firstAt: number; timer?: ReturnType<typeof setTimeout> } = { keys: [], firstAt: 0 };
@@ -312,8 +368,11 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
   let lastUpdateLoaded: boolean | undefined;
   let lastPushGrading: boolean | undefined;
 
-  const update = (sessions: Session[], interactions: Interaction[], loaded: boolean, pushGrading: boolean) => {
+  const update = (sessions: Session[], interactions: Interaction[], loaded: boolean, pushGrading: boolean, needs?: number) => {
     latest = sessions;
+    latestLoaded = loaded;
+    if (needs !== undefined) latestNeeds = needs;
+    syncPwaBadge();
     if (
       initialized &&
       Object.is(sessions, lastSessions) &&
@@ -339,7 +398,12 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
     for (const e of events) if (e.kind === "needs" && !interactions.some((ix) => homeKey(ix) === e.key)) bare.add(e.key);
     // answered or seen, here or elsewhere: its system notification goes too (#3458); and one about a card that is gone,
     // while the session waits on another; and a Could not allow one about a card that is gone
-    const settled = new Set([...settledTags(prev, next), ...answeredTags(announced, interactions), ...failedTagsOver(interactions)]);
+    // so does one naming a bot's chat whose card comes without that name now (#50607): it is not posted again, the page still says who waits
+    const unnamed = interactions.filter((ix) => unnamedCardChat(ix) !== undefined).map((ix) => ix.id);
+    const nameless = [...named].filter((k) => unnamed.includes(announced.get(k) ?? "")).map((k) => `${k}#needs`);
+    // nor does what the card of a bot kept to Orca asked stay on the screen (lib/bot-shut.ts toldCard): it goes without a word
+    const open = interactions.filter((ix) => !ix.bot?.blocked);
+    const settled = new Set([...settledTags(prev, next), ...answeredTags(announced, open), ...failedTagsOver(interactions), ...nameless]);
     settled.forEach(closeNotification);
     // every agent the batch notification names was seen (or is gone): it goes too (a single one goes by settledTags)
     if (batched.length && !batched.some((k) => next.get(k) === "unread")) {
@@ -347,10 +411,13 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
       batched = [];
       closeNotification(BATCH_TAG);
     }
-    for (const tag of settled) if (tag.endsWith("#needs")) announced.delete(tag.slice(0, -"#needs".length));
+    for (const tag of settled) if (tag.endsWith("#needs")) {
+      announced.delete(tag.slice(0, -"#needs".length));
+      named.delete(tag.slice(0, -"#needs".length));
+    }
     // what was pushed while every page was closed (#7459) goes too once its event is over, as the page's own do
     if (webPushFlag()) {
-      const pending = new Set(interactions.map((ix) => ix.id));
+      const pending = new Set(open.map((ix) => ix.id));
       void import("./web-push").then((m) => m.settlePushed(next, pending));
     }
     prev = next;
@@ -415,8 +482,11 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
     for (const e of urgent) {
       const s = find(e.key);
       if (s ? isMuted(s, getState().mutes) : e.card?.session_id !== "") continue;
-      const about = notify(s, "needs", e.card)?.about;
-      if (about) announced.set(e.key, about);
+      const said = notify(s, "needs", e.card);
+      if (!said?.about) continue;
+      announced.set(e.key, said.about);
+      if (said.named) named.add(e.key);
+      else named.delete(e.key);
     }
     // A finished turn speaks once it has stayed finished (the status flaps working → done → working around a turn).
     // No sound when a "Needs you" one is going out with it: that one is the more urgent.
@@ -478,22 +548,24 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
     if (attentionSoundEnabled() && !hushed && !looking && allow(Date.now())) playSound("needs");
     if (unannounced() || !claimNotification(n.card ? `${n.tag}@${n.card}` : n.tag)) return;
     const ix = n.card ? state.interactions.find((c) => c.id === n.card && (!n.created_at || c.created_at === n.created_at)) : undefined;
-    const answerable = ix?.kind === "permission" && !supervisorHeld(ix) && !needsFieldValues(ix) && interactionCanAnswer(ix, row) ? ix : undefined;
+    const answerable = ix?.kind === "permission" && !supervisorHeld(ix) && (!needsFieldValues(ix) || requiresReview(ix)) && interactionCanAnswer(ix, row) ? ix : undefined;
     const answer = answerable?.id;
-    const route = parse(n.path);
+    const [routePath, routeQuery = ""] = n.path.split("?", 2);
+    const route = parse(routePath!, routeQuery);
     const icon = currentIcon();
-    postNotification({ title: n.title, body: n.body, tag: n.tag, url: href(route), icon, ix: answer, created_at: answerable?.created_at, review: !!answerable && confirmationEnabled() && !!approvalImpact(answerable), silent: hushed }, () => navigate(route));
+    postNotification({ title: n.title, body: n.body, tag: n.tag, url: href(route), icon, ix: answer, created_at: answerable?.created_at, review: !!answerable && (requiresReview(answerable) || (confirmationEnabled() && !!approvalImpact(answerable))), silent: hushed }, () => navigate(route));
     // taken back once its card is answered or withdrawn (answeredTags), as a card the page announced itself
     if (n.card && n.key) announced.set(n.key, n.card);
   };
   const offNotify = onHubEvent("notify", (msg) => handleHubNotify(msg));
 
   syncLoaded(initial.loaded);
-  update(initial.sessions, initial.interactions, initial.loaded, initial.pushGrading);
+  update(initial.sessions, initial.interactions, initial.loaded, initial.pushGrading, initial.needs);
 
   return {
     setPane(pane) {
       viewing = paneKey(pane);
+      syncPwaBadge();
     },
     syncLoaded,
     update,
@@ -504,6 +576,8 @@ export function createAttentionRuntime(initial: AttentionSnapshot, opts: Attenti
       offDesktop();
       offSwClicks();
       offFront();
+      offPrefs();
+      offBadgeHello();
       offSound();
       offSystem();
       offNotify();

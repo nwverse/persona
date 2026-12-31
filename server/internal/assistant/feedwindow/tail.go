@@ -21,15 +21,71 @@ const tailLimit = 500
 
 // FeedItemOfRow maps a stored feed row explicitly; FeedItem has live-only fields that are not stored as columns.
 func FeedItemOfRow(row db.FeedRow) assistantwire.FeedItem {
-	return assistantwire.FeedItem{
+	return NormalizeFeedItem(assistantwire.FeedItem{
 		ID: row.ID, Conversation: row.Conversation, At: row.At, Kind: row.Kind, Ref: row.Ref, Body: row.Body,
+		TurnID: assistantwire.FeedTurnID(row.TurnID), AfterItemID: assistantwire.FeedAnchorItemID(row.AfterItemID), CausalSeq: row.CausalSeq, CausalEpoch: row.CausalEpoch,
+	})
+}
+
+// FeedItemsSince filters in-memory feed items after since and sorts them in feed order.
+func FeedItemsSince(items []assistantwire.FeedItem, since time.Time) []assistantwire.FeedItem {
+	var out []assistantwire.FeedItem
+	for _, it := range items {
+		if since.IsZero() || it.At.After(since) {
+			out = append(out, it)
+		}
 	}
+	SortItems(out)
+	return out
+}
+
+// FeedItemsOfRows maps stored rows with causal fields and applies fallbackRef to empty Refs.
+func FeedItemsOfRows(rows []db.FeedRow, fallbackRef string) []assistantwire.FeedItem {
+	out := make([]assistantwire.FeedItem, 0, len(rows))
+	for _, row := range rows {
+		item := FeedItemOfRow(row)
+		if item.Ref == "" {
+			item.Ref = fallbackRef
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// AllFeedItems reads every stored feed item of conversation (optionally after since), without
+// the 500-row Feed cap: historical branch collection uses the complete conversation history so
+// recent anchored cards in long conversations are never missed.
+func AllFeedItems(ctx context.Context, store any, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
+	var rows []db.FeedRow
+	var err error
+	if st, ok := store.(interface {
+		FeedAll(context.Context, string) ([]db.FeedRow, error)
+	}); ok {
+		rows, err = st.FeedAll(ctx, conversation)
+	} else if st, ok := store.(interface {
+		Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error)
+	}); ok {
+		rows, err = st.Feed(ctx, conversation, since, int(^uint(0)>>1))
+	}
+	if err != nil {
+		return nil, err
+	}
+	items := make([]assistantwire.FeedItem, 0, len(rows))
+	for _, row := range rows {
+		if !since.IsZero() && !row.At.After(since) {
+			continue
+		}
+		items = append(items, FeedItemOfRow(row))
+	}
+	return items, nil
 }
 
 // FeedRowOfItem is the inverse for a live item that a review persists before broadcasting.
 func FeedRowOfItem(item assistantwire.FeedItem) db.FeedRow {
+	item = NormalizeFeedItem(item)
 	return db.FeedRow{
 		ID: item.ID, Conversation: item.Conversation, At: item.At, Kind: item.Kind, Ref: item.Ref, Body: item.Body,
+		TurnID: string(item.TurnID), AfterItemID: string(item.AfterItemID), CausalSeq: item.CausalSeq, CausalEpoch: item.CausalEpoch,
 	}
 }
 

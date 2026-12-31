@@ -10,7 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/goalpause"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,17 +26,6 @@ const codexGoalSyncTimeout = 30 * time.Second
 
 // Codex 0.172 added status-only /goal pause and /goal resume to the TUI.
 var codexGoalPauseMinVersion = [3]int{0, 172, 0}
-
-// codexGoalPauseOwnership is the durable ledger needed after a node restart (goalpause). It stores no goal text.
-// Offset/Digest identify the exact rollout update that proved the guard's pause. Released says the guard holds no
-// pause on this goal, so a pause found now is the owner's own; an older node reads that as "not the guard's pause".
-type codexGoalPauseOwnership struct {
-	Turn       string `json:"turn,omitempty"`
-	Offset     int64  `json:"offset,omitempty"`
-	Digest     string `json:"digest,omitempty"`
-	Generation string `json:"generation,omitempty"`
-	Released   bool   `json:"released,omitempty"`
-}
 
 type codexGoalSyncState struct {
 	// attempted is the last wait generation tried, with its desired direction. A failure stays
@@ -100,15 +91,13 @@ func (n *Node) codexGoalSync(ctx context.Context, p assistantwire.GoalSyncParams
 			})
 		},
 		func(id string) (bool, bool) {
-			saved, _ := n.state.get(id)
-			stored := cmp.Or(saved.CodexGoalPause, &codexGoalPauseOwnership{})
+			saved, _ := n.state.Get(id)
+			stored := cmp.Or(saved.CodexGoalPause(), &recordwire.GoalPause{})
 			return stored.Generation != "" || stored.Digest != "", stored.Released
 		},
 		goalpause.LedgerOf,
 		func(id string, released bool, generation, digest string) {
-			n.saveCodexGoalPauseOwnership(id, codexGoalPauseOwnership{
-				Released: released, Generation: generation, Digest: digest,
-			})
+			n.state.NoteCodexGoalPause(id, released, generation, digest)
 		},
 		goalpause.Guard,
 		goalpause.Released,
@@ -146,7 +135,7 @@ func (n *Node) checkCodexGoalWakeInput(ctx context.Context, id string) error {
 		return errors.New("another message is being typed; wake delivery was not confirmed")
 	}
 	defer unlock()
-	return n.checkPane(ctx, pane, "codex", "")
+	return n.checkPaneFor(ctx, pane, "codex", sendOpts{})
 }
 
 // codexGoalErrorCode classifies a goal-sync failure into a stable wire code. The
@@ -156,7 +145,7 @@ func codexGoalErrorCode(err error) assistantwire.GoalSyncErrorCode {
 	return codexhome.GoalErrorCode(err, codexhome.NewGoalErrorPorts(
 		func(e error) bool { return errors.Is(e, errTerminalFinished) },
 		func(e error) (string, bool) {
-			var codexErr *codexError
+			var codexErr *nodekit.CodexError
 			if errors.As(e, &codexErr) {
 				return codexErr.Message, true
 			}
@@ -164,15 +153,6 @@ func codexGoalErrorCode(err error) assistantwire.GoalSyncErrorCode {
 		},
 		goalpause.TextCode,
 	))
-}
-
-// saveCodexGoalPauseOwnership stores the ledger. A release is stored too, never cleared to nothing: it is what
-// tells a later pause as the owner's, and an empty record would let an older stored pause win the state merge.
-func (n *Node) saveCodexGoalPauseOwnership(id string, next codexGoalPauseOwnership) {
-	n.state.updateOrCreate(id, sessionState{Launcher: "codex"}, func(st *sessionState) bool {
-		st.CodexGoalPause = &next
-		return true
-	})
 }
 
 // syncCodexGoal reads the goal before mutating it. It deliberately returns unchanged for a missing goal and for
@@ -205,7 +185,7 @@ func (n *Node) syncCodexGoalRPC(ctx context.Context, c *codexRemote, thread stri
 	return codexhome.SyncGoalRPC(ctx, thread, waiting, resumable, codexhome.NewGoalRPCPorts(
 		func(ctx context.Context, thread string) (string, error) {
 			var got codexGoalGetResponse
-			if err := c.wire.call(ctx, "thread/goal/get", map[string]any{"threadId": thread}, &got); err != nil {
+			if err := c.wire.Call(ctx, "thread/goal/get", map[string]any{"threadId": thread}, &got); err != nil {
 				return "", err
 			}
 			if got.Goal == nil {
@@ -216,12 +196,12 @@ func (n *Node) syncCodexGoalRPC(ctx context.Context, c *codexRemote, thread stri
 		goalpause.Transition,
 		func(ctx context.Context, thread, status string) error {
 			// Status-only mutation: objective and budget are absent so Codex preserves them.
-			return c.wire.call(ctx, "thread/goal/set", map[string]any{"threadId": thread, "status": status}, nil)
+			return c.wire.Call(ctx, "thread/goal/set", map[string]any{"threadId": thread, "status": status}, nil)
 		},
 		func(ctx context.Context, thread string) error {
 			// A set answer is not enough when a terminal/dialog race or a stale app-server state prevented the transition.
 			var confirmed codexGoalGetResponse
-			if err := c.wire.call(ctx, "thread/goal/get", map[string]any{"threadId": thread}, &confirmed); err != nil {
+			if err := c.wire.Call(ctx, "thread/goal/get", map[string]any{"threadId": thread}, &confirmed); err != nil {
 				return fmt.Errorf("resume was sent but its active state could not be confirmed: %w", err)
 			}
 			if confirmed.Goal == nil || goalpause.NormalizeStatus(confirmed.Goal.Status) != proto.GoalActive {
@@ -245,29 +225,20 @@ func (n *Node) syncCodexGoalTerminal(ctx context.Context, id, path, status strin
 	if !supported {
 		return assistantwire.GoalSyncUnchanged, nil
 	}
-	if _, err := n.typeCodexGoalCommand(ctx, id, pane, path, plan.Command(), plan.Want()); err != nil {
-		return "", err
-	}
-	return plan.Result(), nil
-}
-
-// typeCodexGoalCommand is the terminal fallback for a Codex session with no app-server owner. It is
-// called at most once per wait generation now, unlike the old list-driven guard. The typed command
-// flow and its rollout confirmation poll live in codexhome.TypeGoalCommand.
-func (n *Node) typeCodexGoalCommand(ctx context.Context, id, pane, path, cmd, status string) (codexGoalPauseOwnership, error) {
-	proof, err := codexhome.TypeGoalCommand(ctx, id, pane, path, cmd, status, codexhome.NewGoalCommandPorts(
+	// The typed command flow and its rollout confirmation poll live in codexhome; the durable
+	// ownership proof is recorded by the sync after the command succeeds.
+	if _, err := codexhome.TypeGoalCommand(ctx, id, pane, path, plan.Command(), plan.Want(), codexhome.NewGoalCommandPorts(
 		func(id string) (func(), bool) { return n.execution().Writes().TryTake(id) },
-		func(ctx context.Context, pane string) error { return n.checkPane(ctx, pane, "codex", "") },
+		func(ctx context.Context, pane string) error { return n.checkPaneFor(ctx, pane, "codex", sendOpts{}) },
 		n.prompt,
 		func(pane, cmd string) { n.execution().Input().Typed(pane, cmd) },
 		uncertain,
 		codexConfirm,
 		codexStep,
-	))
-	if err != nil {
-		return codexGoalPauseOwnership{}, err
+	)); err != nil {
+		return "", err
 	}
-	return codexGoalPauseOwnership{Offset: proof.Offset(), Digest: proof.Digest()}, nil
+	return plan.Result(), nil
 }
 
 func init() {

@@ -19,15 +19,13 @@ const desktopLocal = "eeeeeeee-0000-4000-8000-000000000001" // the app's own id 
 func recordDesktopLinks(t *testing.T, fail error, then func()) <-chan string {
 	t.Helper()
 	links := make(chan string, 4)
-	old := openDesktopLink
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		links <- link
 		if then != nil {
 			go then()
 		}
 		return fail
-	}
-	t.Cleanup(func() { openDesktopLink = old })
+	}))
 	return links
 }
 
@@ -55,9 +53,7 @@ func waitSend(t *testing.T, done <-chan error) error {
 
 func shortDesktopWaits(t *testing.T, open, grace time.Duration) {
 	t.Helper()
-	oldOpen, oldGrace := desktopOpenWait, desktopInboxGrace
-	desktopOpenWait, desktopInboxGrace = open, grace
-	t.Cleanup(func() { desktopOpenWait, desktopInboxGrace = oldOpen, oldGrace })
+	t.Cleanup(desktop.OverrideOpenWaitsForTest(open, grace))
 }
 
 // A session of the desktop app's sidebar that nothing runs is opened in the app, in the background, at its own link;
@@ -129,6 +125,11 @@ func TestADesktopSessionThatGoesOnInANewTranscriptIsFollowed(t *testing.T) {
 	moved := make(chan struct{})
 	recordDesktopLinks(t, nil, func() { time.Sleep(200 * time.Millisecond); close(moved) }) // sleep-ok: the desktop app takes a moment to open the link
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+	n.ccPlugins.QueueSettings(sidA, "claude-opus-4-6", "high")
+	n.mu.Lock()
+	n.settings.SetModelPick(sidA, &pendingModel{Model: "claude-opus-4-6"})
+	n.settings.Note(sidA, "", "high", time.Now())
+	n.mu.Unlock()
 	done := sendWithin(context.Background(), n, sidA, "go on")
 	<-moved
 	time.Sleep(20 * time.Millisecond) // sleep-ok: the entry's file must look changed (a newer mtime) for the index to read it again
@@ -139,6 +140,19 @@ func TestADesktopSessionThatGoesOnInANewTranscriptIsFollowed(t *testing.T) {
 	}
 	if len(inbox.users()) != 1 {
 		t.Fatalf("the new transcript's inbox read %d messages", len(inbox.users()))
+	}
+	n.mu.Lock()
+	movedModel, movedEffort := n.settings.ModelPick(sidB), n.settings.Effort(sidB)
+	n.mu.Unlock()
+	if movedModel == nil || movedModel.Model != "claude-opus-4-6" || movedEffort != "high" {
+		t.Fatalf("transferred modes on new transcript = (%+v, %q), want model claude-opus-4-6 and effort high", movedModel, movedEffort)
+	}
+	n.ccPlugins.Mu.Lock()
+	_, oldQueued := n.ccPlugins.Queued[sidA]
+	newQueued, hasNewQueued := n.ccPlugins.Queued[sidB]
+	n.ccPlugins.Mu.Unlock()
+	if oldQueued || !hasNewQueued || newQueued.Settings.Model != "claude-opus-4-6" || newQueued.Settings.Effort != "high" {
+		t.Fatalf("queued settings after transfer: old=%v new=(%v, %+v)", oldQueued, hasNewQueued, newQueued)
 	}
 }
 
@@ -278,7 +292,7 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	shellLaunchers(t)
 	bgTranscript(t, home, home, sidA, "plan")
 	writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-	if readClaudeDesktopIndex(home).About[sidA].Local == "" {
+	if desktop.ReadIndex(home).About[sidA].Local == "" {
 		t.Fatal("the index was not read")
 	}
 	links := recordDesktopLinks(t, nil, nil)
@@ -295,20 +309,5 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	}
 	if _, added := n.withDesktopLauncher(nil); added {
 		t.Fatal("the app's launcher offered")
-	}
-}
-
-// The index keeps an unarchived session's local id, only in the app's own form (it goes into a link).
-func TestTheIndexKeepsTheAppsOwnID(t *testing.T) {
-	first, third := useDesktopDirs(t)
-	home := t.TempDir()
-	writeDesktopEntry(t, first, desktopLocal, sidA, false, nil, "")
-	writeDesktopEntry(t, third, "ffffffff-0000-4000-8000-000000000002", sidB, false, nil, `,"sessionId":"local_x y"`)
-	x := readClaudeDesktopIndex(home)
-	if got := x.About[sidA].Local; got != "local_"+desktopLocal {
-		t.Errorf("local id %q", got)
-	}
-	if got := x.About[sidB].Local; got != "" {
-		t.Errorf("a malformed id kept: %q", got)
 	}
 }

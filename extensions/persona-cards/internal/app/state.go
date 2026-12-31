@@ -42,6 +42,7 @@ type pendingSave struct {
 	Status     string    `json:"status"` // pending, applied, declined, expired, failed
 	Revision   int64     `json:"revision,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
+	Logged     bool      `json:"logged,omitempty"`
 }
 
 // watermarks are how far the scans have read.
@@ -49,10 +50,38 @@ type watermarks struct {
 	// Assistant is each conversation's last owner message read.
 	Assistant map[string]time.Time `json:"assistant,omitempty"`
 	// Chats is each chat's newest day read.
-	Chats      map[string]string `json:"chats,omitempty"`
-	FirstScan  time.Time         `json:"first_scan,omitzero"`
-	LastScan   time.Time         `json:"last_scan,omitzero"`
-	LastWeekly time.Time         `json:"last_weekly,omitzero"`
+	Chats map[string]string `json:"chats,omitempty"`
+	// LastAssistantScan and LastChatsScan track each source's newest full scan that drafted cleanly so a failed or
+	// partial scan of one source never hides unprocessed history in the other during weekly passes.
+	LastAssistantScan time.Time `json:"last_assistant_scan,omitzero"`
+	LastChatsScan     time.Time `json:"last_chats_scan,omitzero"`
+	FirstScan         time.Time `json:"first_scan,omitzero"`
+	LastScan          time.Time `json:"last_scan,omitzero"`
+	LastWeekly        time.Time `json:"last_weekly,omitzero"`
+}
+
+// assistantSince is the start of the incremental assistant window, falling back to a legacy shared LastScan only
+// when no per-source scan timestamp has ever been recorded.
+func (w watermarks) assistantSince(now time.Time) time.Time {
+	if !w.LastAssistantScan.IsZero() {
+		return w.LastAssistantScan
+	}
+	if w.LastChatsScan.IsZero() && !w.LastScan.IsZero() {
+		return w.LastScan
+	}
+	return now.AddDate(0, -1, 0)
+}
+
+// chatsSince is the start of the incremental chat window, falling back to a legacy shared LastScan only when no
+// per-source scan timestamp has ever been recorded.
+func (w watermarks) chatsSince(now time.Time) time.Time {
+	if !w.LastChatsScan.IsZero() {
+		return w.LastChatsScan
+	}
+	if w.LastAssistantScan.IsZero() && !w.LastScan.IsZero() {
+		return w.LastScan
+	}
+	return now.AddDate(0, -1, 0)
 }
 
 // toOwnerEvidence is "to me"'s classified statements (scrubbed), kept for the weekly count.
@@ -148,7 +177,7 @@ type blindItem struct {
 
 func loadDraft(st *store.Store, key string) (*cards.Draft, error) {
 	var d cards.Draft
-	if err := st.Load(store.Card(key), &d); err != nil {
+	if _, err := st.LoadOrQuarantine(store.Card(key), &d); err != nil {
 		return nil, err
 	}
 	if d.Key == "" {
@@ -157,32 +186,63 @@ func loadDraft(st *store.Store, key string) (*cards.Draft, error) {
 	return &d, nil
 }
 
-func loadVersions(st *store.Store) []versionEntry {
+func loadVersionsErr(st *store.Store) ([]versionEntry, error) {
 	var v []versionEntry
-	_ = st.Load(store.Versions, &v)
+	if _, err := st.LoadOrQuarantine(store.Versions, &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func loadVersions(st *store.Store) []versionEntry {
+	v, _ := loadVersionsErr(st)
 	return v
+}
+
+func loadPendingErr(st *store.Store) ([]pendingSave, error) {
+	var v []pendingSave
+	if _, err := st.LoadOrQuarantine(store.Pending, &v); err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
 func loadPending(st *store.Store) []pendingSave {
-	var v []pendingSave
-	_ = st.Load(store.Pending, &v)
+	v, _ := loadPendingErr(st)
 	return v
 }
 
-func loadWatermarks(st *store.Store) watermarks {
+func loadWatermarksErr(st *store.Store) (watermarks, error) {
 	var w watermarks
-	_ = st.Load(store.Watermarks, &w)
+	if _, err := st.LoadOrQuarantine(store.Watermarks, &w); err != nil {
+		return watermarks{}, err
+	}
 	if w.Assistant == nil {
 		w.Assistant = map[string]time.Time{}
 	}
 	if w.Chats == nil {
 		w.Chats = map[string]string{}
 	}
+	return w, nil
+}
+
+func loadWatermarks(st *store.Store) watermarks {
+	w, err := loadWatermarksErr(st)
+	if err != nil {
+		return watermarks{Assistant: map[string]time.Time{}, Chats: map[string]string{}}
+	}
 	return w
 }
 
-func loadProposals(st *store.Store) proposals {
+func loadProposalsErr(st *store.Store) (proposals, error) {
 	var p proposals
-	_ = st.Load(store.Proposals, &p)
+	if _, err := st.LoadOrQuarantine(store.Proposals, &p); err != nil {
+		return proposals{}, err
+	}
+	return p, nil
+}
+
+func loadProposals(st *store.Store) proposals {
+	p, _ := loadProposalsErr(st)
 	return p
 }

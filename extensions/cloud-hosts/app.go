@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/gcp"
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/generic"
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/hetzner"
+	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/lightning"
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/oci"
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/proxmox"
 	"github.com/nwverse/persona-extensions/extensions/cloud-hosts/internal/pterodactyl"
@@ -41,6 +42,7 @@ const (
 	secretVultr        = "vultr_api_key"
 	secretFly          = "fly_api_token"
 	secretRender       = "render_api_key"
+	secretLightning    = "lightning_api_key"
 	secretCustomToken  = "custom_webhook_token"
 )
 
@@ -299,6 +301,9 @@ func build(cfg settings, secrets map[string]string, dataDir string) map[string]r
 	token("render", "the Render API key", secretRender, func(t string) (core.Adapter, error) {
 		return render.New(render.Config{Tokens: t, BaseURL: overrides.bases["render"]})
 	})
+	token("lightning", "the Lightning AI service-account key", secretLightning, func(t string) (core.Adapter, error) {
+		return lightning.New(lightning.Config{Tokens: t, BaseURL: overrides.bases["lightning"]})
+	})
 
 	// Custom hosts: the list is the set-up; the webhook address and token are optional.
 	if hosts := core.CleanList(cfg.CustomHosts); len(hosts) == 0 {
@@ -327,5 +332,5 @@ var overrides struct {
 	gcpRun     string
 	gcpToken   string
 	oci        func(service, region string) string
-	bases      map[string]string // hetzner, digitalocean, vultr, fly-machines, render
+	bases      map[string]string // hetzner, digitalocean, vultr, fly-machines, render, lightning
 }

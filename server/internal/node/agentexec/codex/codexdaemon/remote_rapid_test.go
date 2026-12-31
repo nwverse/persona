@@ -1,6 +1,7 @@
 package codexdaemon
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 	"testing"
@@ -39,6 +40,10 @@ func TestRapidJoinQueueLifecycle(t *testing.T) {
 					wantOrder = append(wantOrder, id)
 				}
 				// The book starts exactly the workers the cap and queue allow.
+				wantStart := min(limit-active, len(wantOrder))
+				if start != wantStart {
+					t.Fatalf("start=%d want %d (active=%d limit=%d pending=%d)", start, wantStart, active, limit, len(wantOrder))
+				}
 				if q.Active() != active+start {
 					t.Fatalf("active=%d want %d+%d after enqueue", q.Active(), active, start)
 				}
@@ -155,6 +160,12 @@ func TestRapidQueueControlsOracle(t *testing.T) {
 	})
 }
 
+// requestID is a JSON-RPC request id that is the string key.
+func requestID(key string) json.RawMessage {
+	raw, _ := json.Marshal(key)
+	return raw
+}
+
 // TestRapidInteractionIDStableAndDistinct pins the hash identity: identical
 // inputs yield the identical id, and changing any bound field changes it.
 func TestRapidInteractionIDStableAndDistinct(t *testing.T) {
@@ -165,11 +176,11 @@ func TestRapidInteractionIDStableAndDistinct(t *testing.T) {
 		thread := rapid.StringMatching(`th-[a-z0-9]{4}`).Draw(t, "thread")
 		key := rapid.StringMatching(`k-[a-z0-9]{4}`).Draw(t, "key")
 
-		id := InteractionID(machine, instance, generation, thread, key)
+		id := InteractionID(machine, instance, generation, thread, requestID(key))
 		if len(id) != len("codex-")+64 {
 			t.Fatalf("id length=%d", len(id))
 		}
-		if InteractionID(machine, instance, generation, thread, key) != id {
+		if InteractionID(machine, instance, generation, thread, requestID(key)) != id {
 			t.Fatal("same inputs must produce the same id")
 		}
 		variants := [][5]string{
@@ -180,7 +191,7 @@ func TestRapidInteractionIDStableAndDistinct(t *testing.T) {
 			{machine, instance, generation, thread, key + "x"},
 		}
 		for _, v := range variants {
-			if InteractionID(v[0], v[1], v[2], v[3], v[4]) == id {
+			if InteractionID(v[0], v[1], v[2], v[3], requestID(v[4])) == id {
 				t.Fatalf("bound field change %v did not change the id", v)
 			}
 		}

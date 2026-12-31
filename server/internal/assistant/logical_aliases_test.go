@@ -175,6 +175,9 @@ func TestLogicalAbsorptionFailsClosedOnConflictingRootsAndDeletion(t *testing.T)
 			t.Fatal("absorbed callback resurrected deleted conversation")
 		}
 	}
+	if _, err := s.deletedConversationRows(ctx); err != nil {
+		t.Fatal(err)
+	} // refresh after the single-row refusals, before the list
 	rows := s.deletionRows(ctx, "connected", []proto.Session{{SessionID: "deleted-chat", Assistant: true}, {SessionID: "hidden-segment", Assistant: true}}, true)
 	if len(rows) != 1 || !rows[0].IsDeleted() || rows[0].MachineID != "connected" {
 		t.Fatalf("deletion projection after absorption: %+v", rows)
@@ -578,7 +581,7 @@ func TestLogicalAliasResetsThePickFromAChat(t *testing.T) {
 							messages++
 							q.Target, q.MessageID = botTarget{Kind: targetPersona, MachineID: target, SessionID: "side-chat"}, assistantwire.ChatMessageID(fmt.Sprintf("message-%d", messages))
 							for range 2 { // a redelivered command answers the same
-								if got, err := (larkHost{s: s}).SwitchSessionModel(ctx, q); err != nil || got.Outcome != assistantwire.ChatSwitched {
+								if got, err := (larkHost{channelData: channelData{s: s}}).SwitchSessionModel(ctx, q); err != nil || got.Outcome != assistantwire.ChatSwitched {
 									t.Fatalf("command %d: %+v %v", messages, got, err)
 								}
 							}

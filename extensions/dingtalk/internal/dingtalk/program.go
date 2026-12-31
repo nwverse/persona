@@ -64,7 +64,7 @@ func (p *program) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[str
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.bot == nil {
-		opt := Options{Hub: channelHub{hub}, Agent: p.agent, Lang: in.Hub.Locale}
+		opt := Options{Hub: channelHub{hub}, Agent: p.agent, Lang: in.Hub.Locale, Buttons: Channel().Capabilities.Asks == "buttons"}
 		if p.options != nil {
 			p.options(&opt)
 		}
@@ -116,7 +116,8 @@ func (p *program) connector(ctx context.Context, method string, params json.RawM
 	return nil, ext.UnknownMethod(ext.ConnectorNamespace + "." + method)
 }
 
-// channel answers the channel namespace: channel.send (once per ref) and channel.typing (DingTalk has no typing
+// channel answers the channel namespace: channel.send (once per ref), channel.edit (how a question on a card ended) and
+// channel.typing (DingTalk has no typing
 // indicator for robots: taken, nothing shown).
 func (p *program) channel(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	if c := ext.Contribution(params); c != "" && c != ID {
@@ -135,22 +136,47 @@ func (p *program) channel(ctx context.Context, method string, params json.RawMes
 		if sp.Ref == "" {
 			return nil, errors.New("channel.send without a ref")
 		}
-		res, err := p.sent.do(ctx, b.sendScope()+":"+sp.Ref, func() (wire.ChannelSendResult, error) { return b.Send(ctx, sp) })
+		scope, c, staffID, gen, ok := b.bindSend()
+		if !ok {
+			return nil, ext.CannotSend(errCannotSend.Error())
+		}
+		res, err := p.sent.do(ctx, scope+":"+sp.Ref, func() (wire.ChannelSendResult, error) {
+			return b.sendBound(ctx, c, staffID, gen, sp)
+		})
 		if errors.Is(err, errCannotSend) {
 			return nil, ext.CannotSend(err.Error())
 		}
+		if errors.Is(err, errNoButtons) {
+			return nil, ext.NoButtons(err.Error())
+		}
 		return res, err
+	case "edit":
+		var ep wire.ChannelEditParams
+		if err := json.Unmarshal(params, &ep); err != nil {
+			return nil, err
+		}
+		if err := b.Edit(ctx, ep); errors.Is(err, errCannotSend) {
+			return nil, ext.CannotSend(err.Error())
+		} else if err != nil {
+			return nil, err
+		}
+		return ext.Empty{}, nil
 	case "typing":
 		return ext.Empty{}, nil
 	}
 	return nil, ext.UnknownMethod("channel." + method)
 }
 
-// channelHub is the hub as the robot hands it the owner's messages.
+// channelHub is the hub as the robot hands it the owner's messages and presses.
 type channelHub struct{ hub *ext.Hub }
 
 func (c channelHub) Receive(ctx context.Context, m wire.ChannelMessage) error {
 	return c.hub.ChannelReceive(ctx, ID, m)
+}
+
+func (c channelHub) Press(ctx context.Context, p wire.ChannelPressParams) (wire.ChannelPressResult, error) {
+	p.Contribution = ID
+	return c.hub.ChannelPress(ctx, p)
 }
 
 // hubSecrets is the connector's sealed blob in the hub.
@@ -174,14 +200,18 @@ type sentRefs struct {
 }
 
 type sentRef struct {
-	done chan struct{}
-	res  wire.ChannelSendResult
-	err  error
+	done    chan struct{}
+	waiters int // guarded by sentRefs.mu
+	res     wire.ChannelSendResult
+	err     error
 }
+
+var errSendAborted = errors.New("send aborted")
 
 func (r *sentRefs) do(ctx context.Context, ref string, send func() (wire.ChannelSendResult, error)) (wire.ChannelSendResult, error) {
 	r.mu.Lock()
 	if prev, ok := r.sent[ref]; ok {
+		prev.waiters++
 		r.mu.Unlock()
 		select {
 		case <-prev.done:
@@ -196,6 +226,21 @@ func (r *sentRefs) do(ctx context.Context, ref string, send func() (wire.Channel
 	cur := &sentRef{done: make(chan struct{})}
 	r.sent[ref] = cur
 	r.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if completed {
+			return
+		}
+		cur.err = errSendAborted
+		r.mu.Lock()
+		if r.sent[ref] == cur {
+			delete(r.sent, ref)
+		}
+		r.mu.Unlock()
+		close(cur.done)
+	}()
+
 	cur.res, cur.err = send()
 	r.mu.Lock()
 	var k kept
@@ -208,6 +253,7 @@ func (r *sentRefs) do(ctx context.Context, ref string, send func() (wire.Channel
 			r.order = r.order[1:]
 		}
 	}
+	completed = true
 	r.mu.Unlock()
 	close(cur.done)
 	return cur.res, cur.err

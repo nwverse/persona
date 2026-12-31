@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -218,5 +223,158 @@ func TestKBRecentParamsKeyIncludesObservedMode(t *testing.T) {
 	}
 	if !strings.Contains(sourceKey, "o=false") {
 		t.Fatalf("source key missing explicit false flag: %q", sourceKey)
+	}
+}
+
+// Date-only recordings carry a civil RecordingDate and no Seen timestamp. Under
+// by_observed they keep the civil-date day-range fallback in the store's zone.
+func TestKBRPCRecentByObservedDateOnlyRecordingFallback(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+
+	zone, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Store.Rezone(zone); err != nil {
+		t.Fatal(err)
+	}
+	const recID = "66666666-6666-4666-8666-666666666666"
+	dayAt := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	w := kb.RecordingWrite{
+		ID:        recID,
+		StartedAt: dayAt,
+		Minutes:   &recordingwire.RecordingWriteMinutes{Markdown: "# Synthetic civil-date minutes"},
+	}
+	if _, err := e.PutExtensionRecording(w, "synthetic-ext", dayAt.Add(36*time.Hour)); err != nil {
+		t.Fatalf("seed date-only recording: %v", err)
+	}
+
+	dayStart, dayEnd, ok := recordingwire.DayStart("2026-12-18", zone)
+	if !ok {
+		t.Fatal("DayStart failed")
+	}
+
+	fullDay, err := callRecent(t, s, `{"since":"`+dayStart.Format(time.RFC3339)+`","until":"`+dayEnd.Format(time.RFC3339)+`","kinds":["recordings"],"by_observed":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := recentIDs(t, fullDay); strings.Join(got, ",") != "recordings/"+recID {
+		t.Fatalf("full local day observed recordings = %v, want [recordings/%s]", got, recID)
+	}
+
+	partialDay, err := callRecent(t, s, `{"since":"`+dayStart.Add(6*time.Hour).Format(time.RFC3339)+`","until":"`+dayEnd.Format(time.RFC3339)+`","kinds":["recordings"],"by_observed":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partialDay.Items) != 0 {
+		t.Fatalf("partial local day must exclude date-only recording, got %v", recentIDs(t, partialDay))
+	}
+}
+
+// Context cancellation during startup step 6 (legacy item metadata reconciliation)
+// preserves startupStep and leaves kb.passed false so a subsequent archive round
+// resumes the step and writes the completion marker.
+func TestKBStartupMetadataPassCancellationRetainsStepForRetry(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+
+	docsDir := filepath.Join(e.Store.Dir, kb.KindDoc)
+	if err := os.MkdirAll(docsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"alpha", "beta"} {
+		raw, err := json.Marshal(map[string]any{
+			"kind":    kb.KindDoc,
+			"id":      id,
+			"title":   "Synthetic " + id,
+			"content": "Synthetic body for " + id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(docsDir, id+".json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var canceled atomic.Bool
+	var metadataWrites atomic.Int64
+	prevChanged := e.Changed
+	e.Changed = func(ch kb.Change) {
+		if prevChanged != nil {
+			prevChanged(ch)
+		}
+		if ch.Kind == kb.KindDoc && ch.What == "metadata" {
+			metadataWrites.Add(1)
+			if canceled.CompareAndSwap(false, true) {
+				cancel()
+			}
+		}
+	}
+	e.ObserveChanges()
+
+	// Step 6 is the legacy metadata reconciliation pass; the loop stops at 7.
+	s.kb.startupStep = 6
+	s.kb.passed = false
+	s.kbStartupPasses(ctx, e)
+
+	if !canceled.Load() {
+		t.Fatal("expected mid-pass cancellation after first legacy item write")
+	}
+	if got := metadataWrites.Load(); got != 1 {
+		t.Fatalf("metadata writes before cancellation = %d, want exactly 1", got)
+	}
+	if s.kb.passed {
+		t.Fatal("kb.passed must stay false when step 6 is interrupted by context cancellation")
+	}
+	if s.kb.startupStep != 6 {
+		t.Fatalf("startupStep = %d, want 6 preserved for retry", s.kb.startupStep)
+	}
+	markerPath := filepath.Join(e.Store.Dir, ".item-metadata-reconciled")
+	if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completion marker must stay absent after cancellation: %v", err)
+	}
+	// Exactly the first entry was repaired; the sibling still awaits its metadata pass. Read the raw JSON because
+	// ItemStrict normalizes a missing body_state to BodyComplete when content is present.
+	rawAlpha, err := os.ReadFile(filepath.Join(docsDir, "alpha.json"))
+	if err != nil {
+		t.Fatalf("read alpha after cancellation: %v", err)
+	}
+	var alphaFields map[string]any
+	if err := json.Unmarshal(rawAlpha, &alphaFields); err != nil {
+		t.Fatal(err)
+	}
+	if alphaFields["body_state"] != kbwire.BodyComplete {
+		t.Fatalf("alpha body_state = %v, want %q after its write", alphaFields["body_state"], kbwire.BodyComplete)
+	}
+	rawBeta, err := os.ReadFile(filepath.Join(docsDir, "beta.json"))
+	if err != nil {
+		t.Fatalf("read beta after cancellation: %v", err)
+	}
+	var betaFields map[string]any
+	if err := json.Unmarshal(rawBeta, &betaFields); err != nil {
+		t.Fatal(err)
+	}
+	if _, repaired := betaFields["body_state"]; repaired {
+		t.Fatalf("beta must still be pending after cancellation, got body_state=%v", betaFields["body_state"])
+	}
+
+	// Next round with a fresh context resumes step 6, finishes it and marks startup passed at 7.
+	s.kbStartupPasses(context.Background(), e)
+	if !s.kb.passed || s.kb.startupStep != 7 {
+		t.Fatalf("retry state passed=%v startupStep=%d, want true / 7", s.kb.passed, s.kb.startupStep)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("completion marker missing after retry: %v", err)
+	}
+	for _, id := range []string{"alpha", "beta"} {
+		it, ok, err := e.Store.ItemStrict(kb.KindDoc, id)
+		if err != nil || !ok || it.BodyState != kbwire.BodyComplete {
+			t.Fatalf("doc %s after retry = %+v ok=%v err=%v", id, it, ok, err)
+		}
 	}
 }

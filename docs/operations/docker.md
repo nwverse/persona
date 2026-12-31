@@ -83,7 +83,7 @@ The image contains:
 - `persona-hub` and `persona-manager`, the same version as personad; WeChat is installed independently from the extension marketplace (`docs/extensions/wechat.md`);
 - `openssh-client`, certificates, time zone data.
 
-The personad in the image carries only Persona's own redistributable built-in skills (`persona-work`, `persona-office`, `persona-settings`, `persona-views`, `persona-machine-ops`); user skills live in `~/.persona/skills/`, and skills deployed by extensions live in `~/.persona/plugin-skills/` on the machine that runs the assistant (`docs/operations/hub-update.md` ("Skills move out of the binary"), `docs/operations/runtime-layout.md`).
+The personad in the image carries only Persona's own redistributable built-in skills (`persona-work`, `persona-settings`, `persona-views`, `persona-machine-ops`); user skills live in `~/.persona/skills/`, and skills deployed by extensions (such as the optional official `office` extension's `persona-office`) live in `~/.persona/plugin-skills/` on the machine that runs the assistant (`docs/operations/hub-update.md` ("Skills move out of the binary"), `docs/operations/runtime-layout.md`).
 The hub in the image is on the `docker` channel: it never replaces its own binary, and prompts you to pull when a new image exists (see "Upgrading"). At build time the image name (`ghcr.io/<owner>/<repo>`) is written into the binary;
 `PERSONA_IMAGE` passed in by compose takes precedence.
 
@@ -195,7 +195,7 @@ exemption to pass inside that container. A skipped isolation test fails that che
 | `PERSONA_PUBLIC_URL` | The address the phone uses to reach the hub, which is what the pairing QR code contains; when unset, `public_url` from `hub.json` is used (written empty on first start) |
 | `PERSONA_DB_PASSWORD` | Used by compose: the database password; when unset it's generated on first start, see "Install" above |
 | `PERSONA_LISTEN` | The address the hub listens on (default `:18660`; changing it also requires changing the compose port mapping and the image's health check) |
-| `PERSONA_LOCAL_NODE=0` | Don't write the "this machine" entry on first start (already set in the image) |
+| `PERSONA_LOCAL_NODE=0` | Don't write the "this machine" entry on first start or `personad hub setup` (already set in the official hub-only image; unset in a custom container with `herdr`/`claude` registers it as `kind: local`) |
 | `PERSONA_ADMIN_ACCESS`, `PERSONA_ADMIN_CIDRS` | Who can open the admin UI (`/admin`): `loopback` / `lan` / `cidrs` (comma-separated ranges) / `any`; see "Admin UI" below. When unset, the entry script prints a reminder and uses `admin.access` from hub.json (`lan` if not set) |
 | `PERSONA_NODE_BINARIES` | Where node builds of the hub's version for **Redeploy** are put (default `~/.persona/bin/nodes`, in the image `data/bin/nodes` of the data volume); see "Node builds" |
 | `PERSONA_NODE_BUNDLED` | The image's own build (`/opt/persona/nodes`, set in the image) |

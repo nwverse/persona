@@ -104,6 +104,7 @@ func userText(text string) string { return cleanUserText(text) }
 func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 	steps = PrepareInputs(steps, nil, nil)
 	var input, reply, final, turnErrStep, promptErrStep *AgyStep
+	var replyText string
 	var afterWork, turnErrAfterWork, inCompactTurn bool
 	var cancelledSeq int
 	var out AgyTurnEvidence
@@ -114,10 +115,10 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 	for i := range steps {
 		step := &steps[i]
 		out.lastSeq = step.seq
-		switch step.typ {
+		switch stepType(step.typ) {
 		case "USER_INPUT":
 			text := userText(step.content)
-			explicit := step.source == "" || step.source == "USER_EXPLICIT"
+			explicit := ExplicitInput(*step)
 			if explicit && step.steered && !agytext.IsCompactCommand(text) {
 				inCompactTurn, final = false, nil
 				silentFinish.noteSteeredInput()
@@ -130,14 +131,15 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 				inCompactTurn = true
 				input, final, turnErrStep, promptErrStep, cancelledSeq = step, nil, nil, nil, 0
 				afterWork, turnErrAfterWork = false, false
-				silentFinish.reset()
+				silentFinish.reset(text, step.clientMsgID)
 				clearActivity()
 				continue
 			}
 			inCompactTurn = false
 			input, reply, final, turnErrStep, promptErrStep, cancelledSeq = nil, nil, nil, nil, nil, 0
+			replyText = ""
 			afterWork, turnErrAfterWork = false, false
-			silentFinish.reset()
+			silentFinish.reset(text, step.clientMsgID)
 			clearActivity()
 			if explicit {
 				input = step
@@ -147,10 +149,11 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 			}
 		case "PLANNER_RESPONSE":
 			final, turnErrStep, turnErrAfterWork, cancelledSeq = nil, nil, false, 0
-			if failure := promptnotice.PlannerFailure(step.status, step.error, step.content); failure.Kind() != "" {
+			if failure := promptnotice.PlannerStepFailure(step.status, step.error, step.content, len(step.toolCalls) > 0); failure.Kind() != "" {
 				clearActivity()
+				suppress := silentFinish.suppressFailure(failure.Kind(), failure.Text())
 				silentFinish.clearPending()
-				if silentFinish.suppressFailure(failure.Kind(), failure.Text()) {
+				if suppress {
 					continue
 				}
 				if failure.Kind() == promptnotice.FailureError {
@@ -161,9 +164,10 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 				continue
 			}
 			silentFinish.observePlanner(*step)
-			if strings.TrimSpace(step.content) != "" {
+			if cleaned := strings.TrimSpace(agytext.AssistantText(step.content)); cleaned != "" {
 				if !inCompactTurn {
 					reply = step
+					replyText = cleaned
 				}
 				afterWork = true
 				clearActivity()
@@ -187,23 +191,26 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 		case "ERROR_MESSAGE":
 			final = nil
 			clearActivity()
-			silentFinish.clearPending()
 			errText := step.error
 			if errText == "" {
 				errText = step.content
 			}
 			if CancelledErrorStep(*step) || InterruptedErrorStep(*step) {
-				if !silentFinish.suppressFailure(promptnotice.FailureInterrupted, errText) {
+				suppress := silentFinish.suppressFailure(promptnotice.FailureInterrupted, errText)
+				silentFinish.clearPending()
+				if !suppress {
 					cancelledSeq = step.seq
 				}
 				continue
 			}
-			if silentFinish.suppressFailure(promptnotice.FailureError, errText) {
+			suppress := silentFinish.suppressFailure(promptnotice.FailureError, errText)
+			silentFinish.clearPending()
+			if suppress {
 				continue
 			}
 			turnErrStep = step
 			turnErrAfterWork = afterWork
-		case "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE":
+		case "SYSTEM_MESSAGE":
 			final = nil
 		case "CHECKPOINT":
 			if final != nil {
@@ -218,7 +225,7 @@ func SummarizeTurn(steps []AgyStep) AgyTurnEvidence {
 		out.activityAt, _ = time.Parse(time.RFC3339Nano, actStep.createdAt)
 	}
 	if reply != nil {
-		out.lastText = snippet(agytext.AssistantText(reply.content))
+		out.lastText = snippet(replyText)
 		out.lastTextAt, _ = time.Parse(time.RFC3339Nano, reply.createdAt)
 		if edited, err := time.Parse(time.RFC3339Nano, reply.updatedAt); err == nil && edited.After(out.lastTextAt) {
 			out.lastTextAt = edited

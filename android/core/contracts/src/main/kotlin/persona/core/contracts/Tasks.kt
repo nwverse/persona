@@ -20,6 +20,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.generated.CollaborationRoleSlug
+import persona.core.contracts.generated.CoreTaskNeeds
+import persona.core.contracts.generated.CoreTaskPhase
 import persona.core.contracts.generated.RolePipelineStageKind
 import persona.core.contracts.generated.RolePipelineSummary
 import persona.core.contracts.generated.TodoDecisionOption
@@ -54,6 +56,8 @@ data class PlanTask(
     val permission: String? = null,
     /** Read-only permission deferral metadata returned when a batch plan partially starts. */
     @SerialName("permission_deferred") val permissionDeferred: Boolean? = null,
+    /** Settled without a start: the owner dropped this task or existing work covers it. Read-only. */
+    val skipped: Boolean? = null,
     @SerialName("permission_confirmation") val permissionConfirmation: TaskPermissionPreview? = null,
     @SerialName("native_permission") val nativePermission: String? = null,
     val readonly: Boolean? = null,
@@ -61,6 +65,13 @@ data class PlanTask(
     @SerialName("todo_id") val todoId: String? = null,
     /** Hub to-do write high-water mark when this task acquired [todoId]; absent from older hubs. */
     @SerialName("todo_write_seq") val todoWriteSeq: Long? = null,
+    /**
+     * The to-do this task carries on in or runs on instead of a new one, and the id the hub kept for the one it makes.
+     * All three stay when a later plan carries that to-do on and the hub clears [todoId] (#11854). Read-only.
+     */
+    val continues: String? = null,
+    @SerialName("reuse_todo") val reuseTodo: String? = null,
+    @SerialName("reserved_todo_id") val reservedTodoId: String? = null,
     val error: String? = null,
     /** Why the start failed; its arguments carry a launcher name or a terminal question. */
     @SerialName("error_code") val errorCode: String? = null,
@@ -133,10 +144,16 @@ data class TaskPlan(
     @WireTime @SerialName("created_at") val createdAt: String? = null,
     /** The rule an open plan suggests after three Starts of its kind (#4929): the hub fills it in on every read; null otherwise. */
     val suggestion: RuleSuggestion? = null,
+    /** The assistant space the plan's conversation runs in (e.g. `"health"`); null or blank for the assistant's own or older hubs. */
+    val space: String? = null,
 ) {
+    /** True when this plan belongs to the Health space (excluded from Main's `pending_plan_ids`). */
+    val isHealth: Boolean
+        get() = space == persona.core.contracts.api.AssistantSpace.HEALTH
+
     /** True when a started plan still holds tasks deferred by a partial permission start. */
     val hasDeferredTasks: Boolean
-        get() = state == "started" && tasks.any { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+        get() = state == "started" && tasks.any { it.permissionDeferred == true }
 
     /** True while a plan is open or still has deferred tasks waiting for confirmation on this card. */
     val isPendingStart: Boolean
@@ -144,7 +161,11 @@ data class TaskPlan(
 
     /** Number of tasks waiting to start on this plan card. */
     val pendingTaskCount: Int
-        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true && it.todoId.isNullOrBlank() }
+        get() = if (state == "open") tasks.size else tasks.count { it.permissionDeferred == true }
+
+    /** The tasks a started plan dispatched. A deferred or skipped task can name a to-do of another plan. */
+    val dispatchedTasks: List<PlanTask>
+        get() = tasks.filter { it.permissionDeferred != true && it.skipped != true }
 }
 
 /** A message card's reply that went out: when, and what it said. */
@@ -340,6 +361,8 @@ data class Todo(
     /** An open task whose latest review waits on the owner: that review's time, and the owner's Don't handle for exactly
      *  that review (web #4874, docs/protocol/protocol.md `GET /api/v1/todos`); null otherwise and from an older hub. */
     @SerialName("decision_review") val decisionReview: DecisionReview? = null,
+    /** A decision the owner put off on the hub (`decision_later`); null on older hubs or when not deferred. */
+    @SerialName("decision_later") val decisionLater: TodoDecisionLater? = null,
     @SerialName("pr_url") val prUrl: String? = null,
     @SerialName("pr_status") val prStatus: TodoPRStatus? = null,
     @SerialName("other_prs") val otherPrs: List<TodoPRStatus>? = null,
@@ -392,6 +415,16 @@ data class Todo(
     /** Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); null when unset. */
     @SerialName("direction_id") val directionId: String? = null,
     @SerialName("effective_direction_id") val effectiveDirectionId: String? = null,
+    /** Task-level conversation link (`conversation_id`); null when unset or on older hubs. */
+    @SerialName("conversation_id") val conversationId: String? = null,
+    /** Server-owned decision freshness group (`current` or `recheck`); null on older hubs. */
+    val freshness: String? = null,
+    /** Core task phase (`phase` on a summary row); null on older hubs and for to-do-only rows. */
+    val phase: CoreTaskPhase? = null,
+    /** What a `needs_you` task asks of the owner (`needs`); null when absent or on older hubs. */
+    val needs: CoreTaskNeeds? = null,
+    /** Whether the task currently has an open ask awaiting the owner (`ask_pending`); null on older hubs. */
+    @SerialName("ask_pending") val askPending: Boolean? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -436,6 +469,13 @@ sealed interface TodoDue {
 }
 
 /**
+ * The last instant of [day] in [zone]: one second before the next calendar day starts there. Subtracting from next
+ * midnight (rather than adding 24 hours) keeps the correct wall-clock end across a DST transition.
+ */
+fun LocalDate.endOfDayInstant(zone: ZoneId): Instant =
+    plusDays(1).atStartOfDay(zone).toInstant().minusSeconds(1)
+
+/**
  * A to-do's due date, reminder and priority as the detail page sets them together (#4636, iOS `TodoPlanChange`,
  * docs/assistant/todos.md PATCH): [due] null clears it, [remindAt] null clears it, [priority] "" normal, "high" or "low".
  */
@@ -463,6 +503,15 @@ data class TodoOrphaned(val reason: String? = null, @WireTime val since: String?
 data class DecisionReview(
     @WireTime @SerialName("review_at") val reviewAt: String? = null,
     @SerialName("dismissal_id") val dismissalId: String? = null,
+)
+
+/** A decision the owner put off on the hub (`decision_later` on a task row): the round it covers and when it returns.
+ *  Null on older hubs and once the round changed. */
+@Serializable
+data class TodoDecisionLater(
+    @WireTime @SerialName("round_at") val roundAt: String? = null,
+    @WireTime @SerialName("later_until") val laterUntil: String? = null,
+    val receipt: String? = null,
 )
 
 /**
@@ -541,6 +590,8 @@ data class TodoAsk(
     val card: PendingCard? = null,
     /** Optional visual evidence (screenshots, metrics, links) shown on decision cards (#38512). */
     @SerialName("visual_evidence") val visualEvidence: DecisionVisualEvidence? = null,
+    /** The conversation an ephemeral `todo_ask_*` question came from; null on ordinary asks and older hubs. */
+    @SerialName("ask_conversation") val askConversation: String? = null,
 ) {
     /** True when any decision option grants or switches execution permissions and requires full confirmation. */
     val hasExecutionOffer: Boolean
@@ -825,6 +876,19 @@ data class FeedResponse(
     @SerialName("next_cursor") val nextCursor: String? = null,
     /** The conversation's server-sorted tray (#25810); null from an older hub or manager without it. */
     val tray: persona.core.contracts.generated.ConversationTray? = null,
+    /** On a tail read: where the timeline goes on before [items]; empty at its start. */
+    @SerialName("older_cursor") val olderCursor: String? = null,
+    /** The hub's upper bound of this read's range; null from a manager that does not know tail reads. */
+    val watermark: String? = null,
+    /** On a tail read: the open plans, unanswered drafts and active tasks with their evidence, whatever their age. */
+    @SerialName("pending_items") val pendingItems: List<FeedItem> = emptyList(),
+    /** Where [pendingItems] goes on; empty at its end. */
+    @SerialName("pending_cursor") val pendingCursor: String? = null,
+    /**
+     * On the main conversation: every plan of this manager that waits for its start, whatever its conversation. Empty: none
+     * does. Null: the hub did not say (an older one, another conversation, or a later page).
+     */
+    @SerialName("pending_plan_ids") val pendingPlanIds: List<String>? = null,
 ) {
     companion object {
         /**
@@ -890,8 +954,12 @@ object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerialize
             resolved = null,
             dispatch = null,
             todoWriteSeq = null,
+            continues = null,
+            reuseTodo = null,
+            reservedTodoId = null,
             prerequisites = null,
             permissionDeferred = null,
+            skipped = null,
             permissionConfirmation = null,
             nativePermission = null,
             rolePipeline = null,

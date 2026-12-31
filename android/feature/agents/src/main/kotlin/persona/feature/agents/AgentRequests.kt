@@ -15,11 +15,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import persona.core.contracts.*
+import persona.core.contracts.isInOrcaOnly
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.answer.*
+import persona.core.domain.sort.named
 import persona.feature.chat.AnswerDeliveryLine
 import persona.feature.chat.CardToReadNote
+import persona.feature.chat.OutboundPreviewBlock
 import persona.feature.chat.SecretRunActions
 import persona.feature.chat.SecretRunSummary
 import persona.feature.chat.SecretHandoffActions
@@ -41,6 +44,8 @@ internal fun RequestCard(
     /** False when the session's source does not let the phone approve (a Codex thread not joined live). */
     approvable: Boolean = true,
     onInterrupt: ((Interaction) -> Unit)? = null,
+    /** Where the answer goes when the chat that asked does not get it. */
+    answerNote: String? = null,
 ) {
     val expired = request.expired(now)
     val supervisorHeld = request.isSupervisorHeld
@@ -62,21 +67,23 @@ internal fun RequestCard(
         else -> null
     }
     DecisionCard(
-        kind = request.decisionKind, headline = request.cardTitle(res), title = request.sessionTitle ?: stringResource(R.string.agents_request_session),
+        kind = request.decisionKind, headline = request.cardTitle(res), title = request.chatTitle(res)?.takeIf(String::isNotBlank) ?: stringResource(R.string.agents_request_session),
         modifier = Modifier.padding(bottom = 12.dp.dense), source = source.takeIf { it.isNotBlank() },
         expires = if (readOnly) stringResource(R.string.agents_request_handled) else countdown(request.expiresAt, now),
         summary = request.oneLineCardSummary(res), onOpen = onOpen,
-        note = blockedNote, expandedByDefault = false,
+        note = blockedNote ?: answerNote?.takeUnless { effectiveReadOnly }, expandedByDefault = false,
         body = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp.dense)) {
+                answerNote?.takeUnless { effectiveReadOnly }?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
                 when (request.kind) {
                     // A password card (#1137), as in the chat: why, and every command exactly as it will run.
                     "permission" -> if (request.isSecretRun) SecretRunSummary(request)
-                    else if (request.isSecretHandoff) SecretHandoffSummary(request) else {
+                    else if (request.isSecretHandoff) SecretHandoffSummary(request) else if (!request.isInOrcaOnly) {
                         val summary = request.permissionSummary()
                         val wholeLinks = request.hasEditableText || request.hasSenderOptions || request.lintReport != null || request.ownerProposal == true
                         val input = request.toolInput as? JsonObject
                         val command = (input?.get("command") as? JsonPrimitive)?.takeIf { it.isString }?.content
+                        OutboundPreviewBlock(request)
                         if (request.toolName == "Bash" && !command.isNullOrBlank()) {
                             JCodeBlock(command, maxLines = 6)
                             val purpose = (input?.get("description") as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -136,8 +143,8 @@ internal fun RequestCard(
                     canAllow = enabled && AnswerBuilder.build(request, AnswerAction.Allow).allowed,
                     canAlways = enabled && AnswerBuilder.build(request, AnswerAction.Always).allowed,
                     onDeny = { answer(AnswerAction.Deny) }, onAllow = { answer(AnswerAction.Allow) }, onAlways = { answer(AnswerAction.Always) })
-                else if (request.hasSenderOptions || request.hasVoiceLintHardBlocks) DecisionButtons(
-                    // Cards with sender_options or voice-lint hard blocks must open the full form before allowing.
+                else if (request.hasSenderOptions || request.hasVoiceLintHardBlocks || request.requiresReview == true || request.isOutboundCard || request.requiresFullPreviewReview) DecisionButtons(
+                    // Cards with sender_options, voice-lint hard blocks, requires_review or outward previews must open the full form before allowing (#28614, U1-V2).
                     primary = JAction(stringResource(R.string.agents_request_view), enabled = true, onClick = onOpen),
                     secondary = JAction(stringResource(R.string.agents_request_deny), enabled = enabled, onClick = { answer(AnswerAction.Deny) }),
                 )
@@ -161,7 +168,7 @@ internal fun RequestCard(
                 CardToReadNote(request)
             } else if (request.kind == "permission" && !effectiveReadOnly && !request.blocksQuickAllow) {
                 JButton(stringResource(R.string.agents_request_deny), { answer(AnswerAction.Deny) }, Modifier.weight(1f), kind = JButtonKind.Secondary, size = JButtonSize.Small, enabled = enabled)
-                JButton(stringResource(R.string.agents_request_allow), { answer(AnswerAction.Allow) }, Modifier.weight(1f), size = JButtonSize.Small, enabled = enabled)
+                JButton(stringResource(R.string.agents_request_allow), { answer(AnswerAction.Allow) }, Modifier.weight(1f), size = JButtonSize.Small, enabled = enabled && !request.requiresFullPreviewReview)
             } else if (question != null && !effectiveReadOnly) {
                 question.options.forEachIndexed { index, option ->
                     val label = AnswerBuilder.display(option.label)
@@ -191,7 +198,7 @@ internal fun RequestsDialog(
             }
             itemsIndexed(shown, key = { _, request -> request.id }) { index, request ->
                 JGroupItem(GroupPosition.of(index, shown.size)) {
-                    JRow(request.cardTitle(agentResources()), subtitle = request.sessionTitle ?: stringResource(R.string.agents_request_session), leadingIcon = request.decisionKind.icon,
+                    JRow(request.cardTitle(agentResources()), subtitle = request.chatTitle(agentResources())?.takeIf(String::isNotBlank) ?: stringResource(R.string.agents_request_session), leadingIcon = request.decisionKind.icon,
                         value = if (showHistory) stringResource(R.string.agents_request_handled) else countdown(request.expiresAt, now), onClick = { onOpen(request) })
                     names[request.machineId]?.let { Text(it, Modifier.padding(horizontal = 14.dp.dense, vertical = 4.dp.dense), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3) }
                     if (request.answerDeliveryState == null) delivery[request.id]?.let { RequestDeliveryStatus(it) }
@@ -217,6 +224,8 @@ internal fun RequestDetail(
     terminalHelp: Boolean = true,
     refusal: String? = null,
     onInterrupt: ((Interaction) -> Unit)? = null,
+    /** The chat that asks, for its name, and where the answer goes when that one does not get it. */
+    session: Session? = null, answerNote: String? = null,
 ) {
     var linkVisible by remember(request) { mutableStateOf(false) }
     val feedback = LocalAppFeedback.current
@@ -230,10 +239,11 @@ internal fun RequestDetail(
                 onVisibilityChanged = { linkVisible = it }, manager = request.manager) { inset ->
                 Column(Modifier.fillMaxSize().padding(bottom = inset).imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp.dense)) {
                     val headline = if (request.isCommandInputPermission) request.cardTitle(agentResources()) else request.headline.text()
-                    JRow(headline, subtitle = request.sessionTitle, leadingIcon = request.decisionKind.icon)
+                    JRow(headline, subtitle = request.named(session).chatPath(agentResources()), leadingIcon = request.decisionKind.icon)
                     // The editor below announces "Sending" itself; announcing it here too would say it twice.
                     if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it, live = false) }
                     if (!online && !readOnly && !request.isSupervisorHeld && !request.isTerminalOnly) Text(stringResource(R.string.agents_request_offline), style = PersonaTheme.type.caption, color = PersonaTheme.palette.cautionText)
+                    if (!readOnly) answerNote?.let { Text(it, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
                     Box(Modifier.weight(1f)) {
                         persona.feature.chat.RequestEditor(request, machine, busy = RequestDeliveries.locks(delivery), uncertain = delivery == RequestDelivery.Unknown,
                             online = online, readOnly = readOnly, onTerminal = onTerminal, linkVisible = linkVisible,

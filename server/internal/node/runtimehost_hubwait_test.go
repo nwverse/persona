@@ -12,119 +12,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// withHubSwitchWindow shortens or lengthens the window for one test.
-func withHubSwitchWindow(t *testing.T, d time.Duration) {
-	t.Helper()
-	was := hubSwitchWindow
-	hubSwitchWindow = d
-	t.Cleanup(func() { hubSwitchWindow = was })
-}
-
-// awaitHubAsync runs awaitHub and hands back what it returned.
-func awaitHubAsync(ctx context.Context, rh *RuntimeHost) <-chan runtimeEndpoint {
-	got := make(chan runtimeEndpoint, 1)
-	go func() { got <- rh.awaitHub(ctx) }()
-	return got
-}
-
-func hubDown(rh *RuntimeHost, at time.Time) {
-	rh.mu.Lock()
-	rh.hub.Snapshot().Release()
-	rh.hubGate.downLocked(at)
-	rh.mu.Unlock()
-}
-
-func hubUp(rh *RuntimeHost, n *Node) {
-	rh.mu.Lock()
-	rh.hub.Bind(n)
-	rh.hubGate.upLocked()
-	rh.mu.Unlock()
-}
-
-func TestAwaitHubWithoutAnyHubFailsAtOnce(t *testing.T) {
-	rh := &RuntimeHost{}
-	start := time.Now()
-	if n := rh.awaitHub(t.Context()); n != nil || time.Since(start) > 100*time.Millisecond {
-		t.Fatalf("a node that never had a hub: %v after %s, want nil at once", n, time.Since(start))
-	}
-}
-
-func TestAwaitHubLongGoneFailsAtOnce(t *testing.T) {
-	rh := &RuntimeHost{}
-	hubDown(rh, time.Now().Add(-hubSwitchWindow-time.Second))
-	start := time.Now()
-	if n := rh.awaitHub(t.Context()); n != nil || time.Since(start) > 100*time.Millisecond {
-		t.Fatalf("a hub gone past the window: %v after %s, want nil at once", n, time.Since(start))
-	}
-}
-
-func TestAwaitHubWaitsOutASwitch(t *testing.T) {
-	rh := &RuntimeHost{}
-	first := &Node{}
-	hubUp(rh, first)
-	if n := rh.awaitHub(t.Context()); n != first {
-		t.Fatalf("a connected hub: %v, want the node serving it", n)
-	}
-	hubDown(rh, time.Now())
-	got := awaitHubAsync(t.Context(), rh)
-	select {
-	case n := <-got:
-		t.Fatalf("returned %v while the hub was switching, want it to wait", n)
-	case <-time.After(200 * time.Millisecond):
-	}
-	next := &Node{}
-	hubUp(rh, next)
-	select {
-	case n := <-got:
-		if n != next {
-			t.Fatalf("after the switch: %v, want the next node", n)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("still waiting after the hub came back")
-	}
-}
-
-// A second loss before the first wait ends keeps the first loss's deadline: the window counts from when the hub went
-// away, not from the latest flap.
-func TestAwaitHubKeepsTheFirstLossAcrossAFlap(t *testing.T) {
-	withHubSwitchWindow(t, 400*time.Millisecond)
-	rh := &RuntimeHost{}
-	hubDown(rh, time.Now())
-	hubDown(rh, time.Now().Add(time.Hour)) // still down: not a new loss
-	start := time.Now()
-	if n := rh.awaitHub(t.Context()); n != nil {
-		t.Fatalf("got %v, want nil once the window is over", n)
-	}
-	if took := time.Since(start); took < 300*time.Millisecond || took > 2*time.Second {
-		t.Fatalf("waited %s, want about the 400 ms window", took)
-	}
-}
-
-func TestAwaitHubEndsWithItsContext(t *testing.T) {
-	rh := &RuntimeHost{}
-	hubDown(rh, time.Now())
-	ctx, cancel := context.WithCancel(t.Context())
-	got := awaitHubAsync(ctx, rh)
-	cancel()
-	select {
-	case n := <-got:
-		if n != nil {
-			t.Fatalf("got %v after the caller gave up", n)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("still waiting after the caller gave up")
-	}
-}
-
-func TestMCPOpIDKeepsTheCallersOrMakesOne(t *testing.T) {
-	if got := mcpOpID(" call-1 "); got != "call-1" {
-		t.Fatalf("caller's id: %q", got)
-	}
-	a, b := mcpOpID(""), mcpOpID("")
-	if len(a) != 36 || a == b {
-		t.Fatalf("made ids %q, %q: want two different UUIDs", a, b)
-	}
-}
+// Pure HubGate, AwaitHub, and MCPOpID whitebox tests moved to
+// server/internal/node/agentexec/runtimereg/hubwait_test.go. The two tests
+// below stay in the root package because they exercise RuntimeHost + mcp.call
+// over real sockets and hub attachments.
 
 // A runtime's tool call made while the hub is switching (its connection ended moments ago) waits for the next
 // connection and goes out on it with its operation id, instead of failing with "Persona hub is not connected".
@@ -184,13 +75,16 @@ func TestRuntimeToolCallWaitsForTheNextHubConnection(t *testing.T) {
 
 // A hub gone for longer than the window fails the call at once, as before.
 func TestRuntimeToolCallFailsAtOnceAfterTheWindow(t *testing.T) {
-	withHubSwitchWindow(t, 50*time.Millisecond)
 	rh := sharedHost(t)
+	rh.mu.Lock()
+	rh.hubGate.SetWindow(50 * time.Millisecond)
+	rh.mu.Unlock()
 	rt := dialRuntimeAt(t, rh.path, dshHello())
 	a, _ := runtimeNodeOn(t, rh)
 	detachTestHub(rh, a)
 	rh.mu.Lock()
-	rh.hubGate.lost = time.Now().Add(-time.Second) // gone for longer than the window
+	rh.hubGate.Up()
+	rh.hubGate.Down(time.Now().Add(-time.Second)) // gone for longer than the window
 	rh.mu.Unlock()
 	start := time.Now()
 	var res proto.ToolResult

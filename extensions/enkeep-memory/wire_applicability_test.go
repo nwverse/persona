@@ -967,7 +967,12 @@ func TestAppWireApplicabilityAuditTracksPoolsSeparatelyAndMonotonicSnapshots(t *
 
 	// Epoch read before a new Publish + clear: a write carrying (oldEpoch, newSeq=3)
 	// must be rejected, and the next real read must record snapshot 3 normally.
-	a.c.OnPublish = func(*store.State) { a.invalidateMemoryCaches() }
+	a.c.OnPublish = func(*store.State) {
+		// Keep this audit-board test focused on explicit 4096B reads; do not
+		// start the publisher's unrelated default-room warm build.
+		a.c.OnPublish = nil
+		a.invalidateMemoryCaches()
+	}
 	prePublishEpoch := a.wireAuditEpoch.Load()
 	a.c.St.Lock()
 	a.c.St.S.Entries["e-botanical-third"] = &entry.Entry{
@@ -1028,10 +1033,13 @@ func TestAppWireApplicabilityStatusExcludesNonServingPoolWhenSelfcardAtlasActive
 	a := newWireApplicabilityTestApp(t, 4,
 		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "w2-status-only")
+	a.c.OnPublish = func(*store.State) {}
 	a.asOfDay = "2026-08-15"
 	if err := a.UpdateConfig(json.RawMessage(`{"wire_applicability":true,"selfcard_atlas":true}`)); err != nil {
 		t.Fatalf("UpdateConfig(wire+w2): %v", err)
 	}
+	waitForTestBackground(a)
+	memsrc.ClearPagePoolCache()
 
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State == nil {
@@ -1041,7 +1049,8 @@ func TestAppWireApplicabilityStatusExcludesNonServingPoolWhenSelfcardAtlasActive
 	// Background warm populates the shared wireBacking=true poolBase once,
 	// without recording a non-serving standard pool onto the audit board.
 	_, _, buildsBefore := memsrc.PagePoolCacheStats()
-	a.warmMemoryPoolForSnapshot(snap.State)
+	a.servedChanged(false, "test")
+	a.waitWarmPool()
 	_, _, buildsAfterWarm := memsrc.PagePoolCacheStats()
 	if buildsAfterWarm != buildsBefore+1 {
 		t.Fatalf("warm must build poolBase once: before=%d after=%d", buildsBefore, buildsAfterWarm)
@@ -1097,11 +1106,14 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 	a := newWireApplicabilityTestApp(t, 1,
 		[]string{wire.HubCapabilityMemoryApplicability, wire.HubCapabilityMemoryApplicabilityReincluded},
 		testAppPerEntryWireReader(nil), "place-idx-swap")
+	a.c.OnPublish = func(*store.State) {}
 	a.asOfDay = "2026-08-15"
 
 	a.c.St.Lock()
-	a.c.St.S.Entries["e-botanical-000"].Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "orchard-wt"}}
-	a.c.St.S.Entries["e-botanical-000"].Evidence[0].Workspace = "orchard-wt"
+	if e := a.c.St.MutateEntry("e-botanical-000"); e != nil {
+		e.Scopes = []entry.Scope{{Kind: entry.ScopeProject, Name: "orchard-wt"}}
+		e.Evidence[0].Workspace = "orchard-wt"
+	}
 	a.c.Publish()
 	a.c.St.Unlock()
 
@@ -1138,6 +1150,8 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 		t.Fatalf("UpdateConfig(true): %v", err)
 	}
 	a.setWirePlaceIndex(idx1)
+	a.servedChanged(false, "wire_places")
+	a.waitWarmPool()
 	res1, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
 	if err != nil {
 		t.Fatalf("on idx1: %v", err)
@@ -1156,6 +1170,8 @@ func TestAppWirePlaceIndexSwapAndOffModeByteIdentical(t *testing.T) {
 
 	// Swap atomic WirePlaceIndex -> idx2 takes effect immediately on next page (cache key includes index version).
 	a.setWirePlaceIndex(idx2)
+	a.servedChanged(false, "wire_places")
+	a.waitWarmPool()
 	res2, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 20})
 	if err != nil {
 		t.Fatalf("on idx2: %v", err)

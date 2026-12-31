@@ -7,7 +7,8 @@ import { base64File } from "../../lib/attachments";
 import { useCloseOnBack } from "../../lib/back-close";
 import { focusComposerInput, isComposerTypingKey, registerPreviewEditor } from "../../lib/dock-focus";
 import { addFiles, MAX_FILES } from "../../lib/composer-files";
-import { setCommentImages, type CommentImagePicker, type DraftImage } from "../../lib/drafts";
+import type { CommentImagePicker, DraftImage } from "../../lib/drafts";
+import { setCommentImages } from "../../lib/comment-draft-edits";
 import { composerEntryDrop, parseEntry } from "../../lib/entry-drag";
 import { uuid } from "../../lib/format";
 import {
@@ -27,6 +28,7 @@ import type { EditState } from "../../lib/image-edit";
 import { MAX_PICTURE_SOURCE, type ImageLimits } from "../../lib/image-limits";
 import { fittingPrefix, type SliceRoom } from "../../lib/image-slices";
 import { enterSends, hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
+import { applyComposerListContinuation } from "../../lib/composer-list";
 import { useComposition } from "../../lib/ime";
 import { editorText, visibleInlineText, type InlineDocument, type InlineSelection } from "../../lib/inline-mentions";
 import { Button, cx, Dialog, EASE, toast } from "../../ui/atoms";
@@ -154,6 +156,9 @@ export async function addPickedFiles(picked: readonly (File | PickedEntry)[], ta
     const targetKey = preparingComposerImageKey(id);
     const ready = finishPreparingComposerImage(id, image, original);
     if (!ready) return false;
+    if (machineId && !image.originalPreserved) {
+      startComposerOriginalUpload(targetKey ?? draftKey, ready.id, machineId, original, original.name || image.name, uploadDest, current);
+    }
     onAttached?.(targetKey, stageOnAdd(ready));
     return true;
   });
@@ -302,17 +307,37 @@ export const pickComposerFiles = (
   sliceRoom: (excludePreparing: number, key: string) => SliceRoom,
 ) => addPickedFiles(picked, target, { current, roomForImage, onAttached, resolveKey, imageScale, sliceRoom });
 
+function startComposerOriginalUpload(
+  draftKey: string,
+  id: string,
+  machineId: string,
+  blob: Blob,
+  name: string,
+  uploadDest: string | undefined,
+  canWrite: () => boolean,
+) {
+  void import("../../lib/image-originals").then(({ startOriginalUpload }) =>
+    startOriginalUpload(id, machineId, blob, name, uploadDest).then((path) => {
+      if (!path || !canWrite()) return;
+      const cur = getComposerImages(draftKey);
+      const found = cur.find((a) => a.id === id);
+      if (!found || (found.originalPath === path && found.originalMachineId === machineId)) return;
+      setComposerImages(draftKey, cur.map((a) => (a.id === id ? { ...a, originalPath: path, originalMachineId: machineId } : a)));
+    }),
+  ).catch(() => {});
+}
+
 export async function runCommentImagePicker(
   target: Parameters<CommentImagePicker>[0],
   files: File[],
   signal: AbortSignal,
-  draftKey: string,
-  limits: () => ImageLimits,
+  imageTarget: ImageTarget,
   roomForImage: (size: number) => "ok" | "count" | "bytes",
   commentReads: Set<object>,
   releaseLoader: () => void,
   current: (id: string | undefined) => boolean,
 ) {
+  const { draftKey, limits, machineId, uploadDest } = imageTarget;
   const imageRoomError = (why: "count" | "bytes") => showImageRoomError(why, limits());
   releaseLoader();
   let id = typeof target === "string" ? target : undefined;
@@ -352,18 +377,33 @@ export async function runCommentImagePicker(
     }
     if (!id && typeof target === "function") id = target();
     if (!id || !current(id)) return;
-    const added = { ...image, id: uuid() };
+    const commentImgId = uuid();
+    const added = { ...image, id: commentImgId };
     setCommentImages(draftKey, id, (images) => [...images, added]);
+    if (machineId && !image.originalPreserved) {
+      const quoteId = id;
+      void import("../../lib/image-originals").then(({ startOriginalUpload }) =>
+        startOriginalUpload(commentImgId, machineId, file, file.name || image.name, uploadDest).then((path) => {
+          if (!path || !current(quoteId)) return;
+          setCommentImages(draftKey, quoteId, (images) =>
+            images.map((item) => (item.id === commentImgId ? { ...item, originalPath: path, originalMachineId: machineId } : item)),
+          );
+        }),
+      ).catch(() => {});
+    }
   }
 }
 
 type ExpandedProps = {
+  draftKey?: string;
   editLabel?: string;
   value: InlineDocument;
   placeholder: string;
+  footer?: React.ReactNode;
   selection: [number, number];
   onChange: (v: InlineDocument) => void;
   onCollapse: (sel: [number, number]) => void;
+  onFocusChange?: (focused: boolean) => void;
   canSend: boolean;
   blocked: boolean;
   onSend: (sel: [number, number], repeat?: boolean) => void;
@@ -375,28 +415,73 @@ type PasteProps = {
   onRemove: (id: string) => void;
   onExpand: (id: string, text: string) => void;
 };
+export function attachOriginalFromDraft(
+  target: ImageTarget,
+  attached: import("../../lib/composer-images").Attachment,
+  image: DraftImage,
+  editedOriginal: Blob | undefined,
+  canWrite: () => boolean,
+) {
+  if (!editedOriginal || !target.machineId || image.originalPreserved) return;
+  void import("../../lib/image-originals").then((m) =>
+    m.prepareEditedOriginal(target.draftKey, attached.id, target.machineId!, editedOriginal, image, target.uploadDest, target.limits(), canWrite),
+  ).catch(() => {});
+}
+
+export async function resolveComposerOutgoingImages(
+  sent: readonly import("../../lib/composer-images").Attachment[],
+  commentImages: readonly import("../../lib/drafts").CommentImage[],
+  target: Pick<ImageTarget, "machineId" | "uploadDest">,
+) {
+  const needsOriginalResolution =
+    sent.some((a) => !a.originalPreserved && Boolean(a.originalPath || a.editedOriginal || (!a.edited && a.original)))
+    || commentImages.some((c) => !c.originalPreserved);
+  if (!target.machineId || !needsOriginalResolution) return null;
+  return (await import("../../lib/image-originals")).resolveOutgoingImages(sent, commentImages, target.machineId, target.uploadDest);
+}
+
 export function updateMarkedUpAttachment(
   draftKey: string,
   canWrite: () => boolean,
   id: string,
   img: DraftImage,
   state: EditState,
+  opts?: { fullBlob?: Blob; machineId?: string; uploadDest?: string; limits?: () => ImageLimits },
 ) {
   if (!canWrite()) return;
   const images = getComposerImages(draftKey);
   const old = images.find((a) => a.id === id);
   // a long picture is never marked up: the edit would send it whole, without its slices (#35218)
   if (!old || !canMarkUp(old)) return;
+  // Cancel any stale original upload from before this edit.
+  void import("../../lib/image-originals").then(({ cancelOriginalUpload }) => cancelOriginalUpload(id)).catch(() => {});
   // the picture as it came stays the source (the first edit's tile URL, kept); the earlier result goes
   const source = old.edited?.source ?? old.url;
-  const updated = fromDraftImage(img, old.id, { source, ...state }, old.original);
+  const baseImg: DraftImage = {
+    name: img.name,
+    mime: img.mime,
+    data: img.data,
+    ...(img.originalPreserved ? { originalPreserved: true } : {}),
+  };
+  const updated = fromDraftImage(baseImg, old.id, { source, ...state }, old.original);
+  if (opts?.fullBlob) updated.editedOriginal = opts.fullBlob;
   setComposerImages(draftKey, withMarkedUp(images, id, updated));
+
+  const editedBlob = opts?.fullBlob;
+  if (!editedBlob || !opts?.machineId || !opts?.limits) return;
+  const machineId = opts.machineId;
+  const uploadDest = opts.uploadDest;
+  const lim = opts.limits();
+  void import("../../lib/image-originals").then((m) =>
+    m.prepareEditedOriginal(draftKey, id, machineId, editedBlob, { ...baseImg, name: img.name || old.name }, uploadDest, lim, canWrite, (live) => live.edited?.edits === state.edits),
+  ).catch(() => {});
 }
 
 type ImageStageOverlayProps = {
   imageStage: Omit<ComposerImageStageProps, "onUpdateAttachment"> & {
     onUpdateAttachment?: ComposerImageStageProps["onUpdateAttachment"];
     draftKey?: string;
+    imageTarget?: ImageTarget;
     canWriteDraft?: () => boolean;
   };
 };
@@ -510,12 +595,18 @@ export function DraftPreview({ placements, preview, input, ime, showExpand, draf
 }
 
 function imageStageProps(stage: ImageStageOverlayProps["imageStage"]): ComposerImageStageProps {
-  const { draftKey, canWriteDraft, onUpdateAttachment, ...rest } = stage;
+  const { draftKey, imageTarget, canWriteDraft, onUpdateAttachment, ...rest } = stage;
+  const key = imageTarget?.draftKey ?? draftKey;
   return {
     ...rest,
     onUpdateAttachment:
       onUpdateAttachment ??
-      ((id, img, state) => draftKey && canWriteDraft && updateMarkedUpAttachment(draftKey, canWriteDraft, id, img, state)),
+      ((id, img, state, fullBlob) => key && canWriteDraft && updateMarkedUpAttachment(key, canWriteDraft, id, img, state, {
+        fullBlob,
+        machineId: imageTarget?.machineId,
+        uploadDest: imageTarget?.uploadDest,
+        limits: imageTarget?.limits,
+      })),
   };
 }
 
@@ -665,12 +756,17 @@ function PastedPopover({ text, label, anchorRef, popRef, autoFocus, onExpand, on
 
 /** The draft full screen on a phone (#5688): collapse at the top right, the text filling the visible height, send at the
  *  bottom right. It edits the box's own draft; closing hands back the caret so the box picks up where this left off. */
-function ExpandedComposer({ editLabel, value, placeholder, selection, onChange, onCollapse, canSend, blocked, onSend }: ExpandedProps) {
+function ExpandedComposer({ draftKey, editLabel, value, placeholder, footer, selection, onChange, onCollapse, onFocusChange, canSend, blocked, onSend }: ExpandedProps) {
   const panel = useRef<HTMLDivElement>(null);
   const field = useRef<InlineMentionInputHandle>(null);
   const start = useRef(selection);
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
   const ime = useComposition();
-  useModalFocus(panel);
+  useModalFocus(panel, true, (back) => {
+    const hostKey = back?.closest<HTMLElement>("[data-draft-key]")?.dataset.draftKey;
+    return !hostKey || !draftKeyRef.current || hostKey === draftKeyRef.current;
+  });
   useLayoutEffect(() => {
     const el = field.current;
     if (!el) return;
@@ -691,6 +787,7 @@ function ExpandedComposer({ editLabel, value, placeholder, selection, onChange, 
       aria-label={editLabel ?? t("chat-composer.message")}
       tabIndex={-1}
       data-testid="composer-expanded"
+      data-draft-key={draftKey}
       className="fixed inset-x-0 z-50 flex flex-col bg-surface outline-none"
       style={{ top: "var(--kb-top)", height: "var(--kb-h)", animation: `fade-in 160ms ease-out both` }}
       onKeyDown={(e) => {
@@ -718,19 +815,31 @@ function ExpandedComposer({ editLabel, value, placeholder, selection, onChange, 
         value={value}
         onChange={onChange}
         {...ime.handlers}
-        onBlur={ime.onBlur}
+        onFocus={() => onFocusChange?.(true)}
+        onBlur={(e) => {
+          ime.onBlur();
+          const next = e.relatedTarget as Element | null;
+          if (next && panel.current?.contains(next)) return;
+          onFocusChange?.(false);
+        }}
         onKeyDown={(e) => {
           if (ime.busy(e.nativeEvent)) return;
           // The full editor always keeps plain Enter as a newline; an explicit Mod+Enter sends on any pointer.
-          if (editLabel || !enterSends(e, false)) return;
-          e.preventDefault();
-          if (canSend || blocked) onSend(sel(), e.repeat);
+          if (!editLabel && enterSends(e, false)) {
+            e.preventDefault();
+            if (blocked || (canSend && !e.repeat)) onSend(sel(), e.repeat);
+            return;
+          }
+          if (e.key === "Enter" && !e.ctrlKey && !e.metaKey && !e.altKey && applyComposerListContinuation(field.current, editorText(value))) {
+            e.preventDefault();
+          }
         }}
         placeholder={placeholder}
         label={editLabel ?? t("chat-composer.message")}
         className="relative min-h-0 w-full flex-1 resize-none overflow-y-auto bg-transparent px-5 py-1 text-[16px] leading-[24px] text-ink outline-none [overflow-wrap:anywhere] placeholder:text-ink-3"
       />
-      {!editLabel && <div className="flex justify-end px-3 pt-2 pb-[max(env(safe-area-inset-bottom),12px)]">
+      {!editLabel && <div className="flex items-center justify-end gap-2 px-3 pt-2 pb-[max(env(safe-area-inset-bottom),12px)]">
+        {footer && <span title={typeof footer === "string" ? footer : undefined} className="min-w-0 flex-1 truncate text-xs text-ink-3">{footer}</span>}
         <button
           type="button"
           data-testid="composer-expanded-send"

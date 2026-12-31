@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
@@ -135,10 +136,16 @@ func SimulateDailyReadOnlyPass(s *store.State, day string) (pendingActions, cand
 	return st.PendingActions, st.CandidateMatches
 }
 
+// eligibleConsolidationTarget checks the entry's lifecycle before matching it to an action.
+// Retired entries marked wrong remain targets for afterWrong.
+func eligibleConsolidationTarget(e *entry.Entry) bool {
+	return e != nil && e.MergedInto == "" && e.ValidTo == "" && (e.Status != entry.Retired || markedWrong(e))
+}
+
 // isCandidateFor reports whether existing entry e is in action a's candidatePool (single source of truth shared by
 // candidatePool and the streaming Daily cold pass so fuzzy matching and filing semantics stay 100% identical).
 func isCandidateFor(e, a *entry.Entry) bool {
-	if e == nil || a == nil || e.ID == a.ID || e.Facet != a.Facet || e.MergedInto != "" || e.ValidTo != "" || e.Status == entry.Retired {
+	if a == nil || !eligibleConsolidationTarget(e) || e.ID == a.ID || e.Facet != a.Facet {
 		return false
 	}
 	own := e.Origin != entry.Behavior && e.Origin != ""
@@ -338,6 +345,7 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 	if c.St != nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		return c.consolidateStreamingExec(ctx, m, day, run, touched, lockStore, checkPause)
 	}
+	tStart := time.Now()
 	var consTouched map[string]bool
 	if touched != nil {
 		consTouched = make(map[string]bool, len(touched))
@@ -382,14 +390,19 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 	if lockStore {
 		c.St.Unlock()
 	}
+	if prog := passProgressOf(ctx); prog != nil {
+		prog.EnterStage(DailyStageS3)
+		priorReplay := 0
+		if prog.cp != nil {
+			priorReplay = prog.cp.priorRepliesForStep("consolidate")
+		}
+		c.logf("daily %s stage S3 start: pending=%d facets=%d replay_prior=%d", day, run.Counts["consolidate_pending"], len(jobs), priorReplay)
+	}
 
 	j := &consJudge{c: c, m: m, day: day, run: run, lockStore: lockStore, checkPause: checkPause}
 	jctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers := c.weeklyWorkers()
-	if !lockStore {
-		workers = max(1, c.Workers)
-	}
+	workers := c.workers()
 	multipleFacets := len(jobs) >= 2
 	parallel(jctx, workers, len(jobs), func(i int) {
 		// Store entry IDs rather than raw pointers when unlocked so CoW replacements are always resolved fresh.
@@ -463,7 +476,7 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 		}
 		return nil
 	}
-	if stop != nil {
+	if errors.Is(stop, model.ErrUnavailable) {
 		if lockStore {
 			c.St.Lock()
 		}
@@ -473,27 +486,89 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 		}
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
+	if stop != nil {
+		return stop
+	}
+	if err := c.runS3Tail(ctx, day, run, lockStore, checkPause,
+		func() error { return c.cleanRelationsCtx(ctx, checkPause, run) },
+		func() error { return c.learnTypesCtx(ctx, checkPause, run) },
+		func() error {
+			// Guard against historical rerun/backfill status ping-pong: when day < latestActiveDay, settle only touched
+			// entries (plus their parent classes/abstracts) at effectiveToday = maxDay(day, latestActiveDay).
+			if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
+				return c.settleSubsetCtx(ctx, checkPause, day, run, expandTouchedWithAncestors(c.St.S, consTouched))
+			}
+			return c.settleSubsetCtx(ctx, checkPause, day, run, nil)
+		},
+	); err != nil {
 		return err
 	}
-	if lockStore {
-		c.St.Lock()
-		defer c.St.Unlock()
-	}
-	c.St.BeginEventBatch()
-	defer func() {
-		if err := c.St.EndEventBatch(); err != nil {
-			c.logf("event log flush: %v", err)
+	if prog := passProgressOf(ctx); prog != nil {
+		replayed, recorded, misses := 0, 0, 0
+		if prog.cp != nil {
+			replayed, recorded, misses = prog.cp.replayStats()
 		}
-	}()
-	c.cleanRelations(run)
-	c.learnTypes(run)
-	// Guard against historical rerun/backfill status ping-pong: when day < latestActiveDay, settle only touched
-	// entries (plus their parent classes/abstracts) at effectiveToday = maxDay(day, latestActiveDay).
-	if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
-		c.settleSubset(day, run, expandTouchedWithAncestors(c.St.S, consTouched))
-	} else {
-		c.settleAll(day, run)
+		c.logf("daily %s stage S3 done: pending=%d replayed=%d recorded=%d replay_miss=%d elapsed=%.1fs",
+			day, run.Counts["consolidate_pending"], replayed, recorded, misses, time.Since(tStart).Seconds())
+	}
+	return nil
+}
+
+// runS3Tail executes the three Stage-3 tail sub-stages (clean_relations,
+// learn_types, settle) cleanly. Each sub-stage runs under St.Lock + EventBatch
+// with zero mid-loop lock release; when lockStore is true, host-pressure waits
+// (yieldPoint) occur ONLY at the consistent boundaries between sub-stages after
+// EventBatch is closed and St.Lock is released.
+func (c *Curator) runS3Tail(ctx context.Context, day string, run *store.Run, lockStore, checkPause bool, cleanFn, learnFn, settleFn func() error) error {
+	prog := passProgressOf(ctx)
+	subs := []struct {
+		name string
+		fn   func() error
+	}{
+		{name: "clean_relations", fn: func() error {
+			if err := c.retireLegacyWrongLineages(); err != nil {
+				return err
+			}
+			return cleanFn()
+		}},
+		{name: "learn_types", fn: learnFn},
+		{name: "settle", fn: func() error {
+			if err := settleFn(); err != nil {
+				return err
+			}
+			c.supersedeEnvironmentSlots(maxDay(day, latestActiveDayOf(c.St.S)), run.ID)
+			return nil
+		}},
+	}
+	for _, sub := range subs {
+		if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+			return err
+		}
+		if lockStore {
+			if err := yieldPoint(ctx); err != nil {
+				return err
+			}
+			c.St.Lock()
+		}
+		c.St.BeginEventBatch()
+		ts := time.Now()
+		if prog != nil {
+			prog.EnterStage("S3_" + sub.name)
+			c.logf("daily %s stage S3 sub=%s start", day, sub.name)
+		}
+		err := sub.fn()
+		if flushErr := c.St.EndEventBatch(); flushErr != nil {
+			c.logf("event log flush: %v", flushErr)
+		}
+		if lockStore {
+			c.St.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if prog != nil {
+			c.logf("daily %s stage S3 sub=%s done: elapsed=%.2fs", day, sub.name, time.Since(ts).Seconds())
+		}
 	}
 	return nil
 }
@@ -734,11 +809,15 @@ func (c *Curator) applyDecisions(f entry.Facet, batch []*entry.Entry, ds []consD
 	for _, d := range ds {
 		aid := local[d.Item]
 		a := s.Entries[aid]
-		if a == nil || done[d.Item] {
+		if a == nil || !a.Live() || done[d.Item] {
 			run.Counts["consolidate_answer_dropped"]++
 			continue
 		}
 		done[d.Item] = true
+		if _, ok := entry.ContextualText(a.Shown(), a.Situation); !ok && d.Action != "new" {
+			run.Counts["consolidate_missing_situation"]++
+			continue
+		}
 		target := ""
 		if d.Entry != "" {
 			if !slices.Contains(allowed[d.Item], d.Entry) {
@@ -773,9 +852,15 @@ func (c *Curator) applyDecisions(f entry.Facet, batch []*entry.Entry, ds []consD
 			}
 		case "replaces":
 			t := s.Entries[target]
-			if t == nil {
+			if t == nil || !t.Live() {
 				c.standalone(a, "no target", run)
 				break
+			}
+			if t.Facet == entry.Tools {
+				if field, _ := environmentSettingValue(t.Shown()); field != "" {
+					c.standalone(a, "environment slot needs confirmation", run)
+					break
+				}
 			}
 			if err := c.Invalidate(t.ID, a.ID, a.First, run.ID); err != nil {
 				run.Counts["consolidate_protected"]++
@@ -865,14 +950,23 @@ func (c *Curator) afterWrong(a, t *entry.Entry, run *store.Run) {
 		return
 	}
 	scopes, scopeDefaulted := accumulateScopesForMode(c.applicabilityMergeMode(), ScopeParty{Scopes: slices.Clone(a.Scopes), Defaulted: a.ScopeDefaulted, ExplicitGlobal: EntryHasExplicitGlobalInState(c.St.S, a)})
-	k := c.create(&entry.Entry{Facet: a.Facet, Grain: entry.Class, Type: a.Type, Text: a.Text, Situation: a.Situation,
+	text, ok := entry.ContextualText(a.Text, a.Situation)
+	if !ok {
+		run.Counts["consolidate_missing_situation"]++
+		return
+	}
+	class := &entry.Entry{Facet: a.Facet, Grain: entry.Class, Type: a.Type, Text: text, Situation: a.Situation,
 		Choice: a.Choice, Rejected: a.Rejected, Why: a.Why, Exception: a.Exception, Object: a.Object, Pitfall: a.Pitfall, Fix: a.Fix,
 		WorkflowKind: a.WorkflowKind, TaskType: a.TaskType, TaskHint: a.TaskHint,
 		Steps: slices.Clone(a.Steps), AntiPatterns: slices.Clone(a.AntiPatterns), ExitCriteria: a.ExitCriteria,
 		Person: a.Person, Part: a.Part, Inferred: a.Inferred, ReportedOnly: a.ReportedOnly, Domain: a.Domain, Sensitive: a.Sensitive,
 		Categories: slices.Clone(a.Categories), OriginSpace: a.OriginSpace,
 		Scopes: scopes, ScopeDefaulted: scopeDefaulted,
-		Impact: a.Impact, OriginVersion: ConsolidatePrompt, Flags: []string{mark}}, run.ID)
+		Impact: a.Impact, OriginVersion: ConsolidatePrompt, Flags: []string{mark}}
+	if c.wrongLineageBlocks(class, EntryID(class.Facet, class.Grain, class.Text, class.Person), true) {
+		return
+	}
+	k := c.create(class, run.ID)
 	if markedWrong(k) || k.Deleted { // the action says word for word what was marked wrong: it stands alone, marked
 		a = c.mutateEntryPtr(a)
 		a.Flags = appendFlag(a.Flags, mark)
@@ -888,7 +982,17 @@ func (c *Curator) afterWrong(a, t *entry.Entry, run *store.Run) {
 // deleted class's text, or an existing class with the same text or the same type and situation takes it instead.
 func (c *Curator) newClass(a *entry.Entry, n *consNew, byKey map[string]string, run *store.Run) {
 	s := c.St.S
-	text := strings.TrimSpace(n.Text)
+	nc := *n
+	text, ok := entry.ContextualText(strings.TrimSpace(nc.Text), nc.Situation)
+	if !ok && strings.TrimSpace(nc.Situation) == "" {
+		nc.Situation = a.Situation
+		text, ok = entry.ContextualText(strings.TrimSpace(nc.Text), nc.Situation)
+	}
+	n = &nc
+	if !ok {
+		run.Counts["consolidate_missing_situation"]++
+		return
+	}
 	if id := byKey[n.Key]; n.Key != "" && id != "" {
 		c.fileInto(a, s.Entries[id], "same new class", run)
 		return
@@ -899,6 +1003,12 @@ func (c *Curator) newClass(a *entry.Entry, n *consNew, byKey map[string]string, 
 	}
 	if tombstoned(s, a.Facet, text, person) {
 		c.dropTombstoned(a, run)
+		return
+	}
+	probe := &entry.Entry{Facet: a.Facet, Grain: entry.Class, Text: text, Person: person, Domain: a.Domain,
+		OriginSpace: a.OriginSpace, Object: firstNonEmpty(strings.TrimSpace(n.Object), a.Object), Scopes: a.Scopes, ScopeDefaulted: a.ScopeDefaulted}
+	if c.wrongLineageBlocks(probe, EntryID(probe.Facet, probe.Grain, probe.Text, probe.Person), true) {
+		run.Counts["consolidate_tombstoned"]++
 		return
 	}
 	if same := c.sameClass(a, text, n); same != nil {
@@ -1197,6 +1307,10 @@ func recordClaimsShadowDiff(run *store.Run, id, mode string, oldDec, newDec Deci
 }
 
 func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]bool) {
+	_ = c.settleSubsetCtx(context.Background(), false, today, run, onlyIDs)
+}
+
+func (c *Curator) settleSubsetCtx(ctx context.Context, checkPause bool, today string, run *store.Run, onlyIDs map[string]bool) error {
 	s := c.St.S
 	effectiveToday := maxDay(today, latestActiveDayOf(s))
 	mode := c.applicabilityMergeMode()
@@ -1235,8 +1349,12 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 		}
 		shadowCol = newCurateShadowSettleCollector(runID)
 	}
+	steps := 0
 	for _, g := range []entry.Grain{entry.Action, entry.Class, entry.Abstract} {
 		for _, id := range ids {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			if onlyIDs != nil && !onlyIDs[id] {
 				continue
 			}
@@ -1250,7 +1368,7 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 			// thresholds.Settle must not also move their status. Rule/trait and
 			// non-slot ordinary entries keep the path below; off/shadow preserve
 			// the legacy behavior byte-for-byte.
-			if SettleV2ManagesEntry(e, c.Config().SettleV2Mode()) {
+			if SettleV2ManagesEntry(e, c.Config().SettleV2Mode()) && !entry.PastCommitmentGrace(e, effectiveToday) {
 				run.Counts["settle_v2_legacy_promote_skipped"]++
 				continue
 			}
@@ -1317,9 +1435,13 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 			}
 		}
 	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	if mode == ApplicabilityMergeShadow {
 		c.flushShadowRun(run, shadowCol)
 	}
+	return nil
 }
 
 // abstractStable: an abstract entry is stable when at least two of its member classes are.

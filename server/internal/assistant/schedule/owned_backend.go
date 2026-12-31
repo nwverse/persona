@@ -216,8 +216,17 @@ func (b *OwnedRecordBackend) validateOwnershipFence(ctx context.Context, moduleI
 	}
 	owner := task.Owner
 	if string(task.ID) != string(fence.TaskID) || owner.Key != fence.OwnerKey ||
-		owner.Module != mid || owner.Generation != fence.Generation || owner.Tenure != string(fence.TenureID) ||
-		!task.Enabled {
+		owner.Module != mid || owner.Generation != fence.Generation || !task.Enabled {
+		return modapi.ErrScheduleNotEligible
+	}
+	// Tenure-scoped tasks require both owner.Tenure and fence.TenureID to be
+	// non-empty and identical to the live direction tenure. Direction-scoped
+	// tasks require both to be empty and still verify the direction is active
+	// with a live lead seat. Mismatched empty/non-empty always fails closed.
+	if (owner.Tenure == "") != (fence.TenureID == "") {
+		return modapi.ErrScheduleNotEligible
+	}
+	if owner.Tenure != "" && owner.Tenure != string(fence.TenureID) {
 		return modapi.ErrScheduleNotEligible
 	}
 	if _, live := b.svc.runtime.OwnedScheduleConsumer(mid, owner.Slot); !live {
@@ -230,8 +239,10 @@ func (b *OwnedRecordBackend) validateOwnershipFence(ctx context.Context, moduleI
 	if err != nil {
 		return modapi.ErrScheduleNotEligible
 	}
-	if dir.ID != modapi.WorkspaceDirectionID(owner.Direction) || !dir.EndedAt.IsZero() ||
-		dir.TenureID != fence.TenureID || dir.TenureID == "" {
+	if dir.ID != modapi.WorkspaceDirectionID(owner.Direction) || !dir.EndedAt.IsZero() || dir.TenureID == "" {
+		return modapi.ErrScheduleNotEligible
+	}
+	if owner.Tenure != "" && dir.TenureID != fence.TenureID {
 		return modapi.ErrScheduleNotEligible
 	}
 	return nil

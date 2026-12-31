@@ -2,7 +2,7 @@
   "string": [
     { "name": "chat_tray_verify", "value": "待确认" },
     { "name": "chat_tray_parked", "value": "暂缓" },
-    { "name": "chat_tray_review", "value": "Persona 复核中" },
+    { "name": "chat_tray_review", "value": "复核中" },
     { "name": "chat_tray_empty_verify", "value": "暂无待确认的任务" },
     { "name": "chat_tray_empty_parked", "value": "暂无等待中的任务" },
     { "name": "chat_tray_empty_review", "value": "暂无等待 Persona 复核的任务" },

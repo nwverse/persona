@@ -17,9 +17,8 @@ import (
 const modelProfileBindingsKey = "model_profiles.bindings"
 
 // modelProfileBindingsInput is persona_settings model_profiles.bindings' set value. Each purpose replaces that whole
-// binding; null or {} restores inheritance on the next switch. Launcher entries patch individual fields: omitted keeps
-// the profile's field, while null or "" clears it to the launcher's default on the next switch (the main model cannot
-// be cleared). The catalog revision is captured while preparing the card and checked again before anything is written.
+// binding; null or {} restores inheritance on the next switch. A null launcher removes its saved override. Objects patch only
+// the fields sent, where null or "" selects the launcher default on switch (except for the required main model).
 type modelProfileBindingsInput struct {
 	Profile   string                     `json:"profile"`
 	Purposes  map[string]json.RawMessage `json:"purposes"`
@@ -42,7 +41,7 @@ func (s *Service) setModelProfileBindings(ctx context.Context, raw json.RawMessa
 		}
 		purposes[id] = binding
 	}
-	launchers := make(map[string]models.LauncherModels, len(in.Launchers))
+	launchers := make(map[string]*models.LauncherModels, len(in.Launchers))
 	for name, value := range in.Launchers {
 		fields, err := models.ParseManagedLauncher(value)
 		if err != nil {
@@ -57,7 +56,7 @@ func (s *Service) setModelProfileBindings(ctx context.Context, raw json.RawMessa
 	return s.modelProfileOwnChange(ctx, proposal, s.lang(ctx)), nil
 }
 
-func (s *Service) captureModelProfile(ctx context.Context, call ToolCall, raw json.RawMessage) (string, error) {
+func (s *Service) captureModelProfile(ctx context.Context, machine, self string, raw json.RawMessage) (string, error) {
 	var in struct {
 		ID string `json:"id"`
 	}
@@ -73,7 +72,7 @@ func (s *Service) captureModelProfile(ctx context.Context, call ToolCall, raw js
 			}
 			return s.modelProfileOwnChange(ctx, proposal, s.lang(ctx)), nil
 		}}
-	return s.ownSettingAction(ctx, call, setting, "set", raw)
+	return s.ownSettingAction(ctx, ToolCall{MachineID: machine, SessionID: self}, setting, "set", raw)
 }
 
 func (s *Service) modelProfileOwnChange(ctx context.Context, p *models.ModelProfileEdit, lang i18n.Lang) *ownChange {
@@ -100,9 +99,9 @@ func (s *Service) modelProfileOwnChange(ctx context.Context, p *models.ModelProf
 		ch.cardDiff = func(l i18n.Lang) *settings.CardDiff {
 			return models.ModelProfileBindingsCardDiff(l, p.ID(), before, after, changed)
 		}
-		verdict := p.Guard()
-		ch.decisionClass = verdict.DecisionClass()
-		reversibleOK = verdict.ReversibleOK()
+	}
+	if verdict := p.Guard(); !p.Capture() || verdict.DecisionClass() != "" {
+		ch.decisionClass, reversibleOK = verdict.DecisionClass(), verdict.ReversibleOK()
 	}
 	if reversibleOK {
 		toolName, op := settings.ToolName, "persona_settings.set"

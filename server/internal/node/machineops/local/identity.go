@@ -11,13 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-// MachineUIDFile is the file name of the computer's stable identity under its data directory.
-const MachineUIDFile = "machine-uid"
+// machineUIDFile is the file name of the computer's stable identity under its data directory.
+const machineUIDFile = "machine-uid"
 
 var uidPattern = lazyre.New(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 // MachineUIDPath is where the id lives, under dir (~/.persona).
-func MachineUIDPath(dir string) string { return filepath.Join(dir, MachineUIDFile) }
+func MachineUIDPath(dir string) string { return filepath.Join(dir, machineUIDFile) }
 
 // LoadMachineUID reads the id, making it the first time. A file that does not hold one (edited by hand, cut short) is
 // replaced: an id nobody can match is worse than a new one.

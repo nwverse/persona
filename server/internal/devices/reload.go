@@ -28,8 +28,7 @@ func reconnectingNotSent(err error) error {
 }
 
 func restartingError(err error) bool {
-	var coded *rpc.Error
-	return errors.As(err, &coded) && coded.Code == nodeproto.CodeRestarting
+	return apierr.IsRestartingRefusal(err)
 }
 
 func staleManagerEpochError(err error) bool {
@@ -53,11 +52,13 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 		peer.ResumeCalls()
 		m.reloadUntil = time.Time{}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		return map[string]bool{"restart_ready": false}, nil
 	}
 	m.reloadUntil = time.Now().Add(m.reconnectGrace)
 	peer.SuspendCalls()
 	m.mu.Unlock()
+	m.d.bumpSessionsSeq()
 	if err := peer.WaitPending(ctx); err != nil {
 		m.mu.Lock()
 		if m.peer == peer {
@@ -65,6 +66,7 @@ func (m *Machine) residentRestartBarrier(ctx context.Context, peer *rpc.Peer, pr
 			peer.ResumeCalls()
 		}
 		m.mu.Unlock()
+		m.d.bumpSessionsSeq()
 		// Name what kept the barrier from draining: the calls whose replies never arrived before
 		// the announcement gave up and closed the connection.
 		if m.d != nil && m.d.logf != nil {
@@ -110,6 +112,10 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	return m.callWithSnapshot(ctx, method, params, out, nil)
 }
 
+// DefersNodeParams reports that Devices runs devicewire.ResolveNodeParams after
+// any switching queue wait and before every node call attempt.
+func (d *Devices) DefersNodeParams() bool { return d != nil }
+
 func taskExecutionCall(method string, params any) bool {
 	if method == "assistant.directory" {
 		return true
@@ -143,8 +149,19 @@ func (m *Machine) callWithSnapshot(ctx context.Context, method string, params an
 				return err
 			}
 		}
+		if err := m.refuseBlockedBot(ctx, method, params); err != nil {
+			return err // each try: a rule may have been set while the last one waited for the computer
+		}
+		attemptParams := params
+		if raw, ok := params.(json.RawMessage); ok {
+			resolved, err := devicewire.ResolveNodeParams(ctx, method, raw)
+			if err != nil {
+				return rpc.NotSent(err)
+			}
+			attemptParams = resolved
+		}
 		tries++
-		err := m.callOnce(ctx, method, params, out, snapshot)
+		err := m.callOnce(ctx, method, attemptParams, out, snapshot)
 		if staleManagerEpochError(err) {
 			if m.d.opts.OnStaleManagerEpoch != nil {
 				m.d.opts.OnStaleManagerEpoch()

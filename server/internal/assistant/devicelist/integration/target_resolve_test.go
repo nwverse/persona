@@ -30,7 +30,7 @@ var (
 )
 
 func init() {
-	larkhost.Provide(larkhost.ModuleID, func(h larkhost.Host) larkhost.Layer {
+	larkhost.Provide(larkhost.ModuleID, func(h larkhost.Host, _ larkhost.Start) larkhost.Layer {
 		larkHostSpyMu.Lock()
 		cb := larkHostSpy
 		larkHostSpyMu.Unlock()
@@ -377,6 +377,7 @@ func TestResolveBotTargetPreservesPrimaryMachineAndSpacePolicy(t *testing.T) {
 		Devices: local,
 		Store:   func() assistant.Store { return st },
 	})
+	s.SetExtensions(platformtest.ClaimedHealthProvider{})
 	lh := captureLarkHost(t, s)
 
 	// 1. Without a recorded outage, an ordinary registered space stays on the primary.

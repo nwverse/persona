@@ -10,12 +10,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -182,7 +185,7 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 				if kind == "closed hook" {
 					status = proto.StatusDone
 				}
-				n.codexHooks = map[string]codexHookState{id: {codexHookReport: codexHookReport{Home: activeHome, At: time.Now(), Event: codexHookSubagentStart}, status: status, subagent: kind == "subagent"}}
+				n.codexHooks = map[string]codexHookState{id: {Report: codexhooks.Report{Home: activeHome, At: time.Now(), Event: codexhooks.EventSubagentStart}, status: status, subagent: kind == "subagent"}}
 				if kind == "quiet live hook" {
 					hook := n.codexHooks[id]
 					hook.At, hook.ParentPID = time.Now().Add(-20*time.Minute), os.Getpid()
@@ -202,7 +205,7 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					n.metas[path] = quickMeta{size: st.Size(), mtime: st.ModTime(), readAt: time.Now(), turnOpen: true}
+					n.transcriptMetaCache.Metas().Put(path, quickMeta{size: st.Size(), mtime: st.ModTime(), readAt: time.Now(), turnOpen: true})
 					n.codexDesktopTurn(path)
 					codexTurnMarks.Store(path, codexTurnMark{size: st.Size(), mtime: st.ModTime(), status: proto.StatusDone})
 					t.Cleanup(func() { codexTurnMarks.Delete(path) })
@@ -224,6 +227,32 @@ func TestCodexDaemonHealingRefusesActiveTurns(t *testing.T) {
 				t.Fatalf("restart calls = %d, want %d", calls, want)
 			}
 		})
+	}
+}
+
+// A session registered while the connections are looked at counts: its hook names neither a home nor a transcript, so
+// only the registry says that the turn it reports runs here.
+func TestCodexDaemonIdleSeesASessionRegisteredMeanwhile(t *testing.T) {
+	n, home := danglingCodexNode(t)
+	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	c := &codexRemote{spec: proto.CodexServer{Home: home}}
+	n.codices.remotes["one"] = c
+	c.mu.Lock() // the look at the connections waits here
+	active := make(chan bool, 1)
+	go func() { active <- n.codexHomeHasActiveTurn(home) }()
+	buf := make([]byte, 1<<20)
+	waitFor(t, "the look at the connection", func() bool {
+		return slices.ContainsFunc(strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n"), func(g string) bool {
+			return strings.Contains(g, "(*codexRemote).activity") && strings.Contains(g, "sync.(*Mutex).Lock")
+		})
+	})
+	id := n.registerCodex(home, remoteRaw, "")
+	n.mu.Lock()
+	n.codexHooks = map[string]codexHookState{id: {Report: codexhooks.Report{At: time.Now(), Event: codexhooks.EventSubagentStart}, status: proto.StatusWorking}}
+	n.mu.Unlock()
+	c.mu.Unlock()
+	if !<-active {
+		t.Fatal("the home counts as idle while a turn runs in it")
 	}
 }
 

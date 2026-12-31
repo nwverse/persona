@@ -561,7 +561,7 @@ func conversationsService(t *testing.T) (*Service, *fakeHub) {
 	at := func(h int) time.Time { return convDay.Add(time.Duration(h) * time.Hour) }
 	f.sessions["server"] = []proto.Session{
 		{MachineID: "server", SessionID: "main-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "Persona", UpdatedAt: at(5)},
-		{MachineID: "server", SessionID: "work-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "0102 | 研究 | 一件事", UpdatedAt: at(3), Origin: OriginTask},
+		{MachineID: "server", SessionID: "work-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "0102 | 研究 | 一件事", UpdatedAt: at(3), Origin: "task"},
 		{MachineID: "server", SessionID: "old0-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Title: "assistant", UpdatedAt: at(-48)},
 		{MachineID: "server", SessionID: "arch-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, Archived: true, UpdatedAt: at(2)},
 		{MachineID: "server", SessionID: "gues-0000-0000", Cwd: "/home/me/.persona/assistant", Assistant: true, UpdatedAt: at(4)},
@@ -679,7 +679,7 @@ func (m *memConvSwitchTerminalStore) rejectedNotices(conversation string) []stri
 	return out
 }
 
-func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context, machine, session, segID, engine, _ string, _ []string) error {
+func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context, machine, session, segID, engine, launcher, _ string, _ []string) error {
 	m.memLogicalStore.mu.Lock()
 	defer m.memLogicalStore.mu.Unlock()
 	if m.convs[[2]string{machine, session}] != nil {
@@ -688,7 +688,7 @@ func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context,
 	m.convs[[2]string{machine, session}] = &db.LogicalConversation{
 		MachineID: machine, SessionID: session, Epoch: 1,
 		Segments: []logwire.Segment{
-			reloadSegment(segID, 1, session, engine, "sub", "active"),
+			reloadSegment(segID, 1, session, engine, launcher, "active"),
 		},
 	}
 	return nil
@@ -1163,4 +1163,8 @@ func conversationSwitchTestPreparationFor(t *testing.T, r *conversationSwitchTes
 		t.Fatalf("prepare calls for %s operation %s: %+v", item.ConversationID, item.OperationID, found)
 	}
 	return found[0]
+}
+
+func liveSnap(s *Service) *prompts.Snapshot {
+	return s.live.cache.Read().Snapshot()
 }

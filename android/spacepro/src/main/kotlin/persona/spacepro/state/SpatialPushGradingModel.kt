@@ -71,7 +71,7 @@ object SpatialPushGradingPolicy {
     val VALID_DIGEST_OPTIONS: List<Int> = TodosV2AttentionPrefsPolicy.DIGEST_WINDOW_OPTIONS
 
     private val SECRET_REGEX = Regex(
-        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:token|secret|password|code|api[_-]?key|apikey|authorization)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+|(?:token|secret|password|code)\\s+[A-Za-z0-9._~+/=-]{4,})",
+        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:authorization|cookie|set-cookie)[\"']?\\s*[:=]\\s*[^\\r\\n]+|(?:token|secret|password|code|api[_-]?key|apikey)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+|(?:token|secret|password|code)\\s+[A-Za-z0-9._~+/=-]{4,})",
     )
 
     fun isValidMode(mode: String): Boolean = mode in VALID_MODES

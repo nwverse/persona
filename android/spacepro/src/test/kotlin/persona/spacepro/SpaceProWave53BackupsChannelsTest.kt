@@ -151,6 +151,9 @@ class SpaceProWave53BackupsChannelsTest {
         assertTrue(coordinator.applyBackup("b1"))
         assertEquals("b1", coordinator.state.value.restoreInProgressBackupId)
         assertTrue(SpatialHubOpsBackupsPolicy.busyApplyBackup("b1") in coordinator.state.value.busyKeys)
+        coordinator.onHubUpdateStatus(HubUpdateStatus(state = "updated"))
+        assertEquals(null, coordinator.state.value.restoreInProgressBackupId)
+        assertFalse(SpatialHubOpsBackupsPolicy.busyApplyBackup("b1") in coordinator.state.value.busyKeys)
         ops.applyHandler = { HubUpdateStatus(state = "idle") }
 
         assertTrue(coordinator.setChannelEnabled("feishu", false))

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,22 +53,11 @@ func TestLauncherScanShellCarriesTheScanMarker(t *testing.T) {
 
 func TestConcurrentLaunchersShareFailedShellScan(t *testing.T) {
 	home := zshHome(t)
-	refreshFinished := func() bool {
-		launcherCache.Lock()
-		defer launcherCache.Unlock()
-		return !launcherCache.fetching
-	}
-	waitFor(t, "previous background launcher refresh", refreshFinished)
 	stale := []proto.Launcher{{Name: "stale"}}
-	launcherCache.Lock()
-	oldAt, oldList, oldCodex, oldSettings, oldScripts := launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts
-	launcherCache.at, launcherCache.list = time.Now().Add(-launcherListTTL-time.Minute), stale
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings, launcherCache.scripts = oldAt, oldList, oldCodex, oldSettings, oldScripts
-		launcherCache.Unlock()
-	})
+	saveAndRestoreNodeLauncherState(t)
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryList(stale)
+	tkAgeDiscovery(mprobe.DiscoveryListTTL + time.Minute)
 	rc, started, release := filepath.Join(home, ".zshrc"), filepath.Join(home, "started"), filepath.Join(home, "release")
 	const recordStart = `printf 'start\n' >> "$HOME/started"` + "\n"
 	writeFile(t, rc, recordStart+`while [ ! -f "$HOME/release" ]; do /bin/sleep 0.02; done
@@ -75,7 +65,6 @@ exit 1
 `)
 	t.Cleanup(func() {
 		_ = os.WriteFile(release, nil, 0o600)
-		waitFor(t, "background launcher refresh cleanup", refreshFinished)
 	})
 	n := &Node{}
 	readCached := func() []proto.Launcher {
@@ -140,7 +129,6 @@ exit 1
 			t.Fatal("launcher requests did not return after the shell exited")
 		}
 	}
-	waitFor(t, "failed background launcher refresh", refreshFinished)
 	if list, err := n.launchers(t.Context()); err != nil || !slices.Equal(list, stale) {
 		t.Fatalf("launcher list before the fallback expires = %v, error = %v, want %v", list, err, stale)
 	}
@@ -151,9 +139,7 @@ exit 1
 		t.Fatalf("concurrent calls and fallback reads started %q, %v", starts, err)
 	}
 	writeFile(t, rc, recordStart+"alias retry_test='claude --model model-a'\n")
-	launcherCache.Lock()
-	launcherCache.at = time.Now().Add(-launcherListTTL - time.Minute)
-	launcherCache.Unlock()
+	tkAgeDiscovery(mprobe.DiscoveryListTTL + time.Minute)
 	for range 2 {
 		list, err := n.launchers(t.Context())
 		if err != nil || byName(list)["retry_test"].Model != "model-a" {
@@ -171,14 +157,21 @@ exit 1
 func TestFreshLauncherCacheDoesNotJoinShellScan(t *testing.T) {
 	shellLaunchers(t, "cached")
 	started, release := make(chan struct{}), make(chan struct{})
-	refresh := launcherCache.fetch.DoChan("shell", func() (any, error) {
+	oldScan := scanLaunchersFunc
+	scanLaunchersFunc = func(context.Context) ([]byte, error) {
 		close(started)
 		<-release
 		return nil, errors.New("shell scan failed")
-	})
+	}
+	t.Cleanup(func() { scanLaunchersFunc = oldScan })
+	scanDone := make(chan struct{})
+	go func() {
+		_, _ = (&Node{}).shellLaunchers(t.Context(), true)
+		close(scanDone)
+	}()
 	defer func() {
 		close(release)
-		<-refresh
+		<-scanDone
 	}()
 	select {
 	case <-started:
@@ -288,21 +281,6 @@ func TestLauncherOutputReadsOnlyBetweenMarkers(t *testing.T) {
 		}
 		if !slices.Equal(names, c.want) {
 			t.Errorf("%s: launchers %v, want %v", name, names, c.want)
-		}
-	}
-}
-
-func TestShellWords(t *testing.T) {
-	for in, want := range map[string][]string{
-		`a b  c`:                       {"a", "b", "c"},
-		`'x y' "p \"q\" \$r" z\ w`:     {"x y", `p "q" $r`, "z w"},
-		`'it'\''s'`:                    {"it's"},
-		`export A=1; claude --model=m`: {"export", "A=1", ";", "claude", "--model=m"},
-		`cd /x&&claude|tee f &`:        {"cd", "/x", "&&", "claude", "|", "tee", "f", "&"},
-		`''`:                           {""},
-	} {
-		if got := shellWords(in); !slices.Equal(got, want) {
-			t.Errorf("shellWords(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

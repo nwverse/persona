@@ -52,17 +52,7 @@ func (n *Service) GitIdentity(ctx context.Context, cwd string) (proto.Repository
 		result.HeadOID = strings.TrimSpace(head)
 	}
 	if origin, err := git(ctx, result.Root, "config", "--get", "remote.origin.url"); err == nil {
-		result.Origin = CanonicalGitOrigin(strings.TrimSpace(origin), result.Root)
+		result.Origin = workspace.CanonicalGitOrigin(strings.TrimSpace(origin), result.Root)
 	}
 	return result, nil
-}
-
-// CanonicalGitOrigin and GitNetworkOrigin converged into node/workspace in W8-1a (#33387);
-// these shims preserve the root call surface (gitIdentity and delivery verification).
-func CanonicalGitOrigin(remote, root string) string {
-	return workspace.CanonicalGitOrigin(remote, root)
-}
-
-func GitNetworkOrigin(host, repository, user string) string {
-	return workspace.GitNetworkOrigin(host, repository, user)
 }

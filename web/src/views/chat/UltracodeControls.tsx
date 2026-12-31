@@ -1,5 +1,5 @@
-// Ultracode controls used only by New Agent and the model panel, which already load on demand. The workflow mark,
-// plan chip and resume-lost notice stay in Ultracode.tsx for cold callers.
+// Ultracode controls used only by New Agent and the model panel, which already load on demand. The workflow mark
+// stays in Ultracode.tsx for cold callers; the plan chip and the resume-lost notice have files of their own.
 import { useState } from "react";
 import { t } from "../../i18n";
 import type { Session } from "../../lib/types";

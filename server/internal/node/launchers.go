@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
-	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -14,65 +14,33 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"golang.org/x/sync/singleflight"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // How long a launcher list read from the login shell is fresh (#19132): a read sources the user's rc files, seconds on some
 // machines (PERSONA_LAUNCHER_SCAN=1 lets an rc file skip what launchers do not need). An edited startup file (launcherRCFiles,
-// checked every launcherRCCheck), a refresh or invalidateLauncherCache reads it again; a failure keeps it launcherRetry.
-const (
-	launcherListTTL = 10 * time.Minute
-	launcherRCCheck = time.Minute
-	launcherRetry   = time.Minute
-)
-
-var launcherCache struct {
-	sync.Mutex
-	at          time.Time
-	failed      bool      // at is when a read failed and the last list was kept (lastLaunchers): fresh launcherRetry
-	rc          string    // launcherRCStamp when the list read at rcAt was read
-	rcAt        time.Time // the read rc belongs to: compared only while at is still that read's
-	rcChecked   time.Time // when rc was last compared with the files
-	list        []proto.Launcher
-	generation  uint64             // incremented whenever a discovery publishes a new list
-	lookups     uint64             // incremented by a changed list, a re-read of a wrong one and a refresh: agentExecutable's misses stand while it does
-	invalidated uint64             // incremented when local PATH/config changes invalidate cached discovery
-	fetch       singleflight.Group // concurrent asks share the login shell's result, including failure
-	fetching    bool               // a background refresh (cachedLaunchers) is running
-	// codex: how each Codex launcher runs (codex_start.go), its words as the shell would run them.
-	codex map[string][]string
-	// codexAliases distinguishes configured aliases from the plain PATH/bundled launchers, even when their argv matches.
-	codexAliases map[string]bool
-	// settings: the --settings a Claude alias or wrapper script supplies (launcher_settings.go).
-	settings map[string]string
-	// scripts: where each wrapper script on PATH is (pathlaunchers.go).
-	scripts map[string]string
-	// codexBin, codexScript, shellPath: canonical codex path, wrapper script path, and login-shell PATH.
-	codexBin, codexScript, shellPath string
-	// agyEnvs: static literal env overrides of discovered Antigravity wrappers eligible for isolated ACP channels.
-	agyEnvs map[string]map[string]string
-	// agyBin: resolved canonical agy executable path from login-shell PATH discovery.
-	agyBin string
-}
-
+// checked every mprobe.DiscoveryRCCheck), a refresh or invalidateLauncherCache reads it again; a failure keeps it mprobe.DiscoveryRetry.
 func discoveredAgyWrapperEnv(name string) (map[string]string, bool) {
 	if name == "" {
 		return nil, false
 	}
-	launcherCache.Lock()
-	env, ok := launcherCache.agyEnvs[name]
-	if ok {
-		env = mapsClone(env)
-	}
-	launcherCache.Unlock()
+	env, ok := mprobe.DefaultDiscovery.AgyEnv(name)
 	if !ok || len(env) == 0 {
 		return nil, false
 	}
@@ -83,25 +51,25 @@ func hasDiscoveredAgyWrapperEnv(name string) bool {
 	if name == "" {
 		return false
 	}
-	launcherCache.Lock()
-	env, ok := launcherCache.agyEnvs[name]
-	launcherCache.Unlock()
+	env, ok := mprobe.DefaultDiscovery.AgyEnv(name)
 	return ok && len(env) > 0
+}
+
+// setExtraPath puts the hub's machines[].extra_path directories at the front of PATH. A launcher may be found in them, or
+// no longer: the login shell is asked again.
+func (n *Node) setExtraPath(dirs []string) {
+	if workspace.NodePath.SetExtra(n.home, dirs) {
+		invalidateLauncherCache()
+	}
 }
 
 // invalidateLauncherCache clears cached shell/PATH launcher discovery after local environment
 // changes (such as node.configure updating extra_path) so the next launchers.list re-scans.
 func invalidateLauncherCache() {
-	launcherCache.Lock()
-	launcherCache.at, launcherCache.failed, launcherCache.shellPath = time.Time{}, false, ""
-	launcherCache.invalidated++
-	launcherCache.Unlock()
+	mprobe.DefaultDiscovery.Invalidate()
 	lastPathScan.Lock()
 	lastPathScan.got = nil
 	lastPathScan.Unlock()
-	probeCache.Lock()
-	probeCache.epoch++
-	probeCache.Unlock()
 }
 
 // launcherScript lists the login shell's launchers in one go (sourcing ~/.zshrc takes a while): what the
@@ -127,7 +95,7 @@ elif [ -n "$BASH_VERSION" ]; then
   alias -p
 fi
 printf '\035'
-PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.harmonybrew/bin:$HOME/.harmonybrew/sbin"
 if [ -n "$ZSH_VERSION" ]; then whence -p codex 2>/dev/null; elif [ -n "$BASH_VERSION" ]; then builtin type -P codex 2>/dev/null; else command -v codex 2>/dev/null; fi
 printf '\035'
 if [ -n "$ZSH_VERSION" ]; then whence -p traex 2>/dev/null; else command -v traex 2>/dev/null; fi
@@ -173,8 +141,8 @@ type launcherFetchObserverKey struct{}
 // launchers lists the launchers of this machine's login shell: the `_claude_launchers` helper's (claude wrapper
 // functions), then every alias that runs claude (`alias dmcc="ANTHROPIC_BASE_URL=… claude …"`), by name. A name
 // the helper lists is not repeated. With no configured launcher, plain claude is listed when installed.
-// A forced refresh requires a discovery newer than the one visible when the request arrived, and reports
-// a failed scan even when an older list exists.
+// A forced refresh requires a discovery started after the request arrived, and reports a failed scan even when
+// an older list exists.
 func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
 	list, err := n.shellLaunchers(ctx, refresh...)
 	return n.withAgyProfileLaunchers(list), err
@@ -182,121 +150,21 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 
 func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
 	forced := len(refresh) > 0 && refresh[0]
-	launcherCache.Lock()
-	observed := launcherCache.generation
-	cached := launcherCache.list
-	fresh := launcherListFreshLocked(time.Now())
-	launcherCache.Unlock()
-	if !forced && fresh && cached != nil {
-		return cached, nil
-	}
-
-	type discovery struct {
-		list        []proto.Launcher
-		generation  uint64
-		invalidated uint64
-		published   bool
-	}
-	read := func() (any, error) {
-		// A scan may have completed between the initial cache read and entry into the group.
-		launcherCache.Lock()
-		inv := launcherCache.invalidated
-		current := discovery{list: launcherCache.list, generation: launcherCache.generation, invalidated: inv, published: true}
-		fresh := launcherListFreshLocked(time.Now())
-		wrong := launcherCache.at.IsZero() // invalidated or made wrong by an rc edit: the login shell may now find more
-		launcherCache.Unlock()
-		if current.list != nil && fresh && (current.generation != observed || !forced) {
-			return current, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		// Only a scan that has started outlives its caller. It can still populate the cache for a later ask.
-		scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
-		rc := launcherRCStamp() // before the read: an edit during it reads again
-		out, err := scanLaunchersFunc(scanCtx)
-		if err != nil {
-			return nil, err
-		}
-		list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
-		aliases := codexAliasNames(string(out))
-		codexBin, codexScript, shellPath := discoveredCodexPaths(string(out))
-		launcherCache.Lock()
-		published := launcherCache.invalidated == inv
-		var evictProbe map[string]bool
-		if published {
-			evictProbe = make(map[string]bool, len(launcherCache.scripts)+len(scripts)+1)
-			for name := range launcherCache.scripts {
-				evictProbe[name] = true
-			}
-			for name := range scripts {
-				evictProbe[name] = true
-			}
-			if launcherCache.codexScript != "" || codexScript != "" || launcherCache.codexBin != codexBin {
-				evictProbe["codex"] = true
-			}
-			if wrong || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
-				launcherCache.lookups++
-			}
-			launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings = time.Now(), list, codex, settings
-			launcherCache.failed, launcherCache.rc = false, rc
-			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
-			launcherCache.codexAliases = aliases
-			launcherCache.scripts = scripts
-			launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = codexBin, codexScript, shellPath
-			launcherCache.agyEnvs = agyEnvs
-			launcherCache.agyBin = discoveredAgyBin(string(out))
-			launcherCache.generation++
-		}
-		current = discovery{list: list, generation: launcherCache.generation, invalidated: inv, published: published}
-		launcherCache.Unlock()
-		if published && len(evictProbe) > 0 {
-			probeCache.Lock()
-			for name := range evictProbe {
-				evictProbeCacheLocked(name)
-			}
-			probeCache.Unlock()
-		}
-		return current, nil
-	}
 	entered, _ := ctx.Value(launcherFetchObserverKey{}).(func())
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		result := launcherCache.fetch.DoChan("shell", read)
-		if entered != nil {
-			entered()
-			entered = nil
-		}
-		shared := <-result
-		if err := shared.Err; err != nil {
-			if canceled := ctx.Err(); canceled != nil {
-				return nil, canceled
-			}
-			if err == context.Canceled || err == context.DeadlineExceeded {
-				// The group's leader was canceled before starting a scan. A live caller can still start one.
-				continue
-			}
-			if forced {
-				return nil, err
-			}
-			return lastLaunchers(err)
-		}
-		got := shared.Val.(discovery)
-		// An invalidation that raced with the shared scan makes pre-invalidation output stale, and an ordinary cache hit
-		// shared through the group cannot satisfy a forced request for newer data: both read again.
-		launcherCache.Lock()
-		accept := got.published && got.invalidated == launcherCache.invalidated && (!forced || got.generation != observed)
-		if accept && forced { // a refresh looks again for what the login shell missed, also through another's read
-			launcherCache.lookups++
-		}
-		launcherCache.Unlock()
-		if accept {
-			return got.list, nil
-		}
+	return mprobe.DefaultDiscovery.Refresh(ctx, forced, n.discoveryScan, launcherRCStamp, entered)
+}
+
+// discoveryScan is the shell/parser seam the discovery owner drives.
+func (n *Node) discoveryScan(ctx context.Context) (mprobe.DiscoveryScan, error) {
+	out, err := scanLaunchersFunc(ctx)
+	if err != nil {
+		return mprobe.DiscoveryScan{}, err
 	}
+	list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
+	return mprobe.NewDiscoveryScan(list, settings, scripts).
+		WithCodex(codex, codexAliasNames(string(out))).
+		WithCodexPaths(discoveredCodexPaths(string(out))).
+		WithAgy(discoveredAgyBin(string(out)), agyEnvs), nil
 }
 
 var scanLaunchersFunc = func(ctx context.Context) ([]byte, error) {
@@ -307,7 +175,7 @@ func scanLaunchers(ctx context.Context, env ...string) ([]byte, error) {
 	began := time.Now()
 	script := launcherScript
 	if runtime.GOOS == "windows" {
-		script = powerShellLauncherScript
+		script = hostproc.PowerShellLauncherScript
 	}
 	out, err := launcherShellOutput(ctx, script, env...)
 	// A background child can hold stdout open after a complete scan. A partial frame can be just a banner.
@@ -325,40 +193,7 @@ func launcherShellOutput(ctx context.Context, script string, env ...string) ([]b
 	cmd := loginShell(ctx, script)
 	cmd.Env = append(cmd.Environ(), env...)
 	// A shell's children can hold stdout open after it dies. Bound the group and the pipe wait (#10952).
-	killGroupOnCancel(cmd)
-	return cmd.Output()
-}
-
-// lastLaunchers answers a failed read of the login shell (launchers): the last list, kept for launcherRetry so the
-// next try is not on every ask while a slow shell stays slow; the error only when there has been no list yet.
-func lastLaunchers(failed error) ([]proto.Launcher, error) {
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	if launcherCache.list == nil {
-		return nil, failed
-	}
-	log.Printf("node: %v; keeping the last %d launchers", failed, len(launcherCache.list))
-	launcherCache.at, launcherCache.failed = time.Now(), true
-	return launcherCache.list, nil
-}
-
-// launcherListFreshLocked: the cached list may be answered at now without reading the login shell (launcherListTTL,
-// launcherRetry after a failed read), and none of the shell's startup files changed since it was read (compared every
-// launcherRCCheck at most, before the TTL: a changed one clears at, so even an expired list waits for the read). Called with
-// launcherCache held.
-func launcherListFreshLocked(now time.Time) bool {
-	if !launcherCache.failed && launcherCache.rcAt.Equal(launcherCache.at) && now.Sub(launcherCache.rcChecked) >= launcherRCCheck {
-		launcherCache.rcChecked = now
-		if launcherRCStamp() != launcherCache.rc {
-			launcherCache.at = time.Time{}
-			return false
-		}
-	}
-	ttl := launcherListTTL
-	if launcherCache.failed {
-		ttl = launcherRetry
-	}
-	return now.Sub(launcherCache.at) < ttl
+	return oneShot(cmd).Output()
 }
 
 // launcherRCFiles are the startup files the login shell reads itself (loginShellProgram: zsh -ic / -lic, or bash):
@@ -403,7 +238,7 @@ func mergeLaunchers(out string) (list []proto.Launcher, codex map[string][]strin
 	return list, codex, settings, scripts
 }
 
-func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[string][]string, settings, scripts map[string]string, agyEnvs map[string]map[string]string) {
+func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codexWords map[string][]string, settings, scripts map[string]string, agyEnvs map[string]map[string]string) {
 	body, _ := launcherOutput(out)
 	helper, rest, _ := strings.Cut(body, "\x1d")
 	aliases, rest, _ := strings.Cut(rest, "\x1d")
@@ -462,15 +297,15 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	}
 	maps.Copy(settings, pathSettings)
 	if strings.TrimSpace(claudePath) != "" && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "" || l.Agent == "claude" }) {
-		list = append(list, proto.Launcher{Name: "claude", DisplayName: "Claude Code"})
+		list = append(list, proto.Launcher{Name: claude.AgentName, DisplayName: "Claude Code"})
 	}
-	codex = map[string][]string{}
+	codexWords = map[string][]string{}
 	ls, words := parseCodexAliases(aliases)
 	codexWord := ""
-	_, helperCodex := helperRows["codex"]
+	_, helperCodex := helperRows[codex.AgentName]
 	if strings.TrimSpace(codexPath) != "" {
-		codexWord = "codex"
-	} else if !taken["codex"] && !helperCodex {
+		codexWord = codex.AgentName
+	} else if !taken[codex.AgentName] && !helperCodex {
 		codexWord = bundledCodexCLI() // the ChatGPT app's own, by its path: the shell would not find it
 	}
 	canonicalReadonlyUnsupported := false
@@ -479,37 +314,37 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		if w, ok := codexScriptWrapper(p); ok {
 			canonicalReadonlyUnsupported = w.codexReadonlyUnsupported()
 			if dir := w.env["CODEX_HOME"]; filepath.IsAbs(dir) {
-				canonicalQuotaScope = quotaProfileScope("codex", filepath.Clean(dir))
+				canonicalQuotaScope = usagequota.ProfileScopeForDir(codex.AgentName, filepath.Clean(dir), realPath)
 			}
-		} else if !codexCLIExecutable(p) {
+		} else if !codexdiscovery.IsCLIExecutable(p) {
 			roConflict, hasRemote, _, unverified := codexScriptStaticAudit(p, userHome())
 			canonicalReadonlyUnsupported = roConflict || hasRemote || unverified
 		}
 	}
-	if codexWord != "" && words["codex"] == nil && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "codex" }) {
-		l := proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc", DisplayName: "Codex", PromptOptional: true, RunHere: true}
-		if !taken["codex"] {
+	if codexWord != "" && words[codex.AgentName] == nil && !slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "codex" }) {
+		l := proto.Launcher{Name: codex.AgentName, Agent: codex.AgentName, Source: "zshrc", DisplayName: "Codex", PromptOptional: true, RunHere: true}
+		if !taken[codex.AgentName] {
 			l.ReadonlyUnsupported = canonicalReadonlyUnsupported
 			l.QuotaScope = canonicalQuotaScope
 		}
 		list = append(list, l)
-		codex["codex"] = []string{codexWord}
+		codexWords[codex.AgentName] = []string{codexWord}
 	}
 	for _, l := range ls {
 		if _, listed := helperRows[l.Name]; !listed {
-			if (canonicalReadonlyUnsupported && nodekit.CodexArgvInvokesBareCodex(words[l.Name])) || nodekit.CodexArgvUsesUnsafeLookup(words[l.Name]) {
+			if (canonicalReadonlyUnsupported && codexwrapper.CodexArgvInvokesBareCodex(words[l.Name])) || codexwrapper.CodexArgvUsesUnsafeLookup(words[l.Name]) {
 				l.ReadonlyUnsupported = true
 			}
 			list = append(list, l)
-			codex[l.Name] = words[l.Name]
+			codexWords[l.Name] = words[l.Name]
 		}
 	}
 	for _, l := range pathList {
 		if _, listed := helperRows[l.Name]; l.Agent == "codex" && !listed {
-			codex[l.Name] = []string{scripts[l.Name]}
+			codexWords[l.Name] = []string{scripts[l.Name]}
 		}
 	}
-	if _, listed := helperRows["omp"]; strings.TrimSpace(ompPath) != "" && !listed && codex["omp"] == nil {
+	if _, listed := helperRows["omp"]; strings.TrimSpace(ompPath) != "" && !listed && codexWords["omp"] == nil {
 		list = append(list, proto.Launcher{Name: "omp", Agent: "omp", Source: "zshrc", DisplayName: "Oh My Pi"})
 	}
 	for _, bin := range []struct{ name, agent, displayName, path string }{
@@ -517,7 +352,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		{"cursor", cursorAgent, "Cursor", cursorPath},
 		{"agy", agyAgent, "Antigravity CLI", agyPath},
 	} {
-		if _, listed := helperRows[bin.name]; strings.TrimSpace(bin.path) != "" && !listed && codex[bin.name] == nil {
+		if _, listed := helperRows[bin.name]; strings.TrimSpace(bin.path) != "" && !listed && codexWords[bin.name] == nil {
 			l := proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
 				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name], RunHere: bin.agent == agyAgent}
 			if bin.agent == cursorAgent {
@@ -525,7 +360,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 			}
 			list = append(list, l)
 			if bin.agent == agyAgent && taken[bin.name] {
-				if proxyEnv, ok := parseAgyProxyShellOverride(aliases, agyFuncDef); ok {
+				if proxyEnv, ok := agy.ParseProxyOverride(aliases, agyFuncDef); ok {
 					agyEnvs[agyAgent] = proxyEnv
 				}
 			}
@@ -535,7 +370,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	for _, l := range agyAliases {
 		if !slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == l.Name }) {
 			list = append(list, l)
-			if env, ok := agyAliasEnvs[l.Name]; ok && !taken[agyAgent] {
+			if env, ok := agyAliasEnvs[l.Name]; ok && !taken[agy.AgentName] {
 				agyEnvs[l.Name] = env
 			}
 		}
@@ -546,12 +381,12 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	// it starts: an interactive pane would run `agy --remote-agent` through it.
 	if !taken[agyAgent] &&
 		slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == agyAgent && l.Agent == agyAgent && l.Source == "zshrc" }) &&
-		codex[agyRemoteCLILauncher] == nil &&
+		codexWords[agyRemoteCLILauncher] == nil &&
 		!slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == agyRemoteCLILauncher }) {
 		list = append(list, proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc",
 			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true, RunHere: true})
 	}
-	return list, codex, settings, scripts, agyEnvs
+	return list, codexWords, settings, scripts, agyEnvs
 }
 
 func discoveredAgyBin(out string) string {
@@ -565,11 +400,11 @@ func discoveredAgyBin(out string) string {
 
 func discoveredCodexPaths(out string) (bin, script, shellPath string) {
 	body, _ := launcherOutput(out)
-	bin, script = nodekit.DiscoveredCodexPaths(body, bashAliasMark, bashAliases, func(p string) bool {
+	bin, script = codexwrapper.DiscoveredCodexPaths(body, bashAliasMark, bashAliases, func(p string) bool {
 		_, ok := codexScriptWrapper(p)
 		return ok
 	})
-	return bin, script, nodekit.DiscoveredShellPath(body)
+	return bin, script, codexwrapper.DiscoveredShellPath(body)
 }
 
 // codexAliasNames keeps the provenance mergeLaunchers' argv map alone cannot carry:
@@ -592,38 +427,27 @@ func codexAliasNames(out string) map[string]bool {
 // cachedLaunchers never waits for the login shell: it returns the last list (possibly stale, nil before the first one)
 // and refreshes a missing or old one in the background, telling the hub (launchers.changed) when the list changed.
 func (n *Node) cachedLaunchers() []proto.Launcher {
-	list, _ := n.cachedLaunchersWithSettings()
+	list, _ := mprobe.DefaultDiscovery.CachedWithSettings(n.discoveryScan, launcherRCStamp, n.notifyLaunchersChanged)
 	return n.withAgyProfileLaunchers(list)
 }
 
-func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]string) {
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	if (launcherCache.list == nil || !launcherListFreshLocked(time.Now())) && !launcherCache.fetching {
-		launcherCache.fetching = true
-		old := launcherCache.list
-		go func() {
-			list, err := n.shellLaunchers(context.Background())
-			if err == nil && n.peer != nil && !reflect.DeepEqual(old, list) { // whoever got the old list asks again
-				_ = n.peer.Notify("launchers.changed", map[string]any{})
-			}
-			launcherCache.Lock()
-			launcherCache.fetching = false
-			launcherCache.Unlock()
-		}()
+// notifyLaunchersChanged tells the hub when a background discovery read
+// changed the launcher list.
+func (n *Node) notifyLaunchersChanged(old, list []proto.Launcher) {
+	if n.peer != nil && !reflect.DeepEqual(old, list) { // whoever got the old list asks again
+		_ = n.peer.Notify("launchers.changed", map[string]any{})
 	}
-	return launcherCache.list, maps.Clone(launcherCache.settings)
 }
 
 // inferLauncher names the launcher of a claude Persona did not start (typed in a terminal), from its canonical
 // --settings file path (when uniquely matched to a discovered wrapper launcher) or from the endpoint, model, and
 // config directory the scan saw in its environment. It returns "" when the launcher is unknown or ambiguous.
 func (n *Node) inferLauncher(id string) string {
-	env, ok := n.sessionEnv(id)
+	env, ok := n.claudeDirsOwner().SessionEnv(id)
 	if !ok {
 		return ""
 	}
-	cached, cachedSettings := n.cachedLaunchersWithSettings()
+	cached, cachedSettings := mprobe.DefaultDiscovery.CachedWithSettings(n.discoveryScan, launcherRCStamp, n.notifyLaunchersChanged)
 	if env.Settings != "" {
 		if name := matchLauncherBySettings(cached, cachedSettings, env.Settings, n.home); name != "" {
 			return name
@@ -656,7 +480,7 @@ func (n *Node) inferLauncher(id string) string {
 // Code's default profile (which every launcher without a directory of its own shares), or no launcher or several
 // name the directory.
 func (n *Node) profileLauncher(id string) string {
-	profile := claudeTranscriptProfile(n.claudeTranscript(id, true))
+	profile := claude.TranscriptProfile(n.claudeTranscript(id, true))
 	if profile == "" || sameScopePath(profile, filepath.Join(n.home, ".claude")) {
 		return ""
 	}
@@ -700,60 +524,7 @@ func (n *Node) managedInferLaunchers() []proto.Launcher {
 	if n == nil {
 		return nil
 	}
-	n.managed.mu.Lock()
-	if n.managed.infer == nil && len(n.managed.byID) > 0 {
-		n.managed.infer = buildManagedInferLaunchers(n.managed.byID)
-	}
-	out := n.managed.infer
-	n.managed.mu.Unlock()
-	return out
-}
-
-func buildManagedInferLaunchers(byID map[string]proto.ManagedLauncher) []proto.Launcher {
-	if len(byID) == 0 {
-		return nil
-	}
-	home := userHome()
-	out := make([]proto.Launcher, 0, len(byID))
-	for _, l := range byID {
-		if a := l.AgentType(); a != "" && a != "claude" {
-			continue
-		}
-		pm, _ := providerModel(l, l.Model)
-		out = append(out, proto.Launcher{
-			Name:      l.Name,
-			BaseURL:   managedBaseURL(l),
-			Model:     sdkModel(l, l.Model, pm),
-			ConfigDir: literalConfigDir(providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], home),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// literalConfigDir resolves a literal CLAUDE_CONFIG_DIR value from a launcher definition (expanding a leading
-// $HOME, ${HOME} or ~ against home). Returns "" when the value still depends on shell expansion (other
-// variables or command substitution).
-func literalConfigDir(v, home string) string {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return ""
-	}
-	rest := v
-	for _, h := range []string{"${HOME}", "$HOME"} {
-		if v == h || strings.HasPrefix(v, h+"/") {
-			rest = v[len(h):]
-			break
-		}
-	}
-	if strings.ContainsAny(rest, "$`") {
-		return ""
-	}
-	p := shellPath(v, home)
-	if p == "" {
-		return ""
-	}
-	return filepath.Clean(p)
+	return n.managed.Infer()
 }
 
 // normalizeConfigDir canonicalizes a config directory path for comparison, expanding ~ / $HOME and resolving
@@ -881,11 +652,8 @@ func matchLauncher(list []proto.Launcher, baseURL, model string, configDir ...st
 	return ""
 }
 
-// parseAliasLaunchers reads launcherScript's alias records and keeps the aliases that start claude: after the
-// variables set in front of it (`A=1 B=2 claude …`), through env / command / exec / noglob, by path or not, with
-// `export A=1;` before it in the same alias. Their gateway and model come from ANTHROPIC_BASE_URL and ANTHROPIC_MODEL
-// (or --model). Codex's are parseCodexAliases'. Sorted by name: the shell keeps no order. settings: the ones that
-// bring their own --settings, by name (launcher_settings.go).
+// parseAliasLaunchers keeps the alias records Claude owns: the common scan splits and validates the shell records,
+// claude.ParseAlias reads what each alias says. Sorted by name: the shell keeps no order.
 func parseAliasLaunchers(out string) (list []proto.Launcher, settings map[string]string) {
 	settings = map[string]string{}
 	for _, rec := range strings.Split(out, "\x1e") {
@@ -897,11 +665,11 @@ func parseAliasLaunchers(out string) (list []proto.Launcher, settings map[string
 		if !shellcmd.NameRe.MatchString(name) || name == "claude" {
 			continue
 		}
-		if l, s, ok := aliasLauncher(words[1 : len(words)-1]); ok {
+		if l, set, ok := claude.ParseAlias(words[1:len(words)-1], userHome()); ok {
 			l.Name = name
 			list = append(list, l)
-			if s != "" {
-				settings[name] = s
+			if set != "" {
+				settings[name] = set
 			}
 		}
 	}
@@ -909,9 +677,8 @@ func parseAliasLaunchers(out string) (list []proto.Launcher, settings map[string
 	return list, settings
 }
 
-// parseCodexAliases keeps the aliases that run Codex: `export` statements and one codex command (through env /
-// command / exec / noglob, with variables set in front). How each runs is its words for codex-start: the variables,
-// then the command and its arguments. Its model is -m / --model or -c model=…; an alias that does more (`cd x && codex`)
+// parseCodexAliases keeps the alias records Codex owns; codex.ParseAlias reads each command. How each runs is its
+// words for codex-start: the variables, then the command and its arguments. An alias that does more (`cd x && codex`)
 // is left out.
 func parseCodexAliases(out string) ([]proto.Launcher, map[string][]string) {
 	var list []proto.Launcher
@@ -921,20 +688,21 @@ func parseCodexAliases(out string) ([]proto.Launcher, map[string][]string) {
 		if len(w) < 2 || !shellcmd.NameRe.MatchString(w[0]) {
 			continue
 		}
-		argv, model, ok := codexAliasArgv(w[1 : len(w)-1])
+		l, argv, home, ok := codex.ParseAlias(w[1:len(w)-1], userHome())
 		if !ok {
 			continue
 		}
-		scope := quotaProfileScope("codex", literalConfigDir(envValue(argv, "CODEX_HOME"), userHome()))
-		list = append(list, proto.Launcher{Name: w[0], Model: model, Agent: "codex", Source: "zshrc", PromptOptional: true, RunHere: true,
-			QuotaScope: scope, ReadonlyUnsupported: codexReadonlyConflict(argv)})
+		l.Name = w[0]
+		l.QuotaScope = usagequota.ProfileScopeForDir(codex.AgentName, home, realPath)
+		l.ReadonlyUnsupported = codexReadonlyConflict(argv)
+		list = append(list, l)
 		words[w[0]] = argv
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list, words
 }
 
-// parseAgyAliases lists aliases that expand to an interactive agy command, optionally preceded by exports.
+// parseAgyAliases lists the aliases Antigravity owns; agy.ParseAlias reads each command and its channel environment.
 func parseAgyAliases(out string) ([]proto.Launcher, map[string]map[string]string) {
 	var list []proto.Launcher
 	envs := map[string]map[string]string{}
@@ -944,170 +712,18 @@ func parseAgyAliases(out string) ([]proto.Launcher, map[string]map[string]string
 		if len(fields) < 2 || name == agyAgent || !shellcmd.NameRe.MatchString(name) {
 			continue
 		}
-		args, env, envUnknown, ok := agyAliasArgs(fields[1 : len(fields)-1])
-		if ok {
-			w := wrapper{agent: agyAgent, env: env, args: args, envUnknown: envUnknown}
-			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc",
-				RunHere: true, RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
-			if chEnv, ok := agyWrapperChannelEnv(w); ok {
-				envs[name] = chEnv
-			}
+		l, env, ok := agy.ParseAlias(fields[1 : len(fields)-1])
+		if !ok {
+			continue
+		}
+		l.Name = name
+		list = append(list, l)
+		if env != nil {
+			envs[name] = env
 		}
 	}
 	slices.SortFunc(list, func(a, b proto.Launcher) int { return strings.Compare(a.Name, b.Name) })
 	return list, envs
-}
-
-// agyAliasArgs accepts exports followed by a single agy command so arguments appended to the alias reach agy.
-func agyAliasArgs(words []string) ([]string, map[string]string, bool, bool) {
-	env := map[string]string{}
-	envUnknown := false
-	for len(words) > 0 && words[0] == "export" {
-		end := slices.Index(words, ";")
-		if end < 2 || slices.ContainsFunc(words[1:end], func(w string) bool {
-			return !shellcmd.AssignRe.MatchString(w) && !shellcmd.NameRe.MatchString(w)
-		}) {
-			return nil, nil, false, false
-		}
-		for _, w := range words[1:end] {
-			if k, v, ok := strings.Cut(w, "="); ok {
-				env[k] = v
-			} else {
-				envUnknown = true
-			}
-		}
-		words = words[end+1:]
-	}
-	if slices.ContainsFunc(words, func(w string) bool {
-		return slices.Contains([]string{";", "&&", "||", "|", "|&", "&"}, w)
-	}) {
-		return nil, nil, false, false
-	}
-	words = normalizeWrapperEnv(words)
-	i, reset := shellcmd.CommandEnvironment(words, env)
-	if i < 0 || filepath.Base(words[i]) != agyAgent || !fixedAgyArgs(words[i+1:], false) {
-		return nil, nil, false, false
-	}
-	return words[i+1:], env, envUnknown || reset || envOptions(words[:i]), true
-}
-
-// codexAliasArgv reads an alias's words as one codex command; ok false when it is anything else.
-func codexAliasArgv(words []string) (argv []string, model string, ok bool) {
-	var exported []string
-	found := false
-	for len(words) > 0 {
-		end := len(words)
-		for i, w := range words {
-			if w == ";" || w == "&&" || w == "||" || w == "|" || w == "&" {
-				end = i
-				break
-			}
-		}
-		cmd := words[:end]
-		if end < len(words) {
-			words = words[end+1:]
-		} else {
-			words = nil
-		}
-		if len(cmd) == 0 {
-			continue
-		}
-		if cmd[0] == "export" {
-			for _, w := range cmd[1:] {
-				if shellcmd.AssignRe.MatchString(w) {
-					exported = append(exported, w)
-				}
-			}
-			continue
-		}
-		if found {
-			return nil, "", false // more than one command
-		}
-		env := map[string]string{}
-		i := shellcmd.CommandIndex(cmd, env)
-		if i < 0 || filepath.Base(cmd[i]) != "codex" {
-			return nil, "", false
-		}
-		found = true
-		argv = append([]string(nil), exported...)
-		for _, w := range cmd[:i] {
-			if shellcmd.AssignRe.MatchString(w) {
-				argv = append(argv, w)
-			}
-		}
-		argv = append(argv, cmd[i:]...)
-		for j := i + 1; j < len(cmd); j++ {
-			switch {
-			case (cmd[j] == "-m" || cmd[j] == "--model") && j+1 < len(cmd):
-				model = cmd[j+1]
-			case strings.HasPrefix(cmd[j], "--model="):
-				model = strings.TrimPrefix(cmd[j], "--model=")
-			case (cmd[j] == "-c" || cmd[j] == "--config") && j+1 < len(cmd) && strings.HasPrefix(cmd[j+1], "model="):
-				model = strings.Trim(strings.TrimPrefix(cmd[j+1], "model="), `"'`)
-			}
-		}
-	}
-	return argv, model, found
-}
-
-// aliasLauncher finds the claude command in an alias's words and what it is started with; settings is its own
-// --settings (the last one, as Claude Code takes it), "" for none: launcher_settings.go.
-func aliasLauncher(words []string) (l proto.Launcher, settings string, ok bool) {
-	exported := map[string]string{}
-	for len(words) > 0 {
-		end := len(words)
-		for i, w := range words {
-			if w == ";" || w == "&&" || w == "||" || w == "|" || w == "&" {
-				end = i
-				break
-			}
-		}
-		cmd := words[:end]
-		if end < len(words) {
-			words = words[end+1:]
-		} else {
-			words = nil
-		}
-		if len(cmd) > 0 && cmd[0] == "export" {
-			for _, w := range cmd[1:] {
-				if k, v, ok := strings.Cut(w, "="); ok && shellcmd.AssignRe.MatchString(w) {
-					exported[k] = v
-				}
-			}
-			continue
-		}
-		env := map[string]string{}
-		for k, v := range exported {
-			env[k] = v
-		}
-		i := shellcmd.CommandIndex(cmd, env)
-		if i < 0 {
-			continue
-		}
-		if filepath.Base(cmd[i]) != "claude" {
-			continue
-		}
-		l = proto.Launcher{
-			BaseURL:   env["ANTHROPIC_BASE_URL"],
-			Model:     env["ANTHROPIC_MODEL"],
-			ConfigDir: literalConfigDir(env["CLAUDE_CONFIG_DIR"], userHome()),
-			Source:    "zshrc",
-		}
-		for j := i + 1; j < len(cmd); j++ {
-			if cmd[j] == "--model" && j+1 < len(cmd) && l.Model == "" {
-				l.Model = cmd[j+1]
-			} else if m, ok := strings.CutPrefix(cmd[j], "--model="); ok && l.Model == "" {
-				l.Model = m
-			}
-			if cmd[j] == "--settings" && j+1 < len(cmd) {
-				settings = cmd[j+1]
-			} else if s, ok := strings.CutPrefix(cmd[j], "--settings="); ok {
-				settings = s
-			}
-		}
-		return l, settings, true
-	}
-	return proto.Launcher{}, "", false
 }
 
 // parseLaunchers parses `_claude_launchers` output: name padded to 26, base URL padded to 40, then model.
@@ -1144,4 +760,306 @@ func parseLaunchers(out string) []proto.Launcher {
 		list = append(list, l)
 	}
 	return list
+}
+
+func (n *Node) launcherUsageWindows(ctx context.Context, params json.RawMessage) (any, error) {
+	return n.quotaWindows().Snapshot(), nil
+}
+
+type launchersListParams struct {
+	CacheOnly bool   `json:"cache_only"`
+	Host      string `json:"host"`
+	Refresh   bool   `json:"refresh"`
+	Source    string `json:"source"`
+}
+
+func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersListParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	if p.Source == proto.ExternalLauncherSource {
+		return n.externalLauncherList(ctx, p.Refresh)
+	}
+	if p.Host != "" {
+		// What a start in that host can run (the manager's New Agent and its starts, #8140): where it is an engine
+		// runtime that runs only its own launchers, its providers and what starts elsewhere whatever the host.
+		if h := n.exclusiveRuntime(withStartHost(ctx, p.Host)); h != nil {
+			ls := n.withAgyProfileLaunchers(n.engineHostLaunchers(h))
+			if withDesktop, added := n.withDesktopLauncher(ls); added {
+				ls = withDesktop
+			}
+			if withApp, added := n.withCodexAppLauncher(ls); added {
+				ls = withApp
+			}
+			return agentexec.LauncherListReply{Launchers: typedLaunchers(ls, n.driverRegistry), Host: p.Host, HostRuntime: true}, nil
+		}
+	}
+	forced := p.Refresh
+	cacheOnly := p.CacheOnly && !forced && p.Host == "" && p.Source == ""
+	var ls []proto.Launcher
+	var err error
+	// An edited startup file clears at like an invalidation: that list is wrong, not just old.
+	if cached, ok := mprobe.DefaultDiscovery.CachedForRequest(forced, cacheOnly, launcherRCStamp); ok {
+		ls = cached
+	}
+	if ls == nil && !cacheOnly { // only a refresh, or no usable list yet, waits for the login shell
+		ls, err = n.shellLaunchers(ctx, forced)
+	} else if !cacheOnly { // an expired list is answered at once and read again in the background
+		ls, _ = mprobe.DefaultDiscovery.CachedWithSettings(n.discoveryScan, launcherRCStamp, n.notifyLaunchersChanged)
+	}
+	// Ordinary pickers keep independently usable overlays when shell discovery fails, marking the reply partial.
+	// Forced recovery reads retain the error: a partial catalog is not fresh evidence that an alias disappeared.
+	shellListMissing := ls == nil
+	ls = n.withAgyProfileLaunchers(ls)
+	overlay := slices.ContainsFunc(ls, func(l proto.Launcher) bool { return l.Source == agyProfileSource })
+	if bl := n.runtimes.launchers(); len(bl) > 0 {
+		ls, overlay = n.withRuntimeQuotaScopes(n.runtimes.withShell(bl, ls)), true
+	}
+	if !cacheOnly { // Desktop executable discovery can run through the login shell.
+		if withDesktop, added := n.withDesktopLauncher(ls); added {
+			ls, overlay = withDesktop, true
+		}
+		if withApp, added := n.withCodexAppLauncher(ls); added {
+			ls, overlay = withApp, true
+		}
+	}
+	partial, err := agentexec.ResolveLauncherListOutcome(err, shellListMissing, forced, overlay)
+	shell, rcFile := launcherShell()
+	launchers := typedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.withManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
+	return agentexec.LauncherListReply{Launchers: launchers, Shell: shell, RCFile: rcFile, Host: p.Host, Partial: partial}, err
+}
+
+func (n *Node) launchersManaged(ctx context.Context, params json.RawMessage) (any, error) {
+	var c struct {
+		Launchers []proto.ManagedLauncher `json:"launchers"`
+	}
+	if err := json.Unmarshal(params, &c); err != nil {
+		return nil, err
+	}
+	n.setManaged(c.Launchers)
+	return map[string]any{"ok": true}, nil
+}
+
+func (n *Node) launchersCatalog(ctx context.Context, params json.RawMessage) (any, error) {
+	var c struct {
+		Launchers []proto.ManagedLauncher `json:"launchers"`
+	}
+	if err := json.Unmarshal(params, &c); err != nil {
+		return nil, err
+	}
+	n.setCatalog(c.Launchers)
+	return map[string]any{"ok": true}, nil
+}
+
+func (n *Node) launchersOwnService(ctx context.Context, params json.RawMessage) (any, error) {
+	var a struct {
+		Agent string `json:"agent"`
+	}
+	_ = json.Unmarshal(params, &a)
+	return n.OwnService(ctx, a.Agent), nil
+}
+
+type launchersModelCheckParams struct {
+	Configured   bool                      `json:"configured"`
+	Host         string                    `json:"host"`
+	Model        string                    `json:"model"`
+	Name         string                    `json:"name"`
+	Orchestrator *proto.OrchestratorConfig `json:"orchestrator"`
+	Purpose      string                    `json:"purpose"`
+	SessionID    string                    `json:"session_id"`
+}
+
+func (n *Node) launchersModelCheck(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersModelCheckParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.runnableLauncher(ctx, p.Name, p.Configured); err != nil {
+		return nil, err
+	}
+	probeCtx := withLauncherPurpose(withStartHost(ctx, p.Host), p.Purpose)
+	roles := p.Orchestrator.Normalized()
+	out := map[string]any{"agent": ""}
+	if p.Model != "" || roles == nil {
+		agent, err := n.launcherModelCheck(probeCtx, p.Name, p.Model)
+		if err != nil {
+			return nil, err
+		}
+		out["agent"] = agent
+	}
+	if roles != nil {
+		checked, err := n.launcherOrchestratorCheck(probeCtx, p.Name, p.Model, p.SessionID, roles)
+		if err != nil {
+			return nil, err
+		}
+		out["orchestrator_checked"] = checked
+	}
+	return out, nil
+}
+
+func (n *Node) launchersZshrc(ctx context.Context, params json.RawMessage) (any, error) {
+	return n.zshrcLaunchers()
+}
+
+type launchersShowParams struct {
+	Name string `json:"name"`
+}
+
+func (n *Node) launchersShow(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersShowParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	def, err := n.launcherDefinition(ctx, p.Name)
+	return map[string]any{"definition": def}, err
+}
+
+type launchersCheckParams struct {
+	AssistantTurn bool   `json:"assistant_turn"`
+	ConfigDir     string `json:"config_dir"`
+	Conversation  string `json:"conversation"`
+	Effort        string `json:"effort"`
+	Host          string `json:"host"`
+	Model         string `json:"model"`
+	Name          string `json:"name"`
+	Purpose       string `json:"purpose"`
+	RefreshQuota  bool   `json:"refresh_quota"`
+}
+
+func (n *Node) launchersCheck(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersCheckParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	return n.launcherCheckWith(withLauncherPurpose(withStartHost(ctx, p.Host), p.Purpose), p.Name, launcherCheckOpts{model: p.Model,
+		refreshQuota: p.RefreshQuota, assistantTurn: p.AssistantTurn, effort: p.Effort, conversation: p.Conversation, configDir: p.ConfigDir}), nil
+}
+
+type launcherClaudeAuthStatusParams struct {
+	ConfigDir    string `json:"config_dir"`
+	Conversation string `json:"conversation"`
+	Name         string `json:"name"`
+	Purpose      string `json:"purpose"`
+}
+
+func (n *Node) launcherClaudeAuthStatus(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launcherClaudeAuthStatusParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	return n.claudeAuthStatusWith(ctx, p.Name, claudeAuthOpts{purpose: p.Purpose, conversation: p.Conversation, configDir: p.ConfigDir})
+}
+
+type launchersRepairParams struct {
+	Action string `json:"action"`
+	Name   string `json:"name"`
+}
+
+func (n *Node) launchersRepair(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersRepairParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.runnableLauncher(ctx, p.Name, false); err != nil {
+		return nil, err
+	}
+	return n.launcherRepair(ctx, p.Name, p.Action)
+}
+
+type launchersProbeParams struct {
+	Configured bool   `json:"configured"`
+	Name       string `json:"name"`
+}
+
+func (n *Node) launchersProbe(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersProbeParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.runnableLauncher(ctx, p.Name, p.Configured); err != nil {
+		return nil, err
+	}
+	d, _ := n.launcherProbeCached(ctx, p.Name)
+	return map[string]any{"detail": d}, nil
+}
+
+type launchersModelsParams struct {
+	AgentType  string `json:"agent_type"`
+	Configured bool   `json:"configured"`
+	Host       string `json:"host"`
+	Name       string `json:"name"`
+	Purpose    string `json:"purpose"`
+	Refresh    bool   `json:"refresh"`
+}
+
+func (n *Node) launchersModels(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersModelsParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	if proto.IsExternalLauncher(p.Name) {
+		return n.externalLauncherModels(ctx, p.Name, p.Refresh)
+	}
+	if !p.Configured && p.AgentType == "" && !n.knownLauncher(ctx, p.Name) { // either: the hub vouches, from hub.json
+		return nil, fmt.Errorf("unknown launcher %q", p.Name)
+	}
+	modelCtx := withLauncherPurpose(withStartHost(ctx, p.Host), p.Purpose) // in that host (#8140)
+	res, err := n.launcherModels(modelCtx, p.Name, p.AgentType, p.Refresh)
+	if err == nil && res.Agent == "codex" && n.terminalStartSpeedSupported(modelCtx, p.Name) {
+		_, res.SupportsStartServiceTier = n.codexLauncher(modelCtx, p.Name)
+	}
+	return res, err
+}
+
+type launchersHttpParams struct {
+	Configured bool           `json:"configured"`
+	HTTP       *quota.Request `json:"http,omitempty"`
+	Name       string         `json:"name"`
+}
+
+func (n *Node) launchersHttp(ctx context.Context, params json.RawMessage) (any, error) {
+	var p launchersHttpParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.runnableLauncher(ctx, p.Name, p.Configured); err != nil {
+		return nil, err
+	}
+	return n.launcherHTTP(ctx, p.Name, p.HTTP)
+}
+
+func init() {
+	nodeRequest("usage.windows", (*Node).launcherUsageWindows)
+	nodeRequest("launchers.list", (*Node).launchersList)
+	nodeRequest("launchers.managed", (*Node).launchersManaged)
+	nodeRequest("launchers.catalog", (*Node).launchersCatalog)
+	nodeRequest("launchers.own_service", (*Node).launchersOwnService)
+	nodeRequest("launchers.model.check", (*Node).launchersModelCheck)
+	nodeRequest("launchers.zshrc", (*Node).launchersZshrc)
+	nodeRequest("launchers.show", (*Node).launchersShow)
+	nodeRequest("launchers.check", (*Node).launchersCheck)
+	nodeRequest("claude.auth_status", (*Node).launcherClaudeAuthStatus)
+	nodeRequest("launchers.repair", (*Node).launchersRepair)
+	nodeRequest("launchers.probe", (*Node).launchersProbe)
+	nodeRequest("launchers.models", (*Node).launchersModels)
+	nodeRequest("launchers.http", (*Node).launchersHttp)
 }

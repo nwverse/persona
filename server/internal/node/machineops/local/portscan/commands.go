@@ -20,28 +20,28 @@ type ArgvReader func(pid int) ([]string, error)
 func ListProcs(ctx context.Context, readArgv ArgvReader) (map[int]Proc, error) {
 	switch runtime.GOOS {
 	case "linux":
-		return ProcfsProcs("/proc")
+		return procfsProcs("/proc")
 	case "windows":
-		return WinProcs()
+		return winProcs()
 	case "darwin":
-		if procs, err := SysctlProcs(readArgv); err == nil {
+		if procs, err := sysctlProcs(readArgv); err == nil {
 			return procs, nil
 		}
-		return PsProcs(ctx)
+		return psProcs(ctx)
 	default:
-		return PsProcs(ctx)
+		return psProcs(ctx)
 	}
 }
 
-// PsProcs lists processes with ps: "pid ppid tty comm" (macOS when its sysctl fails, other Unix systems).
-func PsProcs(ctx context.Context) (map[int]Proc, error) {
+// psProcs lists processes with ps: "pid ppid tty comm" (macOS when its sysctl fails, other Unix systems).
+func psProcs(ctx context.Context) (map[int]Proc, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ps", "-Ao", "pid=,ppid=,tty=,comm=").Output()
 	if err != nil {
 		return nil, fmt.Errorf("ps: %w", err)
 	}
-	return ParsePs(string(out)), nil
+	return parsePs(string(out)), nil
 }
 
 // LsofListeners returns the TCP listeners of pids (macOS), from `lsof -Fpcn`:
@@ -61,7 +61,7 @@ func LsofListeners(ctx context.Context, pids []int) ([]Listener, error) {
 	if err != nil && (ctx.Err() != nil || !errors.As(err, &ee) || ee.ExitCode() != 1) {
 		return nil, fmt.Errorf("lsof: %w", err)
 	}
-	return ParseLsof(string(out)), nil
+	return parseLsof(string(out)), nil
 }
 
 // DefaultOSListeners returns the listeners of pids using the platform's cheap native path: /proc on

@@ -109,7 +109,7 @@ struct InboxHistoryList: View {
                 shown = nil
             }
         }
-        .refreshable { await store.load() }
+        .refreshable { await store.reloadAll() }
         .task { await store.load() }
         // Held pushes are read again while push grading holds them back and this list is in sight.
         .tabActiveTask(id: store.lowDistractionEnabled) {
@@ -330,7 +330,7 @@ enum InboxHistoryOpen {
             let key = SessionKey(group: group.isEmpty ? defaultGroup : group, machineID: machineID, sessionID: sessionID)
             model.openInPage(key, push: conversationAgentPush(pushChat))
         case .todo(let todoID):
-            TasksStore.shared.detailTask = todoID
+            TaskNavigationRouter.shared.openTask(todoID)
         case .url(let url):
             openLink?(url)
         }

@@ -11,6 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,7 +50,7 @@ func TestTaskReviewDismissalReceiptAndRestart(t *testing.T) {
 			undo := dismissalBody(at, first.DismissalID)
 			for range 2 {
 				w = e.must("POST", "/api/v1/todos/task/decision-undo-dismiss", undo)
-				var state decisionReview
+				var state projection.DecisionReview
 				_ = json.Unmarshal(w.Body.Bytes(), &state)
 				if state.DismissalID != "" || !state.ReviewAt.Equal(at) {
 					t.Fatalf("undo: %s", w.Body)
@@ -65,7 +69,7 @@ func TestTaskReviewDismissalReceiptAndRestart(t *testing.T) {
 				t.Fatal("stale undo removed newer dismissal")
 			}
 			newAt := at.Add(time.Minute)
-			e.s.todos.todos["task"].Supervision.Reviews = append(e.s.todos.todos["task"].Supervision.Reviews, TaskReview{At: newAt, Verdict: reviewNeedsUser})
+			e.s.todos.todos["task"].Supervision.Reviews = append(e.s.todos.todos["task"].Supervision.Reviews, TaskReview{At: newAt, Verdict: todobook.ReviewNeedsUser})
 			if w = e.do("POST", "/api/v1/todos/task/decision-dismiss", dismissalBody(at, "")); w.Code != 409 {
 				t.Fatal("old round dismissed new review")
 			}
@@ -83,16 +87,16 @@ func TestTaskReviewDismissalSuppressesDeadline(t *testing.T) {
 		t.Run(map[bool]string{true: "default", false: "reminder"}[reversible], func(t *testing.T) {
 			at := time.Now().UTC().Add(-time.Hour)
 			e := dismissalEnv(t, &memStore{}, at, true)
-			e.s.accept.asks["task"].Reversible = reversible
+			acceptancetest.Edit(e.s.accept, "task", func(a *acceptance.Ask) { a.Reversible = reversible })
 			before := todoNow(e.s, "task")
-			a, _ := e.s.askCopy("task")
+			a, _ := e.s.accept.Ask("task")
 			callsBefore := e.f.callCount()
 			dismissReview(t, e, at)
 			e.s.sweepTaskDeadlines(time.Now())
 			if result, err := e.s.acceptTryAs(context.Background(), "task", "", true); result.taken || err != nil {
 				t.Fatalf("dismissed default: %v, %v", result, err)
 			}
-			if after, _ := e.s.askCopy("task"); !reflect.DeepEqual(a, after) {
+			if after, _ := e.s.accept.Ask("task"); !reflect.DeepEqual(a, after) {
 				t.Fatalf("dismiss changed acceptance/deadline: %+v", after)
 			}
 			if after := todoNow(e.s, "task"); !reflect.DeepEqual(before, after) {
@@ -115,13 +119,10 @@ func TestTaskReviewDismissalAnswerUndoesIt(t *testing.T) {
 	if err != nil || !taken {
 		t.Fatalf("answer after dismissal: %v %v", taken, err)
 	}
-	if v := todoNow(e.s, "task").Supervision; v.State == reviewNeedsUser {
+	if v := todoNow(e.s, "task").Supervision; v.State == todobook.ReviewNeedsUser {
 		t.Fatalf("still waiting on the owner: %+v", v)
 	}
-	e.s.reviewDismissals.mu.Lock()
-	d := e.s.reviewDismissals.byTodo["task"]
-	e.s.reviewDismissals.mu.Unlock()
-	if !d.Undone {
+	if d := acceptancetest.StoredDismissal(t, e.s.store(), "task"); !d.Undone {
 		t.Fatalf("dismissal not undone: %+v", d)
 	}
 }
@@ -154,12 +155,12 @@ func TestTaskReviewDismissalSlowAcceptDoesNotBlockTodoList(t *testing.T) {
 			e.s.todos.todos["task"].Origin = "conversation"
 			e.s.todos.todos["task"].Agents = []TodoAgent{{MachineID: "server", SessionID: "worker"}}
 			e.s.todos.todos["independent"] = &Todo{ID: "independent", Title: "Independent task", Supervision: &Supervision{
-				State: reviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Note: "Original explanation"}},
+				State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Note: "Original explanation"}},
 			}}
 			e.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "worker", Status: proto.StatusIdle}}
 			h := &dismissalSlowSendHub{Hub: e.f, entered: make(chan struct{}), release: make(chan struct{})}
 			e.s.hub = &hubOver{Hub: e.f, deviceCall: h.deviceCall}
-			a, _ := e.s.askCopy("task")
+			a, _ := e.s.accept.Ask("task")
 			body, _ := json.Marshal(map[string]string{"asked_at": a.AskedAt.Format(time.RFC3339Nano), "option": option})
 			accepted := make(chan int, 1)
 			go func() { accepted <- e.do("POST", "/api/v1/todos/task/accept", string(body)).Code }()
@@ -205,6 +206,16 @@ func TestTaskReviewDismissalSlowAcceptDoesNotBlockTodoList(t *testing.T) {
 	}
 }
 
+// shown is task id's decision review as the to-do list reads it.
+func (e *todoEnv) shown(id string) projection.DecisionReview {
+	e.t.Helper()
+	list := []listedTodo{{Todo: todoNow(e.s, id)}}
+	if err := e.s.listDecisionReviews(context.Background(), list); err != nil || list[0].DecisionReview == nil {
+		e.t.Fatalf("decision review: %+v %v", list[0].DecisionReview, err)
+	}
+	return *list[0].DecisionReview
+}
+
 func TestTaskReviewDismissalBodyLimit(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	e := dismissalEnv(t, &memStore{}, at, false)
@@ -217,7 +228,7 @@ func TestTaskReviewDismissalBodyLimit(t *testing.T) {
 			t.Fatalf("oversized %s: %d", path, w.Code)
 		}
 	}
-	if len(e.s.reviewDismissals.byTodo) != 0 {
+	if e.shown("task").DismissalID != "" {
 		t.Fatal("oversized request changed dismissal book")
 	}
 }
@@ -225,14 +236,14 @@ func TestTaskReviewDismissalBodyLimit(t *testing.T) {
 func TestTaskReviewDismissalEmptyLegacyAsk(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	e := dismissalEnv(t, &memStore{}, at, true)
-	e.s.accept.asks["task"] = &acceptAsk{AskedAt: at, Conclusion: true, Outcome: outcomeDecide}
+	acceptancetest.Put(e.s.accept, "task", acceptance.Ask{AskedAt: at, Conclusion: true, Outcome: acceptance.OutcomeDecide})
 	before := todoNow(e.s, "task")
 	d := dismissReview(t, e, at)
 	e.must("POST", "/api/v1/todos/task/decision-undo-dismiss", dismissalBody(at, d.DismissalID))
 	if after := todoNow(e.s, "task"); !reflect.DeepEqual(before, after) {
 		t.Fatal("empty legacy ask changed original explanation")
 	}
-	a, _ := e.s.askCopy("task")
+	a, _ := e.s.accept.Ask("task")
 	if a.Reason != "" || a.Recommend != "" || len(a.Options) != 0 || !a.AcceptedAt.IsZero() {
 		t.Fatal("legacy ask was synthesized or accepted")
 	}
@@ -242,14 +253,14 @@ func TestTaskReviewDismissalAcceptFailsClosed(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	st := &memStore{}
 	e := dismissalEnv(t, st, at, true)
-	a, _ := e.s.askCopy("task")
-	st.FailKey(taskReviewDismissalsKey, errors.New("read failed"))
+	a, _ := e.s.accept.Ask("task")
+	st.FailKey("assistant.task_review_dismissals", errors.New("read failed"))
 	body, _ := json.Marshal(map[string]string{"asked_at": a.AskedAt.Format(time.RFC3339Nano)})
 	if w := e.do("POST", "/api/v1/todos/task/accept", string(body)); w.Code != 503 {
 		t.Fatalf("unread dismissal book accepted: %d %s", w.Code, w.Body)
 	}
 	e.s.sweepTaskDeadlines(time.Now())
-	if after, _ := e.s.askCopy("task"); !reflect.DeepEqual(a, after) {
+	if after, _ := e.s.accept.Ask("task"); !reflect.DeepEqual(a, after) {
 		t.Fatal("unread dismissal book allowed deadline default")
 	}
 }
@@ -267,22 +278,19 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 			t.Fatalf("invalid: %d", w.Code)
 		}
 	}
-	st.FailKey(taskReviewDismissalsKey, errors.New("read failed"))
+	st.FailKey("assistant.task_review_dismissals", errors.New("read failed"))
 	if w := e.do("GET", "/api/v1/todos", ""); w.Code != 503 {
 		t.Fatalf("failed read exposed decision: %d", w.Code)
 	}
 	if w := e.do("POST", "/api/v1/todos/task/decision-dismiss", body); w.Code != 503 {
 		t.Fatalf("failed read dismissed: %d", w.Code)
 	}
-	if e.s.reviewDismissals.loaded {
-		t.Fatal("failed read marked loaded")
-	}
-	st.FailKey(taskReviewDismissalsKey, nil)
+	st.FailKey("assistant.task_review_dismissals", nil)
 	st.FailPuts(errors.New("write failed"))
 	if w := e.do("POST", "/api/v1/todos/task/decision-dismiss", body); w.Code != 503 {
 		t.Fatalf("failed write dismissed: %d", w.Code)
 	}
-	if len(e.s.reviewDismissals.byTodo) != 0 {
+	if e.shown("task").DismissalID != "" {
 		t.Fatal("failed write not rolled back")
 	}
 	st.FailPuts(nil)
@@ -291,11 +299,11 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 	if w := e.do("POST", "/api/v1/todos/task/decision-undo-dismiss", dismissalBody(at, d.DismissalID)); w.Code != 503 {
 		t.Fatalf("failed undo: %d", w.Code)
 	}
-	if e.s.reviewDismissals.byTodo["task"].Undone {
+	if e.shown("task").DismissalID != d.DismissalID {
 		t.Fatal("failed undo not rolled back")
 	}
 	st.FailPuts(nil)
-	for _, mutate := range []func(*Todo){func(t *Todo) { t.Supervision.State = reviewPending }, func(t *Todo) { t.DoneAt = &at }} {
+	for _, mutate := range []func(*Todo){func(t *Todo) { t.Supervision.State = todobook.ReviewPending }, func(t *Todo) { t.DoneAt = &at }} {
 		mutate(e.s.todos.todos["task"])
 		if w := e.do("POST", "/api/v1/todos/task/decision-dismiss", body); w.Code != 409 {
 			t.Fatalf("not an open decision: %d", w.Code)
@@ -304,7 +312,7 @@ func TestTaskReviewDismissalFailuresAndValidation(t *testing.T) {
 		if err := e.s.listDecisionReviews(context.Background(), list); err != nil || list[0].DecisionReview != nil {
 			t.Fatal("ended decision exposed")
 		}
-		e.s.todos.todos["task"].Supervision.State = reviewNeedsUser
+		e.s.todos.todos["task"].Supervision.State = todobook.ReviewNeedsUser
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -116,20 +118,20 @@ func TestTaskOrphan(t *testing.T) {
 		{"one agent is still open", Todo{}, []orphanAgent{failed, open}, ""},
 		{"no agent yet", Todo{}, nil, ""},
 		{"done", Todo{DoneAt: &done}, []orphanAgent{failed}, ""},
-		{"waits for its review", Todo{Supervision: &Supervision{State: reviewPending}}, []orphanAgent{failed}, ""},
-		{"waits for the user's decision", Todo{Supervision: &Supervision{State: reviewNeedsUser}}, []orphanAgent{failed}, ""},
+		{"waits for its review", Todo{Supervision: &Supervision{State: todobook.ReviewPending}}, []orphanAgent{failed}, ""},
+		{"waits for the user's decision", Todo{Supervision: &Supervision{State: todobook.ReviewNeedsUser}}, []orphanAgent{failed}, ""},
 		{"timed out", Todo{Supervision: &Supervision{State: reviewTimedOut}}, []orphanAgent{failed}, ""},
 		{"closing", Todo{Supervision: &Supervision{State: reviewClosing}}, []orphanAgent{failed}, ""},
-		{"in rework", Todo{Supervision: &Supervision{State: reviewRework}}, []orphanAgent{failed}, orphanError},
+		{"in rework", Todo{Supervision: &Supervision{State: todobook.ReviewRework}}, []orphanAgent{failed}, orphanError},
 		// The owner's check waits on the owner, not on purpose for its agents: a gone one is still an orphan (#17878).
-		{"owner's check, its agent closed", Todo{Supervision: &Supervision{State: reviewUserCheck}}, []orphanAgent{gone("s1", nil)}, orphanClosed},
-		{"owner's check, its agent ended on an error", Todo{Supervision: &Supervision{State: reviewUserCheck}}, []orphanAgent{failed}, orphanError},
-		{"owner's check, its computer is away", Todo{Supervision: &Supervision{State: reviewUserCheck}}, []orphanAgent{away}, orphanOffline},
+		{"owner's check, its agent closed", Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{gone("s1", nil)}, orphanClosed},
+		{"owner's check, its agent ended on an error", Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{failed}, orphanError},
+		{"owner's check, its computer is away", Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{away}, orphanOffline},
 	}
 	for _, c := range cases {
 		o, ok := taskOrphan(c.todo, c.agents, now)
-		if ok != (c.want != "") || o.Reason != c.want {
-			t.Errorf("%s: taskOrphan = %q %v, want %q", c.name, o.Reason, ok, c.want)
+		if ok != (c.want != "") || o.Reason() != c.want {
+			t.Errorf("%s: taskOrphan = %q %v, want %q", c.name, o.Reason(), ok, c.want)
 		}
 	}
 
@@ -138,22 +140,22 @@ func TestTaskOrphan(t *testing.T) {
 	a, _ := taskOrphan(Todo{}, []orphanAgent{gone("s1", nil)}, now)
 	b, _ := taskOrphan(Todo{}, []orphanAgent{gone("s1", func(a *orphanAgent) { a.c.TurnError = "API Error: 400" })}, now)
 	moved, _ := taskOrphan(Todo{}, []orphanAgent{gone("s1", func(a *orphanAgent) { a.c.UpdatedAt = now })}, now)
-	if a.key == "" || a.key != b.key || a.key == moved.key {
-		t.Fatalf("keys: %q %q %q", a.key, b.key, moved.key)
+	if a.Key() == "" || a.Key() != b.Key() || a.Key() == moved.Key() {
+		t.Fatalf("keys: %q %q %q", a.Key(), b.Key(), moved.Key())
 	}
-	if b.detail == "" || b.session != "s1" {
+	if b.Detail() == "" || b.Session() != "s1" {
 		t.Fatalf("the error's agent: %+v", b)
 	}
 }
 
 // listedOrphan is what GET /api/v1/todos says of to-do id's `orphaned`.
-func listedOrphan(t *testing.T, s *Service, id string) *TodoOrphan {
+func listedOrphan(t *testing.T, s *Service, id string) *orphans.Observation {
 	t.Helper()
 	w := serve(s, "GET", "/api/v1/todos", "")
 	var body struct {
 		Todos []struct {
-			ID       string      `json:"id"`
-			Orphaned *TodoOrphan `json:"orphaned"`
+			ID       string               `json:"id"`
+			Orphaned *orphans.Observation `json:"orphaned"`
 		} `json:"todos"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
@@ -190,7 +192,7 @@ func TestOrphanedTaskIsFlaggedAndToldOnce(t *testing.T) {
 	f.setSessions("box", failed)
 	s.orphanWatch(ctx, now)
 	o := listedOrphan(t, s, todo.ID)
-	if o == nil || o.Reason != orphanError || !o.Since.Equal(failed.UpdatedAt.UTC()) { // the Agent's last activity (#24266)
+	if o == nil || o.Reason() != orphanError || !o.Since().Equal(failed.UpdatedAt.UTC()) { // the Agent's last activity (#24266)
 		t.Fatalf("orphaned = %+v", o)
 	}
 	var line prompts.SnapshotTask
@@ -274,11 +276,11 @@ func TestOrphanedByAnOfflineComputer(t *testing.T) {
 	if o := listedOrphan(t, s, todo.ID); o != nil {
 		t.Fatalf("orphaned the moment its computer dropped: %+v", o)
 	}
-	s.orphanWatch(ctx, now.Add(orphanOfflineAfter+time.Minute))
-	if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason != orphanOffline {
+	s.orphanWatch(ctx, now.Add(orphans.OfflineAfter+time.Minute))
+	if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason() != orphanOffline {
 		t.Fatalf("orphaned = %+v", o)
 	}
-	s.superviseWatch(ctx, now.Add(orphanOfflineAfter+time.Minute))
+	s.superviseWatch(ctx, now.Add(orphans.OfflineAfter+time.Minute))
 	if n := pendingSignals(s); n != 0 {
 		t.Fatalf("%d signals for a task nobody supervises", n)
 	}
@@ -330,7 +332,7 @@ func TestWaitingTaskWhoseAgentDiedIsToldStopped(t *testing.T) {
 		t.Fatalf("killed: %q, want stopped (followup)", st)
 	}
 	s.orphanWatch(ctx, now.Add(time.Minute)) // one pass
-	if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason != orphanClosed {
+	if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason() != orphanClosed {
 		t.Fatalf("killed, orphaned = %+v", o)
 	}
 	s.superviseWatch(ctx, now.Add(time.Minute))
@@ -414,8 +416,8 @@ func TestOrphanWaitsForAReconnectedNodeToListItsAgents(t *testing.T) {
 func TestAcceptedWorkersRearmOrphanedLeader(t *testing.T) {
 	now := time.Now().UTC()
 	root := &Todo{ID: "root"}
-	a := &Todo{ID: "a", PartOf: "root", DoneAt: &now, Supervision: &Supervision{State: reviewAccepted}}
-	b := &Todo{ID: "b", Agents: []TodoAgent{{Source: sourceWorker, Via: "root"}}, Supervision: &Supervision{State: reviewAccepted}}
+	a := &Todo{ID: "a", PartOf: "root", DoneAt: &now, Supervision: &Supervision{State: todobook.ReviewAccepted}}
+	b := &Todo{ID: "b", Agents: []TodoAgent{{Source: sourceWorker, Via: "root"}}, Supervision: &Supervision{State: todobook.ReviewAccepted}}
 	todos := map[string]*Todo{"root": root, "a": a, "b": b}
 	key := func() string { return completedWorkerSets(todos)["root"].key() }
 	if key() != "" {
@@ -426,11 +428,11 @@ func TestAcceptedWorkersRearmOrphanedLeader(t *testing.T) {
 	if first == "" || first != key() {
 		t.Fatal("accepted worker generation was not stable")
 	}
-	b.Supervision.State = reviewCancelled
+	b.Supervision.State = todobook.ReviewCancelled
 	if key() != "" {
 		t.Fatal("cancellation counted as acceptance")
 	}
-	b.Supervision.State = reviewAccepted
+	b.Supervision.State = todobook.ReviewAccepted
 	later := now.Add(time.Minute)
 	b.DoneAt = &later
 	if key() == first {
@@ -457,7 +459,7 @@ func TestOrphanedLeaderReceivesAcceptedWorkerGeneration(t *testing.T) {
 	if !ok || before.WorkerSet != "" {
 		t.Fatalf("open worker: %+v", before)
 	}
-	if _, _, err := s.updateSupervision(ctx, child.ID, func(v *Supervision) bool { v.State = reviewAccepted; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, child.ID, func(v *Supervision) bool { v.State = todobook.ReviewAccepted; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.reviewDoneTodo(ctx, child.ID, "accepted", true); err != nil {
@@ -471,7 +473,7 @@ func TestOrphanedLeaderReceivesAcceptedWorkerGeneration(t *testing.T) {
 	if _, ok := s.digestEntry(ctx, after, ""); !ok {
 		t.Fatal("completed generation cannot reach the supervisor")
 	}
-	if _, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.digestEntry(ctx, after, ""); ok {
@@ -504,7 +506,7 @@ func TestOrphanWatchCoversStalledStartupQueues(t *testing.T) {
 			}
 			s.orphanWatch(ctx, now)
 			o := listedOrphan(t, s, todo.ID)
-			if o == nil || o.Reason != orphanQueued || !o.Since.Equal(at) {
+			if o == nil || o.Reason() != orphanQueued || !o.Since().Equal(at) {
 				t.Fatalf("stalled queue missing from to-do: %+v", o)
 			}
 			s.superviseWatch(ctx, now)
@@ -570,27 +572,27 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 			f.mu.Lock()
 			f.devices = []Device{{ID: a.MachineID, Name: a.MachineID}} // not reachable
 			f.mu.Unlock()
-		}, after: orphanOfflineAfter + time.Minute, want: orphanOffline},
+		}, after: orphans.OfflineAfter + time.Minute, want: orphanOffline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			s, f, todo := acceptedForUserCheck(t)
 			s.stopSuperviseTimers() // keep the supervisor's signal pending while the test reads it
-			if got := todo.Supervision.state(todo); got != reviewUserCheck || len(todo.Agents) == 0 {
+			if got := todo.Supervision.StateOf(todo); got != todobook.ReviewUserCheck || len(todo.Agents) == 0 {
 				t.Fatalf("fixture: state %q, agents %+v; want the owner's check of an agent's work", got, todo.Agents)
 			}
 			now := time.Now()
 			tc.gone(f, todo.Agents[0], now)
 			s.orphanWatch(ctx, now)
 			s.orphanWatch(ctx, now.Add(tc.after))
-			if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason != tc.want {
+			if o := listedOrphan(t, s, todo.ID); o == nil || o.Reason() != tc.want {
 				t.Fatalf("orphaned during the owner's check = %+v, want %q", o, tc.want)
 			}
-			for _, state := range []string{reviewUserCheck, reviewRework} {
+			for _, state := range []string{todobook.ReviewUserCheck, todobook.ReviewRework} {
 				_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = state; return true })
 				mustDo(t, err)
 				s.superviseWatch(ctx, now.Add(tc.after))
-				if g, ok := pendingSuperviseSignal(s, todo.ID, sigOrphaned); ok != (state == reviewRework) || ok && g.Orphan != tc.want {
+				if g, ok := pendingSuperviseSignal(s, todo.ID, sigOrphaned); ok != (state == todobook.ReviewRework) || ok && g.Orphan != tc.want {
 					t.Fatalf("supervisor signal in %s = %+v %v, want %q once the check is over", state, g, ok, tc.want)
 				}
 			}
@@ -622,7 +624,7 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 		if g.Orphan != orphanQueued {
 			t.Fatalf("fixture: the stalled queue was not escalated before the owner's check: %+v", g)
 		}
-		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewUserCheck; return true }); err != nil {
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewUserCheck; return true }); err != nil {
 			t.Fatal(err)
 		}
 		if e, ok := s.digestEntry(ctx, g, ""); ok {

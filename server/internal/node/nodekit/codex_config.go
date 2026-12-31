@@ -95,39 +95,6 @@ func StartOpIDFrom(ctx context.Context) string {
 	return opID
 }
 
-// RecordRouterStartMeta populates node-local router session_profile, start_op_id, and
-// router_preassigned_id on a newly started runtime session before persisting state.
-func RecordRouterStartMeta(router bool, profile, startOpID, preassigned *string, requestedPreassigned, finalID, opID string) {
-	if !router {
-		return
-	}
-	*profile = string(assistantwire.SessionProfileRouter)
-	if requestedPreassigned != "" && requestedPreassigned != finalID {
-		*preassigned = requestedPreassigned
-	}
-	if opID != "" && *startOpID == "" {
-		*startOpID = opID
-	}
-}
-
-// PreserveRouterState latches any non-empty session profile (including unknown future profiles),
-// custom prompt, preassigned session correlation, and start_op_id across state writes and merges
-// so subsequent updates never clear isolation metadata.
-func PreserveRouterState(profile, systemPrompt, preassigned, startOpID *string, oldProfile, oldPrompt, oldPreassigned, oldStartOpID string) {
-	if oldProfile != "" {
-		*profile = oldProfile
-	}
-	if *systemPrompt == "" && oldPrompt != "" {
-		*systemPrompt = oldPrompt
-	}
-	if *preassigned == "" && oldPreassigned != "" {
-		*preassigned = oldPreassigned
-	}
-	if *startOpID == "" && oldStartOpID != "" {
-		*startOpID = oldStartOpID
-	}
-}
-
 // RouterMCPAttestation carries node-local session profile identity and start correlation metadata
 // applied onto outbound mcp.tools and mcp.call requests.
 type RouterMCPAttestation struct {
@@ -208,27 +175,6 @@ func DecodeRuntimeStartReply(raw json.RawMessage) (proto.Session, bool, error) {
 	return res.Session, ResponseRouterIsolated(raw), nil
 }
 
-// ApplyRuntimePostSendState updates node-local policy, prompt, role, and router profile fields
-// after a runtime turn succeeds.
-func ApplyRuntimePostSendState(
-	supportsPolicy, router, roleKnown bool,
-	policy, style, customPrompt string,
-	role assistantwire.SupervisionRole,
-	curPolicy, curStyle, curPrompt *string,
-	curRole *assistantwire.SupervisionRole,
-	curProfile *string,
-) {
-	if supportsPolicy {
-		*curPolicy, *curStyle, *curPrompt = policy, style, customPrompt
-		if roleKnown {
-			*curRole = role
-		}
-	}
-	if router {
-		*curProfile = string(assistantwire.SessionProfileRouter)
-	}
-}
-
 // ResponseRouterIsolated reports whether a runtime session.start or session.send JSON reply
 // explicitly confirms router_isolated: true (either at the top level or on session.router_isolated).
 func ResponseRouterIsolated(raw json.RawMessage) bool {
@@ -270,17 +216,14 @@ func CheckRouterStartResponse(router, routerIsolated bool, permMode string) erro
 
 // CheckRouterSendResponse validates a runtime session.send reply for a router session,
 // failing closed if permission_mode escalated or router_isolated was not confirmed.
-func CheckRouterSendResponse(router bool, raw json.RawMessage) error {
-	if !router {
-		return nil
-	}
-	if pm := ResponsePermissionMode(raw); pm != "" && pm != proto.ModeDefault {
+func CheckRouterSendResponse(permissionMode string, isolated bool) error {
+	if permissionMode != "" && permissionMode != proto.ModeDefault {
 		return &rpc.Error{
 			Code:    assistantwire.CodeRouterPermissionUnsupported,
 			Message: "router runtime session escalated permission mode",
 		}
 	}
-	if !ResponseRouterIsolated(raw) {
+	if !isolated {
 		return &rpc.Error{
 			Code:    assistantwire.CodeRouterRuntimeUnsupported,
 			Message: "router runtime session did not confirm router isolation",
@@ -353,14 +296,6 @@ func UnwrapShell(cmd string) string {
 func CodexInteractionID(session, method, item, approval, server string) string {
 	sum := sha256.Sum256([]byte(session + "\x00" + method + "\x00" + item + "\x00" + approval + "\x00" + server))
 	return "ix_" + hex.EncodeToString(sum[:])[:16]
-}
-
-func CodexAssistantServers(canonicalOnly bool) []string {
-	names := []string{"persona"}
-	if !canonicalOnly {
-		names = append(names, compat.MCPServer)
-	}
-	return names
 }
 
 func CodexAssistantConfig(config map[string]any, servers []string, binary string, env map[string]string, timeout int, routine string) map[string]any {

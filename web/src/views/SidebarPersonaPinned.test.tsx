@@ -49,6 +49,8 @@ afterEach(() => {
 
 describe("the main chat in the sidebar's head", () => {
   it("sits in the head above the scrolling list, beside the assistant's menu and search, before the pages", async () => {
+    localStorage.setItem("persona.sidebar-enabled-pages", JSON.stringify(["home"]));
+    localStorage.setItem("sidebar.pages", JSON.stringify({ order: [], shown: ["home"], hidden: [] }));
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const list = host.querySelector<HTMLElement>("[data-sidebar-rows]")!;
@@ -56,7 +58,7 @@ describe("the main chat in the sidebar's head", () => {
     expect(list.contains(row())).toBe(false);
     expect(host.querySelector("[data-sidebar-sticky]")).toBeNull();
     expect(row().compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const head = row().parentElement!;
+    const head = row().parentElement!.parentElement!.parentElement!;
     expect(head.querySelector("[data-assistant-switcher]")).not.toBeNull();
     expect(head.querySelector('button[aria-label="搜索会话"]')).not.toBeNull();
     expect(head.textContent).not.toContain("页面");

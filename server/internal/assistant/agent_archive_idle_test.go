@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -318,12 +320,7 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 
 	t.Run("live pending interaction even when row count stale", func(t *testing.T) {
 		ft, _, row := idleArchiveTestSetup(t, now, nil)
-		ft.s.fleet.mu.Lock()
-		if ft.s.fleet.interactions == nil {
-			ft.s.fleet.interactions = map[string]*pending{}
-		}
-		ft.s.fleet.interactions["ix_open"] = &pending{ix: proto.Interaction{ID: "ix_open", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission}}
-		ft.s.fleet.mu.Unlock()
+		pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_open", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission}})
 		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeUnresolvedInteraction)
 	})
 
@@ -530,7 +527,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 			t.Fatalf("oracle probes wrote %d audit entries, want 0", rec.count())
 		}
 
-		// Hidden privacy space with Cwd outside space directory preserves Space in archiveSnapshot.
+		// Hidden privacy space with Cwd outside space directory preserves Space in archiveread.Snapshot.
 		ft2, rec2, row2 := idleArchiveTestSetup(t, now, func(s *proto.Session) {
 			s.Space = "health"
 			s.Cwd = "/tmp/unrelated"
@@ -552,10 +549,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 	t.Run("P1-2 outside direction lead, open responsible todo, and offline desktop app refused", func(t *testing.T) {
 		// Outside direction lead
 		ft1, _, row1 := idleArchiveTestSetup(t, now, nil)
-		ft1.s.directions.mu.Lock()
-		ft1.s.directions.loaded = true
-		ft1.s.directions.m = map[string]*direction{"dir-outside": {Outside: &directionOutside{MachineID: "mac", SessionID: row1.SessionID}}}
-		ft1.s.directions.mu.Unlock()
+		setDirections(t, ft1.s, map[string]*directionowner.Direction{"dir-outside": {Outside: &directionowner.DirectionOutside{MachineID: "mac", SessionID: row1.SessionID}}})
 		expectIdleCode(t, postIdleArchive(ft1.s, "mac", row1.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeDirectionLead)
 
 		// Open-todo Responsible session
@@ -1029,11 +1023,11 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		working := row
 		working.Status, working.State = proto.StatusWorking, proto.StateWorking
 		ft.d.setSessions("mac", []proto.Session{working})
-		ft.s.setSessions("mac", []proto.Session{working})
+		listRows(ft.s, "mac", []proto.Session{working})
 
 		clockNow = managerNow.Add(-10 * time.Second)
 		ft.d.setSessions("mac", []proto.Session{row})
-		ft.s.setSessions("mac", []proto.Session{row})
+		listRows(ft.s, "mac", []proto.Session{row})
 
 		// At managerNow, cross-machine wall delta is 310s (> 60s), but local monotonic observation is only 10s.
 		clockNow = managerNow
@@ -1069,7 +1063,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		ftFresh.d.machines["mac"].connected = freshConn
 		ftFresh.d.mu.Unlock()
 		ftFresh.s.idleArchiveAudit.now = func() time.Time { return freshConn }
-		ftFresh.s.setSessions("mac", []proto.Session{rowFresh})
+		listRows(ftFresh.s, "mac", []proto.Session{rowFresh})
 		ftFresh.s.idleArchiveAudit.now = func() time.Time { return now }
 
 		expectIdleCode(t, postIdleArchive(ftFresh.s, "mac", rowFresh.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeIdleUnverified)
@@ -1084,7 +1078,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		ftReconn.d.machines["mac"].connected = reconnAt
 		ftReconn.d.mu.Unlock()
 		ftReconn.s.idleArchiveAudit.now = func() time.Time { return reconnAt }
-		ftReconn.s.setSessions("mac", []proto.Session{rowReconn})
+		listRows(ftReconn.s, "mac", []proto.Session{rowReconn})
 		ftReconn.s.idleArchiveAudit.now = func() time.Time { return now }
 
 		expectIdleCode(t, postIdleArchive(ftReconn.s, "mac", rowReconn.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeIdleUnverified)
@@ -1095,7 +1089,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		bumped.Rev = rowRev.Rev + 1
 		ftRev.d.setSessions("mac", []proto.Session{bumped})
 		ftRev.s.idleArchiveAudit.now = func() time.Time { return now.Add(-5 * time.Second) }
-		ftRev.s.setSessions("mac", []proto.Session{bumped})
+		listRows(ftRev.s, "mac", []proto.Session{bumped})
 		ftRev.s.idleArchiveAudit.now = func() time.Time { return now }
 
 		expectIdleCode(t, postIdleArchive(ftRev.s, "mac", bumped.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeNotIdleLongEnough)
@@ -1472,7 +1466,7 @@ func TestIdleArchiveDefersReadReceiptUntilCommit(t *testing.T) {
 	assertNoSeen := func(t *testing.T, ft *fleetTest, sid string) {
 		t.Helper()
 		seen, _ := ft.st.SeenTimes(context.Background())
-		if at, dur := ft.s.seenAt("mac", sid), seen[[2]string{"mac", sid}]; !at.IsZero() || !dur.IsZero() {
+		if at, dur := ft.s.fleet.list.SeenAt("mac", sid), seen[[2]string{"mac", sid}]; !at.IsZero() || !dur.IsZero() {
 			t.Fatalf("rolled-back idle archive wrote seen_at: mem=%v durable=%v", at, dur)
 		}
 	}

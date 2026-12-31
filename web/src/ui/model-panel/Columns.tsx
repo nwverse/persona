@@ -251,7 +251,7 @@ export function LauncherColumn({
   );
 }
 
-export function LevelColumn({ focused, queued, note: context, row, disabled, onLevel, all, showPrice, waiting }: {
+export function LevelColumn({ focused, queued, note: context, row, disabled, onLevel, all, showPrice, waiting, empty }: {
   /** The model under the pointer, else the one that runs, else the list's first; none: nothing to show. */
   row?: Pick<PanelRow, "model" | "setup">;
   focused?: boolean;
@@ -265,8 +265,13 @@ export function LevelColumn({ focused, queued, note: context, row, disabled, onL
   showPrice?: boolean;
   /** The level that waits to run (a model picked while the Agent works, #38181): a clock beside it. */
   waiting?: string;
+  /** True when the panel shows a setup/uninstalled empty guide so an empty effort column is not rendered beside it. */
+  empty?: boolean;
 }) {
   const model = row?.model;
+  const levelModelLabel = model ? (model.runs || model.name) : "";
+  const levelModelId = model ? (model.providerDefault ? (model.resolved ?? "") : model.id) : "";
+  const levelModelTitle = levelModelId && levelModelId.toLowerCase() !== levelModelLabel.toLowerCase() ? `${levelModelLabel} (${levelModelId})` : levelModelLabel;
   const own = model?.efforts ?? [];
   // a model listed per level or with no levels of its own keeps its own list; else its levels, then the engine's others greyed
   const levels = model && own.length && !model.variants && all?.some((e) => !own.includes(e)) ? [...own, ...all.filter((e) => !own.includes(e))] : own;
@@ -276,7 +281,7 @@ export function LevelColumn({ focused, queued, note: context, row, disabled, onL
   const note = context || model?.effortUnavailable || model?.effortNote;
   // with no effort set and none the model recommends, the current choice is the model's own default: said and ticked
   const unset = Boolean(!focused && model && levels.length > 0 && !model.variants && !model.defaultEffort);
-  return (
+  return empty && !focused && !model ? null : (
     // the levels' group and, after it, the model's price: they keep their height (*:shrink-0), so a model with more
     // levels and a price than the column holds scrolls rather than squeezing a level's reason line over the next entry
     <div data-panel-levels className={cx("flex shrink-0 flex-col overflow-y-auto overscroll-contain p-1.5 *:shrink-0", focused ? "w-full" : "w-[156px] border-l border-line")}>
@@ -285,7 +290,7 @@ export function LevelColumn({ focused, queued, note: context, row, disabled, onL
             model it runs), never cut into "Thinking effort see…" (#26534) */}
         <div className="flex min-w-0 flex-col px-2.5 pt-1 pb-1.5 text-submeta text-ink-3">
           <span className="truncate">{t("ui-modelpanel.effort")}</span>
-          {model && <span data-panel-levels-model title={model.runs || model.name} className="truncate text-ink-2">{model.runs || model.name}</span>}
+          {model && <span data-panel-levels-model title={levelModelTitle} className="truncate text-ink-2">{levelModelLabel}</span>}
         </div>
         {unset && (
           <button

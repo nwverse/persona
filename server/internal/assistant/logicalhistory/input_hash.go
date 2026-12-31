@@ -7,6 +7,7 @@ import (
 	"maps"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -34,7 +35,7 @@ func CanonicalizeLogicalInputParams(p map[string]any) map[string]any {
 		"machine_id", "launcher", "launch", "agent_type", "model", "model_aliases", "effort", "speed",
 		"runtime", "channel", "exec", "external", "config_dir", "model_fingerprint", "proc_fingerprint",
 		"tier", "service_tier", "ultracode", "orchestrator", "agy_mode", "model_source",
-		"is_main", "is_leader", "follows_setting",
+		"is_main", "is_leader", "follows_setting", "lang",
 		"claude_interactive", "tui_submit_confirm", "main_compact_window", "idle_compaction", "cache_keepalive",
 		"interject", "interject_background", "hold_pushes", "supervise_round", "categories", "categories_unknown",
 		"origin", "origin_known", "permission_mode", "permission_mode_explicit", "default_permission_mode", "inbox_permission_mode",
@@ -75,4 +76,14 @@ func InputReceiptError(seen string, err error) error {
 		return &rpc.Error{Code: "input_dismissed", Message: "conversation input dismissed", Data: none}
 	}
 	return err
+}
+
+// CloneLogicalParams returns a shallow copy of p targeted at active's physical session.
+func CloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any {
+	out := maps.Clone(p)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out["session_id"] = active.SessionID
+	return out
 }

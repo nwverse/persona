@@ -72,7 +72,7 @@ func TestProjectTodoRequestCancelledAfterCommit(t *testing.T) {
 		})
 	}
 	t.Run("operation query", func(t *testing.T) {
-		e := ptSetup(t)
+		e := ptSetupOn(t, openCopy(t, true))
 		breakRegistration(t, e.h, e.d)
 		e.do(t, &e.writer, "POST", "/todos", create(e))
 		repairRegistration(t, e.d)
@@ -96,7 +96,7 @@ func TestProjectTodoRequestCancelledAfterCommit(t *testing.T) {
 // refuses rather than show a partial state, and asking for the operation completes it.
 func TestProjectTodoRegistrationFails(t *testing.T) {
 	const op = "00000000-0000-4000-8000-000000000211"
-	e := ptSetup(t)
+	e := ptSetupOn(t, openCopy(t, true))
 	breakRegistration(t, e.h, e.d)
 	id, _ := e.r2(t, op, "92", "ninety-two")
 	repairRegistration(t, e.d)
@@ -109,7 +109,7 @@ func TestProjectTodoRegistrationFails(t *testing.T) {
 
 // An adopt has no operation to ask for and its rerun is a plain replay: only the next start completes it.
 func TestProjectTodoAdoptRegistrationFails(t *testing.T) {
-	a := adoptSetup(t)
+	a := adoptSetupOn(t, openCopy(t, true))
 	breakRegistration(t, a.h, a.d)
 	id := a.adopt(t, a.mux)
 	repairRegistration(t, a.d)
@@ -206,7 +206,7 @@ func TestProjectTodoSlowStepsLeaveTheRegistrationItsTime(t *testing.T) {
 	})
 	t.Run("read of a recovery", func(t *testing.T) { // the row is read late, and then registered late
 		t.Parallel()
-		e := ptSetup(t)
+		e := ptSetupOn(t, openCopy(t, true))
 		breakRegistration(t, e.h, e.d)
 		id, _ := e.r2(t, op, "94", "ninety-four")
 		repairRegistration(t, e.d)
@@ -223,7 +223,7 @@ func TestProjectTodoSlowStepsLeaveTheRegistrationItsTime(t *testing.T) {
 // At the start, one registration that gets no answer does not keep the ones after it from being completed.
 func TestProjectTodoRecoverGoesOnPastOneThatHangs(t *testing.T) {
 	const op = "00000000-0000-4000-8000-000000000241"
-	e := ptSetup(t)
+	e := ptSetupOn(t, openCopy(t, true))
 	breakRegistration(t, e.h, e.d)
 	first, _ := e.r2(t, op, "95", "ninety-five")
 	repairRegistration(t, e.d)
@@ -331,7 +331,8 @@ func (e ptEnv) identity(t *testing.T, op string) (identity string) {
 	return identity
 }
 
-// breakRegistration makes the database refuse to register the next committed write; repairRegistration undoes it.
+// breakRegistration makes the database refuse to register the next committed write; repairRegistration undoes it. The
+// test takes a fresh database (openCopy).
 func breakRegistration(t *testing.T, h *fakeHost, d *db.DB) {
 	t.Helper()
 	h.arm(func() { execSQL(t, d, `ALTER TABLE project_todo_projections RENAME TO project_todo_projections_away`) })
@@ -358,8 +359,13 @@ type adoptEnv struct {
 
 func adoptSetup(t *testing.T) *adoptEnv {
 	t.Helper()
+	return adoptSetupOn(t, openCopy(t, false))
+}
+
+func adoptSetupOn(t *testing.T, d *db.DB) *adoptEnv {
+	t.Helper()
 	ctx := context.Background()
-	h, mux, d := adminEnv(t)
+	h, mux := adminEnvOn(t, d)
 	sc, err := d.CreateProjectTodoScope(ctx, "proj-synth", "ns-synth", ptTestManager, "owner-synth")
 	if err != nil {
 		t.Fatal(err)

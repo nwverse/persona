@@ -5,12 +5,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   connectModuleHub,
   MODULES_FEATURE,
-  registerModule,
+  moduleOn,
   resetModulesForTest,
 } from "../core/module-host";
 import { setToken } from "../lib/api";
 import { getState, reset, subscribe } from "../lib/store";
-import { externalReview, externalReviewFeature } from "../modules/external-review/module";
+import { MODULES, registerModules } from "../modules";
+import { optInModuleFeatures } from "../test/opt-in-modules";
 import { resetLazyReviewsUnreadForTest, useLazyReviewsUnread } from "./review-unread-lazy";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,8 +31,10 @@ const flush = async () => {
   }
 };
 
+const coreOnly = process.env.PERSONA_WEB_MODULES === "none";
+
 function Probe({ enabled }: { enabled: boolean }) {
-  const count = useLazyReviewsUnread(enabled);
+  const count = useLazyReviewsUnread(enabled && moduleOn("external-review"));
   return <span data-count={count}>{count}</span>;
 }
 
@@ -43,9 +46,13 @@ describe("useLazyReviewsUnread", () => {
     localStorage.clear();
     connectModuleHub(getState, subscribe);
     resetModulesForTest();
-    registerModule(externalReview);
+    const reviews = MODULES.filter(m => m.id === "external-review");
+    if (coreOnly) expect(MODULES).toEqual([]);
+    else expect(reviews).toMatchObject([{ defaultOff: true, feature: "module.external-review" }]);
+    registerModules(reviews);
     setToken("test-token");
     Object.assign(getState(), { conn: "online", loaded: true, features: [MODULES_FEATURE] });
+    expect(moduleOn("external-review")).toBe(false);
     resetLazyReviewsUnreadForTest();
     host = document.createElement("div");
     document.body.append(host);
@@ -58,6 +65,7 @@ describe("useLazyReviewsUnread", () => {
     resetLazyReviewsUnreadForTest();
     const mod = await import("./review-unread");
     mod.resetReviewsUnreadForTest();
+    resetModulesForTest();
     setToken("");
     reset();
     vi.useRealTimers();
@@ -82,8 +90,9 @@ describe("useLazyReviewsUnread", () => {
     Object.assign(getState(), {
       conn: "online",
       loaded: true,
-      features: [MODULES_FEATURE, externalReviewFeature],
+      features: optInModuleFeatures("external-review"),
     });
+    expect(moduleOn("external-review")).toBe(!coreOnly);
     const fetchMock = vi.fn<typeof fetch>(() =>
       Promise.resolve(
         jsonResp({
@@ -105,13 +114,19 @@ describe("useLazyReviewsUnread", () => {
     // Flip enabled on: dynamically loads review-unread and fetches unread total (2 + 3 = 5, ignoring revoked).
     act(() => root.render(<Probe enabled={true} />));
     await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(host.querySelector("[data-count]")?.getAttribute("data-count")).toBe("5");
+    expect(fetchMock).toHaveBeenCalledTimes(coreOnly ? 0 : 1);
+    expect(host.querySelector("[data-count]")?.getAttribute("data-count")).toBe(coreOnly ? "0" : "5");
 
     // Reactive store updates propagate through the lazy subscription.
     const mod = await import("./review-unread");
     act(() => mod.setReviewsUnreadCount(7));
-    expect(host.querySelector("[data-count]")?.getAttribute("data-count")).toBe("7");
+    expect(host.querySelector("[data-count]")?.getAttribute("data-count")).toBe(coreOnly ? "0" : "7");
+    if (coreOnly) {
+      // Focus and polling must leave the stale count alone when no consumer subscribed.
+      window.dispatchEvent(new Event("focus"));
+      expect(mod.getReviewsUnread()).toBe(7);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
 
     // Polling runs while enabled.
     await act(async () => {
@@ -119,8 +134,15 @@ describe("useLazyReviewsUnread", () => {
       await Promise.resolve();
     });
     await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(host.querySelector("[data-count]")?.getAttribute("data-count")).toBe("5");
+    expect(fetchMock).toHaveBeenCalledTimes(coreOnly ? 0 : 2);
+    expect(host.querySelector("[data-count]")?.getAttribute("data-count")).toBe(coreOnly ? "0" : "5");
+    if (coreOnly) {
+      expect(mod.getReviewsUnread()).toBe(7);
+      // A direct refresh must clear the stale count without contacting the hub.
+      await act(async () => mod.refreshReviewsUnread());
+      expect(mod.getReviewsUnread()).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
 
     // Flip enabled off: immediately shows 0 and stops polling + focus refreshes.
     act(() => root.render(<Probe enabled={false} />));
@@ -132,7 +154,7 @@ describe("useLazyReviewsUnread", () => {
       await Promise.resolve();
     });
     await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(coreOnly ? 0 : 2);
   });
 
   it("shares one upstream lifecycle across multiple enabled consumers and stops when the last unmounts", async () => {
@@ -140,8 +162,9 @@ describe("useLazyReviewsUnread", () => {
     Object.assign(getState(), {
       conn: "online",
       loaded: true,
-      features: [MODULES_FEATURE, externalReviewFeature],
+      features: optInModuleFeatures("external-review"),
     });
+    expect(moduleOn("external-review")).toBe(!coreOnly);
     const fetchMock = vi.fn<typeof fetch>(() =>
       Promise.resolve(jsonResp({ reviews: [{ id: "r1", status: "active", unread_comment_count: 1 }] })),
     );
@@ -156,9 +179,9 @@ describe("useLazyReviewsUnread", () => {
       ),
     );
     await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(coreOnly ? 0 : 1);
     const counts = [...host.querySelectorAll("[data-count]")].map((el) => el.getAttribute("data-count"));
-    expect(counts).toEqual(["1", "1"]);
+    expect(counts).toEqual(coreOnly ? ["0", "0"] : ["1", "1"]);
 
     // Drop one consumer: polling stays active for the remaining consumer.
     act(() => root.render(<Probe enabled={true} />));
@@ -167,7 +190,7 @@ describe("useLazyReviewsUnread", () => {
       await Promise.resolve();
     });
     await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(coreOnly ? 0 : 2);
 
     // Drop the last consumer: polling stops.
     act(() => root.render(null));
@@ -176,6 +199,6 @@ describe("useLazyReviewsUnread", () => {
       await Promise.resolve();
     });
     await flush();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(coreOnly ? 0 : 2);
   });
 });

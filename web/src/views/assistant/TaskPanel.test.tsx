@@ -487,7 +487,9 @@ describe("Agent panel new-window destination", () => {
     expect(labels.indexOf(t("chat-chatview.interrupt"))).toBeLessThan(labels.indexOf(t("chat-chatview.share")));
     expect(labels.indexOf(t("chat-chatview.share"))).toBeLessThan(labels.indexOf(t("chat-chatview.export")));
     expect(labels.indexOf(t("chat-chatview.export"))).toBeLessThan(labels.indexOf(t("chat-chatview.unlink_todo")));
-    expect(labels.indexOf(t("chat-chatview.copy_session_id"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
+    // Copy session ID starts hidden on a wide window (#44011); the session details have it.
+    expect(labels).not.toContain(t("chat-chatview.copy_session_id"));
+    expect(labels.indexOf(t("chat-chatview.session_info"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
     expect(headings).toEqual([t("agentmenus.section_conversation"), t("agentmenus.section_organize"), t("agentmenus.developer")]);
     expect(new Set(labels).size).toBe(labels.length);
   });
@@ -889,6 +891,30 @@ describe("under the right-hand workspace's tabs (#30419)", () => {
       history.replaceState({}, "", before);
     }
   });
+
+  it("lets the embedded chat shrink under the compact header and banner, keeping its composer in the panel (#32531)", async () => {
+    const before = location.href;
+    localStorage.setItem("persona.labs.side_workspace", "1");
+    history.replaceState(null, "", "/persona/example-conversation");
+    try {
+      for (const panel of [{ kind: "task", todo: "example-task" } as Panel, { kind: "agent", mid: first.machine_id, sid: first.session_id } as Panel]) {
+        await open(panel);
+        const aside = host.querySelector("aside")!;
+        await vi.waitFor(() => expect(aside.querySelector('[data-panel-header="compact"]')).not.toBeNull());
+        const pane = aside.querySelector("[data-chat-pane]");
+        expect(pane, JSON.stringify(panel)).not.toBeNull();
+        const chat = pane!.closest('[class*="@container/session"]');
+        expect(chat, JSON.stringify(panel)).not.toBeNull();
+        const classes = chat!.className.split(/\s+/);
+        expect(classes, JSON.stringify(panel)).toContain("min-h-0");
+        expect(classes, JSON.stringify(panel)).toContain("flex-1");
+        expect(classes, JSON.stringify(panel)).not.toContain("h-full");
+      }
+    } finally {
+      localStorage.removeItem("persona.labs.side_workspace");
+      history.replaceState({}, "", before);
+    }
+  });
 });
 
 describe("collaboration-role pipeline upgrade (Labs)", () => {
@@ -969,8 +995,7 @@ describe("close guard in task panel details footer", () => {
   });
 
   it("hides the Done button when Core /tasks/{id} returns close_guard without legacy view", async () => {
-    Object.assign(getState(), { assistant: { manager: "assistant", tasks_kernel: true, conversations: [] } });
-    await act(async () => { patchAssistant({ tasks_kernel: true }); });
+    Object.assign(getState(), { assistant: { manager: "assistant", conversations: [] }, features: ["tasks_contracts_v1"] });
     const id = "core-guarded-task";
     const coreTask = {
       id,
@@ -1021,8 +1046,7 @@ describe("close guard in task panel details footer", () => {
   });
 
   it("restores the Done button when a fresh Core list clears close_guard even if detail refresh fails", async () => {
-    Object.assign(getState(), { assistant: { manager: "assistant", tasks_kernel: true, conversations: [] } });
-    await act(async () => { patchAssistant({ tasks_kernel: true }); });
+    Object.assign(getState(), { assistant: { manager: "assistant", conversations: [] }, features: ["tasks_contracts_v1"] });
     const id = "core-cleared-task";
     let guarded = true;
     let failDetail = false;
@@ -1085,8 +1109,7 @@ describe("close guard in task panel details footer", () => {
   });
 
   it("keeps cached close_guard on detail 503 when an older hub omits X-Persona-Tasks-Close-Guard from /tasks", async () => {
-    Object.assign(getState(), { assistant: { manager: "assistant", tasks_kernel: true, conversations: [] } });
-    await act(async () => { patchAssistant({ tasks_kernel: true }); });
+    Object.assign(getState(), { assistant: { manager: "assistant", conversations: [] }, features: ["tasks_contracts_v1"] });
     const id = "old-hub-guarded-task";
     let failDetail = false;
     const oldHubSummary = {
@@ -1141,5 +1164,106 @@ describe("close guard in task panel details footer", () => {
     expect(details()?.querySelector('[data-testid="task-panel-close-guard"]')?.getAttribute("data-close-guard-code")).toBe("investigation_handoff_open");
     const buttons = [...details()!.querySelectorAll("button")].map((button) => button.textContent?.trim());
     expect(buttons).not.toContain(t("todos.complete"));
+  });
+
+  it("shows planned role, runtime, model, and effort on an unstarted task drawer card (#42252)", async () => {
+    servedTodo = {
+      id: "example-task",
+      title: "Waiting task",
+      origin: "example-conversation",
+      plan_id: "plan-planned-42252",
+      created_at: at,
+      updated_at: at,
+      agents: [],
+      wait: { kind: "todo_handoff", waiting_on: "Prerequisite", handoff_todo_id: "dep-1", since: at } as Todo["wait"],
+    };
+    servedPlans = {
+      "plan-planned-42252": {
+        id: "plan-planned-42252",
+        conversation: "example-conversation",
+        state: "started",
+        created_at: at,
+        tasks: [{
+          title: "Waiting task",
+          prompt: "Ship feature",
+          machine: "example-computer",
+          cwd: "/srv/persona",
+          todo_id: "example-task",
+          tier: "dev",
+          launcher: "codex",
+          resolved: {
+            runtime: "codex",
+            model: "gpt-5.4",
+            effort: "medium",
+            preset: "dev",
+            sources: { model: "preset", effort: "preset" },
+          },
+        }],
+      } as TaskPlan,
+    };
+    await act(async () => {
+      applyCompleteSessions([]);
+      await refreshTodos();
+      await loadFeed("example-conversation");
+    });
+    act(() => {
+      openPanel({ kind: "task", todo: "example-task" });
+      root.render(<StrictMode><SidePanel /><Toasts /></StrictMode>);
+    });
+    await expect.poll(() => host.querySelector('[data-testid="task-glance-who"] p')?.textContent, { timeout: 5_000 })
+      .toBe(t("task-glance.who_will", { who: "@dev · Codex · GPT-5.4 (Medium)" }));
+  });
+
+  it("bounds and collapses the decision banner over the task chat, re-expanding on click or a new decision round (#50404)", async () => {
+    const decisionTodo: Todo = {
+      ...task([first]),
+      supervision: { supervisor: "example-conversation", state: "needs_user" },
+      ask: {
+        outcome: "decide",
+        asked_at: "2026-11-10T08:00:00Z",
+        verdict: "Needs your decision",
+        headline: "Confirm rollout checklist?",
+        options: [
+          { label: "Hold draft", leads_to: "" },
+          { label: "Proceed", leads_to: "" },
+        ],
+      },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    };
+    await open({ kind: "task", todo: decisionTodo.id }, decisionTodo, [first]);
+    await expect.poll(() => host.querySelector("aside [data-decision-row]"), { timeout: 5_000 }).not.toBeNull();
+
+    const bannerContainer = host.querySelector("aside [data-decision-row]")!.closest("div.overflow-y-auto");
+    expect(bannerContainer?.className).toContain("max-h-[45vh]");
+
+    const collapse = host.querySelector<HTMLButtonElement>(`aside button[aria-label="${t("chat-interactions.decision_collapse")}"]`);
+    expect(collapse).not.toBeNull();
+    await act(async () => collapse!.click());
+    await settle();
+    expect(host.querySelector("aside [data-decision-row]")).toBeNull();
+
+    const fold = host.querySelector<HTMLButtonElement>("aside [data-chat-cards-fold]");
+    expect(fold).not.toBeNull();
+    expect(fold?.textContent).toContain("Confirm rollout checklist?");
+
+    await act(async () => fold!.click());
+    await settle();
+    await expect.poll(() => host.querySelector("aside [data-decision-row]"), { timeout: 5_000 }).not.toBeNull();
+
+    // Collapsing again auto-reopens when a newer round arrives.
+    const collapseAgain = host.querySelector<HTMLButtonElement>(`aside button[aria-label="${t("chat-interactions.decision_collapse")}"]`);
+    await act(async () => collapseAgain!.click());
+    await settle();
+    expect(host.querySelector("aside [data-decision-row]")).toBeNull();
+
+    servedTodo = {
+      ...decisionTodo,
+      updated_at: "2026-11-10T09:00:00Z",
+      ask: { ...decisionTodo.ask!, asked_at: "2026-11-10T09:00:00Z", headline: "Updated rollout checklist?" },
+    };
+    await act(async () => { await refreshTodos(); });
+    await settle();
+    await expect.poll(() => host.querySelector("aside [data-decision-row]"), { timeout: 5_000 }).not.toBeNull();
+    expect(host.querySelector("aside [data-decision-row]")?.textContent).toContain("Updated rollout checklist?");
   });
 });

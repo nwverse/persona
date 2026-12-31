@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,50 +45,25 @@ func TestClaudeResumeArgvKeepsPermissionMode(t *testing.T) {
 	}
 }
 
-// backfillMode: a Claude's mode only from an explicit record; an empty, legacy or default-less record never escalates.
-func TestClaudeBackfillMode(t *testing.T) {
-	for _, tc := range []struct {
-		kind string
-		st   sessionState
-		want string
-	}{
-		{"claude", sessionState{AppMode: proto.ModeBypass, AppModeExplicit: true}, proto.ModeBypass},
-		{"", sessionState{AppMode: "acceptEdits", AppModeExplicit: true}, "acceptEdits"},
-		{"claude", sessionState{AppMode: proto.ModeBypass}, ""}, // legacy, not explicit
-		{"claude", sessionState{AppModeExplicit: true}, ""},
-		{"claude", sessionState{AppMode: "bogus", AppModeExplicit: true}, ""},
-		{agyAgent, sessionState{AppMode: proto.ModeBypass}, proto.ModeBypass}, // agy as before (#13910)
-		{"codex", sessionState{AppMode: proto.ModeBypass, AppModeExplicit: true}, ""},
-		{piAgent, sessionState{AppMode: proto.ModeBypass, AppModeExplicit: true}, ""},
-	} {
-		if got := backfillMode(tc.kind, tc.st); got != tc.want {
-			t.Errorf("backfillMode(%q, %+v) = %q, want %q", tc.kind, tc.st, got, tc.want)
-		}
-	}
-	if got := backfillPlanThen("codex", sessionState{PlanThen: proto.ModeBypass}); got != "" {
-		t.Errorf("backfillPlanThen(codex) = %q", got)
-	}
-}
-
 // After a node restart (n.launches empty), a running Persona Claude gets its resume command with the explicit mode it
 // was started in; a legacy record without the explicit flag and the user's own claude get none.
 func TestRunningPersonaClaudeResumesInItsMode(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		st   sessionState
+		st   recordtest.Row
 		want string
 	}{
-		{"explicit bypass", sessionState{AppMode: proto.ModeBypass, AppModeExplicit: true}, "--resume " + startID + " --permission-mode bypassPermissions"},
-		{"explicit plan then bypass", sessionState{AppMode: proto.ModePlan, AppModeExplicit: true, PlanThen: proto.ModeBypass},
+		{"explicit bypass", recordtest.Row{AppMode: proto.ModeBypass, AppModeExplicit: true}, "--resume " + startID + " --permission-mode bypassPermissions"},
+		{"explicit plan then bypass", recordtest.Row{AppMode: proto.ModePlan, AppModeExplicit: true, PlanThen: proto.ModeBypass},
 			"--resume " + startID + " --permission-mode plan --allow-dangerously-skip-permissions"},
-		{"legacy bypass", sessionState{AppMode: proto.ModeBypass}, "--resume " + startID},
-		{"no mode", sessionState{}, "--resume " + startID},
+		{"legacy bypass", recordtest.Row{AppMode: proto.ModeBypass}, "--resume " + startID},
+		{"no mode", recordtest.Row{}, "--resume " + startID},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
 			st := tc.st
 			st.Pane, st.Launcher, st.Cwd, st.StartedAt = "w1:p2", "work_claude", home, time.Now()
-			n.state.put(startID, st)
+			recordtest.Put(n.state, startID, st)
 			f.reply("session.snapshot", snapshot(nil, nil, []any{
 				claudeAgent(startID, proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, ""),
 				claudeAgent(sidB, proto.StatusIdle, "w1:p3", "w1:t3", "w1", home, ""), // the user's own
@@ -107,12 +83,35 @@ func TestRunningPersonaClaudeResumesInItsMode(t *testing.T) {
 	}
 }
 
+// A running Claude started without live replies resumes without them after a node restart, and keeps its hooks and its
+// read-only guard; any other gets the live replies plugin again.
+func TestRunningPersonaClaudeResumesWithItsLiveReplies(t *testing.T) {
+	n, home := testNode(t)
+	n.dir = personaDir(home)
+	mustNoErr(t, n.writeClaudeConfig())
+	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
+	for id, skip := range map[string]bool{startID: true, sidB: false} {
+		recordtest.Put(n.state, id, recordtest.Row{Pane: "w1:p2", Launcher: "claude", Cwd: home, StartedAt: time.Now(), DispatchReadonly: true, SkipLiveReplies: skip})
+		u := n.claimResumes([]host.Agent{{Agent: "claude", PaneID: "w1:p2", Cwd: home, AgentSession: &host.AgentSession{Kind: "id", Value: id}}}).Starts()[0]
+		spec, _ := u.Launch()
+		spec, err := n.resolveClaudeResume(context.WithValue(t.Context(), claudePluginsChecked{}, "2.1.150"), u, spec)
+		mustNoErr(t, err)
+		argv, ok := n.claudeResumeArgv(spec, id)
+		if !ok || strings.Contains(argv[1], live) == skip || spec.SkipLiveReplies != skip {
+			t.Errorf("live replies off %v: %q", skip, argv)
+		}
+		if spec.Hooks != hooks || !strings.Contains(argv[1], " --plugin-dir "+hooks) || !strings.Contains(argv[1], " --plugin-dir "+n.readonlyHooksPlugin(hooks)) {
+			t.Errorf("live replies off %v lost its hooks: %q", skip, argv)
+		}
+	}
+}
+
 // The resume command follows the mode the Agent runs in: the owner's pick from Persona, and what a hook reports after
 // shift+tab or an approved plan. A hook never gives a mode to a Claude started without one.
 func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	n, f, home := herdrNode(t)
 	launch := n.hosts.Get(host.Herdr).(*herdrHost)
-	n.state.put(startID, sessionState{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, StartedAt: time.Now(), AppMode: proto.ModeBypass, AppModeExplicit: true})
+	recordtest.Put(n.state, startID, recordtest.Row{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, StartedAt: time.Now(), AppMode: proto.ModeBypass, AppModeExplicit: true})
 	spec := claudeLaunch{Launcher: "work_claude", Settings: filepath.Join(personaDir(home), "claude-settings.json"), Mode: proto.ModeBypass}
 	n.holdResume(context.Background(), launch, "w1:p2", startID, spec)
 	waitCalls(t, f, "pane.report_agent_session", 1)
@@ -134,7 +133,7 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 		strings.Contains(got[0], "bypassPermissions") {
 		t.Fatalf("followed report %v", got)
 	}
-	if st, _ := n.state.get(startID); st.AppMode != "acceptEdits" || !st.AppModeExplicit {
+	if st, _ := recordtest.Get(n.state, startID); st.AppMode != "acceptEdits" || !st.AppModeExplicit {
 		t.Fatalf("record %+v, want acceptEdits kept for a node restart", st)
 	}
 	n.followClaudeResumeMode(startID, "not-a-mode", true)
@@ -146,7 +145,7 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 
 	// A Claude started without a mode: a hook does not give it one, the owner's pick from Persona does.
 	const plain = "33333333-2222-4333-8444-555555555555"
-	n.state.put(plain, sessionState{Pane: "w1:p4", Launcher: "work_claude", Cwd: home, StartedAt: time.Now()})
+	recordtest.Put(n.state, plain, recordtest.Row{Pane: "w1:p4", Launcher: "work_claude", Cwd: home, StartedAt: time.Now()})
 	n.holdResume(context.Background(), launch, "w1:p4", plain, claudeLaunch{Launcher: "work_claude", Settings: spec.Settings})
 	waitCalls(t, f, "pane.report_agent_session", 2)
 	waitReports(n, "w1:p4")
@@ -156,7 +155,7 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 	if got := f.trace("pane.report_agent_session"); len(got) != 0 {
 		t.Fatalf("a hook escalated a launch without a mode: %v", got)
 	}
-	if st, _ := n.state.get(plain); st.AppMode != "" || st.AppModeExplicit {
+	if st, _ := recordtest.Get(n.state, plain); st.AppMode != "" || st.AppModeExplicit {
 		t.Fatalf("record %+v escalated", st)
 	}
 	n.followClaudeResumeMode(plain, "acceptEdits", true)
@@ -171,14 +170,15 @@ func TestClaudeResumeFollowsItsMode(t *testing.T) {
 // records keep AppMode first as before.
 func TestClaudeResumeRecordLeavesTheTranscriptMode(t *testing.T) {
 	n, home := testNode(t)
-	n.state.put(startID, sessionState{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, AppMode: proto.ModeBypass, AppModeExplicit: true})
+	recordtest.Put(n.state, startID, recordtest.Row{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, AppMode: proto.ModeBypass, AppModeExplicit: true})
+	n.bindPaneSeen("w1:p2", sidB, time.Now) // also once another session has its pane
 	if mode, _ := n.currentModes(startID, quickMeta{mode: "acceptEdits", modeAt: time.Now()}); mode != "acceptEdits" {
 		t.Fatalf("mode %q, want the transcript's", mode)
 	}
 	if mode, _ := n.currentModes(startID, quickMeta{}); mode != proto.ModeBypass {
 		t.Fatalf("mode %q with no transcript mode, want the record's", mode)
 	}
-	n.state.put(sidB, sessionState{Pane: "w1:p3", Launcher: "cx", AppMode: proto.ModeBypass})
+	recordtest.Put(n.state, sidB, recordtest.Row{Pane: "w1:p3", Launcher: "cx", AppMode: proto.ModeBypass})
 	if mode, _ := n.currentModes(sidB, quickMeta{mode: "acceptEdits", modeAt: time.Now()}); mode != proto.ModeBypass {
 		t.Fatalf("a non-explicit record's AppMode lost: %q", mode)
 	}

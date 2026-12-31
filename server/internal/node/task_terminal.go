@@ -10,6 +10,8 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -147,7 +149,7 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 		}
 		return devicewire.TaskTerminalPending
 	}
-	n.state.stopped(id, proto.StopTaskCompleted)
+	n.state.Stopped(id, proto.StopTaskCompleted)
 	n.notifySessions()
 	return devicewire.TaskTerminalClosed
 }
@@ -185,7 +187,7 @@ func taskTerminalAgent(ctx context.Context, route herdrRoute, target devicewire.
 		return host.Agent{}, false
 	}
 	var matched host.Agent
-	for _, a := range fromHerdrAgents(route.SessionName(), snap.Agents) {
+	for _, a := range classic.FromHerdrAgents(route.SessionName(), snap.Agents) {
 		if a.PaneID != target.PaneID && a.SessionID() != target.SessionID {
 			continue
 		}
@@ -213,7 +215,7 @@ func (n *Node) taskTerminalAtRest(ctx context.Context, target devicewire.TaskTer
 	if m.bgWait || len(m.queue) > 0 || len(m.bg) > 0 || m.loop != nil ||
 		slices.ContainsFunc(n.subagents(id), func(a proto.Subagent) bool { return a.Running }) ||
 		slices.ContainsFunc(n.workflows(id, m.wf, m.wfScript), func(w proto.Workflow) bool { return w.Running }) ||
-		len(n.portsOf(pane)) > 0 {
+		len(n.ports.PanePorts(pane)) > 0 {
 		return false
 	}
 	if agent.Agent == "codex" {
@@ -232,9 +234,9 @@ func (n *Node) taskTerminalAtRest(ctx context.Context, target devicewire.TaskTer
 
 func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent host.Agent) bool {
 	id, pane := target.SessionID, target.PaneID
-	st, mine := n.state.get(id)
-	status := n.liveStatus(id, agent, time.Now())
-	if !mine || st.Pane != pane || st.PendingSwitch != nil || st.StopCause != proto.StopUnknown ||
+	st, mine := n.state.Get(id)
+	status := n.liveStatusIn(id, agent, time.Now(), nil)
+	if !mine || st.Pane() != pane || st.PendingSwitch() != nil || st.StopCause() != proto.StopUnknown ||
 		(status != proto.StatusDone && status != proto.StatusIdle) || n.restarting(id) || n.isAssistantSession(id) {
 		return false
 	}
@@ -243,23 +245,24 @@ func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent hos
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if current, ok := n.agents[id]; ok && current.PaneID != pane {
+	v := n.panes.View()
+	if current, ok := v.AgentOK(id); ok && current.PaneID != pane {
 		return false
 	}
-	for sid, a := range n.agents {
+	for sid, a := range v.Agents() {
 		if sid != id && a.PaneID == pane {
 			return false
 		}
 	}
 	_, kept := n.keptStarts[pane]
-	return !n.driving[id] && n.panes[pane] == id && !kept && n.codexWaiting[pane] == nil &&
-		n.terms[id] == nil && n.terms[panePrefix+pane] == nil
+	return !n.settings.Driving(id) && v.Session(pane) == id && !kept && v.Wait(pane) == nil &&
+		n.terms.Of(id) == nil && n.terms.Of(panePrefix+pane) == nil
 }
 
 // taskTerminalProcessesIdle treats unidentified processes sharing the terminal
 // or descending from the agent as live work. Its launcher and shell are ancestors.
 func taskTerminalProcessesIdle(ctx context.Context, pid int) bool {
-	procs, err := listProcs(ctx)
+	procs, err := portscan.ListProcs(ctx, updateProcessArgv)
 	if err != nil {
 		return false
 	}
@@ -267,10 +270,10 @@ func taskTerminalProcessesIdle(ctx context.Context, pid int) bool {
 		return false
 	}
 	ancestors := map[int]bool{pid: true}
-	for parent := procs[pid].ppid; parent > 0 && !ancestors[parent]; parent = procs[parent].ppid {
+	for parent := procs[pid].PPID(); parent > 0 && !ancestors[parent]; parent = procs[parent].PPID() {
 		ancestors[parent] = true
 	}
-	for member := range owned([]int{pid}, procs) {
+	for member := range portscan.Owned([]int{pid}, procs) {
 		if !ancestors[member] {
 			return false
 		}

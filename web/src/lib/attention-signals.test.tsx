@@ -4,6 +4,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../i18n";
 import type { AgentState, Interaction, Session } from "./types";
 
 let sessions: Session[] = [];
@@ -124,6 +125,9 @@ describe("系统通知", () => {
     expect(posted).toEqual([{ title: "ask 需要你", body: "ask 的最后一句", tag: "m/ask#needs" }]);
     await act(async () => void vi.advanceTimersByTime(SETTLE_MS + BATCH_QUIET_MS + 10));
     expect(posted.map((p) => p.title)).toEqual(["ask 需要你", "long 已完成"]);
+    notifications[1]!.onclick?.();
+    expect(location.pathname).toBe("/s/m/long");
+    expect(location.search).toBe("");
   });
 
   it("页面在前台时不发", async () => {
@@ -174,6 +178,7 @@ describe("Always show system notifications (#2451)", () => {
     expect(posted).toEqual([{ title: "a 需要你", body: "a 的最后一句", tag: "m/a#needs" }]);
     act(() => notifications[0].onclick?.());
     expect(location.pathname).toBe("/s/m/a");
+    expect(location.search).toBe("");
   });
 
   it("posts while another tab is in front", async () => {
@@ -314,6 +319,41 @@ describe("已在需要你时又来一张卡（#4058）", () => {
     expect(posted).toHaveLength(2);
   });
 
+  it("calls a bot's chat what its card does, and takes a notification back once its name is no longer there (#50607)", async () => {
+    const bot = { id: "b", name: "Helper", home: false };
+    const of = (state: AgentState) => ({ ...session("a", state), title: "Quarterly plan", bot });
+    const named = { ...ask, bot, session_title: "Quarterly plan" }, bare = { ...ask, bot };
+    const unnamed = `Helper · ${t("lib-format.new_chat")}`;
+    await show([of("working")]);
+    await show([of("needs_you")], [bare]);
+    expect(posted.map((p) => p.title)).toEqual([t("notify.question_title", { name: unnamed })]);
+    await show([of("needs_you")], [named]); // the hub may name it now: the same card, so nothing is said again
+    await show([of("needs_you")], [{ ...bare, session_title: "Claude Code" }]);
+    expect([posted.length, closed.length]).toEqual([1, 0]);
+
+    await show([of("working")], []);
+    await show([of("needs_you")], [{ ...named, id: "q2", created_at: "2026-01-01T10:01:00Z" }]);
+    expect(posted.map((p) => p.title).slice(1)).toEqual([t("notify.question_title", { name: "Quarterly plan" })]);
+    closed.length = 0;
+    await show([of("needs_you")], [{ ...bare, id: "q2", created_at: "2026-01-01T10:01:00Z" }, { ...bare, machine_id: "other" }]);
+    expect(closed).toEqual([t("notify.question_title", { name: "Quarterly plan" })]);
+    await show([of("needs_you")], [{ ...named, id: "q2", created_at: "2026-01-01T10:01:00Z" }]);
+    expect(posted).toHaveLength(2);
+  });
+
+  it("takes a notification back once its bot is kept to Orca, and says nothing for that nor for its end", async () => {
+    const bot = { id: "b", name: "Helper", home: false }, card = { ...ask, bot };
+    await show([session("a", "working")]);
+    await show([session("a", "needs_you")], [card]);
+    expect(posted).toHaveLength(1);
+    await show([session("a", "needs_you")], [{ ...card, terminal_only: true, answer_in: "orca", bot: { ...bot, blocked: true } }]);
+    expect(closed).toEqual(posted.map((p) => p.title));
+    await show([], [{ ...card, terminal_only: true, answer_in: "orca", bot: { ...bot, blocked: true } }]); // its chat leaves the list
+    await show([], [card]);
+    await show([session("a", "needs_you")], [card]);
+    expect(posted).toHaveLength(1);
+  });
+
   it("通知说的那张卡答掉了就收回，会话还在等另一张也收回", async () => {
     await show([session("a", "needs_you")], [ask]);
     await show([session("a", "needs_you")], [ask, perm]);
@@ -328,11 +368,41 @@ describe("已在需要你时又来一张卡（#4058）", () => {
     await show([session("a", "working")]);
     await show([session("a", "needs_you")], []);
     expect(posted.map((p) => p.title)).toEqual(["a 需要你"]);
+    notifications[0]!.onclick?.();
+    expect(location.pathname).toBe("/s/m/a");
+    expect(location.search).toBe("");
     vi.setSystemTime(T0 + 10_000);
     await show([session("a", "needs_you")], [perm]);
     expect(posted.at(-1)).toEqual({ title: "a 需要你的授权", body: "go test ./...", tag: "m/a#needs" });
     await show([session("a", "needs_you")], [perm, { ...ask, id: "q2" }]);
     expect(posted.at(-1)?.title).toBe("a 向你提问");
+  });
+
+  it("a bare needs transition uses the pending interaction's chat route even without an event card", async () => {
+    await show([session("a", "working")], [ask]);
+    await show([session("a", "needs_you")], [ask]);
+    expect(posted.map((p) => p.tag)).toEqual(["m/a#needs"]);
+    notifications[0]!.onclick?.();
+    expect(location.pathname).toBe("/s/m/a");
+    expect(location.search).toBe("?view=chat");
+  });
+
+  it("a bare needs transition for a reply still awaiting its answer opens chat", async () => {
+    await show([session("a", "working")]);
+    await show([{ ...session("a", "needs_you"), awaits_reply: true }], []);
+    expect(posted.map((p) => p.tag)).toEqual(["m/a#needs"]);
+    notifications[0]!.onclick?.();
+    expect(location.pathname).toBe("/s/m/a");
+    expect(location.search).toBe("?view=chat");
+  });
+
+  it("a bare needs transition with the host's waiting reason opens chat", async () => {
+    await show([session("a", "working")]);
+    await show([{ ...session("a", "needs_you"), attention_reason: "Approve the dialog on this computer" }], []);
+    expect(posted.map((p) => p.tag)).toEqual(["m/a#needs"]);
+    notifications[0]!.onclick?.();
+    expect(location.pathname).toBe("/s/m/a");
+    expect(location.search).toBe("?view=chat");
   });
 
   it("刚打开页面时已有的卡不弹", async () => {
@@ -348,12 +418,12 @@ describe("已在需要你时又来一张卡（#4058）", () => {
   });
 
   describe("授权卡的通知带「允许 / 拒绝」（#4464）", () => {
-    let shown: { title: string; ix?: string; created_at?: string }[];
+    let shown: { title: string; ix?: string; created_at?: string; actions?: { action: string }[] }[];
     beforeEach(() => {
       shown = [];
       (FakeNotification as unknown as { maxActions: number }).maxActions = 2;
       vi.stubGlobal("matchMedia", () => ({ matches: true }));
-      const reg = { showNotification: async (title: string, o: { data?: { ix?: string; created_at?: string } }) => void shown.push({ title, ix: o.data?.ix, created_at: o.data?.created_at }), getNotifications: async () => [] };
+      const reg = { showNotification: async (title: string, o: { data?: { ix?: string; created_at?: string }; actions?: { action: string }[] }) => void shown.push({ title, ix: o.data?.ix, created_at: o.data?.created_at, actions: o.actions }), getNotifications: async () => [] };
       vi.stubGlobal("navigator", { ...navigator, serviceWorker: { controller: {}, ready: Promise.resolve(reg), getRegistration: async () => reg, addEventListener() {}, removeEventListener() {} } });
     });
     afterEach(() => delete (FakeNotification as unknown as { maxActions?: number }).maxActions);
@@ -362,7 +432,11 @@ describe("已在需要你时又来一张卡（#4058）", () => {
       await show([session("a", "working")]);
       await show([session("a", "needs_you")], [perm]);
       await act(async () => {});
-      expect(shown).toEqual([{ title: "a 需要你的授权", ix: "p1", created_at: perm.created_at }]);
+      expect(shown).toHaveLength(1);
+      expect(shown[0]).toMatchObject({ title: "a 需要你的授权", ix: "p1", created_at: perm.created_at });
+      // the first action is Allow or the review/open variant when proportional confirmation applies; Deny stays
+      expect(["allow", "open"]).toContain(shown[0]?.actions?.[0]?.action);
+      expect(shown[0]?.actions?.[1]?.action).toBe("deny");
       expect(posted).toEqual([]);
     });
 
@@ -372,6 +446,16 @@ describe("已在需要你时又来一张卡（#4058）", () => {
       await act(async () => {});
       expect(shown).toEqual([]);
       expect(posted.map((p) => p.title)).toEqual(["a 需要你的授权"]);
+    });
+
+    it("requires_review 的授权卡：Allow 变「打开审阅」，保留 Deny 快捷动作（#44271）", async () => {
+      await show([session("a", "working")]);
+      await show([session("a", "needs_you")], [{ ...perm, card: { requires_review: true } }]);
+      await act(async () => {});
+      expect(shown).toHaveLength(1);
+      expect(shown[0]?.ix).toBe(perm.id);
+      expect(shown[0]?.actions?.map((a) => a.action)).toEqual(["open", "deny"]);
+      expect(posted).toEqual([]);
     });
 
     it("不能批的会话（approve=false）：不带按钮，照旧弹普通通知", async () => {
@@ -445,6 +529,7 @@ describe("the hub's notify events: the assistant's conversations (#8145)", () =>
     expect(posted).toEqual([{ title: "Persona is asking you", body: "Persona · hub\nMove tomorrow's meeting?", tag: "server/main#needs" }]);
     notifications[0].onclick?.();
     expect(window.location.pathname).toBe("/s/server/main");
+    expect(window.location.search).toBe("?view=chat");
     closed.length = 0; // the click closed it
     await show([], []);
     expect(closed).toEqual(["Persona is asking you"]);

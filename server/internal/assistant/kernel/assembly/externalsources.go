@@ -36,11 +36,36 @@ type externalSourcesPorts struct {
 	TrackTitle                    func(ctx context.Context, slug string) (string, bool)
 	WaitPreparedCard              func(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error)
 	WatchesChanged                func(ctx context.Context)
+	SourceRequiresChosenSender    func(source string) bool
 }
 
 // NewExternalSources constructs the external sources component on the root's narrow ports.
 func NewExternalSources(base platform.Base, request platform.Request, p ExternalSourcesPorts) *externalsources.Component {
-	return externalsources.New(externalSourcesHost{Base: base, Request: request, externalSourcesPorts: p})
+	requirePorts("NewExternalSources",
+		portCheck{"Base", base != nil},
+		portCheck{"Request", request != nil},
+		portCheck{"AuditFleetAutonomy", p.AuditFleetAutonomy != nil},
+		portCheck{"CardWait", p.CardWait != nil},
+		portCheck{"Direction", p.Direction != nil},
+		portCheck{"DispatchScheduleGuard", p.DispatchScheduleGuard != nil},
+		portCheck{"EnsureTodosLoaded", p.EnsureTodosLoaded != nil},
+		portCheck{"InternalFleetAutonomyCallerOK", p.InternalFleetAutonomyCallerOK != nil},
+		portCheck{"IsGuest", p.IsGuest != nil},
+		portCheck{"IsPageRoutineConversation", p.IsPageRoutineConversation != nil},
+		portCheck{"KnownSpace", p.KnownSpace != nil},
+		portCheck{"SavedLeaders", p.SavedLeaders != nil},
+		portCheck{"MainOn", p.MainOn != nil},
+		portCheck{"OwnerTurnTexts", p.OwnerTurnTexts != nil},
+		portCheck{"TodoTitle", p.TodoTitle != nil},
+		portCheck{"TodosChanged", p.TodosChanged != nil},
+		portCheck{"ToolsNamed", p.ToolsNamed != nil},
+		portCheck{"TrackTitle", p.TrackTitle != nil},
+		portCheck{"WaitPreparedCard", p.WaitPreparedCard != nil},
+		portCheck{"WatchesChanged", p.WatchesChanged != nil},
+		portCheck{"SourceRequiresChosenSender", p.SourceRequiresChosenSender != nil},
+	)
+	c := externalsources.New(externalSourcesHost{Base: base, Request: request, externalSourcesPorts: p})
+	return c.WithSourceSenderIdentity(p.SourceRequiresChosenSender)
 }
 
 type externalSourcesHost struct {

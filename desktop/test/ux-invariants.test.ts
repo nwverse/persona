@@ -15,7 +15,6 @@ import { fileMenuTarget, localFile } from "../src/file-menu.js";
 import { AdminWindow, isHubAdmin, keepNavigation, openNewWindowLink } from "../src/hub-links.js";
 import {
   HubRoutePreferences,
-  buildSavedHubRoute,
   isConnectivityFailureError,
   parseSavedHubRoute,
   pickRoute,
@@ -59,6 +58,7 @@ import { UpdateController, reduceUpdate, updateMenu } from "../src/update-state.
 import { externalBrowserURL, hubRoute, inHub, parseDeepLink, parseHubAddress } from "../src/urls.js";
 import { WindowZoom } from "../src/window-zoom.js";
 import { restoreWindow } from "../src/window-state.js";
+import { buildSavedHubRoute } from "./saved-route.js";
 
 /**
  * Wave 1 B4 Part 1 (#40625): Desktop local verification aligned with docs/review/ux-invariants.md
@@ -158,6 +158,7 @@ interface IpcStubState {
     handlers: Map<string, IpcHandler>;
     on(channel: string, fn: IpcListener): void;
     removeAllListeners(channel: string): void;
+    removeListener(channel: string, fn: IpcListener): void;
     handle(channel: string, fn: IpcHandler): void;
     removeHandler(channel: string): void;
   };
@@ -207,6 +208,7 @@ async function loadDesktopIPC(t: test.TestContext) {
       listeners.set(channel, list);
     },
     removeAllListeners(channel) { listeners.delete(channel); },
+    removeListener(channel, fn) { listeners.set(channel, (listeners.get(channel) ?? []).filter(listener => listener !== fn)); },
     handle(channel, fn) { handlers.set(channel, fn); },
     removeHandler(channel) { handlers.delete(channel); },
   };
@@ -235,7 +237,8 @@ async function loadDesktopIPC(t: test.TestContext) {
 export const app = s.app;
 export const ipcMain = s.ipcMain;
 export const Notification = s.Notification;
-export const nativeImage = { createFromDataURL: () => ({}) };`,
+export const nativeImage = { createFromDataURL: () => ({}) };
+export const shell = { openExternal: async () => {} };`,
         };
       }
       return nextLoad(url, context);
@@ -327,6 +330,7 @@ test("U1: desktop IPC authorization fails closed on missing, detached, mismatche
   const win = createFakeWindow(hubUrl);
   const log = freshLog();
   const notifications = new DesktopNotifications(route => { log.routes.push(`notification-open:${route}`); });
+  Object.assign(win.webContents, { ipc: state.ipcMain });
   const cleanup = installDesktopIPC(win as unknown as BrowserWindow, makeIPCDeps(hubUrl, notifications, log));
   t.after(cleanup);
   const frame = win.webContents.mainFrame!;
@@ -938,7 +942,7 @@ test("U4: deep links, hub routes, route selection and window geometry reconcile 
   const primary = parseHubAddress("https://primary.example/");
   const savedRoute = buildSavedHubRoute({
     primary,
-    hubId: " hub-1 ",
+    hubId: "hub-1",
     alt: [parseHubAddress("https://alt.example/"), primary, parseHubAddress("https://alt.example/")],
     via: [parseHubAddress("https://via.example/"), parseHubAddress("https://alt.example/")],
   });

@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/extensions/lark/inboxread"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
@@ -536,7 +537,7 @@ type mentionCandidate struct {
 
 type evaluatedMentions struct {
 	candidates []mentionCandidate
-	degraded   []string
+	degraded   []connectorwire.OutboundMention
 }
 
 func evaluateStructuredMentions(mentions []connectorwire.OutboundMention, isGroup, isDM bool, idx chatMemberIndex, membersOK bool) evaluatedMentions {
@@ -576,21 +577,8 @@ func evaluateStructuredMentions(mentions []connectorwire.OutboundMention, isGrou
 		}
 	}
 
-	seenDegraded := make(map[string]struct{}, len(mentions))
 	addDegraded := func(m connectorwire.OutboundMention) {
-		name := sanitizeLarkCLIMentionLabel(m.Name)
-		if name == "" {
-			name = sanitizeLarkCLIMentionLabel(m.Ref)
-		}
-		if name == "" {
-			return
-		}
-		label := "@" + strings.TrimPrefix(name, "@")
-		if _, dup := seenDegraded[label]; dup {
-			return
-		}
-		seenDegraded[label] = struct{}{}
-		res.degraded = append(res.degraded, label)
+		res.degraded = append(res.degraded, m)
 	}
 	addBlocked := func(name string) {
 		if isCleanMentionName(name) {
@@ -896,7 +884,7 @@ var prepareChatMembersTimeout = 3 * time.Second
 // yet), this intentionally skips ListChatMembersAs rather than hitting 230002
 // as "bot" or borrowing the "user" roster across permission/visibility
 // boundaries; post-invite SendOutbound resolves mentions strictly as "bot".
-func (c *Connector) prepareOptionDegradedMentions(ctx context.Context, opt connectorwire.OutboundOption, target string, mentions []connectorwire.OutboundMention) []string {
+func (c *Connector) prepareOptionDegradedMentions(ctx context.Context, opt connectorwire.OutboundOption, target string, mentions []connectorwire.OutboundMention) []connectorwire.OutboundMention {
 	if len(mentions) == 0 || opt.Disabled {
 		return nil
 	}
@@ -951,7 +939,7 @@ func (c *Connector) classifyOutboundChat(ctx context.Context, identity, target s
 		return false, false
 	}
 	classify := func(chat adapter.Chat) (bool, bool, bool) {
-		direct, known, consistent := replyDirectChatType(chat.ChatType, chat.ChatMode, chat.IsGroup)
+		direct, known, consistent := inboxread.ChatKind(chat.ChatType, chat.ChatMode, chat.IsGroup)
 		if !consistent || !known {
 			return false, false, false
 		}

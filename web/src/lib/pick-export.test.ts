@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ForwardPick } from "./forward";
 import { forwardDraftOf } from "./forward-draft";
 import { FORWARD_MOST, INCLUDE_KEY, messagePick, questionsOf } from "./message-pick";
-import { copiedText, exportMessages, exportSubtitle, pageHeight, pagePlan, pickQuestions, singleMessagePicks, type ExportMessage } from "./pick-export";
+import { copiedText, exportMessages, exportSubtitle, pageHeight, pagePlan, pickQuestions, singleImageScale, singleMessagePicks, type ExportMessage } from "./pick-export";
 import type { Item } from "./types";
 import { t } from "../i18n";
 
@@ -143,6 +143,15 @@ describe("Copy and Export image's text and pages (lib/pick-export.ts)", () => {
       expect(h * scale).toBeLessThanOrEqual(16_000);
       expect(w * scale * h * scale * 4).toBeLessThanOrEqual(64 * 1024 * 1024);
     }
+  });
+
+  it("preserves resolution for ordinary single images and limits long ones by both area and side", () => {
+    expect(singleImageScale(840, 1_000, 3)).toBe(3);
+    expect(singleImageScale(640, 12_000, 2)).toBeCloseTo(16_000 / 12_000);
+    expect(singleImageScale(20_000, 320, 2)).toBe(0.8);
+    const ratio = singleImageScale(840, 6_000, 2);
+    expect(ratio).toBeGreaterThan(1.8);
+    expect(Math.floor(840 * ratio) * Math.floor(6_000 * ratio) * 4).toBeLessThanOrEqual(64 * 1024 * 1024);
   });
 
   it("says the day, or the days, and who answers", () => {

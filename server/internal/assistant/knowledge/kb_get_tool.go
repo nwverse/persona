@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,11 +67,12 @@ func RenderScopedKBGetTool(
 }
 
 // RenderKBGetTool is the kb_get tool's read path: parameter validation, entity resolution, the access
-// policy, recording windows and the optional truncated-transcript hour index. The assistant root supplies the
-// access predicate, locale and recording action-line callbacks.
+// policy, single-day chat reads, recording windows and the optional truncated-transcript hour index.
+// The assistant root supplies the access predicate, locale and recording action-line callbacks.
 func RenderKBGetTool(
+	ctx context.Context, workspaces WorkspaceProvider,
 	e *kb.Engine,
-	kind, id, section, from, to string,
+	kind, id, section, day, from, to string,
 	recentCharsArg *int,
 	limit, maxBytes, offset int,
 	outward bool,
@@ -86,6 +88,15 @@ func RenderKBGetTool(
 	if err != nil {
 		return "", err
 	}
+	day = strings.TrimSpace(day)
+	if day != "" {
+		if kind != kb.KindChat {
+			return "", fmt.Errorf("day is supported only for kind=%q", kb.KindChat)
+		}
+		if !isStrictChatDay(day) {
+			return "", fmt.Errorf("day must be YYYY-MM-DD (got %q)", day)
+		}
+	}
 	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
 	if kind != kb.KindRecording && (from != "" || to != "") {
 		return "", fmt.Errorf("from/to are supported only for kind=%q", kb.KindRecording)
@@ -98,7 +109,11 @@ func RenderKBGetTool(
 	if allowEntity != nil && !allowEntity(resolved) {
 		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
 	}
-	d, err := e.Get(kind, resolved, recentChars)
+	getRecentChars := recentChars
+	if day != "" {
+		getRecentChars = 0
+	}
+	d, err := e.Get(kind, resolved, getRecentChars)
 	if err != nil {
 		if errors.Is(err, kb.ErrNotFound) {
 			hint = appendEntitySuggestions(e, kind, id, hint, outward, allowEntity)
@@ -110,6 +125,13 @@ func RenderKBGetTool(
 	}
 	if outward {
 		kb.FilterDetail(d, hideForGrant(e, nil))
+	}
+	var chatDay *chatDayView
+	if day != "" && (section == "" || section == "all" || section == "messages") {
+		chatDay, err = prepareChatDay(e, d, resolved, day, recentChars, recentCharsArg != nil)
+		if err != nil {
+			return "", fmt.Errorf("%s/%s: %w", kind, id, err)
+		}
 	}
 	var plan *recordingPlan
 	if kind == kb.KindRecording {
@@ -128,6 +150,7 @@ func RenderKBGetTool(
 		kind:           kind,
 		detail:         d,
 		section:        section,
+		chatDay:        chatDay,
 		limit:          limit,
 		offset:         offset,
 		loc:            loc,
@@ -138,6 +161,11 @@ func RenderKBGetTool(
 		recapActions:   recapActions,
 		recordingsAt:   recordingsAt,
 		priority:       priority,
+	}
+	if !outward && kind == kb.KindProject && (section == "compact" || (section == "" || section == "all") && (offset <= 0 || limit > 0)) {
+		if rows := projectContext(ctx, workspaces, d.ID); len(rows) > 0 {
+			return render.projectWithContext(rows, maxBytes), nil
+		}
 	}
 	out, info := render.run(maxBytes)
 	if plan == nil || !plan.indexAllowed() || (!plan.recentClipped && !info.transcriptCut()) {
@@ -168,6 +196,82 @@ func RenderKBGetTool(
 		out, _ = fitKBGetAtLimit(info.raw, path, bodyLimit, 0)
 	}
 	return out + footer, nil
+}
+
+type chatDayView struct {
+	day   string
+	prev  string
+	next  string
+	empty bool
+}
+
+func isStrictChatDay(s string) bool {
+	if len(s) != len("2006-01-02") {
+		return false
+	}
+	t, err := time.Parse("2006-01-02", s)
+	return err == nil && t.Format("2006-01-02") == s
+}
+
+func prepareChatDay(
+	e *kb.Engine,
+	d *kb.Detail,
+	chatID, day string,
+	recentChars int,
+	explicitRecent bool,
+) (*chatDayView, error) {
+	msgs, prev, next, err := e.Day(chatID, day)
+	if errors.Is(err, kb.ErrNotFound) {
+		msgs = nil
+		prev, next = adjacentChatDays(e.Store.Days(chatID), day)
+		err = nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	text := formatChatDayMessages(msgs)
+	empty := len(msgs) == 0
+	if text != "" && explicitRecent {
+		if recentChars <= 0 {
+			text = ""
+		} else {
+			text = textfmt.Clip(text, recentChars)
+		}
+	}
+	d.Recent = text
+	return &chatDayView{day: day, prev: prev, next: next, empty: empty}, nil
+}
+
+func adjacentChatDays(days []string, target string) (prev, next string) {
+	for _, d := range days {
+		if d < target {
+			prev = d
+		} else if d > target && next == "" {
+			next = d
+		}
+	}
+	return prev, next
+}
+
+func formatChatDayMessages(msgs []kb.DayMessage) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, m := range msgs {
+		first, rest, hasRest := strings.Cut(m.Text, "\n")
+		b.WriteString("- ")
+		b.WriteString(first)
+		b.WriteByte('\n')
+		if hasRest {
+			for _, cont := range strings.Split(rest, "\n") {
+				b.WriteString("  ")
+				b.WriteString(cont)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n")
 }
 
 type recordingPlan struct {
@@ -282,21 +386,23 @@ func appendEntitySuggestions(e *kb.Engine, kind, query, hint string, outward boo
 }
 
 type kbGetRender struct {
-	e              *kb.Engine
-	kind           string
-	detail         *kb.Detail
-	section        string
-	limit          int
-	offset         int
-	loc            *time.Location
-	lang           i18n.Lang
-	review         string
-	hideLocalPath  bool
-	scopeHidden    func(kind, id string) bool
-	minutesActions func(id string, m *kb.Minutes) string
-	recapActions   func(id string, rc *kb.DayRecap) string
-	recordingsAt   func(kind, id string) string
-	priority       [][]string
+	e                      *kb.Engine
+	kind                   string
+	detail                 *kb.Detail
+	section                string
+	chatDay                *chatDayView
+	limit                  int
+	offset                 int
+	loc                    *time.Location
+	lang                   i18n.Lang
+	review                 string
+	hideLocalPath          bool
+	scopeHidden            func(kind, id string) bool
+	workspaceContextActive bool
+	minutesActions         func(id string, m *kb.Minutes) string
+	recapActions           func(id string, rc *kb.DayRecap) string
+	recordingsAt           func(kind, id string) string
+	priority               [][]string
 }
 
 type kbGetRenderInfo struct {
@@ -322,7 +428,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		displayPath = ""
 	}
 	if r.kind == kb.KindRecording && (r.section == "" || r.section == "all") && r.limit == 0 && r.offset == 0 {
-		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.scopeHidden, r.priority...)
+		raw := renderKBGetFullRaw(r.e, r.kind, d, 0, 0, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.scopeHidden, nil, r.priority...)
 		if r.hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
@@ -331,7 +437,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
 	if r.section == "messages" && r.limit == 0 && r.offset == 0 && r.kind == kb.KindRecording {
-		raw := RecordingInfo(r.e, d, r.hideLocalPath) + "\n" + renderKBGetMessages(r.kind, d, 0, 0, r.loc)
+		raw := RecordingInfo(r.e, d, r.hideLocalPath) + "\n" + renderKBGetMessages(r.kind, d, 0, 0, r.loc, nil)
 		if r.hideLocalPath {
 			raw = stripKBGetPathHeader(raw, d.Path)
 		}
@@ -351,7 +457,7 @@ func (r kbGetRender) run(maxBytes int) (string, kbGetRenderInfo) {
 		}
 		return out, kbGetRenderInfo{raw: raw, transcriptStart: start, fit: fit}
 	}
-	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.scopeHidden, r.priority...)
+	out := renderKBGetBoundedWithPath(r.e, r.kind, d, r.section, r.limit, maxBytes, r.offset, r.loc, r.lang, r.review, r.minutesActions, r.recapActions, r.recordingsAt, r.hideLocalPath, r.scopeHidden, r.chatDay, r.workspaceContextActive, r.priority...)
 	return out, kbGetRenderInfo{}
 }
 

@@ -1,6 +1,12 @@
 # Lessons: a naming cutover without compatibility
 
-The #277 requirement changed on 2026-11-06: Persona is the only source/runtime spelling, without command aliases, fallback reads or dual writes. Keep actual registered application IDs unchanged; all other renamed contracts require a coordinated, approval-gated [cutover](../operations/persona-cutover.md). Earlier compatibility guarantees are not valid for this version.
+> **Historical lessons from the November 6, 2026 cutover plan.** The November 7 compatibility agreement
+> superseded that plan. The removal instructions and assumptions below describe the earlier experiment.
+> For current behavior, see the [naming contract](../operations/rename.md),
+> [rolling-upgrade matrix](../protocol/rolling-upgrade-compatibility.md) and [upgrade guide](../operations/upgrade.md).
+> The server still handles [legacy names](../../server/internal/compat/legacy.go), and Apple clients preserve
+> [native state](../../apple/Shared/NativeStateMigration.swift). The [cutover plan](../operations/persona-cutover.md)
+> grants no permission to migrate a live installation.
 
 ## Inventory first, replace second, resolve collisions third
 

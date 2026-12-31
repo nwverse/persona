@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -133,14 +135,14 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 	withShellLaunchers(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), finishedTurn(cwd)...)
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
 	knownProbes(t, "work")
 	n.setManaged([]proto.ManagedLauncher{{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"}})
 	const oldPID, newPID = 4242, 4343
 	writeClaudePID(t, home, oldPID, sidA)
 	o.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "repo::"+cwd, cwd, "refs/heads/main", "claude", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main", orcarttest.Agent("tab1:leaf1", "claude", "done")))
-	procs.set("tab1:leaf1", orcaProc{pid: oldPID, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(oldPID, "claude", "", time.Time{}, ""))
 	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	if m := byID(listSessions(t, n)); m[sidA].PaneID != "orca:tab1:leaf1" {
 		t.Fatalf("not listed: %v", m)
@@ -170,7 +172,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 				startLine = cmd
 			}
 			writeClaudePID(t, home, newPID, sidA)
-			procs.set("tab1:leaf1", orcaProc{pid: newPID, agent: "claude"})
+			procs.set("tab1:leaf1", orca.NewProc(newPID, "claude", "", time.Time{}, ""))
 			o.SetProcess("term_1", orcarttest.Running("claude", orcaShellPID))
 			o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 		}
@@ -207,7 +209,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 			t.Errorf("a write outside the agent's terminal process: %v", p)
 		}
 	}
-	if st, _ := n.state.get(sidA); st.Launcher != "work" || st.PendingSwitch != nil {
+	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "work" || st.PendingSwitch != nil {
 		t.Errorf("record after the switch = %+v", st)
 	}
 }

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,20 +24,27 @@ import (
 // and the chat tabs for a chat with no turn yet), a Claude chat's content being its Claude transcript here
 // (runtimetranscript.go), a Codex chat a Codex thread (runtimecodex.go) and every other chat's content Orca's journal
 // (orcahost/bridge_items.go); it sends, interrupts, closes, sets modes, puts Orca's pending approvals and questions on the
-// phone as cards, and keeps listing the chats closed in Orca from its book (orcabridge_book.go).
+// phone as cards, and keeps listing the chats closed in Orca from its book (agentexec/termhost/orca/book.go).
 
 // orcaRuntimeID is the bridge's runtime id: its sessions' space kind, the Orca host's too, so a worktree's chats and
 // terminals share one space.
-const orcaRuntimeID = proto.EngineOrca
+const (
+	orcaRuntimeID = proto.EngineOrca
+	// orcaBridgeRestart is the wait before the bridge runs again after its connection ended.
+	orcaBridgeRestart = 2 * time.Second
+	// defaultOrcaTabsPoll is how often the bridge reads the chat tabs, for chats with no turn yet (worktree.ps lists the rest).
+	defaultOrcaTabsPoll = 5 * time.Second
+)
 
 var (
 	// orcaBridgePoll is how often the bridge reads worktree.ps (unchanged answers are a few bytes) and, for sessions
-	// waiting for an answer, their pending requests.
+	// waiting for an answer, their pending requests. Kept swappable for hostorca_update_test.go.
 	orcaBridgePoll = 1500 * time.Millisecond
-	// orcaBridgeRestart is the wait before the bridge runs again after its connection ended.
-	orcaBridgeRestart = 2 * time.Second
-	// orcaTabsPoll: how often the bridge reads the chat tabs, for chats with no turn yet (worktree.ps lists the rest).
-	orcaTabsPoll = 5 * time.Second
+	// orcaBotsPoll is how often the bridge reads the bots: an item is answered by a person, so seconds do not matter.
+	// Kept swappable for hostorca_live_test.go.
+	orcaBotsPoll = 20 * time.Second
+	// orcaBookPath is the book's file; "" keeps it in memory only. Kept swappable for hostorca_test.go TestMain.
+	orcaBookPath = orca.BookPath
 )
 
 // orcaBridgeState is the bridge the runtime host runs (setOrcaBridge).
@@ -47,8 +57,22 @@ type orcaBridgeState struct {
 	// instance is the runtime.hello instance of the bridge's current connection ("" between connections): the update
 	// inventory tells the built-in bridge from any other runtime by it (orcaBridgeInstance).
 	instance string
-	// roster answers agentbot.roster, with or without a bridge; it has its own lock.
-	roster orcahost.BotRoster
+	// tabsPoll overrides defaultOrcaTabsPoll for tests when positive.
+	tabsPoll time.Duration
+	// bots answers the agentbot calls, with or without a bridge; it has its own locks.
+	bots orcahost.NodeBots
+}
+
+func (b *orcaBridgeState) setTabsPoll(d time.Duration) {
+	b.mu.Lock()
+	b.tabsPoll = d
+	b.mu.Unlock()
+}
+
+func (b *orcaBridgeState) tabsPollInterval() time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return cmp.Or(max(b.tabsPoll, 0), defaultOrcaTabsPoll)
 }
 
 // orcaBridgeInstance is the hello instance of the built-in Orca bridge's current connection, "" when none runs.
@@ -110,11 +134,11 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 	defer cancel()
 	hostEnd, bridgeEnd := net.Pipe()
 	go func() {
-		rh.serveConn(ctx, hostEnd, "", "")
+		rh.serveConn(ctx, hostEnd, "")
 		cancel()
 	}()
 	instance := newUUID()
-	local := orcaBridgeLocal{loadOrcaBook(orcaBookPath()), rh}
+	local := orcaBridgeLocal{orca.OpenBook(orcaBookPath()), rh}
 	defer rh.setOrcaBotHomes(nil) // the bridge's connection ended: nothing folds until it reads the bots again
 	defer rh.setOrcaChats(nil)    // and no worker folds under a chat until it lists them again
 	rh.orca().mu.Lock()
@@ -128,44 +152,31 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 		rh.orca().mu.Unlock()
 	}()
 	bridge := orcahost.NewBridge(c, bridgeEnd, local, rh.logger.Printf)
-	return bridge.Run(ctx, rh.version, instance, orcaBridgePoll, orcaTabsPoll, orcaBotsPoll)
+	defer rh.orca().bots.Runs(bridge)()
+	return bridge.Run(ctx, rh.version, instance, orcaBridgePoll, rh.orca().tabsPollInterval(), orcaBotsPoll)
 }
 
 type orcaBridgeLocal struct {
-	*orcaBook
+	*orca.Book
 	runtime *RuntimeHost
 }
 
 func (local orcaBridgeLocal) NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry {
-	return local.note(entry, now)
+	return local.Book.Note(entry, now)
 }
 
-func (local orcaBridgeLocal) NameChat(orca, name string) { local.Book.Name(orca, name) }
+func (local orcaBridgeLocal) NameChat(orcaID, name string) { local.Book.Name(orcaID, name) }
 
-func (local orcaBridgeLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bool, taken map[string]string, closed map[string]bool, now time.Time) []*orcawire.SessionRow {
-	for _, entry := range local.closed(open, taken, now) {
-		rows = append(rows, orcaClosedRow(entry))
-		taken[entry.Persona] = entry.Orca
-		closed[entry.Persona] = true
-	}
-	local.flush(now, false)
-	return rows
+func (local orcaBridgeLocal) Flush()                               { local.Book.Flush(time.Now(), true) }
+func (local orcaBridgeLocal) ForgetChat(orcaID string)             { local.Book.Forget(orcaID) }
+func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runtime.setOrcaChats(chats) }
+func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
+func (local orcaBridgeLocal) BotsChanged()                         { local.runtime.tellOrcaBots() }
+func (local orcaBridgeLocal) Watched(id string) bool {
+	_, ok := local.runtime.reg.watches.Load().Watched(id)
+	return ok
 }
-
-func (local orcaBridgeLocal) ChatAgent(orca string) string {
-	if entry, ok := local.entry(orca); ok {
-		return entry.Agent
-	}
-	return "claude"
-}
-
-func (local orcaBridgeLocal) Flush()                                  { local.flush(time.Now(), true) }
-func (local orcaBridgeLocal) ForgetChat(orca string)                  { local.forget(orca) }
-func (local orcaBridgeLocal) PublishChats(chats map[string]string)    { local.runtime.setOrcaChats(chats) }
-func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes)    { local.runtime.setOrcaBotHomes(h) }
-func (local orcaBridgeLocal) BotsChanged()                            { local.runtime.tellOrcaBots() }
-func (local orcaBridgeLocal) Watched(id string) bool                  { return local.runtime.reg.isWatched(id) }
-func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
+func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
 func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return orca.Pictures(paths) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
@@ -173,26 +184,28 @@ func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 }
 func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return readonlyStartUnsupported() }
 func (orcaBridgeLocal) PicturePreview(img *proto.Image, size int) (*proto.Image, error) {
-	return previewSessionImage(img, size)
+	return filelocal.PreviewSessionImage(img, size)
 }
 func (orcaBridgeLocal) RealPath(path string) string { return realPath(path) }
 func (orcaBridgeLocal) LauncherModelLimit() int     { return maxLauncherModels }
-func (orcaBridgeLocal) StartPrefix() string         { return orcaStartPrefix }
+func (orcaBridgeLocal) StartPrefix() string         { return orca.StartPrefix }
 func (orcaBridgeLocal) StartID(requested string) string {
-	if !runtimeIDRe.MatchString(requested) || !orcahost.ValidChatID(orcaStartPrefix+requested) {
-		return strings.ReplaceAll(newUUID(), "-", "")
-	}
-	return requested
+	return orca.StartID(requested, func() string { return strings.ReplaceAll(newUUID(), "-", "") })
 }
 
-// orcaClosedRow is the row of a chat closed in Orca, from the book; the typed builder lives in the orca package.
-func orcaClosedRow(e orcaBookEntry) *orcawire.SessionRow { return orca.ClosedRow(e) }
-
-func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	if rh := n.runtimeHost; rh != nil && method == "agentbot.roster" {
-		return rh.orca().roster.Read(ctx, orcaClient(), n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()))
+// orcaBotCall answers a call about the computer's bots or whose chats are theirs, and refuses one about a chat of a bot in a blocked folder, whoever has it.
+func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
+	dirs := n.claudeDirsOwner()
+	if !strings.HasPrefix(method, "agentbot.") {
+		return orca.AboutChats(ctx, method, raw, orcaBookPath, n.orcaBotHomes(), n.sessionFolder, dirs)
 	}
-	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
+	bots := new(orcahost.NodeBots)
+	if n.runtimeHost != nil {
+		bots = &n.runtimeHost.orca().bots
+	}
+	answer, err := bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
+		orcahost.BlocksChats(n.sessionBlocked, n.sessionCwd, dirs.BlocksAgents))
+	return answer, err, true
 }
 
 // tellOrcaBots has the manager read this computer's bots again (agentbot.roster): what it answers changed.
@@ -202,15 +215,8 @@ func (rh *RuntimeHost) tellOrcaBots() {
 	}
 }
 
-type orcaBotHomes = orcahost.BotHomes
-
-func linkOrcaBotRuns(list []proto.Session, homes *orcaBotHomes) { orcahost.LinkBotRuns(list, homes) }
-
-// orcaBotsPoll is how often the bridge reads the bots: an item is answered by a person, so seconds do not matter.
-var orcaBotsPoll = 20 * time.Second
-
 // setOrcaBotHomes keeps what folds under the bots' Home Chats and has the session list pushed again.
-func (rh *RuntimeHost) setOrcaBotHomes(homes *orcaBotHomes) {
+func (rh *RuntimeHost) setOrcaBotHomes(homes *orcahost.BotHomes) {
 	if old := rh.orcaBots.Swap(homes); old.Same(homes) {
 		return
 	}
@@ -220,7 +226,7 @@ func (rh *RuntimeHost) setOrcaBotHomes(homes *orcaBotHomes) {
 }
 
 // orcaBotHomes is what folds under the bots' Home Chats on this computer now; nil without an Orca bridge.
-func (n *Node) orcaBotHomes() *orcaBotHomes {
+func (n *Node) orcaBotHomes() *orcahost.BotHomes {
 	if n.runtimeHost == nil {
 		return nil
 	}

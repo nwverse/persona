@@ -3,6 +3,7 @@
 // says that much.
 import { t } from "../../i18n";
 import type { BriefCriterion } from "../../lib/brief";
+import type { PlanTask } from "../../lib/feed";
 import { waitSummary } from "../../lib/state-label-more";
 import { glanceProgress, glanceWho, taskGlance, todoGlance, type GlanceContext, type GlanceState, type TaskGlance, type TodoGlanceFacts } from "../../lib/task-glance";
 import { parseCoreTaskIdleReason, parseCoreTaskPhase } from "../../lib/task-core-wire";
@@ -17,6 +18,8 @@ export interface CoreGlanceFacts extends GlanceContext {
   lead?: Session;
   /** Why its Agent did not start, in plain words. */
   failure?: string;
+  /** The cached plan task, when available in feed state before an Agent works on it. */
+  planned?: PlanTask;
 }
 
 type CoreGlanceTask = Partial<Pick<TaskDetailRow, "phase" | "idle" | "working" | "needs" | "done_at" | "cancelled_at" | "start_error" | "agents" | "supervision" | "plan_id" | "planned_run">> & {
@@ -91,9 +94,13 @@ export function coreTaskGlance(task: CoreGlanceTask, criteria: readonly BriefCri
   const state = coreGlanceState(task, facts);
   const counted = criteria.filter((c) => c.state !== "dropped");
   const by = task.due_at ? Date.parse(task.due_at) : NaN;
+  const scheduled = task.wait ? Date.parse(task.wait.until ?? task.wait.wake_at ?? "") : NaN;
+  // Core waits omit wake_at for event-driven waits by contract, so an untimed waiting phase is still active.
+  const waitHeld = task.phase === "waiting" && (!Number.isFinite(scheduled) || scheduled > facts.now);
+  const heldUntil = waitHeld && Number.isFinite(scheduled) ? scheduled : undefined;
   return taskGlance(state, {
-    progress: glanceProgress(task.supervision ?? undefined, facts.lead), who: glanceWho(task.agents ?? [], facts.lead, undefined, state, facts, task.planned_run),
-    met: counted.filter((c) => c.state === "met").length, total: counted.length, dueBy: Number.isFinite(by) ? by : undefined,
+    progress: glanceProgress(task.supervision ?? undefined, facts.lead), who: glanceWho(task.agents ?? [], facts.lead, facts.planned, state, facts, task.planned_run),
+    met: counted.filter((c) => c.state === "met").length, total: counted.length, dueBy: Number.isFinite(by) ? by : undefined, waitHeld, heldUntil,
   }, facts.now);
 }
 

@@ -6,6 +6,9 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -25,14 +28,14 @@ func TestAssistantViewSelectsBeforeDecorating(t *testing.T) {
 		"archived": {Title: "Archived conversation", Archived: true},
 	}
 	key := [2]string{"box", "coding"}
-	s.fleet.hooked = map[[2]string]bool{key: true}
+	s.fleet.list.NoteHook(key[0], key[1])
 	// Publish first so both kinds of reads use the same authoritative times.
 	s.publishListAtArchiveMark("box")
 	full, err := s.sessions(context.Background(), "box")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mark, _ := s.fleet.stateMarks.Get(key[0], key[1])
+	mark, _ := s.fleet.list.Published(key[0], key[1])
 	for _, tc := range []struct {
 		space    string
 		archived bool
@@ -51,7 +54,7 @@ func TestAssistantViewSelectsBeforeDecorating(t *testing.T) {
 		if string(gotJSON) != string(wantJSON) || len(got) != tc.count {
 			t.Fatalf("space=%q archived=%v: got %s, want %s", tc.space, tc.archived, gotJSON, wantJSON)
 		}
-		if got, _ := s.fleet.stateMarks.Get(key[0], key[1]); !reflect.DeepEqual(got, mark) || !s.fleet.hooked[key] {
+		if got, _ := s.fleet.list.Published(key[0], key[1]); !reflect.DeepEqual(got, mark) || !s.fleet.list.HasHooks(key[0], proto.Session{SessionID: key[1]}) {
 			t.Fatal("a Persona-only read removed a coding session's state or hook flag")
 		}
 	}
@@ -138,18 +141,18 @@ func TestAssistantViewIncludesLogicalOfflinePinnedLeaders(t *testing.T) {
 func TestSeedStartupBookSessionViews(t *testing.T) {
 	ctx, ft := t.Context(), newFleetTest(t)
 	if err := ft.st.PutSettings(ctx, map[string]any{
-		titlesKey:  map[string]*convTitle{"chat": {MachineID: "mac", Title: "Saved title"}},
-		originsKey: map[string]*convOrigin{"chat": {MachineID: "mac", Origin: OriginTask, Ref: "task-1"}},
+		titlebook.Key: map[string]any{"chat": map[string]any{"machine_id": "mac", "title": "Saved title"}},
+		origins.Key:   map[string]any{"chat": map[string]any{"machine_id": "mac", "origin": conversationhistory.OriginTask, "ref": "task-1"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	m, _ := ft.s.fleetMachine("mac")
-	ft.d.setSessions("mac", []proto.Session{{SessionID: "chat", Cwd: m.assistantCwd(), Title: "Node title"}})
+	m, _ := ft.s.fleetMachineByID("mac", false)
+	ft.d.setSessions("mac", []proto.Session{{SessionID: "chat", Cwd: m.AssistantCwd(), Title: "Node title"}})
 	rows := ft.s.viewConversations(withRequestDevices(ctx, Device{ID: "mac"}), Settings{MachineID: "mac"}, false, "")
-	if got := ft.s.fleet.rep.sessions["chat"]; got.Title != "Saved title" || got.Origin != OriginTask || got.OriginRef != "task-1" {
+	if got := ft.s.fleet.rep.sessions["chat"]; got.Title != "Saved title" || got.Origin != conversationhistory.OriginTask || got.OriginRef != "task-1" {
 		t.Fatalf("startup Fleet cache: %+v", got)
 	}
-	if len(rows) != 1 || rows[0].Title != "Saved title" || rows[0].Origin != OriginTask || rows[0].OriginRef != "task-1" {
+	if len(rows) != 1 || rows[0].Title != "Saved title" || rows[0].Origin != conversationhistory.OriginTask || rows[0].OriginRef != "task-1" {
 		t.Fatalf("startup Assistant conversations: %+v", rows)
 	}
 }
@@ -157,20 +160,20 @@ func TestSeedStartupBookSessionViews(t *testing.T) {
 func TestSeedRetriesUnreadBook(t *testing.T) {
 	ctx, st := t.Context(), newSettingsFaultStore()
 	if err := st.PutSettings(ctx, map[string]any{
-		titlesKey:  map[string]*convTitle{"chat": {MachineID: "mac", Title: "Saved title"}},
-		originsKey: map[string]*convOrigin{"chat": {MachineID: "mac", Origin: OriginUser}},
+		titlebook.Key: map[string]any{"chat": map[string]any{"machine_id": "mac", "title": "Saved title"}},
+		origins.Key:   map[string]any{"chat": map[string]any{"machine_id": "mac", "origin": conversationhistory.OriginUser}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	s := newFleetTestOn(t, st).s
-	st.setFailRead(originsKey)
+	st.setFailRead(origins.Key)
 	s.seedFleetSessionViews(ctx)
 	if s.fleet.rep.seedComplete || s.fleet.rep.sessions["chat"].Title != "Saved title" {
 		t.Fatal("the first seed did not keep the readable book as provisional")
 	}
 	st.setFailRead("")
 	s.seedFleetSessionViews(ctx)
-	if !s.fleet.rep.seedComplete || s.fleet.rep.sessions["chat"].Origin != OriginUser {
+	if !s.fleet.rep.seedComplete || s.fleet.rep.sessions["chat"].Origin != conversationhistory.OriginUser {
 		t.Fatal("the next seed did not recover the origin")
 	}
 }

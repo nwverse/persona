@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/shellread"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -74,16 +75,17 @@ func ReadFormattingPipeline(cmd string, gates []proto.CommandGate, validTimeout 
 			if words[j], dynamic, _ = shellcmd.DecodeWord(arg, nil); dynamic {
 				return false
 			}
+			if i > 0 && hasUnquotedGlob(arg) {
+				return false
+			}
 		}
 		if i > 0 {
 			// Do not inherit larkFilters: sort/uniq have output paths, and this exception never includes interpreters or
-			// general-purpose print commands. Only these fixed stdin/stdout filters qualify.
-			switch words[0] {
-			case "jq", "head", "tail", "grep", "cut", "tr", "wc", "column":
-				continue
-			default:
+			// general-purpose print commands. Only these fixed stdin/stdout filters with validated stdin-only arguments qualify.
+			if !isReadFormattingFilter(words) {
 				return false
 			}
+			continue
 		}
 		if words[0] == "timeout" {
 			if len(words) <= 2 || !validTimeout(words[1]) {
@@ -97,6 +99,161 @@ func ReadFormattingPipeline(cmd string, gates []proto.CommandGate, validTimeout 
 		}
 	}
 	return true
+}
+
+func isReadFormattingFilter(words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	switch words[0] {
+	case "head":
+		return shellread.StdinHeadTailArgs(words[1:])
+	case "jq", "tail", "grep", "wc", "column":
+		return shellread.StreamFilter(words)
+	case "cut":
+		return isStdinCutFilterArgs(words[1:])
+	case "tr":
+		return isSafeTrFilterArgs(words[1:])
+	default:
+		return false
+	}
+}
+
+func hasUnquotedGlob(word *syntax.Word) bool {
+	for _, part := range word.Parts {
+		if lit, ok := part.(*syntax.Lit); ok && strings.ContainsAny(lit.Value, "*?[") {
+			return true
+		}
+	}
+	return false
+}
+
+// isStdinCutFilterArgs accepts cut invocations that read strictly from stdin with no file operands.
+func isStdinCutFilterArgs(args []string) bool {
+	hasSelector := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return hasSelector && i == len(args)-1
+		}
+		if strings.HasPrefix(a, "--") {
+			key, val, inline := strings.Cut(a, "=")
+			switch key {
+			case "--complement", "--only-delimited", "--zero-terminated":
+				if inline {
+					return false
+				}
+			case "--bytes", "--characters", "--fields":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if val == "" {
+					return false
+				}
+				hasSelector = true
+			case "--delimiter", "--output-delimiter":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || len(a) < 2 {
+			return false
+		}
+		for j := 1; j < len(a); j++ {
+			switch a[j] {
+			case 's', 'n', 'z':
+			case 'b', 'c', 'f':
+				val := a[j+1:]
+				if val == "" {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if val == "" {
+					return false
+				}
+				hasSelector = true
+				j = len(a)
+			case 'd':
+				if j+1 == len(a) {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+				j = len(a)
+			default:
+				return false
+			}
+		}
+	}
+	return hasSelector
+}
+
+func isSafeTrFilterArgs(args []string) bool {
+	del, squeeze := false, false
+	afterEnd := false
+	operands := 0
+	for _, a := range args {
+		if !afterEnd && a == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "--") {
+			if operands > 0 {
+				return false
+			}
+			switch a {
+			case "--complement", "--truncate-set1":
+			case "--delete":
+				del = true
+			case "--squeeze-repeats":
+				squeeze = true
+			default:
+				return false
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(a, "-") && len(a) > 1 {
+			if operands > 0 {
+				return false
+			}
+			for j := 1; j < len(a); j++ {
+				switch a[j] {
+				case 'c', 'C', 't':
+				case 'd':
+					del = true
+				case 's':
+					squeeze = true
+				default:
+					return false
+				}
+			}
+			continue
+		}
+		operands++
+	}
+	switch {
+	case del && !squeeze:
+		return operands == 1
+	case !del && squeeze:
+		return operands == 1 || operands == 2
+	default:
+		return operands == 2
+	}
 }
 
 // ArgsHaveShellExpansion reports whether the argument words of one split

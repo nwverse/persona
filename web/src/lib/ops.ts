@@ -3,8 +3,7 @@
 // answering 502/503/504) is sent again with the same id when the socket is back, or after a short wait, for up to a
 // minute before the caller shows its failure; while the socket is down too (the hub redeploying) for as long as the
 // page tells it as a restart (#4174).
-import { api, isTransient } from "./api";
-import { isPreHandlerRouteAbsent } from "./task-twin";
+import { api, ApiError, isTransient } from "./api";
 import { RESTARTING_MS } from "./connection";
 import { isUUID, uuid } from "./format";
 import { isOpen, onHubEvent } from "./store";
@@ -59,7 +58,11 @@ export async function untilDelivered<T>(run: () => Promise<T>, clock: RetryClock
     try {
       return await run();
     } catch (e) {
-      if (!isTransient(e)) throw e;
+      if (!isTransient(e)) {
+        // refused now, after a try that may have arrived: the refusal is no word on that one
+        if (n > 1 && e instanceof ApiError && e.code === "bot_blocked") e.body.delivered = "unknown";
+        throw e;
+      }
       const now = clock.now();
       const away = clock.online ? !clock.online() : false;
       if (away) deadline = Math.max(deadline, start + offlineLimit);
@@ -83,30 +86,5 @@ export function apiOp<T>(path: string, init: Parameters<typeof api>[1] & { opId?
     // still keeps a message from going twice
     if (isUUID(opId)) headers.set(OP_HEADER, opId);
     return api<T>(path, { ...rest, headers });
-  }, clock);
-}
-
-/**
- * An op-id write that tries the canonical `/tasks` twin first and repeats the identical request once at the legacy
- * `/todos` path only on a strict pre-handler route absence (see task-twin.ts). The op id and headers are built once so
- * both attempts and every gap retry carry the same id; a handler refusal is never replayed. Used by ask-answer paths
- * whose hub receipt routing keys off the op id.
- */
-export function apiOpTaskTwin<T>(
-  taskPath: string,
-  legacyPath: string,
-  init: Parameters<typeof api>[1] & { opId?: string } = {},
-  clock?: RetryClock,
-): Promise<T> {
-  const { opId = uuid(), ...rest } = init;
-  return untilDelivered(() => {
-    if (rest.isAuthContextCurrent && !rest.isAuthContextCurrent()) throw new DOMException("Retired operation", "AbortError");
-    const headers = new Headers(rest.headers);
-    if (isUUID(opId)) headers.set(OP_HEADER, opId);
-    const call = (path: string) => api<T>(path, { ...rest, headers });
-    return call(taskPath).catch((error: unknown) => {
-      if (!isPreHandlerRouteAbsent(error)) throw error;
-      return call(legacyPath);
-    });
   }, clock);
 }

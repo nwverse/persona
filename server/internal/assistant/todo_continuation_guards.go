@@ -7,7 +7,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -38,11 +40,11 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 	var picked TodoAgent
 	found := false
 	for _, a := range todo.Agents {
-		if a.active() {
-			if !found || !picked.active() || a.LinkedAt.After(picked.LinkedAt) {
+		if a.Active() {
+			if !found || !picked.Active() || a.LinkedAt.After(picked.LinkedAt) {
 				picked, found = a, true
 			}
-		} else if !found || (!picked.active() && a.LinkedAt.After(picked.LinkedAt)) {
+		} else if !found || (!picked.Active() && a.LinkedAt.After(picked.LinkedAt)) {
 			picked, found = a, true
 		}
 	}
@@ -61,7 +63,7 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 		// enforces the read-only boundary. The exact assignment still matters.
 		info.boundReadonly = r.Todo == todo.ID && r.Capability == "readonly"
 	}
-	info.planReadonly = s.todoStages(ctx)[todo.ID].Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
+	info.planReadonly = s.taskStage(ctx, todo.ID).Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
 	if info.tier == "" || info.model() == "" || strings.TrimSpace(info.session.PermissionMode) == "" || strings.TrimSpace(info.session.Launcher) == "" || !info.planReadonly {
 		if p, idx, err := s.currentPlanAssignment(ctx, todo); err == nil && p != nil && idx >= 0 && idx < len(p.Tasks) {
 			pt := p.Tasks[idx]
@@ -175,16 +177,14 @@ func (e handoffBlockerError) Text(l i18n.Lang) string {
 // and non-escalation invariants before a continuation or provider switch may proceed.
 func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targetMachine, targetPermission string, targetReadonly, isProviderSwitch, ownerWritableApproval bool) error {
 	for _, a := range todo.Agents {
-		if !a.active() {
+		if !a.Active() {
 			continue
 		}
-		s.todos.mu.RLock()
-		other := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]
-		s.todos.mu.RUnlock()
+		other, _, _ := s.todos.sessionWork(a.MachineID, a.SessionID)
 		if other != "" && other != todo.ID {
 			continue
 		}
-		if agyCompanionIDRe.MatchString(a.SessionID) && s.otherTodoOwnsNamedSession(ctx, a, todo.ID) {
+		if taskapp.AgyCompanionIDRe.MatchString(a.SessionID) && s.otherTodoOwnsNamedSession(ctx, a, todo.ID) {
 			continue
 		}
 		var sess proto.Session
@@ -244,17 +244,17 @@ func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred tod
 	if !pred.executionNeedsApproval() || pred.agent.LinkedAt.IsZero() {
 		return db.TodoDecisionRow{}, false
 	}
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok || brief.WorkModeNow != assistantwire.WorkModeExecute {
 		return db.TodoDecisionRow{}, false
 	}
 	for i := len(brief.Log) - 1; i >= 0; i-- {
 		event := brief.Log[i]
-		if event.Kind != briefEventScope {
+		if event.Kind != briefs.EventScope {
 			continue
 		}
 		if event.Todo == todo.ID && event.WorkMode == assistantwire.WorkModeExecute &&
-			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.scopeRevision()) {
+			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.ScopeRevision()) {
 			return s.continuationDecision(ctx, todo, pred, event.DecisionID, event.At)
 		}
 		break

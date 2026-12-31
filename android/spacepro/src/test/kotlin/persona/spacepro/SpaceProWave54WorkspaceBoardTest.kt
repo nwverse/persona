@@ -113,6 +113,24 @@ class SpaceProWave54WorkspaceBoardTest {
         staleRefresh.await()
         assertEquals(listOf("fresh"), coordinator.state.value.board?.cards?.map { it.id })
         assertFalse(coordinator.state.value.loading)
+
+        // When settings.enabled == false, refresh skips readBoard() and disables writes.
+        var boardReads = 0
+        fake.settingsResult = WorkspaceBoardSettingResult.Loaded(WorkspaceBoardSettings(enabled = false, canWrite = true))
+        fake.boardHandler = {
+            boardReads += 1
+            WorkspaceBoardReadResult.Loaded(WorkspaceBoardState(revision = 9L, canWrite = true))
+        }
+        coordinator.refresh()
+        assertEquals(0, boardReads)
+        assertFalse(coordinator.state.value.isBoardEnabled)
+        assertFalse(coordinator.state.value.canWrite)
+
+        // Re-enabling reloads the board automatically.
+        assertTrue(coordinator.toggleBoardEnabled(true))
+        assertEquals(1, boardReads)
+        assertTrue(coordinator.state.value.isBoardEnabled)
+        assertTrue(coordinator.state.value.canWrite)
     }
 
     @Test

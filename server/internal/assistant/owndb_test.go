@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -10,34 +9,8 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
-	"github.com/nwverse/persona/server/internal/assistant/owndb"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 )
-
-// newDatabase is a database of its own next to the test's, dropped at the end.
-func newDatabase(t *testing.T) string {
-	t.Helper()
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	name := dbtest.Scratch(base) // under the run's name: swept with it when the run is killed (#18958)
-	url, err := db.WithDatabase(base, name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.EnsureDatabase(context.Background(), url); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if admin, err := pgx.Connect(context.Background(), base); err == nil {
-			_, _ = admin.Exec(context.Background(), `DROP DATABASE IF EXISTS "`+name+`" WITH (FORCE)`)
-			_ = admin.Close(context.Background())
-		}
-	})
-	return url
-}
 
 // freshOnly names the tests (and so their subtests) that asked for freshDatabases.
 var freshOnly sync.Map
@@ -107,16 +80,4 @@ func countIn(t *testing.T, url, q string) int {
 		t.Fatalf("%s: %v", q, err)
 	}
 	return n
-}
-
-// Two hubs on one Postgres server never share the manager's second database. The container's half is
-// internal/assistant/owndb's TestOwnContainerIDs; this half stays here, the one path the legacy name it checks is
-// registered for (scripts/compatibility-identifiers.json).
-func TestOwnDatabaseNames(t *testing.T) {
-	if n := owndb.OwnDatabaseName("postgres://u:p@[fd00::20]:5432/jarvis?sslmode=disable"); n != "jarvis_manager" {
-		t.Errorf("second database %s", n)
-	}
-	if n := owndb.OwnDatabaseName("postgres://u:p@[fd00::20]:5432/" + strings.Repeat("x", 70)); len(n) > 63 {
-		t.Errorf("too long: %d", len(n))
-	}
 }

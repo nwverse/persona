@@ -75,6 +75,7 @@ type CooldownBook struct {
 	at        map[CooldownKey]*cooldownEntry
 	queue     cooldownQueue
 	nextToken uint64
+	lastNow   time.Time
 }
 
 // KeylessKey derives the dedup identity from the manager, machine, session and exact content.
@@ -97,18 +98,35 @@ func KeylessKey(manager, machineID, sessionID, title, body string) CooldownKey {
 // reserve a live key. Expired entries are removed from the heap root, and a full book evicts its
 // oldest entry, keeping both memory and per-claim work bounded.
 func (b *CooldownBook) Reserve(now time.Time, key CooldownKey) (CooldownReservation, bool) {
+	return b.reserveFor(now, key, KeylessCooldown)
+}
+
+func (b *CooldownBook) reserveFor(now time.Time, key CooldownKey, window time.Duration) (CooldownReservation, bool) {
 	if b == nil {
 		return CooldownReservation{}, true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if !b.lastNow.IsZero() && now.Before(b.lastNow) {
+		clamped := false
+		for _, e := range b.at {
+			if e.at.After(now) {
+				e.at = now
+				clamped = true
+			}
+		}
+		if clamped {
+			heap.Init(&b.queue)
+		}
+	}
+	b.lastNow = now
 	if current := b.at[key]; current != nil {
-		if now.Sub(current.at) < KeylessCooldown {
+		if now.Sub(current.at) < window {
 			return CooldownReservation{}, false
 		}
 		b.removeLocked(current)
 	}
-	for len(b.queue) > 0 && now.Sub(b.queue[0].at) >= KeylessCooldown {
+	for len(b.queue) > 0 && now.Sub(b.queue[0].at) >= window {
 		b.removeLocked(b.queue[0])
 	}
 	if len(b.at) >= MaxCooldownEntries {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -191,10 +192,7 @@ func (c *Poller) Poll(ctx context.Context) (time.Duration, bool, error) {
 		}
 		return 0, false, err
 	}
-	wait := PollDefault
-	if s, err := strconv.Atoi(h.Get("X-Poll-Interval")); err == nil && s > 0 {
-		wait = time.Duration(s) * time.Second
-	}
+	wait := parsePollInterval(h.Get("X-Poll-Interval"))
 	if code == http.StatusNotModified {
 		if st.enter(epoch) {
 			st.polled = true
@@ -228,6 +226,51 @@ func (c *Poller) Poll(ctx context.Context) (time.Duration, bool, error) {
 
 func notificationsPath(page int) string {
 	return fmt.Sprintf("/notifications?per_page=%d&page=%d", NotificationsPage, page)
+}
+
+func parsePollInterval(raw string) time.Duration {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return PollDefault
+	}
+	secs, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(v, "-") {
+			return time.Duration(math.MaxInt64)
+		}
+		return PollDefault
+	}
+	if secs <= 0 {
+		return PollDefault
+	}
+	if secs > math.MaxInt64/int64(time.Second) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// isPermanentDetailError reports whether a thread-detail read failed with a
+// non-retryable 4xx refusal (a deleted PR or permanently inaccessible repo).
+// Transient 5xx, rate limits, timeouts, 401 and network failures stay retryable.
+// The transport formats failures as "GitHub <method>: <code> <status text>".
+func isPermanentDetailError(err error) bool {
+	if err == nil || RateLimited(nil, err) {
+		return false
+	}
+	_, rest, ok := strings.Cut(err.Error(), ": ")
+	if !ok {
+		return false
+	}
+	codeStr, _, _ := strings.Cut(rest, " ")
+	code, parseErr := strconv.Atoi(codeStr)
+	if parseErr != nil {
+		return false
+	}
+	return code >= 400 && code < 500 &&
+		code != http.StatusUnauthorized &&
+		code != http.StatusProxyAuthRequired &&
+		code != http.StatusRequestTimeout &&
+		code != http.StatusTooManyRequests
 }
 
 // laterNotifications reads the pages after the first one, ns, while they come full, up to MaxNotificationPages, and
@@ -347,7 +390,16 @@ func (c *Poller) ApplyNotifications(ctx context.Context, ns []Notification, comp
 			thing, err = c.describe(ctx, n, me, last, epoch)
 		}
 		if err != nil {
-			retry = true
+			// A deleted or permanently inaccessible thread must not hold the poll
+			// watermark back; transient failures keep the list for an immediate retry.
+			if c.io.RatesLow() || !isPermanentDetailError(err) {
+				retry = true
+				continue
+			}
+			// Remember this notification's stamp: otherwise every later poll spends
+			// the bounded detail budget on the same permanent refusal. A changed
+			// updated_at is a new stamp and is read once more.
+			seen[n.ID] = stamp
 			continue
 		}
 		thing.Thread, thing.Kind, thing.Label = thread, kind, label

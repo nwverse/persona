@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -231,11 +231,6 @@ func setContext(s *proto.Session, m quickMeta) {
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), 0, m.contextFullWindow))
 }
 
-// Claude Desktop's meter uses the effective budget when its process sets an earlier compaction threshold.
-func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
-	claude.SetClaudeProcessWindow(s, env)
-}
-
 // setRuntimeContext is setContext for a runtime's session whose conversation is a transcript here (Paseo). The model
 // the runtime runs it as decides the window when it names the 1M variant: the transcript records the id without the
 // suffix, and behind a gateway another id altogether, so such a session read as 200k, or as no window at all, until
@@ -245,7 +240,7 @@ func setClaudeProcessWindow(s *proto.Session, env map[string]string) {
 // Paseo makes of that prompt (runtimetitle.go, #8133).
 func setRuntimeContext(s *proto.Session, m quickMeta) {
 	setContext(s, m)
-	runtimeTitleSource(s, m)
+	runtimereg.TitleSource(s, m.first)
 	if s.ContextTokens == 0 || m.contextWindow > 0 || m.modelFallback != nil {
 		return
 	}
@@ -276,8 +271,8 @@ func (n *Node) sessionManagedLauncher(id, explicit string) (proto.ManagedLaunche
 	name := explicit
 	if name == "" && id != "" {
 		if n.state != nil {
-			if st, ok := n.state.get(id); ok && st.Launcher != "" {
-				name = st.Launcher
+			if st, ok := n.state.Get(id); ok && st.Launcher() != "" {
+				name = st.Launcher()
 			}
 		}
 		if name == "" {
@@ -292,7 +287,7 @@ func (n *Node) sessionManagedLauncher(id, explicit string) (proto.ManagedLaunche
 	if name == "" {
 		return proto.ManagedLauncher{}, false
 	}
-	return n.managedLauncher(name)
+	return n.managed.Launcher(name)
 }
 
 // sessionFallbackModels returns the session's configured/displayed model IDs to try after m.model when no refusal or
@@ -305,8 +300,8 @@ func (n *Node) sessionFallbackModels(s *proto.Session, m quickMeta) []string {
 	if s.RequestedModel != nil && *s.RequestedModel != "" {
 		requested = *s.RequestedModel
 	} else if n != nil && n.state != nil && s.SessionID != "" {
-		if st, ok := n.state.get(s.SessionID); ok && st.Model != "" {
-			requested = st.Model
+		if st, ok := n.state.Get(s.SessionID); ok && st.Model() != "" {
+			requested = st.Model()
 		}
 	}
 	hasShown := s.Model != "" && s.Model != m.model
@@ -354,23 +349,17 @@ func (n *Node) sessionAutoCompactThreshold(id, explicitLauncher string, window i
 	threshold := 0
 	if id != "" && n.state != nil {
 		// The window the manager held it to: the main conversation's or a leader conversation's (#15318).
-		if st, ok := n.state.get(id); ok && st.MainCompactWindow > 0 {
-			threshold = smallerCapacity(threshold, st.MainCompactWindow)
+		if st, ok := n.state.Get(id); ok && st.MainCompactWindow() > 0 {
+			threshold = smallerCapacity(threshold, st.MainCompactWindow())
 		}
 	}
 	if l, ok := n.sessionManagedLauncher(id, explicitLauncher); ok && l.CompactWindow > 0 {
 		threshold = smallerCapacity(threshold, l.CompactWindow)
 	}
 	if id != "" {
-		n.mu.Lock()
-		p := n.processes.Session(id)
-		n.mu.Unlock()
-		if p != nil {
-			p.mu.Lock()
-			dw := p.declaredWindow
-			p.mu.Unlock()
-			if dw > 0 && (window <= 0 || dw < window) {
-				threshold = smallerCapacity(threshold, dw)
+		if ref, ok := n.Assistants().Current(id); ok {
+			if idn, _ := n.Assistants().Read(ref); idn.DeclaredWindow > 0 && (window <= 0 || idn.DeclaredWindow < window) {
+				threshold = smallerCapacity(threshold, idn.DeclaredWindow)
 			}
 		}
 	}
@@ -460,39 +449,4 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
 		return
 	}
 	s.SetContextBreakdown(transcript.BuildContextBreakdown(m.contextStats, int(s.ContextTokens), int(s.ContextWindow), autoCompact, m.contextFullWindow))
-}
-
-// applyLauncherContextWindow fills ContextWindow on a decorated non-Codex row (such as a cached offline Claude row)
-// whose transcript reported tokens without a recorded window before Launcher or the launcher catalog was available.
-func (n *Node) applyLauncherContextWindow(s *proto.Session, pass *codexListPass) {
-	if n == nil || s == nil || s.ContextTokens == 0 || s.Launcher == "" || s.Agent == "codex" || s.ModelFallback != nil {
-		return
-	}
-	if s.Agent == agyAgent {
-		n.resolveAgyContextWindowIn(s, pass)
-		return
-	}
-	if s.ContextWindow != 0 && s.ContextWindow != claudeWindow {
-		return
-	}
-	l, ok := n.managedLauncher(s.Launcher)
-	if !ok {
-		return
-	}
-	var req string
-	if s.RequestedModel != nil {
-		req = *s.RequestedModel
-	}
-	w := launcherContextWindow(l, int(s.ContextTokens), s.Model, req)
-	if w > 0 {
-		s.ContextWindow = proto.Tokens32(w)
-		if existing := s.ContextBreakdown(); existing != nil {
-			cp := existing.Clone()
-			cp.Free = proto.Int(max(int(s.ContextWindow)-int(s.ContextTokens), 0))
-			if autoCompact := n.sessionAutoCompactThreshold(s.SessionID, s.Launcher, int(s.ContextWindow)); autoCompact > 0 && cp.AutoCompactThreshold == nil {
-				cp.AutoCompactThreshold = proto.Int(autoCompact)
-			}
-			s.SetContextBreakdown(cp)
-		}
-	}
 }

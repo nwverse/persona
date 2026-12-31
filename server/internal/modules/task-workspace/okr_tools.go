@@ -9,10 +9,10 @@ import (
 )
 
 // authorizeLeadCall verifies the tool call is the live lead seat of direction and pins the
-// authoritative tenure for a lead-class write. A request tenure that names a different, non-legacy
-// tenure is rejected, so a former session or stale body cannot operate on an old term. The returned
-// tenure is the same storage scope the HTTP and read paths resolve (including the unbound legacy
-// "current" scope), so MCP and the web UI never split one direction across two tenure records.
+// authoritative direction storage scope for a lead-class write. A request tenure that names an
+// unrelated or non-active historical term is rejected, while omitting tenure_id or passing the
+// live manager tenure or the direction's resolved storage scope converges onto the same record,
+// so the current lead can keep writing to cycles created under an earlier tenure.
 func (s *okrStore) authorizeLeadCall(ctx context.Context, call modapi.ToolCall, direction string, requestedTenure okrwire.TenureID) (okrwire.TenureID, error) {
 	if direction == "" {
 		return "", okrInvalidf("direction id is required")
@@ -24,15 +24,13 @@ func (s *okrStore) authorizeLeadCall(ctx context.Context, call modapi.ToolCall, 
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errOKRForbidden, err)
 	}
-	requested := string(requestedTenure)
-	if requested != "" && requested != okrInitialTenure && requested != string(managerTenure) {
-		return "", fmt.Errorf("%w: requested tenure %q is not the current lead tenure", errOKRForbidden, requestedTenure)
-	}
-	// Pass the manager tenure as the live hint; resolveTenure transparently stays on the unbound
-	// legacy scope until the manager tenure owns a binding or protection record.
 	storageTenure, err := s.resolveTenure(ctx, direction, string(managerTenure))
 	if err != nil {
 		return "", err
+	}
+	requested := string(requestedTenure)
+	if requested != "" && requested != okrInitialTenure && requested != string(managerTenure) && requested != storageTenure {
+		return "", fmt.Errorf("%w: requested tenure %q is not the current lead tenure", errOKRForbidden, requestedTenure)
 	}
 	return okrwire.TenureID(storageTenure), nil
 }
@@ -64,6 +62,14 @@ func okrTools(store *okrStore, prompts modapi.PromptPort) []modapi.MCPTool {
 			}
 			pinCycleRequest(&in, direction, tenure)
 			return toolWorkspaceResult(store.saveCycle(ctx, in))
+		}),
+		workspaceTool(prompts, "workspace_okr_key_result_update", func(ctx context.Context, call modapi.ToolCall, _ string, in okrwire.KeyResultUpdateRequest) (modapi.ToolResult, error) {
+			tenure, err := store.authorizeLeadCall(ctx, call, string(in.DirectionID), in.TenureID)
+			if err != nil {
+				return modapi.ToolResult{}, err
+			}
+			in.TenureID = tenure
+			return toolWorkspaceResult(store.updateKeyResult(ctx, in))
 		}),
 		workspaceTool(prompts, "workspace_okr_observation_record", func(ctx context.Context, call modapi.ToolCall, _ string, in okrwire.ObservationWriteRequest) (modapi.ToolResult, error) {
 			tenure, err := store.authorizeLeadCall(ctx, call, string(in.DirectionID), in.TenureID)

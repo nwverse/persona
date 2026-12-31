@@ -12,9 +12,10 @@ struct PersonalAgentSessionView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var session: PersonalAgentSession
-    @State private var messages: [PersonalAgentMessage] = []
-    /// What the page draws of `messages`; both are set together (`show`).
-    @State private var lines: [PersonalAgentLine] = []
+    /// Finished line projection built incrementally off the main actor; compared by integer revision, never whole history.
+    @State private var transcript = PersonalAgentTranscript()
+    /// Opened step runs and individual steps, kept by step id across lazy scrolling and incremental updates.
+    @State private var openTools = OpenTools()
     @State private var cursor: String?
     @State private var hasMore = false
     @State private var loadingOlder = false
@@ -53,7 +54,7 @@ struct PersonalAgentSessionView: View {
                     if let error {
                         Label(error, systemImage: Theme.Icon.error).font(Theme.Font.caption).foregroundStyle(Theme.danger)
                     }
-                    ForEach(lines) { line in
+                    ForEach(transcript.lines) { line in
                         switch line {
                         case .words(let m):
                             PersonalAgentBubble(message: m)
@@ -67,10 +68,11 @@ struct PersonalAgentSessionView: View {
                 }
                 .padding(Theme.Space.l)
             }
-            .onChange(of: messages.count + pending.count) { _, _ in
+            .onChange(of: transcript.tailRevision + pending.count) { _, _ in
                 withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
+        .environment(\.openTools, openTools)
         .modifier(PersonalAgentReplyLinks())
         .safeAreaInset(edge: .bottom) { composer }
         .navigationTitle(session.title)
@@ -207,24 +209,15 @@ struct PersonalAgentSessionView: View {
         if let i = pending.firstIndex(where: { $0.id == id }) { pending[i].state = state }
     }
 
-    private func show(_ list: [PersonalAgentMessage]) {
-        guard list != messages else { return }
-        messages = list
-        lines = PersonalAgentLine.lines(of: list)
-    }
-
     private func reload(markRead: Bool) async {
         guard let api = model.api else { return }
         do {
             let page = try await api.personalAgentMessages(session.id)
-            await PersonalAgentReply.warm(page.messages)
             if let s = page.session { session = s }
-            // Older pages already loaded stay; the newest page replaces the tail it overlaps.
-            let newest = Set(page.messages.map(\.id))
-            let kept = messages.filter { !newest.contains($0.id) && ($0.position ?? .max) < (page.messages.first?.position ?? .max) }
-            show(kept + page.messages)
-            if cursor == nil || kept.isEmpty { cursor = page.nextCursor; hasMore = page.hasMore }
-            settlePending()
+            // Older pages already loaded stay; the newest page updates only the tail off the main actor.
+            let keptEarlier = await transcript.applyLatest(page.messages)
+            if cursor == nil || !keptEarlier { cursor = page.nextCursor; hasMore = page.hasMore }
+            settlePending(against: page.messages)
             error = nil
             let tail = page.messages.last?.id ?? ""
             if markRead || tail != readTail {
@@ -238,13 +231,14 @@ struct PersonalAgentSessionView: View {
 
     /// The stored copy of a sent message has no `local` field (observed 2026-10-31): a sent bubble goes away once a
     /// user message with the same words (as the agent chat compares them, `PendingMessage.same`) shows up after it was
-    /// sent.
-    private func settlePending() {
+    /// sent. Checked against the newest page only (O(page.count), never the whole history).
+    private func settlePending(against newest: [PersonalAgentMessage]) {
+        guard !pending.isEmpty else { return }
         pending.removeAll { p in
             guard p.state == .sent else { return false }
             let since = Int64((p.sentAt.timeIntervalSince1970 - 60) * 1000)
-            return messages.contains { $0.role == "user" && PendingMessage.same($0.plainText, p.text) && ($0.createTimeMs ?? 0) >= since }
-                || messages.contains { $0.local?.clientId == p.id }
+            return newest.contains { $0.role == "user" && PendingMessage.same($0.plainText, p.text) && ($0.createTimeMs ?? 0) >= since }
+                || newest.contains { $0.local?.clientId == p.id }
         }
     }
 
@@ -254,9 +248,7 @@ struct PersonalAgentSessionView: View {
         defer { loadingOlder = false }
         do {
             let page = try await api.personalAgentMessages(session.id, cursor: c)
-            await PersonalAgentReply.warm(page.messages)
-            let have = Set(messages.map(\.id))
-            show(page.messages.filter { !have.contains($0.id) } + messages)
+            await transcript.prependOlder(page.messages)
             cursor = page.nextCursor
             hasMore = page.hasMore
         } catch {
@@ -266,9 +258,13 @@ struct PersonalAgentSessionView: View {
 }
 
 /// A message's words: the user's own in a bubble as typed, an Agent's as its Markdown, with reactions and attachments.
-struct PersonalAgentBubble: View {
-    let message: PersonalAgentMessage
+struct PersonalAgentBubble: View, Equatable {
+    nonisolated let message: PersonalAgentMessage
     private var mine: Bool { message.role == "user" }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.message == rhs.message
+    }
 
     var body: some View {
         VStack(alignment: mine ? .trailing : .leading, spacing: Theme.Space.xs) {
@@ -315,10 +311,14 @@ struct PersonalAgentReply: View {
 
     /// Parses the replies of `messages` off the main actor, so drawing them only looks the result up
     /// (docs/apple/performance.md, P4).
-    @concurrent static func warm(_ messages: [PersonalAgentMessage]) async {
+    nonisolated static func warmSync(_ messages: [PersonalAgentMessage]) {
         for message in messages where message.role != "user" {
             for block in message.blocks where block.type == "text" { _ = MarkdownMemo.lines(block.text ?? "") }
         }
+    }
+
+    @concurrent static func warm(_ messages: [PersonalAgentMessage]) async {
+        warmSync(messages)
     }
 }
 

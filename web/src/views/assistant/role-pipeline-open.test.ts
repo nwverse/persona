@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { collaborationRoleSlug, rolePipelineStageID, type RolePipelineSummary } from "../../lib/task-core-wire";
-import {
-  rolePipelineAttention, rolePipelineAutoProcessing, rolePipelineInConversation, rolePipelineNeedsOwner,
-  rolePipelineParked, rolePipelineVisibleInDock,
-} from "./role-pipeline-open";
+import { rolePipelineInConversation, rolePipelineVisibleInDock } from "./role-pipeline-open";
+import { rolePipelineAttention, rolePipelineAutoProcessing, rolePipelineNeedsOwner, rolePipelineParked } from "./role-pipeline-attention";
 
 const rp = (over: Partial<RolePipelineSummary> = {}): RolePipelineSummary => ({
   state: "running",

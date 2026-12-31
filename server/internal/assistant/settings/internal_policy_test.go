@@ -34,7 +34,7 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		"assistant.supervised_tasks_quiet_unread",
 		"assistant.fold_routine_relay_replies",
 		"assistant.prompt_runtime_slim",
-		PromptWorkerSlimKey,
+		"assistant.prompt_worker_slim",
 		"assistant.prompt_context_dedup",
 		"assistant.interject_background",
 		"assistant.task_workspace_preference",
@@ -48,8 +48,8 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		"assistant.review_sample_percent",
 		"assistant.agent_tasks",
 		"assistant.task_lessons",
-		"assistant.kb_topics",
 		"assistant.memory_dreaming",
+		MemoryTurnDisplayKey,
 		"assistant.memory_extension_standing_bytes",
 		"assistant.auto_supervision_mode",
 		"assistant.auto_supervision_messages",
@@ -300,5 +300,22 @@ func TestPayloadGuards(t *testing.T) {
 	}
 	if v := EvaluateLimitFallbacksGuard([]string{"claude"}, []string{"claude", "agy@work"}, isAPI, nil); v.DecisionClass() != proto.DecisionInPerson || v.ReversibleOK() {
 		t.Fatalf("Antigravity account fallback must require owner confirmation: %+v", v)
+	}
+}
+
+func TestLauncherRemovalPreservesPayloadGuards(t *testing.T) {
+	model := "old"
+	before := assistantwire.ModelProfile{Launchers: map[string]assistantwire.LauncherModels{"paid": {Model: &model}}}
+	paid := func(name string) bool { return name == "paid" }
+	empty := assistantwire.ModelProfile{}
+	if v := EvaluateProfileBindingsGuard(before, empty, nil, paid, nil); v.DecisionClass() != proto.DecisionDirection || !v.ReversibleOK() {
+		t.Fatalf("removing a metered override adds no spend: %+v", v)
+	}
+	if v := EvaluateProfileBindingsGuard(empty, before, nil, paid, nil); v.DecisionClass() != proto.DecisionMoney || v.ReversibleOK() {
+		t.Fatalf("restoring a metered override must be guarded: %+v", v)
+	}
+	after := assistantwire.ModelProfile{Purposes: map[string]assistantwire.ModelBinding{"assistant": {Provider: "launcher.gw", PermissionMode: "bypassPermissions"}}}
+	if v := EvaluateProfileBindingsGuard(before, after, nil, paid, nil); v.DecisionClass() != proto.DecisionInPerson || v.ReversibleOK() {
+		t.Fatalf("removal masked escalation: %+v", v)
 	}
 }

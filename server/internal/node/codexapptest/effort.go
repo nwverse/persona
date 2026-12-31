@@ -2,6 +2,8 @@ package codexapptest
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // RemoteSettings binds a scenario to the real node entry points and the
@@ -65,6 +68,21 @@ type SettingsServer struct {
 	SetEffort   func(string)
 	SwitchModel func(string)
 	Respond     func(func(string, map[string]any) (any, bool))
+}
+
+// SandboxPolicy is the sandbox a turn in mode asks for, as the untyped fields a fake app-server reports.
+func SandboxPolicy(mode, memDir string) map[string]any {
+	_, s := codex.PolicyFor(mode).Turn(memDir).ProjectTurn()
+	sandbox := map[string]any{"type": s.Type}
+	if s.NetworkAccess != nil {
+		sandbox["networkAccess"] = *s.NetworkAccess
+	}
+	if s.WritableRoots != nil {
+		sandbox["writableRoots"] = *s.WritableRoots
+		sandbox["excludeSlashTmp"] = *s.ExcludeSlashTmp
+		sandbox["excludeTmpdirEnvVar"] = *s.ExcludeTmpdirEnvVar
+	}
+	return sandbox
 }
 
 func workspacePolicy(home string) map[string]any {
@@ -619,6 +637,16 @@ func CheckAgentPermissionGuards(t *testing.T, setup func(*testing.T) RemoteSetti
 			}
 			if row := h.Row(t, h.ThreadID); row.Capabilities != nil && row.Capabilities.PermissionModes != 0 {
 				t.Fatalf("unsafe capabilities: %+v", row.Capabilities)
+			}
+			// Only a session dispatched read-only is told so, whatever else keeps its mode fixed (#46122).
+			var why struct {
+				DispatchReadonly bool `json:"dispatch_readonly"`
+			}
+			if refused, ok := errors.AsType[*rpc.Error](err); ok {
+				_ = json.Unmarshal(refused.Data, &why)
+			}
+			if why.DispatchReadonly != (name == "readonly") {
+				t.Errorf("dispatch_readonly = %t: %v", why.DispatchReadonly, err)
 			}
 		})
 	}

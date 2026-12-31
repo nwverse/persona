@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -39,7 +40,7 @@ func newShutdownOrderStore() *shutdownOrderStore {
 }
 
 func (s *shutdownOrderStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == eventLogKey && s.eventLogFailure != nil {
+	if key == "hub.event_log" && s.eventLogFailure != nil {
 		s.record("event log attempted")
 		return s.eventLogFailure(ctx)
 	}
@@ -135,14 +136,14 @@ func TestControlledShutdownRequiresEventLogHandover(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newTestHub(t)
 				h.slot = &hubedge.Slot{} // The Edge owns rollback and needs a durable writer acknowledgement.
-				h.events = newEventLog()
+				h.replay.Rotate(socketflow.NewStream("test"))
 				h.shutdown = newShutdownBudget(h.cfg)
 				t.Cleanup(h.shutdown.close)
 				h.stopping.Store(true)
 				store := newShutdownOrderStore()
 				store.hub, store.eventLogFailure = h, tc.fail
 				h.store = store
-				journal, pending := prepareControlledAttempt(t, h.upd.dir)
+				journal, pending := prepareControlledAttempt(t, h.upd.Dir)
 				before, err := journal.Inspect()
 				if err != nil {
 					t.Fatal(err)
@@ -153,7 +154,7 @@ func TestControlledShutdownRequiresEventLogHandover(t *testing.T) {
 				if got, _ := store.snapshot(); !slices.Equal(got, []string{"event log attempted", "database closed"}) {
 					t.Fatalf("shutdown steps = %v", got)
 				}
-				if err := h.upd.finishControlledShutdown(pending, stopped); !errors.Is(err, tc.want) {
+				if err := h.upd.FinishControlledShutdown(pending, stopped); !errors.Is(err, tc.want) {
 					t.Fatalf("controlled shutdown returned %v, want %v", err, tc.want)
 				}
 				status, err := journal.Inspect()

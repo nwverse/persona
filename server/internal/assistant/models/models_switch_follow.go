@@ -17,29 +17,13 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// SwitchAllConversationHost is what the assistant tells Switch all models about one of its conversations: its title,
-// what it is to the assistant, and the purpose whose default it follows without a model of its own
-// (Service.conversationModelPurpose). A host without it shows the short session id, role other and the Persona chat
-// default.
-type SwitchAllConversationHost interface {
-	SwitchAllConversation(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
-}
-
-// FollowAcrossAgentsHost says whether a conversation whose defaults run another kind of agent can follow them too,
-// handed off on its next message: assistant.follow_defaults_across_agents is on and conversation segments are enabled
-// (a handoff is a segment switch, so without segments none would start). A host without it keeps it off.
-type FollowAcrossAgentsHost interface {
-	FollowAcrossAgents(ctx context.Context) bool
-}
-
 func (c *Component) followAcrossAgents(ctx context.Context) bool {
-	h, ok := c.host.(FollowAcrossAgentsHost)
-	return ok && h.FollowAcrossAgents(ctx)
+	return c.policy != nil && c.policy.FollowAcrossAgents(ctx)
 }
 
 func (c *Component) switchAllConversation(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
-	if h, ok := c.host.(SwitchAllConversationHost); ok {
-		title, role, purpose := h.SwitchAllConversation(ctx, machine, sid)
+	if c.policy != nil {
+		title, role, purpose := c.policy.SwitchAllConversation(ctx, machine, sid)
 		if !role.Valid() {
 			role = assistantwire.ModelConversationRoleOther
 		}

@@ -5,20 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
 var (
 	// ReplayNotifyTimeout bounds one replayed notification.
 	ReplayNotifyTimeout = 5 * time.Second
-	// ReplayRetryAfter are the waits before a connection tries again what the manager did not take: the session state
-	// (reloadState, node.go) and the notifications its replay kept (RetryNotifications). The last one repeats.
-	ReplayRetryAfter = []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute}
 	// ReplayGoneGrace: after a notification timed out, how long the replay looks whether the connection went with it
 	// (then no try is counted).
 	ReplayGoneGrace = 250 * time.Millisecond
@@ -68,6 +67,7 @@ func (n *Replay) Run(ctx context.Context, sp *Spool, replayed chan struct{}, sta
 	}
 	sp.replayMu.Lock() // the last connection's replay may still be on its last entry
 	defer sp.replayMu.Unlock()
+	sp.newPass()
 	sent, stale, ahead, blocked := 0, 0, 0, 0
 	later := false // a notification timed out, or the hub is away: the others wait for the retries, not the gate
 	defer func() {
@@ -89,7 +89,7 @@ func (n *Replay) Run(ctx context.Context, sp *Spool, replayed chan struct{}, sta
 		switch {
 		case time.Since(e.At) > SpoolMaxAge:
 			stale++
-		case n.allowEntry != nil && !n.allowEntry(e.Kind, e.Request):
+		case !n.allows(e):
 			blocked++
 		case e.Kind == "hook" && n.ahead.Behind(e):
 			n.replayQuestion(e) // stale news is dropped, but a resumed hook still needs its exact question state
@@ -187,16 +187,21 @@ func (a *ReplayAhead) finish() {
 const (
 	notifySent     = iota // handed over: it leaves the spool
 	NotifyGone            // the connection is gone: kept, no try counted
-	notifyBusy            // the manager still has an earlier try (nodeproto.ErrSpoolBusy): kept, no try counted
+	notifyBusy            // an earlier try is still on its way (also nodeproto.ErrSpoolBusy): kept, no try counted
 	notifyHubAway         // the manager cannot reach the hub now (nodeproto.ErrHubAway): kept, no try counted
 	notifyRefused         // refused: kept, a try counted
 	notifyTimedOut        // not answered in ReplayNotifyTimeout: kept, a try counted
-	notifyDropped         // refused for good, or once too often: gone from the spool
+	notifyDropped         // refused for good, or once too often, or delivered by its own call: gone from the spool
 )
 
 // ReplayNotify hands the manager one kept notification. It counts a failed try (sp.failed) when it was refused or not
 // answered, and drops one that can never be sent; it does not remove a sent one.
 func (n *Replay) ReplayNotify(ctx context.Context, sp *Spool, e spoolEntry) int {
+	if onItsWay, delivered := sp.ownCall(e.ID); onItsWay {
+		return notifyBusy
+	} else if delivered {
+		return notifyDropped
+	}
 	cctx, cancel := context.WithTimeout(ctx, ReplayNotifyTimeout)
 	req := e.Request
 	req.Pane = n.ownPane(req.Pane) // kept as the client sent it (serveSock translates live ones)
@@ -250,8 +255,25 @@ func (n *Replay) peerGone(ctx context.Context) bool {
 	}
 }
 
-// RetryWait is the wait before try i+2 of something this connection tries again (ReplayRetryAfter).
-func RetryWait(i int) time.Duration { return ReplayRetryAfter[min(i, len(ReplayRetryAfter)-1)] }
+var replayRetryOverride atomic.Pointer[[]time.Duration]
+
+// OverrideReplayRetryAfterForTest publishes a private schedule for serial tests.
+// A connection may still be reading it when cleanup restores the previous one.
+func OverrideReplayRetryAfterForTest(first time.Duration, rest ...time.Duration) func() {
+	waits := append([]time.Duration{first}, rest...)
+	previous := replayRetryOverride.Swap(&waits)
+	return func() { replayRetryOverride.Store(previous) }
+}
+
+// RetryWait is the wait before try i+2 for session state and replayed notifications.
+// The last wait repeats. Use one schedule for both the length and the lookup.
+func RetryWait(i int) time.Duration {
+	waits := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute}
+	if override := replayRetryOverride.Load(); override != nil {
+		waits = *override
+	}
+	return waits[min(i, len(waits)-1)]
+}
 
 // SleepContext waits d, false when ctx ends first.
 func SleepContext(ctx context.Context, d time.Duration) bool {
@@ -265,8 +287,14 @@ func SleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// RetryNotifications tries again, on this connection, the notifications its replay kept: after each wait of
-// ReplayRetryAfter (the last one repeating), until none is left or the connection ends. Refusals count, so one goes
+// allows: the user has not stopped what an event or notification that was kept is about.
+func (n *Replay) allows(e spoolEntry) bool {
+	return n.allowEntry == nil || n.allowEntry(e)
+}
+
+// RetryNotifications tries again, on this connection, the notifications its replay kept, and one that the connection
+// before put in the spool after the replay had looked: after each wait from RetryWait (the last one repeating),
+// until none is left or the connection ends. Refusals count, so one goes
 // after SpoolTriesMost of them; "not now" answers (the manager still sending it, or away from the hub) do not, and
 // only the age limit (SpoolMaxAge, from when standby took it) bounds those. New hooks do not wait for this: the gate
 // opened with the replay.
@@ -282,6 +310,7 @@ func (n *Replay) RetryNotifications(ctx context.Context, sp *Spool) {
 func (n *Replay) RetryNotificationsOnce(ctx context.Context, sp *Spool) (again bool) {
 	sp.replayMu.Lock()
 	defer sp.replayMu.Unlock()
+	sp.newPass()
 	done := spoolRemovals{sp: sp, logf: n.logf}
 	defer done.flush()
 	seen := make(map[string]bool)
@@ -301,7 +330,7 @@ func (n *Replay) RetryNotificationsOnce(ctx context.Context, sp *Spool) (again b
 			done.add(e.ID)
 			continue
 		}
-		if n.allowEntry != nil && !n.allowEntry(e.Kind, e.Request) {
+		if !n.allows(e) {
 			n.logf("spool: notification %s blocked by stop-loss, dropped unsent", e.ID)
 			done.add(e.ID)
 			continue
@@ -365,16 +394,54 @@ type Replay struct {
 	ownPane      func(string) string
 	observe      func(nodeclient.Request, hookwire.Input, time.Time) (string, bool)
 	send         func(event) error
-	notifyCall   func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error)
+	notifyCall   NotifyCall
 	disconnected <-chan struct{}
 	controlReady <-chan struct{}
-	allowEntry   func(kind string, req nodeclient.Request) bool
+	allowEntry   func(spoolEntry) bool
+	noticeOwner  func(pane string) (session, shared string)
 	logf         func(string, ...any)
 }
 
-// WithControlBarrier configures an optional control-plane readiness channel and per-entry predicate
+// WithStopLoss holds the replay until state's directives are here, and asks them about every entry. lookup says what a
+// session belongs to; its workflow is the task of the workspace that the session shares. A notification names no session:
+// it is about the one that asked for it, and about the task (todo) which that one was started for.
+func (n *Replay) WithStopLoss(state *stoploss.NodeState, lookup func(session string) (workflow, direction, launcher, model string), paneSession, todo func(string) string) *Replay {
+	n.noticeOwner = func(pane string) (session, shared string) {
+		session = paneSession(pane)
+		if session != "" {
+			shared, _, _, _ = lookup(session)
+		}
+		return session, shared
+	}
+	return n.withControlBarrier(state.ControlReady(), func(e spoolEntry) bool {
+		kind, req := e.Kind, e.Request
+		if !state.AllowSpoolInput(kind, req.Input, lookup) {
+			return false
+		}
+		session := req.SessionID // which Notify wrote down
+		if session == "" && kind == "notify" {
+			session = paneSession(n.ownPane(req.Pane)) // standby knows only the pane
+		}
+		if session == "" {
+			return true
+		}
+		shared, direction, launcher, model := lookup(session)
+		if shared == "" {
+			// State load after a restart does not restore the shared task.
+			shared = e.SharedWorkflow
+		}
+		about := stoploss.NewTarget().WithSession(session).WithRootWorkflow(shared).WithDirection(direction).WithLauncher(launcher).WithModel(model)
+		if id := todo(session); id != "" {
+			about = about.WithWorkflow("todo:" + id)
+		}
+		_, stopped := state.CancelsActive(about)
+		return !stopped
+	})
+}
+
+// withControlBarrier configures an optional control-plane readiness channel and per-entry predicate
 // evaluated before replaying spooled entries or opening the live-hook gate.
-func (n *Replay) WithControlBarrier(controlReady <-chan struct{}, allowEntry func(kind string, req nodeclient.Request) bool) *Replay {
+func (n *Replay) withControlBarrier(controlReady <-chan struct{}, allowEntry func(spoolEntry) bool) *Replay {
 	if n == nil {
 		return nil
 	}
@@ -383,7 +450,7 @@ func (n *Replay) WithControlBarrier(controlReady <-chan struct{}, allowEntry fun
 	return n
 }
 
-func NewReplay(peer *rpc.Peer, ahead *ReplayAhead, questions *Questions, ownPane func(string) string, observe func(nodeclient.Request, hookwire.Input, time.Time) (string, bool), notify func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error), logf func(string, ...any)) *Replay {
+func NewReplay(peer *rpc.Peer, ahead *ReplayAhead, questions *Questions, ownPane func(string) string, observe func(nodeclient.Request, hookwire.Input, time.Time) (string, bool), notify NotifyCall, logf func(string, ...any)) *Replay {
 	return &Replay{ahead: ahead, questions: questions, ownPane: ownPane, observe: observe, notifyCall: notify, logf: logf,
 		send: func(p event) error { return peer.Notify("hook.event", p) }, disconnected: peer.Done()}
 }

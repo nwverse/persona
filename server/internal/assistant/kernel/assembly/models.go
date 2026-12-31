@@ -20,79 +20,113 @@ import (
 type ModelsPorts = modelsPorts
 
 type modelsPorts struct {
-	AdmissionLauncherGroups    func(ctx context.Context) ([]models.LauncherGroup, bool)
-	AgyNodeConfigureCall       func(ctx context.Context, machine string) (devicewire.NodeCall, bool)
-	AssistantDefaultLauncher   func(ctx context.Context) string
-	AssistantID                func() string
-	ModelPurposeAllowed        func(ctx context.Context, purpose string) bool
-	BotmuxOwnerNodeCall        func(ctx context.Context, machine string) (devicewire.NodeCall, bool)
-	Canonical                  func(machine string) string
-	ConversationMachine        func(ctx context.Context, sid string, machine string) string
-	RootMachine                func(sid, machine string) string
-	SameConversationMachine    func(sid, a, b string) bool
-	DeviceLayer                func() models.DeviceLayer
-	ExternalScope              func(ctx context.Context, machine string, sid string) bool
-	ExternalStartScope         func(ctx context.Context, machine string, sid string, pick models.ModelPick) bool
-	FleetOn                    func() bool
-	GatewayPool                func(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool)
-	LauncherNow                func(ctx context.Context) string
-	LogicalAdapterPick         func(ctx context.Context, machine string, row proto.Session, launcher string) error
-	LogicalExecutionMachine    func(ctx context.Context, machine string, session string) string
-	LogicalIndex               func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	LogicalLiveTarget          func(machine string) (string, string, bool)
-	LogicalPickConversation    func(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
-	LogicalUpdatePick          func(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error)
-	MachineByName              func(ctx context.Context, id string) (assistantwire.Device, bool)
-	MachinePending             func(ctx context.Context, machine string) bool
-	MainMachine                func(ctx context.Context) string
-	NameDesktopStart           func(machine string, started assistantwire.StartedSession)
-	NewLinkedTodo              func(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
-	NodeSessionsWhere          func(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
-	OrcaChatStarts             func(ctx context.Context, machine string) bool
-	PhysicalDeviceLayer        func() models.DeviceLayer
-	PlacementCandidate         func(ctx context.Context, machine string, rank *int)
-	PlacementHit               func(ctx context.Context, machine string, key string, args i18n.Args)
-	PlacementReason            func(ctx context.Context, key string)
-	ProfileChanged             func(ctx context.Context)
-	ModelPickChanged           func(ctx context.Context, sid string)
-	SameMachine                func(a string, b string) bool
-	SavedEffectiveLauncher     func(ctx context.Context) (string, bool)
-	SavedLauncher              func(ctx context.Context) (string, bool)
-	SecretRefs                 func() models.LauncherSecrets
-	Settings                   func(ctx context.Context) models.SettingsView
-	SettleDelay                func(ctx context.Context) time.Duration
-	SpaceDispatchDefaults      func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	Standalone                 func() bool
-	StartEventWrite            func(write func())
-	StartResolvedFrom          func(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
-	StoreInstalled             func() bool
-	SupervisionPickerLaunchers func(list []assistantwire.ConfiguredLauncher, unavailable []models.UnavailableLauncher, lang i18n.Lang) ([]assistantwire.ConfiguredLauncher, []models.UnavailableLauncher)
-	TaskModelOn                func(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
-	TaskTierCandidates         func(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
-	TaskViews                  func(ctx context.Context) []assistantwire.TaskView
-	LimitOfTurn                func(sess proto.Session) proto.Session
-	LatestTurnError            func(sess proto.Session) (text, kind string)
-	LogicalRefusal             func(ctx context.Context, code string) error
-	IsVisitorConversation      func(ctx context.Context, machine, sid string) bool
-	SwitchAllConversation      func(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
-	DirectionLeads             func(ctx context.Context) []string
-	IsDirectionLead            func(ctx context.Context, sid string) bool
-	DirectionPinPick           func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
-	FollowAcrossAgents         func(ctx context.Context) bool
-	HistoryTimeout             func() time.Duration
-	TaskStartTimeout           func() time.Duration
-	AgentStartListTimeout      func() time.Duration
-	WithRequestDeviceMemo      func(ctx context.Context) context.Context
-	WithoutRequestDeviceMemo   func(ctx context.Context) context.Context
-	WithRequestDevices         func(ctx context.Context, devs ...assistantwire.Device) context.Context
-	InRequestDeviceMemo        func(ctx context.Context) bool
-	WorkflowBudgetController   func() *workflowbudget.Controller
-	OnWorkflowBudgetResumed    func(ctx context.Context, wf assistantwire.WorkflowID)
+	AdmissionLauncherGroups  func(ctx context.Context) ([]models.LauncherGroup, bool)
+	AgyNodeConfigureCall     func(ctx context.Context, machine string) (devicewire.NodeCall, bool)
+	AssistantDefaultLauncher func(ctx context.Context) string
+	AssistantID              func() string
+	ModelPurposeAllowed      func(ctx context.Context, purpose string) bool
+	BotmuxOwnerNodeCall      func(ctx context.Context, machine string) (devicewire.NodeCall, bool)
+	Canonical                func(machine string) string
+	ConversationMachine      func(ctx context.Context, sid string, machine string) string
+	RootMachine              func(sid, machine string) string
+	SameConversationMachine  func(sid, a, b string) bool
+	DeviceLayer              func() models.DeviceLayer
+	ExternalScope            func(ctx context.Context, machine string, sid string) bool
+	ExternalStartScope       func(ctx context.Context, machine string, sid string, pick models.ModelPick) bool
+	FleetOn                  func() bool
+	GatewayPool              func(ctx context.Context, launcher string) (models.GatewayQuotaPool, bool)
+	LauncherNow              func(ctx context.Context) string
+	LogicalAdapterPick       func(ctx context.Context, machine string, row proto.Session, launcher string) error
+	LogicalExecutionMachine  func(ctx context.Context, machine string, session string) string
+	LogicalIndex             func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
+	LogicalLiveTarget        func(machine string) (string, string, bool)
+	LogicalPickConversation  func(ctx context.Context, machine string, session string) (*db.LogicalConversation, error)
+	LogicalUpdatePick        func(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error)
+	MachineByName            func(ctx context.Context, id string) (assistantwire.Device, bool)
+	MachinePending           func(ctx context.Context, machine string) bool
+	MainMachine              func(ctx context.Context) string
+	NameDesktopStart         func(machine string, started assistantwire.StartedSession)
+	NewLinkedTodo            func(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
+	NodeSessionsWhere        func(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
+	OrcaChatStarts           func(ctx context.Context, machine string) bool
+	PhysicalDeviceLayer      func() models.DeviceLayer
+	PlacementCandidate       func(ctx context.Context, machine string, rank *int)
+	PlacementHit             func(ctx context.Context, machine string, key string, args i18n.Args)
+	PlacementReason          func(ctx context.Context, key string)
+	ProfileChanged           func(ctx context.Context)
+	ModelPickChanged         func(ctx context.Context, sid string)
+	ReportedModelsChanged    func(ctx context.Context, launcher string)
+	SameMachine              func(a string, b string) bool
+	SavedEffectiveLauncher   func(ctx context.Context) (string, bool)
+	SavedLauncher            func(ctx context.Context) (string, bool)
+	SecretRefs               func() models.LauncherSecrets
+	Settings                 func(ctx context.Context) models.SettingsView
+	SettleDelay              func(ctx context.Context) time.Duration
+	SpaceDispatchDefaults    func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
+	Standalone               func() bool
+	StartEventWrite          func(write func())
+	StartResolvedFrom        func(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
+	StoreInstalled           func() bool
+	TaskModelOn              func(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
+	TaskTierCandidates       func(ctx context.Context, tier string, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
+	TaskViews                func(ctx context.Context) []assistantwire.TaskView
+	LimitOfTurn              func(sess proto.Session) proto.Session
+	LatestTurnError          func(sess proto.Session) (text, kind string)
+	LogicalRefusal           func(ctx context.Context, code string) error
+	IsVisitorConversation    func(ctx context.Context, machine, sid string) bool
+	SwitchAllConversation    func(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
+	DirectionLeads           func(ctx context.Context) []string
+	IsDirectionLead          func(ctx context.Context, sid string) bool
+	DirectionPinPick         func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
+	FollowAcrossAgents       func(ctx context.Context) bool
+	HistoryTimeout           func() time.Duration
+	TaskStartTimeout         func() time.Duration
+	AgentStartListTimeout    func() time.Duration
+	WithRequestDeviceMemo    func(ctx context.Context) context.Context
+	WithoutRequestDeviceMemo func(ctx context.Context) context.Context
+	WithRequestDevices       func(ctx context.Context, devs ...assistantwire.Device) context.Context
+	InRequestDeviceMemo      func(ctx context.Context) bool
+	WorkflowBudgetController func() *workflowbudget.Controller
+	OnWorkflowBudgetResumed  func(ctx context.Context, wf assistantwire.WorkflowID)
 }
 
-// NewModels constructs the models component on the root's narrow ports.
+// NewModels constructs the models component on the root's narrow ports. Required policy, budget, direction, and
+// isolation ports are verified at construction time so none can be silently dropped.
 func NewModels(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) *models.Component {
-	return models.New(modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p})
+	requireModelsPorts(base, routes, sessions, request, p)
+	h := modelsHost{Base: base, Routes: routes, SessionLookup: sessions, Request: request, modelsPorts: p}
+	return models.New(
+		h,
+		models.WithDirections(h),
+		models.WithConversationPolicy(h),
+		models.WithWorkflowBudget(h),
+	)
+}
+
+func requireModelsPorts(base platform.Base, routes platform.Routes, sessions platform.SessionLookup, request platform.Request, p ModelsPorts) {
+	requirePorts("NewModels",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"Request", request != nil},
+		portCheck{"Settings", p.Settings != nil},
+		portCheck{"ConversationMachine", p.ConversationMachine != nil},
+		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
+		portCheck{"LogicalRefusal", p.LogicalRefusal != nil},
+		portCheck{"ExternalScope", p.ExternalScope != nil},
+		portCheck{"ExternalStartScope", p.ExternalStartScope != nil},
+		portCheck{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
+		portCheck{"IsVisitorConversation", p.IsVisitorConversation != nil},
+		portCheck{"ModelPickChanged", p.ModelPickChanged != nil},
+		portCheck{"ReportedModelsChanged", p.ReportedModelsChanged != nil},
+		portCheck{"SwitchAllConversation", p.SwitchAllConversation != nil},
+		portCheck{"FollowAcrossAgents", p.FollowAcrossAgents != nil},
+		portCheck{"IsDirectionLead", p.IsDirectionLead != nil},
+		portCheck{"DirectionLeads", p.DirectionLeads != nil},
+		portCheck{"DirectionPinPick", p.DirectionPinPick != nil},
+		portCheck{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
+		portCheck{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
+	)
 }
 
 type modelsHost struct {
@@ -104,27 +138,10 @@ type modelsHost struct {
 }
 
 var (
-	_ models.Host = modelsHost{}
-	// The models reach these through optional assertions, so the main Host does not require them. They were all
-	// implemented by the old root adapter and must stay present.
-	_ interface {
-		ModelPickChanged(ctx context.Context, sid string)
-	} = modelsHost{}
-	_ interface {
-		IsVisitorConversation(ctx context.Context, machine, sid string) bool
-	} = modelsHost{}
-	_ interface {
-		ModelPurposeAllowed(ctx context.Context, purpose string) bool
-	} = modelsHost{}
-	_ models.DirectionLeadHost         = modelsHost{}
-	_ models.DirectionLeadsHost        = modelsHost{}
-	_ models.DirectionPinPickHost      = modelsHost{}
-	_ models.SwitchAllConversationHost = modelsHost{}
-	_ models.FollowAcrossAgentsHost    = modelsHost{}
-	_ interface {
-		WorkflowBudgetController() *workflowbudget.Controller
-		OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID)
-	} = modelsHost{}
+	_ models.Host                   = modelsHost{}
+	_ models.DirectionPort          = modelsHost{}
+	_ models.ConversationPolicyPort = modelsHost{}
+	_ models.WorkflowBudgetPort     = modelsHost{}
 )
 
 func (h modelsHost) AdmissionLauncherGroups(ctx context.Context) ([]models.LauncherGroup, bool) {
@@ -253,6 +270,10 @@ func (h modelsHost) ModelPickChanged(ctx context.Context, sid string) {
 	h.modelsPorts.ModelPickChanged(ctx, sid)
 }
 
+func (h modelsHost) ReportedModelsChanged(ctx context.Context, launcher string) {
+	h.modelsPorts.ReportedModelsChanged(ctx, launcher)
+}
+
 func (h modelsHost) SameMachine(a string, b string) bool { return h.modelsPorts.SameMachine(a, b) }
 
 func (h modelsHost) SavedEffectiveLauncher(ctx context.Context) (string, bool) {
@@ -286,10 +307,6 @@ func (h modelsHost) StartResolvedFrom(ctx context.Context, r assistantwire.Resol
 }
 
 func (h modelsHost) StoreInstalled() bool { return h.modelsPorts.StoreInstalled() }
-
-func (h modelsHost) SupervisionPickerLaunchers(list []assistantwire.ConfiguredLauncher, unavailable []models.UnavailableLauncher, lang i18n.Lang) ([]assistantwire.ConfiguredLauncher, []models.UnavailableLauncher) {
-	return h.modelsPorts.SupervisionPickerLaunchers(list, unavailable, lang)
-}
 
 func (h modelsHost) TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
 	return h.modelsPorts.TaskModelOn(ctx, machine, inherited)
@@ -364,7 +381,11 @@ func (h modelsHost) InRequestDeviceMemo(ctx context.Context) bool {
 }
 
 func (h modelsHost) WorkflowBudgetController() *workflowbudget.Controller {
-	return h.modelsPorts.WorkflowBudgetController()
+	ctrl := h.modelsPorts.WorkflowBudgetController()
+	if ctrl == nil {
+		panic("assembly.modelsHost: nil WorkflowBudgetController collaborator")
+	}
+	return ctrl
 }
 
 func (h modelsHost) OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID) {

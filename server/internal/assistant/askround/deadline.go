@@ -206,6 +206,33 @@ func CardDeadlineText(l i18n.Lang, loc *time.Location, deadline time.Time, rever
 	return i18n.T(l, "assistant-reports.deadline_grant_overdue", args)
 }
 
+// DecisionDeadlineText is CardDeadlineText for a task's or an outside decision. Manual: only the owner can carry the
+// recommendation out, in the Agent's terminal. Waits: the owner keeps decisions like it waiting
+// (assistant.direction_decisions_wait), so one that would be taken at its deadline is only reminded there. Handled: when
+// its deadline was handled without a default (zero: not yet). Nothing is taken at it any more, whatever the setting is
+// now, as DecisionDeadline says of the same decision.
+func DecisionDeadlineText(l i18n.Lang, loc *time.Location, deadline, handled, now time.Time, manual, reversible, grants, waits bool) string {
+	key := "assistant-reports.deadline_waiting"
+	switch {
+	case deadline.IsZero():
+		return ""
+	case manual:
+		key = "assistant-reports.deadline_manual_resume"
+	case !reversible || grants:
+		return CardDeadlineText(l, loc, deadline, reversible, grants, now)
+	case !handled.IsZero() && handled.Before(deadline):
+		return i18n.T(l, "assistant-reports.decision_never_default")
+	case !handled.IsZero() && !waits:
+		return i18n.T(l, "assistant-reports.deadline_handled", i18n.Args{"when": deadline.In(loc).Format("01-02 15:04")})
+	case !waits:
+		return CardDeadlineText(l, loc, deadline, reversible, grants, now)
+	}
+	if !now.Before(deadline) {
+		key += "_overdue"
+	}
+	return i18n.T(l, key, i18n.Args{"when": deadline.In(loc).Format("01-02 15:04")})
+}
+
 // DeadlineText is the card/push line for a deadline; empty without one.
 func DeadlineText(l i18n.Lang, loc *time.Location, deadline time.Time, reversible bool, now time.Time) string {
 	if deadline.IsZero() {
@@ -266,4 +293,23 @@ func MarkRecommended(l i18n.Lang, loc *time.Location, qs []proto.Question, d Dea
 			break
 		}
 	}
+}
+
+// QuestionTimeoutLead is how long before its card's own expiry a question is answered at the latest: more than one
+// check apart (expireLoop, every 30 seconds), so the card does not expire first.
+const QuestionTimeoutLead = time.Minute
+
+// QuestionDeadline is when question ix, given timeout, is answered: timeout after it was asked, or QuestionTimeoutLead
+// before its card expires when that is sooner. false for a card with no real time it was asked.
+func QuestionDeadline(ix proto.Interaction, timeout time.Duration) (time.Time, bool) {
+	if ix.CreatedAt.Unix() <= 0 {
+		return time.Time{}, false // a zero or epoch time is not when it was asked: never overdue by it
+	}
+	at := ix.CreatedAt.Add(timeout)
+	if !ix.ExpiresAt.IsZero() {
+		if last := ix.ExpiresAt.Add(-QuestionTimeoutLead); last.Before(at) {
+			at = last
+		}
+	}
+	return at, true
 }

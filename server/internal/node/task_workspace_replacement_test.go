@@ -30,7 +30,7 @@ func TestBackendWorkspaceReplacementInspection(t *testing.T) {
 	t.Run("Git checkout", func(t *testing.T) {
 		home := workspaceTemp(t)
 		engine := &workspaceReplacementHost{bareHost: bareHost{kind: host.Herdr}}
-		n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newState(), hosts: host.NewRegistry(engine)}
+		n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newRecords(), hosts: host.NewRegistry(engine)}
 		req := taskworkspace.Request{
 			WorkspaceID: "ws_replacement",
 			OperationID: "op_original",
@@ -61,9 +61,7 @@ func TestBackendWorkspaceReplacementInspection(t *testing.T) {
 		if got := workspaceCall(t, n, "inspect", req); got.Error == nil || got.Error.Code != "worktree_in_use" || got.IdleChecked {
 			t.Fatalf("inspection accepted a checkout with a cached live owner: %+v", got)
 		}
-		n.mu.Lock()
-		n.agents = nil
-		n.mu.Unlock()
+		seedLiveAgents(n, nil)
 		engine.err = errors.New("inventory unavailable")
 		if got := workspaceCall(t, n, "inspect", req); got.Error == nil || got.IdleChecked {
 			t.Fatalf("inspection accepted unavailable host inventory: %+v", got)
@@ -99,7 +97,7 @@ func TestBackendWorkspaceReplacementInspection(t *testing.T) {
 	t.Run("folder-only checkout", func(t *testing.T) {
 		home := workspaceTemp(t)
 		engine := &workspaceReplacementHost{bareHost: bareHost{kind: host.Herdr}}
-		n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newState(), hosts: host.NewRegistry(engine)}
+		n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newRecords(), hosts: host.NewRegistry(engine)}
 		req := taskworkspace.Request{
 			WorkspaceID: "ws_replacement",
 			OperationID: "op_original",

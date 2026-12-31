@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,8 +52,8 @@ func (s *Service) hiddenByDirectory(machine string, sess proto.Session) bool {
 	if err != nil || len(patterns) == 0 {
 		return false
 	}
-	m, _ := s.fleetMachine(machine)
-	if m.isAssistant(sess) {
+	m, _ := s.fleetMachineByID(machine, false)
+	if fleetIsAssistant(m, sess) {
 		return false
 	}
 	if home == "" {
@@ -64,7 +65,7 @@ func (s *Service) hiddenByDirectory(machine string, sess proto.Session) bool {
 
 func (s *Service) directoryHiddenSession(machine, sid string) bool {
 	sess, ok := s.nodeSession(machine, sid)
-	return ok && s.hiddenByDirectory(machine, sess)
+	return ok && (s.hiddenByDirectory(machine, sess) || (!sess.Assistant && s.agentPrefs().IsSessionHidden(machine, sess.SessionID, sess.Aliases())))
 }
 
 // workspaceDirHidden returns a predicate matching cwds covered by machine's enabled Agent folder rules
@@ -79,7 +80,7 @@ func (s *Service) workspaceDirHidden(ctx context.Context, machine string) func(s
 	if err != nil || len(patterns) == 0 {
 		return nil
 	}
-	m, _ := s.fleetMachine(canon)
+	m, _ := s.fleetMachineByID(canon, false)
 	if home == "" {
 		home = m.Home
 	}
@@ -89,7 +90,7 @@ func (s *Service) workspaceDirHidden(ctx context.Context, machine string) func(s
 }
 
 func visibleDirectorySessions(list []proto.Session) []proto.Session {
-	return slices.DeleteFunc(slices.Clone(list), func(c proto.Session) bool { return c.HiddenByDirectory() })
+	return slices.DeleteFunc(slices.Clone(list), func(c proto.Session) bool { return c.IsHidden() })
 }
 
 // Read persisted supervision before deciding visibility; publishing its links is
@@ -101,13 +102,10 @@ func (s *Service) directorySessionSupervised(machine, sid string) bool {
 		return true
 	}
 	if loaded {
-		s.inOrder(func() { s.syncLinkedTodoTokens(); s.sweepSourceReports() })
+		s.logicalHistory().InOrder(func() { s.syncLinkedTodoTokens(); s.sweepSourceReports() })
 	}
-	key := [2]string{s.canonical(machine), sid}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[key]]
-	return t != nil && t.DoneAt == nil && t.Supervision != nil && t.Supervision.Supervisor != ""
+	supervised, _ := s.todos.supervisionStatus([2]string{s.canonical(machine), sid})
+	return supervised
 }
 
 // hiddenDirSetting is persona_settings agents.hidden_dirs, the same get / add / remove as
@@ -121,7 +119,7 @@ func (s *Service) getHiddenAgentDirs(ctx context.Context) (string, error) {
 		return "No machines.", nil
 	}
 	var b strings.Builder
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		rules, home, err := s.agentDirs.HiddenAgentDirs(ctx, m.ID)
 		if err != nil {
 			return "", err
@@ -129,30 +127,13 @@ func (s *Service) getHiddenAgentDirs(ctx context.Context) (string, error) {
 		if home == "" {
 			home = m.Home
 		}
-		fmt.Fprintf(&b, "%s (%s):", m.ID, m.Name)
-		if len(rules) == 0 {
-			b.WriteString(" no hidden folders\n")
-			continue
-		}
-		b.WriteByte('\n')
 		var sessions []proto.Session
-		if s.devs != nil {
+		if len(rules) > 0 && s.devs != nil {
 			sessions, _ = s.devs.Sessions(m.ID)
 		}
-		for _, r := range rules {
-			if !r.Enabled {
-				fmt.Fprintf(&b, "  - %s (%s, off)\n", r.Pattern, r.Action)
-				continue
-			}
-			n := 0
-			for _, sess := range sessions {
-				// What the rule hides now: assistant conversations and active supervised tasks are exempt.
-				if proto.DirPatternMatchedOn(sess.Cwd, home, m.HomeReal, []string{r.Pattern}) != "" && s.hiddenByDirectory(m.ID, sess) {
-					n++
-				}
-			}
-			fmt.Fprintf(&b, "  - %s (%s, on; matches %d sessions)\n", r.Pattern, r.Action, n)
-		}
+		agentprefs.FormatMachineHiddenAgentDirs(&b, m.ID, m.Name, home, m.HomeReal, rules, sessions, func(sess proto.Session) bool {
+			return s.hiddenByDirectory(m.ID, sess)
+		})
 	}
 	if b.Len() == 0 {
 		return "No machines.", nil
@@ -168,7 +149,7 @@ func (s *Service) changeHiddenAgentDirs(ctx context.Context, action string, v js
 	if err != nil {
 		return nil, err
 	}
-	m, ok := s.fleetMachine(strings.TrimSpace(in.Machine()))
+	m, ok := s.fleetMachineByID(strings.TrimSpace(in.Machine()), false)
 	if !ok {
 		return nil, fmt.Errorf("no machine %q", in.Machine())
 	}

@@ -26,6 +26,10 @@ enum AgentListSettings {
         var kept = Set<SessionKey>()
         var includeHidden = false
         var revealAgentIntroducedUnread = false
+        /// Whether the Bots page/section is shown on this Agents list surface (#42034).
+        var botsShown = false
+        /// Open Home Chats of bots that currently have a visible row in Bots (#42034).
+        var listedBotChats = Set<SessionKey>()
     }
 
     private static func stored(_ key: String) -> String { StoredValue(wrappedValue: "", key).wrappedValue }
@@ -88,6 +92,7 @@ enum AgentListSettings {
                      pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
                      listQuery: listQuery(model, live: live), sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders,
                      hideAgentIntroducedUnreadGroups: model.hideAgentIntroducedUnreadGroups,
-                     revealAgentIntroducedUnread: live.revealAgentIntroducedUnread)
+                     revealAgentIntroducedUnread: live.revealAgentIntroducedUnread,
+                     botsShown: live.botsShown, listedBotChats: live.listedBotChats)
     }
 }

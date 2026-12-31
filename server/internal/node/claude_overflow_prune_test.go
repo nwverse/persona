@@ -8,25 +8,28 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestOverflowHealClearsTheCaches(t *testing.T) {
 	n := assistantNode(t)
 	path := writePruneFile(t, overflowTurnLines("one", "first", overflowFixtureText, false))
-	n.paths[pruneID] = path
-	n.metas[path] = quickMeta{}
+	n.localTranscripts.Paths().SetNow(pruneID, path)
+	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	pruned, hasClean := n.healClaudeContextOverflowTranscript(pruneID)
 	if !pruned || hasClean {
 		t.Fatalf("pruned=%v hasClean=%v", pruned, hasClean)
 	}
 	n.mu.Lock()
-	_, hasPath := n.paths[pruneID]
-	_, hasMeta := n.metas[path]
+	_, _, _, hasPath := n.localTranscripts.Paths().Get(pruneID)
+	_, hasMeta := n.transcriptMetaCache.Metas().Get(path)
 	n.mu.Unlock()
 	if hasPath || hasMeta {
 		t.Fatalf("the caches still hold the removed transcript: path=%v meta=%v", hasPath, hasMeta)
@@ -44,8 +47,8 @@ func TestOverflowHealClearsTheCaches(t *testing.T) {
 func TestOverflowHealSkipsSessionOpenElsewhere(t *testing.T) {
 	n, _, home := herdrNode(t)
 	path := writePruneFile(t, append(cleanTurn("one"), overflowTurnLines("x", "req", overflowFixtureText, true)...))
-	n.paths[pruneID] = path
-	n.metas[path] = quickMeta{}
+	n.localTranscripts.Paths().SetNow(pruneID, path)
+	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	writeClaudeSession(t, home, os.Getpid(), pruneID, "sdk-cli") // this test process is alive
 	before := readPruneFile(t, path)
 
@@ -67,13 +70,13 @@ func TestOverflowHealSkipsSessionOpenElsewhere(t *testing.T) {
 // receives /compact and the transcript is pruned with a backup.
 func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	old := f.proc(id)
-	if old == nil || old.cmd == nil || old.cmd.Process == nil {
+	if old == nil || nowOf(old).Cmd == nil || nowOf(old).Cmd.Process == nil {
 		t.Fatal("no warm process for the first message")
 	}
 
@@ -84,13 +87,11 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	}
 	original := readPruneFile(t, path)
 	f.n.mu.Lock()
-	f.n.paths[id] = path
-	f.n.metas[path] = quickMeta{}
+	f.n.localTranscripts.Paths().SetNow(id, path)
+	f.n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	f.n.ctxSent = map[string]map[string]string{id: {"persona-context": "seen"}}
 	f.n.mu.Unlock()
-	if !f.n.state.update(id, func(st *sessionState) bool { st.Tasks = []string{"stale background task"}; return true }) {
-		t.Fatal("the stale task inventory was not updated")
-	}
+	recordtest.Edit(f.n.state, id, func(st *recordtest.Row) bool { st.Tasks = []string{"stale background task"}; return true })
 	// The cold-start model decision must attest the origin so the healed cold branch is allowed to spawn.
 	f.fh.mu.Lock()
 	f.fh.model = map[string]any{"launcher": "claude", "origin_known": true}
@@ -100,12 +101,12 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	// and a live pid (the fake shell CLI never writes one, so the harness writes the same shape via
 	// writeClaudeSession). The unfiltered guard therefore self-matches the node's own process; the warm heal's
 	// ownership-aware exclusion must ignore the tracked group leader and still fire.
-	warmPid := old.cmd.Process.Pid
+	warmPid := nowOf(old).Cmd.Process.Pid
 	writeClaudeSession(t, f.n.home, warmPid, id, "sdk-cli")
 	if _, _, ok := f.n.claudeOpenElsewhere(id); !ok {
 		t.Fatal("the warm process's own sessions record was not visible to claudeOpenElsewhere")
 	}
-	if _, _, ok := f.n.claudeOpenElsewhereExcept(id, warmAssistantOwnedPids(old)...); ok {
+	if _, _, ok := f.n.claudeOpenElsewhereExcept(id, nowOf(old).Cmd.Process.Pid); ok {
 		t.Fatal("claudeOpenElsewhereExcept counted the node-owned warm process as open elsewhere")
 	}
 
@@ -116,7 +117,7 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	}
 
 	// The poisoned warm process was stopped and a replacement cold process registered.
-	cliWait(t, "the poisoned warm process to exit", func() bool { return !old.alive() })
+	cliWait(t, "the poisoned warm process to exit", func() bool { return !old.Alive() })
 	if got := f.proc(id); got == nil || got == old {
 		t.Fatal("the poisoned warm process was not replaced by a cold process")
 	}
@@ -127,7 +128,7 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	if ctxSent {
 		t.Fatal("ctxSent entry was not cleared for the healed conversation")
 	}
-	st, _ := f.n.state.get(id)
+	st, _ := recordtest.Get(f.n.state, id)
 	if len(st.Tasks) != 0 {
 		t.Fatalf("task inventory not remembered empty: %v", st.Tasks)
 	}
@@ -149,13 +150,13 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 // ordinary in-place /compact path, even when the transcript has a trailing overflow.
 func TestAssistantCompactWarmOverflowExternalClaudeElsewhereSkipsKill(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	old := f.proc(id)
-	if old == nil || old.cmd == nil || old.cmd.Process == nil {
+	if old == nil || nowOf(old).Cmd == nil || nowOf(old).Cmd.Process == nil {
 		t.Fatal("no warm process for the first message")
 	}
 
@@ -166,14 +167,14 @@ func TestAssistantCompactWarmOverflowExternalClaudeElsewhereSkipsKill(t *testing
 	}
 	before := readPruneFile(t, path)
 	f.n.mu.Lock()
-	f.n.paths[id] = path
-	f.n.metas[path] = quickMeta{}
+	f.n.localTranscripts.Paths().SetNow(id, path)
+	f.n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	f.n.mu.Unlock()
 
 	// The test binary itself is a live pid the node does not own; write an external-client session record for it.
 	externalPid := os.Getpid()
 	writeClaudeSession(t, f.n.home, externalPid, id, "claude-desktop")
-	if _, _, ok := f.n.claudeOpenElsewhereExcept(id, warmAssistantOwnedPids(old)...); !ok {
+	if _, _, ok := f.n.claudeOpenElsewhereExcept(id, nowOf(old).Cmd.Process.Pid); !ok {
 		t.Fatal("the external session record was not reported as open elsewhere after owned-pid exclusion")
 	}
 
@@ -184,7 +185,7 @@ func TestAssistantCompactWarmOverflowExternalClaudeElsewhereSkipsKill(t *testing
 	if got := f.proc(id); got != old {
 		t.Fatal("the warm process was stopped/replaced despite an external Claude holding the session")
 	}
-	if !old.alive() {
+	if !old.Alive() {
 		t.Fatal("the owned warm process exited although the heal must skip the kill")
 	}
 	// The heal never ran: the transcript is unchanged and no backup exists.
@@ -207,10 +208,10 @@ func TestAssistantCompactWarmOverflowWithTasksKeepsProcess(t *testing.T) {
 	n := assistantNode(t)
 	const id = pruneID
 	in := &stdinBuf{}
-	p := &assistantProc{id: id, agent: "claude", stdin: in, tasks: []string{"tail -f deploy.log"}}
+	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: in}, agentexec.ProcessRun{Tasks: []string{"tail -f deploy.log"}}, modelExecution{})
 	n.processes.Register(id, "", p)
 	path := writePruneFile(t, append(cleanTurn("one"), overflowTurnLines("x", "req", overflowFixtureText, false)...))
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	before := readPruneFile(t, path)
 
 	if err := n.assistantCompact(context.Background(), id, true); err != nil {
@@ -219,9 +220,7 @@ func TestAssistantCompactWarmOverflowWithTasksKeepsProcess(t *testing.T) {
 	if got := n.processes.Session(id); got != p {
 		t.Fatal("the process with background tasks was stopped/replaced")
 	}
-	p.mu.Lock()
-	compacting := p.compacting
-	p.mu.Unlock()
+	_, compacting, _, _ := p.Activity()
 	if !compacting {
 		t.Fatal("the idle process was not put into compaction")
 	}
@@ -243,10 +242,10 @@ func TestAssistantCompactWarmOverflowNonClaudeUnaffected(t *testing.T) {
 	in := &stdinBuf{}
 	// An absolute cwd lets checkLiveAssistantDir's Codex branch verify the directory (the bare proc has no
 	// codex connection); the heal guard itself is what must skip this non-Claude agent.
-	p := &assistantProc{id: id, agent: "codex", cwd: t.TempDir(), stdin: in}
+	p := testProc(agentexec.ProcessStart{ID: id, Agent: "codex", Cwd: t.TempDir(), Stdin: in})
 	n.processes.Register(id, "", p)
 	path := writePruneFile(t, append(cleanTurn("one"), overflowTurnLines("x", "req", overflowFixtureText, false)...))
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	before := readPruneFile(t, path)
 
 	if err := n.assistantCompact(context.Background(), id, false); err != nil {
@@ -277,12 +276,12 @@ func TestAssistantCompactFirstTurnOverflowSettlesDone(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := readPruneFile(t, path)
-	n.paths[id] = path
-	n.metas[path] = quickMeta{}
+	n.localTranscripts.Paths().SetNow(id, path)
+	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	n.ctxSent = map[string]map[string]string{id: {"persona-context": "seen"}}
-	n.state.put(id, sessionState{
+	recordtest.Put(n.state, id, recordtest.Row{
 		Launcher: "claude", Cwd: dir, OriginKnown: true, IsMain: true,
-		AutomaticCompacts: []automaticCompact{{AfterSeq: 7, History: "old-history"}},
+		AutomaticCompacts: []recordwire.AutomaticCompact{{AfterSeq: 7, History: "old-history"}},
 	})
 
 	if err := n.assistantCompact(context.Background(), id, false, "auto"); err != nil {
@@ -306,7 +305,7 @@ func TestAssistantCompactFirstTurnOverflowSettlesDone(t *testing.T) {
 	}
 	assertOverflowBackup(t, path, original)
 	// Compaction recorded Done with a finish time, and the pending automatic-compact record was closed.
-	st, _ := n.state.get(id)
+	st, _ := recordtest.Get(n.state, id)
 	if st.Compaction == nil || st.Compaction.State != proto.CompactionDone || st.Compaction.FinishedAt == nil {
 		t.Fatalf("compaction not settled Done: %+v", st.Compaction)
 	}
@@ -377,50 +376,6 @@ func TestAssistantCompactFirstTurnOverflowSettlesDone(t *testing.T) {
 // A failed backup copy (the source is a directory fd, whose reads fail) removes the temp file and leaves the
 // previous backup's content and 0644 mode untouched.
 
-// takeWarmOverflowHeal claims an idle registered process and atomically removes it, but refuses a process holding a
-// queued/delivered message (workingLocked) and leaves it registered.
-func TestTakeWarmOverflowHealAtomicGuard(t *testing.T) {
-	n := assistantNode(t)
-	const id = pruneID
-	p := &assistantProc{id: id, agent: "claude", stdin: &stdinBuf{}}
-	n.processes.Register(id, "", p)
-	held, ok := n.takeWarmOverflowHeal(id, p)
-	if !ok || held != p {
-		t.Fatalf("an idle proc was not claimed: held=%v ok=%v", held, ok)
-	}
-	n.mu.Lock()
-	still := n.processes.Has(id)
-	n.mu.Unlock()
-	if still {
-		t.Fatal("the claimed proc was not removed from the process map")
-	}
-
-	queued := assistantInput{id: "m-queued", text: "delivered but not started", queued: true, at: time.Now()}
-	p2 := &assistantProc{id: id, agent: "claude", stdin: &stdinBuf{}, written: []assistantInput{queued}}
-	n.processes.Register(id, "", p2)
-	held, ok = n.takeWarmOverflowHeal(id, p2)
-	if ok || held != nil {
-		t.Fatalf("a proc holding a queued message must not be claimed: held=%v ok=%v", held, ok)
-	}
-	n.mu.Lock()
-	current := n.processes.Session(id)
-	n.mu.Unlock()
-	if current != p2 {
-		t.Fatal("the guarded proc was removed or replaced in the process map")
-	}
-	p2.mu.Lock()
-	var kept bool
-	for _, w := range p2.written {
-		if w.id == queued.id && w.queued {
-			kept = true
-		}
-	}
-	p2.mu.Unlock()
-	if !kept {
-		t.Fatal("the queued message inventory was lost")
-	}
-}
-
 // End-to-end guard for the warm compaction path: when a queued delivered message is already held by the warm
 // Claude process while the overflow scan runs, the atomic re-check skips the kill. The process stays registered,
 // takes the ordinary in-place /compact, keeps the queued input, and the poisoned transcript is not pruned or backed
@@ -429,11 +384,11 @@ func TestAssistantCompactWarmOverflowQueuedMessageNotKilled(t *testing.T) {
 	n := assistantNode(t)
 	const id = pruneID
 	in := &stdinBuf{}
-	queued := assistantInput{id: "m-queued", text: "the message already delivered to Claude", queued: true, at: time.Now()}
-	p := &assistantProc{id: id, agent: "claude", stdin: in, written: []assistantInput{queued}}
+	p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: in})
+	queued := holdsInput(t, p, true, agentexec.ProcessInput{Text: "the message already delivered to Claude"})
 	n.processes.Register(id, "", p)
 	path := writePruneFile(t, append(cleanTurn("one"), overflowTurnLines("x", "req", overflowFixtureText, true)...))
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	before := readPruneFile(t, path)
 
 	if err := n.assistantCompact(context.Background(), id, true); err != nil {
@@ -442,16 +397,8 @@ func TestAssistantCompactWarmOverflowQueuedMessageNotKilled(t *testing.T) {
 	if got := n.processes.Session(id); got != p {
 		t.Fatal("the process holding a queued message was stopped or replaced")
 	}
-	p.mu.Lock()
-	compacting := p.compacting
-	var keptQueued bool
-	for _, w := range p.written {
-		if w.id == queued.id && w.queued {
-			keptQueued = true
-		}
-	}
-	p.mu.Unlock()
-	if !compacting {
+	keptQueued := slices.ContainsFunc(p.Queued(), func(w agentexec.ProcessInput) bool { return string(w.ID) == queued })
+	if !compactsNow(p) {
 		t.Fatal("the guarded process did not take the ordinary in-place compaction")
 	}
 	if got := strings.TrimSpace(in.String()); !strings.Contains(got, "/compact") {

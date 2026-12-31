@@ -148,6 +148,35 @@ type WorkspaceWriteConfirmer interface {
 	ConfirmWrite(ctx context.Context, call ToolCall, tool string) error
 }
 
+// WorkspaceBoardRevisioner supplies a lightweight revision token for a board query without
+// hydrating or projecting the board. Modules discover it by interface on TodoPort to short-circuit
+// matching conditional GETs with 304 Not Modified before building the board. Returning ("", nil)
+// indicates the query cannot be validated lightly and must fall through to WorkspaceBoard.
+type WorkspaceBoardRevisioner interface {
+	WorkspaceBoardRevision(ctx context.Context, query WorkspaceBoardQuery) (string, error)
+}
+
+// Board phase and lookup outcome names shared across the module boundary for tracing.
+const (
+	BoardPhaseRevision = "list.revision"
+	BoardPhaseBuild    = "list.build"
+	BoardPhaseEncode   = "list.encode"
+	BoardPhaseLock     = "list.lock"
+
+	BoardLookupHit       = "hit"
+	BoardLookupBuilt     = "built"
+	BoardLookupCancelled = "cancelled"
+)
+
+// WorkspaceBoardTracer records phase, cache-lookup, and lock-wait spans for board reads without
+// exposing telemetry internals to the module or changing the frozen TodoPort method set.
+// Modules discover it by interface on TodoPort.
+type WorkspaceBoardTracer interface {
+	TraceBoardPhase(ctx context.Context, phase string) (context.Context, func(rows int))
+	TraceBoardLookup(ctx context.Context) (context.Context, func(outcome string))
+	TraceBoardLock(ctx context.Context, target string) func()
+}
+
 type WorkspaceDirectionCreate struct {
 	Name      string             `json:"name"`
 	Project   string             `json:"project"`

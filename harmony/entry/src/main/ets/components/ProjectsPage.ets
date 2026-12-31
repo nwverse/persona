@@ -7,6 +7,7 @@ import { AgentTaskGrouping } from '../models/AgentTaskGrouping';
 import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { PhoneNavigationIcon, PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
@@ -72,6 +73,11 @@ export struct ProjectsPage {
   private editedTree: ProjectWorktree | undefined;
   private createdChange: WorktreeChange | undefined;
   @Local private spaceDecisions: AgentDecisionQueue = new AgentDecisionQueue();
+  private spaceCardGridHeights: Map<string, number> = new Map<string, number>();
+  private spaceCardColumnHeights: Map<string, number> = new Map<string, number>();
+  private spaceCardFooterOffsets: Map<string, number> = new Map<string, number>();
+  private spaceCardBorderWidths: Map<string, number> = new Map<string, number>();
+  @Local private spaceCardStretchRevision: number = 0;
   private stopSpaceEvents: (() => void) | undefined;
   private spaceReadTimer: number = -1;
   private searchFocusTimer: number = -1;
@@ -117,7 +123,7 @@ export struct ProjectsPage {
     return count ? tr('project_pending_count').replace('{count}',String(count)) : '';
   }
   @Monitor('catalog.loading') finishedRefresh(): void { if (!this.catalog.loading) { this.refreshing = false; this.refreshSpaceDecisions(); } }
-  @Monitor('model.profile') ownerChanged(): void { this.releaseSearchGroups(); this.retireSearchEvents(); clearTimeout(this.spaceReadTimer); this.spaceDecisions.clear(); this.editor.close(); this.editorShown = false; this.restoredRoute = ''; this.quick = ''; this.searchMode = false; this.onSearchMode(false); }
+  @Monitor('model.profile') ownerChanged(): void { this.releaseSearchGroups(); this.retireSearchEvents(); clearTimeout(this.spaceReadTimer); this.spaceDecisions.clear(); this.clearSpaceCardHeights(); this.editor.close(); this.editorShown = false; this.restoredRoute = ''; this.quick = ''; this.searchMode = false; this.onSearchMode(false); }
   @Monitor('dismissSearchRevision') dismissSearchRequested(): void { this.setSearchMode(false); }
   aboutToAppear(): void {
     this.mounted = true;
@@ -134,7 +140,7 @@ export struct ProjectsPage {
   aboutToDisappear(): void {
     this.mounted = false;
     if (this.searchFocusTimer !== -1) { clearTimeout(this.searchFocusTimer); this.searchFocusTimer = -1; }
-    this.releaseSearchGroups(); this.retireSearchEvents(); clearTimeout(this.spaceReadTimer); this.stopSpaceEvents?.(); this.spaceDecisions.clear();
+    this.releaseSearchGroups(); this.retireSearchEvents(); clearTimeout(this.spaceReadTimer); this.stopSpaceEvents?.(); this.spaceDecisions.clear(); this.clearSpaceCardHeights();
     this.createdChange = undefined; this.editor.close(); if (this.searchMode) this.onSearchMode(false);
   }
   @Event onProject: (key: string) => void = () => {};
@@ -219,6 +225,63 @@ export struct ProjectsPage {
     const tree = this.detailTree;
     if (!tree) return [];
     return worktreeSpaceCards(this.catalog.projects, tree);
+  }
+  private clearSpaceCardHeights(): void {
+    this.spaceCardGridHeights.clear();
+    this.spaceCardColumnHeights.clear();
+    this.spaceCardFooterOffsets.clear();
+    this.spaceCardBorderWidths.clear();
+  }
+  @Monitor('detailSessions')
+  private pruneSpaceCardHeights(): void {
+    const active = new Set<string>();
+    for (const line of this.detailSessions) {
+      if (line.agent) active.add(line.agent.row.key());
+    }
+    let changed = false;
+    for (const key of Array.from(this.spaceCardGridHeights.keys())) {
+      if (!active.has(key)) this.spaceCardGridHeights.delete(key);
+    }
+    for (const key of Array.from(this.spaceCardColumnHeights.keys())) {
+      if (!active.has(key)) this.spaceCardColumnHeights.delete(key);
+    }
+    for (const key of Array.from(this.spaceCardBorderWidths.keys())) {
+      if (!active.has(key)) this.spaceCardBorderWidths.delete(key);
+    }
+    for (const key of Array.from(this.spaceCardFooterOffsets.keys())) {
+      if (!active.has(key)) {
+        this.spaceCardFooterOffsets.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) this.spaceCardStretchRevision++;
+  }
+  private spaceCardBorderWidth(agent: ProjectAgent): number {
+    return agent.state === 'needs_you' ? 1.5 : PhoneStyle.surfaceEdgeWidth(0.5);
+  }
+  private recordSpaceCardHeight(key: string, isGridCol: boolean, height: number, borderWidth: number = 0): void {
+    if (!Number.isFinite(height) || height <= 0) return;
+    if (isGridCol) {
+      this.spaceCardGridHeights.set(key, height);
+      if (Number.isFinite(borderWidth) && borderWidth >= 0) {
+        this.spaceCardBorderWidths.set(key, borderWidth);
+      }
+    } else {
+      this.spaceCardColumnHeights.set(key, height);
+    }
+    const gridH = this.spaceCardGridHeights.get(key) || 0;
+    const colH = this.spaceCardColumnHeights.get(key) || 0;
+    const insetH = (this.spaceCardBorderWidths.get(key) || 0) * 2;
+    const nextOffset = (gridH > 0 && colH > 0) ? Math.max(0, gridH - insetH - colH) : 0;
+    const prevOffset = this.spaceCardFooterOffsets.get(key) || 0;
+    if (Math.abs(nextOffset - prevOffset) > 0.5) {
+      this.spaceCardFooterOffsets.set(key, nextOffset);
+      this.spaceCardStretchRevision++;
+    }
+  }
+  private spaceCardFooterOffset(key: string): number {
+    void this.spaceCardStretchRevision;
+    return this.spaceCardFooterOffsets.get(key) || 0;
   }
   @Computed get baseLines(): ProjectLine[] {
     return projectOutline(this.outlineProjects,this.outlineBrowser,this.page === 'project' ? this.target : '',
@@ -489,8 +552,52 @@ export struct ProjectsPage {
     }.width('100%').padding({ left: 14, right: 14, top: 10, bottom: 10 }).constraintSize({ minHeight: 52 })
       .accessibilityGroup(true).accessibilityText(title + (detail ? ' · ' + detail : '')).onClick(action).id(identity)
   }
+  private showsCatalogUnavailableEmptyCard(): boolean {
+    return (this.page === 'projects' || this.page === 'machine_projects' || (this.page === 'project' && !!this.project())) &&
+      !this.showGroupedResults && this.catalog.partial && !this.lines.length && !this.catalog.loading &&
+      !this.catalog.browser.query && !this.catalog.browser.machine;
+  }
+
   @Builder message(value: string) {
     Text(value).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(16).width('100%').textAlign(TextAlign.Start)
+  }
+  @Builder private catalogUnavailableCard(retryId: string) {
+    Row({ space: Tokens.spaceM }) {
+      SymbolGlyph($r('sys.symbol.exclamationmark_circle'))
+        .fontSize('18vp')
+        .fontColor([Colors.secondary])
+        .flexShrink(0)
+        .accessibilityLevel('no')
+      Text(tr('project_catalog_unavailable'))
+        .fontSize(Tokens.typeSize('secondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontColor(Colors.secondary)
+        .layoutWeight(1)
+        .textAlign(TextAlign.Start)
+      Button(tr('retry'), { type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.NORMAL })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.link)
+        .backgroundColor(Colors.selection)
+        .constraintSize({ minHeight: 36 })
+        .responseRegion(ButtonStyles.barTouchRegion(36))
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .enabled(!this.catalog.loading)
+        .accessibilityText(tr('retry'))
+        .onClick(() => { Haptics.tap(); this.onRefresh(); })
+        .id(retryId)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: Tokens.spaceL, right: Tokens.spaceM, top: Tokens.spaceM, bottom: Tokens.spaceM })
+    .margin({ top: Tokens.spaceXs, bottom: Tokens.spaceM })
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(nativeEnvironment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
   }
   @Builder machineMenu() {
     Menu() {
@@ -596,7 +703,7 @@ export struct ProjectsPage {
     }.width(this.searchMode ? this.quickHeight() : 36).height(this.searchMode ? this.quickHeight() : 36).padding(0).backgroundColor(Color.Transparent)
       .responseRegion(this.searchMode ? {x:0,y:0,width:'100%',height:'100%'} : {x:-4,y:-4,width:44,height:44}).accessibilityText(tr('agent_filter_machine'))
       .accessibilityDescription(this.hosts.find((host:ProjectHost) => host.key === this.catalog.browser.machine)?.name || tr('project_all_machines'))
-      .bindMenu(this.machineMenu).id('projects.machine')
+      .bindMenu(this.machineMenu).id('projects.machine.filter')
   }
   @Builder searchEntry() {
     Row({space:8}) {
@@ -614,7 +721,7 @@ export struct ProjectsPage {
             if (!this.mounted || !this.searchMode) return;
             try { this.getUIContext().getFocusController().requestFocus('projects.search'); } catch (_) {}
           }, 65);
-        }).id('projects.search')
+        }).id('projects.search.entry')
       if (this.hosts.length > 1 || this.catalog.browser.machine) this.machineFilter()
     }.width('100%').padding({bottom:8})
   }
@@ -981,23 +1088,26 @@ export struct ProjectsPage {
   }
   @Builder repositoryList() {
     Column() {
-      if (this.page === 'projects' && (!this.compact || this.searchMode)) {
+      if (this.page === 'projects' && (!this.compact && !this.showsCatalogUnavailableEmptyCard() || this.searchMode)) {
         Column() { this.searchAndFilter() }.width('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page})
       }
       if (this.showGroupedResults && this.groupedSearchRows) {
         Column() { this.groupedSearchRows(this.searchGroups,this.searchTasks,this.spaceDecisions) }.layoutWeight(1).width('100%')
       } else Column() {
         List({scroller:this.scroller}) {
-          if (this.compact && this.page === 'projects' && !this.searchMode) ListItem() { this.searchEntry() }
+          if (this.compact && this.page === 'projects' && !this.searchMode && !this.showsCatalogUnavailableEmptyCard()) ListItem() { this.searchEntry() }
           if (this.page === 'project' && this.project()) ListItem() {
             PhoneSectionTitle({ text: this.project()!.machine, trailing: this.count(this.project()!.trees.length, 'project_worktrees') })
           }.id('projects.repository_summary')
           this.outlineItems()
           if (!this.lines.length && !this.catalog.loading) ListItem() {
-            this.message(tr(this.catalog.browser.query || this.catalog.browser.machine ? 'no_results' :
-              this.catalog.partial ? 'project_catalog_unavailable' : 'project_empty'))
+            if (!this.catalog.browser.query && !this.catalog.browser.machine && this.catalog.partial) {
+              this.catalogUnavailableCard('projects.empty.retry')
+            } else {
+              this.message(tr(this.catalog.browser.query || this.catalog.browser.machine ? 'no_results' : 'project_empty'))
+            }
           }
-        }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).maintainVisibleContentPosition(true)
+        }.layoutWeight(1).width('100%').scrollBar(BarState.Off).maintainVisibleContentPosition(true)
           .onAreaChange(() => this.restorePosition())
           .contentStartOffset(this.compact && this.page === 'projects' && !this.searchMode ? this.topContentInset : 0)
           .onScrollIndex((start:number) => this.rememberPosition(start)).id(this.page === 'projects' ? 'projects.list' : 'projects.worktrees')
@@ -1120,29 +1230,33 @@ export struct ProjectsPage {
   @Builder spaceFooter(agent:ProjectAgent) {
     if (agent.model) {
       Row() { this.spaceModel(agent,false) }.width('100%')
-        // GridCol measures this overlay against its inner width, while positioning it at the outer origin.
-        // Recover the two stroke widths so the model has the same visual 12-point inset on both sides.
-        .padding({left:12*this.spaceCardScale(),right:12*this.spaceCardScale()-(agent.state==='needs_you' ? 3 : 1),bottom:12*this.spaceCardScale()})
+        .padding({left:12*this.spaceCardScale(),right:12*this.spaceCardScale(),bottom:12*this.spaceCardScale()})
+        .translate({ y: this.spaceCardFooterOffset(agent.row.key()) })
         .hitTestBehavior(HitTestMode.None)
+        .accessibilityLevel('no')
     }
   }
   @Builder spaceCard(agent:ProjectAgent,paneName:string,starter:boolean,treeKey:string) {
     GridCol({span:1}) {
-      Column({space:8*this.spaceCardScale()}) {
-        this.spaceSlot(agent,paneName)
-        Text(this.displayAgentTitle(agent)).fontSize(15*this.spaceCardScale()).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(600).minFontScale(Tokens.typeMinScale('secondary'))
-          .fontColor(Colors.ink).maxLines(this.narrowOutline() ? 4 : 2).textOverflow({overflow:TextOverflow.Ellipsis}).id('projects.space_title.'+agent.row.id)
-        Text([tr(agent.stateLabel),starter ? tr('session_space_starter') : '',this.pendingDescription(agent)]
-          .filter((part:string) => !!part).join(' · ')).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(agent.active ? this.tint(agent) : $r('app.color.project_card_secondary'))
-        if (agent.preview) Text(agent.preview).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor($r('app.color.project_card_secondary')).maxLines(this.narrowOutline() ? 5 : 3).textOverflow({overflow:TextOverflow.Ellipsis})
-        Blank().layoutWeight(1)
-        // The intrinsic footer reserves room during measurement. Its visible copy follows the stretched grid row below.
-        if (agent.model) this.spaceModel(agent,true)
-      }.width('100%').constraintSize({minHeight:174*this.spaceCardScale()}).padding(12*this.spaceCardScale()).alignItems(HorizontalAlign.Start)
-    }.backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
-      .border({width:agent.state === 'needs_you' ? 1.5 : PhoneStyle.surfaceEdgeWidth(0.5),color:agent.state === 'needs_you' ? $r('app.color.project_card_needs_border') : PhoneStyle.cardBorder(nativeEnvironment.dark),radius:PhoneStyle.cardRadius})
+      Stack({alignContent:Alignment.BottomStart}) {
+        Column({space:8*this.spaceCardScale()}) {
+          this.spaceSlot(agent,paneName)
+          Text(this.displayAgentTitle(agent)).fontSize(15*this.spaceCardScale()).maxFontScale(Tokens.interfaceScaleFor(15)).fontWeight(600).minFontScale(Tokens.typeMinScale('secondary'))
+            .fontColor(Colors.ink).maxLines(this.narrowOutline() ? 4 : 2).textOverflow({overflow:TextOverflow.Ellipsis}).id('projects.space_title.'+agent.row.id)
+          Text([tr(agent.stateLabel),starter ? tr('session_space_starter') : '',this.pendingDescription(agent)]
+            .filter((part:string) => !!part).join(' · ')).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontFeature(Tokens.tabularNumerals).fontWeight(600).fontColor(agent.active ? this.tint(agent) : $r('app.color.project_card_secondary'))
+          if (agent.preview) Text(agent.preview).fontSize(Tokens.typeLabel * this.spaceCardScale()).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.interfaceScaleFor(Tokens.typeLabel)).fontColor($r('app.color.project_card_secondary')).maxLines(this.narrowOutline() ? 5 : 3).textOverflow({overflow:TextOverflow.Ellipsis})
+          Blank().layoutWeight(1)
+          // The intrinsic footer reserves room during measurement. Its visible copy pins to the stretched GridCol bottom.
+          if (agent.model) this.spaceModel(agent,true)
+        }.width('100%').constraintSize({minHeight:174*this.spaceCardScale()}).padding(12*this.spaceCardScale()).alignItems(HorizontalAlign.Start)
+          .onAreaChange((_old: Area, area: Area) => this.recordSpaceCardHeight(agent.row.key(), false, Number(area.height)))
+        this.spaceFooter(agent)
+      }.width('100%').clip(false)
+    }.align(Alignment.TopStart).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
+      .border({width:this.spaceCardBorderWidth(agent),color:agent.state === 'needs_you' ? $r('app.color.project_card_needs_border') : PhoneStyle.cardBorder(nativeEnvironment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(nativeEnvironment.dark))
-      .overlay(this.spaceFooter(agent),{align:Alignment.BottomStart})
+      .onAreaChange((_old: Area, area: Area) => this.recordSpaceCardHeight(agent.row.key(), true, Number(area.height), this.spaceCardBorderWidth(agent)))
       .accessibilityGroup(true).accessibilityDescription(agent.model).onClick(() => this.openSpaceCard(treeKey,agent.row.key())).id('projects.session')
   }
   @Builder sessions() {
@@ -1194,7 +1308,7 @@ export struct ProjectsPage {
     }.width('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page,bottom:4})
     Text(this.detailTree?.title || '').fontSize(Tokens.typeSize('largeTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('largeTitle')).fontWeight(FontWeight.Bold).maxFontScale(Tokens.typeMaxScale('largeTitle'))
       .fontColor(Colors.ink).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).width('100%').textAlign(TextAlign.Start)
-      .padding({left:PhoneStyle.page,right:PhoneStyle.page,top:15,bottom:6}).id('shell.page_title')
+      .padding({left:PhoneStyle.page,right:PhoneStyle.page,top:15,bottom:6}).id('projects.detail.title')
   }
   build() {
     if (this.agentRepositories) {
@@ -1202,7 +1316,8 @@ export struct ProjectsPage {
         this.outlineItems()
         if (!this.lines.length) ListItem() {
           if (this.catalog.loading) LoadingProgress().width(28).height(28).margin(12)
-          else this.message(tr(this.agentFilterActive ? 'no_results' : this.catalog.partial ? 'project_catalog_unavailable' : 'project_empty'))
+          else if (!this.agentFilterActive && this.catalog.partial) this.catalogUnavailableCard('agents.repositories.retry')
+          else this.message(tr(this.agentFilterActive ? 'no_results' : 'project_empty'))
         }
       }.width('100%').padding({left:this.floatingAgentCards?0:4,right:this.floatingAgentCards?0:4}).id('agents.repositories')
         .onAreaChange((_old: Area, area: Area) => {
@@ -1217,7 +1332,7 @@ export struct ProjectsPage {
       if (this.catalog.loading && !this.catalog.projects.length) LoadingProgress().width(29).height(29).margin(14)
       if (this.catalog.startError) this.message(tr('project_start_unavailable'))
       if (this.catalog.notice) Text(this.catalog.notice).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.link).width('100%').padding({ left: 18, right: 18, top: 4, bottom: 7 }).id('tree.result')
-      if (this.catalog.partial) {
+      if (this.catalog.partial && !this.showsCatalogUnavailableEmptyCard()) {
         Row({ space: 6 }) {
           Text(tr('project_catalog_partial')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
           Button(tr('refresh'), { buttonStyle: ButtonStyleMode.TEXTUAL }).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({ minHeight: Tokens.controlBar }).enabled(!this.catalog.loading).onClick(() => this.onRefresh()).id('projects.retry')

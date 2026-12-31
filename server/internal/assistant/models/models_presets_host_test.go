@@ -149,7 +149,7 @@ func TestPresetsMergeBuiltinAndPluginsInTheRequestLanguage(t *testing.T) {
 		t.Fatalf("English lists Anthropic first: %v", presetIDs(en))
 	}
 	ia := slices.Index(presetIDs(zh), "builtin/anthropic")
-	for _, id := range []string{"builtin/deepseek", "builtin/kimi", "builtin/glm", "builtin/bailian", "builtin/minimax"} {
+	for _, id := range []string{"builtin/deepseek", "builtin/kimi", "builtin/glm", "builtin/bailian", "builtin/minimax", "builtin/volcengine", "builtin/volcengine-coding", "builtin/volcengine-agent"} {
 		if i := slices.Index(presetIDs(zh), id); i < 0 || i > ia {
 			t.Fatalf("Chinese lists %s before Anthropic: %v", id, presetIDs(zh))
 		}
@@ -717,7 +717,11 @@ func TestProviderTestWithAPresetUsesItsDefaultModel(t *testing.T) {
 	}
 	// The built-in ones resolve the same way.
 	pr, ok := s.PresetByID(context.Background(), "builtin/deepseek")
-	if !ok || PresetModel(pr) != "deepseek-v4-pro" {
+	if !ok || PresetModel(pr) != "deepseek-flash" {
 		t.Fatalf("%+v %v", pr, ok)
+	}
+	volc, ok := s.PresetByID(context.Background(), "builtin/volcengine")
+	if !ok || PresetModel(volc) != "coze-2-2-turbo-261215" || len(volc.Models) == 0 || volc.Models[0].ID != "coze-2-2-turbo-261215" {
+		t.Fatalf("builtin/volcengine = %+v %v", volc, ok)
 	}
 }

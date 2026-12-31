@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/db"
 
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -18,7 +19,7 @@ import (
 func seeStatus(s *Service, f *fakeHub, id, status string) {
 	row := proto.Session{SessionID: id, Assistant: true, Status: status}
 	f.setSessions("server", row)
-	s.fleetKeepPrevious("server", []proto.Session{row})
+	keepRows(s, "server", []proto.Session{row})
 	s.roundsSeen([]proto.Session{row})
 }
 
@@ -272,7 +273,7 @@ func TestOwnerRoundKeepsSetting(t *testing.T) {
 		t.Fatalf("setting off, the owner's own round: %v", got)
 	}
 	on := true
-	setSettings(t, s, func(v *Settings) { v.InterjectBackground = &on })
+	setSettings(t, s, func(v *Settings) { v.Process.Turn(processpolicy.InterjectKey, on) })
 	if got := ownerSend(t, s, main, "and this"); got["interject_background"] != true {
 		t.Fatalf("setting on: %v", got)
 	}

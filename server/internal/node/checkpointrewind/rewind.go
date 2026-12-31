@@ -1,5 +1,5 @@
-// Package checkpointrewind lists and restores a session's turn checkpoints (Labs: workspace_checkpoint_rewind).
-// It owns the list/restore half of internal/node/checkpoint.go while the node keeps capture and pruning.
+// Package checkpointrewind captures, lists and restores a session's turn checkpoints (Labs: workspace_checkpoint_rewind).
+// It also captures them: Tracker follows the turns, and take writes, publishes and prunes one snapshot.
 //
 //persona:layer library
 package checkpointrewind
@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,8 +18,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+const (
+	// PreviewFileLimit caps the number of restored paths and removed paths returned by PreviewTurn.
+	PreviewFileLimit = 50
+	previewTimeout   = 10 * time.Second
 )
 
 // turn is one captured turn, as the apps list it in the rewind menu.
@@ -43,15 +51,13 @@ type restore struct {
 	At         time.Time `json:"at"`
 }
 
-// Port is the node's primitives. Git runs with an optional environment; GitDir resolves a worktree's git directory;
-// SessionCwd is the node's last known folder for a session; Lock serialises one repository; Backup writes a named
-// safety ref and returns its ref and commit.
+// Port is the node's primitives. Git runs with an optional environment, and GitInput with a standard input too; GitDir
+// is the folder a session's cwd names on this machine; SessionCwd is the node's last known folder for a session.
 type Port interface {
 	Git(ctx context.Context, dir string, env []string, args ...string) (string, error)
+	GitInput(ctx context.Context, dir string, env []string, in io.Reader, args ...string) (string, error)
 	GitDir(cwd string) (string, error)
 	SessionCwd(session string) string
-	Lock(commonDir string) func()
-	Backup(ctx context.Context, cwd, session, ref string) (string, string, error)
 	// WorktreeBase is the managed directory holding the checkpoint fork worktrees for the repository's main
 	// worktree root (the stable common-root identity across main and linked source worktrees).
 	WorktreeBase(root string) string
@@ -93,7 +99,7 @@ func List(ctx context.Context, p Port, session, cwd string) ([]map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	unlock := p.Lock(commonDir)
+	unlock := Lock(commonDir)
 	defer unlock()
 	refs, err := refsOf(ctx, p.Git, root, session)
 	if err != nil {
@@ -127,9 +133,71 @@ func List(ctx context.Context, p Port, session, cwd string) ([]map[string]any, e
 	return out, nil
 }
 
+// PreviewTurn computes a bounded read-only diff between one turn's checkpoint and the current working tree.
+// It uses a private temporary index file and never modifies HEAD, branches, the real index, or any file on disk.
+func PreviewTurn(ctx context.Context, p Port, session string, turn int64, cwd string) (assistantwire.CheckpointPreviewResponse, error) {
+	var out assistantwire.CheckpointPreviewResponse
+	if strings.TrimSpace(session) == "" || turn <= 0 {
+		return out, errors.New("session and a positive turn are required")
+	}
+	if cwd == "" {
+		cwd = p.SessionCwd(session)
+	}
+	if cwd == "" {
+		return out, noFolder("the session has no known folder")
+	}
+	ctx, cancel := context.WithTimeout(ctx, previewTimeout)
+	defer cancel()
+	root, gitDir, commonDir, err := repository(ctx, p, cwd)
+	if err != nil {
+		return out, err
+	}
+	unlock := Lock(commonDir)
+	defer unlock()
+	target, hash, err := resolveTurnRef(ctx, p.Git, root, session, turn)
+	if err != nil {
+		return out, err
+	}
+	restoreList, removeList, err := diffAgainstTree(ctx, p.Git, root, gitDir, hash)
+	if err != nil {
+		if ctx.Err() != nil {
+			return out, unreadable(errors.New("timed out"))
+		}
+		return out, unreadable(err)
+	}
+	sort.Strings(restoreList)
+	sort.Strings(removeList)
+	truncated := len(restoreList) > PreviewFileLimit || len(removeList) > PreviewFileLimit
+	restoreSample := restoreList
+	if len(restoreSample) > PreviewFileLimit {
+		restoreSample = restoreSample[:PreviewFileLimit]
+	}
+	removeSample := removeList
+	if len(removeSample) > PreviewFileLimit {
+		removeSample = removeSample[:PreviewFileLimit]
+	}
+	if restoreSample == nil {
+		restoreSample = []string{}
+	}
+	if removeSample == nil {
+		removeSample = []string{}
+	}
+	return assistantwire.CheckpointPreviewResponse{
+		Turn:         turn,
+		Ref:          target.Ref,
+		Hash:         hash,
+		RestoreCount: len(restoreList),
+		RemoveCount:  len(removeList),
+		RestoreFiles: restoreSample,
+		RemoveFiles:  removeSample,
+		Limit:        PreviewFileLimit,
+		Truncated:    truncated,
+	}, nil
+}
+
 // RestoreTurn puts the working tree back to one turn's snapshot without touching HEAD, branches, the index or history.
 // A pre-restore ref keeps what was there first; only files that differ are written or removed.
-func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd string) (map[string]any, error) {
+func RestoreTurn(ctx context.Context, p Port, logf func(string, ...any), session string, turn int64, cwd string) (map[string]any, error) {
 	if strings.TrimSpace(session) == "" || turn <= 0 {
 		return nil, errors.New("session and a positive turn are required")
 	}
@@ -145,11 +213,31 @@ func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd st
 	if err != nil {
 		return nil, err
 	}
-	unlock := p.Lock(commonDir)
+	unlock := Lock(commonDir)
 	defer unlock()
-	refs, err := refsOf(ctx, p.Git, root, session)
+	target, hash, err := resolveTurnRef(ctx, p.Git, root, session, turn)
 	if err != nil {
-		return nil, unreadable(err)
+		return nil, err
+	}
+	backupRef := fmt.Sprintf("refs/persona/checkpoints/%s/pre-restore-%d", sessionComponent(session), time.Now().UTC().UnixNano())
+	backup, err := take(ctx, p, logf, snapshot{cwd: cwd, session: session, ref: backupRef, locked: true})
+	if err != nil {
+		return nil, fmt.Errorf("could not write the pre-restore backup: %w", err)
+	}
+	restored, removed, files, err := applyTree(ctx, p.Git, root, gitDir, hash)
+	if err != nil {
+		return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backup.Ref, "backup_hash": backup.Hash},
+			fmt.Errorf("restore stopped: %w (the pre-restore snapshot is %s)", err, backup.Ref)
+	}
+	sort.Strings(files)
+	return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backup.Ref, "backup_hash": backup.Hash,
+		"restored": restored, "removed": removed, "files": files, "at": time.Now().UTC()}, nil
+}
+
+func resolveTurnRef(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, session string, turn int64) (*ref, string, error) {
+	refs, err := refsOf(ctx, git, root, session)
+	if err != nil {
+		return nil, "", unreadable(err)
 	}
 	var target *ref
 	for i := range refs {
@@ -159,29 +247,17 @@ func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd st
 		}
 	}
 	if target == nil {
-		return nil, fail("checkpoint_not_found", "no checkpoint for that turn")
+		return nil, "", fail("checkpoint_not_found", "no checkpoint for that turn")
 	}
-	hashOut, err := p.Git(ctx, root, nil, "rev-parse", "--verify", "-q", target.Ref+"^{commit}")
+	hashOut, err := git(ctx, root, nil, "rev-parse", "--verify", "-q", target.Ref+"^{commit}")
 	if err != nil {
-		return nil, fail("checkpoint_not_found", "the checkpoint's commit is not there")
+		return nil, "", fail("checkpoint_not_found", "the checkpoint's commit is not there")
 	}
 	hash := strings.TrimSpace(hashOut)
 	if hash == "" || hash != target.Hash {
-		return nil, fail("checkpoint_not_found", "the checkpoint moved; reload and try again")
+		return nil, "", fail("checkpoint_not_found", "the checkpoint moved; reload and try again")
 	}
-	backupRef := fmt.Sprintf("refs/persona/checkpoints/%s/pre-restore-%d", sessionComponent(session), time.Now().UTC().UnixNano())
-	backupRefOut, backupHash, err := p.Backup(ctx, cwd, session, backupRef)
-	if err != nil {
-		return nil, fmt.Errorf("could not write the pre-restore backup: %w", err)
-	}
-	restored, removed, files, err := applyTree(ctx, p.Git, root, gitDir, hash)
-	if err != nil {
-		return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backupRefOut, "backup_hash": backupHash},
-			fmt.Errorf("restore stopped: %w (the pre-restore snapshot is %s)", err, backupRefOut)
-	}
-	sort.Strings(files)
-	return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backupRefOut, "backup_hash": backupHash,
-		"restored": restored, "removed": removed, "files": files, "at": time.Now().UTC()}, nil
+	return target, hash, nil
 }
 
 // repository finds the Git repository of cwd. Its refusals are typed: a folder that is not there is noFolder, one
@@ -246,6 +322,91 @@ func refsOf(ctx context.Context, git func(context.Context, string, []string, ...
 	return refs, nil
 }
 
+// diffAgainstTree computes the files applyTree would restore from hash and the non-directory files on disk it would
+// remove, using an isolated temporary GIT_INDEX_FILE without modifying HEAD, the real index, or the working tree.
+func diffAgainstTree(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, gitDir, hash string) (restoreList, removeList []string, err error) {
+	indexPath, err := os.CreateTemp(gitDir, "persona-checkpoint-preview-index-")
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = indexPath.Close()
+	_ = os.Remove(indexPath.Name())
+	env := []string{"GIT_INDEX_FILE=" + indexPath.Name()}
+	defer func() { _ = os.Remove(indexPath.Name()); _ = os.Remove(indexPath.Name() + ".lock") }()
+	inTree, changed, err := changedAgainstTree(ctx, git, root, gitDir, env, hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range changed {
+		if inTree[p] {
+			restoreList = append(restoreList, p)
+			continue
+		}
+		full := filepath.Join(root, filepath.FromSlash(p))
+		st, err := os.Lstat(full)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || !parentsAreDirs(root, p) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("stat %s: %w", p, err)
+		}
+		if st.IsDir() {
+			continue
+		}
+		removeList = append(removeList, p)
+	}
+	return restoreList, removeList, nil
+}
+
+func changedAgainstTree(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, gitDir string, env []string, hash string) (map[string]bool, []string, error) {
+	if _, err := git(ctx, root, env, "read-tree", hash); err != nil {
+		return nil, nil, err
+	}
+	treeOut, err := git(ctx, root, env, "ls-tree", "-r", "-z", "--name-only", hash)
+	if err != nil {
+		return nil, nil, err
+	}
+	inTree := map[string]bool{}
+	for _, p := range splitNul(treeOut) {
+		inTree[p] = true
+	}
+	excludeFiles, cleanupExclude := excludeFilesForTree(ctx, git, root, gitDir, hash, inTree, "")
+	defer cleanupExclude()
+	excludedInTree, err := excludedCachedPaths(ctx, git, root, env, excludeFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	excludedRealCached, err := excludedCachedPaths(ctx, git, root, nil, excludeFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	diffOut, err := git(ctx, root, env, "diff", "--no-renames", "--name-only", "-z", hash, "--")
+	if err != nil {
+		return nil, nil, err
+	}
+	var changed []string
+	for _, p := range splitNul(diffOut) {
+		if !excludedInTree[p] && !excludedRealCached[p] {
+			changed = append(changed, p)
+		}
+	}
+	others, err := unexcludedOtherPaths(ctx, git, root, env, excludeFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	changed = append(changed, others...)
+	cachedOut, err := git(ctx, root, nil, "ls-files", "-z", "--cached")
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, p := range splitNul(cachedOut) {
+		if !inTree[p] && !excludedRealCached[p] && !excludedInTree[p] {
+			changed = append(changed, p)
+		}
+	}
+	return inTree, unique(changed), nil
+}
+
 func applyTree(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, gitDir, hash string) (restored, removed int, files []string, err error) {
 	indexPath, err := os.CreateTemp(gitDir, "persona-checkpoint-restore-index-")
 	if err != nil {
@@ -255,37 +416,10 @@ func applyTree(ctx context.Context, git func(context.Context, string, []string, 
 	_ = os.Remove(indexPath.Name())
 	env := []string{"GIT_INDEX_FILE=" + indexPath.Name()}
 	defer func() { _ = os.Remove(indexPath.Name()); _ = os.Remove(indexPath.Name() + ".lock") }()
-	if _, err := git(ctx, root, env, "read-tree", hash); err != nil {
-		return 0, 0, nil, err
-	}
-	treeOut, err := git(ctx, root, env, "ls-tree", "-r", "-z", "--name-only", hash)
+	inTree, changed, err := changedAgainstTree(ctx, git, root, gitDir, env, hash)
 	if err != nil {
 		return 0, 0, nil, err
 	}
-	inTree := map[string]bool{}
-	for _, p := range splitNul(treeOut) {
-		inTree[p] = true
-	}
-	diffOut, err := git(ctx, root, env, "diff", "--no-renames", "--name-only", "-z", hash, "--")
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	changed := splitNul(diffOut)
-	othersOut, err := git(ctx, root, env, "ls-files", "-z", "--others", "--exclude-standard")
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	changed = append(changed, splitNul(othersOut)...)
-	cachedOut, err := git(ctx, root, nil, "ls-files", "-z", "--cached")
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	for _, p := range splitNul(cachedOut) {
-		if !inTree[p] {
-			changed = append(changed, p)
-		}
-	}
-	changed = unique(changed)
 	var write []string
 	for _, p := range changed {
 		if inTree[p] {

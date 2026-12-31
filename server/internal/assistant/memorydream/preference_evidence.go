@@ -9,9 +9,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols"
 )
 
-// preferenceEvidenceHost is the opt-in generation contract. Implementations make the same single JSON model call as
-// the legacy preferences pass, but return evidence for every proposed preference line.
+// preferenceEvidenceHost is the explicit compile-time generation contract for evidence-gated preference runs.
+// Implementations make the same single JSON model call as the legacy preferences pass, but return evidence for
+// every proposed preference line.
 type preferenceEvidenceHost interface {
+	PreferencesHost
 	GenerateEvidence(context.Context, string) (preferenceEvidenceResult, error)
 }
 
@@ -50,16 +52,18 @@ func preferenceEvidenceEnabled() bool {
 	return memorycontrols.PreferenceSourceEvidenceEnabled(legacy)
 }
 
-func preferencesWithEvidenceGate(store Store, host PreferencesHost) Preferences {
+func preferencesWithEvidenceGate(store Store, host preferenceEvidenceHost) Preferences {
 	p := PreferencesOn(store, host)
 	p.evidence = preferenceEvidenceEnabled()
+	if host != nil {
+		p.evidenceGen = host.GenerateEvidence
+	}
 	return p
 }
 
 // generateEvidence returns an empty body without calling the model when the batch cannot be tied back to message IDs.
 func (p Preferences) generateEvidence(ctx context.Context, batch preferenceMessageBatch, snapshot Snapshot) (string, []string, error) {
-	host, ok := p.host.(preferenceEvidenceHost)
-	if !ok {
+	if p.evidenceGen == nil {
 		return "", nil, nil
 	}
 	for _, source := range batch.sources {
@@ -72,7 +76,7 @@ func (p Preferences) generateEvidence(ctx context.Context, batch preferenceMessa
 		Index    string                    `json:"memory_index"`
 		Messages []preferenceSourceMessage `json:"user_messages"`
 	}{snapshot.Note, snapshot.Index, batch.sources})
-	result, err := host.GenerateEvidence(ctx, string(input))
+	result, err := p.evidenceGen(ctx, string(input))
 	if err != nil {
 		return "", nil, err
 	}
@@ -96,7 +100,7 @@ func applyPreferenceEvidence(before string, claims []preferenceEvidenceClaim, so
 	var ids []string
 	seen := map[string]bool{}
 	for _, claim := range claims {
-		if !validPreferenceClaim(claim, originals, ambiguous, before) {
+		if !validPreferenceClaim(claim, originals, ambiguous, after) {
 			continue
 		}
 		next, changed := applyPreferenceClaim(after, claim)
@@ -160,7 +164,12 @@ func applyPreferenceClaim(before string, claim preferenceEvidenceClaim) (string,
 				if claim.Preference == line {
 					return before, false
 				}
-				lines[i] = claim.Preference
+				if hasPreferenceLine(before, claim.Preference) {
+					// Remove the old line and keep the existing destination in place.
+					lines = append(lines[:i], lines[i+1:]...)
+				} else {
+					lines[i] = claim.Preference
+				}
 				return strings.Join(lines, "\n"), true
 			}
 		}
@@ -169,7 +178,7 @@ func applyPreferenceClaim(before string, claim preferenceEvidenceClaim) (string,
 	if hasPreferenceLine(before, claim.Preference) {
 		return before, false
 	}
-	if before == "" {
+	if strings.TrimSpace(before) == "" {
 		return claim.Preference, true
 	}
 	if !strings.HasSuffix(before, "\n") {

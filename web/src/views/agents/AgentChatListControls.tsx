@@ -23,10 +23,11 @@ import { ownRow } from "../../lib/folded-rows";
 import { useComposition } from "../../lib/ime";
 import { machineWithHub } from "../../lib/mesh";
 import { plainMarkdown } from "../../lib/plain-markdown";
-import { openPaletteWith } from "../../lib/palette";
+import { openPaletteWith } from "../../lib/palette-state";
 import { href, type Route } from "../../lib/router";
 import { draftLine, rowLine } from "../../lib/row-line";
 import { useLeftDraft } from "../../lib/drafts";
+import { isSessionHidden } from "../../lib/hidden-sessions";
 import { rememberSessionRow, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -34,6 +35,7 @@ import { ultracodeMarkShown } from "../../lib/ultracode";
 import { PHONE, useMedia } from "../../lib/viewport";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
+import { BotMark } from "../../ui/ChannelMark";
 import { cx } from "../../ui/atoms";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
@@ -351,6 +353,12 @@ export const AgentChatListRow = memo(function AgentChatListRow({
             >
               {title}
             </span>
+            {isSessionHidden(s) && (
+              <span data-hidden-session-tag="" title={t("sidebar.hidden_session_tag")} className="shrink-0 rounded bg-hover px-1 text-[10px] leading-4 text-ink-3">
+                {t("sidebar.hidden_session_tag")}
+              </span>
+            )}
+            {s.bot && <BotMark />}
             {ultra && <UltraMark size={10} />}
           </span>
 
@@ -412,7 +420,7 @@ export const AgentChatListRow = memo(function AgentChatListRow({
                 <span className="truncate">{modelLabel}</span>
               </span>
             )}
-            {source && (
+            {!s.bot && source && (
               <span className="inline-flex items-center rounded bg-inset px-1 py-px" title={sourceName(source)}>
                 {sourceName(source)}
               </span>

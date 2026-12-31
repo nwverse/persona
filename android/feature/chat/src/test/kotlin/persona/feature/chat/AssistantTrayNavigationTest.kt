@@ -10,6 +10,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
@@ -106,7 +107,7 @@ class AssistantTrayNavigationTest {
     }
 
     @Test fun pendingTaskTitleOpensItsRealDetailSheet() {
-        val todo = Todo("task", "Review the release result", origin = "main", supervision = Supervision(state = "user_check"))
+        val todo = Todo("task", "Review the release result", origin = "main", supervision = Supervision(state = "needs_user"))
         val fixture = Fixture(todos = listOf(todo))
         show(fixture)
         rule.onNodeWithText(todo.title).performClick()
@@ -115,6 +116,30 @@ class AssistantTrayNavigationTest {
         rule.onAllNodesWithText(todo.title).assertCountEquals(2)
         assertTrue(fixture.approvals.isEmpty())
         assertTrue(fixture.sends.isEmpty())
+    }
+
+    /** A bot known by its id alone, whose card has no title: the row says what it wants. The list's name for its chat stays in the list. */
+    @Test fun aBotWithoutANameIsNoBlankRowAndNotCalledWhatTheListCallsItsChat() {
+        var fixture by mutableStateOf<Fixture?>(null)
+        rule.mainClock.autoAdvance = false
+        rule.setContent { PersonaTheme(reduceMotion = true) { fixture?.let { shown -> key(shown) { shown.Content() } } } }
+        val listed = agent.copy(title = "Trip", bot = SessionBot("b-1"))
+        for ((name, title, called) in listOf(Triple("", null, null), Triple("", "Persona", null), Triple("Helper", null, "Helper"), Triple("", "Colors", "Colors"))) {
+            val request = permission.copy(sessionTitle = title, bot = SessionBot("b-1", name))
+            // As the row of an Agent, and as a request of this conversation's own.
+            for ((kind, asked) in listOf("agent" to request, "own" to request.copy(sessionId = "main"))) {
+                fixture = Fixture(sessions = listOf(listed.copy(sessionId = asked.sessionId, assistant = kind == "own", bot = request.bot)), requests = listOf(asked))
+                settle()
+                rule.onNodeWithTag("assistant-decision-permission").assertExists("$kind, <$name>, <$title>")
+                assertEquals(kind, if (kind == "agent") 1 else 0, rule.onAllNodesWithTag("assistant-needs-agent-agent").fetchSemanticsNodes().size)
+                val words = rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true).fetchSemanticsNodes()
+                    .flatMap { it.config[SemanticsProperties.Text] }.map { it.text }
+                assertEquals("$kind, no blank line in $words", emptyList<String>(), words.filter(String::isBlank))
+                assertEquals("$kind, the list's name in $words", emptyList<String>(), words.filter { "Trip" in it || "Persona" == it })
+                assertEquals("$kind, <$name>, <$title>: $words", if (called == null) 2 else 1, words.count { it == asked.headline.shown })
+                if (called != null) assertTrue("$kind: $words", called in words)
+            }
+        }
     }
 
     @Test fun taskTitleReviewsPermissionWhileOnlyItsButtonApproves() {
@@ -161,6 +186,30 @@ class AssistantTrayNavigationTest {
         rule.runOnIdle { assertEquals(listOf(TrayDraft.Inbox(draft)), fixture.sends) }
     }
 
+    @Test fun longInboxDraftShowsExpandableFullBodyPreview() {
+        val long = AssistantInboxDraft(
+            "long-draft", "Reply to the release discussion",
+            InboxSuggestion(version = 2, kind = "reply", text = (1..6).joinToString("\n") { "Draft body line $it" }),
+        )
+        val fixture = Fixture(drafts = listOf(long))
+        show(fixture)
+        fun lines(tag: String): Int {
+            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            val ok = rule.onNodeWithTag(tag)
+                .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult].action!!(layouts)
+            assertTrue(ok)
+            return layouts.last().lineCount
+        }
+        assertEquals(2, lines("assistant-draft-preview-long-draft"))
+        rule.onNodeWithTag("assistant-draft-expand-long-draft").assertIsDisplayed().performClick()
+        settle()
+        assertEquals(6, lines("assistant-draft-preview-long-draft"))
+        assertTrue(fixture.sends.isEmpty())
+        rule.onNodeWithTag("assistant-draft-expand-long-draft").assertIsDisplayed().performClick()
+        settle()
+        assertEquals(2, lines("assistant-draft-preview-long-draft"))
+    }
+
     @Test fun disabledTitlesAndButtonsDoNotNavigateOrApprove() {
         val fixture = Fixture(sessions = listOf(agent), requests = listOf(permission), plans = listOf(plan))
         show(fixture, enabled = false)
@@ -175,7 +224,7 @@ class AssistantTrayNavigationTest {
     }
 
     @Test fun navigationRowsRenderInEveryStyleAndAppearance() {
-        val todo = Todo("task", "Review the release result", origin = "main", supervision = Supervision(state = "user_check"))
+        val todo = Todo("task", "Review the release result", origin = "main", supervision = Supervision(state = "needs_user"))
         val fixture = Fixture(todos = listOf(todo), sessions = listOf(agent), requests = listOf(permission), drafts = listOf(draft))
         var style by mutableStateOf(AppStyle.Glass)
         var dark by mutableStateOf(false)

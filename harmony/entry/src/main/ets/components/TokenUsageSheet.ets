@@ -6,7 +6,7 @@ import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../d
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { formatCount } from '../core/LocalePluralize';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import {
   adaptiveHeatmapWeeksForWidth,
@@ -102,24 +102,68 @@ export struct TokenUsageSheet {
   private loadSerial: number = 0;
   private detailSerial: number = 0;
   private pendingWidthReload: boolean = false;
+  private mounted: boolean = false;
+  private lastScopeKey: string = '';
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
+  private scopeKeyFor(owner: ClientModel): string {
+    return JSON.stringify([owner.profile?.id || '', owner.profile?.manager || '', owner.scope(), owner.demo]);
+  }
+
+  private clearUsageState(): void {
+    this.closeProjectDetail();
+    this.daysData = undefined;
+    this.hoursData = undefined;
+    this.projectsData = undefined;
+    this.heatmap = { weeks: 0, columns: [], months: [], todayCell: null };
+    this.pickedDate = '';
+    this.pickedHourId = '';
+    this.pickedProjectBarId = '';
+    this.selectedModelKey = '';
+    this.otherModelsExpanded = false;
+    this.launcherNames = {};
+    this.unsupported = false;
+    this.loadError = '';
+  }
+
   aboutToAppear(): void {
+    this.mounted = true;
+    this.lastScopeKey = this.scopeKeyFor(this.model);
     this.loadAll().catch(() => undefined);
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.loadSerial++;
+    this.detailSerial++;
+    this.loading = false;
+    this.detailLoading = false;
+    this.pendingWidthReload = false;
+  }
+
+  @Monitor('model')
+  onModelOwnerChanged(): void {
+    this.onModelConnectionOrDemoChanged();
   }
 
   @Monitor('model.connected', 'model.profile', 'model.demo')
   onModelConnectionOrDemoChanged(): void {
-    this.selectedProject = undefined;
-    this.projectDetail = undefined;
-    this.selectedModelKey = '';
+    const nextScopeKey = this.scopeKeyFor(this.model);
+    if (nextScopeKey !== this.lastScopeKey) {
+      this.lastScopeKey = nextScopeKey;
+      this.clearUsageState();
+    } else {
+      this.closeProjectDetail();
+      this.selectedModelKey = '';
+    }
+    if (!this.mounted) return;
     this.loadAll().catch(() => undefined);
   }
 
   @Monitor('paneWidth')
   onPaneWidthChanged(): void {
-    if (this.paneWidth <= 0) return;
+    if (!this.mounted || this.paneWidth <= 0) return;
     const desiredDays = adaptiveUsageDaysForWidth(this.paneWidth);
     if (this.daysData) {
       this.heatmap = buildTokenHeatmap(this.daysData.days, adaptiveHeatmapWeeksForWidth(this.paneWidth));
@@ -142,13 +186,24 @@ export struct TokenUsageSheet {
     return typeof rec['status'] === 'number' && rec['status'] === 404;
   }
 
+  private errorKey(err: Object): string {
+    if (err instanceof HttpFailure && err.code === 'assistant_offline') return 'assistant_offline';
+    const rec = err as Record<string, Object>;
+    if (typeof rec['code'] === 'string' && rec['code'] === 'assistant_offline') return 'assistant_offline';
+    return 'failed';
+  }
+
   private async loadAll(): Promise<void> {
+    if (!this.mounted) return;
     const serial = ++this.loadSerial;
     const owner = this.model;
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
+    const isCurrent = (): boolean =>
+      this.mounted && serial === this.loadSerial && owner === this.model && owner.owns(generation, scope);
     if (!owner.profile.id || (!owner.connected && !owner.demo)) {
       this.loading = false;
+      this.pendingWidthReload = false;
       this.loadError = 'offline';
       return;
     }
@@ -166,26 +221,27 @@ export struct TokenUsageSheet {
       this.pendingWidthReload = false;
       return;
     }
+    let reschedule = false;
     try {
       const repo = owner.repo();
       const targetWidth = this.paneWidth > 0 ? this.paneWidth : (this.env.isCompactSlab ? 360 : 720);
       const requestedDays = adaptiveUsageDaysForWidth(targetWidth);
       this.fetchedRangeDays = requestedDays;
-      const daysPromise = repo.call(usageDaysPathForWidth(targetWidth));
-      const hoursPromise = repo.call('/api/v1/usage/hours?days=7').catch((err: Object): Record<string, Object> => {
+      const daysPromise = repo.call(usageDaysPathForWidth(targetWidth), 'GET', {}, '', isCurrent);
+      const hoursPromise = repo.call('/api/v1/usage/hours?days=7', 'GET', {}, '', isCurrent).catch((err: Object): Record<string, Object> => {
         if (this.is404(err)) return {};
         return {};
       });
-      const projectsPromise = repo.call('/api/v1/usage/projects').catch((): Record<string, Object> => ({}));
+      const projectsPromise = repo.call('/api/v1/usage/projects', 'GET', {}, '', isCurrent).catch((): Record<string, Object> => ({}));
 
       const rawDays = await daysPromise;
-      if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       const parsedDays = parseUsageDaysResponse(rawDays);
       this.daysData = parsedDays;
       this.heatmap = buildTokenHeatmap(parsedDays.days, adaptiveHeatmapWeeksForWidth(targetWidth));
 
       const rawHours = await hoursPromise;
-      if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       if (Object.keys(rawHours).length > 0) {
         this.hoursData = parseUsageHoursResponse(rawHours);
       } else {
@@ -193,53 +249,74 @@ export struct TokenUsageSheet {
       }
 
       const rawProjects = await projectsPromise;
-      if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       if (Object.keys(rawProjects).length > 0) {
         const parsedProjects = parseUsageProjectsResponse(rawProjects);
         this.projectsData = parsedProjects.ranges.length > 0 ? parsedProjects : undefined;
       } else {
         this.projectsData = undefined;
       }
-      this.loading = false;
       if (this.pendingWidthReload && this.paneWidth > 0 && adaptiveUsageDaysForWidth(this.paneWidth) !== this.fetchedRangeDays) {
-        this.pendingWidthReload = false;
-        this.loadAll().catch(() => undefined);
-      } else {
-        this.pendingWidthReload = false;
+        reschedule = true;
       }
     } catch (err) {
-      if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
-      this.loading = false;
-      this.pendingWidthReload = false;
+      if (!isCurrent()) return;
       if (this.is404(err as Object)) {
         this.unsupported = true;
         this.loadError = '';
       } else {
-        this.loadError = 'failed';
+        this.loadError = this.errorKey(err as Object);
+      }
+    } finally {
+      if (serial === this.loadSerial) {
+        this.loading = false;
+        this.pendingWidthReload = false;
+        if (this.mounted) {
+          if (reschedule) {
+            this.loadAll().catch(() => undefined);
+          } else if (!isCurrent()) {
+            const nextScopeKey = this.scopeKeyFor(this.model);
+            if (nextScopeKey !== this.lastScopeKey) {
+              this.lastScopeKey = nextScopeKey;
+              this.clearUsageState();
+            }
+            if (this.model.profile.id && (this.model.connected || this.model.demo)) {
+              this.loadAll().catch(() => undefined);
+            }
+          }
+        }
       }
     }
   }
 
   private async openProject(project: UsageProject): Promise<void> {
+    if (!this.mounted) return;
     Haptics.tap();
     this.selectedProject = project;
     this.projectDetail = undefined;
     this.pickedProjectBarId = '';
     this.detailError = '';
-    this.detailLoading = true;
     const serial = ++this.detailSerial;
     const owner = this.model;
     const scope = owner.scope();
     const generation = owner.connectionGeneration();
+    const isCurrent = (): boolean =>
+      this.mounted && serial === this.detailSerial && owner === this.model && owner.owns(generation, scope);
+    if (!owner.profile.id || (!owner.connected && !owner.demo)) {
+      this.detailLoading = false;
+      this.detailError = 'offline';
+      return;
+    }
+    this.detailLoading = true;
     try {
       const repo = owner.repo();
-      const detailPromise = repo.call('/api/v1/usage/projects/detail?key=' + encodeURIComponent(project.key));
+      const detailPromise = repo.call('/api/v1/usage/projects/detail?key=' + encodeURIComponent(project.key), 'GET', {}, '', isCurrent);
       const launchersPromise = Object.keys(this.launcherNames).length === 0
-        ? repo.call('/api/v1/launchers').catch((): Record<string, Object> => ({}))
+        ? repo.call('/api/v1/launchers', 'GET', {}, '', isCurrent).catch((): Record<string, Object> => ({}))
         : Promise.resolve({} as Record<string, Object>);
       const raw = await detailPromise;
       const rawLaunchers = await launchersPromise;
-      if (serial !== this.detailSerial || !owner.owns(generation, scope)) return;
+      if (!isCurrent()) return;
       const names: Record<string, string> = {};
       for (const entry of Wire.rows(rawLaunchers, 'launchers')) {
         const key = Wire.text(entry, 'name');
@@ -253,9 +330,9 @@ export struct TokenUsageSheet {
       } else {
         this.detailError = 'failed';
       }
-    } catch (_) {
-      if (serial !== this.detailSerial || !owner.owns(generation, scope)) return;
-      this.detailError = 'failed';
+    } catch (err) {
+      if (!isCurrent()) return;
+      this.detailError = this.errorKey(err as Object);
     } finally {
       if (serial === this.detailSerial) {
         this.detailLoading = false;
@@ -307,6 +384,10 @@ export struct TokenUsageSheet {
       return tr('token_pace_lighter').replace('{percent}', String(Math.abs(pace.deltaPercent)));
     }
     return tr('token_pace_on_pace');
+  }
+
+  private cardSurface(): ResourceColor {
+    return this.embedded ? Colors.surface : Colors.sheetCard;
   }
 
   private paceDirectionTone(pace: UsagePaceSummary): 'working' | 'unread' | 'neutral' {
@@ -448,7 +529,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.cardSurface())
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -544,7 +625,7 @@ export struct TokenUsageSheet {
       }
       .width('100%')
       .padding(Tokens.spaceM)
-      .backgroundColor(Colors.sheetCard)
+      .backgroundColor(this.cardSurface())
       .borderRadius(PhoneStyle.cardRadius)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
       .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -570,7 +651,7 @@ export struct TokenUsageSheet {
         .constraintSize({ minHeight: 32 })
         .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
         .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-        .backgroundColor(this.projectRange === key ? Colors.sheetCard : Color.Transparent)
+        .backgroundColor(this.projectRange === key ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
         .borderRadius(Tokens.radiusControl - 1)
         .shadow(this.projectRange === key ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
         .accessibilitySelected(this.projectRange === key)
@@ -586,7 +667,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 
@@ -650,7 +731,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -742,7 +823,7 @@ export struct TokenUsageSheet {
       .constraintSize({ minHeight: 32 })
       .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .backgroundColor(this.splitAxis === 'project' ? Colors.sheetCard : Color.Transparent)
+      .backgroundColor(this.splitAxis === 'project' ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
       .borderRadius(Tokens.radiusControl - 1)
       .shadow(this.splitAxis === 'project' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .accessibilitySelected(this.splitAxis === 'project')
@@ -766,7 +847,7 @@ export struct TokenUsageSheet {
       .constraintSize({ minHeight: 32 })
       .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
       .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-      .backgroundColor(this.splitAxis === 'model' ? Colors.sheetCard : Color.Transparent)
+      .backgroundColor(this.splitAxis === 'model' ? (this.env.dark ? Colors.pairSegmentActive : Colors.sheetCard) : Color.Transparent)
       .borderRadius(Tokens.radiusControl - 1)
       .shadow(this.splitAxis === 'model' ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .accessibilitySelected(this.splitAxis === 'model')
@@ -779,7 +860,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(3)
-    .backgroundColor(Colors.control)
+    .backgroundColor(this.env.dark ? Colors.pairSegmentTrack : Colors.control)
     .borderRadius(Tokens.radiusControl)
   }
 
@@ -1168,7 +1249,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1210,7 +1291,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1230,7 +1311,7 @@ export struct TokenUsageSheet {
           .justifyContent(FlexAlign.Center)
           .padding(Tokens.spaceXl)
       } else if (this.detailError && !this.projectDetail) {
-        Text(tr(this.detailError))
+        Text(trError(this.detailError))
           .fontSize(Tokens.typeSize('secondary', this.isCompact))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -1367,7 +1448,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceM)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1452,7 +1533,7 @@ export struct TokenUsageSheet {
         }
         .width('100%')
         .padding(Tokens.spaceL)
-        .backgroundColor(Colors.sheetCard)
+        .backgroundColor(this.cardSurface())
         .borderRadius(PhoneStyle.cardRadius)
         .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
         .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1528,7 +1609,7 @@ export struct TokenUsageSheet {
     }
     .width('100%')
     .padding(Tokens.spaceL)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.cardSurface())
     .borderRadius(PhoneStyle.cardRadius)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
@@ -1587,7 +1668,7 @@ export struct TokenUsageSheet {
           .id('token.usage.unsupported')
         } else if (this.loadError && !this.daysData) {
           Column({ space: Tokens.spaceM }) {
-            Text(tr(this.loadError))
+            Text(trError(this.loadError))
               .fontSize(Tokens.typeSize('secondary', this.isCompact))
               .minFontScale(Tokens.typeMinScale('secondary'))
               .maxFontScale(Tokens.typeMaxScale('secondary'))

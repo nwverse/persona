@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,7 +25,7 @@ func handoverFixture(t *testing.T) (s *Service, f *fakeHub, todo, led, side, clo
 	f.judge = `{"verdict":"done","reason":"PR 已合并"}`
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "修好了，提了 PR", 0)
-	waitFor(t, "the review state", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review state", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	mk := func(title, origin, supervisor string) Todo {
 		x, err := s.newTodo(ctx, title, "", origin, "", true)
@@ -56,7 +58,7 @@ func TestNewMainConversationTakesOverOpenTasks(t *testing.T) {
 	// The former main can already have been told this very review.
 	s.sendDigest(ctx)
 	waitFor(t, "the review told to the former main", func() bool { return reviewsTold(f, "conv1", todo.ID) == 1 })
-	if old, _, err := s.newMain(ctx, false, "conv1"); err != nil || old != "conv1" {
+	if old, _, err := s.mainConversation().Renew(ctx, false, "conv1"); err != nil || old != "conv1" {
 		t.Fatalf("new main: %q %v", old, err)
 	}
 	first := time.Now()
@@ -79,7 +81,7 @@ func TestNewMainConversationTakesOverOpenTasks(t *testing.T) {
 		t.Fatalf("not handed over: origin %q, supervision %+v", got.Origin, got.Supervision)
 	}
 	v := got.Supervision
-	if v.State != reviewPending || v.Round != before.Round || strings.Join(v.DoneWhen, "|") != strings.Join(before.DoneWhen, "|") || got.DoneAt != nil {
+	if v.State != todobook.ReviewPending || v.Round != before.Round || strings.Join(v.DoneWhen, "|") != strings.Join(before.DoneWhen, "|") || got.DoneAt != nil {
 		t.Fatalf("the ledger changed: %+v (was %+v)", v, before)
 	}
 	requireMainHandoverCard(t, s, next, todo.ID, first)
@@ -87,7 +89,7 @@ func TestNewMainConversationTakesOverOpenTasks(t *testing.T) {
 		return reviewsTold(f, next, todo.ID) == 1
 	})
 
-	if _, valid := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: sigReview, Recipient: "conv1"}, s.webBase(ctx)); valid {
+	if _, valid := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Recipient: "conv1"}, s.webBase(ctx)); valid {
 		t.Fatal("the former review recipient still admitted a delivery after the handover")
 	}
 
@@ -133,7 +135,7 @@ func TestFormerMainConversationTasksHandedOverByThePass(t *testing.T) {
 		t.Fatalf("moved before the pass: %q", x.Supervision.Supervisor)
 	}
 	s.handOverFormerMainTasks(ctx)
-	if x := todoNow(s, todo.ID); x.Origin != "conv2" || x.Supervision.Supervisor != "conv2" || x.Supervision.State != reviewPending {
+	if x := todoNow(s, todo.ID); x.Origin != "conv2" || x.Supervision.Supervisor != "conv2" || x.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("after the pass: origin %q, supervision %+v", x.Origin, x.Supervision)
 	}
 	if l := todoNow(s, led.ID); l.Origin != "conv2" || l.Supervision.Supervisor != "lead1" {
@@ -213,16 +215,16 @@ func TestMainTaskHandoverKeepsMainSupervision(t *testing.T) {
 		t.Fatalf("PUT main: %d %s", w.Code, w.Body.String())
 	}
 	got := todoNow(s, todo.ID)
-	if got.Origin != "conv2" || got.Supervision.Supervisor != "conv2" || got.Supervision.State != reviewPending {
+	if got.Origin != "conv2" || got.Supervision.Supervisor != "conv2" || got.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("task after the switch: origin %q, supervision %+v", got.Origin, got.Supervision)
 	}
 	if wake := taskCardWake(s, "conv2", todo.ID); wake != wakeActive {
 		t.Fatalf("the transferred task's card wake = %q", wake)
 	}
-	if to := s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: todo.ID, Kind: sigReview}); to != "conv2" {
+	if to := s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}); to != "conv2" {
 		t.Fatalf("review routed to %q", to)
 	}
-	if to := s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: led.ID, Kind: sigReview}); to != "lead1" {
+	if to := s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: led.ID, Kind: supervisequeue.SigReview}); to != "lead1" {
 		t.Fatalf("the leader's review routed to %q", to)
 	}
 	waitFor(t, "the transferred task's review sent to the new main conversation", func() bool {
@@ -241,7 +243,7 @@ func TestMainTaskHandoverKeepsMainSupervision(t *testing.T) {
 		t.Fatalf("background acceptance: %s %v", res, err)
 	}
 	got = todoNow(s, todo.ID)
-	if got.DoneAt == nil || got.Supervision.State != reviewAccepted || got.Origin != "conv2" || got.Supervision.Supervisor != "conv2" {
+	if got.DoneAt == nil || got.Supervision.State != todobook.ReviewAccepted || got.Origin != "conv2" || got.Supervision.Supervisor != "conv2" {
 		t.Fatalf("accepted task: %+v, supervision %+v", got, got.Supervision)
 	}
 }
@@ -269,7 +271,7 @@ func TestNewMainConversationHandsOverScheduledFollowups(t *testing.T) {
 		schedule.Task{ID: "fu_leader", Title: "Leader follow-up", Prompt: "lead", Repeat: schedule.RepeatOnce, At: now.Add(time.Hour), Enabled: true, MachineID: "server", SessionID: "lead1"},
 	)
 
-	if old, _, err := s.newMain(ctx, false, "conv1"); err != nil || old != "conv1" {
+	if old, _, err := s.mainConversation().Renew(ctx, false, "conv1"); err != nil || old != "conv1" {
 		t.Fatalf("newMain: %q %v", old, err)
 	}
 	// Simulate migrating the new main conversation to another machine/engine before starting it.
@@ -315,7 +317,7 @@ func TestClearMainHandsOverScheduledFollowupsOnNextStart(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "server" })
 	setTasks(s, schedule.Task{ID: "fu_clear", Title: "After clear", Prompt: "check", Repeat: schedule.RepeatOnce, At: time.Now().UTC().Add(time.Hour), Enabled: true, MachineID: "server", SessionID: "conv1"})
 
-	if old, err := s.clearMain(ctx, "conv1"); err != nil || old != "conv1" {
+	if old, err := s.mainConversation().Clear(ctx, "conv1"); err != nil || old != "conv1" {
 		t.Fatalf("clearMain: %q %v", old, err)
 	}
 	sess, err := s.start(ctx, StartParams{Main: true})
@@ -360,7 +362,7 @@ func TestRunTaskDoesNotResurrectArchivedFormerMainBeforeNewMainStarts(t *testing
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "server" })
 	setTasks(s, schedule.Task{ID: "fu_gap", Title: "Due during gap", Prompt: "check", Repeat: schedule.RepeatOnce, At: time.Now().UTC().Add(time.Hour), Enabled: true, MachineID: "server", SessionID: "conv1"})
 
-	if old, _, err := s.newMain(ctx, false, "conv1"); err != nil || old != "conv1" {
+	if old, _, err := s.mainConversation().Renew(ctx, false, "conv1"); err != nil || old != "conv1" {
 		t.Fatalf("newMain: %q %v", old, err)
 	}
 	ran, err := runNow(t, s, "fu_gap")
@@ -463,7 +465,7 @@ func TestFormerMainGapDoesNotMarkIsolatedTasksSourceUnavailable(t *testing.T) {
 			MachineID: "server", SessionID: "conv1"},
 	)
 
-	if old, _, err := s.newMain(ctx, false, "conv1"); err != nil || old != "conv1" {
+	if old, _, err := s.mainConversation().Renew(ctx, false, "conv1"); err != nil || old != "conv1" {
 		t.Fatalf("newMain: %q %v", old, err)
 	}
 	if ran, err := runNow(t, s, "patrol_legacy"); err != nil || ran.SessionID != "own-1" {
@@ -504,7 +506,7 @@ func TestSettingsMainAfterClearAndPendingOneOffRetryHandOver(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "server" })
 	setTasks(s, schedule.Task{ID: "fu_after_clear", Title: "After clear", Prompt: "check", Repeat: schedule.RepeatOnce, At: now.Add(time.Hour), Enabled: true, MachineID: "server", SessionID: "conv1"})
 
-	if old, err := s.clearMain(ctx, "conv1"); err != nil || old != "conv1" {
+	if old, err := s.mainConversation().Clear(ctx, "conv1"); err != nil || old != "conv1" {
 		t.Fatalf("clearMain: %q %v", old, err)
 	}
 	w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "", "full", `{"main":"conv2"}`)

@@ -133,11 +133,11 @@ class AssistantTest {
         val leadB = Session(machineId = "demo", sessionId = "lead-b", title = "1110 | 探索 | 支付", origin = "user")
         val snapshot = AssistantSnapshot(main.key, listOf(main, mine, leadB, leadA),
             leaders = listOf("lead-a", "gone", "lead-b"), directionNames = mapOf("lead-a" to "Growth"),
-            directionTree = DirectionTree(listOf(Direction("lead-a", counts = DirectionCounts(working = 1, needsYou = 2, stuck = 4), running = true))))
+            directionTree = DirectionTree(listOf(Direction("lead-a", counts = DirectionCounts(working = 1, needsYou = 2, stuck = 4, canWait = 3), running = true))))
         val result = conversationGroups(snapshot, "", words)
         assertEquals(listOf(leadA, leadB), result.directions)
         assertEquals("Growth", result.names["lead-a"])
-        assertEquals(LeaderCounts(running = true, needsYou = 2), result.counts["lead-a"])
+        assertEquals(LeaderCounts(running = true, needsYou = 2, canWait = 3), result.counts["lead-a"])
         assertEquals(listOf(mine), result.others)
         // a search finds a direction by its name
         assertEquals(listOf(leadA), conversationGroups(snapshot, "growth", words).directions)
@@ -226,41 +226,57 @@ class AssistantTest {
     @Test fun leaderCountsSayWhatWaitsOnYou() {
         assertEquals("待处理 2", leaderCountsLabel(LeaderCounts(running = true, needsYou = 2), resources))
         assertEquals("待处理 1", leaderCountsLabel(LeaderCounts(needsYou = 1), resources))
+        assertEquals("待处理 2 · 已暂缓 3", leaderCountsLabel(LeaderCounts(running = true, needsYou = 2, canWait = 3), resources))
+        assertEquals("已暂缓 2", leaderCountsLabel(LeaderCounts(canWait = 2), resources))
+        val mixed = leaderCountsParts(LeaderCounts(running = true, needsYou = 2, canWait = 3), resources)
+        assertEquals("待处理 2", mixed.urgent)
+        assertEquals("已暂缓 3", mixed.deferred)
+        val deferredOnly = leaderCountsParts(LeaderCounts(canWait = 2), resources)
+        assertNull(deferredOnly.urgent)
+        assertEquals("已暂缓 2", deferredOnly.deferred)
         assertNull("only running: the spinner says it, no words", leaderCountsLabel(LeaderCounts(running = true), resources))
         assertNull("nothing open: no line", leaderCountsLabel(LeaderCounts(), resources))
         assertNull(leaderCountsLabel(null, resources))
     }
 
     @Test fun theHistoryRowMenu() {
-        fun labels(leader: Boolean, live: Boolean, act: Boolean, end: Boolean) =
-            conversationActions(resources, leader, live, if (act) ({}) else null, {}, if (end) ({}) else null).map { it.label }
-        assertEquals(listOf("设为方向…", "复制会话 ID", "结束…"), labels(leader = false, live = true, act = true, end = true))
-        assertEquals(listOf("结束方向…", "复制会话 ID"), labels(leader = true, live = false, act = true, end = true))
-        assertEquals("the main conversation is no leader", listOf("复制会话 ID", "结束…"), labels(leader = false, live = true, act = false, end = true))
-        assertEquals(listOf("复制会话 ID"), labels(leader = false, live = true, act = false, end = false))
+        fun labels(leader: Boolean, live: Boolean, pin: Boolean, pinned: Boolean, end: Boolean) =
+            conversationActions(
+                resources, leader, live, {}, if (end) ({}) else null,
+                pinned = pinned, onPin = if (pin) ({}) else null,
+            ).map { it.label }
+        assertEquals(listOf("置顶", "复制会话 ID", "结束…"), labels(leader = false, live = true, pin = true, pinned = false, end = true))
+        assertEquals(listOf("取消置顶", "复制会话 ID"), labels(leader = true, live = false, pin = true, pinned = true, end = true))
+        assertEquals("the main conversation has no pin action", listOf("复制会话 ID", "结束…"), labels(leader = false, live = true, pin = false, pinned = false, end = true))
+        assertEquals(listOf("复制会话 ID"), labels(leader = false, live = true, pin = false, pinned = false, end = false))
         assertEquals(listOf("排列对话", "复制会话 ID"),
-            conversationActions(resources, false, true, null, {}, null, onArrange = {}).map { it.label })
-        assertTrue(conversationActions(resources, false, true, null, {}, {}).last().destructive)
-        // C12 (#4339, #31269): ordinary pin + direction actions, End… last, apart and red.
-        val all = conversationActions(resources, false, true, {}, {}, {}, onArchive = {}, onRename = {}, onDiagnostics = {})
-        assertEquals(listOf("设为方向…", "重命名…", "归档", "复制会话 ID", "复制诊断信息", "结束…"), all.map { it.label })
-        assertEquals(listOf(false, false, false, false, false, true), all.map { it.destructive })
-        assertTrue(all.last().separatorBefore)
-        val pinnedAndLead = conversationActions(
-            resources, leader = false, live = true, onLeader = {}, onCopy = {}, onEnd = {},
+            conversationActions(resources, false, true, {}, null, onArrange = {}).map { it.label })
+        assertTrue(conversationActions(resources, false, true, {}, {}).last().destructive)
+        // #43664: a direction's row offers tags and groups like any other.
+        for (leader in listOf(false, true)) {
+            val grouped = conversationActions(resources, leader, false, {}, null,
+                onEditTags = {}, onNewGroup = {}, onMoveToGroup = {}, onRemoveFromGroup = {})
+            assertEquals("leader $leader",
+                listOf(R.string.assistant_group_new, R.string.assistant_group_move_to, R.string.assistant_group_remove_from,
+                    R.string.assistant_edit_tags_menu, R.string.assistant_copy_session_id).map(resources::getString),
+                grouped.map { it.label })
+        }
+        // Unified instant Pin/Unpin without direction-role transitions; End… last, apart and red.
+        val all = conversationActions(
+            resources, false, true, {}, {}, onArchive = {}, onRename = {}, onDiagnostics = {},
             pinned = false, onPin = {},
         )
-        assertEquals(listOf("置顶", "设为方向…", "复制会话 ID", "结束…"), pinnedAndLead.map { it.label })
-        val directionWithConvert = conversationActions(
-            resources, leader = true, live = true, onLeader = {}, onCopy = {}, onEnd = {},
-            onEndDirectionAndPin = {},
-        )
-        assertEquals(listOf("转为普通置顶…", "结束方向…", "复制会话 ID", "结束…"), directionWithConvert.map { it.label })
+        assertEquals(listOf("置顶", "重命名…", "归档", "复制会话 ID", "复制诊断信息", "结束…"), all.map { it.label })
+        assertEquals(listOf(false, false, false, false, false, true), all.map { it.destructive })
+        assertTrue(all.last().separatorBefore)
         // Each action is the one passed for it.
         val ran = mutableListOf<String>()
-        conversationActions(resources, true, true, { ran += "direction" }, { ran += "copy" }, { ran += "end" }, onArchive = { ran += "archive" },
-            onRename = { ran += "rename" }, onDiagnostics = { ran += "diagnostics" }, onEndDirectionAndPin = { ran += "convert" }).forEach { it.onClick() }
-        assertEquals(listOf("convert", "direction", "rename", "archive", "copy", "diagnostics", "end"), ran)
+        conversationActions(
+            resources, true, true, { ran += "copy" }, { ran += "end" },
+            onArchive = { ran += "archive" }, onRename = { ran += "rename" }, onDiagnostics = { ran += "diagnostics" },
+            pinned = true, onPin = { ran += "pin" },
+        ).forEach { it.onClick() }
+        assertEquals(listOf("pin", "rename", "archive", "copy", "diagnostics", "end"), ran)
     }
 
     /** Copy diagnostics (C12): the conversation's structure, never its words. */
@@ -331,6 +347,7 @@ class AssistantTest {
             val snapshot = AssistantSnapshot(main.key, chats, conversationPinsSupported = true, conversationPinsOrthogonal = orthogonal)
             val groups = orthogonalConversationGroups(snapshot, "", words)
             assertEquals("Recent, orthogonal pins $orthogonal", listOf("mine", "future"), groups.recent.map { it.sessionId })
+            assertEquals("only a list with directions in it can group them (#43664)", orthogonal, groups.directionsGroupable)
             assertEquals("All chats, orthogonal pins $orthogonal", listOf("mine", "future"), groups.others.map { it.sessionId })
             assertEquals(main, groups.main)
             val found = orthogonalConversationGroups(snapshot, "quick look", words)

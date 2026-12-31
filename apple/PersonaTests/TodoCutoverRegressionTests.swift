@@ -213,7 +213,7 @@ struct TodoCutoverRegressionTests {
             return Data(self.taskList(rows).utf8)
         }
         hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"""
-            {"items":[{"id":"p1","title":"Milk"},{"id":"p2","title":"Done","done_at":"2026-12-21T08:00:00Z"}]}
+            {"items":[{"id":"p1","title":"Milk","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"},{"id":"p2","title":"Done","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z","done_at":"2026-12-21T08:00:00Z"}]}
             """#)
         hub.on("GET", "/api/v1/tasks/tw") { _ in Data(#"{"task":{"id":"tw","manager":"work","title":"tw","phase":"working","updated_at":"2026-12-21T08:00:00Z","created_at":"2026-12-20T08:00:00Z"}}"#.utf8) }
         hub.on("GET", "/api/v1/tasks/tn") { _ in Data(#"{"task":{"id":"tn","manager":"work","title":"tn","phase":"needs_you","updated_at":"2026-12-21T08:00:00Z","created_at":"2026-12-20T08:00:00Z","ask_pending":true,"ask":{"outcome":"decide","verdict":"decide","asked_at":"2026-12-21T08:00:00Z","risk":"safe","options":[{"label":"Yes"}]}}}"#.utf8) }
@@ -276,6 +276,23 @@ struct TodoCutoverRegressionTests {
 
     // MARK: - P1 3 & 4: owner rows opt-in, honoring header fallback and cursor paging
 
+    @Test func legacyManagerPagesClosedHistoryWithoutRepeatingOpenRows() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/todos") { req in
+            if let cursor = req.query["cursor"] {
+                #expect(cursor == "older")
+                #expect(req.query["limit"] == "200")
+                return Data(#"{"todos":[{"id":"a","title":"Open"},{"id":"b","title":"Older"}],"has_more":false}"#.utf8)
+            }
+            #expect(req.query["closed_limit"] == "50")
+            return Data(#"{"todos":[{"id":"a","title":"Open"}],"closed_has_more":true,"closed_next_cursor":"older"}"#.utf8)
+        }
+        let page = try await hub.client.manager("work").todos(etag: nil)
+        #expect(page.list?.map(\.id) == ["a", "b"])
+        #expect(page.etag == nil)
+        #expect(hub.sent("GET", "/api/v1/todos").count == 2)
+    }
+
     @Test func coreListRequestsOwnerRowsAndPagesThroughCursor() async throws {
         let hub = FakeHub()
         hub.taskRouteFeatures = [coreRead, modules]
@@ -324,7 +341,7 @@ struct TodoCutoverRegressionTests {
     @Test func somedayRoutesPersonalOnlyAndCoreTaskRefusesWithoutNetwork() async throws {
         let hub = FakeHub()
         hub.taskRouteFeatures = features
-        hub.on("PUT", "/api/v1/modules/personal-todos/items/p1/someday", json: #"{"item":{"id":"p1","title":"Milk"}}"#)
+        hub.on("PUT", "/api/v1/modules/personal-todos/items/p1/someday", json: #"{"item":{"id":"p1","title":"Milk","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}}"#)
         let api = hub.client
         do {
             _ = try await api.setSomeday(id: "t1", until: nil, domain: .task)
@@ -365,22 +382,6 @@ struct TodoCutoverRegressionTests {
         #expect(taskItem.allowsProjectEdit && !taskItem.allowsSomedayAction)
         #expect(!personalItem.allowsProjectEdit && personalItem.allowsSomedayAction)
 
-        let taskFiled = TodoFiled(id: "t1", manager: nil, section: .todo, closed: false, rank: 0, inactive: false,
-                                  byView: true, quiet: false, partOf: nil, project: "kb", asks: [])
-        let personalFiled = TodoFiled(id: "p1", manager: nil, section: .todo, closed: false, rank: 0, inactive: false,
-                                      byView: true, quiet: false, partOf: nil, project: nil, asks: [])
-        let taskContent = TodoRowContentLogic.content(taskFiled, item: taskItem,
-                                                      view: CoreTaskViewBuilder.view(for: taskItem), now: .now)
-        let personalContent = TodoRowContentLogic.content(personalFiled, item: personalItem, view: nil, now: .now)
-        #expect(taskContent.projectEditable && !taskContent.somedayAllowed)
-        #expect(!TodoRowActionList.menu(taskContent).contains(.someday))
-        #expect(TodoRowActionList.menu(taskContent).contains(.project))
-        #expect(!TodoRowActionList.swipe(taskContent).contains(.someday))
-        #expect(!personalContent.projectEditable && personalContent.somedayAllowed)
-        #expect(!TodoRowActionList.menu(personalContent).contains(.project))
-        #expect(TodoRowActionList.menu(personalContent).contains(.someday))
-        #expect(TodoRowActionList.swipe(personalContent).contains(.someday))
-
         let hub = FakeHub()
         hub.taskRouteFeatures = features
         let store = TodoStore(cachedTodos: [personalItem], cacheWriter: nil, hubListChanged: {},
@@ -405,7 +406,7 @@ struct TodoCutoverRegressionTests {
         }
         hub.on("GET", "/api/v1/modules/personal-todos/items") { _ in
             if failPersonal { throw APIError(status: 503, message: "assistant offline") }
-            return Data(#"{"items":[{"id":"p1","title":"Milk"}]}"#.utf8)
+            return Data(#"{"items":[{"id":"p1","title":"Milk","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
         }
         let store = store(hub)
         defer { store.forget() }
@@ -428,9 +429,9 @@ struct TodoCutoverRegressionTests {
         hub.on("GET", "/api/v1/modules/personal-todos/items") { req in
             if req.headers[APIClient.managerHeader] == "work" {
                 if failWork { throw APIError(status: 503, message: "work manager offline") }
-                return Data(#"{"items":[{"id":"pw","title":"Work"}]}"#.utf8)
+                return Data(#"{"items":[{"id":"pw","title":"Work","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
             }
-            return Data(#"{"items":[{"id":"ph","title":"Home"}]}"#.utf8)
+            return Data(#"{"items":[{"id":"ph","title":"Home","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}]}"#.utf8)
         }
         let store = store(hub)
         defer { store.forget() }
@@ -453,7 +454,7 @@ struct TodoCutoverRegressionTests {
                                 ask: TodoAsk(outcome: "decide", verdict: "decide", askedAt: "2026-12-21T08:00:00Z"),
                                 delivery: TodoDelivery(state: "pr"), check: TodoCheck(verdict: "not_done", reason: "r"))
         previous.itemType = .task
-        let written = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
+        let written = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
             {"id":"t1","manager":"work","title":"New","notes":"","created_at":"2026-12-20T08:00:00Z",
              "updated_at":"2026-12-22T08:00:00Z","done_at":"2026-12-22T08:00:00Z","quiet":false,
              "project":"kb","priority":"high"}
@@ -510,7 +511,7 @@ struct TodoCutoverRegressionTests {
         hub.on("GET", "/api/v1/modules/personal-todos/items") { req in
             if req.headers[APIClient.managerHeader] == "work" {
                 return Data(#"""
-                {"items":[{"id":"pw","title":"Work"}],
+                {"items":[{"id":"pw","title":"Work","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}],
                  "due":{"groups":[
                    {"key":"overdue","total_count":2,"visible_count":2,"todo_ids":["shared","b"]},
                    {"key":"due_today","total_count":1,"visible_count":1,"todo_ids":["d"]}],
@@ -518,7 +519,7 @@ struct TodoCutoverRegressionTests {
                 """#.utf8)
             }
             return Data(#"""
-            {"items":[{"id":"ph","title":"Home"}],
+            {"items":[{"id":"ph","title":"Home","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z"}],
              "due":{"groups":[
                {"key":"overdue","total_count":1,"visible_count":1,"todo_ids":["a","shared"]},
                {"key":"later","total_count":1,"visible_count":1,"todo_ids":["c"]}],
@@ -552,7 +553,7 @@ struct TodoCutoverRegressionTests {
                                   line: TodoLine(key: TodoLineKey.agentAsks.rawValue),
                                   asks: [oldDecision, oldRetry])
 
-        let summaryWire = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+        let summaryWire = try JSONDecoder().decode(TaskSummary.self, from: Data(
             taskSummary("t1", phase: "idle").utf8))
         let summary = previous.mergingCoreSummary(summaryWire.todo(), routes: TaskRouteFeatures(features))
         #expect(summary.askPending == false)
@@ -570,6 +571,56 @@ struct TodoCutoverRegressionTests {
         let detailView = CoreTaskViewBuilder.view(for: detailed, previous: oldView)
         #expect(detailView.section == .todo)
         #expect(detailView.asks == nil)
+    }
+
+    /// #43128 follow-up P2: advancing `needs.since` to a later decision round clears the row's `ask`, but the previous
+    /// derived view still carries the old round's decision. Rebuilding the view before the new detail arrives must not
+    /// copy that decision's id/options back; repeating the same round keeps the open decision unchanged.
+    @Test func coreViewDropsPreviousRoundAsksWhenNeedsSinceAdvances() throws {
+        let oldSince = "2026-12-01T00:35:22Z"
+        let newSince = "2026-12-01T01:02:00Z"
+        let previous = try JSON.decoder.decode(TodoItem.self, from: Data(#"""
+        {"id":"t1","title":"Ship","phase":"needs_you","ask_pending":true,
+         "updated_at":"2026-12-01T00:06:00Z",
+         "needs":{"kind":"decision","since":"\#(oldSince)"},
+         "supervision":{"supervisor":"main","state":"needs_user","round":1},
+         "ask":{"verdict":"Pick the rollout","asked_at":"\#(oldSince)",
+                "outcome":"decide","options":[{"label":"A"},{"label":"B"}]}}
+        """#.utf8))
+        let oldDecision = OwnerAsk(id: "todo:decision@\(oldSince)", kind: OwnerAskKind.decision, home: OwnerAskHome.todo,
+                                   round: oldSince, text: "Pick the rollout",
+                                   options: [OwnerAskOption(label: "A"), OwnerAskOption(label: "B")])
+        let oldView = TodoSummary(phase: .needsYou, section: .needsYou, reason: .ownerDecides,
+                                  line: TodoLine(key: TodoLineKey.agentAsks.rawValue), since: oldSince,
+                                  asks: [oldDecision])
+
+        func summary(_ since: String) throws -> TodoItem {
+            try JSONDecoder().decode(TaskSummary.self, from: Data(
+                taskSummary("t1", phase: "needs_you", updatedAt: "2026-12-01T00:06:00Z",
+                            extra: #""ask_pending":true,"needs":{"kind":"decision","since":"\#(since)"}"#).utf8)
+            ).todo()
+        }
+
+        let advanced = TodoStore.prepareCoreRows([try summary(newSince)],
+                                                 previousByID: ["t1": previous],
+                                                 previousViews: ["t1": oldView], pageViews: [:],
+                                                 routesByID: ["t1": TaskRouteFeatures(features)],
+                                                 interactions: [])
+        let advancedRow = try #require(advanced.rows.first)
+        #expect(advancedRow.ask == nil)
+        let advancedView = try #require(advanced.views["t1"])
+        #expect(advancedView.asks == nil, "a later decision round must not resurrect the previous round's asks")
+        #expect(!(advancedView.asks ?? []).contains { $0.id == oldDecision.id })
+        #expect(!(advancedView.asks ?? []).flatMap { $0.options ?? [] }.contains { $0.label == "A" })
+
+        let repeated = TodoStore.prepareCoreRows([try summary(oldSince)],
+                                                previousByID: ["t1": previous],
+                                                previousViews: ["t1": oldView], pageViews: [:],
+                                                routesByID: ["t1": TaskRouteFeatures(features)],
+                                                interactions: [])
+        let keptView = try #require(repeated.views["t1"])
+        #expect(keptView.asks?.map(\.id) == [oldDecision.id])
+        #expect(keptView.asks?.first?.options?.map(\.label) == ["A", "B"])
     }
 
     @Test func runtimeInteractionsRestoreColdStartAsksAndDisappearImmediately() async throws {
@@ -621,6 +672,40 @@ struct TodoCutoverRegressionTests {
         #expect(store.countsSource.counts.sections[.needsYou] == 0)
     }
 
+    /// A list read is prepared off the main actor (#51159): a run card answered while it is prepared must not come back
+    /// from the snapshot taken before the wait. The cards are read again when it lands, and again after the detail reads.
+    @Test func aCardAnsweredWhileTheListIsPreparedStaysAnswered() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        hub.on("GET", "/api/v1/tasks") { _ in
+            Data(self.taskList([self.taskSummary("t1", phase: "idle")]).utf8)
+        }
+        hub.on("GET", "/api/v1/tasks/t1", json: #"""
+            {"task":{"id":"t1","manager":"work","title":"Ship","phase":"idle",
+             "updated_at":"2026-12-21T08:00:00Z","created_at":"2026-12-20T08:00:00Z",
+             "agents":[{"machine_id":"m1","session_id":"s1","title":"Agent"}]}}
+            """#)
+        var question = Interaction(id: "ix-q", machineID: "m1", sessionID: "s1", kind: .question)
+        question.questions = [Question(question: "Which option?", header: nil, multiSelect: false, options: [])]
+        // The first look at the cards is the one taken before the list is prepared; the owner answers right after it.
+        var asked = 0, reading = false
+        let store = store(hub, interactions: {
+            guard reading else { return [] }
+            asked += 1
+            return asked == 1 ? [question] : []
+        })
+        defer { store.forget() }
+
+        reading = true
+        await store.refresh(api: hub.client)
+        #expect(asked >= 2, "the cards were looked at again after the wait")
+        #expect(store.views["t1"]?.asks == nil, "the answered card is not built back into the view")
+        #expect(store.views["t1"]?.section != .needsYou)
+        #expect(store.runtimeInteractions.isEmpty, "the cards held are the current ones, not the snapshot")
+        #expect(store.countsSource.counts.sections[.needsYou] ?? 0 == 0)
+    }
+
     @Test func failedCoreDetailVersionIsRetriedAndMissingRowIsCached() async throws {
         let hub = FakeHub()
         hub.taskRouteFeatures = features
@@ -652,15 +737,16 @@ struct TodoCutoverRegressionTests {
         previous.quiet = true
         previous.corePhase = "idle"
 
-        let summaryWire = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+        let summaryWire = try JSONDecoder().decode(TaskSummary.self, from: Data(
             taskSummary("t1", phase: "idle").utf8))
         let oldSummary = previous.mergingCoreSummary(summaryWire.todo(), routes: oldRoutes)
         #expect(oldSummary.quiet == true && oldSummary.priority == "high")
         let modernSummary = previous.mergingCoreSummary(summaryWire.todo(), routes: modern)
         #expect(modernSummary.quiet == false && modernSummary.priority == nil)
 
-        let writtenWire = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00Z","quiet":false}
+        let writtenWire = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","quiet":false}
             """#.utf8))
         let oldWrite = previous.mergingCoreWrite(writtenWire.todo(), routes: oldRoutes)
         #expect(oldWrite.cancelledAt == previous.cancelledAt)
@@ -729,7 +815,7 @@ struct TodoCutoverRegressionTests {
         #expect(hub.sent("PUT", "/api/v1/modules/personal-todos/items/t1/someday").isEmpty)
     }
 
-    @Test func deferredCoreTaskStaysInSomedayAndCanClearThroughLegacyRoute() async throws {
+    @Test func deferredCoreTaskStaysInSomedayAndClearsThroughTaskRoute() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var task = TodoItem(id: "t1", title: "Ship",
                             somedayUntil: now.addingTimeInterval(86_400))
@@ -741,13 +827,159 @@ struct TodoCutoverRegressionTests {
         let view = CoreTaskViewBuilder.view(for: task, now: now)
         #expect(view.phase == .someday && view.section == .someday && view.reason == .deferred)
 
+        let taskReply = #"{"task":{"id":"t1","manager":"assistant","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z","quiet":false}}"#
+        let legacyReply = #"{"todo":{"id":"t1","title":"Ship"}}"#
+        let op = UUID()
+
+        // The task route is tried first and its Task receipt clears the deferral without the legacy route.
         let hub = FakeHub()
         hub.taskRouteFeatures = features
-        hub.on("DELETE", "/api/v1/todos/t1/someday", json: #"{"todo":{"id":"t1","title":"Ship"}}"#)
-        let cleared = try await hub.client.clearSomeday(id: "t1", domain: .task)
-        #expect(cleared.somedayUntil == nil)
-        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").count == 1)
+        hub.on("DELETE", "/api/v1/tasks/t1/someday", json: taskReply)
+        let cleared = try await hub.client.clearSomeday(id: "t1", opID: op, domain: .task)
+        #expect(cleared.id == "t1" && cleared.somedayUntil == nil)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
         #expect(hub.sent("DELETE", "/api/v1/modules/personal-todos/items/t1/someday").isEmpty)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").first?.headers[OpRetry.header] == op.uuidString.lowercased())
+
+        // A provably absent route on an older hub falls back to the legacy twin with the same operation id.
+        let older = FakeHub()
+        older.taskRouteFeatures = features
+        older.on("DELETE", "/api/v1/todos/t1/someday", json: legacyReply)
+        let legacy = try await older.client.clearSomeday(id: "t1", opID: op, domain: .task)
+        #expect(legacy.id == "t1")
+        #expect(older.sent("DELETE", "/api/v1/todos/t1/someday").count == 1)
+        #expect(older.sent("DELETE", "/api/v1/tasks/t1/someday").count == 1)
+        #expect(older.sent("DELETE", "/api/v1/todos/t1/someday").first?.headers[OpRetry.header] == op.uuidString.lowercased())
+
+        // A handler business refusal is real: it must not replay the same write under the legacy route.
+        let refused = FakeHub()
+        refused.taskRouteFeatures = features
+        refused.on("DELETE", "/api/v1/tasks/t1/someday") { _ in
+            throw APIError(status: 404, message: "The task was not found.",
+                           fields: ["code": "task_not_found"])
+        }
+        await #expect(throws: APIError.self) {
+            _ = try await refused.client.clearSomeday(id: "t1", domain: .task)
+        }
+        #expect(refused.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
+    }
+
+    // MARK: TodoStore folding of the cleared legacy Someday mark (#34278)
+
+    private let somedayUntil = Date(timeIntervalSince1970: 1_800_086_400)
+
+    private func deferredTaskRow() -> TodoItem {
+        var task = TodoItem(id: "t1", title: "Ship", somedayUntil: somedayUntil)
+        task.itemType = .task
+        task.corePhase = "idle"
+        task.manager = "work"
+        return task
+    }
+
+    private func taskListWithoutSomeday() -> String {
+        taskList([taskSummary("t1", phase: "idle")])
+    }
+
+    private func taskDetailWithoutSomeday() -> String {
+        #"""
+        {"task":{"id":"t1","manager":"work","title":"Ship","notes":"",
+         "created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z",
+         "quiet":false,"phase":"idle"}}
+        """#
+    }
+
+    private func coreWriteReply(priority: String? = nil) -> String {
+        var task: [String: Any] = [
+            "id": "t1", "manager": "work", "title": "Ship", "notes": "",
+            "created_at": "2026-12-20T08:00:00Z",
+            "updated_at": "2026-12-22T08:00:00Z", "quiet": false,
+        ]
+        if let priority { task["priority"] = priority }
+        return try! String(data: JSONSerialization.data(withJSONObject: ["task": task]), encoding: .utf8)!
+    }
+
+    /// The narrow Task receipt never carries `someday_until`, and Core list/detail reads omit it, so the store must
+    /// fold the successful clear locally; the mark must stay gone on the confirming list read.
+    @Test func taskSomedayClearFoldsLocalMarkAndStaysClearOnRelist() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("GET", "/api/v1/tasks") { _ in Data(self.taskListWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/tasks/t1") { _ in Data(self.taskDetailWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        hub.on("DELETE", "/api/v1/tasks/t1/someday", json: coreWriteReply())
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+
+        await store.refresh(api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == somedayUntil, "the cached legacy deferral is still shown")
+
+        try await store.clearSomeday(id: "t1", api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == nil)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
+
+        // The confirming read's list and detail omit the field; the folded clear must not be resurrected.
+        await store.refresh(api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == nil)
+    }
+
+    /// A handler refusal is a real error: the local deferral stays and no legacy replay happens.
+    @Test func taskSomedayClearBusinessErrorKeepsLocalMark() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("GET", "/api/v1/tasks") { _ in Data(self.taskListWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/tasks/t1") { _ in Data(self.taskDetailWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        hub.on("DELETE", "/api/v1/tasks/t1/someday") { _ in
+            throw APIError(status: 404, message: "The task was not found.",
+                           fields: ["code": "task_not_found"])
+        }
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+        await store.refresh(api: hub.client)
+
+        await #expect(throws: APIError.self) {
+            try await store.clearSomeday(id: "t1", api: hub.client)
+        }
+        #expect(store.todo(id: "t1")?.somedayUntil == somedayUntil)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
+    }
+
+    /// An unrelated narrow write (priority-only) must not clear the local Someday mark: only the explicit clear folds.
+    @Test func taskPriorityWriteKeepsLocalSomedayMark() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("PATCH", "/api/v1/tasks/t1", json: coreWriteReply(priority: "high"))
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+
+        _ = try await store.updatePlan(id: "t1", APIClient.TodoPlanChange(priority: "high"), api: hub.client)
+        #expect(store.todo(id: "t1")?.priority == "high")
+        #expect(store.todo(id: "t1")?.somedayUntil == somedayUntil)
+    }
+
+    /// An older hub without the task route keeps the legacy full-reply path; its row already drops the deferral.
+    @Test func legacyHubTaskSomedayClearKeepsFullReplyBehavior() async throws {
+        let hub = FakeHub()
+        var deferred = true
+        hub.on("GET", "/api/v1/todos") { _ in
+            let mark = deferred ? #","someday_until":"2026-12-29T00:00:00Z""# : ""
+            return Data(#"{"todos":[{"id":"t1","title":"Ship","manager":"work","item_type":"task"\#(mark)}]}"#.utf8)
+        }
+        hub.on("DELETE", "/api/v1/todos/t1/someday") { _ in
+            deferred = false
+            return Data(#"{"todo":{"id":"t1","title":"Ship","manager":"work","item_type":"task"}}"#.utf8)
+        }
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+        await store.refresh(api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil != nil)
+
+        try await store.clearSomeday(id: "t1", api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == nil)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").isEmpty)
     }
 
     @Test func coreSomedayReconcilesFromIdleEvidenceAndReopenTransitions() throws {
@@ -765,7 +997,7 @@ struct TodoCutoverRegressionTests {
 
         for until in [future, noDate] {
             let previous = cached(until: until)
-            let activeSummary = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+            let activeSummary = try JSONDecoder().decode(TaskSummary.self, from: Data(
                 taskSummary("t1", phase: "idle", extra: #""idle":{"reason":"stopped"}"#).utf8))
             let summaryMerged = previous.mergingCoreSummary(activeSummary.todo(), routes: TaskRouteFeatures(features))
             #expect(summaryMerged.somedayUntil == nil)
@@ -779,14 +1011,14 @@ struct TodoCutoverRegressionTests {
             #expect(detailMerged.somedayUntil == nil)
             #expect(CoreTaskViewBuilder.view(for: detailMerged, now: now).section == .todo)
 
-            let workingSummary = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+            let workingSummary = try JSONDecoder().decode(TaskSummary.self, from: Data(
                 taskSummary("t1", phase: "working").utf8))
             let working = previous.mergingCoreSummary(workingSummary.todo(), routes: TaskRouteFeatures(features))
             #expect(working.somedayUntil == nil)
         }
 
         // No idle reason is ambiguous: it is what a current Someday row and an older Manager both send.
-        let deferredSummary = try JSONDecoder().decode(CoreTaskSummaryWire.self, from: Data(
+        let deferredSummary = try JSONDecoder().decode(TaskSummary.self, from: Data(
             taskSummary("t1", phase: "idle").utf8))
         let stillDeferred = cached(until: noDate).mergingCoreSummary(deferredSummary.todo(),
                                                                       routes: TaskRouteFeatures(features))
@@ -795,9 +1027,9 @@ struct TodoCutoverRegressionTests {
 
         var reopenedPrevious = cached(until: noDate)
         reopenedPrevious.doneAt = Date(timeIntervalSince1970: 1_750_000_000)
-        let reopenReceipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00Z",
-             "reopened_at":"2026-12-22T08:00:00Z","quiet":false}
+        let reopenReceipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","reopened_at":"2026-12-22T08:00:00Z","quiet":false}
             """#.utf8))
         let reopened = reopenedPrevious.mergingCoreWrite(reopenReceipt.todo(),
                                                          routes: TaskRouteFeatures(features))
@@ -811,9 +1043,9 @@ struct TodoCutoverRegressionTests {
                                                                    routes: TaskRouteFeatures(features))
         #expect(narrowReopened.somedayUntil == nil, "an older updated_at proves the receipt's reopen is new")
 
-        let unrelatedReceipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00Z",
-             "reopened_at":"2023-11-14T22:13:20Z","quiet":false}
+        let unrelatedReceipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","reopened_at":"2023-11-14T22:13:20Z","quiet":false}
             """#.utf8))
         let unrelated = cached(until: noDate).mergingCoreWrite(unrelatedReceipt.todo(),
                                                                routes: TaskRouteFeatures(features))
@@ -843,9 +1075,9 @@ struct TodoCutoverRegressionTests {
         let detailMerged = cached.mergingCoreDetail(detail, routes: TaskRouteFeatures(features))
         #expect(detailMerged.somedayUntil == until)
 
-        let receipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00.456Z",
-             "reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
+        let receipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00.456Z","reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
             """#.utf8))
         let writeMerged = cached.mergingCoreWrite(receipt.todo(), routes: TaskRouteFeatures(features))
         #expect(writeMerged.somedayUntil == until)
@@ -893,9 +1125,9 @@ struct TodoCutoverRegressionTests {
         missingReopen.reopenedAt = nil
         let cachedMissingReopen = try await cachedThroughStateCache(missingReopen,
                                                                     name: "someday-next-second-updated")
-        let receipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:01.000Z",
-             "reopened_at":"2026-12-22T08:00:01.000Z","quiet":false}
+        let receipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:01.000Z","reopened_at":"2026-12-22T08:00:01.000Z","quiet":false}
             """#.utf8))
         let laterWrite = cachedMissingReopen.mergingCoreWrite(receipt.todo(),
                                                               routes: TaskRouteFeatures(features))
@@ -904,9 +1136,9 @@ struct TodoCutoverRegressionTests {
         var noPreviousClock = cached
         noPreviousClock.reopenedAt = nil
         noPreviousClock.updatedAt = nil
-        let sameSecondReceipt = try JSONDecoder().decode(CoreTaskWrittenWire.self, from: Data(#"""
-            {"id":"t1","title":"Ship","updated_at":"2026-12-22T08:00:00.456Z",
-             "reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
+        let sameSecondReceipt = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"work","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00.456Z","reopened_at":"2026-12-22T08:00:00.456Z","quiet":false}
             """#.utf8))
         let missingClock = noPreviousClock.mergingCoreWrite(sameSecondReceipt.todo(),
                                                            routes: TaskRouteFeatures(features))

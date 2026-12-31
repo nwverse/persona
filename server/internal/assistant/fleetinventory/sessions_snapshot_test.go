@@ -106,6 +106,33 @@ func TestSnapshotDeviceSessions(t *testing.T) {
 	if !fleetinventory.CurrentConnectionFresh(wrapped, "box") {
 		t.Fatal("CurrentConnectionFresh bypassed embedded *devices.Devices wrapper overrides")
 	}
+	if got := fleetinventory.FleetSessionsVersion(wrapped); got != 0 {
+		t.Fatalf("embedded *devices.Devices wrapper leaked FleetSessionsVersion=%d, want 0", got)
+	}
+	if got := fleetinventory.FleetSessionsVersion(devices.New(devices.Options{})); got == 0 {
+		t.Fatal("concrete *devices.Devices returned FleetSessionsVersion=0, want >= 1")
+	}
+
+	found, complete = fleetinventory.DeviceSessionsComplete(src, "box")
+	if !found || !complete {
+		t.Fatalf("DeviceSessionsComplete(box) = (%v, %v), want (true, true)", found, complete)
+	}
+	found, complete = fleetinventory.DeviceSessionsComplete(src, "partial")
+	if !found || complete {
+		t.Fatalf("DeviceSessionsComplete(partial) = (%v, %v), want (true, false)", found, complete)
+	}
+	found, complete = fleetinventory.DeviceSessionsComplete(src, "removed")
+	if found || !complete {
+		t.Fatalf("DeviceSessionsComplete(removed) = (%v, %v), want (false, true)", found, complete)
+	}
+	found, complete = fleetinventory.DeviceSessionsComplete(devices.New(devices.Options{}), "missing")
+	if found || !complete {
+		t.Fatalf("DeviceSessionsComplete(real missing) = (%v, %v), want (false, true)", found, complete)
+	}
+	found, listed, ready := fleetinventory.DeviceSessionsState(devices.New(devices.Options{}), "missing")
+	if found || !listed || !ready {
+		t.Fatalf("DeviceSessionsState(real missing) = (%v, %v, %v), want (false, true, true)", found, listed, ready)
+	}
 }
 
 type atomicStateSource struct {

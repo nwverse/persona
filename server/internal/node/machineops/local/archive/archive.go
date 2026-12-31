@@ -36,9 +36,9 @@ import (
 )
 
 var (
-	MaxEntries        = proto.ArchiveMaxEntries
+	maxEntries        = proto.ArchiveMaxEntries
 	MaxEntryBytes     = int64(proto.ArchiveMaxEntryBytes)
-	MaxTotalReadBytes = int64(proto.ArchiveMaxTotalReadBytes)
+	maxTotalReadBytes = int64(proto.ArchiveMaxTotalReadBytes)
 	archiveStreamTTL  = 30 * time.Second
 	maxArchiveStreams = 8
 )
@@ -179,7 +179,11 @@ func truncateLinkTarget(target string) string {
 	if len(target) <= maxArchiveLinkTargetBytes {
 		return target
 	}
-	return target[:maxArchiveLinkTargetBytes]
+	cut := maxArchiveLinkTargetBytes
+	for cut > 0 && !utf8.RuneStart(target[cut]) {
+		cut--
+	}
+	return target[:cut]
 }
 
 func validArchiveModTime(t time.Time) time.Time {
@@ -281,8 +285,8 @@ func listZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.Archiv
 	if err != nil {
 		return nil, 0, errArchiveCorrupt("zip archive is damaged or unreadable")
 	}
-	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), MaxEntries))
-	seen := make(map[string]bool, min(len(zr.File), MaxEntries))
+	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), maxEntries))
+	seen := make(map[string]bool, min(len(zr.File), maxEntries))
 	unsafeCount := 0
 	for _, zf := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -299,8 +303,8 @@ func listZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.Archiv
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		mode := zf.FileInfo().Mode()
@@ -325,7 +329,7 @@ func listZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.Archiv
 		}
 		if isSymlink && !encrypted && zf.UncompressedSize64 <= maxArchiveLinkTargetBytes {
 			if rc, openErr := zf.Open(); openErr == nil {
-				target, _ := io.ReadAll(io.LimitReader(rc, maxArchiveLinkTargetBytes))
+				target, _ := io.ReadAll(io.LimitReader(rc, maxArchiveLinkTargetBytes+1))
 				_ = rc.Close()
 				entry.LinkTarget = truncateLinkTarget(string(target))
 			}
@@ -409,7 +413,7 @@ func listCompressedTarArchive(ctx context.Context, f *os.File, format string) ([
 }
 
 func listTarArchive(ctx context.Context, r io.Reader) ([]proto.ArchiveEntry, int, error) {
-	br := &budgetReader{r: r, limit: MaxTotalReadBytes}
+	br := &budgetReader{r: r, limit: maxTotalReadBytes}
 	tr := tar.NewReader(br)
 	entries := make([]proto.ArchiveEntry, 0, 64)
 	seen := make(map[string]bool)
@@ -447,8 +451,8 @@ func listTarArchive(ctx context.Context, r io.Reader) ([]proto.ArchiveEntry, int
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		isSymlink := hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink
@@ -477,8 +481,8 @@ func listSevenZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.A
 	if err != nil {
 		return nil, 0, mapArchiveReadErr(err)
 	}
-	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), MaxEntries))
-	seen := make(map[string]bool, min(len(zr.File), MaxEntries))
+	entries := make([]proto.ArchiveEntry, 0, min(len(zr.File), maxEntries))
+	seen := make(map[string]bool, min(len(zr.File), maxEntries))
 	unsafeCount := 0
 	for _, zf := range zr.File {
 		if err := ctx.Err(); err != nil {
@@ -495,8 +499,8 @@ func listSevenZipArchive(ctx context.Context, f *os.File, size int64) ([]proto.A
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		fi := zf.FileInfo()
@@ -553,8 +557,8 @@ func listRarArchive(ctx context.Context, f *os.File) ([]proto.ArchiveEntry, int,
 		if seen[clean] {
 			continue
 		}
-		if len(entries) >= MaxEntries {
-			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", MaxEntries))
+		if len(entries) >= maxEntries {
+			return nil, 0, errArchiveTooLarge(fmt.Sprintf("archive has more than %d entries", maxEntries))
 		}
 		seen[clean] = true
 		isSymlink := hdr.LinkType != rardecode.LinkTypeNone || hdr.Mode()&fs.ModeSymlink != 0
@@ -591,15 +595,16 @@ func listRarArchive(ctx context.Context, f *os.File) ([]proto.ArchiveEntry, int,
 func singleCompressedInnerName(archiveBase, format string, headerName string) string {
 	if headerName != "" {
 		base := path.Base(strings.ReplaceAll(headerName, "\\", "/"))
-		if clean, dirHint, ok := cleanArchivePath(base); ok && !dirHint && clean != "" && !strings.Contains(clean, "/") {
+		if clean, ok := validateRequestedEntry(base); ok && !strings.Contains(clean, "/") {
 			return clean
 		}
 	}
 	suffix := "." + format
 	lower := strings.ToLower(archiveBase)
-	if strings.HasSuffix(lower, suffix) {
-		if trimmed := archiveBase[:len(archiveBase)-len(suffix)]; trimmed != "" && trimmed != "." && trimmed != ".." {
-			return trimmed
+	if strings.HasSuffix(lower, suffix) && len(archiveBase) > len(suffix) {
+		trimmed := archiveBase[:len(archiveBase)-len(suffix)]
+		if clean, ok := validateRequestedEntry(trimmed); ok && !strings.Contains(clean, "/") {
+			return clean
 		}
 	}
 	return "content"
@@ -728,6 +733,9 @@ func (s *Stream) readRaw(dst []byte) (int, error) {
 }
 
 func (s *Stream) skipTo(target int64) error {
+	if target < 0 {
+		return errArchiveInvalidEntry("offset is outside the archive entry")
+	}
 	if target > s.maxBytes {
 		return errArchiveTooLarge(fmt.Sprintf("file exceeds the %d MB preview size limit", s.maxBytes>>20))
 	}
@@ -919,7 +927,7 @@ func openZipEntryStream(f *os.File, resolved, revision string, size int64, wantE
 }
 
 func openTarEntryStream(ctx context.Context, f *os.File, r io.Reader, extraClosers []io.Closer, resolved, revision, wantEntry string) (*Stream, error) {
-	br := &budgetReader{r: r, limit: MaxTotalReadBytes}
+	br := &budgetReader{r: r, limit: maxTotalReadBytes}
 	tr := tar.NewReader(br)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -972,19 +980,39 @@ func openTarEntryStream(ctx context.Context, f *os.File, r io.Reader, extraClose
 	}
 }
 
+func addScanBudgetUint64(used, delta, limit uint64) (uint64, bool) {
+	if delta > limit || used > limit-delta {
+		return limit, true
+	}
+	return used + delta, false
+}
+
+func addScanBudgetInt64(used, delta, limit int64) (int64, bool) {
+	if limit < 0 || delta < 0 || used < 0 || delta > limit || used > limit-delta {
+		return limit, true
+	}
+	return used + delta, false
+}
+
 func openSevenZipEntryStream(f *os.File, resolved, revision string, size int64, wantEntry string) (*Stream, error) {
 	zr, err := sevenzip.NewReader(f, size)
 	if err != nil {
 		return nil, mapArchiveReadErr(err)
 	}
 	streamPrefix := make(map[int]uint64)
+	streamExceeded := make(map[int]bool)
+	scanLimit := uint64(max(maxTotalReadBytes, 0))
 	for _, zf := range zr.File {
 		fi := zf.FileInfo()
 		mode := fi.Mode()
 		isSymlink := mode&fs.ModeSymlink != 0
 		isDir := !isSymlink && fi.IsDir()
 		if !isDir && !isSymlink {
-			streamPrefix[zf.Stream] += zf.UncompressedSize
+			next, exceeded := addScanBudgetUint64(streamPrefix[zf.Stream], zf.UncompressedSize, scanLimit)
+			streamPrefix[zf.Stream] = next
+			if exceeded {
+				streamExceeded[zf.Stream] = true
+			}
 		}
 		clean, dirHint, ok := cleanArchivePath(zf.Name)
 		if !ok || clean != wantEntry {
@@ -999,7 +1027,7 @@ func openSevenZipEntryStream(f *os.File, resolved, revision string, size int64, 
 		if zf.UncompressedSize > uint64(MaxEntryBytes) {
 			return nil, errArchiveTooLarge(fmt.Sprintf("file exceeds the %d MB preview size limit", MaxEntryBytes>>20))
 		}
-		if streamPrefix[zf.Stream] > uint64(MaxTotalReadBytes) {
+		if streamExceeded[zf.Stream] || streamPrefix[zf.Stream] > scanLimit {
 			return nil, errArchiveTooLarge("archive exceeds the maximum scan size limit")
 		}
 		rc, err := zf.Open()
@@ -1044,8 +1072,9 @@ func openRarEntryStream(ctx context.Context, f *os.File, resolved, revision, wan
 			return nil, mapArchiveReadErr(err)
 		}
 		if hdr.Solid && !hdr.UnKnownSize && hdr.UnPackedSize > 0 {
-			scanned += hdr.UnPackedSize
-			if scanned > MaxTotalReadBytes {
+			var exceeded bool
+			scanned, exceeded = addScanBudgetInt64(scanned, hdr.UnPackedSize, maxTotalReadBytes)
+			if exceeded {
 				return nil, errArchiveTooLarge("archive exceeds the maximum scan size limit")
 			}
 		}

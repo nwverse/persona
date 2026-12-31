@@ -19,7 +19,7 @@ import (
 // every message goes on the route the settings give it, as conversation_send does.
 func routedChain(t *testing.T) (*Service, func(from, to string) (int, error)) {
 	t.Helper()
-	s := newTestService(t, newFakeHub())
+	s, f := newQuietService(t)
 	leaders := []string{}
 	for _, n := range []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"} {
 		leaders = append(leaders, "lead-"+n)
@@ -32,8 +32,8 @@ func routedChain(t *testing.T) (*Service, func(from, to string) (int, error)) {
 	}
 	send := func(from, to string) (int, error) {
 		hop, answer, err := s.relayAllowedOn(route(from), from, to, time.Now())
-		if err == nil {
-			s.relayDelivered(context.Background(), to, relayMsg{From: from, Tool: "conversation_send", Hop: hop, Answer: answer, At: time.Now().UTC()})
+		if f.setKnown(to); err == nil {
+			err = s.deliverRelay(context.Background(), "server", to, relayMsg{From: from, Tool: "conversation_send", Hop: hop, Answer: answer, At: time.Now().UTC()})
 		}
 		return hop, err
 	}
@@ -81,23 +81,7 @@ func TestRelayMainNotCutOffAtTheLastHop(t *testing.T) {
 // conversation's own messages to it stay under the per-pair cap.
 func TestRelayMainAndLeaderStillCutOff(t *testing.T) {
 	s, send := routedChain(t)
-	sent := 0
-	for ; sent < 100; sent++ {
-		from, to := "lead-1", "main"
-		if sent%2 == 1 {
-			from, to = to, from
-		}
-		forgetRate(s)
-		if _, err := send(from, to); err != nil {
-			if !strings.Contains(err.Error(), "hop") {
-				t.Fatalf("cut by %v, not the hops", err)
-			}
-			break
-		}
-	}
-	if sent != 2*relayMaxHops {
-		t.Fatalf("%d messages went before the cut, want %d", sent, 2*relayMaxHops)
-	}
+	checkRelayExchanges(t, s, send, "lead-1", "main", relayMaxHops)
 	forgetRate(s)
 	for i := range relayPairMax {
 		if _, err := send("main", "lead-3"); err != nil {

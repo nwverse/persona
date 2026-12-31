@@ -1,8 +1,10 @@
 package outboundvoice
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"strings"
 	"testing"
 	"unicode"
@@ -352,11 +354,12 @@ func TestFormatAsyncPendingMessageSendJSONAndOptionHelpers(t *testing.T) {
 	if _, err := ResolveMessageSendOptionForApproval(dupOpts, "", proto.SenderKey("larkcli:bot"), true, errInvalid); !errors.Is(err, errInvalid) {
 		t.Fatalf("autonomous duplicate sender key must be rejected, got %v", err)
 	}
-	autoIx := MessageSendAutonomousInteraction(false, typedOpts[:1], proto.SenderKey("larkcli:bot"))
+	autoPreview := proto.ApprovalMessagePreview{Channel: "message_send", Operation: "send", Body: "hello"}
+	autoIx := MessageSendAutonomousInteraction(false, typedOpts[:1], proto.SenderKey("larkcli:bot"), autoPreview)
 	if !proto.AutonomousApprovalEligible(autoIx) {
 		t.Fatalf("MessageSendAutonomousInteraction with enabled bot should satisfy AutonomousApprovalEligible: %+v", autoIx)
 	}
-	if proto.AutonomousApprovalEligible(MessageSendAutonomousInteraction(false, nil, "")) {
+	if proto.AutonomousApprovalEligible(MessageSendAutonomousInteraction(false, nil, "", autoPreview)) {
 		t.Fatal("MessageSendAutonomousInteraction with empty prepOptions must fail AutonomousApprovalEligible")
 	}
 
@@ -376,7 +379,7 @@ func TestFormatAsyncPendingMessageSendJSONAndOptionHelpers(t *testing.T) {
 	if got, err := ResolveMessageSendOptionForApproval(inviteOpts, proto.SenderKey("larkcli:bot_invite"), proto.SenderKey("larkcli:bot"), false, errInvalid); err != nil || got == nil || got.Key != proto.SenderKey("larkcli:bot_invite") {
 		t.Fatalf("owner-approved bot_invite = (%+v, %v), want larkcli:bot_invite", got, err)
 	}
-	if proto.AutonomousApprovalEligible(MessageSendAutonomousInteraction(false, inviteOpts, proto.SenderKey("larkcli:bot_invite"))) {
+	if proto.AutonomousApprovalEligible(MessageSendAutonomousInteraction(false, inviteOpts, proto.SenderKey("larkcli:bot_invite"), autoPreview)) {
 		t.Fatal("MessageSendAutonomousInteraction with bot_invite default must fail AutonomousApprovalEligible")
 	}
 	if opt, ok := CompositeBotOption(inviteOpts, "oc_team"); ok || opt != nil {
@@ -384,6 +387,18 @@ func TestFormatAsyncPendingMessageSendJSONAndOptionHelpers(t *testing.T) {
 	}
 	if IsBotGroupRuleDefault(true, inviteOpts, proto.SenderKey("larkcli:bot_invite"), "oc_team") {
 		t.Fatal("IsBotGroupRuleDefault must return false for bot_invite")
+	}
+
+	// With allowUserSender=true (assistant.outbound_user_confirm=false), a unique enabled user option
+	// is admitted under autonomous delivery, while bot_invite, disabled, duplicate, and unknown remain blocked.
+	if got, err := ResolveMessageSendOptionForApprovalWithUserSender(typedOpts, "", proto.SenderKey("larkcli:user"), true, true, errInvalid); err != nil || got == nil || got.Key != proto.SenderKey("larkcli:user") {
+		t.Fatalf("autonomous user with allowUserSender=true = (%+v, %v), want larkcli:user", got, err)
+	}
+	if _, err := ResolveMessageSendOptionForApprovalWithUserSender(inviteOpts, "", proto.SenderKey("larkcli:bot_invite"), true, true, errInvalid); !errors.Is(err, errInvalid) {
+		t.Fatalf("autonomous bot_invite with allowUserSender=true must still be rejected, got %v", err)
+	}
+	if _, err := ResolveMessageSendOptionForApprovalWithUserSender(dupOpts, "", proto.SenderKey("larkcli:bot"), true, true, errInvalid); !errors.Is(err, errInvalid) {
+		t.Fatalf("autonomous duplicate key with allowUserSender=true must still be rejected, got %v", err)
 	}
 }
 
@@ -869,4 +884,83 @@ func TestApplyFrozenOrDegradedMessageSendTextRapid(t *testing.T) {
 	if nonEmptyDegradedPreserved == 0 || pureIntentPopulated == 0 || pureIntentRawAtBlocked == 0 {
 		t.Fatalf("rapid coverage gap: preserved=%d purePop=%d rawAtBlocked=%d", nonEmptyDegradedPreserved, pureIntentPopulated, pureIntentRawAtBlocked)
 	}
+}
+
+// The selected sender has already passed the send capability gate. Fabricating
+// a matching key, a group scope and a bot identity still confers no authority.
+func TestSendCapabilityDoesNotAuthorizeGroupBot(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		id := rapid.StringMatching(`[a-z][a-z0-9]{1,19}`).Draw(t, "source")
+		target := "oc_" + rapid.StringMatching(`[a-z0-9]{1,20}`).Draw(t, "target")
+		bot := assistantwire.InboxOutboundOption{Connector: id, Key: proto.SenderKey(id + ":bot"), OptionKey: "bot", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: target, ResolvedTarget: target}
+		check := func(o assistantwire.InboxOutboundOption) {
+			opts := []assistantwire.InboxOutboundOption{o}
+			if StandingBotOption(opts, target, target) != nil || IsBotGroupRuleDefault(true, opts, o.Key, target) {
+				t.Fatalf("send capability yielded standing permission: %+v", o)
+			}
+			if _, ok := CompositeBotOption(opts, target); ok {
+				t.Fatalf("send capability yielded composite permission: %+v", o)
+			}
+		}
+		if id != "larkcli" {
+			check(bot)
+			if err := CheckBasicMessageAuthorization(id, target, "assistant_message", "bot", "", "", []string{"send"}, nil, true); err == nil {
+				t.Fatal("accepted an undeclared authority")
+			}
+			if _, _, _, err := ValidateCompositeBotMessageFields(id, "bot", target, "message"); err == nil {
+				t.Fatal("accepted follow-up from untrusted source")
+			}
+		}
+		bot.Connector, bot.Key = "larkcli", "larkcli:bot"
+		if StandingBotOption([]assistantwire.InboxOutboundOption{bot}, target, target+"_other") != nil {
+			t.Fatal("grant for another destination accepted")
+		}
+		if StandingBotOption([]assistantwire.InboxOutboundOption{bot}, target, target) == nil {
+			t.Fatal("lost verified group bot")
+		}
+		for _, field := range []string{"resolved", "dispatch", "key", "scope", "disabled", "identity", "option"} {
+			o := bot
+			switch field {
+			case "resolved":
+				o.ResolvedTarget += "_other"
+			case "dispatch":
+				o.DispatchTarget += "_other"
+			case "key":
+				o.Key += ":other"
+			case "scope":
+				o.ChatScope = connectorwire.OutboundChatScopeBotDM
+			case "disabled":
+				o.Disabled = true
+			case "identity":
+				o.Identity = connectorwire.OutboundIdentityUser
+			case "option":
+				o.OptionKey = "bot_invite"
+			}
+			check(o)
+		}
+	})
+}
+
+func TestRapidGrantCannotOutliveItsDispatchOwner(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		kind := rapid.SampledFrom([]string{"standing_authorization", KindCompositeOneShot}).Draw(rt, "approval")
+		held := capabilitywire.FirstTenure()
+		ctx := WithApprovalKind(context.Background(), kind, nil)
+		for step := range rapid.IntRange(1, 20).Draw(rt, "changes") {
+			if step > 0 {
+				held.Generation++
+				if step%2 == 1 {
+					held.Owner, held.Extension = capabilitywire.OwnerExtension, "successor"
+				} else {
+					held.Owner, held.Extension = capabilitywire.OwnerBuiltin, ""
+				}
+			}
+			verified := rapid.Bool().Draw(rt, "verified")
+			option := rapid.SampledFrom([]string{"bot", GroupBotPrefix + strings.Repeat("a", 32), "bot_invite"}).Draw(rt, "option")
+			allowed := AllowsDispatch(ctx, "larkcli", option, func(before capabilitywire.Tenure) bool { return verified && before == held })
+			if allowed != (step == 0 && verified && option != "bot_invite") {
+				rt.Fatalf("authorization changed after %d transfers", step)
+			}
+		}
+	})
 }

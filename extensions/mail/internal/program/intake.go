@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"time"
+
+	portable "github.com/nwverse/persona-extensions/extensions/mail/internal/mail"
 )
 
 const intakeTTL = 10 * time.Minute
@@ -29,6 +31,10 @@ func (s *Service) cachedIntake(ctx context.Context, accountID string, list func(
 			return nil, err
 		}
 		s.mu.Lock()
+		if s.closedLocked() {
+			s.mu.Unlock()
+			return nil, portable.ErrRetired
+		}
 		if e := s.intake[accountID]; e != nil {
 			if ready := e.ready; ready != nil {
 				s.mu.Unlock()
@@ -51,20 +57,44 @@ func (s *Service) cachedIntake(ctx context.Context, accountID string, list func(
 		s.intake[accountID] = e
 		s.mu.Unlock()
 
-		boxes, err := list()
+		var (
+			boxes    []string
+			err      error
+			panicked = true
+		)
+		func() {
+			defer func() {
+				if !panicked {
+					return
+				}
+				s.mu.Lock()
+				if s.intake[accountID] == e {
+					delete(s.intake, accountID)
+				}
+				close(e.ready)
+				e.ready = nil
+				s.mu.Unlock()
+			}()
+			boxes, err = list()
+			panicked = false
+		}()
 		if ctx.Err() != nil {
 			boxes, err = nil, ctx.Err()
 		}
 		s.mu.Lock()
+		closed := s.closedLocked()
 		close(e.ready)
 		e.ready = nil
-		if err == nil {
+		if err == nil && !closed {
 			e.boxes = slices.Clone(boxes)
 			e.expires = s.now().Add(intakeTTL)
 		} else if s.intake[accountID] == e {
 			delete(s.intake, accountID)
 		}
 		s.mu.Unlock()
+		if closed {
+			return nil, portable.ErrRetired
+		}
 		return boxes, err
 	}
 }

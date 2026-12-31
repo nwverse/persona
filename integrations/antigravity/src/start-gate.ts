@@ -3,14 +3,16 @@ import { availableParallelism as osAvailableParallelism, cpus as osCpus, freemem
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 
+const GiB = 1024 ** 3;
 const SHARED_ACP_MIN = 1;
 const SHARED_ACP_MAX = 64;
 const SHARED_ACP_FALLBACK = 4;
-const SHARED_ACP_BYTES_PER_WORKER = 2 * 1024 * 1024 * 1024;
+const SHARED_ACP_BYTES_PER_WORKER = 2 * GiB;
+const ASSISTANT_ACP_AUTO_MAX = 24;
 // SHARED_ACP_WORKERS_PER_CORE bounds the default cap by CPU as well as memory (#23413): a worker mostly waits on the
 // model, so two per core keep a computer with plenty of memory and few cores responsive.
 const SHARED_ACP_WORKERS_PER_CORE = 2;
-export const DEFAULT_COLD_START_GATE_MS = 3_000;
+export const DEFAULT_COLD_START_GATE_MS = 1_000;
 export const MAX_COLD_START_GATE_MS = 15_000;
 export const DEFAULT_SHARED_ADMISSION_WAIT_MS = 5_000;
 export const MAX_SHARED_ADMISSION_WAIT_MS = 30_000;
@@ -31,11 +33,30 @@ export interface ResolveSharedAcpMaxOptions {
   readCores?: () => number;
 }
 
+export interface ResolveAssistantAcpMaxIdleOptions extends ResolveSharedAcpMaxOptions {
+  platform?: string;
+}
+
 export interface SharedAcpMaxResolution {
   limit: number;
   source: "option" | "env" | "memory" | "cpu" | "fallback";
   availableBytes: number;
   cores: number;
+}
+
+export interface AssistantIdlePolicyOptions {
+  graceMs?: number;
+  idleMs?: number;
+  liveMemory?: boolean;
+  readAvailable?: () => number;
+  platform?: string;
+}
+
+export interface AssistantIdlePolicy {
+  softCap: number;
+  hardCap: number;
+  graceMs: number;
+  underPressure: boolean;
 }
 
 export interface ReadCpuCoresOptions {
@@ -68,10 +89,20 @@ export interface ColdStartGate {
   reset(): void;
 }
 
+function parseNonNegativeOption(value: unknown): number | undefined {
+  if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  }
+  return undefined;
+}
+
 export function boundedOption(value: unknown, fallback: number, max: number): number {
-  if (value === undefined || value === "") return fallback;
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), max) : fallback;
+  const n = parseNonNegativeOption(value);
+  return n !== undefined ? Math.min(Math.floor(n), max) : fallback;
 }
 
 function readIntFile(
@@ -94,7 +125,7 @@ function parseLinuxMeminfoBytes(text: string): number {
     return match ? Number(match[1]) * 1024 : NaN;
   };
   const available = field("MemAvailable");
-  if (Number.isFinite(available) && available > 0) return available;
+  if (Number.isFinite(available) && available >= 0) return available;
   const parts = [field("MemFree"), field("Buffers"), field("Cached")].filter(
     (v) => Number.isFinite(v) && v >= 0,
   );
@@ -107,17 +138,9 @@ export function readAvailableMemoryBytes({
   totalmem = osTotalmem,
   freemem = osFreemem,
 }: ReadAvailableMemoryOptions = {}): number {
-  const safeTotal = (): number => {
+  const safeMem = (fn: () => number): number => {
     try {
-      const n = Number(totalmem());
-      return Number.isFinite(n) && n > 0 ? n : NaN;
-    } catch {
-      return NaN;
-    }
-  };
-  const safeFree = (): number => {
-    try {
-      const n = Number(freemem());
+      const n = Number(fn());
       return Number.isFinite(n) && n > 0 ? n : NaN;
     } catch {
       return NaN;
@@ -128,39 +151,46 @@ export function readAvailableMemoryBytes({
     try {
       available = parseLinuxMeminfoBytes(String(readFileSync("/proc/meminfo", "utf8")));
     } catch {
-      // Ignore unreadable /proc/meminfo; fallback below uses safeTotal/cgroup.
+      // Ignore unreadable /proc/meminfo; fallback below uses totalmem/cgroup.
     }
-    const total = safeTotal();
-    if (!Number.isFinite(available) || available <= 0) available = total;
+    const total = safeMem(totalmem);
+    if (!Number.isFinite(available) || available < 0) available = total;
+    const clampCgroup = (max: number, usagePath: string) => {
+      const used = readIntFile(usagePath, readFileSync);
+      const remaining = Number.isFinite(used) ? Math.max(0, max - used) : max;
+      available = Number.isFinite(available) ? Math.min(available, remaining) : remaining;
+    };
     const cgroupV2Max = readIntFile("/sys/fs/cgroup/memory.max", readFileSync);
     if (Number.isFinite(cgroupV2Max) && cgroupV2Max > 0) {
-      const current = readIntFile("/sys/fs/cgroup/memory.current", readFileSync);
-      const remaining = Number.isFinite(current) ? Math.max(0, cgroupV2Max - current) : cgroupV2Max;
-      available = Number.isFinite(available) ? Math.min(available, remaining) : remaining;
+      clampCgroup(cgroupV2Max, "/sys/fs/cgroup/memory.current");
     } else {
       const cgroupV1Max = readIntFile("/sys/fs/cgroup/memory/memory.limit_in_bytes", readFileSync);
       const cap = Number.isFinite(total) && total > 0 ? total * 2 : 1e15;
       if (Number.isFinite(cgroupV1Max) && cgroupV1Max > 0 && cgroupV1Max < cap) {
-        const usage = readIntFile("/sys/fs/cgroup/memory/memory.usage_in_bytes", readFileSync);
-        const remaining = Number.isFinite(usage) ? Math.max(0, cgroupV1Max - usage) : cgroupV1Max;
-        available = Number.isFinite(available) ? Math.min(available, remaining) : remaining;
+        clampCgroup(cgroupV1Max, "/sys/fs/cgroup/memory/memory.usage_in_bytes");
       }
     }
-    return Number.isFinite(available) && available > 0 ? available : NaN;
+    return Number.isFinite(available) && available >= 0 ? available : NaN;
   }
   if (platform === "win32") {
-    const free = safeFree();
-    return Number.isFinite(free) ? free : safeTotal();
+    const free = safeMem(freemem);
+    return Number.isFinite(free) ? free : safeMem(totalmem);
   }
-  return safeTotal();
+  return safeMem(totalmem);
+}
+
+function scaleMemoryCap(availableBytes: number, perWorker: number, max: number): number {
+  return !Number.isFinite(availableBytes) || availableBytes <= 0
+    ? SHARED_ACP_FALLBACK
+    : Math.max(SHARED_ACP_MIN, Math.min(max, Math.floor(availableBytes / perWorker)));
 }
 
 export function estimateSharedAcpMax(availableBytes: number): number {
-  if (!Number.isFinite(availableBytes) || availableBytes <= 0) return SHARED_ACP_FALLBACK;
-  return Math.max(
-    SHARED_ACP_MIN,
-    Math.min(SHARED_ACP_MAX, Math.floor(availableBytes / SHARED_ACP_BYTES_PER_WORKER)),
-  );
+  return scaleMemoryCap(availableBytes, SHARED_ACP_BYTES_PER_WORKER, SHARED_ACP_MAX);
+}
+
+function estimateAssistantAcpMaxIdle(availableBytes: number, platform: string = process.platform): number {
+  return scaleMemoryCap(availableBytes, (platform === "darwin" ? 3 : 1.5) * GiB, ASSISTANT_ACP_AUTO_MAX);
 }
 
 // readCpuCores is the CPUs this process may use: the scheduler's parallelism (CPU affinity), narrowed on Linux by a
@@ -202,35 +232,44 @@ export function estimateSharedAcpCpuMax(cores: number): number {
   return Math.max(SHARED_ACP_MIN, Math.min(SHARED_ACP_MAX, Math.floor(cores) * SHARED_ACP_WORKERS_PER_CORE));
 }
 
-export function resolveSharedAcpMax({
-  option,
-  env,
-  availableBytes,
-  readAvailable = readAvailableMemoryBytes,
-  cores,
-  readCores = readCpuCores,
-}: ResolveSharedAcpMaxOptions = {}): SharedAcpMaxResolution {
-  const hasOption = option !== undefined && option !== "";
-  const raw = hasOption ? option : env;
-  if (raw !== undefined && raw !== "") {
-    const n = Number(raw);
-    if (Number.isFinite(n) && n >= 0) {
-      return {
-        limit: Math.max(SHARED_ACP_MIN, Math.min(SHARED_ACP_MAX, Math.floor(n))),
-        source: hasOption ? "option" : "env",
-        availableBytes: NaN,
-        cores: NaN,
-      };
-    }
+function resolveAcpCap(
+  {
+    option,
+    env,
+    availableBytes,
+    readAvailable = readAvailableMemoryBytes,
+    cores,
+    readCores = readCpuCores,
+  }: ResolveSharedAcpMaxOptions,
+  explicitMin: number,
+  autoMax: number,
+  estimateMemory: (bytes: number) => number,
+): SharedAcpMaxResolution {
+  const optVal = parseNonNegativeOption(option);
+  if (optVal !== undefined) {
+    return {
+      limit: Math.max(explicitMin, Math.min(SHARED_ACP_MAX, Math.floor(optVal))),
+      source: "option",
+      availableBytes: NaN,
+      cores: NaN,
+    };
   }
-  // The default is the smaller of the memory estimate (one worker per 2 GiB available, 4 when unknown) and the CPU
-  // estimate (two per core); PERSONA_AGY_SHARED_MAX above always overrides both (#23413).
+  const envVal = parseNonNegativeOption(env);
+  if (envVal !== undefined) {
+    return {
+      limit: Math.max(explicitMin, Math.min(SHARED_ACP_MAX, Math.floor(envVal))),
+      source: "env",
+      availableBytes: NaN,
+      cores: NaN,
+    };
+  }
   const bytes = availableBytes !== undefined ? availableBytes : readAvailable();
   const known = Number.isFinite(bytes) && bytes > 0;
   const cpuCount = cores !== undefined ? cores : readCores();
   const knownCores = Number.isFinite(cpuCount) && cpuCount > 0;
-  const memoryLimit = estimateSharedAcpMax(bytes);
-  const cpuLimit = estimateSharedAcpCpuMax(cpuCount);
+  const memoryLimit = estimateMemory(bytes);
+  const rawCpuLimit = estimateSharedAcpCpuMax(cpuCount);
+  const cpuLimit = Number.isFinite(rawCpuLimit) ? Math.min(autoMax, rawCpuLimit) : NaN;
   const cpuBound = Number.isFinite(cpuLimit) && cpuLimit < memoryLimit;
   return {
     limit: cpuBound ? cpuLimit : memoryLimit,
@@ -238,6 +277,67 @@ export function resolveSharedAcpMax({
     availableBytes: known ? bytes : NaN,
     cores: knownCores ? Math.floor(cpuCount) : NaN,
   };
+}
+
+export function resolveSharedAcpMax(options: ResolveSharedAcpMaxOptions = {}): SharedAcpMaxResolution {
+  // The default is the smaller of the memory estimate (one worker per 2 GiB available, 4 when unknown) and the CPU
+  // estimate (two per core); PERSONA_AGY_SHARED_MAX above always overrides both (#23413).
+  return resolveAcpCap(options, SHARED_ACP_MIN, SHARED_ACP_MAX, estimateSharedAcpMax);
+}
+
+export function resolveAssistantAcpMaxIdle(
+  options: ResolveAssistantAcpMaxIdleOptions = {},
+): SharedAcpMaxResolution {
+  const platform = options.platform ?? process.platform;
+  return resolveAcpCap(
+    { ...options, readAvailable: options.readAvailable ?? (() => readAvailableMemoryBytes({ platform })) },
+    0,
+    ASSISTANT_ACP_AUTO_MAX,
+    (bytes) => estimateAssistantAcpMaxIdle(bytes, platform),
+  );
+}
+
+export function assistantIdlePolicy(
+  config: SharedAcpMaxResolution,
+  {
+    graceMs,
+    idleMs = 25 * 60_000,
+    liveMemory = false,
+    readAvailable,
+    platform = process.platform,
+  }: AssistantIdlePolicyOptions = {},
+): AssistantIdlePolicy {
+  const explicit = config.source === "option" || config.source === "env";
+  let softCap = config.limit;
+  const fallbackGrace = explicit ? 0 : idleMs > 0 ? Math.min(60_000, Math.floor(idleMs / 4)) : 60_000;
+  let effectiveGrace = boundedOption(graceMs, fallbackGrace, 600_000);
+  let underPressure = false;
+  const reader = typeof readAvailable === "function"
+    ? readAvailable
+    : liveMemory && platform !== "darwin"
+      ? () => readAvailableMemoryBytes({ platform })
+      : undefined;
+  if (!explicit && reader) {
+    const liveBytes = reader();
+    if (Number.isFinite(liveBytes) && liveBytes >= 0) {
+      const floor = Number.isFinite(config.availableBytes) && config.availableBytes > 0
+        ? Math.min(3 * GiB, Math.max(GiB, config.availableBytes * 0.25))
+        : 2 * GiB;
+      if (liveBytes < GiB) {
+        softCap = 0;
+        effectiveGrace = 0;
+        underPressure = true;
+      } else if (liveBytes < floor) {
+        softCap = Math.min(softCap, estimateAssistantAcpMaxIdle(liveBytes, platform));
+        effectiveGrace = 0;
+        underPressure = true;
+      }
+    }
+  }
+  const hardCap = effectiveGrace > 0 && !underPressure
+    ? Math.min(SHARED_ACP_MAX, softCap + Math.max(2, Math.floor(softCap / 4)))
+    : softCap;
+  return { softCap, hardCap, graceMs: effectiveGrace, underPressure };
 }
 
 function busySourceOf(value: ColdStartBusyResult): string {
@@ -261,7 +361,8 @@ export function createColdStartGate({
   maxCooldownMs,
   now = () => performance.now(),
 }: CreateColdStartGateOptions = {}): ColdStartGate {
-  const capCooldownMs = Math.max(cooldownMs, maxCooldownMs ?? cooldownMs * 4);
+  const baseCooldownMs = Number.isFinite(cooldownMs) && cooldownMs >= 0 ? cooldownMs : 60_000;
+  const capCooldownMs = Number.isFinite(maxCooldownMs) ? Math.max(baseCooldownMs, maxCooldownMs!) : baseCooldownMs * 15;
   let sustainedUntil = 0;
   let consecutiveTimeouts = 0;
   let generation = 0;
@@ -277,7 +378,7 @@ export function createColdStartGate({
       signal,
       log = () => {},
       maxMs = DEFAULT_COLD_START_GATE_MS,
-      pollMs = 250,
+      pollMs = 100,
     }: WaitForColdStartOptions): Promise<ColdStartOutcome> {
       signal?.throwIfAborted?.();
       if (!(maxMs > 0)) return "skipped";
@@ -290,10 +391,12 @@ export function createColdStartGate({
         }
         return "idle";
       }
+      const logGate = (outcome: string, extra?: Record<string, unknown>) =>
+        log(JSON.stringify({ event: "agy_cold_start_gate", outcome, ...extra }));
       const source = busySourceOf(firstBusy);
       const startAt = now();
       if (sustainedUntil > startAt) {
-        log(JSON.stringify({ event: "agy_cold_start_gate", outcome: "skipped_sustained", maxMs, ...(source ? { source } : {}) }));
+        logGate("skipped_sustained", { maxMs, ...(source ? { source } : {}) });
         return "skipped_sustained";
       }
       let flight = inFlight;
@@ -301,6 +404,7 @@ export function createColdStartGate({
         const gen = generation;
         const controller = new AbortController();
         const deadline = startAt + maxMs;
+        const stepMs = Number.isFinite(pollMs) && pollMs > 0 ? pollMs : 100;
         const waiters = new Set<symbol>();
         const created: NonNullable<typeof inFlight> = {
           deadline,
@@ -319,9 +423,9 @@ export function createColdStartGate({
               lastSource = busySourceOf(curBusy) || lastSource;
               if (!waiting) {
                 waiting = true;
-                log(JSON.stringify({ event: "agy_cold_start_gate", outcome: "waiting", maxMs, ...(lastSource ? { source: lastSource } : {}) }));
+                logGate("waiting", { maxMs, ...(lastSource ? { source: lastSource } : {}) });
               }
-              await delay(Math.min(pollMs, Math.max(0, deadline - now())), undefined, { signal: controller.signal });
+              await delay(Math.min(stepMs, Math.max(0, deadline - now())), undefined, { signal: controller.signal });
               curBusy = busy(gateStartedAt);
             }
             if (controller.signal.aborted) return "idle";
@@ -331,16 +435,16 @@ export function createColdStartGate({
                 sustainedUntil = 0;
                 consecutiveTimeouts = 0;
               }
-              if (waiting) log(JSON.stringify({ event: "agy_cold_start_gate", outcome: "idle" }));
+              if (waiting) logGate("idle");
               return "idle";
             }
             lastSource = busySourceOf(stillBusy) || lastSource;
             if (gen === generation) {
-              const backoffMs = Math.min(capCooldownMs, cooldownMs * 2 ** Math.min(consecutiveTimeouts, 6));
+              const backoffMs = Math.min(capCooldownMs, baseCooldownMs * 2 ** Math.min(consecutiveTimeouts, 6));
               consecutiveTimeouts++;
               sustainedUntil = now() + backoffMs;
             }
-            if (waiting) log(JSON.stringify({ event: "agy_cold_start_gate", outcome: "timeout", ...(lastSource ? { source: lastSource } : {}) }));
+            if (waiting) logGate("timeout", lastSource ? { source: lastSource } : undefined);
             return "timeout";
           } catch (err) {
             if (controller.signal.aborted) return "idle";
@@ -349,6 +453,7 @@ export function createColdStartGate({
             if (inFlight === created) inFlight = null;
           }
         })();
+        created.promise.catch(() => {});
       }
       const token = Symbol();
       flight.waiters.add(token);

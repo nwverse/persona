@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"io"
 	"log"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 )
 
 // Universal remote helpers for every node compile shard. Mechanically split from the former
@@ -49,9 +52,9 @@ type remoteFixture struct {
 	mu            sync.Mutex
 	home          string
 	threads       []string
-	got           []codexMessage
+	got           []agentexec.CodexMessage
 	socket        *websocket.Conn
-	replies       []codexMessage
+	replies       []agentexec.CodexMessage
 	drop          string
 	reject        string
 	rejectCode    int    // the error code a rejected call gets; 0: -32600
@@ -98,7 +101,7 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		var m codexMessage
+		var m agentexec.CodexMessage
 		if json.Unmarshal(b, &m) != nil {
 			continue
 		}
@@ -144,7 +147,7 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 			if rejectMessage == "" {
 				rejectMessage = "rejected"
 			}
-			f.push(map[string]any{"id": m.ID, "error": map[string]any{"code": code, "message": rejectMessage}})
+			f.pushTo(c, map[string]any{"id": m.ID, "error": map[string]any{"code": code, "message": rejectMessage}})
 			continue
 		}
 		var p map[string]any
@@ -160,17 +163,17 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		if response != nil {
 			if value, handled := response(m.Method, p); handled {
-				if rpcErr, ok := value.(*codexError); ok {
-					f.push(map[string]any{"id": m.ID, "error": rpcErr})
+				if rpcErr, ok := value.(*nodekit.CodexError); ok {
+					f.pushTo(c, map[string]any{"id": m.ID, "error": rpcErr})
 				} else {
-					f.push(map[string]any{"id": m.ID, "result": value})
+					f.pushTo(c, map[string]any{"id": m.ID, "result": value})
 				}
 				continue
 			}
 		}
 		switch m.Method {
 		case "thread/queue/add":
-			f.push(map[string]any{"id": m.ID, "error": &codexError{Code: -32601, Message: "method not found"}})
+			f.pushTo(c, map[string]any{"id": m.ID, "error": &nodekit.CodexError{Code: -32601, Message: "method not found"}})
 			continue
 		case "initialize":
 			result = map[string]any{"codexHome": f.home}
@@ -181,7 +184,7 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 				if len(ids) > 1 {
 					ids = ids[1:]
 				}
-				result = map[string]any{"data": ids}
+				result = map[string]any{"data": append([]string{}, ids...)}
 			}
 		case "thread/read":
 			f.mu.Lock()
@@ -223,20 +226,19 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 				result = models
 			}
 		}
-		f.push(map[string]any{"id": m.ID, "result": result})
+		f.pushTo(c, map[string]any{"id": m.ID, "result": result})
 		f.mu.Lock()
 		request := f.resumeRequest
 		f.mu.Unlock()
 		if m.Method == "thread/resume" && request {
-			f.push(map[string]any{"id": 71, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": thread, "itemId": "cmd-1", "command": "printf synthetic"}})
+			f.pushTo(c, map[string]any{"id": 71, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": thread, "itemId": "cmd-1", "command": "printf synthetic"}})
 		}
 	}
 }
 
-func (f *remoteFixture) push(v any) {
-	f.mu.Lock()
-	socket := f.socket
-	f.mu.Unlock()
+func (f *remoteFixture) push(v any) { f.mu.Lock(); s := f.socket; f.mu.Unlock(); f.pushTo(s, v) }
+
+func (f *remoteFixture) pushTo(socket *websocket.Conn, v any) {
 	if socket == nil {
 		return
 	}
@@ -267,8 +269,7 @@ func remoteTestNode(t *testing.T) *Node {
 	n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
 	fixtureCodexIndex(n.codices)
 	n.logger = log.New(io.Discard, "", 0)
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = filepath.Join(home, ".persona")
 	n.configureCodex(proto.CodexConfig{})
 	return n
@@ -357,9 +358,7 @@ func daemonPane(t *testing.T) (*Node, *remoteFixture, *codexRemote, *fakeHub) {
 	if id := n.registerCodex(home, remoteRaw, ""); id != remoteRaw {
 		t.Fatalf("registered as %q", id)
 	}
-	n.mu.Lock()
-	n.agents[remoteRaw] = host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: home, AgentStatus: proto.StatusIdle}
-	n.mu.Unlock()
+	seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: home, AgentStatus: proto.StatusIdle})
 	return n, f, c, fh
 }
 

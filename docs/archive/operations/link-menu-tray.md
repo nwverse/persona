@@ -4,17 +4,17 @@
 
 > Naming (#1159): the connection helper is **Persona Link**, and the command is `persona-link`. The installer also puts the old command name beside it as an alias; both names run the same program,
 > and its prompts use whichever name you ran. The executable `~/.persona/bin/persona-link`, the download `persona-link-<os>-<arch>.gz`, the systemd unit `persona-link.service`, the launchd identity
-> and the helper inside the Mac App carry the new name; what the old names still reach is in [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md). Copyable commands from the hub and admin page use `persona-link`.
+> and the helper inside the Mac App carry the new name; what the old names still reach is in [rolling-upgrade-compatibility.md](../../protocol/rolling-upgrade-compatibility.md). Copyable commands from the hub and admin page use `persona-link`.
 
 The hub can't reliably SSH into computers such as laptops whose IP and network keep changing. Requested 2026-10-31: no Tailscale or reverse tunnels;
 instead, the client on the computer connects to the hub and reconnects on its own after a disconnect, and the hub reuses that link to talk to its node. No SSH or VPN is needed anywhere along the path.
 
-The user decided again on 2026-11-02 ([plan-hub-center.md](../archive/operations/plan-hub-center.md), sections 0 and 4): hubs and computers always connect through a preinstalled service on the computer, not SSH (too much permission);
+The user decided again on 2026-11-02 ([plan-hub-center.md](../../archive/operations/plan-hub-center.md), sections 0 and 4): hubs and computers always connect through a preinstalled service on the computer, not SSH (too much permission);
 the computer can connect to the hub or accept a connection from it. The recommendation is one hub for the whole household, with a **node service** on every other computer: resident node plus persona-link, installed by one command or one App.
 
 ## On computers: the web app and Persona Link
 
-On a computer, Persona has an Electron desktop app and an independently installable Persona Link ([desktop.md](../desktop/desktop.md)).
+On a computer, Persona has an Electron desktop app and an independently installable Persona Link ([desktop.md](../../desktop/desktop.md)).
 
 - **The desktop app** wraps the hub-hosted web UI and adds native notifications, presence and desktop integration. A computer you only chat from, or use another computer's Agents from, does not need a local node or Link.
 - **Persona Link** runs on a computer whose Agents the hub should reach, and does what a browser cannot: it connects the hub to the resident node service and owns the Persona Screen helper. Its CLI/service works without the desktop app, including on Linux and headless computers.
@@ -29,12 +29,12 @@ Both run the same persona-link with the `link.json` in their data directory; the
 | | Menu bar App (Mac) | Command-line Link |
 | --- | --- | --- |
 | Program | `/Applications/Persona Link.app`, with persona-link and persona-node in `Contents/Helpers/` (`./scripts/app/mac-link.sh install`) | `persona-link`; the installers put it in the data directory's `bin/` (`install.sh --node`, or `persona-link install` on Linux) |
-| Data directory | `PERSONA_HOME` in the App's own environment, else the one the node service file names, else the default ("Helper" under "Menu bar App" below) | `PERSONA_HOME` in the environment it starts in, else the default (`~/.persona`, [rename.md](rename.md)) |
+| Data directory | `PERSONA_HOME` in the App's own environment, else the one the node service file names, else the default ("Helper" under "Menu bar App" below) | `PERSONA_HOME` in the environment it starts in, else the default (`~/.persona`, [rename.md](../../operations/rename.md)) |
 | What keeps it running | The App runs `persona-link run --parent` and restarts it when it exits; **Launch at login** starts the App | Linux: the systemd user service `persona-link.service` (`persona-link install`). Mac: nothing from this repository: `persona-link install` refuses on a Mac, and `install.sh --node` installs only the node service and the pairing, leaving `persona-link run` to you |
 | State and pairing | Menu bar icon, menu and pairing window | `persona-link status`, `persona-link pair`, `persona-link logs` |
 | Where | Mac | Linux (headless or desktop); a Mac without the App |
 
-Windows has one program for both: `persona-link install` sets up the sign-in task and the tray ([windows.md](windows.md)). Linux has no menu bar App, so the command-line Link stays there.
+Windows has one program for both: `persona-link install` sets up the sign-in task and the tray ([windows.md](../../operations/windows.md)). Linux has no menu bar App, so the command-line Link stays there.
 
 ### Move a Mac from the command-line Link to the menu bar App
 
@@ -50,12 +50,12 @@ The steps name the command-line program `<link>` and its data directory `<dir>`,
      Take `<link>`, the program's full path, and any `PERSONA_HOME` (or former name) from that command or setup, not from the `pgrep` output, which drops quoting.
 2. Record `<dir>`: in that same environment, `"<link>" status --json` shows `running: true` and `link.pid` equal to `<pid>`; `<dir>` is the directory of its `config` (absolute and normalized).
    Use this `<dir>` from here on, also on the way back. Then check that the App will open it: `"<link>" node status --json` gives the node service file (`file`), and `/usr/libexec/PlistBuddy -c 'Print :EnvironmentVariables' "<file>"` lists its variables.
-   Their `PERSONA_HOME` (or the same variable under its former name, [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibility.md)) must name `<dir>`, with `~` and relative paths taken from your home folder; with neither, or no node service, `<dir>` must be the default.
+   Their `PERSONA_HOME` (or the same variable under its former name, [rolling-upgrade-compatibility.md](../../protocol/rolling-upgrade-compatibility.md)) must name `<dir>`, with `~` and relative paths taken from your home folder; with neither, or no node service, `<dir>` must be the default.
    If it names another directory, the node did not share the Link's (the Link reaches the node only through `<dir>/node-attach.sock`): make the node service name `<dir>` before going on. Keep `<dir>` as the base; pairing again does not fix this.
 3. Stop the command-line Link: Ctrl-C in its terminal or `kill <pid>`, and stop or remove whatever you set up to start it again.
    `PERSONA_HOME="<dir>" "<link>" status --json` then shows `running: false`. Do not run `persona-link uninstall --purge`: it deletes `link.json`, the pairing the App takes over.
 4. Install the App: `./scripts/app/mac-link.sh install`. It builds, copies the App to `/Applications/Persona Link.app` and opens it.
-   Use only "Prerequisites" and "Build and install" in [persona-link-install.md](persona-link-install.md); skip its "Pairing".
+   Use only "Prerequisites" and "Build and install" in [persona-link-install.md](../../operations/persona-link-install.md); skip its "Pairing".
 5. Do not pair again: the App opens `<dir>` and connects with the pairing there. If its menu says the Mac is not connected to a hub yet, it opened another directory: quit it and go back to step 2.
 6. Leave the node service as it is. On first launch the App checks for a node service and installs one only when there is none. An existing one, under the current or the former name, stays unchanged.
 7. Check the result:
@@ -76,7 +76,7 @@ The switch restarts the node and cuts off an answer the assistant is writing on 
 2. Start the command-line Link the way step 1 recorded, and put back anything you removed in step 3; from a terminal, `PERSONA_HOME="<dir>" "<link>" run`.
    `PERSONA_HOME="<dir>" "<link>" status --json` shows `running: true` and the same `config` as step 2.
 3. To remove the App, delete only `/Applications/Persona Link.app`. Keep `<dir>` (pairing, passive-mode TLS identity, logs), the node service and its program, and the computer on the hub.
-   Do not follow "Uninstall" in [persona-link-install.md](persona-link-install.md): it removes those shared files and the computer on the hub.
+   Do not follow "Uninstall" in [persona-link-install.md](../../operations/persona-link-install.md): it removes those shared files and the computer on the hub.
 
 ## Two modes
 
@@ -111,15 +111,15 @@ curl -fsSL <site>/install.sh | sh -s -- --node --listen [:18663] [--addr <addres
 - On Mac, `--node` only installs the resident node's launchd agent and pairs; the menu bar App handles the connection.
 - Publishing: `scripts/publish.sh` builds four extra `persona-link-<os>-<arch>.gz` and `persona-node-<os>-<arch>.gz` files alongside personad and adds them to the same `SHA256SUMS`.
 
-**Mac**: install the **Persona Link** menu bar App (`./scripts/app/mac-link.sh install`; a step-by-step guide for others is in [persona-link-install.md](persona-link-install.md)). The App includes persona-node (`Contents/Helpers/persona-node`), and **on first launch** runs
+**Mac**: install the **Persona Link** menu bar App (`./scripts/app/mac-link.sh install`; a step-by-step guide for others is in [persona-link-install.md](../../operations/persona-link-install.md)). The App includes persona-node (`Contents/Helpers/persona-node`), and **on first launch** runs
 `persona-link node install --node-bin <inside the App>` to install the resident node LaunchAgent `com.persona.node`: when there is no agent yet, it copies persona-node to `~/.persona/bin/persona-node` (unless one is there) and the new agent runs it (on a Mac that runs a hub or a manager, their personad);
 an existing agent is left unchanged (for example one from `scripts/deploy/node-launchd.sh install`), and one that runs personad moves over with `persona-link node switch`. Afterwards it only offers **Install local node service** in the menu; a service the user deletes isn't reinstalled automatically.
 The agent it writes has `ProcessType=Interactive` (the same as `node-launchd.sh`), so launchd doesn't throttle the node like a background job. Since an existing installation is left unchanged, one written before #5944 lacks it: `personad node doctor` reports it and `personad node doctor --fix` adds it (docs/server/server.md "Scheduling and privacy on the Mac").
-App updates don't replace the installed resident node. Nodes supporting the update protocol can be remotely updated by the hub over the existing connection, with backup, rollback and online confirmation; first-time local upgrades for old nodes, progress and installation boundaries are in [node-update.md](node-update.md) (#1158).
+App updates don't replace the installed resident node. Nodes supporting the update protocol can be remotely updated by the hub over the existing connection, with backup, rollback and online confirmation; first-time local upgrades for old nodes, progress and installation boundaries are in [node-update.md](../../operations/node-update.md) (#1158).
 
-**Windows** (Orca engine, [windows.md](windows.md) ("Install and start at logon")): `persona-link install --personad <personad.exe> [--pair '<link>']`, without admin privileges.
+**Windows** (Orca engine, [windows.md](../../operations/windows.md) ("Install and start at logon")): `persona-link install --personad <personad.exe> [--pair '<link>']`, without admin privileges.
 Registers the current user's scheduled task **Persona Link**, starting at sign-in and checked every 5 minutes; it runs a windowless supervisor (`persona-link supervise`), which starts
-persona-link and the resident node and restarts them on exit. Both are in one task (no separate `node install`). It also installs and starts the tray icon ([windows.md](windows.md), "Tray"; `--no-tray` skips it). There is no one-command installer script or installation package (#1179).
+persona-link and the resident node and restarts them on exit. Both are in one task (no separate `node install`). It also installs and starts the tray icon ([windows.md](../../operations/windows.md), "Tray"; `--no-tray` skips it). There is no one-command installer script or installation package (#1179).
 
 ### The device's program
 
@@ -136,7 +136,7 @@ A device runs persona-node (`server/cmd/persona-node`), the node and the command
   The switch restarts the node at once: an answer the assistant is writing on that computer at that moment is cut off (Agents in herdr go on).
 - **Back to personad**: `persona-link node switch --to personad` does the same the other way. `install.sh --hub` and the manager's install script run it when the node service file names `persona-node` (whoever wrote it, the Mac app included), because a computer that runs a hub or a manager keeps its node on personad, which updates with the node. `personad hub setup` and `personad manager install` run directly do not: run the switch yourself there. A manager joined into a directory outside `~/.persona/managers/` is not seen as one.
 - The node writes the hook and MCP configs of the sessions it starts with its own path at every connection, so after a switch they run persona-node, and after a rollback personad again.
-- `node.info` says which program runs the node and from which file (`program`, `executable`, [protocol.md](../protocol/protocol.md) "Node handshake"); Redeploy sends the device's file persona-node of the build it should run (the hub's own, or the release's, [node-update.md](node-update.md) "Node packages"), else personad to that same file, which persona-node replaces again later. `node-update-check` prints `program` too, which is how scripts tell the two apart. `persona-link node install --node-bin <persona-node>` (and `persona-link install --node-bin`) puts the device's program in beside a personad the computer may have (unless it runs a hub or a manager, where it is refused).
+- `node.info` says which program runs the node and from which file (`program`, `executable`, [protocol.md](../../protocol/protocol.md) "Node handshake"); Redeploy sends the device's file persona-node of the build it should run (the hub's own, or the release's, [node-update.md](../../operations/node-update.md) "Node packages"), else personad to that same file, which persona-node replaces again later. `node-update-check` prints `program` too, which is how scripts tell the two apart. `persona-link node install --node-bin <persona-node>` (and `persona-link install --node-bin`) puts the device's program in beside a personad the computer may have (unless it runs a hub or a manager, where it is refused).
 - The office skill the node gives its sessions runs `office` with whichever program is there (personad, else persona-node).
 - Windows has no persona-node build yet: its node runs personad.
 
@@ -155,8 +155,8 @@ A device runs persona-node (`server/cmd/persona-node`), the node and the command
   or `scripts/deploy/node-launchd.sh install`); persona-link forwards streams only to its socket `~/.persona/node-attach.sock`. This is the same path that SSH-started `node --stdio` forwarded to
   (`internal/node/attach.go`). Writing a systemd / launchd service for the resident node is packaging, not functionality: the service contents match those written by `scripts/deploy/node-launchd.sh`.
   Because the resident node runs in the user's login session, features that need that session live there too, such as
-  sharing the computer's clipboard with the phone ([clipboard.md](clipboard.md)).
-- **hub and manager** (since 2026-11-04 computers belong to the manager, [machines.md](../server/machines.md), "Who connects to computers"):
+  sharing the computer's clipboard with the phone ([clipboard.md](../../operations/clipboard.md)).
+- **hub and manager** (since 2026-11-04 computers belong to the manager, [machines.md](../../server/machines.md), "Who connects to computers"):
   - This computer is kind `link` in hub.json; nobody SSHs into it;
   - Persona Link still connects to the hub address; after authenticating, the hub forwards the connection unchanged to the manager (`devices.accept` + `GET /api/v1/bus/relay`, preserving individual messages and close codes);
     the manager speaks the protocol below;
@@ -164,7 +164,7 @@ A device runs persona-node (`server/cmd/persona-node`), the node and the command
   - When the link disconnects, this computer goes offline immediately; while the manager is away the hub returns 503 on `/api/v1/link`, and Persona Link backs off normally and connects when the manager returns.
 - **Mac** uses the **Persona Link** menu bar App (`apple/PersonaLink/`), with persona-link packaged as a helper and started and supervised by the App.
   On **Linux** (servers, NAS, Raspberry Pi, no GUI), `persona-link install` installs itself as a systemd user service; see "Linux (headless)";
-  on **Windows**, it installs as a sign-in scheduled task supervising both it and the resident node, plus a tray icon that does what the Mac App's menu does; see [windows.md](windows.md), "Install and start at logon" and "Tray".
+  on **Windows**, it installs as a sign-in scheduled task supervising both it and the resident node, plus a tray icon that does what the Mac App's menu does; see [windows.md](../../operations/windows.md), "Install and start at logon" and "Tray".
 
 ## Link (active mode)
 
@@ -194,7 +194,7 @@ Both sides ignore a message type they don't know.
 
 **Hub name and linked group**
 - The hub includes `hub_name` in `endpoints`: `name` from hub.json, otherwise the short hostname of the hub machine; in Docker (where the hostname is a container id), `hub-<first 6 characters of hub_id>`
-  ([config.md](config.md)); and `mesh_hubs`: the number of hubs in its linked group, including itself. Before linked hubs (#294) landed, this was fixed at 1, returned by `meshHubCount()`
+  ([config.md](../../operations/config.md)); and `mesh_hubs`: the number of hubs in its linked group, including itself. Before linked hubs (#294) landed, this was fixed at 1, returned by `meshHubCount()`
   and wired up by the mesh lane; when the group changes the hub sends `endpoints` again (`sendLinkEndpoints`).
 - persona-link saves the name as `hub_name` in link.json, so it knows which hub even when disconnected; status includes `hub_name`, and `mesh_hubs` while connected.
 - The name is restricted to one printable line (control characters become spaces), up to 80 characters.
@@ -214,7 +214,7 @@ Both sides ignore a message type they don't know.
   - On the computer: `persona-link name <new>` (`--reset`: back to the id; no argument: shows it), the Windows tray's **Rename this computer…**. They ask the running persona-link, which sends `rename` on its link;
     the manager asks the hub (`devices.rename`), the hub writes hub.json and answers, and persona-link reports the answer (`rename` in its status, by the request's id). The request is a file beside link.json
     (`link.rename.json`), taken within half a second; one older than 30 seconds is dropped.
-  - On the hub: the admin page (`PUT /api/v1/admin/machines/{id}`) or a signed-in device (`PUT /api/v1/machines/{id}/name`); see [protocol.md](../protocol/protocol.md) "Computers".
+  - On the hub: the admin page (`PUT /api/v1/admin/machines/{id}`) or a signed-in device (`PUT /api/v1/machines/{id}/name`); see [protocol.md](../../protocol/protocol.md) "Computers".
 - Only a confirmed computer renames itself: one waiting for the user to confirm it (`pending`) is refused (`pending`), so it can't pass itself off as another computer by name. Passive mode has no link to ask on:
   rename it on the hub; the hub's info reads carry the name (`X-Persona-Machine-Name`, URL-escaped) and the connector keeps it in link.json's `passive.machine_name`.
 - Pairing hands the hub what this computer's system calls it (`system_name` with the pairing request: the Mac's Computer Name, else the host name). The hub names a computer after it once, when the computer has
@@ -223,7 +223,7 @@ Both sides ignore a message type they don't know.
 
 **TLS**
 - Pins the hub public-key fingerprint received during pairing (SHA-256 of SubjectPublicKeyInfo); LAN connections also use TLS.
-- The hub certificate is self-signed; trust comes from this fingerprint, just like the App's public direct connection ([network.md](network.md), "TLS and public-key pinning").
+- The hub certificate is self-signed; trust comes from this fingerprint, just like the App's public direct connection ([network.md](../../operations/network.md), "TLS and public-key pinning").
 - If the pairing link has no fingerprint (the hub doesn't serve TLS itself and sits behind an HTTPS reverse proxy), validate the proxy certificate against system-trusted CAs and the hostname; see "[Hub behind a reverse proxy](#hub-behind-a-reverse-proxy)".
   Pairings with a fingerprint accept only the pinned public key and never fall back to system CAs.
 
@@ -234,7 +234,7 @@ Both sides ignore a message type they don't know.
 
 **Heartbeat**
 - Both sides ping every 10 seconds and disconnect after 5 seconds without pong. Dead links are detected in about 15 seconds.
-- Slow links can be configured in hub.json's `link` (`ping_seconds`, `ping_timeout_seconds`, [config.md](config.md)): the hub pings accordingly, and when configured the manager includes
+- Slow links can be configured in hub.json's `link` (`ping_seconds`, `ping_timeout_seconds`, [config.md](../../operations/config.md)): the hub pings accordingly, and when configured the manager includes
   `ping_ms`, `ping_timeout_ms` in `endpoints`; Persona Link adopts them without reconnecting. If absent (old hub, unconfigured) or not both positive, it uses its own values. New connections use their own values until the hub speaks.
   Both sides clamp them between 50 milliseconds and 10 minutes (`link.PingTimes`). Older Persona Link versions don't recognize these fields and retain 10 seconds / 5 seconds.
 - Ping queues behind data already being sent on the connection: at only tens of KB per second from hub to computer, a 1 MiB block takes over 30 seconds; any shorter timeout guarantees disconnects, repeating after reconnect.
@@ -267,7 +267,7 @@ Both sides ignore a message type they don't know.
   - If still present, ping immediately (3 seconds, or the hub-configured heartbeat timeout if longer), reconnecting on failure;
   - If already disconnected, retry immediately.
 - Linux: persona-link watches address changes itself with netlink (`internal/netaddr`); Windows: with `NotifyIpInterfaceChange` (same package).
-- **Reconnect now** is `SIGUSR2`. Windows has no such signals: there the two are named events the tray sets ([windows.md](windows.md), "Tray"). Waiting for pong blocks neither this nor the network-change check: on a slow link, ping may wait the hub's entire configured timeout.
+- **Reconnect now** is `SIGUSR2`. Windows has no such signals: there the two are named events the tray sets ([windows.md](../../operations/windows.md), "Tray"). Waiting for pong blocks neither this nor the network-change check: on a slow link, ping may wait the hub's entire configured timeout.
 
 **Forwarding**
 - Only forwards to `~/.persona/node-attach.sock` and only connects back to the hub address used by this link; stream ids may contain only letters, digits, `-`, `_`. The hub can't make it connect elsewhere.
@@ -277,7 +277,7 @@ Both sides ignore a message type they don't know.
 ## Hub behind a reverse proxy
 
 When the hub doesn't serve TLS itself and is mounted under a reverse proxy's subpath (`public_url` is `https://<domain>/<prefix>`, the proxy has a public-CA certificate and strips the prefix before forwarding to the hub's plaintext port),
-the phone App and web already work ([network.md](network.md), "Reverse-proxy subpaths (Android)"), and active-mode Persona Link works too (#2573):
+the phone App and web already work ([network.md](../../operations/network.md), "Reverse-proxy subpaths (Android)"), and active-mode Persona Link works too (#2573):
 
 ```text
 persona-link ── WSS https://<domain>/<prefix>/api/v1/link ──▶ reverse proxy (TLS, public CA) ── strip /<prefix>, plaintext ──▶ hub listen port
@@ -294,7 +294,7 @@ persona-link ── WSS https://<domain>/<prefix>/api/v1/link ──▶ reverse 
   - Proxy is on another LAN machine (private source address), and forwarding headers say it received HTTPS: `X-Forwarded-Proto: https` (or `Forwarded: proto=https`).
 
   Plaintext from public sources is always rejected (`403 tls_required`), whatever the headers; other entry points (App APIs, bus, mesh) are unaffected. If the hub runs in Docker and port mapping makes the source appear as a container gateway, it is treated as public;
-  add the gateway to `security.trusted_cidrs` ([network.md](network.md), "Source classification and reverse proxies"). Forwarding headers can be spoofed: on the LAN, spoofing only lets one's own link credentials travel in plaintext; Persona Link itself never sends plaintext.
+  add the gateway to `security.trusted_cidrs` ([network.md](../../operations/network.md), "Source classification and reverse proxies"). Forwarding headers can be spoofed: on the LAN, spoofing only lets one's own link credentials travel in plaintext; Persona Link itself never sends plaintext.
 - **Status**: `persona-link status` adds "Validation: via reverse proxy · system certificates"; `trust` in `--json` is `system` (`pin` for pinning); the running status line carries `"trust": "system"`;
   the menu bar App shows "Via reverse proxy · system certificates" below the connection method, and the pairing window explains it above the address list. Untrusted certificates and hostname mismatches report "Certificate not trusted by the system" and "Certificate hostname doesn't match" respectively.
 
@@ -326,7 +326,7 @@ Prefer the hub's own TLS and fingerprint when possible; when hub TLS is enabled,
 
 ## SSH tunnel
 
-When a hub machine exposes only SSH (port 22) — its HTTP and TLS ports listen on `127.0.0.1` only, with no open public port or reverse proxy — active-mode Persona Link can reach the hub's TLS port through an SSH tunnel (#3775), matching the apps' SSH tunnel ([network.md](network.md), "Connecting to hub through SSH").
+When a hub machine exposes only SSH (port 22) — its HTTP and TLS ports listen on `127.0.0.1` only, with no open public port or reverse proxy — active-mode Persona Link can reach the hub's TLS port through an SSH tunnel (#3775), matching the apps' SSH tunnel ([network.md](../../operations/network.md), "Connecting to hub through SSH").
 
 > **How this fits the "No SSH" decision at the top of this page.** "No SSH" there is about the hub SSH-ing into computers, which requires inbound reachability and gives the hub shell-level permission on the computer. Here the computer still dials out as before; SSH is only an optional transport to reach the hub's TLS port, and the hub gains no access to the computer.
 
@@ -375,7 +375,7 @@ When a hub machine exposes only SSH (port 22) — its HTTP and TLS ports listen 
 
 ## Passive mode (the hub connects)
 
-The protocol is fixed in [plan-hub-center.md](../archive/operations/plan-hub-center.md), section 4; details are here. The dialing side (#435) follows this specification and has belonged to the manager since 2026-11-04
+The protocol is fixed in [plan-hub-center.md](../../archive/operations/plan-hub-center.md), section 4; details are here. The dialing side (#435) follows this specification and has belonged to the manager since 2026-11-04
 (`server/internal/devices/service.go`; credentials generated during pairing are handed to the hub for encrypted storage with its key and retrieved when dialing). Implementation: `server/internal/link/`
 (`listen.go` for the listener and three endpoints, `passive.go` for pairing codes and links, `tlsid.go` for identity, `ratelimit.go` for rate limiting); CLI in `server/cmd/persona-link/passive.go`.
 
@@ -529,7 +529,7 @@ persona-link only relays the summary into its status: it shows nothing itself, a
 ## Presence
 
 While you are at a computer whose menu bar App can notify you, the hub counts that computer as a desktop: a phone with "Phone Muted" on leaves to it the "Needs you" cards whose notifications the App handed to Notification Center (#2214).
-This takes over the retired native Mac App's `register_desktop` behavior for Persona Link ([desktop.md](../desktop/desktop.md)). Active mode only: a computer in passive mode is no desktop yet, and its phone gets every card (see "Not yet").
+This takes over the retired native Mac App's `register_desktop` behavior for Persona Link ([desktop.md](../../desktop/desktop.md)). Active mode only: a computer in passive mode is no desktop yet, and its phone gets every card (see "Not yet").
 
 **Who decides**
 - The menu bar App, by what it sees on this Mac; the conditions and the lines it writes are under "Menu bar App" › "Presence".
@@ -591,8 +591,8 @@ This takes over the retired native Mac App's `register_desktop` behavior for Per
   - `personad hub pair --machine <id>`: a code specifically for this computer (`pair_tokens.machine_id`). The link is `persona://link?…&machine=<id>`,
     exchangeable only for this computer's link credentials and nothing else. Stdout contains only the link, explanations go to stderr for easy piping.
     If the computer isn't in hub.json yet, add `--add [--name <name>]`: first adds `kind: link` (effective while running, no restart), already confirmed; without `--add`, it asks you to include it.
-  - **Add Computer** in a signed-in App / web (`POST /api/v1/auth/pair-codes` with `add`, [protocol.md](../protocol/protocol.md), "Temporary pairing"): the hub adds `kind: link` just like admin's **Add Computer**,
-    with a code for that machine. Computers added this way are **pending confirmation** and don't receive Persona-managed keys until the user taps **This is my computer** in the App ([protocol.md](../protocol/protocol.md), "Computer trust").
+  - **Add Computer** in a signed-in App / web (`POST /api/v1/auth/pair-codes` with `add`, [protocol.md](../../protocol/protocol.md), "Temporary pairing"): the hub adds `kind: link` just like admin's **Add Computer**,
+    with a code for that machine. Computers added this way are **pending confirmation** and don't receive Persona-managed keys until the user taps **This is my computer** in the App ([protocol.md](../../protocol/protocol.md), "Computer trust").
   - A normal App pairing code (`personad hub pair`) plus a machine id: CLI `persona-link pair --machine <id>`, or fill in **Machine id** in the App.
 - The hub needs TLS (`public.tls_listen`) or an `https://` reverse-proxy `public_url`; without either, `--machine` returns 409.
 - Failed authentication follows the hub's existing rate limits (public sources counted). Public connections require TLS; LAN plaintext isn't accepted either, except loopback
@@ -602,15 +602,15 @@ This takes over the retired native Mac App's `register_desktop` behavior for Per
 ## Connecting a computer (Mac example)
 
 Prefer adding it in the App: no admin interface or sign-in to the hub machine needed. Below is active mode on Mac; for Linux, replace steps 2 and 3 with pasting the web app's one-line command into that computer's terminal;
-for Windows see [windows.md](windows.md). Instructions for people who don't use terminals are in [getting-started.md](getting-started.md), "Connect a computer".
+for Windows see [windows.md](../../operations/windows.md). Instructions for people who don't use terminals are in [getting-started.md](../../operations/getting-started.md), "Connect a computer".
 
-1. Install Persona Link on the Mac: `./scripts/app/mac-link.sh install` ([persona-link-install.md](persona-link-install.md)). It builds (including persona-node), copies to `/Applications`, and opens;
+1. Install Persona Link on the Mac: `./scripts/app/mac-link.sh install` ([persona-link-install.md](../../operations/persona-link-install.md)). It builds (including persona-node), copies to `/Applications`, and opens;
    first launch installs the resident node (`com.persona.node`), leaving existing installations untouched.
 2. In the signed-in web app, open **Machines › Add Computer**, select Mac and enter a name (Chinese is allowed; the hub generates the id from the name). The hub adds `kind: link`, **pending confirmation**, and provides its pairing link
-   (`POST /api/v1/auth/pair-codes` with `add`, [protocol.md](../protocol/protocol.md), "Computer pairing codes"). iOS and Android entry points are in progress.
+   (`POST /api/v1/auth/pair-codes` with `add`, [protocol.md](../../protocol/protocol.md), "Computer pairing codes"). iOS and Android entry points are in progress.
 3. Send the link to this Mac (**Copy pairing link** or **Share…**) and paste it into **Menu bar › Pair / Change connection…**.
 4. Once it connects, the same web screen asks "A computer wants to join: <name>. Is it yours?"; tap **This is my computer** (`POST /api/v1/machines/{id}/confirm`).
-   Before confirmation it receives no Persona-managed keys, isn't considered for assistant-machine selection, and doesn't appear in the computer list for creating Agents; unconfirmed computers are removed after 24 hours ([protocol.md](../protocol/protocol.md), "Computer trust").
+   Before confirmation it receives no Persona-managed keys, isn't considered for assistant-machine selection, and doesn't appear in the computer list for creating Agents; unconfirmed computers are removed after 24 hours ([protocol.md](../../protocol/protocol.md), "Computer trust").
    If you closed that screen, its card in the machine list also lets you confirm or delete it.
 5. Verify: the menu bar icon becomes connected, the menu says **Local node online**, and the computer is online in App **Settings › Machines**.
 6. To connect on startup, enable **Launch at login** in the menu (`SMAppService`).
@@ -646,7 +646,7 @@ For Linux see "Linux (headless)" below: build `persona-link`, then `persona-link
 - Default bundle id is the placeholder `com.example.persona.link`, overrideable by `mac.link_bundle_id` in `~/.config/persona/config.json` or environment variable
   `PERSONA_LINK_BUNDLE_ID`.
 - After building, `vtool` changes the executable's recorded SDK version to the actual SDK used: xcodebuild records Swift packages as deployment target 15.0, making the system draw menu bar panels in the old SDK style
-  ([lessons/macos.md](../lessons/macos.md), "Persona Link's panel kept the old appearance").
+  ([lessons/macos.md](../../lessons/macos.md), "Persona Link's panel kept the old appearance").
 - `UNIVERSAL=1` also builds Intel.
 
 **System settings**
@@ -781,9 +781,9 @@ On servers, NAS boxes and Raspberry Pis without a GUI, `persona-link` alone is e
 
 **Build**
 - Pure Go, no cgo: `cd server && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o persona-link ./cmd/persona-link`.
-  Builds for `amd64`, `arm64` and 32-bit Raspberry Pi (`GOARCH=arm GOARM=7`); Windows also builds (file locks and signals in platform-specific files), with a tray icon instead of the menu bar App ([windows.md](windows.md), "Tray").
+  Builds for `amd64`, `arm64` and 32-bit Raspberry Pi (`GOARCH=arm GOARM=7`); Windows also builds (file locks and signals in platform-specific files), with a tray icon instead of the menu bar App ([windows.md](../../operations/windows.md), "Tray").
 - `personad` also builds for Windows (`GOOS=windows go build ./...`; process groups, signals, file locks and CPU time are platform-specific in `internal/osproc` and each package's `_windows.go`),
-  and the Windows resident node works with Orca; `persona-link install` installs a sign-in scheduled task on Windows (the Windows paragraph under "Install the node service"), see [windows.md](windows.md).
+  and the Windows resident node works with Orca; `persona-link install` installs a sign-in scheduled task on Windows (the Windows paragraph under "Install the node service"), see [windows.md](../../operations/windows.md).
 - The resident node runs the device's program, persona-node, built from the same commit (`~/.persona/bin/persona-node`; personad where the computer has no persona-node or runs a hub or a manager, "The device's program"); `scripts/deploy/node-launchd.sh install` installs a personad node on Linux as systemd user service `personad-node`.
 
 **One-command installation**
@@ -830,7 +830,7 @@ StandardOutput=null
 WantedBy=default.target
 ```
 
-- Paths use this computer's data directory (`~/.persona` for new installs, `~/.persona` on machines using an old version, or `PERSONA_HOME` if set; see [rename.md](rename.md)); both `Environment` lines pass the same directory to the service so it doesn't resolve another.
+- Paths use this computer's data directory (`~/.persona` for new installs, `~/.persona` on machines using an old version, or `PERSONA_HOME` if set; see [rename.md](../../operations/rename.md)); both `Environment` lines pass the same directory to the service so it doesn't resolve another.
 - Doesn't wait for `network-online.target`: user instances don't have this target, and persona-link retries itself.
 - Status lines are for the menu bar App, not journal; logs go to `~/.persona/link.log` (`run --log`; at 1 MB, rotates to `link.log.1`, a configured value).
   On machines without persistent journals, ordinary users can't see user-service logs with `journalctl --user`, so logging doesn't depend on it.
@@ -844,7 +844,7 @@ WantedBy=default.target
 - Run in the background now: `nohup ~/.persona/bin/persona-link run --log ~/.persona/link.log >/dev/null 2>&1 &`
 - At boot: cron `@reboot` with the same command;
 - Synology: a user script triggered at startup in Task Scheduler, containing the nohup line above;
-- Container: a small supervisor script as the main process (under `docker run --init`) that runs `persona-link run --log …` and `personad node --attach --supervised` and starts each again when it exits; restart policy `unless-stopped`, `~/.persona` mounted as a volume ([lessons/server.md](../lessons/server.md) "A node service in a Docker container on the hub's own NAS");
+- Container: a small supervisor script as the main process (under `docker run --init`) that runs `persona-link run --log …` and `personad node --attach --supervised` and starts each again when it exits; restart policy `unless-stopped`, `~/.persona` mounted as a volume ([lessons/server.md](../../lessons/server.md) "A node service in a Docker container on the hub's own NAS");
 - supervisord, runit, s6, OpenRC: run `persona-link run --log …` in foreground and restart on exit, and the resident node the same way as `personad node --attach --supervised`.
 
 Resident node likewise: `nohup ~/.persona/bin/personad node --attach >> ~/.persona/node-attach.log 2>&1 &`.
@@ -853,7 +853,7 @@ Two things to know about a node without systemd:
 - **The hub updates it only when its supervisor says so.** systemd and launchd are recognized by the environment they set; anything else
   that starts the node again whenever it exits declares itself with `node --attach --supervised` (personad or persona-node; Linux and macOS).
   The machine then shows `can_deploy: true`, and Redeploy and the hub's node updates reach it as they reach any other computer
-  ([node-update.md](node-update.md)). nohup, cron `@reboot` and Synology's Task Scheduler restart nothing: leave the flag out there. Such a
+  ([node-update.md](../../operations/node-update.md)). nohup, cron `@reboot` and Synology's Task Scheduler restart nothing: leave the flag out there. Such a
   node shows `can_deploy: false` ("not managed by launchd/systemd") and is upgraded by hand: replace `~/.persona/bin/personad` with the hub's
   own build for that platform (same version as the hub) and restart the node process. What the supervisor has to do:
   - Start the node again, with the same command line, whenever it exits. A normal update doesn't need it: the node runs the new program in
@@ -868,10 +868,10 @@ Two things to know about a node without systemd:
     staged and swapped there, next to a backup of the old one.
 
   As on any other computer, only personad is updated: persona-link, herdr and the Agents' CLIs keep their versions. herdr's server runs in a
-  session of its own and keeps its panes when the node restarts. Windows nodes still can't be updated by the hub ([windows.md](windows.md)).
+  session of its own and keeps its panes when the node restarts. Windows nodes still can't be updated by the hub ([windows.md](../../operations/windows.md)).
 - A container on the hub's own machine may not reach the hub at the hub's LAN address or public name (a NAS's policy routing sends the
   replies elsewhere; a default bridge network has no IPv6). Its bridge's gateway does reach it: pair with the link's `url` host replaced by the
-  gateway address, and add `https://<gateway>:<TLS port>` with `persona-link address add` so it stays first ([lessons/server.md](../lessons/server.md)
+  gateway address, and add `https://<gateway>:<TLS port>` with `persona-link address add` so it stays first ([lessons/server.md](../../lessons/server.md)
   "A node service in a Docker container on the hub's own NAS").
 
 **Status, logs, uninstall**
@@ -961,4 +961,4 @@ Logs:
 - `persona-link discover` heard a temporary fake hub broadcast on the LAN (mDNS, stopped afterwards).
 - Passive-mode screenshots of the Mac menu bar and pairing window (light and dark, `mac-link.sh snapshot`). The App's first-launch resident-node installation **was not run on a real machine**: this development machine has a real, actively used
   `com.persona.node` that must not be touched; Mac `node install` command sequences (`launchctl bootout` / `bootstrap`) were tested only with fake commands; the plist passed `plutil -lint`.
-- Not tested: real hub dialing side (#435 in progress), SOCKS proxy, passive mode on Windows (compiled only; Windows active mode and scheduled task in [windows.md](windows.md)), public IPv6 inbound.
+- Not tested: real hub dialing side (#435 in progress), SOCKS proxy, passive mode on Windows (compiled only; Windows active mode and scheduled task in [windows.md](../../operations/windows.md)), public IPv6 inbound.

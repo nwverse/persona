@@ -4,29 +4,29 @@ import (
 	"slices"
 )
 
-// Children is each process's children, sorted by pid. A self-parent link (a reused/odd snapshot) is
+// children is each process's children, sorted by pid. A self-parent link (a reused/odd snapshot) is
 // ignored.
-func Children(procs map[int]Proc) map[int][]int {
-	children := map[int][]int{}
+func children(procs map[int]Proc) map[int][]int {
+	out := map[int][]int{}
 	for pid, p := range procs {
 		if p.ppid > 0 && p.ppid != pid {
-			children[p.ppid] = append(children[p.ppid], pid)
+			out[p.ppid] = append(out[p.ppid], pid)
 		}
 	}
-	for _, c := range children {
+	for _, c := range out {
 		slices.Sort(c)
 	}
-	return children
+	return out
 }
 
 // Owned returns the processes under roots, and those on the same terminal as a root (a server started
 // with `&` whose shell has exited is no longer under it, but keeps the terminal).
 func Owned(roots []int, procs map[int]Proc) map[int]bool {
-	return OwnedWithIndex(roots, procs, Children(procs), nil)
+	return ownedWithIndex(roots, procs, children(procs), nil)
 }
 
-// OwnedWithIndex is Owned with a precomputed child index and optional tty index.
-func OwnedWithIndex(roots []int, procs map[int]Proc, children map[int][]int, byTTY map[string][]int) map[int]bool {
+// ownedWithIndex is Owned with a precomputed child index and optional tty index.
+func ownedWithIndex(roots []int, procs map[int]Proc, children map[int][]int, byTTY map[string][]int) map[int]bool {
 	ttys := map[string]bool{}
 	out := map[int]bool{}
 	var walk func(int)

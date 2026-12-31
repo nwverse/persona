@@ -122,7 +122,7 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 		sameQuote := len(quotes) > 0 && slices.ContainsFunc(oEv, func(x entry.Evidence) bool {
 			return quotes[quoteEventKey(x.Day, x.Ref, s.QuoteOf(x))]
 		})
-		if !sameLine && !sameQuote {
+		if (!sameLine && !sameQuote) || entry.ToolErrorKey(o) != "" {
 			continue
 		}
 		if norm.Jaccard(o.Text, e.Text) >= overlapSame || (sameQuote && norm.Q(o.Choice) != "" && norm.Q(o.Choice) == norm.Q(e.Choice)) {
@@ -191,20 +191,68 @@ func blockedUntrustedAgentAuthority(s *store.State, e *entry.Entry) bool {
 	if allBlockedAgentSessions(s, e) {
 		return true
 	}
-	if !s.EntryIsUntrustedAgentOnly(e) {
+	if e.Origin == entry.Seed && strings.EqualFold(strings.TrimSpace(e.TrustLevel), entry.SeedTrustUserConfirmed) {
+		return false
+	}
+	if e.Facet == entry.Workflow && slices.Contains(e.Flags, entry.FlagWorkflowDirectDemo) {
+		return false
+	}
+
+	// Determine whether any evidence row has non-coding-agent direct backing
+	// (without letting a stale AuthDirectSelfCorrection tag on coding_agent or
+	// legacy S3/S4 short-circuit Persona/Workflow/People/Judgement).
+	hasDirectNonCodingBacking := false
+	for _, ev := range s.EntryEvidence(e) {
+		hint := s.QuoteHint(ev.Ref)
+		p := entry.ResolveEvidenceSessionProvenance(ev, hint)
+		if p.Unverified || p.Managed {
+			continue
+		}
+		if ev.Authority == entry.AuthUserConfirmedSeed {
+			hasDirectNonCodingBacking = true
+			break
+		}
+		isCodingOrLegacyAgent := p.Class == entry.SessionCodingAgent ||
+			(p.Class == "" && (ev.Source == entry.SrcAgent || ev.Source == entry.SrcTools))
+		if isCodingOrLegacyAgent || p.Class.IsUntrusted() {
+			continue
+		}
+		if !entry.IsUntrustedAgentEvidenceWithHint(ev, hint) {
+			hasDirectNonCodingBacking = true
+			break
+		}
+	}
+	if hasDirectNonCodingBacking {
 		return false
 	}
 	if e.Facet == entry.Persona || e.Facet == entry.Workflow || e.Facet == entry.People {
 		return true
 	}
-	// Judgement from coding_agent / legacy S3/S4 requires explicit direct WhoSelf correction evidence.
+	// Judgement from coding_agent / legacy S3/S4 requires verifiable direct WhoSelf
+	// correction evidence (never trusting bare AuthDirectSelfCorrection or empty quotes).
 	for _, ev := range s.EntryEvidence(e) {
 		hint := s.QuoteHint(ev.Ref)
-		if entry.IsExcludedOwnerQuote(ev, hint, entry.ProfileDefault) || ev.SessionClass == entry.SessionMetaDev || hint.SessionClass == entry.SessionMetaDev {
+		p := entry.ResolveEvidenceSessionProvenance(ev, hint)
+		if p.Unverified || p.Managed || p.Class == entry.SessionMetaDev || p.Class == entry.SessionDispatchedTask || p.Class == entry.SessionScheduled {
 			continue
 		}
-		if ev.Who == entry.WhoSelf && (ev.Role == "" || ev.Role == voice.RoleUser) {
-			if ev.Authority == entry.AuthDirectSelfCorrection || strings.EqualFold(e.Type, "correction") || fastCue.MatchString(s.QuoteOf(ev)) {
+		if entry.HasWeakTaskTodoPath(hint.Cwd) || strings.EqualFold(strings.TrimSpace(hint.FirstMsgRelay), "persona_weak") {
+			continue
+		}
+		if ev.Reported || entry.IsNonOwnerOrUnverifiedSpeaker(ev.Speaker) || voice.Automated(ev.Speaker) ||
+			strings.EqualFold(strings.TrimSpace(ev.Era), entry.EraHistory) || ev.Ch == entry.ChannelASR {
+			continue
+		}
+		refLower := strings.ToLower(strings.TrimSpace(ev.Ref))
+		if strings.TrimSpace(ev.Source) == entry.SrcRecording || strings.HasPrefix(refLower, "recordings/") {
+			continue
+		}
+		if ev.Who == entry.WhoSelf && ev.Role == voice.RoleUser {
+			quote := strings.TrimSpace(s.QuoteOf(ev))
+			if quote == "" || isNonDirectCorrectionText("", quote) {
+				continue
+			}
+			if hasVerifiableCorrectionCue(quote, "") {
 				return false
 			}
 		}
@@ -249,7 +297,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	if tombstoned(s, e.Facet, e.Text, e.Person) {
 		return ""
 	}
-	if blockedUntrustedAgentAuthority(s, e) {
+	if s.SecondaryObservation(e) || blockedUntrustedAgentAuthority(s, e) {
 		return ""
 	}
 	// Pre-ingest credential guard: never persist a raw credential inside an inline quote.
@@ -282,9 +330,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		e.Clock = entry.ClockOf(e)
 	}
 	id := EntryID(e.Facet, e.Grain, e.Text, e.Person)
+	diagnosticKey := entry.ToolErrorKey(e)
+	if diagnosticKey != "" {
+		id = "t-" + diagnosticKey
+	}
 	// Check un-drained LiveDelta tombstones BEFORE creating or incrementing an entry so
 	// concurrent mark_wrong events arriving while Daily/Weekly runs never get resurrected.
-	if checkLiveDelta && c.isTombstonedByLiveDelta(e, id) {
+	if c.wrongLineageBlocks(e, id, checkLiveDelta) {
 		return ""
 	}
 	now := c.stamp()
@@ -298,7 +350,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
-			if checkLiveDelta && c.isTombstonedByLiveDelta(coldOld, id) {
+			if c.wrongLineageBlocks(coldOld, id, checkLiveDelta) {
 				return ""
 			}
 			store.InternEntry(coldOld)
@@ -308,13 +360,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	if old != nil {
 		if old.Deleted || !old.Live() {
-			if isExpiredRetired(old) && (!checkLiveDelta || !c.isTombstonedByLiveDelta(old, id)) {
+			if isExpiredRetired(old) && !c.wrongLineageBlocks(old, id, checkLiveDelta) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
 			return ""
 		}
-		if checkLiveDelta && c.isTombstonedByLiveDelta(old, id) {
+		if c.wrongLineageBlocks(old, id, checkLiveDelta) {
 			return ""
 		}
 		old = c.mutateEntry(id)
@@ -324,8 +376,12 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(id, e.Evidence)
 		return id
 	}
-	if old := overlapTwin(s, e); old != nil {
-		if checkLiveDelta && c.isTombstonedByLiveDelta(old, old.ID) {
+	var twin *entry.Entry
+	if diagnosticKey == "" {
+		twin = overlapTwin(s, e)
+	}
+	if old := twin; old != nil {
+		if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
 			return ""
 		}
 		// The same observation from the next part of a long unit (daily/16 parts overlap): one more sighting of it.
@@ -337,6 +393,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return old.ID
 	}
 	e.ID = id
+	if e.Status == entry.Stable && s.NeedsCorroboration(e, len(HistoryFreeOccurrences(e))) {
+		e.Status = entry.Candidate
+	}
 	if e.Status == "" {
 		e.Status = entry.Candidate
 		// Only T0 user-sovereign origins (SelfReport / FromOnboarding) start Stable; S6 assistant_note starts Candidate.
@@ -909,6 +968,12 @@ func ReplayEventsFrom(stream func(func(*entry.Event) error) error) (map[string]*
 				return nil
 			}
 			return fmt.Errorf("event %d (%s %s): %w", i, ev.Kind, ev.Entry, err)
+		}
+		if p.DeleteEntry {
+			if ev.Entry != "" {
+				delete(out, ev.Entry)
+			}
+			return nil
 		}
 		if p.Entry != nil {
 			if p.Entry.ID != "" {
@@ -2061,8 +2126,25 @@ func (c *Curator) UserAct(id, act, value string) error {
 	if s.Entries[id] == nil {
 		return fmt.Errorf("no entry %s", id)
 	}
-	e := c.mutateEntry(id)
 	now := c.stamp()
+	if act == ActWrong {
+		_, err := c.MarkWrongBy(id, "user", value)
+		return err
+	}
+	if act == ActRight && len(s.WrongLineages) != 0 {
+		before := len(s.Entries[id].Verdicts)
+		if err := c.restoreWrongLineages([]entry.LineageTombstone{store.WrongLineageForEntry(s.Entries[id])},
+			entry.Verdict{Mark: ActRight, At: now, By: "user", Note: value}); err != nil {
+			return err
+		}
+		if len(s.Entries[id].Verdicts) > before {
+			if s.Entries[id].Facet == entry.Tools {
+				c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
+			}
+			return nil
+		}
+	}
+	e := c.mutateEntry(id)
 	switch act {
 	case ActEdit:
 		e.User = &entry.UserEdit{Text: value, At: now}
@@ -2079,7 +2161,7 @@ func (c *Curator) UserAct(id, act, value string) error {
 		e.Deleted = false
 		key := tombKey(e.Person, e.Text)
 		s.Tombstones = slices.DeleteFunc(s.Tombstones, func(t entry.Tombstone) bool { return t.Facet == e.Facet && t.Key == key })
-	case ActRight, ActWrong, ActUnsure:
+	case ActRight, ActUnsure:
 		e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: act, At: now, By: "user", Note: value})
 	case ActCatAdd:
 		if !e.AddCategory(value, entry.ByUser) {
@@ -2094,6 +2176,9 @@ func (c *Curator) UserAct(id, act, value string) error {
 	}
 	e.Updated = now
 	c.commitFullAt(entry.EvUser, e, "", act, "", now)
+	if act == ActRight && e.Facet == entry.Tools {
+		c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
+	}
 	return nil
 }
 
@@ -2102,22 +2187,18 @@ func (c *Curator) UserAct(id, act, value string) error {
 // the user's phone. It takes the entry out of every exit and keeps it as a counter-example; the user can mark it
 // right on the page to bring it back. Call it with the store's lock held.
 func (c *Curator) MarkWrongBy(id, by, note string) (*entry.Entry, error) {
-	if err := c.St.EnsureColdFor(id); err != nil {
+	e, err := c.St.FaultIn(id)
+	if err != nil {
 		return nil, err
 	}
-	e := c.St.S.Entries[id]
 	if e == nil {
 		return nil, fmt.Errorf("no entry %s", id)
 	}
-	if n := len(e.Verdicts); n > 0 && e.Verdicts[n-1].Mark == ActWrong {
-		return e, nil // already wrong: nothing more
+	if err := c.retireWrongLineages([]entry.LineageTombstone{store.WrongLineageForEntry(e)},
+		entry.Verdict{Mark: ActWrong, At: c.stamp(), By: by, Note: note}); err != nil {
+		return nil, err
 	}
-	e = c.mutateEntry(id)
-	now := c.stamp()
-	e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: ActWrong, At: now, By: by, Note: note})
-	e.Updated = now
-	c.commitFullAt(entry.EvUser, e, "", ActWrong+" by "+by, "", now)
-	return e, nil
+	return c.St.S.Entries[id], nil
 }
 
 // EntriesOf lists a facet's live entries (keep may narrow them), ordered as every view and exit orders them:

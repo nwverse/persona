@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -69,6 +68,7 @@ type SearchIndexStats struct {
 // indexedFile reports whether the index holds d: every file a search reads from disk. Not a recording's uploaded
 // files (searchText reads those from the committed snapshot, never the disk) nor a Moments post's JSON (never
 // searched).
+// The writer separately admits recording projections under the transaction lock.
 func indexedFile(d *dirEnt) bool {
 	if d.moment && !strings.HasSuffix(d.name, ".md") {
 		return false
@@ -111,9 +111,17 @@ type indexedContent struct {
 }
 
 const (
-	indexedContentMax    = 4096
-	indexedContentKeyMax = 256
+	indexedContentMax      = 4096
+	indexedContentKeyMax   = 4096
+	indexedContentMaxBytes = 8 << 20
 )
+
+type pendingContent struct {
+	name      string
+	digest    [sha256.Size]byte
+	digestSet bool
+	keys      []uint64
+}
 
 func (ix *searchIndex) cachedContent(name string) (indexedContent, bool) {
 	c, ok := ix.content[name]
@@ -124,18 +132,43 @@ func (ix *searchIndex) rememberContent(name string, digest [sha256.Size]byte, di
 	if ix.content == nil {
 		ix.content = map[string]indexedContent{}
 	}
-	if _, exists := ix.content[name]; !exists && len(ix.content) >= indexedContentMax {
-		for old := range ix.content { // random map-order eviction (this cache is not an LRU); keep entries recent enough
-			delete(ix.content, old)
-			break
-		}
-	}
 	var retained []uint64
 	if len(keys) <= indexedContentKeyMax {
 		retained = make([]uint64, len(keys))
 		copy(retained, keys)
 	}
+	entryBytes := int64(len(retained)) * 8
+	if prev, exists := ix.content[name]; exists {
+		ix.contentBytes += entryBytes - int64(len(prev.keys))*8
+		ix.content[name] = indexedContent{digest: digest, digestSet: digestSet, keys: retained}
+		for len(ix.content) > 1 && ix.contentBytes > indexedContentMaxBytes && len(ix.contentOrder) > 0 {
+			old := ix.contentOrder[0]
+			ix.contentOrder = ix.contentOrder[1:]
+			if old == name {
+				ix.contentOrder = append(ix.contentOrder, old)
+				continue
+			}
+			if p, ok := ix.content[old]; ok {
+				ix.contentBytes -= int64(len(p.keys)) * 8
+				delete(ix.content, old)
+			}
+		}
+		return
+	}
+	for len(ix.contentOrder) > 0 && (len(ix.content) >= indexedContentMax || ix.contentBytes+entryBytes > indexedContentMaxBytes) {
+		old := ix.contentOrder[0]
+		ix.contentOrder = ix.contentOrder[1:]
+		if p, ok := ix.content[old]; ok {
+			ix.contentBytes -= int64(len(p.keys)) * 8
+			delete(ix.content, old)
+		}
+	}
+	if len(ix.contentOrder) == 0 {
+		ix.contentOrder = nil
+	}
 	ix.content[name] = indexedContent{digest: digest, digestSet: digestSet, keys: retained}
+	ix.contentOrder = append(ix.contentOrder, name)
+	ix.contentBytes += entryBytes
 }
 
 // openTime is statFile of an open file: of that file, whatever its path names by now.
@@ -147,7 +180,9 @@ func openTime(f *os.File) fileTime {
 	return fileTime{mod: fi.ModTime().UnixNano(), size: fi.Size(), ok: true}
 }
 
-// each calls f(i) for i in [0, n) on up to workers goroutines.
+// each calls f(i) for i in [0, n) on up to workers goroutines, the caller's among them, and returns once every call
+// has returned. The caller starts on the work at once and waits for the calls, not for the helpers: one the
+// scheduler wakes late finds nothing left and exits by itself, so a short loop does not cost a wakeup.
 func each(n, workers int, f func(i int)) {
 	if workers <= 1 || n < 2 {
 		for i := range n {
@@ -155,22 +190,33 @@ func each(n, workers int, f func(i int)) {
 		}
 		return
 	}
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range min(workers, n) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(next.Add(1) - 1)
-				if i >= n {
-					return
-				}
-				f(i)
-			}
-		}()
+	var next, returned atomic.Int64
+	all := make(chan struct{})
+	finish := func(calls int) {
+		if returned.Add(int64(calls)) == int64(n) {
+			close(all)
+		}
 	}
-	wg.Wait()
+	call := func(i int) {
+		defer finish(1) // also when f ends its goroutine
+		f(i)
+	}
+	work := func() {
+		for i := next.Add(1) - 1; i < int64(n); i = next.Add(1) - 1 {
+			call(int(i))
+		}
+	}
+	for range min(workers, n) - 1 {
+		go work()
+	}
+	defer func() {
+		// Nothing is left unless f unwinds the caller. Then drop the rest, but still let no call outlive each.
+		if left := n - int(next.Swap(int64(n))); left > 0 {
+			finish(left)
+		}
+		<-all
+	}()
+	work()
 }
 
 // UpdateSearchIndex brings the search index up to date with the files: it reads those changed or added since it
@@ -185,13 +231,8 @@ func (e *Engine) UpdateSearchIndex(ctx context.Context) (SearchIndexStats, error
 	ix := &e.Store.search
 	ix.update.Lock()
 	defer ix.update.Unlock()
-	u := &indexUpdate{e: e, ix: ix, dir: e.Store.searchDir(), start: time.Now(), workers: max(1, min(4, runtime.GOMAXPROCS(0)/2))}
+	u := &indexUpdate{epoch: ix.purgeEpoch.Load(), e: e, ix: ix, dir: e.Store.searchDir(), start: time.Now(), workers: max(1, min(4, runtime.GOMAXPROCS(0)/2))}
 	err := u.run(ctx)
-	if err != nil {
-		// Some batches may not have been published; their remembered digests/keys must not make a later run skip
-		// reading and replacing the old entry.
-		ix.content = nil
-	}
 	u.stats.Took = time.Since(u.start)
 	if err != nil && damaged(err) && u.snap != nil {
 		// A part of the index did not check out while it was merged: the next update starts it again, if it is
@@ -202,6 +243,9 @@ func (e *Engine) UpdateSearchIndex(ctx context.Context) (SearchIndexStats, error
 }
 
 type indexUpdate struct {
+	watch   *searchWatch
+	hints   map[string]sourceHint
+	epoch   uint64
 	e       *Engine
 	ix      *searchIndex
 	dir     string
@@ -240,12 +284,18 @@ func (u *indexUpdate) run(ctx context.Context) error {
 			u.ix.purge.Store(true)
 		}
 	}()
+	u.watch = newSearchWatch(u.e.Store.Dir)
+	defer func() { u.watch.close() }()
+	u.hints = make(map[string]sourceHint)
 	ents, err := u.indexFiles(ctx)
 	if err != nil {
 		return err
 	}
 	todo, stats, err := u.look(ctx, ents)
 	if err != nil {
+		return err
+	}
+	if err := u.retainHints(ctx, ents, stats); err != nil {
 		return err
 	}
 	u.ix.at(hookLooked, "")
@@ -269,6 +319,7 @@ func (u *indexUpdate) run(ctx context.Context) error {
 		}
 	}
 	u.sweep()
+	u.publishDirectory(ents, stats)
 	return nil
 }
 
@@ -370,6 +421,7 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 	seen := 0
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			u.watch.close()
 			return nil // an unreadable directory is skipped as the cached walk skipped it
 		}
 		select {
@@ -378,6 +430,9 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 		default:
 		}
 		if path == root {
+			if root != filepath.Clean(u.e.Store.Dir) || !u.watch.add(path, "") {
+				u.watch.close()
+			}
 			return nil
 		}
 		rel := filepath.ToSlash(strings.TrimPrefix(path, rootPrefix))
@@ -385,6 +440,9 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 			name := d.Name()
 			if name == "attachments" || strings.HasPrefix(name, ".") || rel == "history" || rel == selectDir || rel == "cursors" {
 				return filepath.SkipDir
+			}
+			if !u.watch.add(path, rel) {
+				u.watch.close()
 			}
 			return nil
 		}
@@ -394,13 +452,19 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 				return err
 			}
 		}
+		if d.Type()&os.ModeSymlink != 0 && isProjectLogShardRel(rel) {
+			return nil
+		}
 		parentRel := filepath.ToSlash(filepath.Dir(rel))
 		if parentRel == "." {
 			parentRel = ""
 		}
 		ent := newDirEnt(parentRel, d.Name(), false)
+		if d.Type()&os.ModeSymlink != 0 && (ent.file || ent.day) {
+			u.watch.close()
+		}
 		switch {
-		case ent.file && indexedFile(&ent):
+		case ent.file && (indexedFile(&ent) || recordingViewFile(ent.rel)):
 			files = append(files, &ent)
 		case ent.day && indexedFile(&ent):
 			days = append(days, &ent)
@@ -431,7 +495,25 @@ func (u *indexUpdate) look(ctx context.Context, ents []*dirEnt) (todo []int, sta
 		}
 		end := min(len(ents), start+asks)
 		each(end-start, u.workers, func(i int) {
-			stats[start+i] = statFile(ents[start+i].fullPath(u.e.Store.Dir))
+			d := ents[start+i]
+			if recordingViewFile(d.rel) {
+				store := u.e.Store
+				if !store.lockRecordingRead(ctx) {
+					return
+				}
+				defer store.recFilesMu.RUnlock()
+				if !store.cleanRecording(d.id) {
+					return
+				}
+				if d.name == "transcript.md" {
+					// A legacy calendar transcript also depends on segments and metadata.
+					// Its own stat cannot establish the identity of the rendered text.
+					if !store.indexableTranscriptLocked(d.id) {
+						return
+					}
+				}
+			}
+			stats[start+i] = statFile(d.fullPath(u.e.Store.Dir))
 		})
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -455,7 +537,7 @@ func (u *indexUpdate) look(ctx context.Context, ents []*dirEnt) (todo []int, sta
 			continue // gone since the walk
 		}
 		u.stats.Files++
-		r, inSeg := snap.where[d.rel]
+		r, inSeg := snap.where.lookup(d.rel)
 		if inSeg {
 			u.seen[r.seg].set(r.id)
 		}
@@ -488,6 +570,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	}
 	bulk := len(todo)+len(u.snap.log) > indexSizes.logFiles
 	var batch []builtDoc
+	var pending []pendingContent
 	keys := 0
 	if bulk {
 		// The log's files go into the first segment: an entry left in the log would come before the newer one a
@@ -499,13 +582,26 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 			}
 		}
 	}
+	commitPending := func() {
+		for i := range pending {
+			p := &pending[i]
+			u.ix.rememberContent(p.name, p.digest, p.digestSet, p.keys)
+		}
+		pending = nil
+	}
 	flush := func() error {
 		if len(batch) == 0 {
+			pending = nil
 			return nil
 		}
 		err := u.addSegment(batch, bulk)
 		batch, keys = nil, 0
-		return err
+		if err != nil {
+			pending = nil
+			return err
+		}
+		commitPending()
+		return nil
 	}
 	chunk := indexSizes.readChunk
 	docs := make([]*builtDoc, chunk)
@@ -513,6 +609,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	same := make([]bool, chunk)  // byte-identical to the content already indexed
 	digests := make([][sha256.Size]byte, chunk)
 	digestSets := make([]bool, chunk)
+	hints := make([]sourceHint, chunk)
 	for start := 0; start < len(todo) && ctx.Err() == nil; start += chunk {
 		if err := u.yield(ctx); err != nil {
 			return err
@@ -531,10 +628,15 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 			// reuse the n-gram keys. Hash the indexable text, not just physical bytes, because recording replay can
 			// transform the same file through its journal.
 			textBytes := searchableReplayText(d.rel, raw)
+			text := string(textBytes)
+			hints[i] = makeSourceHint(d.rel, st, text)
+			if kbSearchAllowed(d.rel) && !recordingViewFile(d.rel) {
+				u.ix.rememberHybrid(u.epoch, fileStat{path: d.fullPath(u.e.Store.Dir), mod: st.mod, size: st.size}, text)
+			}
 			previous, known := u.ix.cachedContent(d.rel)
 			var digest [sha256.Size]byte
 			digestSet := false
-			_, inSeg := u.snap.where[d.rel]
+			_, inSeg := u.snap.where.lookup(d.rel)
 			_, inLog := u.snap.log[d.rel]
 			if known && previous.keys != nil {
 				digest = sha256.Sum256(textBytes)
@@ -547,7 +649,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 				}
 			}
 			digests[i], digestSets[i] = digest, digestSet
-			docs[i] = &builtDoc{segDoc: segDoc{name: d.rel, mod: st.mod, size: st.size}, keys: fileGrams(fold(string(textBytes)))}
+			docs[i] = &builtDoc{segDoc: segDoc{name: d.rel, mod: st.mod, size: st.size}, keys: fileGrams(fold(text))}
 		})
 		for i, d := range docs[:len(part)] {
 			if d == nil {
@@ -557,13 +659,21 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 				continue
 			}
 			batch = append(batch, *d)
+			if hints[i].stamp.ok && len(u.hints) < maxSourceHints {
+				u.hints[d.name] = hints[i]
+			}
 			keys += len(d.keys)
 			if same[i] {
 				u.stats.Unchanged++
 			} else {
 				u.stats.Read++
 			}
-			u.ix.rememberContent(d.name, digests[i], digestSets[i], d.keys)
+			pending = append(pending, pendingContent{
+				name:      d.name,
+				digest:    digests[i],
+				digestSet: digestSets[i],
+				keys:      d.keys,
+			})
 			if bulk && (keys >= indexSizes.batchKeys || len(batch) >= indexSizes.batchFiles) {
 				if err := flush(); err != nil {
 					return err
@@ -574,7 +684,18 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	if bulk {
 		return flush()
 	}
-	return u.appendLog(batch)
+	if err := u.appendLog(batch); err != nil {
+		return err
+	}
+	commitPending()
+	return nil
+}
+
+// Check under recFilesMu in both phases. A metadata-only replacement
+// between the look and the read can change how the transcript is rendered.
+func (s *Store) indexableTranscriptLocked(id string) bool {
+	meta, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+	return err == nil && dateOnlyRecording(meta) == nil
 }
 
 // readLooked reads the file at d.rel if it is the file the look saw there as st, and for as long as it is read:
@@ -589,6 +710,16 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 // cannot see is the index's first limit (docs/assistant/knowledge.md, "Search index (#1273)"): the same file
 // written to the same size and its mtime set back to what it was, here within the one read.
 func (u *indexUpdate) readLooked(d *dirEnt, st fileTime) (raw []byte, gone, ok bool) {
+	if recordingViewFile(d.rel) {
+		store := u.e.Store
+		if !store.recFilesMu.TryRLock() {
+			return nil, false, false
+		}
+		defer store.recFilesMu.RUnlock()
+		if !store.cleanRecording(d.id) || d.name == "transcript.md" && !store.indexableTranscriptLocked(d.id) {
+			return nil, false, false
+		}
+	}
 	f, err := os.Open(d.fullPath(u.e.Store.Dir))
 	if err != nil {
 		return nil, errors.Is(err, fs.ErrNotExist), false
@@ -607,6 +738,14 @@ func (u *indexUpdate) readLooked(d *dirEnt, st fileTime) (raw []byte, gone, ok b
 	u.ix.at(hookRead, d.rel)
 	if openTime(f) != st {
 		return nil, false, false
+	}
+	if recordingViewFile(d.rel) {
+		if !u.e.Store.cleanRecording(d.id) {
+			return nil, false, false
+		}
+		if d.name == "meta.json" {
+			return PromptMeta(KindRecording, raw[:n]), false, true
+		}
 	}
 	return raw[:n], false, true
 }
@@ -751,7 +890,7 @@ func (u *indexUpdate) maintain(ctx context.Context, purge bool) error {
 			alive += u.alive[i].count()
 		}
 	}
-	for name, r := range snap.where {
+	for name, r := range snap.where.entries {
 		if u.seen[r.seg] != nil && !u.seen[r.seg].has(r.id) && snap.log[name] == nil {
 			gone++
 		}

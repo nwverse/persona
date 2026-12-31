@@ -66,7 +66,7 @@ func ContractViolations(st *store.State, s *State, from, to string, cards int) [
 		if e == nil || !e.Live() || absorbed[e.ID] || len(e.Cats()) > 0 || e.OriginSpace != "" {
 			continue
 		}
-		hotDay := entry.FastHotDay(e)
+		hotDay := st.EntryCorrectionDay(e)
 		if hotDay == "" {
 			continue
 		}
@@ -118,10 +118,10 @@ func countCorrectionsInRange(st *store.State, ids []string, from, to string) (re
 		}
 		seenEntry[e.ID] = true
 		isCorr := (e.Facet == entry.Interaction || e.Facet == entry.Tools) &&
-			(strings.EqualFold(e.Type, "correction") || entry.FastHotDay(e) != "")
+			st.EntryIsCorrectionForCount(e)
 		if isCorr {
 			for _, ev := range st.EntryEvidence(e) {
-				if ev.Day == "" || (from != "" && ev.Day < from) || (to != "" && ev.Day > to) {
+				if ev.Day == "" || (from != "" && ev.Day < from) || (to != "" && ev.Day > to) || !st.EntryCorrectionForEvidence(e, ev) {
 					continue
 				}
 				if entry.IsExcludedOwnerQuoteAllowSeed(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault) {

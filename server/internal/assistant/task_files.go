@@ -21,9 +21,6 @@ type taskFileBook = taskfiles.Book
 // quiet notice (quiet.go) and a task notice (supervise_events.go) carry it.
 type taskFile taskfiles.File
 
-// taskFilesMost is how many files one turn hands over (task_files_test.go).
-const taskFilesMost = taskfiles.Most
-
 // local is where the conversation finds f: its copy, else the original (task_files_test.go).
 func (f taskFile) local() string { return taskfiles.Local(taskfiles.File(f)) }
 
@@ -123,7 +120,7 @@ func (h taskFilesHost) MainConversation(ctx context.Context) string { return h.s
 func (h taskFilesHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
 
 func (h taskFilesHost) MachineHome(id string) string {
-	if m, ok := h.s.fleetMachine(id); ok {
+	if m, ok := h.s.fleetMachineByID(id, false); ok {
 		return m.Home
 	}
 	return ""

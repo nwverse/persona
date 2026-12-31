@@ -10,12 +10,11 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	claudeowner "github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
@@ -302,7 +301,7 @@ func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path str
 		now, last := time.Now().UnixNano(), n.ccPlugins.Refreshed.Load()
 		if now-last >= int64(2*time.Second) && n.ccPlugins.Refreshed.CompareAndSwap(last, now) {
 			// Bypass the ordinary 30-second discovery cache and shared process snapshot.
-			n.refreshClaudeDirsOnce(true, nil)
+			n.claudeDirsOwner().RefreshForce()
 			claude, ok = n.liveClaudeOf(pid)
 		}
 	}
@@ -330,7 +329,7 @@ func (n *Node) ccPluginRequest(ctx context.Context, c net.Conn, method, path str
 	wait := peer.ClampPollWait(in.WaitMS)
 	caps := peer.ParsePluginCaps(in.Capabilities)
 	allowPerms := caps.Permissions && n.ccPluginServesPermissions(claude) && !in.ClassicPassedOver
-	effort := peer.NormalizeObservedEffort(desktopEntrypoint(claude.Entrypoint), in.ObservedEffort, effortAuto, proto.EffortLevels)
+	effort := peer.NormalizeObservedEffort(claudeowner.IsDesktopEntrypoint(claude.Entrypoint), in.ObservedEffort, effortAuto, proto.EffortLevels)
 	poll, done, immediate, permAuthChanged, changed := n.ccPlugins.Polled(
 		in.SessionID, pid, peer.ClipReason(in.PluginVersion), peer.ClipReason(in.EngineVersion),
 		caps, allowPerms, in.ClassicPassedOver, effort, time.Now(),
@@ -445,7 +444,7 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 	if n.ccPlugins.Session(id, c.pid, time.Now()) == nil && !n.ccPluginRejoined(ctx, c, id) {
 		return false, peer.RelayNoPlugin
 	}
-	idle := claude.MapBgStatus(c.Status) == proto.StatusIdle
+	idle := claudeowner.MapBgStatus(c.Status) == proto.StatusIdle
 	working := c.Status == "busy" || c.Status == "waiting"
 	switch {
 	case idle:
@@ -455,29 +454,27 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 	default:
 		return false, peer.RelayBusy
 	}
-	path := n.transcriptPath(id)
-	var offset int64
-	if st, err := os.Stat(path); err == nil {
-		offset = st.Size()
-	}
+	anchor := peer.NewTranscriptAnchor(n.transcriptPath(id))
 	m := peer.PluginMessage{ID: strings.ReplaceAll(newUUID(), "-", ""), Text: text, DeadlineMS: time.Now().Add(ccPluginSubmitWait).UnixMilli()}
 	acks := n.ccPlugins.Expect(id, m.ID)
 	defer n.ccPlugins.Settle(id, m.ID)
 	if !n.ccPlugins.HandOver(ctx, id, c.pid, peer.PluginDelivery{Messages: []peer.PluginMessage{m}}, ccPluginPickupWait) {
 		return false, peer.RelayUnavailable
 	}
-	needle := peer.PluginNeedle(text)
 	deadline := time.Now().Add(ccPluginConfirmWait)
 	submitted := false
+	cursor := peer.NewPluginTranscriptCursor(text)
 	for {
-		if path == "" {
-			path = n.transcriptPath(id)
-		}
-		if path != "" && peer.PluginSeen(path, offset, needle) {
+		anchor.Path = n.transcriptPath(id)
+		obs := cursor.ObserveContext(ctx, anchor)
+		if obs.Seen {
+			if claudeowner.VerifyPluginEnqueueLive(obs) {
+				markSendQueued(ctx)
+			}
 			return true, ""
 		}
 		if submitted && !idle {
-			return true, "" // queued via $.prompt.submit behind the running turn or dialog; the ack confirmed it
+			return true, "" // the ACK confirms submission, but not that the message is still queued
 		}
 		if time.Now().After(deadline) {
 			if submitted {

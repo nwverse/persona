@@ -77,12 +77,13 @@ type testHost struct {
 	reusableChecks  []string
 	lang            i18n.Lang
 	locale          string
+	knowledgeDir    string
 	unrestricted    bool
 }
 
 func (h *testHost) Store() Store                     { return h.store }
 func (h *testHost) MachineID(context.Context) string { return "mac" }
-func (h *testHost) KnowledgeDir() string             { return "" }
+func (h *testHost) KnowledgeDir() string             { return h.knowledgeDir }
 func (h *testHost) MemoryContents(context.Context, []string) (map[string]string, error) {
 	return map[string]string{"MEMORY.md": "PRIVATE INDEX"}, nil
 }
@@ -106,8 +107,8 @@ func (h *testHost) allocSessionID() string {
 	}
 	return "sess_new"
 }
-func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
-	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: fullSession && h.unrestricted}
+func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession, unrestricted bool) (string, error) {
+	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: unrestricted}
 	h.starts = append(h.starts, prompt)
 	h.startReqs = append(h.startReqs, req)
 	if !fullSession && (len(tools) > 1 || purpose != "") {
@@ -201,7 +202,7 @@ func (h *testHost) ReviewModel(_ context.Context, system, _, _ string) (string, 
 func newTestService(mode string) (*Service, *testHost, *record) {
 	h := &testHost{store: &testStore{}}
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithThreadBinder(h))
 	s.SetUnrestrictedPolicy(func(context.Context) bool { return h.unrestricted })
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: mode, Review: "rules",
@@ -409,5 +410,30 @@ func TestStartLarkxDMGuestEmptyQuestionAsksWhatTheyNeed(t *testing.T) {
 	}
 	if strings.Contains(prompt, "看上面的上下文") || strings.Contains(prompt, "Question: (none)") {
 		t.Fatalf("raw trigger or old Question line leaked into prompt: %q", prompt)
+	}
+}
+
+type reviewActionHost struct {
+	*testHost
+	action string
+}
+
+func (h reviewActionHost) ReviewModel(context.Context, string, string, string) (string, string, error) {
+	return h.action, "", nil
+}
+
+func TestLarkxDMReviewOnlyAllowSends(t *testing.T) {
+	for _, tc := range []struct{ action, state string }{
+		{"allow", stateSent}, {" confirm ", stateReview}, {"block\n", stateDeclined}, {"invalid", stateReview}, {"", stateReview},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			s, h, rec := newTestService("auto")
+			rec.Review, rec.OnReviewError = "model_and_rules", "confirm"
+			s.host = reviewActionHost{h, tc.action}
+			call(s, rec, "A safe-looking draft.")
+			if got := s.book.records[rec.Key].State; got != tc.state || (len(h.answerSends()) != 0) != (tc.state == stateSent) {
+				t.Fatalf("action %q: got %q, answers=%d, want %q", tc.action, got, len(h.answerSends()), tc.state)
+			}
+		})
 	}
 }

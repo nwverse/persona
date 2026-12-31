@@ -4,6 +4,8 @@ package assistant
 
 import (
 	"context"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"testing"
 	"time"
 
@@ -22,7 +24,7 @@ func sweepTakesUpBeforeListedTurn(t *testing.T, s *Service, f *fakeHub, todo str
 	nodeListed(s, f, turnRow(proto.StatusIdle, 1, ""))
 	sweeps(t, s, todo, 1)
 	block := make(chan struct{})
-	s.inOrder(func() { <-block })
+	s.logicalHistory().InOrder(func() { <-block })
 	nodeListed(s, f, turnRow(proto.StatusWorking, startRev, ""))
 	f.setItems(turnPage("turn-1", "修好了", true)...)
 	nodeListed(s, f, turnRow(proto.StatusDone, 3, "修好了"))
@@ -41,12 +43,12 @@ func TestTurnJudgedOnceWhenTheListCatchesUpWithASweep(t *testing.T) {
 	release := sweepTakesUpBeforeListedTurn(t, s, f, todo.ID, 2)
 	release()
 	waitFor(t, "the turn's judgment", func() bool {
-		e, ok := s.turnOf(context.Background(), todo.ID)
+		e, ok, _ := s.tasks.turns.Lookup(context.Background(), todo.ID)
 		return ok && e.Judged != nil
 	})
 	turnsQuiet(t, s, todo.ID)
 	stillTurns(t, "a sweep's take-up, then the list", oneEach, s, todo.ID, f)
-	if now := todoNow(s, todo.ID); now.Supervision.State != reviewPending {
+	if now := todoNow(s, todo.ID); now.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("not waiting for review: %+v", now.Supervision)
 	}
 }
@@ -64,14 +66,14 @@ func TestTurnJudgedAgainWhenTheJudgmentOutFails(t *testing.T) {
 	release := sweepTakesUpBeforeListedTurn(t, s, f, todo.ID, 0)
 	release()
 	waitFor(t, "the turn's judgment", func() bool {
-		e, ok := s.turnOf(context.Background(), todo.ID)
+		e, ok, _ := s.tasks.turns.Lookup(context.Background(), todo.ID)
 		return ok && e.Judged != nil && e.Judged.Err == ""
 	})
 	turnsQuiet(t, s, todo.ID)
 	if n := judgeCalls(f); n != 3 {
 		t.Fatalf("judge calls = %d, want the two that failed and one after them", n)
 	}
-	if now := todoNow(s, todo.ID); now.Supervision.State != reviewPending {
+	if now := todoNow(s, todo.ID); now.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("not waiting for review: %+v", now.Supervision)
 	}
 }
@@ -86,7 +88,7 @@ func TestTurnLookDoesNotWaitForAJudgmentOut(t *testing.T) {
 	f.mu.Unlock()
 	release := sweepTakesUpBeforeListedTurn(t, s, f, todo.ID, 0)
 	ctx := context.Background()
-	s.taskWorking(ctx, "box", "s1", startRow{}) // a start with nothing to compare: a new stretch, as before #13711
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{}) // a start with nothing to compare: a new stretch, as before #13711
 	began := time.Now()
 	got := s.settleTurn(ctx, "box", "s1", "")
 	if took := time.Since(began); took >= judging/2 {
@@ -96,7 +98,7 @@ func TestTurnLookDoesNotWaitForAJudgmentOut(t *testing.T) {
 		t.Fatalf("settle = %v with %d judge calls, want taken with only the one out", got, judgeCalls(f))
 	}
 	waitFor(t, "the turn's judgment", func() bool {
-		e, ok := s.turnOf(ctx, todo.ID)
+		e, ok, _ := s.tasks.turns.Lookup(ctx, todo.ID)
 		return ok && e.Judged != nil
 	})
 	release()
@@ -117,12 +119,12 @@ func TestStartAfterTheTakenTurnOpensAStretchWhateverItsRev(t *testing.T) {
 	turnsQuiet(t, s, todo.ID)
 
 	before := workMark(s, todo.ID)
-	s.taskWorking(context.Background(), "box", "s1", startRow{Rev: stale.Rev, At: stale.UpdatedAt})
+	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{Rev: stale.Rev, At: stale.UpdatedAt})
 	if !workMark(s, todo.ID).Equal(before) {
 		t.Fatal("a start older than the turn taken up opened a new stretch")
 	}
 	rewritten := turnRow(proto.StatusWorking, 5, "") // smaller than 30: the transcript was rewritten; a newer time
 	nodeListed(s, f, rewritten)
 	startTaken(t, s, todo.ID, before)
-	waitFor(t, "the new stretch to end the review wait", func() bool { return todoNow(s, todo.ID).Supervision.State != reviewPending })
+	waitFor(t, "the new stretch to end the review wait", func() bool { return todoNow(s, todo.ID).Supervision.State != todobook.ReviewPending })
 }

@@ -9,29 +9,28 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func queuedNow(p *assistantProc) []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return nodeassistant.W122QueueTexts(p.queuedLocked())
+func queuedNow(p *nodeassistant.Process) []string {
+	return nodeassistant.QueueTexts(p.Queued())
 }
 
 // Claude Code notes a queued message without its words in the transcript; the node lists what it wrote and claude
 // said it queued, until claude starts it (#4342).
 func TestAssistantQueueFollowsCommandLifecycle(t *testing.T) {
 	n, p, f := queueTestProc(t, "first", "second")
-	if err := p.writeInput(assistantInput{text: "never queued", content: []map[string]any{{"type": "text", "text": "never queued"}}}); err != nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "never queued", Content: contentOf([]map[string]any{{"type": "text", "text": "never queued"}})}); err != nil {
 		t.Fatal(err)
 	}
 	lines := f.userLines()
 	if len(lines) != 3 || lines[0].id == "" || lines[0].id == lines[1].id {
 		t.Fatalf("user lines %+v, want each with an id of its own", lines)
 	}
-	list := n.assistantSessions()
-	if len(list) != 1 || !slices.Equal(list[0].Queued, []string{"first", "second"}) {
+	list := n.assistantSessionsIn(nil)
+	if len(list) != 1 || !list[0].Capabilities.QueueExpected || !slices.Equal(list[0].Queued, []string{"first", "second"}) {
 		t.Fatalf("listed %+v, want first and second queued", list)
 	}
 	lifecycle(n, p, lines[0].id, "started")
@@ -39,10 +38,8 @@ func TestAssistantQueueFollowsCommandLifecycle(t *testing.T) {
 	if got := queuedNow(p); !slices.Equal(got, []string{"second"}) {
 		t.Fatalf("queue %q after first started", got)
 	}
-	p.mu.Lock()
-	p.busy = false
-	p.mu.Unlock()
-	if list := n.assistantSessions(); len(list[0].Queued) != 0 {
+	p.ReleaseTurn()
+	if list := n.assistantSessionsIn(nil); len(list[0].Queued) != 0 {
 		t.Fatalf("an idle conversation lists %q queued", list[0].Queued)
 	}
 }
@@ -55,7 +52,7 @@ func TestAssistantEditQueueTouchesOnlyWhatChanges(t *testing.T) {
 	for _, l := range f.userLines() {
 		ids = append(ids, l.id)
 	}
-	answer, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0, 2})
+	answer, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0, 2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +69,7 @@ func TestAssistantEditQueueTouchesOnlyWhatChanges(t *testing.T) {
 		t.Fatalf("queue %q", got)
 	}
 
-	if _, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0}); err != nil {
+	if _, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0}, nil); err != nil {
 		t.Fatal(err)
 	}
 	reqs := f.requests()[1:]
@@ -96,19 +93,39 @@ func TestAssistantEditQueueLeavesWhatClaudeTook(t *testing.T) {
 	n, _, f := queueTestProc(t, "a", "b")
 	lines := f.userLines()
 	f.taken[lines[0].id] = true
-	_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1})
+	_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1}, nil)
 	if refusalCode(err) != "queue_taken" {
 		t.Fatalf("taking out a taken message = %v, want queue_taken", err)
 	}
-	if _, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0}); err != nil {
+	if _, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0}, nil); err != nil {
 		t.Fatalf("moving = %v", err)
 	}
 	again := f.userLines()[2:]
 	if len(again) != 1 || again[0].text != "b" {
 		t.Fatalf("written again %+v, want b only (a was taken)", again)
 	}
-	if _, err := n.assistantEditQueue(context.Background(), queueTestID, []int{5}); refusalCode(err) != "queue_changed" {
+	if _, err := n.assistantEditQueue(context.Background(), queueTestID, []int{5}, nil); refusalCode(err) != "queue_changed" {
 		t.Fatalf("an index past the queue = %v, want queue_changed", err)
+	}
+}
+
+// An edit waits for a message on its way in, and is refused when that message made the queue another than it was chosen on.
+func TestAssistantEditQueueWaitsForAMessageOnItsWayIn(t *testing.T) {
+	n, p, f := queueTestProc(t, "a")
+	sent := n.execution().Writes().Take(queueTestID)
+	answered := make(chan error, 1)
+	go func() {
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{}, []string{"a"})
+		answered <- err
+	}()
+	waitFor(t, "the edit", func() bool { return goroutineAt("", "node.(*Node).assistantEditQueue(") })
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "b", Content: contentOf([]map[string]any{{"type": "text", "text": "b"}})}); err != nil {
+		t.Fatal(err)
+	}
+	lifecycle(n, p, f.userLines()[1].id, "queued")
+	sent()
+	if err := <-answered; refusalCode(err) != "queue_changed" || len(f.requests()) != 0 || !slices.Equal(queuedNow(p), []string{"a", "b"}) {
+		t.Fatalf("edit = %v, requests %v, queue %q; want both kept", err, f.requests(), queuedNow(p))
 	}
 }
 
@@ -116,12 +133,12 @@ func TestAssistantEditQueueLeavesWhatClaudeTook(t *testing.T) {
 func TestAssistantEditQueueAnswersPhotos(t *testing.T) {
 	n, p, f := queueTestProc(t, "words")
 	img := proto.Image{Mime: "image/png", Data: "iVBORw0KGgo="}
-	if err := p.writeInput(assistantInput{text: "with a photo", images: []proto.Image{img}, content: []map[string]any{{"type": "text", "text": "with a photo"}}}); err != nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "with a photo", Images: []proto.Image{img}, Content: contentOf([]map[string]any{{"type": "text", "text": "with a photo"}})}); err != nil {
 		t.Fatal(err)
 	}
 	lines := f.userLines()
 	lifecycle(n, p, lines[len(lines)-1].id, "queued")
-	answer, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0})
+	answer, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +163,7 @@ func TestAssistantSendNow(t *testing.T) {
 		t.Fatalf("nothing waiting = %v", err)
 	}
 	f.refuse = "unsupported control request: cancel_async_message"
-	if _, err := n.assistantEditQueue(context.Background(), queueTestID, nil); refusalCode(err) != "assistant_control_failed" {
+	if _, err := n.assistantEditQueue(context.Background(), queueTestID, nil, nil); refusalCode(err) != "assistant_control_failed" {
 		t.Fatalf("an old Claude Code = %v", err)
 	}
 	lifecycle(n, p, f.userLines()[0].id, "started")
@@ -154,8 +171,8 @@ func TestAssistantSendNow(t *testing.T) {
 	if err := n.assistantSendNow(context.Background(), queueTestID); refusalCode(err) != "nothing_queued" || len(f.requests()) != before {
 		t.Fatalf("an empty queue = %v, and asked claude anyway", err)
 	}
-	p.agent = "codex"
-	if _, err := n.assistantEditQueue(context.Background(), queueTestID, nil); refusalCode(err) != "queue_unsupported" {
+	n.processes.Register(queueTestID, "", startedLike(p, func(s *procNow) { s.Agent = "codex" }))
+	if _, err := n.assistantEditQueue(context.Background(), queueTestID, nil, nil); refusalCode(err) != "queue_unsupported" {
 		t.Fatalf("codex = %v", err)
 	}
 }
@@ -194,7 +211,7 @@ func TestAssistantEditQueueRestoresCancelledMessagesOnPartialError(t *testing.T)
 		}
 		f.mu.Unlock()
 
-		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0, 2})
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0, 2}, nil)
 		if refusalCode(err) != "assistant_control_failed" {
 			t.Fatalf("edit error = %v, want assistant_control_failed", err)
 		}
@@ -229,7 +246,7 @@ func TestAssistantEditQueueRestoresCancelledMessagesOnPartialError(t *testing.T)
 		}
 		f.mu.Unlock()
 
-		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{2, 0})
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{2, 0}, nil)
 		if refusalCode(err) != "assistant_control_failed" {
 			t.Fatalf("edit error = %v, want assistant_control_failed", err)
 		}
@@ -263,7 +280,7 @@ func TestAssistantEditQueueRestoresCancelledMessagesOnPartialError(t *testing.T)
 		}
 		f.mu.Unlock()
 
-		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0})
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0}, nil)
 		if refusalCode(err) != "assistant_control_failed" {
 			t.Fatalf("edit error = %v, want assistant_control_failed", err)
 		}
@@ -289,9 +306,7 @@ func TestAssistantEditQueueRewriteErrorRestoresIdleBusyAndNotifies(t *testing.T)
 	f.mu.Lock()
 	f.onControl = func(req map[string]any) {
 		if req["message_uuid"] == ids[1] {
-			p.mu.Lock()
-			p.busy = false
-			p.mu.Unlock()
+			p.ReleaseTurn()
 			f.mu.Lock()
 			f.failUsers = errors.New("broken pipe")
 			f.mu.Unlock()
@@ -299,13 +314,11 @@ func TestAssistantEditQueueRewriteErrorRestoresIdleBusyAndNotifies(t *testing.T)
 	}
 	f.mu.Unlock()
 
-	_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0})
+	_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0}, nil)
 	if err == nil || !strings.Contains(err.Error(), "broken pipe") {
 		t.Fatalf("edit error = %v, want broken pipe", err)
 	}
-	p.mu.Lock()
-	busy := p.busy
-	p.mu.Unlock()
+	busy := nowOf(p).Busy
 	if busy {
 		t.Fatal("p.busy stayed true after writeQueuedAgain failed on an idle process")
 	}

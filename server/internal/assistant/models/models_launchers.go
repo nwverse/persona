@@ -41,6 +41,7 @@ type launcherMeta struct {
 	Shell    string    `json:"shell,omitempty"`
 	RCFile   string    `json:"rc_file,omitempty"`
 	SyncedAt time.Time `json:"synced_at"`
+	Partial  bool      `json:"partial,omitempty"`
 }
 
 // LauncherSync is how one machine's launchers came in this time, for Settings › Model providers (docs/integrations/launchers.md, “Sync state”):
@@ -139,6 +140,8 @@ type LauncherView struct {
 	TimeoutMS     int      `json:"timeout_ms,omitempty"`
 	CompactWindow int      `json:"compact_window,omitempty"`
 	MaxContext    int      `json:"max_context,omitempty"`
+
+	CodexProvider proto.CodexProviderOptions `json:"codex_provider,omitzero"`
 	// DisableOneMillionSuffix is the provider's capability choice: its gateway catalog names bare model IDs and does
 	// not route the "[1m]" name marker, so the node must not append it (the window still goes as numeric env).
 	DisableOneMillionSuffix bool   `json:"disable_one_million_suffix,omitempty"`
@@ -199,9 +202,9 @@ func PickerSlack() time.Duration { return max(LauncherSyncTimeout/10, pickerSlac
 func launcherView(l StoredLauncher) LauncherView {
 	v := LauncherView{Kind: l.Kind, Agent: l.Agent, API: l.API, Name: l.Name, Fallbacks: l.Fallbacks, DisplayName: l.DisplayName, Source: "persona", BaseURL: l.BaseURL, Model: l.Model, SmallModel: l.SmallModel,
 		SubagentModel: l.SubagentModel, CustomModel: l.CustomModel, CustomModelName: l.CustomModelName,
-		CustomModelDescription: l.CustomModelDescription, Args: l.Args, HasKey: l.KeySealed != "", Auth: l.Auth,
+		CustomModelDescription: l.CustomModelDescription, Args: l.Args, CodexProvider: l.CodexProvider, HasKey: l.KeySealed != "", Auth: l.Auth,
 		Models: l.Models, OpusModel: l.OpusModel, SonnetModel: l.SonnetModel, HaikuModel: l.HaikuModel, FableModel: l.FableModel,
-		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: l.Proxy, NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
+		SubagentForce: l.SubagentForce, HasHeaders: l.HeadersSealed != "", HasEnv: l.EnvSealed != "", Proxy: safeProxyForView(l.Proxy), NoProxy: l.NoProxy, TimeoutMS: l.TimeoutMS,
 		CompactWindow: l.CompactWindow, MaxContext: l.MaxContext, DisableOneMillionSuffix: l.DisableOneMillionSuffix, Effort: l.Effort, Origin: l.Source,
 		Channel: l.ChannelAlias, Local: l.Local, Program: l.Program,
 		Share: l.share(), ScopeMachines: l.ScopeMachines, RemoteBaseURL: l.RemoteBaseURL, MachineBaseURLs: l.MachineBaseURLs, Delivery: l.delivery(), OwnService: l.ownService(), LegacyScope: l.Share == "",
@@ -335,6 +338,9 @@ var errManagedLaunchersRead = errors.New("managed provider configuration unavail
 // errChannelsRead: the managed channels, whose aliases are managed launchers too, could not be read.
 var errChannelsRead = errors.New("managed channels unavailable")
 
+// errRuntimeCapsRead: assistant.execution's custom runtimes, which make some channel aliases, could not be read.
+var errRuntimeCapsRead = errors.New("runtime capabilities unavailable")
+
 // ReadStoredLaunchers preserves every raw sealed record for mutation decisions. A missing setting is empty;
 // storage and JSON failures abort the operation. Decryption belongs to consumers that need credentials,
 // so an explicitly replaced or removed corrupt credential remains repairable.
@@ -355,7 +361,11 @@ func (c *Component) ReadStoredLaunchers(ctx context.Context) (list []StoredLaunc
 	if !ok {
 		return nil, errChannelsRead
 	}
-	return WithChannelAliases(list, catalog, c.RuntimeCaps(ctx)), nil
+	caps, ok := c.runtimeCapsKnown(ctx)
+	if !ok {
+		return nil, errRuntimeCapsRead
+	}
+	return WithChannelAliases(list, catalog, caps), nil
 }
 
 // readHiddenLaunchers reads launchers.hidden from the store itself (never a request's memo) for a change to it, made

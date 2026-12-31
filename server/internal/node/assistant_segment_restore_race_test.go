@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -49,7 +54,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 	}
 	host.mu.Unlock()
 
-	// Start the first send so assistantSend holds n.execution().Writes().Take(sid) across the runtime RPC.
+	// Start the first send so admitAssistant holds n.execution().Writes().Take(sid) across the runtime RPC.
 	firstDone := make(chan error, 1)
 	go func() {
 		_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "first", "client_msg_id": "active-send-1", "segment_epoch": 2})
@@ -59,19 +64,11 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 
 	// Count state persistence calls to ensure active-segment restore is a pure read-only fast path.
 	var persistCalls atomic.Int32
-	origPersist := n.state.persist
-	n.state.persistMu.Lock()
-	n.state.mu.Lock()
-	n.state.persist = func(id string, v sessionState) {
+	recordtest.OnSave(n.state, func(id string, _ recordtest.Row) {
 		if id == sid {
 			persistCalls.Add(1)
 		}
-		if origPersist != nil {
-			origPersist(id, v)
-		}
-	}
-	n.state.mu.Unlock()
-	n.state.persistMu.Unlock()
+	})
 
 	// Multiple concurrent restores on an active non-retired segment must all succeed while typing is held.
 	const restoreConcurrency = 4
@@ -113,7 +110,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 		secondDone <- err
 	}()
 	waitFor(t, "second send queued behind typing lock", func() bool {
-		_, ok := n.echoes.record(sid, "active-send-2")
+		_, ok := n.echoes.Record(sid, "active-send-2")
 		return ok
 	})
 
@@ -147,32 +144,19 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 }
 
 func TestSegmentRestoreRefusedDuringConcurrentRetireProbe(t *testing.T) {
-	n, c, _ := clearSegmentCodex(t)
-	codexEvent(t, c, "turn/completed", map[string]any{
-		"threadId": testThread,
-		"turn":     map[string]string{"id": "turn-1", "status": "completed"},
-	})
-	waitFor(t, "completion inventory", func() bool {
-		c.p.mu.Lock()
-		defer c.p.mu.Unlock()
-		return c.p.tasksObserved
-	})
-	// Seed a stale task so retire runs refreshIdleCodexTasks -> thread/backgroundTerminals/list.
-	c.p.mu.Lock()
-	c.p.tasks = []string{"finished background task"}
-	c.p.mu.Unlock()
+	n, c, f := clearSegmentCodex(t)
+	// The stale task has retire run refreshIdleCodexTasks -> thread/backgroundTerminals/list.
+	endTurnLeavingAStaleTask(t, n, c, f)
 
 	inProbe := make(chan struct{})
 	releaseProbe := make(chan struct{})
 	var probeOnce sync.Once
-	c.writeMessage = func(raw []byte) error {
-		var call codexMessage
-		if json.Unmarshal(raw, &call) == nil && call.Method == "thread/backgroundTerminals/list" {
+	f.beforeAnswer(func(call agentexec.CodexMessage) {
+		if call.Method == "thread/backgroundTerminals/list" {
 			probeOnce.Do(func() { close(inProbe) })
 			<-releaseProbe
 		}
-		return c.p.write(raw)
-	}
+	})
 
 	retireDone := make(chan error, 1)
 	go func() {
@@ -182,7 +166,7 @@ func TestSegmentRestoreRefusedDuringConcurrentRetireProbe(t *testing.T) {
 	<-inProbe
 
 	// Retire is mid-probe and has not yet persisted SegmentRetired=true.
-	if st, _ := n.state.get(testThread); st.SegmentRetired {
+	if st, _ := recordtest.Get(n.state, testThread); st.SegmentRetired {
 		t.Fatal("segment already retired before probe completed")
 	}
 
@@ -206,7 +190,7 @@ func TestSegmentRestoreRefusedDuringConcurrentRetireProbe(t *testing.T) {
 	if err := <-retireDone; err != nil {
 		t.Fatalf("retire failed: %v", err)
 	}
-	if st, _ := n.state.get(testThread); !st.SegmentRetired || st.RetiredAtEpoch != 4 {
+	if st, _ := recordtest.Get(n.state, testThread); !st.SegmentRetired || st.RetiredAtEpoch != 4 {
 		t.Fatalf("post-retire state = %+v, want SegmentRetired=true RetiredAtEpoch=4", st)
 	}
 
@@ -217,9 +201,52 @@ func TestSegmentRestoreRefusedDuringConcurrentRetireProbe(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("post-retire rollback restore failed: %v", err)
 	}
-	if st, _ := n.state.get(testThread); st.SegmentRetired {
+	if st, _ := recordtest.Get(n.state, testThread); st.SegmentRetired {
 		t.Fatal("SegmentRetired remained true after rollback restore")
 	}
+}
+
+func TestWithIdleProcessRejectsReplacedGeneration(t *testing.T) {
+	n := codexTestNode(t)
+	old := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(testThread), Agent: "codex"})
+	n.mu.Lock()
+	n.processes.Register(testThread, "", old)
+	n.mu.Unlock()
+
+	var commits int
+	commit := func() { commits++ }
+	d := w122SegmentDeps{n}
+
+	// The same generation commits once.
+	if !d.WithIdleProcess(testThread, old, commit) {
+		t.Fatal("idle owning process rejected")
+	}
+	if commits != 1 {
+		t.Fatalf("commits = %d, want 1", commits)
+	}
+
+	// A replacement under the same id makes the held pointer stale: no second commit.
+	replacement := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(testThread), Agent: "codex"})
+	n.mu.Lock()
+	n.processes.Register(testThread, "", replacement)
+	n.mu.Unlock()
+	if d.WithIdleProcess(testThread, old, commit) {
+		t.Fatal("replaced generation still committed")
+	}
+	if commits != 1 {
+		t.Fatalf("commit ran %d times after replacement, want 1", commits)
+	}
+}
+
+// sealBeforeRestore is the record store with a seal placed right before a restore's commit.
+type sealBeforeRestore struct {
+	*record.Store
+	seal func()
+}
+
+func (s sealBeforeRestore) RestoreSegment(id string, epoch int64) bool {
+	s.seal()
+	return s.Store.RestoreSegment(id, epoch)
 }
 
 func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
@@ -229,31 +256,18 @@ func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
 	}
 
 	t.Run("seal during retire probe", func(t *testing.T) {
-		n, c, _ := clearSegmentCodex(t)
-		codexEvent(t, c, "turn/completed", map[string]any{
-			"threadId": testThread,
-			"turn":     map[string]string{"id": "turn-1", "status": "completed"},
-		})
-		waitFor(t, "completion inventory", func() bool {
-			c.p.mu.Lock()
-			defer c.p.mu.Unlock()
-			return c.p.tasksObserved
-		})
-		c.p.mu.Lock()
-		c.p.tasks = []string{"finished background task"}
-		c.p.mu.Unlock()
+		n, c, f := clearSegmentCodex(t)
+		endTurnLeavingAStaleTask(t, n, c, f)
 
 		inProbe := make(chan struct{})
 		releaseProbe := make(chan struct{})
 		var probeOnce sync.Once
-		c.writeMessage = func(raw []byte) error {
-			var call codexMessage
-			if json.Unmarshal(raw, &call) == nil && call.Method == "thread/backgroundTerminals/list" {
+		f.beforeAnswer(func(call agentexec.CodexMessage) {
+			if call.Method == "thread/backgroundTerminals/list" {
 				probeOnce.Do(func() { close(inProbe) })
 				<-releaseProbe
 			}
-			return c.p.write(raw)
-		}
+		})
 
 		retireDone := make(chan error, 1)
 		go func() {
@@ -270,7 +284,7 @@ func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seal during retire probe failed: %v", err)
 		}
-		if st, _ := n.state.get(testThread); !st.SegmentRetired || st.MinSegmentEpoch != 5 {
+		if st, _ := recordtest.Get(n.state, testThread); !st.SegmentRetired || st.MinSegmentEpoch != 5 {
 			t.Fatalf("after seal state = %+v, want SegmentRetired=true MinSegmentEpoch=5", st)
 		}
 
@@ -278,7 +292,7 @@ func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
 		if err := <-retireDone; !retiredErr(err) {
 			t.Fatalf("stale retire after seal = %v, want conversation_retired", err)
 		}
-		if st, _ := n.state.get(testThread); !st.SegmentRetired || st.MinSegmentEpoch != 5 {
+		if st, _ := recordtest.Get(n.state, testThread); !st.SegmentRetired || st.MinSegmentEpoch != 5 {
 			t.Fatalf("final state = %+v, want SegmentRetired=true MinSegmentEpoch=5", st)
 		}
 	})
@@ -295,39 +309,22 @@ func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
 		}
 		waitFor(t, "runtime idle", func() bool { return listed(t, n)[sid].Status == proto.StatusIdle })
 
-		for iter := range 64 {
-			n.state.update(sid, func(st *sessionState) bool {
-				st.SegmentRetired = true
-				st.RetiredAtEpoch = 4
-				st.MinSegmentEpoch = 0
-				return true
-			})
-
-			start := make(chan struct{})
-			restoreCh := make(chan error, 1)
-			sealCh := make(chan error, 1)
-			go func() {
-				<-start
-				_, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{"session_id": sid, "segment_epoch": 4})
-				restoreCh <- err
-			}()
-			go func() {
-				<-start
-				_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{"session_id": sid, "segment_epoch": 5, "superseded_at_epoch": 5})
-				sealCh <- err
-			}()
-			close(start)
-
-			if err := <-sealCh; err != nil {
-				t.Fatalf("iter %d: seal failed: %v", iter, err)
+		if _, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{"session_id": sid, "segment_epoch": 4}); err != nil {
+			t.Fatalf("retire: %v", err)
+		}
+		// The seal lands after the restore's last read and before its commit.
+		rows := sealBeforeRestore{n.state, func() {
+			if _, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{
+				"session_id": sid, "segment_epoch": 5, "superseded_at_epoch": 5,
+			}); err != nil {
+				t.Errorf("seal: %v", err)
 			}
-			if err := <-restoreCh; err != nil && !retiredErr(err) {
-				t.Fatalf("iter %d: stale restore error = %v, want nil or conversation_retired", iter, err)
-			}
-			st, _ := n.state.get(sid)
-			if !st.SegmentRetired || st.MinSegmentEpoch != 5 {
-				t.Fatalf("iter %d: stale restore clobbered seal: %+v", iter, st)
-			}
+		}}
+		if _, err := nodeassistant.W122SegmentRestore(w122SegmentDeps{n}, rows, context.Background(), sid, 4); !retiredErr(err) {
+			t.Fatalf("stale restore = %v, want conversation_retired", err)
+		}
+		if st, _ := recordtest.Get(n.state, sid); !st.SegmentRetired || st.MinSegmentEpoch != 5 || st.RetiredAtEpoch != 4 {
+			t.Fatalf("stale restore clobbered the seal: %+v", st)
 		}
 	})
 
@@ -386,7 +383,7 @@ func TestSegmentRestoreOnRetiredSegmentStillProtectedBySessionLocks(t *testing.T
 		t.Fatalf("restore of retired segment under typing lock = %v, want code %q", err, assistantwire.CodeConversationBusy)
 	}
 	unlockTyping()
-	if st, _ := n.state.get(sid); !st.SegmentRetired {
+	if st, _ := recordtest.Get(n.state, sid); !st.SegmentRetired {
 		t.Fatal("refused restore under typing lock lifted retirement")
 	}
 
@@ -399,7 +396,7 @@ func TestSegmentRestoreOnRetiredSegmentStillProtectedBySessionLocks(t *testing.T
 		t.Fatalf("restore of retired segment under assistantLife lock = %v, want code %q", err, assistantwire.CodeConversationBusy)
 	}
 	unlockLife()
-	if st, _ := n.state.get(sid); !st.SegmentRetired {
+	if st, _ := recordtest.Get(n.state, sid); !st.SegmentRetired {
 		t.Fatal("refused restore under assistantLife lock lifted retirement")
 	}
 
@@ -409,7 +406,7 @@ func TestSegmentRestoreOnRetiredSegmentStillProtectedBySessionLocks(t *testing.T
 	}); err != nil {
 		t.Fatalf("restore of retired segment once locks released failed: %v", err)
 	}
-	if st, _ := n.state.get(sid); st.SegmentRetired {
+	if st, _ := recordtest.Get(n.state, sid); st.SegmentRetired {
 		t.Fatal("legitimate restore did not clear SegmentRetired")
 	}
 }

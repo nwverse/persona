@@ -8,7 +8,9 @@ import (
 	"sort"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 )
 
@@ -30,7 +32,7 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	release, err := lockCodexAppHistory(p + ".lock")
+	release, err := codexhistory.LockFileWithWait(p+".lock", codexAppHistoryLockWait)
 	if err != nil {
 		n.logf("codex app history %s: %v", src.thread, err)
 		return err
@@ -41,7 +43,7 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	history := ""
 	if db != "" {
 		history = fileStamp(db) + fileStamp(db+"-wal")
-		if t.includeRunning {
+		if t.rebuildOnChange {
 			history = traex.HistoryStamp(db, t.ID, history, querySQLite)
 		}
 	}
@@ -51,10 +53,11 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if db == "" {
 		return nil
 	}
+	segReady := !t.Paginated || !codexdesktop.IsContinuationPath(t.RolloutPath) || fileExists(t.RolloutPath) || fileExists(t.RolloutPath+".zst")
 	codexAppHistoryFailed.Lock()
 	f, failed := codexAppHistoryFailed.byPath[p]
 	codexAppHistoryFailed.Unlock()
-	if failed && f.updated == t.UpdatedAtMs && (time.Since(f.at) < codexAppHistoryRetrySoon || f.history == history && time.Since(f.at) < codexAppHistoryRetry) {
+	if failed && f.updated == t.UpdatedAtMs && f.segReady == segReady && (time.Since(f.at) < codexAppHistoryRetrySoon || f.history == history && time.Since(f.at) < codexAppHistoryRetry) {
 		return errors.New("Codex history is waiting to retry a failed read")
 	}
 	ctx, cancel := context.WithTimeout(ctx, codexAppHistoryWait)
@@ -63,19 +66,18 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	if t.Paginated {
 		lineage = t.RolloutPath
 	}
-	grow := !t.includeRunning && mark.Version == codexhistory.Version && mark.Size >= 0 && mark.Size == size && mark.TurnID != "" && mark.Lineage == lineage
+	grow := !t.rebuildOnChange && mark.Version == codexhistory.Version && mark.Size >= 0 && mark.Size == size && mark.TurnID != "" && mark.Lineage == lineage && (!mark.Open || t.includeRunning)
 	res, err := writeCodexAppHistory(ctx, db, t, p, mark, grow)
 	if errors.Is(err, codexhistory.ErrChanged) { // a written turn is not what it was (the App rolled back): anew
 		res, err = writeCodexAppHistory(ctx, db, t, p, codexhistory.Mark{Turn: -1}, false)
 	}
 	if err == nil {
 		_, size = codexhistory.ReadMark(p)
-		err = codexhistory.WriteMark(p, codexhistory.Mark{Version: codexhistory.Version, Turn: res.turn, TurnID: res.turnID, Status: res.status,
-			Updated: t.UpdatedAtMs, History: history, Size: size, Lineage: lineage})
+		err = codexhistory.WriteMark(p, codexhistory.MarkFromResult(res, t.UpdatedAtMs, history, size, lineage))
 	}
 	codexAppHistoryFailed.Lock()
 	if err != nil {
-		codexAppHistoryFailed.byPath[p] = codexHistoryFailure{t.UpdatedAtMs, history, time.Now()}
+		codexAppHistoryFailed.byPath[p] = codexHistoryFailure{t.UpdatedAtMs, history, segReady, time.Now()}
 	} else {
 		delete(codexAppHistoryFailed.byPath, p)
 	}
@@ -85,7 +87,7 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 		return err
 	}
 	n.mu.Lock()
-	delete(n.metas, p)
+	n.transcriptMetaCache.Metas().Delete(p)
 	n.mu.Unlock()
 	live := map[string]codexAppThread{}
 	for id, row := range codexAppThreads(src.home) {
@@ -94,7 +96,7 @@ func (n *Node) refreshCodexAppHistoryCtx(ctx context.Context, id string) error {
 	for id, row := range codexPaginatedThreads(src.home) {
 		live[id] = row
 	}
-	pruneCodexAppHistory(filepath.Dir(p), codexHomeTag(src.home), live)
+	pruneCodexAppHistory(filepath.Dir(p), codexhome.CodexHomeTag(src.home), live)
 	return nil
 }
 

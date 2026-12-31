@@ -8,6 +8,7 @@
 import { lazy, Suspense, useCallback, useContext, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { replyModelName, type ReplyModel } from "../../lib/model-change";
+import { useHideReplyModelMismatch } from "../../lib/settings/reply-model-warning";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ReplyCardContext } from "./reply-card";
@@ -29,6 +30,8 @@ export function ReplyModelLabel({ model }: { model: ReplyModel }) {
   const anchor = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setOpen(false), []);
   const card = useContext(ReplyCardContext);
+  const hideMismatch = useHideReplyModelMismatch();
+  if (model.off && hideMismatch) model = { ...model, off: false };
   if (!model.off && !model.switched && card !== "none") return null;
   const text = replyModelText(model);
   const detail = open && (
@@ -39,7 +42,7 @@ export function ReplyModelLabel({ model }: { model: ReplyModel }) {
   if (model.off) {
     // A note in the warning colour that may take two lines on a phone, its details a button.
     return (
-      <div role="note" data-reply-model="off" className="flex w-fit max-w-full min-w-0 items-start gap-1.5 rounded-control bg-orange-tint px-2.5 py-1.5 text-label leading-[1.45] text-orange">
+      <div role="note" data-reply-model="off" className="flex w-fit max-w-full min-w-0 items-start gap-1.5 rounded-control bg-orange-tint px-2.5 py-1.5 text-label leading-[1.45] text-orange select-none">
         <Icon name="warning" size={13} stroke={2} className="mt-px shrink-0" />
         <span className="min-w-0">{text}</span>
         <button
@@ -57,7 +60,7 @@ export function ReplyModelLabel({ model }: { model: ReplyModel }) {
     );
   }
   return (
-    <div data-reply-model={model.switched ? "switched" : ""} className="flex min-w-0">
+    <div data-reply-model={model.switched ? "switched" : ""} className="flex min-w-0 select-none">
       <button
         ref={anchor}
         type="button"

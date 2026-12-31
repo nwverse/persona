@@ -77,6 +77,15 @@ func (o DBOverride) AddWorkEvent(ctx context.Context, e db.WorkEvent) error {
 	return o.DB.AddWorkEvent(ctx, e)
 }
 
+func (o DBOverride) AddWorkEvents(ctx context.Context, events []db.WorkEvent) error {
+	if f, ok := o.over.(interface {
+		AddWorkEvents(context.Context, []db.WorkEvent) error
+	}); ok {
+		return f.AddWorkEvents(ctx, events)
+	}
+	return o.DB.AddWorkEvents(ctx, events)
+}
+
 func (o DBOverride) AppendFeed(ctx context.Context, row db.FeedRow) error {
 	if f, ok := o.over.(interface {
 		AppendFeed(context.Context, db.FeedRow) error
@@ -255,6 +264,15 @@ func (o DBOverride) InteractionRecord(ctx context.Context, id string) (*db.Inter
 		return f.InteractionRecord(ctx, id)
 	}
 	return o.DB.InteractionRecord(ctx, id)
+}
+
+func (o DBOverride) CreateTaskBrief(ctx context.Context, r db.TaskBriefRow) (bool, error) {
+	if f, ok := o.over.(interface {
+		CreateTaskBrief(context.Context, db.TaskBriefRow) (bool, error)
+	}); ok {
+		return f.CreateTaskBrief(ctx, r)
+	}
+	return o.DB.CreateTaskBrief(ctx, r)
 }
 
 func (o DBOverride) LinkTaskBriefTodo(ctx context.Context, l db.TaskBriefTodoRow) (bool, error) {

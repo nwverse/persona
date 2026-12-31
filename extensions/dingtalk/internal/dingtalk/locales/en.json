@@ -1,8 +1,12 @@
 {
+  "button.confirm": "Tap again: {title}",
+  "button.yes": "Yes",
+  "chat.card_stuck": "DingTalk didn't update the card, so nothing was decided. Tap the button again.",
   "chat.code_void": "Too many wrong codes. Start binding again in Persona to get a new code.",
   "chat.hub_error": "Didn't reach Persona: something went wrong on the hub. Send it again in a bit.",
   "chat.not_paired": "This robot isn't paired yet. In Persona, open Settings › Channels › DingTalk, bind it, and send the code shown there to this chat.",
   "chat.paired": "Paired. What you send here now goes to Persona.",
+  "chat.press_failed": "Persona didn't answer, so it isn't clear whether this counted. Check the app before you tap again.",
   "chat.send_failed": "DingTalk didn't take this message",
   "chat.send_uncertain": "DingTalk didn't confirm this message; it may have arrived, so it isn't sent again",
   "chat.stranger": "This robot only works for the person who paired it.",
@@ -25,6 +29,7 @@
   "login.creds_hint": "In the DingTalk developer console, create an internal app, add the Robot capability with Stream mode for receiving messages, and publish it. Then enter the app's Client ID and Client Secret.",
   "login.creds_missing": "Enter both the Client ID and the Client Secret",
   "login.creds_refused": "DingTalk didn't accept these credentials: {error}",
+  "login.changed": "The binding changed while these credentials were checked. Try again.",
   "login.pair_expired": "The pairing code expired. Start binding again",
   "login.pair_hint": "In DingTalk, send this code to the robot in a one-to-one chat within 10 minutes. Only the person who sends it can use the robot."
 }

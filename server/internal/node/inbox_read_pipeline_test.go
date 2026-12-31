@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -89,8 +91,8 @@ f.register(h)'`},
 		{name: "command substitution", command: `example-api GET /accounts | jq "$(cat filter.jq)"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := larkReadFormattingPipeline(tc.command, gates); got != tc.want {
-				t.Fatalf("larkReadFormattingPipeline()=%v, want %v", got, tc.want)
+			if got := larkgate.LarkReadFormattingPipeline(tc.command, gates); got != tc.want {
+				t.Fatalf("LarkReadFormattingPipeline()=%v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -134,12 +136,12 @@ f.register(h)'`, want: ""},
 			gate := inboxReadPipelineTestGate()
 			n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{gate}}, time.Now().Add(time.Hour))
 			cwd := t.TempDir()
-			n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", origin: tc.origin, cwd: cwd, exited: make(chan struct{})})
+			n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude", Origin: tc.origin, Cwd: cwd}))
 			mode := tc.mode
 			if mode == "" {
 				mode = proto.ModeDefault
 			}
-			n.persistModes(testThread, mode, "")
+			n.writeModes(testThread, "", mode, "", false, false)
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			checkCwd := cwd
 			if tc.changeCwd {

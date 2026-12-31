@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ func (n *Node) desktopSession(id string) bool {
 	if n.sessionScope != nil || !claudeDesktopOpens {
 		return false
 	}
-	x := readClaudeDesktopIndex(n.home)
+	x := desktop.ReadIndex(n.home)
 	_, named := x.Visible[id]
 	return named || len(x.Earlier[id]) > 0
 }
@@ -45,7 +47,7 @@ func (n *Node) stoppedRefusal(id string) error {
 }
 
 // freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it. The mark is
-// kept in the session's state too (sessionState.FreshFork), which outlives a node restart (#23004).
+// kept in the session's state too (record.View.FreshFork), which outlives a node restart (#23004).
 func (n *Node) freshFork(id string) bool {
 	n.mu.Lock()
 	fresh := n.freshForks[id]
@@ -53,8 +55,8 @@ func (n *Node) freshFork(id string) bool {
 	if fresh || n.state == nil {
 		return fresh
 	}
-	st, ok := n.state.get(id)
-	return ok && st.FreshFork
+	st, ok := n.state.Get(id)
+	return ok && st.FreshFork()
 }
 
 // forkStarted: session id's branch has run, and is an agent like any other from now on.
@@ -63,31 +65,20 @@ func (n *Node) forkStarted(id string) {
 	delete(n.freshForks, id)
 	n.mu.Unlock()
 	if n.state != nil {
-		n.state.update(id, func(v *sessionState) bool {
-			if !v.FreshFork {
-				return false
-			}
-			v.FreshFork = false
-			return true
-		})
+		n.state.StartFreshFork(id)
 	}
 }
 
-// markStopped makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
+// markStoppedIn makes a stopped agent's row read-only: it can be read and its terminal opened (the shell it left, or
 // Resume when there is none), nothing else.
-func (n *Node) markStopped(s *proto.Session) { n.markStoppedIn(s, nil) }
-
-// markStoppedIn is markStopped with the list pass's path resolutions and guest-directory memo (nil for fresh checks).
-func (n *Node) markStoppedIn(s *proto.Session, pass *codexListPass) {
+func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
 	if s.SourceKind != "" || s.Assistant || s.Capabilities != nil || s.PaneID != "" || s.AgentSurface == "desktop" {
 		return
 	}
 	if s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
 		return
 	}
-	switch s.Agent {
-	case "", "claude", "codex", traexAgent:
-	default:
+	if !n.cli(s.Agent).resumable() {
 		return
 	}
 	if h, _, known := n.runtimes.belongs(s.SessionID); h != nil || known || n.runtimes.unlistedTranscripts()[s.SessionID] {
@@ -120,13 +111,14 @@ func (n *Node) keptPane(id string) (p host.Agent, ok bool) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.agents {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
-	for _, l := range n.layouts {
-		for _, q := range l.panes {
-			if q.PaneID != "" && n.personaTabLocked(q) == id && q.Agent == "" && !inUse[q.PaneID] {
+	for _, l := range v.Layouts() {
+		for q := range l.Panes() {
+			if q.PaneID != "" && n.personaTabLocked(v, q) == id && q.Agent == "" && !inUse[q.PaneID] {
 				return q, true
 			}
 		}
@@ -223,13 +215,15 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 	}
 	var cands []cand
 	n.mu.Lock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.agents {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
 	for _, h := range n.hosts.All() {
-		for _, p := range n.layouts[h.Kind()].panes {
-			id := n.personaTabLocked(p)
+		l, _ := v.LayoutOf(h.Kind())
+		for p := range l.Panes() {
+			id := n.personaTabLocked(v, p)
 			if p.PaneID == "" || !validID(id) || p.Agent != "" || inUse[p.PaneID] || len(want) > 0 && !want[p.PaneID] {
 				continue
 			}
@@ -245,8 +239,8 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 				release := n.execution().Recovery().Take(t.SessionID)
 				defer release()
 			}
-			st, _ := n.state.get(t.SessionID)
-			if h, ok := c.h.(*orcaHost); ok && st.OrcaTerminal != nil {
+			st, _ := n.state.Get(t.SessionID)
+			if h, ok := c.h.(*orcaHost); ok && st.OrcaTerminal() != nil {
 				var closedOrVerified bool
 				var err error
 				if preview {
@@ -264,7 +258,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 					return
 				}
 				if err == nil {
-					err = orcaTerminalRefusal()
+					err = orca.TerminalChangedRefusal()
 				}
 				t.Why = err.Error()
 				kept = append(kept, t)
@@ -301,7 +295,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 					kept = append(kept, t)
 					return
 				}
-				defer n.state.stopped(t.SessionID, proto.StopUser)
+				defer n.state.Stopped(t.SessionID, proto.StopUser)
 				if err := org.Close(ctx, ref, c.p.WorkspaceID, c.p.TabID); err != nil {
 					t.Why = err.Error()
 					kept = append(kept, t)

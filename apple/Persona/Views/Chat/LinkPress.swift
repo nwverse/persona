@@ -154,6 +154,7 @@ private struct LinkPressReader: ViewModifier {
     /// Lifts the address: `offset` takes the block's points to the window's.
     private func pressed(_ hit: LinkPressHit, offset: CGVector) {
         Haptics.tap()
+        menu.stopReading()
         let open = openURL, url = hit.url
         let first = (hit.rects.first ?? .zero).offsetBy(dx: offset.dx, dy: offset.dy)
         withAnimation(Theme.Motion.state) {

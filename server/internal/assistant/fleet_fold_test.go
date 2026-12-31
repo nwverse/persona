@@ -7,7 +7,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -110,18 +112,18 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 func TestFoldLeavesReviewersOut(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
-		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: sourceReview}}}}
+		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}}
 	again := []proto.Session{
 		foldRow("lead", proto.StateIdle, nil),
 		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
 	}
 	s.foldInventory("m1", again)
-	if under, _, _ := s.foldedUnder("m1", "reviewer"); again[0].Hierarchy != nil || under != "" {
+	if _, under, _, _ := s.foldedUnderWithMachine("m1", "reviewer"); again[0].Hierarchy != nil || under != "" {
 		t.Fatalf("a reviewer folded: %+v", again[0].Hierarchy)
 	}
 	other := []proto.Session{again[0], foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" })}
 	s.foldInventory("m2", other)
-	if under, _, _ := s.foldedUnder("m2", "reviewer"); under != "lead" {
+	if _, under, _, _ := s.foldedUnderWithMachine("m2", "reviewer"); under != "lead" {
 		t.Fatal("another machine's session of the reviewer's id was left out")
 	}
 }
@@ -145,10 +147,10 @@ func TestFoldSubsetAndInteractionsTabTeam(t *testing.T) {
 	s := withKnowledge(&Service{})
 	team := []proto.Session{
 		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-		foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1)),
+		foldRow("worker", proto.StateWorking, inTab("w1", "t1", 1, func(s *proto.Session) { s.SetAgentIntroduced(true) })),
 	}
 	s.foldInventory("m1", team)
-	one := []proto.Session{foldRow("worker", proto.StateNeedsYou, inTab("w1", "t1", 1))}
+	one := []proto.Session{foldRow("worker", proto.StateNeedsYou, inTab("w1", "t1", 1, func(s *proto.Session) { s.SetAgentIntroduced(true) }))}
 	s.foldSubset("m1", one)
 	if one[0].FoldedUnder() != "lead" || one[0].FoldedAs() != proto.FoldedAsWorker {
 		t.Fatalf("a worker on its own lost its fold: %+v", one[0].Hierarchy)
@@ -165,7 +167,7 @@ func TestFoldSubsetAndInteractionsTabTeam(t *testing.T) {
 	}
 	s.foldInventory("m1", []proto.Session{
 		foldRow("lead", proto.StateIdle, inTab("w1", "t1", 0)),
-		foldRow("worker", proto.StateOffline, inTab("w1", "t1", 1)),
+		foldRow("worker", proto.StateOffline, inTab("w1", "t1", 1, func(s *proto.Session) { s.SetAgentIntroduced(true) })),
 	})
 	if ix := s.withTask(proto.Interaction{MachineID: "m1", SessionID: "worker"}); ix.FoldedUnder != "" || ix.FoldedAs != "" {
 		t.Fatalf("a stopped worker's card: under %q as %q", ix.FoldedUnder, ix.FoldedAs)
@@ -180,6 +182,7 @@ func TestPublishedListFoldsTabTeam(t *testing.T) {
 		SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", PaneIndex: &zero}
 	worker := proto.Session{SessionID: "worker", Status: proto.StatusWorking, Cwd: "/w/app", Agent: "codex",
 		SpaceKind: "herdr", SpaceID: "w1", SlotID: "t1", PaneIndex: &one}
+	worker.SetAgentIntroduced(true)
 	ft.sessions("mac", lead, worker)
 	var l *proto.Session
 	waitFor(t, "the team folded", func() bool {
@@ -289,12 +292,9 @@ func TestFoldInventoryRefreshesPendingInteractionOnFoldChange(t *testing.T) {
 	})
 	// Child arrives BEFORE parent is listed, with an active pending interaction.
 	ft.sessions("box", proto.Session{SessionID: "sub-box", Status: proto.StatusBlocked, Cwd: "/code/app", Agent: "codex"})
-	ft.s.fleet.mu.Lock()
-	ft.s.ixMapLocked()["ix-cross"] = &pending{
-		ix:   proto.Interaction{ID: "ix-cross", MachineID: "box", SessionID: "sub-box", Kind: proto.IxPermission, ToolName: "Bash"},
-		done: make(chan proto.Resolution, 1),
-	}
-	ft.s.fleet.mu.Unlock()
+	pendCard(ft.s, cardbooktest.Card{
+		Ix: proto.Interaction{ID: "ix-cross", MachineID: "box", SessionID: "sub-box", Kind: proto.IxPermission, ToolName: "Bash"},
+	})
 
 	// Parent arrives on mac -> fold changes for box/sub-box -> pending card is republished with folded_under_machine_id="mac".
 	ft.sessions("mac", proto.Session{SessionID: "lead", Status: proto.StatusIdle, Cwd: "/w/app", Agent: "claude"})

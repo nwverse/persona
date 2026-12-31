@@ -45,14 +45,15 @@ func TestTaskHealthPreparationClassifiesOutboundGates(t *testing.T) {
 			}
 			r.skillIn(cwd)
 			r.n.mu.Lock()
-			r.n.modes, r.n.metas, r.n.bgScans = map[string]sessionModes{}, map[string]quickMeta{}, map[string]*bgScan{}
+			resetSettingsBook(r.n)
+			r.n.transcriptMetaCache.ClearMetaAndScans()
 			r.n.mu.Unlock()
-			p, err := r.n.spawnCodex("", cwd, "codex", false, false)
+			p, err := r.n.spawnCodex(cwd, "codex", false, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { p.stop(); p.waitExitDone() })
-			if space, _ := envOf(p.cmd.Env, "PERSONA_SPACE"); space != identity.SpaceHealth {
+			t.Cleanup(func() { p.Stop(); p.WaitExitDone() })
+			if space, _ := envOf(nowOf(p).Cmd.Env, "PERSONA_SPACE"); space != identity.SpaceHealth {
 				t.Fatalf("node started a main-space process: %q", space)
 			}
 			base, err := os.ReadFile(addrFile)

@@ -1752,4 +1752,354 @@ describe("PersonalTodosPage", () => {
     await settle();
     expect(host.querySelector('[data-testid="board-col-add-input"][data-section="Inbox"]')).toBeNull();
   });
+
+  it("preserves rapid queued checklist edits and truncates sections by Unicode runes without splitting surrogates", async () => {
+    let serverItem = makeItem({
+      id: "todo_q1",
+      title: "Launch checklist",
+      section: "Ops",
+      checklist: [
+        { id: "s1", title: "Step one", done: false },
+        { id: "s2", title: "Step two", done: false },
+        { id: "s3", title: "Step three", done: false },
+      ],
+    });
+    const pendingPatches: Array<{ body: Record<string, unknown>; resolve: () => void }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path.endsWith("/handoff")) return Response.json(makeOffers());
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        return await new Promise<Response>((resolveResponse) => {
+          pendingPatches.push({
+            body,
+            resolve: () => {
+              if (Array.isArray(body.checklist)) {
+                serverItem = { ...serverItem, checklist: body.checklist as PersonalTodo["checklist"] };
+              }
+              if (typeof body.section === "string") {
+                serverItem = { ...serverItem, section: body.section || undefined };
+              }
+              resolveResponse(Response.json({ item: serverItem }));
+            },
+          });
+        });
+      }
+      return Response.json({ items: [serverItem] });
+    });
+
+    await act(async () => root.render(<PersonalTodosPage path={["items", "todo_q1"]} />));
+    await settle();
+
+    const drawer = host.querySelector<HTMLElement>('[data-testid="personal-todo-drawer"]')!;
+    const toggles = () => [...drawer.querySelectorAll<HTMLButtonElement>('[data-testid="drawer-checklist-step-toggle"]')];
+
+    // 1. Toggle s1 and s2 rapidly inside the same tick before a re-render.
+    act(() => {
+      toggles()[0]!.click();
+      toggles()[1]!.click();
+    });
+    await settle();
+    expect(pendingPatches).toHaveLength(1);
+    expect((pendingPatches[0]!.body.checklist as PersonalTodo["checklist"])?.map((s) => s.done)).toEqual([true, false, false]);
+    expect(drawer.querySelector('[data-testid="drawer-checklist-progress"]')?.textContent).toBe("2/3");
+
+    // 2. Resolving PATCH 1 while PATCH 2 is still queued must not revert UI to 1/3 or lose s2 when s3 is toggled next.
+    await act(async () => {
+      pendingPatches[0]!.resolve();
+    });
+    await settle();
+    expect(pendingPatches).toHaveLength(2);
+    expect((pendingPatches[1]!.body.checklist as PersonalTodo["checklist"])?.map((s) => s.done)).toEqual([true, true, false]);
+    expect(drawer.querySelector('[data-testid="drawer-checklist-progress"]')?.textContent).toBe("2/3");
+
+    act(() => {
+      toggles()[2]!.click();
+    });
+    await settle();
+    await act(async () => {
+      pendingPatches[1]!.resolve();
+    });
+    await settle();
+    expect(pendingPatches).toHaveLength(3);
+    expect((pendingPatches[2]!.body.checklist as PersonalTodo["checklist"])?.map((s) => s.done)).toEqual([true, true, true]);
+    await act(async () => {
+      pendingPatches[2]!.resolve();
+    });
+    await settle();
+    expect(drawer.querySelector('[data-testid="drawer-checklist-progress"]')?.textContent).toBe("3/3");
+
+    // 3. Section truncation counts Unicode runes rather than UTF-16 code units (never splits surrogate pairs).
+    const sectionBtn = drawer.querySelector<HTMLButtonElement>('[data-testid="drawer-section-chip"] button')!;
+    act(() => sectionBtn.click());
+    await settle();
+    const sectionInput = drawer.querySelector<HTMLInputElement>('[data-testid="drawer-section-input"]')!;
+    const atBoundary = `${"a".repeat(63)}🚀`;
+    act(() => {
+      setControlValue(sectionInput, `${atBoundary}extra`);
+      sectionInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await settle();
+    expect(pendingPatches).toHaveLength(4);
+    expect(pendingPatches[3]!.body.section).toBe(atBoundary);
+    expect(runeCount(String(pendingPatches[3]!.body.section))).toBe(64);
+    await act(async () => {
+      pendingPatches[3]!.resolve();
+    });
+    await settle();
+  });
+
+  it("reloads server due buckets after quick-add and drawer due edits, without reloading on notes-only edits", async () => {
+    vi.useFakeTimers();
+    const lateItem = makeItem({
+      id: "todo_late",
+      title: "Pay electricity bill",
+      notes: "",
+      due_date: "2026-12-01",
+    });
+    const addedItem = makeItem({
+      id: "todo_added",
+      title: "Buy coffee beans",
+      notes: "",
+      due_date: "2026-12-08",
+    });
+    let serverItems: PersonalTodo[] = [lateItem];
+    let serverDue = {
+      groups: [
+        { key: "overdue", total_count: 1, visible_count: 1, todo_ids: ["todo_late"] },
+        { key: "due_today", total_count: 0, visible_count: 0, todo_ids: [] as string[] },
+        { key: "later", total_count: 0, visible_count: 0, todo_ids: [] as string[] },
+      ],
+      next_boundary: "2999-01-01T00:00:00Z",
+    };
+    let getCount = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        getCount++;
+        return Response.json({ items: serverItems, due: serverDue });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "POST") {
+        serverItems = [addedItem, ...serverItems];
+        serverDue = {
+          groups: [
+            { key: "overdue", total_count: 1, visible_count: 1, todo_ids: ["todo_late"] },
+            { key: "due_today", total_count: 1, visible_count: 1, todo_ids: ["todo_added"] },
+            { key: "later", total_count: 0, visible_count: 0, todo_ids: [] },
+          ],
+          next_boundary: "2999-01-01T00:00:00Z",
+        };
+        return Response.json({ item: addedItem }, { status: 201 });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_late/handoff" && method === "GET") {
+        return Response.json(makeOffers());
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_late" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const cur = { ...serverItems.find((x) => x.id === "todo_late")! };
+        if (typeof body.notes === "string") cur.notes = body.notes;
+        if (typeof body.due_date === "string") {
+          cur.due_date = body.due_date;
+          serverDue = {
+            groups: [
+              { key: "overdue", total_count: 0, visible_count: 0, todo_ids: [] },
+              { key: "due_today", total_count: 1, visible_count: 1, todo_ids: ["todo_added"] },
+              { key: "later", total_count: 1, visible_count: 1, todo_ids: ["todo_late"] },
+            ],
+            next_boundary: "2999-01-01T00:00:00Z",
+          };
+        }
+        serverItems = serverItems.map((x) => (x.id === cur.id ? cur : x));
+        return Response.json({ item: cur });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_late" && method === "DELETE") {
+        serverItems = serverItems.filter((x) => x.id !== "todo_late");
+        serverDue = {
+          groups: [
+            { key: "overdue", total_count: 0, visible_count: 0, todo_ids: [] },
+            { key: "due_today", total_count: 1, visible_count: 1, todo_ids: ["todo_added"] },
+            { key: "later", total_count: 0, visible_count: 0, todo_ids: [] },
+          ],
+          next_boundary: "2999-01-01T00:00:00Z",
+        };
+        return new Response(null, { status: 204 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    await act(async () => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+    expect(getCount).toBe(1);
+    expect(host.querySelector('[data-due="overdue"]')?.textContent).toContain("Pay electricity bill");
+
+    // 1. Quick-add a todo -> quiet due reload runs after 400ms and places it in due_today.
+    act(() => {
+      setControlValue(host.querySelector<HTMLInputElement>('[data-testid="personal-todos-title-input"]')!, "Buy coffee beans");
+    });
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="personal-todos-add-submit"]')!.click());
+    await settle();
+    expect(host.querySelector('[data-testid="personal-todos-due-rest"]')?.textContent).toContain("Buy coffee beans");
+
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await settle();
+    expect(getCount).toBe(2);
+    expect(host.querySelector('[data-due="due_today"]')?.textContent).toContain("Buy coffee beans");
+    expect(host.querySelector('[data-testid="personal-todos-due-rest"]')).toBeNull();
+
+    // 2. Open drawer and edit notes only -> must NOT trigger a quiet due reload.
+    act(() => host.querySelector<HTMLElement>('[data-item-id="todo_late"]')!.click());
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-notes-view"]')!.click());
+    await settle();
+    const notesInput = host.querySelector<HTMLTextAreaElement>('[data-testid="drawer-notes-input"]')!;
+    act(() => {
+      notesInput.focus();
+      setControlValue(notesInput, "Autopay enabled");
+      notesInput.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    await settle();
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    await settle();
+    expect(getCount).toBe(2);
+
+    // 3. Edit due date in drawer -> triggers quiet due reload and moves item from overdue to later.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="drawer-due-other"]')!.click());
+    await settle();
+    const dueDateInput = host.querySelector<HTMLInputElement>('[data-testid="drawer-due-date"]')!;
+    act(() => {
+      dueDateInput.focus();
+      setControlValue(dueDateInput, "2026-12-20");
+      dueDateInput.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    await settle();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await settle();
+    expect(getCount).toBe(3);
+    expect(host.querySelector('[data-due="overdue"]')).toBeNull();
+    expect(host.querySelector('[data-due="later"]')?.textContent).toContain("Pay electricity bill");
+
+    // 4. Delete the item from the drawer -> triggers quiet due reload and drops the emptied later bucket.
+    const deleteBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.getAttribute("aria-label") === t("personal-todos.delete") || b.title === t("personal-todos.delete"),
+    )!;
+    act(() => deleteBtn.click());
+    await settle();
+    act(() => document.querySelector<HTMLButtonElement>('[data-testid="drawer-delete-confirm-btn"]')!.click());
+    await settle();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await settle();
+    expect(getCount).toBe(4);
+    expect(host.querySelector('[data-due="later"]')).toBeNull();
+  });
+
+  it("defers due reload until toggle-done confirms and cancels pending due reloads on manager switch", async () => {
+    vi.useFakeTimers();
+    const alphaItem = makeItem({ id: "todo_a1", title: "Alpha chore", due_date: "2026-12-08" });
+    const alphaCreated = makeItem({ id: "todo_a2", title: "Alpha follow-up", due_date: "2026-12-09" });
+    const betaItem = makeItem({ id: "todo_b1", title: "Beta milestone", due_date: "2026-12-08" });
+
+    let alphaDone = false;
+    const getManagers: Array<string | null> = [];
+    let resolveToggle!: (res: Response) => void;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url, "http://localhost");
+      const method = init?.method ?? "GET";
+      const mgr = new Headers(init?.headers).get(MANAGER_HEADER);
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "GET") {
+        getManagers.push(mgr);
+        if (mgr === "beta") {
+          return Response.json({
+            items: [betaItem],
+            due: {
+              groups: [{ key: "due_today", total_count: 1, visible_count: 1, todo_ids: [betaItem.id] }],
+              next_boundary: "2999-01-01T00:00:00Z",
+            },
+          });
+        }
+        const curAlpha = alphaDone ? { ...alphaItem, done_at: "2026-12-08T10:00:00Z" } : alphaItem;
+        return Response.json({
+          items: [curAlpha],
+          due: {
+            groups: [{ key: "due_today", total_count: alphaDone ? 0 : 1, visible_count: alphaDone ? 0 : 1, todo_ids: alphaDone ? [] : [alphaItem.id] }],
+            next_boundary: "2999-01-01T00:00:00Z",
+          },
+        });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items/todo_a1" && method === "PATCH") {
+        return await new Promise<Response>((resolve) => {
+          resolveToggle = resolve;
+        });
+      }
+      if (url.pathname === "/api/v1/modules/personal-todos/items" && method === "POST") {
+        return Response.json({ item: alphaCreated }, { status: 201 });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    await act(async () => root.render(<PersonalTodosPage path={[]} />));
+    await settle();
+    expect(getManagers).toEqual(["alpha"]);
+
+    // 1. Toggle done while PATCH stays in flight longer than the 400ms due debounce:
+    //    must NOT fire a quiet GET mid-flight (which would revert optimistic completion).
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="personal-todo-checkbox"]')!.click());
+    await settle();
+    expect(host.textContent).toContain(`${t("personal-todos.filter_done")} (1)`);
+
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    await settle();
+    expect(getManagers).toEqual(["alpha"]);
+    expect(host.textContent).toContain(`${t("personal-todos.filter_done")} (1)`);
+
+    // Confirm PATCH -> quiet due reload fires 400ms later.
+    alphaDone = true;
+    await act(async () => {
+      resolveToggle(Response.json({ item: { ...alphaItem, done_at: "2026-12-08T10:00:00Z" } }));
+    });
+    await settle();
+    await act(async () => {
+      vi.advanceTimersByTime(450);
+    });
+    await settle();
+    expect(getManagers).toEqual(["alpha", "alpha"]);
+
+    // 2. Create an item under alpha (arms 400ms due timer), then switch to beta before it fires:
+    //    the old alpha timer must be cancelled and never overwrite beta's list.
+    act(() => {
+      setControlValue(host.querySelector<HTMLInputElement>('[data-testid="personal-todos-title-input"]')!, "Alpha follow-up");
+    });
+    await settle();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="personal-todos-add-submit"]')!.click());
+    await settle();
+
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    act(() => chooseManager("beta"));
+    await settle();
+    expect(getManagers).toEqual(["alpha", "alpha", "beta"]);
+    expect(host.textContent).toContain("Beta milestone");
+
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    await settle();
+    expect(getManagers).toEqual(["alpha", "alpha", "beta"]);
+    expect(host.textContent).toContain("Beta milestone");
+    expect(host.textContent).not.toContain("Alpha chore");
+  });
 });

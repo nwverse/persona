@@ -5,15 +5,69 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
+
+// Every connection is a new Node with an empty Codex registry; the hub hands it the inventory it keeps for the
+// computer (the homes, the app-servers, the threads the user joined) in node.configure. The engine is settled before
+// that (engine.use is the first call of the manager's handshake), and a report then would have the hub store the empty
+// registry over what it kept. The node's reports wait for node.configure's codex, and the first one after it carries
+// the hub's inventory with what the node found meanwhile.
+func TestCodexInventoryReportWaitsForTheHubsInventory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, home := testNode(t)
+		n.codices = newCodexRegistry()
+		n.codices.scan = func() []codexProcess { return nil }
+		n.codices.checked = nil
+		n.logger = log.New(io.Discard, "", 0)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.dir = filepath.Join(home, ".persona")
+		reports := make(chan proto.CodexConfig, 64)
+		n.codices.report = func(c proto.CodexConfig) { reports <- c }
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); n.runCodex(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		n.configured() // engine.use's handler ends with this (node.go "engine.use")
+		synctest.Wait()
+		select {
+		case c := <-reports:
+			t.Fatalf("the node reported its Codex inventory before node.configure handed it the hub's: homes=%v joined=%v servers=%v",
+				c.Homes, c.Joined, c.Servers)
+		default:
+		}
+
+		// The manager's node.configure with what the hub kept (devices.connected).
+		thread := "c0de-11111111222222223333333344444444"
+		work := filepath.Join(home, ".codex-work")
+		kept := proto.CodexConfig{Homes: []string{work}, Joined: map[string]string{thread: "one"}}
+		if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "codex": kept}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		var first proto.CodexConfig
+		select {
+		case first = <-reports:
+		default:
+			t.Fatal("no Codex inventory reported after node.configure handed the hub's")
+		}
+		if first.Joined[thread] != "one" || len(first.Homes) < 2 {
+			t.Fatalf("the first report lost what the hub kept: homes=%v joined=%v", first.Homes, first.Joined)
+		}
+	})
+}
 
 func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	home := t.TempDir()
@@ -23,33 +77,9 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	defaultCodex := filepath.Join(home, ".codex")
 	ephemeral := filepath.Join(home, "multica_workspaces_abc", "ws1", "issue-42", "codex-home")
 	workCodex := filepath.Join(home, ".codex-work")
-	for _, dir := range []string{defaultCodex, ephemeral, workCodex} {
-		if err := os.MkdirAll(filepath.Join(dir, "sessions", "2026", "12", "08"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Put a rollout and a queue_*.sqlite file inside the ephemeral home so any accidental scan or sqlite3 spawn is caught.
 	ephemeralThread := "11111111-1111-4111-8111-111111111111"
-	ephemeralRollout := filepath.Join(ephemeral, "sessions", "2026", "12", "08", "rollout-2026-12-08T00-00-00-"+ephemeralThread+".jsonl")
-	if err := os.WriteFile(ephemeralRollout, []byte(`{"type":"session_meta","payload":{"id":"`+ephemeralThread+`","cwd":"/tmp/work"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ephemeral, "queue_1.sqlite"), []byte("not-a-db"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	workThread := "22222222-2222-4222-8222-222222222222"
-	workRollout := filepath.Join(workCodex, "sessions", "2026", "12", "08", "rollout-2026-12-08T00-00-00-"+workThread+".jsonl")
-	if err := os.WriteFile(workRollout, []byte(`{"type":"session_meta","payload":{"id":"`+workThread+`","cwd":"/tmp/work"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	origQuery := codexNativeQueueQuery
-	var sqliteQueried []string
-	codexNativeQueueQuery = func(_ context.Context, db, _ string, _ any) error {
-		sqliteQueried = append(sqliteQueried, db)
-		return nil
-	}
-	t.Cleanup(func() { codexNativeQueueQuery = origQuery })
+	ephemeralRollout, workRollout := codexapptest.SeedDirectoryScan(t, defaultCodex, ephemeral, workCodex, ephemeralThread, workThread)
 
 	n, err := New("test")
 	if err != nil {
@@ -125,10 +155,8 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	if len(rows) != 1 || rows[0].SessionID != workID {
 		t.Fatalf("codexSessions = %+v, want only %q", rows, workID)
 	}
-	for _, db := range sqliteQueried {
-		if filepath.Dir(db) == canonEphemeral {
-			t.Fatalf("codexNativeQueue queried sqlite inside blocked home: %s", db)
-		}
+	if codexNativeQueueCache.Has(ephemeral) || codexNativeQueueCache.Has(canonEphemeral) {
+		t.Fatal("read the queue inside a blocked home")
 	}
 
 	// 5. listCodexDirs reports default (never blocked), unblocked work home, and blocked running ephemeral home (Sessions: 0).
@@ -181,7 +209,7 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.allowTempCodexHomes = true
-	n.setKnownClaudeDirs([]string{claudeWork})
+	testSetKnown(n, []string{claudeWork})
 
 	// Initial configure with both codex_dirs_blocked and codex filters the blocked home before storing it.
 	raw, _ := json.Marshal(map[string]any{
@@ -195,8 +223,8 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 		t.Fatal("blocked codex home survived node.configure")
 	}
 	// Partial update with codex_dirs_blocked must preserve known Claude config dirs.
-	if !slices.Contains(n.claudeConfigDirs(), claudeWork) {
-		t.Fatalf("partial codex_dirs_blocked configure wiped claude_dirs: %v", n.claudeConfigDirs())
+	if !slices.Contains(n.claudeDirsOwner().ConfigDirs(), claudeWork) {
+		t.Fatalf("partial codex_dirs_blocked configure wiped claude_dirs: %v", n.claudeDirsOwner().ConfigDirs())
 	}
 	res, err := n.handle(context.Background(), "codex.dirs.list", json.RawMessage(`{}`))
 	if err != nil {
@@ -427,4 +455,24 @@ func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
 	default:
 		t.Fatal("remote connection was not closed")
 	}
+}
+
+func TestCodexRegistrationDuringSlowRolloutLookup(t *testing.T) {
+	n := remoteTestNode(t)
+	codexapptest.CheckRegistration(t, n.codexHome(), n.registerCodexPath, n.registerCodexAssistant,
+		func(id string) (string, bool) { src, ok := n.codexSource(id); return src.path, ok }, n.setBlockedCodexDirs)
+}
+
+func registrationFixture(root string) codexapptest.Registry {
+	n := &Node{home: root, codices: newCodexRegistry(), allowTempCodexHomes: true}
+	n.configureCodex(proto.CodexConfig{})
+	return codexapptest.Registry{
+		Register: n.registerCodexPath, Start: n.registerCodexAssistant, Block: n.setBlockedCodexDirs,
+		Configure: n.configureCodex, Inventory: n.codexInventory,
+		Lookup: func(id string) (string, bool) { src, ok := n.codexSource(id); return src.path, ok },
+	}
+}
+
+func TestCodexRegistrationInterleavings(t *testing.T) {
+	codexapptest.CheckRegistrationModel(t, registrationFixture)
 }

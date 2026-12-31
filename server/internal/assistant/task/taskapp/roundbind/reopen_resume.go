@@ -157,7 +157,7 @@ func ConfirmUnconfirmedIdle(
 	readTurn func(proto.Session) (endKey string, closed, awaitingAnswer, matchesLedger, lateAbort, read, notFound bool, items []proto.Item),
 	onNewTurn func(proto.Session),
 	inspectUnlisted func() (refuse bool, judge func()),
-	promoteStart func(),
+	promoteStart func(proto.Session),
 	clearUnconfirmed func(),
 ) bool {
 	if !reached {
@@ -177,14 +177,14 @@ func ConfirmUnconfirmedIdle(
 		endKey, closed, awaitingAnswer, matchesLedger, _, read, _, items := readTurn(c)
 		if !read {
 			if promoteStart != nil && c.Status == proto.StatusOffline && (c.Capabilities == nil || !c.Capabilities.Send) {
-				promoteStart()
+				promoteStart(c)
 			}
 			return false
 		}
 		switch ClassifyUnconfirmedEnd(suppressedKey, endKey, closed, awaitingAnswer, matchesLedger, items) {
 		case UnconfirmedStillOpen:
 			if promoteStart != nil {
-				promoteStart()
+				promoteStart(c)
 			}
 			return false
 		case UnconfirmedRealTurn:
@@ -229,7 +229,7 @@ func ConfirmUnconfirmedIdleTracked(
 	readTurn func(proto.Session) (endKey string, closed, awaitingAnswer, matchesLedger, lateAbort, read, notFound bool, items []proto.Item),
 	settleNewTurn func(context.Context, proto.Session),
 	inspectUnlisted func() (refuse bool, judge func(context.Context)),
-	promoteStart func(),
+	promoteStart func(proto.Session),
 	clearUnconfirmed func(),
 ) bool {
 	return ConfirmUnconfirmedIdle(suppressedKey, reached, activeCount, sessions, sessionBlocked, readTurn, func(c proto.Session) {
@@ -254,6 +254,69 @@ func PromoteUnconfirmedStart(allowReconcile, stopped bool, mu sync.Locker, fn fu
 	if allowReconcile && !stopped {
 		RunLocked(mu, fn)
 	}
+}
+
+// PromoteUnconfirmedLinkedStart runs onPromote(cur, mid, sid) under completionMu when
+// allowReconcile is true, the service is not stopping, readCurrent returns an open task T whose
+// active agents still include promoting session c (matching canonical machine IDs when canonical
+// is non-nil and returning the persisted agent row's machine and session IDs), and the
+// unconfirmed-start marker is still set with the same suppressedKey observed before transcript
+// inspection. When refresh is non-nil, *refresh is updated with a fresh readCurrent result after
+// onPromote completes.
+func PromoteUnconfirmedLinkedStart[T any](
+	allowReconcile, stopped bool,
+	mu sync.Locker,
+	suppressedKey string,
+	c proto.Session,
+	canonical func(string) string,
+	readCurrent func() (T, bool),
+	activeCount func(T) int,
+	agentAt func(T) func(int) (machine, sid string, active bool),
+	stillUnconfirmed func() (string, bool),
+	onPromote func(T, string, string),
+	refresh *T,
+) {
+	PromoteUnconfirmedStart(allowReconcile, stopped, mu, func() {
+		cur, open := readCurrent()
+		if !open {
+			return
+		}
+		if mid, sid, linked := ActiveLinkedAgent(c, canonical, activeCount(cur), agentAt(cur)); linked {
+			if key, still := stillUnconfirmed(); still && key == suppressedKey {
+				onPromote(cur, mid, sid)
+				if refresh != nil {
+					if next, ok := readCurrent(); ok {
+						*refresh = next
+					}
+				}
+			}
+		}
+	})
+}
+
+// ActiveLinkedAgent returns the persisted (machineID, sessionID) of the active linked agent
+// matching c (including session aliases and canonical machine aliases when canonical is non-nil)
+// and whether c is still actively linked to the task. Unlike LinkedSessionID, it never falls back
+// to c when the session has been unlinked or released.
+func ActiveLinkedAgent(c proto.Session, canonical func(string) string, count int, at func(int) (machine, sid string, active bool)) (string, string, bool) {
+	wantMachine := c.MachineID
+	if canonical != nil {
+		wantMachine = canonical(wantMachine)
+	}
+	for i := range count {
+		rawMachine, sid, active := at(i)
+		if !active {
+			continue
+		}
+		m := rawMachine
+		if canonical != nil {
+			m = canonical(m)
+		}
+		if m == wantMachine && proto.SessionNamesID(c, sid) {
+			return rawMachine, sid, true
+		}
+	}
+	return "", "", false
 }
 
 // LastSendAfterReview returns the latest delivered-send timestamp from a supervision FollowedUpAt
@@ -872,16 +935,17 @@ func CheckStaleAcceptWithFallback(
 }
 
 // ResumedReviewStillCurrent reports whether a resumed-round review snapshot still holds at the write boundary.
+// A concurrent ledger interruption or unconfirmed start invalidates the snapshot regardless of strict mode.
 func ResumedReviewStillCurrent(
 	found, hasSup bool, curResumed *time.Time, at time.Time,
-	sameActive, sameArchive, startInFlight, settling, workCurrent, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
+	sameActive, sameArchive, startInFlight, settling, workCurrent, interrupted, strict, done, cancelled, heard, timer, unconf, autoRunning bool,
 	followedUpAt *time.Time, lastRev time.Time, extraSends []time.Time,
 ) bool {
 	if !found || !hasSup || curResumed == nil || !curResumed.Equal(at) ||
-		!sameActive || !sameArchive || startInFlight || settling || !workCurrent {
+		!sameActive || !sameArchive || startInFlight || settling || !workCurrent || interrupted || unconf {
 		return false
 	}
-	return !strict || !done && !cancelled && !heard && !timer && !unconf && !autoRunning &&
+	return !strict || !done && !cancelled && !heard && !timer && !autoRunning &&
 		!LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(at)
 }
 
@@ -992,6 +1056,7 @@ func ResumedTurnHasNoNewWork(
 
 // RecoveredPeersBlockClear reports whether any listed peer other than target prevents multi-agent
 // accept recovery from clearing resumed_at on target's matched prior turn or covering check.
+// A non-empty peer transcript needs a matching hub round-start baseline; its node clock is not round evidence.
 func RecoveredPeersBlockClear(
 	agents []proto.Session, target proto.Session, resumedAt time.Time, checkCovers bool, checkAt time.Time, roundLink RoundLink,
 	readPeer func(proto.Session) (items []proto.Item, read bool, endKey string, endAt time.Time, closed, awaitingAnswer, interrupted bool),
@@ -1004,13 +1069,18 @@ func RecoveredPeersBlockClear(
 		if !pRead || pAwaiting || transcript.HasOpenTurn(pItems) {
 			return true
 		}
+		var rs RoundStart
 		if roundLink != nil {
-			if _, rs := roundLink(peer, pKey); rs.Counts() {
+			_, rs = roundLink(peer, pKey)
+			if rs.Counts() {
 				return true
 			}
 		}
 		if len(pItems) == 0 {
 			continue
+		}
+		if !rs.Earlier() {
+			return true
 		}
 		if !pClosed || pInterrupted && pAt.IsZero() ||
 			!pAt.IsZero() && !pAt.Before(resumedAt) && !(checkCovers && !pAt.After(checkAt)) ||
@@ -1023,7 +1093,8 @@ func RecoveredPeersBlockClear(
 
 // ReviewNoNewWork proves every active link of a resumed supervised task stopped with no new work
 // since resumedAt, gates on roundRefuses (taskapp.ResumedRoundStop, reusing active transcript
-// reads), and returns the write-boundary recheck closure.
+// reads), and returns the write-boundary recheck closure. An assisting peer without a matching
+// hub round-start baseline cannot prove an old round from its node timestamps.
 func ReviewNoNewWork(
 	ctx context.Context, resumedAt time.Time, reopenedAt *time.Time, roundClosedAt time.Time,
 	reviewCount int, reviewInfo func(int) (at time.Time, supervisorBoundary, isRework bool),
@@ -1119,6 +1190,9 @@ func ReviewNoNewWork(
 			pendingPeers = append(pendingPeers, deferredPeer{row: c, inactive: true})
 			return true
 		}
+		if !rs.Earlier() {
+			return false
+		}
 		if hasNonCompactionItemAtOrAfter(items, resumedAt) && !(checkCovers && !hasNonCompactionItemAtOrAfter(items, checkAt.Add(time.Nanosecond))) ||
 			!closed || endAt.IsZero() || !endAt.Before(resumedAt) {
 			return false
@@ -1210,6 +1284,31 @@ func ApplyRecoveredTurnAction(action int, markLooked, markRecovered, clearResume
 func HandleMatchedRecoveredTurn(turnDone, turnInterrupted, deferred, hasJudgeFailures, hasJudged bool, judgedAt time.Time, judgedSkip string, runCurrent bool, turnAt time.Time, progKind string, progAt time.Time, skipEmpty bool, markLooked, markRecovered, clearResumed, autoFinish, discardJudgment, resume func()) {
 	act := DecideRecoveredTurn(turnDone, turnInterrupted, deferred, hasJudgeFailures, hasJudged, judgedAt, judgedSkip, runCurrent, turnAt, progKind, progAt, skipEmpty)
 	ApplyRecoveredTurnAction(act, markLooked, markRecovered, clearResumed, autoFinish, discardJudgment, resume)
+}
+
+// ResumeOrSupersede retires an unjudged ledger turn when a newer review or wait already superseded it;
+// otherwise it resumes judgment for that turn.
+func ResumeOrSupersede(predates bool, markSeen func() bool, markLooked, resume func()) {
+	if predates {
+		if markSeen() {
+			markLooked()
+		}
+		return
+	}
+	resume()
+}
+
+// SameReviewTimes reports whether two supervision review histories have the same timestamps in order.
+func SameReviewTimes[T any](a, b []T, at func(T) time.Time) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !at(a[i]).Equal(at(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 // RecoveredSettleOutcome describes the result of settleTurn during resumed-round recovery, matching

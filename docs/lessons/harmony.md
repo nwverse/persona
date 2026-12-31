@@ -51,6 +51,11 @@ rotate a paired Hub's certificate. SDK test HAPs stop the normal Ability; reopen
 evidence. With several emulators running, use the device inventory and observed dimensions rather than assuming an
 emulator table's serial column still names the device expected by the test.
 
+New product strings belong in a dedicated `element/<feature>.json` catalog in all four locales, not in the
+shared `element/string.json`: the Wave 117 node test freezes that file against the merge base and fails any
+edit, including legitimate copy changes. Dynamic `tr(key)` keys are fine when the literal key ships in the catalog;
+a code-to-key mapper in a zero-import TypeScript module keeps the mapping unit-testable without the ArkUI runtime.
+
 Use an owned application directory for local Codex/Agent validation. Removing its node-session-directory override
 can cause the node to scan normal personal Agent histories. Keep the override through service rebuilds and restarts.
 
@@ -167,3 +172,14 @@ prompts produced a value cut at 8 MiB. Every launch failed to restore it, so the
 Agents list started empty until the Hub answered, with no visible cause. Bound anything that grows with Hub data before
 writing it (`core/SessionSnapshot.ts`: short display text, then a byte budget), and treat an unreadable value as absent
 so the next write replaces it. Measure on the device: `hdc file recv -b <bundle>` copies a debug build's database.
+
+## A feature list can change without a new hello (#28869)
+
+`features_changed` replaces the hello's features and public layout owner on the same socket. It has no `hub_id`, so the
+event handler adds the paired one before the layout step checks the owner. When the owner leaves, the event still names it
+but lists no view: `UIPlacementReads` then only marks the carrier away, because a lookup by the empty view would clear the
+layout on screen. Run what only a new socket needs (`client_hello`, the outbox, the session list) on the hello alone.
+
+A missing `module.personal-todos` flag has two meanings. Next to the `modules` marker the module is switched off; without
+the marker the manager predates modules. Only the second may use `/api/v1/todos`, so keep three states
+(`personalTodosRoute`) instead of a yes/no check. An absent route alone does not tell them apart (#34278).

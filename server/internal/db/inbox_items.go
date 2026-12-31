@@ -15,7 +15,7 @@ import (
 const putInboxItemSQL = `INSERT INTO inbox_items (id, data, updated_at, done_at) VALUES ($1, $2, $3, $4)
 	ON CONFLICT (id) DO UPDATE SET data = $2, updated_at = $3, done_at = $4`
 
-// PutInboxItem stores one inbox item (the manager's inbox, assistant/inbox.go, owns the JSON). data is stored as json,
+// PutInboxItem stores one inbox item (the manager's inbox, assistant/inbox/record, owns the JSON). data is stored as json,
 // the bytes as written (0471: every reader unmarshals them). NUL bytes and \u0000 / \U0000 escapes in JSON string
 // values are stripped before writing (preserving literal \\u0000 and normal fields) because Postgres computes the
 // source column from data and rejects U+0000 with SQLSTATE 22P05. Invalid JSON and NUL in object keys are still
@@ -86,6 +86,13 @@ func (d *DB) PutConversationInboxItems(ctx context.Context, machine, session str
 // deleteInboxSourceSQL finds a source's rows through inbox_items_source: source is the item's, kept by Postgres (0471),
 // so the delete reads no document. data->>'source' read every row's JSON (the done ones kept as history included).
 const deleteInboxSourceSQL = `DELETE FROM inbox_items WHERE id = ANY($1) OR source = $2 RETURNING id`
+
+// HasInboxSource checks both active and historical Inbox rows after deletion.
+func (d *DB) HasInboxSource(ctx context.Context, source string) (bool, error) {
+	var found bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM inbox_items WHERE source=$1)`, source).Scan(&found)
+	return found, err
+}
 
 // DeleteInboxSource removes a source's inbox items for good (the user deleted its data): ids (the items the manager
 // holds) and every other row whose item has that source, the done ones kept as history included. It returns the ids

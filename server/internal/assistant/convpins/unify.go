@@ -12,6 +12,30 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// DirectionClearFacts resolves clear eligibility facts for an active supervisor seat or an eligible
+// ordinary non-main assistant conversation.
+func DirectionClearFacts(activeSeat, isSpace, ordinaryEligible, hasDir, loaded, outside, ended bool) (bool, bool, bool) {
+	if activeSeat {
+		if isSpace {
+			return false, false, true
+		}
+		return outside, ended, loaded
+	}
+	if !ordinaryEligible || !loaded {
+		return false, false, false
+	}
+	if hasDir {
+		return outside, ended, true
+	}
+	return false, false, true
+}
+
+// TrustedOrdinarySupervisor reports whether an eligible ordinary side conversation on its home machine
+// carries clean start-verified owner provenance without guest, wake, external-origin, or lookup failures.
+func TrustedOrdinarySupervisor(eligible bool, home string, failed, guest, waking, external, owner, originErr bool) bool {
+	return eligible && home != "" && !failed && !guest && !waking && !external && owner && !originErr
+}
+
 // ValidateSupervisorTarget validates that id may receive task_plan(supervisor=...) or agent_transfer work:
 // an active space supervisor, a conversation-backed direction lead (never an outside reporting direction),
 // or any active eligible non-main assistant conversation.
@@ -87,13 +111,21 @@ func ShouldApplyConversationNotes(isLeader, hasRecord, conversationOnly, ended, 
 
 // DeleteProtectionKey returns the i18n key protecting conversation id from deletion, or "" when unprotected.
 func DeleteProtectionKey(isMainOrBg, isDirectionLead, isPinned bool) string {
+	return DeleteProtectionKeyWithGroup(isMainOrBg, isDirectionLead, isPinned, false)
+}
+
+// DeleteProtectionKeyWithGroup returns the i18n key protecting conversation id from deletion,
+// distinguishing Pinned, custom sidebar tag groups, and direction leads.
+func DeleteProtectionKeyWithGroup(isMainOrBg, isDirectionLead, isPinned, isGrouped bool) string {
 	switch {
 	case isMainOrBg:
 		return "assistant-conversation_delete.protected"
-	case isDirectionLead:
-		return "assistant-conversation_delete.lead_protected"
 	case isPinned:
 		return "assistant-conversation_delete.pinned_protected"
+	case isGrouped:
+		return "assistant-conversation_delete.grouped_protected"
+	case isDirectionLead:
+		return "assistant-conversation_delete.lead_protected"
 	default:
 		return ""
 	}
@@ -102,10 +134,16 @@ func DeleteProtectionKey(isMainOrBg, isDirectionLead, isPinned bool) string {
 // DeleteProtectionKeyFor returns the i18n key protecting conversation id from deletion, allowing an active
 // direction lead (and its direction pin) to pass when endDirection is explicitly requested.
 func DeleteProtectionKeyFor(isMainOrBg, isDirectionLead, isPinned, endDirection bool) string {
+	return DeleteProtectionKeyForWithGroup(isMainOrBg, isDirectionLead, isPinned, false, endDirection)
+}
+
+// DeleteProtectionKeyForWithGroup returns the i18n key protecting conversation id from deletion,
+// allowing an active direction lead (and its pin or sidebar group) to pass when endDirection is explicitly requested.
+func DeleteProtectionKeyForWithGroup(isMainOrBg, isDirectionLead, isPinned, isGrouped, endDirection bool) string {
 	if endDirection && isDirectionLead {
-		return DeleteProtectionKey(isMainOrBg, false, false)
+		return DeleteProtectionKeyWithGroup(isMainOrBg, false, false, false)
 	}
-	return DeleteProtectionKey(isMainOrBg, isDirectionLead, isPinned)
+	return DeleteProtectionKeyWithGroup(isMainOrBg, isDirectionLead, isPinned, isGrouped)
 }
 
 // DeleteEndDirection applies the profile mutation for deleting an active direction conversation:

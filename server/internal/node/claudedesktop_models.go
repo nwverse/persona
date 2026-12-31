@@ -7,8 +7,10 @@ import (
 	"os/exec"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
 
 // Claude Desktop model-list engines (gateway profile query, static fallback,
@@ -18,7 +20,7 @@ import (
 // closure calls the sunk engines through these thin wrappers.
 
 func (n *Node) claudeDesktopLauncherModels(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
-	cfg, fp, hasProfile := desktop.ActiveAppConfig(claudeDesktopDirs(n.home))
+	cfg, fp, hasProfile := desktop.ActiveAppConfig(desktop.DefaultDirs(n.home))
 	key := n.home + "\x00" + claudeDesktopLauncher + "\x00" + fp
 	launcherModelsCache.Lock()
 	at, ok := launcherModelsCache.at[key]
@@ -59,37 +61,40 @@ func (n *Node) claudeDesktopLauncherModels(ctx context.Context, refresh bool) (p
 }
 
 func (n *Node) fetchDesktopProfileModels(ctx context.Context, cfg desktop.AppConfig) []proto.AgentModel {
-	return n.desktopModelsFlow().ProfileModels(ctx, cfg)
+	return desktop.NewDesktopModelsFlow(desktopModelsDeps{n: n}).ProfileModels(ctx, cfg)
 }
 
 func (n *Node) listDesktopCLIModels(ctx context.Context) ([]proto.AgentModel, error) {
-	return n.desktopModelsFlow().ListCLIModels(ctx)
+	return desktop.NewDesktopModelsFlow(desktopModelsDeps{n: n}).ListCLIModels(ctx)
 }
 
 // --- DesktopModelsPort adapter ---------------------------------------------
 
 type desktopModelsDeps struct {
-	desktopBaseDeps
+	desktopExecPort
+	n *Node
 }
 
-func (d *desktopModelsDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
+func (d desktopModelsDeps) Home() string { return d.n.home }
 
-func (d *desktopModelsDeps) Redact(s string) string { return redactSecrets(s) }
+func (d desktopModelsDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
 
-func (d *desktopModelsDeps) GatewayClient(env map[string]string) *http.Client {
+func (d desktopModelsDeps) Redact(s string) string { return secretref.MaskFreeText(s) }
+
+func (d desktopModelsDeps) GatewayClient(env map[string]string) *http.Client {
 	return gatewayClient(env)
 }
 
-func (d *desktopModelsDeps) GatewayTimeout() time.Duration { return desktop.GatewayModelsTimeout }
+func (d desktopModelsDeps) GatewayTimeout() time.Duration { return desktop.GatewayModelsTimeout }
 
-func (d *desktopModelsDeps) CLITimeout() time.Duration { return launcherModelsTimeout }
+func (d desktopModelsDeps) CLITimeout() time.Duration { return launcherModelsTimeout }
 
-func (d *desktopModelsDeps) SeedEnv(env []string) []string { return desktopSeedEnv(env) }
+func (d desktopModelsDeps) SeedEnv(env []string) []string { return desktopSeedEnv(env) }
 
-func (d *desktopModelsDeps) PrepareChild(cmd *exec.Cmd) { prepareDesktopChild(cmd) }
+func (d desktopModelsDeps) PrepareChild(cmd *exec.Cmd) { prepareDesktopChild(cmd) }
 
-func (d *desktopModelsDeps) KillGroup(cmd *exec.Cmd) { killGroupOnCancel(cmd) }
+func (d desktopModelsDeps) KillGroup(cmd *exec.Cmd) { killGroupOnCancel(cmd) }
 
-func (d *desktopModelsDeps) ModelList(stdin io.Writer, stdout io.Reader) ([]proto.AgentModel, error) {
-	return claudeModelList(stdin, stdout)
+func (d desktopModelsDeps) ModelList(stdin io.Writer, stdout io.Reader) ([]proto.AgentModel, error) {
+	return claudemodels.List(stdin, stdout)
 }

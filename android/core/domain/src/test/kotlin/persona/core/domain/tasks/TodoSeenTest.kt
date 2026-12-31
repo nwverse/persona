@@ -16,17 +16,20 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
+import persona.core.contracts.Hello
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.SocketHello
 import persona.core.contracts.api.TasksApi
 
 /** #5707: Got it and its Undo change only seen_at, optimistically, with a refused write put back. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class TodoSeenTest {
     private class Connection : HubConnection {
+        override val currentHello = MutableStateFlow<SocketHello?>(SocketHello(1L, Hello()))
         override val state = MutableStateFlow(ConnectionState.WaitingForNetwork)
         override val events = MutableSharedFlow<ServerEvent>()
         override fun reconnect() = Unit
@@ -64,8 +67,56 @@ class TodoSeenTest {
         updatedAt = "2026-11-05T09:00:00Z", doneAt = "2026-11-05T09:00:00Z")
     private val other = Todo("other", title = "Back up the NAS")
 
-    private fun store(api: Api, scope: kotlinx.coroutines.CoroutineScope) = TasksStore(api, Connection(), scope,
+    private fun store(api: Api, scope: kotlinx.coroutines.CoroutineScope, connection: Connection = Connection()) = TasksStore(api, connection, scope,
         clock = Clock.fixed(now, ZoneOffset.UTC)).also { it.reloadTodos() }
+
+    private fun TasksStore.unreadFinishes() = buildOverviewSnapshot(
+        todos.value, emptyList(), emptyList(), nowMs = now.toEpochMilli(),
+    ).unread.filterIsInstance<OverviewUnreadItem.TodoFinished>()
+
+    @Test fun openingOneOverviewRowRemovesOnlyItAndAFailedReceiptAllowsRetry() = runTest {
+        val api = Api(listOf(notes, other.copy(doneAt = notes.doneAt))).apply { gate = CompletableDeferred() }
+        val store = store(api, backgroundScope)
+        runCurrent()
+        val item = store.unreadFinishes().single { it.todo == notes }
+        store.openedFinishedTodo(item)
+        store.openedFinishedTodo(item)
+        runCurrent()
+        assertEquals(listOf(other.id), store.unreadFinishes().map { it.todo.id })
+        assertEquals(listOf(notes.id to true), api.sent)
+        api.failure = IllegalStateException("offline")
+        api.gate!!.complete(Unit)
+        runCurrent()
+        assertEquals(2, store.unreadFinishes().size)
+        api.failure = null
+        store.openedFinishedTodo(item)
+        runCurrent()
+        store.reloadTodos()
+        runCurrent()
+        assertEquals(listOf(other.id), store.unreadFinishes().map { it.todo.id })
+        assertEquals(notes.doneAt, store.todos.value.first().doneAt)
+        assertEquals(2, api.sent.size)
+    }
+
+    @Test fun staleAndReadOnlyVisitsLeaveNewerWorkUnread() = runTest {
+        val api = Api(listOf(notes))
+        val connection = Connection()
+        val store = store(api, backgroundScope, connection)
+        runCurrent()
+        val item = store.unreadFinishes().single()
+        connection.currentHello.value = SocketHello(2L, Hello(readOnly = true))
+        store.openedFinishedTodo(item)
+        connection.currentHello.value = null
+        store.openedFinishedTodo(item)
+        connection.currentHello.value = SocketHello(3L, Hello())
+        api.rows = listOf(notes.copy(doneAt = "2026-11-05T09:25:00Z"))
+        store.reloadTodos()
+        runCurrent()
+        store.openedFinishedTodo(item)
+        runCurrent()
+        assertEquals(0, api.sent.size)
+        assertEquals(api.rows.single(), store.unreadFinishes().single().todo)
+    }
 
     @Test fun gotItMovesBeforeTheHubAnswersAndKeepsItsAnswer() = runTest {
         val api = Api(listOf(notes, other)).apply { gate = CompletableDeferred() }

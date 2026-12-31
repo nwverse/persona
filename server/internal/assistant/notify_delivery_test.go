@@ -48,12 +48,11 @@ func TestNotifyUserDropReasonIsNotBriefingHeld(t *testing.T) {
 			if want := i18n.T(s.lang(t.Context()), tc.key); out != want {
 				t.Fatalf("answer = %q, want %q (not the grading-held answer)", out, want)
 			}
-			s.notifs.mu.Lock()
-			defer s.notifs.mu.Unlock()
-			if len(s.notifs.items) != 1 {
-				t.Fatalf("notification log has %d entries, want 1", len(s.notifs.items))
+			items, ok := s.notifyLog().View()
+			if !ok || len(items) != 1 {
+				t.Fatalf("notification log has %d entries (loaded=%v), want 1", len(items), ok)
 			}
-			got := s.notifs.items[0]
+			got := items[0]
 			if got.Held || got.HeldReason != tc.reason {
 				t.Fatalf("notification log Held=%v HeldReason=%q, want false and %q", got.Held, got.HeldReason, tc.reason)
 			}

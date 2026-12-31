@@ -62,7 +62,7 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errUnavailable, err)
+		return nil, fmt.Errorf("%w: %s", errUnavailable, redactSecrets(err.Error(), c.token))
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
@@ -74,8 +74,13 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated, http.StatusAccepted:
-		if out == nil || len(data) == 0 {
+		if out == nil {
+			// Write calls pass no output and legitimately return 204/empty 200/202.
 			return res.Header, nil
+		}
+		if len(data) == 0 {
+			// Reads must fail closed rather than decode an empty body into a zero value.
+			return nil, errors.New("Readeck returned an empty response")
 		}
 		if err := json.Unmarshal(data, out); err != nil {
 			return nil, errors.New("Readeck returned invalid JSON")
@@ -123,25 +128,69 @@ func (c *client) bookmarks(ctx context.Context, view, query string, offset int) 
 		return bookmarkPage{}, err
 	}
 	out.Total, _ = strconv.Atoi(h.Get("Total-Count"))
-	for _, part := range strings.Split(h.Get("Link"), ",") {
-		if !strings.Contains(part, `rel="next"`) {
-			continue
+	for _, header := range h.Values("Link") {
+		for _, part := range splitLinkHeader(header) {
+			if !strings.Contains(part, `rel="next"`) {
+				continue
+			}
+			start, end := strings.Index(part, "<"), strings.Index(part, ">")
+			if start < 0 || end <= start {
+				return bookmarkPage{}, errors.New("Readeck returned an invalid pagination link")
+			}
+			u, err := url.Parse(part[start+1 : end])
+			if err != nil {
+				return bookmarkPage{}, errors.New("Readeck returned an invalid pagination link")
+			}
+			next, err := strconv.Atoi(u.Query().Get("offset"))
+			if err != nil || next <= offset || next > 1000000 {
+				return bookmarkPage{}, errors.New("Readeck returned an invalid next offset")
+			}
+			out.HasMore, out.NextPage = true, next
 		}
-		start, end := strings.Index(part, "<"), strings.Index(part, ">")
-		if start < 0 || end <= start {
-			return bookmarkPage{}, errors.New("Readeck returned an invalid pagination link")
-		}
-		u, err := url.Parse(part[start+1 : end])
-		if err != nil {
-			return bookmarkPage{}, errors.New("Readeck returned an invalid pagination link")
-		}
-		next, err := strconv.Atoi(u.Query().Get("offset"))
-		if err != nil || next <= offset || next > 1000000 {
-			return bookmarkPage{}, errors.New("Readeck returned an invalid next offset")
-		}
-		out.HasMore, out.NextPage = true, next
 	}
 	return out, nil
+}
+
+// splitLinkHeader splits an RFC 8288 Link header value on commas that appear
+// outside <...> URI targets and "..." quoted parameter values.
+func splitLinkHeader(header string) []string {
+	var parts []string
+	start := 0
+	inAngle := false
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(header); i++ {
+		b := header[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if inAngle {
+			if b == '>' {
+				inAngle = false
+			}
+			continue
+		}
+		switch b {
+		case '<':
+			inAngle = true
+		case '"':
+			inQuote = true
+		case ',':
+			parts = append(parts, header[start:i])
+			start = i + 1
+		}
+	}
+	if start < len(header) {
+		parts = append(parts, header[start:])
+	}
+	return parts
 }
 
 func (c *client) bookmark(ctx context.Context, id string) (bookmark, error) {
@@ -150,10 +199,19 @@ func (c *client) bookmark(ctx context.Context, id string) (bookmark, error) {
 	}
 	var out bookmark
 	_, err := c.do(ctx, http.MethodGet, "/bookmarks/"+id, nil, nil, &out)
-	return out, err
+	if err != nil {
+		return bookmark{}, err
+	}
+	if out.ID == "" {
+		return bookmark{}, errors.New("Readeck returned an invalid bookmark")
+	}
+	return out, nil
 }
 
 func (c *client) article(ctx context.Context, id string) (string, error) {
+	if c.token == "" {
+		return "", errors.New("Readeck API token is not configured")
+	}
 	if !validBookmarkID(id) {
 		return "", errors.New("invalid Readeck bookmark ID")
 	}
@@ -165,7 +223,7 @@ func (c *client) article(ctx context.Context, id string) (string, error) {
 	req.Header.Set("Accept", "text/markdown")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errUnavailable, err)
+		return "", fmt.Errorf("%w: %s", errUnavailable, redactSecrets(err.Error(), c.token))
 	}
 	defer res.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(res.Body, 2<<20+1))
@@ -177,6 +235,9 @@ func (c *client) article(ctx context.Context, id string) (string, error) {
 	}
 	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
 		return "", errToken
+	}
+	if res.StatusCode == http.StatusTooManyRequests {
+		return "", errRateLimited
 	}
 	if res.StatusCode != http.StatusOK || !strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/markdown") {
 		return "", errors.New("Readeck did not return the saved Markdown article")

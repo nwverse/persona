@@ -75,8 +75,8 @@ func TestReadIndexDirsDeletedAssociationLifecycle(t *testing.T) {
 	)
 	third := t.TempDir()
 	entry := writeIndexEntryFixture(t, third, local, current, false, []string{prior}, "")
-	before := ReadIndexDirs([]string{third})
-	if before.Entries != 1 || !before.Listed(current) || before.Gone(current, time.Now().Add(-time.Hour)) {
+	before := readIndexDirs([]string{third})
+	if before.Entries != 1 || !before.Listed(current) || before.gone(current, time.Now().Add(-time.Hour)) {
 		t.Fatalf("before delete: entries=%d listed=%v", before.Entries, before.Listed(current))
 	}
 
@@ -88,23 +88,23 @@ func TestReadIndexDirsDeletedAssociationLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	for pass := 0; pass < 3; pass++ {
-		x := ReadIndexDirs([]string{third})
+		x := readIndexDirs([]string{third})
 		if x.Entries != 0 || !x.Deleted[local] || x.Deleted[current] || x.Deleted[prior] {
 			t.Fatalf("pass %d: entries=%d deleted=%v", pass+1, x.Entries, x.Deleted)
 		}
 		if !x.DeletedFromEntry[current] || !x.DeletedFromEntry[prior] || x.DeletedFromEntry[other] {
 			t.Fatalf("pass %d: deletedFromEntry=%v", pass+1, x.DeletedFromEntry)
 		}
-		if !x.Gone(current, time.Now()) || !x.Gone(prior, time.Now()) || x.Gone(other, time.Now().Add(-time.Hour)) {
-			t.Fatalf("pass %d: unexpected Gone verdict", pass+1)
+		if !x.gone(current, time.Now()) || !x.gone(prior, time.Now()) || x.gone(other, time.Now().Add(-time.Hour)) {
+			t.Fatalf("pass %d: unexpected gone verdict", pass+1)
 		}
 	}
 
 	// A readable entry naming current overrides the retained association.
 	override := writeIndexEntryFixture(t, third, "override", current, false, nil, "")
-	if x := ReadIndexDirs([]string{third}); x.Gone(current, time.Now()) || !x.Gone(prior, time.Now()) {
+	if x := readIndexDirs([]string{third}); x.gone(current, time.Now()) || !x.gone(prior, time.Now()) {
 		t.Fatalf("readable override: current gone=%v, prior gone=%v; want false, true",
-			x.Gone(current, time.Now()), x.Gone(prior, time.Now()))
+			x.gone(current, time.Now()), x.gone(prior, time.Now()))
 	}
 	if err := os.Remove(override); err != nil {
 		t.Fatal(err)
@@ -115,9 +115,9 @@ func TestReadIndexDirsDeletedAssociationLifecycle(t *testing.T) {
 	if err := os.WriteFile(unreadable, []byte(`{"cliSessionId":"`+current+`","priorCliSessionIds":["`+prior+`"],"isArchived":tru`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if x := ReadIndexDirs([]string{third}); x.Gone(current, time.Now()) || x.Gone(prior, time.Now()) {
+	if x := readIndexDirs([]string{third}); x.gone(current, time.Now()) || x.gone(prior, time.Now()) {
 		t.Fatalf("unreadable mention: current gone=%v, prior gone=%v; want false, false",
-			x.Gone(current, time.Now()), x.Gone(prior, time.Now()))
+			x.gone(current, time.Now()), x.gone(prior, time.Now()))
 	}
 	if err := os.Remove(unreadable); err != nil {
 		t.Fatal(err)
@@ -127,9 +127,9 @@ func TestReadIndexDirsDeletedAssociationLifecycle(t *testing.T) {
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
-	if x := ReadIndexDirs([]string{third}); x.Gone(current, time.Now().Add(-time.Hour)) || x.Gone(prior, time.Now().Add(-time.Hour)) {
+	if x := readIndexDirs([]string{third}); x.gone(current, time.Now().Add(-time.Hour)) || x.gone(prior, time.Now().Add(-time.Hour)) {
 		t.Fatalf("after marker removal: current gone=%v, prior gone=%v; want false, false",
-			x.Gone(current, time.Now().Add(-time.Hour)), x.Gone(prior, time.Now().Add(-time.Hour)))
+			x.gone(current, time.Now().Add(-time.Hour)), x.gone(prior, time.Now().Add(-time.Hour)))
 	}
 	if HasRetainedAssociation(marker) {
 		t.Fatal("removed marker's retained association was not retired")
@@ -155,18 +155,18 @@ func TestReadIndexDirsLocalMarkerWithoutObservedEntry(t *testing.T) {
 	}
 	oldAt := time.Now().Add(-time.Hour)
 	freshAt := time.Now().Add(-30 * time.Second)
-	x := ReadIndexDirs([]string{third})
+	x := readIndexDirs([]string{third})
 	if x.Entries != 0 || len(x.Deleted) != 1 || x.Named[neverIndexed] {
 		t.Fatalf("invalid control: entries=%d deleted=%d named=%v", x.Entries, len(x.Deleted), x.Named[neverIndexed])
 	}
-	if x.Gone(neverIndexed, oldAt) || x.Gone(fresh, freshAt) {
-		t.Fatalf("zero entries must not trigger age fallback: old=%v fresh=%v", x.Gone(neverIndexed, oldAt), x.Gone(fresh, freshAt))
+	if x.gone(neverIndexed, oldAt) || x.gone(fresh, freshAt) {
+		t.Fatalf("zero entries must not trigger age fallback: old=%v fresh=%v", x.gone(neverIndexed, oldAt), x.gone(fresh, freshAt))
 	}
 
 	writeIndexEntryFixture(t, third, "readable", readable, false, nil, "")
-	x = ReadIndexDirs([]string{third})
-	if !x.Gone(neverIndexed, oldAt) || x.Gone(fresh, freshAt) || x.Gone(readable, oldAt) {
+	x = readIndexDirs([]string{third})
+	if !x.gone(neverIndexed, oldAt) || x.gone(fresh, freshAt) || x.gone(readable, oldAt) {
 		t.Fatalf("with readable entry: old=%v fresh=%v readable=%v; want true, false, false",
-			x.Gone(neverIndexed, oldAt), x.Gone(fresh, freshAt), x.Gone(readable, oldAt))
+			x.gone(neverIndexed, oldAt), x.gone(fresh, freshAt), x.gone(readable, oldAt))
 	}
 }

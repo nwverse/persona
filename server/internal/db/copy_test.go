@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -87,6 +88,39 @@ and a tab	and a \ backslash')`,
 	}
 	if err := from.pool.QueryRow(ctx, `SELECT count(*) FROM todos`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("the source changed: %d %v", n, err)
+	}
+}
+
+// The source's todo list version row is copied as it is, so the destination never starts behind it; the triggers
+// run again after the copy and keep advancing the version when a todo changes there.
+func TestCopyTablesCopiesTodoListSequence(t *testing.T) {
+	ctx := context.Background()
+	from, to := openMove(t)
+	execAll(t, from, []string{`INSERT INTO todos (id, title) VALUES ('t1', 'a')`})
+	srcSeq, err := from.TodoListSourceVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srcSeq == "0" || srcSeq == "1" {
+		t.Fatalf("the source sequence did not advance before the copy: %q", srcSeq)
+	}
+	if _, err := CopyTables(ctx, from, to, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	dstSeq, err := to.TodoListSourceVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dstSeq != srcSeq {
+		t.Fatalf("the copied todo list sequence = %s, want the source's %s", dstSeq, srcSeq)
+	}
+	execAll(t, to, []string{`INSERT INTO todos (id, title) VALUES ('t2', 'b')`})
+	nextSeq, err := to.TodoListSourceVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nextSeq <= dstSeq {
+		t.Fatalf("the sequence did not advance after a todo change in the destination: %s after %s", nextSeq, dstSeq)
 	}
 }
 
@@ -447,6 +481,10 @@ func TestCopyTablesRefusesDataBesideMigrationRows(t *testing.T) {
 			`INSERT INTO extension_retained_secrets (space_id, plugin, key_name, sealed, updated_at)
 				VALUES (` + detached + `, 'p', 'k', 's', now())`},
 		"authority frozen": {"health_authority", `UPDATE health_authority SET state = 'FROZEN', epoch = 2`},
+		// The migration seed is registered only as the row it wrote: a sequence that moved on means the database was
+		// already used, and that is data the copy must not overwrite.
+		"todo list sequence advanced": {"todo_list_seq",
+			`UPDATE todo_list_seq SET seq = seq + 1 WHERE singleton = 1`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			from, to := openMove(t)
@@ -549,6 +587,45 @@ func TestHubTablesAreTheHubSets(t *testing.T) {
 		if !slices.Contains(ManagerTables(), tbl) {
 			t.Errorf("%s: in a manager-set database, not in ManagerTables", tbl)
 		}
+	}
+}
+
+// Tables a controlled step creates or renames count as their set's, also for the check that a database is the manager's
+// alone (hubOnlyTables, sealed.go).
+func TestTableListsReadControlledMigrations(t *testing.T) {
+	before, hubOnly := ManagerTables(), hubOnlyTables()
+	sources := tableSources
+	t.Cleanup(func() { tableSources = sources })
+	tableSources = append(slices.Clone(sources), fstest.MapFS{
+		"migrations/manager/controlled/20990101000000_split.sql": {Data: []byte(`CREATE TABLE fixture_split (id text PRIMARY KEY);
+			ALTER TABLE todos RENAME TO fixture_renamed;
+			CREATE TABLE fixture_both (id text);`)},
+		"migrations/hub/controlled/20990101000000_hub.sql": {Data: []byte(`CREATE TABLE IF NOT EXISTS fixture_hub (id text);
+			CREATE TABLE fixture_both (id text);`)},
+	})
+	want := append(slices.Clone(before), "fixture_both", "fixture_renamed", "fixture_split")
+	slices.Sort(want)
+	if got := ManagerTables(); !slices.Equal(got, want) {
+		t.Errorf("ManagerTables() = %v, want %v", got, want)
+	}
+	want = append(slices.Clone(hubOnly), "fixture_hub")
+	slices.Sort(want)
+	if got := hubOnlyTables(); !slices.Equal(got, want) {
+		t.Errorf("hubOnlyTables() = %v, want %v", got, want)
+	}
+	if !slices.Contains(HubTables(), "fixture_both") {
+		t.Error("HubTables() misses a table of a controlled step")
+	}
+}
+
+// The shipped controlled files are in the table lists' sources, and never in what a start runs.
+func TestControlledMigrationsAreEmbeddedApart(t *testing.T) {
+	const file = "migrations/hub/controlled/20261213201709_retire_web_bundle_reviews.sql"
+	if b, err := controlledMigrations.ReadFile(file); err != nil || string(b) != retireWebBundleReviewsSQL {
+		t.Errorf("the table lists do not read %s: %v", file, err)
+	}
+	if _, err := migrations.ReadDir("migrations/hub/controlled"); err == nil {
+		t.Error("the ordinary migrations hold the controlled directory")
 	}
 }
 

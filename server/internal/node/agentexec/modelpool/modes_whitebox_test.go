@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -39,24 +38,18 @@ func httpStatusForRPC(err error) (int, string) {
 	return rec.Code, body.Code
 }
 
-type fakePaneDriver struct {
+type fakeTerminal struct {
 	screens   []string
 	idx       int
-	readErr   error
-	paneGone  bool
 	box       Box
-	canType   bool
 	texts     []string
 	keys      [][]string
 	onSendKey func(keys []string)
 }
 
-func (f *fakePaneDriver) AwaitingInput(string) bool { return false }
+func (f *fakeTerminal) AwaitingInput(string) bool { return false }
 
-func (f *fakePaneDriver) ReadPane(context.Context, string) (string, error) {
-	if f.readErr != nil {
-		return "", f.readErr
-	}
+func (f *fakeTerminal) ReadPane(context.Context, string) (string, error) {
 	if len(f.screens) == 0 {
 		return "", nil
 	}
@@ -64,7 +57,7 @@ func (f *fakePaneDriver) ReadPane(context.Context, string) (string, error) {
 	return f.screens[i], nil
 }
 
-func (f *fakePaneDriver) SendKeys(_ context.Context, _ string, keys ...string) error {
+func (f *fakeTerminal) SendKeys(_ context.Context, _ string, keys ...string) error {
 	f.keys = append(f.keys, slices.Clone(keys))
 	if f.onSendKey != nil {
 		f.onSendKey(keys)
@@ -76,31 +69,17 @@ func (f *fakePaneDriver) SendKeys(_ context.Context, _ string, keys ...string) e
 	return nil
 }
 
-func (f *fakePaneDriver) SendText(_ context.Context, _, text string) error {
+func (f *fakeTerminal) SendText(_ context.Context, _, text string) error {
 	f.texts = append(f.texts, text)
 	return nil
 }
 
-func (f *fakePaneDriver) HostPrompt(context.Context, string, string) error { return nil }
-func (f *fakePaneDriver) CanTypeText(string) bool                          { return f.canType }
-func (f *fakePaneDriver) StrayPicker(context.Context, string) (bool, error) {
-	return false, nil
-}
-func (f *fakePaneDriver) ClosePicker(context.Context, string) error { return nil }
-func (f *fakePaneDriver) ReadBox(context.Context, string) (Box, error) {
-	return f.box, nil
-}
-func (f *fakePaneDriver) DraftRefusal(Box) error      { return errors.New("draft") }
-func (f *fakePaneDriver) Wait(time.Duration)          {}
-func (f *fakePaneDriver) PaneGone(error) bool         { return f.paneGone }
-func (f *fakePaneDriver) DeliveryRefusal(error) error { return nil }
-func (f *fakePaneDriver) NoPaneForModes(string) error {
-	return &rpc.Error{Code: proto.CodeModesNotRunning, Message: "not running"}
-}
-func (f *fakePaneDriver) Refuse(code, message string, data json.RawMessage) error {
-	return &rpc.Error{Code: code, Message: message, Data: data}
-}
-func (f *fakePaneDriver) Logf(string, ...any) {}
+func (f *fakeTerminal) HostPrompt(context.Context, string, string) error { return nil }
+func (f *fakeTerminal) ReadBox(context.Context, string) (Box, error)     { return f.box, nil }
+func (f *fakeTerminal) DialogRefusal(plain string) error                 { return errors.New(plain) }
+func (f *fakeTerminal) Logf(string, ...any)                              {}
+
+func noWait(time.Duration) {}
 
 func TestMergeModesPrefersNewer(t *testing.T) {
 	old := time.Now().Add(-time.Minute)
@@ -140,11 +119,10 @@ func TestDriveEffortConfirmsForThisSession(t *testing.T) {
 		"2.1.2xx":        {"  ←/→ to adjust · Enter to confirm · Esc to cancel", "enter"},
 	} {
 		picker := effortSlider330Migrated(c.footer)
-		d := &fakePaneDriver{
+		d := &fakeTerminal{
 			screens: []string{empty, picker, picker, done},
-			canType: true,
 		}
-		if err := DriveEffort(context.Background(), d, "w1:p1", "medium"); err != nil {
+		if err := DriveEffort(context.Background(), d, "w1:p1", "medium", true, noWait); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if !slices.Equal(d.texts, []string{"/effort"}) {
@@ -167,24 +145,24 @@ func TestPickDefaultEffort(t *testing.T) {
 			"\n  ←/→ to adjust · Enter to confirm · s for this session only · Esc to cancel"
 	}
 	// Opened on xhigh; lefts land on low, one right reaches medium, the model's default.
-	d := &fakePaneDriver{screens: []string{picker(3), picker(0), picker(1), picker(2)}}
-	if err := pickDefaultEffort(context.Background(), d, "w1:p1"); err != nil {
+	d := &fakeTerminal{screens: []string{picker(3), picker(0), picker(1), picker(2)}}
+	if err := pickDefaultEffort(context.Background(), d, "w1:p1", noWait); err != nil {
 		t.Fatal(err)
 	}
 	if len(d.keys) != 2 || len(d.keys[0]) != 6 || d.keys[0][0] != "left" || !slices.Equal(d.keys[1], []string{"right"}) {
 		t.Fatalf("keys %v", d.keys)
 	}
 	// No slot marked as the default (an organization's setting): give up instead of guessing.
-	d = &fakePaneDriver{screens: []string{picker(0), picker(0), picker(2), picker(2), picker(2), picker(2)}}
-	if err := pickDefaultEffort(context.Background(), d, "w1:p1"); err == nil {
+	d = &fakeTerminal{screens: []string{picker(0), picker(0), picker(2), picker(2), picker(2), picker(2)}}
+	if err := pickDefaultEffort(context.Background(), d, "w1:p1", noWait); err == nil {
 		t.Fatal("no default found but no error")
 	}
 }
 
 func TestDriveTuiModeRefusalsAreCodedNot502(t *testing.T) {
 	t.Run("dialog open", func(t *testing.T) {
-		d := &fakePaneDriver{screens: []string{loadScreenFixture(t, "claude-2.1.312-trust-162.txt")}}
-		_, err := DriveTuiMode(context.Background(), d, "sid-a", "w1:p1", "plan")
+		d := &fakeTerminal{screens: []string{loadScreenFixture(t, "claude-2.1.312-trust-162.txt")}}
+		_, _, err := DriveTuiMode(context.Background(), d, "w1:p1", "plan", noWait)
 		status, code := httpStatusForRPC(err)
 		if status != http.StatusConflict || code != screen.DialogOpen {
 			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, screen.DialogOpen)
@@ -192,20 +170,11 @@ func TestDriveTuiModeRefusalsAreCodedNot502(t *testing.T) {
 	})
 
 	t.Run("missing composer", func(t *testing.T) {
-		d := &fakePaneDriver{screens: []string{"user@host:~/repo$ \n"}}
-		_, err := DriveTuiMode(context.Background(), d, "sid-a", "w1:p1", "plan")
+		d := &fakeTerminal{screens: []string{"user@host:~/repo$ \n"}}
+		_, _, err := DriveTuiMode(context.Background(), d, "w1:p1", "plan", noWait)
 		status, code := httpStatusForRPC(err)
 		if status != http.StatusConflict || code != proto.CodeModesNoComposer {
 			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesNoComposer)
-		}
-	})
-
-	t.Run("pane gone during read", func(t *testing.T) {
-		d := &fakePaneDriver{readErr: errors.New("pane_not_found"), paneGone: true}
-		_, err := DriveTuiMode(context.Background(), d, "sid-a", "w1:p1", "plan")
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != proto.CodeModesNotRunning {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesNotRunning)
 		}
 	})
 
@@ -217,14 +186,14 @@ func TestDriveTuiModeRefusalsAreCodedNot502(t *testing.T) {
 			"────────────\n❯ \n────────────\n⏵⏵ auto mode on (shift+tab to cycle)\n",
 		}
 		step := 0
-		d := &fakePaneDriver{screens: []string{cycle[0]}}
+		d := &fakeTerminal{screens: []string{cycle[0]}}
 		d.onSendKey = func(keys []string) {
 			if slices.Equal(keys, []string{"shift+tab"}) {
 				step = (step + 1) % len(cycle)
 				d.screens = []string{cycle[step]}
 			}
 		}
-		_, err := DriveTuiMode(context.Background(), d, "sid-a", "w1:p1", proto.ModeBypass)
+		_, _, err := DriveTuiMode(context.Background(), d, "w1:p1", proto.ModeBypass, noWait)
 		status, code := httpStatusForRPC(err)
 		if status != http.StatusConflict || code != proto.CodeModesBypassUnavailable {
 			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesBypassUnavailable)
@@ -232,8 +201,8 @@ func TestDriveTuiModeRefusalsAreCodedNot502(t *testing.T) {
 	})
 
 	t.Run("non-bypass cycle exhausted", func(t *testing.T) {
-		d := &fakePaneDriver{screens: []string{"────────────\n❯ \n────────────\n? for shortcuts\n"}}
-		_, err := DriveTuiMode(context.Background(), d, "sid-a", "w1:p1", "plan")
+		d := &fakeTerminal{screens: []string{"────────────\n❯ \n────────────\n? for shortcuts\n"}}
+		_, _, err := DriveTuiMode(context.Background(), d, "w1:p1", "plan", noWait)
 		status, code := httpStatusForRPC(err)
 		if status != http.StatusConflict || code != proto.CodeModesTUIFailed {
 			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesTUIFailed)
@@ -297,92 +266,7 @@ func TestEffortPickerShown(t *testing.T) {
 	}
 }
 
-type fakeStoppedPort struct {
-	validID         bool
-	assistant       bool
-	runtimeAssist   bool
-	guest           bool
-	outsideClaude   bool
-	externalCodex   bool
-	hasCodexPath    bool
-	hasTraexPath    bool
-	runtimeKnown    bool
-	switchErr       error
-	stateAvail      bool
-	hasState        bool
-	state           StoppedState
-	launcherOK      bool
-	transcriptPath  string
-	transcriptCwd   string
-	sessionCwd      string
-	resolveModel    func(launcher, model string) (string, error)
-	prevMode        string
-	prevEffort      string
-	pickedModel     string
-	nowNano         int64
-	updatedPatch    *StoppedSettingsPatch
-	createdExternal bool
-	createdCwd      string
-	clearedModel    bool
-	notedModel      string
-	followedMode    string
-	notified        int
-}
-
-func (f *fakeStoppedPort) ValidID(string) bool                    { return f.validID }
-func (f *fakeStoppedPort) IsAssistantSession(string) bool         { return f.assistant }
-func (f *fakeStoppedPort) IsRuntimeAssistant(string) bool         { return f.runtimeAssist }
-func (f *fakeStoppedPort) IsGuest(string) bool                    { return f.guest }
-func (f *fakeStoppedPort) OutsideClaude(string) bool              { return f.outsideClaude }
-func (f *fakeStoppedPort) ExternalCodex(string) bool              { return f.externalCodex }
-func (f *fakeStoppedPort) HasCodexPath(string) bool               { return f.hasCodexPath }
-func (f *fakeStoppedPort) HasTraexPath(string) bool               { return f.hasTraexPath }
-func (f *fakeStoppedPort) RuntimeBelongsOrKnown(string) bool      { return f.runtimeKnown }
-func (f *fakeStoppedPort) SwitchingRefusal(string) error          { return f.switchErr }
-func (f *fakeStoppedPort) StateAvailable() bool                   { return f.stateAvail }
-func (f *fakeStoppedPort) AwaitStateLoaded(context.Context) error { return nil }
-func (f *fakeStoppedPort) StateGet(string) (StoppedState, bool)   { return f.state, f.hasState }
-func (f *fakeStoppedPort) StoppedLauncherOK(string) bool          { return f.launcherOK }
-func (f *fakeStoppedPort) TranscriptPath(string) string           { return f.transcriptPath }
-func (f *fakeStoppedPort) TranscriptCwd(string) string            { return f.transcriptCwd }
-func (f *fakeStoppedPort) SessionCwd(string) string               { return f.sessionCwd }
-func (f *fakeStoppedPort) ValidateModes(mode, effort string) error {
-	return ValidateModeEffort(mode, effort)
-}
-func (f *fakeStoppedPort) ModelCommand(string) error        { return nil }
-func (f *fakeStoppedPort) IsDefaultAlias(model string) bool { return model == "default" }
-func (f *fakeStoppedPort) ResolveModel(_ context.Context, launcher, model string) (string, error) {
-	if f.resolveModel != nil {
-		return f.resolveModel(launcher, model)
-	}
-	return model, nil
-}
-func (f *fakeStoppedPort) ModesOf(string) (string, string) { return f.prevMode, f.prevEffort }
-func (f *fakeStoppedPort) PickedModel(string) string       { return f.pickedModel }
-func (f *fakeStoppedPort) NowNano() int64                  { return f.nowNano }
-func (f *fakeStoppedPort) UpdateExisting(_ string, patch StoppedSettingsPatch) bool {
-	p := patch
-	f.updatedPatch = &p
-	return true
-}
-func (f *fakeStoppedPort) CreateExternal(_ string, cwd string, patch StoppedSettingsPatch) {
-	p := patch
-	f.createdExternal = true
-	f.createdCwd = cwd
-	f.updatedPatch = &p
-}
-func (f *fakeStoppedPort) SetRestartCleared(string)         {}
-func (f *fakeStoppedPort) NoteModes(string, string, string) {}
-func (f *fakeStoppedPort) ClearMemoryModel(string)          { f.clearedModel = true }
-func (f *fakeStoppedPort) NoteModel(_ string, m string)     { f.notedModel = m }
-func (f *fakeStoppedPort) FollowResumeMode(_ string, m string) {
-	f.followedMode = m
-}
-func (f *fakeStoppedPort) ForgetOfflineScan()  {}
-func (f *fakeStoppedPort) NotifySessions()     { f.notified++ }
-func (f *fakeStoppedPort) Logf(string, ...any) {}
-
-func TestIsClaudeResumeRecordAndSaveStoppedSettings(t *testing.T) {
+func TestIsClaudeResumeRecord(t *testing.T) {
 	if !IsClaudeResumeRecord(true, "w1:p1", "claude", "claude", false) {
 		t.Fatal("explicit pane+claude launcher should be a resume record")
 	}
@@ -395,139 +279,4 @@ func TestIsClaudeResumeRecordAndSaveStoppedSettings(t *testing.T) {
 	if IsClaudeResumeRecord(true, "w1:p1", "codex", "codex", false) {
 		t.Fatal("codex launcher must not count as claude resume record")
 	}
-
-	t.Run("updates existing stopped session and resolves default alias to empty model", func(t *testing.T) {
-		p := &fakeStoppedPort{
-			validID:    true,
-			stateAvail: true,
-			hasState:   true,
-			state:      NewStoppedState("claude", "claude-opus-4-6"),
-			launcherOK: true,
-			prevMode:   "default",
-			nowNano:    42,
-		}
-		saved, changed, err := SaveStoppedSettings(context.Background(), p, "sid-a", "default", proto.ModeBypass, "high")
-		if err != nil || !saved || !changed {
-			t.Fatalf("SaveStoppedSettings = (%v, %v, %v), want (true, true, nil)", saved, changed, err)
-		}
-		if p.updatedPatch == nil || p.updatedPatch.Mode() != proto.ModeBypass || p.updatedPatch.Effort() != "high" || p.updatedPatch.Model() != "" || !p.clearedModel {
-			t.Fatalf("unexpected patch=%+v clearedModel=%v", p.updatedPatch, p.clearedModel)
-		}
-		if p.followedMode != proto.ModeBypass || p.notified != 1 {
-			t.Fatalf("followedMode=%q notified=%d", p.followedMode, p.notified)
-		}
-	})
-
-	t.Run("unresolved managed model returns error without mutating state", func(t *testing.T) {
-		p := &fakeStoppedPort{
-			validID:    true,
-			stateAvail: true,
-			hasState:   true,
-			state:      NewStoppedState("gw", "route/prev"),
-			launcherOK: true,
-			resolveModel: func(string, string) (string, error) {
-				return "", &rpc.Error{Code: "assistant_model_unresolved", Message: "unmapped"}
-			},
-		}
-		saved, changed, err := SaveStoppedSettings(context.Background(), p, "sid-a", "opus", "", "")
-		if err == nil || saved || changed || p.updatedPatch != nil {
-			t.Fatalf("expected unresolved refusal without update, got saved=%v changed=%v err=%v patch=%+v", saved, changed, err, p.updatedPatch)
-		}
-	})
-
-	t.Run("creates external record from transcript when no persisted state exists", func(t *testing.T) {
-		p := &fakeStoppedPort{
-			validID:        true,
-			stateAvail:     true,
-			transcriptPath: "/tmp/t.jsonl",
-			transcriptCwd:  "/work/ext",
-			nowNano:        99,
-		}
-		saved, changed, err := SaveStoppedSettings(context.Background(), p, "sid-a", "", proto.ModeBypass, "high")
-		if err != nil || !saved || !changed || !p.createdExternal || p.createdCwd != "/work/ext" {
-			t.Fatalf("external save = (%v, %v, %v) created=%v cwd=%q", saved, changed, err, p.createdExternal, p.createdCwd)
-		}
-	})
-
-	t.Run("rejects unknown session without state or transcript", func(t *testing.T) {
-		p := &fakeStoppedPort{validID: true, stateAvail: true}
-		saved, changed, err := SaveStoppedSettings(context.Background(), p, "sid-b", "", proto.ModeBypass, "")
-		if err != nil || saved || changed {
-			t.Fatalf("unknown session = (%v, %v, %v), want (false, false, nil)", saved, changed, err)
-		}
-	})
-}
-
-type bypassUpdateFake struct {
-	liveModeUpdateFake
-	canBypass      bool
-	procKnown      bool
-	restartErr     error
-	queueErr       error
-	paneStopped    bool
-	saveStoppedOK  bool
-	saveStoppedChg bool
-	tuiCalls       int
-}
-
-func (f *bypassUpdateFake) CanBypassKnown(context.Context, string) (bool, bool) {
-	return f.canBypass, f.procKnown
-}
-func (f *bypassUpdateFake) Restartable(context.Context, string) error { return f.restartErr }
-func (f *bypassUpdateFake) QueueModeRestart(context.Context, string, string) error {
-	return f.queueErr
-}
-func (f *bypassUpdateFake) IsRestartProcessUnknown(err error) bool {
-	return err != nil && err == f.queueErr
-}
-func (f *bypassUpdateFake) PaneProcessStopped(context.Context, string, string) bool {
-	return f.paneStopped
-}
-func (f *bypassUpdateFake) SaveStopped(context.Context, string, string, string, string) (bool, bool, error) {
-	return f.saveStoppedOK, f.saveStoppedChg, nil
-}
-func (f *bypassUpdateFake) Refuse(code, message string, data json.RawMessage) error {
-	return &rpc.Error{Code: code, Message: message, Data: data}
-}
-func (f *bypassUpdateFake) TuiSetMode(context.Context, string, string, string) (bool, error) {
-	f.tuiCalls++
-	return true, nil
-}
-
-func TestUpdateModesBypassNonRestartableAndStoppedFallback(t *testing.T) {
-	t.Run("known non-restartable process returns 409 modes_bypass_unavailable without shift+tab", func(t *testing.T) {
-		f := &bypassUpdateFake{
-			canBypass:  false,
-			procKnown:  true,
-			restartErr: errors.New("unknown launcher"),
-		}
-		err := UpdateModes(context.Background(), "sid-a", proto.ModeBypass, "", nil, nil, nil, nil, f)
-		status, code := httpStatusForRPC(err)
-		if status != http.StatusConflict || code != proto.CodeModesBypassUnavailable {
-			t.Fatalf("status=%d code=%q err=%v, want 409 %s", status, code, err, proto.CodeModesBypassUnavailable)
-		}
-		if f.tuiCalls != 0 {
-			t.Fatalf("expected 0 TuiSetMode calls, got %d", f.tuiCalls)
-		}
-	})
-
-	t.Run("unknown restart process on stopped pane falls back to SaveStopped resume", func(t *testing.T) {
-		f := &bypassUpdateFake{
-			canBypass:      false,
-			procKnown:      false,
-			queueErr:       errors.New("process unknown"),
-			paneStopped:    true,
-			saveStoppedOK:  true,
-			saveStoppedChg: true,
-		}
-		var changed bool
-		var applied string
-		err := UpdateModes(context.Background(), "sid-a", proto.ModeBypass, "high", nil, &changed, &applied, nil, f)
-		if err != nil {
-			t.Fatalf("UpdateModes fallback error: %v", err)
-		}
-		if applied != "resume" || !changed {
-			t.Fatalf("applied=%q changed=%v, want resume/true", applied, changed)
-		}
-	})
 }

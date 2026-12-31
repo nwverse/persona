@@ -63,7 +63,8 @@ type Curator struct {
 	// patterns first, internal/overview).
 	ProfileInput profile.InputProvider
 	// Workers > 1: the daily pass makes up to this many model calls at once (curate/prefetch.go); 0 or 1: one at a time.
-	Workers int
+	Workers   int
+	workersMu sync.RWMutex
 	// Pressure, when set, is the host's pressure: the daily pass gives way to it (curate/yield.go). nil: never.
 	Pressure pressure.Source
 	// TuneGovernor adjusts a pass's governor before it starts (tests replace its clock; nil in production).
@@ -124,6 +125,14 @@ type Curator struct {
 	// CommitPhaseObserver records the S5 commit ordering (save, ledger release,
 	// publish, unlock, post-commit reclaim). For tests only; nil in production.
 	CommitPhaseObserver func(phase, detail string)
+	// DailyHeartbeatInterval overrides the 60s daily progress heartbeat cadence
+	// (0 uses DefaultDailyHeartbeatInterval). Intended for tests.
+	DailyHeartbeatInterval time.Duration
+	// Stage1ReadTimeout overrides the 120s per-call timeout on Stage-1 platform
+	// reads (0 uses DefaultStage1ReadTimeout).
+	Stage1ReadTimeout time.Duration
+	// Stage1OptionalSourceTimeout overrides the 10m fallback ceiling per multi-page Stage-1 source or unit Day read.
+	Stage1OptionalSourceTimeout time.Duration
 
 	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
 	// and LiveDelta drain commits) so releasing c.St.Lock() between weekly stages/batches never lets concurrent
@@ -131,12 +140,16 @@ type Curator struct {
 	// Fast-Path (RunFast) and mark_wrong/restore append to live-delta.jsonl WITHOUT acquiring runMu.
 	runMu sync.Mutex
 	// fastMu serializes concurrent RunFast invocations against each other without ever contending on runMu.
-	fastMu         sync.Mutex
-	forgetMu       sync.Mutex
-	forgetEpoch    uint64
-	forgottenEpoch map[string]uint64
-	authReadEpoch  map[string]uint64
-	hooksMu        sync.RWMutex
+	fastMu          sync.Mutex
+	fastOuterMu     sync.Mutex   // serializes the optional yesterday + today RunFast sequence
+	fastArmRequired atomic.Bool  // one 0 -> enabled transition advances existing cursors without model calls
+	fastPending     atomic.Int64 // owner-speaking units left for the next fast run
+	fastSweptDay    string       // previous day whose unfinished fast units were checked in this process
+	forgetMu        sync.Mutex
+	forgetEpoch     uint64
+	forgottenEpoch  map[string]uint64
+	authReadEpoch   map[string]uint64
+	hooksMu         sync.RWMutex
 	// cfgMu is a leaf lock protecting concurrent reads and hot-reload updates to Cfg.
 	// Invariants:
 	//   - Never acquire any other lock or invoke external callbacks while holding cfgMu.
@@ -153,12 +166,16 @@ type Curator struct {
 	// dailyCommitting mirrors DailyCheckpointMeta.Committing in memory for lock-free drain status polling.
 	dailyCommitting atomic.Bool
 	claimsReread    *claimsRereadPass
+	// Per-run watermark for Curator.batch: live digested count when the last all-400 batch was skipped.
+	all400Run      *store.Run
+	all400LastLive int
 	// bodyStateSkipMu tracks units skipped by KB completeness envelope (Contract 1)
 	// so terminal skip states are recorded without writing Done and clear automatically
 	// once the body arrives (body_state becomes complete/truncated or body_bytes > 0).
 	bodyStateSkipMu        sync.Mutex
 	bodyStateSkips         map[string]string
 	bodyStateSkipRunCounts map[string]int
+	bodyStateSkipRunByRef  map[string]string
 	// fastObsSink captures per-sighting ClaimObs on isolated staging Curators during RunFast
 	// so LiveDeltaFastObserve carries strictly this fast sighting's observations rather than
 	// the whole cloned entry's historical groups.
@@ -271,7 +288,7 @@ func (c *Curator) CloneForIsolatedRun(st *store.Store, src kbsrc.Source) *Curato
 		Logf:         c.Logf,
 		Extension:    c.Extension,
 		ProfileInput: c.ProfileInput,
-		Workers:      c.Workers,
+		Workers:      c.workers(),
 		Hub:          c.Hub,
 		Collect:      c.Collect,
 		PostWeekly:   c.PostWeekly,
@@ -310,17 +327,22 @@ func (c *Curator) BackgroundPaused() bool {
 	return c.Config().PauseBackground
 }
 
-// weeklyWorkers bounds concurrent model calls for weekly parallel stages (mergeClasses, reviewImpact) to [1, 4].
-func (c *Curator) weeklyWorkers() int {
-	w := c.Workers
-	if w < 1 {
-		w = 1
-	}
-	if w > model.LimitConcurrent {
-		w = model.LimitConcurrent
-	}
-	return w
+// SetWorkers updates the worker width used by subsequent curation stages.
+func (c *Curator) SetWorkers(n int) {
+	c.workersMu.Lock()
+	c.Workers = n
+	c.workersMu.Unlock()
 }
+
+// workers bounds concurrent curation model work to [1, model.LimitConcurrent].
+func (c *Curator) workers() int {
+	c.workersMu.RLock()
+	w := c.Workers
+	c.workersMu.RUnlock()
+	return min(max(w, 1), model.LimitConcurrent)
+}
+
+func (c *Curator) weeklyWorkers() int { return c.workers() }
 
 // Kinds of entities the daily pass reads. Every source goes through one pipeline: chats of any source (Lark, mail,
 // WeChat, GitHub…), documents, meetings, events and recordings, and the hub's other sources (internal/sources: agent
@@ -382,8 +404,12 @@ func (c *Curator) recordBodyStateSkip(ref, state string) {
 	if c.bodyStateSkipRunCounts == nil {
 		c.bodyStateSkipRunCounts = map[string]int{}
 	}
+	if c.bodyStateSkipRunByRef == nil {
+		c.bodyStateSkipRunByRef = map[string]string{}
+	}
 	c.bodyStateSkips[ref] = state
 	c.bodyStateSkipRunCounts[state]++
+	c.bodyStateSkipRunByRef[ref] = state
 }
 
 func (c *Curator) clearBodyStateSkip(ref string) {
@@ -392,6 +418,7 @@ func (c *Curator) clearBodyStateSkip(ref string) {
 	}
 	c.bodyStateSkipMu.Lock()
 	delete(c.bodyStateSkips, ref)
+	delete(c.bodyStateSkipRunByRef, ref)
 	c.bodyStateSkipMu.Unlock()
 }
 
@@ -613,10 +640,29 @@ func (c *Curator) drainBodyStateSkipCounts() map[string]int {
 	c.bodyStateSkipMu.Lock()
 	defer c.bodyStateSkipMu.Unlock()
 	if len(c.bodyStateSkipRunCounts) == 0 {
+		c.bodyStateSkipRunByRef = nil
 		return nil
 	}
 	out := c.bodyStateSkipRunCounts
 	c.bodyStateSkipRunCounts = nil
+	c.bodyStateSkipRunByRef = nil
+	return out
+}
+
+// drainBodyStateSkipRunRefs returns per-ref body-state skips recorded in the current read
+// attempt (replacing duplicates on retry) and clears both run-scoped skip maps.
+func (c *Curator) drainBodyStateSkipRunRefs() map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.bodyStateSkipMu.Lock()
+	defer c.bodyStateSkipMu.Unlock()
+	c.bodyStateSkipRunCounts = nil
+	if len(c.bodyStateSkipRunByRef) == 0 {
+		return nil
+	}
+	out := c.bodyStateSkipRunByRef
+	c.bodyStateSkipRunByRef = nil
 	return out
 }
 
@@ -735,8 +781,23 @@ func (c *Curator) language() string {
 // any group, and every check downstream (triage's mentions, the window's "owner named", the graph's owner node)
 // would take them for the owner. Lines by the owner are recognised by their speaker (norm.Me), not by name.
 func (c *Curator) ownerNames(ctx context.Context) []string {
+	out, _ := c.ownerNamesWithBudget(ctx)
+	return out
+}
+
+func (c *Curator) ownerNamesWithBudget(ctx context.Context) ([]string, error) {
 	var out []string
-	o, err := c.src(ctx).Owner(ctx)
+	var o wire.KBOwner
+	var err error
+	if src := c.src(ctx); src != nil {
+		o, err = src.Owner(ctx)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, ErrDailyStage1ReadTimeout) {
+		return nil, err
+	}
 	if err == nil {
 		out = append(out, o.Name)
 		out = append(out, o.Aliases...)
@@ -756,7 +817,7 @@ func (c *Curator) ownerNames(ctx context.Context) []string {
 			clean = append(clean, n)
 		}
 	}
-	return voice.Names(clean)
+	return voice.Names(clean), nil
 }
 
 // units lists every entity with material on day, from every source at once (kb.recent). A chat's entry carries
@@ -798,9 +859,446 @@ func (c *Curator) unitsWithStatsAndRecordingResolutions(ctx context.Context, day
 // the existing unit frame remains readable even when a later edit moved its
 // Updated timestamp past the target-day end.
 func (c *Curator) unitsWithStatsAndRecordingResolutionsAllowingPastEnd(ctx context.Context, day string, allowPastEnd func(kind, id string) bool) ([]Unit, int, []recordingDirtyResolution, error) {
-	var resolutions []recordingDirtyResolution
-	us, refused, err := c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, nil, nil, &resolutions, allowPastEnd)
+	us, refused, _, _, resolutions, err := c.unitsWithStatsAndRecordingResolutionsAndRefusals(ctx, day, allowPastEnd, false)
 	return us, refused, resolutions, err
+}
+
+func (c *Curator) unitsWithStatsAndRecordingResolutionsAndRefusals(ctx context.Context, day string, allowPastEnd func(kind, id string) bool, deferRelayVerify bool) ([]Unit, int, []dailyRefusedEntry, int, []recordingDirtyResolution, error) {
+	var resolutions []recordingDirtyResolution
+	us, refused, refusedEntries, pickups, err := c.unitsWhereForKindsWithStatsAndResolutionsAndRefusals(ctx, day, nil, nil, &resolutions, allowPastEnd, deferRelayVerify)
+	return us, refused, refusedEntries, pickups, resolutions, err
+}
+
+type convMetaStore interface {
+	ExportConversationMeta(chatID string) (convsrc.ConversationSnapshot, bool)
+	SeedConversationMeta(snaps []convsrc.ConversationSnapshot)
+}
+
+func (c *Curator) convMetaSource() convMetaStore {
+	if c == nil {
+		return nil
+	}
+	cur := c.Src
+	for cur != nil {
+		if cms, ok := cur.(convMetaStore); ok {
+			return cms
+		}
+		switch s := cur.(type) {
+		case *kbsrc.DryRun:
+			cur = s.Source
+		case *srcs.Source:
+			cur = s.Source
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (c *Curator) captureRefusedEntry(e wire.KBEntry, isExtraRec, pickup bool, fp string, hadDocObsRec bool) dailyRefusedEntry {
+	item := dailyRefusedEntry{
+		Entry:        e,
+		IsExtraRec:   isExtraRec,
+		Pickup:       pickup,
+		FP:           fp,
+		HadDocObsRec: hadDocObsRec,
+	}
+	if e.Kind == "chats" && strings.HasPrefix(e.ID, convsrc.Prefix) {
+		if cms := c.convMetaSource(); cms != nil {
+			if snap, ok := cms.ExportConversationMeta(e.ID); ok && convsrc.Prefix+strings.TrimSpace(snap.ID) == e.ID {
+				item.ConvMeta = &snap
+			}
+		}
+		if item.ConvMeta == nil {
+			id := strings.TrimPrefix(e.ID, convsrc.Prefix)
+			item.ConvMeta = &convsrc.ConversationSnapshot{
+				ID:         id,
+				Title:      e.Name,
+				Updated:    e.Updated,
+				Space:      convsrc.InferSpace(e.ID, e.Name),
+				Unverified: e.Extra == "assistant:unverified",
+			}
+		}
+	}
+	return item
+}
+
+func (c *Curator) seedRefusedConvMeta(entries []dailyRefusedEntry) {
+	cms := c.convMetaSource()
+	if cms == nil || len(entries) == 0 {
+		return
+	}
+	var snaps []convsrc.ConversationSnapshot
+	for _, item := range entries {
+		if item.Entry.Kind == "chats" && strings.HasPrefix(item.Entry.ID, convsrc.Prefix) {
+			if item.ConvMeta != nil && convsrc.Prefix+strings.TrimSpace(item.ConvMeta.ID) == item.Entry.ID {
+				snaps = append(snaps, *item.ConvMeta)
+			} else {
+				snaps = append(snaps, convsrc.ConversationSnapshot{
+					ID:         strings.TrimPrefix(item.Entry.ID, convsrc.Prefix),
+					Title:      item.Entry.Name,
+					Updated:    item.Entry.Updated,
+					Space:      convsrc.InferSpace(item.Entry.ID, item.Entry.Name),
+					Unverified: item.Entry.Extra == "assistant:unverified",
+				})
+			}
+		}
+	}
+	if len(snaps) > 0 {
+		cms.SeedConversationMeta(snaps)
+	}
+}
+
+// stage1ErrorCode returns only a fixed content-free error code (never platform error
+// prose, titles, or file paths) for Stage-1 logs and checkpoint LastError metadata.
+func stage1ErrorCode(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, ErrDailyStage1ReadTimeout):
+		return "stage1_timeout"
+	case errors.Is(err, convsrc.ErrAway):
+		return "assistant_away"
+	case errors.Is(err, ErrBackgroundPaused):
+		return "background_paused"
+	case errors.Is(err, pressure.ErrSuspended):
+		return "host_suspended"
+	case errors.Is(err, ErrDailyReadRefusedRetry):
+		return "read_refused_retry"
+	case errors.Is(err, kbsrc.ErrNotFound):
+		return "not_found"
+	case errors.Is(err, kbsrc.ErrReadRefused):
+		return readRefusedCode(err)
+	}
+	var e *ext.Error
+	if errors.As(err, &e) {
+		switch e.Code {
+		case "bad_request", "forbidden", "refused", "conversation_deleted",
+			"internal", "unavailable", "rate_limited", "timeout", "unauthorized",
+			wire.AssistantErrorCodeNotFound, wire.ErrorCodePermissionDenied:
+			return e.Code
+		}
+		return "rpc_error"
+	}
+	return "read_error"
+}
+
+// sanitizeCheckpointError ensures raw platform *ext.Error prose never reaches checkpoint meta.LastError.
+func sanitizeCheckpointError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var extErr *ext.Error
+	if errors.As(err, &extErr) {
+		return "rpc_error:" + stage1ErrorCode(err)
+	}
+	return err.Error()
+}
+
+// sanitizeStage1ReadError strips raw platform error prose/paths while preserving errors.Is
+// classification for cancellation, timeouts, pause, host pressure, and assistant-away errors.
+func sanitizeStage1ReadError(day string, err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, context.DeadlineExceeded)
+	case errors.Is(err, convsrc.ErrAway):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, convsrc.ErrAway)
+	case errors.Is(err, ErrBackgroundPaused):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, ErrBackgroundPaused)
+	case errors.Is(err, pressure.ErrSuspended):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, pressure.ErrSuspended)
+	case errors.Is(err, ErrDailyStage1ReadTimeout):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, ErrDailyStage1ReadTimeout)
+	case errors.Is(err, ErrDailyReadRefusedRetry):
+		return fmt.Errorf("daily %s stage-1 read: %w", day, ErrDailyReadRefusedRetry)
+	default:
+		return fmt.Errorf("daily %s stage-1 read failed (code=%s)", day, stage1ErrorCode(err))
+	}
+}
+
+// stage1FoldState shares doc/meeting pickup filtering, content-hash dedup, 60-pickup cap,
+// and ObsFP assignment identically between the initial Stage-1 pass and retryRefusedUnits.
+type stage1FoldState struct {
+	pickups             int
+	pickupsCapped       int
+	pickupsUnchanged    int
+	pickupsMentionsOnly int
+	authoredSuspect     map[string]int
+}
+
+func (f *stage1FoldState) fold(c *Curator, day, kind string, pickup bool, fp string, rec *docObsRecord, u Unit, ok bool) (Unit, bool) {
+	if !ok {
+		return Unit{}, false
+	}
+	if pickup && kind == "docs" && isMentionsOnlyDoc(u.Meta.Signals) {
+		f.pickupsMentionsOnly++
+		return Unit{}, false
+	}
+	if fp != "" && u.ObsHash != "" {
+		u.ObsFP = fp
+		if pickup {
+			if cur := c.docObsOf(u.Ref); cur != nil && cur.hash == u.ObsHash && cur.day != day {
+				f.pickupsUnchanged++ // the entry moved, the text did not
+				return Unit{}, false
+			}
+		}
+	}
+	if pickup && rec == nil {
+		if f.pickups >= docObsPickupCap {
+			f.pickupsCapped++
+			return Unit{}, false
+		}
+		f.pickups++
+	}
+	if u.docSuspect != "" {
+		if f.authoredSuspect == nil {
+			f.authoredSuspect = map[string]int{}
+		}
+		f.authoredSuspect[u.docSuspect]++
+	}
+	return u, true
+}
+
+// retryRefusedUnits re-reads only the previously refused (or re-dirtied) Stage-1 entries
+// without calling kb.recent or re-reading already-read units. It shares the same doc/meeting
+// folding rules, convsrc metadata seeding, unit timeout retry, and unverified degradation as
+// the initial Stage-1 read.
+func (c *Curator) retryRefusedUnits(ctx context.Context, day string, entries []dailyRefusedEntry, initialPickups int, resolutions *[]recordingDirtyResolution) (recovered []Unit, stillRefused []dailyRefusedEntry, pickups int, err error) {
+	c.seedRefusedConvMeta(entries)
+	tracker := stage1TrackerOf(ctx)
+	fstate := stage1FoldState{pickups: initialPickups}
+	pickupsReserved := 0
+	var tstate stage1TimeoutState
+
+	for _, item := range entries {
+		if err := yieldStep(ctx); err != nil {
+			return nil, stillRefused, fstate.pickups, err
+		}
+		e := item.Entry
+		kind := e.Kind
+		if kind == "recordings" && !c.recordingsEnabled() {
+			continue
+		}
+		var rec *docObsRecord
+		if item.Pickup {
+			rec = c.docObsOf(kind + "/" + e.ID)
+			if rec != nil && item.FP != "" && rec.fp == item.FP && rec.day != day {
+				fstate.pickupsUnchanged++
+				continue
+			}
+			if rec == nil && !item.HadDocObsRec && fstate.pickups+pickupsReserved >= docObsPickupCap {
+				fstate.pickupsCapped++
+				continue
+			}
+		}
+		unitRef := kind + "/" + e.ID
+		unitCtx := withStage1UnitScope(ctx, unitRef)
+		resLen := 0
+		if resolutions != nil {
+			resLen = len(*resolutions)
+		}
+		var (
+			u    Unit
+			ok   bool
+			uErr error
+		)
+		if item.IsExtraRec {
+			u, ok, uErr = c.recordingUnitWithResolutions(unitCtx, e, day, false, resolutions)
+		} else {
+			u, ok, uErr = c.unitWithResolutions(unitCtx, kind, e, day, resolutions)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, stillRefused, fstate.pickups, ctx.Err()
+		}
+		if cerr := tracker.commonTimeoutErr(); cerr != nil {
+			return nil, stillRefused, fstate.pickups, cerr
+		}
+		uTimedOut := tracker.hasUnitTimeout(unitRef) || errors.Is(uErr, ErrDailyStage1ReadTimeout)
+		if uTimedOut {
+			if resolutions != nil && len(*resolutions) > resLen {
+				*resolutions = (*resolutions)[:resLen]
+			}
+			isUnverified := kind == "chats" && (e.Extra == "assistant:unverified" || (item.ConvMeta != nil && item.ConvMeta.Unverified))
+			if isUnverified {
+				tracker.resolveUnit(unitRef)
+				tstate.items = append(tstate.items, stage1TimeoutItem{
+					kind:         kind,
+					entry:        e,
+					pickup:       item.Pickup,
+					fp:           item.FP,
+					rec:          rec,
+					hadDocObsRec: item.HadDocObsRec || rec != nil,
+					isExtraRec:   item.IsExtraRec,
+					unverified:   true,
+					convMeta:     item.ConvMeta,
+				})
+				continue
+			}
+			if item.Pickup && rec == nil && !item.HadDocObsRec {
+				pickupsReserved++
+			}
+			tstate.total++
+			tstate.consecutive++
+			tstate.items = append(tstate.items, stage1TimeoutItem{
+				kind:         kind,
+				entry:        e,
+				pickup:       item.Pickup,
+				fp:           item.FP,
+				rec:          rec,
+				hadDocObsRec: item.HadDocObsRec || rec != nil,
+				isExtraRec:   item.IsExtraRec,
+				convMeta:     item.ConvMeta,
+			})
+			if tstate.consecutive >= stage1MaxConsecutiveTimeouts {
+				return nil, stillRefused, fstate.pickups, fmt.Errorf("%w: daily %s stage-1 aborted after %d consecutive unit timeouts (total=%d)",
+					ErrDailyStage1ReadTimeout, day, tstate.consecutive, tstate.total)
+			}
+			continue
+		}
+		tstate.consecutive = 0
+		if uErr != nil {
+			if errors.Is(uErr, kbsrc.ErrReadRefused) {
+				stillRefused = append(stillRefused, item)
+				c.logf("read %s: skipped refused %s/%s (code=%s)", day, kind, e.ID, readRefusedCode(uErr))
+				continue
+			}
+			if item.IsExtraRec {
+				c.logf("daily %s stage S1 refusal retry: recording skipped (code=%s)", day, stage1ErrorCode(uErr))
+				continue
+			}
+			return nil, stillRefused, fstate.pickups, sanitizeStage1ReadError(day, uErr)
+		}
+		if item.IsExtraRec {
+			if ok {
+				recovered = append(recovered, u)
+			}
+		} else {
+			effectiveRec := rec
+			if effectiveRec == nil && item.HadDocObsRec {
+				effectiveRec = &docObsRecord{}
+			}
+			if folded, keep := fstate.fold(c, day, kind, item.Pickup, item.FP, effectiveRec, u, ok); keep {
+				recovered = append(recovered, folded)
+			}
+		}
+	}
+
+	if len(tstate.items) > 0 {
+		c.logf("daily %s stage S1 retrying %d timed-out unit(s)", day, len(tstate.items))
+		stillTimedOut := 0
+		unverifiedSkipped := 0
+		retryConsecutive := 0
+		for _, item := range tstate.items {
+			if err := yieldStep(ctx); err != nil {
+				return nil, stillRefused, fstate.pickups, err
+			}
+			unitRef := item.kind + "/" + item.entry.ID
+			tracker.beginUnitRetry(unitRef)
+			unitCtx := withStage1UnitScope(ctx, unitRef)
+			resLen := 0
+			if resolutions != nil {
+				resLen = len(*resolutions)
+			}
+			var (
+				u    Unit
+				ok   bool
+				uErr error
+			)
+			if item.isExtraRec {
+				u, ok, uErr = c.recordingUnitWithResolutions(unitCtx, item.entry, day, false, resolutions)
+			} else {
+				u, ok, uErr = c.unitWithResolutions(unitCtx, item.kind, item.entry, day, resolutions)
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, stillRefused, fstate.pickups, ctx.Err()
+			}
+			if cerr := tracker.commonTimeoutErr(); cerr != nil {
+				return nil, stillRefused, fstate.pickups, cerr
+			}
+			uTimedOut := tracker.hasUnitRetryTimeout(unitRef) || errors.Is(uErr, ErrDailyStage1ReadTimeout)
+			if uTimedOut {
+				if resolutions != nil && len(*resolutions) > resLen {
+					*resolutions = (*resolutions)[:resLen]
+				}
+				if item.unverified {
+					tracker.resolveUnit(unitRef)
+					unverifiedSkipped++
+					continue
+				}
+				stillTimedOut++
+				retryConsecutive++
+				if retryConsecutive >= stage1MaxConsecutiveTimeouts {
+					break
+				}
+				continue
+			}
+			if !item.unverified {
+				retryConsecutive = 0
+			}
+			tracker.resolveUnit(unitRef)
+			if item.pickup && !item.hadDocObsRec && item.rec == nil && pickupsReserved > 0 {
+				pickupsReserved--
+			}
+			if uErr != nil {
+				if errors.Is(uErr, kbsrc.ErrReadRefused) {
+					re := c.captureRefusedEntry(item.entry, item.isExtraRec, item.pickup, item.fp, item.hadDocObsRec || item.rec != nil)
+					if item.convMeta != nil {
+						re.ConvMeta = item.convMeta
+					}
+					stillRefused = append(stillRefused, re)
+					c.logf("read %s: skipped refused %s/%s (code=%s)", day, item.kind, item.entry.ID, readRefusedCode(uErr))
+					continue
+				}
+				if item.isExtraRec {
+					c.logf("daily %s stage S1 refusal retry: recording skipped (code=%s)", day, stage1ErrorCode(uErr))
+					continue
+				}
+				return nil, stillRefused, fstate.pickups, sanitizeStage1ReadError(day, uErr)
+			}
+			if item.isExtraRec {
+				if ok {
+					recovered = append(recovered, u)
+				}
+			} else {
+				effectiveRec := item.rec
+				if effectiveRec == nil && item.hadDocObsRec {
+					effectiveRec = &docObsRecord{}
+				}
+				if folded, keep := fstate.fold(c, day, item.kind, item.pickup, item.fp, effectiveRec, u, ok); keep {
+					recovered = append(recovered, folded)
+				}
+			}
+		}
+		if unverifiedSkipped > 0 {
+			c.logf("daily %s stage1 read: source=assistant.conversations unverified_skipped=%d", day, unverifiedSkipped)
+		}
+		if stillTimedOut > 0 {
+			return nil, stillRefused, fstate.pickups, fmt.Errorf("%w: daily %s stage-1 read timed out on %d unit(s) after retry (initial_timeouts=%d)",
+				ErrDailyStage1ReadTimeout, day, stillTimedOut, tstate.total)
+		}
+	}
+	if fstate.pickupsUnchanged > 0 || fstate.pickupsCapped > 0 || fstate.pickupsMentionsOnly > 0 {
+		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, fstate.pickupsUnchanged, fstate.pickupsCapped, fstate.pickupsMentionsOnly)
+	}
+	if len(fstate.authoredSuspect) > 0 {
+		c.logf("read %s: authored doc attribution held: %s", day, formatSuspectCounts(fstate.authoredSuspect))
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, stillRefused, fstate.pickups, ctx.Err()
+	}
+	if terr := tracker.unresolvedErr(); terr != nil {
+		return nil, stillRefused, fstate.pickups, terr
+	}
+	return recovered, stillRefused, fstate.pickups, nil
 }
 
 // unitsReadOnly reads units without mutating recording cursors or DirtyRecordings
@@ -819,10 +1317,37 @@ func (c *Curator) unitsWhereForKindsWithStats(ctx context.Context, day string, k
 	return c.unitsWhereForKindsWithStatsAndResolutions(ctx, day, kinds, keep, nil, nil)
 }
 
+type stage1TimeoutItem struct {
+	kind         string
+	entry        wire.KBEntry
+	pickup       bool
+	fp           string
+	rec          *docObsRecord
+	hadDocObsRec bool
+	isExtraRec   bool
+	unverified   bool
+	convMeta     *convsrc.ConversationSnapshot
+}
+
+type stage1TimeoutState struct {
+	total       int
+	consecutive int
+	items       []stage1TimeoutItem
+}
+
 func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool, resolutions *[]recordingDirtyResolution, allowPastEnd func(kind, id string) bool) ([]Unit, int, error) {
+	us, refused, _, _, err := c.unitsWhereForKindsWithStatsAndResolutionsAndRefusals(ctx, day, kinds, keep, resolutions, allowPastEnd, false)
+	return us, refused, err
+}
+
+func (c *Curator) unitsWhereForKindsWithStatsAndResolutionsAndRefusals(ctx context.Context, day string, kinds []string, keep func(kind, id string) bool, resolutions *[]recordingDirtyResolution, allowPastEnd func(kind, id string) bool, deferRelayVerify bool) ([]Unit, int, []dailyRefusedEntry, int, error) {
 	start, err := time.ParseInLocation("2006-01-02", day, c.loc())
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, 0, err
+	}
+	if src := c.agentSource(); src != nil {
+		src.SetAgents(c.Config().AgentFilter())
+		defer src.LogItemReads(day)
 	}
 	// The next local midnight, not start+24h: a day is 23 or 25 hours long when daylight saving time changes.
 	end := start.AddDate(0, 0, 1)
@@ -831,25 +1356,30 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	// the documents and meetings it took in after this day belong to the days after it, and listed here they would
 	// crowd out the day's own once the per-read cap cuts the newest first.
 	rctx := kbsrc.WithObservedUntil(ctx, end)
-	if len(kinds) > 0 {
-		if kr, ok := c.Src.(interface {
-			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
-		}); ok {
-			storeIOOf(ctx).do(func() { entries, err = kr.RecentForKinds(rctx, start, time.Time{}, kinds) })
-		} else {
-			entries, err = c.src(ctx).Recent(rctx, start, time.Time{})
+	entries, callErr := c.kbRecent(rctx, start, time.Time{}, kinds)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, nil, 0, ctx.Err()
+	}
+	if errors.Is(callErr, ErrDailyStage1ReadTimeout) || errors.Is(callErr, ErrBackgroundPaused) || errors.Is(callErr, pressure.ErrSuspended) {
+		return nil, 0, nil, 0, callErr
+	}
+	if callErr != nil {
+		return nil, 0, nil, 0, fmt.Errorf("kb.recent: %w", callErr)
+	}
+	if _, ok := stage1ReadBudgetOf(ctx); ok {
+		if _, err := c.ensurePeopleNames(ctx, true); err != nil {
+			return nil, 0, nil, 0, err
 		}
-	} else {
-		entries, err = c.src(ctx).Recent(rctx, start, time.Time{})
 	}
-	if err != nil {
-		return nil, 0, fmt.Errorf("kb.recent: %w", err)
-	}
+	tracker := stage1TrackerOf(ctx)
 	var out []Unit
 	refusedSkipped := 0
+	var refusedEntries []dailyRefusedEntry
 	seenRecs := map[string]bool{}
-	pickups, pickupReads, pickupsCapped, pickupsUnchanged, pickupsMentionsOnly := 0, 0, 0, 0, 0
-	authoredSuspect := map[string]int{}
+	fstate := stage1FoldState{}
+	pickupsReserved, pickupReads := 0, 0
+	var tstate stage1TimeoutState
+
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
@@ -874,12 +1404,12 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			fp = entryFingerprint(e)
 			rec = c.docObsOf(kind + "/" + e.ID)
 			if rec != nil && rec.fp == fp && rec.day != day {
-				pickupsUnchanged++
+				fstate.pickupsUnchanged++
 				continue
 			}
 			if rec == nil {
-				if pickups >= docObsPickupCap || pickupReads >= docObsPickupReads {
-					pickupsCapped++
+				if fstate.pickups+pickupsReserved >= docObsPickupCap || pickupReads >= docObsPickupReads {
+					fstate.pickupsCapped++
 					continue
 				}
 				pickupReads++
@@ -888,7 +1418,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			fp = entryFingerprint(e)
 		}
 		if err := yieldStep(ctx); err != nil {
-			return nil, 0, err
+			return nil, 0, nil, fstate.pickups, err
 		}
 		if kind == "recordings" {
 			if !c.recordingsEnabled() {
@@ -896,54 +1426,169 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			}
 			seenRecs[e.ID] = true
 		}
-		u, ok, err := c.unitWithResolutions(ctx, kind, e, day, resolutions)
-		if err != nil {
-			if errors.Is(err, kbsrc.ErrReadRefused) {
-				refusedSkipped++
-				c.logf("read %s: skipped refused %s/%s (code=%s)", day, kind, e.ID, readRefusedCode(err))
+		unitRef := kind + "/" + e.ID
+		unitCtx := withStage1UnitScope(ctx, unitRef)
+		resLen := 0
+		if resolutions != nil {
+			resLen = len(*resolutions)
+		}
+		u, ok, uErr := c.unitWithResolutions(unitCtx, kind, e, day, resolutions)
+		if ctx != nil && ctx.Err() != nil {
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, ctx.Err()
+		}
+		if cerr := tracker.commonTimeoutErr(); cerr != nil {
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, cerr
+		}
+		uTimedOut := tracker.hasUnitTimeout(unitRef) || errors.Is(uErr, ErrDailyStage1ReadTimeout)
+		if uTimedOut {
+			if resolutions != nil && len(*resolutions) > resLen {
+				*resolutions = (*resolutions)[:resLen]
+			}
+			if kind == "chats" && e.Extra == "assistant:unverified" {
+				tracker.resolveUnit(unitRef)
+				tstate.items = append(tstate.items, stage1TimeoutItem{kind: kind, entry: e, unverified: true})
 				continue
 			}
-			return nil, refusedSkipped, err
-		}
-		if ok && pickup && kind == "docs" && isMentionsOnlyDoc(u.Meta.Signals) {
-			pickupsMentionsOnly++
+			if pickup && rec == nil {
+				pickupsReserved++
+			}
+			tstate.total++
+			tstate.consecutive++
+			tstate.items = append(tstate.items, stage1TimeoutItem{
+				kind:         kind,
+				entry:        e,
+				pickup:       pickup,
+				fp:           fp,
+				rec:          rec,
+				hadDocObsRec: rec != nil,
+			})
+			if tstate.consecutive >= stage1MaxConsecutiveTimeouts {
+				return nil, refusedSkipped, refusedEntries, fstate.pickups, fmt.Errorf("%w: daily %s stage-1 aborted after %d consecutive unit timeouts (total=%d)",
+					ErrDailyStage1ReadTimeout, day, tstate.consecutive, tstate.total)
+			}
 			continue
 		}
-		if ok && fp != "" && u.ObsHash != "" {
-			u.ObsFP = fp
-			if pickup {
-				if rec := c.docObsOf(u.Ref); rec != nil && rec.hash == u.ObsHash && rec.day != day {
-					pickupsUnchanged++ // the entry moved, the text did not
-					continue
-				}
+		tstate.consecutive = 0
+		if uErr != nil {
+			if errors.Is(uErr, kbsrc.ErrReadRefused) {
+				refusedSkipped++
+				refusedEntries = append(refusedEntries, c.captureRefusedEntry(e, false, pickup, fp, rec != nil))
+				c.logf("read %s: skipped refused %s/%s (code=%s)", day, kind, e.ID, readRefusedCode(uErr))
+				continue
 			}
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, sanitizeStage1ReadError(day, uErr)
 		}
-		if ok {
-			if pickup && rec == nil {
-				pickups++
-			}
-			if u.docSuspect != "" {
-				authoredSuspect[u.docSuspect]++
-			}
-			out = append(out, u)
+		if folded, keep := fstate.fold(c, day, kind, pickup, fp, rec, u, ok); keep {
+			out = append(out, folded)
 		}
-	}
-	if pickupsUnchanged > 0 || pickupsCapped > 0 || pickupsMentionsOnly > 0 {
-		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, pickupsUnchanged, pickupsCapped, pickupsMentionsOnly)
-	}
-	if len(authoredSuspect) > 0 {
-		c.logf("read %s: authored doc attribution held: %s", day, formatSuspectCounts(authoredSuspect))
 	}
 	if keep == nil || keep("recordings", "") {
-		extraRecs, err := c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, resolutions)
+		extraRecs, err := c.scanRecordingUnitsWithResolutionsAndRefusals(ctx, day, keep, seenRecs, resolutions, &tstate, &refusedSkipped, &refusedEntries)
 		if err != nil {
-			return nil, refusedSkipped, err
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, err
 		}
 		out = append(out, extraRecs...)
 	}
+	if len(tstate.items) > 0 {
+		c.logf("daily %s stage S1 retrying %d timed-out unit(s)", day, len(tstate.items))
+		stillTimedOut := 0
+		unverifiedSkipped := 0
+		retryConsecutive := 0
+		for _, item := range tstate.items {
+			if err := yieldStep(ctx); err != nil {
+				return nil, refusedSkipped, refusedEntries, fstate.pickups, err
+			}
+			unitRef := item.kind + "/" + item.entry.ID
+			tracker.beginUnitRetry(unitRef)
+			unitCtx := withStage1UnitScope(ctx, unitRef)
+			resLen := 0
+			if resolutions != nil {
+				resLen = len(*resolutions)
+			}
+			var u Unit
+			var ok bool
+			var uErr error
+			if item.isExtraRec {
+				u, ok, uErr = c.recordingUnitWithResolutions(unitCtx, item.entry, day, false, resolutions)
+			} else {
+				u, ok, uErr = c.unitWithResolutions(unitCtx, item.kind, item.entry, day, resolutions)
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, refusedSkipped, refusedEntries, fstate.pickups, ctx.Err()
+			}
+			if cerr := tracker.commonTimeoutErr(); cerr != nil {
+				return nil, refusedSkipped, refusedEntries, fstate.pickups, cerr
+			}
+			uTimedOut := tracker.hasUnitRetryTimeout(unitRef) || errors.Is(uErr, ErrDailyStage1ReadTimeout)
+			if uTimedOut {
+				if resolutions != nil && len(*resolutions) > resLen {
+					*resolutions = (*resolutions)[:resLen]
+				}
+				if item.unverified {
+					tracker.resolveUnit(unitRef)
+					unverifiedSkipped++
+					continue
+				}
+				stillTimedOut++
+				retryConsecutive++
+				if retryConsecutive >= stage1MaxConsecutiveTimeouts {
+					break
+				}
+				continue
+			}
+			if !item.unverified {
+				retryConsecutive = 0
+			}
+			tracker.resolveUnit(unitRef)
+			if item.pickup && item.rec == nil && pickupsReserved > 0 {
+				pickupsReserved--
+			}
+			if uErr != nil {
+				if errors.Is(uErr, kbsrc.ErrReadRefused) {
+					refusedSkipped++
+					refusedEntries = append(refusedEntries, c.captureRefusedEntry(item.entry, item.isExtraRec, item.pickup, item.fp, item.rec != nil))
+					c.logf("read %s: skipped refused %s/%s (code=%s)", day, item.kind, item.entry.ID, readRefusedCode(uErr))
+					continue
+				}
+				if item.isExtraRec {
+					c.logf("read %s: skipped recording %s (code=%s)", day, item.entry.ID, stage1ErrorCode(uErr))
+					continue
+				}
+				return nil, refusedSkipped, refusedEntries, fstate.pickups, sanitizeStage1ReadError(day, uErr)
+			}
+			if item.isExtraRec {
+				if ok {
+					out = append(out, u)
+				}
+			} else if folded, keep := fstate.fold(c, day, item.kind, item.pickup, item.fp, item.rec, u, ok); keep {
+				out = append(out, folded)
+			}
+		}
+		if unverifiedSkipped > 0 {
+			c.logf("daily %s stage1 read: source=assistant.conversations unverified_skipped=%d", day, unverifiedSkipped)
+		}
+		if stillTimedOut > 0 {
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, fmt.Errorf("%w: daily %s stage-1 read timed out on %d unit(s) after retry (initial_timeouts=%d)",
+				ErrDailyStage1ReadTimeout, day, stillTimedOut, tstate.total)
+		}
+	}
+	if fstate.pickupsUnchanged > 0 || fstate.pickupsCapped > 0 || fstate.pickupsMentionsOnly > 0 {
+		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, fstate.pickupsUnchanged, fstate.pickupsCapped, fstate.pickupsMentionsOnly)
+	}
+	if len(fstate.authoredSuspect) > 0 {
+		c.logf("read %s: authored doc attribution held: %s", day, formatSuspectCounts(fstate.authoredSuspect))
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Ref < out[j].Ref })
-	c.verifyRelays(ctx, out)
-	return out, refusedSkipped, nil
+	if !deferRelayVerify {
+		c.verifyRelays(ctx, out)
+		if ctx != nil && ctx.Err() != nil {
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, ctx.Err()
+		}
+		if terr := tracker.unresolvedErr(); terr != nil {
+			return nil, refusedSkipped, refusedEntries, fstate.pickups, terr
+		}
+	}
+	return out, refusedSkipped, refusedEntries, fstate.pickups, nil
 }
 
 // readRefusedCode returns only a fixed protocol error code (never platform message text, titles,
@@ -965,6 +1610,9 @@ func (c *Curator) unit(ctx context.Context, kind string, e wire.KBEntry, day str
 }
 
 func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.KBEntry, day string, resolutions *[]recordingDirtyResolution) (u Unit, ok bool, err error) {
+	if kind == srcs.KindMemory {
+		return Unit{}, false, nil
+	}
 	if kind == "recordings" {
 		return c.recordingUnitWithResolutions(ctx, e, day, true, resolutions)
 	}
@@ -1082,6 +1730,7 @@ func parseChatDayLines(meta kbsrc.Meta, msgs []wire.KBDayMessage) []norm.Line {
 		// A line under the user's name that an agent wrote is not the user's: it is relabelled here, once, so the
 		// triage, the checks and the prompts all see it as someone else's.
 		l := voice.Relabel(norm.Parse(m.N, m.Text))
+		l.AutomatedAuthor = m.AuthorType == wire.KBAuthorTypeBot || m.AuthorType == wire.KBAuthorTypeApp
 		// With sent.read, the hub marks archived messages Persona sent in the user's name: keep them as context
 		// under Ghost so AI-drafted sends are never taken for the user's own words.
 		if m.SentBy != "" && l.Speaker == norm.Me {
@@ -1122,6 +1771,20 @@ func kbChatsSource(src kbsrc.Source) kbsrc.Source {
 		}
 	}
 	return cur
+}
+
+// agentSource is the source that reads the agent sessions, also under a trial's *kbsrc.DryRun; nil when there is none.
+func (c *Curator) agentSource() *srcs.Source {
+	cur := c.Src
+	for {
+		dry, ok := cur.(*kbsrc.DryRun)
+		if !ok || dry == nil {
+			break
+		}
+		cur = dry.Source
+	}
+	src, _ := cur.(*srcs.Source)
+	return src
 }
 
 // cachedChatMeta memoizes Get("chats", id) metadata across days within one rhythm pass.
@@ -1289,6 +1952,9 @@ func (c *Curator) dmChatUnitsForDay(ctx context.Context, day string, candidates 
 func (c *Curator) ownerLast(ctx context.Context, chat, prev, day string, back int) int {
 	limit := addDays(day, -back)
 	for i := 0; prev != "" && prev >= limit && i < back; i++ {
+		if ctx != nil && ctx.Err() != nil {
+			return 0
+		}
 		r, err := c.src(ctx).Day(ctx, chat, prev)
 		if err != nil {
 			return 0
@@ -1421,19 +2087,26 @@ func (c *Curator) isRecordingDirty(id string) bool {
 // signature, or DirtyRecordings flag is admitted under its original StartedAt date (falling back to day), regardless
 // of whether StartedAt falls on day (covering rewritten historical minutes without waiting for Hub changes).
 func (c *Curator) scanRecordingUnits(ctx context.Context, day string, keep func(kind, id string) bool, seenRecs map[string]bool) ([]Unit, error) {
-	return c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, nil)
+	return c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, nil, nil)
 }
 
-func (c *Curator) scanRecordingUnitsWithResolutions(ctx context.Context, day string, keep func(kind, id string) bool, seenRecs map[string]bool, resolutions *[]recordingDirtyResolution) ([]Unit, error) {
+func (c *Curator) scanRecordingUnitsWithResolutions(ctx context.Context, day string, keep func(kind, id string) bool, seenRecs map[string]bool, resolutions *[]recordingDirtyResolution, tstate *stage1TimeoutState) ([]Unit, error) {
+	return c.scanRecordingUnitsWithResolutionsAndRefusals(ctx, day, keep, seenRecs, resolutions, tstate, nil, nil)
+}
+
+func (c *Curator) scanRecordingUnitsWithResolutionsAndRefusals(ctx context.Context, day string, keep func(kind, id string) bool, seenRecs map[string]bool, resolutions *[]recordingDirtyResolution, tstate *stage1TimeoutState, refusedSkipped *int, refusedEntries *[]dailyRefusedEntry) ([]Unit, error) {
 	if !c.recordingsEnabled() {
 		return nil, nil
 	}
 	candidates := map[string]wire.KBEntry{}
 	listed, err := c.src(ctx).List(ctx, "recordings")
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errors.Is(err, ErrDailyStage1ReadTimeout) {
+		return nil, err
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 		c.logf("kb.list recordings: %v", err)
 	} else {
 		for _, e := range listed {
@@ -1463,6 +2136,7 @@ func (c *Curator) scanRecordingUnitsWithResolutions(ctx context.Context, day str
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	tracker := stage1TrackerOf(ctx)
 	var out []Unit
 	for _, id := range ids {
 		if seenRecs[id] {
@@ -1478,12 +2152,58 @@ func (c *Curator) scanRecordingUnitsWithResolutions(ctx context.Context, day str
 		if err := yieldStep(ctx); err != nil {
 			return nil, err
 		}
-		u, ok, err := c.recordingUnitWithResolutions(ctx, candidates[id], day, false, resolutions)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		unitRef := "recordings/" + id
+		unitCtx := withStage1UnitScope(ctx, unitRef)
+		resLen := 0
+		if resolutions != nil {
+			resLen = len(*resolutions)
+		}
+		u, ok, uErr := c.recordingUnitWithResolutions(unitCtx, candidates[id], day, false, resolutions)
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cerr := tracker.commonTimeoutErr(); cerr != nil {
+			return nil, cerr
+		}
+		uTimedOut := tracker.hasUnitTimeout(unitRef) || errors.Is(uErr, ErrDailyStage1ReadTimeout)
+		if uTimedOut {
+			if resolutions != nil && len(*resolutions) > resLen {
+				*resolutions = (*resolutions)[:resLen]
 			}
-			c.logf("recording %s: %v", id, err)
+			if tstate == nil {
+				if uErr != nil {
+					return nil, uErr
+				}
+				return nil, tracker.unresolvedErr()
+			}
+			tstate.total++
+			tstate.consecutive++
+			tstate.items = append(tstate.items, stage1TimeoutItem{
+				kind:       "recordings",
+				entry:      candidates[id],
+				isExtraRec: true,
+			})
+			if tstate.consecutive >= stage1MaxConsecutiveTimeouts {
+				return nil, fmt.Errorf("%w: daily %s stage-1 aborted after %d consecutive unit timeouts (total=%d)",
+					ErrDailyStage1ReadTimeout, day, tstate.consecutive, tstate.total)
+			}
+			continue
+		}
+		if tstate != nil {
+			tstate.consecutive = 0
+		}
+		if uErr != nil {
+			if errors.Is(uErr, kbsrc.ErrReadRefused) {
+				if refusedSkipped != nil {
+					*refusedSkipped++
+				}
+				if refusedEntries != nil {
+					*refusedEntries = append(*refusedEntries, c.captureRefusedEntry(candidates[id], true, false, "", false))
+				}
+				c.logf("read %s: skipped refused recordings/%s (code=%s)", day, id, readRefusedCode(uErr))
+				continue
+			}
+			c.logf("read %s: skipped recording %s (code=%s)", day, id, stage1ErrorCode(uErr))
 			continue
 		}
 		if ok {
@@ -2270,24 +2990,16 @@ func renderMetaEntity(d wire.KBDetail, loc *time.Location, attribute bool) ([]st
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {
 	out := slices.Clone(existing)
-	w := c.whoC()
-	w.mu.Lock()
-	if !w.listed {
-		w.names = map[string]string{}
-		if es, err := c.Src.List(ctx, "people"); err == nil {
-			for _, e := range es {
-				w.names[e.ID] = e.Name
-			}
-		}
-		w.listed = true
+	names, err := c.ensurePeopleNames(ctx, false)
+	if err != nil || len(names) == 0 {
+		return out
 	}
 	byName := map[string][]string{}
-	for id, name := range w.names {
+	for id, name := range names {
 		if q := norm.Q(name); q != "" {
 			byName[q] = append(byName[q], id)
 		}
 	}
-	w.mu.Unlock()
 
 	for _, raw := range attendees {
 		clean := stripAttendeeTags(raw)

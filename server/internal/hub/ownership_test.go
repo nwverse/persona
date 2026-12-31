@@ -257,7 +257,7 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 	if decodeErr != nil || resp.StatusCode != http.StatusOK || chosen["who"] != "m-0a0b0c" {
 		t.Fatalf("choose: %d %v %v", resp.StatusCode, chosen, decodeErr)
 	}
-	h.takeFleetInteractions(nil)
+	h.takeFleetInteractionsFrom(assistantwire.AssistantID, nil)
 	if h.interactionOwner("ix-b") != "m-0a0b0c" {
 		t.Fatal("the assistant's report dropped another manager's interaction")
 	}
@@ -416,7 +416,7 @@ func (s *ownersStore) owners(t *testing.T) map[string]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var m map[string]string
-	if err := json.Unmarshal(s.kept[machineOwnersKey], &m); err != nil {
+	if err := json.Unmarshal(s.kept["managers.machines"], &m); err != nil {
 		t.Fatal(err)
 	}
 	return m
@@ -453,7 +453,7 @@ func TestMovesKeepTheOtherMachinesOwners(t *testing.T) {
 		t.Fatalf("two moves at once: owners now %s %s", h.entryOwner("ma"), h.entryOwner("mc"))
 	}
 
-	st = &ownersStore{kept: map[string]json.RawMessage{machineOwnersKey: json.RawMessage(`{"mb":"m-0b0b0b"}`)}, readFails: 1}
+	st = &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"mb":"m-0b0b0b"}`)}, readFails: 1}
 	h = newHub(st)
 	_ = h.loadMachineOwners(ctx)
 	if _, err := h.moveMachine(ctx, "ma", "m-0a0a0a"); err != nil {
@@ -466,7 +466,7 @@ func TestMovesKeepTheOtherMachinesOwners(t *testing.T) {
 		t.Fatalf("mb is %s's now", h.entryOwner("mb"))
 	}
 
-	st = &ownersStore{kept: map[string]json.RawMessage{machineOwnersKey: json.RawMessage(`{"mb":"m-0b0b0b"}`)}, readFails: 2}
+	st = &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"mb":"m-0b0b0b"}`)}, readFails: 2}
 	h = newHub(st)
 	_ = h.loadMachineOwners(ctx)
 	if _, err := h.moveMachine(ctx, "ma", "m-0a0a0a"); err == nil {
@@ -480,7 +480,7 @@ func TestMovesKeepTheOtherMachinesOwners(t *testing.T) {
 func TestReleaseKeepsMovesWhole(t *testing.T) {
 	h := newTestHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "ma", Kind: "local"}, {ID: "mb", Name: "mb", Kind: "local"}}
-	st := &ownersStore{kept: map[string]json.RawMessage{machineOwnersKey: json.RawMessage(`{"ma":"m-0a0a0a"}`)}}
+	st := &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"ma":"m-0a0a0a"}`)}}
 	h.bus.idents = st
 	ctx := context.Background()
 	if err := h.loadMachineOwners(ctx); err != nil {

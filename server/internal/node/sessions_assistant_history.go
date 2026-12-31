@@ -60,7 +60,7 @@ func (n *Node) assistantHistoryRuntimeKeep(s *proto.Session) bool {
 func (n *Node) claudeAssistantHistory(q historywire.Query, ownedOnly bool) ([]sessionhistory.Item[historywire.Row], historywire.SourceState) {
 	state := historywire.SourceState{Source: historywire.SourceClaude, Honored: true, Complete: true}
 	own := n.lazyOwnPersona()
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionhistory.Item[historywire.Row]
 	for _, p := range n.globProjects("*", "*.jsonl") {
 		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
@@ -72,10 +72,10 @@ func (n *Node) claudeAssistantHistory(q historywire.Query, ownedOnly bool) ([]se
 			continue // another Persona manager's assistant project on this computer (#22961)
 		}
 		st, err := os.Stat(p)
-		if err != nil {
+		if err != nil || (!q.Since.IsZero() && st.ModTime().Before(q.Since.Truncate(time.Millisecond))) {
 			continue
 		}
-		if ownedOnly && !n.state.ownsLaunch(id) {
+		if ownedOnly && !n.state.OwnsLaunch(id) {
 			continue
 		}
 		m := n.meta(p, st)
@@ -121,28 +121,21 @@ func (n *Node) codexAssistantHistory(q historywire.Query, ownedOnly bool) ([]ses
 	if n.state == nil || n.codices == nil {
 		return nil, state
 	}
-	n.state.mu.Lock()
-	cwds := map[string]string{}
-	for id, st := range n.state.Sessions {
-		if validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
-			cwds[id] = st.Cwd
-		}
-	}
-	n.state.mu.Unlock()
-	keep := n.keptSessions()
-	pass := newCodexListPass()
+	cwds := n.state.CodexAssistantCwds()
+	keep := n.listPolicy.KeepSnapshot()
+	pass := newListRound()
 	var out []sessionhistory.Item[historywire.Row]
 	for id, storedCwd := range cwds {
-		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: storedCwd}, pass)
+		cwd := n.resolvedCodexAssistantDir(id, storedCwd, pass.codexFacts())
 		if cwd == "" {
 			continue
 		}
-		src, ok := n.codexAssistantResumeSource(id, pass)
+		src, ok := n.codexAssistantResumeSource(id, pass.rolloutFacts())
 		if !ok || src.path == "" {
 			continue
 		}
 		path := src.path // the resolved rollout, which may live under archived_sessions
-		st, err := pass.stat(path)
+		st, err := pass.files().stat(path)
 		if err != nil || !st.Mode().IsRegular() {
 			continue
 		}
@@ -152,7 +145,7 @@ func (n *Node) codexAssistantHistory(q historywire.Query, ownedOnly bool) ([]ses
 		if !q.In(updated) {
 			continue
 		}
-		if ownedOnly && !n.state.ownsLaunch(id) {
+		if ownedOnly && !n.state.OwnsLaunch(id) {
 			continue
 		}
 		if n.codexBlocked(id) || !n.sessionScopeAllows(cwd) || n.restBlocked(id, cwd, keep) {

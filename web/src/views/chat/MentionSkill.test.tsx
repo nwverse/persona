@@ -600,3 +600,163 @@ it("keeps the selected local file when skills arrive after several @ edits", asy
   expect(text()).toBe("review.txt ");
   expect(picked()[0].attrs?.path).toBe("review.txt");
 });
+
+it("opens a skills-only palette for mid-sentence /keyword after space, CJK text, and newline, replacing only that token", async () => {
+  const cmds: ComposerCommand[] = [
+    { word: "/model", desc: "Switch model", text: "/model " },
+    { word: "/compact", desc: "Compact context", text: "/compact" },
+    { word: "/review", desc: "Review command", text: "/review" },
+  ];
+  render(source, cmds);
+
+  // Mid-sentence after a space, with trailing text after the caret: only skills appear, no commands.
+  await type("测试下 /security 看看", { caret: "测试下 /security".length });
+  await waitForOptions(1);
+  expect(options()[0].textContent).toContain("Inspect security boundaries");
+  expect(host.textContent).not.toContain("Switch model");
+  expect(host.textContent).not.toContain("Compact context");
+  expect(host.textContent).not.toContain("Review command");
+  key("Enter");
+  expect(text()).toBe("测试下 review 看看");
+  expect(picked()).toHaveLength(1);
+  expect(picked()[0].attrs?.ref).toBe("a");
+
+  // Mid-sentence immediately after CJK characters: opens skills-only and inserts a leading space before the chip.
+  await type("测试下/wording吧", { caret: "测试下/wording".length });
+  await waitForOptions(1);
+  expect(options()[0].textContent).toContain("Check wording");
+  key("Tab");
+  expect(text()).toBe("测试下 review 吧");
+  expect(picked()).toHaveLength(1);
+  expect(picked()[0].attrs?.ref).toBe("b");
+
+  // After a newline in a multi-line draft: opens skills-only and preserves earlier lines.
+  await type("第一行\n/security", { caret: "第一行\n/security".length });
+  await waitForOptions(1);
+  expect(options()[0].textContent).toContain("Inspect security boundaries");
+  await act(async () => options()[0].click());
+  expect(text()).toBe("第一行\nreview ");
+  expect(picked()[0].attrs?.ref).toBe("a");
+});
+
+it("triggers /keyword skills after an existing inline skill or file chip and inserts a second skill chip", async () => {
+  render({ ...source, files: () => ["report.ts"] }, COMMANDS);
+
+  // First insert a skill chip at the start, then append prose and another /keyword.
+  await type("/security");
+  await waitForOptions(1);
+  key("Enter");
+  expect(tokens()).toHaveLength(1);
+  expect(text()).toBe("review ");
+
+  await type("再 /wording", { append: true });
+  await waitForOptions(1);
+  expect(options()[0].textContent).toContain("Check wording");
+  // Commands must not appear once the draft has inline chips.
+  expect(host.textContent).not.toContain("alpha");
+  expect(host.textContent).not.toContain("beta");
+  key("Enter");
+  expect(tokens()).toHaveLength(2);
+  expect(text()).toBe("review 再 review ");
+  expect(picked().map((ref) => ref.attrs?.ref)).toEqual(["a", "b"]);
+
+  // Send and verify both skill references survive serialization with surrounding prose.
+  await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
+  await vi.waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+  const wire = onSend.mock.calls[0][0].text;
+  expect(wire).toContain('ref="a"');
+  expect(wire).toContain('ref="b"');
+  expect(parseUserText(wire).text).toBe("review 再 review");
+
+  // Also works after an inline file chip inserted via @.
+  await type("@report");
+  await waitForOptions(1);
+  key("Enter");
+  expect(tokens()).toHaveLength(1);
+  await type("然后 /security", { append: true });
+  await waitForOptions(1);
+  key("Enter");
+  expect(tokens()).toHaveLength(2);
+  expect(picked().map((ref) => ref.kind)).toEqual(["file", "skill"]);
+  expect(picked()[1].attrs?.ref).toBe("a");
+});
+
+it("does not trigger mid-sentence slash commands or false positives on URLs, paths, or bare /", async () => {
+  const cmds: ComposerCommand[] = [
+    { word: "/model", desc: "Switch model", text: "/model " },
+    { word: "/compact", desc: "Compact context", text: "/compact" },
+  ];
+  render(source, cmds);
+
+  // Mid-sentence /model or /compact never lists slash commands (only empty no-match for skills, or closed if non-boundary).
+  await type("请帮我看下 /model");
+  await vi.waitFor(() => expect(host.querySelector("[data-slash-palette]")).not.toBeNull());
+  await vi.waitFor(() => expect(host.textContent).toContain(t("chat-slashpalette.no_match_skills")));
+  expect(options()).toHaveLength(0);
+  expect(host.textContent).not.toContain("Switch model");
+  // Pressing Escape closes the mid-sentence palette without touching the draft.
+  key("Escape");
+  expect(host.querySelector("[data-slash-palette]")).toBeNull();
+  expect(text()).toBe("请帮我看下 /model");
+
+  // Non-boundary cases and bare mid-sentence / must not open any slash palette.
+  for (const sample of [
+    "http://example.com",
+    "https://example.com/review",
+    "a/b",
+    "foo/review",
+    "/usr/local",
+    "看看 /tmp/review",
+    "测试下 /",
+  ]) {
+    await type(sample);
+    await act(async () => {});
+    expect(host.querySelector("[data-slash-palette]"), sample).toBeNull();
+  }
+});
+
+it("does not let mid-sentence / and @ menus conflict and keeps Escape/re-trigger working", async () => {
+  render({ ...source, files: () => ["report.ts"] }, COMMANDS);
+
+  await type("看 @report 再 /security", { caret: "看 @report 再 /security".length });
+  await waitForOptions(1);
+  expect(host.querySelector("[data-slash-palette]")).not.toBeNull();
+  expect(host.querySelector('[data-composer-panel="at"]')).toBeNull();
+
+  // Moving caret onto the @ token switches to the @ menu without showing the slash palette.
+  await act(async () => {
+    const field = box() as HTMLTextAreaElement;
+    field.setSelectionRange("看 @report".length, "看 @report".length);
+    field.dispatchEvent(new Event("click", { bubbles: true }));
+  });
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(host.querySelector('[data-composer-panel="at"]')).not.toBeNull();
+  });
+  expect(host.querySelector("[data-slash-palette]")).toBeNull();
+  await waitForOptions(1);
+  expect(options()[0].textContent).toContain("report.ts");
+
+  // Back to mid-sentence / and edit query: resets active selection cleanly.
+  await type("测试 /e");
+  await waitForOptions(2);
+  key("ArrowDown");
+  expect(focused()?.textContent).toContain("Check wording");
+  await type("测试 /security");
+  await waitForOptions(1);
+  expect(focused()?.textContent).toContain("Inspect security boundaries");
+});
+
+it("keeps the mid-sentence slash palette open on touch/blur into the palette so tapping a skill inserts it", async () => {
+  render(source, COMMANDS);
+  await type("请帮我看 /security");
+  await waitForOptions(1);
+  const opt = options()[0];
+  await act(async () => {
+    box().dispatchEvent(new FocusEvent("blur", { bubbles: true, relatedTarget: opt }));
+    opt.click();
+  });
+  expect(text()).toBe("请帮我看 review ");
+  expect(picked()).toHaveLength(1);
+  expect(picked()[0].attrs?.ref).toBe("a");
+});

@@ -14,7 +14,7 @@ import * as reading from '../entry/src/main/ets/core/ConversationReading.ts';
 // controller. Only the device kits and actual dial are substituted.
 registerHooks({
   resolve(specifier, context, next) {
-    if (/\/(HubTransport|HarmonyNetworkTelemetry)\.ets$/.test(context.parentURL)) {
+    if (/\/(HubTransport|HarmonyNetworkTelemetry)\.ets$/.test(context.parentURL) || context.parentURL?.endsWith('/BundleInfoCache.ts')) {
       if (specifier.startsWith('@kit.') || specifier === './NativeScreenVideo') return { url: 'wave109:kit', shortCircuit: true };
       return resolveArkTSImport(specifier, context.parentURL);
     }
@@ -427,6 +427,34 @@ test('scope, conversation, and history replacement retire previous stalls and pe
   }
 });
 
+test('stalled pagination enforces cooldown even when finish receives zero, invalid, regressed, or moved-without-older cursors', t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.after(() => t.mock.timers.reset());
+
+  for (const next of [0, -1, Number.NaN, 15]) {
+    const guard = new TranscriptPaginationGuard();
+    const page = guard.begin('s/room/h', 10);
+    assert.ok(page);
+    assert.equal(guard.finish(page, next, false, true), false);
+    assert.equal(guard.begin('s/room/h', 10), undefined, `before cursor must stay parked for next=${String(next)}`);
+    if (Number.isSafeInteger(next) && next > 0) {
+      assert.equal(guard.begin('s/room/h', next), undefined, `regressed cursor ${next} must stay parked`);
+    }
+    t.mock.timers.tick(historyRetryMs);
+    assert.ok(guard.begin('s/room/h', 10), `before cursor should reopen after historyRetryMs for next=${String(next)}`);
+  }
+
+  // Moved cursor without any older messages added parks both the old and moved cursor until cooldown expires.
+  const movedGuard = new TranscriptPaginationGuard();
+  const movedPage = movedGuard.begin('s/room/h', 10);
+  assert.ok(movedPage);
+  assert.equal(movedGuard.finish(movedPage, 8, false, true), false);
+  assert.equal(movedGuard.begin('s/room/h', 8), undefined);
+  assert.equal(movedGuard.begin('s/room/h', 10), undefined);
+  // Manual retry still bypasses the cooldown immediately.
+  assert.ok(movedGuard.begin('s/room/h', 8, true));
+});
+
 test('a wake cancels pending UI writes and post-frame anchor restoration without wedging the next read', async () => {
   const { reader, model, fence, jumps, flush } = readerFixture();
   const deferred = Promise.withResolvers(), normal = model.loadOlder;
@@ -611,7 +639,7 @@ test('a retained socket resumes primary and side transcripts only after both are
 test('a delayed SSH route restore needs both the original socket and its fence ticket', async t => {
   const model = new ClientModel(), controller = model.connection;
   const profile = new HubProfile('fixture', '', 'https://private.test/');
-  profile.hubId = profile.id; profile.manager = 'work'; profile.pin = 'B'.repeat(43);
+  profile.hubId = profile.id; profile.manager = 'work'; profile.pin = 'E'.repeat(43);
   model.profile = profile; model.profiles = [profile];
   model.vault = { get: async () => 'synthetic' };
   let probe, restore;

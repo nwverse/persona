@@ -259,7 +259,7 @@ func TestFeedPageNotCached(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const feedItemSQL = `SELECT id, conversation, at, kind, ref, body FROM assistant_feed WHERE id = $1`
+	const feedItemSQL = `SELECT id, conversation, at, kind, ref, body, turn_id, after_item_id, causal_seq, causal_epoch FROM assistant_feed WHERE id = $1`
 	var feedPageCached, baselineCached int
 	if err := one.QueryRow(ctx, `SELECT
 		count(*) FILTER (WHERE statement IN ($1, $2)),

@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 // The sidebar folds (#2524): to a rail of icons with its button or ⌘⌥B / Ctrl+Alt+B (kept across reloads), and each of
 // its blocks under its title: Pages, Agents, and the groups inside Agents, each fold kept in this browser.
+import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the feature modules (the health page is one: docs/web/web.md "Modules")
-import { MODULES } from "../modules";
+import { moduleListed } from "../modules";
 // jsdom has no matchMedia (the sidebar's modules read it when they load) and no ResizeObserver (its highlight)
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -14,8 +15,8 @@ vi.hoisted(() => {
 });
 import { COLLAPSED_KEY, getLayout, setSidebarCollapsed, useLayout } from "../lib/layout";
 import { setAllFolded } from "../lib/sidebar-api";
-import { getHiddenNavPages, setNavPageHidden } from "../lib/sidebar-display";
-import { adoptSidebarOmitted, getSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
+import { getHiddenNavPages, resetLocalEnabledNavPages, restoreLocalEnabledNavPages, setNavPageHidden } from "../lib/sidebar-display";
+import { adoptSidebarEnabled, adoptSidebarOmitted, getSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
 import { addPageGroup } from "../lib/sidebar-page-more";
 import { startRoute } from "../lib/start-page";
 import { getState, refresh, reset } from "../lib/store";
@@ -66,6 +67,7 @@ const withAgent = async () => {
 beforeEach(() => {
   optInModules("health");
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
@@ -95,7 +97,11 @@ describe("folding the whole sidebar", () => {
     expect(localStorage.getItem(COLLAPSED_KEY)).toBe("1");
   });
 
-  it("the rail keeps the daily pages as icons, the others behind its More, and its own way back", async () => {
+  it("the rail keeps the enabled daily pages as icons, the others behind its More, and its own way back", async () => {
+    restoreLocalEnabledNavPages(["home", "inbox", "todos", "routines", "kb", "machines", "settings"]);
+    setPageShown("home", true);
+    setPageShown("inbox", true);
+    setPageShown("todos", true);
     act(() => root.render(<SidebarRail route={{ name: "settings" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const links = [...host.querySelectorAll("nav a")].map((a) => a.getAttribute("aria-label"));
@@ -106,7 +112,10 @@ describe("folding the whole sidebar", () => {
     const main = host.querySelector<HTMLAnchorElement>('a[aria-label="主对话"]')!;
     expect(main.closest("nav")).toBeNull();
     expect(main.compareDocumentPosition(host.querySelector("nav")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(host.textContent).toBe(""); // icons only: no labels, no numbers
+    // icons only: no labels, no numbers (screen-reader-only names of icon buttons are not visible text)
+    const visible = host.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll(".sr-only").forEach((node) => node.remove());
+    expect(visible.textContent).toBe("");
     // the rail's More lists them
     const more = host.querySelector<HTMLButtonElement>('nav button[aria-haspopup="menu"]')!;
     act(() => more.click());
@@ -172,6 +181,8 @@ describe("the focus across a fold (web usability audit item 23)", () => {
   });
 
   it("keeps the focus in the column when the shortcut folds it from a row inside", async () => {
+    restoreLocalEnabledNavPages(["todos"]);
+    setPageShown("todos", true);
     act(() => root.render(<Column shortcuts />));
     await flush();
     host.querySelector<HTMLAnchorElement>('a[href="/todos"]')!.focus();
@@ -183,7 +194,7 @@ describe("the focus across a fold (web usability audit item 23)", () => {
 
 describe("localized page names in the drawer and desktop sidebar (#3579)", { timeout: 30_000 }, () => {
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
-  const HEALTH = MODULES.some((m) => m.id === "health");
+  const HEALTH = moduleListed("health");
   // without it the same pages less Health
   const withHealth = <T,>(xs: readonly T[]) => (HEALTH ? [...xs] : xs.filter((_, i) => i !== 2));
   const locales = [
@@ -198,11 +209,19 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
     return <NavGrid pages={all} activeKey="home" go={() => () => {}} />;
   }
 
-  afterEach(() => initI18n("zh-Hans"), 30_000);
+  afterEach(() => {
+    resetLocalEnabledNavPages();
+    adoptSidebarEnabled([]);
+    adoptSidebarOmitted([]);
+    return initI18n("zh-Hans");
+  }, 30_000);
 
   it("masks entries in the list, groups and More without changing routes, modules or saved destinations", async () => {
-    Object.assign(getState(), { conn: "online", features: [...optInModuleFeatures("health"), "navigation_sidebar_visibility_v1"] });
+    Object.assign(getState(), { conn: "online", features: [...optInModuleFeatures("health"), "navigation_sidebar_visibility_v1", "navigation_sidebar_visibility_v2"] });
+    adoptSidebarEnabled(["home", "inbox", "kb", "routines", "machines", "health", "settings"]);
     const group = addPageGroup([""], "Work");
+    setPageShown("home", true);
+    setPageShown("inbox", true);
     setPageGroup("kb", group);
     setPageShown("routines", false);
     setNavPageHidden("home", true);
@@ -222,7 +241,7 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
     act(() => adoptSidebarOmitted(["home", "inbox", "knowledge", "schedules", "token_usage", "health", "settings"]));
     await flush();
     for (const path of paths) expect(pageLink(path)).toBeNull();
-    expect(pageLink("/settings")).not.toBeNull();
+    expect(pageLink("/settings")).toBeNull();
     expect(location.pathname).toBe("/inbox");
     expect(startRoute("inbox")).toEqual({ name: "inbox" });
     expect(startRoute("health")).toEqual(moduleRoute);
@@ -257,6 +276,7 @@ describe("localized page names in the drawer and desktop sidebar (#3579)", { tim
   // rail named in full
   it.each(locales)("lists the pages by their full names on the desktop and on the icon rail in $lang", async ({ lang, full }) => {
     await initI18n(lang);
+    restoreLocalEnabledNavPages(["home", "inbox", "health", "routines", "kb", "machines", "settings"]);
     // More open, so the pages waiting under it (Health, Scheduled tasks, Knowledge, Resources) are drawn too, in the list
     // and on the rail
     localStorage.setItem("fold:pages:more", "0");
@@ -465,6 +485,8 @@ describe("folding a block of the sidebar", () => {
   });
 
   it("starts as it was left, the page list having no fold of its own (an old 页面 fold is not read)", async () => {
+    restoreLocalEnabledNavPages(["home", "inbox", "todos", "settings"]);
+    setPageShown("home", true);
     localStorage.setItem("fold:pages", "1");
     localStorage.setItem("fold:agents", "1");
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
@@ -477,6 +499,8 @@ describe("folding a block of the sidebar", () => {
   });
 
   it("leaves Agents open when every group folds (its title stays to read), and the page list and its groups as they were", async () => {
+    restoreLocalEnabledNavPages(["home", "inbox", "todos", "settings"]);
+    setPageShown("home", true);
     // More opened by hand
     localStorage.setItem("fold:pages:more", "0");
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
@@ -587,6 +611,8 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("is Persona chats' first row, pinned under its title, with its pending count, and not in the head", async () => {
+    restoreLocalEnabledNavPages(["home"]);
+    setPageShown("home", true);
     await load();
     // not in the head beside the assistant's menu and search any more
     const search = button("搜索会话")!;
@@ -614,6 +640,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("stays on show however「Persona 对话」and Agents are folded", async () => {
+    await withAgent();
     await load();
     act(() => button("Persona 对话")!.click());
     act(() => button("Agents")!.click());
@@ -622,6 +649,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
   });
 
   it("is drawn while the first load is out, before the hub answers", async () => {
+    showFullSidebar(); // the rows below it: History, which starts hidden
     vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>(() => {})));
     act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();

@@ -101,6 +101,21 @@ func TestBackupDataKeepsThreeAndRestores(t *testing.T) {
 	}
 }
 
+func TestBackupDataSkipsSnapshotOnly(t *testing.T) {
+	r, data, _ := setupBackupRestoreFixture(t)
+	for _, name := range []string{"stage1-snapshot.json.gz", "stage1-snapshot.json.gz.old", "state.json"} {
+		writeBackupFixtureFile(t, filepath.Join(data, "checkpoints", name), "fixture")
+	}
+	backup, _, err := r.BackupData("example", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"checkpoints/", "checkpoints/stage1-snapshot.json.gz.old", "checkpoints/state.json", "keep"}
+	if got := backupEntryNames(t, backup); !slices.Equal(got, want) {
+		t.Errorf("backup entries = %q, want %q", got, want)
+	}
+}
+
 func TestBackupDataSkipsTopLevelCache(t *testing.T) {
 	cases := []struct {
 		name        string

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -80,4 +81,45 @@ func TestSearchWithoutAnIndexAnswersTitles(t *testing.T) {
 		answer.Results[0].SessionID != "trip" || answer.Results[0].MachineID != "server" || !answer.Results[0].TitleMatch {
 		t.Fatalf("answer %+v: want the trip by its title, partial, none indexed", answer)
 	}
+}
+
+type implicitPressureHost struct {
+	*fakeHost
+}
+
+func (*implicitPressureHost) SearchLoadPressure(context.Context) bool { return true }
+
+// TestWithPressureCheckExplicitOption verifies that background load pressure is wired only through the explicit
+// WithPressureCheck option (never via an implicit Host type assertion) and stays race-safe under concurrent checks.
+func TestWithPressureCheckExplicitOption(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("implicit host method without option does not pause", func(t *testing.T) {
+		h := &implicitPressureHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t)}}
+		c := New(h)
+		if c.paused(ctx) {
+			t.Fatal("component without WithPressureCheck paused via implicit host method")
+		}
+	})
+
+	t.Run("explicit WithPressureCheck yields and resumes concurrently under race", func(t *testing.T) {
+		var underPressure atomic.Bool
+		underPressure.Store(true)
+		h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+		c := New(h, WithPressureCheck(func(context.Context) bool { return underPressure.Load() }))
+		if !c.paused(ctx) {
+			t.Fatal("expected paused(ctx) == true while pressure signal is active")
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				_ = c.paused(ctx)
+			})
+		}
+		underPressure.Store(false)
+		wg.Wait()
+		if c.paused(ctx) {
+			t.Fatal("expected paused(ctx) == false after pressure signal cleared")
+		}
+	})
 }

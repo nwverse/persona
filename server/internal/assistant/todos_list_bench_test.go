@@ -13,6 +13,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -248,14 +254,12 @@ func BenchmarkTodosView(b *testing.B) {
 // sessions no to-do links: a read hands each run its own card and copies none of the others.
 func holdCardsForBench(s *Service, n int) {
 	at := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
 	for i := range n {
 		for _, sid := range []string{fmt.Sprintf("s%06d", i*10), fmt.Sprintf("other%05d", i)} {
 			ix := proto.Interaction{ID: "ix_" + sid, MachineID: "box", SessionID: sid, Kind: proto.IxQuestion,
 				CreatedAt: at, ExpiresAt: at.Add(time.Hour), Questions: []proto.Question{{Question: "Which test first?",
 					Options: []proto.QuestionOption{{Label: "The landscape test"}, {Label: "The rotation test"}}}}}
-			s.ixMapLocked()[ix.ID] = &pending{ix: ix}
+			pendCard(s, cardbooktest.Card{Ix: ix})
 		}
 	}
 }
@@ -287,9 +291,9 @@ func fleetTodosForBench(b *testing.B, n, records int) *Service {
 	archive := map[string]agentArchive{}
 	for i := range records {
 		at := time.Unix(1600000000+int64(i), 0)
-		sess := archiveSnapshot(proto.Session{MachineID: "box", SessionID: fmt.Sprintf("a%05d", i), Title: "An archived task",
+		sess := archiveread.Snapshot(proto.Session{MachineID: "box", SessionID: fmt.Sprintf("a%05d", i), Title: "An archived task",
 			Cwd: "/code/example", Agent: "claude", UpdatedAt: at, LastText: strings.Repeat("x", 180)})
-		archive[runtimeListID("box", sess.SessionID)] = agentArchive{Session: sess, Archived: true, ChangedAt: at}
+		archive[runtimeListID("box", sess.SessionID)] = agentArchive{Session: archiveread.KeepSession(sess), Archived: true, ChangedAt: at}
 	}
 	if err := st.PutSetting(context.Background(), agentArchivesKey, archive); err != nil {
 		b.Fatal(err)
@@ -339,14 +343,14 @@ func todoFeedForBench(tb testing.TB, s *Service, id string, n int, old bool) {
 			}
 			kind, body = feedReceipt, r
 		default:
-			kind, body = feedReview, reviewFeedBody{Title: "fix the login crash", Verdict: reviewRework, Round: i / 4,
+			kind, body = feedReview, reviewFeedBody{Title: "fix the login crash", Verdict: todobook.ReviewRework, Round: i / 4,
 				Note: "the rotation case still crashes"}
 		}
 		raw, _ := json.Marshal(body)
-		it := FeedItem{ID: fmt.Sprintf("feed_%s%06d", strings.TrimPrefix(id, "todo_"), i), Conversation: "conv1",
+		it := assistantwire.FeedItem{ID: fmt.Sprintf("feed_%s%06d", strings.TrimPrefix(id, "todo_"), i), Conversation: "conv1",
 			At: base.Add(time.Duration(i) * time.Minute), Kind: kind, Ref: id, Body: raw}
 		if st == nil {
-			s.tasks.feed["conv1"] = append(s.tasks.feed["conv1"], it)
+			s.tasks.memory.Append(it, false)
 		} else if err := st.AppendFeed(context.Background(), db.FeedRow{ID: it.ID, Conversation: it.Conversation, At: it.At,
 			Kind: it.Kind, Ref: it.Ref, Body: it.Body}); err != nil {
 			tb.Fatal(err)
@@ -363,9 +367,10 @@ func todoCopyForBench(s *Service, from string) string {
 	t.ID = id
 	s.todos.todos[id] = &t
 	s.todos.mu.Unlock()
-	s.tbriefs.mu.Lock()
-	s.tbriefs.links[id] = s.tbriefs.links[from]
-	s.tbriefs.mu.Unlock()
+	l := s.tbriefs.MembersOfTodo(from)[from]
+	if err := s.tbriefs.Link(context.Background(), s, l.Brief, id, l.Continues, l.Reason); err != nil {
+		panic(err)
+	}
 	return id
 }
 
@@ -432,11 +437,11 @@ func TestTodosListLineageAsEachHasIt(t *testing.T) {
 			t.Fatal(err)
 		}
 		a, _ := json.Marshal(struct {
-			B *TaskBrief
+			B *briefs.TaskBrief
 			L []LineageStep
 		}{got.Brief, got.Lineage})
 		w, _ := json.Marshal(struct {
-			B *TaskBrief
+			B *briefs.TaskBrief
 			L []LineageStep
 		}{one.Brief, one.Lineage})
 		if string(a) != string(w) {
@@ -459,7 +464,7 @@ func TestTodosListLineageAsEachHasIt(t *testing.T) {
 // bubble: there its accept loop does not hold the bubble's clock; its calls close their connections, whose reads would.
 func taskStepHub(tb testing.TB) *fakeHub {
 	f := newFakeHub()
-	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.sessions["box"], f.settings = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.fakeModel(tb)
 	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"}
 	return f
@@ -500,7 +505,10 @@ func taskStepEvents(tb testing.TB, f *fakeHub) (s *Service, steps []string, even
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	step("the agent starts its turn")
 	agentTurn(s, f, proto.StatusDone, "Fixed the crash. PR https://github.com/o/r/pull/901 is open with a landscape UI test.", 0)
-	waitFor(tb, "pending review", func() bool { v := todoNow(s, todo.ID).Supervision; return v != nil && v.State == reviewPending })
+	waitFor(tb, "pending review", func() bool {
+		v := todoNow(s, todo.ID).Supervision
+		return v != nil && v.State == todobook.ReviewPending
+	})
 	step("its turn ends: judged, waits for review")
 	if out, bad := tool(tb, s, "task_review", map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "merge it",
 		"checks": []ReviewCheck{{Criterion: "PR merged to main", Met: false, Evidence: "open"}}}); bad {
@@ -513,7 +521,7 @@ func taskStepEvents(tb testing.TB, f *fakeHub) (s *Service, steps []string, even
 		tb.Fatalf("report clean findings: %v", err)
 	}
 	agentTurn(s, f, proto.StatusDone, "Merged https://github.com/o/r/pull/901 into main.", 0)
-	waitFor(tb, "pending review again", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(tb, "pending review again", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	step("its turn ends: judged, waits for review")
 	if out, bad := tool(tb, s, "task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "merged",
 		"checks": []ReviewCheck{{Criterion: "PR merged to main", Met: true, Evidence: "https://github.com/o/r/pull/901 merged"},

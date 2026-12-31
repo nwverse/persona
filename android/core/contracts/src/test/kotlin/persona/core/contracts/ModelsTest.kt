@@ -527,4 +527,81 @@ class ModelsTest {
         val legacy = JsonCodec.decodeFromString<persona.core.contracts.api.AgentModel>("""{"id":"claude-opus-5-5","name":"Opus 5.5"}""")
         assertTrue(legacy.serviceTiers.isEmpty())
     }
+
+    @Test fun theWordShownForAChatNobodyHasNamedIsNoTitle() {
+        fun row(title: String, bot: String, status: String = "idle") = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s1","title":"$title","status":"$status","cwd":"/home/me/bot-3","bot":{"id":"b-1","name":"Helper",$bot}}""")
+        for (word in listOf("Home", "Grok Chat", "")) {
+            assertEquals("New chat", row(word, """"home":false,"untitled":true""").displayTitle)
+            assertEquals("Earlier chat", row(word, """"home":false,"untitled":true""", "offline").displayTitle)
+        }
+        val unnamed = row("Grok Chat", """"untitled":true""")
+        assertEquals("no rename, search or export takes it for a name", "", unnamed.title)
+        assertEquals(unnamed, JsonCodec.decodeFromString<Session>(JsonCodec.encodeToString(unnamed)))
+        assertEquals("a name given here shows before the hub has it", "Paint", unnamed.copy(title = "Paint").displayTitle)
+        // Nobody compares titles: the owner's own Home, an older hub's, the open main chat's.
+        assertEquals("Home", row("Home", """"home":false""", "offline").displayTitle)
+        assertEquals("Grok Chat", row("Grok Chat", """"untitled":false""").displayTitle)
+        assertEquals("Helper", row("Helper", """"home":true,"untitled":true""").displayTitle)
+        fun card(bot: String) = JsonCodec.decodeFromString<Interaction>("""{"id":"q1","session_title":"Home","kind":"question","bot":{"id":"b-1","name":"Helper"$bot}}""").sessionTitle
+        assertEquals(listOf(null, "Home", "Home"), listOf(card(""","untitled":true"""), card(""), card(""","untitled":"yes"""")))
+    }
+
+    /** The hub's word for "no title" is none: every screen then says whose chat it is, and none of them has to know the words. */
+    @Test fun aBotsCardWithoutATitleOfItsOwnHasNone() {
+        fun title(sent: String?, bot: String? = """{"id":"b-1","name":"Helper"}""") = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"q1","machine_id":"studio","session_id":"side"${sent?.let { ",\"session_title\":\"$it\"" }.orEmpty()}${bot?.let { ",\"bot\":$it" }.orEmpty()}}""").sessionTitle
+        for (none in listOf(null, "", " ", ".", "Persona", "persona", "Claude Code", " claude code ", "Assistant")) assertEquals("'$none'", null, title(none))
+        for (own in listOf("Colors", "Home", "Persona notes")) assertEquals(own, title(own))
+        assertEquals("another agent's card reads as before", "Claude Code", title("Claude Code", bot = null))
+    }
+
+    @Test fun sessionBotDecodesRoundTripsAndTreatsUnknownOrMalformedAsNone() {
+        val homeChat = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-home","title":"Review Bot","state":"working","bot":{"id":"bot-1","name":"Review Bot","home":true,"future":42}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = true), homeChat.bot)
+        val homeWire = JsonCodec.encodeToString(homeChat)
+        assertTrue(homeWire, homeWire.contains(""""bot":{"id":"bot-1","name":"Review Bot","home":true}"""))
+        assertEquals(homeChat, JsonCodec.decodeFromString<Session>(homeWire))
+
+        val sideChat = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-side","title":"Follow-up","bot":{"id":" bot-1 ","name":" Review Bot ","home":false}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), sideChat.bot)
+        assertEquals(sideChat, JsonCodec.decodeFromString<Session>(JsonCodec.encodeToString(sideChat)))
+
+        val omittedHome = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-no-home","bot":{"id":"bot-1","name":"Review Bot"}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), omittedHome.bot)
+
+        // Malformed home drops only home (D5), preserving bot identity and sibling session fields.
+        val badHome = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s-bad-home","title":"Kept","bot":{"id":"bot-1","name":"Review Bot","home":"yes"}}""",
+        )
+        assertEquals(SessionBot(id = "bot-1", name = "Review Bot", home = false), badHome.bot)
+        assertEquals("Kept", badHome.title)
+
+        // Absent, null, non-object, empty, unknown-only, home-only or blank bot payloads decode to none without dropping the session.
+        for (rawBot in listOf(
+            null,
+            "null",
+            """"bot-1"""",
+            "123",
+            "[]",
+            "{}",
+            """{"unknown":1}""",
+            """{"home":true}""",
+            """{"id":"   ","name":""}""",
+        )) {
+            val suffix = if (rawBot == null) "" else ""","bot":$rawBot"""
+            val decoded = JsonCodec.decodeFromString<Session>("""{"machine_id":"laptop","session_id":"s","title":"Ordinary","state":"idle"$suffix}""")
+            assertNull("raw=$rawBot", decoded.bot)
+            assertEquals("Ordinary", decoded.title)
+            assertEquals("idle", decoded.state)
+        }
+        val plainWire = JsonCodec.encodeToString(Session("laptop", "s-plain", title = "Ordinary"))
+        assertFalse(plainWire, plainWire.contains(""""bot""""))
+    }
 }

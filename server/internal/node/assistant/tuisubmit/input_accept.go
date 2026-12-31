@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 // The node writes an owner's message down before it answers the send, one file per message next to the journal. The
@@ -70,18 +71,49 @@ func (in tuiPendingInput) releaseAccepted(path string) {
 
 // AcceptInput makes an owner's message durable before anything answers for it. Another line is left alone.
 func AcceptInput(path string, line []byte) error {
+	return AcceptBridgeInput(path, line, "")
+}
+
+// AcceptBridgeInput records the destination of a live write locally. A
+// replacement can recover any attempt except those on its own stdin.
+func AcceptBridgeInput(path string, line []byte, launch string) error {
 	in, ok := ownedInput(line)
-	if path == "" || !ok || in.behindAccepted(path) {
+	if path == "" || !ok {
 		return nil
 	}
 	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
 		return err
 	}
+	held, exists := readAccepted(path, in.ID)
+	if exists && in.olderThan(held) {
+		return nil
+	}
+	in.Launch = launch
+	if exists && held.Token == in.Token {
+		in.Order = held.Order
+		if launch == "" {
+			in.Launch = held.Launch
+		}
+	} else {
+		in.Order = nextInputOrder(path, launch, in.Sent)
+	}
 	raw, err := json.Marshal(in)
 	if err != nil {
 		return err
 	}
-	return writeTUIInputFile(acceptedFile(path, in.ID), raw)
+	return publishInputFile(acceptedFile(path, in.ID), raw, func(tmp, name string) error {
+		// Serialize publication with the final check before quarantine.
+		unlock, err := managerconf.LockDir(acceptedDir(path))
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		// A newer attempt may have been published while this file synced.
+		if in.behindAccepted(path) {
+			return nil
+		}
+		return os.Rename(tmp, name)
+	})
 }
 
 // ReleaseInput forgets an accepted message that is answered for elsewhere: refused, or handed to a process that tracks
@@ -120,15 +152,36 @@ func (j *InputJournal) accepted() []tuiPendingInput {
 			continue
 		}
 		if err != nil || json.Unmarshal(raw, &in) != nil || in.ID == "" {
-			_ = os.Rename(name, name+".damaged")
-			j.quarantined = true
-			continue
+			var ok bool
+			if in, ok = j.quarantineDamaged(name); !ok {
+				j.quarantined = true
+				continue
+			}
 		}
 		in.Waiting = true
 		out = append(out, in)
 	}
-	slices.SortStableFunc(out, func(a, b tuiPendingInput) int { return a.Sent.Compare(b.Sent) })
+	orderInputs(out)
 	return out
+}
+
+// Recheck after locking: a resend may have won since the directory scan.
+func (j *InputJournal) quarantineDamaged(name string) (tuiPendingInput, bool) {
+	unlock, err := managerconf.LockDir(acceptedDir(j.path))
+	if err != nil {
+		return tuiPendingInput{}, false
+	}
+	defer unlock()
+	var in tuiPendingInput
+	if raw, err := os.ReadFile(name); err == nil && json.Unmarshal(raw, &in) == nil && in.ID != "" {
+		return in, true
+	}
+	// After an interrupted repair the backup may already be a hard
+	// link to name. Renaming one link over the other would do nothing.
+	if backupDamaged(name) == nil {
+		_ = os.Remove(name)
+	}
+	return tuiPendingInput{}, false
 }
 
 // HasInputs says whether the session has a journal or accepted messages to look at.
@@ -140,17 +193,21 @@ func HasInputs(path string) bool {
 		return true
 	}
 	files, _ := os.ReadDir(acceptedDir(path))
-	return len(files) != 0
+	return slices.ContainsFunc(files, func(f os.DirEntry) bool {
+		return !f.IsDir() && strings.HasSuffix(f.Name(), ".json")
+	})
 }
 
-// SentBefore keeps the replays an earlier process left. A message accepted for this one comes on its stdin.
+// SentBefore handles legacy launch specs only. An earlier hub receipt can
+// rescue a send after a clock rollback, but clock skew makes this approximate.
+// New launches match the destination bridge instead.
 func SentBefore(lines [][]byte, start time.Time) [][]byte {
 	if start.IsZero() {
 		return lines
 	}
 	return slices.DeleteFunc(lines, func(l []byte) bool {
 		in, ok := ownedInput(l)
-		return ok && !in.Sent.Before(start)
+		return ok && !in.Sent.Before(start) && (in.HubAt.IsZero() || !in.HubAt.Before(start))
 	})
 }
 
@@ -159,8 +216,11 @@ func readInputMark(name string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	ns, err := strconv.ParseInt(string(raw), 10, 64)
-	return time.Unix(0, ns), err
+	ns, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, ns), nil
 }
 
 // raiseInputMark never moves a mark back, and leaves a later one alone.

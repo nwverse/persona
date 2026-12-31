@@ -13,7 +13,7 @@ import type { Item } from "../../lib/types";
 import { groupAssistantLines, isSettledDispatchedFeed, type BackgroundFoldEntry, type BackgroundFoldLine, type FoldGroupLines, type ServerBackgroundFoldLine } from "../assistant/Handoff";
 import type { Todo } from "../../lib/todos";
 import { ChatContext } from "./chat-context";
-import { BackgroundFoldGroup, countBackgroundGroup, summarizeBackgroundGroup } from "./BackgroundFoldGroup";
+import { BackgroundFoldGroup, countBackgroundGroup, isRoutineSupervisionGroup, summarizeBackgroundGroup, summarizeFoldGroup } from "./BackgroundFoldGroup";
 import type { ExpandedBackgroundFold } from "./useTranscript";
 import { forgetExpanded } from "./expanded";
 import { forgetReveals, revealItem, undoReveals } from "./search-reveal";
@@ -724,6 +724,75 @@ describe("groupAssistantLines coalescing automated feed notices and auto-section
     expect(anchored[0]!.kind === "background_group" && anchored[0]!.lines.map((l) => l.id)).toEqual([bg1!.id]);
     expect(anchored[1]!.kind === "background_group" && anchored[1]!.lines.map((l) => l.id)).toEqual([bg2!.id]);
   });
+
+  it("with the adopted timeline, a verdict decides routing receipts and outside-position classes", () => {
+    const [bg1] = buildFoldLines([
+      supervisionInput("bg1#0", 1, at("2026-12-10T09:10:00Z")),
+      folded("bg1-a#0", 2, at("2026-12-10T09:10:05Z"), "Bg 1"),
+    ]);
+    const background: DisplayLine = { kind: "chat", id: bg1!.id, line: bg1! };
+    const interrupted = {
+      ...prEventRouted("routed-interrupted", at("2026-12-10T09:12:00Z")),
+      body: { from: "assistant", interrupted: true, text: "Routed work was interrupted" },
+    };
+    const running = {
+      ...prEventRouted("routed-running", at("2026-12-10T09:13:00Z")),
+      body: { from: "assistant", still_running: true, text: "Routed work still running" },
+    };
+    const inboxForwardOutside = inboxForward("fw-outside", at("2026-12-10T09:14:00Z"), "forwarded");
+    const movableRouted = prEventRouted("routed-ok", at("2026-12-10T09:15:00Z"));
+
+    const verdictIds = new Set([interrupted.id, running.id, inboxForwardOutside.id, movableRouted.id]);
+    // Only the settled receipt is both movable and set inside. Locked/outside verdicts keep every card visible.
+    const insideIds = new Set([movableRouted.id]);
+    const grouped = groupAssistantLines(
+      [
+        background,
+        { kind: "feed", id: `feed-${movableRouted.id}`, item: movableRouted },
+        { kind: "feed", id: `feed-${interrupted.id}`, item: interrupted },
+        { kind: "feed", id: `feed-${running.id}`, item: running },
+        { kind: "feed", id: `feed-${inboxForwardOutside.id}`, item: inboxForwardOutside },
+      ],
+      {
+        coalesceBackground: true,
+        timelineVerdictIds: verdictIds,
+        insideFeedIds: insideIds,
+      },
+    );
+    const groups = grouped.filter((g) => g.kind === "background_group");
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.lines.map((l) => l.id)).toEqual([bg1!.id]);
+    expect(groups[0]!.entries?.map((e) => (e.kind === "feed" ? e.id : e.id))).toEqual([bg1!.id, `feed-${movableRouted.id}`]);
+    expect(grouped.map((g) => g.kind)).toEqual(["background_group", "feed", "feed", "feed"]);
+    expect(grouped.filter((g) => g.kind === "feed").map((g) => (g as Extract<typeof g, { kind: "feed" }>).id)).toEqual([
+      `feed-${interrupted.id}`,
+      `feed-${running.id}`,
+      `feed-${inboxForwardOutside.id}`,
+    ]);
+  });
+
+  it("keeps source-based coalescing when the timeline is not adopted or a card has no verdict", () => {
+    const [bg1] = buildFoldLines([
+      supervisionInput("bg1#0", 1, at("2026-12-10T09:10:00Z")),
+      folded("bg1-a#0", 2, at("2026-12-10T09:10:05Z"), "Bg 1"),
+    ]);
+    const background: DisplayLine = { kind: "chat", id: bg1!.id, line: bg1! };
+    const receipt = prEventRouted("routed-1", at("2026-12-10T09:12:00Z"));
+    const line: DisplayLine = { kind: "feed", id: `feed-${receipt.id}`, item: receipt };
+
+    // No policy ready (`timelineVerdictIds` absent): the legacy source rule applies even with an inside set.
+    expect(groupAssistantLines([background, line], {
+      coalesceBackground: true,
+      insideFeedIds: new Set(),
+    }).map((g) => g.kind)).toEqual(["background_group"]);
+
+    // Policy ready but no verdict yet: the live card still coalesces until its verdict arrives.
+    expect(groupAssistantLines([background, line], {
+      coalesceBackground: true,
+      timelineVerdictIds: new Set(),
+      insideFeedIds: new Set(),
+    }).map((g) => g.kind)).toEqual(["background_group"]);
+  });
 });
 
 describe("BackgroundFoldGroup server KindFold(scope='background') lazy expansion and session-memory caching (#35466)", () => {
@@ -1058,5 +1127,134 @@ describe("groupAssistantLines Plan A settled dispatched task/plan coalescing (#3
     const settledGroups = settledGrouped.filter((g) => g.kind === "background_group");
     expect(settledGroups).toHaveLength(1);
     expect(settledGroups[0]!.entries?.map((e) => e.id)).toContain("feed-t-mid");
+  });
+});
+
+it("keeps task and plan cards on their live-state rule even when an old verdict says movable", () => {
+  const [bg1] = buildFoldLines([supervisionInput("bg1#0", 1, at("2026-12-10T09:10:00Z")), folded("bg1-a#0", 2, at("2026-12-10T09:10:05Z"), "Bg 1")]);
+  const task = { id: "task-1", conversation: "c", at: "2026-12-10T09:12:00Z", kind: "task", ref: "todo-x", body: { title: "Reopened" } } as unknown as FeedItem;
+  for (const verdictIds of [undefined, new Set(["task-1"])]) {
+    const out = groupAssistantLines([{ kind: "chat", id: bg1!.id, line: bg1! }, { kind: "feed", id: "feed-task-1", item: task }], {
+      coalesceBackground: true, timelineVerdictIds: verdictIds, insideFeedIds: new Set(["task-1"]), todos: [],
+    });
+    expect(out.map((g) => g.kind), verdictIds ? "verdict present" : "no verdict").toEqual(["background_group", "feed"]);
+  }
+});
+
+it("keeps settled dispatched task/plan cards outside when settled_dispatch is outside or locked_outside (#45548)", () => {
+  const [bg1] = buildFoldLines([supervisionInput("bg1#0", 1, at("2026-12-10T09:10:00Z")), folded("bg1-a#0", 2, at("2026-12-10T09:10:05Z"), "Bg 1")]);
+  const doneTodo = { id: "todo-done", title: "Finished task", done_at: at("2026-12-10T09:12:00Z"), created_at: at("2026-12-10T09:00:00Z"), updated_at: at("2026-12-10T09:12:00Z") } as unknown as Todo;
+  const settledTask = {
+    id: "task-done-1", conversation: "c", at: at("2026-12-10T09:12:00Z"), kind: "task", ref: "todo-done", body: { title: "Finished task" },
+    timeline: { id: "feed:task-done-1", class_id: "settled_dispatch", eligibility: "movable", anchor: { source_kind: "feed", item_id: "task-done-1", at: at("2026-12-10T09:12:00Z") } },
+  } as unknown as FeedItem;
+  const lockedTask = {
+    ...settledTask, id: "task-locked-1",
+    timeline: { id: "feed:task-locked-1", class_id: "settled_dispatch", eligibility: "locked_outside", lock_reason: "failure_or_alert", anchor: { source_kind: "feed", item_id: "task-locked-1", at: at("2026-12-10T09:12:00Z") } },
+  } as unknown as FeedItem;
+
+  // settled_dispatch=outside (both with verdict and without verdict) keeps the settled task card outside.
+  for (const verdictIds of [new Set(["task-done-1"]), undefined]) {
+    const out = groupAssistantLines([{ kind: "chat", id: bg1!.id, line: bg1! }, { kind: "feed", id: "feed-task-done-1", item: settledTask }], {
+      coalesceBackground: true, foldClasses: new Set(["scheduled_task"]), insideFeedIds: new Set(), timelineVerdictIds: verdictIds, todos: [doneTodo],
+    });
+    expect(out.map((g) => g.kind)).toEqual(["background_group", "feed"]);
+  }
+
+  // locked_outside keeps even a settled task card outside when settled_dispatch is inside.
+  const lockedOut = groupAssistantLines([{ kind: "chat", id: bg1!.id, line: bg1! }, { kind: "feed", id: "feed-task-locked-1", item: lockedTask }], {
+    coalesceBackground: true, foldClasses: new Set(["settled_dispatch"]), insideFeedIds: new Set(), timelineVerdictIds: new Set(["task-locked-1"]), todos: [doneTodo],
+  });
+  expect(lockedOut.map((g) => g.kind)).toEqual(["background_group", "feed"]);
+});
+
+describe("consecutive routine supervision check folding", () => {
+  it("folds consecutive routine checks into a default-collapsed quiet inset strip across zh-Hans, en, and ja", async () => {
+    const routineItems: Item[] = [
+      supervisionInput("rs1-u#0", 1, at("2026-12-10T09:10:00Z")),
+      { id: "rs1-tu#0", seq: 2, ts: at("2026-12-10T09:10:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "rc1", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "Build queue steady" } },
+      { id: "rs1-tr#0", seq: 3, ts: at("2026-12-10T09:10:03Z"), role: "user", kind: "tool_result", tool_use_id: "rc1", text: '{"visibility":"silent"}' },
+      supervisionInput("rs2-u#0", 4, at("2026-12-10T09:20:00Z")),
+      { id: "rs2-tu#0", seq: 5, ts: at("2026-12-10T09:20:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "rc2", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "All tasks on track" } },
+      { id: "rs2-tr#0", seq: 6, ts: at("2026-12-10T09:20:03Z"), role: "user", kind: "tool_result", tool_use_id: "rc2", text: '{"visibility":"silent"}' },
+    ];
+    const lines = buildFoldLines(routineItems);
+    expect(lines).toHaveLength(2);
+    expect(isRoutineSupervisionGroup(lines)).toBe(true);
+
+    renderGroup(lines);
+    const section = host.querySelector('[data-routine-supervision-group="true"]');
+    expect(section).not.toBeNull();
+    const btn = toggleBtn();
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+    expect(btn.className).toContain("bg-inset");
+    expect(btn.textContent).toContain("已自动巡检 2 次 · All tasks on track");
+    expect(host.querySelector("[data-background-fold-body]")).toBeNull();
+
+    act(() => btn.click());
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelectorAll("[data-background-fold-item]")).toHaveLength(2);
+
+    await initI18n("en");
+    expect(summarizeFoldGroup(lines)).toBe("Auto-checked 2 times · All tasks on track");
+    await initI18n("ja");
+    expect(summarizeFoldGroup(lines)).toBe("自動巡回 2 回 · All tasks on track");
+
+    // Empty routine checks fall back to the localized no-issues label.
+    const emptyLines = buildFoldLines([
+      supervisionInput("re1-u#0", 1, at("2026-12-10T09:10:00Z")),
+      supervisionInput("re2-u#0", 2, at("2026-12-10T09:20:00Z")),
+    ]);
+    await initI18n("zh-Hans");
+    expect(summarizeFoldGroup(emptyLines)).toBe("已自动巡检 2 次 · 无异常");
+    await initI18n("en");
+    expect(summarizeFoldGroup(emptyLines)).toBe("Auto-checked 2 times · No issues");
+    await initI18n("ja");
+    expect(summarizeFoldGroup(emptyLines)).toBe("自動巡回 2 回 · 異常なし");
+  });
+
+  it("groups 2+ consecutive non-folded routine supervision rounds only when background folding is enabled, keeping review and urgent_call rounds visible", () => {
+    const routine1 = chatLines([
+      supervisionInput("nr1-u#0", 1, at("2026-12-10T09:10:00Z")),
+      { id: "nr1-tu#0", seq: 2, ts: at("2026-12-10T09:10:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "nrc1", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "First check ok" } },
+      { id: "nr1-tr#0", seq: 3, ts: at("2026-12-10T09:10:03Z"), role: "user", kind: "tool_result", tool_use_id: "nrc1", text: '{"visibility":"silent"}' },
+    ], { main: false });
+    const routine2 = chatLines([
+      supervisionInput("nr2-u#0", 4, at("2026-12-10T09:20:00Z")),
+      { id: "nr2-tu#0", seq: 5, ts: at("2026-12-10T09:20:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "nrc2", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "Second check ok" } },
+      { id: "nr2-tr#0", seq: 6, ts: at("2026-12-10T09:20:03Z"), role: "user", kind: "tool_result", tool_use_id: "nrc2", text: '{"visibility":"silent"}' },
+    ], { main: false });
+    const review = chatLines([
+      supervisionInput("nrv-u#0", 7, at("2026-12-10T09:30:00Z")),
+      { id: "nrv-tu#0", seq: 8, ts: at("2026-12-10T09:30:02Z"), role: "assistant", kind: "tool_use", tool_use_id: "nrv1", tool_name: "task_review", tool_input: { verdict: "accepted", task_title: "Release" } },
+      { id: "nrv-tr#0", seq: 9, ts: at("2026-12-10T09:30:03Z"), role: "user", kind: "tool_result", tool_use_id: "nrv1", text: '{"background":true,"task_title":"Release"}' },
+    ], { main: false });
+    const urgent = chatLines([
+      supervisionInput("nru-u#0", 10, at("2026-12-10T09:40:00Z")),
+      { id: "nru-uc#0", seq: 11, ts: at("2026-12-10T09:40:01Z"), role: "assistant", kind: "tool_use", tool_use_id: "nru-u1", tool_name: "urgent_call", tool_input: { title: "Disk full" } },
+      { id: "nru-ur#0", seq: 12, ts: at("2026-12-10T09:40:02Z"), role: "user", kind: "tool_result", tool_use_id: "nru-u1", text: '{"ok":true}' },
+      { id: "nru-sf#0", seq: 13, ts: at("2026-12-10T09:40:03Z"), role: "assistant", kind: "tool_use", tool_use_id: "nru-f1", tool_name: "supervision_finish", tool_input: { visibility: "silent", summary: "Alert sent" } },
+      { id: "nru-sr#0", seq: 14, ts: at("2026-12-10T09:40:04Z"), role: "user", kind: "tool_result", tool_use_id: "nru-f1", text: '{"visibility":"silent"}' },
+    ], { main: false });
+    const input: DisplayLine[] = [
+      { kind: "chat", id: routine1[0]!.id, line: routine1[0]! },
+      { kind: "chat", id: routine2[0]!.id, line: routine2[0]! },
+      { kind: "chat", id: review[0]!.id, line: review[0]! },
+      { kind: "chat", id: urgent[0]!.id, line: urgent[0]! },
+    ];
+
+    // Folding off (default / coalesceBackground: false) preserves expanded rounds.
+    expect(groupAssistantLines(input).map((g) => g.kind)).toEqual(["chat", "chat", "chat", "chat"]);
+    expect(groupAssistantLines(input, { coalesceBackground: false }).map((g) => g.kind)).toEqual(["chat", "chat", "chat", "chat"]);
+
+    // Adopted timeline excluding "supervision" also keeps routine rounds expanded.
+    expect(groupAssistantLines(input, { coalesceBackground: true, foldClasses: new Set(["patrol_followup"]) }).map((g) => g.kind))
+      .toEqual(["chat", "chat", "chat", "chat"]);
+
+    // With background folding active, only the consecutive routine checks fold; review and urgent_call stay visible.
+    const grouped = groupAssistantLines(input, { coalesceBackground: true });
+    expect(grouped.map((g) => g.kind)).toEqual(["background_group", "chat", "chat"]);
+    expect(grouped[0]!.kind === "background_group" && grouped[0]!.lines).toHaveLength(2);
+    expect(isRoutineSupervisionGroup([routine1[0] as BackgroundFoldLine, urgent[0] as BackgroundFoldLine])).toBe(false);
   });
 });

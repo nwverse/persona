@@ -18,7 +18,8 @@ import (
 )
 
 // The hub program's HTTP API, reached by the assistant's gated `sac` command (assistant/gate.json) through the
-// hub at /api/v1/extensions/search-as-code. The gate decides call by call:
+// hub at /api/v1/extensions/search-as-code or, for a relayed gate, on this program's unix socket (#12904). The gate
+// decides call by call:
 //
 //	GET  /machines                          allowed: the computers, their keys and sync state
 //	GET  /projects/{machine}                allowed: a computer's project names and keys
@@ -136,6 +137,11 @@ func (a *app) apiSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	code, text := strings.TrimSpace(q.Get("code")), strings.TrimSpace(q.Get("q"))
+	if err := checkExternalSearchInput(code, text); err != nil {
+		apiFail(w, http.StatusBadRequest, "invalid_program", err.Error())
+		return
+	}
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	var prog SearchProgram
 	var scan *State
@@ -148,7 +154,7 @@ func (a *app) apiSearch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		prog, err = CompileProgram(CompileInput{
-			Query: strings.TrimSpace(q.Get("q")), Code: strings.TrimSpace(q.Get("code")), Recipe: rec,
+			Query: text, Code: code, Recipe: rec,
 			Scope: scope, Harness: q.Get("harness"), Model: q.Get("model"), Since: q.Get("since"),
 			Limit: cmp.Or(limit, defaultLim), ProjectKey: projectKey,
 		})
@@ -157,7 +163,11 @@ func (a *app) apiSearch(w http.ResponseWriter, r *http.Request) {
 		}
 		prog, scan = pinProgram(prog, scope, projectKey), st.scanState()
 	})
-	if err = cmp.Or(rerr, err); err != nil {
+	if rerr != nil {
+		apiFail(w, http.StatusInternalServerError, "state", rerr.Error())
+		return
+	}
+	if err != nil {
 		apiFail(w, http.StatusBadRequest, "invalid_program", err.Error())
 		return
 	}
@@ -168,12 +178,13 @@ func (a *app) apiSearch(w http.ResponseWriter, r *http.Request) {
 	if beforeRecordRun != nil {
 		beforeRecordRun()
 	}
-	err = a.db().update(func(st *State, now time.Time) error {
+	updateDB := a.db()
+	err = updateDB.update(func(st *State, now time.Time) error {
 		// As in the UI action, the in-callback check is the record commit point after all store waits and loading.
 		if err := r.Context().Err(); err != nil {
 			return err
 		}
-		if !st.sameSources(scan) {
+		if !st.sameSources(scan) || !updateDB.machinesAllowedLocked(f, res.Machines) {
 			return context.Canceled
 		}
 		st.recordRun(res, now)
@@ -214,20 +225,23 @@ func (a *app) apiRestore(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-// assistant answers the assistant namespace: credentials for the gated command (this program's address at the
-// hub and the extension's token, whose scopes reach this extension and the machine list only; the gate keeps the
-// token out of the assistant's sight), and summary, which spells a card's routes out for the user.
+// assistant returns the socket and token for the manager's relayed gate, leaving the base address for the
+// node's proxy to fill. It also resolves the routes shown on an approval card.
 func (a *app) assistant(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "credentials":
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.hubURL == "" || a.token == "" {
-			return nil, errors.New("the hub gave no API address or token (permissions.hub not granted)")
+		if a.token == "" {
+			return nil, errors.New("the hub gave no API token (permissions.hub not granted)")
+		}
+		if a.socket == "" {
+			return nil, errors.New("the extension has no HTTP socket for the relayed gate")
 		}
 		return map[string]any{"env": map[string]string{
-			"SAC_BASE":  a.hubURL + "/api/v1/extensions/" + about.ID,
-			"SAC_TOKEN": a.token,
+			"SAC_BASE":   "",
+			"SAC_SOCKET": a.socket,
+			"SAC_TOKEN":  a.token,
 		}}, nil
 	case "summary":
 		var p struct {
@@ -354,17 +368,20 @@ func (c *hubClient) Machines(ctx context.Context) ([]hubMachine, error) {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/api/v1/machines", nil)
 	if err != nil {
-		return nil, err
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines", err, c.token)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
-	resp, err := c.client.Do(req)
+	resp, err := ext.CloneNoRedirectClient(c.client).Do(req)
 	if err != nil {
-		return nil, err
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines", err, c.token)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubMachinesBody+1))
 	if err != nil {
-		return nil, fmt.Errorf("GET /api/v1/machines: read body: %w", err)
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines: read body", err, c.token)
 	}
 	if len(raw) > maxHubMachinesBody {
 		return nil, fmt.Errorf("GET /api/v1/machines: response too large (>%d bytes)", maxHubMachinesBody)
@@ -375,5 +392,8 @@ func (c *hubClient) Machines(ctx context.Context) ([]hubMachine, error) {
 	var out struct {
 		Machines []hubMachine `json:"machines"`
 	}
-	return out.Machines, json.Unmarshal(raw, &out)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, wrapRedactedHTTPError("GET /api/v1/machines", err, c.token)
+	}
+	return out.Machines, nil
 }

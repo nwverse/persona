@@ -16,6 +16,7 @@ import {
   engineChoices,
   engineSetup,
   levelSetup,
+  matchingFavoriteUid,
   panelSections,
   rowBlock,
   rowCustomizable,
@@ -104,6 +105,10 @@ export interface ModelPanelProps {
   onHelp?: (provider: string) => void;
   /** "Configure models" instead of opening Settings › Model providers from here (a dialog that closes first). */
   onConfigure?: () => void;
+  /** Opens the add-provider wizard (`/settings?tab=models&add=1`) from the empty/uninstalled setup guidance. */
+  onAddProvider?: () => void;
+  /** Opens Claude Code installation guidance from the uninstalled-CLI empty state. */
+  onInstallClaude?: () => void;
   /** A dialog the caller opened about the pick on its way is above the panel: the panel sits under its backdrop and
    *  doesn't close on its clicks, focus or Escape (they are the dialog's). */
   held?: boolean;
@@ -136,8 +141,8 @@ const EDGE = 8;
 const COLUMNS_QUERY = "(min-width: 768px)";
 /** The columns' body height: their rows are one line each, so the same list needs less room. */
 const COLUMNS_BODY = 352;
-/** A star just saved stays filled this long on the row it was saved from. */
-const STAR_FLASH_MS = 700;
+/** Deduplicated recent setups shown after all favorites in the dedicated "Recent and favorites" tab. */
+const SAVED_SIDE_RECENT_CAP = 3;
 
 interface Geometry {
   left: number;
@@ -150,7 +155,7 @@ interface Geometry {
 
 const rowsOf = (list: HTMLElement | null) => (list ? [...list.querySelectorAll<HTMLElement>("[data-panel-row], [data-panel-launcher]")] : []);
 
-export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, intent, onManageAccounts }: ModelPanelProps): ReactNode {
+export function ModelPanel({ effortFocus, anchor, onClose, providers, state, scope, onPick, onPickAccount = onPick, onApplyCurrent, onReload, onCheckQuota, onForget, quotas, currentExtra, currentExtraReset, header, follow, presets, onPreset, engines, onHelp, onConfigure, onAddProvider, onInstallClaude, held, initialView, recommended, routeChannelLabel, banner, routeNote, onInspect, machineId, intent, onManageAccounts }: ModelPanelProps): ReactNode {
   const store = usePanelStore(scope, machineId);
   const accountData = useAgyProfiles(machineId ?? "", providers.some(provider => isAgyAccount(provider.id)));
   const profiles = accountData.data?.profiles ?? [];
@@ -215,6 +220,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   );
   const sections = useMemo(() => launcherSections(input), [input]);
   const quick = useMemo(() => quickPicks(input), [input]);
+  const savedRows = useMemo(() => quickPicks(input, { recentCap: SAVED_SIDE_RECENT_CAP }), [input]);
   const found = useMemo(() => (searching ? launcherSearch(input) : []), [input, searching]);
   const presetSections = useMemo(() => panelSections({ ...input, view: { kind: "all" } }).filter((s) => s.kind === "presets"), [input]);
   const modelFirst = useMemo(
@@ -267,10 +273,11 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     return products.flatMap(provider => byId.get(provider.id) ?? []);
   }, [products, sections]);
   useEffect(() => {
-    if (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side)) {
+    const emptySaved = side === SAVED_SIDE && savedRows.length === 0 && presetSections.length === 0;
+    if (emptySaved || (side !== SAVED_SIDE && !shownProviders.some((p) => p.id === side))) {
       setSide(state.current?.provider ?? visibleProviders.find((p) => !p.notLoggedIn)?.id ?? visibleProviders[0]?.id ?? shownProviders.find((p) => !p.notLoggedIn)?.id ?? shownProviders[0]?.id ?? SAVED_SIDE);
     }
-  }, [side, shownProviders, visibleProviders, state.current?.provider]);
+  }, [side, savedRows.length, presetSections.length, shownProviders, visibleProviders, state.current?.provider]);
   const canHideLauncher = useCallback(
     (p: PanelProvider) => Boolean(machineId) && p.id !== state.current?.provider && (Boolean(p.unavailable || p.locked) || visibleProviders.length > 1),
     [machineId, state.current?.provider, visibleProviders.length],
@@ -320,10 +327,10 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
           ? found
           : columns
             ? side === SAVED_SIDE
-              ? [...quick, ...presetSections.flatMap((s) => s.rows)]
+              ? [...savedRows, ...presetSections.flatMap((s) => s.rows)]
               : (sideSection?.rows ?? [])
             : [...quick, ...presetSections.flatMap((s) => s.rows), ...visibleSections.filter((s) => expanded.has(s.provider!.id)).flatMap((s) => s.rows)],
-    [modelFirst, searching, found, quick, presetSections, visibleSections, expanded, columns, side, sideSection],
+    [modelFirst, searching, found, quick, savedRows, presetSections, visibleSections, expanded, columns, side, sideSection],
   );
   const levelRow = columns
     ? (rows.find((r) => r.key === selectedKey) ?? rows.find((r) => r.current) ?? (modelFirst ? modelFirst.rows[0] : undefined))
@@ -387,7 +394,6 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     el: HTMLElement;
     keyboard: boolean;
   } | null>(null);
-  const [flash, setFlash] = useState("");
   const closeFly = useCallback(() => setFly(null), []);
   const mounted = useRef(true);
   const activeMachine = useRef(machineId);
@@ -404,12 +410,6 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   useEffect(() => {
     if (fly && (held || !flyRow || !fly.el.isConnected)) setFly(null);
   }, [fly, flyRow, held]);
-
-  useEffect(() => {
-    if (!flash) return;
-    const timer = setTimeout(() => setFlash(""), STAR_FLASH_MS);
-    return () => clearTimeout(timer);
-  }, [flash]);
 
   // ── where it sits ──
   const [geo, setGeo] = useState<Geometry | null>(null);
@@ -679,13 +679,13 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   }
 
   const star = async (row: PanelRow) => {
-    if (row.kind === "favorite" && row.favorite) store.removeFavorite(row.favorite.uid);
-    else if (row.kind === "recent" && row.starredUid) store.removeFavorite(row.starredUid);
-    else {
-      if (legacySaved(row) && !await confirmSaved(row)) return;
-      store.addFavorite(row.setup);
-      setFlash(row.key);
+    const removeUid = row.kind === "favorite" ? row.favorite?.uid : row.starredUid;
+    if (removeUid) {
+      store.removeFavorite(removeUid);
+      return;
     }
+    if (legacySaved(row) && !await confirmSaved(row)) return;
+    store.addFavorite(row.setup);
   };
 
   const applyLive = async (row: PanelRow, patch: PanelOverride): Promise<boolean> => {
@@ -872,7 +872,11 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     if (modelFirst && !columns && row.kind === "model") {
       const q = isAgyAccount(row.provider.id) ? undefined : weeklyQuota(quotas?.[row.provider.id]);
       const via = q ? `${name} · ${q.remaining}%` : name;
-      return { text: row.model.description ? `${via} · ${row.model.description}` : via };
+      const detail = row.model.description
+        ?.split(/\s*·\s*/)
+        .filter((part) => part.trim().toLowerCase() !== name.trim().toLowerCase())
+        .join(" · ");
+      return { text: detail ? `${via} · ${detail}` : via };
     }
     if (row.kind === "model" && row.model.providerDefault && row.model.description) {
       return { text: searching ? `${name} · ${row.model.description}` : row.model.description };
@@ -897,7 +901,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
 
   const renderRow = (row: PanelRow) => {
     const customizable = rowCustomizable(row, state, live);
-    const removes = row.kind === "favorite" || (row.kind === "recent" && Boolean(row.starredUid));
+    const removes = row.kind === "favorite" || Boolean(row.starredUid);
     const two = second(row);
     const stack = row.accounts ?? (stackKey === row.key && needsAccount(row) ? [row] : undefined);
     const first = stack?.find(item => item.provider.id === row.provider.id) ?? stack?.[0];
@@ -919,7 +923,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
         blocked={rowBlock(row.provider, state, row.current, row.model)}
         customizable={customizable}
         flyoutOpen={fly?.key === row.key}
-        starred={removes || flash === row.key}
+        starred={removes}
         starRemoves={removes}
         frozen={picking}
         onPick={() => void pick(row)}
@@ -938,9 +942,43 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
       </Fragment>
     );
   };
+  const loading = modelFirst ? modelFirst.loading : sections.some((s) => s.loading);
+  const isProviderMissingCli = (p: PanelProvider | undefined): boolean => Boolean(p && p.errorCode === "claude_missing");
+  const isNoUsableProviders =
+    !loading &&
+    (shownProviders.length === 0 ||
+      shownProviders.every((p) => !p.loading && (p.models?.length ?? 0) === 0 && (Boolean(p.errorCode === "claude_missing") || Boolean(p.unavailable))));
+  const sideEmptyGuide = (p: PanelProvider | undefined): "claude_missing" | "no_channel" | null => {
+    if (p && !p.loading && (p.models?.length ?? 0) === 0 && isProviderMissingCli(p)) return "claude_missing";
+    if (!p && isNoUsableProviders) return "no_channel";
+    if (p && !p.loading && !p.error && !p.unavailable && !p.locked && p.models !== null && p.models.length === 0 && isNoUsableProviders) return "no_channel";
+    return null;
+  };
+  const activeSideGuide = !searching && columns && !modelFirst && side !== SAVED_SIDE ? sideEmptyGuide(sideSection?.provider) : null;
+  const panelEmptyGuide = !searching && isNoUsableProviders && !sections.some((s) => s.rows.length > 0)
+    ? (shownProviders.some(isProviderMissingCli) ? "claude_missing" : "no_channel")
+    : null;
+  const activeGuide = activeSideGuide ?? panelEmptyGuide;
+  const renderEmptyGuide = (kind: "claude_missing" | "no_channel") => (
+    <div data-panel-empty-guide={kind} className="flex flex-1 flex-col items-start justify-center gap-2.5 px-4 py-6 text-left">
+      <div className="flex items-center gap-2 text-meta font-semibold text-ink">
+        <Icon name={kind === "claude_missing" ? "terminal" : "key"} size={15} className="shrink-0 text-ink-2" />
+        <span>{t(kind === "claude_missing" ? "ui-modelpanel.empty_claude_missing_title" : "ui-modelpanel.empty_no_channel_title")}</span>
+      </div>
+      <p className="text-label leading-relaxed text-ink-2">
+        {t(kind === "claude_missing" ? "ui-modelpanel.empty_claude_missing_body" : "ui-modelpanel.empty_no_channel_body")}
+      </p>
+      {kind === "claude_missing" && onInstallClaude && (
+        <p className="text-submeta leading-relaxed text-ink-3">
+          {t("ui-modelpanel.install_claude_hint")}
+        </p>
+      )}
+    </div>
+  );
   // why the launcher chosen in the left column can't take a pick, its check's status or its list's error: said once,
   // above its models (the left column says it only in a tooltip)
   const sideNote = (p: PanelProvider, hideUnavailable = false) => {
+    if (sideEmptyGuide(p) === "claude_missing") return null;
     const unavailable = p.unavailable && p.unavailableUntil
       ? [p.unavailable, t("ui-modelpanel.quota_exhausted"), t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(p.unavailableUntil) })].join(" · ")
       : p.unavailable;
@@ -1065,8 +1103,8 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     if (row.kind === "favorite") return "favorite";
     return row.customized || (row.kind === "model" && row.current && currentExtraReset) ? "customized" : "recommended";
   };
-  const loading = modelFirst ? modelFirst.loading : sections.some((s) => s.loading);
   const empty = modelFirst ? !modelFirst.rows.length && !modelFirst.loading && (searching || !modelFirst.quick.length) : searching ? !found.length && !matches.length && !loading : !sections.length;
+  const showLevelColumn = columns && (focused || Boolean(effortRow) || (!activeSideGuide && !panelEmptyGuide));
   const notes = [
     state.busy && {
       icon: "info" as const,
@@ -1090,7 +1128,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
   }[];
 
   const room = phone ? "calc(100vw - 16px)" : "calc(100vw - 48px)";
-  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" ? "800px" : "640px";
+  const desktopWidth = dualView && view === "models" ? "520px" : routingMode === "axes" ? "800px" : showLevelColumn ? "640px" : "500px";
   // Never fall back to another launcher's recommendation. A queued model can also be
   // hidden in a collapsed family, so keep the exact catalog entry as a fallback.
   const provider = target && providers.find((p) => p.id === target.provider);
@@ -1121,6 +1159,17 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
     "--model-panel-shift": geo?.shift === undefined ? undefined : `${geo.shift}px`,
     animation: geo ? "model-panel-morph var(--model-panel-morph) var(--model-panel-ease) backwards" : undefined,
   };
+
+  const flySetup = flyRow
+    ? (applying?.key === flyRow.key && applying.patch.effort !== undefined ? { ...flyRow.setup, effort: applying.patch.effort } : flyRow.setup)
+    : undefined;
+  const flyStarred = Boolean(
+    flyRow &&
+      (flyRow.kind === "favorite" ||
+        (applying?.key === flyRow.key && flySetup
+          ? matchingFavoriteUid(store.favorites, flyRow.model.variants ? { ...flyRow.model, efforts: [] } : flyRow.model, flySetup, true)
+          : flyRow.starredUid)),
+  );
 
   return createPortal(
     <>
@@ -1175,7 +1224,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
             {columns && !modelFirst && (
               routingMode === "axes" ? (
                 <>
-                  <AxisColumn axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={axisRuntimes} selected={sideEntry?.runtime} frozen={picking} saved={quick.length > 0 || presetSections.length > 0} savedOn={side === SAVED_SIDE} onSaved={() => chooseSide(SAVED_SIDE)} onSelect={chooseRuntime} />
+                  <AxisColumn axis="runtime" title={t("ui-modelpanel.axis_runtime")} options={axisRuntimes} selected={sideEntry?.runtime} frozen={picking} saved={savedRows.length > 0 || presetSections.length > 0} savedOn={side === SAVED_SIDE} onSaved={() => chooseSide(SAVED_SIDE)} onSelect={chooseRuntime} />
                   <AxisColumn axis="channel" title={t("ui-modelpanel.axis_channel")} options={axisChannels} selected={sideEntry?.channel} frozen={picking} onSelect={chooseChannel} />
                 </>
               ) : (
@@ -1185,7 +1234,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                   state={state}
                   quotas={quotas}
                   side={side}
-                  saved={quick.length > 0 || presetSections.length > 0}
+                  saved={savedRows.length > 0 || presetSections.length > 0}
                   frozen={picking}
                   onSide={chooseSide}
                   canHide={machineId ? canHideLauncher : undefined}
@@ -1227,9 +1276,13 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                 ))}
                 {modelFirst ? (
                   <>
-                    {routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
+                    {!panelEmptyGuide && routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
                     {empty ? (
-                      <div className="w-0 min-w-full px-3 py-6 text-center text-meta text-ink-3">{t("ui-modelpanel.no_match")}</div>
+                      panelEmptyGuide ? (
+                        renderEmptyGuide(panelEmptyGuide)
+                      ) : (
+                        <div className="w-0 min-w-full px-3 py-6 text-center text-meta text-ink-3">{t("ui-modelpanel.no_match")}</div>
+                      )
                     ) : searching ? (
                       <>
                         {modelFirst.rows.map(renderRow)}
@@ -1262,9 +1315,9 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                     </>
                   ) : side === SAVED_SIDE ? (
                     <>
-                      {quick.length > 0 && (
+                      {savedRows.length > 0 && (
                         <div role="group" aria-label={t("ui-modelpanel.quick_picks")} data-panel-quick className="relative">
-                          {quick.map(renderRow)}
+                          {savedRows.map(renderRow)}
                         </div>
                       )}
                       {presetSections.map((s) => (
@@ -1274,6 +1327,9 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                       ))}
                     </>
                   ) : sideSection ? (
+                    activeSideGuide ? (
+                      renderEmptyGuide(activeSideGuide)
+                    ) : (
                     <div role="group" aria-label={sideSection.provider!.name} data-panel-section="provider">
                       {accountStrip(sideSection.provider!)}
                       {sideNote(sideSection.provider!, Boolean(routeNote))}
@@ -1281,24 +1337,32 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
                       {catalogActions(sideSection)}
                       {renderBlocks(sideSection)}
                     </div>
+                    )
+                  ) : panelEmptyGuide ? (
+                    renderEmptyGuide(panelEmptyGuide)
                   ) : null
                 ) : empty ? (
-                  <div className="w-0 min-w-full px-3 py-6 text-center text-[13px] text-ink-3">{t("ui-modelpanel.no_match")}</div>
+                  panelEmptyGuide ? (
+                    renderEmptyGuide(panelEmptyGuide)
+                  ) : (
+                    <div className="w-0 min-w-full px-3 py-6 text-center text-[13px] text-ink-3">{t("ui-modelpanel.no_match")}</div>
+                  )
                 ) : (
                   <>
-                    {routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
-                    {!searching && quick.length > 0 && (
+                    {!panelEmptyGuide && routeNote && <div className="mb-1.5 px-1">{routeNote}</div>}
+                    {panelEmptyGuide && renderEmptyGuide(panelEmptyGuide)}
+                    {!panelEmptyGuide && !searching && quick.length > 0 && (
                       <div role="group" aria-label={t("ui-modelpanel.quick_picks")} data-panel-quick className="relative mb-1 border-b border-line pb-1">
                         {quick.map(renderRow)}
                       </div>
                     )}
-                    {!searching &&
+                    {!panelEmptyGuide && !searching &&
                       presetSections.map((s) => (
                         <div key={s.key} role="group" aria-label={t("ui-modelpanel.presets")} data-panel-section="presets">
                           {s.rows.map(renderRow)}
                         </div>
                       ))}
-                    {searching ? (
+                    {panelEmptyGuide ? null : searching ? (
                       <>
                         {matches.map((p) => (
                           <LauncherRow
@@ -1357,6 +1421,7 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
               </div>
             </div>}
             {columns && <LevelColumn
+              empty={Boolean(activeGuide)}
               row={effortFocus ? focusedLevel : effortRow}
               focused={focused} queued={focused && Boolean(state.pending)} note={effortFocus ? focusNote : undefined}
               showPrice={!effortFocus && showPrice}
@@ -1399,14 +1464,22 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
               )}
               <button
                 type="button"
+                data-testid={activeGuide ? "model-panel-configure-api-key" : undefined}
                 onClick={() => leave(() => {
-                  if (onConfigure) onConfigure();
+                  if (activeGuide && onAddProvider) onAddProvider();
+                  else if (onConfigure) onConfigure();
+                  else if (activeGuide) navigate("/settings?tab=models&add=1");
                   else navigate(settingsHref("models", null, phone, null, "providers"));
                 })}
-                className="flex shrink-0 items-center gap-1.5 text-[13px] whitespace-nowrap text-ink-2 transition-colors duration-150 hover:text-ink"
+                className={cx(
+                  "flex shrink-0 items-center gap-1.5 text-[13px] whitespace-nowrap transition-colors duration-150",
+                  activeGuide
+                    ? "rounded-control bg-ink px-3 py-1.5 font-medium text-surface hover:opacity-90"
+                    : "text-ink-2 hover:text-ink",
+                )}
               >
                 <Icon name="plus" size={14} className="shrink-0" />
-                <span>{t("ui-modelpanel.configure")}</span>
+                <span>{t(activeGuide ? "ui-modelpanel.configure_api_key" : "ui-modelpanel.configure")}</span>
               </button>
             </div>
           </div>
@@ -1418,9 +1491,9 @@ export function ModelPanel({ effortFocus, anchor, onClose, providers, state, sco
           rowEl={fly.el}
           panelEl={panel.current}
           row={flyRow}
-          setup={applying?.key === flyRow.key && applying.patch.effort !== undefined ? { ...flyRow.setup, effort: applying.patch.effort } : flyRow.setup}
+          setup={flySetup ?? flyRow.setup}
           mode={flyMode(flyRow)}
-          starred={flyRow.kind === "favorite" || flash === flyRow.key}
+          starred={flyStarred}
           disabled={picking || Boolean(applying)}
           focusOnOpen={fly.keyboard}
           reposition={sections}

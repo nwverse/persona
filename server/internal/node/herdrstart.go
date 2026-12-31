@@ -4,50 +4,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"time"
 
 	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/workspace"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Classic-Herdr start/probe/environment mechanics live in node/agentexec/termhost/herdr (launcher*.go, server_start.go); this file keeps Node orchestration, test seams and historical aliases/delegates.
 // Node owns the host registry, start lock and self-started socket; the core owns probing, waiting, env/argv and the starter FSM.
 
-type herdrRecycleFlight = herdr.RecycleFlight
-
 type herdrStarter = herdr.Starter
-
-// Timing vars stay package-level so tests can shorten them; the core reads the same defaults through the wait helper.
-var (
-	herdrReadyWait = herdr.ReadyWait
-	herdrDialWait  = herdr.DialWait
-	herdrStartWait = herdr.StartWait
-)
 
 // launchHerdr starts herdr's server detached (herdrstart_unix.go / the Windows stub); tests replace it.
 var launchHerdr = launchHerdrServer
 var findHerdr = herdrBinary
-var dialHerdr = classicherdr.Dial
 
-// Err identities are the core's sentinels so errors.Is keeps working.
-var (
-	errHerdrNotInstalled = herdr.ErrNotInstalled
-	errHerdrBusy         = herdr.ErrBusy
-)
-
-// setHerdrAutostart is the hub's word (node.configure herdr_autostart).
-func (n *Node) setHerdrAutostart(on bool) { n.hstart.SetAutostart(on) }
+// Err identity is the core's sentinel so errors.Is keeps working for callers in control.go / herdrinstall_test.go.
+var errHerdrNotInstalled = herdr.ErrNotInstalled
 
 // herdrProbe distinguishes a live server, an absent listener and an inconclusive probe under load.
 func herdrProbe(ctx context.Context, sock string) (running, known bool) {
-	return herdr.Probe(ctx, sock, dialHerdr)
-}
-
-func isHerdrProbeInconclusive(parent, probe context.Context, err error) bool {
-	return herdr.IsProbeInconclusive(parent, probe, err)
+	return herdr.Probe(ctx, sock, nil)
 }
 
 func herdrAlive(ctx context.Context, sock string) bool {
@@ -55,33 +36,14 @@ func herdrAlive(ctx context.Context, sock string) bool {
 	return running
 }
 
-// waitHerdr waits with the node-overridable readiness bound and dial seam.
-func waitHerdr(ctx context.Context, sock string, exited <-chan error) error {
-	return herdr.WaitForTimeout(ctx, sock, exited, herdrReadyWait, herdrAlive)
-}
-
 // herdrBinary resolves the herdr command: PATH hit, else the login shell's.
 func herdrBinary(ctx context.Context, bin string) string {
 	return herdr.Binary(ctx, bin, herdrBinaryDeps{})
 }
 
-var herdrServerKeep = herdr.ServerKeep
-
-func personaHomeNames() []string { return herdr.PersonaHomeNames() }
-
-func herdrServerEnv(environ []string, shell string, tools []string) []string {
-	return herdr.ServerEnv(environ, shell, tools)
-}
-
-func withHerdrSession(env []string, session string) []string {
-	return herdr.WithSession(env, session)
-}
-
 func herdrMissingDetail(err, startErr error) string {
 	return herdr.MissingDetail(err, startErr)
 }
-
-func sessionNote(session string) string { return herdr.SessionNote(session) }
 
 // ensureHerdr starts herdr when the engine is enabled, the default host has a client and autostart is on.
 func (n *Node) ensureHerdr(ctx context.Context, why string) error {
@@ -110,17 +72,33 @@ func (n *Node) startHerdrServer(ctx context.Context) (map[string]any, error) {
 	return map[string]any{"running": herdrAlive(ctx, h.Client().Socket)}, nil
 }
 
-// startHerdr runs the probe-then-lock-then-launch state machine in herdr.StartServer.
+// startHerdr starts the server unless it answers already; herdr.Starter lets one start through at a time.
 func (n *Node) startHerdr(ctx context.Context, h *herdrHost, why string) error {
 	c := h.Client()
-	return herdr.StartServer(resumeBuildDeps{n: n}, ctx, &n.hstart, c.Socket, c.Bin, c.Session, why)
+	start, err := n.hstart.Begin(ctx, c.Socket, why, n.logf)
+	if start == nil {
+		return err
+	}
+	defer start.Release()
+	bin := findHerdr(ctx, c.Bin)
+	if bin == "" {
+		n.logf("herdr: not running and not installed, not started (%s)", why)
+		return errHerdrNotInstalled
+	}
+	start.Launching(bin, c.Session, why, n.logf)
+	exited, err := launchHerdr(ctx, bin, c.Socket)
+	if err != nil {
+		n.logf("herdr: could not start: %v", err)
+		return err
+	}
+	return start.Await(ctx, exited, n.logf)
 }
 
 // herdrAtStart starts herdr once the node serves, after a reboot, waiting for the hub's autostart word.
 func (n *Node) herdrAtStart(ctx context.Context) {
 	select {
 	case <-n.hstart.SaidCh():
-	case <-time.After(herdrStartWait):
+	case <-time.After(herdr.StartWait):
 	case <-ctx.Done():
 		return
 	}
@@ -163,21 +141,19 @@ func (n *Node) StopUnusedHerdr(ctx context.Context) {
 
 func init() {
 	// Extra PATH tool directories (hub extra_path + version-manager shims).
-	herdr.ToolDirsFn = herdrToolDirs
+	herdr.ToolDirsFn = func(home string) []string { return workspace.NodePath.ToolDirs(home) }
 	// Quote a program for the clean login shell (osproc.ShellQuote).
 	herdr.ShellQuoteFn = shellQuote
-	// Windows PowerShell 7 verification before writing a restore script. The
-	// indirection reads the node var at call time so tests that swap
-	// powerShellStartShell are seen by the core (a direct value copy would not).
-	herdr.PowerShellStartShell = func() (string, error) { return powerShellStartShell() }
+	// Windows PowerShell 7 verification before writing a restore script.
+	herdr.PowerShellStartShell = interactiveShell
 }
 
 // herdrBinaryDeps adapts the node's login-shell/path resolution to the binary
 // resolver port. It needs no Node state: the helpers are package functions.
 type herdrBinaryDeps struct{}
 
-func (herdrBinaryDeps) LoginShellCommand(ctx context.Context, script string) *exec.Cmd {
-	return loginShell(ctx, script)
+func (herdrBinaryDeps) LoginShellCommand(ctx context.Context, script string) osproc.OneShot {
+	return oneShot(loginShell(ctx, script))
 }
 
 func (herdrBinaryDeps) LocalCommandPath(command string) string {
@@ -185,19 +161,6 @@ func (herdrBinaryDeps) LocalCommandPath(command string) string {
 }
 
 var _ herdr.BinaryDeps = herdrBinaryDeps{}
-
-// herdrLaunchDeps is the fuller launcher port bound to a Node for logging and
-// tool directories.
-type herdrLaunchDeps struct{ n *Node }
-
-func (d herdrLaunchDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
-func (d herdrLaunchDeps) ToolDirs(home string) []string   { return herdrToolDirs(home) }
-func (d herdrLaunchDeps) LoginShellCommand(ctx context.Context, script string) *exec.Cmd {
-	return loginShell(ctx, script)
-}
-func (d herdrLaunchDeps) LocalCommandPath(command string) string { return localCommandPath(command) }
-
-var _ herdr.LaunchDeps = herdrLaunchDeps{}
 
 // herdrWatchDeps adapts the Node registry/state to the Herdr subscription loop.
 type herdrWatchDeps struct{ n *Node }

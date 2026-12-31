@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -169,13 +170,26 @@ func finishTurnNotice(ctx context.Context, store turnReplyNoticeStore, publish f
 		return false, false, err
 	}
 	at := time.Now().UTC()
-	settled, inserted, err = store.FinishTurnWithNotice(ctx, turn, reason, db.FeedRow{
+	var causalSeq, causalEpoch int64
+	if alloc, ok := store.(interface {
+		NextFeedCausal(context.Context, string) (int64, int64, error)
+	}); ok {
+		if causalSeq, causalEpoch, err = alloc.NextFeedCausal(ctx, turn.Session); err != nil {
+			return false, false, err
+		}
+	}
+	// A missing-reply notice names the owner item it belongs to in Ref, so it is anchored
+	// after that item and belongs to the same causal turn (U7). Normalize before storage or
+	// broadcast so an unbounded or malformed ref never becomes an invalid wire anchor.
+	item := feedwindow.NormalizeFeedItem(assistantwire.FeedItem{
 		ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Ref: ref, Body: body,
+		TurnID: assistantwire.FeedTurnID(ref), AfterItemID: assistantwire.FeedAnchorItemID(ref), CausalSeq: causalSeq, CausalEpoch: causalEpoch,
 	})
+	row := db.FeedRow{ID: item.ID, Conversation: item.Conversation, At: item.At, Kind: item.Kind, Ref: item.Ref, Body: item.Body,
+		TurnID: string(item.TurnID), AfterItemID: string(item.AfterItemID), CausalSeq: item.CausalSeq, CausalEpoch: item.CausalEpoch}
+	settled, inserted, err = store.FinishTurnWithNotice(ctx, turn, reason, row)
 	if inserted && publish != nil {
-		publish(ctx, turn.Session, assistantwire.FeedItem{
-			ID: id, Conversation: turn.Session, At: at, Kind: assistantwire.FeedNotice, Ref: ref, Body: body,
-		})
+		publish(ctx, turn.Session, item)
 	}
 	return settled, inserted, err
 }

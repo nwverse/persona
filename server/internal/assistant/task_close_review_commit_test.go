@@ -11,10 +11,14 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestTaskReviewOfAlreadyClosedTaskSurvivesRestart(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		t.Run(verdict, func(t *testing.T) {
 			database := todoTestDB(t)
 			s, f, todo := newSupervisedServiceOn(t, database)
@@ -54,7 +58,7 @@ func TestTaskReviewOfAlreadyClosedTaskSurvivesRestart(t *testing.T) {
 
 func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 	for _, reviewer := range []string{"conversation", "leader", "no ledger"} {
-		for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+		for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 			for _, activity := range []string{"message", "view"} {
 				for _, boundary := range []string{"ledger", "closure"} {
 					if reviewer == "no ledger" && boundary == "ledger" {
@@ -90,12 +94,9 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 						if _, err := s.ensureTaskBrief(ctx, todo); err != nil {
 							t.Fatal(err)
 						}
-						s.accept.mu.Lock()
-						s.accept.loaded = true
-						s.accept.asks = map[string]*acceptAsk{todo.ID: {
-							Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Recommend: "Wait for approval",
-						}}
-						s.accept.mu.Unlock()
+						acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{todo.ID: {
+							Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Recommend: "Wait for approval",
+						}})
 						agent := todo.Agents[0]
 						args := map[string]any{"todo_id": todo.ID, "verdict": verdict}
 						if todo.Supervision != nil {
@@ -109,12 +110,12 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 						before := todoNow(s, todo.ID)
 						feedBefore := feedKinds(s, todo.Origin)
 						decisionBefore := askOf(s, todo.ID)
-						briefBefore, _ := s.briefOfTodo(todo.ID)
+						briefBefore, _ := s.tbriefs.OfTodo(s, todo.ID)
 
 						lock, method := &s.supervise.writeMu, "updateSupervisionGuardedWithClose"
 						if boundary == "closure" {
 							lock = &s.todos.writing
-							if reviewer == "no ledger" && verdict == reviewCancelled {
+							if reviewer == "no ledger" && verdict == todobook.ReviewCancelled {
 								method = "commitReviewedTodo"
 							}
 						}
@@ -179,7 +180,7 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 						if got := feedKinds(s, todo.Origin); got != feedBefore {
 							t.Errorf("refused review added a feed entry: before=%q after=%q", feedBefore, got)
 						}
-						briefAfter, _ := s.briefOfTodo(todo.ID)
+						briefAfter, _ := s.tbriefs.OfTodo(s, todo.ID)
 						if !reflect.DeepEqual(briefAfter.Result, briefBefore.Result) {
 							t.Errorf("refused review committed a brief result: %+v", briefAfter.Result)
 						}
@@ -194,7 +195,7 @@ func TestTaskReviewLateOwnerActivityCommitsNothing(t *testing.T) {
 }
 
 func TestTaskReviewAllowsViewerDuringDatabaseWrite(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		t.Run(verdict, func(t *testing.T) {
 			ctx := context.Background()
 			st := &reviewActivityStore{DB: todoTestDB(t)}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -25,6 +26,23 @@ const (
 	LarkSyncChat = larksyncwire.OutboxChat
 	LarkSyncDoc  = larksyncwire.OutboxDoc
 )
+
+// LarkSyncTenure is who has the sync now.
+func (d *DB) LarkSyncTenure(ctx context.Context) (capabilitywire.Tenure, error) {
+	return d.CapabilityTenure(ctx, larksyncwire.CapabilitySync)
+}
+
+// asLarkSyncOwner runs write in a transaction in which the built-in has the sync under held, or refuses with
+// capabilitywire.ErrNotOwner. The generic owner transaction (capability_owner.go) keeps the row locked until the
+// transaction ends, so a change of owner waits for the writes that began before it, and those that begin after it
+// are refused.
+func (d *DB) asLarkSyncOwner(ctx context.Context, held capabilitywire.Tenure, write func(pgx.Tx) error) error {
+	// The sync tables are written only by the built-in; the generic transaction itself is owner-neutral.
+	if held.Owner != capabilitywire.OwnerBuiltin {
+		return capabilitywire.ErrNotOwner
+	}
+	return d.AsCapabilityOwner(ctx, larksyncwire.CapabilitySync, held, write)
+}
 
 // LarkSyncCursors are a binding's cursors by resource.
 func (d *DB) LarkSyncCursors(ctx context.Context, binding string) (map[string]string, error) {
@@ -45,9 +63,11 @@ func (d *DB) LarkSyncCursors(ctx context.Context, binding string) (map[string]st
 }
 
 // DeleteLarkSyncCursors drops a binding's cursors (the binding was removed: what it read stays in the knowledge base).
-func (d *DB) DeleteLarkSyncCursors(ctx context.Context, binding string) error {
-	_, err := d.pool.Exec(ctx, `DELETE FROM lark_sync_cursors WHERE binding_key = $1`, binding)
-	return err
+func (d *DB) DeleteLarkSyncCursors(ctx context.Context, held capabilitywire.Tenure, binding string) error {
+	return d.asLarkSyncOwner(ctx, held, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM lark_sync_cursors WHERE binding_key = $1`, binding)
+		return err
+	})
 }
 
 // LarkSyncIndex looks up the index's records of keys; a key without one is absent from the map.
@@ -86,15 +106,11 @@ func scanLarkSyncIndex(r pgx.Row) (larksyncwire.IndexRecord, error) {
 	return rec, nil
 }
 
-// PutLarkSyncIndex merges recs into the index (mergeLarkSyncIndex) on its own.
-func (d *DB) PutLarkSyncIndex(ctx context.Context, recs []larksyncwire.IndexRecord) error {
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error { return mergeLarkSyncIndex(ctx, tx, recs) })
-}
-
 // CommitLarkSyncRun commits one binding's run at once: its cursors (upserted; resources not named keep theirs), the
-// index records it staged (merged) and its outbox rows. A failure leaves everything as it was.
-func (d *DB) CommitLarkSyncRun(ctx context.Context, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []LarkSyncOutbox) error {
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+// index records it staged (merged) and its outbox rows. held is the tenure the
+// run began under. A failure leaves everything as it was.
+func (d *DB) CommitLarkSyncRun(ctx context.Context, held capabilitywire.Tenure, binding string, cursors map[string]string, recs []larksyncwire.IndexRecord, outbox []LarkSyncOutbox) error {
+	return d.asLarkSyncOwner(ctx, held, func(tx pgx.Tx) error {
 		resources := make([]string, 0, len(cursors))
 		for res := range cursors {
 			resources = append(resources, res)
@@ -132,7 +148,10 @@ func (d *DB) CommitLarkSyncRun(ctx context.Context, binding string, cursors map[
 
 // mergeLarkSyncIndex writes recs over the index rows of their keys, locked for the transaction: the sources are
 // merged (larksyncwire.MergeSources) and the revision and body hash only ever move forward (larksyncwire.Decide), so
-// two bindings committing the same content in either order end with the newest revision and both sources.
+// two bindings committing the same content in either order end with the newest revision and both sources. A key without
+// a row has nothing to lock, so its row is inserted first: of two transactions adding one key, the second waits there for
+// the first to end and then merges into what it wrote. New keys, then stored ones, each in key order, so commits that
+// overlap never wait for each other in a circle.
 func mergeLarkSyncIndex(ctx context.Context, tx pgx.Tx, recs []larksyncwire.IndexRecord) error {
 	if len(recs) == 0 {
 		return nil
@@ -152,6 +171,19 @@ func mergeLarkSyncIndex(ctx context.Context, tx pgx.Tx, recs []larksyncwire.Inde
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	added, err := tx.Query(ctx, `INSERT INTO lark_sync_index (canonical_key) SELECT k FROM unnest($1::text[]) AS k ORDER BY k
+		ON CONFLICT (canonical_key) DO NOTHING RETURNING canonical_key`, keys)
+	if err != nil {
+		return err
+	}
+	fresh, err := pgx.CollectRows(added, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	isNew := make(map[string]bool, len(fresh))
+	for _, k := range fresh {
+		isNew[k] = true
+	}
 	rows, err := tx.Query(ctx, `SELECT canonical_key, kind, revision, body_hash, sources, updated_at
 		FROM lark_sync_index WHERE canonical_key = ANY($1) ORDER BY canonical_key FOR UPDATE`, keys)
 	if err != nil {
@@ -171,8 +203,7 @@ func mergeLarkSyncIndex(ctx context.Context, tx pgx.Tx, recs []larksyncwire.Inde
 		return err
 	}
 	for _, k := range keys {
-		have, ok := old[k]
-		r := mergeLarkSyncRecord(have, ok, byKey[k])
+		r := mergeLarkSyncRecord(old[k], !isNew[k], byKey[k])
 		sources, err := marshalSettingJSONB("lark_sync_index "+k, r.Sources) // jsonb too: no U+0000 (CommitLarkSyncRun)
 		if err != nil {
 			return err
@@ -180,10 +211,8 @@ func mergeLarkSyncIndex(ctx context.Context, tx pgx.Tx, recs []larksyncwire.Inde
 		if r.Sources == nil {
 			sources = []byte(`[]`)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO lark_sync_index (canonical_key, kind, revision, body_hash, sources, updated_at)
-			VALUES ($1, $2, $3, $4, $5, now())
-			ON CONFLICT (canonical_key) DO UPDATE SET kind = EXCLUDED.kind, revision = EXCLUDED.revision,
-				body_hash = EXCLUDED.body_hash, sources = EXCLUDED.sources, updated_at = now()`,
+		if _, err := tx.Exec(ctx, `UPDATE lark_sync_index SET kind = $2, revision = $3, body_hash = $4, sources = $5,
+			updated_at = now() WHERE canonical_key = $1`,
 			r.Key, r.Kind, r.Revision, r.BodyHash, sources); err != nil {
 			return err
 		}
@@ -249,10 +278,11 @@ func scanLarkSyncOutbox(r pgx.CollectableRow) (LarkSyncOutbox, error) {
 }
 
 // PruneLarkSyncOutbox deletes the outbox rows written before before and says how many there were.
-func (d *DB) PruneLarkSyncOutbox(ctx context.Context, before time.Time) (int64, error) {
-	tag, err := d.pool.Exec(ctx, `DELETE FROM lark_sync_outbox WHERE created_at < $1`, before)
-	if err != nil {
-		return 0, err
-	}
-	return tag.RowsAffected(), nil
+func (d *DB) PruneLarkSyncOutbox(ctx context.Context, held capabilitywire.Tenure, before time.Time) (n int64, err error) {
+	err = d.asLarkSyncOwner(ctx, held, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM lark_sync_outbox WHERE created_at < $1`, before)
+		n = tag.RowsAffected()
+		return err
+	})
+	return n, err
 }

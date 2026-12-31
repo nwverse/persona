@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -106,6 +107,8 @@ var readTools = []tool{
 	{Name: "enkeep_rule_list", Description: "List managed rulebooks configured on the hub, or list active/archived/review-due " +
 		"rules and budget status for one rulebook directly from the hub assistant_entries ledger. Read-only.",
 		InputSchema: ruleListSchema()},
+	{Name: "enkeep_correction_list", Description: "List unresolved or decided user corrections with direct quotes, age, destination and operation ids; pending items include an advisory destination suggestion when available and a reason when it is unavailable. Also query ordinary ledger rules by id for their current text, status, confirmer, revision and user-edit state. Read-only.",
+		InputSchema: correctionListSchema()},
 	{Name: "enkeep_rulebook_render", Description: "Deterministically group, sort, and render a managed rulebook's active " +
 		"rules (and optional archived history) into Markdown along with exact line/byte budget counts and SHA-256 digest. Read-only.",
 		InputSchema: rulebookRenderSchema()},
@@ -155,6 +158,8 @@ var writeTools = []tool{
 			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "1 to 20 entry ids (memory-extension:<id> or <id>)"},
 			"reason": map[string]any{"type": "string", "description": "why the entries are wrong (at most 300 characters)"},
 		}}},
+	{Name: "enkeep_correction_decide", Description: "Apply a batch of supervisor correction dispositions: harden, catalog, rewrite, merge, route after an external destination write, discard with a reason, or undo a recent batch. Records supervisor rather than user confirmation and refuses user-edited rules. Optional repeat=true is only for a repeated miss the system did not already recognize as a correction, requires correction_ids and a verified owner quote on the occurrence day, is forbidden for discard, and counts as a normal violation without changing hardening thresholds. A write: the hub confirms it unless allowed for the caller.",
+		InputSchema: correctionDecideSchema()},
 	{Name: "enkeep_overview_run", Description: "Run a pass of enkeep memory's periodic cross-event overview now, in the " +
 		"background: weekly (the week's cross-event synthesis, period YYYY-Www), monthly (consolidation and drift, period " +
 		"YYYY-MM), backtest (patterns built only from what came before the week YYYY-Www, checked against its real choices; " +
@@ -510,6 +515,30 @@ func (a *app) describe(name string, raw json.RawMessage) (string, error) {
 			return "enkeep 记忆：让模型盲判抽查最多 30 条在用的跨事模式，结果留给你在插件页上核对。不改模式，不发给任何人。", nil
 		}
 		return "enkeep 记忆：把 " + period + " 的周报重新推送到你的手机（短摘要，全文在插件页「定期总览」）。", nil
+	case "enkeep_correction_decide":
+		var in dispositionArgs
+		if err := strictDecode(raw, &in); err != nil {
+			return "", err
+		}
+		if in.UndoOpID != "" {
+			return "撤回这一批主管决定：放回这一批之前的样子，期间新来的证据保留。", nil
+		}
+		if err := a.validateDispositions(a.ledgerSnapshot(), a.dispositionSnapshot(), in.Decisions); err != nil {
+			return "", err
+		}
+		counts := map[string]int{}
+		for _, d := range in.Decisions {
+			counts[d.Action]++
+			if d.Repeat {
+				counts["repeat"]++
+			}
+		}
+		msg := fmt.Sprintf("enkeep 记忆：本批共 %d 项——定成必须遵守 %d、定成日常目录 %d、改写 %d、合并 %d、归到空间/项目/知识库 %d、限定使用角色 %d、写明理由丢弃 %d。只改你的记忆，可用操作编号撤回。",
+			len(in.Decisions), counts["harden"], counts["catalog"], counts["rewrite"], counts["merge"], counts["route"], counts["who"], counts["discard"])
+		if counts["repeat"] > 0 {
+			msg += fmt.Sprintf("其中 %d 项标为重犯。", counts["repeat"])
+		}
+		return msg, nil
 	case "enkeep_mark_wrong":
 		ids, reason, err := markArgs(raw)
 		if err != nil {
@@ -602,6 +631,8 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	switch name {
 	case "enkeep_rule_list":
 		return a.ruleListTool(ctx, raw)
+	case "enkeep_correction_list":
+		return a.correctionListTool(raw)
 	case "enkeep_rulebook_render":
 		return a.rulebookRenderTool(ctx, raw)
 	case "enkeep_tension_brief":
@@ -614,6 +645,8 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		return a.ruleImportTool(ctx, raw, requestID, callerSession)
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
+	case "enkeep_correction_decide":
+		return a.dispositionWriteTool(ctx, raw)
 	case "enkeep_people_manage":
 		return a.peopleManageTool(ctx, raw)
 	case "enkeep_seed_import", "enkeep_seed_preview":
@@ -740,6 +773,9 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if a.backgroundPaused() {
 			b.WriteString("\nBackground schedule: paused (pause_background=true; online reads, UI, and explicit tools remain available).")
 		}
+		if pending := a.c.FastPendingUnits(); pending > 0 {
+			fmt.Fprintf(&b, "\nFast correction backlog: %d conversation unit(s) waiting for the next run.", pending)
+		}
 		nowFn := a.c.Now
 		if nowFn == nil {
 			nowFn = time.Now
@@ -753,8 +789,15 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if a.c != nil && a.c.St != nil && a.c.St.Dir != "" {
 			probe := curate.ReadDailyProbe(a.c.St.Dir)
 			for _, d := range probe.Days {
-				fmt.Fprintf(&b, "\nDaily checkpoint: %s stage=%s completed=%d/%d units=%d/%d running=%t graceful_stop=%t replayed=%d replayed_units=%d resumes=%d updated=%s.",
+				fmt.Fprintf(&b, "\nDaily checkpoint: %s stage=%s completed=%d/%d units=%d/%d running=%t graceful_stop=%t replayed=%d replayed_units=%d resumes=%d updated=%s",
 					d.Day, d.Stage, len(d.CompletedStages), len(curate.DailyStages), d.Done, d.Total, d.RunningKind != "", d.GracefulStop, d.Replayed, d.ReplayedUnits, d.Resumes, d.LastCheckpointAt)
+				if sr := clipStatusReason(d.StopReason, 300); sr != "" {
+					fmt.Fprintf(&b, " stop_reason=%q", sr)
+				}
+				if le := clipStatusReason(d.LastError, 300); le != "" {
+					fmt.Fprintf(&b, " last_error=%q", le)
+				}
+				b.WriteByte('.')
 			}
 			if report := a.unfinishedCheckpointReport(); report.Count > 0 {
 				b.WriteString("\n" + report.Summary())
@@ -787,6 +830,9 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		}
 		b.WriteString("\n" + a.modelText())
 		b.WriteString("\nMemory source (" + a.memoryReading() + ").")
+		if line := a.memoryNotify.statusLine(); line != "" {
+			b.WriteString("\n" + line)
+		}
 		if wa := a.wireApplicabilityStatusLine(); wa != "" {
 			b.WriteString("\n" + wa)
 		}
@@ -808,6 +854,18 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		return resettleText(r), nil
 	}
 	return "", errors.New("unknown tool " + name)
+}
+
+func clipStatusReason(s string, maxBytes int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := max(0, maxBytes-3)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
 // seedSwitches are the switches as the pages' snapshot has them.
@@ -862,7 +920,9 @@ func (a *app) localDay() string {
 		if a.c.Now != nil {
 			now = a.c.Now
 		}
-		if a.c.Loc != nil {
+		if override := a.readLoc.Load(); override != nil {
+			loc = override
+		} else if a.c.Loc != nil {
 			loc = a.c.Loc
 		}
 	}
@@ -973,46 +1033,74 @@ func (a *app) markWrongTool(ctx context.Context, raw json.RawMessage) (string, e
 	// and schedule background drain once the active Daily/Weekly pass releases runMu/St.Lock().
 	unlock, ok := a.c.TryLockPrimary()
 	if !ok {
-		a.warmMemoryPoolAsync()
 		a.scheduleLiveDeltaDrain()
 		return a.queuedLiveDeltaMarkText(ids, unknown), nil
 	}
 
 	marked, missing, l0Changed := a.markWrongAndSyncLineageLocked(ids, "assistant", reason)
+	missingSet := make(map[string]bool, len(missing))
+	for _, mid := range missing {
+		missingSet[mid] = true
+	}
+	var appliedEvs []store.LiveDeltaEvent
+	allAppendedPersisted := true
+	for _, ev := range appended {
+		evPersisted := len(ev.TargetIDs) > 0
+		for _, tid := range ev.TargetIDs {
+			if missingSet[stripMemoryIDPrefix(tid)] {
+				evPersisted = false
+				break
+			}
+		}
+		if evPersisted {
+			appliedEvs = append(appliedEvs, ev)
+		} else {
+			allAppendedPersisted = false
+		}
+	}
 	var maxSeq uint64
-	if len(appended) > 0 {
+	if len(appliedEvs) > 0 {
 		if a.c.St.S.AppliedLiveDelta == nil {
 			a.c.St.S.AppliedLiveDelta = map[string]string{}
 		}
-		for _, ev := range appended {
+		for _, ev := range appliedEvs {
 			a.c.St.S.AppliedLiveDelta[ev.EventID] = ev.At
-			if ev.Seq > maxSeq {
+			if allAppendedPersisted && ev.Seq > maxSeq {
 				maxSeq = ev.Seq
 			}
 		}
 	}
-	drainSeq, _, _ := a.c.DrainLiveDeltaLocked()
-	if drainSeq > maxSeq {
-		maxSeq = drainSeq
+	// Only drain and truncate when every newly appended event was durably persisted.
+	// Unpersisted IDs stay in LiveDelta (never marked applied or truncated) so
+	// they cannot be silently dropped.
+	if allAppendedPersisted {
+		drainSeq, _, _ := a.c.DrainLiveDeltaLocked()
+		if drainSeq > maxSeq {
+			maxSeq = drainSeq
+		}
 	}
 	if l0Changed {
 		a.withdraw(ctx)
 	}
-	if l0Changed || maxSeq > 0 {
+	if l0Changed || len(appliedEvs) > 0 || maxSeq > 0 {
 		if err := a.c.St.SaveReleasingLock(); err != nil {
 			unlock()
 			return "", err
 		}
 		a.c.Publish()
-		if err := a.c.TruncateLiveDeltaAfterPublish(maxSeq); err != nil {
-			a.logf("enkeep-memory: mark_wrong live-delta truncate: %v", err)
+		if allAppendedPersisted && maxSeq > 0 {
+			if err := a.c.TruncateLiveDeltaAfterPublish(maxSeq); err != nil {
+				a.logf("enkeep-memory: mark_wrong live-delta truncate: %v", err)
+			}
 		}
 	}
 	unlock()
 
 	if len(marked) > 0 {
 		a.invalidateMemoryCaches("mark_wrong")
-		a.warmMemoryPoolAsync()
+	}
+	if len(marked) == 0 && len(missing) > 0 {
+		return "", fmt.Errorf("mark_wrong: unsupported or unknown id(s): %s", strings.Join(missing, ", "))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Marked wrong: %d entr(ies)", len(marked))

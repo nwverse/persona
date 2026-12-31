@@ -486,3 +486,18 @@ func TestDetachedConclusionVetoDottedToolsAndOrdinaryToolErrors(t *testing.T) {
 		t.Fatalf("B10: NextMonotonicTime(%v, %v) = %v, want strictly after %v", now.Add(-time.Second), now, got, now)
 	}
 }
+
+func TestSplitLastTurnPictures(t *testing.T) {
+	items := []proto.Item{
+		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Scheduled run",
+			Source: &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "Nightly"}},
+		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "All quiet."},
+		{ID: "u2#0", Seq: 3, Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Lazy: true}},
+		{ID: "t1#0", Seq: 4, Role: "user", Kind: proto.KindImage, ToolUseID: "call-1", Image: &proto.Image{Mime: "image/png", Lazy: true}},
+		{ID: "a2#0", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "Looks good."},
+	}
+	earlier, last := SplitLastTurn(items)
+	if len(earlier) != 2 || len(last) != 3 || last[0].ID != "u2#0" {
+		t.Fatalf("SplitLastTurn(picture turn): earlier=%d last=%+v", len(earlier), last)
+	}
+}

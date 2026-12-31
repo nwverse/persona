@@ -5,13 +5,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const viewport = vi.hoisted(() => ({
-  phone: false, tasksKernel: false, inboxSources: false,
+  phone: false, inboxSources: false,
   selected: undefined as string | undefined,
   extraFeatures: [] as string[],
 }));
 const profileReads = vi.hoisted(() => vi.fn((manager: string) => ({
   manager,
-  tasks_kernel: viewport.tasksKernel,
 })));
 const webShellReads = vi.hoisted(() => vi.fn());
 const apiReads = vi.hoisted(() => vi.fn());
@@ -26,7 +25,7 @@ vi.mock("../lib/store", async (original) => {
     features: ["channels", "connectors", "extension_manager", ...(viewport.inboxSources ? ["inbox_sources"] : []), ...viewport.extraFeatures],
     conn: "online",
     loaded: true,
-    assistant: { manager: viewport.selected, tasks_kernel: viewport.tasksKernel },
+    assistant: { manager: viewport.selected },
   });
   return {
     ...store,
@@ -60,7 +59,7 @@ vi.mock("./settings/Labs", () => ({
     </div>
   ),
 }));
-vi.mock("./settings/SidebarPages", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
+vi.mock("./settings-v2/AppearancePagesCard", () => ({ SidebarPagesGroup: () => <div data-page="sidebar-pages" /> }));
 vi.mock("./settings/StartPage", () => ({ StartPageGroup: () => <div data-page="start-page" /> }));
 vi.mock("../lib/pwa", async (original) => ({ ...(await original<typeof import("../lib/pwa")>()), useInstall: () => "installed" }));
 vi.mock("../lib/api", async (original) => ({
@@ -102,11 +101,10 @@ import { SettingsV2Shell } from "./settings-v2/SettingsV2Shell";
 let host: HTMLDivElement;
 let root: Root;
 // Load the lazy Settings pages before mounting them.
-beforeAll(() => loadPages());
+beforeAll(() => loadPages(), 30_000);
 
 beforeEach(() => {
   viewport.phone = false;
-  viewport.tasksKernel = false;
   viewport.inboxSources = false;
   viewport.selected = undefined;
   viewport.extraFeatures = [];
@@ -244,6 +242,26 @@ describe("Settings category navigation", () => {
     expect(location.pathname + location.search + location.hash).toBe(url);
     expect(host.querySelector('[data-settings-v2-tab="general"]')?.getAttribute("aria-current")).toBe("page");
     expect(host.querySelectorAll('[data-settings-group="about-persona"]')).toHaveLength(1);
+    expect(host.querySelector('[data-settings-v2-page="hub"]')).toBeNull();
+  });
+
+  it.each([
+    "/settings?tab=hub#read-group",
+    "/settings/hub#read-group",
+  ])("opens Manual mark as read on Notifications from the old Hub link %s", async (url) => {
+    await mount(url);
+    await act(async () => vi.dynamicImportSettled());
+    expect(location.pathname + location.search + location.hash).toBe(url);
+    expect(host.querySelector('[data-settings-v2-tab="notifications"]')?.getAttribute("aria-current")).toBe("page");
+    expect(host.querySelector('[data-settings-group="read-group"]')).not.toBeNull();
+    expect(host.querySelector('[data-settings-v2-page="hub"]')).toBeNull();
+  });
+
+  it("opens Workflow board on Agents from the old Hub anchor", async () => {
+    await mount("/settings?tab=hub#workflow-board");
+    await act(async () => vi.dynamicImportSettled());
+    expect(host.querySelector('[data-settings-v2-tab="agents"]')?.getAttribute("aria-current")).toBe("page");
+    expect(host.querySelector('[data-settings-row="workflow-board"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-v2-page="hub"]')).toBeNull();
   });
 

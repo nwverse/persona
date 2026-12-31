@@ -5,38 +5,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func linuxCDPBox(t *testing.T, h *Manager, id string, status proto.Browser, extra func(string, json.RawMessage) (any, error)) (*Machine, func() []browserCallSeen) {
 	t.Helper()
-	builtin := fakeNodesBuiltin
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
-	var mu sync.Mutex
-	var seen []browserCallSeen
-	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
-		method, params = fakeBuiltinRoute(t, builtin, method, params)
-		mu.Lock()
-		var p map[string]any
-		_ = json.Unmarshal(params, &p)
-		seen = append(seen, browserCallSeen{method, p})
-		mu.Unlock()
+	return fakeBrowserNode(t, h, id, "linux", func(method string, params json.RawMessage, p map[string]any) (any, error) {
 		if extra != nil {
 			if out, err := extra(method, params); err != nil || out != nil {
 				return out, err
@@ -55,37 +39,12 @@ func linuxCDPBox(t *testing.T, h *Manager, id string, status proto.Browser, extr
 			return proto.BrowserCookies{Sites: []proto.BrowserCookieSite{{Domain: "example.com", Count: 1}}}, nil
 		case "browser.cookies.import":
 			cs, _ := p["cookies"].([]any)
-			return proto.BrowserCookies{
-				Sites:    []proto.BrowserCookieSite{{Domain: "example.com", Count: len(cs)}},
-				Imported: len(cs),
-			}, nil
+			return proto.BrowserCookies{Sites: []proto.BrowserCookieSite{{Domain: "example.com", Count: len(cs)}}, Imported: len(cs)}, nil
 		case "browser.cookies.export":
-			return proto.BrowserCookieExport{
-				Cookies: []proto.BrowserCookie{
-					{Name: "linux_sid", Value: "linux-s3cr3t-value", Domain: ".example.com", Path: "/", Secure: true},
-				},
-			}, nil
+			return proto.BrowserCookieExport{Cookies: []proto.BrowserCookie{{Name: "linux_sid", Value: "linux-s3cr3t-value", Domain: ".example.com", Path: "/", Secure: true}}}, nil
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	m := newMachine(h, MachineConfig{ID: id, Name: id})
-	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{
-		OS:              "linux",
-		Protocol:        nodeproto.Version,
-		Capabilities:    nodeproto.Announced,
-		BuiltinPrograms: fakeBuiltinPrograms(builtin),
-	}
-	h.fleetMu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleetMu.Unlock()
-	return m, func() []browserCallSeen {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]browserCallSeen(nil), seen...)
-	}
+	})
 }
 
 func TestLinuxCDPVisibilityScreenPathAndJobs(t *testing.T) {
@@ -117,7 +76,7 @@ func TestLinuxCDPVisibilityScreenPathAndJobs(t *testing.T) {
 
 	// Pre-probe / unconfigured enabled Linux machine must still report Installed+SetUp true (never Mac install card),
 	// and disabling it via PUT must return a non-null JSON object (never 200 null).
-	if err := h.setExtensionMachine(ctx, egoExtensionID, "linux-plain", true); err != nil {
+	if err := h.deviceSettings(egoExtensionID).put(ctx, "machines", "linux-plain", true); err != nil {
 		t.Fatal(err)
 	}
 	if pre := h.browserOf(unconfigured); pre == nil || pre.Backend != CDPBrowserBackend || !pre.Installed || !pre.SetUp || pre.Ready || pre.Note == "" {
@@ -179,7 +138,7 @@ func TestLinuxCDPVisibilityScreenPathAndJobs(t *testing.T) {
 	}
 
 	// Pre-probe unconfigured enabled Linux status note and unreachable CDP probe note are localized across all 3 locales.
-	if err := h.setExtensionMachine(ctx, egoExtensionID, "linux-plain", true); err != nil {
+	if err := h.deviceSettings(egoExtensionID).put(ctx, "machines", "linux-plain", true); err != nil {
 		t.Fatal(err)
 	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -189,7 +148,7 @@ func TestLinuxCDPVisibilityScreenPathAndJobs(t *testing.T) {
 			t.Fatalf("Linux pre-probe GET /browser (%s) = %d %+v, want 200 note %q", lang, code, out, want)
 		}
 	}
-	if err := h.setExtensionMachine(ctx, egoExtensionID, "linux-plain", false); err != nil {
+	if err := h.deviceSettings(egoExtensionID).put(ctx, "machines", "linux-plain", false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -201,7 +160,7 @@ func TestLinuxCDPVisibilityScreenPathAndJobs(t *testing.T) {
 		Ready:     false,
 		Note:      "Local Chromium CDP at http://127.0.0.1:9222 is unreachable (dial tcp 127.0.0.1:9222: connect: connection refused). Start Chromium with --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 and recheck.",
 	}, nil)
-	if err := h.setExtensionMachine(ctx, egoExtensionID, unreachable.cfg.ID, true); err != nil {
+	if err := h.deviceSettings(egoExtensionID).put(ctx, "machines", unreachable.cfg.ID, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -214,11 +173,6 @@ func TestLinuxCDPVisibilityScreenPathAndJobs(t *testing.T) {
 		if code != 200 || out["note"] != want {
 			t.Fatalf("Linux unreachable GET /browser (%s) = %d %+v, want 200 note %q", lang, code, out, want)
 		}
-	}
-
-	// Config schema advertises both darwin and linux.
-	if !strings.Contains(string(egoConfigSchema()), `"x-os":["darwin","linux"]`) {
-		t.Fatalf("egoConfigSchema missing linux: %s", egoConfigSchema())
 	}
 }
 

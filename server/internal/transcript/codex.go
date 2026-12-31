@@ -100,9 +100,10 @@ func (rl *codexRateLimits) fullUntil() (until time.Time, ok bool) {
 }
 
 type codexItem struct {
-	Type    string `json:"type"`
-	ID      string `json:"id"`
-	Content []struct {
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	ClientID string `json:"client_id"` // UserMessage: the id its sender gave it
+	Content  []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 		Path string `json:"path"`
@@ -468,6 +469,9 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return meta.codexGoalUpdated(p.Goal, l.Timestamp, func() proto.Item { return mk(0, "", "system", proto.KindNotice) })
 	case "context_compacted", "compacted":
 		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
+		if !l.Timestamp.IsZero() && l.Timestamp.After(meta.LastCompactAt) {
+			meta.LastCompactAt = l.Timestamp
+		}
 		meta.ContextStats.ResetCompacted()
 		return nil
 	case "item_completed":
@@ -571,6 +575,13 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.codexTurnID, meta.codexUserID = turnID, ""
 		}
 		midTurn := meta.TurnOpen && meta.codexUserID != "" && sameTurn
+		// A turn that nobody's message opened (a goal's) has other items before a refusal; codexSeen has this one already.
+		if text, ok := it.saidByPersona(meta.TurnOpen && meta.codexUserID == "" && len(meta.codexSeen) <= 1); ok {
+			meta.observeUserText(text, true)
+			n := mk(0, it.ID, "system", proto.KindNotice)
+			n.Text = RefusedNotice
+			return []proto.Item{n}
+		}
 		var parts, images []string
 		for _, c := range it.Content {
 			switch {
@@ -608,6 +619,8 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		meta.observeUserText(rawText, false)
 		number := func(n int, role, kind string) proto.Item { return mk(n, it.ID, role, kind) }
 		items, read := paseoInput(number, 0, rawText)
+		var imgFrom string
+		var imgSource *proto.MessageSource
 		if !read {
 			items, read = meta.orcaItems(number, 0, rawText, func(n int, words string) []proto.Item {
 				if words = strings.TrimSpace(StripAutomaticPromptContext(words)); words == "" {
@@ -618,7 +631,10 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 				return []proto.Item{u}
 			})
 			if read && len(items) == 0 {
-				rawText = "" // nothing but Orca's context: only pictures are left to show
+				if in, ok := ReadOrcaInput(rawText); ok {
+					imgFrom, imgSource = in.From, in.Source
+				}
+				rawText = "" // nothing but Orca's context or an empty-body envelope: only pictures are left to show
 			}
 		}
 		if read && (len(images) == 0 || attachImages(items, images)) {
@@ -639,7 +655,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.noteFirst(items)
 			return items
 		}
-		fullText := strings.TrimSpace(StripAutomaticPromptContext(rawText) + imagesNote(images))
+		fullText := strings.TrimSpace(AppendAttachedImageLines(StripAutomaticPromptContext(rawText), images, true))
 		if fullText == "" {
 			return nil
 		}
@@ -647,6 +663,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 		}
 		u := mk(0, it.ID, "user", proto.KindText)
+		u.From, u.Source = imgFrom, imgSource
 		u.Queued = midTurn
 		clipUserText(&u, fullText)
 		if visibleParts == 1 {
@@ -655,7 +672,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		if meta.codexUserID == "" {
 			meta.codexUserID = u.ID
 		}
-		if meta.FirstUser == "" {
+		if meta.FirstUser == "" && (u.Source == nil || u.Source.Kind != proto.SourceNotice) {
 			meta.FirstUser = u.Text
 		}
 		return []proto.Item{u}
@@ -664,7 +681,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		for _, c := range it.Content {
 			b.WriteString(c.Text)
 		}
-		text := strings.TrimSpace(b.String())
+		text := strings.TrimSpace(stripCodexCitations(b.String(), false))
 		quiet := false
 		if it.Phase == "final_answer" {
 			text, quiet = codexHeartbeatAnswer(text)
@@ -793,6 +810,9 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 	case "ContextCompaction":
 		meta.Compactions++
 		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
+		if !ts.IsZero() && ts.After(meta.LastCompactAt) {
+			meta.LastCompactAt = ts
+		}
 		meta.ContextStats.ResetCompacted()
 		n := mk(0, it.ID, "system", proto.KindNotice)
 		n.Text = CompactedNotice
@@ -935,21 +955,12 @@ var (
 	codexAmbientRe = lazyre.New(`(?s)<in-app-browser-context[^>]*>.*?</in-app-browser-context>`)
 )
 
-// imagesNote is the note a user message's pictures become after its words ("" for none): their local paths, which the
-// apps show as thumbnails (the phone's own photos travel the same way).
-func imagesNote(images []string) string {
-	if len(images) == 0 {
-		return ""
-	}
-	return "\n\n<attached_images>\n" + strings.Join(images, "\n") + "\n</attached_images>"
-}
-
-// attachImages puts a message's pictures (imagesNote) after the words of the last user text among items: false when
-// none can carry them.
+// attachImages puts a message's pictures after the words of the last user text among items, merging into any
+// trailing <attached_images> metadata block so clients scanning only the first block still see every photo path.
 func attachImages(items []proto.Item, images []string) bool {
 	for i := len(items) - 1; i >= 0; i-- {
 		if items[i].Role == "user" && items[i].Kind == proto.KindText {
-			items[i].Text = strings.TrimSpace(items[i].Text + imagesNote(images))
+			items[i].Text = strings.TrimSpace(AppendAttachedImageLines(items[i].Text, images, true))
 			return true
 		}
 	}

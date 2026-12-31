@@ -3,7 +3,8 @@
 // windows unresponsive, power and thermal changes and each process type's CPU and memory a minute
 // (dev-diagnostics-core.ts), and keeps crash dumps on this computer only (crashReporter, uploadToServer false). The page
 // reads the lines back for its export. Off: nothing is listened to and what was kept is deleted.
-import { app, BrowserWindow, crashReporter, ipcMain, powerMonitor } from "electron";
+import type { EventEmitter } from "node:events";
+import { app, BaseWindow, webContents, crashReporter, ipcMain, powerMonitor } from "electron";
 import { appendFile, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { metricsFields, readerAllowed, ShellDiagnostics, word, type DiagnosticsFiles } from "./dev-diagnostics-core.js";
@@ -43,24 +44,39 @@ export function installDevDiagnostics(): void {
       crashes = true;
     }
     void record.note("shell", { event: "recording", version: app.getVersion(), electron: process.versions.electron, platform: process.platform });
-    const windowCleanups = new Map<BrowserWindow, () => void>();
-    const watch = (w: BrowserWindow) => {
-      if (windowCleanups.has(w)) return;
+    const windowCleanups = new Map<EventEmitter, () => void>();
+    const isDestroyed = (w: EventEmitter): boolean =>
+      Boolean((w as { isDestroyed?: () => boolean }).isDestroyed?.());
+    const watch = (w: EventEmitter) => {
+      if (windowCleanups.has(w) || isDestroyed(w)) return;
       const onUnresponsive = () => void record.note("window", { event: "unresponsive" });
       const onResponsive = () => void record.note("window", { event: "responsive" });
       const detach = () => {
         if (!windowCleanups.delete(w)) return;
-        w.removeListener("unresponsive", onUnresponsive);
-        w.removeListener("responsive", onResponsive);
-        w.removeListener("closed", detach);
+        if (isDestroyed(w)) return;
+        try {
+          w.removeListener("unresponsive", onUnresponsive);
+          w.removeListener("responsive", onResponsive);
+          w.removeListener("closed", detach);
+          w.removeListener("destroyed", detach);
+        } catch {
+          // Destroyed Electron windows and WebContents throw on listener removal.
+        }
       };
       windowCleanups.set(w, detach);
-      w.on("unresponsive", onUnresponsive);
-      w.on("responsive", onResponsive);
-      w.once("closed", detach);
+      try {
+        w.on("unresponsive", onUnresponsive);
+        w.on("responsive", onResponsive);
+        w.once("closed", detach);
+        w.once("destroyed", detach);
+      } catch {
+        detach();
+      }
     };
-    BrowserWindow.getAllWindows().forEach(watch);
-    const onWindow = (_e: unknown, w: BrowserWindow) => watch(w);
+    BaseWindow.getAllWindows().forEach(watch);
+    webContents.getAllWebContents().forEach(watch);
+    const onWindow = (_e: unknown, w: BaseWindow) => watch(w);
+    const onContents = (_e: unknown, contents: Electron.WebContents) => watch(contents);
     const onRenderer = (_e: unknown, _w: unknown, d: Electron.RenderProcessGoneDetails) =>
       void record.note("process_gone", { process: "renderer", reason: word(d.reason), exit_code: d.exitCode });
     const onChild = (_e: unknown, d: Electron.Details) =>
@@ -70,6 +86,7 @@ export function installDevDiagnostics(): void {
     const powerHandlers = powerEvents.map((e) => [e, power(e)] as const);
     const onThermal = (details: { state: string }) => void record.note("thermal", { state: word(details.state) });
     app.on("browser-window-created", onWindow);
+    app.on("web-contents-created", onContents);
     app.on("render-process-gone", onRenderer);
     app.on("child-process-gone", onChild);
     for (const [e, h] of powerHandlers) powerMonitor.on(e as "suspend", h);
@@ -78,8 +95,15 @@ export function installDevDiagnostics(): void {
     timer.unref?.();
     stop = () => {
       clearInterval(timer);
-      for (const detach of [...windowCleanups.values()]) detach();
+      for (const detach of [...windowCleanups.values()]) {
+        try {
+          detach();
+        } catch {
+          // Keep tearing down remaining windows and global app/powerMonitor listeners.
+        }
+      }
       app.removeListener("browser-window-created", onWindow);
+      app.removeListener("web-contents-created", onContents);
       app.removeListener("render-process-gone", onRenderer);
       app.removeListener("child-process-gone", onChild);
       for (const [e, h] of powerHandlers) powerMonitor.removeListener(e as "suspend", h);
@@ -87,8 +111,15 @@ export function installDevDiagnostics(): void {
     };
   };
 
-  const allowed = (event: Electron.IpcMainInvokeEvent) =>
-    readerAllowed(event.senderFrame?.url, event.senderFrame === event.sender.mainFrame);
+  const allowed = (event: Electron.IpcMainInvokeEvent) => {
+    const frame = event.senderFrame;
+    if (!frame || frame.detached || event.sender.isDestroyed?.()) return false;
+    try {
+      return readerAllowed(frame.url, frame === event.sender.mainFrame);
+    } catch {
+      return false;
+    }
+  };
 
   ipcMain.handle("desktop:dev-diagnostics-set", async (event, on: unknown) => {
     if (!allowed(event)) return { on: false };
@@ -97,11 +128,15 @@ export function installDevDiagnostics(): void {
     const run = toggleChain.then(async () => {
       if (on) {
         await mkdir(dir, { recursive: true });
-        await writeFile(join(dir, ON_FILE), new Date().toISOString(), "utf8");
+        const existing = await readFile(join(dir, ON_FILE), "utf8").catch(() => "");
+        if (!Number.isFinite(Date.parse(existing))) {
+          await writeFile(join(dir, ON_FILE), new Date().toISOString(), "utf8");
+        }
         start();
       } else {
-        stop?.();
+        const currentStop = stop;
         stop = null;
+        currentStop?.();
         await record.clear();
       }
     });
@@ -112,8 +147,9 @@ export function installDevDiagnostics(): void {
 
   ipcMain.handle("desktop:dev-diagnostics-read", async (event) => {
     if (!allowed(event)) return { lines: [], crashDumps: 0 };
-    const since = Date.parse(await readFile(join(dir, ON_FILE), "utf8").catch(() => "")) || 0;
-    return { lines: await record.read(), crashDumps: await countDumps(since) };
+    await toggleChain;
+    const since = Date.parse(await readFile(join(dir, ON_FILE), "utf8").catch(() => ""));
+    return { lines: await record.read(), crashDumps: Number.isFinite(since) ? await countDumps(since) : 0 };
   });
 
   void readFile(join(dir, ON_FILE), "utf8")

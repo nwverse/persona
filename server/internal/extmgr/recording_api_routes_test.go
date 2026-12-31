@@ -1,7 +1,9 @@
 package extmgr
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -13,10 +15,15 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
+	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
 type apiRouteFixture struct {
@@ -235,5 +242,139 @@ func TestAudioSocketFallsBackWithoutExtension(t *testing.T) {
 	fx.h.ServeHTTP(w, recordingAPIRequest(http.MethodGet, "/api/v1/recordings/r1/audio", roleFull))
 	if calls != 1 || fx.hits.Load() != 0 {
 		t.Fatalf("assistant calls=%d extension hits=%d", calls, fx.hits.Load())
+	}
+}
+
+// countingRuntime is a module runtime that serves no extension: it notes who asked and goes on.
+type countingRuntime struct {
+	RuntimeSeams
+	asked []string
+}
+
+func (c *countingRuntime) ServeExtension(_ http.ResponseWriter, r *http.Request, id string, _ host.Caller, next func(*http.Request)) {
+	c.asked = append(c.asked, id)
+	next(r)
+}
+
+// Every request for an extension, and every one no extension serves, passes the module runtime once; without a runtime
+// all of them go on as before.
+func TestEveryAPIRequestEntersTheModuleRuntime(t *testing.T) {
+	for _, runtime := range []*countingRuntime{{}, nil} {
+		fx := newAPIRouteFixture(t, `[{"id":"r","prefix":"recordings","routes":["PUT /{id}","GET /{id}/audio"]}]`)
+		if runtime != nil {
+			fx.h.opts.Runtime = runtime
+		}
+		for _, tc := range []struct{ route, body, id string }{
+			{"PUT /api/v1/recordings/r1", "extension PUT", "recording-api"},
+			{"GET /api/v1/recordings/r1/audio", "extension GET", "recording-api"},
+			{"PUT /api/v1/recordings/r1/title", "core PUT", ""},
+		} {
+			method, path, _ := strings.Cut(tc.route, " ")
+			w := httptest.NewRecorder()
+			fx.h.ServeHTTP(w, recordingAPIRequest(method, path, roleFull))
+			if w.Code != http.StatusOK || !strings.HasPrefix(w.Body.String(), tc.body) {
+				t.Errorf("%s: %d %q, want %q", tc.route, w.Code, w.Body.String(), tc.body)
+			}
+			if runtime != nil && !slices.Equal(runtime.asked, []string{tc.id}) {
+				t.Errorf("%s: the runtime was asked for %q, want %q once", tc.route, runtime.asked, tc.id)
+			}
+			if runtime != nil {
+				runtime.asked = nil
+			}
+		}
+	}
+}
+
+type recordingHostPorts struct{ c2cHostPorts }
+
+func (recordingHostPorts) HostSessionPort() any {
+	return meetingsessionapp.NewPortAdapter(meetingsessionapp.NewService(nil), nil)
+}
+
+// liveRun is the manager with extension id's first run up.
+type liveRun struct{ *Manager }
+
+type liveInstance struct{ host.Instance }
+
+type liveProgram struct{ host.Program }
+
+func (l liveRun) Instance(id string) host.Instance { return liveInstance{l.Manager.Instance(id)} }
+func (liveInstance) Program() host.Program         { return liveProgram{} }
+func (liveProgram) Generation() uint64             { return 1 }
+
+type handoffGrants struct{ ref string }
+
+func (g *handoffGrants) PutOwnerActionGrant(_ context.Context, ref string, _ db.RecordingOwnerAction) error {
+	g.ref = ref
+	return nil
+}
+
+func (*handoffGrants) ConsumeOwnerActionGrant(context.Context, string, string, string, string, string, string, string,
+	time.Time) (db.RecordingOwnerActionClaim, error) {
+	return db.RecordingOwnerActionClaim{}, nil
+}
+
+// serveRecordingHost puts the real recording runtime, with one open run, and the manager's own proxy in front of the
+// fixture's upstream. It returns the run's token.
+func (fx *apiRouteFixture) serveRecordingHost(t *testing.T, grants *handoffGrants) string {
+	t.Helper()
+	writer := meetingbook.NewRecordingRuntime(true, true, nil)
+	svc := recordinghost.New(fx.hp.id, fx.h.cfg.dir, recordinghost.WithInstances(liveRun{fx.h}), recordinghost.WithWriter(writer),
+		recordinghost.WithOwnerActions(grants), recordinghost.WithProvider(func() recordinghost.HostPorts { return recordingHostPorts{} }))
+	svc.Start()
+	t.Cleanup(svc.Close)
+	var spec host.Spec
+	svc.BindRun(fx.hp.id, &spec)
+	env := spec.StartEnv()
+	run := tokenFromEnv(env, "PERSONA_RECORDING_C5D_RUN_ID")
+	writer.BindCandidateRun(run, 1, nil, func() bool { return true })
+	writer.SetCandidateReady(run, 1, true)
+	fx.h.opts.Runtime = svc
+	fx.hp.setProxy(fx.hp.id)
+	upstream := strings.TrimPrefix(fx.upstream.URL, "http://")
+	fx.hp.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		r.URL.Host = upstream
+		return http.DefaultTransport.RoundTrip(r)
+	})
+	return tokenFromEnv(env, "PERSONA_RECORDING_CAPTURE_TOKEN")
+}
+
+// The one-time ref of a handoff is made by the host after the caller's own X-Persona-* headers are gone, and reaches the
+// extension. A caller's forged one never does. The audio socket gets the run's token through the same entry.
+func TestRecordingCredentialsReachTheExtensionOnlyFromTheHost(t *testing.T) {
+	const refHeader = "X-Persona-Recording-Owner-Action"
+	var got http.Header
+	fx := newAPIRouteFixture(t, `[{"id":"r","prefix":"recordings","routes":["POST /{id}/handoff","GET /{id}/audio"]}]`,
+		func(_ http.ResponseWriter, r *http.Request) { got = r.Header.Clone() })
+	grants := &handoffGrants{}
+	token := fx.serveRecordingHost(t, grants)
+	for _, tc := range []struct {
+		name, method, path, role string
+		ref                      bool
+	}{
+		{"the owner's handoff", http.MethodPost, "/api/v1/recordings/r1/handoff", roleFull, true},
+		{"an extension's handoff", http.MethodPost, "/api/v1/recordings/r1/handoff", roleExtension, false},
+		{"the audio socket", http.MethodGet, "/api/v1/recordings/r1/audio", roleFull, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, grants.ref = nil, ""
+			r := recordingAPIRequest(tc.method, tc.path, tc.role)
+			r.Body = io.NopCloser(strings.NewReader(`{"machine_id":"m1","session_id":"s1"}`))
+			r.Header.Set(refHeader, "forged")
+			if tc.role == roleExtension {
+				r.Header.Set(extwire.HeaderExtension, "other")
+			}
+			w := httptest.NewRecorder()
+			fx.h.ServeHTTP(w, r)
+			if got == nil {
+				t.Fatalf("the extension was not reached: %d %s", w.Code, w.Body.String())
+			}
+			if ref := got.Get(refHeader); ref != grants.ref || (ref != "") != tc.ref {
+				t.Errorf("the extension got ref %q, the host issued %q, want one: %v", ref, grants.ref, tc.ref)
+			}
+			if auth := got.Get("Authorization"); auth != "Bearer "+token {
+				t.Errorf("Authorization = %q, want the run's token", auth)
+			}
+		})
 	}
 }

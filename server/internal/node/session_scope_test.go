@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 func scopeClaudeTranscript(t *testing.T, profile, id, cwd string) string {
@@ -41,15 +43,15 @@ func TestNodeSessionScopeProfilesAndHistory(t *testing.T) {
 	originalPath := scopeClaudeTranscript(t, filepath.Join(n.home, ".claude"), original, "/original/assistant")
 	ownPath := scopeClaudeTranscript(t, n.sessionScope.claude, own, n.sessionScope.dir)
 	scopeClaudeTranscript(t, n.sessionScope.claude, other, n.sessionScope.dir+"-other")
-	n.setKnownClaudeDirs([]string{filepath.Join(n.home, ".claude")})
-	n.refreshClaudeDirs()
-	if got := n.claudeConfigDirs(); !reflect.DeepEqual(got, []string{n.sessionScope.claude}) {
+	testSetKnown(n, []string{filepath.Join(n.home, ".claude")})
+	n.claudeDirsOwner().Refresh()
+	if got := n.claudeDirsOwner().ConfigDirs(); !reflect.DeepEqual(got, []string{n.sessionScope.claude}) {
 		t.Fatalf("profiles: %v", got)
 	}
 	if got := n.transcriptPath(own); got != ownPath {
 		t.Fatalf("own history: %q", got)
 	}
-	n.paths[original] = originalPath // a late hook must not introduce the primary node's history.
+	n.localTranscripts.Paths().SetNow(original, originalPath) // a late hook must not introduce the primary node's history.
 	if got := n.transcriptPath(original); got != "" {
 		t.Fatalf("original history leaked: %q", got)
 	}
@@ -81,7 +83,7 @@ func TestNodeSessionScopeInternalAssistantSymlink(t *testing.T) {
 	if err := os.Symlink(canonical, entry); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(nodeSessionDirEnv, entry)
+	t.Setenv(usagemeterlocal.NodeSessionDirEnv, entry)
 	var err error
 	n.sessionScope, err = readNodeSessionScope(n.home, n.dir)
 	if err != nil {
@@ -187,7 +189,7 @@ func TestNodeSessionScopeNeverChangesGlobalHooks(t *testing.T) {
 
 func TestNodeSessionScopeFailsClosed(t *testing.T) {
 	n := scopedTestNode(t)
-	for _, item := range []struct{ name, value string }{{"CLAUDE_CONFIG_DIR", ""}, {"CODEX_HOME", filepath.Join(n.home, ".codex")}, {nodeSessionDirEnv, n.dir + "-other"}, {"PERSONA_HOME", ""}, {"PERSONA_HOME", "relative-root"}, {"CLAUDE_CONFIG_DIR", filepath.Join(n.sessionScope.dir, "profile")}} {
+	for _, item := range []struct{ name, value string }{{"CLAUDE_CONFIG_DIR", ""}, {"CODEX_HOME", filepath.Join(n.home, ".codex")}, {usagemeterlocal.NodeSessionDirEnv, n.dir + "-other"}, {"PERSONA_HOME", ""}, {"PERSONA_HOME", "relative-root"}, {"CLAUDE_CONFIG_DIR", filepath.Join(n.sessionScope.dir, "profile")}} {
 		t.Run(item.name, func(t *testing.T) {
 			t.Setenv(item.name, item.value)
 			if _, err := readNodeSessionScope(n.home, n.dir); err == nil {
@@ -203,7 +205,7 @@ func TestNodeSessionScopeFailsClosed(t *testing.T) {
 	if _, err := readNodeSessionScope(n.home, n.dir); err == nil {
 		t.Fatal("symlink escape accepted")
 	}
-	t.Setenv(nodeSessionDirEnv, "")
+	t.Setenv(usagemeterlocal.NodeSessionDirEnv, "")
 	if scope, err := readNodeSessionScope(n.home, n.dir); err != nil || scope != nil {
 		t.Fatalf("default node changed: %v %v", scope, err)
 	}
@@ -215,9 +217,9 @@ func TestNodeSessionScopePinsMCPEnvironment(t *testing.T) {
 	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	for _, guest := range []bool{false, true} {
 		if guest {
-			n.state.put(id, sessionState{Guest: []string{"ask_user"}})
+			recordtest.Put(n.state, id, recordtest.Row{Guest: []string{"ask_user"}})
 		}
-		raw := mcpFlag(t, n.claudeAssistantMCPAndTools(id, n.sessionScope.dir, true), "--mcp-config")
+		raw := mcpFlag(t, n.claudeAssistantMCPAndTools(id, n.sessionScope.dir), "--mcp-config")
 		var config map[string]any
 		if err := json.Unmarshal([]byte(raw), &config); err != nil {
 			t.Fatal(err)
@@ -230,7 +232,7 @@ func TestNodeSessionScopePinsMCPEnvironment(t *testing.T) {
 			}
 		}
 	}
-	config := n.codexAssistantConfig("proc-work", []string{"persona"}, codexThreadOptions{})
+	config := n.codexAssistantConfig("proc-work", codexThreadOptions{})
 	env := config["mcp_servers.persona.env"].(map[string]string)
 	if env["PERSONA_HOME"] != n.dir || env["PERSONA_SESSION_ID"] != "proc-work" {
 		t.Fatalf("Codex MCP environment: %v", env)

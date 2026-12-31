@@ -48,12 +48,18 @@ func FeatureMainContextMenu() Feature {
 	return Feature{feature: "main_context_menu"}
 }
 
+// FeatureMainTrayExcludeDirections is main_tray_exclude_directions: Hide tasks owned by resident directions from the
+// main conversation's task tray while keeping owner escalations visible.
+func FeatureMainTrayExcludeDirections() Feature {
+	return Feature{feature: "main_tray_exclude_directions"}
+}
+
 // FeatureHideLeaderViewBar is hide_leader_view_bar: The direction timeline bar hide switch, retired with the bar.
 func FeatureHideLeaderViewBar() Feature {
 	return Feature{feature: "hide_leader_view_bar"}
 }
 
-// FeatureHealthMainChat is health_main_chat: An ongoing Health conversation.
+// FeatureHealthMainChat is health_main_chat: Ongoing Health conversation, moved to the Health extension settings.
 func FeatureHealthMainChat() Feature {
 	return Feature{feature: "health_main_chat"}
 }
@@ -153,6 +159,12 @@ func FeatureSideWorkspace() Feature {
 	return Feature{feature: "side_workspace"}
 }
 
+// FeatureExtensionConversation is extension_conversation: Discuss selected content beside a supported extension
+// page.
+func FeatureExtensionConversation() Feature {
+	return Feature{feature: "extension_conversation"}
+}
+
 // FeatureSelectionMenu is selection_menu: A Persona menu on right-clicking selected words in a chat.
 func FeatureSelectionMenu() Feature {
 	return Feature{feature: "selection_menu"}
@@ -168,12 +180,14 @@ func FeatureStagedNewAgent() Feature {
 	return Feature{feature: "staged_new_agent"}
 }
 
-// FeatureHealthWorkspace is health_workspace: Keep Health conversations beside the dashboard.
+// FeatureHealthWorkspace is health_workspace: Keep Health conversations beside the dashboard, withdrawn after
+// built-in Web Health retirement.
 func FeatureHealthWorkspace() Feature {
 	return Feature{feature: "health_workspace"}
 }
 
-// FeatureHealthDashboard is health_dashboard: A new Health dashboard layout.
+// FeatureHealthDashboard is health_dashboard: A new Health dashboard layout, withdrawn after built-in Web Health
+// retirement.
 func FeatureHealthDashboard() Feature {
 	return Feature{feature: "health_dashboard"}
 }
@@ -230,11 +244,6 @@ func FeatureIntegrationsV2() Feature {
 	return Feature{feature: "integrations_v2"}
 }
 
-// ModuleHealth is the health module.
-func ModuleHealth() Module {
-	return Module{module: "health"}
-}
-
 // RegistryAll is every feature spec/features.yaml registers, in its order.
 func RegistryAll() Registry {
 	var r Registry
@@ -248,8 +257,9 @@ func RegistryAll() Registry {
 		NewEntry(FeatureTaskDetailTabs(), StageBeta()),
 		NewEntry(FeatureRPGRoleIcons(), StageBeta()),
 		NewEntry(FeatureMainContextMenu(), StageBeta()),
+		NewEntry(FeatureMainTrayExcludeDirections(), StageDev()),
 		NewEntry(FeatureHideLeaderViewBar(), StageRemoved(ToggleOn())),
-		NewEntry(FeatureHealthMainChat(), StageBeta()).NeedingModule(ModuleHealth()),
+		NewEntry(FeatureHealthMainChat(), StageRemoved(ToggleOff())),
 		NewEntry(FeatureTimelineHighlights(), StageBeta()),
 		NewEntry(FeatureHideBackgroundUnread(), StageDev()),
 		NewEntry(FeatureAgentsHighlights(), StageBeta()),
@@ -259,7 +269,7 @@ func RegistryAll() Registry {
 		NewEntry(FeatureReadableWorkRows(), StageBeta()),
 		NewEntry(FeatureSwitchReferenceHandoff(), StageDev()),
 		NewEntry(FeatureCoveredByTask(), StageBeta()),
-		NewEntry(FeatureHealthStrengthAtlas(), StageBeta()).NeedingModule(ModuleHealth()),
+		NewEntry(FeatureHealthStrengthAtlas(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureSidebarDerivedNav(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureIntelligentUIV1(), StageBeta()),
 		NewEntry(FeatureVisualAnswersLane2B(), StageDev()),
@@ -268,11 +278,12 @@ func RegistryAll() Registry {
 		NewEntry(FeatureGraphNarrow(), StageBeta()),
 		NewEntry(FeatureKBTopicTree(), StageBeta()),
 		NewEntry(FeatureSideWorkspace(), StageBeta()),
+		NewEntry(FeatureExtensionConversation(), StageBeta()),
 		NewEntry(FeatureSelectionMenu(), StageBeta()),
 		NewEntry(FeatureSessionInsights(), StageBeta()),
 		NewEntry(FeatureStagedNewAgent(), StageRemoved(ToggleOn())),
-		NewEntry(FeatureHealthWorkspace(), StageBeta()),
-		NewEntry(FeatureHealthDashboard(), StageBeta()).Needing(FeatureHealthWorkspace()).NeedingModule(ModuleHealth()),
+		NewEntry(FeatureHealthWorkspace(), StageRemoved(ToggleOff())),
+		NewEntry(FeatureHealthDashboard(), StageRemoved(ToggleOff())),
 		NewEntry(FeatureTerminalNativeVT(), StageBeta()),
 		NewEntry(FeatureMeetingEchoWithSpeaker(), StageBeta()),
 		NewEntry(FeatureMemoryDreaming(), StageBeta()),

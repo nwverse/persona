@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -32,7 +33,7 @@ func (s *Service) ordinarySideEligible(ctx context.Context, id string) bool {
 	if id == "" || s.isLeaderRef(id) || s.supervisionRoleOf(ctx, id) != supervisionrole.RoleSide() {
 		return false
 	}
-	if _, reports := s.reporterOf(ctx, id); reports || s.isArchived(id) {
+	if _, reports := s.reporterOf(ctx, id); reports || s.archive().Has(id) {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -40,7 +41,7 @@ func (s *Service) ordinarySideEligible(ctx context.Context, id string) bool {
 	if machine == "" {
 		return false
 	}
-	inbox, known := s.inboxOrigin(ctx, machine, id)
+	inbox, known := s.origins().Inbox(ctx, machine, id)
 	if !known || inbox {
 		return false
 	}
@@ -48,7 +49,7 @@ func (s *Service) ordinarySideEligible(ctx context.Context, id string) bool {
 		return false // a side chat never supervises anything (aside_policy.go)
 	}
 	c, ok := s.session(ctx, machine, id)
-	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) ||
+	if !ok || !c.Assistant || c.IsDeleted() || c.Archived || c.Origin == OriginMeeting || sessionauth.IsMeetingRoomCwd(c.Cwd) ||
 		runtimeSessionLacksSupervisionPolicy(c) || isRouterSessionRestricted(ctx, s, id) {
 		return false
 	}
@@ -137,7 +138,7 @@ func (s *Service) superviseOpenTodoOf(ctx context.Context, machine, session stri
 	if !s.agentTasks(ctx) {
 		return Todo{}, false
 	}
-	t, ok := s.openTodoOfAgent(machine, session)
+	t, ok := s.todos.activeTodo([2]string{machine, session})
 	if !ok {
 		return Todo{}, false
 	}
@@ -176,5 +177,7 @@ func (s *Service) assistantsConversation(ctx context.Context, machine string, c 
 			s.supervisionRoleOf(ctx, c.SessionID).IsLeader() && s.sameMachine(machine, s.directionMachine(ctx, cfg, c.SessionID))) {
 		return true
 	}
-	return s.originNoted(ctx, machine, c.SessionID)
+	// Noted by the start or the backfill of an assistant row, so this manager's assistant opened it.
+	o, _ := s.origins().Of(ctx, c.SessionID)
+	return c.SessionID != "" && o.Names(machine)
 }

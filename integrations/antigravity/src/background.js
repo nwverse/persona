@@ -95,6 +95,7 @@ export function isServerRestartNotice(step) {
   return serverRestartEvent(content, message, step.created_at, 0) !== null;
 }
 
+/** Whether a turn waited for this as for a shell command: true or, for a service and for other tools, false; absent when the record does not have the call whole. */
 export const nonDaemonShell = Symbol();
 export function extractBackground(steps,conversation,now=Number.NaN){const tasks=new Map,pending=new Map,invokedSubagents=new Map,subagentEvents=[],restarts=[],messages=[],inventories=[],inventorySeen=new Map,statusSeen=new Map,statusEnds=new Map,subagentKillAlls=[],subagentKills=new Map,subagentIdles=new Map,subagentEmptyLists=[];let index=-1,order=-1;for(const step of steps){order+=1,index=Number.isInteger(step?.step_index)&&step.step_index>=0?step.step_index:index+1;const at=parseTime(step?.created_at),slot=pending.get(index);switch(pending.delete(index),step?.type){case"PLANNER_RESPONSE":{if(isFailedPlannerStep(step))break;const calls=Array.isArray(step.tool_calls)?step.tool_calls:[];for(let offset=0;offset<calls.length;offset+=1){const call=calls[offset],target=index+1+offset;pending.has(target)?pending.set(target,null):pending.set(target,{planner:step,plannerOrder:order,tool:call}),toolName(call?.name)==="manage_task"&&toolString(call.args?.Action).toLowerCase()==="kill"&&finish(tasks.get(qualifiedTaskId(conversation,toolString(call.args?.TaskId))),"killed",step.created_at)}break}case"SYSTEM_MESSAGE":case"CORTEX_STEP_TYPE_SYSTEM_MESSAGE":{const content=step.content??"",message=taskMessage.exec(content),notice=endNotice.exec(content);if(notice){const verb=notice[2].toLowerCase(),status=verb==="finished"?"completed":verb==="failed"?"failed":"killed";finish(tasks.get(qualifiedTaskId(conversation,notice[1])),status,Number.isFinite(at)?step.created_at:message?.[1])}const restart=serverRestartEvent(content,message,step.created_at,order);if(restart){restarts.push(restart);restart.stopsSubagents&&subagentEvents.push({kind:"restart",at:restart.at,rawAt:restart.rawAt,order:restart.order});break}if(message){const rawSender=message[2],sender=exactUuidRe.test(rawSender.toLowerCase())?rawSender.toLowerCase():qualifiedTaskId(conversation,rawSender),body=message[3].trim().replace(/<\/SYSTEM_MESSAGE>\s*$/,"").trim(),heartbeat=heartbeatNotice.test(body),iter=isOwnTaskId(conversation,sender)?cronIteration.exec(body):null,msgAt=Number.isFinite(at)?at:parseTime(message[1]),msgRawAt=Number.isFinite(at)?step.created_at:Number.isFinite(msgAt)?message[1]:step.created_at,task=tasks.get(sender);let cronCompleted=!1;if(task&&(recordSeen(task,msgAt,order),!notice)){if(iter){task.oneShot=!1,task.condition="",task.deadline=Number.NaN;const n=Number(iter[1]);if(Number.isSafeInteger(n)&&task.maxIterations>0&&n>=task.maxIterations){finish(task,"completed",msgRawAt,!0);cronCompleted=!0}}else if(task.oneShot&&!heartbeat)finish(task,"completed",msgRawAt)}if(body&&!heartbeat&&Number.isFinite(msgAt)&&(!iter||cronCompleted)){const idleMatch=sender==="system"?subagentIdleRe.exec(body):null;
   const subagentId = idleMatch ? idleMatch[1].toLowerCase() : "";
@@ -120,9 +121,9 @@ export function extractBackground(steps,conversation,now=Number.NaN){const tasks
 const[first,...details]=notice.split(`
 `),id=first.trim();if(!isOwnTaskId(conversation,id))break;let task=tasks.get(id);if(!task){const detailText=details.join(`
 `),description=details.map(line=>line.trim()).find(line=>line.startsWith("Task Description:")),callName=toolName(call?.name),kind=kinds.get(callName)??"shell";task={id,kind,started_at:startedAt,lastSeen:Number.NaN,lastSeenOrder:order},description&&(task.description=description.slice(17).trim());const cfg=scheduleConfig(task.description,call,conversation);task.oneShot=cfg.oneShot,task.condition=cfg.condition,task.maxIterations=cfg.maxIterations,task.deadline=cfg.oneShot&&cfg.durationMs>0&&Number.isFinite(start)?start+cfg.durationMs:Number.NaN,kind==="agent"&&(task.subagentId=firstForeignUuid(detailText,conversation)),callName==="run_command"&&(task.command=toolString(call.args?.CommandLine)||toolString(call.args?.command)),tasks.set(id,task);
-  if (callName === "run_command" && Number.isFinite(start) && start >= parseTime(slot.planner.created_at) &&
-      !slot.planner.truncated_fields?.includes("tool_calls") && ![true, "true"].includes(call.args?.IsDaemon)) {
-    task[nonDaemonShell] = true;
+  if (callName && Number.isFinite(start) && start >= parseTime(slot.planner.created_at) &&
+      !slot.planner.truncated_fields?.includes("tool_calls")) {
+    task[nonDaemonShell] = callName === "run_command" && ![true, "true"].includes(call.args?.IsDaemon);
   }
 }recordSeen(task,start,order);const updatedAt=parseTime(step.updated_at);Number.isFinite(updatedAt)&&recordSeen(task,updatedAt,order);let status=terminalStatuses.get(normalizeStatus(step.status));hasError(step)&&status==="completed"&&(status="failed"),status&&finish(task,status,step.updated_at||startedAt,!0);break}}}inventories.sort(compareEvents),subagentEmptyLists.sort(compareEvents);const runningAll=[],ended=[];let nextExpiry=Number.NaN;const pickEarliest=(best,ev,status)=>{const candidate=status?{...ev,status}:ev;return!best||compareEvents(candidate,best)<0?candidate:best};for(const record of tasks.values()){if(!record.status){let lastSeen2=record.lastSeen,lastSeenOrder2=record.lastSeenOrder;for(const seenMap of[inventorySeen,statusSeen]){const seen=seenMap.get(record.id);seen&&(!Number.isFinite(lastSeen2)||seen.at>lastSeen2||seen.at===lastSeen2&&seen.order>lastSeenOrder2)&&(lastSeen2=seen.at,lastSeenOrder2=seen.order)}const startedAt=parseTime(record.started_at);let best;for(const ev of restarts)(record.kind!=="agent"||ev.stopsSubagents)&&eventAfterTask(ev,lastSeen2,lastSeenOrder2)&&(best=pickEarliest(best,ev,"killed"));if(Number.isFinite(startedAt)&&Number.isFinite(lastSeen2)){const inventory=inventories.find(ev=>ev.at>lastSeen2);inventory&&(best=pickEarliest(best,inventory,"completed"))}if(record.oneShot&&record.condition&&Number.isFinite(startedAt))for(const ev of messages)ev.sender!==record.id&&(record.condition!=="any"&&record.condition!==ev.sender&&(!ev.subagentId||record.condition!==ev.subagentId)||Number.isFinite(record.deadline)&&ev.at>=record.deadline||eventAfterTask(ev,lastSeen2,lastSeenOrder2)&&(best=pickEarliest(best,ev,"killed")));for(const ev of statusEnds.get(record.id)??[])eventAfterTask(ev,lastSeen2,lastSeenOrder2)&&(best=pickEarliest(best,ev));if(record.kind==="agent"){for(const ev of subagentKillAlls)eventAfterTask(ev,lastSeen2,lastSeenOrder2)&&(best=pickEarliest(best,ev));
     if (record.subagentId) {
@@ -140,3 +141,277 @@ const[first,...details]=notice.split(`
     runningAll.push(task);
   }
 }subagentEvents.sort((a,b)=>compareEvents(a,b)||(a.sub||0)-(b.sub||0));const knownSubagents=new Set,allSubagents=new Set,pendingSends=new Map;for(const ev of subagentEvents)if(ev.kind==="invoke")knownSubagents.add(ev.id),allSubagents.add(ev.id),pendingSends.delete(ev.id),invokedSubagents.set(ev.id,ev.rawAt);else if(ev.kind==="list")for(const id of ev.ids){knownSubagents.add(id),allSubagents.add(id);if(pendingSends.has(id)){const pendingAt=pendingSends.get(id),cur=invokedSubagents.get(id);pendingSends.delete(id),(!cur||!(parseTime(cur)>parseTime(pendingAt)))&&invokedSubagents.set(id,pendingAt)}}else if(ev.kind==="send")knownSubagents.has(ev.id)?invokedSubagents.set(ev.id,ev.rawAt):pendingSends.set(ev.id,ev.rawAt);else if(ev.kind==="restart"||ev.kind==="empty_list")invokedSubagents.clear(),pendingSends.clear();else if(ev.kind==="kill_all")invokedSubagents.clear(),knownSubagents.clear(),pendingSends.clear();else if(ev.kind==="kill")for(const id of ev.ids)invokedSubagents.delete(id),knownSubagents.delete(id),pendingSends.delete(id);return ended.sort((a,b)=>Date.parse(a.ended_at)-Date.parse(b.ended_at)),{running: runningAll.length > runningLimit ? runningAll.slice(0, runningLimit) : runningAll,runningAll,ended:ended.slice(-endedLimit),invokedSubagents,allSubagents,...Number.isFinite(nextExpiry)?{nextExpiry}:{}}}export function backgroundRow(tasks,live,now=Date.now()){const ended=tasks.ended.filter(task=>now-Date.parse(task.ended_at)<retainedForMs);return{...live&&tasks.running.length?{background:tasks.running.slice(0,runningLimit)}:{},...ended.length?{background_ended:ended}:{}}}
+
+const BG_TOOL_NAMES = new Set(["manage_task", "manage_subagents", "schedule", "run_workflow", "invoke_subagent", "send_message"]);
+const BG_PENDING_TOOL_NAMES = new Set(["manage_task", "manage_subagents", "invoke_subagent", "send_message"]);
+const BG_TRACKED_TOOL_NAMES = new Set([...BG_TOOL_NAMES, "run_command"]);
+const BG_TASK_MSG_LINE_RE = /^[ \t]*\[Message\] timestamp=\S+ sender=\S+ priority=\S+ content=/m;
+const BG_TASK_DESC_RE = /^[ \t]*Task Description:[^\r\n]*/m;
+const slimBgCache = new WeakMap();
+
+function slimBgToolCall(tc) {
+  if (!tc || typeof tc !== "object") return tc;
+  const name = toolName(tc.name);
+  const args = tc.args;
+  if (name === "schedule") {
+    return args && typeof args === "object" && !Array.isArray(args)
+      ? { name, args: {
+          ...(args.CronExpression !== undefined ? { CronExpression: args.CronExpression } : {}),
+          ...(args.DurationSeconds !== undefined ? { DurationSeconds: args.DurationSeconds } : {}),
+          ...(args.TimerCondition !== undefined ? { TimerCondition: args.TimerCondition } : {}),
+          ...(args.MaxIterations !== undefined ? { MaxIterations: args.MaxIterations } : {}),
+        } }
+      : { name, ...(args !== undefined ? { args } : {}) };
+  }
+  if (name === "manage_task") {
+    if (args && typeof args === "object" && !Array.isArray(args)) {
+      const slimArgs = {};
+      if (args.Action !== undefined) slimArgs.Action = args.Action;
+      if (args.TaskId !== undefined) slimArgs.TaskId = args.TaskId;
+      for (const k of Object.keys(args)) {
+        if (k !== "Action" && k !== "TaskId") { slimArgs._ = 1; break; }
+      }
+      return { name, args: slimArgs };
+    }
+    return { name, ...(args !== undefined ? { args } : {}) };
+  }
+  if (name === "manage_subagents") {
+    return args && typeof args === "object" && !Array.isArray(args)
+      ? { name, args: {
+          ...(args.Action !== undefined ? { Action: args.Action } : {}),
+          ...(args.ConversationIds !== undefined ? { ConversationIds: args.ConversationIds } : {}),
+        } }
+      : { name, ...(args !== undefined ? { args } : {}) };
+  }
+  if (name === "send_message") {
+    return args && typeof args === "object" && !Array.isArray(args)
+      ? { name, args: { ...(args.Recipient !== undefined ? { Recipient: args.Recipient } : {}), ...(args.recipient !== undefined ? { recipient: args.recipient } : {}) } }
+      : { name, ...(args !== undefined ? { args } : {}) };
+  }
+  if (name === "run_command") {
+    return args && typeof args === "object" && !Array.isArray(args)
+      ? { name, args: { ...(args.CommandLine !== undefined ? { CommandLine: args.CommandLine } : {}), ...(args.command !== undefined ? { command: args.command } : {}), ...(args.IsDaemon !== undefined ? { IsDaemon: args.IsDaemon } : {}) } }
+      : { name, ...(args !== undefined ? { args } : {}) };
+  }
+  return { name };
+}
+
+function slimBgPlanner(step, bgIndex) {
+  const canCache = step.step_index === bgIndex;
+  if (canCache) {
+    const hit = slimBgCache.get(step);
+    if (hit) return hit;
+  }
+  const slim = {
+    step_index: bgIndex,
+    type: "PLANNER_RESPONSE",
+    created_at: step.created_at,
+    tool_calls: step.tool_calls.map(slimBgToolCall),
+    ...(step.truncated_fields ? { truncated_fields: step.truncated_fields } : {}),
+  };
+  if (canCache) slimBgCache.set(step, slim);
+  return slim;
+}
+
+function dummyBgPlanner(bgIndex, callCount) {
+  const calls = new Array(callCount);
+  for (let i = 0; i < callCount; i++) calls[i] = { name: "_" };
+  return { step_index: bgIndex, type: "PLANNER_RESPONSE", tool_calls: calls };
+}
+
+function slimBgGeneric(step, bgIndex, slotToolName = "", slotAction = "") {
+  const canCache = step.step_index === bgIndex;
+  if (canCache) {
+    const hit = slimBgCache.get(step);
+    if (hit && hit.slotToolName === slotToolName && hit.slotAction === slotAction) return hit.step;
+  }
+  let content = step.content;
+  let trimmed = false;
+  if (step[backgroundStart] && !BG_PENDING_TOOL_NAMES.has(slotToolName)) {
+    if (typeof content === "string" && content.length > 0) {
+      content = "";
+      trimmed = true;
+    }
+  } else if (typeof content === "string" && content.length > 4096) {
+    if (slotToolName === "manage_task" && slotAction === "status" && !step[backgroundStart] && !backgroundNotice(content)) {
+      const hdr = content.startsWith("Created At: ") ? genericHeaderRe.exec(content) : null;
+      const outIdx = hdr ? -1 : content.indexOf("\nOutput:\n");
+      const keepEnd = hdr ? Math.min(content.length, hdr[0].length + 528)
+        : (outIdx >= 0 && content.startsWith("Created At:") ? Math.min(content.length, outIdx + 9 + 512) : 1024);
+      content = content.slice(0, keepEnd);
+      trimmed = true;
+    } else if (!BG_PENDING_TOOL_NAMES.has(slotToolName) && !step[backgroundStart]) {
+      const desc = BG_TASK_DESC_RE.exec(content);
+      if (desc && desc.index + desc[0].length > 1024) {
+        content = desc.index < 1024 ? content.slice(0, desc.index + desc[0].length) : content.slice(0, 1024) + "\n" + desc[0];
+      } else {
+        content = content.slice(0, 1024);
+      }
+      trimmed = true;
+    }
+  }
+  const res = !trimmed && step.step_index === bgIndex && !step.media ? step : (() => {
+    const copy = {
+      step_index: bgIndex,
+      type: step.type,
+      status: step.status,
+      created_at: step.created_at,
+      ...(step.updated_at !== undefined ? { updated_at: step.updated_at } : {}),
+      ...(step.error !== undefined ? { error: step.error } : {}),
+      ...(step.truncated_fields !== undefined ? { truncated_fields: step.truncated_fields } : {}),
+      ...(content !== undefined ? { content } : {}),
+    };
+    if (step[backgroundStart]) Object.defineProperty(copy, backgroundStart, { value: step[backgroundStart] });
+    return copy;
+  })();
+  if (canCache) slimBgCache.set(step, { slotToolName, slotAction, step: res });
+  return res;
+}
+
+function slimBgSystem(step, bgIndex) {
+  const canCache = step.step_index === bgIndex;
+  if (canCache) {
+    const hit = slimBgCache.get(step);
+    if (hit) return hit;
+  }
+  let content = typeof step.content === "string" ? step.content : "";
+  if (content.length > 4096) {
+    const ranges = [[0, 1024], [content.length - 256, content.length]];
+    const sysIdx = content.lastIndexOf("<SYSTEM_MESSAGE>");
+    if (sysIdx >= 0) ranges.push([sysIdx, Math.min(content.length, sysIdx + 1024)]);
+    const msgMatch = BG_TASK_MSG_LINE_RE.exec(content);
+    if (msgMatch) ranges.push([msgMatch.index, Math.min(content.length, msgMatch.index + 1024)]);
+    const noticeMatch = endNotice.exec(content);
+    if (noticeMatch) ranges.push([noticeMatch.index, noticeMatch.index + noticeMatch[0].length]);
+    ranges.sort((a, b) => a[0] - b[0]);
+    const merged = [ranges[0]];
+    for (let i = 1; i < ranges.length; i++) {
+      const prev = merged[merged.length - 1];
+      if (ranges[i][0] <= prev[1]) prev[1] = Math.max(prev[1], ranges[i][1]);
+      else merged.push(ranges[i]);
+    }
+    content = merged.map(([s, e]) => content.slice(s, e)).join("\n");
+  }
+  const slim = { step_index: bgIndex, type: "SYSTEM_MESSAGE", created_at: step.created_at, content };
+  if (canCache) slimBgCache.set(step, slim);
+  return slim;
+}
+
+export function foldBackgroundSteps(prev, steps, start = 0, end = steps.length, weightOf) {
+  let bgIndex = prev?.bgIndex ?? -1;
+  let outSteps = prev ? prev.steps : [];
+  let clonedSteps = !prev;
+  let bytes = prev?.bytes ?? 0;
+  const pendingPlanners = new Map();
+  if (prev?.pendingPlanners?.size) {
+    const refMap = new Map();
+    for (const [k, v] of prev.pendingPlanners) {
+      if (!v) { pendingPlanners.set(k, null); continue; }
+      let ref = v.addedRef ? refMap.get(v.addedRef) : null;
+      if (v.addedRef && !ref) { ref = { added: v.addedRef.added }; refMap.set(v.addedRef, ref); }
+      pendingPlanners.set(k, { ...v, addedRef: ref });
+    }
+  }
+  const ensureCloned = () => {
+    if (!clonedSteps) { outSteps = outSteps.slice(); clonedSteps = true; }
+  };
+  const pushStep = (s) => {
+    ensureCloned();
+    outSteps.push(s);
+    bytes += weightOf(s);
+  };
+  const insertPlanner = (planner) => {
+    ensureCloned();
+    let at = outSteps.length;
+    while (at > 0 && outSteps[at - 1].step_index > planner.step_index) at--;
+    outSteps.splice(at, 0, planner);
+    bytes += weightOf(planner);
+  };
+  for (let i = start; i < end; i++) {
+    const step = steps[i];
+    bgIndex = Number.isInteger(step?.step_index) && step.step_index >= 0 ? step.step_index : bgIndex + 1;
+    const slot = pendingPlanners.get(bgIndex);
+    pendingPlanners.delete(bgIndex);
+    if (!step || typeof step !== "object") continue;
+    if (step.type === "PLANNER_RESPONSE") {
+      if (isFailedPlannerStep(step)) continue;
+      const calls = Array.isArray(step.tool_calls) ? step.tool_calls : null;
+      if (calls?.length) {
+        let hasBgTool = false, hasTracked = false;
+        for (let off = 0; off < calls.length; off++) {
+          const name = toolName(calls[off]?.name);
+          if (BG_TOOL_NAMES.has(name)) { hasBgTool = true; hasTracked = true; }
+          else if (name === "run_command") hasTracked = true;
+        }
+        const slim = hasTracked ? slimBgPlanner(step, bgIndex) : null;
+        const addedRef = { added: false };
+        let needEmitCur = hasBgTool;
+        for (let off = 0; off < calls.length; off++) {
+          const target = bgIndex + 1 + off;
+          if (pendingPlanners.has(target)) {
+            const prevSlot = pendingPlanners.get(target);
+            if (prevSlot && (hasTracked || prevSlot.planner || prevSlot.addedRef?.added)) {
+              if (prevSlot.addedRef && !prevSlot.addedRef.added) {
+                prevSlot.addedRef.added = true;
+                insertPlanner(prevSlot.planner || dummyBgPlanner(prevSlot.stepIndex, prevSlot.callCount));
+              }
+              needEmitCur = true;
+            }
+            pendingPlanners.set(target, prevSlot
+              ? { collided: true, stepIndex: prevSlot.stepIndex, callCount: prevSlot.callCount, addedRef: prevSlot.addedRef }
+              : { collided: true, stepIndex: bgIndex, callCount: calls.length, addedRef });
+          } else {
+            const name = toolName(calls[off]?.name);
+            if (hasTracked && BG_TRACKED_TOOL_NAMES.has(name)) {
+              const action = name === "manage_task" ? toolString(calls[off]?.args?.Action).toLowerCase() : "";
+              pendingPlanners.set(target, {
+                planner: slim,
+                isBgSlot: BG_PENDING_TOOL_NAMES.has(name),
+                toolName: name,
+                action,
+                stepIndex: bgIndex,
+                callCount: calls.length,
+                addedRef,
+              });
+            } else {
+              pendingPlanners.set(target, {
+                planner: null,
+                isBgSlot: false,
+                toolName: "",
+                action: "",
+                stepIndex: bgIndex,
+                callCount: calls.length,
+                addedRef,
+              });
+            }
+          }
+        }
+        if (needEmitCur && !addedRef.added) {
+          addedRef.added = true;
+          pushStep(slim || dummyBgPlanner(bgIndex, calls.length));
+        }
+        if (pendingPlanners.size > 64) {
+          for (const k of pendingPlanners.keys()) if (k <= bgIndex) pendingPlanners.delete(k);
+        }
+      }
+    } else if (step.type === "SYSTEM_MESSAGE" || step.type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE") {
+      pushStep(slimBgSystem(step, bgIndex));
+    } else if (step.type === "GENERIC") {
+      if (slot?.isBgSlot || step[backgroundStart] || backgroundNotice(step.content)) {
+        if (slot?.planner && !slot.addedRef.added) {
+          slot.addedRef.added = true;
+          insertPlanner(slot.planner);
+        }
+        pushStep(slimBgGeneric(step, bgIndex, slot?.toolName, slot?.action));
+      }
+    }
+  }
+  return { bgIndex, steps: outSteps, pendingPlanners, bytes };
+}
+
+export function sameBgSteps(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = a.length - 1; i >= 0; i--) if (a[i] !== b[i]) return false;
+  return true;
+}

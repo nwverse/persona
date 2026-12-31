@@ -9,11 +9,11 @@ import (
 
 const (
 	MaxLiveVerbRunes       = 120
-	MaxLiveRetryErrorRunes = 256
-	// LiveAtMillis formats timestamps with millisecond precision so Web
+	maxLiveRetryErrorRunes = 256
+	// liveAtMillis formats timestamps with millisecond precision so Web
 	// token-rate measuring uses the runtime's generation clock even when
 	// nanoseconds happen to be 0.
-	LiveAtMillis = "2006-01-02T15:04:05.000Z"
+	liveAtMillis = "2006-01-02T15:04:05.000Z"
 )
 
 // SanitizeLive bounds and normalizes a runtime's session.live push. A fully
@@ -24,8 +24,8 @@ func SanitizeLive(in *proto.SessionLive, now time.Time) *proto.SessionLive {
 		return nil
 	}
 	cp := *in
-	cp.Verb = ClipLiveLine(cp.Verb, MaxLiveVerbRunes)
-	cp.RetryError = ClipLiveLine(cp.RetryError, MaxLiveRetryErrorRunes)
+	cp.Verb = clipLiveLine(cp.Verb, MaxLiveVerbRunes)
+	cp.RetryError = clipLiveLine(cp.RetryError, maxLiveRetryErrorRunes)
 	if cp.ElapsedS < 0 {
 		cp.ElapsedS = 0
 	}
@@ -45,13 +45,13 @@ func SanitizeLive(in *proto.SessionLive, now time.Time) *proto.SessionLive {
 		cp.RetryError == "" && cp.RetryAttempt == 0 && cp.RetryMax == 0 {
 		return nil
 	}
-	cp.At = FormatLiveAt(cp.At, now)
+	cp.At = formatLiveAt(cp.At, now)
 	return &cp
 }
 
-// FormatLiveAt parses an RFC3339 timestamp when present and normalizes it to UTC;
+// formatLiveAt parses an RFC3339 timestamp when present and normalizes it to UTC;
 // zero-nanosecond timestamps render with millisecond precision.
-func FormatLiveAt(raw string, now time.Time) string {
+func formatLiveAt(raw string, now time.Time) string {
 	t := now
 	if s := strings.TrimSpace(raw); s != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
@@ -60,13 +60,13 @@ func FormatLiveAt(raw string, now time.Time) string {
 	}
 	t = t.UTC()
 	if t.Nanosecond() == 0 {
-		return t.Format(LiveAtMillis)
+		return t.Format(liveAtMillis)
 	}
 	return t.Format(time.RFC3339Nano)
 }
 
-// ClipLiveLine collapses whitespace runs and truncates to maxRunes.
-func ClipLiveLine(s string, maxRunes int) string {
+// clipLiveLine collapses whitespace runs and truncates to maxRunes.
+func clipLiveLine(s string, maxRunes int) string {
 	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
 	if s == "" {
 		return ""
@@ -75,12 +75,4 @@ func ClipLiveLine(s string, maxRunes int) string {
 		return string(r[:maxRunes])
 	}
 	return s
-}
-
-// SameLive reports whether two live statuses carry identical values.
-func SameLive(a, b *proto.SessionLive) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }

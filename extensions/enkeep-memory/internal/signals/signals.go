@@ -28,13 +28,19 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 // Options is what a run needs. Hub and Model may be nil: the ledger and the screen then do what they can without
 // them (nothing is judged without a model; nothing is read without a hub).
 type Options struct {
-	Hub   hubapi.Hub
+	Hub hubapi.Hub
+	// Items is the cache the daily pass read the agent sessions through (nil: they are read from the hub again), and
+	// Agents which of them are read.
+	Items  *sources.ItemsCache
+	Agents sources.AgentFilter
+
 	Model model.Model
 	Tier  model.Tier
 	Lang  string // the target language of entries
@@ -56,6 +62,8 @@ type Options struct {
 	// call to the model.
 	Frame   *Frame
 	OnFrame func(*Frame)
+
+	later map[string]bool // sessions whose first item is after the day, by Session.Ref (Run)
 }
 
 // unlocked runs fn through Options.Unlocked.
@@ -114,6 +122,13 @@ func Run(ctx context.Context, st *store.State, day string, o Options) (res *Resu
 		return nil, err
 	}
 	res = &Result{Hits: map[string]int{}}
+	// Sources skips these too. Copied here because gather runs with the store's lock released.
+	o.later = map[string]bool{}
+	for id, s := range st.SeenSessions {
+		if s != nil && day < s.First {
+			o.later[id] = true
+		}
+	}
 	var g *gathered
 	o.unlocked(func() { g, err = gather(ctx, o, day, sd) })
 	if err != nil {
@@ -122,6 +137,9 @@ func Run(ctx context.Context, st *store.State, day string, o Options) (res *Resu
 	// Once gather succeeds, every later exit must checkpoint the side ledger before the caller can save state.json.
 	defer func() {
 		saveErr := sd.save(o.Dir)
+		if saveErr == nil {
+			g.commitRewrites(o.Items)
+		}
 		if retErr == nil {
 			retErr = saveErr
 		} else if saveErr != nil {
@@ -136,10 +154,11 @@ func Run(ctx context.Context, st *store.State, day string, o Options) (res *Resu
 	stats := sd.day(day)
 	stats.FoldBytes, stats.Sessions, stats.Cards, stats.FoldsUnknown = g.FoldBytes, len(g.Sessions), len(g.Cards), g.foldsUnknown()
 	stats.Asks = g.asks()
+	g.reads.Log(o.logf, sources.ReadSignals, day)
 	if o.Logf != nil {
 		rssKiB, heapAllocKiB, heapInuseKiB := readDiagMemKiB()
 		o.logf("signals diag gather: sessions=%d fold_bytes=%d raw_items_bytes=%d max_sess_raw_bytes=%d max_page_raw_bytes=%d nofold_fold_bytes=%d vm_rss_kib=%d heap_alloc_kib=%d heap_inuse_kib=%d",
-			len(g.Sessions), g.FoldBytes, g.rawItemsBytes, g.maxSessRawBytes, g.maxPageRawBytes, nofoldFoldBytes(g.Sessions), rssKiB, heapAllocKiB, heapInuseKiB)
+			len(g.Sessions), g.FoldBytes, g.reads.RawBytes, g.maxSessRawBytes, g.reads.MaxPageBytes, nofoldFoldBytes(g.Sessions), rssKiB, heapAllocKiB, heapInuseKiB)
 	}
 
 	led := &ledger{o: &o, st: st, sd: sd, day: day}

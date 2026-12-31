@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
-	"sort"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -60,36 +59,28 @@ func deletedConversationEvent(machine, id string) proto.ConversationDeletedEvent
 	return proto.NewConversationDeletedEvent(wireids.MachineID(machine), wireids.SessionID(id))
 }
 
-func (h *Hub) conversationDeletedPush(m *Machine, id string) {
-	h.sessionCache.Invalidate(m.cfg.ID, id)
-	key := [2]string{m.cfg.ID, id}
-	owner := h.machineOwner(m.cfg.ID)
-	h.mu.Lock()
-	if h.deletedConversationContent == nil {
-		h.deletedConversationContent = map[[2]string]bool{}
-	}
-	h.deletedConversationContent[[2]string{owner, id}] = true
-	if h.events != nil {
-		for i := range h.events.events {
-			e := &h.events.events[i]
-			var v struct {
-				Type         string `json:"type"`
-				Conversation string `json:"conversation"`
-				Manager      string `json:"manager"`
-			}
-			_ = json.Unmarshal(e.Body, &v)
-			if v.Manager == "" {
-				v.Manager = assistantwire.AssistantID
-			}
-			if v.Conversation == id && v.Manager == owner && h.deletedConversationEventLocked(v.Type, e.Body) {
-				replacement, _ := json.Marshal(deletedConversationEvent(m.cfg.ID, id))
-				replacement = stampEvent(replacement, e.Seq)
-				h.events.bytes += len(replacement) - len(e.Body)
-				e.Body = replacement
-			}
+// forgetChats drops what is kept of the chats ids: their pages and the text that was coming in.
+func (m *Machine) forgetChats(ids []string) {
+	for _, id := range ids {
+		if m.hub == nil {
+			return
 		}
+		m.hub.sessionCache.Invalidate(m.cfg.ID, id)
+		m.hub.mu.Lock()
+		delete(m.hub.deltas, [2]string{m.cfg.ID, id})
+		delete(m.hub.deltaItems, [2]string{m.cfg.ID, id})
+		m.hub.mu.Unlock()
+		m.mu.Lock()
+		delete(m.liveTools, id)
+		m.mu.Unlock()
 	}
-	delete(h.deltas, key)
+}
+
+func (h *Hub) conversationDeletedPush(m *Machine, id string) {
+	m.forgetChats([]string{id})
+	key, owner := [2]string{m.cfg.ID, id}, h.machineOwner(m.cfg.ID)
+	h.mu.Lock()
+	h.replay.DeleteConversation(owner, m.cfg.ID, id)
 	watchers := 0
 	for c := range h.clients {
 		c.mu.Lock()
@@ -109,46 +100,9 @@ func (h *Hub) conversationDeletedPush(m *Machine, id string) {
 	h.broadcast(deletedConversationEvent(m.cfg.ID, id))
 }
 
-func (h *Hub) deletedConversationEventLocked(kind string, raw []byte) bool {
-	switch kind {
-	case "assistant_feed", "assistant_view", "assistant_view_action", "assistant_view_block", string(assistantwire.ConversationTopicsChanged), string(assistantwire.TimelineHighlightsChanged), string(assistantwire.ConversationTrayChanged):
-	default:
-		return false
-	}
-	var event struct {
-		Conversation string `json:"conversation"`
-		Manager      string `json:"manager"`
-	}
-	if json.Unmarshal(raw, &event) != nil {
-		return false
-	}
-	if event.Manager == "" {
-		event.Manager = assistantwire.AssistantID
-	}
-	return h.deletedConversationContent[[2]string{event.Manager, event.Conversation}]
-}
-
 // A delayed pre-delete fleet snapshot must not undo an acknowledged deletion.
 func (m *Machine) overlayDeletedLocked(list []proto.Session) []proto.Session {
-	list = slices.Clone(list)
-	seen := map[string]bool{}
-	for i := range list {
-		if row, ok := m.deletedConversations[list[i].SessionID]; ok {
-			list[i] = row
-			seen[row.SessionID] = true
-		}
-	}
-	var missing []string
-	for id := range m.deletedConversations {
-		if !seen[id] {
-			missing = append(missing, id)
-		}
-	}
-	sort.Strings(missing)
-	for _, id := range missing {
-		list = append(list, m.deletedConversations[id])
-	}
-	return list
+	return sessioncache.OverlayDeleted(list, m.deletedConversations)
 }
 
 func (m *Machine) rememberConversationDeleted(row proto.Session) bool {

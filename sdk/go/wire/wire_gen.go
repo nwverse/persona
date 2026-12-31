@@ -74,19 +74,9 @@ type Manifest struct {
 	Permissions   *Permissions `json:"permissions,omitempty"`
 	// Command-line programs the hub installs into the extension's own directory and puts first on its PATH (docs
 	// "Command-line programs (tools)", #4507). Installing them is a permission. Hubs before them refuse the manifest.
-	Tools []ToolSpec `json:"tools,omitempty"`
-	Auth  *AuthSpec  `json:"auth,omitempty"`
-	// Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-	// executable; writes and arbitrary command lines are not part of this contract.
-	HostIntegrations []HostIntegrationSpec `json:"host_integrations,omitempty"`
-	Upgrade          *UpgradeSpec          `json:"upgrade,omitempty"`
-}
-
-// HostIntegrationSpec: A configured CLI integration, selected by a closed ID rather than by an extension-provided
-// executable.
-type HostIntegrationSpec struct {
-	ID      string `json:"id"`
-	Version string `json:"version"`
+	Tools   []ToolSpec   `json:"tools,omitempty"`
+	Auth    *AuthSpec    `json:"auth,omitempty"`
+	Upgrade *UpgradeSpec `json:"upgrade,omitempty"`
 }
 
 // ToolSpec: one command-line program. Exactly one of archive and npm.
@@ -187,8 +177,10 @@ type Dependency struct {
 	Version string `json:"version,omitempty"`
 }
 
-// Exports: extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"]
-// and depend on it.
+// Exports: extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+// Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+// or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+// is listed in depends, those same cases block the contributor with needs_setup as before.
 type Exports struct {
 	ExtensionPoints []ExportedPoint `json:"extension_points"`
 }
@@ -266,16 +258,11 @@ type NodeRuntime struct {
 }
 
 // NodePermissions: what the program on computers asks for there: hosts it reaches, files outside its data directory,
-// macOS's privacy permissions, or to register agents through the computer's runtime socket.
+// or macOS's privacy permissions.
 type NodePermissions struct {
 	Network      []string `json:"network,omitempty"`
 	Files        bool     `json:"files,omitempty"`
 	MacosPrivacy bool     `json:"macos_privacy,omitempty"`
-	// Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-	// socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-	// runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-	// extension-namespaced runtime id and cannot claim a built-in family.
-	AgentRuntimes bool `json:"agent_runtimes,omitempty"`
 }
 
 type SecretSpec struct {
@@ -883,7 +870,11 @@ type RepositoryProviderItem struct {
 	// characters.
 	Name string `json:"name"`
 	// The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-	// not an IP address, and not a host the built-in GitHub and GitLab read.
+	// not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+	// from the official market (the hub checks its signature). config:<field> is the host of the https address the user
+	// writes in configuration field <field> (format uri, no default, also in permissions.network): one that is reserved
+	// or that another extension claims is not saved, and changing the address deletes the extension's secrets and
+	// switches it off until the user turns it on again. Hubs before it refuse the manifest.
 	Hosts []string `json:"hosts"`
 	// What it calls the link kinds it names (each at most once; the others keep their usual words). Only relabels: the
 	// kinds stay issue and pull_request.
@@ -1092,6 +1083,23 @@ type OutboundItem struct {
 	// The outbound surfaces this hook handles: message and/or document. The authoritative wire enum is OutboundSurface
 	// in outbound.schema.json.
 	Surfaces []string `json:"surfaces"`
+	// Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+	// neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared surface
+	// returns that code; Core never derives it from the provider response. A code omitted here carries no card
+	// suggestion. The message categories require the message surface and the document category requires the document
+	// surface.
+	AnnotationHints []OutboundAnnotationHint `json:"annotation_hints,omitempty"`
+}
+
+// OutboundAnnotationHint: one provider annotation code bound to a neutral card hint category for one outbound
+// surface. Codes are provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The
+// hub rejects a hint whose surface mismatch with the declaring item and duplicate codes for the same surface.
+type OutboundAnnotationHint struct {
+	// The annotation code this extension returns in outbound.prepare results.
+	Code string `json:"code"`
+	// Neutral card category: missing_decision_ask and dialect_residual bind to the message surface, referenced_doc_stale
+	// to the document surface.
+	Hint string `json:"hint"`
 }
 
 // MemorySourceItem: the extension's memory, read by the manager one entry at a time (memory.entries;
@@ -1338,6 +1346,10 @@ type ConnectorItem struct {
 	AgentTools    []string `json:"agent_tools,omitempty"`
 	Unlisted      []string `json:"unlisted,omitempty"`
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+	// connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+	// data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+	LocalFileArgs []string `json:"local_file_args,omitempty"`
 	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
 	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
 	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
@@ -1664,7 +1676,7 @@ type UIItem struct {
 	FallbackUI string `json:"fallback_ui,omitempty"`
 	// launcher_section only.
 	Hosts []string `json:"hosts,omitempty"`
-	// nav_page only.
+	// A nav_page, or a side_panel opened from a conversation (conversation).
 	Icon string `json:"icon,omitempty"`
 	// nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
 	// owner chose Colored sidebar icons (#10822); without it the icon stays the sidebar's neutral ink.
@@ -1684,6 +1696,9 @@ type UIItem struct {
 	WebBundle *WebBundle `json:"web_bundle,omitempty"`
 	// Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
 	Upload *UIUpload `json:"upload,omitempty"`
+	// Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which conversation
+	// is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for Agent sessions.
+	Conversation bool `json:"conversation,omitempty"`
 }
 
 // UIUpload: the files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a
@@ -1804,13 +1819,15 @@ type ChannelCapabilities struct {
 	ImagesIn bool `json:"images_in,omitempty"`
 	// It can send pictures: the hub puts an answer's pictures in channel.send's images instead of leaving them as
 	// Markdown in the text.
-	ImagesOut bool   `json:"images_out,omitempty"`
-	FilesIn   bool   `json:"files_in,omitempty"`
-	VoiceIn   bool   `json:"voice_in,omitempty"`
-	Format    string `json:"format,omitempty"`
-	MaxText   int    `json:"max_text,omitempty"`
-	Asks      string `json:"asks,omitempty"`
-	Push      bool   `json:"push,omitempty"`
+	ImagesOut bool `json:"images_out,omitempty"`
+	FilesIn   bool `json:"files_in,omitempty"`
+	// It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text.
+	FilesOut bool   `json:"files_out,omitempty"`
+	VoiceIn  bool   `json:"voice_in,omitempty"`
+	Format   string `json:"format,omitempty"`
+	MaxText  int    `json:"max_text,omitempty"`
+	Asks     string `json:"asks,omitempty"`
+	Push     bool   `json:"push,omitempty"`
 	// It only replies to incoming messages or triggers and cannot send unsolicited proactive messages without reply_to;
 	// testing checks connectivity instead of calling channel.send.
 	ReplyOnly bool `json:"reply_only,omitempty"`
@@ -2472,6 +2489,51 @@ type UIParams struct {
 	Item                      *UIInboxItem            `json:"item,omitempty"`
 	// ui.action only, for an action with upload: the files the user picked, in the order picked.
 	Files []UIFile `json:"files,omitempty"`
+	// Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+	// kind.
+	Conversation *UIConversation `json:"conversation,omitempty"`
+}
+
+// UIConversationKind: assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+// A value this side does not know keeps its raw string and is not Valid.
+type UIConversationKind string
+
+const (
+	UIConversationKindAssistant UIConversationKind = "assistant"
+	UIConversationKindAgent     UIConversationKind = "agent"
+)
+
+// UIConversationKinds are the values of UIConversationKind, in order.
+var UIConversationKinds = []UIConversationKind{UIConversationKindAssistant, UIConversationKindAgent}
+
+// Valid reports whether v is one of UIConversationKinds.
+func (v UIConversationKind) Valid() bool {
+	switch v {
+	case UIConversationKindAssistant, UIConversationKindAgent:
+		return true
+	}
+	return false
+}
+
+// UIConversationID: A conversation's id (assistant.conversations), or an Agent session's.
+type UIConversationID string
+
+// String returns the ID as it is on the wire.
+func (v UIConversationID) String() string { return string(v) }
+
+// UIConversationMachineID: the computer an Agent session is on.
+type UIConversationMachineID string
+
+// String returns the ID as it is on the wire.
+func (v UIConversationMachineID) String() string { return string(v) }
+
+// UIConversation: the conversation a side panel is shown beside (docs "Opened from a conversation"): only what names
+// it, never its title or messages.
+type UIConversation struct {
+	Kind UIConversationKind `json:"kind"`
+	ID   UIConversationID   `json:"id"`
+	// agent only.
+	MachineID UIConversationMachineID `json:"machine_id,omitempty"`
 }
 
 // UIFile: A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called
@@ -4818,8 +4880,9 @@ type Action struct {
 	// client.
 	Reply string `json:"reply,omitempty"`
 	// Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-	// persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https URL
-	// or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+	// persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a side
+	// panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated persona
+	// session, task, terminal, ext-terminal, kb or file target, opened inside the app.
 	Open string `json:"open,omitempty"`
 	// Assistant only: return one page within the card.
 	Pop bool `json:"pop,omitempty"`
@@ -6804,6 +6867,10 @@ type ConnectorManifest struct {
 	AgentTools    []string `json:"agent_tools,omitempty"`
 	Unlisted      []string `json:"unlisted,omitempty"`
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+	// connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+	// data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+	LocalFileArgs []string `json:"local_file_args,omitempty"`
 	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
 	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
 	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
@@ -7085,6 +7152,8 @@ type ConnectorAction struct {
 	// "markdown": the card draws the text as Markdown, strictly (a link shows its address, a picture never loads). Empty
 	// or any other value: the text as written.
 	Format string `json:"format,omitempty"`
+	// Optional canonical outbound message preview for the approval card.
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
 }
 
 // ConnectorDescribeResult: actions.describe: the card's action and its full content. No network; an error refuses the
@@ -7092,9 +7161,69 @@ type ConnectorAction struct {
 type ConnectorDescribeResult struct {
 	Action  ConnectorAction `json:"action"`
 	Summary string          `json:"summary"`
+	// Optional canonical outbound message preview for the approval card.
+	Preview *ApprovalMessagePreview `json:"preview,omitempty"`
 	// Optional short-lived single-use credential returned only when approval_protocol was negotiated and the extension's
 	// own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
 	AutoConfirm *ConnectorAutoConfirm `json:"auto_confirm,omitempty"`
+}
+
+// ApprovalMessagePreview: canonical preview of the message an outward write sends; all fields are optional and an
+// older hub ignores them.
+type ApprovalMessagePreview struct {
+	Channel   string `json:"channel,omitempty"`
+	Operation string `json:"operation,omitempty"`
+	// Resolved chat, group or DM name when available.
+	TargetName   string                    `json:"target_name,omitempty"`
+	TargetID     ApprovalMessageTargetID   `json:"target_id,omitempty"`
+	TargetKind   ApprovalMessageTargetKind `json:"target_kind,omitempty"`
+	Subject      string                    `json:"subject,omitempty"`
+	ReplyTo      string                    `json:"reply_to,omitempty"`
+	ReplyPreview string                    `json:"reply_preview,omitempty"`
+	Mentions     []string                  `json:"mentions,omitempty"`
+	// Attachment names when present.
+	Attachments    []string `json:"attachments,omitempty"`
+	SenderKey      string   `json:"sender_key,omitempty"`
+	SenderLabel    string   `json:"sender_label,omitempty"`
+	SenderIdentity string   `json:"sender_identity,omitempty"`
+	BodyFormat     string   `json:"body_format,omitempty"`
+	// Message body preserving newlines.
+	Body       string `json:"body,omitempty"`
+	BodySha256 string `json:"body_sha256,omitempty"`
+	Editable   bool   `json:"editable,omitempty"`
+	// True only if body exceeded the transport cap.
+	Truncated        bool   `json:"truncated,omitempty"`
+	TruncationReason string `json:"truncation_reason,omitempty"`
+	OriginalRunes    int    `json:"original_runes,omitempty"`
+}
+
+// ApprovalMessageTargetID: the chat an outward approval message goes to: a conversation_id or a receive_id.
+type ApprovalMessageTargetID string
+
+// String returns the ID as it is on the wire.
+func (v ApprovalMessageTargetID) String() string { return string(v) }
+
+// ApprovalMessageTargetKind: what kind of chat an outward approval message goes to. Empty or unrecognized values
+// decode as unknown and never reject the whole preview.
+// A value this side does not know keeps its raw string and is not Valid.
+type ApprovalMessageTargetKind string
+
+const (
+	ApprovalMessageTargetKindGroup ApprovalMessageTargetKind = "group"
+	ApprovalMessageTargetKindDm    ApprovalMessageTargetKind = "dm"
+	ApprovalMessageTargetKindTopic ApprovalMessageTargetKind = "topic"
+)
+
+// ApprovalMessageTargetKinds are the values of ApprovalMessageTargetKind, in order.
+var ApprovalMessageTargetKinds = []ApprovalMessageTargetKind{ApprovalMessageTargetKindGroup, ApprovalMessageTargetKindDm, ApprovalMessageTargetKindTopic}
+
+// Valid reports whether v is one of ApprovalMessageTargetKinds.
+func (v ApprovalMessageTargetKind) Valid() bool {
+	switch v {
+	case ApprovalMessageTargetKindGroup, ApprovalMessageTargetKindDm, ApprovalMessageTargetKindTopic:
+		return true
+	}
+	return false
 }
 
 // ConnectorDoParams: actions.do, only once the hub's gate let the write through: the very args of the card, and the
@@ -7522,6 +7651,9 @@ type ConnectorInboxThing struct {
 	At                    time.Time `json:"at,omitzero"`
 	// Marks the newest move: a different last adds to the open item.
 	Last string `json:"last,omitempty"`
+	// True only when last is a strictly increasing decimal position within this thread, including values from previous
+	// connector versions. Omit for unordered or mixed cursors.
+	LastIsPosition bool `json:"last_is_position,omitempty"`
 	// The previous connector program's cursor for this activity. An open item still holding it can take last without
 	// counting a move.
 	LegacyLast string `json:"legacy_last,omitempty"`
@@ -8009,6 +8141,11 @@ type ConnectorArchiveMessage struct {
 	// ignore_bot_senders).
 	SenderType ConnectorArchiveSenderType `json:"sender_type,omitempty"`
 	Mine       bool                       `json:"mine,omitempty"`
+	// Verified author class reported by the archive source (for example GitHub): "human", "bot", "app", or
+	// "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+	// PRs it may be another person). Omit when not known for certain; never default to "human". "agent_on_behalf" is
+	// reserved for the platform's own sent-as-user ledger.
+	AuthorType string `json:"author_type,omitempty"`
 	// The owner is mentioned by name in it (an @-mention of the owner, or the owner's display names): the program
 	// decides, on archive.changes batches and history pages alike. An @all alone is mentioned_all.
 	Mentioned bool `json:"mentioned,omitempty"`
@@ -8075,6 +8212,19 @@ func (v ConnectorArchiveSenderType) Valid() bool {
 	}
 	return false
 }
+
+// ConnectorArchiveAuthorType: verified author class of an archived comment, review, or message: "human", "bot",
+// "app", or "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads,
+// issues, or PRs it may be another person). Omitted when unknown.
+const (
+	ConnectorArchiveAuthorTypeHuman         = "human"
+	ConnectorArchiveAuthorTypeBot           = "bot"
+	ConnectorArchiveAuthorTypeApp           = "app"
+	ConnectorArchiveAuthorTypeAgentOnBehalf = "agent_on_behalf"
+)
+
+// ConnectorArchiveAuthorTypes are the values of ConnectorArchiveAuthorType, in order.
+var ConnectorArchiveAuthorTypes = []string{"human", "bot", "app", "agent_on_behalf"}
 
 // ConnectorHistoryChats: history.chats: the conversations the connector can import the history of. Read-only.
 type ConnectorHistoryChats struct {
@@ -8610,14 +8760,17 @@ type ChannelMachineID string
 func (v ChannelMachineID) String() string { return string(v) }
 
 // ChannelErrorCode: error.code a program answers besides the base ErrorCode: cannot_send, nowhere to send to yet
-// (before the owner's first message). Another failure of channel.send is tried again after 1, 2 and 4 seconds with
-// the same ref.
+// (before the owner's first message); no_buttons, the chat app took no buttons and nothing was sent, so the hub asks
+// in text. no_buttons is for a send known not to have arrived: with buttons, another failure is not tried again,
+// since the question could then be there twice. Without buttons, another failure of channel.send is tried again after
+// 1, 2 and 4 seconds with the same ref.
 const (
 	ChannelErrorCodeCannotSend = "cannot_send"
+	ChannelErrorCodeNoButtons  = "no_buttons"
 )
 
 // ChannelErrorCodes are the values of ChannelErrorCode, in order.
-var ChannelErrorCodes = []string{"cannot_send"}
+var ChannelErrorCodes = []string{"cannot_send", "no_buttons"}
 
 // ChannelState: channelStatusParams.state: bound and taking messages, not bound or not set up, or in error (say why
 // in error).
@@ -8631,7 +8784,7 @@ const (
 var ChannelStates = []string{"connected", "not_connected", "error"}
 
 // ChannelSendKind: what a message the hub sends is: the turn's answer, a note of the hub's own, a question (asks:
-// text), a push the owner did not ask for.
+// text or buttons), a push the owner did not ask for.
 const (
 	ChannelSendKindAnswer = "answer"
 	ChannelSendKindNote   = "note"
@@ -8795,14 +8948,91 @@ type ChannelSendParams struct {
 	Kind         string `json:"kind"`
 	// The owner's message it answers (ChannelMessage.id).
 	ReplyTo string `json:"reply_to,omitempty"`
+	// Experimental. This answer reports progress while the conversation still supervises open work.
+	WorkPending bool `json:"work_pending,omitempty"`
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
+	// Files to send after text and images, in order, to a channel with capabilities.files_out only: at most 4 files per
+	// answer and at most 16 MiB each. text may then be empty. They belong to this ref: sent once with it, like the text.
+	Files []ChannelBlob `json:"files,omitempty"`
+	// The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
+	// in full, so it still reads without them.
+	Ask *ChannelAsk `json:"ask,omitempty"`
+}
+
+// ChannelAsk: the buttons of a question: the program draws actions in this order under the message and decides
+// nothing about them. A title may be a shortened option; text has it in full. An action with confirm asks the owner
+// to confirm with that sentence before it counts.
+type ChannelAsk struct {
+	// The hub's name for this card, opaque to the program. It only matches a press to its card and grants nothing.
+	Token   string            `json:"token"`
+	Actions []MessagingAction `json:"actions"`
 }
 
 // ChannelSendResult: channel.send's answer: the chat app's id of what was sent, for channel.edit.
 type ChannelSendResult struct {
 	MessageID string `json:"message_id,omitempty"`
+	// Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+	// channel.edit. Reuse it for retries and split pieces of the same reply.
+	WorkReceipt string `json:"work_receipt,omitempty"`
+}
+
+// ChannelPressStatus: what became of a press. answered: it counted. processing: it was taken and its result is not
+// known yet; channel.edit brings it. confirm: it did not count; text is the sentence to confirm, and the same action
+// pressed again with confirmed counts. over: the question is over or never had this button; take the buttons off and
+// leave the text. refused: it did not count now; the buttons stay.
+// A value this side does not know keeps its raw string and is not Valid.
+type ChannelPressStatus string
+
+const (
+	ChannelPressStatusAnswered   ChannelPressStatus = "answered"
+	ChannelPressStatusProcessing ChannelPressStatus = "processing"
+	ChannelPressStatusConfirm    ChannelPressStatus = "confirm"
+	ChannelPressStatusOver       ChannelPressStatus = "over"
+	ChannelPressStatusRefused    ChannelPressStatus = "refused"
+)
+
+// ChannelPressStatuses are the values of ChannelPressStatus, in order.
+var ChannelPressStatuses = []ChannelPressStatus{ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused}
+
+// Valid reports whether v is one of ChannelPressStatuses.
+func (v ChannelPressStatus) Valid() bool {
+	switch v {
+	case ChannelPressStatusAnswered, ChannelPressStatusProcessing, ChannelPressStatusConfirm, ChannelPressStatusOver, ChannelPressStatusRefused:
+		return true
+	}
+	return false
+}
+
+// ChannelMessageID is an ID.
+type ChannelMessageID string
+
+// String returns the ID as it is on the wire.
+func (v ChannelMessageID) String() string { return string(v) }
+
+// ChannelPressParams: channel.press (capabilities.asks buttons): the owner pressed a button of a question
+// (ChannelAsk). The program only reports it; the hub decides whether it counts. Send it once: a press that got no
+// answer may have counted.
+type ChannelPressParams struct {
+	Contribution string `json:"contribution"`
+	// The message the button is on (ChannelSendResult.message_id).
+	MessageID ChannelMessageID `json:"message_id"`
+	// ChannelAsk.token of that message.
+	Token string `json:"token"`
+	// The id of the action pressed.
+	Action string `json:"action"`
+	// The program's word that the chat app named the bound owner as the one who pressed, in the chat they bound. The hub
+	// refuses a press without it.
+	Owner bool `json:"owner"`
+	// The owner pressed again after a confirm answer.
+	Confirmed bool `json:"confirmed,omitempty"`
+}
+
+// ChannelPressResult: what to show the owner about a press, in their language.
+type ChannelPressResult struct {
+	Status ChannelPressStatus `json:"status"`
+	Text   string             `json:"text"`
 }
 
 // ChannelTypingParams: channel.typing (capabilities.typing): show typing, or stop.
@@ -8811,11 +9041,15 @@ type ChannelTypingParams struct {
 	On           bool   `json:"on"`
 }
 
-// ChannelEditParams: channel.edit (capabilities.progress): replace the text of a message sent before.
+// ChannelEditParams: channel.edit replaces the text of a previous message (progress or asks buttons) and removes any
+// question buttons. A program that issued a work receipt also accepts a receipt-only edit to finish the original
+// indicator without changing message content.
 type ChannelEditParams struct {
 	Contribution string `json:"contribution"`
-	MessageID    string `json:"message_id"`
-	Text         string `json:"text"`
+	MessageID    string `json:"message_id,omitempty"`
+	Text         string `json:"text,omitempty"`
+	// Only the opaque receipt issued by this channel. Retrying the same receipt has no further effect.
+	WorkReceipt string `json:"work_receipt,omitempty"`
 }
 
 // KBImportCheckpointParams: the host selects the provider, source, account and chat for this import.
@@ -9180,6 +9414,8 @@ type KBDetail struct {
 	ProjectMode string              `json:"project_mode,omitempty"`
 	Freshness   *KBProjectFreshness `json:"freshness,omitempty"`
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
+	// How project summaries update; omitted when they update automatically.
+	SummaryPolicy string `json:"summary_policy,omitempty"`
 }
 
 // KBSpeakerState: speaker separation state of a hub-transcribed meeting.
@@ -9711,7 +9947,27 @@ type KBDayMessage struct {
 	ToneCard string `json:"tone_card,omitempty"`
 	// That tone card's version, when its ledger row knows it.
 	ToneCardVersion int64 `json:"tone_card_version,omitempty"`
+	// Verified author class of the archived record (for example GitHub comments and reviews): "human", "bot", "app", or
+	// "agent_on_behalf". "human" identifies a human account, not necessarily the owner (in shared threads, issues, or
+	// PRs it may be another person). "agent_on_behalf" is set only when the platform's own sent-as-user ledger recorded
+	// the action. When sent_origin is not "available", owner-account records cannot exclude "agent_on_behalf" and omit
+	// author_type rather than claiming "human" (callers needing verified owner-account author_type must read with
+	// sent.read). Omitted when not known for certain; never default to "human".
+	AuthorType string `json:"author_type,omitempty"`
 }
+
+// KBAuthorType: verified author class of an archived record: "human", "bot", "app", or "agent_on_behalf". "human"
+// identifies a human account, not necessarily the owner (in shared threads, issues, or PRs it may be another person).
+// Omitted when unknown.
+const (
+	KBAuthorTypeHuman         = "human"
+	KBAuthorTypeBot           = "bot"
+	KBAuthorTypeApp           = "app"
+	KBAuthorTypeAgentOnBehalf = "agent_on_behalf"
+)
+
+// KBAuthorTypes are the values of KBAuthorType, in order.
+var KBAuthorTypes = []string{"human", "bot", "app", "agent_on_behalf"}
 
 // KBSearchParams: kb.search: lines that match, messages too unless messages is false.
 type KBSearchParams struct {
@@ -10419,8 +10675,11 @@ type SupervisorProjectionCounts struct {
 	Stuck     int `json:"stuck"`
 	Review    int `json:"review"`
 	UserCheck int `json:"user_check,omitempty"`
-	Waiting   int `json:"waiting,omitempty"`
-	Planned   int `json:"planned"`
+	// Open owner decisions listed under Can wait (deferred for the briefing), not counted in needs_you (U8
+	// listed-not-counted). Absent from an older hub and when zero.
+	CanWait int `json:"can_wait,omitempty"`
+	Waiting int `json:"waiting,omitempty"`
+	Planned int `json:"planned"`
 }
 
 type SupervisorProjectionAgent struct {
@@ -10558,13 +10817,14 @@ type SupervisorProjectionTrackSupervisor struct {
 // assistant_offline (the manager is away: try again); model_unavailable (nothing to call for this extension: the user
 // picks a model for it in Settings › Model configuration); model_paused (the connection is held for quota or load,
 // nothing was sent; data ModelPause: try again after until); model_failed (the upstream failed the request: an error
-// status or a dropped connection); model_refused (the model declined to answer this input, a refusal or a content
-// filter: sending it again unchanged gets the same answer, so split it, drop a part or report it; data ModelRefusal);
-// timeout (past timeout_seconds); invalid_output (with json_schema, the reply was still not JSON matching it after
-// one more try; data ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept
-// image input; data ModelImageInputUnsupported: retry without images or pick a vision-capable model);
-// model_candidates_failed (with two or more candidates, every one failed; data ModelCandidatesFailed names how each
-// did; a single candidate that fails answers with its own code and data).
+// status or a dropped connection; data ModelFailed when the failure carried an upstream HTTP status code);
+// model_refused (the model declined to answer this input, a refusal or a content filter: sending it again unchanged
+// gets the same answer, so split it, drop a part or report it; data ModelRefusal); timeout (past timeout_seconds);
+// invalid_output (with json_schema, the reply was still not JSON matching it after one more try; data
+// ModelInvalidOutput); image_input_unsupported (the selected model or launcher does not accept image input; data
+// ModelImageInputUnsupported: retry without images or pick a vision-capable model); model_candidates_failed (with two
+// or more candidates, every one failed; data ModelCandidatesFailed names how each did; a single candidate that fails
+// answers with its own code and data).
 const (
 	ModelErrorCodeInvalidParams         = "invalid_params"
 	ModelErrorCodeAssistantOffline      = "assistant_offline"
@@ -10757,14 +11017,22 @@ type ModelAttempt struct {
 	Code    string      `json:"code"`
 	Message string      `json:"message"`
 	// model_paused: when its connection lets go, an RFC 3339 time.
-	Until   string     `json:"until,omitempty"`
-	Seconds float64    `json:"seconds"`
-	Usage   ModelUsage `json:"usage"`
+	Until string `json:"until,omitempty"`
+	// Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503) when the failure carried one; omitted otherwise.
+	HTTPStatus int        `json:"http_status,omitempty"`
+	Seconds    float64    `json:"seconds"`
+	Usage      ModelUsage `json:"usage"`
 }
 
 // ModelNotOffered: the data of model_unavailable for a candidate no provider the user configured offers.
 type ModelNotOffered struct {
 	Model string `json:"model"`
+}
+
+// ModelFailed: optional data of model_failed when the upstream failure carried an HTTP status code.
+type ModelFailed struct {
+	// Upstream provider HTTP status code (e.g. 400, 413, 422, 429, 503).
+	HTTPStatus int `json:"http_status,omitempty"`
 }
 
 // ModelCandidatesFailed: the data of model_candidates_failed: every candidate's failure in order, and what they spent
@@ -11023,6 +11291,10 @@ type AssistantConversation struct {
 	// The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
 	// conversations, whose space is empty even when they plan work for a space.
 	Space string `json:"space,omitempty"`
+	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+	// health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+	// conversations, or on older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
 	// ordinary conversations without that binding.
 	Project  string `json:"project,omitempty"`
@@ -11068,6 +11340,9 @@ type AssistantSessionPlace struct {
 	// The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
 	// empty.
 	Space string `json:"space,omitempty"`
+	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
+	// health space; omitted when space is empty, unset, not found, or on older hubs.
+	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation.
 	Project string `json:"project,omitempty"`
 }
@@ -11107,6 +11382,17 @@ type AssistantMessage struct {
 	Pasted []string `json:"pasted,omitempty"`
 	// With pasted: the message without the pasted parts; absent when nothing else is left.
 	OwnText string `json:"own_text,omitempty"`
+	// Where the message actually came from as recorded by the hub when accepted: human_direct (owner-direct input
+	// verified by durable hub receipts, including hub-authenticated channel owner sends), channel_human (a human sender
+	// on an external chat channel, which in a group chat may be someone other than the owner and must not be equated
+	// with human_direct), channel_bot, assistant_event, alert, a2a_relay, system_snapshot, or cron. Omitted when not
+	// known for certain; readers must treat an omitted value as unverified rather than defaulting to human_direct. When
+	// a human message carries an injected context block, origin describes the message itself while the injected block
+	// remains separated from text.
+	Origin string `json:"origin,omitempty"`
+	// Who produced the message: human, bot, agent, or system. Omitted when not known for certain; readers must never
+	// default an omitted value to human.
+	SenderKind string `json:"sender_kind,omitempty"`
 }
 
 // Values of AssistantRole.
@@ -11125,6 +11411,32 @@ const (
 
 // AssistantMessageVias are the values of AssistantMessageVia, in order.
 var AssistantMessageVias = []string{"voice"}
+
+// Values of AssistantMessageOrigin.
+const (
+	AssistantMessageOriginHumanDirect    = "human_direct"
+	AssistantMessageOriginChannelHuman   = "channel_human"
+	AssistantMessageOriginChannelBot     = "channel_bot"
+	AssistantMessageOriginAssistantEvent = "assistant_event"
+	AssistantMessageOriginAlert          = "alert"
+	AssistantMessageOriginA2aRelay       = "a2a_relay"
+	AssistantMessageOriginSystemSnapshot = "system_snapshot"
+	AssistantMessageOriginCron           = "cron"
+)
+
+// AssistantMessageOrigins are the values of AssistantMessageOrigin, in order.
+var AssistantMessageOrigins = []string{"human_direct", "channel_human", "channel_bot", "assistant_event", "alert", "a2a_relay", "system_snapshot", "cron"}
+
+// Values of AssistantMessageSenderKind.
+const (
+	AssistantMessageSenderKindHuman  = "human"
+	AssistantMessageSenderKindBot    = "bot"
+	AssistantMessageSenderKindAgent  = "agent"
+	AssistantMessageSenderKindSystem = "system"
+)
+
+// AssistantMessageSenderKinds are the values of AssistantMessageSenderKind, in order.
+var AssistantMessageSenderKinds = []string{"human", "bot", "agent", "system"}
 
 // Values of AssistantPastedKind.
 const (
@@ -11210,11 +11522,11 @@ type AssistantEntryScopeFilter struct {
 }
 
 type AssistantEntryDecision struct {
-	Options    []string        `json:"options"`
-	Selected   []string        `json:"selected"`
-	Rejected   []string        `json:"rejected"`
-	Reason     string          `json:"reason"`
-	Reversible json.RawMessage `json:"reversible"`
+	Options    []string                   `json:"options"`
+	Selected   []string                   `json:"selected"`
+	Rejected   []string                   `json:"rejected"`
+	Reason     string                     `json:"reason"`
+	Reversible AssistantEntryNullableBool `json:"reversible"`
 }
 
 // AssistantMemoryEntryID: an extension-local memory.entries id, without the hub's memory-extension: prefix.
@@ -11273,18 +11585,18 @@ type AssistantMemoryDeliveriesResult struct {
 }
 
 type AssistantLedgerEntry struct {
-	ID         string               `json:"id"`
-	Type       string               `json:"type"`
-	Text       string               `json:"text"`
-	Quote      string               `json:"quote"`
-	Source     AssistantEntrySource `json:"source"`
-	RelayedVia []string             `json:"relayed_via"`
-	Scope      AssistantEntryScope  `json:"scope"`
-	At         time.Time            `json:"at"`
-	ExpiresAt  json.RawMessage      `json:"expires_at"`
-	Supersedes string               `json:"supersedes"`
-	Trust      string               `json:"trust"`
-	Status     string               `json:"status"`
+	ID         string                     `json:"id"`
+	Type       string                     `json:"type"`
+	Text       string                     `json:"text"`
+	Quote      string                     `json:"quote"`
+	Source     AssistantEntrySource       `json:"source"`
+	RelayedVia []string                   `json:"relayed_via"`
+	Scope      AssistantEntryScope        `json:"scope"`
+	At         time.Time                  `json:"at"`
+	ExpiresAt  AssistantEntryNullableTime `json:"expires_at"`
+	Supersedes string                     `json:"supersedes"`
+	Trust      string                     `json:"trust"`
+	Status     string                     `json:"status"`
 	// The publisher. Reserved values are "user" (the owner, including an owner write on the extension's app screen),
 	// "agent", "import" and the legacy managed-rulebook curator id. A managed factbook self-write is stamped by the hub
 	// with the calling extension's authenticated id (the manifest id, a lowercase slug of at most 32 characters); the
@@ -12052,6 +12364,40 @@ type MachinesExecResult struct {
 	DurationMs int64 `json:"duration_ms"`
 	TimedOut   bool  `json:"timed_out,omitempty"`
 	Cancelled  bool  `json:"cancelled,omitempty"`
+}
+
+// NodesErrorCode: error.code the hub or computer node answers for nodes.call besides the base ErrorCode
+// (permission_denied, unsupported): offline (the target computer is not connected) and not_running (the extension's
+// program is not running on that computer).
+const (
+	NodesErrorCodeOffline    = "offline"
+	NodesErrorCodeNotRunning = "not_running"
+)
+
+// NodesErrorCodes are the values of NodesErrorCode, in order.
+var NodesErrorCodes = []string{"offline", "not_running"}
+
+// NodesCallPayload: opaque JSON parameters forwarded verbatim by the hub to the extension's program on the target
+// computer.
+// It stays opaque: Node program call parameters are defined by each extension's own node protocol and forwarded
+// verbatim by the hub.
+type NodesCallPayload json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v NodesCallPayload) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *NodesCallPayload) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// NodesCallParams: nodes.call (requires a node section in the manifest, no extra permissions.hub scope): call one
+// extension-protocol method on this extension's program running on an enabled computer.
+type NodesCallParams struct {
+	Machine HubMachineID `json:"machine"`
+	// The extension-protocol method answered by the computer's program.
+	Method string           `json:"method"`
+	Params NodesCallPayload `json:"params,omitempty"`
 }
 
 // BrowserMachinesParams: browser.machines (browser.run): list computers that have a browser backend enabled.
@@ -13221,6 +13567,15 @@ type RepoPRStatusParams struct {
 	CanonicalURL string `json:"canonical_url"`
 }
 
+// RepoPRReadiness: whether an open pull request is still a draft or ready to be reviewed and merged.
+const (
+	RepoPRReadinessDraft = "draft"
+	RepoPRReadinessReady = "ready"
+)
+
+// RepoPRReadinesses are the values of RepoPRReadiness, in order.
+var RepoPRReadinesses = []string{"draft", "ready"}
+
 // RepoPRStatusResult: the pull request's state; the rest when the source says it. A value that breaks its rule is
 // dropped, a state outside the enum fails the answer.
 type RepoPRStatusResult struct {
@@ -13237,6 +13592,11 @@ type RepoPRStatusResult struct {
 	Author string `json:"author,omitempty"`
 	// Whether the account the program uses opened it; left out when it cannot tell.
 	ViewerIsAuthor *bool `json:"viewer_is_author,omitempty"`
+	// Whether an open request is a draft; left out when the source does not say, which leaves it unknown. Dropped on one
+	// that is closed or merged.
+	Readiness string `json:"readiness,omitempty"`
+	// When it merged, an RFC 3339 time (merged only).
+	MergedAt string `json:"merged_at,omitempty"`
 }
 
 // DeployErrorCode: error.code a verifier answers besides the base ErrorCode: not_found (target environment or
@@ -13321,6 +13681,34 @@ const (
 // MemoryErrorCodes are the values of MemoryErrorCode, in order.
 var MemoryErrorCodes = []string{"not_ready", "failed"}
 
+// MemoryCallerScene: the authoritative platform caller scene controlling access to life and health memories. Empty or
+// unrecognized scenes fail closed to work_space.
+// A value this side does not know keeps its raw string and is not Valid.
+type MemoryCallerScene string
+
+const (
+	MemoryCallerSceneOwnerMain         MemoryCallerScene = "owner_main"
+	MemoryCallerSceneOwnerLeader       MemoryCallerScene = "owner_leader"
+	MemoryCallerSceneOwnerPrivateSpace MemoryCallerScene = "owner_private_space"
+	MemoryCallerSceneWorkSpace         MemoryCallerScene = "work_space"
+	MemoryCallerSceneDevAgentHandoff   MemoryCallerScene = "dev_agent_handoff"
+	MemoryCallerSceneOutward           MemoryCallerScene = "outward"
+	MemoryCallerSceneLockscreenPush    MemoryCallerScene = "lockscreen_push"
+	MemoryCallerSceneThirdPartyExt     MemoryCallerScene = "third_party_ext"
+)
+
+// MemoryCallerScenes are the values of MemoryCallerScene, in order.
+var MemoryCallerScenes = []MemoryCallerScene{MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt}
+
+// Valid reports whether v is one of MemoryCallerScenes.
+func (v MemoryCallerScene) Valid() bool {
+	switch v {
+	case MemoryCallerSceneOwnerMain, MemoryCallerSceneOwnerLeader, MemoryCallerSceneOwnerPrivateSpace, MemoryCallerSceneWorkSpace, MemoryCallerSceneDevAgentHandoff, MemoryCallerSceneOutward, MemoryCallerSceneLockscreenPush, MemoryCallerSceneThirdPartyExt:
+		return true
+	}
+	return false
+}
+
 // MemoryEntriesParams: memory.entries: one page of the contribution's entries, most important first (standing ones
 // first, then by rank, then newest). Read-only: answering changes nothing in the program's state.
 type MemoryEntriesParams struct {
@@ -13328,12 +13716,19 @@ type MemoryEntriesParams struct {
 	Contribution string `json:"contribution"`
 	// At most this many entries on the page (the manager asks 200). Only a cap: the program ends a page early, with
 	// has_more and after, so the answer stays within 1 MB.
-	Limit    int      `json:"limit"`
-	Space    string   `json:"space,omitempty"`
-	Domain   string   `json:"domain,omitempty"`
-	Query    string   `json:"query,omitempty"`
-	Projects []string `json:"projects,omitempty"`
-	Layers   []string `json:"layers,omitempty"`
+	Limit  int    `json:"limit"`
+	Space  string `json:"space,omitempty"`
+	Domain string `json:"domain,omitempty"`
+	Query  string `json:"query,omitempty"`
+	// Negotiated v2 only. Explicit main-space worker search across shared projects. Requires shared visibility and no
+	// project filters.
+	AllSharedProjects bool     `json:"all_shared_projects,omitempty"`
+	Projects          []string `json:"projects,omitempty"`
+	Layers            []string `json:"layers,omitempty"`
+	// The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	// The previous page's after, to read on; empty for the first page.
 	After string `json:"after,omitempty"`
 }
@@ -13346,6 +13741,8 @@ type MemoryEntriesParams struct {
 type MemoryEntriesResult struct {
 	Entries []MemoryEntry `json:"entries"`
 	Tagged  bool          `json:"tagged"`
+	// True on every page acknowledging an all_shared_projects request, including empty answers.
+	AllSharedProjects bool `json:"all_shared_projects,omitempty"`
 	// Another page follows; ask again with after. When true, after must be set: true with an empty after counts as the
 	// end of the entries.
 	HasMore bool `json:"has_more"`
@@ -13388,10 +13785,12 @@ type MemoryEntry struct {
 	Rank int `json:"rank,omitempty"`
 	// The names whose mention brings the entry in (a person, a project, a place): what a task's or a message's words are
 	// matched with, besides its text.
-	Subjects  []string `json:"subjects,omitempty"`
-	Layer     string   `json:"layer,omitempty"`
-	Domain    string   `json:"domain,omitempty"`
-	SourceRef string   `json:"source_ref,omitempty"`
+	Subjects    []string `json:"subjects,omitempty"`
+	Layer       string   `json:"layer,omitempty"`
+	Domain      string   `json:"domain,omitempty"`
+	SourceRef   string   `json:"source_ref,omitempty"`
+	SourceRefs  []string `json:"source_refs,omitempty"`
+	Observation bool     `json:"observation,omitempty"`
 	// RFC 3339 timestamp.
 	UpdatedAt       string `json:"updated_at,omitempty"`
 	SpeakerVerified *bool  `json:"speaker_verified,omitempty"`
@@ -13408,7 +13807,9 @@ type MemoryEntry struct {
 	Who *MemoryWho `json:"who,omitempty"`
 	// Optional validity window (start and end, a date or an event that closes the window), with the same three-way mode.
 	// Left out: no time condition and current behavior unchanged. A malformed block, a bad date or an unknown enum is
-	// ignored as the when dimension alone; the entry, where and who are kept.
+	// ignored as the when dimension alone; the entry, where and who are kept. An explicit todo_closed end that fails
+	// validation, including a block whose other fields have a JSON type error, keeps an unresolvable close constraint
+	// with any invalid ref cleared so the entry hides when applicability filtering is on.
 	When *MemoryWhen `json:"when,omitempty"`
 }
 
@@ -13504,7 +13905,8 @@ type MemoryWhere struct {
 // entry explicitly names when mode is limited: main (the owner's main conversation), leader (a direction or
 // supervisor conversation), worker (an agent dispatched on a task), background (background processing). With the
 // opt-in applicability assembly switch on, the hub maps the receiving conversation and dispatch path to these roles
-// and applies a limited list; unknown roles fail open. Off or absent, the block never filters.
+// and applies a limited list; when the list names roles, an empty or unknown receiving role fails closed, while an
+// empty list still fails open. Off or absent, the block never filters.
 type MemoryWho struct {
 	Mode string `json:"mode"`
 	// The roles the entry is for; only meaningful with mode limited.
@@ -13513,8 +13915,9 @@ type MemoryWho struct {
 
 // MemoryWhenEnd: the end of a validity window. Give date at day (YYYY-MM-DD), month (YYYY-MM) or year (YYYY)
 // precision, or event with todo_closed when the window ends when a to-do closes (ref is the optional stable to-do id,
-// label its short title); the extension settles the calendar date once the event arrives. date and event are
-// alternatives; an end block with neither is malformed.
+// label its short title; with applicability filtering on, an omitted, unresolved, unknown or closed referenced to-do
+// hides the entry); the extension settles the calendar date once the event arrives. date and event are alternatives;
+// an end block with neither is malformed.
 type MemoryWhenEnd struct {
 	Date  string `json:"date,omitempty"`
 	Event string `json:"event,omitempty"`
@@ -13529,7 +13932,8 @@ type MemoryWhenEnd struct {
 // statement such as 'from now on' is a time stance, not a place scope); unstated means the entry says nothing about
 // time and it never retires by age. start and end.date use YYYY, YYYY-MM or YYYY-MM-DD. With the opt-in applicability
 // assembly switch on, the hub drops an entry whose start is in the future, whose end date has elapsed or whose
-// referenced to-do is closed; an unresolved to-do ref stays open. Off or absent, the block never filters.
+// referenced to-do is not confirmed open; ref may be omitted, but an omitted, unresolved, unknown or closed reference
+// hides the entry. Off or absent, the block never filters.
 type MemoryWhen struct {
 	Mode string `json:"mode"`
 	// The window's start at day, month or year precision; left out when the entry has no stated start.
@@ -13784,7 +14188,9 @@ type MemoryTensionBriefParams struct {
 	Domain              MemoryBriefDomain    `json:"domain"`
 	Space               string               `json:"space,omitempty"`
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
-	Projects            []string             `json:"projects,omitempty"`
+	// The authoritative platform caller scene controlling access to life and health memories.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	Projects    []string          `json:"projects,omitempty"`
 	// The current question or fork, not an entire conversation transcript.
 	CurrentFork         string                     `json:"current_fork"`
 	TensionPoles        []string                   `json:"tension_poles,omitempty"`
@@ -14167,16 +14573,20 @@ type MemoryRecallParams struct {
 	Domain              MemoryBriefDomain    `json:"domain,omitempty"`
 	Space               string               `json:"space,omitempty"`
 	IsOwnerPrivateSpace bool                 `json:"is_owner_private_space,omitempty"`
-	Projects            []string             `json:"projects,omitempty"`
-	Query               string               `json:"query,omitempty"`
-	TaskType            MemoryRecallTaskType `json:"task_type,omitempty"`
-	ToolScopes          []string             `json:"tool_scopes,omitempty"`
-	ErrorSig            string               `json:"error_sig,omitempty"`
-	Kinds               []MemoryRecallKind   `json:"kinds,omitempty"`
-	Entities            []string             `json:"entities,omitempty"`
-	ExcludeIds          []MemoryRecallItemID `json:"exclude_ids,omitempty"`
-	CatalogHandle       string               `json:"catalog_handle,omitempty"`
-	ItemIds             []MemoryRecallItemID `json:"item_ids,omitempty"`
+	// The authoritative platform caller scene controlling access to life and health memories.
+	CallerScene MemoryCallerScene `json:"caller_scene,omitempty"`
+	// Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes.
+	AuthorizedTiers []string             `json:"authorized_tiers,omitempty"`
+	Projects        []string             `json:"projects,omitempty"`
+	Query           string               `json:"query,omitempty"`
+	TaskType        MemoryRecallTaskType `json:"task_type,omitempty"`
+	ToolScopes      []string             `json:"tool_scopes,omitempty"`
+	ErrorSig        string               `json:"error_sig,omitempty"`
+	Kinds           []MemoryRecallKind   `json:"kinds,omitempty"`
+	Entities        []string             `json:"entities,omitempty"`
+	ExcludeIds      []MemoryRecallItemID `json:"exclude_ids,omitempty"`
+	CatalogHandle   string               `json:"catalog_handle,omitempty"`
+	ItemIds         []MemoryRecallItemID `json:"item_ids,omitempty"`
 	// Dynamic recall byte ceiling requested for this trigger.
 	MaxBytes int `json:"max_bytes,omitempty"`
 	// Caller-side work budget in milliseconds.
@@ -17012,7 +17422,6 @@ func (v requiredJSONView) MarshalJSON() ([]byte, error) {
 // newDef makes a value of each definition, for tests that read examples by definition name.
 var newDef = map[string]func() any{
 	"Manifest":                            func() any { return new(Manifest) },
-	"HostIntegrationSpec":                 func() any { return new(HostIntegrationSpec) },
 	"ToolSpec":                            func() any { return new(ToolSpec) },
 	"ToolCheck":                           func() any { return new(ToolCheck) },
 	"ToolArchive":                         func() any { return new(ToolArchive) },
@@ -17070,6 +17479,7 @@ var newDef = map[string]func() any{
 	"CloudCustomAction":                   func() any { return new(CloudCustomAction) },
 	"TerminalSessionItem":                 func() any { return new(TerminalSessionItem) },
 	"OutboundItem":                        func() any { return new(OutboundItem) },
+	"OutboundAnnotationHint":              func() any { return new(OutboundAnnotationHint) },
 	"MemorySourceItem":                    func() any { return new(MemorySourceItem) },
 	"RepositoryLinkLabel":                 func() any { return new(RepositoryLinkLabel) },
 	"RoutineFactsItem":                    func() any { return new(RoutineFactsItem) },
@@ -17139,6 +17549,7 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                       func() any { return new(ExtensionInfo) },
 	"InitializeResult":                    func() any { return new(InitializeResult) },
 	"UIParams":                            func() any { return new(UIParams) },
+	"UIConversation":                      func() any { return new(UIConversation) },
 	"UIFile":                              func() any { return new(UIFile) },
 	"ProtectedCopy":                       func() any { return new(ProtectedCopy) },
 	"UIBundleActionResult":                func() any { return new(UIBundleActionResult) },
@@ -17387,6 +17798,7 @@ var newDef = map[string]func() any{
 	"ConnectorToolImage":                  func() any { return new(ConnectorToolImage) },
 	"ConnectorAction":                     func() any { return new(ConnectorAction) },
 	"ConnectorDescribeResult":             func() any { return new(ConnectorDescribeResult) },
+	"ApprovalMessagePreview":              func() any { return new(ApprovalMessagePreview) },
 	"ConnectorDoParams":                   func() any { return new(ConnectorDoParams) },
 	"ConnectorRecallParams":               func() any { return new(ConnectorRecallParams) },
 	"ConnectorRecallResult":               func() any { return new(ConnectorRecallResult) },
@@ -17503,7 +17915,10 @@ var newDef = map[string]func() any{
 	"ChannelStatusParams":                 func() any { return new(ChannelStatusParams) },
 	"ChannelAccount":                      func() any { return new(ChannelAccount) },
 	"ChannelSendParams":                   func() any { return new(ChannelSendParams) },
+	"ChannelAsk":                          func() any { return new(ChannelAsk) },
 	"ChannelSendResult":                   func() any { return new(ChannelSendResult) },
+	"ChannelPressParams":                  func() any { return new(ChannelPressParams) },
+	"ChannelPressResult":                  func() any { return new(ChannelPressResult) },
 	"ChannelTypingParams":                 func() any { return new(ChannelTypingParams) },
 	"ChannelEditParams":                   func() any { return new(ChannelEditParams) },
 	"KBImportCheckpointParams":            func() any { return new(KBImportCheckpointParams) },
@@ -17606,6 +18021,7 @@ var newDef = map[string]func() any{
 	"ModelCompleteResult":                 func() any { return new(ModelCompleteResult) },
 	"ModelAttempt":                        func() any { return new(ModelAttempt) },
 	"ModelNotOffered":                     func() any { return new(ModelNotOffered) },
+	"ModelFailed":                         func() any { return new(ModelFailed) },
 	"ModelCandidatesFailed":               func() any { return new(ModelCandidatesFailed) },
 	"ModelPause":                          func() any { return new(ModelPause) },
 	"ModelInvalidOutput":                  func() any { return new(ModelInvalidOutput) },
@@ -17683,6 +18099,7 @@ var newDef = map[string]func() any{
 	"MachinesStatusResult":                func() any { return new(MachinesStatusResult) },
 	"MachinesExecParams":                  func() any { return new(MachinesExecParams) },
 	"MachinesExecResult":                  func() any { return new(MachinesExecResult) },
+	"NodesCallParams":                     func() any { return new(NodesCallParams) },
 	"BrowserMachinesParams":               func() any { return new(BrowserMachinesParams) },
 	"BrowserMachine":                      func() any { return new(BrowserMachine) },
 	"BrowserMachinesResult":               func() any { return new(BrowserMachinesResult) },
@@ -17991,6 +18408,7 @@ var Calls = map[string]Call{
 	"sent.record":                      {Name: "sent.record", From: "program", Params: "ConnectorSentRecordParams", Result: "Empty"},
 	"connector.changed":                {Name: "connector.changed", From: "program", Params: "ConnectorChangedEvent", Result: "", Event: true},
 	"channel.receive":                  {Name: "channel.receive", From: "program", Params: "ChannelReceiveParams", Result: "Empty"},
+	"channel.press":                    {Name: "channel.press", From: "program", Params: "ChannelPressParams", Result: "ChannelPressResult"},
 	"channel.status":                   {Name: "channel.status", From: "program", Params: "ChannelStatusParams", Result: "Empty"},
 	"channel.send":                     {Name: "channel.send", From: "hub", Params: "ChannelSendParams", Result: "ChannelSendResult"},
 	"channel.typing":                   {Name: "channel.typing", From: "hub", Params: "ChannelTypingParams", Result: "Empty"},
@@ -18036,6 +18454,7 @@ var Calls = map[string]Call{
 	"machines.status":                  {Name: "machines.status", From: "program", Params: "MachinesStatusParams", Result: "MachinesStatusResult"},
 	"machines.usage_snapshot":          {Name: "machines.usage_snapshot", From: "program", Params: "MachineUsageParams", Result: "MachineUsageSnapshot"},
 	"machines.exec":                    {Name: "machines.exec", From: "program", Params: "MachinesExecParams", Result: "MachinesExecResult"},
+	"nodes.call":                       {Name: "nodes.call", From: "program", Params: "NodesCallParams", Result: ""},
 	"browser.machines":                 {Name: "browser.machines", From: "program", Params: "BrowserMachinesParams", Result: "BrowserMachinesResult"},
 	"browser.run":                      {Name: "browser.run", From: "program", Params: "BrowserRunParams", Result: "BrowserRunResult"},
 	"device.relay.devices":             {Name: "device.relay.devices", From: "program", Params: "DeviceRelayDevicesParams", Result: "DeviceRelayDevicesResult"},

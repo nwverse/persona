@@ -10,6 +10,7 @@ export const GIT_STORAGE_INVENTORY_LIMIT = 96;
 
 export type StorageResourceKind =
   | "managed_worktree"
+  | "owned_worktree"
   | "empty_workspace"
   | "private_store"
   | "shared_store"
@@ -399,6 +400,8 @@ export function formatResourceKindLabel(kind: StorageResourceKind): string {
   switch (kind) {
     case "managed_worktree":
       return t("machines-storage.git_kind_managed_worktree");
+    case "owned_worktree":
+      return t("machines-storage.git_kind_owned_worktree");
     case "empty_workspace":
       return t("machines-storage.git_kind_empty_workspace");
     case "unknown_worktree":
@@ -419,6 +422,8 @@ export function formatResourceTitle(item: GitStorageResource): string {
   switch (item.resource_kind) {
     case "managed_worktree":
       return taskTitle || repoId || leaf || item.resource_id.slice(0, 12);
+    case "owned_worktree":
+      return leaf || repoId || item.resource_id.slice(0, 12);
     case "empty_workspace":
       return taskTitle
         ? t("machines-storage.git_empty_workspace_for", { task: taskTitle })
@@ -446,6 +451,7 @@ const KNOWN_SKIP_REASON_KEYS: Readonly<Record<string, string>> = {
   busy_process: "machines-storage.git_skip_busy_process",
   worktree_busy_process: "machines-storage.git_skip_busy_process",
   worktree_process_unobservable: "machines-storage.git_skip_process_unobservable",
+  occupancy_unverified: "machines-storage.git_skip_occupancy_unverified",
   operation_busy: "machines-storage.git_skip_operation_busy",
   busy: "machines-storage.git_skip_operation_busy",
   workspace_retained: "machines-storage.git_skip_workspace_retained",

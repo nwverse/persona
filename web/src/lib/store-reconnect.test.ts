@@ -1,17 +1,23 @@
 // The socket's side of #1574: a drop is invisible inside the grace, a restart retries at once, and a resumed hello
 // refetches nothing while an ordinary one refreshes everything as before.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, onAppSocket, onHello, onPrivateUIStream, onHubEvent, onUIPlacementMessage, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
+import { appSocketReady, syncConversationFeatures, applyMachine, checkSocket, connect, disconnect, evaluateHubCompat, getState, handleNetworkOffline, handleNetworkOnline, handleVisibilityChange, onAppSocket, onAppSocketOpen, onHello, onPrivateUIStream, onHubEvent, onUIPlacementMessage, reconnectNow, refresh, refreshAssistant, refreshTodos, reset, send } from "./store";
 import { clientCompatRefusal, isWriteBlockedByCompat } from "./api";
 import { offlineNow } from "./feedback";
+import { resetRoster, setRoster } from "./managers";
 import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
 import { clientInstance } from "./device-id";
+import { CROSS_TAB_RELOAD_LOCK_KEY, RELOAD_LOCK_LEASE_MS, resetEdgeAuthForTests } from "./edge-auth";
+import { preserveForSignInReload, registerSignInPreserver, resetSignInPreservationForTests, signInPreservationState } from "./sign-in-preservation";
 
 let firstMessages: Promise<void> | undefined;
+let mainPending = false;
 vi.mock("./first-screen-gate", () => ({
   afterFirstMessages: () => firstMessages ?? Promise.resolve(),
   isFirstScreenGateOpen: () => firstMessages === undefined,
+  isMainFirstScreenPending: () => mainPending,
+  startupSidebarRead: (_current: unknown, read: () => Promise<void>) => read,
 }));
 
 class FakeSocket {
@@ -53,6 +59,7 @@ let fetcher: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.useFakeTimers();
+  mainPending = false;
   firstMessages = undefined;
   FakeSocket.all = [];
   vi.stubGlobal("WebSocket", FakeSocket);
@@ -65,6 +72,7 @@ beforeEach(() => {
 
 afterEach(() => {
   reset();
+  resetRoster();
   resetLive();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -209,12 +217,12 @@ describe("reconnecting", () => {
   });
   it("first connect sends no resume point; reconnects resume from the last broadcast seen", () => {
     const s = online();
-    expect(s.url).toBe("ws://hub/api/v1/ws?features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1"); // the session list comes as deltas; status lines are pushed
+    expect(s.url).toBe("ws://hub/api/v1/ws?features=sessions_list,sessions_list_changes,sessions_delta,session_live,features_changed,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1"); // the session list comes as deltas; status lines are pushed
     s.push({ type: "todos", event_seq: 6 });
     s.push({ type: "items", machine_id: "m", session_id: "x", items: [] });
     s.drop();
     vi.advanceTimersByTime(600);
-    expect(last().url).toBe("ws://hub/api/v1/ws?event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1");
+    expect(last().url).toBe("ws://hub/api/v1/ws?event_stream=s1&event_seq=6&features=sessions_list,sessions_list_changes,sessions_delta,session_live,features_changed,extension_ui_stream_v1,persona_contracts_v1,approval_mirrors&platform=web&client_protocol=3&min_hub_protocol=1");
   });
 
   it("an ordinary drop stays invisible for 8 s, then shows as before", () => {
@@ -482,6 +490,128 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     .filter(([url]) => new URL(String(url), "http://hub").pathname === `/api/v1${path}`)
     .map(([, init]) => new Headers(init?.headers).get("If-None-Match"));
   const todoValidators = () => validators("/todos");
+
+  it("waits for task discovery even when another sidebar caller reads before hello", async () => {
+    mainPending = true;
+    const held = holdFetch(["/assistant", "/tasks"]);
+    connect();
+    mainPending = false;
+    const pending = Promise.all([refreshTodos({ coalesce: true }), refreshTodos({ invalidate: true })]);
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().open();
+    last().push({ type: "hello", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(held["/tasks"]).toHaveLength(1);
+    const headers = { "X-Persona-Tasks-Owner-Rows": "1" };
+    for (const reply of held["/tasks"]) reply({ tasks: [] }, { headers });
+    await settle();
+    for (const reply of held["/tasks"]) reply({ tasks: [] }, { headers });
+    await pending;
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("does not assume a legacy hub when hello precedes manager registration", async () => {
+    mainPending = true;
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4250);
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("re-reads through /tasks when the contract arrives after the legacy discovery window", async () => {
+    mainPending = true;
+    const turns = holdFetch(["/assistant", "/todos", "/tasks"]);
+    online([]);
+    await settle();
+    // An empty roster keeps discovery pending for one extra interval; after the bound it releases without contracts.
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(turns["/todos"]).toHaveLength(1);
+    turns["/todos"][0]({ todos: [] });
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
+    // The invalidating refresh must reach /tasks (the active backbone), not issue a second legacy read.
+    expect(turns["/tasks"]).toHaveLength(1);
+    turns["/tasks"][0]({ tasks: [], next_cursor: undefined }, { headers: { "X-Persona-Tasks-Owner-Rows": "1" } });
+    await settle();
+    expect(fetched(fetcher).filter((p) => p === "/api/v1/todos")).toHaveLength(1);
+  });
+
+  it("releases immediately on the first interval once the default manager roster entry is known without the contract", async () => {
+    mainPending = true;
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: true }] });
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    await vi.advanceTimersByTimeAsync(1);
+    // The roster entry exists and omits the contract (hub omits false), so a legacy hub is known and does not wait
+    // through the second four-second interval.
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+  });
+
+  it("extends discovery only while the default manager roster entry has not arrived", async () => {
+    mainPending = true;
+    // No roster yet: the profile alone must not settle the contract status.
+    setRoster(null);
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    // The roster arrives without the contract: the next interval releases to legacy.
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: true }] });
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(fetched(fetcher)).toContain("/api/v1/todos");
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+  });
+
+  it("keeps waiting while the default manager is offline in the roster", async () => {
+    mainPending = true;
+    // The hub sends no task flags for a disconnected manager, so the entry says nothing about its contract yet.
+    setRoster({ default: "assistant", managers: [{ id: "assistant", name: "assistant", online: false }] });
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main" });
+    await vi.advanceTimersByTimeAsync(4250);
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
+    await settle();
+    expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("bounds the wait for an older hub and drops a deferred read at logout", async () => {
+    mainPending = true;
+    holdFetch(["/assistant"]);
+    connect();
+    const pending = refreshTodos();
+    await settle();
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    await vi.advanceTimersByTimeAsync(4000);
+    await pending;
+    expect(todoValidators()).toHaveLength(1);
+    reset();
+    connect();
+    const stale = refreshTodos();
+    reset();
+    await vi.advanceTimersByTimeAsync(4000);
+    await stale;
+    expect(todoValidators()).toHaveLength(1);
+  });
 
   it("starts both cold sidebar reads before the socket opens and waits for them on hello", async () => {
     const turns = holdFetch(["/assistant", "/todos"]);
@@ -840,6 +970,47 @@ describe("keeping a quiet connection (app_ping)", () => {
     idle(80_000);
     expect(pings(s)).toEqual([]);
     expect(FakeSocket.all.length).toBeGreaterThan(sockets);
+  });
+
+  it("drives socket checks from the active connection timer and clears it on disconnect", () => {
+    const s = online(["app_ping"]);
+    const sockets = FakeSocket.all.length;
+    // Advancing the connection's clock alone drives app_ping.
+    vi.advanceTimersByTime(30_000);
+    expect(pings(s).length).toBeGreaterThan(0);
+    // Disconnecting stops the heartbeat interval so no further pings or reconnects fire.
+    const pingsBeforeDisconnect = pings(s).length;
+    disconnect();
+    vi.advanceTimersByTime(120_000);
+    expect(pings(s).length).toBe(pingsBeforeDisconnect);
+    expect(FakeSocket.all.length).toBe(sockets);
+  });
+
+  it("releases each heartbeat on replacement, close and disconnect", () => {
+    const start = vi.spyOn(globalThis, "setInterval");
+    const stop = vi.spyOn(globalThis, "clearInterval");
+    try {
+      const open = () => {
+        const index = start.mock.calls.length;
+        last().open();
+        expect(start.mock.calls[index]?.[1]).toBe(5_000);
+        return start.mock.results[index].value;
+      };
+      connect();
+      const first = open();
+      connect();
+      expect(stop).toHaveBeenCalledWith(first);
+      const second = open();
+      last().drop();
+      expect(stop).toHaveBeenCalledWith(second);
+      connect();
+      const third = open();
+      disconnect();
+      expect(stop).toHaveBeenCalledWith(third);
+    } finally {
+      start.mockRestore();
+      stop.mockRestore();
+    }
   });
 });
 
@@ -1389,5 +1560,348 @@ describe("resumed hello requires the same non-empty stream (I8_ResumedNeedsCurso
     } finally {
       off();
     }
+  });
+
+  it("clears the edge-auth reload lock and notifies recovery on WebSocket hello", () => {
+    const storageMap = new Map<string, string>([
+      ["persona.token", "tok"],
+      [CROSS_TAB_RELOAD_LOCK_KEY, JSON.stringify({ owner: "peer-tab", nonce: "n-1", at: Date.now(), expiresAt: Date.now() + RELOAD_LOCK_LEASE_MS })],
+    ]);
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void storageMap.set(k, v),
+      removeItem: (k: string) => void storageMap.delete(k),
+    });
+    vi.stubGlobal("window", {
+      setTimeout: (f: () => void, ms: number) => setTimeout(f, ms),
+      clearTimeout: (t: number) => clearTimeout(t),
+      dispatchEvent,
+    });
+    const unregister = registerSignInPreserver({ hasWork: () => true });
+    try {
+      expect(preserveForSignInReload()).toBe(false);
+      expect(signInPreservationState().required).toBe(true);
+
+      online();
+
+      expect(signInPreservationState().required).toBe(false);
+      expect(storageMap.has(CROSS_TAB_RELOAD_LOCK_KEY)).toBe(false);
+      expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "persona:edge-auth-recovered" }));
+    } finally {
+      unregister();
+      resetSignInPreservationForTests();
+      resetEdgeAuthForTests(null);
+    }
+  });
+});
+
+describe("visibilitychange and online reconnect guards", () => {
+  const settle = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  };
+
+  it("visibilitychange to visible does not close an in-flight CONNECTING socket even when lastMessage is stale", () => {
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    // Initial handshake while lastMessage is 0 (> 40s behind Date.now())
+    connect();
+    const initial = last();
+    expect(initial.readyState).toBe(0);
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(initial.readyState).toBe(0);
+
+    // Subsequent reconnect attempt after a stale session
+    initial.open();
+    initial.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1 });
+    vi.advanceTimersByTime(45_000);
+    initial.drop();
+    vi.advanceTimersByTime(600);
+    const retrying = last();
+    expect(retrying).not.toBe(initial);
+    expect(retrying.readyState).toBe(0);
+
+    handleVisibilityChange();
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(retrying.readyState).toBe(0);
+  });
+
+  it("visibilitychange to visible reconnects an OPEN socket only when lastMessage is older than 40 s", () => {
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    const s = online();
+    vi.advanceTimersByTime(40_000);
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(s.readyState).toBe(1);
+
+    vi.advanceTimersByTime(1);
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(s.readyState).toBe(3);
+  });
+
+  it("visibilitychange to visible does not bypass active retryDelay and recovers when OS sleep froze timers", () => {
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    const s = online();
+    s.drop();
+    expect(getState().link.nextTry).toBeGreaterThan(Date.now());
+
+    // Repeated tab switches before nextTry must not bypass scheduled backoff.
+    vi.advanceTimersByTime(100);
+    handleVisibilityChange();
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(1);
+
+    // Hidden tab changes nothing even once past nextTry.
+    vi.setSystemTime(Math.ceil(getState().link.nextTry));
+    vi.stubGlobal("document", { visibilityState: "hidden" });
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(1);
+
+    // Returning visible once system clock reached nextTry (e.g. frozen timers during OS sleep) reconnects immediately.
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it("visibilitychange to visible does not bypass refusedUntil / Retry-After backoff across tab switches", async () => {
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return Promise.resolve(new Response("{}", { status: 200 }));
+      if (String(url).endsWith("/api/v1/machines")) {
+        return Promise.resolve(new Response(JSON.stringify({ error: "rate limited" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "30" },
+        }));
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006);
+    await settle();
+    expect(getState().link.nextTry).toBeGreaterThanOrEqual(Date.now() + 30_000);
+
+    vi.advanceTimersByTime(10_000);
+    handleVisibilityChange();
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(1);
+
+    vi.setSystemTime(Math.ceil(getState().link.nextTry));
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it("online event does not close a CONNECTING or healthy OPEN socket when already online", () => {
+    connect();
+    const connectingSock = last();
+    expect(connectingSock.readyState).toBe(0);
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(connectingSock.readyState).toBe(0);
+
+    connectingSock.open();
+    connectingSock.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1 });
+    vi.advanceTimersByTime(10_000);
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(connectingSock.readyState).toBe(1);
+
+    // A stale OPEN socket (> 40s quiet) is still replaced on online.
+    vi.advanceTimersByTime(31_000);
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(connectingSock.readyState).toBe(3);
+  });
+
+  it("online event replaces an OPEN socket after a true offline -> online transition, but still preserves CONNECTING", () => {
+    const s = online();
+    handleNetworkOffline();
+    expect(getState().link.networkUp).toBe(false);
+
+    handleNetworkOnline();
+    expect(getState().link.networkUp).toBe(true);
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(s.readyState).toBe(3);
+
+    // Second socket is still CONNECTING: another offline -> online flicker must not tear it down.
+    const next = last();
+    expect(next.readyState).toBe(0);
+    handleNetworkOffline();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(next.readyState).toBe(0);
+  });
+
+  it("online event respects refusedUntil when disconnected but retries ordinary backoff immediately", async () => {
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return Promise.resolve(new Response("{}", { status: 200 }));
+      if (String(url).endsWith("/api/v1/machines")) {
+        return Promise.resolve(new Response(JSON.stringify({ error: "rate limited" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "30" },
+        }));
+      }
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006);
+    await settle();
+    handleNetworkOffline();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(1);
+
+    // Once past refusedUntil, online reconnects immediately; disconnect() also resets lastMessage cleanly.
+    vi.advanceTimersByTime(30_000);
+    expect(FakeSocket.all).toHaveLength(2);
+    disconnect();
+    const s = online();
+    s.drop();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(3);
+    handleNetworkOffline();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(4);
+  });
+
+  it("stalled CONNECTING socket recovers after 40 s on visibilitychange/online and after 70 s on checkSocket while fresh CONNECTING stays protected", () => {
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    connect();
+    const s1 = last();
+    expect(s1.readyState).toBe(0);
+
+    // Fresh CONNECTING (<= 40s) is protected on both visibilitychange and online.
+    vi.advanceTimersByTime(40_000);
+    handleVisibilityChange();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(s1.readyState).toBe(0);
+
+    // Once > 40s, visibilitychange replaces the stalled handshake.
+    vi.advanceTimersByTime(1);
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(s1.readyState).toBe(3);
+
+    const s2 = last();
+    expect(s2.readyState).toBe(0);
+    vi.advanceTimersByTime(40_000);
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(s2.readyState).toBe(0);
+
+    // Once > 40s, online replaces the stalled handshake.
+    vi.advanceTimersByTime(1);
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(3);
+    expect(s2.readyState).toBe(3);
+
+    // checkSocket protects <= 70s CONNECTING and replaces > 70s stalled CONNECTING.
+    const s3 = last();
+    expect(s3.readyState).toBe(0);
+    vi.advanceTimersByTime(70_000);
+    checkSocket();
+    expect(FakeSocket.all).toHaveLength(3);
+    expect(s3.readyState).toBe(0);
+
+    vi.setSystemTime(Date.now() + 1);
+    checkSocket();
+    expect(FakeSocket.all).toHaveLength(4);
+    expect(s3.readyState).toBe(3);
+    expect(last().readyState).toBe(0);
+  });
+
+  it("times out a stalled handshake without an open heartbeat or a wake event", () => {
+    connect();
+    vi.advanceTimersByTime(70_000);
+    expect(FakeSocket.all).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(FakeSocket.all).toHaveLength(2);
+    disconnect();
+    vi.advanceTimersByTime(90_000);
+    expect(FakeSocket.all).toHaveLength(2);
+  });
+
+  it("reschedules and clears the handshake timeout without window", () => {
+    Reflect.deleteProperty(globalThis, "window");
+    connect();
+    // A backward clock step makes the first timeout fire before the handshake deadline.
+    vi.setSystemTime(Date.now() - 1_000);
+    vi.advanceTimersByTime(70_001);
+    expect(FakeSocket.all).toHaveLength(1);
+    vi.advanceTimersByTime(1_000);
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(1);
+    disconnect();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ignores late opens from a replaced socket and notifies once for the current handshake", () => {
+    const opened = vi.fn();
+    const unsubscribe = onAppSocketOpen(opened);
+    try {
+      connect();
+      const previous = last();
+      connect();
+      previous.open();
+      expect(opened).not.toHaveBeenCalled();
+      handleNetworkOnline();
+      expect(FakeSocket.all).toHaveLength(2);
+      last().open();
+      expect(opened).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("active refusedUntil is respected when ws is OPEN (stale probeCredential 429) or CLOSING on online and visibilitychange", async () => {
+    vi.stubGlobal("document", { visibilityState: "visible" });
+    let resolveMachines!: (r: Response) => void;
+    const machinesPromise = new Promise<Response>((r) => { resolveMachines = r; });
+    fetcher.mockImplementation((url: string) => {
+      if (String(url).endsWith("/api/v1/health")) return Promise.resolve(new Response("{}", { status: 200 }));
+      if (String(url).endsWith("/api/v1/machines")) return machinesPromise;
+      return Promise.resolve(new Response("{}", { status: 200 }));
+    });
+
+    connect();
+    last().drop(1006); // /health -> 200 starts probeCredential GET /machines
+    await settle();
+
+    // Retry opens s2 to OPEN (pre-hello), then stale probeCredential resolves 429 with Retry-After: 60.
+    vi.advanceTimersByTime(600);
+    const s2 = last();
+    expect(FakeSocket.all).toHaveLength(2);
+    s2.open();
+    resolveMachines(new Response(JSON.stringify({ error: "rate limited" }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": "60" },
+    }));
+    await settle();
+
+    // Even offline -> online must not open a new socket during active refusedUntil while ws is OPEN.
+    handleNetworkOffline();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(s2.readyState).toBe(1);
+
+    // Even once lastMessage is > 40s stale, visibilitychange respects refusedUntil while OPEN.
+    vi.advanceTimersByTime(45_000);
+    handleVisibilityChange();
+    expect(FakeSocket.all).toHaveLength(2);
+    expect(s2.readyState).toBe(1);
+
+    // When ws is CLOSING (readyState > WebSocket.OPEN), both visibilitychange and online respect refusedUntil.
+    s2.readyState = 2;
+    handleVisibilityChange();
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(2);
+
+    // Once past refusedUntil, online reconnects immediately.
+    vi.advanceTimersByTime(15_000);
+    handleNetworkOnline();
+    expect(FakeSocket.all).toHaveLength(3);
   });
 });

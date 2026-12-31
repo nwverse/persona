@@ -43,7 +43,8 @@ func (s *Component) ExtensionViewConversations(ctx context.Context, list []proto
 // (#10941).
 func (s *Component) HiddenFromExtension(ctx context.Context, id string) bool {
 	if _, _, leader := parseLeaderRef(id); !leader {
-		if s.host.ExtensionHides(ctx, s.host.NotedSpaces(ctx, []string{id})[id]) {
+		noted, _ := s.host.ConversationSpace(ctx, id, true)
+		if s.host.ExtensionHides(ctx, noted) {
 			return true
 		}
 		if m := s.host.ConversationMachine(ctx, id, ""); m != "" {
@@ -51,14 +52,15 @@ func (s *Component) HiddenFromExtension(ctx context.Context, id string) bool {
 				if hidden := s.host.ExtensionHides(ctx, runSpace(c)); hidden {
 					return true
 				}
-				if s.host.IsAssistantRow(c) && !(s.host.IsLogicalOfflineRow(c) && c.Space == "" && c.Cwd == "") &&
+				assistant, offline := s.host.AssistantRow(c)
+				if assistant && !(offline && c.Space == "" && c.Cwd == "") &&
 					s.host.MachineAllowed(ctx, m, id) {
 					return false
 				}
 			}
 		}
 	}
-	space, known := s.host.ConversationSpace(ctx, id)
+	space, known := s.host.ConversationSpace(ctx, id, false)
 	return !known || s.host.ExtensionHides(ctx, space)
 }
 
@@ -331,6 +333,9 @@ func (f *extFeedDigestFilter) addSessionRef(machine, session string) {
 }
 
 func (f *extFeedDigestFilter) collectTodayTodos(b assistantwire.TodayBody, ids *[]string) {
+	for _, r := range b.DueToday {
+		*ids = append(*ids, string(r.ID))
+	}
 	for _, r := range b.Done {
 		*ids = append(*ids, string(r.ID))
 	}
@@ -472,7 +477,7 @@ func (f *extFeedDigestFilter) sessionShown(machine, session string) bool {
 			return false
 		}
 	}
-	if space := f.s.host.NotedSpaces(f.ctx, []string{session})[session]; f.s.host.ExtensionHides(f.ctx, space) {
+	if space, _ := f.s.host.ConversationSpace(f.ctx, session, true); f.s.host.ExtensionHides(f.ctx, space) {
 		return false
 	}
 	if !f.sessionOkByM[machine] {
@@ -489,13 +494,12 @@ func (f *extFeedDigestFilter) sessionShown(machine, session string) bool {
 		if f.s.host.ExtensionHides(f.ctx, runSpace(c)) {
 			return false
 		}
-		if f.s.host.IsLogicalOfflineRow(c) {
-			sp, known := f.s.host.LogicalRowSpace(f.ctx, c)
+		if sp, known, offline := f.s.host.LogicalRowSpace(f.ctx, c); offline {
 			return known && !f.s.host.ExtensionHides(f.ctx, sp)
 		}
 		return true
 	}
-	space, known := f.s.host.ConversationSpace(f.ctx, session)
+	space, known := f.s.host.ConversationSpace(f.ctx, session, false)
 	return known && !f.s.host.ExtensionHides(f.ctx, space)
 }
 
@@ -573,6 +577,7 @@ func (f *extFeedDigestFilter) filterTodayBody(b assistantwire.TodayBody) (json.R
 		}
 		return out
 	}
+	b.DueToday = filterTasks(b.DueToday)
 	b.Done = filterTasks(b.Done)
 	b.PendingReview = filterTasks(b.PendingReview)
 	b.Waiting = filterTasks(b.Waiting)
@@ -603,10 +608,11 @@ func (f *extFeedDigestFilter) filterTodayBody(b assistantwire.TodayBody) (json.R
 func (f *extFeedDigestFilter) filterBriefBody(ref string, b ExtBriefBody) (json.RawMessage, bool) {
 	if ref != "" {
 		f.ensureScheduleLoaded()
-		if f.scheduleOK {
-			if sid, exists := f.routineSessions[ref]; exists && sid != "" && !f.conversationShown(sid) {
-				return nil, false
-			}
+		if !f.scheduleOK {
+			return nil, false
+		}
+		if sid, exists := f.routineSessions[ref]; exists && sid != "" && !f.conversationShown(sid) {
+			return nil, false
 		}
 	}
 	// Provider contributions carry external/other-provider digests and stay hidden from extension feeds.
@@ -741,16 +747,19 @@ func (f *extFeedDigestFilter) filterBriefBody(ref string, b ExtBriefBody) (json.
 	}
 
 	sources := make([]modapi.BriefConfirmationCount, 0, len(b.Confirmations.Sources))
+	droppedUserNotified := 0
+	droppedAutoAuthorized := 0
 	for _, src := range b.Confirmations.Sources {
-		if src.TodoID != "" && !f.todoShown(src.TodoID) {
-			continue
-		}
-		if !f.sessionShown(src.MachineID, src.SessionID) {
+		if (src.TodoID != "" && !f.todoShown(src.TodoID)) || !f.sessionShown(src.MachineID, src.SessionID) {
+			droppedUserNotified += max(0, src.UserNotified)
+			droppedAutoAuthorized += max(0, src.AutoAuthorized)
 			continue
 		}
 		sources = append(sources, src)
 	}
 	b.Confirmations.Sources = sources
+	b.Confirmations.UserNotified = max(0, b.Confirmations.UserNotified-droppedUserNotified)
+	b.Confirmations.AutoAuthorized = max(0, b.Confirmations.AutoAuthorized-droppedAutoAuthorized)
 
 	raw, err := json.Marshal(b)
 	return raw, err == nil

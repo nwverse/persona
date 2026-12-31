@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -62,7 +62,7 @@ var codexArchiveTimeout = 30 * time.Second
 // come here: runtimeHandle answers for it.
 func (n *Node) nativeArchive(ctx context.Context, id string, archive bool) (nativeArchiveResult, error) {
 	if !validID(id) {
-		if strings.HasPrefix(id, agyAgent+"-") {
+		if strings.HasPrefix(id, agyAgent+"-") || n.agyHandoffConversation(id) != "" {
 			// An agy row no runtime took (runtimes_calls.go): a pane's (otherSession), or a conversation's own while no
 			// Antigravity companion lists it. Antigravity keeps no archive of its own either way (#14520).
 			return archiveUnsupported(agyAgent + " has no archive of its own"), nil
@@ -210,7 +210,7 @@ func (n *Node) codexArchiveBusy(id string, c *codexRemote, thread string) bool {
 func (n *Node) codexArchiveOnServer(ctx context.Context, c *codexRemote, thread string, archive bool) error {
 	cctx, cancel := context.WithTimeout(ctx, codexArchiveTimeout)
 	defer cancel()
-	return c.wire.call(cctx, codexArchiveMethod(archive), map[string]any{"threadId": thread}, nil)
+	return c.wire.Call(cctx, codexArchiveMethod(archive), map[string]any{"threadId": thread}, nil)
 }
 
 // errCodexNoArchiveCLI: the codex command has no archive / unarchive subcommand (older than them).
@@ -227,7 +227,7 @@ func (n *Node) codexArchiveSafeCmd(ctx context.Context, launcher, home, sub, thr
 		}
 		return nil
 	}
-	bin, cmdArgs, env, handled, err := nodekit.PlanCodexArchiveDirect(
+	bin, cmdArgs, env, handled, err := codexwrapper.PlanCodexArchiveDirect(
 		argv, ok, n.codexCanonicalResumeTarget, shellEnv, sub, thread, os.Environ(), n.codexLookupPATH(),
 	)
 	if !handled || err != nil {
@@ -266,10 +266,10 @@ var codexArchiveCommand = func(ctx context.Context, n *Node, launcher, home, sub
 // CODEX_HOME is the thread's home either way.
 func (n *Node) codexArchiveCLI(ctx context.Context, id, home, thread string, archive bool) error {
 	launcher := n.codexResumeLauncher(ctx, "codex")
-	if st, mine := n.state.get(id); mine && st.Launcher != "" {
+	if st, mine := n.state.Get(id); mine && st.Launcher() != "" {
 		// A managed launcher (personad launch) runs its own words, not the shell's codex: plain codex instead.
-		if _, managed := n.managedLauncher(st.Launcher); !managed {
-			launcher = n.codexResumeLauncher(ctx, st.Launcher)
+		if _, managed := n.managed.Launcher(st.Launcher()); !managed {
+			launcher = n.codexResumeLauncher(ctx, st.Launcher())
 		}
 	}
 	if launcher == "" {
@@ -294,5 +294,5 @@ func (n *Node) codexArchiveCLI(ctx context.Context, id, home, thread string, arc
 // codexSubcommandShell runs `<launcher> <sub> "$@"` in an interactive shell: launcher is plain codex, an alias of
 // it, or a quoted absolute binary path.
 func codexSubcommandShell(launcher, sub string) string {
-	return nodekit.CodexSubcommandShell(launcher, sub)
+	return codexwrapper.CodexSubcommandShell(launcher, sub)
 }

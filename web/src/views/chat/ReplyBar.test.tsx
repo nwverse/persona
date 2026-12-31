@@ -3,6 +3,7 @@
 // stay with an open ⋯. Copy message turns into ✓ until the next hover.
 // SegmentView gives it to a finished turn's last reply only: never narration in a work summary, nor words still coming.
 // After the time, what the exchange cost or its tokens (#5426), with cindy's usage card or tooltip.
+import { placeEntries } from "../../test/placed-entries";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -94,6 +95,7 @@ describe("the reply bar", () => {
     expect(labels()).toEqual(["复制消息", "开启新会话", "翻译", "更多消息操作"]);
     expect(bar().lastElementChild?.tagName).toBe("TIME");
     expect(bar().querySelector("time")?.textContent).toBe("刚刚");
+    expect(bar().classList.contains("select-none")).toBe(true);
     for (const control of bar().querySelectorAll("button, time")) {
       expect(control.closest(".opacity-0, .pointer-events-none")).toBeNull();
     }
@@ -223,6 +225,9 @@ const cardLines = () => card()?.textContent?.split("\n");
 const part = (name: string) => card()?.querySelector(`[data-usage-${name}]`)?.textContent ?? "";
 
 describe("what the exchange cost, after the time", () => {
+  // The long form; the short one is the default (#44011).
+  beforeEach(() => void placeEntries({ "core/message.turn-usage": { variant: "summary" } }));
+
   it("says what it is worth, after the time, and opens cindy's card 250 ms into a hover", async () => {
     await draw({ usage: OPUS_TURN, usageMs: 65_000 });
     expect(catalog).toHaveBeenCalledExactlyOnceWith("/launchers/catalog", expect.objectContaining({ method: "POST", json: { ids: ["claude-opus-5-5"] } }));
@@ -512,8 +517,10 @@ describe("the reply's model, named once", () => {
   it("the switch and the warning stay under a priced reply: the card does not say them", async () => {
     await answer({ answered: ANSWERED, picked: "claude-sonnet-5-5", off: true }, OPUS_TURN);
     expect(label()?.dataset.replyModel).toBe("off");
+    expect(label()?.classList.contains("select-none")).toBe(true);
     await answer({ answered: ANSWERED, switched: "claude-opus-5-5" }, OPUS_TURN);
     expect(label()?.dataset.replyModel).toBe("switched");
+    expect(label()?.classList.contains("select-none")).toBe(true);
   });
 
   it("the label waits while the prices are asked, and stays on a reply without a card", async () => {

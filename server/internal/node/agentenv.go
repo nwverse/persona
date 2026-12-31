@@ -5,9 +5,20 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
+
+// envValue is k's value in env as a process sees it: syscall.Exec passes env as it is, and getenv takes the first.
+func envValue(env []string, k string) string {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, k+"=") {
+			return kv[len(k)+1:]
+		}
+	}
+	return ""
+}
 
 // An Agent the node starts runs in a pane, with its engine's environment and not the node's: herdr's server keeps the
 // node's PERSONA_HOME only when the node started it (herdrServerKeep), and Orca's app runs with whatever environment
@@ -23,8 +34,8 @@ import (
 // variable goes too (assistantOnlyEnvNames). An Agent that wants CLAUDE_CODE_AUTO_COMPACT_WINDOW or ENABLE_TOOL_SEARCH
 // gets them from its launcher or Claude Code's settings, not from the pane.
 var assistantOnlyEnv = []string{
-	modelSourceEnv, modelSourceBinEnv,
-	"PERSONA_ASSISTANT", "PERSONA_ASSISTANT_BIN", "PERSONA_SESSION_ID", "PERSONA_SPACE", trackKindEnv, categoriesEnv, "PERSONA_GUEST",
+	modelSourceEnv, modelswitch.ModelSourceBinEnv,
+	"PERSONA_ASSISTANT", "PERSONA_ASSISTANT_BIN", "PERSONA_SESSION_ID", "PERSONA_SPACE", trackKindEnv, categoriesEnv, categoriesFileEnv, "PERSONA_GUEST",
 	"PERSONA_MAIN_WRITE_BOUNDARY", "PERSONA_DISPATCH_READONLY", // only the main conversation or a readonly dispatch sets these for its own hooks
 	"CLAUDE_CODE_AUTO_COMPACT_WINDOW", "ENABLE_TOOL_SEARCH",
 	"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
@@ -119,5 +130,5 @@ func (n *Node) agentStartCommand(cmd string, q func(string) string, shells ...st
 		}
 		return cmd
 	}
-	return n.agentCommandWithOpGuard(cmd, q, !powerShellPane(shells...), startCommandShells(shells)...)
+	return n.agentCommandWithOpGuard(cmd, q, !powerShellPane(shells...), shells...)
 }

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -297,12 +299,7 @@ func TestOwnerResultDurableHistoryPartialSeparation(t *testing.T) {
 			{ID: "u1", Seq: 1, TS: after, Role: "user", Kind: proto.KindText, Text: "supervision wake", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
 		}
 		seedDurableConversationSession(t, f, st, "server", todo.Origin, "h1", 100, 0, 1, items)
-		f.mu.Lock()
-		if f.down == nil {
-			f.down = map[string]bool{}
-		}
-		f.down["server"] = true
-		f.mu.Unlock()
+		f.setMachineDown(s, "server", true)
 
 		check(t, s, todo, conclusionInput{Reason: investigationAnswer}, true, false)
 	})
@@ -330,7 +327,7 @@ func TestOwnerResultDurableHistoryPartialSeparation(t *testing.T) {
 		})
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted, "reason": investigationAnswer,
+			"verdict": todobook.ReviewAccepted, "reason": investigationAnswer,
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
 	})
@@ -425,14 +422,14 @@ func TestOwnerResultRetiredFrozenSegmentWithTruncatedToolResult(t *testing.T) {
 	}
 
 	s, f, todo, at := ownerDeliveryTask(t, st)
-	turn, _ := s.turnOf(t.Context(), todo.ID)
+	turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
 	after := at.Add(time.Second)
 
 	// Retired frozen segment holds the exact visible reply PLUS a >4KB truncated tool_result.
 	retiredItems := []proto.Item{
 		{
 			ID: "wake-1", Seq: 1, TS: after, Role: "user", Kind: proto.KindText, Text: "result wake",
-			Source: &proto.MessageSource{Kind: proto.SourceSupervision, ConversationID: todo.Origin, TaskResultTurnID: proto.TaskResultTurnID(receiptID(todo.ID, turn))},
+			Source: &proto.MessageSource{Kind: proto.SourceSupervision, ConversationID: todo.Origin, TaskResultTurnID: proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))},
 		},
 		{ID: "tu-1", Seq: 2, TS: after.Add(time.Second), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call-read", ToolName: "Read"},
 		{ID: "tr-1", Seq: 3, TS: after.Add(2 * time.Second), Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-read", Text: "truncated file output", FullSize: 25687},
@@ -464,7 +461,7 @@ func TestOwnerResultRetiredFrozenSegmentWithTruncatedToolResult(t *testing.T) {
 	}
 
 	if _, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-		"verdict": reviewAccepted,
+		"verdict": todobook.ReviewAccepted,
 	})); err != nil {
 		t.Fatalf("retired frozen segment with truncated tool_result must allow visible-reply closure: %v", err)
 	}
@@ -475,7 +472,7 @@ func TestOwnerResultAgentEndDurableTruncatedToolResult(t *testing.T) {
 	st := newOwnerResultDurableStore()
 	s, f, todo, at := ownerDeliveryTask(t, st)
 	agent := todoNow(s, todo.ID).Agents[0]
-	turn, _ := s.turnOf(t.Context(), todo.ID)
+	turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
 
 	// Populate durable history for the worker session with a truncated tool_result inside its closed last turn.
 	workerItems := []proto.Item{
@@ -536,27 +533,27 @@ func TestOwnerResultSiblingSupervisionRoundReasonClosure(t *testing.T) {
 		second := startOwnerDeliveryTask(t, s, PlanTask{Title: "Check data format", Prompt: "Identify the file format.", Cwd: "/code/data"})
 		afterBoth := ownerDeliveryAgentTurn(t, s, f, second.ID).Add(time.Second)
 
-		turnFirst, _ := s.turnOf(t.Context(), first.ID)
+		turnFirst, _, _ := s.tasks.turns.Lookup(t.Context(), first.ID)
 		wakeForFirst := proto.Item{
 			ID: "wake-first", Seq: 1, TS: afterBoth, Role: "user", Kind: proto.KindText,
 			Text: "Review the first investigation.",
 			Source: &proto.MessageSource{
 				Kind:             proto.SourceSupervision,
 				ConversationID:   first.Origin,
-				TaskResultTurnID: proto.TaskResultTurnID(receiptID(first.ID, turnFirst)),
+				TaskResultTurnID: proto.TaskResultTurnID(taskapp.TurnReceiptID(first.ID, turnFirst.Machine, turnFirst.Session, turnFirst.Key)),
 			},
 		}
 		ownerDeliveryHistory(f, first.Origin, wakeForFirst)
 
 		// Empty reason/note in sibling round must still refuse.
 		_, err := s.runTool(t.Context(), "server", second.Origin, "task_review", reviewRaw(t, second.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 		}))
 		assertOwnerResultRefused(t, s, second.ID, err)
 
 		// Explicit result in reason/note during sibling's open supervision round must accept and commit a notice.
 		if _, err := s.runTool(t.Context(), "server", second.Origin, "task_review", reviewRaw(t, second.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"reason":  investigationAnswer,
 		})); err != nil {
 			t.Fatalf("open sibling supervision round with explicit reason must close target task: %v", err)
@@ -575,7 +572,7 @@ func TestOwnerResultSiblingSupervisionRoundReasonClosure(t *testing.T) {
 		ownerDeliveryHistory(f, todo.Origin, nonSupervision)
 
 		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
+			"verdict": todobook.ReviewAccepted,
 			"reason":  investigationAnswer,
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)

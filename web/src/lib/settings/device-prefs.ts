@@ -1,6 +1,9 @@
 import { DEFAULT_LANGUAGE_PREFERENCE, languagePreference, setLanguagePreference } from "../../i18n";
 import { AGENT_DEFAULT_VIEW_KEY, DEFAULT_AGENT_VIEW, type AgentDefaultView } from "../agent-default-view";
+import { COMPOSER_QUOTA_WINDOW_KEY, COMPOSER_QUOTA_WINDOWS, DEFAULT_COMPOSER_QUOTA_WINDOW } from "../composer-quota-window";
 import { readSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../sidebar-conversation-tree";
+import { escapeMode, STORAGE_KEY, type EscapeMode } from "../shortcuts";
+import { isEmptyShortcutPrefs } from "../shortcuts-edit";
 import { DEFAULT_TEXT_SIZE, DEFAULT_THEME } from "./appearance-prefs";
 import { devicePrefCallID, parseDevicePrefKey, type DevicePrefKey, type DevicePrefReceipt, type DevicePrefResult, type DevicePrefValue } from "./device-prefs-wire";
 import { DEFAULT_SETTINGS_SCROLL_MODE, readSettingsScrollMode, writeSettingsScrollMode } from "./scroll-mode";
@@ -163,7 +166,7 @@ function systemNotifyPreference(): (change: unknown) => DevicePrefResult {
 }
 
 function shortcutsEnabledSetting(): LocalSetting<OnOff> {
-  const key = "persona.shortcuts";
+  const key = STORAGE_KEY;
   return {
     read: () => {
       const raw = readRaw(key);
@@ -178,11 +181,13 @@ function shortcutsEnabledSetting(): LocalSetting<OnOff> {
     write: (value) => {
       let overrides: Record<string, string> = {};
       let disabled: string[] = [];
+      let escape: EscapeMode = "single";
       const raw = readRaw(key);
       if (raw) {
         try {
-          const parsed = JSON.parse(raw) as { overrides?: Record<string, string>; disabled?: string[] } | null;
+          const parsed = JSON.parse(raw) as { overrides?: Record<string, string>; disabled?: string[]; escape?: unknown } | null;
           if (parsed && typeof parsed === "object") {
+            escape = escapeMode(parsed.escape);
             if (parsed.overrides && typeof parsed.overrides === "object") overrides = parsed.overrides;
             if (Array.isArray(parsed.disabled)) disabled = parsed.disabled.filter((item): item is string => typeof item === "string");
           }
@@ -190,9 +195,9 @@ function shortcutsEnabledSetting(): LocalSetting<OnOff> {
           // Malformed JSON falls back to empty overrides/disabled.
         }
       }
-      const off = value === "off";
-      const empty = !off && Object.keys(overrides).length === 0 && disabled.length === 0;
-      writeRaw(key, empty ? null : JSON.stringify({ overrides, disabled, off }));
+      // A request to toggle modifier shortcuts must leave the local Escape gesture alone.
+      const prefs = { overrides, disabled, off: value === "off", ...(escape !== "single" && { escape }) };
+      writeRaw(key, isEmptyShortcutPrefs(prefs) ? null : JSON.stringify(prefs));
     },
   };
 }
@@ -236,11 +241,26 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.labs.selection_autofocus": preference(ON_OFF, "off", flagOn1("persona.labs.selection_autofocus", { explicitOff: "0" })),
     "device.labs.direction_outline": preference(ON_OFF, "off", flagOn1("persona.labs.direction_outline")),
     "device.labs.session_insights": preference(ON_OFF, "off", flagOn1("persona.labs.session_insights")),
-    "device.labs.health_workspace": preference(ON_OFF, "off", flagOn1("persona.labs.health_workspace")),
-    "device.labs.health_dashboard": preference(ON_OFF, "off", flagOn1("persona.labs.health_dashboard", {
-      explicitOff: "0",
-      extraEvents: ["persona:health-dashboard"],
-    })),
+    // Withdrawn browser-local Health Labs kept on the wire for A6 rolling-upgrade compatibility (#41609).
+    // Always reports "off" (default "off") without touching localStorage so older hubs/CLIs never receive invalid.
+    "device.labs.health_workspace": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "off", default: "off" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "off") return { status: "conflict" };
+      if (change.after === "off") return { status: "ok", value: "off" };
+      return { status: "unconfirmed" };
+    },
+    "device.labs.health_dashboard": (change: unknown): DevicePrefResult => {
+      if (change === undefined) return { status: "ok", value: "off", default: "off" };
+      if (!record(change) || !ON_OFF.some((v) => v === change.before) || !ON_OFF.some((v) => v === change.after)) {
+        return { status: "invalid" };
+      }
+      if (change.before !== "off") return { status: "conflict" };
+      if (change.after === "off") return { status: "ok", value: "off" };
+      return { status: "unconfirmed" };
+    },
 
     // Appearance, layout, and typography local preferences.
     "device.settings_focus_mode": preference(ON_OFF, "off", flagOn1("persona.settings.focus_mode")),
@@ -340,7 +360,7 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
     "device.terminal_watch": preference(ON_OFF, "off", flagOn1("persona.terminal.watch")),
     "device.terminal_mouse": preference(["local", "program"] as const, "local", localEnum("persona.terminal.mouse", ["local", "program"] as const, "local")),
     "device.sidebar_terminals": preference(ON_OFF, "off", flagOn1("sidebar.terminals")),
-    "device.sidebar_shell": preference(ON_OFF, "on", flagDefaultOn("sidebar.shell")),
+    "device.sidebar_shell": preference(ON_OFF, "off", flagOn1("sidebar.shell")),
     "device.put_in_terminal": preference(ON_OFF, "on", flagDefaultOn("chat.putInTerminal")),
     "device.agent_details": preference(ON_OFF, "off", flagOn1("agent.details")),
     "device.botmux_transcript_mode": preference(["decode", "all"] as const, "decode", localEnum("persona.agentBotmuxMode", ["decode", "all"] as const, "decode", {
@@ -373,6 +393,11 @@ export function devicePrefReceiver(setters: DevicePrefSetters, send: (receipt: D
       AGENT_DEFAULT_VIEW_VALUES,
       DEFAULT_AGENT_VIEW,
       localEnum(AGENT_DEFAULT_VIEW_KEY, AGENT_DEFAULT_VIEW_VALUES, DEFAULT_AGENT_VIEW),
+    ),
+    "device.composer_quota_window": preference(
+      COMPOSER_QUOTA_WINDOWS,
+      DEFAULT_COMPOSER_QUOTA_WINDOW,
+      localEnum(COMPOSER_QUOTA_WINDOW_KEY, COMPOSER_QUOTA_WINDOWS, DEFAULT_COMPOSER_QUOTA_WINDOW),
     ),
   };
 

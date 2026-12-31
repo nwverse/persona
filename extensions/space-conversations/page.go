@@ -66,11 +66,13 @@ var (
 // clock is the time relative times are written against; tests set it.
 var clock = time.Now
 
-// env is what a page needs from the request: the app's UI version (0: not said, the newest) and its time zone.
+// env is what a page needs from the request: the app's capabilities, language and time zone.
 type env struct {
-	ui  int
-	loc *time.Location
-	now time.Time
+	panel  bool
+	ui     int
+	locale string
+	loc    *time.Location
+	now    time.Time
 }
 
 func envOf(r *ext.UIRequest) env {
@@ -83,6 +85,8 @@ func envOf(r *ext.UIRequest) env {
 	e := env{loc: loc, now: clock()}
 	if r != nil {
 		e.ui = r.UIVersion
+		e.panel = r.Contribution == "space" && supportsPanel(r)
+		e.locale = r.Locale
 	}
 	return e
 }
@@ -93,6 +97,7 @@ func (e env) atLeast(v int) bool { return e.ui == 0 || e.ui >= v }
 // spaceInfo is what the page read about one space.
 type spaceInfo struct {
 	track   Track
+	fence   spaceReadFence
 	fetched bool
 	machine string
 	total   int
@@ -105,7 +110,7 @@ type spaceInfo struct {
 
 // fetchAll reads conversations and SPACE.md for the overview page ("all") concurrently with bounded per-call
 // and aggregate budgets so slow/offline spaces never fail or stall the page.
-func fetchAll(ctx context.Context, c *Client, cache *pageCache, infos []*spaceInfo) {
+func fetchAll(ctx context.Context, c *Client, cache *pageCache, epoch uint64, infos []*spaceInfo) {
 	sem := make(chan struct{}, fetchParallel)
 	mdBudgetCtx, cancelMD := context.WithTimeout(ctx, allSpaceMDBudget)
 	defer cancelMD()
@@ -114,37 +119,64 @@ func fetchAll(ctx context.Context, c *Client, cache *pageCache, infos []*spaceIn
 		wg.Add(1)
 		go func(info *spaceInfo) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				info.fetched = true
+				info.chatErr = ctx.Err()
+				return
+			}
 			convCtx, cancelConv := context.WithTimeout(ctx, conversationsWait)
 			info.fetched = true
 			info.machine, info.total, info.chats, info.chatErr = c.SpaceConversations(convCtx, info.track.Slug, conversationsLimit)
 			cancelConv()
 			if info.chatErr != nil {
-				log.Printf("空间对话：读取空间 %s 的对话失败：%v", info.track.Slug, info.chatErr)
-			} else {
-				cache.setCount(info.track.Slug, info.total, clock())
+				log.Printf("空间对话：读取空间 %q 的对话失败：%v", info.track.Slug, info.chatErr)
+				if spaceAccessDenied(info.chatErr) {
+					cache.invalidateSpaceForEpoch(info.track.Slug, epoch)
+				}
+			} else if !info.track.Archived {
+				cache.setCountWithFence(info.fence, info.total, clock())
 			}
 		}(info)
 		if info.withMD {
 			wg.Add(1)
 			go func(info *spaceInfo) {
 				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				info.md, info.mdErr = cache.fetchSpaceMDBounded(mdBudgetCtx, c, info.track.Slug, spaceMDWait)
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-mdBudgetCtx.Done():
+					info.mdErr = mdBudgetCtx.Err()
+					return
+				}
+				info.md, info.mdErr = cache.fetchSpaceMDBoundedFenced(mdBudgetCtx, c, info.fence, spaceMDWait)
 			}(info)
 		}
 	}
 	wg.Wait()
+	for _, info := range infos {
+		if spaceAccessDenied(info.chatErr) {
+			info.md = ""
+			info.mdErr = info.chatErr
+			cache.invalidateSpaceForEpoch(info.track.Slug, epoch)
+		} else if spaceAccessDenied(info.mdErr) {
+			info.chats = nil
+			info.total = 0
+			info.chatErr = info.mdErr
+			cache.invalidateSpaceForEpoch(info.track.Slug, epoch)
+		}
+	}
 }
 
 // fetchSelected reads the chosen space's conversations, SPACE.md (cached / short-timeout), optional launchers
-// (cached / short-timeout), and any uncached sibling space counts needed for tab badges in parallel.
-func fetchSelected(ctx context.Context, c *Client, cache *pageCache, selected *spaceInfo, siblings []*spaceInfo, wantLaunchers bool) TrackLaunchers {
+// (cached / short-timeout per space), and any uncached sibling space counts needed for tab badges in parallel.
+func fetchSelected(ctx context.Context, c *Client, cache *pageCache, epoch uint64, selected *spaceInfo, siblings []*spaceInfo, wantLaunchers bool) TrackLaunchers {
 	var (
-		wg        sync.WaitGroup
-		launchers TrackLaunchers
+		wg           sync.WaitGroup
+		launchers    TrackLaunchers
+		launchersErr error
 	)
 	wg.Add(1)
 	go func() {
@@ -154,23 +186,33 @@ func fetchSelected(ctx context.Context, c *Client, cache *pageCache, selected *s
 		selected.fetched = true
 		selected.machine, selected.total, selected.chats, selected.chatErr = c.SpaceConversations(convCtx, selected.track.Slug, conversationsLimit)
 		if selected.chatErr != nil {
-			log.Printf("空间对话：读取空间 %s 的对话失败：%v", selected.track.Slug, selected.chatErr)
-		} else {
-			cache.setCount(selected.track.Slug, selected.total, clock())
+			log.Printf("空间对话：读取空间 %q 的对话失败：%v", selected.track.Slug, selected.chatErr)
+			if spaceAccessDenied(selected.chatErr) {
+				cache.invalidateSpaceForEpoch(selected.track.Slug, epoch)
+			}
+		} else if !selected.track.Archived {
+			cache.setCountWithFence(selected.fence, selected.total, clock())
 		}
 	}()
 	if selected.withMD {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			selected.md, selected.mdErr = cache.fetchSpaceMDBounded(ctx, c, selected.track.Slug, spaceMDWait)
+			if selected.track.Archived {
+				mdCtx, cancel := context.WithTimeout(ctx, spaceMDWait)
+				defer cancel()
+				md, err := c.SpaceMD(mdCtx, selected.track.Slug)
+				selected.md, selected.mdErr = md.Content, err
+				return
+			}
+			selected.md, selected.mdErr = cache.fetchSpaceMDBoundedFenced(ctx, c, selected.fence, spaceMDWait)
 		}()
 	}
 	if wantLaunchers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			launchers = cache.fetchLaunchersBounded(ctx, c)
+			launchers, launchersErr = cache.fetchLaunchersBoundedFenced(ctx, c, selected.fence)
 		}()
 	}
 	if len(siblings) > 0 {
@@ -179,30 +221,59 @@ func fetchSelected(ctx context.Context, c *Client, cache *pageCache, selected *s
 			wg.Add(1)
 			go func(info *spaceInfo) {
 				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					info.fetched = true
+					info.chatErr = ctx.Err()
+					return
+				}
 				sCtx, cancel := context.WithTimeout(ctx, siblingWait)
 				defer cancel()
 				info.fetched = true
 				info.machine, info.total, info.chats, info.chatErr = c.SpaceConversations(sCtx, info.track.Slug, 1)
 				if info.chatErr != nil {
-					log.Printf("空间对话：读取空间 %s 的对话计数失败：%v", info.track.Slug, info.chatErr)
-				} else {
-					cache.setCount(info.track.Slug, info.total, clock())
+					log.Printf("空间对话：读取空间 %q 的对话计数失败：%v", info.track.Slug, info.chatErr)
+					if spaceAccessDenied(info.chatErr) {
+						cache.invalidateSpaceForEpoch(info.track.Slug, epoch)
+					}
+				} else if !info.track.Archived {
+					cache.setCountWithFence(info.fence, info.total, clock())
 				}
 			}(info)
 		}
 	}
 	wg.Wait()
+	if denial := firstSpaceAccessDenial(selected.chatErr, selected.mdErr, launchersErr); denial != nil {
+		selected.md = ""
+		selected.mdErr = denial
+		selected.chats = nil
+		selected.total = 0
+		selected.chatErr = denial
+		launchers = TrackLaunchers{}
+		cache.invalidateSpaceForEpoch(selected.track.Slug, epoch)
+	}
 	return launchers
+}
+
+func firstSpaceAccessDenial(errs ...error) error {
+	for _, err := range errs {
+		if spaceAccessDenied(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // pageView draws the space page (home, and space with its state): a switcher of the spaces, then the chosen space
 // (sel), or every space when sel is "" or all, or names a space that is gone.
-func pageView(ctx context.Context, c *Client, cache *pageCache, e env, sel string) (*wire.View, error) {
+func pageView(ctx context.Context, c *Client, cache *pageCache, epoch uint64, e env, sel string) (*wire.View, error) {
 	if cache == nil {
 		cache = &pageCache{}
+		epoch = cache.epoch()
 	}
+	snapSeq, snapOK := cache.beginTracksReadForEpoch(epoch)
 	tracks, err := c.Tracks(ctx)
 	if err != nil {
 		return nil, err
@@ -210,6 +281,10 @@ func pageView(ctx context.Context, c *Client, cache *pageCache, e env, sel strin
 	sel = strings.TrimSpace(sel)
 	if sel == allValue {
 		sel = ""
+	}
+	var fences map[string]spaceReadFence
+	if snapOK {
+		fences = cache.reconcileTracksSnapshotForEpoch(tracks, snapSeq, epoch, sel)
 	}
 	var selected *Track
 	for i := range tracks {
@@ -249,13 +324,24 @@ func pageView(ctx context.Context, c *Client, cache *pageCache, e env, sel strin
 			items = append(items, secondary("这个空间已不存在。"))
 		}
 		items = append(items, button("new", "新建空间", nil), noSpaces())
-		return &wire.View{Title: "空间对话", State: allValue, Sections: []wire.Section{{Title: "空间", Items: items}}, RefreshAfter: 60}, nil
+		return &wire.View{Title: "空间对话", State: allValue, NoCache: true, Sections: []wire.Section{{Title: "空间", Items: items}}, RefreshAfter: 60}, nil
+	}
+
+	fenceFor := func(slug string) spaceReadFence {
+		if f, ok := fences[slug]; ok {
+			return f
+		}
+		return spaceReadFence{slug: slug, epoch: epoch}
 	}
 
 	infos := map[string]*spaceInfo{}
 	var launchers TrackLaunchers
 	if selected != nil {
-		selInfo := &spaceInfo{track: *selected, withMD: true}
+		selFence := spaceReadFence{slug: selected.Slug, epoch: epoch}
+		if !selected.Archived {
+			selFence = fenceFor(selected.Slug)
+		}
+		selInfo := &spaceInfo{track: *selected, fence: selFence, withMD: true}
 		infos[selected.Slug] = selInfo
 		// Filter drop-downs (UI >= 3 with >6 spaces, or UI == 3) do not render count badges, so skip sibling fetches there.
 		switcherUsesBadges := (e.atLeast(4) && len(spaces)+2 <= tabsMost) || !e.atLeast(3)
@@ -266,35 +352,40 @@ func pageView(ctx context.Context, c *Client, cache *pageCache, e env, sel strin
 				if t.Slug == selected.Slug || i >= fetchMost {
 					continue
 				}
-				info := &spaceInfo{track: t}
+				f := fenceFor(t.Slug)
+				info := &spaceInfo{track: t, fence: f}
 				infos[t.Slug] = info
-				if total, ok := cache.getCount(t.Slug, now); ok {
-					info.fetched = true
-					info.total = total
-				} else {
-					siblings = append(siblings, info)
+				if f.cacheable {
+					if total, ok := cache.getCountForEpoch(t.Slug, now, epoch); ok {
+						info.fetched = true
+						info.total = total
+						continue
+					}
 				}
+				siblings = append(siblings, info)
 			}
 		}
-		launchers = fetchSelected(ctx, c, cache, selInfo, siblings, !selected.Archived)
+		launchers = fetchSelected(ctx, c, cache, epoch, selInfo, siblings, !selected.Archived)
+		e.panel = e.panel && selInfo.chatErr == nil && cache.workspaceCurrent(selFence) &&
+			uniqueWorkspace(tracks, sel, selected.Revision)
 	} else {
 		var batch []*spaceInfo
 		for i, t := range spaces {
 			if i >= fetchMost {
 				continue
 			}
-			info := &spaceInfo{track: t, withMD: true}
+			info := &spaceInfo{track: t, fence: fenceFor(t.Slug), withMD: true}
 			infos[t.Slug] = info
 			batch = append(batch, info)
 		}
-		fetchAll(ctx, c, cache, batch)
+		fetchAll(ctx, c, cache, epoch, batch)
 	}
 
 	value := allValue
 	if selected != nil {
 		value = selected.Slug
 	}
-	v := &wire.View{Title: "空间对话", State: value, RefreshAfter: 30}
+	v := &wire.View{Title: "空间对话", State: value, NoCache: true, RefreshAfter: 30}
 	ids := &actionIDs{}
 	switcherRows := switcher(v, e, spaces, infos, value, ids)
 	if selected != nil {
@@ -423,6 +514,13 @@ func selectedSections(e env, info *spaceInfo, launchers TrackLaunchers, used int
 	slug := t.Slug
 	var sections []wire.Section
 	if !t.Archived {
+		if e.panel && ids.claim(workspaceAction) {
+			open := button(workspaceAction, workspaceMessagesFor(e.locale).open, map[string]string{
+				"slug": slug, "revision": strconv.FormatInt(t.Revision, 10),
+			})
+			sections = append(sections, wire.Section{Items: []wire.Component{open}})
+			used++
+		}
 		label := clipRunes(spaceTitle(t), startLabelMost)
 		startItems := []wire.Component{
 			{
@@ -537,6 +635,7 @@ func selectedSections(e env, info *spaceInfo, launchers TrackLaunchers, used int
 	}
 	sections = append(sections, wire.Section{Title: "最近对话", Footer: summaryLine(e, info), Items: rows})
 
+	clippedSlug := clipRunes(slug, wire.StringMost)
 	about := []wire.Component{
 		{
 			Type:     wire.ComponentRow,
@@ -544,13 +643,13 @@ func selectedSections(e env, info *spaceInfo, launchers TrackLaunchers, used int
 			Subtitle: clipRunes(spaceSummaryLine(info), wire.StringMost),
 			Value:    "查看 / 编辑",
 			Icon:     "doc",
-			Action:   action("edit", map[string]string{"slug": slug}),
+			Action:   action("edit", map[string]string{"slug": clippedSlug}),
 		},
 	}
 	if t.Archived {
-		about = append(about, button("unarchive", "恢复空间", map[string]string{"slug": slug}))
+		about = append(about, button("unarchive", "恢复空间", map[string]string{"slug": clippedSlug}))
 	} else {
-		about = append(about, button("archive", "归档空间", map[string]string{"slug": slug}))
+		about = append(about, button("archive", "归档空间", map[string]string{"slug": clippedSlug}))
 	}
 	return append(sections, wire.Section{Title: "空间说明", Items: about})
 }
@@ -659,7 +758,11 @@ func chatRow(e env, t Track, machine string, chat Conversation, ids *actionIDs) 
 		Value:    relativeTime(chat.Updated(), e.now, e.loc),
 		Icon:     "chat",
 		Badge:    &wire.Badge{Text: clipRunes(spaceTitle(t), tabTitleMost)},
-		Action:   action(ids.forKey("chat", chat.SessionID), map[string]string{"slug": t.Slug, "sid": chat.SessionID, "mid": cmp.Or(chat.MachineID, machine)}),
+		Action: action(ids.forKey("chat", chat.SessionID), map[string]string{
+			"slug": clipRunes(t.Slug, wire.StringMost),
+			"sid":  clipRunes(chat.SessionID, wire.StringMost),
+			"mid":  clipRunes(cmp.Or(chat.MachineID, machine), wire.StringMost),
+		}),
 	}
 }
 

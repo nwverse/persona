@@ -22,7 +22,8 @@ describe("startI18n", { timeout: 30_000 }, () => {
     // a namespace the list leaves out whole, and one it takes some keys of: its listed key and another
     const file = Object.keys(files).find((p) => !/\/(?:_|admin-)/.test(p) && !startupNamespaces.some((e) => e.split(".")[0] === p.slice("./locales/en/".length, -".json".length)))!;
     const key = Object.keys(flatten({ [`./${file.split("/").pop()}`]: await files[file]() }))[0];
-    const listed = startupNamespaces.find((e) => e.includes("."))!;
+    const listed = startupNamespaces.find((e) => e.includes(".") && !e.startsWith("!"))!;
+    const out = startupNamespaces.find((e) => e.startsWith("!"))!.slice(1); // a word of a namespace that is there otherwise
     const splitKeys = await keysOf(listed.split(".")[0]);
     const kept = splitKeys.find(inStartup)!;
     const deferred = splitKeys.find((k) => !inStartup(k))!;
@@ -31,7 +32,11 @@ describe("startI18n", { timeout: 30_000 }, () => {
     expect(rest).toBeInstanceOf(Promise);
     expect(t("common.cancel")).toBe("Cancel");
     expect(() => t("agents-archives.restore")).toThrow(/startup-namespaces\.json/);
-    for (const name of ["stopped", "busy", "load_failed", "no_progress", "page_cap", "not_found", "origin_changed", "return", "menu"]) {
+    // Keep the failed-import fallback in the first screen. Other paging notices load with chat-search-history.
+    const paging = ["stopped", "busy", "no_progress", "page_cap"];
+    for (const name of paging) expect(() => t(`chat-chatview.search_${name}`)).toThrow(/startup-namespaces\.json/);
+    expect(t("chat-chatview.escape_again")).toBe("Press Esc again to stop the reply");
+    for (const name of ["load_failed", "not_found", "origin_changed", "return", "menu"]) {
       const primary = `chat-chatview.search_${name}`;
       expect(hasKey(primary)).toBe(true);
       expect(t(primary)).not.toBe(primary);
@@ -42,7 +47,14 @@ describe("startI18n", { timeout: 30_000 }, () => {
     expect(() => hasKey(key)).toThrow(/startup-namespaces\.json/);
     expect(t(kept)).not.toBe(kept);
     expect(() => t(deferred)).toThrow(/startup-namespaces\.json/);
+    expect(() => t(out)).toThrow(/startup-namespaces\.json/);
     await rest;
+    for (const name of paging) {
+      const key = `chat-chatview.search_${name}`;
+      expect(hasKey(key)).toBe(true);
+      expect(t(key)).not.toBe(key);
+    }
+    expect(t(out)).not.toBe(out);
     expect(t("agents-archives.restore")).toBe("Restore");
     expect(t(deferred)).not.toBe(deferred);
     expect(i18nRest()).toBeUndefined();

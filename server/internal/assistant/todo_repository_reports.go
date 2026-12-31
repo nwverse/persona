@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +30,7 @@ type todoRepositoryLinkDetailsStore interface {
 // knownTodoLinks are the links a to-do kept before repository associations, read offline, with the addresses they
 // were found as.
 func knownTodoLinks(todo Todo) (raws, urls []string) {
-	for _, raw := range append(append([]string{}, todo.PRs...), todo.PRURL) {
+	for _, raw := range append(slices.Clone(todo.PRs), todo.PRURL) {
 		if _, link, err := repository.ParseTaskLink(raw); err == nil {
 			raws, urls = append(raws, raw), append(urls, link.CanonicalURL)
 		}
@@ -120,7 +121,7 @@ func (s *Service) toolTodoRepositoryLinksAdd(ctx context.Context, machine, self,
 	if !ok {
 		return "", db.ErrTodoNotFound
 	}
-	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, name, "", todo.Title, args); err != nil || !ok {
+	if ok, outcome, err := s.outboundGate().Confirm(ctx, machine, self, name, "", todo.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
 	if _, ok := s.store().(todoRepositoryImportStore); !ok {
@@ -203,7 +204,7 @@ func (s *Service) agentRepositoryTool(ctx context.Context, machine, session, nam
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	todo, ok := s.openTodoOfAgent(machine, session)
+	todo, ok := s.todos.activeTodo([2]string{machine, session})
 	if !ok {
 		return "", errors.New("you are not working on an open todo")
 	}
@@ -303,7 +304,7 @@ func (s *Service) importOwnedTaskRepositoryLinks(ctx context.Context, todo Todo,
 
 func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, machine, session string,
 	links []repository.LinkInput, reportedPR, reportText string, reportAt time.Time) ([]repository.LinkInput, error) {
-	linked := taskRepositoryAgentLinkedAt(todo, machine, session)
+	linked := todobook.TaskRepositoryAgentLinkedAt(todo, machine, session)
 	if linked.IsZero() || len(links) == 0 {
 		return nil, nil
 	}
@@ -432,8 +433,8 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 	if len(owned) == 0 {
 		return nil, proofErr
 	}
-	current, active := s.openTodoOfAgent(machine, session)
-	if !active || current.ID != todo.ID || !taskRepositoryAgentLinkedAt(current, machine, session).Equal(linked) {
+	current, active := s.todos.activeTodo([2]string{machine, session})
+	if !active || current.ID != todo.ID || !todobook.TaskRepositoryAgentLinkedAt(current, machine, session).Equal(linked) {
 		return nil, nil
 	}
 	return inputs, nil
@@ -462,21 +463,10 @@ func (s *Service) checkTaskPRCheckout(ctx context.Context, machine, cwd string) 
 	return nil
 }
 
-func taskRepositoryAgentLinkedAt(todo Todo, machine, session string) time.Time {
-	if todo.DoneAt == nil && !todo.Cancelled() {
-		for _, a := range todo.Agents {
-			if a.MachineID == machine && a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil {
-				return a.LinkedAt
-			}
-		}
-	}
-	return time.Time{}
-}
-
 // taskRepositoryReportTurn matches the report, even when its session has other exchanges after the task link.
 func (s *Service) taskRepositoryReportTurn(ctx context.Context, todo Todo, machine, session, text string, at time.Time) []proto.Item {
 	at = at.Truncate(time.Microsecond)
-	linked := taskRepositoryAgentLinkedAt(todo, machine, session).Truncate(time.Microsecond)
+	linked := todobook.TaskRepositoryAgentLinkedAt(todo, machine, session).Truncate(time.Microsecond)
 	if at.IsZero() || linked.IsZero() || at.Before(linked) {
 		return nil
 	}
@@ -513,14 +503,16 @@ func (s *Service) importOwnedTaskRepositoryLinkDetails(ctx context.Context, todo
 	if len(proof) == 0 || len(inputs) == 0 {
 		return nil, nil
 	}
-	// A provider may canonicalize an alias. Recheck its original authorized address,
-	// not the resulting metadata; the transaction stores only this resolver's inputs.
-	checked, err := s.ownedTaskRepositoryLinkInputs(ctx, todo, machine, session, proof, reportedPR, reportText, reportAt)
-	if err != nil || len(checked) != len(proof) {
-		return nil, err
+	if ctx.Value(deferredReportSaveKey{}) != nil {
+		// Deferred provider resolutions run off the caller's turn and must recheck ownership.
+		checked, err := s.ownedTaskRepositoryLinkInputs(ctx, todo, machine, session, proof, reportedPR, reportText, reportAt)
+		if err != nil || len(checked) != len(proof) {
+			return nil, err
+		}
 	}
 	var set repository.TaskSet
 	var changed bool
+	var err error
 	if slices.ContainsFunc(inputs, func(in repository.LinkInput) bool { return in.Resolved != nil }) {
 		st, ok := s.store().(todoRepositoryLinkDetailsStore)
 		if !ok {
@@ -581,16 +573,13 @@ func (s *Service) importTaskRepositoryArtifacts(ctx context.Context, e db.Sessio
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	todo, ok := s.openTodoOfAgent(e.MachineID, e.SessionID)
-	if !ok {
+	todo, ok := s.todos.activeTodo([2]string{e.MachineID, e.SessionID})
+	if linked := todobook.TaskRepositoryAgentLinkedAt(todo, e.MachineID, e.SessionID); !ok || linked.IsZero() || e.TurnAt.Before(linked) {
 		return nil
 	}
-	for _, agent := range todo.Agents {
-		if agent.MachineID == e.MachineID && agent.SessionID == e.SessionID &&
-			agent.ReleasedAt == nil && agent.DismissedAt == nil && !e.TurnAt.Before(agent.LinkedAt) {
-			_, err := s.importOwnedTaskRepositoryLinks(ctx, todo, e.MachineID, e.SessionID, urls, "", "", e.TurnAt, nil)
+	return s.reportedLinks.artifacts.ImportArtifactURLs(ctx, s.store(), todo.ID, e.MachineID, e.SessionID, e.TurnAt, urls,
+		func(ctx context.Context, pending []string) error {
+			_, err := s.importOwnedTaskRepositoryLinks(ctx, todo, e.MachineID, e.SessionID, pending, "", "", e.TurnAt, nil)
 			return err
-		}
-	}
-	return nil
+		})
 }

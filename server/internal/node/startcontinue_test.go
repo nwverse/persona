@@ -120,7 +120,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 		t.Errorf("typed %q into the kept tab", got)
 	}
 	n.mu.Lock()
-	bound := n.panes["w1:p2"]
+	bound := n.panes.View().Session("w1:p2")
 	_, kept := n.keptStarts["w1:p2"]
 	n.mu.Unlock()
 	if bound != startID || kept {
@@ -262,7 +262,7 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Second, time.Second)
-	n.secrets, n.keeperState = newSecretStage(), newAssistantKeeper()
+	n.secrets, n.handsOn = newSecretStage(), newResidentShare().kept
 	staged, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
 	if err != nil {
 		t.Fatal(err)

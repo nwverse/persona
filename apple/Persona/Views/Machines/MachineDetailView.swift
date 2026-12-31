@@ -275,7 +275,7 @@ struct MachineDetailView: View {
         return VStack(alignment: .leading, spacing: Theme.Space.m) {
             heading("Agent", count: machine.online ? sessions.count : nil)
             if sessions.isEmpty {
-                Text(machine.online ? String(localized: "No agents running [Machine Detail View 658973]") : String(localized: "Machine offline. Its agents appear once it connects."))
+                Text(machine.online ? String(localized: "No agents running [Machine Detail View 658973]") : NodeHealth.connectionTimedOut(machine) ? String(localized: "Connection timed out") : String(localized: "Machine offline. Its agents appear once it connects."))
                     .font(Theme.Font.secondary).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .card(padding: 14)
@@ -445,7 +445,7 @@ struct MachineDetailView: View {
             heading(String(localized: "Launcher"), count: machine.online && !launchers.isEmpty ? launchers.count : nil)
             VStack(alignment: .leading, spacing: 0) {
                 if !machine.online {
-                    Text("Machine offline. Shown once it connects.").font(Theme.Font.secondary).foregroundStyle(.secondary).padding(.vertical, Theme.Space.s)
+                    Text(NodeHealth.connectionTimedOut(machine) ? String(localized: "Connection timed out") : String(localized: "Machine offline. Shown once it connects.")).font(Theme.Font.secondary).foregroundStyle(.secondary).padding(.vertical, Theme.Space.s)
                 } else if let launcherError, launchers.isEmpty {
                     Label(launcherError, systemImage: Theme.Icon.error).font(Theme.Font.caption).foregroundStyle(Theme.danger)
                         .padding(.vertical, Theme.Space.s)
@@ -644,9 +644,9 @@ struct MachineDetailView: View {
                 .id(Self.loadDefinitionAnchor)
         } else if let failure {
             EmptyStateView(symbol: "chart.xyaxis.line", title: String(localized: "No monitoring data"), message: failure)
-                .padding(.vertical, 30)
+                .padding(.vertical, Theme.Space.xxl)
         } else {
-            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 60)
+            ProgressView().frame(maxWidth: .infinity).padding(.vertical, Theme.Size.box60)
         }
     }
 }
@@ -713,36 +713,24 @@ private struct NowGrid: View {
     }
 
     @ViewBuilder private func tile(_ title: String, _ value: String, detail: String?, fraction: Double?, color: Color, level: MetricLevel) -> some View {
-        if AppStyle.current.usesBeautifulUI {
-            // Its stat tile: what it is (High / Critical after it), the number, the line under it, a meter for what has a
-            // share; a high reading colors the number and its meter.
-            BUIStatTile(level > .normal ? (level == .critical ? String(localized: "\(title) · Critical") : String(localized: "\(title) · High")) : title, value: value, detail: detail ?? " ",
-                        tone: level == .critical ? .red : level > .normal ? .orange : .neutral, progress: fraction)
-        } else {
-            plainTile(title, value, detail: detail, fraction: fraction, color: color, level: level)
-        }
-    }
-
-    private func plainTile(_ title: String, _ value: String, detail: String?, fraction: Double?, color: Color, level: MetricLevel) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(spacing: Theme.Space.xs) {
-                Text(title).font(Theme.Font.label).foregroundStyle(.secondary)
-                if level > .normal {
-                    HStack(spacing: Theme.Space.xxs) {
-                        ThemedIcon(Theme.Icon.errorFilled).foregroundStyle(MetricColor.level(level))
-                        Text(level == .critical ? String(localized: "Critical") : String(localized: "High [Machine Detail View cde631]")).foregroundStyle(.secondary)
-                    }
-                    .font(Theme.Font.labelStrong).lineLimit(1)
-                }
-            }
-            Text(value).font(Theme.Font.title.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
-            Text(detail ?? " ").font(Theme.Font.label.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.7)
+        let severity: ThemedStatTile<AnyView>.Severity = level == .critical ? .critical : level > .normal ? .warning : .normal
+        let beautifulTitle = level > .normal
+            ? (level == .critical ? String(localized: "\(title) · Critical") : String(localized: "\(title) · High"))
+            : title
+        let severityLabel = level == .critical ? String(localized: "Critical") : String(localized: "High [Machine Detail View cde631]")
+        ThemedStatTile(
+            title: title,
+            beautifulTitle: beautifulTitle,
+            severityLabel: severityLabel,
+            severityColor: MetricColor.level(level),
+            value: value,
+            detail: detail,
+            fraction: fraction,
+            severity: severity == .critical ? .critical : severity == .warning ? .warning : .normal
+        ) {
             if let fraction { MeterBar(fraction: fraction, color: level > .normal ? MetricColor.level(level) : color) }
             else { Color.clear.scaledFrame(height: Theme.Size.dotXS) } // every tile the same height
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .card(padding: 12)
-        .accessibilityElement(children: .combine)
     }
 }
 

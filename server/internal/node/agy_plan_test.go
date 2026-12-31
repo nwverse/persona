@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,7 +17,7 @@ func TestRuntimePlanSanitizationAndForwarding(t *testing.T) {
 	at := time.Date(2026, 12, 1, 22, 30, 0, 0, loc)
 	longTitle := strings.Repeat("🚀", 125) + "\nsecond line"
 
-	h := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}}
+	h := saidHello(&runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}})
 	rows := normalizeRuntimeSessions(h, []proto.Session{
 		{
 			SessionID: "agy-valid",
@@ -90,7 +91,7 @@ func TestRuntimePlanSanitizationAndForwarding(t *testing.T) {
 		}
 		bigSteps[i] = proto.PlanStep{Text: fmt.Sprintf("Task %d", i+1), Status: st}
 	}
-	bigOut := runtimePlan(&proto.PlanInfo{Done: 6, Total: 18, Current: "Task 7", Items: bigSteps, At: at})
+	bigOut := runtimeextras.PlanInfo(&proto.PlanInfo{Done: 6, Total: 18, Current: "Task 7", Items: bigSteps, At: at})
 	if bigOut == nil || bigOut.Total != 18 || len(bigOut.Items) != proto.PlanItemsMax || bigOut.Items[0].Text != "Task 4" || bigOut.Items[3].Text != "Task 7" {
 		t.Fatalf("windowed runtime plan = %+v", bigOut)
 	}
@@ -229,7 +230,7 @@ func TestAgyPaneListMergesAndClearsRuntimeRowPlan(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime, h.hello.Agent = true, agyRuntimeID, agyAgent
+	readyAs(h, agyRuntimeID, agyAgent)
 
 	at := time.Date(2026, 12, 1, 14, 40, 0, 0, time.UTC)
 	companionPlan := &proto.PlanInfo{

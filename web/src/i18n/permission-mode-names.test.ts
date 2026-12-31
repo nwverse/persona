@@ -13,7 +13,7 @@ type Key = [namespace: string, key: string];
 // labels are standalone aliases. Mode-switch confirmations must contain the same Full access name;
 // approval action phrases, launcher-default and unset/default-behavior variants are not aliases.
 const EXACT: Record<Mode, Key[]> = {
-  default: [["lib-session-actions", "mode_default"], ["lib-answered", "mode_default"], ["assistant-tasks", "perm_default"]],
+  default: [["lib-session-actions", "mode_default"], ["lib-answered", "mode_default"], ["settings-agent-permissions", "mode_ask"]],
   acceptEdits: [["lib-session-actions", "mode_accept_edits"], ["lib-answered", "mode_accept_edits"], ["assistant-tasks", "perm_accept_edits"]],
   plan: [["lib-session-actions", "mode_plan"], ["assistant-tasks", "perm_plan"]],
   auto: [["lib-session-actions", "mode_auto"], ["assistant-tasks", "perm_auto"]],

@@ -12,8 +12,8 @@ import { onDraftEvent, type DraftEvent } from "../lib/drafts";
 import { openFirstScreenGateForRoute } from "../lib/first-screen-gate";
 import { closePanel } from "../lib/panel";
 import { remainingText, timelinePosition } from "../lib/usage-popover";
-import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
-import { displayUsageAccounts, PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, resetUsagePercentScale, setUsagePercentScale, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
+import { createUsageAliasStore, resetUsageTimelineOpen, resetUsageViewMode, USAGE_TIMELINE_OPEN_KEY, USAGE_UNCONNECTED_OPEN_KEY, USAGE_VIEW_MODE_KEY } from "../lib/usage-popover-model";
+import { displayUsageAccounts, PINNED_USAGE_ACCOUNTS_KEY, remainingTone, resetPinnedUsageAccounts, resetUsagePercentScale, setPinnedUsageAccounts, setUsagePercentScale, USAGE_PERCENT_SCALE_KEY, usageWindowPinId, type UsageAccount, type UnconnectedProvider } from "../lib/usage-windows";
 import { SidePanel } from "./shell/overlays/SidePanel";
 import { UsageBars } from "./UsageBars";
 import { compactResetText, computeUsagePopoverLayout, packedColumnHeight, POPOVER_HYSTERESIS_PX, providerHue, UsagePanel, UsagePopover, visibleTimelineTickHours } from "./UsagePopover";
@@ -62,6 +62,8 @@ const account = (id: string, used5: number, used7: number, o: Partial<UsageAccou
   ],
   ...o,
 });
+
+beforeEach(() => localStorage.removeItem(USAGE_UNCONNECTED_OPEN_KEY));
 
 describe("the sidebar's usage strip", () => {
   it("is not drawn without data", () => {
@@ -642,8 +644,12 @@ describe("user-selected pinned usage accounts (#12418)", () => {
       expect(document.querySelectorAll("[data-usage-pin]")).toHaveLength(4);
       const unconnectedToggle = document.querySelector<HTMLButtonElement>("[data-usage-unconnected-toggle]")!;
       expect(unconnectedToggle).not.toBeNull();
+      expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("true");
+      expect(document.querySelectorAll("[data-usage-connect]")).toHaveLength(1);
+      await act(async () => unconnectedToggle.click());
       expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("false");
       await act(async () => unconnectedToggle.click());
+      expect(unconnectedToggle.getAttribute("aria-expanded")).toBe("true");
       expect(document.querySelectorAll("[data-usage-connect]")).toHaveLength(1);
 
       // Also pin Codex Pro and DeepSeek balance
@@ -1837,7 +1843,7 @@ describe("grouped windows, extension metadata, compact views, and collapsible ti
       // Collapse again
       await act(async () => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(localStorage.getItem(USAGE_TIMELINE_OPEN_KEY)).toBeNull();
+      expect(localStorage.getItem(USAGE_TIMELINE_OPEN_KEY)).toBe("0");
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -2182,6 +2188,23 @@ describe("Codex historical rollout readings", () => {
       const host = panel([old], mode);
       expect(host.querySelector("[data-usage-historical-reading]")?.textContent).toContain("Machine B");
       expect(host.querySelector("[data-timeline-row], [data-usage-table-row]")).toBeNull();
+    }
+  });
+
+  it.each(["summary", "compact", "icon"] as const)("does not use the historical fallback for healthy current accounts in the %s attention-only strip", (variant) => {
+    const unconnected: UnconnectedProvider[] = [{ id: "claude", title: "Claude Code", agent: "claude" }];
+    try {
+      for (const pinned of [[], ["removed-pin"]]) {
+        setPinnedUsageAccounts(pinned);
+        const html = renderToStaticMarkup(<UsageBars accounts={[live, old]} unconnected={unconnected} attentionOnly variant={variant} now={NOW} />);
+        expect(html).toBe("");
+      }
+      setPinnedUsageAccounts([live.id]);
+      const pinnedHtml = renderToStaticMarkup(<UsageBars accounts={[live, old]} attentionOnly variant={variant} now={NOW} />);
+      expect(pinnedHtml).toContain('role="progressbar"');
+      expect(pinnedHtml).not.toContain(t("usage.codex_local_reading"));
+    } finally {
+      resetPinnedUsageAccounts();
     }
   });
 
@@ -3310,6 +3333,13 @@ describe("Antigravity account freshness", () => {
     expect(notice.classList.contains("basis-full")).toBe(true);
     expect(notice.lastElementChild?.classList.contains("truncate")).toBe(false);
     expect(host.textContent).toContain("73%");
+  });
+
+  it("keeps the stale Antigravity notice in attention-only mode beside a healthy account", () => {
+    const html = renderToStaticMarkup(<UsageBars accounts={[pro, old]} attentionOnly now={NOW} />);
+    expect(html).toContain('data-usage-notice-strip="Ultra"');
+    expect(html).toContain(t("usage.stale_quota"));
+    expect(html).not.toContain("73%");
   });
 
   it("checks the deadline at completion when a reading expires during refresh", async () => {

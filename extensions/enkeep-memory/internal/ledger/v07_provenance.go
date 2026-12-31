@@ -1,7 +1,6 @@
 package ledger
 
 import (
-	"fmt"
 	"math"
 	"slices"
 	"sort"
@@ -190,7 +189,7 @@ func visitHotClassMemberLeaves(st *store.State, cls *entry.Entry, fn func(classL
 			continue
 		}
 		isCorr := (m.Facet == entry.Interaction || m.Facet == entry.Tools) &&
-			(strings.EqualFold(m.Type, "correction") || entry.FastHotDay(m) != "")
+			st.EntryIsCorrectionForCount(m)
 		for _, ev := range st.EntryEvidence(m) {
 			if !entry.IsOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileDefault) {
 				continue
@@ -208,7 +207,7 @@ func visitHotClassMemberLeaves(st *store.State, cls *entry.Entry, fn func(classL
 				Workspace: strings.TrimSpace(ev.Workspace),
 				QuoteRef:  ev.QuoteRef,
 				QuoteHash: entry.QuoteNormHash(norm.Q(st.QuoteOf(ev))),
-				IsCorr:    isCorr,
+				IsCorr:    isCorr && st.EntryCorrectionForEvidence(m, ev),
 			}
 			if !fn(q) {
 				return false
@@ -532,51 +531,11 @@ func (s *State) meetsSchemeAV07(r *LedgerRule, st *store.State, asOfDay string, 
 }
 
 func (s *State) meetsSchemeAV07With(r *LedgerRule, st *store.State, asOfDay string, preserveCoreProfile bool, batch *exportBatchCtx) (bool, *PromotionBasis, string) {
-	if blocked, reason := s.isRuleBlockedBySafetyGatesWith(r, st, preserveCoreProfile, batch); blocked {
-		return false, nil, reason
-	}
-	mc := ruleMemoryClassV06With(r, st, preserveCoreProfile, batch)
-	cb := s.circuitBreakerForWith(mc, r.Origin, asOfDay, batch)
-	minWeeks := SchemeAMinISOWeeks + cb.ISOWeeksBoost
-	minScenes := SchemeAMinSceneTypes + cb.SceneTypesBoost
+	return s.meetsSchemeAV07CoreWith(r, st, asOfDay, preserveCoreProfile, batch, false)
+}
 
-	if st == nil {
-		b := r.PromotionBasis
-		if b == nil || len(b.QuoteIDs) < SchemeAMinNonS6Quotes {
-			return false, nil, "no_non_s6_user_quote"
-		}
-		if b.ISOWeeks < minWeeks {
-			return false, nil, fmt.Sprintf("iso_weeks_%d_below_%d", b.ISOWeeks, minWeeks)
-		}
-		if len(b.SceneTypes) < minScenes {
-			return false, nil, fmt.Sprintf("scene_types_%d_below_%d", len(b.SceneTypes), minScenes)
-		}
-		cp := *b
-		cp.SceneTypes = slices.Clone(b.SceneTypes)
-		cp.QuoteIDs = slices.Clone(b.QuoteIDs)
-		return true, &cp, ""
-	}
-	prov := collectRuleProvenanceV07With(r, st, batch)
-	if prov.Quotes < SchemeAMinNonS6Quotes {
-		return false, nil, "no_non_s6_user_quote"
-	}
-	if len(prov.UserWeeks) < minWeeks {
-		return false, nil, fmt.Sprintf("iso_weeks_%d_below_%d", len(prov.UserWeeks), minWeeks)
-	}
-	if len(prov.SceneTypes) < minScenes {
-		return false, nil, fmt.Sprintf("scene_types_%d_below_%d", len(prov.SceneTypes), minScenes)
-	}
-	if !preserveCoreProfile && mc == entry.ClassWorkflowPolicy && asOfDay != "" && prov.LatestActivityDay != "" {
-		if age, ok := entry.AgeDays(prov.LatestActivityDay, asOfDay); ok && age >= WorkflowPolicyReviewDays {
-			return false, nil, "workflow_policy_expired"
-		}
-	}
-	return true, &PromotionBasis{
-		ISOWeeks:   len(prov.UserWeeks),
-		SceneTypes: slices.Clone(prov.SceneTypes),
-		QuoteIDs:   slices.Clone(prov.QuoteIDs),
-		Method:     PromotionMethod1107Strict, // the migrator records PromotionMethodOverviewSynth for carried-over rules
-	}, ""
+func (s *State) meetsSchemeAV07CoreWith(r *LedgerRule, st *store.State, asOfDay string, preserveCoreProfile bool, batch *exportBatchCtx, ignoreConflict bool) (bool, *PromotionBasis, string) {
+	return s.meetsSchemeACoreWith(r, st, asOfDay, preserveCoreProfile, batch, ignoreConflict)
 }
 
 // ViolationRouteV07 evaluates the violation route to [硬] on the correction leaves under roots: direct user lines
@@ -595,7 +554,7 @@ func ViolationRouteV07(st *store.State, roots []string, asOfDay string) (events 
 	inWindow := map[string]bool{}
 	for _, leaf := range leaves {
 		isCorr := (leaf.Facet == entry.Interaction || leaf.Facet == entry.Tools) &&
-			(strings.EqualFold(leaf.Type, "correction") || entry.FastHotDay(leaf) != "")
+			st.EntryIsCorrectionForCount(leaf)
 		if !isCorr {
 			continue
 		}
@@ -605,6 +564,9 @@ func ViolationRouteV07(st *store.State, roots []string, asOfDay string) (events 
 			}
 			d := dayPrefix(ev.Day)
 			if len(d) != 10 || (asOf != "" && d > asOf) {
+				continue
+			}
+			if !st.EntryCorrectionForEvidence(leaf, ev) {
 				continue
 			}
 			ident := ""

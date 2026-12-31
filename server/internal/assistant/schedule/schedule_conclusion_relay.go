@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -21,7 +20,7 @@ const (
 
 // ConclusionRelayHost reads schedule conclusion relay settings and builds conversation links beyond Host.
 type ConclusionRelayHost interface {
-	ScheduleConclusionRelay(ctx context.Context) (policy string, stored *bool)
+	ScheduleConclusionRelay(ctx context.Context) bool
 	ConversationLink(ctx context.Context, machine, sid string) (label, web string)
 	KeepConclusionLater(to, src, title, text, onceID string) (int, bool)
 }
@@ -109,8 +108,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 	h, hasRelayHost := c.host.(ConclusionRelayHost)
 	relayEnabled := false
 	if hasRelayHost {
-		policy, stored := h.ScheduleConclusionRelay(ctx)
-		relayEnabled = autonomy.ScheduleConclusionRelaySetting(policy, stored)
+		relayEnabled = h.ScheduleConclusionRelay(ctx)
 	}
 	if !relayEnabled && !(detached && failure == "") {
 		return true
@@ -203,9 +201,11 @@ func (c *Component) MarkConclusionRelayed(ctx context.Context, runID string) boo
 func (c *Component) retryIncompleteWatch(
 	ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session,
 	verifiedQuiet bool, quiet quietRunCall, verifiedItems []proto.Item,
-	needSave, delivered bool, finishWatch func(),
+	needSave, delivered bool, finishWatch func(), archivePending ...bool,
 ) {
+	archiveWaiting := len(archivePending) > 0 && archivePending[0]
 	done := scheduledrun.RetryBounded(ctx, cmp.Or(c.turnPoll, 2*time.Second), 30*time.Second, 5, func() bool {
+		successApplied := false
 		if needSave {
 			if _, err := c.UpdateRunResultMissing(run, RunOK, "", true); err == nil {
 				switch c.persistedRunOutcome(ctx, run, verifiedQuiet) {
@@ -214,14 +214,25 @@ func (c *Component) retryIncompleteWatch(
 					return true
 				case persistedRunMatch:
 					needSave = false
-					c.applySavedRunSuccess(ctx, t, run, machine, sess, verifiedQuiet, quiet)
+					if archiveErr := c.applySavedRunSuccess(ctx, t, run, machine, sess, verifiedQuiet, quiet); archiveErr != nil {
+						archiveWaiting = true
+					} else {
+						archiveWaiting = false
+					}
+					successApplied = true
 				}
 			}
+		}
+		if archiveWaiting && verifiedQuiet && !successApplied {
+			if _, err := c.RecordQuietRun(run, quiet, machine, sess, t); err != nil {
+				return false
+			}
+			archiveWaiting = false
 		}
 		if !delivered && !verifiedQuiet {
 			delivered = c.relayConclusionVerified(ctx, t, run, machine, sess, "", verifiedItems, !needSave, len(verifiedItems) == 0)
 		}
-		if !needSave && delivered {
+		if !needSave && delivered && !archiveWaiting {
 			finishWatch()
 			return true
 		}
@@ -247,7 +258,7 @@ func (c *Component) retryIncompleteFailureRelay(ctx context.Context, t Task, run
 	}
 }
 
-func (c *Component) applySavedRunSuccess(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session, verifiedQuiet bool, quiet quietRunCall) {
+func (c *Component) applySavedRunSuccess(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session, verifiedQuiet bool, quiet quietRunCall) error {
 	if t.PageID != "" {
 		c.pageStatusChanged(t.PageID)
 	}
@@ -256,7 +267,9 @@ func (c *Component) applySavedRunSuccess(ctx context.Context, t Task, run Schedu
 	}
 	c.FinishScheduledTodo(ctx, t, run)
 	if verifiedQuiet {
-		c.RecordQuietRun(run, quiet, machine, sess)
+		if _, err := c.RecordQuietRun(run, quiet, machine, sess, t); err != nil {
+			return err
+		}
 	}
 	if failureNoticeTracked(t, run) {
 		if sess.SessionID != "" && sess.State != proto.StateNeedsYou {
@@ -265,6 +278,7 @@ func (c *Component) applySavedRunSuccess(ctx context.Context, t Task, run Schedu
 			c.SettleFailureNoticeNeutral(t, run)
 		}
 	}
+	return nil
 }
 
 func runMatchesTerminal(x, run ScheduleRun) bool {

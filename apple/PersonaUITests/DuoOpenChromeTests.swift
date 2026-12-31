@@ -84,6 +84,71 @@ final class DuoOpenChromeTests: XCTestCase {
         XCTAssertTrue(fold.waitForExistence(timeout: 5), "the column did not come back")
     }
 
+    /// Upright, the Assistant's bar stands in the status bar's row (#7682), clear of the clock at its trailing end: its
+    /// buttons start less than their own height from the window's top, where under the status bar they start well below it.
+    @MainActor func testTheBarSharesTheStatusBarsRowUpright() throws {
+        let fold = element("sidebar-fold-column"), button = element("assistant-sidebar-button"), face = element("persona-avatar")
+        XCTAssertTrue(face.waitForExistence(timeout: 20), "no bar:\n\(app.debugDescription)")
+        let window = app.windows.firstMatch.frame
+        guard window.height > window.width else { throw XCTSkip("upright only") }
+        if fold.exists, fold.isHittable { fold.tap() } // the column lies over the page
+        XCTAssertTrue(button.waitForExistence(timeout: 5) && button.isHittable, "no sidebar button to tap:\n\(app.debugDescription)")
+        XCTAssertLessThan(button.frame.minY, button.frame.height, "the bar is under the status bar: \(button.frame)")
+        XCTAssertGreaterThan(button.frame.minY, 0, "the bar runs off the screen: \(button.frame)")
+        XCTAssertLessThan(face.frame.midX, window.midX, "the bar does not make room for the clock: \(face.frame)")
+        shot("status-bar-row")
+        button.tap()
+        XCTAssertTrue(fold.waitForExistence(timeout: 5), "the button in the status bar's row did not open the column")
+    }
+
+    /// Upright, what stands at the trailing end of the Assistant's bar is beside the clock and battery, not under them, in
+    /// both layouts: under them iOS takes the tap for Control Center, and Session Info could not be opened.
+    @MainActor func testTheBarsTrailingButtonIsNotUnderTheClockUpright() throws {
+        let window = app.windows.firstMatch.frame
+        guard window.height > window.width else { throw XCTSkip("upright only") }
+        let arguments = app.launchArguments.filter { $0 != "-app.navigation" && $0 != "separate" }
+        for layout in ["separate", "sidebar"] {
+            app.terminate()
+            app.launchArguments = arguments + ["-app.navigation", layout, "-openAssistant", "server/b2e4d6f8-0000-4000-8000-000000000001"]
+            app.launchPinned()
+            let info = element("assistant-top-info"), title = element("persona-avatar"), fold = element("sidebar-fold-column")
+            XCTAssertTrue(info.waitForExistence(timeout: 20), "\(layout): no Session Info in the bar:\n\(app.debugDescription)")
+            if fold.exists, fold.isHittable { fold.tap() } // the column lies over the page
+            XCTAssertTrue(info.isHittable, "\(layout): Session Info is covered: \(info.frame)")
+            XCTAssertLessThanOrEqual(title.frame.maxX, info.frame.minX, "\(layout): the name runs under the button")
+            shot("trailing-button-\(layout)")
+            info.tap()
+            XCTAssertTrue(app.navigationBars["会话概览"].waitForExistence(timeout: 5), "\(layout): the tap did not open Session Info")
+        }
+    }
+
+    /// Upright, an Agent chat's header stands in the status bar's row too, folded and open, its buttons beside the clock and
+    /// its second row under it. Folded and open are told by the title each has.
+    @MainActor func testAnAgentsHeaderSharesTheStatusBarsRowUpright() throws {
+        let window = app.windows.firstMatch.frame
+        guard window.height > window.width else { throw XCTSkip("upright only") }
+        app.terminate()
+        app.launchArguments += ["-tab", "dev", "-openSession", "macbook/a1f3c2d4-0000-4000-8000-000000000001"]
+        app.launchPinned()
+        let more = element("chat.more"), slim = element("chat.compactTitle"), title = element("chat.title")
+        XCTAssertTrue(more.waitForExistence(timeout: 20), "no header:\n\(app.debugDescription)")
+        sleep(3) // the landing folds the header
+        for state in ["as it landed", "after a tap on the slim title"] {
+            if state != "as it landed" {
+                guard slim.exists else { break }
+                slim.tap()
+                XCTAssertTrue(title.waitForExistence(timeout: 5), "the header did not open")
+                let row = element("chat.sibling")
+                XCTAssertTrue(row.exists && row.frame.minY > more.frame.maxY, "the second row is not under the first")
+            }
+            XCTAssertLessThan(more.frame.minY, 44, "\(state): the header is under the status bar: \(more.frame)")
+            XCTAssertTrue(more.isHittable, "\(state): ⋯ is covered: \(more.frame)")
+            shot("agent-header")
+        }
+        more.tap()
+        XCTAssertTrue(app.collectionViews.buttons.firstMatch.waitForExistence(timeout: 5), "⋯ did not open its menu")
+    }
+
     /// Search covers the window, as ChatGPT's (#3705), from the column's foot (#4206): its field at the foot over the
     /// keyboard with × beside it, Chats and Agents over the results; what is typed narrows them, a row opens its
     /// conversation, × closes.

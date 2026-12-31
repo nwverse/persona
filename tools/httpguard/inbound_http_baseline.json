@@ -1,0 +1,6 @@
+{
+  "description": "Shrink-only baseline of Slowloris-prone HTTP servers (bare http.ListenAndServe/ListenAndServeTLS or http.Server without a positive ReadHeaderTimeout) and unbounded json.NewDecoder calls on HTTP request/response bodies in extensions/ non-test Go code. Counts may stay the same or decrease, never increase; files not listed allow 0. Use http.Server{ReadHeaderTimeout: ...} and wrap HTTP bodies with http.MaxBytesReader or io.LimitReader before json.NewDecoder.",
+  "files": {
+    "extensions/recording/internal/recording/capturelive/state.go": 1
+  }
+}

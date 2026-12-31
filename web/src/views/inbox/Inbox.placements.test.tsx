@@ -171,12 +171,20 @@ describe("projectInboxListToolbar", () => {
     expect(reg.showSourceScopes).toBe(false);
 
     const cmp = projectInboxListToolbar(snapshot, "compact");
-    expect(cmp.visible).toEqual([INBOX_FILTERS, INBOX_SEARCH]);
-    expect(cmp.showFolders).toBe(false);
-    expect(cmp.showSourceScopes).toBe(false);
-    expect(cmp.showHistory).toBe(false);
-    expect(cmp.showHistoryRefresh).toBe(false);
-    expect(cmp.showSelectionActions).toBe(false);
+    expect(cmp.visible).toEqual([
+      INBOX_FILTERS,
+      INBOX_SEARCH,
+      INBOX_FOLDERS,
+      INBOX_SOURCE_SCOPES,
+      INBOX_HISTORY,
+      INBOX_HISTORY_REFRESH,
+      INBOX_SELECTION_ACTIONS,
+    ]);
+    expect(cmp.showFolders).toBe(true);
+    expect(cmp.showSourceScopes).toBe(true);
+    expect(cmp.showHistory).toBe(true);
+    expect(cmp.showHistoryRefresh).toBe(true);
+    expect(cmp.showSelectionActions).toBe(true);
   });
 
   it("keeps unadopted Phase 5-3 tail entries visible on pre-upgrade baselines and honors explicit hides", () => {
@@ -331,9 +339,9 @@ describe("Inbox and InboxList runtime placement wiring", () => {
       });
     }
 
-    // Source/Kind filter menus are hidden by core/inbox.filters = hidden.
+    // Filter popover trigger is hidden by core/inbox.filters = hidden.
     expect(host.querySelector("[data-inbox-filters]")).toBeNull();
-    expect(host.querySelector("[data-filter-menu]")).toBeNull();
+    expect(host.querySelector("[data-filter-popover-trigger]")).toBeNull();
 
     // Host-protected toolbar actions (Clean up all + overflow menu) remain reachable.
     const protectedActions = host.querySelector<HTMLElement>('[data-inbox-toolbar] [data-ui-protected="true"]');

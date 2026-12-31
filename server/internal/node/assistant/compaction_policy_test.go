@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,12 +44,13 @@ func TestCompactionDeclaredPolicyAndIdleCompactable(t *testing.T) {
 			if got := tt.p.CodexLimit(); got != tt.codex {
 				t.Fatalf("codex limit %d, want %d", got, tt.codex)
 			}
-			proc := &idleReleaseProc{agent: "claude", compactIdleAt: tt.p.IdleThreshold(), contextTokens: tt.p.IdleThreshold() - 1}
-			if IdleCompactable(proc, IdleCompactDefault) {
+			proc := newProcess(agentexec.ProcessStart{Agent: "claude", CompactIdleAt: tt.p.IdleThreshold()})
+			proc.context = tt.p.IdleThreshold() - 1
+			if idleCompactable(proc) {
 				t.Fatal("compacts below idle threshold")
 			}
-			proc.contextTokens++
-			if !IdleCompactable(proc, IdleCompactDefault) {
+			proc.context++
+			if !idleCompactable(proc) {
 				t.Fatal("does not compact at idle threshold")
 			}
 		})
@@ -338,8 +340,7 @@ func (d *fakeSettingsDoc) Marshal() ([]byte, error) {
 type fakeCompactionSettingsDeps struct {
 	origin      string
 	visitor     bool
-	oneMemory   bool
-	larkMemOff  bool
+	memoryOff   bool
 	memDir      string
 	writtenData []byte
 }
@@ -350,8 +351,7 @@ func (d *fakeCompactionSettingsDeps) LoadSettings(string, string) (SettingsDoc, 
 func (d *fakeCompactionSettingsDeps) MergeOwnSettings(SettingsDoc, string, string) error { return nil }
 func (d *fakeCompactionSettingsDeps) Origin(string) string                               { return d.origin }
 func (d *fakeCompactionSettingsDeps) Visitor(string) bool                                { return d.visitor }
-func (d *fakeCompactionSettingsDeps) OneMemory(string) bool                              { return d.oneMemory }
-func (d *fakeCompactionSettingsDeps) LarkAutoMemoryOff() bool                            { return d.larkMemOff }
+func (d *fakeCompactionSettingsDeps) LocalMemoryOff(string) bool                         { return d.memoryOff }
 func (d *fakeCompactionSettingsDeps) ConversationMemoryDir(string, string) string        { return d.memDir }
 func (d *fakeCompactionSettingsDeps) InboxOrigin() string                                { return "inbox" }
 func (d *fakeCompactionSettingsDeps) AddNoProxy(base string, lookup func(string) string) (string, string) {
@@ -392,6 +392,19 @@ func TestBuildCompactionSettings(t *testing.T) {
 	env = got["env"].(map[string]any)
 	if env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" || got["autoMemoryDirectory"] != nil {
 		t.Fatalf("inbox auto-memory not disabled: %v", got)
+	}
+
+	// A folder whose local memory is off gets none either.
+	deps.memoryOff = true
+	if _, err := BuildCompactionSettings(deps, "s3", "/cwd", "", cs); err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	if err := json.Unmarshal(deps.writtenData, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["env"].(map[string]any)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" || got["autoMemoryDirectory"] != nil {
+		t.Fatalf("local memory off left auto-memory on: %v", got)
 	}
 	if _, set := env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"]; set {
 		t.Fatal("direct profile disabled bundled skills")

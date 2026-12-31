@@ -35,11 +35,17 @@ func TestHideDispatchedAgentsSettingGetSetAndCatalog(t *testing.T) {
 	if CardTitleKeys[HideDispatchedAgentsKey] != "title_hide_dispatched_agents" {
 		t.Fatalf("CardTitleKeys[%q] = %q", HideDispatchedAgentsKey, CardTitleKeys[HideDispatchedAgentsKey])
 	}
-	if !ReversibleSettingAutoApproved(HideDispatchedAgentsKey) {
-		t.Fatalf("%s should be Tier 1 display-only reversible", HideDispatchedAgentsKey)
+	if ReversibleSettingAutoApproved(HideDispatchedAgentsKey) || InternalFleetAutoApproved(HideDispatchedAgentsKey) {
+		t.Fatalf("the assistant may change %s without asking", HideDispatchedAgentsKey)
+	}
+	if IsTemplateExcluded(HideDispatchedAgentsKey) {
+		t.Fatalf("a template the owner applies may no longer carry %s", HideDispatchedAgentsKey)
 	}
 
-	prefs := &fakeHideDispatchedStore{}
+	if !strings.Contains(entry.Value, "default true") || !strings.Contains(entry.About, "on (the default)") {
+		t.Fatalf("catalog entry should describe default true: %+v", entry)
+	}
+	prefs := &fakeHideDispatchedStore{on: true}
 	type adapted struct {
 		summary  string
 		cardText func(i18n.Lang) string
@@ -56,7 +62,7 @@ func TestHideDispatchedAgentsSettingGetSetAndCatalog(t *testing.T) {
 	set := HideDispatchedAgentsSet(func() *fakeHideDispatchedStore { return prefs }, adapt)
 
 	got, err := get(t.Context())
-	if err != nil || got != "false" {
+	if err != nil || got != "true" {
 		t.Fatalf("default get = %q, %v", got, err)
 	}
 	if _, err := set(t.Context(), json.RawMessage(`"yes"`)); err == nil {
@@ -65,23 +71,23 @@ func TestHideDispatchedAgentsSettingGetSetAndCatalog(t *testing.T) {
 	if _, err := set(t.Context(), json.RawMessage(`null`)); err == nil {
 		t.Fatal("null value should fail")
 	}
-	ch, err := set(t.Context(), json.RawMessage(`false`))
+	ch, err := set(t.Context(), json.RawMessage(`true`))
 	if err != nil || ch.apply != nil || !strings.Contains(ch.summary, "unchanged") {
 		t.Fatalf("unchanged set = %+v, %v", ch, err)
 	}
-	ch, err = set(t.Context(), json.RawMessage(`true`))
+	ch, err = set(t.Context(), json.RawMessage(`false`))
 	if err != nil || ch.apply == nil || ch.cardText == nil || ch.cardText(i18n.En) == "" {
-		t.Fatalf("enable set = %+v, %v", ch, err)
+		t.Fatalf("disable set = %+v, %v", ch, err)
 	}
 	applied, err := ch.apply(t.Context())
 	if err != nil || !strings.Contains(applied, HideDispatchedAgentsKey) {
-		t.Fatalf("apply true = %q, %v", applied, err)
+		t.Fatalf("apply false = %q, %v", applied, err)
 	}
-	if !prefs.on || prefs.refreshes != 1 {
+	if prefs.on || prefs.refreshes != 1 {
 		t.Fatalf("cached=%v refreshes=%d", prefs.on, prefs.refreshes)
 	}
 	got, err = get(t.Context())
-	if err != nil || got != "true" {
-		t.Fatalf("get after true = %q, %v", got, err)
+	if err != nil || got != "false" {
+		t.Fatalf("get after false = %q, %v", got, err)
 	}
 }

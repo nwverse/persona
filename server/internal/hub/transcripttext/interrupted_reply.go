@@ -28,7 +28,23 @@ type NodeCall func(ctx context.Context, method string, params any, out any) erro
 // the nearest user input before that placeholder, so a two-turn page cannot attribute the current turn to the first
 // prompt on it. A page without that input is not eligible.
 func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto.Item, call ManagerCall) []proto.Item {
-	if call == nil || machineID == "" || sessionID == "" || len(items) == 0 {
+	if call == nil {
+		return items
+	}
+	return markSettled(ctx, machineID, sessionID, items, probeFeed(call))
+}
+
+// noticeProbe says whether the recovery notice of owner's exchange exists (hasRecoveryNotice, or Notices' answer).
+type noticeProbe func(ctx context.Context, machineID, sessionID string, owner proto.Item) (bool, error)
+
+func probeFeed(call ManagerCall) noticeProbe {
+	return func(ctx context.Context, machineID, sessionID string, owner proto.Item) (bool, error) {
+		return hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
+	}
+}
+
+func markSettled(ctx context.Context, machineID, sessionID string, items []proto.Item, probe noticeProbe) []proto.Item {
+	if probe == nil || machineID == "" || sessionID == "" || len(items) == 0 {
 		return items
 	}
 	last := candidateIndex(items)
@@ -39,7 +55,7 @@ func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto
 	if !ok {
 		return items
 	}
-	settled, err := hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
+	settled, err := probe(ctx, machineID, sessionID, owner)
 	if err != nil || !settled {
 		return items
 	}
@@ -52,6 +68,13 @@ func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto
 // MarkItem handles a single-item response by checking the latest turn page. The full-item route has no page owner and
 // must not match a notice from an older exchange.
 func MarkItem(ctx context.Context, machineID, sessionID string, item proto.Item, nodeCall NodeCall, call ManagerCall) proto.Item {
+	if call == nil {
+		return item
+	}
+	return markItem(ctx, machineID, sessionID, item, nodeCall, probeFeed(call))
+}
+
+func markItem(ctx context.Context, machineID, sessionID string, item proto.Item, nodeCall NodeCall, probe noticeProbe) proto.Item {
 	if item.Role != "assistant" || !item.RuntimePlaceholder || !transcript.ReplyPlaceholder(item.Text) || nodeCall == nil {
 		return item
 	}
@@ -63,7 +86,7 @@ func MarkItem(ctx context.Context, machineID, sessionID string, item proto.Item,
 	}, &page); err != nil || len(page.Items) == 0 {
 		return item
 	}
-	marked := MarkSettled(ctx, machineID, sessionID, page.Items, call)
+	marked := markSettled(ctx, machineID, sessionID, page.Items, probe)
 	for i := range marked {
 		if marked[i].ID == item.ID {
 			return marked[i]
@@ -72,33 +95,66 @@ func MarkItem(ctx context.Context, machineID, sessionID string, item proto.Item,
 	return item
 }
 
-// RefreshPage reprojects a node page after a recovery feed event. It returns the raw session.items payload with the
-// item list replaced, or false when the event belongs to an exchange that is no longer the latest one.
-func RefreshPage(ctx context.Context, machineID, sessionID string, raw []byte, call ManagerCall) ([]byte, bool) {
-	var payload map[string]json.RawMessage
-	if json.Unmarshal(raw, &payload) != nil {
-		return nil, false
+// MarkPage is MarkSettled for one HTTP page. A catch-up page can start after the user's message; the placeholder's
+// owner is then looked up on the latest turn, so that filling a gap cannot undo an interruption already shown.
+func MarkPage(ctx context.Context, machineID, sessionID string, items []proto.Item, nodeCall NodeCall, call ManagerCall) []proto.Item {
+	if call == nil {
+		return items
 	}
+	return markPage(ctx, machineID, sessionID, items, nodeCall, probeFeed(call))
+}
+
+func markPage(ctx context.Context, machineID, sessionID string, items []proto.Item, nodeCall NodeCall, probe noticeProbe) []proto.Item {
+	marked := markSettled(ctx, machineID, sessionID, items, probe)
+	last := candidateIndex(marked)
+	if last < 0 {
+		return marked
+	}
+	if _, ok := ownerBeforeCandidate(marked, last); ok {
+		return marked // judged by its own owner
+	}
+	found := markItem(ctx, machineID, sessionID, marked[last], nodeCall, probe)
+	if found.Kind == marked[last].Kind {
+		return marked
+	}
+	out := slices.Clone(marked)
+	out[last] = found
+	return out
+}
+
+// RefreshPage emits only the placeholder changed by a recovery notice. Replaying the
+// node's entire turn would replace a subscriber's folded work with raw tool rows.
+// The update covers that item's line and nothing else: the page's to_seq would tell a client that is still missing
+// rows that it has them all, and no span at all has the phone apps take the item's seq as covered.
+func RefreshPage(ctx context.Context, machineID, sessionID string, raw []byte, call ManagerCall) ([]byte, bool) {
 	var page struct {
-		Items []proto.Item `json:"items"`
+		History       string       `json:"history"`
+		ClearFloorSeq *int         `json:"clear_floor_seq"`
+		Items         []proto.Item `json:"items"`
 	}
 	if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 {
 		return nil, false
 	}
 	items := MarkSettled(ctx, machineID, sessionID, page.Items, call)
-	if len(items) == 0 {
+	changed := -1
+	for i := range items {
+		if items[i].Kind != page.Items[i].Kind {
+			changed = i
+			break
+		}
+	}
+	if changed < 0 {
 		return nil, false
 	}
-	encoded, err := json.Marshal(items)
-	if err != nil {
-		return nil, false
-	}
-	sessionIDJSON, err := json.Marshal(sessionID)
-	if err != nil {
-		return nil, false
-	}
-	payload["session_id"], payload["items"] = sessionIDJSON, encoded
-	out, err := json.Marshal(payload)
+	seq := items[changed].Seq
+	out, err := json.Marshal(struct {
+		SessionID     string       `json:"session_id"`
+		History       string       `json:"history,omitempty"`
+		ClearFloorSeq *int         `json:"clear_floor_seq,omitempty"`
+		FromSeq       int          `json:"from_seq"`
+		ToSeq         int          `json:"to_seq"`
+		Items         []proto.Item `json:"items"`
+	}{sessionID, page.History, page.ClearFloorSeq, seq - 1, seq, items[changed : changed+1]})
 	if err != nil {
 		return nil, false
 	}

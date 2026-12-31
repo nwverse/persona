@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
 func workspaceList(t *testing.T, n *Node) []proto.Workspace {
@@ -22,6 +24,22 @@ func workspaceList(t *testing.T, n *Node) []proto.Workspace {
 		t.Fatal(err)
 	}
 	return raw.(proto.WorkspacesResponse).Workspaces
+}
+
+// namingGuardPreview resolves a naming preview through the node RPC table. The
+// owner package owns the implementation; this thin root helper serves the
+// shared testkit workspace plan builder.
+func namingGuardPreview(t *testing.T, n *Node, source workspacenaming.Source) workspacenaming.Preview {
+	t.Helper()
+	raw, err := json.Marshal(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := n.handle(t.Context(), "workspace.naming.resolve", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out.(workspacenaming.Preview)
 }
 
 func TestWorkspacesListHerdrEmptyAndShellSpaces(t *testing.T) {
@@ -119,6 +137,11 @@ func TestWorkspacesCatalogKeepsProjectSeparateFromWorkspaceParents(t *testing.T)
 	}
 }
 
+func TestWorkspacesCatalogJoinsProjectGroupsByID(t *testing.T) {
+	n, _, o, _, _ := orcaNode(t)
+	orcaisotest.CheckProjectGroups(t, o, func() map[string]proto.Workspace { return catalog(t, n) })
+}
+
 func TestWorkspacesListHerdrCoreEmptySpaces(t *testing.T) {
 	n, f, hc, _ := hcNode(t)
 	hc.doc = map[string]any{"spaces": []any{
@@ -151,7 +174,7 @@ func (h *workspaceHost) Snapshot(context.Context) (*host.Layout, error) {
 func TestWorkspacesListKeepsSameNamedSourcesAndReportsFailure(t *testing.T) {
 	a := &workspaceHost{bareHost: bareHost{kind: host.Orca}, spaces: []host.Space{{ID: "same", Label: "project"}}}
 	b := &workspaceHost{bareHost: bareHost{kind: host.HerdrCore}, spaces: []host.Space{{ID: "same", Label: "project"}}}
-	n := &Node{hosts: host.NewRegistry(a, b), state: newState()}
+	n := &Node{hosts: host.NewRegistry(a, b), state: newRecords()}
 	w := workspaceList(t, n)
 	if len(w) != 2 || w[0].Source == w[1].Source || w[0].SourceID != w[1].SourceID || w[0].Cwd != "" {
 		t.Fatalf("workspaces = %+v", w)
@@ -175,7 +198,7 @@ func TestWorkspacesListKeepsSameNamedSourcesAndReportsFailure(t *testing.T) {
 func TestWorkspacesListEmptyHostWithFailedSource(t *testing.T) {
 	empty := &workspaceHost{bareHost: bareHost{kind: host.Herdr}}
 	failed := &workspaceHost{bareHost: bareHost{kind: host.Botmux}, err: errors.New("botmux observe: timeout")}
-	n := &Node{hosts: host.NewRegistry(empty, failed), state: newState()}
+	n := &Node{hosts: host.NewRegistry(empty, failed), state: newRecords()}
 	raw, err := n.handle(context.Background(), "workspaces.list", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +223,7 @@ func TestWorkspacesListSkipsHostsNotRunning(t *testing.T) {
 		err: host.Mark(errors.New("orca is not running: open orca-runtime.json: no such file or directory"), host.ErrNotRunning)}
 	botmux := &workspaceHost{bareHost: bareHost{kind: host.Botmux},
 		err: host.Mark(errors.New("botmux is too old to list its sessions"), host.ErrNotRunning)}
-	n := &Node{hosts: host.NewRegistry(herdr, orca, botmux), state: newState()}
+	n := &Node{hosts: host.NewRegistry(herdr, orca, botmux), state: newRecords()}
 	got, err := n.listWorkspaces(context.Background())
 	if err != nil || len(got.Workspaces) != 1 || got.Workspaces[0].Source != host.Herdr || len(got.Errors) != 0 {
 		t.Fatalf("with engines not running = %+v, %v", got, err)
@@ -228,8 +251,8 @@ func TestWorkspaceResolveCanonicalDirectory(t *testing.T) {
 	if err := os.Symlink(real, alias); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: home, state: newState()}
-	w, err := n.resolveWorkspace("~/alias", false)
+	n := &Node{home: home, state: newRecords()}
+	w, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, "~/alias", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +273,7 @@ func TestWorkspaceResolveCanonicalDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"", "project", "~other/project", filename, filepath.Join(home, "missing"), cloud, cloudAlias} {
-		if _, err := n.resolveWorkspace(path, false); err == nil {
+		if _, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, path, false); err == nil {
 			t.Errorf("accepted invalid directory %q", path)
 		}
 	}
@@ -258,55 +281,11 @@ func TestWorkspaceResolveCanonicalDirectory(t *testing.T) {
 	if err != nil || raw.(proto.Workspace).Cwd != canonical {
 		t.Fatalf("resolve RPC = %+v, %v", raw, err)
 	}
-}
-
-func TestWorkspaceResolveDirectoryFallback(t *testing.T) {
-	dir := t.TempDir()
-	canonical, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := n.handle(context.Background(), "workspace.resolve", nil); err == nil || !strings.Contains(err.Error(), "absolute directory") {
+		t.Fatalf("empty resolve params = %v, want path error", err)
 	}
-	missing := filepath.Join(dir, "missing")
-	_, evalErr := filepath.EvalSymlinks(missing)
-	if !errors.Is(evalErr, os.ErrNotExist) {
-		t.Fatalf("EvalSymlinks(%q) = %v, want a missing-path error", missing, evalErr)
-	}
-	open := workspaceDirectoryFromHandle
-	t.Cleanup(func() { workspaceDirectoryFromHandle = open })
-
-	n := &Node{home: dir}
-	for _, tc := range []struct {
-		name, path, fallback string
-		wantFallback         bool
-		wantErr              error
-	}{
-		{name: "recovered", path: missing, fallback: canonical, wantFallback: true},
-		{name: "failed", path: missing, wantFallback: true, wantErr: evalErr},
-		{name: "existing", path: dir},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			called := false
-			workspaceDirectoryFromHandle = func(path string) string {
-				called = true
-				if path != tc.path {
-					t.Fatalf("fallback called with %q, want %q", path, tc.path)
-				}
-				return tc.fallback
-			}
-			w, err := n.resolveWorkspace(tc.path, false)
-			if called != tc.wantFallback {
-				t.Errorf("fallback called = %t, want %t", called, tc.wantFallback)
-			}
-			if tc.wantErr != nil {
-				if !errors.Is(err, os.ErrNotExist) || err.Error() != "resolve workspace directory: "+tc.wantErr.Error() {
-					t.Fatalf("resolveWorkspace = %v, want wrapped EvalSymlinks error %v", err, tc.wantErr)
-				}
-				return
-			}
-			if err != nil || w.Cwd != canonical || w.ID != canonical || w.SourceID != canonical {
-				t.Fatalf("resolveWorkspace = %+v, %v, want path %q", w, err, canonical)
-			}
-		})
+	if _, err := n.handle(context.Background(), "workspace.create", nil); err == nil || !strings.Contains(err.Error(), "project name") {
+		t.Fatalf("empty create params = %v, want name error", err)
 	}
 }
 
@@ -342,13 +321,19 @@ func TestWorkspaceSessionCanonicalDirectory(t *testing.T) {
 	if len(w) != 1 || w[0].Cwd != sessions[sidA].WorkspaceCwd {
 		t.Fatalf("workspace and session physical paths differ: %+v / %+v", w, sessions[sidA])
 	}
-	resolved, err := n.resolveWorkspace(alias, false)
+	resolved, err := n.localWorkspace().ResolveWorkspace(localWorkspaceHost{n}, alias, false)
 	if err != nil || resolved.Cwd != sessions[sidA].WorkspaceCwd {
 		t.Fatalf("directory binding and session physical paths differ: %+v / %v", resolved, err)
 	}
 }
 
-func TestWorkspaceSessionDirectoryCacheRefreshes(t *testing.T) {
+// TestWorkspaceSessionDirectoryCacheReusesFreshResolution covers the node's
+// cache wiring through its public resolution behavior: a symlinked directory
+// resolves to its physical identity and repeated inventory calls reuse the
+// fresh answer. TTL expiry and eviction are owned by
+// taskworkspace/local.SessionDirectoryCache and tested there with an
+// injected clock (session_directory_cache_test.go).
+func TestWorkspaceSessionDirectoryCacheReusesFreshResolution(t *testing.T) {
 	home := t.TempDir()
 	first, second, alias := filepath.Join(home, "first"), filepath.Join(home, "second"), filepath.Join(home, "alias")
 	for _, path := range []string{first, second} {
@@ -361,7 +346,6 @@ func TestWorkspaceSessionDirectoryCacheRefreshes(t *testing.T) {
 	}
 	n := &Node{home: home}
 	wantFirst, _ := filepath.EvalSymlinks(first)
-	wantSecond, _ := filepath.EvalSymlinks(second)
 	if got := n.sessionWorkspaceCwd(alias); got != wantFirst {
 		t.Fatalf("initial directory = %q, want %q", got, wantFirst)
 	}
@@ -373,14 +357,6 @@ func TestWorkspaceSessionDirectoryCacheRefreshes(t *testing.T) {
 	}
 	if got := n.sessionWorkspaceCwd(alias); got != wantFirst {
 		t.Fatalf("repeated inventory did not reuse directory cache: %q", got)
-	}
-	n.workspaceDirs.Lock()
-	entry := n.workspaceDirs.entries[alias]
-	entry.at = time.Now().Add(-workspaceDirectoryCacheTTL)
-	n.workspaceDirs.entries[alias] = entry
-	n.workspaceDirs.Unlock()
-	if got := n.sessionWorkspaceCwd(alias); got != wantSecond {
-		t.Fatalf("expired identity = %q, want %q", got, wantSecond)
 	}
 	for _, path := range []string{"", "relative", filepath.Join(home, "missing"), filepath.Join(home, "Library", "Mobile Documents")} {
 		if got := n.sessionWorkspaceCwd(path); got != "" {

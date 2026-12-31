@@ -258,10 +258,14 @@ def main():
         if idx + 1 >= len(sys.argv) or not sys.argv[idx + 1] or sys.argv[idx + 1].startswith("-"):
             sys.exit("--only requires a bundle identifier")
         only = sys.argv[idx + 1]
-    # Before the prune too: ios-release.yml prunes first, and a release that cannot go on must not revoke anything.
-    if HOMEKIT and only in (None, APP):
+        if only not in TARGETS:
+            known = ", ".join(sorted(TARGETS))
+            sys.exit(f"unknown --only bundle identifier: {only} (configured targets: {known})")
+    # The prune affects the whole account, even with --only for an extension.
+    prune = "--prune-ci-dev-certificates" in sys.argv
+    if HOMEKIT and (prune or only in (None, APP)):
         require_homekit()
-    if "--prune-ci-dev-certificates" in sys.argv:
+    if prune:
         keep = KEEP_CI_DEVELOPMENT_CERTIFICATES
         if "--prune-keep" in sys.argv:
             idx = sys.argv.index("--prune-keep")

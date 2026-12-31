@@ -207,3 +207,31 @@ func TestRelayTierAliasesWithoutMarkerKeepBareIDsAndNumericWindow(t *testing.T) 
 		t.Errorf("explicit marked target field: got %q, want vendor/glm-model[1m]", got)
 	}
 }
+
+// providerModelArg keeps tier aliases bare when DisableOneMillionSuffix is true
+// while the default launcher continues to emit "[1m]". Moved from
+// internal/node/launcherenv_suffix_test.go (W13-2H).
+func TestProviderModelArgHonorSuffixCapability(t *testing.T) {
+	t.Parallel()
+	bare := relayWindowLauncher(true)
+	marked := relayWindowLauncher(false)
+	marked.Name = "relay-marked"
+
+	for _, tc := range []struct {
+		alias, wantBare, wantMarked string
+	}{
+		{"opus[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
+		{"sonnet[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
+		{"fable[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
+		{"best[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
+		{"opusplan[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
+		{"haiku[1m]", "vendor/flash-model", "vendor/flash-model[1m]"},
+	} {
+		if got := providerModelArg(bare, tc.alias); got != tc.wantBare {
+			t.Errorf("bare providerModelArg(%q) = %q, want %q", tc.alias, got, tc.wantBare)
+		}
+		if got := providerModelArg(marked, tc.alias); got != tc.wantMarked {
+			t.Errorf("control providerModelArg(%q) = %q, want %q", tc.alias, got, tc.wantMarked)
+		}
+	}
+}

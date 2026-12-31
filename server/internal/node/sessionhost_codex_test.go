@@ -3,7 +3,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"slices"
@@ -11,13 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
-
-// codexHandoverTestStdin records what a conversation wrote to its app-server.
-type codexHandoverTestStdin struct{ bytes.Buffer }
-
-func (*codexHandoverTestStdin) Close() error { return nil }
 
 func TestCodexRuntimesRegistered(t *testing.T) {
 	rt, ok := runnerRuntimes[runnerRuntimeCodex].(codexRunner)
@@ -32,57 +28,33 @@ func TestCodexRuntimesRegistered(t *testing.T) {
 	}
 }
 
-func TestCodexProtocolLedgerSettlesOnlyWrittenAnswers(t *testing.T) {
-	stdin := &codexHandoverTestStdin{}
-	p := &assistantProc{agent: "codex", stdin: stdin}
-	c := &codexConn{p: p, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{}}
-	l := trackCodexProtocol(c)
-	defer forgetCodexLedger(c)
-	if codexLedgerOf(c) != l {
-		t.Fatal("the ledger is not kept for its connection")
-	}
-	expires := time.Now().Add(time.Hour).UTC()
-	l.asked(codexPendingAsk{ID: json.RawMessage(`"b"`), Method: "item/commandExecution/requestApproval", ExpiresAt: expires})
-	l.asked(codexPendingAsk{ID: json.RawMessage(`7`), Method: "item/fileChange/requestApproval", ExpiresAt: expires})
-
-	// A request of the node's own with the same id is not an answer.
-	if err := c.send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "turn/start", "params": map[string]any{}}); err != nil {
-		t.Fatal(err)
-	}
-	if got := len(l.pending()); got != 2 {
-		t.Fatalf("pending after a request = %d, want 2", got)
-	}
-	c.reply(json.RawMessage(`7`), map[string]any{"decision": "accept"})
-	pending := l.pending()
-	if len(pending) != 1 || string(pending[0].ID) != `"b"` || !pending[0].ExpiresAt.Equal(expires) {
-		t.Fatalf("pending after the answer = %+v, want only \"b\" with its expiry", pending)
-	}
-	if !strings.Contains(stdin.String(), `"result":{"decision":"accept"}`) {
-		t.Fatalf("the answer was not written: %q", stdin.String())
-	}
-	c.replyError(json.RawMessage(`"b"`), -32601, "refused")
-	if got := l.pending(); len(got) != 0 {
-		t.Fatalf("pending after the error answer = %+v, want none", got)
-	}
-}
-
 func TestCodexHandOffCarriesProtocolState(t *testing.T) {
-	p := &assistantProc{id: "0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee", agent: "codex", launcher: "codex", cwd: "/work",
-		runner: &runnerProcess{conv: "proc-0123456789abcdef", runtime: runnerRuntimeCodex}, busy: true, turnInterrupted: true}
-	p.partial.WriteString("half an answer")
-	c := &codexConn{p: p, key: "proc-0123456789abcdef", memDir: "/mem", pending: map[int64]chan codexReply{9: nil, 4: nil},
-		asks: map[string]context.CancelFunc{}, files: map[string][]string{"item-1": {"a.go"}}, threadID: "thread-1", turnID: "turn-2",
-		endedTurnID: "turn-1", nextID: 9, serviceTier: "fast", resumeSource: codexSource{home: "/codex-home", thread: "thread-1"}}
-	p.cx = c
-	l := trackCodexProtocol(c)
+	stdin := &lineSink{}
+	p := testProcAt(agentexec.ProcessStart{ID: "0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee", Agent: "codex", Launcher: "codex", Cwd: "/work", Stdin: stdin}, agentexec.ProcessRun{Busy: true, Interrupted: true, Partial: "half an answer"}, modelExecution{}, func(p *nodeassistant.Process) {
+		p.WatchedOn(nodeassistant.NewRunner("proc-0123456789abcdef", runnerRuntimeCodex, nil), nil, false)
+	})
+	c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-0123456789abcdef", MemDir: "/mem", Files: map[string][]string{"item-1": {"a.go"}}, Thread: "thread-1", Turn: "turn-2",
+		EndedTurn: "turn-1", NextID: 7, ServiceTier: "fast", ResumeHome: "/codex-home", ResumeThread: "thread-1"}, nil)
+	for range 2 { // two requests of the node's own are not answered yet
+		go func() { _ = c.Call(t.Context(), "thread/read", nil, nil) }()
+	}
+	waitFor(t, "both requests to go out", func() bool { return strings.Count(stdin.String(), "\n") == 2 })
 	expires := time.Now().Add(10 * time.Minute).UTC().Truncate(time.Second)
-	l.asked(codexPendingAsk{ID: json.RawMessage(`12`), Method: "item/fileChange/requestApproval", Params: json.RawMessage(`{"itemId":"item-1"}`), ExpiresAt: expires})
+	c.AskAgain(agentexec.CodexAsk{ID: agentexec.CodexRequestID(`12`), Method: "item/fileChange/requestApproval", Params: agentexec.CodexPayload(`{"itemId":"item-1"}`), ExpiresAt: expires},
+		func(context.Context) {}, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+	t.Cleanup(c.Exited)
 
-	blob, err := codexRunner{agent: runnerRuntimeCodex}.handOff("", p, 41, nil)
+	blob, err := codexRunner{agent: runnerRuntimeCodex}.handOff("", p, 41)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if codexLedgerOf(c) != nil {
+	if asks := `"asks":[{"id":12,"method":"item/fileChange/requestApproval","params":{"itemId":"item-1"},"expires_at":"` + expires.Format(time.RFC3339) + `"}]`; !strings.Contains(string(blob), asks) {
+		t.Fatalf("the unanswered request is not written as %s: %s", asks, blob)
+	}
+	if len(c.Unanswered()) != 0 {
 		t.Fatal("the ledger stays with a handed-over connection")
 	}
 	var h codexHandover
@@ -90,14 +62,14 @@ func TestCodexHandOffCarriesProtocolState(t *testing.T) {
 		t.Fatal(err)
 	}
 	switch {
-	case h.Version != codexHandoverVersion || h.Agent != runnerRuntimeCodex || h.Key != c.key || h.MemDir != "/mem":
+	case h.Version != codexHandoverVersion || h.Agent != runnerRuntimeCodex || h.Key != c.StartedWith().Key || h.MemDir != "/mem":
 		t.Fatalf("identity = %+v", h)
-	case h.Proc.Conv != p.id || h.Proc.LastSeq != 41 || !h.Proc.Busy || h.Proc.Partial != "half an answer" || h.Proc.Cwd != "/work":
+	case h.Proc.Conv != p.ID() || h.Proc.LastSeq != 41 || !h.Proc.Busy || h.Proc.Partial != "half an answer" || h.Proc.Cwd != "/work":
 		t.Fatalf("process state = %+v", h.Proc)
 	case h.ThreadID != "thread-1" || h.TurnID != "turn-2" || h.EndedTurnID != "turn-1" || !h.Interrupted || h.ServiceTier != "fast":
 		t.Fatalf("thread state = %+v", h)
-	case h.NextID != 9 || !slices.Equal(h.Pending, []int64{4, 9}):
-		t.Fatalf("requests = next %d pending %v, want 9 and [4 9]", h.NextID, h.Pending)
+	case h.NextID != 9 || !slices.Equal(h.Pending, []int64{8, 9}):
+		t.Fatalf("requests = next %d pending %v, want 9 and [8 9]", h.NextID, h.Pending)
 	case len(h.Asks) != 1 || string(h.Asks[0].ID) != "12" || !h.Asks[0].ExpiresAt.Equal(expires) || string(h.Asks[0].Params) != `{"itemId":"item-1"}`:
 		t.Fatalf("asks = %+v", h.Asks)
 	case !slices.Equal(h.Files["item-1"], []string{"a.go"}):
@@ -105,23 +77,28 @@ func TestCodexHandOffCarriesProtocolState(t *testing.T) {
 	case h.ResumeHome != "/codex-home" || h.ResumeThread != "thread-1":
 		t.Fatalf("resume source = %q %q", h.ResumeHome, h.ResumeThread)
 	}
-	entry := sessionhost.Hosted{Conv: sessionhost.ConvID(c.key), Runtime: runnerRuntimeCodex, HostImpl: sessionhost.ImplNodeRunner, AdapterBlob: blob}
-	if got := runnerEntrySession(entry); got != p.id {
-		t.Fatalf("runnerEntrySession = %q, want the session id %q", got, p.id)
+	entry := sessionhost.Hosted{Conv: sessionhost.ConvID(c.StartedWith().Key), Runtime: runnerRuntimeCodex, HostImpl: sessionhost.ImplNodeRunner, AdapterBlob: blob}
+	if got := runnerEntrySession(entry); got != p.ID() {
+		t.Fatalf("runnerEntrySession = %q, want the session id %q", got, p.ID())
 	}
 }
 
 func TestCodexHandOffRefusesAConversationWithoutAThread(t *testing.T) {
-	p := &assistantProc{id: "", agent: "codex", runner: &runnerProcess{conv: "proc-0123456789abcdef", runtime: runnerRuntimeCodex}}
-	p.cx = &codexConn{p: p, key: "proc-0123456789abcdef", pending: map[int64]chan codexReply{}}
-	if _, err := (codexRunner{agent: runnerRuntimeCodex}).handOff("", p, 0, nil); err == nil {
+	started := func(id string) *nodeassistant.Process {
+		return testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "codex"}, func(p *nodeassistant.Process) {
+			p.WatchedOn(nodeassistant.NewRunner("proc-0123456789abcdef", runnerRuntimeCodex, nil), nil, false)
+			nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-0123456789abcdef"}, nil)
+		})
+	}
+	p := started("")
+	if _, err := (codexRunner{agent: runnerRuntimeCodex}).handOff("", p, 0); err == nil {
 		t.Fatal("a conversation without a session id was handed over")
 	}
-	p.id = "0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"
-	if _, err := (codexRunner{agent: runnerRuntimeCodex}).handOff("", p, 0, nil); err == nil {
+	p = started("0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee")
+	if _, err := (codexRunner{agent: runnerRuntimeCodex}).handOff("", p, 0); err == nil {
 		t.Fatal("a conversation without a thread was handed over")
 	}
-	if _, err := (codexRunner{agent: traexAgent}).handOff("", p, 0, nil); err == nil {
+	if _, err := (codexRunner{agent: traexAgent}).handOff("", p, 0); err == nil {
 		t.Fatal("a Codex conversation was handed over as a TRAE CLI one")
 	}
 }
@@ -146,7 +123,7 @@ func TestCodexRestoreRefusesForeignAdapterState(t *testing.T) {
 			if _, err := (codexRunner{agent: runnerRuntimeCodex}).restore(context.Background(), nil, e, nil); err == nil {
 				t.Fatal("restored")
 			}
-			if runnerSlots.owner(string(e.Conv)) != nil {
+			if nodeassistant.RunnerIn(string(e.Conv)) != nil {
 				t.Fatal("a refused restore took the runner")
 			}
 		})

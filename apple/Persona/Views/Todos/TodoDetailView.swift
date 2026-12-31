@@ -7,6 +7,12 @@ struct TodoDetailView: View {
     @Environment(\.tabIsActive) private var inFront
     @Environment(\.dismiss) private var dismiss
     @Environment(\.shownAsSheet) private var shownAsSheet
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.inDuoSplitDetail) private var inSplitDetail
+    @Environment(\.dismissDuoSplitDetail) private var dismissSplitDetail
+    @Environment(\.splitDetail) private var splitDetail
+    #endif
     /// An Agent this page opens, pushed over it with Back to it (#12006).
     @State private var pushedAgent: SessionKey?
     var todoID: String
@@ -35,9 +41,20 @@ struct TodoDetailView: View {
     /// The PR its work is in, opened in the app's link sheet (docs/apple/ios.md, links open inside the app).
     @State private var link: LinkTarget?
     @State private var decisions = TodoDecisionsModel()
+    @State private var detailLoader: TodoDetailLoader
+    @State private var planChoices = PlanChoices()
+    @State private var loadingPlanID: String?
 
     private var currentTodo: TodoItem? {
         store.todo(id: todoID)
+    }
+
+    init(todoID: String, openDetail: ((TodoDetailRoute) -> Void)? = nil,
+         onOpenAgent: ((SessionKey) -> Void)? = nil) {
+        self.todoID = todoID
+        self.openDetail = openDetail
+        self.onOpenAgent = onOpenAgent
+        _detailLoader = State(initialValue: TodoDetailLoader(hasTodo: TodoStore.shared.todo(id: todoID) != nil))
     }
 
     /// Marks the to-do seen when it is in Just finished and the hub keeps seen marks; a failure leaves it there.
@@ -57,7 +74,54 @@ struct TodoDetailView: View {
     var body: some View {
         Group {
             if let todo = currentTodo {
+                #if os(iOS)
+                WithVerticalBars { sideBars in
+                    let isRootRegular = horizontalSizeClass == .regular && !shownAsSheet && !inSplitDetail
+                        && !sideBars && splitDetail?.isFirstPage != false
+                    let usesFloatingHeader = inSplitDetail || isRootRegular
+                    content(todo)
+                        .duoSplitDetailChrome(active: usesFloatingHeader, surfaceColor: Theme.groupedPage) {
+                            if usesFloatingHeader {
+                                Menu {
+                                    Button(role: .destructive) {
+                                        showDeleteConfirm = true
+                                    } label: {
+                                        Label("Delete To-Do", systemImage: Theme.Icon.delete)
+                                    }
+                                } label: {
+                                    DuoGlassCircleLabel(symbol: Theme.Icon.more)
+                                }
+                                .accessibilityLabel(String(localized: "More"))
+                                .accessibilityIdentifier("todo-split-detail-more")
+                            }
+                        }
+                        .toolbarVisibility(isRootRegular ? .hidden : .automatic, for: .navigationBar)
+                }
+                #else
                 content(todo)
+                #endif
+            } else if detailLoader.state == .idle || detailLoader.state == .loading {
+                VStack(spacing: Theme.Space.m) {
+                    RowProgress()
+                    Text("Loading task… [Tasks Kernel]")
+                        .font(Theme.Font.secondary)
+                        .foregroundStyle(.secondary)
+                }
+                .themedPage()
+            } else if detailLoader.state == .failed {
+                EmptyStateView(
+                    symbol: Theme.Icon.error,
+                    title: String(localized: "Couldn't Load Task [Tasks Kernel]"),
+                    message: String(localized: "Couldn't reach the hub. Check your connection and try again."),
+                    action: (title: String(localized: "Retry [Tasks Kernel]"), run: { Task { await loadDetail() } }),
+                    tint: Theme.caution
+                )
+                .padding(Theme.Space.xl)
+                .themedPage()
+            } else if detailLoader.state == .missing {
+                EmptyStateView(symbol: Theme.Icon.todo,
+                               title: String(localized: "This to-do doesn't exist or was deleted"), message: "")
+                    .themedPage()
             } else {
                 VStack(spacing: Theme.Space.l) {
                     EmptyStateView(symbol: Theme.Icon.todo, title: String(localized: "This to-do doesn't exist or was deleted"), message: "")
@@ -65,12 +129,32 @@ struct TodoDetailView: View {
                 .themedPage()
             }
         }
+        #if os(iOS)
+        .duoDetailTitle(currentTodo?.title ?? String(localized: "To-Do Details"),
+                        suppressed: inSplitDetail || (horizontalSizeClass == .regular && !shownAsSheet))
+        #else
         .detailTitle(currentTodo?.title ?? String(localized: "To-Do Details"))
+        #endif
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: TodoDetailRoute.self) { route in
             TodoDetailView(todoID: route.id, openDetail: openDetail, onOpenAgent: onOpenAgent)
         }
         .pageToolbar {
+            #if os(iOS)
+            if !inSplitDetail && !(horizontalSizeClass == .regular && !shownAsSheet) {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Button(role: .destructive) {
+                            showDeleteConfirm = true
+                        } label: {
+                            Label("Delete To-Do", systemImage: Theme.Icon.delete)
+                        }
+                    } label: {
+                        ThemedIcon(Theme.Icon.more)
+                    }
+                }
+            }
+            #else
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button(role: .destructive) {
@@ -82,6 +166,7 @@ struct TodoDetailView: View {
                     ThemedIcon(Theme.Icon.more)
                 }
             }
+            #endif
         }
         .pushedAgentChat($pushedAgent)
         .sheet(isPresented: $showHandoff) {
@@ -136,6 +221,8 @@ struct TodoDetailView: View {
         // Opening a Just finished to-do is seeing it (#5707): it is filed under Done, where the list has it on the way
         // back. Nothing is said: the user did not ask for it.
         .task(id: currentTodo != nil) { await seeIfJustFinished() }
+        .task(id: todoID) { await loadDetail() }
+        .task(id: currentTodo?.planID) { await loadPendingPlan() }
         // A tab switch hides the page without onDisappear: the mic must not go on listening behind it.
         .onTabVisibility(appear: {}, disappear: stopDictation)
         .onAppear {
@@ -179,7 +266,15 @@ struct TodoDetailView: View {
     private func deleteTodo() async {
         do {
             try await store.delete(id: todoID)
+            #if os(iOS)
+            if let dismissSplitDetail {
+                dismissSplitDetail()
+            } else {
+                dismiss()
+            }
+            #else
             dismiss()
+            #endif
         } catch {
             report(error)
         }
@@ -217,6 +312,9 @@ struct TodoDetailView: View {
         let status: TaskState = supersededInfo != nil ? .done : computedStatus
         let activeAgents = todo.agents.filter { $0.releasedAt == nil }
         let releasedAgents = todo.agents.filter { $0.releasedAt != nil }
+        let detailAsks = TodoDetailAsks.selections(
+            todo: todo, view: view, group: model.hub?.group ?? "", lookup: lookup,
+            decisionDismissed: { item, round in tasks.detailDecisionDismissed(item, round: round) })
 
         return ScrollViewReader { proxy in List {
             Section {
@@ -225,6 +323,9 @@ struct TodoDetailView: View {
                         .font(Theme.Font.title)
                         .focused($titleFocused)
                         .onSubmit { commitTitle() }
+                        #if os(iOS)
+                        .padding(.trailing, inSplitDetail ? Theme.Size.tapTarget : 0)
+                        #endif
 
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: Theme.Space.sm) {
@@ -287,6 +388,24 @@ struct TodoDetailView: View {
             if let wait = todo.wait {
                 TodoWaitSection(wait: wait, openDetail: openDetail) { url in
                     link = LinkTarget(url: url)
+                }
+            }
+
+            if !detailAsks.isEmpty {
+                Section(String(localized: "Waiting on You [Tasks Kernel]")) {
+                    ForEach(Array(detailAsks.enumerated()), id: \.element.identity) { index, detailAsk in
+                        if index > 0 { Divider() }
+                        TodoDetailAskCard(ask: detailAsk, todo: todo, group: model.hub?.group ?? "",
+                                          onOpenAgent: { openAgent($0) }, discuss: { discuss($0, todo: todo) })
+                    }
+                    .themedRow()
+                }
+            }
+
+            if let plan = pendingPlan(todo) {
+                Section(String(localized: "Plan")) {
+                    PlanCard(plan: plan, choices: planChoices)
+                        .accessibilityIdentifier("todo.detail.plan")
                 }
             }
 
@@ -460,11 +579,16 @@ struct TodoDetailView: View {
             }
         }
         .themedPage()
-        // The buttons float over the notes, which scroll on behind them and blur under them, with no band of page
-        // color (on one they sat on a white strip, #9008).
+        #if os(iOS)
+        .modifier(TodoDetailFooterModifier(
+            docked: inSplitDetail || horizontalSizeClass == .regular,
+            footer: bottomBar(todo, lookup: lookup, hasActiveSubtasks: hasActiveSubtasks)
+        ))
+        #else
         .floatingFooter(over: Theme.groupedPage) {
             bottomBar(todo, lookup: lookup, hasActiveSubtasks: hasActiveSubtasks)
         }
+        #endif
         #if DEBUG
         // `-showDecisionHistory YES` also scrolls the notes to the top once the decisions are read, so the whole
         // Decisions section under them is in the screenshot.
@@ -846,6 +970,74 @@ extension TodoDetailView {
         if push == nil { dismiss() }
         openTodoAgentChat(key, in: model, push: push)
     }
+
+    /// Discuss an older decision in Persona's main chat without sending anything (the same context and composer as the
+    /// Needs You tray). A run's question is answered in its own session, so this is only for the to-do's decision.
+    private func discuss(_ ask: TodoAsk, todo: TodoItem) {
+        AskAboutDecision.open(todo, ask: ask, model: model)
+    }
+
+    private func loadDetail() async {
+        await detailLoader.load(id: todoID, hasTodo: currentTodo != nil) { [store, todoID] in
+            try await store.openTodoDetail(todoID)
+        }
+    }
+
+    private func pendingPlan(_ todo: TodoItem) -> TaskPlan? {
+        guard let planID = todo.planID, !planID.isEmpty else { return nil }
+        guard let plan = tasks.plans[planID], plan.isPendingStart else { return nil }
+        return plan
+    }
+
+    private func loadPendingPlan() async {
+        guard let todo = currentTodo, let planID = todo.planID, !planID.isEmpty,
+              tasks.plans[planID] == nil, loadingPlanID != planID else { return }
+        loadingPlanID = planID
+        defer { loadingPlanID = nil }
+        guard let api = model.api?.manager(todo.manager) else { return }
+        if let plan = try? await api.plan(planID) { tasks.received(plan) }
+    }
+}
+
+/// The current actionable request on a to-do page. Kept separate so both the classic page and Core Task page use the
+/// same doors and answer cards; the historical Decisions ledger is deliberately elsewhere.
+@MainActor
+struct TodoDetailAskCard: View {
+    let ask: TodoDetailAsk
+    let todo: TodoItem
+    let group: String
+    /// Not `openAgent`: a stored property's name stays in the Release binary, and that is a DEBUG launch switch (#8306).
+    let onOpenAgent: (SessionKey) -> Void
+    var discuss: ((TodoAsk) -> Void)? = nil
+
+    var body: some View {
+        switch ask.kind {
+        case .card(let ownerAsk):
+            if ownerAsk.home == OwnerAskHome.todo, ownerAsk.kind == OwnerAskKind.verify {
+                ToVerifyCardView(todo: todo, ask: todo.openAsk, group: group, showsTitle: true)
+            } else {
+                AskCard(ask: ownerAsk, todo: todo, model: .shared,
+                        discuss: TodoDetailAsks.discussionAsk(ownerAsk, todo: todo).map { legacy in { discuss?(legacy) } },
+                        review: reviewAction)
+            }
+        case .legacy(let legacy):
+            TodoAskRow(todo: todo, ask: legacy, group: group, showsTitle: true,
+                       openedChat: nil)
+        case .verification(let legacy):
+            ToVerifyCardView(todo: todo, ask: legacy, group: group, showsTitle: true)
+        case .session(let key):
+            AskCard(ask: OwnerAsk(id: "run:\(key.machineID)/\(key.sessionID)@waiting",
+                                   kind: OwnerAskKind.tool, home: OwnerAskHome.run,
+                                   risk: OwnerAskRisk.open),
+                     todo: todo, model: .shared, review: reviewAction)
+        }
+    }
+
+    private var reviewAction: (() -> Void)? {
+        guard let key = ask.reviewSession else { return nil }
+        return { onOpenAgent(key) }
+    }
+
 }
 
 /// Opens an Agent's chat from a todo. On Mac the todos section gives way first, as it does for every other way into a
@@ -854,3 +1046,28 @@ extension TodoDetailView {
 @MainActor func openTodoAgentChat(_ key: SessionKey, in model: AppModel, push: ((SessionKey) -> Void)? = nil) {
     model.openInPage(key, push: push)
 }
+
+#if os(iOS)
+private struct TodoDetailFooterModifier<Footer: View>: ViewModifier {
+    let docked: Bool
+    let footer: Footer
+
+    func body(content: Content) -> some View {
+        if docked {
+            content
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        Divider()
+                        footer
+                    }
+                    .background(Theme.groupedPage)
+                }
+        } else {
+            content
+                .floatingFooter(over: Theme.groupedPage) {
+                    footer
+                }
+        }
+    }
+}
+#endif

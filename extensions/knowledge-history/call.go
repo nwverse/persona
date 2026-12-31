@@ -31,7 +31,7 @@ func (d *historyDriver) gate(ctx context.Context) (retErr error) {
 	if err != nil || e.ReadOnly() {
 		return halt(false, "kb_unavailable")
 	}
-	if _, stopped := readStop(e); stopped {
+	if _, stopped := e.ReadStop(); stopped {
 		return halt(false, "stop_file")
 	}
 	cfg := d.cfg(ctx)
@@ -46,6 +46,7 @@ func (d *historyDriver) gate(ctx context.Context) (retErr error) {
 	d.cursorBatchLimit = cursorBatchLimit(src)
 	d.runLast = normalizeRunLast(src.RunLast)
 	d.deferChats = normalizeChatList(src.DeferChats)
+	d.sourceCfg = src
 	// Refresh thresholds and page sizes. Keep the active profile, rest, watch window and samples.
 	if pc := d.remotePacer; pc != nil {
 		defaults := historyProfile(pc.pace.Profile)
@@ -78,15 +79,14 @@ func (d *historyDriver) gate(ctx context.Context) (retErr error) {
 
 // beat renews the lease's heartbeat, at most once a minute unless forced.
 func (d *historyDriver) beat(force bool) error {
-	if d.lock == nil {
-		return nil
-	}
+
 	now := d.now()
 	if !force && now.Sub(d.beatAt) < time.Minute {
 		return nil
 	}
 	d.beatAt = now
-	return d.lock.beat(now, d.source)
+	_, err := d.io.lease("beat", d.source)
+	return err
 }
 
 // useLocalHistoryPace reports whether archive.history calls may use the accelerated local pacer right now.
@@ -259,6 +259,14 @@ func (d *historyDriver) wait(ctx context.Context, pc *historyPacer, dur time.Dur
 					d.setStatus(d.source, func(st *sourceStatus) { st.State, st.Until = "running", time.Time{} })
 					return errLocalWorkReady
 				}
+				if d.dualTrack && pc == d.remotePacer && (state == "quiet" || state == "resting") && d.useLocalHistoryPace() &&
+					(!d.callPacing || !pc.notBefore.After(d.now())) {
+					// The scheduler's own idle wait may wake on local work and reschedule. While pacing a real
+					// remote request, however, a still-future carried rest/quiet deadline must keep the wait going
+					// (pc.notBefore intact) so no remote request leaves early; the pre-send check re-verifies it too.
+					d.setStatus(d.source, func(st *sourceStatus) { st.State, st.Until = "running", time.Time{} })
+					return nil
+				}
 			}
 		}
 		left := end.Sub(d.now())
@@ -331,6 +339,7 @@ func (d *historyDriver) paced(ctx context.Context, pc *historyPacer, image bool)
 			break
 		}
 	}
+	d.syncSlowPending()
 	level := d.pressureCtrl().level
 	if !pc.ready && pc.nextCall.IsZero() {
 		pc.armNextCall(d.now())
@@ -423,6 +432,8 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 	if pc == d.localPacer {
 		d.localPaceUsed = true
 	}
+	d.callPacing = true
+	defer func() { d.callPacing = false }()
 	// A hit leaves the remote interval paid. Respect local batch and I/O
 	// limits before another potential hit, then check remote safety last.
 	if method == "history" && pc == d.remotePacer && pc.ready && d.localPacer != nil {
@@ -436,25 +447,31 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 	// A tool can hold the call lock for a full request timeout. If we had
 	// to queue behind it, the gate at the end of pacing may now be stale.
 	for {
-		if !d.calls.TryLock() {
-			d.calls.Lock()
+		queued, err := d.io.beginCall(method, chat)
+		if err != nil {
+			return Call{}, err
+		}
+		if queued {
 			if err := d.gate(ctx); err != nil {
-				d.calls.Unlock()
+				d.io.endCall()
 				return Call{}, err
 			}
 		}
-		// The interval or lock wait can cross a quiet boundary or a long-rest deadline.
+		// The interval or lock wait can cross a quiet boundary or a long-rest deadline. A carried source-wide
+		// rest/quiet deadline (pc.notBefore, including one another wait path returned early with) must also be
+		// rechecked before sending: never let a local-work wake release the remote request early.
 		now := d.now()
-		if pc.quietUntil(now).IsZero() && !pc.longRestDue(now) {
+		restPending := pc.notBefore.After(now) && (pc.waiting == "resting" || pc.waiting == "quiet")
+		if pc.quietUntil(now).IsZero() && !pc.longRestDue(now) && !restPending {
 			break
 		}
-		d.calls.Unlock()
+		d.io.endCall()
 		if err := d.paced(ctx, pc, false); err != nil {
 			return Call{}, err
 		}
 	}
 	if !d.connected() {
-		d.calls.Unlock()
+		d.io.endCall()
 		return Call{}, halt(false, "not_connected")
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.timeout)
@@ -480,11 +497,11 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 		err = context.DeadlineExceeded
 	}
 	cancel()
-	d.calls.Unlock()
+	d.io.endCall()
 	if err != nil {
 		result = ErrCode(err)
 	}
-	hash := historyHash(d.key, filing, chat)
+	hash := d.io.order(filing, chat)
 	line := logLine{Method: method, Chat: hash, MS: took.Milliseconds(), Result: result, N: n, Pace: pace}
 	if err == nil && result == "ok" && details.record != nil {
 		details.record(&line)

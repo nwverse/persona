@@ -3,6 +3,7 @@ import ActivityKit
 #endif
 import Foundation
 import OSLog
+import PersonaWire
 import Security
 import SwiftUI
 import UIKit
@@ -20,13 +21,57 @@ final class LiveActivityController {
     static let shared = LiveActivityController()
 
     /// Settings › Notifications › Live Activities. Mirrored from the hub prefs so the app can decide without asking.
-    static let enabledKey = "liveActivity.enabled"
-    static let detailsKey = "liveActivity.lockDetails"
-    static let islandKey = "liveActivity.island"
-    var enabled: Bool { UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true }
-    var lockDetails: Bool { UserDefaults.standard.bool(forKey: Self.detailsKey) }
+    nonisolated static let enabledKey = "liveActivity.enabled"
+    nonisolated static let detailsKey = "liveActivity.lockDetails"
+    nonisolated static let islandKey = "liveActivity.island"
+    nonisolated static let islandCacheName = "live-activity-island"
+    nonisolated static let enabledPref = PrefKey<Bool>(enabledKey, default: true)
+    nonisolated static let detailsPref = PrefKey<Bool>(detailsKey, default: false)
+    private let islandDefaults: UserDefaults
+    private let islandFolder: URL?
+    private var cachedIsland: IslandPrefs?
+
+    init(islandDefaults: UserDefaults = .standard, islandFolder: URL? = nil) {
+        self.islandDefaults = islandDefaults
+        self.islandFolder = islandFolder
+    }
+
+    var enabled: Bool { UserDefaults.standard.pref(Self.enabledPref) }
+    var lockDetails: Bool { UserDefaults.standard.pref(Self.detailsPref) }
     var island: IslandPrefs {
-        UserDefaults.standard.data(forKey: Self.islandKey).flatMap { try? JSONDecoder().decode(IslandPrefs.self, from: $0) } ?? IslandPrefs()
+        if let cachedIsland { return cachedIsland }
+        let loaded = Self.loadIsland(from: islandDefaults, folder: islandFolder)
+        cachedIsland = loaded
+        return loaded
+    }
+
+    func updateIsland(_ island: IslandPrefs) {
+        cachedIsland = island
+        Self.saveIsland(island, defaults: islandDefaults, folder: islandFolder)
+    }
+
+    static func loadIsland(from defaults: UserDefaults = .standard, folder: URL? = nil) -> IslandPrefs {
+        StateCacheMigration.loadOrMigrate(
+            cacheName: islandCacheName,
+            as: IslandPrefs.self,
+            legacyKeys: [islandKey],
+            defaults: defaults,
+            folder: folder,
+            legacyDecoder: JSON.plainDecoder
+        ) ?? IslandPrefs()
+    }
+
+    static func saveIsland(_ island: IslandPrefs, defaults: UserDefaults = .standard, folder: URL? = nil) {
+        StateCacheMigration.save(
+            island,
+            cacheName: islandCacheName,
+            legacyKeys: [islandKey],
+            defaults: defaults,
+            folder: folder
+        )
+        if defaults === UserDefaults.standard && folder == nil {
+            shared.cachedIsland = island
+        }
     }
 
     private var watching: Set<String> = []
@@ -62,9 +107,9 @@ final class LiveActivityController {
     /// current fleet.
     func settings(_ prefs: NotifyPrefs) {
         let was = (enabled, lockDetails, island)
-        UserDefaults.standard.set(prefs.liveActivity, forKey: Self.enabledKey)
-        UserDefaults.standard.set(prefs.lockDetails, forKey: Self.detailsKey)
-        UserDefaults.standard.set(try? JSONEncoder().encode(prefs.island), forKey: Self.islandKey)
+        UserDefaults.standard.setPref(prefs.liveActivity, for: Self.enabledPref)
+        UserDefaults.standard.setPref(prefs.lockDetails, for: Self.detailsPref)
+        updateIsland(prefs.island)
         guard was != (prefs.liveActivity, prefs.lockDetails, prefs.island) else { return }
         if !prefs.liveActivity {
             endAll()
@@ -196,6 +241,14 @@ final class LiveActivityController {
         // A new stale date too: an update identical to what is showing may draw nothing.
         let stale = (content.staleDate ?? .now.addingTimeInterval(15 * 60)).addingTimeInterval(1)
         updateRunning(ActivityContent(state: state, staleDate: stale, relevanceScore: content.relevanceScore))
+    }
+
+    /// Async entry point that decodes package faces off the main actor only when the shared store does not yet hold
+    /// them (or `force` requests a rewrite), avoiding synchronous main-actor image decoding.
+    func lookAsync(_ look: FleetLook, force: Bool = false, persona: Persona, personas: PersonaStore) async {
+        let needsFaces = look.package.map { force || !FleetLookStore.shared.hasFaces($0) } ?? false
+        let loadedFaces = needsFaces ? await FleetFaces.load(persona: persona, personas: personas) : nil
+        self.look(look, force: force) { loadedFaces }
     }
 
     /// The look in the running activity's content: nil without an activity (Dynamic Island Diagnostics).
@@ -366,7 +419,7 @@ extension LiveActivityController {
     /// `offline` is the working sample made stale once it shows; `cleared` is a lone request answered elsewhere two
     /// seconds after it shows (the fleet then empty, the minute before the end, #8636).
     func showSample(_ phase: String, details: Bool, island spec: String?, count: Int = 0) {
-        UserDefaults.standard.set(details, forKey: Self.detailsKey)
+        UserDefaults.standard.setPref(details, for: Self.detailsPref)
         var island = IslandPrefs()
         if let spec {
             let parts = spec.split(separator: ":", maxSplits: 1)
@@ -377,7 +430,7 @@ extension LiveActivityController {
                 island.right = sides.count > 1 ? sides[1] : nil
             }
         }
-        UserDefaults.standard.set(try? JSONEncoder().encode(island), forKey: Self.islandKey)
+        updateIsland(island)
         let now = Date.now.timeIntervalSince1970
         let ask = FleetState.Item(id: "macbook/s1", title: "补齐网络层的单元测试", place: "MacBook · weather", kind: .permission, // i18n-ignore
                                   detail: "Bash: swift test --parallel", interaction: "ix_sample", since: now - 90)
@@ -443,7 +496,6 @@ extension LiveActivityController {
 extension AppModel {
     /// What the Live Activity draws for the persona on screen (docs/apple/live-activity.md「Avatar」).
     var fleetLook: FleetLook { FleetLook(persona: persona, builtinAccent: builtinAccent) }
-    var fleetFaces: FleetFaces? { FleetFaces(persona: persona, personas: personas) }
 }
 
 nonisolated extension FleetLook {
@@ -464,18 +516,28 @@ nonisolated extension FleetLook {
 extension FleetFaces {
     /// A package's faces for the activity: one picture a state, its first frame (what the top bar's dot holds still),
     /// and the avatar only for states without one, each made at every face size from the package's own pixels. Nil for
-    /// a built-in, or a package not on the phone.
-    @MainActor init?(persona p: Persona, personas: PersonaStore) {
+    /// a built-in, or a package not on the phone. Decodes package frames and avatar off the main actor.
+    @MainActor static func load(persona p: Persona, personas: PersonaStore) async -> FleetFaces? {
         guard let m = p.manifest, personas.isOnPhone(p) else { return nil }
+        let wantedStates = PersonaState.allCases.filter { m.dot.states[$0.rawValue] != nil }
+        let decodedStates = await personas.decodedFrames(p, wantedStates)
         var states: [String: Picture] = [:]
-        for s in PersonaState.allCases where m.dot.states[s.rawValue] != nil {
-            if let first = personas.frames(p, s)?.images.first, let picture = Self.picture(first) { states[s.rawValue] = picture }
+        for s in wantedStates {
+            if let first = decodedStates[s]?.images.first, let picture = Self.picture(first) {
+                states[s.rawValue] = picture
+            }
         }
         // The avatar file at least as large as the largest face, scaled down from it.
-        let avatar = states.count == PersonaState.allCases.count ? nil
-            : personas.avatar(p, points: CGFloat(Self.sizes[Self.sizes.count - 1]), scale: Self.scale).flatMap(Self.picture)
+        let avatar: Picture?
+        if states.count == PersonaState.allCases.count {
+            avatar = nil
+        } else if let face = await personas.loadAvatar(p, points: CGFloat(Self.sizes[Self.sizes.count - 1]), scale: Self.scale) {
+            avatar = Self.picture(face)
+        } else {
+            avatar = nil
+        }
         guard !states.isEmpty || avatar != nil else { return nil }
-        self.init(package: "\(p.id)/\(p.rev)", states: states, avatar: avatar)
+        return FleetFaces(package: "\(p.id)/\(p.rev)", states: states, avatar: avatar)
     }
 }
 

@@ -202,12 +202,12 @@ func (t *Tracker) TryStart(botID, chatID, ruleID, mode, text string, cooldownSec
 
 var (
 	secretPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)\b(sk-[a-z0-9_-]{16,}|ghp_[a-z0-9]{20,}|gho_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{16,}|cli_[a-z0-9]{16,})\b`),
+		regexp.MustCompile(`(?i)(\b(?:sk-[a-z0-9_-]{16,}|ghp_[a-z0-9]{20,}|gho_[a-z0-9]{20,}|xox[baprs]-[a-z0-9-]{16,}|cli_[a-z0-9]{16,})\b|sealed:v1:[a-z0-9+/=_-]{16,})`),
 		regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[a-z0-9._-]{12,}`),
-		regexp.MustCompile(`(?i)((?:app_secret|api_key|access_token|secret_key|password)\s*[:=]\s*["']?)[^\s"',;]{8,}`),
+		regexp.MustCompile(`(?i)((?:app_secret|client_secret|api_key|access_token|refresh_token|tenant_access_token|user_access_token|device_code|bot_secrets_key|secret_key|password)\s*[:=]\s*["']?)[^\s"',;]{8,}`),
 		regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`),
 	}
-	localPathPattern = regexp.MustCompile(`(/(?:home|Users|data00|root|tmp|var)/[^\s"'` + "`" + `<>]+)`)
+	localPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:\\[^\s"'` + "`" + `<>]+|\\\\[^\s"'` + "`" + `<>]+|(?:\\?/)(?:home|Users|data00|root|tmp|var|private|etc|opt|srv|mnt|run|Library|Applications|Volumes|usr|bin|sbin|workspace|data|System)(?:\\?/)[^\s"'` + "`" + `<>]+)`)
 )
 
 // SanitizeOutbound strips leaked secrets and local filesystem paths before posting to a shared Feishu group.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"net/http"
 	"sort"
 	"strings"
@@ -11,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -190,7 +191,7 @@ func (s *Service) stopReporting(ctx context.Context, sid, by string) (stopResult
 	}
 	if by == "app" {
 		res.Conversation = true
-	} else if c, ok := s.session(ctx, machine, sid); ok && (c.Status == proto.StatusWorking || c.Starting || c.Assistant && backgroundRunning(c)) {
+	} else if c, ok := s.session(ctx, machine, sid); ok && (c.Status == proto.StatusWorking || c.Starting || c.Assistant && todoruntime.BackgroundRunning(c)) {
 		// An assistant conversation whose turn ended may still run background work, which wakes it again when it
 		// finishes: its interrupt stops its process, and the background commands (its children) with it (#8960). An
 		// idle TUI agent's interrupt is Escape in its terminal, which stops none of them (#3793).
@@ -217,10 +218,10 @@ func (s *Service) stopReporting(ctx context.Context, sid, by string) (stopResult
 				continue
 			}
 			// The turn it works on, ending with no output now, was stopped by the owner, not failed by the model service
-			// (silent_turns.go, #10187). Before the interrupt: the turn may end before the call comes back.
-			attempt := s.noteStopped(a.MachineID, a.SessionID, s.taskStretch(t))
+			// (task/quiet, #10187). Before the interrupt: the turn may end before the call comes back.
+			attempt := s.tasks.quiet.NoteStop(a.MachineID, a.SessionID, s.taskStretch(t))
 			if err := s.call(ctx, a.MachineID, "session.interrupt", map[string]any{"session_id": a.SessionID}, nil); err != nil {
-				s.forgetStopAttempt(a.MachineID, a.SessionID, attempt)
+				s.tasks.quiet.ForgetAttempt(a.MachineID, a.SessionID, attempt)
 				s.logf("stop %s: task %s: agent %s: %v", short(sid), t.ID, short(a.SessionID), err)
 				continue
 			}
@@ -290,16 +291,7 @@ func (s *Service) dropSupervisionFor(tasks []Todo) int {
 
 	// Every persisted queue, not just those still indexed in memory. A pre-restart message has no structured signals;
 	// its embedded todo ids are the compatible fallback.
-	conversations := map[string]bool{}
-	r := &s.relays
-	r.mu.Lock()
-	if s.relayLocked(context.Background()) {
-		for to := range r.st.Queue {
-			conversations[to] = true
-		}
-	}
-	r.mu.Unlock()
-	for to := range conversations {
+	for _, to := range s.queuedConversations(context.Background()) {
 		n, _ := s.dropQueuedSupervisionTasks(to, ids, known)
 		dropped += n
 	}
@@ -336,112 +328,12 @@ func (s *Service) dropQueuedSupervisionSignalAtomic(conversation string, target 
 }
 
 func (s *Service) dropQueuedSupervisionMatchingAtomic(conversation string, ids map[string]bool, known []Todo, exact *superviseSignal, replay superviseQueueReplay) (int, []superviseSignal) {
-	r := &s.relays
-	r.mu.Lock()
-	if !s.relayLocked(context.Background()) {
-		r.mu.Unlock()
-		return 0, nil
-	}
-	q := r.st.Queue[conversation]
-	kept := make([]relayMsg, 0, len(q))
-	var regather, taken []superviseSignal
-	changed := false
-	for i, m := range q {
-		if m.Tool != superviseTool {
-			kept = append(kept, m)
-			continue
-		}
-		target := false
-		remaining := make([]superviseSignal, 0) // non-nil: an empty list must persist as [], not legacy null
-		// An empty detached list has no signals to replay; its text still identifies tasks for a selective /stop.
-		signals, structuredPayload := decodeDigestSignals(m.Signals)
-		structured := structuredPayload && len(signals) > 0
-		if structured {
-			for _, g := range signals {
-				selected := ids[g.Todo]
-				if exact != nil {
-					selected = g.Todo == exact.Todo && g.Kind == exact.Kind && g.Key == exact.Key
-				}
-				if selected {
-					target = true
-					taken = append(taken, g)
-				} else {
-					remaining = append(remaining, g)
-				}
-			}
-		} else if exact != nil {
-			legacy := exact.Kind == sigUnjudged && legacyStartUnknownMessage(m.Text, exact.Todo) ||
-				exact.Kind == sigIdle && legacyIdleMessage(m.Text, exact.Todo)
-			if !structuredPayload && legacy {
-				target = true
-				taken = append(taken, *exact)
-			}
-		} else {
-			for id := range ids {
-				target = target || strings.Contains(m.Text, id)
-			}
-			if target {
-				at := m.At
-				if at.IsZero() {
-					at = time.Now().UTC()
-				}
-				for id := range ids {
-					if strings.Contains(m.Text, id) {
-						taken = append(taken, superviseSignal{Todo: id, Kind: sigUnjudged,
-							Key: "pre-restart-" + at.UTC().Format(time.RFC3339Nano), At: at, Detail: "重启前排队的督办"}) // i18n-ignore: the supervision message is the assistant's prompt
-					}
-				}
-				for _, other := range known {
-					if other.ID == "" || ids[other.ID] || !strings.Contains(m.Text, other.ID) {
-						continue
-					}
-					remaining = append(remaining, superviseSignal{Todo: other.ID, Kind: sigUnjudged,
-						Key: "pre-restart-" + at.UTC().Format(time.RFC3339Nano), At: at, Detail: "重启前排队的督办"}) // i18n-ignore: the supervision message is the assistant's prompt
-				}
-			}
-		}
-		if i == 0 && r.draining[conversation] || m.Withdrawn || !m.DoubtedAt.IsZero() {
-			// A retained head keeps its original text only for the send already in flight. Once any selected signal is
-			// removed, that text is stale for every later try. Keep the other structured signals with the withdrawn head;
-			// drainRelays checks any durable doubt, then replays them only if the original did not land (#5732).
-			if target {
-				m.Withdrawn = true
-				m.Signals = encodeDigestSignals(remaining)
-				changed = true
-			}
-			kept = append(kept, m)
-			continue
-		}
-		if !target {
-			kept = append(kept, m)
-			continue
-		}
-		regather = append(regather, remaining...)
-	}
-	n := len(q) - len(kept)
-	dirty := n > 0 || changed
-	if replay != nil {
-		if r.st.SupervisePending == nil {
-			r.st.SupervisePending = map[string]superviseSignal{}
-		}
-		dirty = replay(r.st.SupervisePending, taken, regather) || dirty
-		if len(r.st.SupervisePending) == 0 {
-			r.st.SupervisePending = nil
-		}
-	}
-	if !dirty {
-		r.mu.Unlock()
-		return 0, taken
-	}
-	if len(kept) == 0 {
-		delete(r.st.Queue, conversation)
-	} else {
-		r.st.Queue[conversation] = kept
-	}
-	s.saveRelayBestEffortLocked()
-	r.mu.Unlock()
-
-	if replay != nil {
+	drop := supervisequeue.NewDropped(superviseMail{}, func(m relayMsg) ([]superviseSignal, []superviseSignal, bool) {
+		return pickSupervision(m, ids, known, exact)
+	}, replay)
+	s.superviseOutbox().Withdraw(context.Background(), conversation, drop)
+	n, taken, regather := drop.Taken()
+	if replay != nil || n == 0 && len(taken) == 0 {
 		return n, taken
 	}
 	b := &s.supervise
@@ -457,12 +349,70 @@ func (s *Service) dropQueuedSupervisionMatchingAtomic(conversation string, ids m
 			if !ok {
 				cur = g
 			}
+			cur = cur.over(g)
 			b.pending[g.id()] = cur
 			pending[g.id()] = cur
 		}
 	})
 	b.mu.Unlock()
 	return n, taken
+}
+
+// pickSupervision takes the signals of the tasks ids, or the one that is exact, out of message m: taken are those, remaining
+// what else it tells, and target whether m has any of them. known are the tasks an unstructured message may name.
+func pickSupervision(m relayMsg, ids map[string]bool, known []Todo, exact *superviseSignal) (taken, remaining []superviseSignal, target bool) {
+	if m.Tool != superviseTool {
+		return nil, nil, false
+	}
+	remaining = make([]superviseSignal, 0) // non-nil: an empty list must persist as [], not legacy null
+	// An empty detached list has no signals to replay; its text still identifies tasks for a selective /stop.
+	signals, structuredPayload := decodeDigestSignals(m.Signals)
+	structured := structuredPayload && len(signals) > 0
+	if structured {
+		for _, g := range signals {
+			selected := ids[g.Todo]
+			if exact != nil {
+				selected = g.Todo == exact.Todo && g.Kind == exact.Kind && g.Key == exact.Key
+			}
+			if selected {
+				target = true
+				taken = append(taken, g)
+			} else {
+				remaining = append(remaining, g)
+			}
+		}
+	} else if exact != nil {
+		legacy := exact.Kind == supervisequeue.SigUnjudged && legacyStartUnknownMessage(m.Text, exact.Todo) ||
+			exact.Kind == sigIdle && legacyIdleMessage(m.Text, exact.Todo)
+		if !structuredPayload && legacy {
+			target = true
+			taken = append(taken, *exact)
+		}
+	} else {
+		for id := range ids {
+			target = target || strings.Contains(m.Text, id)
+		}
+		if target {
+			at := m.At
+			if at.IsZero() {
+				at = time.Now().UTC()
+			}
+			for id := range ids {
+				if strings.Contains(m.Text, id) {
+					taken = append(taken, superviseSignal{Todo: id, Kind: supervisequeue.SigUnjudged,
+						Key: "pre-restart-" + at.UTC().Format(time.RFC3339Nano), At: at, Detail: "重启前排队的督办"}) // i18n-ignore: the supervision message is the assistant's prompt
+				}
+			}
+			for _, other := range known {
+				if other.ID == "" || ids[other.ID] || !strings.Contains(m.Text, other.ID) {
+					continue
+				}
+				remaining = append(remaining, superviseSignal{Todo: other.ID, Kind: supervisequeue.SigUnjudged,
+					Key: "pre-restart-" + at.UTC().Format(time.RFC3339Nano), At: at, Detail: "重启前排队的督办"}) // i18n-ignore: the supervision message is the assistant's prompt
+			}
+		}
+	}
+	return taken, remaining, target
 }
 
 // dropQueuedNotices takes the task notices waiting for conversation to off its queue (one going in right now stays)
@@ -479,71 +429,7 @@ func (s *Service) dropQueuedTool(conversation, tool string) int {
 // dropQueued takes the queued messages drop picks off conversation's relay queue (one going in right now stays) and
 // says how many went.
 func (s *Service) dropQueued(conversation string, drop func(relayMsg) bool) int {
-	return len(s.takeQueued(conversation, false, false, drop))
-}
-
-func (s *Service) takeQueued(conversation string, durable, reserve bool, drop func(relayMsg) bool) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return nil
-	}
-	q := b.st.Queue[conversation]
-	taken, kept := relaypriority.SelectConvInTurn(q, b.draining[conversation], durable, drop)
-	if reserve || len(taken) == 0 {
-		return taken
-	}
-	if len(kept) == 0 {
-		delete(b.st.Queue, conversation)
-	} else {
-		b.st.Queue[conversation] = kept
-	}
-	if !durable {
-		s.saveRelayBestEffortLocked()
-	} else if s.saveRelayLocked() != nil {
-		b.st.Queue[conversation] = q
-		return nil
-	}
-	return taken
-}
-
-// restoreQueued puts card-routed relays removed by takeQueued back onto conversation's queue when a merged assistant
-// wake fails without delivery, avoiding duplicates if an identical relay is already queued.
-func (s *Service) restoreQueued(conversation string, msgs []relayMsg) bool {
-	if conversation == "" || len(msgs) == 0 {
-		return false
-	}
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(context.Background()) {
-		return false
-	}
-	if b.st.Queue == nil {
-		b.st.Queue = map[string][]relayMsg{}
-	}
-	q := b.st.Queue[conversation]
-	added := false
-	for _, m := range msgs {
-		dup := false
-		for _, cur := range q {
-			if cur.CardRouted == m.CardRouted && cur.Card == m.Card && cur.At.Equal(m.At) {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			q = append(q, m)
-			added = true
-		}
-	}
-	if !added {
-		return false
-	}
-	b.st.Queue[conversation] = q
-	s.saveRelayBestEffortLocked()
-	return true
+	return len(s.delivery().Take(context.Background(), conversation, drop))
 }
 
 // UserStopped: the user stopped a conversation's turn in an app. A reporting one is stopped with what it handed out,

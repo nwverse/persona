@@ -28,6 +28,16 @@ func busyStdioMachine(t *testing.T, ctx context.Context, auto bool) (*Devices, *
 
 // stdioMachineWith is busyStdioMachine with rows as the node's sessions; prep runs before the machine connects.
 func stdioMachineWith(t *testing.T, ctx context.Context, auto bool, rows []proto.Session, prep ...func(*Devices, *Machine)) (*Devices, *Machine, *buildNode, string) {
+	return stdioMachineWithList(t, ctx, auto, rows, false, prep...)
+}
+
+// stdioNullListMachine connects an ssh node whose empty inventory is encoded as "sessions":null, as nodes through
+// v0.24 do, without the empty-array conversion the current node uses.
+func stdioNullListMachine(t *testing.T, ctx context.Context, auto bool) (*Devices, *Machine, *buildNode, string) {
+	return stdioMachineWithList(t, ctx, auto, nil, true)
+}
+
+func stdioMachineWithList(t *testing.T, ctx context.Context, auto bool, rows []proto.Session, nullList bool, prep ...func(*Devices, *Machine)) (*Devices, *Machine, *buildNode, string) {
 	t.Helper()
 	hubNodeBinary(t, "linux", "amd64", "hub-build") // builds the binary with the go tool, before fakeSSH replaces PATH
 	calls := fakeSSH(t)
@@ -38,8 +48,9 @@ func stdioMachineWith(t *testing.T, ctx context.Context, auto bool, rows []proto
 	d.ctx = ctx // the manager's context: the deployment runs under it
 	d.mu.Unlock()
 	n := &buildNode{
-		info: proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Version: "old-build"},
-		rows: rows,
+		info:         proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Version: "old-build"},
+		rows:         rows,
+		nullSessions: nullList,
 	}
 	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh", SSHHost: "box.invalid"})
 	m.deployRetry = time.Millisecond
@@ -136,6 +147,38 @@ func TestAutoUpdateOfBusyStdioNodeWaitsForIdle(t *testing.T) {
 	}
 	if got := len(sshCalls(t, calls)); got != 1 {
 		t.Fatalf("ssh called %d times, want 1", got)
+	}
+}
+
+// A node that lists no sessions but encodes the empty inventory as "sessions":null (every node through v0.24 does,
+// including v0.10.1) is idle: the explicit null is a complete empty list, not a list the node did not give. Before the
+// fix the hub read it as incomplete and waited for idle forever, so the automatic update never reached transfer.
+func TestAutoUpdateOfNodeWithNullSessionListGoesIdle(t *testing.T) {
+	d, m, _, calls := stdioNullListMachine(t, context.Background(), true)
+	eventually(t, 5*time.Second, "the automatic update started", func() bool {
+		deploying, _, _, _ := deployState(m)
+		return deploying || len(sshCalls(t, calls)) > 0
+	})
+
+	// The explicit null is a complete list, so the restart would cut no work and the wait is over at once.
+	eventually(t, 5*time.Second, "the null list is read as a complete empty inventory", func() bool {
+		holders, err := m.stdioRestartHolders(context.Background())
+		return err == nil && !holders.busy()
+	})
+	if !d.CurrentConnectionListComplete("box") {
+		t.Fatal("a complete null list must mark the current connection's inventory complete")
+	}
+
+	// The update reaches the transfer (fake ssh then refuses it), instead of staying in waiting_idle forever.
+	eventually(t, 5*time.Second, "the build transfer starts for a null empty list", func() bool {
+		return len(sshCalls(t, calls)) > 0
+	})
+	eventually(t, 5*time.Second, "the outcome kept", func() bool {
+		record, found := deployRecord(t, d, m)
+		return found && record.Target == "hub-build"
+	})
+	if record, _ := deployRecord(t, d, m); record.State != "failed" {
+		t.Fatalf("record after an install the fake ssh refused: %+v", record)
 	}
 }
 
@@ -433,6 +476,45 @@ func TestAutoUpdateGoesPastStoppedTerminalAgents(t *testing.T) {
 	eventually(t, 5*time.Second, "the outcome kept", func() bool {
 		record, found := deployRecord(t, d, m)
 		return found && record.Target == "hub-build"
+	})
+}
+
+// #47641: a restart-interrupted assistant row attested with RestartGone does not hold
+// stdioRestartHolders (while an unattested legacy assistant row still does), and in-flight
+// putsAgentUp calls still hold the restart.
+func TestStdioRestartHoldersRestartGoneAssistant(t *testing.T) {
+	legacyAsst := proto.Session{SessionID: "0123456789abcdef", Agent: "claude", Status: proto.StatusInterrupted, Assistant: true}
+	t.Run("legacy assistant row holds restart", func(t *testing.T) {
+		_, mOld, _, _ := stdioMachineWith(t, t.Context(), false, []proto.Session{legacyAsst})
+		if holders, err := mOld.stdioRestartHolders(t.Context()); err != nil || !holders.busy() || holders.interrupted != 1 {
+			t.Fatalf("legacy assistant interrupted row: holders=%+v err=%v, want interrupted=1", holders, err)
+		}
+	})
+
+	t.Run("restart_gone assistant row is idle unless putsAgentUp is in flight", func(t *testing.T) {
+		settledAsst := legacyAsst
+		settledAsst.SetRestartGone(true)
+		answer := make(chan struct{})
+		_, mNew, nNew, _ := stdioMachineWith(t, t.Context(), false, []proto.Session{settledAsst})
+		if holders, err := mNew.stdioRestartHolders(t.Context()); err != nil || holders.busy() {
+			t.Fatalf("RestartGone assistant row should be idle: holders=%+v err=%v", holders, err)
+		}
+		// In-flight putsAgentUp still blocks the restart even when the listed row has RestartGone.
+		nNew.mu.Lock()
+		nNew.onStart = func() { <-answer }
+		nNew.mu.Unlock()
+		done := make(chan error, 1)
+		go func() {
+			done <- mNew.call(t.Context(), "session.start", map[string]any{"resume_session_id": settledAsst.SessionID}, nil)
+		}()
+		eventually(t, 5*time.Second, "session.start reached node", func() bool { return nNew.seen("session.start") > 0 })
+		if holders, err := mNew.stdioRestartHolders(t.Context()); err != nil || !holders.busy() || holders.starts == 0 {
+			t.Fatalf("in-flight start on RestartGone row must hold restart: holders=%+v err=%v", holders, err)
+		}
+		close(answer)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	})
 }
 

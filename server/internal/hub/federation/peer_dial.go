@@ -70,13 +70,20 @@ func (h *peer) storedPeer(ctx context.Context, id string) (db.Peer, bool, error)
 		}
 		return p, err == nil, err
 	}
-	rows, err := h.peerStore().Peers(ctx)
+	ps := h.peerStore()
+	if ps == nil {
+		return db.Peer{}, false, nil
+	}
+	rows, err := ps.Peers(ctx)
+	if err != nil {
+		return db.Peer{}, false, err
+	}
 	for _, p := range rows {
 		if p.HubID == id {
-			return p, true, err
+			return p, true, nil
 		}
 	}
-	return db.Peer{}, false, err
+	return db.Peer{}, false, nil
 }
 
 func (h *peer) confirmPeer(parent context.Context, hubID string) {
@@ -112,6 +119,8 @@ func (h *peer) confirmPeer(parent context.Context, hubID string) {
 	} else {
 		delete(h.peers, hubID)
 		delete(h.committedPeers, hubID)
+		delete(h.dialErr, hubID)
+		delete(h.seenPending, hubID)
 		if d := h.dialers[hubID]; d != nil {
 			d.cancel()
 			delete(h.dialers, hubID)
@@ -143,7 +152,7 @@ func (h *peer) startPairedDialer(p db.Peer) {
 	hubID := p.HubID
 	h.mu.Lock()
 	current, paired := h.peers[hubID]
-	if !h.running || h.Host.DRSelfFenced() || h.ctx == nil || h.ctx.Err() != nil || !paired || !samePairing(current, p) {
+	if !h.running || h.drSelfFenced() || h.ctx == nil || h.ctx.Err() != nil || !paired || !samePairing(current, p) {
 		h.mu.Unlock()
 		return
 	}
@@ -275,7 +284,9 @@ func (h *peer) dialLoop(ctx context.Context, hubID string, d *peerDialer) {
 			wait(time.Second) // the other link stays: wait until it is gone (top of the loop)
 			continue
 		}
-		h.setDialState(hubID, d, peerDialState{Error: err.Error()})
+		if err != nil {
+			h.setDialState(hubID, d, peerDialState{Error: err.Error()})
+		}
 		wait(b.next())
 	}
 }
@@ -289,7 +300,7 @@ func (h *peer) peerEndpoints(hubID string) []string {
 	}
 	out = append(out, h.peers[hubID].Endpoints...)
 	h.mu.Unlock()
-	return h.peerDialable(rankEndpoints(out))
+	return h.PeerDialable(rankEndpoints(out))
 }
 
 func endpointKindOf(raw string) int {
@@ -359,10 +370,13 @@ func (h *peer) peerClient(fp string, fpNext ...string) *http.Client {
 		}}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return h.plainPeerDial(ctx, d, network, addr)
+			return h.PlainPeerDial(ctx, d, network, addr)
 		},
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			reqCtx := ctx.Value(peerRequestContextKey{}).(context.Context)
+			reqCtx, ok := ctx.Value(peerRequestContextKey{}).(context.Context)
+			if !ok || reqCtx == nil {
+				reqCtx = ctx
+			}
 			handshake, cancel := context.WithTimeout(reqCtx, peerDialTimeout)
 			defer cancel()
 			stop := context.AfterFunc(ctx, cancel)
@@ -481,7 +495,7 @@ func (h *peer) servePeer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, errors.New("only a peer credential opens a mesh link"))
 		return
 	}
-	if r.TLS == nil && !h.plainPeerRequest(r) {
+	if r.TLS == nil && !h.PlainPeerRequest(r) {
 		h.securityError(w, r, http.StatusForbidden, "tls_required", 0)
 		return
 	}

@@ -6,6 +6,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,7 +34,7 @@ func TestParkWatchReviewPersistsBeforeSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := todoNow(s, task.ID)
-	if p := got.Supervision.parking(); p == nil || p.Evidence == nil || p.Evidence.Watch == nil {
+	if p := got.Supervision.Parking(); p == nil || p.Evidence == nil || p.Evidence.Watch == nil {
 		t.Fatalf("success without watch: %s; supervision=%+v", reply, got.Supervision)
 	}
 }
@@ -45,8 +47,8 @@ func TestParkWatchSurvivesAgentReply(t *testing.T) {
 			before := task
 			now := time.Now().UTC()
 			_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
-				v.State = reviewParked
-				v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}})
+				v.State = todobook.ReviewParked
+				v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}})
 				return true
 			})
 			if err != nil {
@@ -59,12 +61,12 @@ func TestParkWatchSurvivesAgentReply(t *testing.T) {
 			case "native loop reply":
 				s.finishNativeLoopPark(t.Context(), task, now.Add(time.Second))
 			case "judged done":
-				s.superviseJudged(t.Context(), task, now.Add(time.Second), taskDoneCheck{Verdict: verdictDone, Reason: "Reported status"}, nil)
+				s.superviseJudged(t.Context(), task, now.Add(time.Second), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Reported status"}, nil)
 			case "stale judged done":
-				s.superviseJudged(t.Context(), before, now.Add(-time.Second), taskDoneCheck{Verdict: verdictDone, Reason: "Reported status"}, nil)
+				s.superviseJudged(t.Context(), before, now.Add(-time.Second), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Reported status"}, nil)
 			}
 			got := todoNow(s, task.ID)
-			if p := got.Supervision.parking(); p == nil || !p.At.Equal(now) {
+			if p := got.Supervision.Parking(); p == nil || !p.At.Equal(now) {
 				t.Fatalf("%s ended watch: %+v", event, got.Supervision)
 			}
 			if got.DoneAt != nil {
@@ -86,8 +88,8 @@ func TestParkWatchAutoApproveAdmitsRestoredExecutionWithoutGrant(t *testing.T) {
 	putTodo(s, task)
 	spec := &parkWatch{Machine: "box", Command: "custom-cli jobs get 42", Trigger: "changed", Interval: 60, Timeout: 10}
 	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
-		v.State = reviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
+		v.State = todobook.ReviewParked
+		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
 		return true
 	})
 	if err != nil {
@@ -142,8 +144,8 @@ func TestParkWatchChangedStillWakesAfterAgentReply(t *testing.T) {
 	putTodo(s, task)
 	spec := &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed", Interval: 60, Timeout: 10}
 	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
-		v.State = reviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
+		v.State = todobook.ReviewParked
+		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
 		return true
 	})
 	if err != nil {
@@ -152,16 +154,16 @@ func TestParkWatchChangedStillWakesAfterAgentReply(t *testing.T) {
 	condition, _ := json.Marshal(spec)
 	row := db.ParkWatchRow{TodoID: task.ID, ParkAt: now, Condition: condition, Observation: json.RawMessage(`{}`), Until: now.Add(time.Hour)}
 	s.checkParkWatch(t.Context(), st, row, now)
-	if d.calls != 1 || todoNow(s, task.ID).Supervision.parking() == nil {
+	if d.calls != 1 || todoNow(s, task.ID).Supervision.Parking() == nil {
 		t.Fatal("first observation failed to preserve parked baseline")
 	}
 	s.supervisedWorking(t.Context(), todoNow(s, task.ID))
-	s.superviseJudged(t.Context(), todoNow(s, task.ID), now, taskDoneCheck{Verdict: verdictDone, Reason: "Status reply"}, nil)
+	s.superviseJudged(t.Context(), todoNow(s, task.ID), now, turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Status reply"}, nil)
 	row = st.row
 	d.hash = strings.Repeat("b", 64)
 	s.checkParkWatch(t.Context(), st, row, now.Add(time.Minute))
 	got := todoNow(s, task.ID)
-	if d.calls != 2 || got.Supervision.State != reviewPending || got.DoneAt != nil || st.row.WakeKey == "" {
+	if d.calls != 2 || got.Supervision.State != todobook.ReviewPending || got.DoneAt != nil || st.row.WakeKey == "" {
 		t.Fatalf("changed result lost after reply: calls=%d state=%s row=%+v", d.calls, got.Supervision.State, st.row)
 	}
 }
@@ -248,7 +250,7 @@ func TestParkWatchApprovalRecheck(t *testing.T) {
 				}
 				res := s.mcpCall(t.Context(), machine, session, tool, raw, assistant)
 				out := resultText(res)
-				p := todoNow(s, task.ID).Supervision.parking()
+				p := todoNow(s, task.ID).Supervision.Parking()
 				s.askLaters.Lock()
 				cards := len(s.askLaters.List())
 				s.askLaters.Unlock()
@@ -317,7 +319,7 @@ func TestParkWatchUnapprovedAdmissionDoesNotClaimSuccess(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "pending approval") || !strings.Contains(err.Error(), "not parked") || strings.Contains(reply, "is parked") {
 		t.Fatalf("unapproved admission claimed success: %q %v", reply, err)
 	}
-	if todoNow(s, task.ID).Supervision.parking() != nil {
+	if todoNow(s, task.ID).Supervision.Parking() != nil {
 		t.Fatal("unapproved watch persisted")
 	}
 }
@@ -459,7 +461,7 @@ func TestParkWatchPendingApprovalRoutesToReviewerAndRequiresRetry(t *testing.T) 
 	if len(st.granted) != 1 {
 		t.Fatal("permission lifecycle did not persist owner approval")
 	}
-	if todoNow(s, task.ID).Supervision.parking() != nil {
+	if todoNow(s, task.ID).Supervision.Parking() != nil {
 		t.Fatal("approval silently parked a task")
 	}
 	if err := s.approveParkWatch(t.Context(), parkWatchAsk{Todo: task, Session: "conv1"}, w); err != nil {

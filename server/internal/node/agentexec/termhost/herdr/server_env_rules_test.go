@@ -25,12 +25,12 @@ func TestHerdrServerEnvIsClean(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("env\n got %q\nwant %q", got, want)
 	}
-	argv := ServerArgv("/bin/zsh", "/opt/homebrew/bin/herdr", got, osproc.ShellQuote)
+	argv := serverArgv("/bin/zsh", "/opt/homebrew/bin/herdr", got, osproc.ShellQuote)
 	if argv[0] != "/usr/bin/env" || argv[1] != "-i" || !slices.Equal(argv[2:len(got)+2], got) ||
 		!slices.Equal(argv[len(got)+2:], []string{"/bin/zsh", "-l", "-c", "exec /opt/homebrew/bin/herdr server"}) {
 		t.Fatalf("argv %q", argv)
 	}
-	if a := ServerArgv("/bin/zsh", "/Users/me/my tools/herdr", nil, osproc.ShellQuote); a[len(a)-1] != "exec '/Users/me/my tools/herdr' server" {
+	if a := serverArgv("/bin/zsh", "/Users/me/my tools/herdr", nil, osproc.ShellQuote); a[len(a)-1] != "exec '/Users/me/my tools/herdr' server" {
 		t.Fatalf("quoted %q", a[len(a)-1])
 	}
 }

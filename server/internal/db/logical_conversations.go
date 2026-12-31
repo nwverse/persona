@@ -115,6 +115,17 @@ const logicalClearFloorJoin = `LEFT JOIN LATERAL (
 	ORDER BY op.expected_epoch DESC LIMIT 1
 ) clear_floor ON true`
 
+// logicalClearFloorFleetJoin aggregates the latest accepted clear per logical conversation once for
+// fleet-wide reads, avoiding one LATERAL probe and sort per conversation row.
+const logicalClearFloorFleetJoin = `LEFT JOIN (
+	SELECT DISTINCT ON (op.logical_machine,op.logical_session)
+	 op.logical_machine,op.logical_session,segment.ordinal,segment.seq_offset,op.updated_at
+	FROM conversation_switches op JOIN conversation_segments segment ON segment.id=op.target_segment
+	WHERE op.phase='accepted'
+	 AND jsonb_typeof(convert_from(op.request,'UTF8')::jsonb->'direction_clear')='object'
+	ORDER BY op.logical_machine,op.logical_session,op.expected_epoch DESC
+) clear_floor ON clear_floor.logical_machine=c.machine_id AND clear_floor.logical_session=c.session_id`
+
 // logicalRootActivityJoins gathers the logical root's latest persisted message timestamp and non-empty activity
 // timestamps so offline logical placeholders keep their real last-activity time instead of Go's zero time.
 // Extracting only the top-level JSON "ts" string in SQL avoids transferring up to 64 KiB bytea payloads per row.
@@ -180,17 +191,27 @@ func (t logicalActivityTracker) best() time.Time {
 	return t.fallbackMax
 }
 
+const logicalPointSQL = `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
+	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
+	 root_item.ts,root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
+	 FROM (SELECT $1::text AS machine_id, $2::text AS session_id
+	       UNION
+	       SELECT logical_machine,logical_session FROM conversation_segments
+	       WHERE machine_id=$1 AND session_id=$2) candidates
+	 CROSS JOIN LATERAL (
+	       SELECT lc.machine_id,lc.session_id,lc.epoch,lc.history,lc.projection_version,lc.revision,lc.deleted_at
+	       FROM logical_conversations lc
+	       WHERE lc.machine_id=candidates.machine_id AND lc.session_id=candidates.session_id
+	       LIMIT 1
+	 ) c ` + logicalClearFloorJoin + logicalRootActivityJoins
+
 // A physical alias is resolved only inside the manager. It grants no caller authority.
 func readLogicalConversation(ctx context.Context, q conversationQuerier, machine, session string) (*LogicalConversation, error) {
 	c := &LogicalConversation{}
 	var activity logicalActivityTracker
 	var rootItemTS *string
 	var rootHistUpd, rootNsUpd, rootSeenAt, rootUserMsgAt *time.Time
-	err := q.QueryRow(ctx, `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
-	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
-	 root_item.ts,root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
-	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootActivityJoins+` WHERE (c.machine_id=$1 AND c.session_id=$2) OR EXISTS
-	 (SELECT 1 FROM conversation_segments s WHERE s.logical_machine=c.machine_id AND s.logical_session=c.session_id AND s.machine_id=$1 AND s.session_id=$2)`, machine, session).
+	err := q.QueryRow(ctx, logicalPointSQL, machine, session).
 		Scan(&c.MachineID, &c.SessionID, &c.Epoch, &c.History, &c.ProjectionVersion, &c.Revision, &c.Deleted, &c.ClearFloorOrdinal, &c.ClearFloorSeq, &c.ClearFloorAt,
 			&rootItemTS, &rootHistUpd, &rootNsUpd, &rootSeenAt, &rootUserMsgAt)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -282,16 +303,16 @@ func (d *DB) LogicalConversations(ctx context.Context) ([]LogicalConversation, e
 	return out, nil
 }
 
-// LogicalSweepNeeded reports whether any conversation has an unfinished switch, undelivered input, or a segment
-// waiting to close. The periodic sweep uses it to avoid reading every conversation (and its segment history) when
-// there is nothing to advance. Each branch has a partial index; the union stops at the first pending row.
+// LogicalSweepNeeded reports whether any conversation has an actionable switch (preparing, prepared, or in_doubt),
+// undelivered input, or a segment waiting to close. Idle activated switches (phase 'active') awaiting their first
+// message have no work until input arrives, so excluding them avoids unnecessary full-fleet scans.
 func (d *DB) LogicalSweepNeeded(ctx context.Context) (bool, error) {
 	if d.sets&ManagerSet == 0 {
 		return false, nil
 	}
 	var needed bool
 	err := d.pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM conversation_switches WHERE phase IN ('preparing', 'prepared', 'active', 'in_doubt')
+		SELECT 1 FROM conversation_switches WHERE phase IN ('preparing', 'prepared', 'in_doubt')
 		UNION ALL
 		SELECT 1 FROM conversation_inputs WHERE state IN ('queued', 'sending', 'in_doubt')
 		UNION ALL
@@ -344,15 +365,17 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 	// Keep separate SQL texts for the fleet-wide and session-only reads. A shared "$1 = '' OR ..." predicate can
 	// defeat the session partial index once PostgreSQL switches to a generic plan.
 	scope := `c.deleted_at IS NULL`
+	clearJoin := logicalClearFloorFleetJoin
 	var args []any
 	if session != "" {
 		scope += ` AND c.session_id = $1`
+		clearJoin = logicalClearFloorJoin
 		args = []any{session}
 	}
 	rows, err := q.Query(ctx, `SELECT c.machine_id,c.session_id,c.epoch,c.history,c.projection_version,c.revision,c.deleted_at IS NOT NULL,
 	 coalesce(clear_floor.ordinal,0),clear_floor.seq_offset,clear_floor.updated_at,
 	 root_hist.updated_at,root_ns.updated_at,root_sv.seen_at,root_sv.last_user_msg_at
-	 FROM logical_conversations c `+logicalClearFloorJoin+logicalRootFallbackJoins+` WHERE `+scope+` ORDER BY c.machine_id,c.session_id`, args...)
+	 FROM logical_conversations c `+clearJoin+logicalRootFallbackJoins+` WHERE `+scope+` ORDER BY c.machine_id,c.session_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -463,13 +486,13 @@ func readLogicalConversationsSession(ctx context.Context, q conversationQuerier,
 }
 
 func (d *DB) AdoptConversation(ctx context.Context, machine, session, segment, engine, history string) error {
-	return d.AdoptConversationAliases(ctx, machine, session, segment, engine, history, nil)
+	return d.AdoptConversationAliases(ctx, machine, session, segment, engine, "", history, nil)
 }
 
 // Authenticated physical aliases must be adopted as one identity. Sorted advisory
 // locks serialize concurrent first adoption even before either logical row exists.
 // Aliases are manager-supplied device configuration, never client input.
-func (d *DB) AdoptConversationAliases(ctx context.Context, machine, session, segment, engine, history string, aliases []string) error {
+func (d *DB) AdoptConversationAliases(ctx context.Context, machine, session, segment, engine, launcher, history string, aliases []string) error {
 	if machine == "" || session == "" || segment == "" || engine == "" || history == "" {
 		return errors.New("incomplete conversation identity")
 	}
@@ -517,8 +540,8 @@ func (d *DB) AdoptConversationAliases(ctx context.Context, machine, session, seg
 		if deleted {
 			return ErrConversationDeleted
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO conversation_segments(id,logical_machine,logical_session,ordinal,machine_id,session_id,engine,source_history,seq_offset,state)
-   VALUES($1,$2,$3,1,$2,$3,$4,$5,0,'active') ON CONFLICT(logical_machine,logical_session,ordinal) DO NOTHING`, segment, machine, session, engine, history)
+		_, err = tx.Exec(ctx, `INSERT INTO conversation_segments(id,logical_machine,logical_session,ordinal,machine_id,session_id,engine,launcher,source_history,seq_offset,state)
+   VALUES($1,$2,$3,1,$2,$3,$4,$5,$6,0,'active') ON CONFLICT(logical_machine,logical_session,ordinal) DO NOTHING`, segment, machine, session, engine, launcher, history)
 		return err
 	})
 }
@@ -747,6 +770,11 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		if tag.RowsAffected() != 1 {
 			return ErrConversationEpoch
 		}
+		if clear {
+			if err := invalidateReactionsTx(ctx, tx, machine, session, nil, false); err != nil {
+				return err
+			}
+		}
 		tag, err = tx.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1,revision=revision+1,
 		 projection_version=projection_version+CASE WHEN $4 THEN 1 ELSE 0 END,
 		 history=CASE WHEN $4 THEN 'logical:'||md5(history||$5||(epoch+1)::text) ELSE history END
@@ -762,6 +790,12 @@ func (d *DB) activateConversationSegment(ctx context.Context, machine, session, 
 		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_switches SET phase='active',updated_at=now() WHERE logical_machine=$1 AND logical_session=$2 AND operation_id=$3`, machine, session, operation)
 		if err != nil || !clear {
+			return err
+		}
+		// U7: commit the feed clear fence atomically. assistant_feed causal_seq is an
+		// independent per-conversation feed counter, never comparable to the transcript
+		// clear_floor_seq coordinate; persist the new causal epoch and pre-clear feed max seq.
+		if err := advanceFeedCausalClearTx(ctx, tx, session); err != nil {
 			return err
 		}
 		// A successful clear stands on its own. A later rejected input must remain on the new segment.
@@ -929,6 +963,9 @@ func resolveConversationSwitch(ctx context.Context, tx pgx.Tx, machine, session,
 			// The abandoned target may already have published an empty span or
 			// runtime metadata. A restored source can reuse those physical lines;
 			// invalidate that projection before clients reconcile its backlog.
+			if err := invalidateReactionsTx(ctx, tx, machine, session, nil, false); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE logical_conversations SET epoch=epoch+1,revision=revision+1,projection_version=projection_version+1,history='logical:'||md5(history||$4||(epoch+1)::text) WHERE machine_id=$1 AND session_id=$2 AND epoch=$3`, machine, session, epoch, operation); err != nil {
 				return err
 			}
@@ -1133,13 +1170,17 @@ func (d *DB) observeConversationSource(ctx context.Context, machine, session, hi
 			_, err = tx.Exec(ctx, `UPDATE conversation_segments SET source_history=$3 WHERE machine_id=$1 AND session_id=$2`, machine, session, history)
 			return err
 		}
-		if old != "" && state != "abandoned" && state != "prepared" {
+		rotate := old != "" && state != "abandoned" && state != "prepared"
+		if rotate {
 			if _, err = tx.Exec(ctx, `UPDATE logical_conversations SET projection_version=projection_version+1,revision=revision+1,history='logical:'||md5(history||$3||$4||(projection_version+1)::text) WHERE machine_id=$1 AND session_id=$2`, c.MachineID, c.SessionID, id, history); err != nil {
 				return err
 			}
 		}
 		_, err = tx.Exec(ctx, `UPDATE conversation_segments SET source_history=$3 WHERE machine_id=$1 AND session_id=$2`, machine, session, history)
-		return err
+		if err != nil || !rotate {
+			return err
+		}
+		return reconcileReactionsTx(ctx, tx, machine, session, nil)
 	})
 }
 

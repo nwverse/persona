@@ -27,6 +27,7 @@ describe("counts view wire", () => {
         continue;
       }
       expect((count.keys?.length ?? 0) + (count.more ?? 0), c.name).toBe(count.n);
+      expect(count.bot_homes ?? 0, c.name).toBeLessThanOrEqual(count.n);
       if (c.expected.view.totals !== undefined) {
         expect(c.expected.view.totals.agents_needs_you, c.name).toBe(count.n);
       }

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -17,11 +16,7 @@ func (n *Node) resetAssistantPermissions(ctx context.Context, id string) (restar
 		return true, fmt.Errorf("not an assistant conversation")
 	}
 	n.mu.Lock()
-	for key := range n.larkAllowed {
-		if strings.HasPrefix(key, id+" ") {
-			delete(n.larkAllowed, key)
-		}
-	}
+	n.gateAlways.Forget(id) // in one hold with the process lookup: no "always" from before outlives the reset
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if n.runtimeAssistant(id) {
@@ -29,22 +24,22 @@ func (n *Node) resetAssistantPermissions(ctx context.Context, id string) (restar
 		// session.interrupt does that or close a conversation the runtime might delete permanently.
 		return true, nil
 	}
-	if p == nil || !p.alive() {
+	if p == nil || !p.Alive() {
 		return false, nil
 	}
 	// A graceful stop can reap the launcher before its agent child exits, leaving cached
 	// permissions alive. Revocation terminates the launcher's whole session immediately: a shell with job control runs
 	// the agent in a process group of its own, which a signal to the launcher's group misses.
-	if err := osproc.StopSession(p.cmd.Process.Pid, true); err != nil && p.alive() {
+	if err := osproc.StopSession(p.PID(), true); err != nil && p.Alive() {
 		return true, fmt.Errorf("stop assistant permission cache: %w", err)
 	}
 	// A child forked while that signal went out can miss it (macOS): sweep until the group is empty, so nothing of
 	// the conversation lives on (#5942).
-	osproc.SweepGroup(p.cmd.Process.Pid, time.Second)
-	_ = p.stdin.Close()
+	osproc.SweepGroup(p.PID(), time.Second)
+	p.CloseInput()
 	select {
-	case <-p.exited:
-		n.rememberTasks(id, nil)
+	case <-p.Exited():
+		n.clearTasks(id)
 		return false, nil
 	case <-ctx.Done():
 		return true, ctx.Err()

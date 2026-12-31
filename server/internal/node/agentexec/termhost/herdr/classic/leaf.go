@@ -76,10 +76,10 @@ func HerdrAgentName(kind string) string {
 	return ""
 }
 
-// ClassicHerdrHost marks the classic Herdr driver. Node keeps a thin wrapper
+// classicHerdrHost marks the classic Herdr driver. Node keeps a thin wrapper
 // around Host that preserves its historical lowercase field surface; the
 // wrapper promotes this marker, so agent naming recognises it across packages.
-type ClassicHerdrHost interface {
+type classicHerdrHost interface {
 	IsClassicHerdrHost()
 }
 
@@ -89,7 +89,7 @@ func (h *Host) IsClassicHerdrHost() {}
 // HerdrAgentFor is the HERDR_AGENT value for an agent of kind started in
 // launch's panes: HerdrAgentName on the classic host, "" on other hosts.
 func HerdrAgentFor(launch host.Launcher, kind string) string {
-	if _, ok := launch.(ClassicHerdrHost); !ok {
+	if _, ok := launch.(classicHerdrHost); !ok {
 		return ""
 	}
 	return HerdrAgentName(kind)
@@ -122,9 +122,9 @@ func WithHerdrAgent(agent, cmd string) string {
 // a shell, delegating to the shared host classifier.
 func shellProgram(name string) bool { return host.ShellProgram(name) }
 
-// ShellPromptHelper reports whether a shell's child is a long-lived helper its
+// shellPromptHelper reports whether a shell's child is a long-lived helper its
 // prompt theme starts (powerlevel10k's gitstatusd).
-func ShellPromptHelper(cmd string) bool {
+func shellPromptHelper(cmd string) bool {
 	return strings.HasPrefix(filepath.Base(cmd), "gitstatusd")
 }
 

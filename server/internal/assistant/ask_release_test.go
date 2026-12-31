@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -273,17 +275,13 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 	}
 
 	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs(a.d, a.nudgeRig)}))
-	p := &pending{ix: recs[0].Interaction, done: make(chan proto.Resolution, 1)} // as restoreInteractions takes it back
-	next.fleet.mu.Lock()
-	next.fleet.interactions = map[string]*pending{ix.ID: p}
-	next.orphanLocked(p)
-	next.fleet.mu.Unlock()
+	const grace = 2 * time.Second
+	taken, lapsed := time.Now(), cardbooktest.PendAgain(&next.fleet.cards, recs[0].Interaction, grace) // as restoreInteractions takes it back
 	next.publish(context.Background())
-	waitFor(t, "the card claimed by the next manager", func() bool {
-		next.fleet.mu.Lock()
-		defer next.fleet.mu.Unlock()
-		return p.orphaned == nil
-	})
+	waitFor(t, "the grace period over", func() bool { return time.Since(taken) > grace+100*time.Millisecond })
+	if lapsed.Load() {
+		t.Fatal("the grace period ended the card: its question did not claim it by the next manager")
+	}
 	if err := next.resolve(ix.ID, proto.Resolution{Answers: map[string]string{"Push it to beta?": "Yes"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +292,7 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 		if !next.relayLocked(context.Background()) {
 			return false
 		}
-		for _, m := range b.st.Queue["s1"] {
+		for _, m := range queueIn(b.st.Queue, "s1") {
 			if m.Tool == askAnswerTool && strings.Contains(m.Text, "Push it to beta? → Yes") {
 				return true
 			}
@@ -311,10 +309,7 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 // is never inlined), so once the call has returned and this is 0, every push it set off is in the hub's pushes. The
 // functions are named through method expressions, so renaming one cannot leave this counting nothing.
 func pushesUnderWay() func() int {
-	var pushers []string
-	for _, by := range []any{(*Service).deliver, (*Service).notifyInteraction} {
-		pushers = append(pushers, "\ncreated by "+runtime.FuncForPC(reflect.ValueOf(by).Pointer()).Name()+" in goroutine ")
-	}
+	pusher := "\ncreated by " + runtime.FuncForPC(reflect.ValueOf((*notifylog.CardPushes).Go).Pointer()).Name() + " in goroutine "
 	gs := goroutineStacks()
 	before := map[string]bool{}
 	for _, g := range gs {
@@ -324,8 +319,7 @@ func pushesUnderWay() func() int {
 	return func() int {
 		n := 0
 		for _, g := range goroutineStacks() {
-			pusher := strings.Contains(g, pushers[0]) || strings.Contains(g, pushers[1])
-			if pusher || !before[goroutineID(g)] && strings.Contains(g, startedHere) {
+			if strings.Contains(g, pusher) || !before[goroutineID(g)] && strings.Contains(g, startedHere) {
 				n++
 			}
 		}

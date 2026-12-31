@@ -9,9 +9,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
@@ -121,25 +122,18 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 		t.Fatalf("local pane line changed: %q", got)
 	}
 	// The usage poller never asks the remote row through `acp`.
-	if isAgyWrapperLauncher(remote) {
+	if usagequota.IsAgyWrapperLauncher(remote) {
 		t.Fatal("the remote row is no usage wrapper")
 	}
-	if n.agyUsageLaunchers(t.Context()) != nil {
+	if got, _ := n.usageAgyLaunchers(t.Context()); got != nil {
 		t.Fatal("a list with agy and its remote row alone started a usage scan")
 	}
 }
 
 func setLauncherList(t *testing.T, list []proto.Launcher) {
 	t.Helper()
-	launcherCache.Lock()
-	old := launcherCache.list
-	launcherCache.list = list
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.list = old
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoveryList(list)
 }
 
 // A launcher of the user's own that has the name (a Claude function, an agy alias, a script) is listed instead of the
@@ -198,9 +192,8 @@ _claude_launchers() { printf '%-26s%-40s%s\n' agy-remote-cli https://example.com
 		}, "agy --remote-agent"},
 		{"unreadable", func(context.Context) ([]byte, error) { return nil, errors.New("no shell") }, "agy --remote-agent"},
 	} {
-		launcherCache.Lock()
-		launcherCache.list, launcherCache.at = nil, time.Time{}
-		launcherCache.Unlock()
+		tkSetDiscoveryList(nil)
+		tkSetDiscoveryLoaded(false)
 		scanLaunchersFunc = tc.scan
 		if got := n.launcherCommand(agyRemoteCLILauncher); got != agyRemoteCLILauncher {
 			t.Errorf("%s: cold launcherCommand = %q", tc.name, got)
@@ -215,12 +208,7 @@ _claude_launchers() { printf '%-26s%-40s%s\n' agy-remote-cli https://example.com
 func TestAgyRemoteCLIManagedLauncherOfTheName(t *testing.T) {
 	n, _ := testNode(t)
 	setLauncherList(t, []proto.Launcher{builtinAgyRemoteRow()})
-	n.managed.mu.Lock()
-	if n.managed.byID == nil {
-		n.managed.byID = map[string]proto.ManagedLauncher{}
-	}
-	n.managed.byID[agyRemoteCLILauncher] = proto.ManagedLauncher{Name: agyRemoteCLILauncher, Agent: agyAgent}
-	n.managed.mu.Unlock()
+	n.setManaged(append(n.managed.Entries(), proto.ManagedLauncher{Name: agyRemoteCLILauncher, Agent: agyAgent}))
 	if n.isAgyRemoteCLI(agyRemoteCLILauncher, true) || n.launcherRemoteAgent(agyRemoteCLILauncher) {
 		t.Fatal("a managed launcher took the built-in row's remote mark")
 	}
@@ -235,10 +223,10 @@ func TestAgyRemoteLauncherRefusesModelRun(t *testing.T) {
 	n, _ := testNode(t)
 	setLauncherList(t, []proto.Launcher{builtinAgyRemoteRow(), {Name: "agy-research", Agent: agyAgent, Source: "path", RemoteAgent: true}})
 	for _, name := range []string{agyRemoteCLILauncher, "agy-research"} {
-		if got := n.launcherAgent(t.Context(), name); got != agyAgent {
-			t.Fatalf("launcherAgent(%s) = %q, want agy", name, got)
+		if plan, err := n.resolveLauncherPlan(t.Context(), proto.Launcher{Name: name}, agentexec.HealthProbe); err != nil || string(plan.Adapter.Family) != agyAgent {
+			t.Fatalf("resolveLauncherPlan(%s) = %+v, %v, want agy", name, plan.Adapter, err)
 		}
-		_, err := n.RunAgyModel(t.Context(), proto.ModelRunParams{Launcher: name}, false, nil)
+		_, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: name})
 		if err == nil || !strings.Contains(err.Error(), "remote agents") {
 			t.Fatalf("%s: model run = %v, want a pane-only refusal", name, err)
 		}
@@ -247,36 +235,6 @@ func TestAgyRemoteLauncherRefusesModelRun(t *testing.T) {
 	// may refresh the launcher list.
 	if d, _ := n.launcherProbeCached(t.Context(), agyRemoteCLILauncher); d.Agent != agyAgent {
 		t.Fatalf("probe = %+v, want agy", d)
-	}
-}
-
-// Wrappers and aliases pick a remote project with --remote-agent --project <p>; a project that is no literal ID or
-// name, or --project without --remote-agent, is not a launcher.
-func TestFixedAgyArgsRemoteProject(t *testing.T) {
-	for _, tc := range []struct {
-		args []string
-		ok   bool
-	}{
-		{[]string{"--remote-agent"}, true},
-		{[]string{"--remote-agent", "--project", "my-project-1", "$@"}, true},
-		{[]string{"--remote-agent", "--project=research.team:42", "--model", "m", "$@"}, true},
-		{[]string{"--project", "my-project", "--remote-agent"}, true},
-		{[]string{"--project", "my-project"}, false},
-		{[]string{"--remote-agent", "--project"}, false},
-		{[]string{"--remote-agent", "--project", "-x"}, false},
-		{[]string{"--remote-agent", "--project", "$PROJECT"}, false},
-		{[]string{"--remote-agent", "--project", "a b"}, false},
-		{[]string{"--remote-agent", "--project", "p;rm"}, false},
-		{[]string{"--remote-agent", "--project", "p`x`"}, false},
-		{[]string{"--remote-agent", "--project", "_p"}, false},
-		{[]string{"--remote-agent", "--project", strings.Repeat("p", 129)}, false},
-		{[]string{"--remote-agent", "--project", "a", "--project", "b"}, false},
-		{[]string{"--remote-agent", "--new-project"}, false},
-		{[]string{"--remote-control"}, false},
-	} {
-		if got := fixedAgyArgs(tc.args, true); got != tc.ok {
-			t.Errorf("fixedAgyArgs(%q) = %v, want %v", tc.args, got, tc.ok)
-		}
 	}
 }
 
@@ -299,7 +257,7 @@ exec agy --remote-agent "$@"
 		t.Fatalf("PATH launchers = %v", got)
 	}
 	for _, l := range scan.list {
-		if l.Agent != agyAgent || l.RuntimeFallback || !l.RemoteAgent || isAgyRemoteCLIRow(l) || isAgyWrapperLauncher(l) {
+		if l.Agent != agyAgent || l.RuntimeFallback || !l.RemoteAgent || isAgyRemoteCLIRow(l) || usagequota.IsAgyWrapperLauncher(l) {
 			t.Fatalf("remote wrapper = %+v", l)
 		}
 	}

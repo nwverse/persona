@@ -34,7 +34,7 @@ func (s *Service) getBlockedHerdrSessions(ctx context.Context) (string, error) {
 		return "No machines.", nil
 	}
 	var b strings.Builder
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		st, err := s.herdrSessions.HerdrSessions(ctx, m.ID)
 		if err != nil {
 			return "", err
@@ -55,7 +55,7 @@ func (s *Service) changeBlockedHerdrSessions(ctx context.Context, action string,
 	if err != nil {
 		return nil, err
 	}
-	m, ok := s.fleetMachine(strings.TrimSpace(machine))
+	m, ok := s.fleetMachineByID(strings.TrimSpace(machine), false)
 	if !ok {
 		return nil, fmt.Errorf("no machine %q", machine)
 	}

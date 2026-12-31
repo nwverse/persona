@@ -11,6 +11,9 @@ nonisolated extension Theme.Size {
     static let replyPictures: CGFloat = box240 * 2
     /// A picture that did not load: a tile this size with the retry mark, not a picture-sized gap.
     static let replyPictureFailed: CGFloat = box80
+    /// The widest an HTML page of a reply gets (`ReplyPageCard`, #41217), and one that asks for the wide frame: the web's.
+    static let replyPage: CGFloat = 736
+    static let replyPageWide: CGFloat = 1024
 }
 
 nonisolated extension Theme.Space {

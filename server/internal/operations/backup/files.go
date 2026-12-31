@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
+const snapshotFileName = "stage1-snapshot.json.gz"
+
 var optionalRootFiles = []string{
 	"secret.key.prev", "tailcat-hub.json", "handles.key", "apns.json", "apns_key.p8",
 	"tailcat.json", "link.json", "daemons.json", "docker/db-password",
@@ -48,7 +50,7 @@ func collectPayload(home, staging string, manifest *Manifest) (notes []string, e
 	// A knowledge base inside a runtime directory (kb_dir "kb" puts it in
 	// managers/assistant) is collected once, as the knowledge base, not also
 	// as part of that directory.
-	if err := copyTreeFiltered(managerDir, filepath.Join(staging, "runtime", "managers", "assistant"), true, kbDir, isExcludedManagerRuntimePath); err != nil {
+	if err := copyTreeFiltered(managerDir, filepath.Join(staging, "runtime", "managers", "assistant"), true, kbDir, snapshotFileName, isExcludedManagerRuntimePath); err != nil {
 		return nil, fmt.Errorf("collect the built-in manager files: %w", err)
 	}
 	manifest.RuntimeDirectories = append(manifest.RuntimeDirectories, "managers/assistant")
@@ -88,7 +90,7 @@ func collectPayload(home, staging string, manifest *Manifest) (notes []string, e
 		if name == "extensions" {
 			skipRel = isExcludedExtensionsPath
 		}
-		if err := copyTreeFiltered(source, filepath.Join(staging, "runtime", name), !userContentDirectories[name], kbDir, skipRel); err != nil {
+		if err := copyTreeFiltered(source, filepath.Join(staging, "runtime", name), !userContentDirectories[name], kbDir, snapshotFileName, skipRel); err != nil {
 			return nil, fmt.Errorf("collect %s: %w", name, err)
 		}
 		manifest.RuntimeDirectories = append(manifest.RuntimeDirectories, name)
@@ -113,7 +115,7 @@ func collectPayload(home, staging string, manifest *Manifest) (notes []string, e
 		// bounded rotating outbound composer telemetry (outbound_compose.jsonl*), and
 		// local outbound doc write ledger (outbound_doc_writes.jsonl*) are transient
 		// operational files excluded from backup bundles.
-		if err := copyTreeFiltered(kbDir, filepath.Join(staging, "kb"), false, "", isExcludedKBPath); err != nil {
+		if err := copyTreeFiltered(kbDir, filepath.Join(staging, "kb"), false, "", snapshotFileName, isExcludedKBPath); err != nil {
 			return nil, fmt.Errorf("collect the knowledge base: %w", err)
 		}
 	}
@@ -285,13 +287,13 @@ func copyTree(source, destination string, skipRuntime bool) error {
 // copyTreeExcept is copyTree leaving out the directory except (a knowledge
 // base inside source), compared as given and with symbolic links resolved.
 func copyTreeExcept(source, destination string, skipRuntime bool, except string) error {
-	return copyTreeFiltered(source, destination, skipRuntime, except, nil)
+	return copyTreeFiltered(source, destination, skipRuntime, except, "", nil)
 }
 
 // copyTreeFiltered is copyTreeExcept also skipping any path under source whose
 // slash-separated relative path satisfies skipRel (a directory skips its whole
 // subtree).
-func copyTreeFiltered(source, destination string, skipRuntime bool, except string, skipRel func(string) bool) error {
+func copyTreeFiltered(source, destination string, skipRuntime bool, except, skipFileName string, skipRel func(string) bool) error {
 	info, err := os.Lstat(source)
 	if err != nil {
 		return err
@@ -337,6 +339,9 @@ func copyTreeFiltered(source, destination string, skipRuntime bool, except strin
 				return fmt.Errorf("symbolic-link directory %s is not supported", name)
 			}
 			return os.MkdirAll(filepath.Join(destination, rel), 0o700)
+		}
+		if entry.Name() == skipFileName {
+			return nil
 		}
 		if entry.Type()&os.ModeSocket != 0 || (skipRuntime && ephemeralRuntimeFile(name)) {
 			return nil

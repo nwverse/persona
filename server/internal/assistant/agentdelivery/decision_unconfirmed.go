@@ -19,10 +19,12 @@ import (
 // waiting longer proves nothing. The supervisor then gets it, once, and is told to look before passing it on.
 const (
 	// The HandbackReason of an answer handed over because nobody could say it arrived, of one a stopped Agent keeps
-	// queued and does not take by itself, and of one its runtime holds for review because it may have arrived.
+	// queued and does not take by itself, of one its runtime holds for review because it may have arrived, and of one
+	// that left with the start of a new Agent, which may run without anybody knowing.
 	handbackUnconfirmed = "unconfirmed"
 	handbackParked      = "parked"
 	handbackHeld        = "held"
+	handbackSuccessor   = "successor"
 	// confirmAtRest is how long an Agent that is not busy has to show the answer.
 	confirmAtRest = 30 * time.Minute
 	// confirmMost is how long any Agent has.
@@ -61,6 +63,7 @@ var handoffTexts = map[string]string{
 	handbackUnconfirmed: "assistant-reports.decision_not_confirmed",
 	handbackParked:      "assistant-reports.decision_parked",
 	handbackHeld:        "assistant-reports.decision_held",
+	handbackSuccessor:   "assistant-reports.decision_with_new_agent",
 }
 
 type unconfirmedAnswer struct {
@@ -152,20 +155,29 @@ func queuedOn(row proto.Session, text string) int {
 // computer could not be asked.
 func (r *decisionAnswerReceipt) Overdue(rows []proto.Session, now time.Time, lang i18n.Lang,
 	persist func(previous, next *DecisionAnswerReceipt) error) (changed bool, err error) {
-	if r.Wait.Since.IsZero() && now.Sub(r.UpdatedAt) >= confirmLate {
+	if !r.WithSuccessor && r.Wait.Since.IsZero() && now.Sub(r.UpdatedAt) >= confirmLate {
 		return false, nil // from before answers had a limit: long past telling anyone
 	}
 	row, found := r.OriginalTarget(rows)
 	next := *r
 	wait, reason, why := r.Wait.see(r.RelayText, r.ProbeID, row, found, r.ProbeMachine != "" && len(rows) > 0, now)
 	if next.Wait = wait; reason != "" {
-		if r.neverSent() {
+		switch {
+		case r.neverSent():
 			reason, why = supervisorHandoff, neverSentText
-		} else {
+		case r.WithSuccessor:
+			reason, why = handbackSuccessor, "assistant-reports.answer_start_unheard"
+		default:
 			next.TemporaryLinkedAt = time.Time{} // the Agent may be at work on it: it keeps the task
 		}
 		next.LastError = i18n.T(lang, why)
-		return true, (decisionProbe{receipt: r, persist: persist}).handback(next, reason)
+		if r.WithSuccessor {
+			next.LastError = r.SuccessorRuntime + ": " + cmp.Or(r.LastError, next.LastError) // which engine, and what its start ended with
+		}
+		if err := (decisionProbe{receipt: r, persist: persist}).handback(next, reason); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if next.Wait == r.Wait {
 		return false, nil
@@ -211,15 +223,17 @@ func (r decisionAnswerReceipt) Over(hand error) DecisionAnswerReceipt {
 	return r
 }
 
-// open reports that something may still come of r, the answer of an ended round: it is on its way, or it is settled
-// and a hub that was away has not heard so (bus.go tells the last day's again when it connects).
+// open reports that something may still come of r, the answer of an ended round: it is on its way, it is settled
+// and a hub that was away has not heard so (bus.go tells the last day's again when it connects), or it did not arrive
+// and its Agent still has the link to the task that it was given for it.
 func (r *decisionAnswerReceipt) open() bool {
-	return r.Unsettled() || r != nil && r.Delivery != "" && time.Since(r.UpdatedAt) < confirmLate
+	return r.Unsettled() || r.NeedsTemporaryCleanup() || r != nil && r.Delivery != "" && time.Since(r.UpdatedAt) < confirmLate
 }
 
-// Follows reports that a sweep has something to do for r, the answer of an ended round: to look for it, or to forget it.
+// Follows reports that a sweep has something to do for r, the answer of an ended round: to look for it, to release its
+// Agent's link, or to forget it.
 func (r *decisionAnswerReceipt) Follows() bool {
-	return r.Unsettled() || r.HandedUnconfirmed() || !r.open()
+	return r.Unsettled() || r.NeedsTemporaryCleanup() || r.HandedUnconfirmed() || !r.open()
 }
 
 // Replaced keeps the answers of rounds that ended before their Agent was seen to have them: a newer round took their
@@ -256,7 +270,7 @@ func (b *Replaced) Saving(task string, asked, accepted time.Time, answer *Decisi
 		b.current[task] = was
 	}
 	b.keep(task, func(r decisionAnswerReceipt) bool { return !r.DecisionAskedAt.Equal(asked) })
-	return b.left[task]
+	return slices.Clone(b.left[task])
 }
 
 // leave ends the round of r, whose answer goes on. One its Agent refused waited for the owner to send it again, which
@@ -265,6 +279,7 @@ func (b *Replaced) leave(task string, r decisionAnswerReceipt) {
 	if r.Delivery == "blocked" {
 		r.Delivery, r.HandbackReason, r.ProbePhase = "pending", supervisorHandoff, proto.SessionDeliveryRejected
 	}
+	b.keep(task, func(x decisionAnswerReceipt) bool { return !x.DecisionAskedAt.Equal(r.DecisionAskedAt) })
 	b.left[task] = append(slices.Clone(b.left[task]), r)
 }
 
@@ -304,12 +319,65 @@ func (b *Replaced) Set(task string, r DecisionAnswerReceipt) bool {
 	if wanted && slices.Contains(b.left[task], r) {
 		return false
 	}
+	existed := slices.ContainsFunc(b.left[task], func(x decisionAnswerReceipt) bool {
+		return x.DecisionAskedAt.Equal(r.DecisionAskedAt)
+	})
+	if !wanted && !existed {
+		return false
+	}
 	b.init()
 	b.keep(task, func(x decisionAnswerReceipt) bool { return !x.DecisionAskedAt.Equal(r.DecisionAskedAt) })
 	if wanted {
-		b.left[task] = append(b.left[task], r)
+		b.left[task] = append(slices.Clone(b.left[task]), r)
 	}
 	return true
+}
+
+// KeepsLink reports that the link r's Agent was given for r is not to be released now: a newer answer is on its way to
+// that Agent, or to one not chosen yet. When a newer one arrived there, or may have, the Agent is at work on it, and
+// the link is no longer r's to release. Nor is it once the task is over: nothing is waited for then, and the task needs
+// the links of the Agents at work on it to close them. An answer that left with a new Agent (WithSuccessor) uses no
+// link of the old one.
+func (b *Replaced) KeepsLink(task string, r *DecisionAnswerReceipt, over bool) bool {
+	if r == nil {
+		return false
+	}
+	keeps := false
+	for _, newer := range append([]decisionAnswerReceipt{b.current[task]}, b.left[task]...) {
+		same := newer.ProbeMachine == r.ProbeMachine && newer.ProbeSession != "" &&
+			(newer.ProbeSession == r.ProbeSession || r.originalEntity() != "" && newer.originalEntity() == r.originalEntity()) // one Agent, two addresses
+		switch {
+		case !newer.DecisionAskedAt.After(r.DecisionAskedAt) || !same && newer.ProbeSession != "" || newer.WithSuccessor:
+		case newer.Unsettled() || newer.Delivery == "blocked": // the owner may send a refused one again
+			keeps = true
+			if over {
+				r.TemporaryLinkedAt = time.Time{}
+			}
+		case same && (newer.Delivery == "sent" || handoffTexts[newer.HandbackReason] != ""):
+			r.TemporaryLinkedAt = time.Time{}
+			return true
+		}
+	}
+	return keeps
+}
+
+// Settle is Set for r, which was was before this look, and saves it. What cannot be saved is as it was again, and the
+// next look comes to it anew.
+func (b *Replaced) Settle(task string, was, r DecisionAnswerReceipt, save func() error) (changed bool, err error) {
+	prev := slices.Clone(b.left[task])
+	if !b.Set(task, r) {
+		return false, nil
+	}
+	if err := save(); err != nil {
+		b.init()
+		if len(prev) == 0 {
+			delete(b.left, task)
+		} else {
+			b.left[task] = prev
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // Follow takes one look at the answer of an ended round, which is never sent again. It returns why the supervisor
@@ -325,7 +393,12 @@ func (r *decisionAnswerReceipt) Follow(ctx context.Context, call func(context.Co
 		if !lost {
 			var confirmed bool
 			if confirmed, lost = r.Observation(ctx, call); confirmed {
-				r.Delivery, r.UpdatedAt = "sent", now
+				r.Delivery, r.HandbackReason, r.LastError, r.NeedsReconcile = "sent", "", "", false
+				if r.ProbeID != "" {
+					r.ProbePhase = proto.SessionDeliveryDelivered
+				}
+				r.ConfirmedAt = cmp.Or(r.ConfirmedAt, now)
+				r.TemporaryLinkedAt, r.UpdatedAt = time.Time{}, now
 				return nil, false
 			}
 		}

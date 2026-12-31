@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,8 +39,9 @@ func TestUltracodeBusyUsesClaudeStatus(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.body+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{paths: map[string]string{id: path}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}, hooks: newHookTurns(),
-				agents: map[string]host.Agent{id: {Agent: "claude", AgentStatus: tc.status, RawTitle: tc.title}}}
+			n := &Node{hooks: newHookTurns(),
+				panes: panes.SeededForTest(nil, map[string]host.Agent{id: {Agent: "claude", AgentStatus: tc.status, RawTitle: tc.title}}, nil)}
+			n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 			if tc.hookOpen {
 				now := time.Now()
 				old := now.Add(-time.Hour)
@@ -67,8 +69,8 @@ func TestUltracodeBusyIgnoresBackgroundWork(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			n, id, sess := workflowSession(t)
-			n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-			n.agents = map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "✳ example"}}
+			n.transcriptMetaCache.ClearMetaAndScans()
+			seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "✳ example"}})
 			writeRun(t, sess, "wf_ultra", `{"type":"started","agentId":"a1","label":"check"}`+"\n", map[string]string{"a1": "checking"}, time.Second)
 			if ended {
 				if err := os.WriteFile(filepath.Join(sess, "workflows", "wf_ultra.json"), []byte(`{"runId":"wf_ultra","taskId":"w1","status":"killed"}`), 0o600); err != nil {
@@ -81,12 +83,12 @@ func TestUltracodeBusyIgnoresBackgroundWork(t *testing.T) {
 				`{"type":"user","uuid":"u1","timestamp":"` + at + `","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Workflow launched in background. Task ID: w1\nSummary: check\nRun ID: wf_ultra\n"}]}}`,
 				`{"type":"system","subtype":"turn_duration","timestamp":"` + at + `","durationMs":1000,"pendingWorkflowCount":1}`,
 			}, "\n") + "\n"
-			if err := os.WriteFile(n.paths[id], []byte(body), 0o600); err != nil {
+			if err := os.WriteFile(n.localTranscripts.Paths().Path(id), []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if !ended {
 				running := false
-				m := n.ultracodeMeta(id)
+				m := n.ultracodeMetaIn(id, nil)
 				for _, w := range n.workflows(id, m.wf, m.wfScript) {
 					running = running || w.Running
 				}
@@ -103,9 +105,9 @@ func TestUltracodeBusyIgnoresBackgroundWork(t *testing.T) {
 
 func TestUltracodeBusyIgnoresBackgroundScan(t *testing.T) {
 	n, id, _ := workflowSession(t)
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{n.paths[id]: {pending: true}}
-	n.agents = map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusIdle}}
+	n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{})
+	n.transcriptMetaCache.Scans().Replace(map[string]*bgScan{n.localTranscripts.Paths().Path(id): {pending: true}})
+	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusIdle}})
 	if n.ultracodeBusy(id) {
 		t.Fatal("a background read not done yet held the switch back")
 	}

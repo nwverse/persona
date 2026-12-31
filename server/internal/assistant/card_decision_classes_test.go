@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,23 +38,6 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 		}
 		if tally := todayLedgerTally(t, s); tally.Total != 0 || tally.ByKind[cardCatNone] != 0 {
 			t.Fatalf("sideHandoverNotice recorded ledger entries: %+v", tally)
-		}
-	})
-
-	t.Run("health_tell_failure_counts_as_in_person", func(t *testing.T) {
-		s, f, st := healthTellService(t)
-		_ = tellHealth(t, s, "failure-ledger", "private note")
-		st.Rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
-		s.healthTell().TellRound(t.Context(), st)
-		if len(f.pushed()) != 1 {
-			t.Fatalf("expected 1 health failure push, got %d", len(f.pushed()))
-		}
-		tally := todayLedgerTally(t, s)
-		if tally.ByKind[cardCatNone] != 0 {
-			t.Fatalf("TellRound recorded category-0 bugs: %+v", tally.Bugs)
-		}
-		if tally.ByKind[cardCatInPerson] != 1 || tally.BySource[cardCatInPerson][cardHealthTellFailed] != 1 {
-			t.Fatalf("TellRound ledger = %+v, want 1 health_tell_failed in category 6", tally)
 		}
 	})
 }
@@ -131,17 +116,17 @@ func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 	waitFor(t, "settings_in_person recorded", func() bool { return cardsToday(t, e.s)[cardSettingsInPerson].N == 1 })
 
 	// Standing authorizations adding an outward message grant classify as category 3 (settings_outward).
-	standingClass := standingChangeDecisionClass(nil, []StandingAuthorization{{
+	standingClass := standing.DecisionClass(nil, []standing.StandingAuthorization{{
 		ID:         "g1",
 		Actions:    []string{"send"},
 		Reversible: true,
-		Messages:   &MessageAuthorization{Channel: "larkcli", Scenario: "assistant_message", Identity: "user"},
+		Messages:   &standing.MessageAuthorization{Channel: "larkcli", Scenario: "assistant_message", Identity: "user"},
 	}})
 	if standingClass != proto.DecisionOutward {
 		t.Fatalf("standing message grant class = %q, want %q", standingClass, proto.DecisionOutward)
 	}
 
-	e.s.originSet(ctx, "server", "conv1", OriginUser, "", "")
+	e.s.originSet(ctx, "server", "conv1", conversationhistory.OriginUser, "", "")
 	beforePushes := len(e.f.pushed())
 	e.f.hello.Assistant.AutoApproveReversibleSettings = true
 	revArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.main_background_folded", "value": true})
@@ -267,10 +252,8 @@ func TestAskEscalateWhyOwnerSplitsLedgerCategories(t *testing.T) {
 			ix := askQuestion("ix_esc_"+tc.whyOwner, "worker-1")
 			done := e.raise(ix)
 			waitFor(t, "routed to supervisor", func() bool {
-				e.s.fleet.mu.Lock()
-				defer e.s.fleet.mu.Unlock()
-				p := e.s.fleet.interactions[ix.ID]
-				return p != nil && p.route != nil
+				v, _ := e.s.fleet.cards.View(ix.ID)
+				return v.Routed()
 			})
 			raw, _ := json.Marshal(map[string]any{
 				"todo_id":        e.todo.ID,
@@ -478,9 +461,8 @@ func (m *outboundSettingsMem) FinishSettingInteraction(context.Context, string, 
 // TestOutboundSettingsApprovalStampsDecisionClass verifies createOutboundSettingsCard stamps
 // every outward-message settings card (scope, identity, privacy) so none fall back to category-0 settings_change.
 func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
-	st := &outboundSettingsMem{fleetMem: newFleetMem()}
-	s, _ := newTaskServiceOn(t, st)
-
+	s, _ := newTaskServiceOn(t, &outboundSettingsMem{fleetMem: newFleetMem()})
+	s.titleSet("server", "conv_known", "Project review", titleByUser)
 	cases := []struct {
 		name      string
 		body      string
@@ -494,7 +476,7 @@ func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			card := postOutboundSettingsCard(t, s, tc.body)
-			if card.DecisionClass != tc.wantClass {
+			if title, known := s.toneConversationTitle(t.Context(), "conv_known"); !known || title != "Project review" || card.DecisionClass != tc.wantClass || card.RequiresReview {
 				t.Fatalf("DecisionClass = %q, want %q", card.DecisionClass, tc.wantClass)
 			}
 			if got := s.inputCardSource(card, false); got != tc.wantSrc {
@@ -613,7 +595,7 @@ func TestUnparsedAndNonSupervisableScreenCardsClassifyInPerson(t *testing.T) {
 		if tally.ByKind[cardCatInPerson] != 1 {
 			t.Fatalf("unparsed screen ledger = %+v, want 1 in category 6", tally)
 		}
-		s.finishInteraction(ix.ID)
+		s.FinishInteraction(ix.ID)
 	})
 }
 

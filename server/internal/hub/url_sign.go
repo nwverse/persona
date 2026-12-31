@@ -68,12 +68,26 @@ type cachedDeviceActive struct {
 }
 
 // signedClient travels only with this resource, never with a cached device token.
+// Web predates Platform: it stays for a linked or restored Hub that reads only it.
 type signedClient struct {
-	Exp            int64 `json:"e"`
-	ClientProtocol int   `json:"client_protocol,omitempty"`
-	MinHubProtocol int   `json:"min_hub_protocol,omitempty"`
-	Build          int64 `json:"app_build,omitempty"`
-	Web            bool  `json:"web,omitempty"`
+	Exp            int64  `json:"e"`
+	Platform       string `json:"platform,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+	ClientProtocol int    `json:"client_protocol,omitempty"`
+	MinHubProtocol int    `json:"min_hub_protocol,omitempty"`
+	Build          int64  `json:"app_build,omitempty"`
+	Web            bool   `json:"web,omitempty"`
+}
+
+// client is the whole declaration the URL was signed with. A URL signed before Platform existed names none unless it
+// is Web's. It stays unknown: neither a platform's floor nor the request's own headers fill it in.
+func (s signedClient) client() requestClient {
+	c := requestClient{Platform: s.Platform, Channel: s.Channel, ClientProtocol: s.ClientProtocol,
+		MinHubProtocol: s.MinHubProtocol, Build: s.Build}
+	if s.Web {
+		c.Platform = "web"
+	}
+	return c
 }
 
 type signedURLClaims struct {
@@ -119,7 +133,7 @@ func (h *Hub) isSignedDeviceActive(ctx context.Context, id string) (bool, error)
 	if id == "" {
 		return true, nil
 	}
-	if h.isDeviceRevoked(id) {
+	if h.devtok.devices.Revoked(id) {
 		return false, nil
 	}
 	if h.store == nil {
@@ -145,7 +159,7 @@ func (h *Hub) isSignedDeviceActive(ctx context.Context, id string) (bool, error)
 			break
 		}
 	}
-	if active && h.isDeviceRevoked(id) {
+	if active && h.devtok.devices.Revoked(id) {
 		active = false
 	}
 	h.urlSign.mu.Lock()
@@ -288,6 +302,7 @@ func (h *Hub) signURLForPrincipal(p principal, client requestClient, raw string,
 	}
 	claims := signedURLClaims{ID: p.ID, Reg: p.registeredDevice, R: p.Role, K: p.Kind, S: p.Scopes}
 	claims.Exp, claims.Web = exp.Unix(), strings.EqualFold(client.Platform, "web")
+	claims.Platform, claims.Channel = client.Platform, client.Channel
 	claims.ClientProtocol, claims.MinHubProtocol = client.ClientProtocol, client.MinHubProtocol
 	if !claims.Web {
 		claims.Build = client.Build
@@ -356,7 +371,7 @@ func (h *Hub) verifySignedURL(r *http.Request) (principal, bool, error) {
 	if claims.R == roleReadOnly && claims.CE == 0 {
 		return principal{}, false, nil
 	}
-	if claims.K == tokenKindViewLink && !h.hasViewLinkID(claims.ID) {
+	if claims.K == httpauth.ViewLinkKind && !h.hasViewLinkID(claims.ID) {
 		return principal{}, false, nil
 	}
 	if claims.Reg && claims.ID != "" {

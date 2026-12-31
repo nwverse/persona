@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -35,27 +36,21 @@ func TerminalChangedRefusal() error {
 		TerminalChangedData{Reason: "terminal_changed", Delivered: deliveredNone})
 }
 
-// Engine missing reasons (engine_missing's data reason, the hub's rpc-errors.engine_<reason>): Orca's and, since
-// #17057, any engine's.
+// Orca engine-missing reasons (engine_missing's data reason, the hub's rpc-errors.engine_<reason>).
 const (
-	EngineNotRunning        = "not_running"
-	EngineNotInstalled      = "not_installed"
-	EngineIncompatible      = "incompatible"
-	EngineUnavailable       = "unavailable"
-	EngineStartFailed       = "start_failed"
-	EngineResumeUnavailable = "resume_unavailable"
-	EngineNotEnabled        = "not_enabled"
-	EngineNone              = "none"
+	EngineNotRunning   = "not_running"
+	EngineNotInstalled = "not_installed"
+	EngineIncompatible = "incompatible"
 )
 
-// EngineMissingCode is the engine_missing RPC code.
-const EngineMissingCode = "engine_missing"
+// engineMissingCode is the engine_missing RPC code.
+const engineMissingCode = "engine_missing"
 
 // EngineMissingReason decides the machine-facing reason for an Orca start failure: incompatible first, then not
 // installed when Orca is absent, else not running. installed is the Orca install probe.
 func EngineMissingReason(err error, installed bool) string {
 	reason := EngineNotRunning
-	if orcaIncompatible(err) {
+	if orcahost.Incompatible(err) {
 		reason = EngineIncompatible
 	} else if !installed {
 		reason = EngineNotInstalled
@@ -69,5 +64,5 @@ func EngineMissingReason(err error, installed bool) string {
 func EngineMissingError(err error, reason string) error {
 	name := proto.EngineNames[proto.EngineOrca]
 	data := EngineMissingData{Engine: proto.EngineOrca, Reason: reason, Detail: err.Error(), Delivered: deliveredNone}
-	return CodedError(EngineMissingCode, i18n.T(i18n.Default, "rpc-errors.engine_"+reason, i18n.Args{"engine": name}), data)
+	return CodedError(engineMissingCode, i18n.T(i18n.Default, "rpc-errors.engine_"+reason, i18n.Args{"engine": name}), data)
 }

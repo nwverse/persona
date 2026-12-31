@@ -1,22 +1,27 @@
 package node
 
 import (
-	"bufio"
-	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -29,24 +34,22 @@ import (
 // `claude --resume --fork-session` copies the whole conversation only, and --resume-session-at, which would cut it,
 // is not honoured by an interactive claude (tried 2026-11-05), so the node makes the copy itself.
 
-// forkable checks for a native fork or a local Claude transcript that the node can copy.
-func (n *Node) forkable(s proto.Session) bool { return n.forkableIn(s, nil) }
-
-// forkableIn is forkable with the session list's guest-directory memo (sessionListIn). The guest checks read the disk,
+// forkableIn checks for a native fork or a local Claude transcript that the node can copy. The guest checks read the disk,
 // so they run last, only for a session that could otherwise be forked: the conditions are all required, so their
 // order changes no answer (#24466 asked them first, for every row of every list).
-func (n *Node) forkableIn(s proto.Session, pass *codexListPass) bool {
-	if !forkTarget(s) {
+func (n *Node) forkableIn(s proto.Session, pass *listRound) bool {
+	if !runtimeextras.ForkTarget(s) {
 		return false
 	}
 	var ok bool
 	var t string
+	copied, copies := n.cli(s.Agent).(transcriptForker)
 	if s.SourceKind == proto.SourceRuntime {
 		if s.Capabilities != nil && s.Capabilities.Fork {
 			ok = n.assistantOrigin(s.SessionID) != originInbox
 		} else {
 			t = n.runtimes.transcriptOf(s.SessionID)
-			ok = t != "" && (s.Agent == "" || s.Agent == "claude") && !n.runtimeAssistantIn(s.SessionID, pass) && n.claudeTranscript(t, false) != ""
+			ok = t != "" && copies && !n.runtimeAssistantIn(s.SessionID, pass) && copied.forkSource(t) != ""
 		}
 	} else {
 		switch s.SourceKind {
@@ -54,10 +57,10 @@ func (n *Node) forkableIn(s proto.Session, pass *codexListPass) bool {
 		default:
 			return false
 		}
-		if _, codex := n.codexSource(s.SessionID); codex || (s.Agent != "" && s.Agent != "claude") || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
+		if _, codex := n.codexSource(s.SessionID); codex || !copies || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
 			return false
 		}
-		ok = n.claudeTranscript(s.SessionID, false) != ""
+		ok = copied.forkSource(s.SessionID) != ""
 	}
 	if !ok {
 		return false
@@ -73,20 +76,10 @@ func (n *Node) forkableIn(s proto.Session, pass *codexListPass) bool {
 	return true
 }
 
-func forkTarget(s proto.Session) bool {
-	return !s.Starting && !s.Archived && !s.IsSubagent && !strings.Contains(s.SessionID, subagentSep) && s.Agent != "codex"
-}
+// transcriptForker is a CLI whose transcript the node copies into a branch: that of id, "" when it is not known.
+type transcriptForker interface{ forkSource(id string) string }
 
-// clearForkCap clears Capabilities.Fork on s copy-on-write so shared capability pointers from normalizeRuntimeRows
-// are never mutated.
-func clearForkCap(s *proto.Session) {
-	if s == nil || s.Capabilities == nil || !s.Capabilities.Fork {
-		return
-	}
-	cp := *s.Capabilities
-	cp.Fork = false
-	s.Capabilities = &cp
-}
+func (c claudeCLI) forkSource(id string) string { return c.n.claudeTranscript(id, false) }
 
 // claudeTranscript is session id's own Claude transcript (<id>.jsonl), or "". look: find it when it is not known yet;
 // the session list does not (it has looked for every row already, and a glob per row on every rebuild is costly).
@@ -96,7 +89,7 @@ func (n *Node) claudeTranscript(id string, look bool) string {
 		p = n.transcriptPath(id)
 	} else {
 		n.mu.Lock()
-		p = n.paths[id]
+		p = n.localTranscripts.Paths().Path(id)
 		n.mu.Unlock()
 	}
 	if p == "" || filepath.Base(p) != id+".jsonl" {
@@ -133,6 +126,9 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	if n.isVisitorSession(id) {
 		return "", false, refusal("fork_unsupported", "Visitor sessions cannot be forked", nil)
 	}
+	if h, _, _ := n.runtimes.belongs(id); n.readonlyForkBlocked(h, id) {
+		return "", false, readonlyStartUnsupported()
+	}
 	if h, _, _ := n.runtimes.belongs(id); h != nil {
 		if o.asideOf != "" {
 			return "", false, refusal("fork_unsupported", "A side chat of a runtime's conversation is not supported yet", nil)
@@ -150,13 +146,14 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 		return "", false, fmt.Errorf("invalid session id %q", id)
 	}
 	a, live := n.agent(id)
-	var st sessionState
+	var st record.View
 	var recorded bool
 	if n.state != nil {
-		st, recorded = n.state.get(id)
+		st, recorded = n.state.Get(id)
 	}
+	from := st.ForkSource()
 	src := n.claudeTranscript(id, true)
-	if src == "" || !n.forkable(proto.Session{SessionID: id, Agent: a.Agent, IsSubagent: st.IsSubagent}) {
+	if src == "" || !n.forkableIn(proto.Session{SessionID: id, Agent: a.Agent, IsSubagent: st.IsSubagent()}, nil) {
 		return "", false, refusal("fork_unsupported", "这个会话不能分支：只支持 Claude Code 的会话", nil)
 	}
 	file, err := os.Lstat(src)
@@ -171,18 +168,18 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 			outside = claudeProc{}
 		}
 	}
-	profile := claudeTranscriptProfile(src)
-	desktop := m.surface == transcript.SurfaceDesktop || desktopEntrypoint(outside.Entrypoint)
+	profile := claude.TranscriptProfile(src)
+	desktop := m.surface == transcript.SurfaceDesktop || claude.IsDesktopEntrypoint(outside.Entrypoint)
 	var desktopCwd string
 	if desktop && outside.Cwd == "" && n.sessionScope == nil {
-		desktopCwd = readClaudeDesktopIndex(n.home).About[id].Cwd
+		desktopCwd = claudedesktop.ReadIndex(n.home).About[id].Cwd
 	}
-	cwd := claudeTranscriptCwd(src, st.Cwd, outside.Cwd, m.start, m.cwd, desktopCwd)
-	if isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd); isGuest || n.isGuestTranscriptPath(src) {
+	cwd := claude.TranscriptCwd(src, []string{st.Cwd(), outside.Cwd, m.start, m.cwd, desktopCwd}, nodeassistant.W122GuestClaudeProjectName)
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd); isGuest || n.isGuestTranscriptPathIn(src, nil) {
 		return "", false, refusal("fork_unsupported", "Guest sessions cannot be forked", nil)
 	}
 	knownProject := outside.pid != 0 || desktop
-	if !n.sessionScopeAllows(cwd) || n.listBlocked(id, firstNonEmpty(cwd, st.Cwd, m.cwd)) ||
+	if !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, firstNonEmpty(cwd, st.Cwd(), m.cwd), nil) ||
 		knownProject && (profile == "" || cwd == "") {
 		return "", false, refusal("fork_unsupported", i18n.Err("claude-takeover.fork_project").Error(), nil)
 	}
@@ -215,43 +212,43 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 		return "", false, refusal("fork_turn_running", "这一轮还没做完，等它停下再分支", nil)
 	}
 	midTurn = asideRunning && !whole
+	forkModel := modelswitch.InheritedModel(nil, firstNonEmpty(n.pickedModel(id), st.Model()), "", true, false)
+	forkFP, forkEff := modelswitch.InheritedModelFingerprint(forkModel, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(forkModel, st.Model(), st.ModelEffort(), agySameModel)
 	if o.asideOf != "" {
 		// Keep the source's execution settings without making another supervisor or following future main-chat picks.
 		if n.state != nil {
 			mode, effort := n.currentModes(id, m)
-			n.state.put(newID, sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint,
-				ModelEffort: st.ModelEffort, ConfigDir: st.ConfigDir, Origin: originAside, OriginKnown: true, SideOf: o.asideOf,
-				AppMode: mode, AppModeExplicit: mode != "", AppEffort: effort, DispatchReadonly: st.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(id), MCPPolicy: n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
-				StartedAt: time.Now().UTC()})
+			from.Model, from.Fingerprint, from.Effort = forkModel, forkFP, forkEff
+			limits := recordwire.ForkLimits{Boundary: n.sessionBoundaryConstraints(id), Policy: n.forkMCPPolicy(recorded, st.MCPPolicy(), st.Launcher(), st.Cwd())}
+			n.state.ForkAside(newID, o.asideOf, from, mode, effort, limits, time.Now().UTC())
 		}
 		n.forkMade(newID, dst)
 		return newID, midTurn, nil
 	}
-	// Reuse the original transcript's profile, even if the computer now starts plain Claude through another one.
-	next := sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, Guest: st.Guest, ConfigDir: st.ConfigDir, DispatchReadonly: st.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(id)}
-	if identity.IsAssistantDir(st.Cwd) || n.isAssistantSession(id) {
-		next.Origin, next.OriginKnown = st.Origin, st.OriginKnown
-		next.SupervisionInstructions = st.SupervisionInstructions
-		next.SupervisionRole = st.SupervisionRole
-		next.StyleInstructions = st.StyleInstructions
-		next.FollowsSetting = st.FollowsSetting
-	} else if (!live || next.Launcher == "" || next.ConfigDir != "") && cwd != "" && profile != "" {
-		// A session Persona did not start (typed in one of its terminals, or elsewhere) has no launcher on record, running
-		// or not: the branch takes the one the node infers for it, the launcher its row shows, with what that launcher
-		// sets (a gateway, IS_SANDBOX for a root account…), so it resumes where the original ran rather than on plain
-		// claude (#22976).
-		launcher, _ := n.resumeLauncher(st, id, sendOpts{})
-		next.Launcher, _ = terminalLauncher(launcher, newID)
-		next.Cwd, next.ConfigDir = cwd, n.branchProfile(profile, st.ConfigDir)
-		next.Model = firstNonEmpty(st.Model, m.model)
-		next.AppMode, next.AppEffort = n.currentModes(id, m)
-		next.AppModeExplicit = next.AppMode != ""
-	} else if !recorded {
-		next.StartedAt = time.Now().UTC()
-	}
-	next.MCPPolicy = n.forkMCPPolicy(recorded, st.MCPPolicy, next.Launcher, next.Cwd)
 	if n.state != nil {
-		n.state.put(newID, next)
+		from.Model, from.Fingerprint, from.Effort = forkModel, forkFP, forkEff
+		limits := recordwire.ForkLimits{Boundary: n.sessionBoundaryConstraints(id)}
+		assistant := identity.IsAssistantDir(st.Cwd()) || n.isAssistantSession(id)
+		profileFork := (!live || st.Launcher() == "" || st.ConfigDir() != "") && cwd != "" && profile != ""
+		guest := slices.Clone(st.Guest())
+		if assistant || !profileFork {
+			var startedAt time.Time
+			if !assistant && !recorded {
+				startedAt = time.Now().UTC()
+			}
+			limits.Policy = n.forkMCPPolicy(recorded, st.MCPPolicy(), st.Launcher(), st.Cwd())
+			n.state.ForkLocal(newID, from, assistant, guest, limits, startedAt)
+		} else {
+			launcher, _ := n.resumeLauncher(st, id, sendOpts{})
+			launcher, _ = terminalLauncher(launcher, newID)
+			config := n.branchProfile(profile, st.ConfigDir())
+			_, owned := n.state.PersonaStart(id)
+			model := modelswitch.InheritedModel(nil, forkModel, m.model, owned, false)
+			from.Model, from.Fingerprint, from.Effort = model, modelswitch.InheritedModelFingerprint(model, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
+			mode, effort := n.currentModes(id, m)
+			limits.Policy = n.forkMCPPolicy(recorded, st.MCPPolicy(), launcher, cwd)
+			n.state.ForkProfile(newID, from, recordwire.ForkProfile{Launcher: launcher, Cwd: cwd, Config: config, Model: model, Mode: mode, Effort: effort}, guest, limits)
+		}
 	}
 	n.forkMade(newID, dst)
 	return newID, false, nil
@@ -282,34 +279,13 @@ func forkResumeFailed(ctx context.Context, id string, err error) error {
 	return refusal(proto.CodeForkResumeFailed, i18n.T(i18n.From(ctx), "rpc-errors.fork_resume_failed", i18n.Args{"detail": reason}),
 		map[string]any{"detail": reason})
 }
-
-// forkResumeReasonMax bounds the reason a failed branch start reports, in runes: a few screen lines.
-const forkResumeReasonMax = 600
-
-// startFailureReason is what a failed start said (text: its error, often the last lines of its terminal) without the
-// shell's echo of Persona's own start command (the start file, the session id it is anchored by, wrapped or not) and
-// repeated lines.
 func startFailureReason(text, id string) string {
-	var lines []string
-	seen := map[string]bool{}
-	for line := range strings.SplitSeq(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || seen[line] || strings.Contains(line, startScriptPrefix) || id != "" && strings.Contains(id, line) {
-			continue
-		}
-		seen[line] = true
-		lines = append(lines, line)
-	}
-	reason := strings.Join(lines, "\n")
-	if r := []rune(reason); len(r) > forkResumeReasonMax {
-		reason = string(r[:forkResumeReasonMax]) + "…"
-	}
-	return reason
+	return runtimeextras.StartFailureReason(text, id, startScriptPrefix)
 }
 
 // Terminal-profile forks continue with the managed terminal even when the machine's default engine is a runtime.
 func (n *Node) forkTerminal(ctx context.Context, id string) (context.Context, error) {
-	if st, ok := n.state.get(id); ok && st.ConfigDir != "" && n.freshFork(id) && !n.isAssistantSession(id) {
+	if st, ok := n.state.Get(id); ok && st.ConfigDir() != "" && n.freshFork(id) && !n.isAssistantSession(id) {
 		return n.takeoverHost(ctx)
 	}
 	return ctx, nil
@@ -329,12 +305,16 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 	if isGuest, _, _, _, _ := n.guestSessionInfo(s.SessionID, s.Cwd); isGuest {
 		return "", refusal("fork_unsupported", "Guest sessions cannot be forked", nil)
 	}
-	if h, _, _ := n.runtimes.belongs(s.SessionID); h != nil {
+	h, _, _ := n.runtimes.belongs(s.SessionID)
+	if n.readonlyForkBlocked(h, s.SessionID) {
+		return "", readonlyStartUnsupported()
+	}
+	if h != nil {
 		h.mu.Lock()
 		caps := h.hello.Caps
 		h.mu.Unlock()
 		if caps.Fork {
-			if !forkTarget(s) || (s.Capabilities != nil && !s.Capabilities.Fork) {
+			if !runtimeextras.ForkTarget(s) || (s.Capabilities != nil && !s.Capabilities.Fork) {
 				return "", refusal("fork_unsupported", "This session cannot be forked", nil)
 			}
 			return n.forkOnRuntime(ctx, h, s, at)
@@ -344,11 +324,11 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 	src := ""
 	if t != "" {
 		src = n.claudeTranscript(t, true)
-		if isGuest, _, _, _, _ := n.guestSessionInfo(t, s.Cwd); isGuest || n.isGuestTranscriptPath(src) {
+		if isGuest, _, _, _, _ := n.guestSessionInfo(t, s.Cwd); isGuest || n.isGuestTranscriptPathIn(src, nil) {
 			return "", refusal("fork_unsupported", "Guest sessions cannot be forked", nil)
 		}
 	}
-	if src == "" || !n.forkable(s) {
+	if src == "" || !n.forkableIn(s, nil) {
 		return "", refusal("fork_unsupported", "这个会话不能分支：只支持 Claude Code 的会话", nil)
 	}
 	uuid, _, _ := strings.Cut(at, "#")
@@ -368,9 +348,12 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 		return "", refusal("fork_turn_running", "这一轮还没做完，等它停下再分支", nil)
 	}
 	if n.state != nil {
-		sourceState, recorded := n.state.get(s.SessionID)
-		n.state.put(newID, sessionState{Launcher: s.Launcher, Cwd: s.Cwd, Model: s.Model, DispatchReadonly: sourceState.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(s.SessionID),
-			MCPPolicy: n.forkMCPPolicy(recorded, sourceState.MCPPolicy, s.Launcher, s.Cwd)})
+		sourceState, recorded := n.state.Get(s.SessionID)
+		_, owned := n.state.PersonaStart(s.SessionID)
+		inherited := modelswitch.InheritedModel(s.RequestedModel, firstNonEmpty(n.pickedModel(s.SessionID), sourceState.Model()), s.Model, owned, false)
+		launcher, cwd := firstNonEmpty(s.Launcher, sourceState.Launcher()), firstNonEmpty(s.Cwd, sourceState.Cwd())
+		limits := recordwire.ForkLimits{Boundary: n.sessionBoundaryConstraints(s.SessionID), Policy: n.forkMCPPolicy(recorded, sourceState.MCPPolicy(), launcher, cwd)}
+		n.state.ForkTranscript(newID, launcher, cwd, inherited, sourceState.DispatchReadonly(), limits)
 	}
 	n.forkMade(newID, dst)
 	return newID, nil
@@ -392,10 +375,24 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 		ID      string         `json:"session_id"`
 		Session *proto.Session `json:"session"`
 	}
-	var st sessionState
+	var st record.View
 	var recorded bool
 	if n.state != nil {
-		st, recorded = n.state.get(source.SessionID)
+		st, recorded = n.state.Get(source.SessionID)
+	}
+	from := st.ForkSource()
+	_, isEngine := engineRuntimes[h.id()]
+	roIDs := n.readonlySessionIDs(h, source.SessionID)
+	_, boundRuntime, _, dispatchReadonly, conflict, _ := n.readonlyCallBinding(h, source.SessionID)
+	if conflict || n.runtimes.isPendingReadonly(roIDs...) {
+		return "", readonlyStartUnsupported()
+	}
+	sourceEnforce := boundRuntime != "" || (dispatchReadonly && !isEngine && h.enforcesReadonly())
+	startGen, startCapGen := h.currentProfileGen(), h.currentCapGen()
+	if sourceEnforce {
+		if err := n.verifyRuntimeEnforcedReadonlyCall(h, roIDs, st, startGen, startCapGen); err != nil {
+			return "", err
+		}
 	}
 	assistant := n.runtimeAssistant(source.SessionID)
 	params := map[string]any{"session_id": source.SessionID, "at_item_id": at, "assistant": assistant}
@@ -404,83 +401,133 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 			params["env"] = env
 		}
 	}
-	if err := n.applyAgySessionParams(ctx, h, source.SessionID, st.Launcher, params, false, true); err != nil {
+	forkSandbox := false
+	if sourceEnforce && h.traits().readonlySandbox {
+		if err := n.limitTurnParams(ctx, h, source.SessionID, st.Launcher(), params, true, true); err != nil {
+			return "", err
+		}
+		sandbox, ok := params["readonly_sandbox"].([]string)
+		if !ok || len(sandbox) == 0 {
+			return "", readonlyStartUnsupported()
+		}
+		forkSandbox = true
+	} else if err := n.limitTurnParams(ctx, h, source.SessionID, st.Launcher(), params, false, true); err != nil {
 		return "", err
+	} else if sourceEnforce && !isEngine {
+		params["enforce_readonly"] = true
 	}
-	if h.agent() == agyAgent && assistant && st.IsMain && st.Guest == nil {
+	if h.traits().writeProfile && assistant && st.IsMain() && st.Guest() == nil {
 		if err := n.applyRuntimeWriteProfile(ctx, h, source.SessionID, source.Cwd, st, params); err != nil {
 			return "", err
 		}
 	}
-	startGen := h.currentProfileGen()
+	curRO := n.readonlySessionIDs(h, source.SessionID)
+	forkStrict := sourceEnforce && !isEngine
+	b := n.runtimes
+	var start runtimebind.Start
+	var startAllowed bool
+	roForkOK, roForkID, roForkRowID := false, "", ""
+	if forkStrict {
+		allowRO := func() bool {
+			curIDs := runtimeextras.AppendTrustedSessionIDs(curRO, n.trustedSandboxSessionIDs, source.SessionID)
+			requestedLauncher := cmp.Or(st.Launcher(), h.helloLauncher())
+			return runtimeextras.ReadonlyStartWindowForIDs(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.roStarts.Pending, n.readonlyBindingForSessionIDs, n.readonlyLauncherForIDs, n.trustedSandboxSessionIDs, curIDs, nil, h.id(), forkSandbox, h.traits().readonlySandbox, h.agySandboxSentLocked(), runtimeextras.OtherOwner(b.owner, h, source.SessionID), requestedLauncher, n.runtimeSupportsEnforcedReadonlyForLauncher(h, requestedLauncher))
+		}
+		if start, startAllowed = b.beginReadonlyStart(h, allowRO); !startAllowed {
+			return "", readonlyStartUnsupported()
+		}
+		defer func() { b.finishReadonlyStart(start, roForkOK, roForkID, roForkRowID) }()
+	} else {
+		start, startAllowed = b.beginPlainStart(h, "", curRO, func() bool {
+			return runtimeextras.PlainStartAllowed(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.roStarts.Pending, n.readonlyBindingForSessionIDs, curRO, isEngine && dispatchReadonly, n.trustedSandboxSessionIDs, source.SessionID)
+		})
+		if !startAllowed {
+			return "", readonlyStartUnsupported()
+		}
+	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.fork", source.SessionID)
 	err := h.peer.Call(ctx, "session.fork", params, &out)
 	finishAgy(err, false)
 	if err != nil {
 		return "", err
 	}
+	if forkStrict {
+		roForkID, roForkRowID = runtimeextras.ForkCandidateIDs(source.SessionID, out.ID, out.Session, runtimeIDRe.MatchString, n.readonlyExcludedID(h, start))
+	}
+	if forkStrict && (start.AlreadyOwned(out.ID) || out.Session != nil && start.AlreadyOwned(out.Session.SessionID)) {
+		return "", readonlyStartUnsupported()
+	}
 	if !runtimeIDRe.MatchString(out.ID) || out.ID == source.SessionID || out.Session != nil && out.Session.SessionID != out.ID {
 		return "", errors.New("runtime returned an invalid forked session")
 	}
-	if _, err := n.runtimes.claimAtGen(h, out.ID, isAgyDesktopSessionID(out.ID), startGen); err != nil {
-		return "", err
+	if forkStrict && out.Session != nil && out.Session.StartError != "" {
+		return "", fmt.Errorf("%s: %s", h.label(), out.Session.StartError)
 	}
 	persistFork := func() {
-		if _, gerr := n.runtimes.checkPeerGen(h, isAgyDesktopSessionID(out.ID), startGen, true); gerr != nil {
-			return
-		}
+		_, owned := n.state.PersonaStart(source.SessionID)
+		inheritedModel := modelswitch.InheritedModelForAgent(h.agent(), proto.SourceRuntime, source.RequestedModel, firstNonEmpty(n.pickedModel(source.SessionID), st.Model()), source.Model, owned)
+		inheritedFP, inheritedEffort := modelswitch.InheritedModelFingerprint(inheritedModel, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(inheritedModel, st.Model(), st.ModelEffort(), agySameModel)
 		if assistant || out.Session != nil && identity.IsAssistantDir(out.Session.Cwd) {
-			st.Cwd = firstNonEmpty(st.Cwd, source.Cwd)
-			st.Launcher = firstNonEmpty(st.Launcher, source.Launcher)
-			st.Model = firstNonEmpty(st.Model, source.Model)
+			cwd, launcher := firstNonEmpty(st.Cwd(), source.Cwd), firstNonEmpty(st.Launcher(), source.Launcher)
 			if out.Session != nil {
-				st.Cwd = firstNonEmpty(st.Cwd, out.Session.Cwd)
-				st.Launcher = firstNonEmpty(st.Launcher, out.Session.Launcher)
+				cwd, launcher = firstNonEmpty(cwd, out.Session.Cwd), firstNonEmpty(launcher, out.Session.Launcher)
+			}
+			forkBinding := ""
+			if forkStrict {
+				forkBinding = cmp.Or(boundRuntime, h.id())
 			}
 			if n.state != nil {
-				n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
-					ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
-					DispatchReadonly: st.DispatchReadonly, BoundaryConstraints: n.sessionBoundaryConstraints(source.SessionID),
-					MCPPolicy:        n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
-					RuntimeAssistant: true, RemoteAgent: st.RemoteAgent || h.remoteAgent(), Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
+				from.Model, from.Fingerprint, from.Effort = inheritedModel, inheritedFP, inheritedEffort
+				limits := recordwire.ForkLimits{
+					Boundary: n.sessionBoundaryConstraints(source.SessionID),
+					Policy:   n.forkMCPPolicy(recorded, st.MCPPolicy(), launcher, cwd),
+				}
+				n.state.ForkRuntimeAssistant(out.ID, from, recordwire.RuntimeFork{Launcher: launcher, Cwd: cwd, Model: inheritedModel, Binding: forkBinding,
+					Enforced: sourceEnforce, Sandbox: forkSandbox, Remote: st.RemoteAgent() || h.remoteAgent()}, limits, time.Now().UTC())
 			}
 		} else if !h.isDaemon() {
-			branch := out.Session
-			if branch == nil {
-				branch = &proto.Session{SessionID: out.ID}
-			}
-			startParams := runtimeStartParams{
-				Cwd: firstNonEmpty(st.Cwd, source.Cwd), Launcher: firstNonEmpty(st.Launcher, source.Launcher),
-				Model: firstNonEmpty(st.Model, source.Model), Effort: firstNonEmpty(st.ModelEffort, source.Effort),
-				PermissionMode: st.AppMode, EnforceReadonly: st.DispatchReadonly,
-			}
-			n.recordAgyRuntimeStart(h, branch, startParams)
-			n.recordRuntimeStart(h, branch, startParams, "")
+			branch := cmp.Or(out.Session, &proto.Session{SessionID: out.ID})
+			forkEvidence := recordwire.AcceptedStart{Runtime: runtimeextras.ReadonlyRuntimeBinding(forkStrict, h.id()), Sandbox: forkSandbox, Dispatch: forkStrict || st.DispatchReadonly(), KeepDefaultModel: modelswitch.KeepRuntimeDefaultModel(h.agent(), owned, inheritedModel)}
+			startParams := runtimeStartParams{Cwd: firstNonEmpty(st.Cwd(), source.Cwd), Launcher: firstNonEmpty(st.Launcher(), source.Launcher), Model: inheritedModel, Effort: firstNonEmpty(inheritedEffort, source.Effort), PermissionMode: st.AppMode(), EnforceReadonly: forkStrict}
+			h.runs().recordStart(n, h, branch, startParams, forkEvidence)
+			n.recordRuntimeStart(h, branch, startParams, "", forkEvidence)
 			n.applySessionBoundaryConstraints(out.ID, n.sessionBoundaryConstraints(source.SessionID))
-			if st.RemoteAgent && n.state != nil {
-				n.state.update(out.ID, func(forked *sessionState) bool {
-					if forked.RemoteAgent {
-						return false
-					}
-					forked.RemoteAgent = true
-					return true
-				})
+			if st.RemoteAgent() && n.state != nil {
+				n.state.AcceptRemote(out.ID)
 			}
 		}
 	}
 	if out.Session != nil {
-		if _, err := n.listStartedAtGenWith(h, startGen, *out.Session, "", func(*proto.Session) { persistFork() }); err != nil {
+		if owner := n.runtimes.ownerOf(out.ID); !forkStrict && owner != nil && owner != h {
+			return "", n.runtimeAway(ctx, h.label())
+		}
+		if _, err := n.listStartedAtGenWith(h, startGen, startCapGen, start, false, true, *out.Session, "", func(*proto.Session) { persistFork() }); err != nil {
 			return "", err
 		}
 	} else {
-		persistFork()
+		bindingFacts := func(ids []string) func() ([]string, string, bool, bool) {
+			return func() ([]string, string, bool, bool) {
+				rt, _, dispatch, _, conflict := n.readonlyBindingForSessionIDs(ids...)
+				return ids, rt, dispatch, conflict
+			}
+		}
+		targetIDs := n.readonlySessionIDs(h, out.ID)
+		stateBindingFacts := func() ([]string, string, bool, bool) {
+			ids := n.trustedSandboxSessionIDs(out.ID)
+			rt, _, dispatch, _, conflict := n.readonlyBindingForSessionIDs(ids...)
+			return ids, rt, dispatch, conflict
+		}
+		if err := n.runtimes.acceptForkID(h, out.ID, isAgyDesktopSessionID(out.ID), startGen, startCapGen, start, bindingFacts(targetIDs), stateBindingFacts, persistFork); err != nil {
+			return "", err
+		}
 	}
+	roForkOK, roForkID = true, out.ID
 	return out.ID, nil
 }
 
 // forkMade lists a new branch at once: its transcript, however short, and its first message starting it.
 func (n *Node) forkMade(newID, dst string) {
-	n.setPath(newID, dst)
+	n.localTranscripts.Paths().SetNow(newID, dst)
 	n.mu.Lock()
 	if n.forked == nil {
 		n.forked = map[string]bool{}
@@ -494,245 +541,32 @@ func (n *Node) forkMade(newID, dst string) {
 	// and so after a node restart too: the mark goes with the branch's state (#23004). An assistant conversation's
 	// branch is its manager's to resume and is never taken for a stopped Agent: no mark to keep there.
 	if !n.isAssistantSession(newID) && n.state != nil {
-		n.state.update(newID, func(v *sessionState) bool {
-			v.FreshFork = true
-			return true
-		})
+		n.state.MarkFreshFork(newID)
 	}
 	offlineCache.Lock()
 	offlineCache.at = time.Time{} // listed at once, not with the next scan
 	offlineCache.Unlock()
 	n.notifySessions()
 }
-
-// forkTitle is the copy's name: the original's (else its first prompt, cut to 40 characters) with the Chinese "Branch · " prefix in front,
-// once.
 func forkTitle(title, first string) string {
-	title = strings.TrimSpace(title)
-	if title == "" || title == "Claude Code" {
-		title = snippet(first)
-		if r := []rune(title); len(r) > 40 {
-			title = string(r[:40]) + "…"
-		}
-	}
-	if title == "" {
-		return ""
-	}
-	if strings.HasPrefix(title, "分支 · ") {
-		return title
-	}
-	return "分支 · " + title
+	return runtimeextras.ForkTitle(title, first, "分支 · ")
 }
-
-// copyTranscriptUntil writes dst (a new file) with src's complete lines, oldID's sessionId replaced by newID, up to the
-// end of the turn the line with uuid is in: the line before the next prompt the user typed. An empty uuid copies every
-// line. A title adds a custom-title line, the name /rename would give it. whole: the copy ran to the end of src (the
-// turn may still be going on). Lines are copied as they are, only the id swapped, so nothing else in them changes.
-// Input queued after the turn's last reply that nothing answered (a /rename's reminder…) is the next interaction's,
-// not the branch's: the copy ends before it (queuedAfterReply).
-func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os.FileInfo, settledOnly bool) (whole bool, err error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return false, err
-	}
-	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return false, err
-	}
-	limit := info.Size()
-	if snapshot != nil {
-		if !os.SameFile(info, snapshot) || limit < snapshot.Size() {
-			return false, claudeTakeoverRefusal("changed")
-		}
-		limit = snapshot.Size()
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return false, err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			out.Close()
-			_ = os.Remove(dst)
-		}
-	}()
-	w := bufio.NewWriterSize(out, 1<<16)
-	r := bufio.NewReaderSize(io.LimitReader(in, limit), 1<<16)
-	found := uuid == ""
-	var offset, settled, targetEnd int64
-	var hasPrompt bool
-	// queued: where meta input written after the turn's last reply starts, -1 while there is none (#23005)
-	queued, replied := int64(-1), false
-	oldKey := regexp.MustCompile(`("sessionId"[ \t]*:[ \t]*)"` + regexp.QuoteMeta(oldID) + `"`)
-	newKey := []byte(`${1}"` + newID + `"`)
-	whole = true
-	for {
-		line, err := r.ReadBytes('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return false, err
-		}
-		if !bytes.HasSuffix(line, []byte("\n")) { // the end of the file, or a line still being written
-			break
-		}
-		var e map[string]json.RawMessage
-		if json.Unmarshal(line, &e) != nil {
-			continue
-		}
-		prompt := (settledOnly || uuid != "") && typedPrompt(e)
-		if found && uuid != "" && prompt {
-			whole = false
-			break // the next turn starts here
-		}
-		match := !found && string(e["uuid"]) == `"`+uuid+`"`
-		if match {
-			found = true
-		}
-		if settledOnly && prompt {
-			if hasPrompt {
-				settled = offset // Older Claude transcripts may have no explicit turn-close records.
-			}
-			hasPrompt = true
-		}
-		before := offset
-		n, err := w.Write(oldKey.ReplaceAll(line, newKey))
-		if err != nil {
-			return false, err
-		}
-		offset += int64(n)
-		queued, replied = queuedAfterReply(e, before, queued, replied)
-		if match {
-			targetEnd = offset
-		}
-		if settledOnly && claudeForkTurnClosed(e) {
-			settled = offset
-		}
-	}
-	if !found {
+func copyTranscriptUntil(src, dst, oldID, newID, uuid, title string, snapshot os.FileInfo, settledOnly bool) (bool, error) {
+	whole, err := runtimeextras.CopyTranscriptUntil(src, dst, oldID, newID, uuid, title, snapshot, settledOnly)
+	switch {
+	case errors.Is(err, runtimeextras.ErrTranscriptChanged):
+		return false, claudeTakeoverRefusal("changed")
+	case errors.Is(err, runtimeextras.ErrTranscriptItemMissing):
 		return false, refusal("fork_item_missing", "找不到要分支的那条消息", nil)
-	}
-	if offset == 0 {
-		return false, errors.New("the conversation is empty")
-	}
-	cut := offset
-	if settledOnly && whole && settled < offset {
-		if settled == 0 || targetEnd > settled {
-			return false, refusal("fork_turn_running", i18n.Err("claude-takeover.fork_turn_running").Error(), nil)
-		}
-		cut, whole = settled, false
-	}
-	if queued > 0 && queued >= targetEnd && queued < cut {
-		cut = queued
-	}
-	if cut < offset {
-		if err := w.Flush(); err != nil {
-			return false, err
-		}
-		if err := out.Truncate(cut); err != nil {
-			return false, err
-		}
-		if _, err := out.Seek(cut, io.SeekStart); err != nil {
-			return false, err
-		}
-	}
-	if title != "" {
-		b, _ := json.Marshal(map[string]string{"type": "custom-title", "customTitle": title, "sessionId": newID})
-		if _, err := w.Write(append(b, '\n')); err != nil {
-			return false, err
-		}
-	}
-	if err := w.Flush(); err != nil {
-		return false, err
-	}
-	if err := out.Close(); err != nil {
-		return false, err
-	}
-	ok = true
-	return whole, nil
-}
-
-// queuedAfterReply follows the copy line by line (e, written at offset at): queued is where meta input that came after
-// the last reply starts (-1: none), replied whether a reply is the last thing said. A conversation copied up to such
-// input ends on a user line, and Claude Code, resuming it, writes a reply of its own ("No response requested.",
-// model <synthetic>) in the branch before anything the user sends there (#23005). That input (the reminder a /rename
-// queued during the turn leaves, and the bookkeeping chained after it) was queued for the next interaction, which
-// the branch does not have. Meta input before the reply is the prompt's context and stays; so does anything after a
-// prompt or a tool's result, which a reply would answer.
-func queuedAfterReply(e map[string]json.RawMessage, at, queued int64, replied bool) (int64, bool) {
-	if string(e["isSidechain"]) == "true" {
-		return queued, replied
-	}
-	switch string(e["type"]) {
-	case `"assistant"`:
-		return -1, true
-	case `"user"`:
-		if string(e["isMeta"]) != "true" {
-			return -1, false
-		}
-		if replied && queued < 0 {
-			return at, true
-		}
-	}
-	return queued, replied
-}
-
-func claudeForkTurnClosed(e map[string]json.RawMessage) bool {
-	if string(e["isSidechain"]) == "true" {
-		return false
-	}
-	switch string(e["type"]) {
-	case `"system"`:
-		return string(e["subtype"]) == `"turn_duration"` || string(e["subtype"]) == `"compact_boundary"`
-	case `"assistant"`:
-		var message struct {
-			StopReason string `json:"stop_reason"`
-		}
-		return json.Unmarshal(e["message"], &message) == nil && (message.StopReason == "end_turn" || message.StopReason == "stop_sequence")
+	case errors.Is(err, runtimeextras.ErrTranscriptTurnRunning):
+		return false, refusal("fork_turn_running", i18n.Err("claude-takeover.fork_turn_running").Error(), nil)
 	default:
-		return false
+		return whole, err
 	}
 }
 
-// assistantBusy: id is an assistant conversation answering right now.
+const forkResumeReasonMax = 600
+
 func (n *Node) assistantBusy(id string) bool {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	if p == nil || !p.alive() {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.busy
-}
-
-// typedPrompt: the transcript line is a message the user sent (a turn's start), not a tool's result, a hook's note or
-// a subagent's line.
-func typedPrompt(e map[string]json.RawMessage) bool {
-	if string(e["type"]) != `"user"` || string(e["isMeta"]) == "true" || string(e["isSidechain"]) == "true" {
-		return false
-	}
-	var m struct {
-		Content json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(e["message"], &m) != nil {
-		return false
-	}
-	var text string
-	if json.Unmarshal(m.Content, &text) == nil {
-		return true
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(m.Content, &blocks) != nil {
-		return false
-	}
-	for _, b := range blocks {
-		if b.Type != "tool_result" {
-			return true
-		}
-	}
-	return false
+	return n.Assistants().Status(id).Busy
 }

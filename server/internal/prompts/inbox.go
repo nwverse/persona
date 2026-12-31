@@ -39,15 +39,6 @@ type InboxItem struct {
 
 func RenderInboxItem(it InboxItem) string { return render("inbox/item", it) }
 
-// LarkCLIInboxContext separates the incoming batch from older conversation context.
-type LarkCLIInboxContext struct {
-	Current, History string
-}
-
-func RenderLarkCLIInboxContext(c LarkCLIInboxContext) string {
-	return render("inbox/larkcli_context", c)
-}
-
 // RenderOwnerPromise asks whether the owner's observed reply implies future work.
 func RenderOwnerPromise(language string) string {
 	return render("inbox/owner_promise", struct{ Language string }{language})
@@ -55,13 +46,17 @@ func RenderOwnerPromise(language string) string {
 
 // InboxTriage is the system prompt that sorts an item into "Needs You" / "FYI" / "Noise" (inbox/triage).
 type InboxTriage struct {
-	Owner string // "" is the Chinese "you"
-	Rules string // the user's own rules, trimmed: the item's source's (InboxThing.Rules), else inbox.rules
+	Owner   string   // manager.json's assistant.owner; "" gives no form of address
+	Aliases []string // the user's other names as saved (assistant.owner_aliases); see Names
+	Rules   string   // the user's own rules, trimmed: the item's source's (InboxThing.Rules), else inbox.rules
 	// Language is the summary's language by its own name ("English", "Japanese" written in Japanese); "" is Chinese, as before i18n.
 	Language string
 	// Context is what extensions wrote for the Inbox (contributes.prompts inbox_context; inbox/extension_context).
 	Context []ExtensionContext
 }
+
+// Names are the only names inbox/tiers takes as the user's.
+func (t InboxTriage) Names() []string { return ownerNames(t.Owner, t.Aliases) }
 
 func RenderInboxTriage(t InboxTriage) string { return render("inbox/triage", t) }
 
@@ -73,7 +68,8 @@ func RenderInboxReplyPolicyReview() string {
 
 // InboxGroup is the system prompt that relates a conversation's new messages to its events (inbox/group, #1680).
 type InboxGroup struct {
-	Owner string // "" is the Chinese "you"
+	Owner   string   // as InboxTriage's
+	Aliases []string // as InboxTriage's
 	// MetaDescription is what the connector says its events' meta is (its manifest's meta_description), trimmed.
 	MetaDescription string
 	Rules           string // the user's own rules, trimmed: the batch's source's (InboxThing.Rules), else inbox.rules
@@ -86,6 +82,9 @@ type InboxGroup struct {
 	// unsaid and the summary in Chinese, as before i18n.
 	Language string
 }
+
+// Names are the only names inbox/tiers takes as the user's.
+func (g InboxGroup) Names() []string { return ownerNames(g.Owner, g.Aliases) }
 
 func RenderInboxGroup(g InboxGroup) string { return render("inbox/group", g) }
 

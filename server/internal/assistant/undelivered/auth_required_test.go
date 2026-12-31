@@ -231,3 +231,34 @@ func TestWaitingMessageHittingAuthRequiredStopsRetrying(t *testing.T) {
 		})
 	}
 }
+
+// A waiting message that meets an expired Cursor sign-in stops there with Cursor's own words: it is not tried again by
+// itself, is not said to have gone in, and lets the next one go.
+func TestWaitingMessageMeetingCursorSignedOutStops(t *testing.T) {
+	c, h := newBook(t)
+	for _, id := range []string{"cursor-1", "cursor-2"} {
+		keep(t, c, id, id)
+	}
+	tries := map[string]int{}
+	h.HandleCalls(func(_ context.Context, _, method string, params any) (any, error) {
+		if method != assistantwire.DeviceSessionSend {
+			return nil, nil
+		}
+		id, _ := params.(map[string]any)["client_msg_id"].(string)
+		if tries[id]++; id != "cursor-1" {
+			return nil, nil
+		}
+		return nil, &rpc.Error{Code: "cursor_acp_auth_required", Message: "node text", Data: json.RawMessage(`{"delivered":"none","retryable":false}`)}
+	})
+	for _, after := range []time.Duration{time.Minute, 10 * time.Minute, time.Hour, 24 * time.Hour} {
+		c.undeliveredPass(t.Context(), time.Now().UTC().Add(after))
+	}
+	if tries["cursor-1"] != 1 || tries["cursor-2"] != 1 {
+		t.Fatalf("tries = %v, want one each", tries)
+	}
+	views, _ := c.Views(t.Context())
+	if q := views["conv1"]; len(q) != 1 || q[0].ID != "cursor-1" || q[0].State != proto.UndeliveredFailed ||
+		!q[0].TriedAt.IsZero() || !q[0].NextAt.IsZero() || q[0].Error != i18n.T(i18n.En, "rpc-errors.assistant_cursor_signed_out") {
+		t.Fatalf("kept = %+v, want only the refused message, failed with Cursor's sign-in words", q)
+	}
+}

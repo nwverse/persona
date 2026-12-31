@@ -1,25 +1,7 @@
-// Whether a tool step is still blocked on an approval card, and whether a finished result was an approval denial.
+// Whether a tool step is still blocked on an approval card; whether a finished result was an approval denial is in
+// lib/approval-denied.ts.
 // The step row uses these to show a waiting/denied state instead of a completed "Ran" check (#27785, review r1).
 import type { Interaction, Item } from "./types";
-// The prefixes are protocol match data (exact hub receipt strings), kept outside the scanned source surface so the
-// everyday-copy/CJK ratchets do not treat backend receipt wording as interface copy (review r4).
-import denialPrefixesRaw from "./approval-denial-prefixes.json?raw";
-
-interface DenialPrefixCatalog {
-  en: readonly string[];
-  "zh-Hans": readonly string[];
-  ja: readonly string[];
-}
-
-const DENIAL_PREFIX_CATALOG = JSON.parse(denialPrefixesRaw) as DenialPrefixCatalog;
-/** Exact shipped agent-receipts denial prefixes (server/internal/i18n/locales/<lang>/agent-receipts.json,
- *  `cardreceipt.Prefix` perm_prefix keys for owner/dispatcher/chain/policy). They are long and actor-specific, so an
- *  operating-system "permission denied" error never matches. The timeout `perm_prefix_default` is intentionally absent. */
-const DENIAL_PREFIXES: readonly string[] = [
-  ...DENIAL_PREFIX_CATALOG.en,
-  ...DENIAL_PREFIX_CATALOG["zh-Hans"],
-  ...DENIAL_PREFIX_CATALOG.ja,
-];
 
 interface CallRef {
   machineId?: string;
@@ -41,17 +23,6 @@ export function commandFromToolInput(input: Record<string, unknown>): string {
   const value = input.command ?? input.cmd;
   if (Array.isArray(value)) return value.map((v) => String(v)).join(" ").trim();
   return typeof value === "string" ? value.trim() : "";
-}
-
-/** True when a tool result is an approval denial rather than an ordinary command error. The node records the outcome
- *  structurally for current runtimes; older nodes only carry the exact localized receipt prefix in the text. Text
- *  matching is limited to error results so a successful output that merely quotes the sentence is not relabelled. */
-export function resultIsApprovalDenied(result: Item | undefined): boolean {
-  if (!result) return false;
-  if (result.outcome?.status === "denied") return true;
-  if (!result.is_error) return false;
-  const text = result.text ?? "";
-  return DENIAL_PREFIXES.some((prefix) => text.includes(prefix));
 }
 
 /** True when a pending permission card is the one that raised this specific tool call.
@@ -130,6 +101,17 @@ export interface AwaitingStepCandidate extends CallCandidate {
   key: string;
 }
 
+/** The waiting set when nothing waits: one object, so a context that carries it does not change. */
+export const NO_AWAITING: ReadonlySet<string> = new Set<string>();
+
+/** `previous` when it holds the same keys as `next`, so readers of the set see a change only when there is one. */
+export function reuseAwaiting(previous: ReadonlySet<string>, next: ReadonlySet<string>): ReadonlySet<string> {
+  if (next.size === 0) return NO_AWAITING;
+  if (previous.size !== next.size) return next;
+  for (const key of next) if (!previous.has(key)) return next;
+  return previous;
+}
+
 /** Assign every pending permission card to at most one tool step, one-to-one. ID cards are assigned first (exact and
  *  unique); command-only cards then take their deterministic candidate (timestamp/order policy in
  *  {@link resolveAwaitingCall}), skipping steps another card already claimed. Identity is resolved over finished calls
@@ -139,17 +121,19 @@ export interface AwaitingStepCandidate extends CallCandidate {
  *  waiting. */
 export function assignAwaitingSteps(
   interactions: readonly Interaction[],
-  steps: readonly AwaitingStepCandidate[],
+  candidates: readonly AwaitingStepCandidate[] | (() => readonly AwaitingStepCandidate[]),
   scope?: { mid?: string; sid?: string },
 ): Set<string> {
   const awaiting = new Set<string>();
-  const claimed = new Set<string>();
   const cards = interactions.filter((ix) => {
     if (ix.kind !== "permission") return false;
     if (scope?.sid && ix.session_id !== scope.sid) return false;
     if (scope?.mid && ix.machine_id !== scope.mid) return false;
     return true;
   });
+  if (!cards.length) return awaiting;
+  const steps = typeof candidates === "function" ? candidates() : candidates;
+  const claimed = new Set<string>();
   // ID-bearing cards anchor the exact matches first; command-only cards resolve the remaining candidates.
   const ordered = [...cards].sort((a, b) => Number(Boolean(b.tool_use_id)) - Number(Boolean(a.tool_use_id)));
   for (const ix of ordered) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -67,8 +68,8 @@ func (s *Service) tasksOverview(ctx context.Context) []overviewCard {
 }
 
 // overviewTodos appends one row per open todo, oldest first (ties by id), including manual todos that no working
-// session is bound to: todoReport's links only enumerate session-bound todos, so the open set is read straight from
-// the book under its lock. Session/Agent links are then supplemented from the report.
+// session is bound to: todoReport's links only enumerate session-bound todos, so the open set is the book's own.
+// Session/Agent links are then supplemented from the report.
 func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, add func(md string, bs []botcard.Button)) {
 	sessions := map[string][][2]string{}
 	if r := s.todoReport(ctx); r != nil {
@@ -82,13 +83,7 @@ func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, ad
 	}
 	var open []Todo
 	if s.ensureTodosLoaded(ctx) == nil {
-		s.todos.mu.RLock()
-		for _, t := range s.todos.todos {
-			if t.DoneAt == nil {
-				open = append(open, copyTodoLocked(t)) // copied in-lock; todoNow/todoReport take the lock themselves
-			}
-		}
-		s.todos.mu.RUnlock()
+		open = s.todos.openTodos()
 		sort.Slice(open, func(i, j int) bool {
 			if !open[i].CreatedAt.Equal(open[j].CreatedAt) {
 				return open[i].CreatedAt.Before(open[j].CreatedAt)
@@ -117,16 +112,16 @@ func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, ad
 		}
 		md := "**" + botcard.EscapeMarkdown(clip(oneLine(t.Title), 40)) + "**"
 		if t.StageKind != "general" { // general work has no strip, as on the other cards and in the apps (#11590)
-			md += "\n" + stageBar(l, t.Stage, false) // open work: never done
+			md += "\n" + taskview.StageBar(l, t.DisplayStage(currentDelivery(t)), false) // open work: never done
 		}
 		add(md, bs)
 	}
 }
 
 func (s *Service) sessionAssistantLocal(machine, session string) bool {
-	m, ok := s.fleetMachine(machine)
+	m, ok := s.fleetMachineByID(machine, false)
 	sess, found := s.nodeSession(machine, session)
-	return ok && found && m.isAssistant(sess)
+	return ok && found && fleetIsAssistant(m, sess)
 }
 
 // packOverview splits entries with the reports' greedy packer; labels get no divider, each card has a fallback.

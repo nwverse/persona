@@ -309,7 +309,7 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   since the last read and the unfinished ones again, nothing while the database has not changed; without `sqlite3` (a Linux machine often has none) opencode is not metered.
   Antigravity (`agy`) keeps step-level token counts in `$ANTIGRAVITY_CLI_CONFIG_DIR` (else `~/.gemini/antigravity-cli`, plus discovered multi-account roots): `brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). Cursor's CLI keeps no token counts the node can read and check: it is not metered. A runtime with no record of its own can report per-request deltas through the runtime SDK (`docs/integrations/runtimes.md`, "Runtime token usage"). The parsers (`server/internal/tokenuse`)
   are the same ones the usage on a chat's replies and the subagent summaries read (`docs/protocol/protocol.md`, "Token usage on items"), so a request counts the same everywhere
-  and sums the replies per minute, model, **agent** (its adapter's, `proto.Session.Agent`'s names, #9984) and **launcher**: the launcher Persona started the session with (`sessionState.Launcher`, looked up by the transcript's session or thread id;
+  and sums the replies per minute, model, **agent** (its adapter's, `proto.Session.Agent`'s names, #9984) and **launcher**: the launcher Persona started the session with (`record.View.Launcher`, looked up by the transcript's session or thread id;
   a subagent's or workflow agent's transcript is its session's). A session typed in a terminal has no launcher (`""`, shown as "Other"). The node keeps 26 hours and reports changed minutes as `usage`
   (`"launchers": true` says its buckets name the launcher; an older node's do not, and the apps grey out the launcher filter for it).
 - **Runtime reports** (`node/runtime_usage.go`): `usage.report` becomes a `usage` notification with `add: true`, one request in a minute/model/launcher/agent bucket. Memory and Postgres add all four counts and the request count; `full` file scans preserve runtime-only agents. Reports are not reconstructable and can be lost during reconnects or storage failures; they have no backfill. Reasoning remains part of output.
@@ -481,24 +481,6 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   count by project, model, machine or agent. Machines come from the same rows by directory as the projects; agents
   from `db.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
   older manager sends neither, and the web then has the last 7 days' machines and agents from the hours alone.
-- **The week before** (`node/usage_resplit.go`, `devices/usage_resplit.go`, `db.ResplitUsage`, table `usage_resplit`, migration
-  `manager/20261126162313_usage_resplit.sql`): once, a few minutes after connecting to a manager that keeps directories,
-  a node asks `usage.resplit.status`; unless done, it re-reads its transcripts from a week ago to where its live window
-  starts (the ten-minute rows the projects' week is summed from) by the ten minutes, with the live meter's rules and
-  each session's start directory, rate-limited like the backfill, and sends them with what their directories resolve to.
-  The manager splits each stored ten minutes, model, launcher and file-metered agent that has no directory in the
-  re-read shares, kind by kind (largest remainder), so every key's sums, and the calendar, stay exactly as they were.
-  Usage the transcripts no longer hold, a runtime's and an older node's stays not split; re-read usage with nothing
-  stored is left out. The manager records the last ten minutes sent and when it finished, so a cut re-split goes on
-  and one sent again changes nothing; a machine with nothing to split is done at once.
-  **The temporary folders' pass** (#16827, migration `manager/20261127045749_usage_resplit_temp.sql`, the `temp_`
-  columns of `usage_resplit`): a node that names temporary folders by their paths says `temp_dirs: true` in
-  `usage.resplit.status`; once the first pass is done the manager answers `pass: "temp"` while the week has rows under
-  `:temp`, and the node re-reads the week again and sends only the sessions that started in a temporary folder, with
-  what their folders resolve to. The manager splits each ten minutes' `:temp` rows, together with the rows already
-  stored for those folders in the same ten minutes (a node that named them by path for part of it), in the re-read
-  shares, sums unchanged; usage the transcripts no longer hold stays `:temp`. An older node is never asked (its re-read
-  still says `:temp`).
 - **Rolling upgrades**: the node splits by directory only after the manager answers `usage.features` with `dirs: true`;
   an older manager answers `unknown method`, and the node sends its buckets summed as before (there, several buckets of
   one minute, model, launcher and agent would replace each other). An older node sends no directories: its usage is
@@ -596,7 +578,7 @@ The history starts the day the manager began keeping it; the days before are onl
   backfill listed only the rollouts written in the last two weeks, so their older history is read again, and fills the hours that held none of it. A request names the
   agents it read; only their buckets are stored and only their records move on. An older node names none (the first record, as before); an older manager answers its one
   range, which the node then reads for every agent.
-- **Compressed rollouts (`.jsonl.zst`)** (#32513): live metering, backfill head probing, weekly backfill scans and directory re-split stream `.jsonl.zst` rollouts through the pooled bounded zstd decoder (`usagezst.NewReader`, shared with `codexRolloutReader`), never loading whole files into memory. Live metering skips unchanged compressed files by `(size, mtime)` and deduplicates replies across `.jsonl` ↔ `.jsonl.zst` transitions; weekly backfill streams each `.jsonl.zst` file once per run and stashes future-week token records under a bounded memory budget to avoid cross-week re-decompression, aborting without marking a week done if a stream hits the decompression safety cap. A node advertising `zst: true` in `usage.backfill.status` / `usage.backfill` advances `<agent>:zst` progress records (`codex:zst`, `traex:zst`) while also keeping the legacy `<agent>` records in sync, so existing databases that finished before zst decompression automatically repair missing hours without touching legacy `''` rows or existing same-hour `codex`/`traex` rows (mixed hours that already hold partial aggregated rows are preserved as-is rather than merged, because `machine_usage` has no per-session keys), and older nodes never mark the zst pass done prematurely.
+- **Compressed rollouts (`.jsonl.zst`)** (#32513): live metering, backfill head probing and weekly backfill scans stream `.jsonl.zst` rollouts through the pooled bounded zstd decoder (`usagezst.NewReader`, shared with `codexRolloutReader`), never loading whole files into memory. Live metering skips unchanged compressed files by `(size, mtime)` and deduplicates replies across `.jsonl` ↔ `.jsonl.zst` transitions; weekly backfill streams each `.jsonl.zst` file once per run and stashes future-week token records under a bounded memory budget to avoid cross-week re-decompression, aborting without marking a week done if a stream hits the decompression safety cap. A node advertising `zst: true` in `usage.backfill.status` / `usage.backfill` advances `<agent>:zst` progress records (`codex:zst`, `traex:zst`) while also keeping the legacy `<agent>` records in sync, so existing databases that finished before zst decompression automatically repair missing hours without touching legacy `''` rows or existing same-hour `codex`/`traex` rows (mixed hours that already hold partial aggregated rows are preserved as-is rather than merged, because `machine_usage` has no per-session keys), and older nodes never mark the zst pass done prematurely.
 
 ## Gaps
 
@@ -713,6 +695,8 @@ itself: the manager routes `GET /api/v1/machines/{mid}/diagnosis` and `POST /api
 
 The diagnosis is a description, not a tunnel: it answers a fixed, bounded question, and nothing in a request names a path or a command. Sections and cache ids are closed
 lists (`proto.DiagnoseSections`, `proto.CacheIDs`); the manager refuses anything else with 400 before the node is asked, and the node checks again.
+
+Antigravity `usage_limit` records naming concrete `limit_models` entries are model-scoped: native channel settings, machine channel health, machine alert counts, and fleet health show **Some models limited** instead of a red whole-channel error and do not count the record as a failed launcher. A missing or empty model list remains an account-wide/unattributed failure. For model-scoped records the raw error and reset remain visible, and the resource sheet keeps the record in its own model-limit section without presenting historical `fails` as consecutive channel failures. Testing that section performs a whole-channel check without clearing `limit_models` or `limit_resets`; the model picker continues to disable only the affected models.
 
 | Section | What is read | Bounds |
 | --- | --- | --- |

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -17,23 +19,6 @@ var (
 	errDraftStale     = i18n.ErrEnglish("assistant-tasks.draft_changed")
 	errDraftDismissed = i18n.ErrEnglish("assistant-tasks.draft_dismissed")
 )
-
-// cardDismissalID belongs to this card, never to every future draft for its inbox ref.
-func cardDismissalID(it FeedItem) string {
-	var b struct {
-		ID string `json:"dismissal_id"`
-	}
-	_ = json.Unmarshal(it.Body, &b)
-	return b.ID
-}
-
-func cardChangedAt(it FeedItem) *time.Time {
-	var b struct {
-		At *time.Time `json:"dismissal_updated_at"`
-	}
-	_ = json.Unmarshal(it.Body, &b)
-	return b.At
-}
 
 func (s *Service) draftDecisionRoutes() {
 	for _, undo := range []bool{false, true} {
@@ -68,13 +53,13 @@ func (s *Service) draftDecisionRoutes() {
 			case errors.Is(err, errDraftNotFound), errors.Is(err, db.ErrTodoNotFound):
 				apierr.Write(w, http.StatusNotFound, err)
 			case errors.Is(err, errDraftStale):
-				apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "task_draft_stale", "error": i18n.T(i18n.OfWriter(w), "assistant-tasks.draft_changed")})
+				apierr.WriteBody(w, http.StatusConflict, feed.StaleDraftConflictBody(i18n.T(i18n.OfWriter(w), "assistant-tasks.draft_changed"), item))
 			case err != nil:
 				apierr.Write(w, http.StatusServiceUnavailable, err)
 			default:
 				out := map[string]any{"item": item}
 				if !undo {
-					out["dismissal_id"] = cardDismissalID(item)
+					out["dismissal_id"] = feed.CardDismissalID(item)
 				}
 				apierr.WriteJSON(w, out)
 			}
@@ -84,59 +69,53 @@ func (s *Service) draftDecisionRoutes() {
 
 // decideDraft records only the user's decision on this immutable draft version.
 // It neither files the inbox item nor sends, stops, closes or completes its task.
-func (s *Service) decideDraft(ctx context.Context, id string, draft *string, undoID string) (FeedItem, error) {
+func (s *Service) decideDraft(ctx context.Context, id string, draft *string, undoID string) (assistantwire.FeedItem, error) {
 	s.inbox.cardSends.acquire(id) // the same lock as Send: a dismissed card cannot send from a stale page
 	defer s.inbox.cardSends.release(id)
 	if err := s.inboxReady(ctx); err != nil {
-		return FeedItem{}, err
+		return assistantwire.FeedItem{}, err
 	}
 	for range 2 { // another manager may have committed the same decision first
 		card, err := s.feedItem(ctx, id)
 		if err != nil {
-			return FeedItem{}, err
+			return assistantwire.FeedItem{}, err
 		}
 		if card == nil || card.Kind != feedMessage {
-			return FeedItem{}, errDraftNotFound
+			return assistantwire.FeedItem{}, errDraftNotFound
 		}
 		var b MessageCard
 		if err := json.Unmarshal(card.Body, &b); err != nil {
-			return FeedItem{}, err
+			return assistantwire.FeedItem{}, err
 		}
 		if b.TodoID == "" {
-			return FeedItem{}, errDraftNotFound
+			return assistantwire.FeedItem{}, errDraftNotFound
 		}
+		projected := feed.PresentMessageCards(ctx, []assistantwire.FeedItem{*card}, s.inboxCardDoneAt)[0]
 		if draft != nil && *draft != b.Draft {
-			return FeedItem{}, errDraftStale
+			return projected, errDraftStale
 		}
-		s.inbox.mu.Lock()
-		it := s.inbox.items[card.Ref]
-		filed := it != nil && !it.open()
-		messageVersion := ""
-		if it != nil {
-			messageVersion = it.Last
+		if feed.CardClosed(projected) {
+			return projected, errDraftStale
 		}
-		s.inbox.mu.Unlock()
-		if cardSentAt(*card) != nil || filed {
-			return FeedItem{}, errDraftStale
-		}
+		messageVersion := s.inboxLastMessage(card.Ref)
 		var body map[string]json.RawMessage
 		if err := json.Unmarshal(card.Body, &body); err != nil {
-			return FeedItem{}, err
+			return assistantwire.FeedItem{}, err
 		}
-		active := cardDismissalID(*card)
+		active := feed.CardDismissalID(*card)
 		if undoID == "" && active != "" {
 			return *card, nil
 		}
 		if undoID != "" && active != undoID {
-			return FeedItem{}, errDraftStale
+			return projected, errDraftStale
 		}
 		at := decisionNow()
 		todo, ok, err := s.todo(ctx, b.TodoID)
 		if err != nil {
-			return FeedItem{}, err
+			return assistantwire.FeedItem{}, err
 		}
 		if !ok {
-			return FeedItem{}, db.ErrTodoNotFound
+			return assistantwire.FeedItem{}, db.ErrTodoNotFound
 		}
 		// The immutable card's generation, not current Agent activity, is what
 		// the user is declining. Only legacy cards need a baseline established.
@@ -159,7 +138,7 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 			decision.SupersedesID = undoID
 			decision.Choice = i18n.T(s.lang(ctx), "assistant-tasks.draft_decision_undo")
 			// Postgres compares decision timestamps at microsecond precision.
-			if changed := cardChangedAt(*card); changed != nil && !at.After(*changed) {
+			if changed := feed.CardChangedAt(*card); changed != nil && !at.After(*changed) {
 				at = changed.Add(time.Microsecond)
 				decision.CreatedAt = at
 			}
@@ -168,7 +147,7 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 		raw, _ := json.Marshal(body)
 		changed, err := s.applyDraftDecision(ctx, *card, raw, decision, at)
 		if err != nil {
-			return FeedItem{}, err
+			return assistantwire.FeedItem{}, err
 		}
 		if !changed {
 			continue
@@ -178,7 +157,10 @@ func (s *Service) decideDraft(ctx context.Context, id string, draft *string, und
 		s.decisionsChanged(ctx, b.TodoID, at)
 		return *card, nil
 	}
-	return FeedItem{}, errDraftStale
+	if latest, err := s.feedItem(ctx, id); err == nil && latest != nil && latest.Kind == feedMessage {
+		return feed.PresentMessageCards(ctx, []assistantwire.FeedItem{*latest}, s.inboxCardDoneAt)[0], errDraftStale
+	}
+	return assistantwire.FeedItem{}, errDraftStale
 }
 
 // feedDecisionStore is optional for older test stores; a configured store lacking
@@ -187,7 +169,7 @@ type feedDecisionStore interface {
 	ApplyFeedDecision(context.Context, db.FeedRow, json.RawMessage, db.TodoDecisionRow, time.Time) (bool, error)
 }
 
-func (s *Service) applyDraftDecision(ctx context.Context, before FeedItem, body json.RawMessage, decision db.TodoDecisionRow, at time.Time) (bool, error) {
+func (s *Service) applyDraftDecision(ctx context.Context, before assistantwire.FeedItem, body json.RawMessage, decision db.TodoDecisionRow, at time.Time) (bool, error) {
 	if st := s.store(); st != nil {
 		ds, ok := st.(feedDecisionStore)
 		if !ok {
@@ -198,21 +180,5 @@ func (s *Service) applyDraftDecision(ctx context.Context, before FeedItem, body 
 	}
 	// Store-less unit tests use the same compare-and-replace rule. Only Undo
 	// requires the latest card; dismissing an older card cannot change a new one.
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	if decision.SupersedesID != "" {
-		for _, it := range s.tasks.feed[before.Conversation] {
-			if it.Kind == feedMessage && it.Ref == before.Ref && (it.At.After(before.At) || it.At.Equal(before.At) && it.ID > before.ID) {
-				return false, nil
-			}
-		}
-	}
-	for i, it := range s.tasks.feed[before.Conversation] {
-		if it.ID == before.ID && string(it.Body) == string(before.Body) {
-			it.Body = body
-			s.tasks.feed[before.Conversation][i] = it
-			return true, nil
-		}
-	}
-	return false, nil
+	return s.tasks.memory.DecideDraft(before, body, decision.SupersedesID != ""), nil
 }

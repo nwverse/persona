@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretref"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
@@ -125,15 +127,9 @@ func TestWrapperScriptReading(t *testing.T) {
 // withScripts is the launcher list's wrapper scripts for the test, put back after it.
 func withScripts(t *testing.T, scripts map[string]string) {
 	t.Helper()
-	launcherCache.Lock()
-	old, oldAt := launcherCache.scripts, launcherCache.at
-	launcherCache.scripts, launcherCache.at = scripts, time.Now()
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.scripts, launcherCache.at = old, oldAt
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoveryScripts(scripts)
+	tkSetDiscoveryLoaded(true)
 }
 
 // The probe of a wrapper script reads it and never runs it (the real claude would start): the model a send passes goes
@@ -169,7 +165,7 @@ func TestScriptLauncherIsReadNotRun(t *testing.T) {
 	if _, err := n.launcherModelCheck(ctx, "claude-fixed", "glm-5-air"); err == nil {
 		t.Error("a script with its own --model took another")
 	}
-	d := LauncherDetail(p)
+	d := mprobe.LauncherDetail(p)
 	if d.Auth != "ANTHROPIC_AUTH_TOKEN" || d.BaseURL != "https://gw.example.com" {
 		t.Errorf("detail %+v", d)
 	}
@@ -274,7 +270,7 @@ func TestScriptProbeExpandsAndBranches(t *testing.T) {
 	if err != nil || !slices.Equal(p.Args, []string{"--settings", "$HOME/s.json"}) || p.Env["ANTHROPIC_BASE_URL"] != "https://gw.example.com" {
 		t.Fatalf("probe %+v (%v)", p, err)
 	}
-	if _, err := n.launcherProbe(context.Background(), "claude-if"); !errors.Is(err, errProbeUnseen) {
+	if _, err := n.launcherProbe(context.Background(), "claude-if"); !errors.Is(err, usagequota.ErrProbeUnseen) {
 		t.Fatalf("a branch: %v", err)
 	}
 	if _, err := n.launcherModelCheck(context.Background(), "claude-if", "glm-5"); err == nil || !strings.Contains(err.Error(), "probe did not answer") {
@@ -284,7 +280,7 @@ func TestScriptProbeExpandsAndBranches(t *testing.T) {
 
 // What the page shows of a probe never holds a key: an inline --settings, a header, a proxy's password.
 func TestLauncherDetailMasksKeys(t *testing.T) {
-	d := LauncherDetail(Probe{Agent: "claude",
+	d := mprobe.LauncherDetail(mprobe.Probe{Agent: "claude",
 		Args: []string{"--settings", `{"env":{"ANTHROPIC_AUTH_TOKEN":"` + scriptKey + `"}}`, "--settings={\"apiKeyHelper\":\"x\"}", "--model", "claude-sonnet-4-5-20250929-long-model-id"},
 		Env:  map[string]string{"ANTHROPIC_CUSTOM_HEADERS": "x-api-key: abc123short\nx-source: dogfood", "HTTPS_PROXY": "http://me:pw-secret@proxy.example:3128"}})
 	out, _ := json.Marshal(d)
@@ -298,7 +294,7 @@ func TestLauncherDetailMasksKeys(t *testing.T) {
 			t.Errorf("%s gone from %s", kept, out)
 		}
 	}
-	if got := redactSecrets(`"ANTHROPIC_AUTH_TOKEN": "0123456789abcdef"` + "\nx-api-key: short1"); strings.Contains(got, "0123456789abcdef") || strings.Contains(got, "short1") {
+	if got := secretref.MaskFreeText(`"ANTHROPIC_AUTH_TOKEN": "0123456789abcdef"` + "\nx-api-key: short1"); strings.Contains(got, "0123456789abcdef") || strings.Contains(got, "short1") {
 		t.Errorf("redacted: %q", got)
 	}
 }
@@ -376,21 +372,6 @@ func TestPathScanFallbackKeepsShadowing(t *testing.T) {
 	lastPathScan.Unlock()
 	if list, settings, files := pathLaunchers(bin, map[string]bool{"claude-demo": true}); len(list) != 0 || len(settings) != 0 || len(files) != 0 {
 		t.Fatalf("a shadowed script from the last scan: %v %v %v", list, settings, files)
-	}
-}
-
-// Masking keeps paths and names that only look like a key's prefix, and finds a key in escaped JSON.
-func TestMaskingKeepsPaths(t *testing.T) {
-	for _, kept := range []string{"/Users/me/.claude/settings.ak-prod.json", "/Users/me/work/sk-tools-repository"} {
-		if got := maskSecrets(kept); got != kept {
-			t.Errorf("%q masked: %q", kept, got)
-		}
-	}
-	if got := maskSecrets("sk-ant-api03-0123456789"); strings.Contains(got, "0123456789") {
-		t.Errorf("a key kept: %q", got)
-	}
-	if got := redactSecrets(`--settings "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"abc123short\"}}"`); strings.Contains(got, "abc123short") {
-		t.Errorf("escaped JSON: %q", got)
 	}
 }
 

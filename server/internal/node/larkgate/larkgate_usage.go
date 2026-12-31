@@ -10,12 +10,12 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// GateUsageArgs are the one-token invocations a gated command's usage wrapper answers.
-var GateUsageArgs = []string{"--help", "-h", "help", "--version"}
+// gateUsageArgs are the one-token invocations a gated command's usage wrapper answers.
+var gateUsageArgs = []string{"--help", "-h", "help", "--version"}
 
 // GateUsageRequested reports whether args is exactly one usage request.
 func GateUsageRequested(args []string) bool {
-	return len(args) == 1 && slices.Contains(GateUsageArgs, args[0])
+	return len(args) == 1 && slices.Contains(gateUsageArgs, args[0])
 }
 
 // GateUsageText builds the usage line the wrapper prints.
@@ -25,7 +25,7 @@ func GateUsageText(command string) string {
 
 // GateCommandWrapper builds the generated PATH wrapper that answers usage before loading extension code.
 func GateCommandWrapper(g proto.CommandGate, script string) string {
-	return larkgateport.CommandWrapper(GateWrapperMark, strings.Join(GateUsageArgs, "|"), osproc.ShellQuote(GateUsageText(g.Command)), osproc.ShellQuote(script), g.BaseEnv)
+	return larkgateport.CommandWrapper(GateWrapperMark, strings.Join(gateUsageArgs, "|"), osproc.ShellQuote(GateUsageText(g.Command)), osproc.ShellQuote(script), g.BaseEnv)
 }
 
 // GateWrapperMark identifies a wrapper generated for a skill's gated command.
@@ -72,15 +72,15 @@ func GateUsagePipeline(command string, gates []proto.CommandGate, name string) b
 			if len(words) != 2 || words[0] != name || !GateUsageRequested(words[1:]) {
 				return false
 			}
-		} else if GateOf(gates, words[0]) >= 0 || !GateUsageLineFilter(words) {
+		} else if GateOf(gates, words[0]) >= 0 || !gateUsageLineFilter(words) {
 			return false
 		}
 	}
 	return true
 }
 
-// GateUsageLineFilter accepts only head/tail line-limiting filters with a literal count.
-func GateUsageLineFilter(words []string) bool {
+// gateUsageLineFilter accepts only head/tail line-limiting filters with a literal count.
+func gateUsageLineFilter(words []string) bool {
 	if words[0] != "head" && words[0] != "tail" {
 		return false
 	}

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -82,8 +83,8 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 
 	h := n.runtimes.add(nil)
 	h.ready = true
-	h.hello.Runtime = "agy"
-	h.hello.Agent = "agy"
+	h.hello.Runtime, h.hello.Agent = "agy", "agy"
+	saidHello(h)
 
 	sendSessions := func(rows ...proto.Session) {
 		b, _ := json.Marshal(map[string]any{"sessions": rows})
@@ -106,8 +107,8 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	}
 
 	// Watch both sessions, but agy-2 is idle so only agy-1 may forward.
-	n.runtimes.watch(h, "agy-1", 0, "", context.Background())
-	n.runtimes.watch(h, "agy-2", 0, "", context.Background())
+	n.runtimes.watches.Load().Watch(h.serial, "agy-1", 0, "", context.Background())
+	n.runtimes.watches.Load().Watch(h.serial, "agy-2", 0, "", context.Background())
 
 	sendLive("agy-2", map[string]any{"verb": "Thinking", "tokens_down": 10, "at": "2026-12-02T07:00:01.250Z"})
 	sendLive("agy-foreign", map[string]any{"verb": "Thinking", "tokens_down": 10, "at": "2026-12-02T07:00:01.250Z"})
@@ -116,7 +117,7 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	}
 
 	// Sanitization: negative counts clamped, whole-second timestamp gets .000Z, long verb clipped.
-	longVerb := strings.Repeat("x", maxRuntimeLiveVerbRunes+20)
+	longVerb := strings.Repeat("x", runtimereg.MaxLiveVerbRunes+20)
 	sendLive("agy-1", map[string]any{
 		"verb":        longVerb,
 		"elapsed_s":   -5,
@@ -148,8 +149,8 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	if evs[0].SessionID != "agy-1" || evs[0].Live == nil {
 		t.Fatalf("unexpected first event: %+v", evs[0])
 	}
-	if len([]rune(evs[0].Live.Verb)) != maxRuntimeLiveVerbRunes {
-		t.Fatalf("verb len=%d want %d", len([]rune(evs[0].Live.Verb)), maxRuntimeLiveVerbRunes)
+	if len([]rune(evs[0].Live.Verb)) != runtimereg.MaxLiveVerbRunes {
+		t.Fatalf("verb len=%d want %d", len([]rune(evs[0].Live.Verb)), runtimereg.MaxLiveVerbRunes)
 	}
 	if evs[0].Live.ElapsedS != 0 || evs[0].Live.TokensDown != 120 || !evs[0].Live.Thinking {
 		t.Fatalf("unexpected sanitized fields: %+v", evs[0].Live)
@@ -305,7 +306,7 @@ func TestRuntimeLiveDoesNotOverrideClaudePane(t *testing.T) {
 	h.hello.Runtime = "ext"
 	b, _ := json.Marshal(map[string]any{"sessions": []proto.Session{{SessionID: sidA, Agent: "claude", Status: proto.StatusWorking}}})
 	host.event(h, "runtime.sessions", b)
-	n.runtimes.watch(h, sidA, 0, "", context.Background())
+	n.runtimes.watches.Load().Watch(h.serial, sidA, 0, "", context.Background())
 
 	lb, _ := json.Marshal(map[string]any{"session_id": sidA, "live": map[string]any{"verb": "Fake", "tokens_down": 123, "at": "2026-12-02T07:00:01.500Z"}})
 	host.event(h, "session.live", lb)

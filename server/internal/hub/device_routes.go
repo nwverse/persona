@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
 // pushRegistrationRequired: a device's prefs or Live Activity write names a push registration the hub retired; the
@@ -30,7 +31,7 @@ func (h *Hub) deviceRouteDeps() httpauth.DeviceRoutesDeps {
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
 		},
 		Register:            h.push.registerContext,
-		IsCredentialRevoked: func(err error) bool { return errors.Is(err, errCredentialRevoked) },
+		IsCredentialRevoked: func(err error) bool { return errors.Is(err, pushapp.ErrCredentialRevoked) },
 		PushRoute:           h.push.routeOfID,
 		CallRoute:           h.push.callRouteOfID,
 		DeviceSessions:      h.deviceSessions,

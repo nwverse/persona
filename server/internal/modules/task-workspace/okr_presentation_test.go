@@ -2,7 +2,6 @@ package taskworkspace
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,25 +20,6 @@ const (
 	presTestVersion = "pres-v1"
 	presTestPrefix  = "presrow"
 )
-
-type mutableFactContracts struct {
-	spec okrwire.FactSpec
-	err  error
-}
-
-func (m *mutableFactContracts) Direction(_ context.Context, id modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
-	return modapi.WorkspaceDirection{ID: id, TenureID: modapi.WorkspaceTenureID(factTestTenure)}, nil
-}
-
-func (m *mutableFactContracts) FactContract(_ context.Context, _ string, version string) (okrwire.FactSpec, bool, error) {
-	if m.err != nil {
-		return okrwire.FactSpec{}, false, m.err
-	}
-	if version != m.spec.Version {
-		return okrwire.FactSpec{}, false, nil
-	}
-	return m.spec, true, nil
-}
 
 func presentationFiveColumnSpec(version string) okrwire.FactSpec {
 	return okrwire.FactSpec{
@@ -97,11 +77,12 @@ func presentationIngestRequest(n int, artifact string, at time.Time) okrwire.Art
 	}
 }
 
-func presentationTestStore(t *testing.T, spec okrwire.FactSpec) (*okrStore, *mutableFactContracts) {
+func presentationTestStore(t *testing.T, spec okrwire.FactSpec) (*okrStore, *approvedManifestSchedule) {
 	t.Helper()
 	s, _ := factTestStore(t)
-	contracts := &mutableFactContracts{spec: spec}
-	s.directions = contracts
+	contracts := &approvedManifestSchedule{direction: factTestDirection, spec: spec}
+	s.schedules = contracts
+	s.directions = &tenureFake{tenure: factTestTenure}
 	s.lead = &tenureFake{tenure: factTestTenure}
 	return s, contracts
 }
@@ -497,8 +478,9 @@ func TestPresentationStalenessUsesMeasuredAt(t *testing.T) {
 	if _, err := s.saveCycle(t.Context(), cycleReq); err != nil {
 		t.Fatal(err)
 	}
-	contracts := &mutableFactContracts{spec: presentationFiveColumnSpec(presTestVersion)}
-	s.directions = contracts
+	contracts := &approvedManifestSchedule{direction: factTestDirection, spec: presentationFiveColumnSpec(presTestVersion)}
+	s.schedules = contracts
+	s.directions = &tenureFake{tenure: factTestTenure}
 	s.lead = &tenureFake{tenure: factTestTenure}
 
 	at := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)

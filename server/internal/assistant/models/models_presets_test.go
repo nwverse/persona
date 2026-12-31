@@ -68,12 +68,17 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		if !slices.Contains([]string{"cn", "global", "both"}, b.Region) {
 			t.Errorf("%s: region %q", p.ID, b.Region)
 		}
-		if p.KeyHint != "" || p.Description != "" || p.DisplayName != "" {
+		if p.KeyHint != "" || p.Description != "" || p.DisplayName != "" || p.GroupName != "" || p.GroupDescription != "" || p.VariantName != "" {
 			t.Errorf("%s: texts come from the catalog (assistant-models_presets)", p.ID)
 		}
 		key := strings.ReplaceAll(PresetSlug(p.ID), "-", "_")
+		keys := []string{"name_" + key, "desc_" + key}
+		if p.Group != "" {
+			gkey := strings.ReplaceAll(p.Group, "-", "_")
+			keys = append(keys, "group_"+gkey, "group_desc_"+gkey, "variant_"+key)
+		}
 		for _, l := range i18n.Langs {
-			for _, k := range []string{"name_" + key, "desc_" + key} {
+			for _, k := range keys {
 				full := "assistant-models_presets." + k
 				if v := i18n.T(l, full); v == full || v == "" {
 					t.Errorf("%s: %s has no %s text", p.ID, l, k)
@@ -88,6 +93,38 @@ func TestBuiltinPresetsAreComplete(t *testing.T) {
 		in.DisplayName = &p.DisplayName
 		if err := in.Check(); err != nil {
 			t.Errorf("%s: %v", p.ID, err)
+		}
+	}
+}
+
+func TestBuiltinPresetGroupsAreLocalized(t *testing.T) {
+	for _, l := range i18n.Langs {
+		byGroup := map[string][]LauncherPreset{}
+		for _, p := range builtinLauncherPresets(l) {
+			if p.Group != "" {
+				byGroup[p.Group] = append(byGroup[p.Group], p)
+				if p.VariantName == "" || p.VariantName == "assistant-models_presets.variant_"+strings.ReplaceAll(PresetSlug(p.ID), "-", "_") {
+					t.Errorf("%s: %s has no variant text: %q", p.ID, l, p.VariantName)
+				}
+			}
+		}
+		for group, presets := range byGroup {
+			if len(presets) < 2 {
+				t.Errorf("%s: group %q has %d preset(s), want at least 2", l, group, len(presets))
+			}
+			if presets[0].GroupName == "" || presets[0].GroupDescription == "" {
+				t.Errorf("%s: group %q has no localized group name or description", l, group)
+			}
+			variants := map[string]bool{}
+			for _, p := range presets {
+				variants[p.VariantName] = true
+			}
+			if len(variants) != len(presets) {
+				t.Errorf("%s: group %q has repeated variant names", l, group)
+			}
+		}
+		if len(byGroup["volcengine"]) != 3 {
+			t.Errorf("%s: builtin preset group volcengine has %d presets, want 3", l, len(byGroup["volcengine"]))
 		}
 	}
 }
@@ -187,5 +224,49 @@ func TestProviderModelEffortBackfill(t *testing.T) {
 				t.Errorf("base model disappeared from %v", res.Models)
 			}
 		})
+	}
+}
+
+func TestProviderModelNameBackfill(t *testing.T) {
+	l := StoredLauncher{
+		DisplayName: "FakeGateway",
+		ManagedLauncher: proto.ManagedLauncher{
+			Name: "fakegateway",
+			Models: []proto.ProviderModel{
+				{ID: "deepseek-v4-flash", Name: "DeepSeek V4.1 Flash"},
+				{ID: "claude-opus-5-5", Name: "Claude Opus 5.5"},
+				{ID: "raw-only"},
+			},
+		},
+	}
+	res := withProviderModels(proto.LauncherModels{
+		Agent: "claude",
+		Models: []proto.AgentModel{
+			{ID: "default", Name: "Default (recommended)", Description: "Use the default model", Resolved: "claude-opus-5-5", Default: true},
+			{ID: "opus", Name: "Opus 5.5", Description: "Custom Opus model (claude-opus-5-5)", Resolved: "claude-opus-5-5"},
+			{ID: "haiku", Name: "deepseek-v4-flash", Description: "Custom Haiku model", Resolved: "deepseek-v4-flash"},
+			{ID: "sonnet", Name: "deepseek-v4-flash[1m]", Description: "Custom Sonnet model (1M context)", Resolved: "deepseek-v4-flash[1m]"},
+			{ID: "raw-only", Name: "raw-only", Description: "Custom model"},
+			{ID: "deepseek-v4-flash", Name: "deepseek-v4-flash", Custom: true},
+		},
+	}, l)
+
+	if got := res.Models[0].Name; got != "Default (recommended)" {
+		t.Errorf("default row name changed: %q", got)
+	}
+	if got := res.Models[1].Name; got != "Opus 5.5" {
+		t.Errorf("existing CLI display name overwritten: %q", got)
+	}
+	if got := res.Models[2].Name; got != "DeepSeek V4.1 Flash" {
+		t.Errorf("haiku raw ID row name = %q, want %q", got, "DeepSeek V4.1 Flash")
+	}
+	if got := res.Models[3].Name; got != "DeepSeek V4.1 Flash" {
+		t.Errorf("sonnet [1m] raw ID row name = %q, want %q", got, "DeepSeek V4.1 Flash")
+	}
+	if got := res.Models[4].Name; got != "raw-only" {
+		t.Errorf("unnamed provider model changed: %q", got)
+	}
+	if got := res.Models[5].Name; got != "deepseek-v4-flash" {
+		t.Errorf("user-typed custom row name changed: %q", got)
 	}
 }

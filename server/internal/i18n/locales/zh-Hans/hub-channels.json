@@ -11,6 +11,8 @@
   "feature_main_description": "消息发进主对话；/new 开新对话、/list 选最近的对话、/main 回主对话",
   "feature_cards": "提问和批准",
   "feature_cards_description": "飞书在驱动的对话要回答 / 批准时发卡片",
+  "feature_persona_cards": "Persona 启动的 Agent 提问",
+  "feature_persona_cards_description": "只把由 Persona 启动的 Agent 和任务的提问和批准发成卡片，电脑上自己单独打开的会话不发到飞书",
   "feature_all_cards": "所有 Agent 的提问",
   "feature_all_cards_description": "各台电脑上所有 Agent 的提问和批准都发卡片",
   "feature_pushes": "推送也发到飞书",

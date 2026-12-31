@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/localext"
 )
 
 func TestSkillCatalogIsolationProfilesDeletionAndFailure(t *testing.T) {
@@ -84,8 +86,7 @@ func TestSkillCatalogToClaudeDelivery(t *testing.T) {
 		t.Fatalf("catalog: %+v %v", catalog, err)
 	}
 	text := `<persona-context kind="skill" ref="` + catalog.Skills[0].ID + `">review</persona-context>` + "\nUse this"
-	_, err = n.assistantSend(withSkillOwner(context.Background(), in.Owner), "", cwd, "claude", text, nil, "default", "",
-		modelExecution{ConfigDir: profile, Fingerprint: "skill-test"})
+	_, err = n.admitAssistant(withSkillOwner(context.Background(), in.Owner), assistantMessage{cwd: cwd, launcher: "claude", text: text, mode: "default"}, modelExecution{ConfigDir: profile, Fingerprint: "skill-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,13 +149,13 @@ func TestClaudeSkillCatalogDoesNotBypassCustomizationOrSkillPermissions(t *testi
 		`{"permissions":{"ask":["Skill"]}}`,
 	} {
 		writeFile(t, filepath.Join(profile, "settings.json"), settings)
-		if _, err := visibleClaudeSkills(entries, profile, cwd); err == nil {
+		if _, err := localext.VisibleClaudeSkills(entries, profile, cwd, readSettingsFile, readClaudeManagedSettings); err == nil {
 			t.Fatalf("exact-file adapter must not bypass policy: %s", settings)
 		}
 	}
 	writeFile(t, filepath.Join(profile, "settings.json"), `{}`)
 	writeFile(t, filepath.Join(profile, "remote-settings.json"), `{"strictPluginOnlyCustomization":["skills"]}`)
-	if _, err := visibleClaudeSkills(entries, profile, cwd); err == nil {
+	if _, err := localext.VisibleClaudeSkills(entries, profile, cwd, readSettingsFile, readClaudeManagedSettings); err == nil {
 		t.Fatal("managed policy cache must not be bypassed by exact-file instructions")
 	}
 }
@@ -197,7 +198,7 @@ func TestClaudeSkillCatalogFollowsManagedSettings(t *testing.T) {
 	visible := func() ([]string, error) {
 		entries := []assistantskills.Entry{{Name: "review", Path: "/fixture/review/SKILL.md"}, {Name: "deploy", Path: "/fixture/deploy/SKILL.md"}}
 		// The launcher's settings, a lower layer than the administrator's, turn review on.
-		out, err := visibleClaudeSkills(entries, profile, cwd, map[string]any{"skillOverrides": map[string]any{"review": "on"}})
+		out, err := localext.VisibleClaudeSkills(entries, profile, cwd, readSettingsFile, readClaudeManagedSettings, map[string]any{"skillOverrides": map[string]any{"review": "on"}})
 		names := []string{}
 		for _, e := range out {
 			names = append(names, e.Name)
@@ -301,8 +302,7 @@ func TestCodexSkillCatalogToTypedTurnAndSteer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, c, f := newFakeCodex(t, n, cwd)
-	p.id, c.threadID = testThread, testThread
+	p, c, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 	n.processes.Register(testThread, "", p)
 	file := filepath.Join(cwd, ".agents", "skills", "review", "SKILL.md")
 	writeFile(t, file, "---\nname: review\ndescription: Review\n---\nInstructions\n")
@@ -310,24 +310,24 @@ func TestCodexSkillCatalogToTypedTurnAndSteer(t *testing.T) {
 		map[string]any{"name": "review", "description": "Review", "path": file, "scope": "repo", "enabled": true},
 		map[string]any{"name": "hidden", "path": "/hidden/SKILL.md", "enabled": false},
 	}, "errors": []any{}}}}
-	request := skillCatalogRequest{Owner: "helper-a", Machine: n.machineID, SessionID: testThread, Cwd: cwd, Launcher: p.launcher}
+	request := skillCatalogRequest{Owner: "helper-a", Machine: n.machineID, SessionID: testThread, Cwd: cwd, Launcher: p.StartedWith().Launcher}
 	catalog, err := n.skillCatalog(context.Background(), request)
 	if err != nil || !catalog.Complete || len(catalog.Skills) != 1 {
 		t.Fatalf("native catalog: %+v %v", catalog, err)
 	}
 	text := `<persona-context kind="skill" ref="` + catalog.Skills[0].ID + `">review</persona-context>` + "\nReview"
-	entries, err := n.selectedSkills(withSkillOwner(context.Background(), request.Owner), testThread, cwd, p.launcher, text, modelExecution{})
+	entries, err := n.selectedSkills(withSkillOwner(context.Background(), request.Owner), testThread, cwd, p.StartedWith().Launcher, text, modelExecution{})
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("catalog-to-send resolution: %+v %v", entries, err)
 	}
-	if _, err := n.selectedSkills(withSkillOwner(context.Background(), "helper-b"), testThread, cwd, p.launcher, text, modelExecution{}); err == nil {
+	if _, err := n.selectedSkills(withSkillOwner(context.Background(), "helper-b"), testThread, cwd, p.StartedWith().Launcher, text, modelExecution{}); err == nil {
 		t.Fatal("Codex selection crossed assistant ownership")
 	}
 	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1"}}
-	if err := c.deliver(context.Background(), "", "Review", nil, entries...); err != nil {
+	if err := askCodex(context.Background(), n, c, "", "Review", nil, entries...); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.deliver(context.Background(), "", "And this", nil, entries...); err != nil {
+	if err := askCodex(context.Background(), n, c, "", "And this", nil, entries...); err != nil {
 		t.Fatal(err)
 	}
 	for _, method := range []string{"turn/start", "turn/steer"} {
@@ -340,7 +340,7 @@ func TestCodexSkillCatalogToTypedTurnAndSteer(t *testing.T) {
 	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.selectedSkills(withSkillOwner(context.Background(), request.Owner), testThread, cwd, p.launcher, text, modelExecution{}); err == nil {
+	if _, err := n.selectedSkills(withSkillOwner(context.Background(), request.Owner), testThread, cwd, p.StartedWith().Launcher, text, modelExecution{}); err == nil {
 		t.Fatal("Codex selected a deleted instruction file")
 	}
 }

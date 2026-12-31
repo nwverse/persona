@@ -495,7 +495,7 @@ func TestFolderSpacesLeaveTheHomeSpaceOut(t *testing.T) {
 	conversation := "agy-" + agyOtherTestID
 	n.runtimes = newRuntimeRegistry()
 	rt := n.runtimes.add(nil)
-	rt.ready, rt.hello.Runtime = true, agyAgent
+	readyAs(rt, agyAgent, "")
 	n.runtimes.setSessions(rt, normalizeRuntimeSessions(rt, []proto.Session{
 		{SessionID: conversation, Agent: agyAgent, Cwd: realHome, Status: proto.StatusIdle, Title: "on the runtime",
 			SpaceID: realHome, SpaceName: filepath.Base(realHome)},
@@ -543,8 +543,8 @@ func TestSubagentsTakeTheirRootsSpaceRole(t *testing.T) {
 			map[string]any{"tab_id": "w3:t2", "workspace_id": "w3", "label": "shell-2", "number": 2},
 			map[string]any{"tab_id": "w3:t3", "workspace_id": "w3", "label": "shell-3", "number": 3}},
 		agents, agents))
-	n.recordStartSubagent(&proto.Session{SessionID: sidB, Cwd: cwd}, sidA, "", "test")
-	n.recordStartSubagent(&proto.Session{SessionID: sidD, Cwd: realHome}, sidC, "", "test")
+	n.state.AttachParent(&proto.Session{SessionID: sidB, Cwd: cwd}, n.resolveAlias, sidA, "", "test")
+	n.state.AttachParent(&proto.Session{SessionID: sidD, Cwd: realHome}, n.resolveAlias, sidC, "", "test")
 
 	rows := sessionsByID(listSessions(t, n))
 	for _, c := range []struct {

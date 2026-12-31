@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/cards"
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/clean"
@@ -90,6 +93,9 @@ func (p *Plugin) toolPreview(ctx context.Context, s state, raw json.RawMessage, 
 		return "", coded("not_found", s.t("no_card", i18n.Args{"id": a.Card}))
 	}
 	if a.Blind {
+		if a.Count < 0 {
+			return "", coded("invalid_params", "count must be between 2 and 10")
+		}
 		return p.startBlinds(ctx, s, picked, a.Count)
 	}
 	assistant := assistantName(ctx, s)
@@ -145,6 +151,9 @@ func previewCard(ctx context.Context, s state, card tried, compare bool, assista
 		}
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if firstErr != nil && !slices.ContainsFunc(answers, func(x answer) bool { return x.with != s.t("preview_failed") }) {
 		return "", modelError(s, firstErr)
 	}
@@ -199,11 +208,24 @@ func (p *Plugin) pickCard(ctx context.Context, s state, key string, a previewArg
 			}
 		}
 	}
-	if strings.TrimSpace(a.Rules) != "" {
-		c.rules, found = strings.TrimSpace(a.Rules), true
+	if rawRules := strings.TrimSpace(a.Rules); rawRules != "" {
+		if utf8.RuneCountInString(rawRules) > cards.MaxRulesRunes {
+			return c, coded("invalid_params", s.t("rules_too_long"))
+		}
+		cleaned := strings.TrimSpace(cards.Visible(rawRules))
+		if cleaned == "" {
+			return c, coded("invalid_params", s.t("save_invalid", i18n.Args{"why": "rules empty after removing invisible characters"}))
+		}
+		c.rules, found = cleaned, true
 	}
 	if a.Examples != nil {
-		c.examples = cards.CleanExamples(a.Examples)
+		var cleaned []cards.Example
+		for _, e := range cards.CleanExamples(a.Examples) {
+			if txt := strings.TrimSpace(cards.Visible(e.Text)); txt != "" {
+				cleaned = append(cleaned, cards.Example{Lang: e.Lang, Text: txt})
+			}
+		}
+		c.examples = cleaned
 	}
 	if !found {
 		return c, coded("not_found", s.t("no_card", i18n.Args{"id": key}))
@@ -248,7 +270,7 @@ func previewSystem(s state, card tried, withCard bool, assistant string) string 
 	}
 	var b strings.Builder
 	b.WriteString(sys)
-	b.WriteString("\n\n<tone-card name=\"" + escapeTag(card.name) + "\">\n")
+	b.WriteString("\n\n<tone-card name=\"" + escapeAttr(card.name) + "\">\n")
 	b.WriteString(escapeTag(card.rules))
 	if len(card.examples) > 0 {
 		b.WriteString("\n" + s.t("preview_examples_label") + "\n")
@@ -263,6 +285,11 @@ func previewSystem(s state, card tried, withCard bool, assistant string) string 
 // escapeTag keeps a card's text from closing its block or opening another.
 func escapeTag(s string) string {
 	return strings.NewReplacer("<", "‹", ">", "›").Replace(s)
+}
+
+// escapeAttr keeps a card's name on one visible line and prevents breaking out of the tag attribute.
+func escapeAttr(s string) string {
+	return strings.NewReplacer("<", "‹", ">", "›", `"`, "”").Replace(cards.VisibleLine(s))
 }
 
 func previewOne(ctx context.Context, s state, card tried, test string, withCard bool, assistant string) (string, error) {
@@ -352,12 +379,18 @@ func (p *Plugin) startBlind(ctx context.Context, s state, card tried, reals []ho
 		}()
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	for _, g := range gen {
 		if g != "" {
 			items = append(items, blindItem{Text: clean.Clip(g, 300)})
 		}
 	}
 	if len(items) == len(reals) {
+		if firstErr == nil {
+			firstErr = errors.New("empty model response")
+		}
 		return "", modelError(s, firstErr)
 	}
 	shuffle(items)
@@ -395,9 +428,11 @@ func shuffle(items []blindItem) {
 	}
 }
 
+var blindIDRe = regexp.MustCompile(`^bt_[A-Za-z0-9_-]{1,64}$`)
+
 // checkBlind scores the owner's picks: how many of the lines they picked as theirs really were, and the key.
 func checkBlind(s state, c blindCheck) (string, error) {
-	if !strings.HasPrefix(c.Test, "bt_") || strings.ContainsAny(c.Test, "/\\.") {
+	if !blindIDRe.MatchString(c.Test) {
 		return "", coded("invalid_params", "test is a blind test id")
 	}
 	var t blindTest
@@ -434,7 +469,7 @@ func checkBlind(s state, c blindCheck) (string, error) {
 	if len(t.Items) > 0 {
 		pct = right * 100 / len(t.Items)
 	}
-	_ = s.st.Remove(store.Blind(t.ID))
+	_ = s.st.Remove(store.Blind(c.Test))
 	return s.t("blind_result", i18n.Args{"picked": fmt.Sprint(len(picked)), "hits": fmt.Sprint(hits), "real": fmt.Sprint(reals),
 		"numbers": strings.Join(realNums, s.t("list_sep")), "pct": fmt.Sprint(pct)}), nil
 }

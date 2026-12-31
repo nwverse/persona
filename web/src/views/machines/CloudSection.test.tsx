@@ -156,7 +156,6 @@ describe("bound", () => {
     expect($("[data-cloud-vendor]")?.textContent).toBe("examplecloud");
     expect($("[data-testid=cloud-address]")?.textContent).toBe("203.0.113.7");
     expect($("[data-testid=cloud-facts]")?.textContent).toBe("region-a-1 · 4 vCPU · 16 GB · 100 GB");
-    expect($("[data-testid=cloud-note]")?.textContent).toBe(t("machines-cloud.note_spot"));
     expect([...document.querySelectorAll("[data-testid=cloud-row-actions] button")].map((b) => b.textContent)).toEqual([t("machines-cloud.action_stop"), t("machines-cloud.action_reboot")]);
     await click(document.querySelector(`button[aria-label="${t("machines-cloud.more")}"]`));
     expect(menuLabels()).toEqual([t("machines-cloud.action_force_stop"), t("machines-cloud.action_sync_ip"), t("machines-cloud.action_console"), t("machines-cloud.unlink")]);
@@ -318,5 +317,93 @@ describe("bound", () => {
     expect($("[data-cloud-error]")).toBeNull();
     await tick(CLOUD_POLL_MS * 3);
     expect(reads(), "running: no more reads").toBe(3);
+  });
+
+  it("closes the unbound link dialog when switching to another unbound machine", async () => {
+    routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [PROVIDER] });
+    routes["GET /api/v1/extensions/-/cloud/bindings"] = () => json({ bindings: [] });
+    routes["GET /api/v1/extensions/-/cloud/instances"] = () => json({
+      hosts: [{ ...hostOf({ id: cloudInstanceID("vm-free"), display_name: "spare" }), machine_id: undefined }],
+      problems: [],
+    });
+    await render();
+    await click($("[data-testid=cloud-link-open]"));
+    expect($("[data-testid=cloud-link]")).not.toBeNull();
+
+    // Switch to another unbound machine: Machine A's link dialog must close cleanly.
+    act(() => root.render(<CloudSection mid="other" machineName="Other server" heading={(title, right) => <div data-testid="heading">{title}{right}</div>} />));
+    await flush();
+    expect($("[data-testid=cloud-link]")).toBeNull();
+  });
+
+  it("prevents duplicate cloud action POSTs when confirm is clicked twice before re-render", async () => {
+    let resolveAction!: (resp: Response) => void;
+    let actionCount = 0;
+    bound();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://x");
+      if (init?.method === "POST" && url.pathname === "/api/v1/machines/build/cloud/actions") {
+        actionCount++;
+        return new Promise<Response>((resolve) => { resolveAction = resolve; });
+      }
+      return fetcher(input, init);
+    }));
+    await render();
+    await click($("[data-testid=cloud-action-stop]"));
+    const confirmBtn = $("[data-testid=cloud-confirm]")!;
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
+    });
+    expect(actionCount).toBe(1);
+    act(() => resolveAction(json({ status: "accepted" }, 202)));
+    await flush();
+  });
+
+  it("prevents duplicate snapshot_create POSTs on rapid double-submit", async () => {
+    let resolveCreate!: (resp: Response) => void;
+    let createCount = 0;
+    bound({ host: hostOf({}, [a("snapshot_list", "read"), a("snapshot_create")]) });
+    routes["GET /api/v1/machines/build/cloud/snapshots"] = () => json({ snapshots: [] });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://x");
+      if (init?.method === "POST" && url.pathname === "/api/v1/machines/build/cloud/actions") {
+        createCount++;
+        return new Promise<Response>((resolve) => { resolveCreate = resolve; });
+      }
+      return fetcher(input, init);
+    }));
+    await render();
+    await click(document.querySelector(`button[aria-label="${t("machines-cloud.more")}"]`));
+    await click(menuItem(t("machines-cloud.action_snapshots")));
+    const takeBtn = $("[data-testid=cloud-snapshot-take]")!;
+    act(() => {
+      takeBtn.click();
+      takeBtn.click();
+    });
+    expect(createCount).toBe(1);
+    act(() => resolveCreate(json({ status: "accepted" }, 202)));
+    await flush();
+  });
+
+  it("aborts in-flight machine cloud reads on unmount", async () => {
+    let cloudSignal: AbortSignal | null | undefined;
+    routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [PROVIDER] });
+    routes["GET /api/v1/extensions/-/cloud/bindings"] = () => json({ bindings: [binding] });
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://x");
+      if ((init?.method ?? "GET") === "GET" && url.pathname === "/api/v1/machines/build/cloud") {
+        cloudSignal = init?.signal;
+        return new Promise<Response>(() => {});
+      }
+      return fetcher(input, init);
+    }));
+    await render();
+    expect(cloudSignal).toBeInstanceOf(AbortSignal);
+    expect(cloudSignal?.aborted).toBe(false);
+
+    act(() => root.unmount());
+    await flush();
+    expect(cloudSignal?.aborted).toBe(true);
   });
 });

@@ -75,7 +75,9 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/conversation.background-activity",
       "core/conversation.direction-handoff",
       "core/conversation.chat-width",
+      "core/conversation.bot-chats",
       "core/conversation.rewind-list",
+      "core/conversation.extension-panels",
     ],
     displayOnly: [],
     deferred: [],
@@ -122,6 +124,7 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/message.rewind-code",
       "core/message.rewind-fork",
       "core/message.add-to-outline",
+      "core/message.react",
       "core/message.delete",
     ],
     displayOnly: [],
@@ -182,7 +185,7 @@ const CORE_REGION_CLASSIFICATION: Record<
     deferred: [],
   },
   "core/composer.trailing-actions": {
-    bound: ["module/voice/call"],
+    bound: ["module/voice/call", "core/composer.quota-ring"],
     displayOnly: [],
     deferred: [],
   },
@@ -222,6 +225,7 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/navigation.conversation-recent-section",
       "core/navigation.conversation-direction-todos",
       "core/navigation.conversation-direction-details",
+      "core/navigation.conversation-direction-todo-tree",
       "core/navigation.conversation-row-todo-tag",
       "core/navigation.conversation-row-machine",
       "core/navigation.conversation-row-origin",
@@ -256,10 +260,12 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/navigation.sidebar-terminal",
       "core/navigation.sidebar-agents-archives",
       "core/navigation.sidebar-agents-mark-all-seen",
+      "core/navigation.sidebar-agents-hidden",
     ],
     displayOnly: [
       "core/navigation.sidebar-agents-section",
       "core/navigation.sidebar-agents-counts",
+      "core/navigation.sidebar-agents-snoozed",
     ],
     deferred: [],
   },
@@ -290,6 +296,7 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/agents.row-select",
       "core/agents.row-rename",
       "core/agents.row-mute",
+      "core/agents.row-snooze",
       "core/agents.row-hand-off",
       "core/agents.row-link-todo",
       "core/agents.row-unlink-todo",
@@ -406,11 +413,9 @@ describe("UI placement usage coverage derived from WEB_UI_PLACEMENT_REGISTRY", (
       onRename: vi.fn(),
       onDelete: vi.fn(),
       onLinkTodo: vi.fn(),
-      onMoveToDirection: vi.fn(),
       onCopy: vi.fn(),
       onInterrupt: vi.fn(),
       onMarkSeen: vi.fn(),
-      canMoveToDirection: true,
       formFactor: "compact",
     });
 
@@ -424,7 +429,7 @@ describe("UI placement usage coverage derived from WEB_UI_PLACEMENT_REGISTRY", (
     const mappedRendered = items.filter((item) => item.key in AGENT_ROW_MENU_KEY_TO_ID);
     expect(mappedRendered.length).toBeGreaterThanOrEqual(5);
 
-    for (const key of ["pin", "rename", "mute", "move-to-direction", "cwd"] as const) {
+    for (const key of ["pin", "rename", "mute", "cwd"] as const) {
       const item = items.find((entry) => entry.key === key);
       expect(item, `expected rendered AgentRowMenu item ${key}`).toBeDefined();
       seen.length = 0;

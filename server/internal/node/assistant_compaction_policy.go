@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -48,7 +49,7 @@ type assistantCompaction struct {
 	direct bool
 	// probe holds the kept probe already read for an unmanaged Claude launcher so
 	// cache-proxy setup can resolve its effective proxy environment without re-probing.
-	probe *Probe
+	probe *mprobe.Probe
 	// origin and originKnown carry the start's attested origin so Inbox AI-twin starts disable auto-memory even before
 	// session state is read.
 	origin      string
@@ -121,18 +122,18 @@ func (n *Node) assistantCompactionPolicy(launcher, cwd, settings string, executi
 
 // claudeEndpoint is where a claude a launcher starts sends its requests (an ANTHROPIC_BASE_URL, "" Anthropic's own
 // API), and whether the launcher sets ENABLE_TOOL_SEARCH itself, read as Claude Code reads them.
-func claudeEndpoint(p Probe, own, configDir, cwd, home string) (endpoint string, ownToolSearch bool) {
+func claudeEndpoint(p mprobe.Probe, own, configDir, cwd, home string) (endpoint string, ownToolSearch bool) {
 	return nodeassistant.ClaudeEndpoint(w12ProbeEnv(p), own, configDir, cwd, home,
 		toolSearchEnv, w12ClaudeStringEnv, claudeManagedEnvLayers)
 }
 
 // claudeEffectiveEnv reads key using the same precedence as claudeEndpoint. Returns "" when unset.
-func claudeEffectiveEnv(p Probe, own, configDir, cwd, home, key string) string {
+func claudeEffectiveEnv(p mprobe.Probe, own, configDir, cwd, home, key string) string {
 	return nodeassistant.ClaudeEffectiveEnv(w12ProbeEnv(p), own, configDir, cwd, home,
 		toolSearchEnv, key, w12ClaudeStringEnv, claudeManagedEnvLayers)
 }
 
-func claudeEnvLayers(p Probe, own, configDir, cwd, home string) ([]map[string]string, map[string]string) {
+func claudeEnvLayers(p mprobe.Probe, own, configDir, cwd, home string) ([]map[string]string, map[string]string) {
 	return nodeassistant.ClaudeEnvLayers(w12ProbeEnv(p), own, configDir, cwd, home,
 		w12ClaudeStringEnv, claudeManagedEnvLayers)
 }
@@ -158,16 +159,6 @@ func (n *Node) mainWindowOn(launcher string, window int) int {
 	return nodeassistant.MainWindowOn(&w12CompactionDeps{n: n}, launcher, window)
 }
 
-// followWindow sets the idle threshold from the window the agent reports for the conversation's model. p.mu is held.
-func (p *assistantProc) followWindow(reported int) bool {
-	idle, changed := nodeassistant.FollowWindow(p.declaredWindow, p.compactIdleAt, reported)
-	if !changed {
-		return false
-	}
-	p.compactIdleAt = idle
-	return true
-}
-
 // env delegates the pinned-window variable rule to the node-free core.
 func (c assistantCompaction) env() []string { return c.value().Env() }
 
@@ -179,8 +170,8 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 	return nodeassistant.BuildCompactionSettings(&w12CompactionSettingsDeps{n: n}, id, cwd, settings, settingsArg)
 }
 
-// w12ProbeEnv projects the root Probe fields the env-layer core reads.
-func w12ProbeEnv(p Probe) nodeassistant.ProbeEnv {
+// w12ProbeEnv projects the root mprobe.Probe fields the env-layer core reads.
+func w12ProbeEnv(p mprobe.Probe) nodeassistant.ProbeEnv {
 	return nodeassistant.NewProbeEnv(p.Args, p.Env, p.Shell, p.Unset)
 }
 
@@ -210,7 +201,7 @@ func w12ClaudeStringEnv(arg, cwd, home string) (map[string]string, error) {
 // w12CompactionDeps adapts Node state to nodeassistant.CompactionDeps.
 type w12CompactionDeps struct {
 	n     *Node
-	probe *Probe // the full kept probe from KeptProbe, retained for c.probe
+	probe *mprobe.Probe // the full kept probe from KeptProbe, retained for c.probe
 }
 
 func (d *w12CompactionDeps) Home() string { return d.n.home }
@@ -230,7 +221,7 @@ func (d *w12CompactionDeps) ClaudeStartDir() (string, bool) {
 }
 
 func (d *w12CompactionDeps) ManagedLauncher(launcher string) (proto.ManagedLauncher, bool) {
-	return d.n.managedLauncher(launcher)
+	return d.n.managed.Launcher(launcher)
 }
 
 func (d *w12CompactionDeps) LauncherEnvVars(env string) [][2]string { return launcherEnvVars(env) }
@@ -388,14 +379,12 @@ func (d *w12CompactionSettingsDeps) Origin(id string) string { return d.n.assist
 
 func (d *w12CompactionSettingsDeps) Visitor(id string) bool { return d.n.isVisitorSession(id) }
 
-func (d *w12CompactionSettingsDeps) OneMemory(cwd string) bool { return oneMemory(cwd) }
-
-func (d *w12CompactionSettingsDeps) LarkAutoMemoryOff() bool {
-	return d.n.assistantLark(context.Background()).AutoMemoryOff
+func (d *w12CompactionSettingsDeps) LocalMemoryOff(cwd string) bool {
+	return d.n.localMemoryOff(context.Background(), cwd)
 }
 
 func (d *w12CompactionSettingsDeps) ConversationMemoryDir(id, cwd string) string {
-	return d.n.conversationMemoryDir(id, cwd)
+	return d.n.memoryOwner().ConversationDir(id, cwd)
 }
 
 func (d *w12CompactionSettingsDeps) InboxOrigin() string { return originInbox }

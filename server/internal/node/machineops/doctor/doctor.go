@@ -97,15 +97,14 @@ type options struct {
 	// SessionRoutes reports sessions reachable through more than one Persona-side route on this computer
 	// (session_routes.go, #12604); nil or returning ok=false leaves the session-routes check out.
 	SessionRoutes func(context.Context, i18n.Lang) (Check, bool)
+	// MemoryProtection reports Linux systemd cgroup/OOM memory protection status (read-only); nil omits it.
+	MemoryProtection func(context.Context, i18n.Lang) (Check, bool)
 	// CodexHooks checks async observation hooks in discovered homes and connected app-servers; nil omits it.
 	CodexHooks func(context.Context, i18n.Lang) (Check, bool)
 	// CodexHooksFix repairs Persona's async-only observation hooks in discovered Codex homes; nil skips fixing.
 	CodexHooksFix func(context.Context) (bool, error)
 	// ClaudePlugin returns the check, whether to include it, and whether --fix repaired it; nil omits it.
 	ClaudePlugin func(context.Context, i18n.Lang, bool) (Check, bool, bool)
-	// MCPContracts is the in-node doctor's snapshot of whether the hub announced persona_contracts_v1.
-	// Standalone doctor leaves it nil, accepting either generated mcp.json and using dual registration for repairs.
-	MCPContracts *bool
 	// Fix repairs the Claude plugin and stale or missing generated files, and (outside the node) disables legacy
 	// Antigravity agents and writes ProcessType=Interactive into the LaunchAgent and loads it again.
 	Fix bool
@@ -115,9 +114,7 @@ type options struct {
 	// never imports the node kernel.
 	//
 	// GenerateFiles builds the generated-file set the binary would write.
-	GenerateFiles func(bin, dir string, legacy bool) ([]GeneratedFile, error)
-	// AlternateMCP builds the standalone doctor's other valid mcp.json policy.
-	AlternateMCP func(bin, dir string) (GeneratedFile, error)
+	GenerateFiles func(bin, dir string) ([]GeneratedFile, error)
 	// WriteFiles writes the repair set under dir.
 	WriteFiles func(dir string, files []GeneratedFile) error
 	// ExtensionOwner names the installed extension whose package the hook program belongs to ("" when it is not one).
@@ -165,7 +162,7 @@ func Run(ctx context.Context, opts Options) Report {
 	var failed []Check
 	var stale []string
 	if !opts.InsideNode && opts.FixAgyHooks != nil && opts.FixAgyHooks(opts) {
-		fixed = append(fixed, AgyHooksCheckName)
+		fixed = append(fixed, agyHooksCheckName)
 	}
 	for _, c := range rep.Checks {
 		if c.Name == legacyAgyLaunchAgentCheck && !opts.InsideNode && fixLegacyAgyLaunchAgents(ctx, opts, c.Items) {
@@ -198,10 +195,10 @@ func Run(ctx context.Context, opts Options) Report {
 				Hint: i18n.T(opts.Lang, "node-doctor.fix_reinstall_hint"), Items: []string{opts.LaunchAgent}})
 		}
 		if wrote {
-			fixed = append(fixed, LaunchdCheckName)
+			fixed = append(fixed, launchdCheckName)
 		}
 		if reloaded {
-			fixed = append(fixed, LaunchdReloadedName)
+			fixed = append(fixed, launchdReloadedName)
 			// bootstrap returns before the new node listens: checked at once, its sockets would look dead.
 			notBack, logPath = opts.WaitForRestart(ctx, opts, rep), lp
 		}
@@ -210,7 +207,7 @@ func Run(ctx context.Context, opts Options) Report {
 		return rep
 	}
 	rep = doctorChecks(ctx, opts)
-	NotBack(&rep, notBack, opts.RestartWait, logPath, opts.Lang)
+	notBackChecks(&rep, notBack, opts.RestartWait, logPath, opts.Lang)
 	rep.Fixed = append(rep.Fixed, fixed...)
 	if len(failed) > 0 {
 		rep.Checks = append(rep.Checks, failed...)
@@ -274,6 +271,11 @@ func doctorChecks(ctx context.Context, opts Options) Report {
 			add(c)
 		}
 	}
+	if opts.MemoryProtection != nil {
+		if c, ok := opts.MemoryProtection(ctx, opts.Lang); ok {
+			add(c)
+		}
+	}
 	if pre != nil {
 		add(<-pre)
 	}
@@ -304,19 +306,11 @@ func StaleCheckName(c Check) (string, bool) {
 	return "", false
 }
 
-// CommandOptions builds the machine-specific Options for a CLI run. The node
-// root supplies DefaultOptions; tests inject fixtures.
-type CommandOptions func() (Options, error)
-
-// PreflightChild runs the path-access read in the child process the doctor
-// spawns; the node root owns the child entry point.
-type PreflightChild func(args []string, out io.Writer)
-
 // RunCommand is `personad node doctor [--json] [--fix]`: it parses the flags,
 // builds options through defaults and prints the report to out. It says whether
 // a check failed (the caller exits non-zero then).
-func RunCommand(ctx context.Context, args []string, out io.Writer, defaults CommandOptions, child PreflightChild) (failed bool, err error) {
-	if len(args) > 0 && args[0] == PreflightChildArg { // the preflight's reads, in a child of the doctor's (preflight.go)
+func RunCommand(ctx context.Context, args []string, out io.Writer, defaults func() (Options, error), child func(args []string, out io.Writer)) (failed bool, err error) {
+	if len(args) > 0 && args[0] == preflightChildArg { // the preflight's reads, in a child of the doctor's (preflight.go)
 		if child != nil {
 			child(args[1:], out)
 		}
@@ -353,8 +347,8 @@ func RunCommand(ctx context.Context, args []string, out io.Writer, defaults Comm
 	return !rep.OK, nil
 }
 
-// PreflightChildArg is the hidden CLI argument that runs the path-access read in a child.
-const PreflightChildArg = "--preflight-child"
+// preflightChildArg is the hidden CLI argument that runs the path-access read in a child.
+const preflightChildArg = "--preflight-child"
 
 // Print writes the legacy zh-Hans text report. New display paths choose their language explicitly.
 func Print(out io.Writer, rep Report) {
@@ -377,9 +371,9 @@ func PrintIn(out io.Writer, rep Report, lang i18n.Lang) {
 	var regenerated []string
 	for _, f := range rep.Fixed {
 		switch f {
-		case LaunchdCheckName:
+		case launchdCheckName:
 			fmt.Fprintln(out, i18n.T(lang, "node-doctor.fixed_launchd"))
-		case LaunchdReloadedName:
+		case launchdReloadedName:
 			fmt.Fprintln(out, i18n.T(lang, "node-doctor.fixed_reloaded"))
 		case "claude-plugin":
 			fmt.Fprintln(out, i18n.T(lang, "node-doctor.fixed_claude_plugin"))

@@ -3,10 +3,8 @@ package federation
 import (
 	"context"
 	"crypto/tls"
-	"net"
 	"net/http"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -32,17 +30,16 @@ func (h *peer) publicCert() *tls.Certificate  { return h.Host.PublicCertificate(
 func (h *peer) newPairCode(ctx context.Context, machine string) (any, error) {
 	return h.Host.NewPairCode(ctx, machine)
 }
-func (h *peer) centerStore() CenterStore            { return h.Host.CenterStore() }
-func (h *peer) peerStore() PeerStore                { return h.Host.PeerStore() }
-func (h *peer) store() TokenStore                   { return h.Host.Store() }
-func (h *peer) forgetUnknownTokens(hs []string)     { h.Host.ForgetUnknownTokens(hs) }
-func (h *peer) revokePeerAuth(l []db.ExportedToken) { h.Host.RevokePeerAuth(l) }
-func (h *peer) revoked(id string)                   { h.Host.Revoked(id) }
-func (h *peer) forgetToken(id string)               { h.Host.ForgetToken(id) }
-func (h *peer) meshRebuild()                        { h.Host.MeshRebuild() }
-func (h *peer) fleetRegroup()                       { h.Host.FleetRegroup() }
-func (h *peer) enterWS() bool                       { return h.Host.EnterWS() }
-func (h *peer) wSDone()                             { h.Host.WSDone() }
+func (h *peer) centerStore() CenterStore        { return h.Host.CenterStore() }
+func (h *peer) peerStore() PeerStore            { return h.Host.PeerStore() }
+func (h *peer) store() TokenStore               { return h.Host.Store() }
+func (h *peer) forgetUnknownTokens(hs []string) { h.Host.ForgetUnknownTokens(hs) }
+func (h *peer) revoked(id string)               { h.Host.Revoked(id) }
+func (h *peer) forgetToken(id string)           { h.Host.ForgetToken(id) }
+func (h *peer) meshRebuild()                    { h.Host.MeshRebuild() }
+func (h *peer) fleetRegroup()                   { h.Host.FleetRegroup() }
+func (h *peer) enterWS() bool                   { return h.Host.EnterWS() }
+func (h *peer) wSDone()                         { h.Host.WSDone() }
 
 // role constants stay in federation; root aliases them.
 const (
@@ -52,18 +49,7 @@ const (
 
 func (h *peer) hubLabel(id string) string { return h.Host.HubLabel(id) }
 
-func (h *peer) peerDialable(eps []string) []string { return h.Host.PeerDialable(eps) }
-func (h *peer) plainPeerDial(ctx context.Context, d *net.Dialer, network, addr string) (net.Conn, error) {
-	return h.Host.PlainPeerDial(ctx, d, network, addr)
-}
-func (h *peer) plainPeerRequest(r *http.Request) bool { return h.Host.PlainPeerRequest(r) }
-func (h *peer) plainPeersOn() bool                    { return h.Host.PlainPeersOn() }
-func (h *peer) plainEndpoints() []string              { return h.Host.PlainEndpoints() }
-
 func (h *peer) endpointList() []EndpointInfo { return h.Host.EndpointList() }
 func (h *peer) version() string              { return h.Host.Version() }
-
-func (h *peer) setupPeerHTTP(l *peerLink)                     { h.Host.SetupPeerHTTP(l) }
-func (h *peer) acceptPeerStream(l *peerLink, id string) error { return h.Host.AcceptPeerStream(l, id) }
 
 func (h *peer) authSourceKey(r *http.Request) string { return h.Host.AuthSourceKey(r) }

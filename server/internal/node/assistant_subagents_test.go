@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +21,7 @@ import (
 func TestBackgroundTasksChangedNotifiesSessionsSoon(t *testing.T) {
 	n, wire, _ := dedupeNode(t)
 	const id = "aaaaaaaa-0000-0000-0000-000000000021"
-	n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", launcher: "claude"})
+	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}))
 	before := len(wire.changed())
 	event := `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_agent","description":"scan documents"}]}`
 	n.readAssistant(n.processes.Session(id), strings.NewReader(event+"\n"))
@@ -29,12 +30,11 @@ func TestBackgroundTasksChangedNotifiesSessionsSoon(t *testing.T) {
 	})
 }
 
-// assistantSessions must report native subagents for a headless assistant/Space conversation just like a pane or a
+// assistantSessionsIn must report native subagents for a headless assistant/Space conversation just like a pane or a
 // background Claude process; otherwise the manager sees the turn end and no running child work (#29846).
 func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	n, home := testNode(t)
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	const id = "aaaaaaaa-0000-0000-0000-000000000020"
 	cwd := filepath.Join(home, ".persona", "tracks", "example-space")
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
@@ -48,14 +48,14 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSubagent(t, dir, "a1", `{"agentType":"general-purpose","description":"scan documents","requestShape":"background","finished":false}`, time.Minute)
-	n.paths[id] = path
-	p := &assistantProc{id: id, agent: "claude", launcher: "claude", cwd: cwd, lastActive: time.Now()}
-	if _, _, err := p.recordBackgroundTasksChanged(json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
+	n.localTranscripts.Paths().SetNow(id, path)
+	p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude", Cwd: cwd, LastActive: time.Now()})
+	if _, _, err := n.recordBackgroundTasksChanged(p, json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
 		t.Fatal(err)
 	}
 	n.processes.Register(id, "", p)
 
-	rows := n.assistantSessions()
+	rows := n.assistantSessionsIn(nil)
 	row := -1
 	for i := range rows {
 		if rows[i].SessionID == id {
@@ -92,7 +92,7 @@ func TestSpaceSystemDenyRulesInClaudeLaunchFlags(t *testing.T) {
 	}
 	wantSpace := "Edit(/" + filepath.ToSlash(filepath.Join(cwd, ".space")) + "/**)"
 
-	flags := n.claudeAssistantMCPAndTools("sess-space-guard", cwd, true)
+	flags := n.claudeAssistantMCPAndTools("sess-space-guard", cwd)
 	i := slices.Index(flags, "--disallowedTools")
 	if i < 0 || !slices.Contains(flags[i+1:], wantSpace) {
 		t.Fatalf("launch flags miss the .space deny rule: %q", flags)

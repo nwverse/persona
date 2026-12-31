@@ -26,10 +26,12 @@ import {
   DISMISSED_RECAP_FAILURES_KEY,
   dismissRecapFailure,
   followRows,
-  isActiveRecapFailure,
   latestBrief,
   readDismissedRecapFailures,
+  recapHeadlineDone,
+  type RecapHeadlineDone,
   recapRows,
+  splitRecapRows,
 } from "../lib/morning";
 import { href, onLinkClick } from "../lib/router";
 import type { Task } from "../lib/routines";
@@ -64,6 +66,14 @@ const OverviewRequests = lazyPage(() => import("./overview/OverviewRequests").th
 const OverviewNeedsYouDecisions = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.default));
 const DecisionRevalidationGroup = lazyPage(() => import("./OverviewNeedsYouDecisions").then((m) => m.DecisionRevalidationGroup));
 
+function markOverview(step: "mounted" | "ready") {
+  try {
+    performance.mark(`persona.overview.${step}`);
+  } catch {
+    // timing marks must never break rendering
+  }
+}
+
 function greeting(now: Date) {
   const h = now.getHours();
   return h < 5 ? t("home.greeting_late") : h < 11 ? t("home.greeting_morning") : h < 13 ? t("home.greeting_noon") : h < 18 ? t("home.greeting_afternoon") : t("home.greeting_evening");
@@ -90,7 +100,15 @@ function useRoutines(manager: string, headerManager: string | undefined): Task[]
 
 export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const overview = useOverviewActions(projection)!;
-  const { now: nowMs, sessions, todos, cards, dialogs, current, recheck, count: needs, loading, error } = overview;
+  const { now: nowMs, sessions, todos, cards, dialogs, current, quiet, recheck, count: needs, loading, error } = overview;
+  const markedReady = useRef(false);
+  useEffect(() => { markOverview("mounted"); }, []);
+  useEffect(() => {
+    if (!loading && !markedReady.current) {
+      markedReady.current = true;
+      markOverview("ready");
+    }
+  }, [loading]);
   const now = new Date(nowMs);
   const machines = useScopedMachines();
   const taskScope = useScope("installed");
@@ -120,14 +138,14 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
 
   // Leave the morning's follow-up places for other work, even when a decision is also due today.
   const tasks = useMemo(() => {
-    const handled = new Set([...current, ...recheck].map((todo) => todo.id));
+    const handled = new Set([...current, ...quiet, ...recheck].map((todo) => todo.id));
     const waiting = new Set([...dialogs.map(agentKey), ...cards.flatMap((ix) => [homeKey(ix), agentKey(ix)])]);
     const pending = new Set(cards.map((ix) => ix.id));
     const lookup = withTaskRows(makeSessionLookup(taskSessions), taskRows);
     return homeTasks(todos, lookup, Number.MAX_SAFE_INTEGER).rows.filter(({ todo }) =>
       !handled.has(todo.id) && !todo.view?.asks?.some((a) => a.interaction && pending.has(a.interaction)) &&
       !todo.agents?.some((a) => !a.released_at && waiting.has(agentKey(a))));
-  }, [todos, taskSessions, taskRows, cards, dialogs, current, recheck]);
+  }, [todos, taskSessions, taskRows, cards, dialogs, current, quiet, recheck]);
   const dismissBaseKey = scopedKey(feedCacheScope(), "overview.dismissed_recap_failures") ?? DISMISSED_RECAP_FAILURES_KEY;
   const dismissStorageKey = chosen ? `${dismissBaseKey}:${chosen}` : dismissBaseKey;
   const [dismissedState, setDismissedState] = useState<{ key: string; map: Record<string, number> }>(() => ({
@@ -162,11 +180,15 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     [publicPlacements, narrow],
   );
 
-  const done = recap.filter((r) => r.ok).length;
   // switched-off, later-recovered, or dismissed failures stay in the list as history, not ones to see to now
-  const failed = recap.filter(isActiveRecapFailure).length;
+  const split = useMemo(() => splitRecapRows(recap, now), [recap, now]);
+  const { today: todayRecap, earlier: earlierRecap, failedToday, failedEarlier } = split;
+  const done = recapHeadlineDone(split, brief, now);
+  // the briefing's link sits where its completions are, also when it only counts them
+  const briefInYesterday = !todayRecap.length && (earlierRecap.length > 0 || (done.count > 0 && done.target === "yesterday"));
+  const failed = failedToday + failedEarlier;
   const meetings = agenda.filter((r) => r.kind === "meeting").length;
-  const pressing = failed > 0 || needs > 0 || follow.rows.some((r) => r.due === "today" || r.due === "overdue");
+  const pressing = failed > 0 || needs > 0 || follow.rows.some((r) => !r.waitHeld && (r.due === "today" || r.due === "overdue"));
   // the page's light takes the colour of what matters most this morning: something to see to, else all calm
   const glow = pressing ? "var(--attention)" : "var(--green)";
 
@@ -197,7 +219,14 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
       </header>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-6xl flex-col px-5 pt-2 pb-16 sm:px-10">
-          <Headline link={link} greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} needs={needs} loading={loading || error} />
+          <Headline link={link} greeting={greeting(now)} date={now} done={done} meetings={meetings} follow={follow.rows.length} failed={failed} failedToday={failedToday > 0} needs={needs} loading={loading || error} />
+          {recheck.length > 0 && (
+            <div className="mb-5">
+              <Suspense fallback={<Loading />}>
+                <DecisionRevalidationGroup todos={recheck} interactions={interactions} />
+              </Suspense>
+            </div>
+          )}
           {directionOutlineOn && (
             <div data-overview-outline className="pb-10">
               <Suspense fallback={null}><OverviewOutline /></Suspense>
@@ -215,12 +244,11 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   </Suspense>
                 </div>
               )}
-              {recheck.length > 0 && (
+              {quiet.length > 0 && (
                 <Suspense fallback={<Loading />}>
-                  <DecisionRevalidationGroup todos={recheck} interactions={interactions} />
+                  <OverviewNeedsYouDecisions quiet todos={quiet} interactions={interactions} />
                 </Suspense>
               )}
-              <div {...target("yesterday")}><Yesterday rows={recap} fromBrief={Boolean(brief)} now={now} onDismiss={handleDismiss} /></div>
               {!directionOutlineOn && (
                 <div {...target("follow")}>
                   <Suspense fallback={<Loading />}>
@@ -228,7 +256,8 @@ export function Home({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                   </Suspense>
                 </div>
               )}
-              <div {...target("today")}><Today rows={agenda} now={now} /></div>
+              <div {...target("today")}><Today rows={agenda} recap={todayRecap} fromBrief={Boolean(brief) && !briefInYesterday} now={now} onDismiss={handleDismiss} /></div>
+              <div {...target("yesterday")}><Yesterday rows={earlierRecap} fromBrief={Boolean(brief) && briefInYesterday} now={now} onDismiss={handleDismiss} /></div>
             </div>
             <div className="@container flex min-w-0 flex-col gap-10 lg:col-span-2 lg:border-l lg:border-line lg:pl-10">
               <OverviewBody editing={arranging} onDone={() => setArranging(false)} sections={sections} />
@@ -293,11 +322,16 @@ function useStoryJumps(scroller: React.RefObject<HTMLDivElement | null>, outline
 
 /** The page's sentence: what got done since yesterday, today's meetings and what to follow up (the numbers in their
  *  colours), or a calm start; with current requests first and failed work below. */
-function Headline({ link, greeting, date, done, meetings, follow, failed, needs, loading }: {
+function Headline({ link, greeting, date, done, meetings, follow, failed, failedToday, needs, loading }: {
   link: ReturnType<typeof useStoryJumps>["link"];
-  greeting: string; date: Date; done: number; meetings: number; follow: number; failed: number; needs: number; loading: boolean;
+  greeting: string; date: Date; done: RecapHeadlineDone; meetings: number; follow: number; failed: number; failedToday: boolean; needs: number; loading: boolean;
 }) {
   const n = (count: number, tone: string) => <span className={tone}>{count}</span>;
+  const { count, day } = done;
+  const doneArgs = { count, n: n(count, "text-green") };
+  const donePhrase = day
+    ? tRich("overview-morning.head_done_day", { ...doneArgs, day: t(day === "today" ? "overview-morning.head_day_today" : "overview-morning.head_day_yesterday") })
+    : tRich("overview-morning.head_done", doneArgs);
   const parts = [
     needs > 0 && link("needs",
       <span className="text-status-needs-ink">
@@ -305,12 +339,13 @@ function Headline({ link, greeting, date, done, meetings, follow, failed, needs,
         {t("overview-morning.needs", { count: needs })}
       </span>
     ),
-    done > 0 && link("yesterday", tRich("overview-morning.head_done", { count: done, n: n(done, "text-green") })),
-    meetings > 0 && link("today", tRich("overview-morning.head_meetings", { count: meetings, n: n(meetings, "text-accent") })),
     follow > 0 && link("follow", tRich("overview-morning.head_follow", { count: follow, n: n(follow, "text-attention") })),
+    meetings > 0 && link("today", tRich("overview-morning.head_meetings", { count: meetings, n: n(meetings, "text-accent") })),
+    count > 0 && link(done.target, donePhrase),
   ].filter((x) => x !== false);
   return (
     <OverviewHeadlineAtom
+      elementTiming="persona-overview-headline"
       eyebrow={<>{greeting} · {formatDate(date, { month: "long", day: "numeric", weekday: "long" })}</>}
       headline={
         parts.length
@@ -320,7 +355,7 @@ function Headline({ link, greeting, date, done, meetings, follow, failed, needs,
             : t("overview-morning.head_quiet")
       }
       footnote={
-        failed > 0 ? link("yesterday",
+        failed > 0 ? link(failedToday ? "today" : "yesterday",
           <>
             <Icon name="x" size={13} stroke={2.6} className="text-red" />{t("overview-morning.failed", { count: failed })}
           </>,
@@ -335,7 +370,7 @@ function Headline({ link, greeting, date, done, meetings, follow, failed, needs,
  *  then the plain reason from the error text (#3633); else the raw error or "Offline". */
 export function offlineLine(m: Machine): string {
   if (isPending(m)) return t("machines.never_connected");
-  const coded = machineErrorText(m.error_code);
+  const coded = machineErrorText(m.error_code, m);
   if (coded) return coded;
   if (disconnectExpected(m)) return t("machines.waiting_node");
   return classifyConnection(m)?.title ?? (m.error || t("home.offline"));

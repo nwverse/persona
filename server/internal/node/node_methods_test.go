@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -162,7 +163,7 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 		{proto.MethodSecretRun, `{"password":`, plain, (*Node).secretRun, "secret.run: bad params"},
 		{proto.MethodSecretStage, `{"env":`, plain,
 			func(n *Node, _ context.Context, p json.RawMessage) (any, error) { return n.secretStageCall(p) }, "unexpected end of JSON input"},
-		{proto.MethodModelHTTP, `{"url":1}`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return modelHTTP(ctx, p) }, ""},
+		{proto.MethodModelHTTP, `{"url":1}`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return modelhttp.Send(ctx, p) }, ""},
 		{proto.MethodModelRun, `{"launcher":`, plain, (*Node).modelRun, "model.run: bad params"},
 		{methodClipboardSet, `{"mime":`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return clipshare.Set(ctx, p) }, ""},
 		{proto.MethodMachineProcessKill, ``, plain, (*Node).machineProcessKill, "bad machine.process.kill params"},
@@ -201,7 +202,7 @@ func wireError(err error) string {
 
 func TestBindSessionAdmission(t *testing.T) {
 	n, _, _, _ := setNode(t)
-	n.idAlias = map[string]paneAlias{"old": {id: "current"}}
+	seedAlias(n, "old", "current", "")
 	n.execution().Routes().NotePrefix("manager")
 	n.execution().Routes().Advance("current", proto.SessionRouteRef{Kind: proto.SessionRouteTerminal, ID: "pane"}, "manager:5")
 	type input struct {
@@ -301,5 +302,54 @@ func TestScreenHelperInstallReachesTheInstaller(t *testing.T) {
 	needsScreenLinkModule(t)
 	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil || out != "installed" {
 		t.Fatalf("answered %v, %v, want installed", out, err)
+	}
+}
+
+// A launcher method still refuses a known field of the wrong type, ignores unknown ones and takes an empty object.
+func TestRegisteredLauncherParamsKeepWireErrors(t *testing.T) {
+	n, _ := testNode(t)
+	for _, tc := range []struct {
+		name    string
+		params  map[string]any
+		wantErr bool
+	}{
+		{name: "bad bool type", params: map[string]any{"refresh": "not-a-bool"}, wantErr: true},
+		{name: "unknown key ignored", params: map[string]any{"cache_only": true, "unknown_key": 1}, wantErr: false},
+		{name: "empty object", params: map[string]any{}, wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := request(t, n, "launchers.list", tc.params)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "params") {
+					t.Fatalf("expected a params decode error, got %v", err)
+				}
+				return
+			}
+			if err != nil && strings.Contains(err.Error(), "params") {
+				t.Fatalf("valid/unknown-key params rejected: %v", err)
+			}
+		})
+	}
+}
+
+// The machine's settings and launcher methods answer from the request table.
+func TestMachineMethodsAreRegistered(t *testing.T) {
+	n, _ := testNode(t)
+	names := []string{
+		"node.configure", "node.info",
+		"herdr.server.start", "herdr.server.status", "credential.gh_token",
+		"usage.windows", "launchers.list", "launchers.managed", "launchers.catalog",
+		"launchers.own_service", "launchers.model.check", "launchers.zshrc", "launchers.show",
+		"launchers.check", "claude.auth_status", "launchers.repair", "launchers.probe",
+		"launchers.models", "launchers.http",
+		"claude.dirs.list", "health.reports.list", "health.reports.delete",
+		"port.dial", "port.probe", "screen.dial", "screen.phone",
+		"skills.import", "skills.list",
+	}
+	m := n.methods()
+	for _, name := range names {
+		if _, ok := m.request(name); !ok {
+			t.Errorf("method %q is missing from the request table", name)
+		}
 	}
 }

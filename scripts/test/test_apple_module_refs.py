@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "i18n"))
 import apple_comments  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import module_classification  # noqa: E402
+from client_domain_rules import parse_manifest  # noqa: E402
 
 BASELINE = Path(__file__).resolve().with_name("apple_module_refs_baseline.json")
 
@@ -226,6 +227,96 @@ class AppleModuleRefsTests(unittest.TestCase):
                          "python3 scripts/test/test_apple_module_refs.py --list shows each reference")
         self.assertEqual(shrunk, [], "fewer module references than the baseline: run "
                          "python3 scripts/test/test_apple_module_refs.py --update and commit the baseline")
+
+    def test_app_core_scheduling_is_a_leaf(self):
+        package = ROOT / 'apple/Packages/PersonaAppCore'
+        manifest = (package / 'Package.swift').read_text()
+        self.assertNotRegex(blank(manifest), r'\.\s*package\s*\(')
+        targets = parse_manifest(str(package), 'Package.swift', manifest)
+        self.assertEqual({t.name: t.deps for t in targets},
+                         {'PersonaAppCore': [], 'PersonaAppCoreTests': ['PersonaAppCore']})
+        scanned = set(swift_files())
+        for source in (package / 'Sources').rglob('*.swift'):
+            self.assertIn(source.relative_to(ROOT), scanned)
+            code = blank(source.read_text())
+            for module in re.findall(r'\bimport\s+(\w+)', code):
+                self.assertEqual(module, 'Foundation', source)
+            self.assertNotRegex(code, r'\bAppModel\b')
+        for name in ('CoalescedRefresh', 'HintWindow'):
+            source = package / 'Sources/PersonaAppCore' / f'{name}.swift'
+            self.assertRegex(blank(source.read_text()), rf'@MainActor\s+public final class {name}\b')
+
+    def test_app_core_consumers_import_it_directly(self):
+        # The pairing coordinator and TodoStore extensions call methods on inferred scheduler types.
+        uses = re.compile(r'\b(?:CoalescedRefresh|HintWindow|snapshotRefresh|PersonaAppCore)\b')
+        todo_reads = re.compile(r'\breads\s*\.\s*(?:invalidate|refresh|reset)\b')
+        for path in swift_files():
+            text = (ROOT / path).read_text()
+            if not uses.search(text) and 'TodoStore' not in text:
+                continue
+            code = blank(text)
+            self.assertNotRegex(code, r'@_exported\s+import\s+PersonaAppCore\b', path)
+            if 'Packages' not in path.parts and (uses.search(code) or ('TodoStore' in code and todo_reads.search(code))):
+                self.assertRegex(code, r'(?m)^import PersonaAppCore\s*$', path)
+
+    def test_settings_depends_only_on_the_extension_wire_product(self):
+        package = ROOT / 'apple/Packages/PersonaSettings'
+        manifest = apple_comments.strip((package / 'Package.swift').read_text())
+        dependencies = re.findall(r'\.\s*package\s*\(([^)]*)\)', manifest)
+        self.assertEqual(len(dependencies), 1)
+        self.assertRegex(dependencies[0], r'^\s*path\s*:\s*"\.\./PersonaWire"\s*$')
+        targets = parse_manifest(str(package), 'Package.swift', manifest)
+        self.assertEqual({t.name: t.deps for t in targets}, {
+            'PersonaSettings': ['PersonaExtensionWire'],
+            'PersonaSettingsTests': ['PersonaSettings', 'PersonaExtensionWire'],
+        })
+        wire = package.parent / 'PersonaWire/Package.swift'
+        self.assertNotIn('PersonaSettings', apple_comments.strip(wire.read_text()))
+        scanned = set(swift_files())
+        for source in (package / 'Sources').rglob('*.swift'):
+            self.assertIn(source.relative_to(ROOT), scanned)
+            self.assertNotRegex(blank(source.read_text()), r'\b(?:AppModel|Theme)\b', source)
+        geometry = package / 'Sources/PersonaSettings/ExtensionChartGeometry.swift'
+        self.assertRegex(blank(geometry.read_text()), r'public nonisolated struct ExtensionChartGeometry\b')
+
+    def test_settings_consumers_import_it_directly(self):
+        uses = re.compile(r'\b(?:ExtensionFieldValues|ExtensionChartGeometry|PersonaSettings)\b')
+        for path in swift_files():
+            text = (ROOT / path).read_text()
+            if not uses.search(text):
+                continue
+            code = blank(text)
+            self.assertNotRegex(code, r'@_exported\s+import\s+PersonaSettings\b', path)
+            if 'Packages' not in path.parts and uses.search(code):
+                self.assertRegex(code, r'(?m)^import PersonaSettings\s*$', path)
+            if 'Packages' in path.parts and 'PersonaSettings' not in path.parts:
+                self.assertNotRegex(code, uses, path)
+
+    def test_chat_composer_is_a_leaf(self):
+        package = ROOT / 'apple/Packages/PersonaChat'
+        manifest = (package / 'Package.swift').read_text()
+        self.assertNotRegex(blank(manifest), r'\.\s*(?:package|binaryTarget|systemLibrary|plugin)\s*\(')
+        self.assertNotRegex(blank(manifest), r'\.\s*target\s*\([^)]*\bdependencies\s*:')
+        targets = parse_manifest(str(package), 'Package.swift', manifest)
+        self.assertEqual({t.name: t.deps for t in targets}, {'PersonaChat': [], 'PersonaChatTests': ['PersonaChat']})
+        scanned = set(swift_files())
+        for source in (package / 'Sources').rglob('*.swift'):
+            self.assertIn(source.relative_to(ROOT), scanned)
+            code = blank(source.read_text())
+            imports = set(re.findall(r'\bimport\s+`?(\w+)', code))
+            self.assertFalse(imports - {'Swift', 'Foundation'}, f'{source}: unexpected imports {imports}')
+            self.assertNotRegex(code, r'\b(?:SwiftUI|UIKit|AppKit|AppModel|ChatView)\b|@_exported\b', source)
+
+    def test_chat_composer_consumers_import_it_directly(self):
+        uses = re.compile(r'\b(?:ComposerBannerCoordinator|ComposerAdvisoryBanner|PersonaChat)\b')
+        for path in swift_files():
+            text = (ROOT / path).read_text()
+            if not uses.search(text):
+                continue
+            code = blank(text)
+            self.assertNotRegex(code, r'@_exported\s+import\s+`?PersonaChat\b', path)
+            if 'Packages' not in path.parts and uses.search(code):
+                self.assertRegex(code, r'(?m)^import PersonaChat\s*$', path)
 
     def test_every_module_directory_exists_and_declares_types(self):
         syms = symbols(list(swift_files()))

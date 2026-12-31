@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -27,6 +28,10 @@ import (
 
 // The Manager re-executes this binary for its registered built-ins.
 func TestMain(m *testing.M) {
+	if os.Getenv("PERSONA_TEST_HEALTH_PLUGIN") == "1" {
+		ext.Main(ext.Program{ID: "health", Version: os.Getenv("PERSONA_TEST_HEALTH_VERSION"), HTTP: http.NewServeMux()})
+		return
+	}
 	if len(os.Args) > 1 {
 		for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
 			if program.Subcommand == os.Args[1] {
@@ -79,7 +84,7 @@ func TestManagerStatusFollowsPublishedModuleSwitch(t *testing.T) {
 	b := assistant.NewBusHub(assistant.BusOptions{ID: manager, Hub: server.URL, Token: "test"})
 	st := &platformtest.MemStore{}
 	s := assistant.New(assistant.Options{ID: manager, Hub: b, Store: func() assistant.Store { return st },
-		Modules: []modapi.Module{statusModule{}}})
+		Modules: []modapi.Module{statusModule{}}, ModulesOff: assistant.ReadModuleSwitch(t.Context(), st, t.Logf)})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	done := make(chan struct{})
 	go func() {

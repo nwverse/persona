@@ -4,111 +4,76 @@ import (
 	"context"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// The impossible-usage repair's pure scanning and in-place rewriting core lives in
-// internal/node/assistantrecovery/usage.go (Wave 5 W5-2, #33387). This file keeps the node shell: the retry cadence,
-// the resend hook and the turn-end orchestration that lets the process go and sends a refused turn again once.
-
-// usageRetryEvery: a conversation's message is sent again after a repair at most this often (a gateway that keeps
-// reporting nonsense, or a conversation that really is too long, does not loop).
-const usageRetryEvery = 10 * time.Minute
-
-// usageResend replaces sendAssistantUsageRetry for sending the message again (tests); nil: sendAssistantUsageRetry.
-var usageResend func(ctx context.Context, n *Node, id, cwd, launcher, text string, execution modelExecution) error
-
-func sendAssistantUsageRetry(ctx context.Context, n *Node, id, cwd, launcher, text string, execution modelExecution) error {
-	execution.OriginDecisionRequired = true
-	_, err := n.assistantSend(ctx, id, cwd, launcher, text, nil, "", "", execution)
-	return err
-}
-
-// promptTooLong keeps the root call site on the shared pure classifier; the rule lives in assistantrecovery.
-var promptTooLong = assistantrecovery.PromptTooLong
-
-// checkTurnUsage runs after a claude turn ended (readAssistant's result): it repairs an impossible usage in the
-// transcript, lets the process go (it holds the number) unless background tasks run in it, and sends a message that
-// was refused because of it again (tooLong), once per usageRetryEvery.
-func (n *Node) checkTurnUsage(p *assistantProc, tooLong bool) {
-	path := n.transcriptPath(p.id)
+// checkTurnUsage runs after a claude turn ended (AssistantLine's result): it repairs replies whose reported usage is
+// impossible, lets an idle process go that holds the inflated count, and sends a message that was refused as too long
+// because of it again, at most once per UsageRetryEvery unless a Stop, a close or a newer message comes first. It takes
+// the process in its turn at the conversation, after whatever is being sent or stopped there, and waits for its exit outside it.
+// again was registered before the refused turn was over; nil when it was not refused as too long.
+func (n *Node) checkTurnUsage(p *nodeassistant.Process, again *nodeassistant.Again) {
+	id := p.ID()
+	path := n.transcriptPath(id)
 	if path == "" {
 		return
 	}
-	p.mu.Lock()
-	from := p.usageChecked
-	p.mu.Unlock()
-	r, err := assistantrecovery.RepairUsage(path, from)
-	p.mu.Lock()
-	p.usageChecked = r.End()
-	p.mu.Unlock()
+	lines, largest, backup, err := p.RepairUsage(path)
 	if err != nil {
-		n.logger.Printf("assistant %s: repair the transcript's usage: %v", p.id[:8], err)
+		n.logger.Printf("assistant %s: repair the transcript's usage: %v", id[:8], err)
 		return
 	}
-	if r.Lines() == 0 {
+	if lines == 0 {
 		return
 	}
-	n.logger.Printf("assistant %s: %d replies reported an impossible usage (up to %d tokens), set to 0 (copy: %s)", p.id[:8], r.Lines(), r.Largest(), r.Backup())
-	p.mu.Lock()
-	busy := p.busy
-	launcher, cwd, execution := p.launcher, p.cwd, p.model
-	p.mu.Unlock()
-	if !tooLong {
-		unlock, ok := n.assistantExec().Life().TryTake(p.id)
-		if !ok {
-			return
-		}
-		if !n.stopIdleAssistant(p.id, p) {
-			// A message sent meanwhile is being answered, or background tasks/subagents would go with it: it stays, and
-			// the file is repaired for its next start.
-			unlock()
-			return
-		}
-		n.forgetCacheWarm(p.id)
-		n.cancelAssistantRecovery(p.id)
-		unlock()
-		select {
-		case <-p.exited:
-		case <-time.After(10 * time.Second):
+	n.logger.Printf("assistant %s: %d replies reported an impossible usage (up to %d tokens), set to 0 (copy: %s)", id[:8], lines, largest, backup)
+	if again == nil {
+		if n.stopIdleForUsage(id, p) {
+			p.AwaitExit(nodeassistant.UsageStopWaitTimeout)
 		}
 		return
 	}
-	if busy {
-		// A message sent meanwhile is being answered: it stays, and the file is repaired for its next start.
-		return
-	}
+	release := n.execution().Writes().Take(id)
 	n.mu.Lock()
-	mine := n.processes.Session(p.id) == p
-	retry := mine && time.Since(n.usageRetried[p.id]) > usageRetryEvery
-	if retry {
-		if n.usageRetried == nil {
-			n.usageRetried = map[string]time.Time{}
-		}
-		n.usageRetried[p.id] = time.Now()
+	var taken *nodeassistant.Process // nil: a message went in since, or another process has the conversation
+	if n.processes.Session(id) == p {
+		taken, _ = n.takeUnlessTurningLocked(id)
 	}
+	retries := taken != nil && n.usageRetried.Take(id, time.Now())
 	n.mu.Unlock()
-	if !mine {
-		return // a newer process took over: it read the file after this turn
-	}
-	n.stopAssistant(p.id)
-	select {
-	case <-p.exited:
-	case <-time.After(10 * time.Second):
-	}
-	if !retry {
+	release()
+	if taken == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	n.forgetCacheWarm(id)
+	p.Stop()
+	p.AwaitExit(nodeassistant.UsageStopWaitTimeout)
+	if !retries {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), nodeassistant.UsageResendTimeout)
 	defer cancel()
-	send := usageResend
-	if send == nil {
-		send = sendAssistantUsageRetry
-	}
-	if err := send(ctx, n, p.id, cwd, launcher, prompts.RenderUsageRetry(), execution); err != nil {
-		n.logger.Printf("assistant %s: send the refused message again: %v", p.id[:8], err)
+	_, cwd, ran, _ := p.StartedAs()
+	execution := executionOf(p, ran)
+	execution.OriginDecisionRequired = true
+	if _, err := n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: p.StartedWith().Launcher, text: prompts.RenderUsageRetry(), again: again}, execution); err != nil {
+		n.logger.Printf("assistant %s: send the refused message again: %v", id[:8], err)
 		return
 	}
-	n.logger.Printf("assistant %s: refused as too long because of it, sent again", p.id[:8])
+	n.logger.Printf("assistant %s: refused as too long because of it, sent again", id[:8])
+}
+
+func (n *Node) stopIdleForUsage(id string, p *nodeassistant.Process) bool {
+	unlock, ok := n.assistantExec().Life().TryTake(id)
+	if !ok {
+		return false
+	}
+	defer unlock()
+	if !n.stopIdleAssistant(id, p) {
+		return false
+	}
+	n.forgetCacheWarm(id)
+	n.cancelAssistantRecovery(id)
+	return true
 }

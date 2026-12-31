@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
@@ -20,7 +21,9 @@ import (
 )
 
 // ownerWords is the queue of the owner's words (ownerwords) with this service as its host; it holds no state.
-func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(s) }
+func (s *Service) ownerWords() ownerwords.Words {
+	return ownerwords.New(s, ownerwords.WithNodeCaller(s))
+}
 
 // ownerWordsProgress is the owner's-words progress card's port (ownerwords/progress), whose form a view action may be.
 func (s *Service) ownerWordsProgress() modapi.OwnerWordsProgressPort {
@@ -51,7 +54,7 @@ func (h ownerWordsHost) Canonical(id string) string             { return h.s.can
 func (h ownerWordsHost) PurposeModel(id string) *ai.Client      { return h.s.models().PurposeModel(id) }
 func (h ownerWordsHost) TasksKernelOn(ctx context.Context) bool { return h.s.tasksKernelEnabled(ctx) }
 func (h ownerWordsHost) TriageSetting(ctx context.Context, key string) []byte {
-	return moduleStored(h.s.settings(ctx), key)
+	return h.s.settings(ctx).Modules.Of(key)
 }
 
 // sigOwnerWords tells a supervisor the owner's new words the triage attached to its task waiting on the owner (#29394).
@@ -106,7 +109,7 @@ func (s *Service) searchOwnerLines(ctx context.Context, c proto.Session, rows []
 }
 
 func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.Session {
-	fm, known := h.s.fleetMachine(machine) // not under the devices' lock, where the filter runs
+	fm, known := h.s.fleetMachineByID(machine, false) // not under the devices' lock, where the filter runs
 	rows, _ := h.s.nodeSessionsWhere(machine, func(c *proto.Session) bool {
 		return !assistantRow(*c, fm, known) && !c.IsSubagent && !c.LogicalPlaceholder && !c.IsDeleted() &&
 			(c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(*c) != SpaceHealth
@@ -136,7 +139,7 @@ func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]strin
 
 func (h ownerWordsHost) ActivityAgent(ctx context.Context, machine, session string) (string, string, bool) {
 	row, listed := h.s.nodeSession(machine, session)
-	fleet, known := h.s.fleetMachine(machine)
+	fleet, known := h.s.fleetMachineByID(machine, false)
 	if !listed || runSpace(row) != "" || assistantRow(row, fleet, known) || row.IsSubagent || row.LogicalPlaceholder || row.IsDeleted() || !h.ActivityVisible(ctx, row) {
 		return "", "", false
 	}
@@ -168,10 +171,10 @@ func (h ownerWordsHost) MainConversation(ctx context.Context) (string, string) {
 	return h.s.settings(ctx).mainRouteMachine(), h.s.settings(ctx).Main
 }
 func (h ownerWordsHost) AwaySetting(ctx context.Context) []byte {
-	return moduleStored(h.s.settings(ctx), modapi.OwnerWordsProgressAwayKey)
+	return h.s.settings(ctx).Modules.Of(modapi.OwnerWordsProgressAwayKey)
 }
 func (h ownerWordsHost) ArchiveConversation(ctx context.Context, machine, id string) (bool, error) {
-	return h.s.setArchived(ctx, machine, id, true, titleByAssistant)
+	return h.s.archive().Set(ctx, machine, id, true, titleByAssistant)
 }
 func (h ownerWordsHost) DrawCard(ctx context.Context, machine, conversation, id string, v wire.View, show bool) error {
 	if !show {
@@ -189,15 +192,12 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
 		return nil, nil, err
 	}
-	h.s.todos.mu.RLock()
-	around := h.s.todosAroundLocked(ids)
-	h.s.todos.mu.RUnlock()
-	p, err := h.s.todoViewsOf(ctx, around, h.s.todoViewNow())
+	p, err := h.s.todoViewsOf(ctx, h.s.todos.aroundIDs(ids), h.s.viewBook.Now())
 	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 
 func (h ownerWordsHost) StartConversation(ctx context.Context, text string, src *proto.MessageSource, title string) (string, string, error) {
-	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: OriginTask, OriginRef: progress.Purpose, Source: src})
+	c, err := h.s.startConversation(ctx, startParams{Text: text, Purpose: progress.Purpose, Origin: conversationhistory.OriginTask, OriginRef: progress.Purpose, Source: src})
 	if err == nil {
 		h.s.titleSet(c.MachineID, c.SessionID, title, titleByAssistant)
 	}
@@ -215,5 +215,5 @@ func (h ownerWordsHost) HandToMain(ctx context.Context, text, key string) (strin
 
 // assistantRow: c is an assistant conversation, by its flag or fm's directory (the devices' rows do not mark them).
 func assistantRow(c proto.Session, fm fleetMachine, known bool) bool {
-	return c.Assistant || known && fm.isAssistant(c)
+	return c.Assistant || known && fleetIsAssistant(fm, c)
 }

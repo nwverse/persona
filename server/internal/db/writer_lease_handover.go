@@ -296,6 +296,7 @@ func (d *DB) ConfirmManagerWriterLease(ctx context.Context, l *ManagerWriterLeas
 			next.ExpiresAt = expiresAt
 		}
 		if d.writerLease.CompareAndSwap(cur, &next) {
+			d.signalWriterRenewal()
 			break
 		}
 	}
@@ -330,7 +331,8 @@ func (d *DB) TakeBackManagerWriterLease(ctx context.Context, holder, takebackTok
 				return err
 			}
 			var curEpoch int64
-			err = tx.QueryRow(ctx, `SELECT epoch
+			var probation bool
+			err = tx.QueryRow(ctx, `SELECT epoch, probation
 				FROM `+managerWriterLeasesTable+`
 				WHERE lease_key = $1
 				  AND released = false
@@ -341,12 +343,23 @@ func (d *DB) TakeBackManagerWriterLease(ctx context.Context, holder, takebackTok
 				      OR (probation = false AND handover_until IS NOT NULL AND handover_until > acquired_at)
 				  )
 				FOR UPDATE`,
-				ManagerWriterLeaseKey, takebackToken).Scan(&curEpoch)
+				ManagerWriterLeaseKey, takebackToken).Scan(&curEpoch, &probation)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrWriterLeaseLost
 			}
 			if err != nil {
 				return err
+			}
+			// The old binding stays on the parent while renewal is paused. Only
+			// this authenticated rollback can bridge the fence. An adopted child
+			// held the intervening epoch in probation and could not write.
+			parentEpoch := curEpoch
+			if probation {
+				parentEpoch--
+			}
+			if parent := d.writerLease.Load(); parent != nil && !parent.Probation &&
+				parent.Holder == holder && parent.Epoch == parentEpoch {
+				out.takeBackFrom = parent.Epoch
 			}
 			var acquiredAt time.Time
 			if err := tx.QueryRow(ctx, `UPDATE `+managerWriterLeasesTable+`
@@ -421,8 +434,14 @@ func prepareOverlayFlush(in []SettingOverlayOp) ([]SettingOverlayOp, error) {
 		if op.Key == ManagerWriterLeaseKey {
 			return nil, ErrWriterLeaseLost
 		}
+		if op.Key == TodoStagesKey {
+			return nil, fmt.Errorf("confirm writer lease overlay: %s cannot be flushed via overlay", op.Key)
+		}
 		if isHubKey(op.Key) {
 			return nil, fmt.Errorf("confirm writer lease overlay: %s is a hub key", op.Key)
+		}
+		if HealthSettingProtected(op.Key) {
+			return nil, fmt.Errorf("confirm writer lease overlay: %s is health-protected", op.Key)
 		}
 		if op.MinRevision < 0 || op.ExtraBumps < 0 || op.ExtraBumps > maxOverlayRevisionBumps {
 			return nil, fmt.Errorf("confirm writer lease overlay: invalid revision bounds for %s", op.Key)

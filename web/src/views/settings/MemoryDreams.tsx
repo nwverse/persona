@@ -47,6 +47,12 @@ function hasDreams(data: unknown): data is MemoryDreamStatus {
     && typeof data.current.state === "string" && Array.isArray(data.history);
 }
 
+function isValidProposalSource(source: unknown): boolean {
+  if (!source || typeof source !== "object") return false;
+  const { href, label } = source as Record<string, unknown>;
+  return typeof href === "string" && (label === undefined || typeof label === "string");
+}
+
 function isValidProposal(item: unknown): item is MemoryDreamProposal {
   if (!item || typeof item !== "object") return false;
   const p = item as Record<string, unknown>;
@@ -55,6 +61,8 @@ function isValidProposal(item: unknown): item is MemoryDreamProposal {
     && typeof p.entity_label === "string"
     && typeof p.lang === "string"
     && typeof p.after === "string"
+    && (p.summary === undefined || typeof p.summary === "string")
+    && (p.sources === undefined || (Array.isArray(p.sources) && p.sources.every(isValidProposalSource)))
     && Array.isArray(p.pairs)
     && p.pairs.every((pair) => !!pair && typeof pair === "object"
       && typeof (pair as Record<string, unknown>).before === "string"
@@ -83,6 +91,9 @@ function safeSources(list?: MemoryDreamSource[]): MemoryDreamSource[] {
   });
 }
 
+type ProposalSnapshot = MemoryDreamProposalsResponse & { confirmedEmpty: boolean };
+type ProposalErrorKind = "failed" | "conflict" | "gate_conflict" | "denied" | "forbidden";
+
 export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, embedded = false, onActivityChange, onMemoryChanged }: {
   manager: string;
   owner: string;
@@ -96,22 +107,30 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
   onMemoryChanged: () => void;
 }) {
   const [data, setData] = useState<MemoryDreamStatus>();
-  const [proposals, setProposals] = useState<MemoryDreamProposal[]>([]);
-  const [regressionCount, setRegressionCount] = useState(0);
-  const [preferenceEvidence, setPreferenceEvidence] = useState<MemoryDreamPreferenceEvidenceSummary>();
+  const [statusInvalid, setStatusInvalid] = useState(false);
+  const hasValidStatus = useRef(false);
+  // Approval cards and their evidence are one snapshot; a failed read replaces it.
+  const [proposalList, setProposalList] = useState<ProposalSnapshot | "failed">();
+  const [retryingProposals, setRetryingProposals] = useState(false);
   const [error, setError] = useState(false);
   const [open, setOpen] = useState<MemoryDreamOperationID>();
   const [historyOpen, setHistoryOpen] = useState(false);
   const [undoing, setUndoing] = useState(false);
   const [undoError, setUndoError] = useState(false);
   const [deciding, setDeciding] = useState<{ id: MemoryDreamProposalID; action: "approve" | "reject" }>();
-  const [proposalError, setProposalError] = useState<"failed" | "conflict" | "gate_conflict" | "denied" | "forbidden">();
+  const [proposalError, setProposalError] = useState<{ proposalId: MemoryDreamProposalID; kind: ProposalErrorKind }>();
   const onActivityChangeRef = useRef(onActivityChange);
   onActivityChangeRef.current = onActivityChange;
-  const read = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const write = useRef<AbortController | null>(null);
   const unsupported = useRef(false);
   const proposalsUnsupported = useRef(false);
+  const proposalsError = proposalList === "failed";
+  const snapshot = proposalsError ? undefined : proposalList;
+  const proposals = snapshot?.proposals ?? [];
+  const regressionCount = snapshot?.regression_count ?? 0;
+  const evidence = snapshot?.preference_evidence;
+  const preferenceEvidence = isMemoryDreamPreferenceEvidenceSummary(evidence) ? evidence : undefined;
   const selected = open === data?.last?.id ? data?.last : data?.history.find((run) => run.id === open);
 
   const scope = useCallback((signal: AbortSignal) => {
@@ -122,72 +141,105 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
     };
   }, [manager, owner]);
 
-  const load = useCallback(async () => {
-    if (read.current || write.current || unsupported.current || document.hidden) return;
+  const read = useRef<{
+    controller: AbortController;
+    scope: typeof scope;
+    isAuthContextCurrent: () => boolean;
+    retryProposals: boolean;
+  } | null>(null);
+  const cancelRead = useCallback(() => {
+    if (!read.current) return;
+    read.current.controller.abort();
+    read.current = null;
+    setRetryingProposals(false);
+  }, []);
+
+  const load = useCallback(async (retryProposals = false) => {
+    if (write.current || unsupported.current || document.hidden) return;
+    const current = read.current;
+    if (current) {
+      if (retryProposals && current.scope === scope && current.isAuthContextCurrent()) {
+        current.retryProposals = true;
+        setRetryingProposals(true);
+      }
+      return;
+    }
     const controller = new AbortController();
     const request = scope(controller.signal);
     if (!request.isAuthContextCurrent()) return;
-    read.current = controller;
+    const active = { controller, scope, isAuthContextCurrent: request.isAuthContextCurrent, retryProposals };
+    read.current = active;
+    if (retryProposals) setRetryingProposals(true);
     try {
       const next = await api<unknown>(PATH, request);
       if (!request.isAuthContextCurrent()) return;
+      setError(false);
       if (hasDreams(next)) {
+        hasValidStatus.current = true;
+        setStatusInvalid(false);
         setData(next);
-        if (!proposalsUnsupported.current) {
+        if (proposalsUnsupported.current) {
+          setProposalList(undefined);
+        } else {
           try {
             const pNext = await api<unknown>(PROPOSALS_PATH, request);
             if (!request.isAuthContextCurrent()) return;
             if (hasProposals(pNext)) {
-              setProposals(pNext.proposals);
-              setRegressionCount(pNext.regression_count);
-              setPreferenceEvidence(
-                isMemoryDreamPreferenceEvidenceSummary(pNext.preference_evidence) ? pNext.preference_evidence : undefined,
-              );
+              const explicitlyRetried = active.retryProposals;
+              setProposalList((prev) => ({
+                ...pNext,
+                confirmedEmpty: pNext.proposals.length === 0 && (explicitlyRetried || (prev !== "failed" && prev?.confirmedEmpty === true)),
+              }));
+              setProposalError((prev) => prev && pNext.proposals.some((item) => item.id === prev.proposalId) ? prev : undefined);
             } else {
-              proposalsUnsupported.current = true;
-              setPreferenceEvidence(undefined);
+              setProposalList("failed");
             }
           } catch (pCause) {
             if (!request.isAuthContextCurrent()) return;
-            if (pCause instanceof ApiError && (pCause.status === 403 || pCause.status === 404)) {
-              proposalsUnsupported.current = true;
-              setProposals([]);
-              setRegressionCount(0);
-              setPreferenceEvidence(undefined);
-            }
+            const unavailable = pCause instanceof ApiError && (pCause.status === 403 || pCause.status === 404);
+            proposalsUnsupported.current = unavailable;
+            setProposalList(unavailable ? undefined : "failed");
+            if (unavailable) setProposalError(undefined);
           }
         }
+      } else if (hasValidStatus.current) {
+        setStatusInvalid(true);
+        setProposalList("failed");
       } else {
         unsupported.current = true;
       }
-      setError(false);
     } catch (cause) {
       if (!request.isAuthContextCurrent()) return;
       if (cause instanceof ApiError && (cause.status === 403 || cause.status === 404)) {
         unsupported.current = true;
         setData(undefined);
-        setProposals([]);
-        setRegressionCount(0);
-        setPreferenceEvidence(undefined);
+        setProposalList(undefined);
+        setProposalError(undefined);
         setError(false);
       } else {
         setError(true);
       }
     } finally {
-      if (read.current === controller) read.current = null;
+      if (read.current === active) {
+        read.current = null;
+        if (active.retryProposals) setRetryingProposals(false);
+      }
     }
   }, [scope]);
 
   useEffect(() => {
     unsupported.current = false;
     proposalsUnsupported.current = false;
+    hasValidStatus.current = false;
+    setStatusInvalid(false);
     setData(undefined);
-    setProposals([]);
-    setRegressionCount(0);
-    setPreferenceEvidence(undefined);
+    setProposalList(undefined);
     setError(false);
     setProposalError(undefined);
     setOpen(undefined);
+    setHistoryOpen(false);
+    setUndoing(false);
+    setUndoError(false);
     setDeciding(undefined);
     return () => {
       write.current?.abort();
@@ -197,10 +249,9 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
 
   useEffect(() => {
     if (!refreshKey || saving || write.current) return;
-    read.current?.abort();
-    read.current = null;
+    cancelRead();
     void load();
-  }, [refreshKey, load, saving]);
+  }, [refreshKey, load, saving, cancelRead]);
 
   useEffect(() => {
     if (saving) return;
@@ -213,20 +264,25 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("focus", refresh);
-      read.current?.abort();
-      read.current = null;
+      cancelRead();
     };
-  }, [load, saving]);
+  }, [load, saving, cancelRead]);
 
-  useEffect(() => () => { write.current?.abort(); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      write.current?.abort();
+      write.current = null;
+    };
+  }, []);
 
   async function undo(run: MemoryDreamRun) {
-    if (readOnly || run.change?.undo !== "available" || write.current) return;
+    if (readOnly || statusInvalid || run.change?.undo !== "available" || write.current) return;
     const controller = new AbortController();
     const request = scope(controller.signal);
     if (!request.isAuthContextCurrent()) return;
-    read.current?.abort();
-    read.current = null;
+    cancelRead();
     write.current = controller;
     setUndoing(true);
     setUndoError(false);
@@ -246,11 +302,11 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
         reload = true;
       }
     } finally {
-      if (write.current === controller) write.current = null;
-      if (request.isAuthContextCurrent()) {
-        setUndoing(false);
-        if (reload) void load();
+      if (write.current === controller) {
+        write.current = null;
+        if (mountedRef.current) setUndoing(false);
       }
+      if (request.isAuthContextCurrent() && reload) void load();
     }
   }
 
@@ -259,8 +315,7 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
     const controller = new AbortController();
     const request = scope(controller.signal);
     if (!request.isAuthContextCurrent()) return;
-    read.current?.abort();
-    read.current = null;
+    cancelRead();
     write.current = controller;
     setDeciding({ id: proposal.id, action });
     setProposalError(undefined);
@@ -268,7 +323,9 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
     try {
       const res = await api<unknown>(`${PROPOSALS_PATH}/${enc(proposal.id)}/${action}`, { ...request, method: "POST" });
       if (!request.isAuthContextCurrent()) return;
-      setProposals((prev) => prev.filter((item) => item.id !== proposal.id));
+      setProposalList((prev) => prev && prev !== "failed"
+        ? { ...prev, proposals: prev.proposals.filter((item) => item.id !== proposal.id) }
+        : prev);
       if (action === "approve") {
         if (hasDecision(res) && res.applied_run) {
           const applied = res.applied_run;
@@ -282,21 +339,18 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
       }
     } catch (cause) {
       if (!request.isAuthContextCurrent()) return;
-      if (cause instanceof ApiError && cause.status === 422) {
-        setProposalError("denied");
-      } else if (cause instanceof ApiError && cause.status === 403) {
-        setProposalError("forbidden");
-      } else if (cause instanceof ApiError && cause.status === 409) {
-        setProposalError(isMemoryDreamRegressionSummary(proposal.regression) ? "gate_conflict" : "conflict");
-      } else {
-        setProposalError("failed");
-      }
+      const status = cause instanceof ApiError ? cause.status : undefined;
+      let kind: ProposalErrorKind = "failed";
+      if (status === 422) kind = "denied";
+      if (status === 403) kind = "forbidden";
+      if (status === 409) kind = isMemoryDreamRegressionSummary(proposal.regression) ? "gate_conflict" : "conflict";
+      setProposalError({ proposalId: proposal.id, kind });
     } finally {
-      if (write.current === controller) write.current = null;
-      if (request.isAuthContextCurrent()) {
-        setDeciding(undefined);
-        if (shouldReload) void load();
+      if (write.current === controller) {
+        write.current = null;
+        if (mountedRef.current) setDeciding(undefined);
       }
+      if (request.isAuthContextCurrent() && shouldReload) void load();
     }
   }
 
@@ -311,17 +365,13 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
   const evidenceRun = preferenceEvidence?.run_id
     ? (data?.last?.id === preferenceEvidence.run_id ? data.last : data?.history.find((run) => run.id === preferenceEvidence.run_id))
     : undefined;
-  const proposalErrorText = proposalError === "denied"
-    ? word("proposal_gate_denied")
-    : proposalError === "gate_conflict"
-      ? word("proposal_gate_conflict")
-      : proposalError === "conflict"
-        ? word("proposal_conflict")
-        : proposalError === "forbidden"
-          ? word("proposal_read_only")
-          : proposalError === "failed"
-            ? word("proposal_failed")
-            : undefined;
+  const proposalErrorLabel = proposalError && {
+    denied: "proposal_gate_denied",
+    gate_conflict: "proposal_gate_conflict",
+    conflict: "proposal_conflict",
+    forbidden: "proposal_read_only",
+    failed: "proposal_failed",
+  }[proposalError.kind];
   function openRun(run: MemoryDreamRun) {
     setUndoError(false);
     setOpen(run.id);
@@ -337,17 +387,31 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
                 onInspect={evidenceRun?.change ? () => openRun(evidenceRun) : undefined}
               />
             )}
-            {(proposals.length > 0 || proposalErrorText) && (
+            {proposalErrorLabel && (
+              <div data-testid="memory-dream-proposal-action-error" className="flex items-center gap-3 px-4 py-3">
+                <p role="alert" className="min-w-0 flex-1 text-meta text-red">{word(proposalErrorLabel)}</p>
+                <Button tone="quiet" size="sm" className="touch-hit" onClick={() => setProposalError(undefined)}>
+                  {word("close")}
+                </Button>
+              </div>
+            )}
+            {proposalsError ? (
+              <div role="alert" className="flex items-center gap-3 px-4 py-3">
+                <p className="min-w-0 flex-1 text-meta text-red">{word("proposals_load_failed")}</p>
+                <Button tone="secondary" icon="retry" className="touch-hit" busy={retryingProposals} onClick={() => void load(true)}>
+                  {word("retry")}
+                </Button>
+              </div>
+            ) : snapshot?.confirmedEmpty ? (
+              <p data-testid="memory-dream-proposal-empty-receipt" role="status" className="px-4 py-2 text-meta text-ink-3">
+                {word("proposals_empty")}
+              </p>
+            ) : proposals.length > 0 && (
               <div data-testid="memory-dream-proposals" className="space-y-3 px-4 py-3">
                 <div className="flex items-center gap-2">
                   <h3 className="text-meta font-medium text-ink">{word("proposals_title")}</h3>
-                  {proposals.length > 0 && <Pill>{proposals.length}</Pill>}
+                  <Pill>{proposals.length}</Pill>
                 </div>
-                {proposalErrorText && (
-                  <p role="alert" className="text-meta text-red">
-                    {proposalErrorText}
-                  </p>
-                )}
                 {proposals.map((proposal) => (
                   <ProposalCard
                     key={proposal.id}
@@ -405,7 +469,7 @@ export function MemoryDreams({ manager, owner, saving, readOnly, refreshKey, emb
         <DreamReview
           run={selected}
           change={selected.change}
-          readOnly={readOnly}
+          readOnly={readOnly || statusInvalid}
           undoing={undoing}
           undoError={undoError}
           preferenceEvidence={selected.kind === "preferences" && preferenceEvidence?.run_id === selected.id ? preferenceEvidence : undefined}
@@ -603,7 +667,7 @@ function ProposalCard({ proposal, readOnly, embedded = false, deciding, onApprov
   return (
     <div data-testid={`memory-dream-proposal-${proposal.id}`} className="space-y-2.5 rounded-card bg-inset p-3 shadow-hairline">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-body font-medium text-ink">{title}</span>
+        <span className="text-meta font-medium text-ink">{title}</span>
         <Pill tone={isGlobal ? "accent" : undefined}>
           {word(isGlobal ? "scope_global_boundary" : "scope_entity_style")}
         </Pill>
@@ -611,7 +675,7 @@ function ProposalCard({ proposal, readOnly, embedded = false, deciding, onApprov
       </div>
       {entitySummary && <p className="text-meta text-ink-2">{entitySummary}</p>}
       {globalGuidance && (
-        <p className="rounded-control bg-field px-2.5 py-2 text-body text-ink">{globalGuidance}</p>
+        <p className="rounded-control bg-field px-2.5 py-2 text-meta text-ink">{globalGuidance}</p>
       )}
       {hasBeforeStyle && (
         <div data-testid="memory-dream-proposal-replace-diff" className="space-y-1 rounded-control bg-field px-2.5 py-2 text-meta">
@@ -767,7 +831,7 @@ function DreamDiff({ change }: { change: MemoryDreamChange }) {
   const added = new Set(lines.flatMap((line) => line.type === "add" ? [line.newLine] : []));
   return (
     <>
-      {change.summary && <p className="text-body text-ink">{change.summary}</p>}
+      {change.summary && <p className="text-meta text-ink">{change.summary}</p>}
       <div className="grid gap-3 sm:grid-cols-2">
         <MemoryVersion title={word("before")} content={change.before} changed={removed} tone="bg-red-tint" />
         <MemoryVersion title={word("after")} content={change.after} changed={added} tone="bg-green-tint" />
@@ -783,7 +847,7 @@ function MemoryVersion({ title, content, changed, tone }: {
   return (
     <div className="min-w-0 space-y-1.5">
       <h3 className="text-meta font-medium text-ink">{title}</h3>
-      <div className="whitespace-pre-wrap break-words rounded-control bg-field p-3 text-body leading-relaxed text-ink">
+      <div className="whitespace-pre-wrap break-words rounded-control bg-field p-3 text-meta leading-relaxed text-ink">
         {content ? lines.map((line, index) => (
           <span key={index} className={changed.has(index + 1) ? tone : undefined}>{line}{index + 1 < lines.length && "\n"}</span>
         )) : <span className="text-ink-3">{word("empty")}</span>}

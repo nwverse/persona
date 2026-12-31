@@ -26,22 +26,23 @@ func (r *Registry) AllowAutoBuiltinHandoff(id string) {
 }
 
 // PersistedBuiltinRow returns the persisted SourceBuiltin row for id, or nil
-// when no such row exists in the store. The unattended auto-handoff uses it to
-// distinguish a real database installation from a memory-only registration.
-func (r *Registry) PersistedBuiltinRow(ctx context.Context, id string) *Record {
+// when no such row exists in the store. An error means it is not known whether
+// there is one. The unattended auto-handoff uses it to distinguish a real
+// database installation from a memory-only registration.
+func (r *Registry) PersistedBuiltinRow(ctx context.Context, id string) (*Record, error) {
 	if r.store == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := r.store.Extensions(ctx)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	for i := range rows {
 		if rows[i].ID == id && rows[i].Source == SourceBuiltin {
-			return &rows[i]
+			return &rows[i], nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 // AutoBuiltinHandoffOptedIn reports the host's explicit automatic-handoff
@@ -76,12 +77,23 @@ func (row Record) VerifiedLegacyDataOwner() bool {
 	return row.LegacyDataOwner && row.ID == row.StorageKey() && !row.InstalledAt.IsZero() && row.VerifiedBuiltinPredecessor()
 }
 
+// KeepsBuiltinDefaults preserves the default uses of existing verified successors.
+// An installation's age never proves ownership of the built-in's legacy data.
+func (row Record) KeepsBuiltinDefaults() bool {
+	return row.VerifiedLegacyDataOwner() || row.PredatesOwnerProof && row.VerifiedBuiltinPredecessor()
+}
+
 // Stored provenance alone cannot authorize a new handoff. The host also
 // checks the identity and signature of the market before superseding a package.
 func (row Record) hasOfficialMarketKey() bool {
 	market := FromMarket(row.Origin)
 	return row.Source == SourceInstalled && market != "" && row.Origin == MarketOrigin(market, row.ID) &&
-		row.MarketKey != "" && (row.MarketKey == Official.SigningKey || slices.Contains(Official.PreviousSigningKeys, row.MarketKey))
+		officialKey(row.MarketKey)
+}
+
+// officialKey: key is the official market's signing key as a record keeps it, current or retired.
+func officialKey(key string) bool {
+	return key != "" && (key == Official.SigningKey || slices.Contains(Official.PreviousSigningKeys, key))
 }
 
 // Only the installed program can serve a fresh alias. An attached process
@@ -239,6 +251,12 @@ func (r *Registry) rollbackBuiltin(ctx context.Context, old *Extension, actor st
 		return nil, ErrNoBuiltinRollback
 	}
 	if old.Record.Enabled {
+		r.mu.Lock()
+		err := exclusiveConflict(r.extensions, back.Full.Without(old.Record.DisabledContributions))
+		r.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		if err := r.canEnable(ctx, back.Record, back.Full); err != nil {
 			return nil, err
 		}

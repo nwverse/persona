@@ -83,6 +83,75 @@ func LocalCatalog(roots []Root) ([]Entry, error) {
 	return out, nil
 }
 
+// ModelCatalog lists the skills directly in root that a model may use on its own, sorted by directory name: unlike
+// LocalCatalog (the skills a person picks from), one marked user-invocable: false is in it and one marked
+// disable-model-invocation: true is not. A file that cannot be read as a skill is left out, and so is a link that leads
+// out of workspace, as Antigravity does.
+func ModelCatalog(root, workspace string) ([]Entry, error) {
+	dirs, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if real, err := filepath.EvalSymlinks(workspace); err == nil {
+		workspace = real
+	}
+	if abs, err := filepath.Abs(workspace); err == nil {
+		workspace = abs
+	}
+	var out []Entry
+	for _, dir := range dirs {
+		if strings.HasPrefix(dir.Name(), ".") {
+			continue
+		}
+		entryDir := filepath.Join(root, dir.Name())
+		realDir, err := filepath.EvalSymlinks(entryDir)
+		if err != nil {
+			continue
+		}
+		if abs, err := filepath.Abs(realDir); err == nil {
+			realDir = abs
+		}
+		if rel, err := filepath.Rel(workspace, realDir); err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		skillFile := filepath.Join(entryDir, "SKILL.md")
+		realFile, err := filepath.EvalSymlinks(skillFile)
+		if err != nil {
+			continue
+		}
+		if abs, err := filepath.Abs(realFile); err == nil {
+			realFile = abs
+		}
+		if rel, err := filepath.Rel(workspace, realFile); err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		header := headerOf(realFile)
+		if header == "" || HeaderValue(header, "disable-model-invocation") == "true" {
+			continue
+		}
+		name := HeaderValue(header, "name")
+		if name == "" {
+			name = dir.Name()
+		}
+		out = append(out, Entry{Name: name, Description: description(header), Directory: entryDir})
+	}
+	return out, nil
+}
+
+// headerOf is a skill file's frontmatter, "" when it has none or cannot be read.
+func headerOf(file string) string {
+	if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	header, _ := readHeader(f)
+	return header
+}
+
 func readHeader(r io.Reader) (string, error) {
 	sc := bufio.NewScanner(io.LimitReader(r, 16<<10))
 	if !sc.Scan() || strings.TrimSpace(sc.Text()) != "---" {

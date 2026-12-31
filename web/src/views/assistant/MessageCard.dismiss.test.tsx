@@ -145,6 +145,104 @@ describe("dismiss a task-progress reply draft", () => {
     expect(api.mock.calls.every(([path]) => path.endsWith("/dismiss"))).toBe(true);
   });
 
+  // #41321: the hub files the Inbox item elsewhere and answers Dismiss with 409 task_draft_stale, carrying the
+  // latest projected item. The card must reconcile like an assistant_feed event and leave Needs you without an error.
+  it("digests the 409 task_draft_stale item and clears the card from Needs you", async () => {
+    await openDraft();
+    const filed = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+    api.mockRejectedValueOnce(new ApiError(409, "Draft changed", {
+      code: "task_draft_stale", error: "Draft changed", item: filed,
+    }));
+    { const dismiss = menuItem("不处理"); await act(async () => dismiss.click()); }
+    expect(needs()).toHaveLength(0);
+    expect(getFeedState().feeds[draft.conversation][0]).toEqual(filed);
+    expect(messageWaits(getFeedState().feeds[draft.conversation][0])).toBe(false);
+    // No misleading "dismissed"/failure toast; the stale card is gone, so the 409 cannot be retried in a loop.
+    expect(toast).not.toHaveBeenCalled();
+    expect(api.mock.calls.filter(([path]) => path.endsWith("/dismiss"))).toHaveLength(1);
+  });
+
+  it("refreshes the feed once when an older hub's stale 409 omits the item", async () => {
+    const filed = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/dismiss")) {
+        throw new ApiError(409, "Draft changed", { code: "task_draft_stale", error: "Draft changed" });
+      }
+      if (path.includes("/assistant/conversations/") && path.includes("/feed")) return { items: [filed] };
+      return {};
+    });
+    await expect(dismissMessage(draft)).resolves.toBeUndefined();
+    expect(needs()).toHaveLength(0);
+    expect(getFeedState().feeds[draft.conversation][0]).toEqual(filed);
+    expect(api.mock.calls.some(([path]) => path.includes("/assistant/conversations/") && path.includes("/feed"))).toBe(true);
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("keeps a non-task_draft_stale 409 visible and leaves the card pending", async () => {
+    await openDraft();
+    api.mockRejectedValueOnce(new ApiError(409, "View changed", { code: "view_changed" }));
+    { const dismiss = menuItem("不处理"); await act(async () => dismiss.click()); }
+    expect(needs()).toHaveLength(1);
+    expect(getFeedState().feeds[draft.conversation][0]).toEqual(draft);
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining("View changed"), "error");
+  });
+
+  it("removes a card from Needs you on a live assistant_feed broadcast carrying filed_at", () => {
+    const filed = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+    push(filed);
+    expect(needs()).toHaveLength(0);
+    expect(messageWaits(getFeedState().feeds[draft.conversation][0])).toBe(false);
+  });
+
+  // #42824 follow-up: POST /inbox/{ref}/reply is the Send path. Its terminal 409s are task_draft_dismissed (the task
+  // draft was dismissed) and inbox_item_done (the Inbox item was filed elsewhere); the coded body carries no projected
+  // item, so the card converges through one bounded feed re-read. task_draft_stale belongs to the feed dismiss route.
+  it.each(["task_draft_dismissed", "inbox_item_done"])(
+    "converges Send on the real reply 409 %s and re-reads the feed",
+    async (code) => {
+      const filed = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+      api.mockImplementation(async (path: string) => {
+        if (path === `/inbox/${draft.ref}`) return { id: draft.ref };
+        if (path.endsWith("/reply")) {
+          throw new ApiError(409, code, { code, error: code, retryable: false, delivered: "none" });
+        }
+        if (path.includes("/assistant/conversations/") && path.includes("/feed")) return { items: [filed] };
+        return {};
+      });
+      await expect(sendMessage(draft, "Send this once")).resolves.toBe(false);
+      expect(needs()).toHaveLength(0);
+      expect(getFeedState().feeds[draft.conversation][0]).toEqual(filed);
+      expect(api.mock.calls.filter(([path]) => path.endsWith("/reply"))).toHaveLength(1);
+      expect(api.mock.calls.filter(([path]) => path.includes("/assistant/conversations/") && path.includes("/feed"))).toHaveLength(1);
+      expect(toast).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["outbound_sender_changed", "mail_reply_target_changed"])(
+    "passes the non-terminal reply 409 %s through without re-reading the feed",
+    async (code) => {
+      api.mockImplementation(async (path: string) => {
+        if (path === `/inbox/${draft.ref}`) return { id: draft.ref };
+        if (path.endsWith("/reply")) {
+          throw new ApiError(409, "Changed", { code, error: "Changed" });
+        }
+        return {};
+      });
+      await expect(sendMessage(draft, "Send this once")).rejects.toBeInstanceOf(ApiError);
+      expect(getFeedState().feeds[draft.conversation][0]).toEqual(draft);
+      expect(api.mock.calls.some(([path]) => path.includes("/assistant/conversations/") && path.includes("/feed"))).toBe(false);
+      expect(getFeedState().busy[draft.id]).toBe(false);
+    },
+  );
+
+  it("reconciles Undo on a stale conflict with the filed projection instead of failing", async () => {
+    Object.assign(getFeedState(), { feeds: { [draft.conversation]: [dismissed] } });
+    const filed = { ...dismissed, body: { ...dismissed.body, filed_at: "2026-11-10T08:03:00Z" } };
+    api.mockRejectedValueOnce(new ApiError(409, "Draft changed", { code: "task_draft_stale", item: filed }));
+    await expect(undoDismissMessage(dismissed, "demo-receipt")).resolves.toBe(false);
+    expect(needs()).toHaveLength(0);
+  });
+
   it("keeps a dismissed card gone after reload while new same-ref progress is eligible", async () => {
     Object.assign(getFeedState(), { feeds: {} });
     const next: FeedItem = { ...draft, id: "demo-new-progress", at: "2026-11-10T08:02:00Z", body: { ...draft.body, draft: "New progress is ready." } };
@@ -250,5 +348,119 @@ describe("dismiss a task-progress reply draft", () => {
     expect(needs()).toHaveLength(0);
     expect(getFeedState().feeds[draft.conversation][0]).toEqual(dismissed);
     expect(getFeedState().busy[draft.id]).toBe(false);
+  });
+
+  it("routes an itemless 409 feed re-read to the card's manager starting before the card's timestamp", async () => {
+    const newer: FeedItem = { id: "demo-newer", conversation: draft.conversation, at: "2026-11-10T09:00:00Z", kind: "notice", body: { text: "Later notice" } };
+    const filed: FeedItem = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+    push({ ...draft, body: { ...draft.body } }, "demo-secondary");
+    Object.assign(getFeedState(), { feeds: { [draft.conversation]: [getFeedState().feeds[draft.conversation][0], newer] } });
+    chooseManager("demo-other");
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/dismiss")) {
+        throw new ApiError(409, "Draft changed", { code: "task_draft_stale", error: "Draft changed" });
+      }
+      if (path.includes("/assistant/conversations/") && path.includes("/feed")) return { items: [filed, newer] };
+      return {};
+    });
+    await expect(dismissMessage(draft)).resolves.toBeUndefined();
+    const feedCall = api.mock.calls.find(([path]) => path.includes("/assistant/conversations/") && path.includes("/feed"));
+    expect(feedCall).toBeDefined();
+    expect(feedCall![0]).toContain(`since=${encodeURIComponent("2026-11-10T07:59:59.999Z")}`);
+    expect(feedCall![1]).toEqual(expect.objectContaining({ headers: { "X-Persona-Manager": "demo-secondary" } }));
+    expect(needs()).toHaveLength(0);
+    expect(getFeedState().feeds[draft.conversation].find((it) => it.id === draft.id)).toEqual(filed);
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it("surfaces the 409 error when an itemless conflict refresh still leaves the draft unsettled", async () => {
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/dismiss")) {
+        throw new ApiError(409, "Draft changed", { code: "task_draft_stale", error: "Draft changed" });
+      }
+      if (path.includes("/assistant/conversations/") && path.includes("/feed")) return { items: [draft] };
+      return {};
+    });
+    await expect(dismissMessage(draft)).rejects.toMatchObject({ status: 409, message: "Draft changed" });
+    expect(getFeedState().busy[draft.id]).toBe(false);
+    expect(needs()).toHaveLength(1);
+  });
+
+  it("coalesces an itemless 409 conflict refresh behind an in-flight loadFeed with its manager and beforeAt", async () => {
+    let finishFirst!: (value: unknown) => void;
+    const filed: FeedItem = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+    push({ ...draft, body: { ...draft.body } }, "demo-secondary");
+    chooseManager("demo-other");
+    let feedCalls = 0;
+    api.mockImplementation(async (path: string) => {
+      if (path.endsWith("/dismiss")) {
+        throw new ApiError(409, "Draft changed", { code: "task_draft_stale", error: "Draft changed" });
+      }
+      if (path.includes("/assistant/conversations/") && path.includes("/feed")) {
+        feedCalls++;
+        if (feedCalls === 1) return new Promise((resolve) => { finishFirst = resolve; });
+        return { items: [filed] };
+      }
+      return {};
+    });
+    const firstRead = loadFeed(draft.conversation);
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
+    const dismissing = dismissMessage(draft);
+    await vi.waitFor(() => expect(api.mock.calls.some(([path]) => path.endsWith("/dismiss"))).toBe(true));
+    finishFirst({ items: [] });
+    await Promise.all([firstRead, dismissing]);
+    const feedRequests = api.mock.calls.filter(([path]) => path.includes("/assistant/conversations/") && path.includes("/feed"));
+    expect(feedRequests).toHaveLength(2);
+    expect(feedRequests[1][0]).toContain(`since=${encodeURIComponent("2026-11-10T07:59:59.999Z")}`);
+    expect(feedRequests[1][1]).toEqual(expect.objectContaining({ headers: { "X-Persona-Manager": "demo-secondary" } }));
+    expect(needs()).toHaveLength(0);
+    expect(getFeedState().feeds[draft.conversation][0]).toEqual(filed);
+  });
+
+  it("refreshes every queued manager when concurrent itemless 409 conflicts share an in-flight loadFeed", async () => {
+    let finishFirst!: (value: unknown) => void;
+    const secondDraft: FeedItem = {
+      ...draft,
+      id: "demo-draft-tertiary",
+      ref: "demo-inbox-tertiary",
+      at: "2026-11-10T08:02:00Z",
+      body: { ...draft.body, draft: "Second manager draft" },
+    };
+    const filedFirst: FeedItem = { ...draft, body: { ...draft.body, filed_at: "2026-11-10T08:03:00Z" } };
+    const filedSecond: FeedItem = { ...secondDraft, body: { ...secondDraft.body, filed_at: "2026-11-10T08:04:00Z" } };
+    push({ ...draft, body: { ...draft.body } }, "demo-secondary");
+    push({ ...secondDraft, body: { ...secondDraft.body } }, "demo-tertiary");
+    chooseManager("demo-other");
+    let feedCalls = 0;
+    api.mockImplementation(async (path: string, opts?: { headers?: Record<string, string> }) => {
+      if (path.endsWith("/dismiss")) {
+        throw new ApiError(409, "Draft changed", { code: "task_draft_stale", error: "Draft changed" });
+      }
+      if (path.includes("/assistant/conversations/") && path.includes("/feed")) {
+        feedCalls++;
+        if (feedCalls === 1) return new Promise((resolve) => { finishFirst = resolve; });
+        const owner = opts?.headers?.["X-Persona-Manager"];
+        if (owner === "demo-secondary") return { items: [filedFirst] };
+        if (owner === "demo-tertiary") return { items: [filedSecond] };
+        return { items: [] };
+      }
+      return {};
+    });
+    const firstRead = loadFeed(draft.conversation);
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
+    const dismissingFirst = dismissMessage(draft);
+    const dismissingSecond = dismissMessage(secondDraft);
+    await vi.waitFor(() => expect(api.mock.calls.filter(([path]) => path.endsWith("/dismiss"))).toHaveLength(2));
+    finishFirst({ items: [] });
+    await Promise.all([firstRead, dismissingFirst, dismissingSecond]);
+    const feedRequests = api.mock.calls.filter(([path]) => path.includes("/assistant/conversations/") && path.includes("/feed"));
+    expect(feedRequests).toHaveLength(3);
+    expect(feedRequests[1][0]).toContain(`since=${encodeURIComponent("2026-11-10T07:59:59.999Z")}`);
+    expect(feedRequests[1][1]).toEqual(expect.objectContaining({ headers: { "X-Persona-Manager": "demo-secondary" } }));
+    expect(feedRequests[2][0]).toContain(`since=${encodeURIComponent("2026-11-10T08:01:59.999Z")}`);
+    expect(feedRequests[2][1]).toEqual(expect.objectContaining({ headers: { "X-Persona-Manager": "demo-tertiary" } }));
+    expect(needs()).toHaveLength(0);
+    expect(getFeedState().feeds[draft.conversation].find((it) => it.id === draft.id)).toEqual(filedFirst);
+    expect(getFeedState().feeds[draft.conversation].find((it) => it.id === secondDraft.id)).toEqual(filedSecond);
   });
 });

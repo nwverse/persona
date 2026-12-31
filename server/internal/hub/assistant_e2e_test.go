@@ -32,9 +32,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	clear := func() { clearAssistantSettings(store) }
 	clear()
 	t.Cleanup(clear)
-	old := taskSettleDelay
-	taskSettleDelay = func(NotifyConfig) time.Duration { return 0 }
-	t.Cleanup(func() { taskSettleDelay = old })
+	h.assistant.skipTaskDelay.Store(true)
 	n := newAssistantNode(t, h) // the assistant's machine, "server"
 	n.m.info.Home = "/home/me"
 	n.m.online = true // runTask's execution guard sees this in-process peer as an online machine (#6806, as #11718).
@@ -45,7 +43,7 @@ func TestAssistantOverTheBus(t *testing.T) {
 	})
 	n.known["main-1"], n.known["side-2"] = true, true
 	box := connectTaskNode(t, h, "box") // where a task's agent runs
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "Asia/Shanghai"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("Asia/Shanghai")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.PutSetting(ctx, "assistant.tasks", []schedule.Task{{ID: "r1", Title: "早报", Prompt: "给我今天的早报",

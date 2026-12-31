@@ -219,5 +219,6 @@ private fun TargetRow(s: Session, position: GroupPosition, machine: String?, tit
         agent = s.agentLabel.takeIf { !s.assistant && (s.isCodex || isTraeCliId(s.agent)) },
         facts = machine?.let { listOf(RowFact(it)) }.orEmpty(),
         agentMark = if (s.assistant) AgentMarkSpec(null, persona, null) else s.agentMark, muted = !enabled,
+        bot = s.bot != null,
         end = if (busy) ({ JSpinner() }) else null)
 }

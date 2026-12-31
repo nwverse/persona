@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,22 +109,20 @@ func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, s
 }
 
 func answerOutboundPrepare(f *fakeHub, scopes map[string]assistantwire.InboxOutboundOption, errTargets map[string]error) {
-	f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(raw json.RawMessage) (any, error) {
-		var p assistantwire.InboxOutboundPrepareParams
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, err
-		}
+	f.prepareOutbound = func(_ context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
 		if err, hasErr := errTargets[p.Target]; hasErr {
-			return nil, err
+			return assistantwire.InboxOutboundPrepareResult{}, err
 		}
 		opt, ok := scopes[p.Target]
 		if !ok {
 			return assistantwire.InboxOutboundPrepareResult{}, nil
 		}
+		opt.OptionKey = "bot"
+		opt.Key = proto.SenderKey(opt.Connector + ":bot")
 		return assistantwire.InboxOutboundPrepareResult{
 			Options: []assistantwire.InboxOutboundOption{opt},
 		}, nil
-	})
+	}
 }
 
 func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
@@ -172,16 +172,16 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 	}
 
 	// Pre-populate standing authorization for oc_already_granted.
-	if err := st.PutSetting(ctx, standingAuthorizationsKey, StandingAuthorizations{
+	if err := st.PutSetting(ctx, standing.Key, standing.StandingAuthorizations{
 		Revision: 1,
-		Authorizations: []StandingAuthorization{{
+		Authorizations: []standing.StandingAuthorization{{
 			ID:         "sa_existing_1",
 			Actions:    []string{"send"},
 			Reversible: true,
 			Quote:      "Allow bot alerts to synthetic test group",
 			Source:     "test-fixture",
 			GrantedAt:  now.Add(-24 * time.Hour),
-			Messages: &MessageAuthorization{
+			Messages: &standing.MessageAuthorization{
 				Channel:  "larkcli",
 				Target:   "oc_already_granted",
 				Scenario: "assistant_message",
@@ -229,19 +229,19 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos = map[string]*Todo{
 		"t-park-1": {ID: "t-park-1", Title: "Waiting on CI mirror", UpdatedAt: now.Add(-6 * time.Hour),
-			Supervision: &Supervision{State: reviewParked, UpdatedAt: now.Add(-6 * time.Hour)}},
+			Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-6 * time.Hour)}},
 		"t-park-2": {ID: "t-park-2", Title: "Waiting on vendor reply", UpdatedAt: now.Add(-2 * time.Hour),
-			Supervision: &Supervision{State: reviewParked, UpdatedAt: now.Add(-2 * time.Hour)}},
+			Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-2 * time.Hour)}},
 		"t-need-1": {ID: "t-need-1", Title: "Choose release window", UpdatedAt: now.Add(-10 * time.Hour),
-			Supervision: &Supervision{State: reviewNeedsUser, UpdatedAt: now.Add(-10 * time.Hour)}},
+			Supervision: &Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-10 * time.Hour)}},
 		"t-need-2": {ID: "t-need-2", Title: "Approve budget cap", UpdatedAt: now.Add(-4 * time.Hour),
-			Supervision: &Supervision{State: reviewNeedsUser, UpdatedAt: now.Add(-4 * time.Hour)}},
+			Supervision: &Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-4 * time.Hour)}},
 		"t-pend-1": {ID: "t-pend-1", Title: "Under review", UpdatedAt: now.Add(-1 * time.Hour),
-			Supervision: &Supervision{State: reviewPending, UpdatedAt: now.Add(-1 * time.Hour)}},
+			Supervision: &Supervision{State: todobook.ReviewPending, UpdatedAt: now.Add(-1 * time.Hour)}},
 		"t-closed": {ID: "t-closed", Title: "Already done", DoneAt: &doneAt,
-			Supervision: &Supervision{State: reviewParked}},
+			Supervision: &Supervision{State: todobook.ReviewParked}},
 		"t-later": {ID: "t-later", Title: "Deferred", SomedayUntil: &someday,
-			Supervision: &Supervision{State: reviewParked}},
+			Supervision: &Supervision{State: todobook.ReviewParked}},
 	}
 	s.todos.mu.Unlock()
 
@@ -429,8 +429,8 @@ func TestSelfCheckLoadsTodosFromStoreAndMarksUnknownOnError(t *testing.T) {
 			{ID: "t-db-need", Title: "Persisted decision task", CreatedAt: now.Add(-8 * time.Hour), UpdatedAt: now.Add(-8 * time.Hour)},
 		},
 		supRows: []db.TodoSupervisionRow{
-			{TodoID: "t-db-park", State: reviewParked},
-			{TodoID: "t-db-need", State: reviewNeedsUser},
+			{TodoID: "t-db-park", State: todobook.ReviewParked},
+			{TodoID: "t-db-need", State: todobook.ReviewNeedsUser},
 		},
 	}
 	s := newServiceOn(t, newFakeHub().withMachine(), reloadSt)
@@ -698,7 +698,7 @@ func TestSelfCheckHTTPRouteBriefingAndCardLedgerIntegration(t *testing.T) {
 	}
 	s.todos.todos["t-stalled"] = &Todo{
 		ID: "t-stalled", Title: "Blocked migration", UpdatedAt: now.Add(-3 * time.Hour),
-		Supervision: &Supervision{State: reviewParked, UpdatedAt: now.Add(-3 * time.Hour)},
+		Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-3 * time.Hour)},
 	}
 	s.todos.mu.Unlock()
 	kbKey := models.PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.p1", Model: "m1"}

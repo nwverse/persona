@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // A track's SPACE.md, read and written for the manager (#13472, nodeproto.TrackSpaceMD, docs/assistant/health.md
@@ -103,7 +103,7 @@ func SpaceMDCall(dir string, c assistantwire.SpaceMDCall, codec SpaceMDCodec, no
 // readSpaceMDWhole reads a track's SPACE.md whole, as ReadSpaceMD does (a plain file, never through a link), or
 // errSpaceMDTooLarge.
 func readSpaceMDWhole(path string) (string, error) {
-	f, err := nodekit.OpenNoBlock(path)
+	f, err := localpath.OpenNoBlock(path)
 	if err != nil {
 		return "", err
 	}
@@ -145,8 +145,12 @@ func backupSpaceMD(dir, old string, now func() time.Time) error {
 	var path string
 	for {
 		path = filepath.Join(hist, "SPACE-"+t.Format("20060102T150405.000000000Z")+".md")
-		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		_, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		t = t.Add(time.Nanosecond) // the names sort in time order: never two of one name
 	}

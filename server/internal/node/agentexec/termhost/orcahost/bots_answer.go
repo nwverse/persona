@@ -37,7 +37,9 @@ const (
 func (b *Bridge) answerItem(ctx context.Context, key string, a *orcaItemAsk, it proto.OrcaBotItem, card, answer string) {
 	lang := orcaItemLang(it, answer)
 	m := orcawire.BotAnswer{Card: card, Lang: string(lang)}
-	b.holdAnswer(key, a, m, time.Time{})
+	if !b.holdAnswer(key, a, m, time.Time{}) {
+		return
+	}
 	if !b.takesNoComment() {
 		// The card's id is the request's: an answer sent again lands once in Orca.
 		err := b.c.AnswerBotItem(ctx, it.ItemID, it.Question.EventID, answer, card)
@@ -73,7 +75,9 @@ func (b *Bridge) answerItem(ctx context.Context, key string, a *orcaItemAsk, it 
 // sendItemMessage sends m and settles a with what became of it. While Orca does not say whether it took it, the next
 // read of the items sends the same operation again (offerItem) instead of asking the owner again.
 func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk, m orcawire.BotAnswer) {
-	b.holdAnswer(key, a, m, time.Time{})
+	if !b.holdAnswer(key, a, m, time.Time{}) {
+		return // the item may have moved on while Orca was refusing the comment
+	}
 	err := b.postItemMessage(ctx, m)
 	if ctx.Err() != nil {
 		return // the next bridge sends what was kept, as the same operation
@@ -166,18 +170,21 @@ func (b *Bridge) settleItem(key string, a *orcaItemAsk, failed string) {
 			a.done = true
 			return
 		}
-		a.failed, a.attempt, a.retryAt = failed, a.attempt+1, b.now()
+		a.failed, a.retryAt = failed, b.now()
+		a.over()
 	})
 }
 
 // holdAnswer keeps m, the owner's answer to a, until it is known what became of it. The next read from at on sends it
-// again; at zero, it is being sent now.
-func (b *Bridge) holdAnswer(key string, a *orcaItemAsk, m orcawire.BotAnswer, at time.Time) {
-	b.changeItem(key, a, func() { a.answer, a.retryAt = &m, at })
+// again; at zero, it is being sent now. False means the question is gone and the send must not start.
+func (b *Bridge) holdAnswer(key string, a *orcaItemAsk, m orcawire.BotAnswer, at time.Time) bool {
+	return b.changeItem(key, a, func() { a.answer, a.retryAt = &m, at })
 }
 
-// changeItem changes a, unless its item stopped waiting on the question meanwhile, and has the node keep it.
-func (b *Bridge) changeItem(key string, a *orcaItemAsk, change func()) {
+// changeItem reports whether a was still current and the change was applied and kept.
+func (b *Bridge) changeItem(key string, a *orcaItemAsk, change func()) bool {
+	b.bots.keeping.Lock()
+	defer b.bots.keeping.Unlock()
 	b.bots.mu.Lock()
 	known := b.bots.asks[key] == a
 	if known {
@@ -185,20 +192,26 @@ func (b *Bridge) changeItem(key string, a *orcaItemAsk, change func()) {
 	}
 	b.bots.mu.Unlock()
 	if known {
-		b.keepItems()
+		b.keepItemsLocked()
 	}
+	return known
 }
 
-// keepItems has the node keep what is known of the questions. One put on the phone once and not answered yet needs
-// nothing: a bridge started again asks under the same card id, and the hub goes on with the card.
+// keepItems has the node keep what is known of the questions. One on the phone is kept with its card and the session that
+// is on: a bridge started again asks for the same one, and the hub goes on with it, answered meanwhile or not.
 func (b *Bridge) keepItems() {
 	b.bots.keeping.Lock()
 	defer b.bots.keeping.Unlock()
+	b.keepItemsLocked()
+}
+
+func (b *Bridge) keepItemsLocked() {
 	kept := []orcawire.BotQuestion{}
 	b.bots.mu.Lock()
 	for key, a := range b.bots.asks {
-		if a.attempt > 0 || a.done || a.answer != nil {
-			kept = append(kept, orcawire.BotQuestion{Key: key, Bot: a.bot, Attempt: a.attempt, Done: a.done, Reached: a.reached, Failed: a.failed, Answer: a.answer})
+		if a.attempt > 0 || a.done || a.answer != nil || a.card != "" {
+			kept = append(kept, orcawire.BotQuestion{Key: key, Bot: a.bot, Attempt: a.attempt, Card: a.card, Session: a.session,
+				Done: a.done, Reached: a.reached, Failed: a.failed, Answer: a.answer})
 		}
 	}
 	b.bots.mu.Unlock()
@@ -217,9 +230,11 @@ func (b *Bridge) knownItems() {
 			b.bots.asks = map[string]*orcaItemAsk{}
 		}
 		for _, q := range kept {
-			a := &orcaItemAsk{bot: q.Bot, retryAt: b.now(), attempt: q.Attempt, done: q.Done, reached: q.Reached, failed: q.Failed, answer: q.Answer}
+			a := &orcaItemAsk{bot: q.Bot, retryAt: b.now(), attempt: q.Attempt, card: q.Card, session: q.Session,
+				done: q.Done, reached: q.Reached, failed: q.Failed, answer: q.Answer}
 			if m := a.answer; m != nil && m.Chat == "" {
-				a.answer, a.failed, a.attempt = nil, i18n.T(i18n.Lang(m.Lang), "node-orca-items.unknown"), a.attempt+1
+				a.answer, a.failed = nil, i18n.T(i18n.Lang(m.Lang), "node-orca-items.unknown")
+				a.over()
 			}
 			b.bots.asks[q.Key] = a
 		}

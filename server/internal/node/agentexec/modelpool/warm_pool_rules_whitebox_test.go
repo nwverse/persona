@@ -18,9 +18,9 @@ import (
 
 // warmRulesCheckOutput is the modelpool-side equivalent of the node test
 // checkOutput policy: terminal escapes stripped, summarized to one error line.
-// The node wrapper additionally runs redactSecrets/redactCheck; the migrated
-// fixtures carry no keys, URLs or IPs, so the textfmt pipeline alone yields
-// the identical strings (verified case by case).
+// The node wrapper additionally runs secretref.MaskFreeText/redactCheck; these
+// fixtures contain no keys, URLs or IPs, so the textfmt pipeline alone yields
+// the identical strings.
 func warmRulesCheckOutput(text string) string {
 	return textfmt.LauncherErrorSummary(textfmt.StripTerminalEscapes(text), 400)
 }
@@ -39,15 +39,16 @@ func TestModelRunAgyWarmLRUNeverEvictsBusy(t *testing.T) {
 	pool := NewPool()
 	pool.SetMaxWorkers(1)
 	busyKey := NewWarmKey(NewProcKey("managed:busy", [32]byte{}), "", [32]byte{}, "", "")
-	if _, _, ok := pool.Acquire(busyKey, "hello"); !ok {
+	_, _, gen, ok := pool.Acquire(busyKey, "hello")
+	if !ok {
 		t.Fatal("first acquire failed")
 	}
 	otherKey := NewWarmKey(NewProcKey("managed:other", [32]byte{}), "", [32]byte{}, "", "")
-	if _, victim, ok := pool.Acquire(otherKey, "hello"); ok || victim != nil {
+	if _, victim, _, ok := pool.Acquire(otherKey, "hello"); ok || victim != nil {
 		t.Fatalf("a full pool of busy workers must send the request cold, got ok=%v victim=%v", ok, victim != nil)
 	}
-	pool.Release(busyKey.Proc(), nil, false, false)
-	if _, _, ok := pool.Acquire(otherKey, "hello"); !ok {
+	pool.Release(busyKey.Proc(), gen, nil, false, false)
+	if _, _, _, ok := pool.Acquire(otherKey, "hello"); !ok {
 		t.Fatal("acquire after the busy slot was freed failed")
 	}
 }

@@ -76,8 +76,9 @@ import os
         self.voice = voice
         self.info = info
         self.reviewCall = reviewCall ?? { AppModel.shared.reviewMeetingCall(in: ring.group) }
-        // A card its task's supervisor holds is the supervisor's, not the user's (`Interaction.supervisorHeld`).
-        self.card = card.flatMap { $0.answerableHere ? $0 : nil }
+        // A card its task's supervisor holds (`Interaction.supervisorHeld`), or one only another app or the computer
+        // takes the answer to (`terminal_only`, #41220), cannot be answered on a call.
+        self.card = card.flatMap { $0.answerableHere && $0.codexSourceBlock == nil ? $0 : nil }
         self.resolve = resolve
         self.ended = ended
     }
@@ -197,7 +198,7 @@ import os
 
     /// The owner tapped an option on the call page: read back, as if said.
     func choose(_ label: String) {
-        guard let card, card.answerableHere else { return }
+        guard let card, card.answerableHere, card.codexSourceBlock == nil else { return }
         offer(UrgentCallReply.option(label), card: card)
         run?.cancel()
         run = Task { await confirmPending() }
@@ -205,7 +206,7 @@ import os
 
     /// The owner tapped Approve or Reject on a permission or plan card: read back, as if said.
     func decide(allow: Bool) {
-        guard let card, card.answerableHere else { return }
+        guard let card, card.answerableHere, card.codexSourceBlock == nil else { return }
         offer(allow ? .allow : .deny, card: card)
         run?.cancel()
         run = Task { await confirmPending() }
@@ -308,7 +309,7 @@ import os
     }
 
     private func act(_ reply: UrgentCallReply) async {
-        guard let pending, let card, card.answerableHere else { return }
+        guard let pending, let card, card.answerableHere, card.codexSourceBlock == nil else { return }
         self.pending = nil
         guard reply == .confirm else {
             await say(String(localized: "Okay, I didn't do it. What would you like instead?"))
@@ -323,7 +324,7 @@ import os
 
     /// Turns a reply into the pending decision for card (nil when it names none).
     private func offer(_ reply: UrgentCallReply, card: Interaction) {
-        guard card.answerableHere else {
+        guard card.answerableHere, card.codexSourceBlock == nil else {
             pending = nil
             return
         }
@@ -467,10 +468,10 @@ import os
         card.questions?.first?.options.map(\.label) ?? []
     }
 
-    /// The call's pending card while it is answerable here: nil when absent or held by its task's supervisor.
+    /// The call's pending card while it is answerable here: nil when absent, held by its task's supervisor, or read-only.
     nonisolated static func answerableCard(id: String?, group: String, in interactions: some Sequence<Interaction>) -> Interaction? {
         guard let id, !id.isEmpty else { return nil }
-        return interactions.first { $0.id == id && $0.group == group && $0.answerableHere }
+        return interactions.first { $0.id == id && $0.group == group && $0.answerableHere && $0.codexSourceBlock == nil }
     }
 
     /// The call's card while it is still pending in the app and answerable by the user.

@@ -44,18 +44,14 @@ export function ShimmerBand({ text }: { text: string }) {
   return <span aria-hidden className="chat-shimmer-band" data-text={text} />;
 }
 
-// A light sweep across a label: work in progress.
+// A light sweep across a label: work in progress. Reuses the compositor-only `.chat-shimmer` + `ShimmerBand`
+// transforms so loading and preparing labels never restyle or paint on the main thread 60 times a second.
 export function Shimmer({ children, className = "" }: { children: React.ReactNode; className?: string }) {
+  const text = typeof children === "string" || typeof children === "number" ? String(children) : null;
   return (
-    <span
-      className={`bg-clip-text text-transparent ${BUSY_MOTION} ${className}`}
-      style={{
-        backgroundImage: "linear-gradient(90deg, var(--ink-3) 35%, var(--ink) 50%, var(--ink-3) 65%)",
-        backgroundSize: "200% 100%",
-        animation: "shimmer-text 1.4s linear infinite",
-      }}
-    >
+    <span className={cx("inline-block max-w-full text-ink-3", text !== null && "chat-shimmer", className)}>
       {children}
+      {text !== null && <ShimmerBand text={text} />}
     </span>
   );
 }
@@ -393,7 +389,7 @@ export function Kbd({ children }: { children: React.ReactNode }) {
  *  not every Agent (with 400 Agents its folded groups kept about 8,800 elements, laid out on every page switch). The
  *  groups in it then miss a "Collapse / Expand all" while it is folded; opened, it has them take the last one
  *  (`FoldMissed`, lib/fold-all.ts, #7440). */
-export function Collapse({ open, children, className = "", clipClassName = "", lazy: lazyProp, unclipped = false, sidebarFold = false }: { open: boolean; children: React.ReactNode; className?: string; clipClassName?: string; lazy?: boolean; /** Once open and still, the content isn't clipped: sticky headers inside it stick to the scroller, not to this box. */ unclipped?: boolean; /** Sidebar groups fold by clipping fully visible content, with the shared sidebar timing; lazy by default. */ sidebarFold?: boolean }) {
+export function Collapse({ open, children, className = "", clipClassName = "", lazy: lazyProp, unclipped = false, sidebarFold = false, onSettled }: { open: boolean; children: React.ReactNode; className?: string; clipClassName?: string; lazy?: boolean; /** Once open and still, the content isn't clipped: sticky headers inside it stick to the scroller, not to this box. */ unclipped?: boolean; /** Sidebar groups fold by clipping fully visible content, with the shared sidebar timing; lazy by default. */ sidebarFold?: boolean; /** Called once a fold transition settles (via transitionend or its fallback timer). */ onSettled?: (open: boolean) => void }) {
   const lazy = lazyProp ?? sidebarFold;
   const [moving, setMoving] = useState(false);
   const mounted = collapseMounted(lazy, open, moving && !open);
@@ -409,6 +405,13 @@ export function Collapse({ open, children, className = "", clipClassName = "", l
     if (open && lazy && !moving) setLaidOut(false);
   }
   const settle = () => setMoving(false);
+  const onSettledRef = useRef(onSettled);
+  onSettledRef.current = onSettled;
+  const wasMoving = useRef(false);
+  useEffect(() => {
+    if (wasMoving.current && !moving) onSettledRef.current?.(open);
+    wasMoving.current = moving;
+  }, [moving, open]);
   useEffect(() => {
     if (!moving) return;
     const t = setTimeout(settle, 450); // transitionend may not come (hidden tab, interrupted, no change in height)
@@ -489,6 +492,7 @@ export function Menu({
   maxHeight,
   header,
   search,
+  topSlot,
   embedded,
   headerAsWritten = false,
   focusScoped = false,
@@ -507,6 +511,8 @@ export function Menu({
   maxHeight?: number;
   header?: string;
   search?: React.ReactNode;
+  /** Optional interactive content shown above menu rows without suppressing menu focus. */
+  topSlot?: React.ReactNode;
   /** Accessible name for a flat radio group. Its containing sheet owns placement, dismissal and focus. */
   embedded?: string;
   /** The header is or holds a name (a space's, a tab's, a worktree's): drawn as written. A label header is drawn in
@@ -531,6 +537,7 @@ export function Menu({
   const asking = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const loads = useRef(0);
   const rows = useRef<(HTMLElement | null)[][]>([]);
+  const panelEls = useRef<(HTMLDivElement | null)[]>([]);
   // The highlight last moved by a key, not the pointer: a row it lands on past a cut edge is scrolled into view
   const keyed = useRef(false);
   // What had the focus as the menu opened (its button, a row's ⋯), read on the first render, before a row can take it.
@@ -729,11 +736,12 @@ export function Menu({
     const key = (e: KeyboardEvent) => {
       const { levels: ls, actives: act, subs: open, renaming: renamed } = live.current;
       if (composing(e) || renamed) return; // an input in the menu takes its own keys
-      const t = e.target as HTMLElement | null;
+      const t = e.target;
+      const el = t instanceof Element ? t : null;
       if (live.current.embedded) {
         // Leave Tab, activation, typing and dismissal to the surrounding form.
-        if (!t || t.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
-        const index = rows.current[0]?.indexOf(t) ?? -1;
+        if (!el || el.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
+        const index = rows.current[0]?.indexOf(el as HTMLElement) ?? -1;
         const move = keyIntent(e, ls[0], index, 0);
         if (move.type === "move") {
           e.preventDefault();
@@ -741,12 +749,14 @@ export function Menu({
         }
         return;
       }
-      if (focusScoped && t !== anchor && t?.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
-      const typing = Boolean(t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable));
+      if (focusScoped && t !== anchor && el?.closest("[data-menu]")?.getAttribute("data-menu") !== id) return;
+      const typing = Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || (el as HTMLElement).isContentEditable));
       // a field elsewhere on the page keeps its letters and its Backspace
       if (typing && (e.key.length === 1 || e.key === "Backspace" || e.key === "Delete")) return;
       if (t instanceof HTMLInputElement && t.closest("[data-menu-search]") &&
           (e.key === "Home" || e.key === "End" || (e.key === "Escape" && t.value))) return;
+      const inTopSlot = Boolean(el?.closest("[data-menu-top-slot]"));
+      if (inTopSlot && (e.key === "Enter" || e.key === " ")) return;
       const depth = open.length;
       const intent = keyIntent(e, ls[depth], act[depth] ?? -1, depth);
       if (intent.type === "none") return;
@@ -762,9 +772,13 @@ export function Menu({
       if (intent.type === "close") {
         handBack(); // a row the pointer chose to confirm may have it
         onClose();
-      } else if (intent.type === "back") closeSubsTo(depth - 1);
-      else if (intent.type === "move") setActive(depth, intent.index);
-      else choose(depth, intent.index, true);
+      } else if (intent.type === "back") {
+        if (inTopSlot) focusKeepingSelection(panelEls.current[depth] ?? null);
+        closeSubsTo(depth - 1);
+      } else if (intent.type === "move") {
+        if (inTopSlot) focusKeepingSelection(panelEls.current[depth] ?? null);
+        setActive(depth, intent.index);
+      } else choose(depth, intent.index, true);
     };
     addEventListener("pointerdown", down);
     addEventListener("keydown", key, true);
@@ -789,6 +803,10 @@ export function Menu({
     rows: (list: (HTMLElement | null)[]) => {
       rows.current[depth] = list;
     },
+    onPanel: (el: HTMLDivElement | null) => {
+      panelEls.current[depth] = el;
+    },
+    onTopSlotFocus: () => setActive(depth, -1),
     keyed,
     onHover: (i: number) => hover(depth, i),
     onEnter: () => clearTimeout(timer.current),
@@ -809,7 +827,7 @@ export function Menu({
 
   const panels = (
     <>
-      <MenuPanel {...panelProps(0)} embedded={embedded} takeFocus={!embedded && !search && !keepsTyping && subs.length === 0} place={{ anchor, point, align, side, width, maxHeight }} onAnchorLost={closeForDetachedAnchor} header={header} search={search} headerAsWritten={headerAsWritten} />
+      <MenuPanel {...panelProps(0)} embedded={embedded} takeFocus={!embedded && !search && !keepsTyping && subs.length === 0} place={{ anchor, point, align, side, width, maxHeight }} onAnchorLost={closeForDetachedAnchor} header={header} search={search} topSlot={topSlot} headerAsWritten={headerAsWritten} />
       {subs.map((s, i) => (
         <MenuPanel key={`${s.from}-${i}`} {...panelProps(i + 1)} takeFocus={!keepsTyping && i === subs.length - 1} place={{ rect: s.rect, width }} loading={s.loading} loadError={s.error} />
       ))}
@@ -893,7 +911,7 @@ function hasInvalidAnchor(el: HTMLElement, r: DOMRect, hadValidRect: boolean): b
 
 /** One level of a menu: the rows, the highlight gliding under them, a rename input or a failure where they call for it. */
 function MenuPanel({
-  id, depth, inSidePanel, items, active, confirming, renaming, busy, failure, rows: report, keyed, place, onAnchorLost, header, search, embedded, headerAsWritten, loading, loadError,
+  id, depth, inSidePanel, items, active, confirming, renaming, busy, failure, rows: report, onPanel, onTopSlotFocus, keyed, place, onAnchorLost, header, search, topSlot, embedded, headerAsWritten, loading, loadError,
   onHover, onEnter, onLeave, onChoose, onRename, onCancelRename, takeFocus,
 }: {
   id: string;
@@ -906,12 +924,15 @@ function MenuPanel({
   busy: string | null;
   failure?: string;
   rows: (list: (HTMLElement | null)[]) => void;
+  onPanel?: (el: HTMLDivElement | null) => void;
+  onTopSlotFocus?: () => void;
   /** The highlight last moved by a key (Menu's): then a row past a cut edge scrolls into view. */
   keyed: { readonly current: boolean };
   place: Place;
   onAnchorLost?: () => void;
   header?: string;
   search?: React.ReactNode;
+  topSlot?: React.ReactNode;
   embedded?: string;
   headerAsWritten?: boolean;
   loading?: boolean;
@@ -926,6 +947,7 @@ function MenuPanel({
   takeFocus?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const topSlotRef = useRef<HTMLDivElement>(null);
   const els = useRef<(HTMLElement | null)[]>([]);
   const [box, setBox] = useState<{ top: number; height: number } | null>(null);
   const [pos, setPos] = useState<React.CSSProperties>({ visibility: "hidden" });
@@ -941,7 +963,7 @@ function MenuPanel({
     if (takeFocus && pos.visibility !== "hidden") focusKeepingSelection(ref.current);
   }, [takeFocus, pos.visibility]);
   // only lines to read (#4054): a popover that explains something, not a menu to choose from
-  const reading = !search && items.length > 0 && items.every((it) => it.note);
+  const reading = !search && !topSlot && items.length > 0 && items.every((it) => it.note);
   const root = place.rect === undefined;
   const liveAnchor = !place.rect && !place.point ? place.anchor : null;
   const anchorRef = useRef<HTMLElement | null>(liveAnchor);
@@ -966,6 +988,14 @@ function MenuPanel({
       if (panel && !embedded && anchorValidRef.current && (!anchor || anchor.isConnected)) leaveAsCopy(panel);
     };
   }, [embedded]);
+
+  const measureMore = () => {
+    const el = ref.current;
+    if (!el) return;
+    const up = el.scrollTop > 0;
+    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
+    setMore((m) => (m.up === up && m.down === down ? m : { up, down }));
+  };
 
   useLayoutEffect(() => {
     if (embedded) return;
@@ -1016,16 +1046,26 @@ function MenuPanel({
       setPos(maxHeight === undefined ? rest : { ...rest, maxHeight: `${maxHeight}px` });
     };
     reposition();
+    const onTopSlotResize = () => {
+      reposition();
+      measureMore();
+    };
+    let topSlotObserver: ResizeObserver | undefined;
+    if (topSlot && topSlotRef.current && typeof ResizeObserver === "function") {
+      topSlotObserver = new ResizeObserver(onTopSlotResize);
+      topSlotObserver.observe(topSlotRef.current);
+    }
     // An open menu keeps to where it belongs when the window or the visual viewport (a phone keyboard) resizes.
     const vv = window.visualViewport;
     window.addEventListener("resize", reposition);
     vv?.addEventListener("resize", reposition);
     return () => {
+      topSlotObserver?.disconnect();
       window.removeEventListener("resize", reposition);
       vv?.removeEventListener("resize", reposition);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- placed again when what decides its place or height changes
-  }, [embedded, place.rect, root ? place.anchor : null, root ? place.point?.x : 0, root ? place.point?.y : 0, place.width, place.maxHeight, items.length, narrow, loading, loadError]);
+  }, [embedded, place.rect, root ? place.anchor : null, root ? place.point?.x : 0, root ? place.point?.y : 0, place.width, place.maxHeight, items.length, narrow, loading, loadError, Boolean(topSlot)]);
 
   useLayoutEffect(() => {
     const el = els.current[active];
@@ -1041,19 +1081,15 @@ function MenuPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `keyed` is a ref
   }, [active, renaming]);
 
-  const measureMore = () => {
-    const el = ref.current;
-    if (!el) return;
-    const up = el.scrollTop > 0;
-    const down = el.scrollTop + el.clientHeight < el.scrollHeight - 1;
-    setMore((m) => (m.up === up && m.down === down ? m : { up, down }));
-  };
   // eslint-disable-next-line react-hooks/exhaustive-deps -- measured again once placed, and when its rows change height
   useLayoutEffect(measureMore, [pos, items.length, renaming, failure, loading, loadError]);
 
   return (
     <div
-      ref={ref}
+      ref={(el) => {
+        ref.current = el;
+        onPanel?.(el);
+      }}
       role={embedded ? "radiogroup" : reading ? "dialog" : "menu"}
       tabIndex={-1}
       aria-label={embedded ?? (reading ? (header ?? items[0].label) : undefined)}
@@ -1067,6 +1103,7 @@ function MenuPanel({
     >
       {more.up && <div aria-hidden data-menu-more="up" className="pointer-events-none sticky top-0 z-20 -mb-6 h-6 bg-linear-to-b from-surface to-transparent" />}
       {search && <div data-menu-search className="sticky top-0 z-20 bg-surface p-1">{search}</div>}
+      {topSlot && <div ref={topSlotRef} data-menu-top-slot className="p-1" onFocusCapture={onTopSlotFocus}>{topSlot}</div>}
       {header && <div className={cx("px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3", !headerAsWritten && "uppercase")}>{header}</div>}
       <div className="relative">
         {/* the highlight and the rows: the menu's 14 px corner less its 4 px padding (10 px), so a lit end row's
@@ -1084,53 +1121,55 @@ function MenuPanel({
         )}
         {loadError && <div role="alert" className="relative z-10 px-2 py-1.5 text-[12px] break-words whitespace-pre-wrap text-red">{loadError}</div>}
         {!loading && !loadError && depth > 0 && items.length === 0 && <div className="relative z-10 flex h-8 items-center px-2 text-[12.5px] text-ink-3 pointer-coarse:min-h-11">{t("ui-atoms.menu_empty")}</div>}
-        {items.map((it, i) => [
-          it.divider && i > 0 && <div key={`${it.key}-sep`} role="separator" className="mx-1 my-1 h-px bg-line" />,
-          it.heading ? (
-            <div
-              key={it.key}
-              ref={(el) => {
-                els.current[i] = el;
-              }}
-              role="presentation"
-              className="relative z-10 px-2 pt-1.5 pb-1 text-[10.5px] font-medium tracking-[0.06em] text-ink-3 uppercase"
-            >
-              {it.label}
-            </div>
-          ) : it.note ? (
-            <NoteRow
-              key={it.key}
-              item={it}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-            />
-          ) : renaming === it.key && it.rename ? (
-            <RenameRow
-              key={it.key}
-              item={it}
-              busy={busy === it.key}
-              onCommit={(name) => onRename(it, name)}
-              onCancel={onCancelRename}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-            />
-          ) : (
-            <MenuRow
-              embedded={Boolean(embedded)}
-              key={it.key}
-              item={it}
-              asking={confirming === it.key}
-              working={busy === it.key}
-              refCb={(el) => {
-                els.current[i] = el;
-              }}
-              onHover={() => !it.disabled && onHover(i)}
-              onChoose={() => onChoose(i)}
-            />
-          ),
-        ])}
+        {items.map((it, i) => {
+          const heading = it.section ?? (it.heading ? it : undefined);
+          return [
+            it.divider && i > 0 && <div key={`${it.key}-sep`} role="separator" className="mx-1 my-1 h-px bg-line" />,
+            heading && (
+              <div
+                key={`${it.key}-heading`}
+                ref={it.heading ? (el) => { els.current[i] = el; } : undefined}
+                role="presentation"
+                className={cx("relative z-10 px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-ink-3", heading.lead ? "flex items-center gap-1.5" : "tracking-[0.06em] uppercase")}
+              >
+                {heading.lead}{heading.label}
+              </div>
+            ),
+            it.heading ? null : it.note ? (
+              <NoteRow
+                key={it.key}
+                item={it}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+              />
+            ) : renaming === it.key && it.rename ? (
+              <RenameRow
+                key={it.key}
+                item={it}
+                busy={busy === it.key}
+                onCommit={(name) => onRename(it, name)}
+                onCancel={onCancelRename}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+              />
+            ) : (
+              <MenuRow
+                embedded={Boolean(embedded)}
+                key={it.key}
+                item={it}
+                asking={confirming === it.key}
+                working={busy === it.key}
+                refCb={(el) => {
+                  els.current[i] = el;
+                }}
+                onHover={() => !it.disabled && onHover(i)}
+                onChoose={() => onChoose(i)}
+              />
+            ),
+          ];
+        })}
       </div>
       {failure && (
         <div role="alert" className="mx-1 mt-1 max-h-28 overflow-y-auto border-t border-line px-1 pt-1.5 pb-1 text-submeta break-words whitespace-pre-wrap text-red">
@@ -1185,11 +1224,11 @@ function MenuRow({ item: it, embedded, asking, working, refCb, onHover, onChoose
       {detail ? (
         // label over its explanation, both wrapping: the explanation never pushes the label (or the check) off the row
         <span className="min-w-0 flex-1">
-          <span className="block break-words">{label}{tag}</span>
+          <span lang={it.lang} className={cx("block break-words", it.systemFont && "font-system")}>{label}{tag}</span>
           <span id={detailId} className="mt-0.5 block text-submeta leading-snug break-words whitespace-pre-line text-ink-3">{detail}</span>
         </span>
       ) : (
-        <span className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono")}>{label}{tag}</span>
+        <span lang={it.lang} className={cx("min-w-0 flex-1", it.wrap ? "break-all" : "truncate", it.mono && "font-mono", it.systemFont && "font-system")}>{label}{tag}</span>
       )}
       {it.state && <StatePill state={it.state} />}
       {!working && !!it.badge && <span data-menu-badge aria-hidden={it.badgeLabel ? true : undefined} className={cx("flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold whitespace-nowrap tabular-nums", it.badgeTone === "neutral" ? "text-ink-2" : "text-status-needs-ink")}>{it.badge > 99 ? "99+" : it.badge}</span>}
@@ -1524,8 +1563,8 @@ export function Dialog({
 /** `second`: one more button before it (e.g. View beside Undo, #25811), the same look. */
 export type ToastAction = { label: string; run: () => void; sticky?: boolean; durationMs?: number; second?: { label: string; run: () => void }; /** Called once when this toast is closed, evicted or removed. */ onClose?: () => void };
 /** `leaving`: timed out or closed, playing its exit before it is gone (the stack removes it when that ends). */
-type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; leaving?: boolean };
-let toasts: Toast[] = [];
+type Toast = { id: number; text: string; tone: "info" | "error" | "ok"; action?: ToastAction; onClose?: () => void; leaving?: boolean };
+const toasts: Toast[] = [];
 const toastListeners = new Set<() => void>();
 let toastId = 0;
 /** Each toast's timer: what is left of its time, since when that has been running, and the pending timeout. */
@@ -1534,28 +1573,26 @@ let toastsPaused = false;
 
 const toastsChanged = () => toastListeners.forEach((l) => l());
 
-function removeToast(id: number) {
-  const item = toasts.find((t) => t.id === id);
-  if (!item) return;
-  toasts = toasts.filter((t) => t.id !== id);
-  item.action?.onClose?.();
-  toastsChanged();
-}
-
-function dropToast(id: number) {
+function dropToast(id: number, immediate = false) {
+  const i = toasts.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  const item = toasts[i];
   clearTimeout(toastTimers.get(id)?.handle);
   toastTimers.delete(id);
-  const item = toasts.find((t) => t.id === id);
-  if (!item || item.leaving) return;
-  if (!exitsPlay() || !toastListeners.size) return removeToast(id);
-  toasts = toasts.map((t) => (t.id === id ? { ...t, leaving: true } : t));
+  if (immediate || !exitsPlay() || !toastListeners.size) {
+    toasts.splice(i, 1);
+    item.onClose?.();
+  } else {
+    if (item.leaving) return;
+    item.leaving = true;
+    setTimeout(dropToast, EXIT_MS.toast + 120, id, true); // the exit's end may never come (a hidden tab)
+  }
   toastsChanged();
-  setTimeout(() => removeToast(id), EXIT_MS.toast + 120); // the exit's end may never come (a hidden tab)
 }
 
 /** Takes off the toasts showing `text`: a later toast that says it and more replaces them instead of stacking on them. */
 export function dropToastsSaying(text: string) {
-  for (const t of toasts) if (t.text === text) dropToast(t.id);
+  for (const t of [...toasts]) if (t.text === text) dropToast(t.id);
 }
 
 /** Holds every toast's time while a mouse pointer or the focus is on one (WCAG 2.2.1), and lets it run on after. */
@@ -1570,7 +1607,7 @@ function pauseToasts(on: boolean) {
       timer.left -= now - timer.since;
     } else {
       timer.since = now;
-      timer.handle = setTimeout(() => dropToast(id), Math.max(0, timer.left));
+      timer.handle = setTimeout(dropToast, Math.max(0, timer.left), id);
     }
   }
 }
@@ -1585,28 +1622,29 @@ export const UNDO_TOAST_MS = 5000;
 /** Shows a line at the bottom. While the hub is out of reach an error that is about it (lib/feedback.ts
  *  isOfflineError) is one calm "didn't go through" at most every few seconds; any other error keeps its words. The
  *  same line again within a few seconds is folded; one with a button always shows. At most three at a time: a fourth
- *  sends the oldest away. */
-export function toast(text: string, tone: Toast["tone"] = "info", action?: ToastAction) {
+ *  sends the oldest away. A shown toast returns a handle for immediate removal. */
+export function toast(text: string, tone: Toast["tone"] = "info", action?: ToastAction, onClose = action?.onClose): void | (() => void) {
   const shown = action ? { text, tone } : gate.pass(text, tone, offlineNow(), Date.now());
   if (!shown) return;
   const id = ++toastId;
   // Make room without evicting a sticky recovery notice: ordinary errors yield first, even when the notice is oldest.
   const active = toasts.filter((t) => !t.leaving);
-  let excess = Math.max(0, active.length - 2);
+  let excess = active.length - 2;
   for (const item of active) {
     if (excess <= 0) break;
     if (item.action?.sticky) continue;
     dropToast(item.id);
     excess--;
   }
-  toasts = [...toasts, { id, text: shown.text, tone: shown.tone, action }];
+  toasts.push({ ...shown, id, action, onClose });
   // One with a button stays long enough to reach it.
   const ms = action ? Math.max(UNDO_TOAST_MS, action.durationMs ?? 0) : shown.tone === "error" ? 5200 : 2800;
-  if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(() => dropToast(id), ms) });
+  if (!action?.sticky) toastTimers.set(id, { left: ms, since: Date.now(), handle: toastsPaused ? undefined : setTimeout(dropToast, ms, id) });
   toastsChanged();
+  return () => dropToast(id, true);
 }
 
-const keyboardUp = () => keyboardFrame(window.innerHeight, window.visualViewport) !== undefined;
+const keyboardUp = () => !!keyboardFrame(window.innerHeight, window.visualViewport);
 
 /** The toasts. `lift` places them on a narrow screen (ui/toast-lift.tsx): phone-only, so the app hands it in from a
  *  chunk of its own, loaded once the screen is narrow; until it is in, they sit at the bottom of the page, then move. */
@@ -1614,7 +1652,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
   const [, force] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const rows = useRef(new Map<number, HTMLDivElement>());
-  const lifting = useMedia(NARROW_QUERY) && toasts.length > 0 && Lift !== undefined;
+  const lifting = useMedia(NARROW_QUERY) && toasts.length > 0;
   // where each row was on screen just before the list changed, and the glides and exits that are running
   const before = useRef(new Map<number, number>());
   const glides = useRef(new Map<number, Animation>());
@@ -1652,7 +1690,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
       if (!item.leaving || !el || exiting.current.has(item.id)) continue;
       exiting.current.add(item.id);
       glides.current.get(item.id)?.cancel();
-      el.animate(TOAST_OUT, { duration: EXIT_MS.toast, easing: EASE, fill: "forwards" }).finished.then(() => removeToast(item.id), () => {});
+      el.animate(TOAST_OUT, { duration: EXIT_MS.toast, easing: EASE, fill: "forwards" }).finished.then(() => dropToast(item.id, true), () => {});
     }
     for (const id of [...glides.current.keys(), ...exiting.current]) {
       if (toasts.some((t) => t.id === id)) continue;
@@ -1661,8 +1699,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
     }
   });
   // held while the pointer or the focus is on a toast that is still there (one that went takes its hold with it)
-  const live = (id: number | null) => id !== null && toasts.some((t) => t.id === id && !t.leaving);
-  const paused = live(hovered) || live(focused);
+  const paused = toasts.some((t) => !t.leaving && (t.id === hovered || t.id === focused));
   useEffect(() => pauseToasts(paused), [paused]);
   useEffect(() => () => pauseToasts(false), []);
   return createPortal(
@@ -1698,7 +1735,7 @@ export function Toasts({ lift: Lift }: { lift?: ComponentType<ToastLiftProps> })
             </button>
           )}
           {item.action && (
-            <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold text-accent hover:underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
+            <button type="button" className="touch-hit ml-1 shrink-0 whitespace-nowrap font-semibold underline [@media(pointer:coarse)]:before:inset-x-[min(--spacing(-2),calc(50%-22px))]"
               onClick={() => { item.action?.run(); dropToast(item.id); }}>
               {item.action.label}
             </button>

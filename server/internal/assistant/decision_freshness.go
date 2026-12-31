@@ -1,10 +1,25 @@
 package assistant
 
 import (
+	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+func hydrateTodoFreshness(ctx context.Context, st Store, list []listedTodo, selected map[string]bool, now time.Time) {
+	reader, _ := st.(overviewdigest.LifecycleReader)
+	overviewdigest.HydrateDecisionFreshness(ctx, reader, selected, now, len(list), func(i int) (string, bool, *assistantwire.TodoLifecycle, assistantwire.DecisionCheck, time.Time, bool) {
+		row := &list[i]
+		var check assistantwire.DecisionCheck
+		if row.Ask != nil {
+			check = row.Ask.SourceCheck
+		}
+		since, waiting := todoDecisionWaitingSince(*row)
+		return row.ID, row.DoneAt == nil, &row.TodoLifecycle, check, since, waiting
+	})
+}
 
 // todoDecisionWaitingSince is when a row's current owner wait began, mirroring the web Overview's
 // decisionSinceAt: the ask's asked_at, the latest supervision review, else creation for an ask to-do.
@@ -24,25 +39,4 @@ func todoDecisionWaitingSince(t listedTodo) (time.Time, bool) {
 		return t.CreatedAt, true
 	}
 	return time.Time{}, false
-}
-
-// whyOwnerFromCardSource restores the decision risk class the ask_user card carried before it expired into
-// a question-to-do. Hydration needs it for the overview digest's hard hints and the web's detail-review gate.
-func whyOwnerFromCardSource(src string) string {
-	switch src {
-	case cardDecisionOutward:
-		return "visible_to_others"
-	case cardDecisionIrreversible, cardPlanMoney:
-		return "irreversible"
-	case cardDecisionOwnerKnows:
-		return "only_owner_knows"
-	case cardDecisionDirection:
-		return "priority"
-	}
-	return ""
-}
-
-// keep the shared rule reachable from tests and callers in this package without importing assistantwire directly.
-func decisionFreshness(state assistantwire.OverviewLifecycleState, expiresAt, since time.Time, waiting bool, now time.Time) (assistantwire.TodoFreshnessGroup, string) {
-	return assistantwire.DecisionFreshness(state, expiresAt, since, waiting, now)
 }

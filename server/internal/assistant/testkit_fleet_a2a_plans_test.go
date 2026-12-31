@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -645,7 +646,7 @@ func boxAgent(sid string) proto.Session {
 }
 
 // onBoxTask puts agent sid of box on a new todo of origin ("": the user's own), supervised by origin when doneWhen is
-// given, closed when closed.
+// given, and marked done by the owner when closed (a failed start after the agent's round stays open since #42965).
 func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWhen ...string) Todo {
 	t.Helper()
 	ctx := t.Context()
@@ -660,7 +661,7 @@ func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWh
 		t.Fatal(err)
 	}
 	if closed {
-		if err := s.failTodo(ctx, todo.ID, "test"); err != nil {
+		if err := s.ownerDoneTodo(ctx, todo.ID, "test"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -858,10 +859,9 @@ func switchTool(ft *fleetTest, args map[string]any) (string, error) {
 
 // cardAwaited: card id's waiter is done announcing it (its route, the relay and lists that publishes) and waits on it.
 func cardAwaited(s *Service, id string) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	p := s.fleet.interactions[id] // await makes resolved once the announcement is done (awaitOnce)
-	return p != nil && p.resolved != nil
+	return s.fleet.cards.Has(id) && !slices.ContainsFunc(goroutineStacks(), func(st string) bool { // registered, not waiting yet
+		return strings.Contains(st, ".waitRegisteredInteraction(") && !strings.Contains(st, ").await(")
+	})
 }
 
 func waitAgentTabNaming(t *testing.T, s *Service) {
@@ -879,7 +879,7 @@ func agentTasksOn(t *testing.T, s *Service) {
 
 func closeOnEnd(t *testing.T, s *Service, on bool) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.CloseEndedTerminals = &on })
+	setSettings(t, s, func(v *Settings) { v.Closing.CloseEnded(on) })
 }
 
 // retireCalls are the node calls that stop or close an agent, each with what it asked.
@@ -1129,7 +1129,7 @@ func agentRow(id, launcher, status string) proto.Session {
 func waitFleetOrder(t *testing.T, s *Service) {
 	t.Helper()
 	done := make(chan struct{})
-	s.inOrder(func() { close(done) })
+	s.logicalHistory().InOrder(func() { close(done) })
 	recvWithin(t, done, 5*time.Second, "fleet event queue did not drain")
 }
 
@@ -1152,11 +1152,11 @@ type restoredTodoCIStore struct {
 	todoStore
 	doneAt     time.Time
 	reopenedAt *time.Time
-	failTodo   bool
+	failTodo   atomic.Bool // flipped while settle timers read todos
 }
 
 func (s *restoredTodoCIStore) ListTodos(context.Context) ([]db.TodoRow, error) {
-	if s.failTodo {
+	if s.failTodo.Load() {
 		return nil, errors.New("todo database unavailable")
 	}
 	if s.doneAt.IsZero() {
@@ -1216,7 +1216,7 @@ func retryDecisionFixture(t *testing.T, st *workMemStore) (*Service, *fakeHub) {
 	f.sessions["box"] = nil
 	f.hello.Agents.Triage.MaxRetries = 1
 	s := newServiceOn(t, f, st)
-	if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Decide: true, Wake: true, AutoContinue: true}); err != nil {
+	if err := s.putTriageSwitches(context.Background(), TriageSwitches{Enabled: true, Decide: true, Wake: true, AutoContinue: true, TransientRetry: new(true)}); err != nil {
 		t.Fatal(err)
 	}
 	failed := apiErrorTurn("s1", recoveryFirstError)
@@ -1263,7 +1263,7 @@ func workService(t *testing.T) (*Service, *fakeHub) {
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	s := newTestService(t, f)
-	s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true}
+	s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true, TransientRetry: new(true)}
 	return s, f
 }
 
@@ -1278,7 +1278,7 @@ func stopped(id, last string) proto.Session {
 // apiErrorTurn is stopped with the model API error its turn ended in (the hub's turn_error).
 func apiErrorTurn(id, errText string) proto.Session {
 	c := stopped(id, errText)
-	c.TurnError = errText
+	c.StartedByPersona, c.TurnError = true, errText
 	return c
 }
 

@@ -68,7 +68,27 @@ struct WebPublishConfirmCard: View {
             .task(id: interaction.uid) {
                 let deps = WebPublishConfirmModel.Deps(
                     api: { [weak model] in model?.api(interaction.group) ?? model?.api },
-                    appURL: { [weak model] in model?.link(interaction.group)?.config.url ?? model?.hub?.config.url }
+                    appURL: { [weak model] in model?.link(interaction.group)?.config.url ?? model?.hub?.config.url },
+                    canAct: { [weak model] in model?.canActOnCard(interaction) == true },
+                    publishDraft: { [weak model] id, revision, sha, lifetime, autoUpdate in
+                        guard let model else { return nil }
+                        return try await model.publishArtifactDraft(
+                            for: interaction,
+                            id: id,
+                            expectedRevision: revision,
+                            contentSHA256: sha,
+                            lifetime: lifetime,
+                            autoUpdate: autoUpdate
+                        )
+                    },
+                    declineDraft: { [weak model] id, revision in
+                        guard let model else { return nil }
+                        return try await model.declineArtifactDraft(
+                            for: interaction,
+                            id: id,
+                            expectedRevision: revision
+                        )
+                    }
                 )
                 let initialConfig = WebPublishingAvailability.shared.group == interaction.group
                     ? WebPublishingAvailability.shared.config
@@ -211,12 +231,15 @@ struct WebPublishDraftReviewSheet: View {
 /// Shared body rendering draft metadata, warnings, isolated preview launcher, lifetime picker,
 /// auto-update opt-in, and post-publish / declined states.
 struct WebPublishDraftDetailBody: View {
+    @Environment(\.cardLocked) private var cardLocked
     @Bindable var model: WebPublishConfirmModel
     var group: String = ""
     var onOpenPreview: (WebPublishingPreviewTarget) -> Void
     var onCopyLink: (String) -> Void
     var onManagePages: () -> Void
     var onOpenSession: ((SessionKey) -> Void)? = nil
+
+    private var inputsDisabled: Bool { model.isBusy || cardLocked }
 
     var body: some View {
         switch model.phase {
@@ -383,7 +406,7 @@ struct WebPublishDraftDetailBody: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .disabled(model.isBusy)
+                    .disabled(inputsDisabled)
                     .accessibilityIdentifier("web-publish.lifetime-picker")
                 }
             }
@@ -395,7 +418,7 @@ struct WebPublishDraftDetailBody: View {
                             .font(Theme.Font.secondaryMedium)
                             .foregroundStyle(Theme.primaryText)
                     }
-                    .disabled(model.isBusy)
+                    .disabled(inputsDisabled)
                     .accessibilityIdentifier("web-publish.auto-update-toggle")
                     Text(WebPublishingText.autoUpdateOptInHint(for: model.payload.origin))
                         .font(Theme.Font.label)
@@ -425,7 +448,7 @@ struct WebPublishDraftDetailBody: View {
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
-                .disabled(model.isBusy)
+                .disabled(inputsDisabled)
                 .accessibilityIdentifier("web-publish.lifetime-picker")
             }
             if let note = model.expiryNote() {
@@ -651,11 +674,14 @@ struct WebPublishWarningsBox: View {
 
 /// Sticky confirm / decline buttons using `StackingButtonRow` so button labels never wrap.
 struct WebPublishConfirmFooter: View {
+    @Environment(\.cardLocked) private var cardLocked
     var model: WebPublishConfirmModel
     var onPublished: ((WebPublishing.Artifact) -> Void)? = nil
     var onDeclined: (() -> Void)? = nil
     /// The upload sheet's review has no Don't Publish: closing the sheet discards its draft (#26825).
     var showsDecline = true
+
+    private var actionsDisabled: Bool { model.isBusy || cardLocked }
 
     var body: some View {
         StackingButtonRow(spacing: Theme.Space.s) {
@@ -668,6 +694,7 @@ struct WebPublishConfirmFooter: View {
 
     private var declineButton: some View {
         Button {
+            guard !cardLocked else { return }
             Haptics.tap()
             Task {
                 if await model.decline() {
@@ -684,12 +711,13 @@ struct WebPublishConfirmFooter: View {
             .frame(maxWidth: .infinity)
         }
         .themedButton()
-        .disabled(model.isBusy)
+        .disabled(actionsDisabled)
         .accessibilityIdentifier("web-publish.decline")
     }
 
     private var publishButton: some View {
         Button {
+            guard !cardLocked else { return }
             Haptics.tap()
             Task {
                 if let artifact = await model.publish() {
@@ -708,7 +736,7 @@ struct WebPublishConfirmFooter: View {
             .frame(maxWidth: .infinity)
         }
         .themedButton(prominent: true)
-        .disabled(model.isBusy)
+        .disabled(actionsDisabled)
         .accessibilityIdentifier("web-publish.confirm")
     }
 }

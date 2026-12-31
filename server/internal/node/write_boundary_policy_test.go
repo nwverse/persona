@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -92,8 +93,8 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 	}
 	enforced := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
 	n.mu.Lock()
-	n.processes.Register("conv", "", &assistantProc{id: "conv", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})})
-	n.processes.Register("codex-conv", "", &assistantProc{id: "codex-conv", agent: "codex", writeLaunchPolicy: enforced, exited: make(chan struct{})})
+	n.processes.Register("conv", "", testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude", WritePolicy: enforced}))
+	n.processes.Register("codex-conv", "", testProc(agentexec.ProcessStart{ID: "codex-conv", Agent: "codex", WritePolicy: enforced}))
 	n.takeAssistantLocked("conv")
 	n.takeAssistantLocked("codex-conv")
 	n.mu.Unlock()
@@ -112,11 +113,12 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 		t.Fatalf("a start that is not the main conversation's dropped what was kept: %+v", got)
 	}
 	// A process that crashes is taken out by its exit, not by a stop: its replacement keeps the boundary too.
-	crashed := &assistantProc{id: "crashed", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
+	crashed := testProc(agentexec.ProcessStart{ID: "crashed", Agent: "claude", WritePolicy: enforced})
 	n.mu.Lock()
 	n.processes.Register("crashed", "", crashed)
 	n.mu.Unlock()
-	n.detachReaped(crashed, "crashed", "", nil)
+	crashed.WaitedFor()
+	n.detachReaped(crashed)
 	if got := n.launchWritePolicy(ctx, "crashed", main); !got.Equal(enforced) {
 		t.Fatalf("replacement of a crashed protected process starts with %+v, want %+v", got, enforced)
 	}
@@ -135,29 +137,27 @@ func TestWriteLaunchPolicyWithoutAPolicy(t *testing.T) {
 // two connections.
 func TestWriteLaunchPolicyKeptAcrossConnections(t *testing.T) {
 	before, _ := testNode(t)
+	k := residentOf(before)
 	enforced := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
-	k := newAssistantKeeper()
-	stopped := &assistantProc{id: "stopped", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
-	stopped.reaped.Store(true) // a process that cannot be kept is stopped at the hand-over
-	before.mu.Lock()
+	stopped := testProc(agentexec.ProcessStart{ID: "stopped", Agent: "claude", WritePolicy: enforced})
+	stopped.WaitedFor() // a process that cannot be kept is stopped at the hand-over
+	before.processes.Register("stopped", "", stopped)
 	before.policy.Keep("ended-before", enforced)
-	stop := k.keep(before, map[string]*assistantProc{"stopped": stopped})
-	before.mu.Unlock()
+	stop := before.leaves()
 	if len(stop) != 1 {
 		t.Fatalf("hand-over stops %d processes, want 1", len(stop))
 	}
-	between := &assistantProc{id: "between", agent: "claude", writeLaunchPolicy: enforced, exited: make(chan struct{})}
-	k.mu.Lock()
-	k.sessions.Set("between", between)
-	k.mu.Unlock()
-	k.forget(between, false) // exited between the two connections
+	between := testProc(agentexec.ProcessStart{ID: "between", Agent: "claude", WritePolicy: enforced})
+	before.seat().Keep(between)
+	before.seat().Forget(between, false) // exited between the two connections
 
 	if got := before.launchWritePolicy(context.Background(), "ended-before", modelExecution{IsMain: true}); !got.Equal(enforced) {
 		t.Fatalf("a start still under way on the old connection lost the kept boundary: %+v", got)
 	}
 
 	after, _ := testNode(t) // no manager: no policy to go by
-	k.adopt(after)
+	k.joins(after)
+	after.takeOverAssistants()
 	main := modelExecution{IsMain: true}
 	for _, id := range []string{"ended-before", "stopped", "between"} {
 		if got := after.launchWritePolicy(context.Background(), id, main); !got.Equal(enforced) {

@@ -3,11 +3,16 @@
 package node
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
 
 func fixture(t *testing.T, name string) string {
@@ -105,25 +110,22 @@ claude() { command claude "$@"; }`
 	}
 }
 
-// codex found by the script is a launcher of its own: here one in ~/.local/bin, where the node looks besides the PATH.
-// The script's other fixed directories are this machine's (fixedBins): asNode leaves them out, and a change to them
-// is told here.
+// Keep machine-wide directories out of asNodeIn. Each user directory
+// must be sufficient for discovery with an otherwise minimal PATH.
 func TestCodexOnTheMachineIsALauncher(t *testing.T) {
-	if !strings.Contains(launcherScript, `PATH="$PATH:$HOME/.local/bin`+fixedBins+`"`) {
-		t.Fatal("launcherScript's directories changed: update fixedBins")
+	if !strings.Contains(launcherScript, `PATH="$PATH:$HOME/.local/bin`+fixedBins+`:$HOME/.harmonybrew/bin:$HOME/.harmonybrew/sbin"`) {
+		t.Fatal("launcherScript's search directories changed")
 	}
-	home := t.TempDir()
-	bin := filepath.Join(home, ".local", "bin")
-	if err := os.MkdirAll(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	list, codex, _, _ := mergeLaunchers(asNodeIn(t, home, `alias ll="ls -l"`, launcherScript))
-	list = withoutInstalledWorkAgents(list)
-	if len(list) != 1 || list[0].Name != "codex" || list[0].Agent != "codex" || len(codex["codex"]) != 1 {
-		t.Fatalf("got %v, codex %v", list, codex)
+	for _, dir := range []string{".local/bin", ".harmonybrew/bin", ".harmonybrew/sbin"} {
+		t.Run(dir, func(t *testing.T) {
+			home := t.TempDir()
+			writeScript(t, filepath.Join(home, dir, "codex"), "#!/bin/sh\n", 0o700)
+			list, codex, _, _ := mergeLaunchers(asNodeIn(t, home, `alias ll="ls -l"`, launcherScript))
+			list = withoutInstalledWorkAgents(list)
+			if len(list) != 1 || list[0].Name != "codex" || list[0].Agent != "codex" || len(codex["codex"]) != 1 {
+				t.Fatalf("got %v, codex %v", list, codex)
+			}
+		})
 	}
 }
 
@@ -155,12 +157,12 @@ func TestParseAliasLaunchers(t *testing.T) {
 
 // The launcher page's probe works on aliases too: the variables in front of claude reach it.
 func TestProbeOfAnAlias(t *testing.T) {
-	out := asNode(t, fixture(t, "aliases.zsh"), probeScript("dmcc"))
-	p, ok := parseProbe(out)
+	out := asNode(t, fixture(t, "aliases.zsh"), mprobe.Script("dmcc"))
+	p, ok := mprobe.ParseProbe(out)
 	if !ok {
-		t.Fatalf("no probe output (%d lines, agent line: %v)", strings.Count(out, "\n"), strings.Contains(out, probeMarker+" agent"))
+		t.Fatalf("no probe output (%d lines, agent line: %v)", strings.Count(out, "\n"), strings.Contains(out, mprobe.LauncherProbeMarker+" agent"))
 	}
-	d := LauncherDetail(p)
+	d := mprobe.LauncherDetail(p)
 	if d.Agent != "claude" || d.BaseURL != "https://gw-b.example.com" || d.Auth != "ANTHROPIC_AUTH_TOKEN" {
 		t.Fatalf("%+v", d)
 	}
@@ -177,11 +179,11 @@ func TestProbeOfAnAlias(t *testing.T) {
 // What "View definition" shows for an alias (whence -f prints its text): keys masked, a token starting with "-" too.
 func TestRedactAliasDefinition(t *testing.T) {
 	def := `CLAUDE_CODE_NO_FLICKER=1 ANTHROPIC_BASE_URL=https://gw-b.example.com ANTHROPIC_AUTH_TOKEN=-fakeTokenWithALeadingDash000000000000 claude --dangerously-skip-permissions`
-	got := redactSecrets(def)
+	got := secretref.MaskFreeText(def)
 	if strings.Contains(got, "fakeToken") || !strings.Contains(got, "https://gw-b.example.com") || !strings.Contains(got, "--dangerously-skip-permissions") {
 		t.Fatalf("redacted: %s", got)
 	}
-	if got := redactSecrets(`ANTHROPIC_AUTH_TOKEN=sk-fake-aaaaaaaaaaaaaaaaaaaa claude`); strings.Contains(got, "aaaaaaaa") {
+	if got := secretref.MaskFreeText(`ANTHROPIC_AUTH_TOKEN=sk-fake-aaaaaaaaaaaaaaaaaaaa claude`); strings.Contains(got, "aaaaaaaa") {
 		t.Fatalf("redacted: %s", got)
 	}
 }
@@ -240,8 +242,36 @@ func TestMergeLaunchersLeavesLauncherDefaultModelsEmpty(t *testing.T) {
 func TestAliasLauncherEnvironmentReset(t *testing.T) {
 	words := []string{"export", "ANTHROPIC_BASE_URL=https://old.example.com", ";",
 		"ANTHROPIC_MODEL=old", "env", "-i", "claude", "--model", "explicit"}
-	got, _, ok := aliasLauncher(words)
+	got, _, ok := claude.ParseAlias(words, userHome())
 	if !ok || got.BaseURL != "" || got.Model != "explicit" {
 		t.Errorf("launcher after environment reset: %+v, found=%t", got, ok)
+	}
+}
+
+// A codex alias followed by another command (`codex; echo done`, `codex && notify`) is not a
+// single-command codex launcher and must not be listed.
+func TestCodexAliasWithASecondCommandIsRejected(t *testing.T) {
+	rec := func(words ...string) string { return strings.Join(words, "\x1f") + "\x1f\x1e" }
+	out := rec("cx", "codex", ";", "echo", "done") + rec("cy", "codex", "&&", "notify")
+	list, _ := parseCodexAliases(out)
+	if len(list) != 0 {
+		t.Fatalf("multi-command codex aliases listed: %+v", list)
+	}
+}
+
+// A Codex alias that carries its own permission choice cannot run a read-only session: Persona's read-only flags would
+// compete with it.
+func TestCodexAliasWithPermissionFlagsIsReadonlyUnsupported(t *testing.T) {
+	rec := func(words ...string) string { return strings.Join(words, "\x1f") + "\x1f\x1e" }
+	list, _ := parseCodexAliases(rec("bypass", "codex", "--dangerously-bypass-approvals-and-sandbox") +
+		rec("config", "codex", "-c", "sandbox_mode=workspace-write") +
+		rec("sandbox", "codex", "-s", "workspace-write") +
+		rec("plain", "codex", "-m", "gpt-5"))
+	got := map[string]bool{}
+	for _, l := range list {
+		got[l.Name] = l.ReadonlyUnsupported
+	}
+	if want := map[string]bool{"bypass": true, "config": true, "sandbox": true, "plain": false}; !maps.Equal(got, want) {
+		t.Fatalf("read-only unsupported = %v, want %v", got, want)
 	}
 }

@@ -173,7 +173,7 @@ export function took(s: number): string {
 
 export type Tone = "green" | "red" | "neutral" | "orange";
 
-function taskState(status: string | undefined) {
+export function taskState(status: string | undefined) {
   switch (status) {
     case "completed": return "lib-tasks.state_done";
     case "failed": return "lib-tasks.state_failed";
@@ -197,16 +197,6 @@ export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: 
   if (state) return { text: withRan(t(state)), tone: n.status === "completed" ? "green" : n.status === "failed" ? "red" : "neutral" };
   if (n.exit_code !== undefined && n.exit_code !== 0) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
   return null;
-}
-
-/** The badge on the call that started background work: "Background · running" / "Background · done" / "Background · 3 events". */
-export function taskBadge(notes: TaskNote[]): { text: string; failed: boolean } {
-  const events = notes.filter((n) => n.status === "event").length;
-  const last = notes.findLast((n) => n.status !== "event");
-  const key = taskState(last?.status);
-  if (!last || !key) return { text: events > 0 ? t("lib-tasks.badge_events", { count: events }) : t("lib-tasks.badge_running"), failed: false };
-  const state = t(key);
-  return { text: events > 0 ? t("lib-tasks.badge_state_events", { state, count: events }) : t("lib-tasks.badge_state", { state }), failed: taskFailed(last) };
 }
 
 /** A wake notice in one line: the hub's text when it read the notification (`task`), else worked out from an older
@@ -291,11 +281,19 @@ export function subagentTitle(a: Subagent): string {
 // ── a subagent call in the chat (its card, cindy's AgentTaskCard) ──
 
 /** What an Agent / Task call returned when it only started the subagent in the background. */
-const LAUNCH_RECEIPT = /^\s*(?:Async agent launched|This is an internal ID for your use|Created the following subagent:|Subagent started:|Subagent conversationId:)/;
+const LAUNCH_RECEIPT = /^\s*(?:Async agent launched|This is an internal ID for your use|Created the following (?:[1-9][0-9]* )?subagents?:|Subagent started:|Subagent conversationId:)/;
 
-/** The subagent an Agent / Task call launched, by the call's tool_use_id (a nested subagent's card: `subagentCall`). */
-export function subagentFor(all: Subagent[], use: Item): Subagent | undefined {
-  return use.tool_use_id ? all.find((a) => subagentCall(a) === use.tool_use_id) : undefined;
+/** The subagent an Agent / Task call launched: by tool_use_id first, then by launched subagent id from the tool
+ *  result (for live streaming calls before disk export or older nodes whose call digest differs). */
+export function subagentFor(all: Subagent[], use: Item, result?: Item): Subagent | undefined {
+  if (use.tool_use_id) {
+    const direct = all.find((a) => subagentCall(a) === use.tool_use_id);
+    if (direct) return direct;
+  }
+  if (!result) return undefined;
+  const launched = launchedBy(result)?.toLowerCase();
+  if (!launched) return undefined;
+  return all.find((a) => a.id.toLowerCase() === launched);
 }
 
 export function isLaunchReceipt(result?: Item): boolean {

@@ -23,6 +23,8 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+const maxSelfCardWireCache = 2
+
 // HubSupportsWireApplicability reports whether the Hub advertised the
 // memory_applicability capability during initialize.
 func HubSupportsWireApplicability(caps []string) bool {
@@ -2072,12 +2074,17 @@ func (v *poolRoomView) lookupSelfCardWireState(ck selfCardWireCacheKey) (*wirePo
 	return nil, false
 }
 
-func (v *poolRoomView) getOrBuildSelfCardWireState(ck selfCardWireCacheKey, build func() *wirePoolState) *wirePoolState {
-	ws, _ := v.getOrBuildSelfCardWireStateCtx(context.Background(), ck, build)
+type selfCardWireBuildKey struct {
+	ck       selfCardWireCacheKey
+	placeVer string
+}
+
+func (v *poolRoomView) getOrBuildSelfCardWireState(ck selfCardWireCacheKey, placeIndex *WirePlaceIndex, build func() *wirePoolState) *wirePoolState {
+	ws, _ := v.getOrBuildSelfCardWireStateCtx(context.Background(), ck, placeIndex, build)
 	return ws
 }
 
-func (v *poolRoomView) getOrBuildSelfCardWireStateCtx(ctx context.Context, ck selfCardWireCacheKey, build func() *wirePoolState) (*wirePoolState, error) {
+func (v *poolRoomView) getOrBuildSelfCardWireStateCtx(ctx context.Context, ck selfCardWireCacheKey, placeIndex *WirePlaceIndex, build func() *wirePoolState) (*wirePoolState, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -2089,11 +2096,18 @@ func (v *poolRoomView) getOrBuildSelfCardWireStateCtx(ctx context.Context, ck se
 	if ws, ok := v.lookupSelfCardWireState(ck); ok {
 		return ws, nil
 	}
-	return v.selfCardWireSF.DoCtx(ctx, ck, func() *wirePoolState {
+	var placeVer string
+	if placeIndex != nil {
+		placeVer = placeIndex.Version
+	}
+	return v.selfCardWireSF.DoCtx(ctx, selfCardWireBuildKey{ck: ck, placeVer: placeVer}, func() *wirePoolState {
 		if ws, ok := v.lookupSelfCardWireState(ck); ok {
 			return ws
 		}
 		ws := build()
+		if !placeIndex.Cacheable() {
+			return ws
+		}
 		for {
 			curPtr := v.selfCardWireCache.Load()
 			var cur []selfCardWireCacheEntry
@@ -2106,7 +2120,7 @@ func (v *poolRoomView) getOrBuildSelfCardWireStateCtx(ctx context.Context, ck se
 				}
 			}
 			var next []selfCardWireCacheEntry
-			if len(cur) >= maxPoolCache {
+			if len(cur) >= maxSelfCardWireCache {
 				next = make([]selfCardWireCacheEntry, len(cur))
 				copy(next, cur[1:])
 				next[len(next)-1] = selfCardWireCacheEntry{key: ck, state: ws}
@@ -2237,6 +2251,99 @@ func evalWirePoolItemCore(st *store.State, id string, direct *entry.Entry, backi
 		}
 	}
 	return false, false, WireFoldResult{}
+}
+
+type standingWireGate struct {
+	opts    WireFoldOptions
+	enabled bool
+}
+
+func newStandingWireGate(opts ResidentOptions, asOfDay string) standingWireGate {
+	var gate standingWireGate
+	if !opts.WireApplicabilityActive || opts.WireFoldOptions == nil {
+		return gate
+	}
+	gate.opts = *opts.WireFoldOptions
+	if gate.opts.Now == "" {
+		gate.opts.Now = asOfDay
+	}
+	src := gate.opts.Source
+	if src == nil {
+		src = opts.ClaimsSource
+	}
+	sameSrc := gate.opts.Source == nil || (opts.ClaimsSource != nil && gate.opts.Source == opts.ClaimsSource)
+	if sameSrc && src != nil && src.Active() && src.CorrectionsLoaded {
+		gate.opts.Source = src
+		gate.enabled = true
+	}
+	return gate
+}
+
+// evaluate applies the same wire exclusion rules before standing arbitration.
+// The returned raw fold is cached by applicability; other selectors may ignore it.
+func (g standingWireGate) evaluate(c Candidate, hasFold bool, folded settle.WireApplicability, opts ResidentOptions, alreadyBlocked bool) (bool, *settle.WireApplicability) {
+	if !g.enabled || !readingMayBeWireNoSend(c.ApplicabilityReading, c.ApplicabilityCorrections) {
+		return false, nil
+	}
+	wireID := strings.TrimSpace(c.ID)
+	if wireID == "" {
+		wireID = strings.TrimSpace(c.ApplicabilityReading.ID)
+	}
+	var itemAudit WireApplicabilityAudit
+	var auditPtr *WireApplicabilityAudit
+	if opts.wirePreExcludeAudit != nil {
+		auditPtr = &itemAudit
+	}
+	var wRes WireFoldResult
+	evaluatedWire := false
+	if opts.wireBackingFn != nil {
+		liveBacking := opts.wireBackingFn(c)
+		if len(liveBacking) > 0 {
+			wRes = FoldEntriesForWire(wireID, liveBacking, g.opts, auditPtr)
+			evaluatedWire = true
+		}
+	} else if hasFold && !g.opts.HubReincluded {
+		exclDropUserGrade := false
+		if !folded.NoSend && len(folded.Violations) == 0 && slices.Contains(folded.Inexact, settle.FoldInexactExclusionDrop) {
+			exclDropUserGrade = droppedPlaceExclusionIsUserGrade(*c.ApplicabilityReading, c.ApplicabilityCorrections, g.opts, folded)
+		}
+		if auditPtr != nil {
+			auditPtr.Evaluated++
+		}
+		wRes = finalizeFoldedWireWithContext(wireID, *c.ApplicabilityReading, c.ApplicabilityCorrections, folded, nil, exclDropUserGrade, g.opts, auditPtr)
+		evaluatedWire = true
+	} else {
+		wRes = foldReadingForWire(wireID, *c.ApplicabilityReading, c.ApplicabilityCorrections, nil, g.opts, auditPtr, false)
+		evaluatedWire = true
+	}
+	if evaluatedWire && !wRes.NoSend && wRes.Where == nil && wRes.Who == nil && wRes.When == nil &&
+		g.opts.Source != nil && g.opts.Source.Active() {
+		rr := exitline.ResolvedReading{
+			Reading:             *c.ApplicabilityReading,
+			Corrections:         c.ApplicabilityCorrections,
+			PerEntryCorrections: true,
+		}
+		if evalWirePoolUnavailableFallbackToAudit(wireID, rr, g.opts, g.opts.Source, auditPtr) {
+			wRes.NoSend = true
+		}
+	}
+	noSend := wRes.NoSend || ruleExecutorIntersectionEmpty(wRes.Who, c.ruleExecutors)
+	if evaluatedWire && noSend {
+		if !alreadyBlocked {
+			if opts.YieldStats != nil {
+				opts.YieldStats.WireNoSend++
+			}
+			if auditPtr != nil {
+				opts.wirePreExcludeAudit.Merge(auditPtr)
+			}
+		}
+		return true, nil
+	}
+	if evaluatedWire && c.ID != "" && !g.opts.HubReincluded {
+		raw := wRes.Raw
+		return false, &raw
+	}
+	return false, nil
 }
 
 type standingWireTask struct {
@@ -3182,16 +3289,53 @@ func applyWirePoolState(ent Entry, ws *wirePoolState, unifiedLine bool) (Entry, 
 	return applyWirePoolStateAt(ent, ws, -1, unifiedLine)
 }
 
+func ruleExecutorIntersectionEmpty(who *settle.WireWho, allowed []string) bool {
+	if who == nil || who.Mode != settle.WireModeLimited || len(who.Executors) == 0 || len(allowed) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(who.Executors, func(role string) bool { return slices.Contains(allowed, role) })
+}
+
+func applyRuleExecutorAllowlist(ent Entry) (Entry, bool) {
+	if len(ent.ruleExecutors) == 0 {
+		return ent, true
+	}
+	if ent.Who == nil || ent.Who.Mode != settle.WireModeLimited {
+		ent.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: slices.Clone(ent.ruleExecutors)}
+		return ent, true
+	}
+	if ruleExecutorIntersectionEmpty(ent.Who, ent.ruleExecutors) {
+		return Entry{}, false
+	}
+	allowed := make(map[string]struct{}, len(ent.ruleExecutors))
+	for _, role := range ent.ruleExecutors {
+		allowed[role] = struct{}{}
+	}
+	executors := make([]string, 0, len(ent.Who.Executors))
+	for _, role := range ent.Who.Executors {
+		if _, ok := allowed[role]; ok {
+			executors = append(executors, role)
+		}
+	}
+	if len(executors) == 0 {
+		return Entry{}, false
+	}
+	who := cloneWireWho(*ent.Who)
+	who.Executors = executors
+	ent.Who = who
+	return ent, true
+}
+
 func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine bool) (Entry, bool) {
 	if ws == nil {
-		return ent, true
+		return applyRuleExecutorAllowlist(ent)
 	}
 	code, wa, wd, hasDL := ws.lookupSlot(baseIdx, ent.ID, !unifiedLine)
 	if code == wireTripleNoSend {
 		return Entry{}, false
 	}
 	if code == wireTripleNone || code == wireTriplePending {
-		return ent, true
+		return applyRuleExecutorAllowlist(ent)
 	}
 	if wa.where != nil {
 		ent.Where = cloneWireWhere(*wa.where)
@@ -3223,7 +3367,7 @@ func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine
 			}
 		}
 	}
-	return ent, true
+	return applyRuleExecutorAllowlist(ent)
 }
 
 // inspectEntriesClaimsHealth checks persisted Entry.Claims on live backing

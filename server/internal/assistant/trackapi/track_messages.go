@@ -20,31 +20,26 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// trackMessageHost is the root's conversation lookup and machine transport. It is optional so the component's
-// lightweight test Hosts need no machine calls; the production Host always implements it.
-type trackMessageHost interface {
-	TrackConversation(r *http.Request) (proto.Session, bool)
-	TrackMessageItems(ctx context.Context, c proto.Session, limit int) ([]proto.Item, error)
-	SendTrackMessage(ctx context.Context, c proto.Session, text, op string) error
-}
-
 // messageAPI serves a space conversation's words through the space's own route: the conversation must be one the
 // list route shows to the same caller (an open conversation of that space, never one hidden from an extension or by
 // its information policy), else 404. Reading returns only the user's and assistant's words; sending is the owner's
 // message, once per client_msg_id.
-type messageAPI struct{ host trackMessageHost }
+type messageAPI struct{ host MessageHost }
 
 func (c *Component) messageRoutes() {
-	host, ok := c.host.(trackMessageHost)
-	if !ok {
+	if c.messages == nil {
 		return
 	}
-	m := &messageAPI{host: host}
+	m := &messageAPI{host: c.messages}
 	c.host.Handle("GET /api/v1/assistant/tracks/{slug}/conversations/{id}/messages", m.messages)
 	c.host.Handle("POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages", m.send)
 }
 
 var errTrackConversation = errors.New("no such open conversation in this space")
+
+type ownerReceiptHost interface {
+	TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts
+}
 
 func (m *messageAPI) messages(w http.ResponseWriter, r *http.Request) {
 	limit := assistantwire.TrackMessagesLimit
@@ -66,9 +61,19 @@ func (m *messageAPI) messages(w http.ResponseWriter, r *http.Request) {
 		apierr.Call(w, err)
 		return
 	}
+	var receipts conversationhistory.OwnerReceipts
+	if rh, ok := m.host.(ownerReceiptHost); ok {
+		receipts = rh.TrackOwnerReceipts(r.Context(), c)
+	}
+	seenUserItem := len(items) == 0 || items[0].Seq > 1
 	msgs := []assistantwire.AssistantMessage{}
 	for _, it := range items {
-		msg, ok := conversationhistory.Message(it)
+		isFirstUser := false
+		if it.Kind == proto.KindText && it.Role == "user" && !seenUserItem {
+			isFirstUser = true
+			seenUserItem = true
+		}
+		msg, ok := conversationhistory.MessageWithReceipts(it, receipts, isFirstUser)
 		if !ok {
 			continue
 		}

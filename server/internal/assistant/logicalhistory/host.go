@@ -130,12 +130,14 @@ type Component struct {
 	host                Host
 	w                   WritePort
 	branches            branchBook
+	rewound             rewoundMessages
 	logical             LogicalDeviceState
 	pendingInteractions PendingInteractionsFunc
 	openPlanIDs         OpenPlanIDsFunc
 	replyMarksOn        OwnerSettingFunc
 	replyMarks          replyMarkBook
 	contexts            contextbudget.Book // each conversation's last assistant.context answer
+	events              eventQueue
 }
 
 // New is logical history on h and the write port w, with empty books. A history-only test may pass a nil w.

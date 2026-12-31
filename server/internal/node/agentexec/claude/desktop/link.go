@@ -13,8 +13,8 @@ const localIDPrefix = "local_"
 // resumePrefix is the CLI/desktop resume link carrying a transcript id.
 const resumePrefix = "claude://resume?session="
 
-// SessionLink builds the background-open link for a session's local id.
-func SessionLink(localID string) string { return epitaxyPrefix + localID }
+// sessionLink builds the background-open link for a session's local id.
+func sessionLink(localID string) string { return epitaxyPrefix + localID }
 
 // validSessionLink reports whether link is one of the two desktop session
 // links whose id is a valid Persona session identifier. The Windows shell

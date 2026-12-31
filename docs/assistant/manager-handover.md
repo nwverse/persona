@@ -108,8 +108,8 @@ These were checked against the current code.
   assumes the database's clock keeps pace with the manager's.
   - `writerlease.Watch.Bind` ties a send's context to the fence, so a send under way ends with it. `sendRelay` runs the
     node call within it and refuses once it ended; the relay drain runs within it and, when the fence ended before a
-    message went out, leaves the queue as it was. `deliverApprovalResult` runs within it, and a direct send the fence
-    refused is not queued instead. `approvaldurable.JournalFlow.DeliverResults` checks it before every result. What is
+    message went out, leaves the queue as it was. `deliverApprovalResult` runs within it, and queues nothing once
+    the fence ended. `approvaldurable.JournalFlow.DeliverResults` checks it before every result. What is
     left stays in the journal and the relay queue for the next pass or the next manager.
   - A result whose save the store refused because the lease was lost (`JournalBook.Finished`) is rolled back from memory
     and never delivered, so the old process cannot report an outcome that contradicts the one its successor recovers.
@@ -415,7 +415,7 @@ order is fixed:
      switch.
 6. **The manager confirms**, as in [§4.8](#48-confirm).
 7. **The new slot confirms to the edge** (`MsgConfirmed`), and the edge commits. The hub's update confirmation
-   (`finishConfirmation` in `server/internal/hub/selfupdate.go`, which calls the edge's `Confirmed`) additionally waits
+   (`FinishConfirmation` in `server/internal/hub/updateprogram/coordinator.go`, which calls the edge's `Confirmed`) additionally waits
    for its child manager's `confirmed`, or for the switch to be marked a degraded restart (`fallback_restart`).
 
 **Rollback after activation already exists.** This was verified in `server/internal/hubedge/edge_loop.go`.
@@ -558,7 +558,7 @@ Freeze. **Snapshot** means the in-memory part goes into the record.
 | supervise | digests and signals | message to a session | `assistant.supervision_dedup` reserved before dispatch (fenced); `SupervisePending` in `assistant.relay` | **Yes**, pending signals | Drain `sentinelWg`. Snapshot batch deadlines, `digestUrgency`, `taken`, `endedUncertainHolds` (`server/internal/assistant/supervise_signals.go`). |
 | supervise | Agent-send reply waits (`tasks.agentSendWaits`, `server/internal/assistant/tasks.go`) | supervisor wake | none | **No** | **Snapshot.** |
 | notifications | `notify.request` pushes | push | the hub's `handed_over` per (manager, id); ids are random | Partly (the outbox is durable) | Gate. Drain `notifs.deliveryWG`. Snapshot pending follow-ups. |
-| notifications | owner card reminders (`remindTimer`, `reminded`, `server/internal/assistant/fleet_ix.go`) | reminder push | none | **No** | **Snapshot.** |
+| notifications | owner card reminders (`remindTimer`, `reminded`, `server/internal/assistant/conversation/cardbook`) | reminder push | none | **No** | **Snapshot.** |
 | notifications | finished-turn pushes (`turns`, `stopSig`, `pushedSig`) | push | none | **No** | **Snapshot.** |
 | outbox | replay of queued pushes and `ws.broadcast` | push, app update | `manager_outbox` plus the hub's `handed_over` | **Yes** | Gate. |
 | inbox | external routing, triage, progress jobs | model calls, item writes | one `ManagerBackgroundLease` per job | **Yes** | Leases stop renewing while frozen. |

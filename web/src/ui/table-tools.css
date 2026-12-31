@@ -1,0 +1,59 @@
+/* A Markdown table's share and copy buttons, and its right edge (Markdown.tsx, TableBlock; the header row is
+   table-head.css). These rules load with Markdown, off the first screen.
+
+   The buttons show while the mouse is on the header row or on them: over the rows they
+   would stand on the last column's name for as long as the table is read. The keyboard has no header row to point at, so
+   any focus of its own in the table shows them. On a touch screen they are always there, at the table's top. */
+@media (hover: hover) {
+  .md-table:has(> table > thead:hover) > [data-table-copy], .md-table > [data-table-copy]:hover { opacity: 1; }
+  .md-table:has(> table > thead:hover) > [data-table-copy] > button, .md-table > [data-table-copy]:hover > button { pointer-events: auto; }
+}
+.md-table:has(:focus-visible) > [data-table-copy] { opacity: 1; }
+.md-table:has(:focus-visible) > [data-table-copy] > button { pointer-events: auto; }
+/* They go down a tall table with its header, by the same scroll and keyframes (table-head.css). Not on a touch screen, where they would stand on the
+   last column's name all the way. */
+@supports (timeline-scope: --md-table) and (animation-timeline: --md-table) and (view-timeline-name: --md-table) {
+  @media (hover: hover) {
+    .md-table[data-tall-table]:not([data-export-sheet] *) { timeline-scope: --md-table; }
+    .md-table[data-tall-table]:not([data-export-sheet] *) > [data-table-copy] {
+      z-index: 1;
+      animation: md-table-head 1ms linear both;
+      animation-timeline: --md-table;
+      animation-range: exit-crossing var(--head-from) exit-crossing calc(var(--head-from) + var(--head-travel) * 100);
+    }
+  }
+}
+
+/* A table wider than its column fades out at the right edge while there is more to scroll to, and is whole at the end.
+   The table itself fades, so this fits whatever it lies on. The mask cuts what is drawn outside the table's box, as the
+   light theme's outline is, so there a frame over the table, its header included, draws it and fades alike (in Safari,
+   which gives a pseudo-element no timeline from here, its right line stays). A table the keyboard scrolls has its focus
+   ring and no fade. A link the keyboard reaches is scrolled to clear of the fade. */
+@property --md-table-edge {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@supports (timeline-scope: --md-table) and (animation-timeline: --md-table) and (animation-range: calc(100% - 4rem) 100%) {
+  .md-table[data-wide-table]:not([data-export-sheet] *) { timeline-scope: --md-table, --md-table-sideways; }
+  .md-table[data-wide-table]:not([data-export-sheet] *) > table { scroll-timeline: --md-table-sideways inline; scroll-padding-right: 4rem; }
+  .md-table[data-wide-table]:not([data-export-sheet] *) > table:not(:focus-visible),
+  .md-table[data-wide-table]:not([data-export-sheet] *):not(.dark *)::after {
+    mask-image: linear-gradient(to left, transparent, black var(--md-table-edge));
+    animation: md-table-edge 1ms linear both;
+    animation-timeline: --md-table-sideways;
+    animation-range: calc(100% - 4rem) 100%;
+  }
+  .md-table[data-wide-table]:not([data-export-sheet] *):not(.dark *)::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-shadow: inset var(--shadow-hairline);
+    border-radius: 10px;
+    pointer-events: none;
+  }
+}
+@keyframes md-table-edge {
+  from { --md-table-edge: 4rem; }
+  to { --md-table-edge: 0px; }
+}

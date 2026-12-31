@@ -45,7 +45,7 @@ func TestConversationPinsForwarding(t *testing.T) {
 	}, rev: map[string]bool{}}
 	requests, routes := mirrorManagerRequests(t, hub), hub.routes()
 	for _, pattern := range []string{"GET /api/v1/assistant", "PUT /api/v1/assistant", "PATCH /api/v1/assistant",
-		"POST /api/v1/assistant/conversations/chat/pin", "DELETE /api/v1/assistant/conversations/chat/pin", "POST /api/v1/assistant/directions/chat/end-and-pin"} {
+		"POST /api/v1/assistant/conversations/chat/pin", "PUT /api/v1/assistant/conversations/chat/pin", "DELETE /api/v1/assistant/conversations/chat/pin", "POST /api/v1/assistant/directions/chat/end-and-pin"} {
 		method, path, _ := strings.Cut(pattern, " ")
 		for _, token := range []string{"pin-device", "watch"} {
 			profile := path == "/api/v1/assistant"
@@ -212,7 +212,6 @@ func TestBusForwardsTheAssistantRoutes(t *testing.T) {
 		{"POST", "/api/v1/todos/decisions/batch"},
 		{"POST", "/api/v1/todos/t1/blockers"},
 		{"POST", "/api/v1/todos/t1/blockers/blk_1/satisfy"},
-		{"POST", "/api/v1/todos/t1/backend-workspace/prepare"},
 		{"POST", "/api/v1/assistant/repositories/repo_web/mirrors/node1/sync"},
 		{"DELETE", "/api/v1/todos/t1/blockers/blk_1"},
 		{"PUT", "/api/v1/todos/t1/spaces/m1/group/alpha"}, {"GET", "/api/v1/assistant"}, {"PUT", "/api/v1/assistant"},
@@ -255,7 +254,6 @@ func TestBusForwardWorkspaceTimeouts(t *testing.T) {
 	for path, want := range map[string]time.Duration{
 		"/api/v1/task-plans/p1/start":                                5 * time.Minute,
 		"/api/v1/assistant/repositories/repo_web/mirrors/node1/sync": repositorywire.MirrorEnsureTimeout + time.Minute,
-		"/api/v1/todos/t1/backend-workspace/prepare":                 prepare,
 		"/api/v1/tasks/t1/backend-workspace/prepare":                 prepare,
 	} {
 		req := httptest.NewRequest(http.MethodPost, path, nil)
@@ -840,12 +838,33 @@ func TestChildModeProbationExitHaltsRespawnAndRollsBackImmediately(t *testing.T)
 	h := newTestHub(t)
 	h.cfg, h.bus.idents = &Config{Listen: "127.0.0.1:0"}, &memIdents{}
 	upgradetest.RunChildProbationFailFastScenario(t,
-		func(slot *hubedge.Slot, dir string) { h.slot = slot; h.upd = newUpdater(h); h.upd.dir = dir }, // slot first: without one newUpdater keeps the real exec
+		func(slot *hubedge.Slot, dir string) { h.slot = slot; h.upd = newUpdater(h); h.upd.Dir = dir }, // slot first: without one newUpdater keeps the real exec
 		func(fn func(context.Context) (*exec.Cmd, error)) func() {
 			prev := assistantCommand
 			assistantCommand = fn
 			return func() { assistantCommand = prev }
 		},
-		h.superviseAssistant, func(ctx context.Context, p update.Pending) { h.upd.confirm(ctx, p) }, func() bool { return h.bus.handover.IsHolding(busAssistant) },
+		h.superviseAssistant, func(ctx context.Context, p update.Pending) { h.upd.Confirm(ctx, p) }, func() bool { return h.bus.handover.IsHolding(busAssistant) },
 	)
+}
+
+func TestSlotManagerReadHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newTestHub(t)
+		h.slot = &hubedge.Slot{Name: "b", Standby: true}
+		h.slot.ExpectManager(false)
+		upgradetest.CheckManagerReads(t, h.forwardHTTP, func(w http.ResponseWriter, r *http.Request) {
+			h.relayLinkConn(w, r, devicewire.Accept{Kind: devicewire.AcceptLink, MachineID: "box"}, nil, bus.MaxMessage)
+		}, func(peer *rpc.Peer, epoch int64) {
+			if peer == nil {
+				h.busEnded(h.busConnOf(busAssistant))
+				return
+			}
+			c := &busConn{peer: peer, ident: db.BusIdentity{ID: busAssistant, Role: bus.RoleManager}}
+			h.bus.mu.Lock()
+			h.swapActiveBusConnLocked(c, busPresence{ID: busAssistant}, epoch)
+			h.bus.mu.Unlock()
+			h.slot.ManagerArrived()
+		}, func() { h.applyDeviceStates(devicewire.States{}) })
+	})
 }

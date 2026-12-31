@@ -9,10 +9,10 @@ import { isPending, neverConnected } from "./add-computer";
 import { stripAnsi } from "./ansi";
 import { disconnectExpected } from "./machine-deploy";
 import { bytesBin, level, memPercent, percent, type Level } from "./machine-detail";
-import { classifyConnection } from "./node-health";
+import { classifyConnection, connectionTimedOut } from "./connection-failure";
 import type { Machine, MachineMetrics, MachineProblem } from "./types";
 
-export type AlertKind = "offline" | "deploy_failed" | "processes" | "open_files" | "memory" | "disk" | "cpu" | "load" | "launcher" | "mismatch";
+export type AlertKind = "offline" | "timeout" | "deploy_failed" | "processes" | "open_files" | "memory" | "disk" | "cpu" | "load" | "launcher" | "mismatch";
 export type Severity = "critical" | "warning" | "info";
 
 /** Why a computer is offline, in the words the sheet has a checklist for. */
@@ -46,6 +46,8 @@ export interface EndpointHealthRecord {
   protocol: string;
   runtime?: string;
   launcher?: string;
+  channel?: string;
+  agent?: string;
   state: string;
   kind?: string;
   error?: string;
@@ -81,11 +83,25 @@ const LAUNCHER_HEALTH_LIMIT_MAX_MS = 8 * 24 * 60 * 60 * 1000;
 
 type HealthExpiryFields = Pick<
   LauncherHealthRecord,
-  "state" | "kind" | "agent" | "launcher" | "checked_at" | "resets_at" | "limit_resets"
+  "state" | "kind" | "agent" | "launcher" | "channel" | "checked_at" | "resets_at" | "limit_models" | "limit_resets"
 >;
 
-const isAgyQuotaRecord = (r: Partial<HealthExpiryFields>): boolean =>
-  r.kind === "usage_limit" && (r.agent === "agy" || r.launcher === "agy");
+type ModelQuotaFields = Partial<HealthExpiryFields> & { runtime?: string };
+
+const isAgyName = (value?: string): boolean => {
+  const name = (value ?? "").replace(/^(?:native|shell):/, "");
+  return name === "agy" || name.startsWith("agy@");
+};
+
+/** Antigravity usage limits naming at least one concrete model are model-scoped evidence, not a whole-channel
+ *  outage. A missing/empty limit_models is account-wide or unattributed and stays a whole-channel failure. The
+ *  raw record and its resets remain available either way for model admission and recovery. */
+const isAgyQuotaRecord = (r: ModelQuotaFields): boolean =>
+  r.kind === "usage_limit" &&
+  (r.agent === "agy" || isAgyName(r.launcher) || isAgyName(r.channel) || isAgyName(r.runtime));
+
+export const launcherModelLimited = (r: ModelQuotaFields): boolean =>
+  isAgyQuotaRecord(r) && (r.limit_models?.some((m) => m.trim().length > 0) ?? false);
 
 /** True when a failing/repairing/blocked record has passed its validity window (6h HealthStale, or its usage-limit reset).
  *  Always false for ok, not_logged_in, active AGY quota limits, future usage-limit resets, or records without checked_at. */
@@ -114,7 +130,7 @@ export function launcherHealthStale(r: Partial<HealthExpiryFields>, now = Date.n
 /** A record that says the launcher/channel has an active fault on its computer now (strictly excludes not_logged_in and expired faults past HealthStale). */
 export const launcherFailing = (
   r: Pick<LauncherHealthRecord, "state"> & Partial<Omit<HealthExpiryFields, "state">>,
-): boolean => (r.state === "failing" || r.state === "blocked") && !launcherHealthStale(r);
+): boolean => (r.state === "failing" || r.state === "blocked") && !launcherModelLimited(r) && !launcherHealthStale(r);
 
 /** A record for a native sign-in channel that is simply not signed in on this computer (neutral state, never an alert). */
 export const launcherNotLoggedIn = (r: Pick<LauncherHealthRecord, "state">): boolean => r.state === "not_logged_in";
@@ -139,7 +155,7 @@ export interface AlertInput {
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { critical: 0, warning: 1, info: 2 };
-const KIND_RANK: Record<AlertKind, number> = { offline: 0, deploy_failed: 1, processes: 2, open_files: 3, memory: 4, disk: 5, cpu: 6, load: 7, launcher: 8, mismatch: 9 };
+const KIND_RANK: Record<AlertKind, number> = { offline: 0, timeout: 0, deploy_failed: 1, processes: 2, open_files: 3, memory: 4, disk: 5, cpu: 6, load: 7, launcher: 8, mismatch: 9 };
 const CODES: OfflineReason[] = ["node_service_down", "link_offline", "never_connected", "node_outdated"];
 
 const finite = (v: number | undefined): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
@@ -148,6 +164,7 @@ const severity = (l: Level): Severity | null => (l === "critical" ? "critical" :
 
 /** The hub's error_code when it has one of ours, else what the error text says (lib/node-health.ts). */
 export function offlineReason(m: Machine): OfflineReason {
+  if (connectionTimedOut(m)) return "timeout";
   const code = CODES.find((c) => c === m.error_code);
   if (code) return code;
   return classifyConnection({ ...m, online: false })?.kind ?? "unknown";
@@ -198,14 +215,17 @@ function worse(a: MachineAlert, b: MachineAlert): MachineAlert {
  *  (its own floor, per disk) takes the place of the percentage of all disks, which hides one full disk among large
  *  empty ones. */
 export function machineAlerts({ machine: m, metrics, launchers = 0, managerOffline }: AlertInput): MachineAlert[] {
-  if (isPending(m) || neverConnected(m) || managerOffline) return [];
+  if (isPending(m) || (neverConnected(m) && !connectionTimedOut(m)) || managerOffline) return [];
   // lib/machine-deploy.ts's busy and expectedDisconnect, read here without machineDeployment: the page orders its cards by
   // these alerts on every push, and a card counts its deployment reads (MachinesCardMemo.test.tsx)
   const busy = !!(m.deploying || m.deploy_phase);
   const expectedDisconnect = disconnectExpected(m);
   const out: MachineAlert[] = [];
   const online = m.online && metrics?.online !== false;
-  if (!m.online && !expectedDisconnect) out.push({ kind: "offline", severity: "critical", reason: offlineReason(m) });
+  if (!m.online && !expectedDisconnect) {
+    const reason = offlineReason(m);
+    out.push(reason === "timeout" ? { kind: "timeout", severity: "warning", reason } : { kind: "offline", severity: "critical", reason });
+  }
   if (m.deploy_error && !busy) out.push({ kind: "deploy_failed", severity: "warning" });
   if (online) {
     const r = readings(m, metrics);
@@ -234,7 +254,7 @@ export function machineAlerts({ machine: m, metrics, launchers = 0, managerOffli
  *  (`card`), whose own notice already says why it is offline, the offline chip says what it opens: "Offline · What to
  *  check". */
 export function alertLabel(a: MachineAlert, card = false): string {
-  if (card && a.kind === "offline") return t("lib-machine-alerts.offline_check");
+  if (card && a.kind === "offline" && a.reason !== "timeout") return t("lib-machine-alerts.offline_check");
   const name = alertTitle(a);
   if (a.kind === "load" && a.value !== undefined) return t("lib-machine-alerts.with_value", { name, value: perCoreLabel(a.value) });
   if (a.kind === "disk" && a.limit !== undefined && a.used !== undefined) return t("lib-machine-alerts.with_value", { name, value: freeLabel(a.used, a.limit) });
@@ -251,10 +271,12 @@ export const freeLabel = (used: number, limit: number): string => t("lib-machine
 export const ofLimitLabel = (used: number, limit: number): string => t("lib-machine-alerts.of_limit", { used: formatNumber(used), limit: formatNumber(limit) });
 
 /** The alert's name alone ("Memory used"). */
-export function alertTitle(a: Pick<MachineAlert, "kind" | "busy" | "draining">): string {
+export function alertTitle(a: Pick<MachineAlert, "kind" | "busy" | "draining" | "reason">): string {
   switch (a.kind) {
+    case "timeout":
+      return t("node-health.timeout_title");
     case "offline":
-      return t("lib-machine-alerts.offline");
+      return t(a.reason === "timeout" ? "node-health.timeout_title" : "lib-machine-alerts.offline");
     case "deploy_failed":
       return t("lib-machine-alerts.deploy_failed");
     case "processes":
@@ -299,7 +321,7 @@ const CONCERN_RANK: Record<Concern, number> = { pending: 0, offline: 1, critical
 /** The native MachineConcern of a computer: what puts its card first; null for none. */
 export function concernOf(m: Machine, alerts: readonly MachineAlert[], needsYou: number): Concern | null {
   if (isPending(m)) return "pending";
-  if (!m.online) return "offline";
+  if (!m.online) return connectionTimedOut(m) ? "warning" : "offline";
   const metric = worst(alerts.filter((a) => a.kind !== "offline" && a.kind !== "mismatch"));
   if (metric === "critical") return "critical";
   if (metric === "warning") return "warning";

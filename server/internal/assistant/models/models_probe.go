@@ -1,7 +1,6 @@
 package models
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -21,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models/probeutil"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -52,6 +52,10 @@ type ProbeInput struct {
 	Preset string `json:"preset"`
 	// ViaMachine: the computer the requests go through (models_via.go); nil keeps the stored one, "" this manager.
 	ViaMachine *string `json:"via_machine"`
+	// Proxy and NoProxy override the stored routing for an unsaved draft; nil keeps the saved value, while an explicit
+	// empty string clears it for this probe. They are never echoed in a probe result.
+	Proxy   *string `json:"proxy"`
+	NoProxy *string `json:"no_proxy"`
 	// Agent: the agent the provider runs as the form has it (claude, codex, …; "" for a direct API connection), so
 	// discovery asks a gateway's capability report about the protocol it goes on (capabilityProtocol); nil (an app
 	// that doesn't send it) keeps a stored provider's own.
@@ -92,6 +96,8 @@ type probeTarget struct {
 	auth string
 	// purpose identifies this background probe for X-Persona-Purpose ("models.probe" or "models.discover").
 	purpose string
+	// acceptEventStream requests text/event-stream on POST requests (connection tests that stream SSE).
+	acceptEventStream bool
 }
 
 func sameProbeGateway(stored proto.ManagedLauncher, override, reqAPI string, reqAgent *string) bool {
@@ -122,6 +128,10 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 		if in.ViaMachine != nil {
 			via = *in.ViaMachine // the form's destination wins, including an explicit empty manager-only probe
 		}
+		base, err := c.directBase(ctx, l, via)
+		if err != nil {
+			return t, err
+		}
 		key, sealed, via, err := c.openRoutedManagedKey(ctx, l, via)
 		if err != nil {
 			if _, ref := c.KeyReference(sealed); ref {
@@ -143,6 +153,7 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 			(in.Agent == nil || strings.TrimSpace(*in.Agent) == l.Agent)
 		t = probeTarget{base: l.BaseURL, storedBase: l.BaseURL, Key: key, Headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, Api: l.API, Kind: l.Kind, Via: via,
 			models: l.Models, storedRefresh: storedRefresh, Agent: l.AgentType()}
+		t.base = base
 		if l.Kind == "api" && l.API == "chat" {
 			t.chatAlias = &l
 		}
@@ -160,10 +171,11 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	}
 	if b := strings.TrimSpace(in.BaseURL); b != "" {
 		// The stored key and headers only go to the stored gateway: another address gets just what the request brings.
-		if stored != nil && !sameProbeGateway(*stored, b, in.API, in.Agent) {
+		// An editor echoing the stored address still uses the selected machine's route.
+		if stored == nil || !sameProbeGateway(*stored, b, in.API, in.Agent) {
 			t.Key, t.Headers = "", ""
+			t.base = b
 		}
-		t.base = b
 	}
 	if k := strings.TrimSpace(in.APIKey); k != "" {
 		t.Key = k
@@ -173,6 +185,12 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	}
 	if in.ViaMachine != nil {
 		t.Via = strings.TrimSpace(*in.ViaMachine)
+	}
+	if in.Proxy != nil {
+		t.proxy = strings.TrimSpace(*in.Proxy)
+	}
+	if in.NoProxy != nil {
+		t.noProxy = strings.TrimSpace(*in.NoProxy)
 	}
 	if m := strings.TrimSpace(in.Model); m != "" {
 		t.model = m
@@ -221,6 +239,9 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	if err := checkAPITransport(t.Kind, t.Api, t.proxy, t.noProxy, strings.TrimSpace(t.Headers) != ""); err != nil {
 		return t, err
 	}
+	if err := checkViaProxy(t.Via, t.proxy, t.noProxy); err != nil {
+		return t, err
+	}
 	// Responses and Chat Completions calls send Bearer alone (ai.respond, ai.chatCompletions), whatever auth says. A
 	// client naming no method, no stored provider and no preset gets both headers, as before auth was read.
 	t.auth = auth
@@ -247,6 +268,12 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 		t.base = proto.APIBaseURL(t.base, t.Api)
 	} else {
 		t.base = strings.TrimRight(strings.TrimSpace(t.base), "/")
+	}
+	if stored != nil && strings.TrimSpace(in.BaseURL) != "" {
+		t.noProxy = followGatewayHostChange(t.noProxy, t.base, t.storedBase, true)
+	}
+	if err := checkGatewayKey(t.base, t.Key); err != nil {
+		return probeTarget{}, err
 	}
 	t.sessionID = modelhttp.OpenCodeSessionID("")
 	if t.Via != "" {
@@ -342,6 +369,9 @@ func (t probeTarget) sendsAnthropicVersion(method string) bool {
 // do sends one request with the custom headers first, then the Anthropic version (for Messages requests) and the
 // credential header(s) t.auth names (send resolves auto before calling it).
 func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+	if err := checkGatewayKey(endpoint, t.Key); err != nil {
+		return nil, err
+	}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -361,7 +391,7 @@ func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byt
 	}
 	if body != nil {
 		req.Header.Set("content-type", "application/json")
-		if t.Api == "responses" || t.Api == "chat" {
+		if t.Api == "responses" || t.Api == "chat" || t.acceptEventStream {
 			req.Header.Set("accept", "text/event-stream")
 		}
 	}
@@ -400,6 +430,7 @@ func parseHeaders(raw string) [][2]string {
 // redact takes the key and every header value out of a message about the gateway.
 func (t probeTarget) redact(s string) string {
 	secrets := []string{t.Key}
+	secrets = append(secrets, netproxy.ProxySecrets(t.proxy)...)
 	for _, hd := range parseHeaders(t.Headers) {
 		secrets = append(secrets, hd[1])
 	}
@@ -435,6 +466,9 @@ func (t probeTarget) failure(ctx context.Context, res *http.Response, err error)
 		return textfmt.Clip(textfmt.OneLine(t.redact(pt(l, "unreachable", i18n.Args{"error": err.Error()}))), 300), ""
 	}
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	// Redact before gatewayMessage clips the body: truncating a credential can leave a plaintext prefix that an
+	// exact full-secret replacement would no longer recognize.
+	raw = []byte(t.redact(string(raw)))
 	if res.StatusCode == http.StatusForbidden && regionBlocked(raw, t.atAnthropic()) {
 		// The gateway's own words ("Request not allowed") only mislead here, so they are left out.
 		return pt(l, "region_blocked", i18n.Args{"vendors": regionOpenVendors(l)}), ProbeCodeRegionBlocked
@@ -553,8 +587,9 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
 	defer cancel()
 	path := "messages"
-	payload := map[string]any{"model": t.model, "max_tokens": 1,
+	payload := map[string]any{"model": t.model, "max_tokens": 1, "stream": true,
 		"messages": []any{map[string]any{"role": "user", "content": "ping"}}}
+	t.acceptEventStream = MessagesAPI(t.Api)
 	if t.Api == "responses" {
 		path = "responses"
 		// The same shape as the real calls (ai.respond: the system prompt as a developer message), so a key that
@@ -578,7 +613,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	started := time.Now()
 	auto := t.auth == ProbeAuthAuto
 	var res *http.Response
-	renamedTokens, droppedEffort := false, false
+	renamedTokens, droppedEffort, droppedStream := false, false, false
 	// A compatibility attempt changes the rejected request; X-Should-Retry: false only suppresses resending it unchanged.
 	for {
 		body, _ := json.Marshal(payload)
@@ -614,6 +649,13 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 					continue
 				}
 			}
+			if readErr == nil && !droppedStream && payload["stream"] != nil && messagesRejectsStream(raw) {
+				droppedStream = true
+				delete(payload, "stream")
+				t.acceptEventStream = false
+				c.host.Logf("assistant: messages connection test: gateway rejected stream; retrying once without it")
+				continue
+			}
 			res.Body = io.NopCloser(bytes.NewReader(raw))
 			break
 		}
@@ -636,6 +678,7 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 		res.Body = io.NopCloser(bytes.NewReader(raw))
 		break
 	}
+	var reportedModel string
 	if err != nil || res.StatusCode/100 != 2 {
 		msg, code := t.failure(ctx, res, err)
 		out["error"] = msg
@@ -643,12 +686,14 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 			out["code"] = code
 		}
 	} else if t.Api == "responses" || t.Api == "chat" {
+		var ok bool
 		if t.Api == "chat" {
-			out["ok"] = chatProbeCompleted(res.Body)
+			ok, reportedModel = chatProbeResult(res.Body)
 		} else {
-			out["ok"] = ResponsesProbeCompleted(res.Body)
+			ok, reportedModel = responsesProbeResult(res.Body)
 		}
-		if out["ok"] == false {
+		out["ok"] = ok
+		if !ok {
 			if ctx.Err() != nil {
 				out["error"], _ = t.failure(ctx, nil, ctx.Err())
 			} else {
@@ -656,8 +701,19 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 			}
 		}
 	} else {
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
-		out["ok"] = true
+		ok, reported, errRaw := messagesProbeResult(res.Body)
+		if ok {
+			reportedModel = reported
+			out["ok"] = true
+		} else if ctx.Err() != nil {
+			out["error"], _ = t.failure(ctx, nil, ctx.Err())
+		} else {
+			msg, code := t.messagesStreamFailure(ctx, errRaw)
+			out["error"] = msg
+			if code != "" {
+				out["code"] = code
+			}
+		}
 	}
 	if res != nil {
 		res.Body.Close()
@@ -667,6 +723,9 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 	}
 	if out["ok"] == true {
 		out["effort"] = t.effort
+		if reportedModel != "" {
+			out["reported_model"] = reportedModel
+		}
 	}
 	out["ms"] = int(time.Since(started).Milliseconds())
 	return out
@@ -675,87 +734,14 @@ func (c *Component) ProviderTest(ctx context.Context, in ProbeInput) map[string]
 // ResponsesProbeCompleted requires the same terminal event as the runtime, within the response budget, reading the
 // stream's events the way the runtime does (ai.SSEEvents).
 func ResponsesProbeCompleted(body io.Reader) bool {
-	completed := false
-	err := ai.SSEEvents(io.LimitReader(body, 8<<20), func(data string) bool {
-		var event struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal([]byte(data), &event) != nil {
-			return false
-		}
-		switch event.Type {
-		case "response.completed":
-			completed = true
-			return true
-		case "response.failed", "response.incomplete", "error":
-			return true
-		}
-		return false
-	})
-	return err == nil && completed
+	ok, _ := responsesProbeResult(body)
+	return ok
 }
 
 // chatProbeCompleted follows the first choice to a terminal event, including errors after its finish reason.
 func chatProbeCompleted(body io.Reader) bool {
-	sc := bufio.NewScanner(io.LimitReader(body, 8<<20))
-	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	finished, hasText := false, false
-	var lines []string
-	// An SSE event can span several data lines. A terminal result returns stop=true.
-	consume := func() (stop, success bool) {
-		if len(lines) == 0 {
-			return false, false
-		}
-		data := strings.Join(lines, "\n")
-		lines = nil
-		if strings.TrimSpace(data) == "[DONE]" {
-			return true, hasText
-		}
-		var event struct {
-			Error   json.RawMessage `json:"error"`
-			Choices []struct {
-				Index        int    `json:"index"`
-				FinishReason string `json:"finish_reason"`
-				Delta        struct {
-					Content string `json:"content"`
-					Refusal string `json:"refusal"`
-				} `json:"delta"`
-			} `json:"choices"`
-		}
-		if json.Unmarshal([]byte(data), &event) != nil || len(event.Error) > 0 && string(event.Error) != "null" {
-			return true, false
-		}
-		for _, choice := range event.Choices {
-			if choice.Index != 0 {
-				continue
-			}
-			if choice.FinishReason == "content_filter" || choice.Delta.Refusal != "" {
-				return true, false
-			}
-			hasText = hasText || strings.TrimSpace(choice.Delta.Content) != ""
-			finished = finished || choice.FinishReason != ""
-		}
-		return false, false
-	}
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" {
-			if stop, success := consume(); stop {
-				return success
-			}
-			continue
-		}
-		if data, ok := strings.CutPrefix(line, "data:"); ok {
-			lines = append(lines, strings.TrimPrefix(data, " "))
-		}
-	}
-	if sc.Err() != nil {
-		return false
-	}
-	if stop, success := consume(); stop {
-		return success
-	}
-	return hasText && finished
+	ok, _ := chatProbeResult(body)
+	return ok
 }
 
 // ProviderDiscover reads the provider's model-list endpoint and, when the gateway has one, its capability report

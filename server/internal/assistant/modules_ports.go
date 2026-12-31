@@ -10,8 +10,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
@@ -23,6 +25,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -55,7 +60,7 @@ func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runn
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
 	out := make([]modapi.BriefBoardRow, len(rows))
 	for i, r := range rows {
-		out[i] = modapi.BriefBoardRow{Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
+		out[i] = modapi.BriefBoardRow{Depth: r.depth, Urgent: r.urgent, LinkedTodo: r.linkedTodo, Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
 	}
 	return out
 }
@@ -88,19 +93,19 @@ func (p briefTaskPort) BoardRows(ctx context.Context, lang, web string, now time
 }
 
 func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
-	a, ok := p.s.askCopy(todoID)
+	a, ok := p.s.accept.Ask(todoID)
 	if !ok {
 		return modapi.BriefAsk{}, false
 	}
 	l := i18n.Lang(lang)
-	var delivery *TodoDelivery
+	var delivery *stages.TodoDelivery
 	if t, ok := p.s.todoNow(todoID); ok {
 		delivery = currentDelivery(t)
 	}
 	return modapi.BriefAsk{
 		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
-		RecommendText: recommendText(l, &a), Decide: decideAsk(&a),
+		RecommendText: recommendText(l, &a), Decide: a.IsDecision(), RecommendInApp: grantsByPress(a.Options, a.Recommend),
 	}, true
 }
 
@@ -217,13 +222,17 @@ func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
 	return schedule.NewMergeConfig(authority, store, p.s.mergeDirection)
 }
 
+func (p briefTodoPort) Attention(ctx context.Context) assistantwire.Attention {
+	return p.s.attentionNow(ctx)
+}
+
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}
 	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
-			ID: t.ID, Title: t.Title, Stage: t.Stage, StageKind: t.StageKind,
+			Depth: t.Depth, ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
 		})
 	}
@@ -297,7 +306,7 @@ func (p briefInboxPort) FollowingSignals(ctx context.Context) []modapi.BriefInbo
 	return toBriefInboxSignals(p.s.followingInboxItems(ctx))
 }
 
-func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
+func toBriefInboxSignals(items []record.InboxItem) []modapi.BriefInboxSignal {
 	return inboxread.BriefSignals(followingViews(items))
 }
 
@@ -337,7 +346,7 @@ func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session s
 	space, ok := h.s.selfSpace(ctx, session)
 	_, guest, err := h.s.guestOf(ctx, machine, session)
 	p := h.s.trackPolicy(ctx, space)
-	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.NoKBWrite && p.ConfirmOutbound
+	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.DeniesKBWrite() && p.ConfirmsOutbound()
 }
 func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
 	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)
@@ -424,7 +433,7 @@ func (s *Service) secondOpinionPlanInput(p *TaskPlan) assistantwire.SecondOpinio
 		}
 		in.Tasks[i] = item
 	}
-	if d := s.directionOf(string(in.DirectionID)); d != nil {
+	if d := s.directions().Of(string(in.DirectionID)); d != nil {
 		in.DirectionName, in.DirectionGoal = d.Name, d.Notes
 	}
 	return in
@@ -523,7 +532,7 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 	}
 
 	// deliver preserves this stable notification ID (push/pushResult would replace it with a random one).
-	s.noteAsked(req.Run.SessionID)
+	s.fleet.done.NoteAsked(req.Run.SessionID, time.Now())
 	space, spaceKnown := s.schedule().TaskSpace(ctx, req.Run.RefID)
 	entry := notificationEntry{
 		id:         "ntf_brief_fallback_" + req.ID,
@@ -577,12 +586,12 @@ func (briefPromptPort) RenderNorthStarFacts(lines []string) string {
 	return prompts.RenderNorthStarFacts(lines)
 }
 func (briefPromptPort) BriefDayRunes(day *modapi.BriefDay) int { return prompts.BriefDayRunes(day) }
-func (briefPromptPort) StripContext(text string) string        { return stripContext(text) }
+func (briefPromptPort) StripContext(text string) string        { return channelpace.ClipContext(text) }
 func (briefPromptPort) BoardRowMarkdown(lang string, n int, row modapi.BriefBoardRow) string {
 	return boardRowMarkdown(i18n.Lang(lang), n, fromBriefBoardRow(row))
 }
 func (briefPromptPort) OpenStageBar(lang, stage string) string {
-	return stageBar(i18n.Lang(lang), stage, false)
+	return taskview.StageBar(i18n.Lang(lang), stage, false)
 }
 func (briefPromptPort) BoardRowPlain(lang string, n int, row modapi.BriefBoardRow) string {
 	l := i18n.Lang(lang)
@@ -654,8 +663,8 @@ func (h webPublishHost) GuestOf(ctx context.Context, machine, session string) ([
 }
 
 func (h webPublishHost) ConversationOrigin(ctx context.Context, machine, session string) (string, string, string, string, bool, error) {
-	origin, ref, ext, originMachine, found, err := h.s.conversationOriginOf(ctx, machine, session)
-	return originMachine, origin, ref, ext, found, err
+	o, err := h.s.origins().On(ctx, machine, session)
+	return o.Machine(), o.Kind(), o.Ref(), o.Extension(), o.Noted(), err
 }
 func (h webPublishHost) IsReporter(ctx context.Context, session string) (bool, error) {
 	return h.s.isReporterChecked(ctx, session)
@@ -674,39 +683,20 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	type matchedTodo struct {
-		todo       Todo
-		activeLink bool
-	}
-	matched := map[string]matchedTodo{}
-	h.s.todos.mu.RLock()
-	for _, t := range h.s.todos.todos {
-		if t == nil {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.SessionID != session || (machine != "" && a.MachineID != "" && !h.s.sameMachine(a.MachineID, machine)) {
-				continue
-			}
-			if active := a.ReleasedAt == nil && a.DismissedAt == nil; !matched[t.ID].activeLink || matched[t.ID].todo.ID == "" {
-				matched[t.ID] = matchedTodo{todo: *t, activeLink: active}
-			}
-		}
-	}
-	h.s.todos.mu.RUnlock()
+	todos, active := h.s.todos.linkedTodos(machine, session, h.s.sameMachine)
 	if cwd != "" && machine != "" {
-		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && matched[td.ID].todo.ID == "" {
-			matched[td.ID] = matchedTodo{todo: td, activeLink: td.DoneAt == nil}
+		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && todos[td.ID].ID == "" {
+			todos[td.ID], active[td.ID] = td, td.DoneAt == nil
 		}
 	}
-	out := make([]webpublishadapt.TodoOriginInfo, 0, len(matched))
-	for _, m := range matched {
-		t, sup, planConv := m.todo, "", ""
+	out := make([]webpublishadapt.TodoOriginInfo, 0, len(todos))
+	for id, t := range todos {
+		sup, planConv := "", ""
 		if t.Supervision != nil {
 			sup = t.Supervision.Supervisor
 		}
 		if t.PlanID != "" {
-			plans, err := h.s.taskPlanMap(ctx, []string{t.PlanID})
+			plans, err := h.s.planReads().byID(ctx, []string{t.PlanID})
 			if err != nil {
 				return nil, err
 			}
@@ -714,9 +704,15 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 				planConv = plan.Conversation
 			}
 		}
-		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, m.activeLink, t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
+		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, active[id], t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
 	}
 	return out, nil
+}
+
+func (b *todoBook) linkedTodos(machine, session string, sameMachine func(string, string) bool) (map[string]Todo, map[string]bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.LinkedTodos(b.todos, machine, session, sameMachine)
 }
 
 func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session string) (string, string, string, bool, error) {
@@ -732,13 +728,10 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 		}
 	}
 	h.s.ensureLegacySubagentsLoaded(ctx)
-	f := &h.s.fleet
+	idx := &h.s.fleet.subagents
 	if h.s.store() != nil {
 		if st, err := h.s.a2aStore(); err == nil {
-			f.subagentsMu.RLock()
-			_, checked := f.subagentsChecked[canon][session]
-			f.subagentsMu.RUnlock()
-			if !checked {
+			if len(idx.MissingChecked(canon, []string{session})) > 0 {
 				rows, err := st.A2ALaunchesForTargets(ctx, canon, []string{session})
 				if err != nil {
 					return "", "", "", false, err
@@ -747,13 +740,11 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 			}
 		}
 	}
-	f.subagentsMu.RLock()
-	link, ok := f.subagents[[2]string{canon, session}]
+	parentMachine, parentSession, _, origin, _, ok := idx.Get(canon, session)
 	if !ok && machine != canon {
-		link, ok = f.subagents[[2]string{machine, session}]
+		parentMachine, parentSession, _, origin, _, ok = idx.Get(machine, session)
 	}
-	f.subagentsMu.RUnlock()
-	return link.ParentMachine, link.ParentSession, link.Origin, ok && link.ParentSession != "", nil
+	return parentMachine, parentSession, origin, ok && parentSession != "", nil
 }
 
 func (h webPublishHost) RoutineConversation(ctx context.Context, machine, session string) (bool, error) {

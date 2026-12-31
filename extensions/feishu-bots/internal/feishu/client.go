@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,9 +58,12 @@ type Client struct {
 	domain    string
 	http      *http.Client
 
-	mu      sync.Mutex
-	token   string
-	expires time.Time
+	mu         sync.Mutex
+	token      string
+	expires    time.Time
+	refresh    chan struct{}
+	generation uint64
+	now        func() time.Time
 }
 
 // NewClient constructs a Client for one Feishu app.
@@ -96,31 +101,154 @@ func (c *Client) WithBaseURL(base string) *Client {
 func (c *Client) AppID() string  { return c.appID }
 func (c *Client) Domain() string { return c.domain }
 
-func (c *Client) tenantToken(ctx context.Context, force bool) (string, error) {
-	c.mu.Lock()
-	if !force && c.token != "" && time.Now().Before(c.expires) {
-		tok := c.token
-		c.mu.Unlock()
-		return tok, nil
+func (c *Client) nowTime() time.Time {
+	if c.now != nil {
+		return c.now()
 	}
-	c.mu.Unlock()
+	return time.Now()
+}
 
+func tokenTTL(expireSec int) time.Duration {
+	switch {
+	case expireSec <= 0:
+		return 60 * time.Second
+	case expireSec > 360:
+		return time.Duration(expireSec-300) * time.Second
+	case expireSec > 60:
+		return 60 * time.Second
+	case expireSec > 5:
+		return time.Duration(expireSec-5) * time.Second
+	default:
+		return time.Duration(expireSec) * time.Second
+	}
+}
+
+var feishuPageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)
+
+func redactFeishuText(s string, secrets ...string) string {
+	out := feishuPageTokenParamRe.ReplaceAllString(s, "${1}[REDACTED]")
+	for _, secret := range secrets {
+		if sec := strings.TrimSpace(secret); sec != "" {
+			out = strings.ReplaceAll(out, sec, "[REDACTED]")
+		}
+	}
+	return out
+}
+
+func redactFeishuError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil {
+		redURL := redactFeishuText(ue.URL, secrets...)
+		redInner := redactFeishuError(ue.Err, secrets...)
+		if redURL != ue.URL || redInner != ue.Err {
+			return &url.Error{Op: ue.Op, URL: redURL, Err: redInner}
+		}
+		return err
+	}
+	var ae *APIError
+	if errors.As(err, &ae) && ae != nil {
+		redMsg := redactFeishuText(ae.Msg, secrets...)
+		if redMsg != ae.Msg {
+			return &APIError{Op: ae.Op, Code: ae.Code, Msg: redMsg}
+		}
+		return err
+	}
+	orig := err.Error()
+	red := redactFeishuText(orig, secrets...)
+	if red != orig {
+		return errors.New(red)
+	}
+	return err
+}
+
+func (c *Client) tenantToken(ctx context.Context, force bool) (string, error) {
+	tok, _, err := c.tenantTokenGen(ctx, force, 0)
+	return tok, err
+}
+
+func (c *Client) tenantTokenGen(ctx context.Context, force bool, failedGen uint64) (string, uint64, error) {
+	var waited bool
+	var seenGen uint64
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
+		c.mu.Lock()
+		if force && failedGen > 0 && c.generation > failedGen {
+			// Another caller already rotated past the invalidated token generation.
+			force = false
+		}
+		if waited && c.generation != seenGen {
+			// The in-flight refresh we waited on succeeded.
+			force = false
+		}
+		if pending := c.refresh; pending != nil {
+			waited = true
+			seenGen = c.generation
+			c.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", 0, ctx.Err()
+			case <-pending:
+				continue
+			}
+		}
+		if !force && c.token != "" && c.nowTime().Before(c.expires) {
+			tok, gen := c.token, c.generation
+			c.mu.Unlock()
+			return tok, gen, nil
+		}
+		pending := make(chan struct{})
+		c.refresh = pending
+		c.mu.Unlock()
+
+		var (
+			tok       string
+			ttl       time.Duration
+			err       error
+			gen       uint64
+			completed bool
+		)
+		func() {
+			defer func() {
+				c.mu.Lock()
+				if completed && err == nil && tok != "" {
+					c.token = tok
+					c.expires = c.nowTime().Add(ttl)
+					c.generation++
+					gen = c.generation
+				}
+				c.refresh = nil
+				close(pending)
+				c.mu.Unlock()
+			}()
+			tok, ttl, err = c.fetchTenantToken(ctx)
+			completed = true
+		}()
+		return tok, gen, err
+	}
+}
+
+func (c *Client) fetchTenantToken(ctx context.Context) (string, time.Duration, error) {
 	body, _ := json.Marshal(map[string]string{
 		"app_id":     c.appID,
 		"app_secret": c.appSecret,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.domain+"/open-apis/auth/v3/tenant_access_token/internal", bytes.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", 0, redactFeishuError(err, c.appSecret)
 	}
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, redactFeishuError(err, c.appSecret)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return "", fmt.Errorf("feishu token: HTTP %d: %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		return "", 0, fmt.Errorf("feishu token: HTTP %d: %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
 
 	var out struct {
@@ -130,18 +258,12 @@ func (c *Client) tenantToken(ctx context.Context, force bool) (string, error) {
 		Expire int    `json:"expire"`
 	}
 	if err := decodeJSON(resp.Body, &out); err != nil {
-		return "", fmt.Errorf("feishu token: HTTP %d: %w", resp.StatusCode, err)
+		return "", 0, fmt.Errorf("feishu token: HTTP %d: %w", resp.StatusCode, err)
 	}
 	if out.Code != 0 || out.Token == "" {
-		return "", &APIError{Op: "tenant_token", Code: out.Code, Msg: out.Msg}
+		return "", 0, redactFeishuError(&APIError{Op: "tenant_token", Code: out.Code, Msg: out.Msg}, c.appSecret)
 	}
-
-	ttl := time.Duration(max(out.Expire-300, 60)) * time.Second
-	c.mu.Lock()
-	c.token = out.Token
-	c.expires = time.Now().Add(ttl)
-	c.mu.Unlock()
-	return out.Token, nil
+	return out.Token, tokenTTL(out.Expire), nil
 }
 
 func (c *Client) call(ctx context.Context, op, method, path string, in, out any) error {
@@ -155,23 +277,47 @@ func (c *Client) callAsUser(ctx context.Context, userToken, op, method, path str
 	return c.callWithToken(ctx, strings.TrimSpace(userToken), op, method, path, in, out)
 }
 
+// RequestNotSent marks failures before dispatch, including token acquisition.
+type RequestNotSent struct{ Err error }
+
+func (e *RequestNotSent) Error() string { return e.Err.Error() }
+func (e *RequestNotSent) Unwrap() error { return e.Err }
+
+func joinPreflightError(op string, err error) error {
+	if op == "bot_join_meeting" {
+		return &RequestNotSent{Err: err}
+	}
+	return err
+}
+
+// refusedStatus lists HTTP statuses that mean the request was turned away
+// unprocessed. Others, such as 408 and 5xx, leave the outcome unknown.
+func refusedStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
 func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, path string, in, out any) error {
 	var payload []byte
 	if in != nil {
 		var err error
 		payload, err = json.Marshal(in)
 		if err != nil {
-			return err
+			return joinPreflightError(op, err)
 		}
 	}
 
+	var lastGen uint64
 	for attempt := 0; attempt < 2; attempt++ {
 		tok := explicitToken
 		if tok == "" {
 			var err error
-			tok, err = c.tenantToken(ctx, attempt > 0)
+			tok, lastGen, err = c.tenantTokenGen(ctx, attempt > 0, lastGen)
 			if err != nil {
-				return err
+				return joinPreflightError(op, err)
 			}
 		}
 
@@ -181,7 +327,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		req, err := http.NewRequestWithContext(ctx, method, c.domain+path, bodyReader)
 		if err != nil {
-			return err
+			return joinPreflightError(op, redactFeishuError(err, c.appSecret, tok))
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 		if len(payload) > 0 {
@@ -189,12 +335,27 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return err
+			var opErr *net.OpError
+			if errors.As(err, &opErr) && opErr.Op == "dial" {
+				return joinPreflightError(op, redactFeishuError(err, c.appSecret, tok))
+			}
+			return redactFeishuError(err, c.appSecret, tok)
+		}
+		if op == "bot_join_meeting" && (resp.StatusCode < 200 || resp.StatusCode >= 300) && !refusedStatus(resp.StatusCode) {
+			resp.Body.Close()
+			return fmt.Errorf("feishu %s: HTTP %d: %s", op, resp.StatusCode, http.StatusText(resp.StatusCode))
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
 		resp.Body.Close()
+		// A refusing status settles a join even when the body is unusable or has no
+		// Feishu code.
+		refused := op == "bot_join_meeting" && refusedStatus(resp.StatusCode)
+		refusal := &APIError{Op: op, Code: resp.StatusCode, Msg: "HTTP " + http.StatusText(resp.StatusCode)}
+		if refused && (readErr != nil || len(raw) > responseLimit) {
+			return refusal
+		}
 		if readErr != nil {
-			return readErr
+			return redactFeishuError(readErr, c.appSecret, tok)
 		}
 		if len(raw) > responseLimit {
 			return fmt.Errorf("feishu %s: response exceeded %d bytes", op, responseLimit)
@@ -209,7 +370,11 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			Data json.RawMessage `json:"data"`
 			Bot  json.RawMessage `json:"bot"`
 		}
-		if err := json.Unmarshal(raw, &env); err != nil {
+		err = json.Unmarshal(raw, &env)
+		if refused && (err != nil || env.Code == 0) {
+			return refusal
+		}
+		if err != nil {
 			return fmt.Errorf("feishu %s: HTTP %d: %w", op, resp.StatusCode, err)
 		}
 		if env.Code != 0 {
@@ -217,7 +382,7 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			if explicitToken == "" && attempt == 0 && (env.Code == 99991663 || env.Code == 99991664 || env.Code == 99991661) {
 				continue
 			}
-			return &APIError{Op: op, Code: env.Code, Msg: env.Msg}
+			return redactFeishuError(&APIError{Op: op, Code: env.Code, Msg: env.Msg}, c.appSecret, tok)
 		}
 		if out != nil {
 			target := env.Data
@@ -580,11 +745,16 @@ func (c *Client) PollMeetingActivities(ctx context.Context, meetingID, pageToken
 	if err := c.call(ctx, "bot_meeting_events", http.MethodGet, path, nil, &raw); err != nil {
 		return nil, pageToken, false, err
 	}
+	if len(raw) > maxActivityPayloadBytes {
+		return nil, pageToken, false, fmt.Errorf("feishu bot_meeting_events: payload exceeds %d bytes", maxActivityPayloadBytes)
+	}
 	var data struct {
 		Meeting struct {
 			Status json.RawMessage `json:"status"`
+			Ended  json.RawMessage `json:"ended"`
 		} `json:"meeting"`
 		Status    json.RawMessage      `json:"status"`
+		Ended     json.RawMessage      `json:"ended"`
 		PageToken string               `json:"page_token"`
 		Events    []activityPayloadRaw `json:"events"`
 		Items     []activityPayloadRaw `json:"items"`
@@ -602,7 +772,16 @@ func (c *Client) PollMeetingActivities(ctx context.Context, meetingID, pageToken
 	if len(entries) == 0 && len(data.Items) > 0 {
 		entries = data.Items
 	}
-	ended := IsEndedMeetingStatus(firstNonEmptyStr(rawJSONString(data.Meeting.Status), rawJSONString(data.Status)))
+	// A meeting-level status is authoritative for its own ended/live verdict. A bare
+	// meeting-level `ended` boolean is honored only when no explicit status is present,
+	// so sub-activity flags can never override a live meeting status. Item-level bare
+	// `ended` fields are deliberately ignored: only normalized meeting-level events and
+	// statuses can signal an end.
+	meetingStatus := firstNonEmptyStr(rawJSONString(data.Meeting.Status), rawJSONString(data.Status))
+	ended := IsEndedMeetingStatus(meetingStatus)
+	if meetingStatus == "" && (rawJSONBool(data.Meeting.Ended) || rawJSONBool(data.Ended)) {
+		ended = true
+	}
 	var out []MeetingActivityEvent
 	for _, entry := range entries {
 		for _, act := range normalizeActivityPayload("", meetingID, "poll", entry) {
@@ -613,6 +792,85 @@ func (c *Client) PollMeetingActivities(ctx context.Context, meetingID, pageToken
 		}
 	}
 	return out, next, ended, nil
+}
+
+// MeetingParticipant represents one participant returned by GET /open-apis/vc/v1/meetings/:meeting_id.
+type MeetingParticipant struct {
+	Name   string
+	OpenID string
+	IsBot  bool
+}
+
+type rawMeetingParticipant struct {
+	ID         json.RawMessage `json:"id"`
+	OpenID     string          `json:"open_id"`
+	UserName   string          `json:"user_name"`
+	Name       string          `json:"name"`
+	UserType   json.RawMessage `json:"user_type"`
+	SenderType json.RawMessage `json:"sender_type"`
+	IsBot      bool            `json:"is_bot"`
+}
+
+// GetMeetingParticipants fetches participants for meetingID from
+// GET /open-apis/vc/v1/meetings/<meeting_id>?with_participants=true&user_id_type=open_id
+// using c.call (tenant token, no 3xx redirects). It tolerates both nested
+// data.meeting.participants and top-level data.participants response layouts.
+func (c *Client) GetMeetingParticipants(ctx context.Context, meetingID string) ([]MeetingParticipant, error) {
+	participants, _, err := c.GetMeetingRoster(ctx, meetingID)
+	return participants, err
+}
+
+// GetMeetingRoster fetches the meeting participant roster and reports whether the
+// response explicitly carried a participants array. A missing or null participants
+// field yields known=false so callers never mistake an absent roster for an empty room.
+func (c *Client) GetMeetingRoster(ctx context.Context, meetingID string) ([]MeetingParticipant, bool, error) {
+	mid := strings.TrimSpace(meetingID)
+	if mid == "" {
+		return nil, false, errors.New("feishu get_meeting_participants: meeting_id is required")
+	}
+	path := "/open-apis/vc/v1/meetings/" + url.PathEscape(mid) + "?with_participants=true&user_id_type=open_id"
+	var out struct {
+		Meeting *struct {
+			Participants *json.RawMessage `json:"participants"`
+		} `json:"meeting"`
+		Participants *json.RawMessage `json:"participants"`
+	}
+	if err := c.call(ctx, "get_meeting_participants", http.MethodGet, path, nil, &out); err != nil {
+		return nil, false, err
+	}
+	raw := out.Participants
+	if out.Meeting != nil && out.Meeting.Participants != nil {
+		nested := bytes.TrimSpace(*out.Meeting.Participants)
+		if len(nested) > 0 && !bytes.Equal(nested, []byte("null")) {
+			raw = out.Meeting.Participants
+		}
+	}
+	if raw == nil {
+		return nil, false, nil
+	}
+	trimmed := bytes.TrimSpace(*raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false, nil
+	}
+	var rawList []rawMeetingParticipant
+	if err := json.Unmarshal(trimmed, &rawList); err != nil {
+		return nil, false, err
+	}
+	participants := make([]MeetingParticipant, 0, len(rawList))
+	for _, p := range rawList {
+		name := firstNonEmptyStr(p.UserName, p.Name)
+		oid := firstNonEmptyStr(p.OpenID, extractRawOpenID(p.ID))
+		if name == "" && oid == "" {
+			continue
+		}
+		uType := strings.ToLower(firstNonEmptyStr(rawJSONString(p.SenderType), rawJSONString(p.UserType)))
+		participants = append(participants, MeetingParticipant{
+			Name:   name,
+			OpenID: oid,
+			IsBot:  p.IsBot || isBotSenderType(uType),
+		})
+	}
+	return participants, true, nil
 }
 
 // CalendarMeeting represents one upcoming Feishu VC meeting on the user's primary calendar.
@@ -766,8 +1024,13 @@ func BuildMarkdownCard(title, template, markdown string, buttons ...CardButton) 
 		},
 		"body": map[string]any{"elements": elements},
 	}
-	b, _ := json.Marshal(card)
-	return string(b)
+	// Use an encoder with HTML escaping disabled so native Feishu Card 2.0
+	// mention tags (<at id=ou_xxx></at>) serialize verbatim rather than \u003cat...
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(card)
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 // CardButton defines one callback button on a Card JSON 2.0 card.

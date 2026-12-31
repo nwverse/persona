@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -316,12 +317,11 @@ func (n *Node) attachSessionRoutes(rows []proto.Session, agents map[string]host.
 // doctorSessionRoutesList returns all sessions on this node that currently have more than one Persona-side route,
 // sorted by session ID. Runs purely in memory with no disk I/O or subprocesses.
 func (n *Node) doctorSessionRoutesList() []doctorSessionRoutes {
-	n.mu.Lock()
-	agents := make(map[string]host.Agent, len(n.agents))
-	for id, a := range n.agents {
+	v := n.panes.View()
+	agents := make(map[string]host.Agent, v.AgentCount())
+	for id, a := range v.Agents() {
 		agents[id] = a
 	}
-	n.mu.Unlock()
 
 	idx := n.collectSessionRoutes(agents)
 	seen := map[string]bool{}
@@ -378,7 +378,7 @@ func sessionRoutesFromNode(sock string) func(context.Context) ([]doctorSessionRo
 		if _, err := os.Stat(sock); err != nil {
 			return nil, err
 		}
-		dctx, cancel := context.WithTimeout(ctx, doctorDialTimeout)
+		dctx, cancel := context.WithTimeout(ctx, doctor.DoctorDialTimeout)
 		defer cancel()
 		line, err := nodeclient.DialAt(dctx, sock, sockRequest{Kind: "session_routes"})
 		if err != nil {

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/dingtalk/internal/dingtalk/api"
@@ -47,6 +48,9 @@ var sendRetryWait = time.Second
 // whose robot it is. The owner's message counts as seen only once the hub took it: when the hub fails, it is neither
 // marked seen nor settled, so DingTalk delivers it again.
 func (b *Bot) handle(ctx context.Context, c *api.Client, gen uint64, m api.Message) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if m.ConversationType != api.ConversationSingle {
 		return true
 	}
@@ -82,15 +86,22 @@ func (b *Bot) handle(ctx context.Context, c *api.Client, gen uint64, m api.Messa
 	b.markSeenLocked(m.ID)
 	var reply string
 	handled := false
+	paired := false
 	if m.SenderStaffID != "" {
+		wasUnpaired := b.st.Owner == nil
 		reply, handled = b.tryPairLocked(ctx, m.SenderStaffID, m.SenderNick, m.PlainText())
+		paired = wasUnpaired && b.st.Owner != nil
 	}
-	b.saveLocked(ctx)
+	if !paired {
+		b.saveLocked(ctx)
+	}
 	b.mu.Unlock()
 	if handled {
-		b.reply(ctx, c, m, reply)
+		if b.isGen(gen) {
+			b.reply(ctx, c, m, reply)
+		}
 	} else {
-		b.stranger(ctx, c, m, o == nil)
+		b.stranger(ctx, c, gen, m, o == nil)
 	}
 	return true
 }
@@ -106,11 +117,31 @@ func (b *Bot) markSeenLocked(id string) {
 // forward hands the owner's message to the hub and says whether the hub took it. When it did not, the owner hears so
 // once per message (DingTalk delivers it again, and it is tried again then).
 func (b *Bot) forward(ctx context.Context, c *api.Client, gen uint64, m api.Message) bool {
-	msg := b.compose(ctx, c, m)
+	if ctx.Err() != nil {
+		return false
+	}
+	alive := func() bool { return ctx.Err() == nil && b.isGenOwner(gen, m.SenderStaffID) }
+	if !b.isGenOwner(gen, m.SenderStaffID) {
+		return true
+	}
+	msg := b.composeWithGuard(ctx, c, m, alive)
+	if ctx.Err() != nil {
+		return false
+	}
+	if !b.isGenOwner(gen, m.SenderStaffID) {
+		return true
+	}
 	if empty(msg) || b.opt.Hub == nil {
 		return true
 	}
+	// isGenOwner after compose confirmed the sender is still the paired owner on this generation; attest that to
+	// the hub, which only runs commands and answers cards for an attested owner.
+	owner := true
+	msg.Owner = &owner
 	if err := b.opt.Hub.Receive(ctx, msg); err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
 		log.Printf("dingtalk: handing a message to the hub: %v", err)
 		b.mu.Lock()
 		if gen != b.sessionGen || b.st.ClientID == "" {
@@ -135,12 +166,16 @@ func (b *Bot) forward(ctx context.Context, c *api.Client, gen uint64, m api.Mess
 
 // stranger: the robot only serves the person who paired it; anyone else hears so (or how to pair, before anyone
 // has), at most once in ten minutes.
-func (b *Bot) stranger(ctx context.Context, c *api.Client, m api.Message, unpaired bool) {
+func (b *Bot) stranger(ctx context.Context, c *api.Client, gen uint64, m api.Message, unpaired bool) {
 	who := m.SenderStaffID
 	if who == "" {
 		who = "conversation:" + m.ConversationID
 	}
 	b.mu.Lock()
+	if gen != b.sessionGen || b.st.ClientID == "" {
+		b.mu.Unlock()
+		return
+	}
 	last, ok := b.replied[who]
 	now := b.opt.Now()
 	if ok && now.Sub(last) < strangerGap {
@@ -174,25 +209,45 @@ func (b *Bot) reply(ctx context.Context, c *api.Client, m api.Message, text stri
 	}
 }
 
-// Send is the hub's channel.send: Markdown to the owner, in their chat with the robot. Before anyone paired there is
+// Send is the hub's channel.send: Markdown to the owner, or a card for a question with buttons, in their chat with the
+// robot. Before anyone paired there is
 // nobody to send to: errCannotSend.
 func (b *Bot) Send(ctx context.Context, p wire.ChannelSendParams) (wire.ChannelSendResult, error) {
-	b.mu.Lock()
-	c, o := b.client, b.st.Owner
-	b.mu.Unlock()
-	if c == nil || o == nil {
+	_, c, staffID, gen, ok := b.bindSend()
+	if !ok {
 		return wire.ChannelSendResult{}, errCannotSend
+	}
+	return b.sendBound(ctx, c, staffID, gen, p)
+}
+
+func (b *Bot) sendBound(ctx context.Context, c *api.Client, staffID string, gen uint64, p wire.ChannelSendParams) (wire.ChannelSendResult, error) {
+	if p.Ask != nil {
+		return b.sendCard(ctx, c, staffID, gen, p)
 	}
 	pieces := Chunk(strings.TrimSpace(p.Text), MaxText)
 	if len(pieces) == 0 {
 		return wire.ChannelSendResult{}, errNothingToSend // never reported as delivered
 	}
 	for i, part := range pieces {
+		if err := ctx.Err(); err != nil {
+			return wire.ChannelSendResult{}, keep(i, err)
+		}
+		if !b.isGenOwner(gen, staffID) {
+			return wire.ChannelSendResult{}, keep(i, errCannotSend)
+		}
 		var err error
 		for attempt := range 3 {
+			if attempt > 0 {
+				if err := ctx.Err(); err != nil {
+					return wire.ChannelSendResult{}, keep(i, err)
+				}
+				if !b.isGenOwner(gen, staffID) {
+					return wire.ChannelSendResult{}, keep(i, errCannotSend)
+				}
+			}
 			// sent again only when DingTalk certainly did not take it: a resend after an unknown outcome is a
 			// duplicate in the owner's chat (DingTalk keeps no idempotency key)
-			if err = c.SendMarkdown(ctx, o.StaffID, Title(part), part); err == nil || !api.NotSent(err) {
+			if err = c.SendMarkdown(ctx, staffID, Title(part), part); err == nil || !api.NotSent(err) {
 				break
 			}
 			if !sleep(ctx, time.Duration(attempt+1)*sendRetryWait) {
@@ -249,10 +304,17 @@ func empty(m wire.ChannelMessage) bool {
 // compose is the owner's message as the hub takes it: the text (a voice message's transcript), the pictures and the
 // files; what cannot be brought is named for the assistant.
 func (b *Bot) compose(ctx context.Context, c *api.Client, m api.Message) wire.ChannelMessage {
+	return b.composeWithGuard(ctx, c, m, nil)
+}
+
+func (b *Bot) composeWithGuard(ctx context.Context, c *api.Client, m api.Message, alive func() bool) wire.ChannelMessage {
 	out := wire.ChannelMessage{ID: m.ID}
 	var text strings.Builder
 	left := int64(blobsMost) // bytes of pictures and files still allowed
 	for _, p := range m.Parts() {
+		if ctx.Err() != nil || (alive != nil && !alive()) {
+			return wire.ChannelMessage{}
+		}
 		switch p.Kind {
 		case api.KindText:
 			text.WriteString(p.Text)
@@ -267,6 +329,9 @@ func (b *Bot) compose(ctx context.Context, c *api.Client, m api.Message) wire.Ch
 				continue
 			}
 			data, err := download(ctx, c, p.DownloadCode, most)
+			if ctx.Err() != nil || (alive != nil && !alive()) {
+				return wire.ChannelMessage{}
+			}
 			switch {
 			case errors.Is(err, api.ErrTooLarge) && most < imageMost:
 				out.Unsupported = append(out.Unsupported, tooMuch)
@@ -296,6 +361,9 @@ func (b *Bot) compose(ctx context.Context, c *api.Client, m api.Message) wire.Ch
 				continue
 			}
 			data, err := download(ctx, c, p.DownloadCode, most)
+			if ctx.Err() != nil || (alive != nil && !alive()) {
+				return wire.ChannelMessage{}
+			}
 			switch {
 			case errors.Is(err, api.ErrTooLarge) && most < fileMost:
 				out.Unsupported = append(out.Unsupported, fileLabel(name)+"（"+tooMuch+"）") // i18n-ignore: what the assistant reads
@@ -316,6 +384,9 @@ func (b *Bot) compose(ctx context.Context, c *api.Client, m api.Message) wire.Ch
 		default:
 			out.Unsupported = append(out.Unsupported, "一条暂不支持的钉钉消息") // i18n-ignore: what the assistant reads
 		}
+	}
+	if ctx.Err() != nil || (alive != nil && !alive()) {
+		return wire.ChannelMessage{}
 	}
 	out.Text = strings.TrimSpace(text.String())
 	fitFrame(&out)
@@ -369,15 +440,16 @@ func fileMime(name string, data []byte) string {
 
 func sanitizeFileName(raw string) string {
 	s := path.Base(strings.ReplaceAll(raw, "\\", "/"))
+	s = strings.ToValidUTF8(s, "")
 	var b strings.Builder
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			continue
 		}
 		b.WriteRune(r)
 	}
 	s = strings.TrimSpace(b.String())
-	if s == "" || s == "." || s == ".." {
+	if s == "" || s == "/" || strings.Trim(s, ".") == "" {
 		return ""
 	}
 	return s

@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -99,11 +102,11 @@ func (s *Service) enqueueTodoWake(ctx context.Context, g superviseSignal, covers
 func hasTodoDelivery(g superviseSignal) bool { return len(g.Deliveries) != 0 }
 
 func (s *Service) outboxOwnsReviewWake(ctx context.Context, g superviseSignal) (bool, error) {
-	if g.Kind != sigReview || g.Recipient != "" {
+	if g.Kind != supervisequeue.SigReview || g.Recipient != "" {
 		return false, nil
 	}
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != reviewParked {
+	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != todobook.ReviewParked {
 		return false, nil
 	}
 	box, ok := s.todoOutbox()
@@ -196,32 +199,24 @@ func (s *Service) confirmTodoRelay(ctx context.Context, msg relayMsg) bool {
 }
 
 func (s *Service) activeTodoDeliveries(ctx context.Context) (map[todoruntime.Key]string, bool) {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.relayLocked(ctx) {
-		return nil, false
-	}
 	active := make(map[todoruntime.Key]string)
 	mark := func(g superviseSignal, relayID string) {
 		for _, key := range g.Deliveries {
 			active[key] = relayID
 		}
 	}
-	for _, g := range b.st.SupervisePending {
-		mark(g, "")
-	}
-	for _, q := range b.st.Queue {
-		for _, msg := range q {
-			if msg.TodoDeliveryID != "" {
-				list, _ := decodeDigestSignals(msg.Signals)
-				for _, g := range list {
+	return active, s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, pending map[string]superviseSignal) {
+		for _, g := range pending {
+			mark(g, "")
+		}
+		for msg, list := range queuedSupervision(queues) {
+			for _, g := range list {
+				if msg.TodoDeliveryID != "" {
 					mark(g, msg.TodoDeliveryID)
 				}
 			}
 		}
-	}
-	return active, true
+	})
 }
 
 func (s *Service) replayTodoOutbox(ctx context.Context) error {
@@ -282,7 +277,7 @@ func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e 
 		return nil
 	}
 	if !valid || !s.supervisionAllowed(ctx, g) {
-		return box.Discard(ctx, e)
+		return stages.DropDelivery(ctx, box, e, namedClientID)
 	}
 	if s.externalRunFollowUpPaused(ctx, g) {
 		return nil // the durable follow-up can resume once delivery is enabled again

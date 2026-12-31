@@ -1,6 +1,6 @@
 import type { DirectionHome, DirectionNode } from '../core/Directions';
 import { directionAttentionCount } from '../core/Directions';
-import { effectiveConversationPins, isDirectionLeader } from '../core/ConversationPins';
+import { effectiveConversationPins } from '../core/ConversationPins';
 import type { ConversationPin } from '../core/ConversationPins';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
@@ -27,7 +27,7 @@ export struct SidebarConversationLabel {
   }
 
   @Computed get showsDirectionBadge(): boolean {
-    return this.showDirectionBadges && isDirectionLeader(Wire.parse(this.model.sidebarConfig), this.row.session || this.row.id);
+    return this.showDirectionBadges && false;
   }
 
   build() {
@@ -130,7 +130,7 @@ export struct SidebarDirectionEntry {
         }
       }
       .width('100%')
-      .padding({ right: this.showsBranch ? Tokens.spaceS : 0 })
+      .padding({ right: this.showsBranch ? 2 : 0 })
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.onHeaderVisibility(visible, ratio))
       .onDisAppear(() => this.onHeaderVisibility(false, 0))
       if (this.showsBranch && this.tree.isExpanded(this.home, this.homeId)) {

@@ -1,13 +1,14 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // Settings › Extensions › Extension Market (docs/extensions/extensions.md「Extension marketplace」): the plugins of the markets the hub has, searched and filtered by
 // market; one plugin's page with what it may do, installed or upgraded after its preview (the permissions agreed to
 // are the preview's digest) and removed when it came from that market; and the markets themselves (added with an
 // optional token that is never shown again, refreshed, removed). Only with a hub that says `markets: true`.
 
-/// One of GET /api/v1/plugins/-/markets.
+/// One of GET /api/v1/extensions/-/markets.
 nonisolated struct ExtensionMarket: Codable, Hashable, Sendable, Identifiable {
     var id: String
     /// What was added: https://… or github:owner/repo.
@@ -39,15 +40,12 @@ nonisolated struct ExtensionMarket: Codable, Hashable, Sendable, Identifiable {
     var wantsGitHubToken: Bool { spec.hasPrefix("github:") && !hasToken }
 
     enum CodingKeys: String, CodingKey {
-        case id, spec, name, description, homepage, plugins, warnings, error, official
+        case id, spec, name, description, homepage, plugins = "extensions", warnings, error, official
         case hasToken = "has_token", fetchedAt = "fetched_at", addedAt = "added_at", downloadsUpdatedAt = "downloads_updated_at"
     }
 }
 
 extension ExtensionMarket {
-    private enum NewKeys: String, CodingKey { case extensions }
-
-    /// The count is `extensions` under /api/v1/extensions, `plugins` under the old path (#1844).
     nonisolated init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
@@ -58,7 +56,6 @@ extension ExtensionMarket {
         hasToken = try c.decodeIfPresent(Bool.self, forKey: .hasToken) ?? false
         official = try c.decodeIfPresent(Bool.self, forKey: .official)
         plugins = try c.decodeIfPresent(Int.self, forKey: .plugins)
-            ?? decoder.container(keyedBy: NewKeys.self).decodeIfPresent(Int.self, forKey: .extensions)
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings)
         error = try c.decodeIfPresent(String.self, forKey: .error)
         fetchedAt = try c.decodeIfPresent(Date.self, forKey: .fetchedAt)
@@ -126,7 +123,7 @@ nonisolated enum ExtensionPopularity {
     }
 }
 
-/// GET /api/v1/plugins/-/catalog.
+/// GET /api/v1/extensions/-/catalog.
 nonisolated struct ExtensionCatalog: Decodable, Sendable {
     var markets: [ExtensionMarket]
     var plugins: [ExtensionCatalogItem]
@@ -134,16 +131,14 @@ nonisolated struct ExtensionCatalog: Decodable, Sendable {
     var downloadsUpdatedAt: Date?
 
     private enum CodingKeys: String, CodingKey {
-        case markets, plugins, extensions, platform
+        case markets, plugins = "extensions", platform
         case downloadsUpdatedAt = "downloads_updated_at"
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         markets = try c.decodeIfPresent([ExtensionMarket].self, forKey: .markets) ?? []
-        // `extensions` under /api/v1/extensions, `plugins` under the old path (#1844).
-        plugins = try c.decodeIfPresent([ExtensionCatalogItem].self, forKey: .extensions)
-            ?? c.decodeIfPresent([ExtensionCatalogItem].self, forKey: .plugins) ?? []
+        plugins = try c.decodeIfPresent([ExtensionCatalogItem].self, forKey: .plugins) ?? []
         platform = try c.decodeIfPresent(String.self, forKey: .platform)
         downloadsUpdatedAt = try c.decodeIfPresent(Date.self, forKey: .downloadsUpdatedAt)
         // Derive the order once when the response changes, never while a row renders (P4).
@@ -153,6 +148,73 @@ nonisolated struct ExtensionCatalog: Decodable, Sendable {
         for i in plugins.indices where official.contains(plugins[i].market) {
             plugins[i].marketName = ExtensionMarket.officialTitle
         }
+    }
+
+    /// Finds an installable, not-yet-installed entry matching `extensionID` in an error-free official market.
+    /// Never hardcodes a list of extension IDs.
+    nonisolated func officialInstallItem(id extensionID: String) -> ExtensionCatalogItem? {
+        let target = extensionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+        let officialMarkets = Set(markets.filter { $0.official == true && ($0.error?.isEmpty ?? true) }.map(\.id))
+        guard !officialMarkets.isEmpty else { return nil }
+        return plugins.first {
+            officialMarkets.contains($0.market) &&
+            $0.pluginID == target &&
+            $0.installed == nil &&
+            ($0.problem?.isEmpty ?? true)
+        }
+    }
+}
+
+/// How `MissingExtensionInstallHost` displays a page whose module is off or whose connector is absent.
+/// Keeps the original explanation line visible in every outcome because clients cannot tell a disabled
+/// built-in module apart from an uninstalled extension.
+enum MissingExtensionInstallPresentation: Equatable {
+    /// Show only the original explanation line (no extension market on hub, or catalog read failed).
+    case noticeOnly(notice: String)
+    /// Show the original explanation line above the official marketplace install page.
+    case marketExtension(market: String, id: String, manager: String?, notice: String)
+    /// Show the original explanation line above the marketplace list (catalog read succeeded with no official match).
+    case pluginMarket(manager: String?, notice: String)
+
+    var notice: String {
+        switch self {
+        case .noticeOnly(let notice),
+             .marketExtension(_, _, _, let notice),
+             .pluginMarket(_, let notice):
+            notice
+        }
+    }
+}
+
+/// Resolves the existing marketplace destination for an entry whose backing extension is not installed.
+enum MissingExtensionInstallRoute {
+    static func destination(extensionID: String, features: Set<String>, catalog: ExtensionCatalog?, manager: String? = nil) -> SettingsPage? {
+        guard features.hasExtensionFeature("manager"), let catalog else { return nil }
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = trimmed?.isEmpty == false ? trimmed : nil
+        if let item = catalog.officialInstallItem(id: extensionID) {
+            return .marketExtension(market: item.market, id: item.pluginID, manager: owner)
+        }
+        return owner.map { .pluginMarketFor(manager: $0) } ?? .pluginMarket
+    }
+
+    static func presentation(
+        extensionID: String,
+        features: Set<String>,
+        catalog: ExtensionCatalog?,
+        line: String,
+        manager: String? = nil
+    ) -> MissingExtensionInstallPresentation {
+        guard features.hasExtensionFeature("manager"), let catalog else {
+            return .noticeOnly(notice: line)
+        }
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let owner = trimmed?.isEmpty == false ? trimmed : nil
+        if let item = catalog.officialInstallItem(id: extensionID) {
+            return .marketExtension(market: item.market, id: item.pluginID, manager: owner, notice: line)
+        }
+        return .pluginMarket(manager: owner, notice: line)
     }
 }
 
@@ -259,7 +321,7 @@ extension APIClient {
 
     func previewCatalogExtension(market: String, plugin: String) async throws -> ExtensionPreview {
         try JSON.decoder.decode(ExtensionPreview.self, from: try await request("POST", extensionPath("/-/catalog/preview"),
-                                                                             body: ["market": market, extensionsAPI ? "extension" : "plugin": plugin], timeout: 120))
+                                                                             body: ["market": market, "extension": plugin], timeout: 120))
     }
 
     func installExtension(preview: ExtensionPreview, discardRetained: Bool = false) async throws -> HubExtensionDetail {
@@ -274,11 +336,13 @@ extension APIClient {
     }
 
     @discardableResult func uninstallExtension(_ id: String, keepData: Bool = true, cascade: Bool = false, members: Bool = false) async throws -> ExtensionRemovalResult {
-        try JSON.decoder.decode(ExtensionRemovalResult.self, from: try await request("DELETE", extensionPath("/\(id)/-/"), query: [
+        let result = try JSON.decoder.decode(ExtensionRemovalResult.self, from: try await request("DELETE", extensionPath("/\(id)/-/"), query: [
             "keep_data": keepData ? "1" : "0",
             "cascade": cascade ? "1" : "",
             "members": members ? "1" : "",
         ], timeout: 60))
+        ExtensionDeclarations.changed()
+        return result
     }
 }
 
@@ -331,6 +395,26 @@ enum ExtensionMarketText {
         if let t = m.fetchedAt { let when = WhenText.text(of: t); parts.append(String(localized: "Read \(when)", comment: "When a market's index was read; the time is relative, e.g. 5 minutes ago")) }
         return parts.joined(separator: " · ")
     }
+
+    /// Resolves the operation shown on a market state chip, preferring the page's owning assistant (`manager`)
+    /// and falling back to `currentManager` when none is specified.
+    static func operation(
+        for item: ExtensionCatalogItem,
+        manager: String?,
+        currentManager: String?,
+        in operations: ExtensionOperations = .shared
+    ) -> ExtensionOperation? {
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = (trimmed?.isEmpty == false ? trimmed : nil) ?? currentManager
+        return operations.operation(for: item.pluginID, market: item.market, manager: target)
+    }
+}
+
+/// Outcome of adding a market or saving its token: a cancelled save keeps the sheet and its input, unlike a refusal.
+nonisolated enum ExtensionMarketSaveResult: Equatable, Sendable {
+    case saved
+    case cancelled
+    case failed(String)
 }
 
 /// Extension Market: the catalog (searched, filtered by market) and the markets (added, refreshed, given a token, removed).
@@ -362,38 +446,96 @@ enum ExtensionMarketText {
     private(set) var removalMarket: String?
     private(set) var removalCount: Int?
     @ObservationIgnored private var removalRequest = 0
+    /// Monotonic generation: a newer catalog or market read supersedes earlier work, whose late answer must not overwrite newer state.
+    @ObservationIgnored private var loadGeneration = 0
+    /// Bumped by market mutations: a catalog or market read started before one must not overwrite its result.
+    @ObservationIgnored private var marketsRevision = 0
+    /// Whether a full market list has been read; a first read that a mutation made stale still supplies the base list.
+    @ObservationIgnored private var marketsLoaded = false
+    /// Market IDs deleted while the first list read was in flight. That read's snapshot can still contain them because
+    /// the hub built it before the delete answer arrived, so merging the late list must not resurrect them. The
+    /// tombstone is dropped when the first list settles or the same ID is added or updated again.
+    @ObservationIgnored private var deletedIDsBeforeFirstLoad: Set<String> = []
     /// Whether plugins from the markets upgrade themselves (nil: a hub without auto-upgrade, or not read yet).
     private(set) var autoUpgrade: Bool?
     @ObservationIgnored private let deps: Deps
+    @ObservationIgnored let explicitManager: String?
     @ObservationIgnored private var capturedAPI: APIClient?
+    var manager: String? {
+        if let capturedAPI { return capturedAPI.managerID }
+        if let normalizedManager { return normalizedManager }
+        return deps.api()?.currentAssistantSettings().managerID
+    }
 
-    init(deps: Deps = .live) { self.deps = deps }
+    /// The explicit manager with surrounding whitespace dropped; empty/whitespace means the current manager.
+    private var normalizedManager: String? {
+        guard let explicitManager else { return nil }
+        let trimmed = explicitManager.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    init(manager: String? = nil, deps: Deps = .live) {
+        self.explicitManager = manager
+        self.deps = deps
+    }
 
     /// Reads the catalog for the query and the market chosen (`refresh`: every index read again first).
     func load(refresh: Bool = false) async {
+        loadGeneration += 1
+        let generation = loadGeneration
+        let revision = marketsRevision
         loading = true
-        defer { loading = false }
+        defer { if loadGeneration == generation { loading = false } }
         do {
             let c = try await api().pluginCatalog(query: query.trimmingCharacters(in: .whitespaces), market: market, refresh: refresh)
-            items = c.plugins
-            markets = c.markets
-            platform = c.platform
-            if let m = market, !c.markets.contains(where: { $0.id == m }) { market = nil }
-            error = nil
+            guard loadGeneration == generation, !Task.isCancelled else { return }
+            if marketsRevision == revision {
+                items = c.plugins
+                markets = c.markets
+                marketsLoaded = true
+                deletedIDsBeforeFirstLoad.removeAll()
+                platform = c.platform
+                if let m = market, !c.markets.contains(where: { $0.id == m }) { market = nil }
+                error = nil
+            } else if !marketsLoaded {
+                items = c.plugins
+                markets = mergeLoadedMarkets(c.markets)
+                marketsLoaded = true
+                deletedIDsBeforeFirstLoad.removeAll()
+                platform = c.platform
+                if let m = market, !markets.contains(where: { $0.id == m }) { market = nil }
+                error = nil
+            }
         } catch {
-            self.error = error.localizedDescription
+            guard loadGeneration == generation, marketsRevision == revision, !error.isCancellation, !Task.isCancelled else { return }
+            self.error = error.settingsFailureText
         }
     }
 
     /// Just the markets (their page).
     func loadMarkets() async {
+        loadGeneration += 1
+        let generation = loadGeneration
+        let revision = marketsRevision
         loading = true
-        defer { loading = false }
+        defer { if loadGeneration == generation { loading = false } }
         do {
-            markets = try await api().pluginMarkets()
-            error = nil
+            let loaded = try await api().pluginMarkets()
+            guard loadGeneration == generation, !Task.isCancelled else { return }
+            if marketsRevision == revision {
+                markets = loaded
+                marketsLoaded = true
+                deletedIDsBeforeFirstLoad.removeAll()
+                error = nil
+            } else if !marketsLoaded {
+                markets = mergeLoadedMarkets(loaded)
+                marketsLoaded = true
+                deletedIDsBeforeFirstLoad.removeAll()
+                error = nil
+            }
         } catch {
-            self.error = error.localizedDescription
+            guard loadGeneration == generation, marketsRevision == revision, !error.isCancellation, !Task.isCancelled else { return }
+            self.error = error.settingsFailureText
         }
     }
 
@@ -410,23 +552,40 @@ enum ExtensionMarketText {
             error = nil
         } catch {
             autoUpgrade = before
-            self.error = error.localizedDescription
+            if !error.isCancellation, !Task.isCancelled { self.error = error.settingsFailureText }
         }
     }
 
-    /// Adds a market: the hub reads its index first and refuses one it cannot read (the reason comes back). nil: added.
-    func addMarket(spec: String, token: String) async -> String? {
+    /// Adds a market: the hub reads its index first and refuses one it cannot read (the reason comes back).
+    func addMarket(spec: String, token: String) async -> ExtensionMarketSaveResult {
         let spec = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !spec.isEmpty else { return String(localized: "Enter the market's address") }
+        guard !spec.isEmpty else { return .failed(String(localized: "Enter the market's address")) }
         do {
             let m = try await api().addExtensionMarket(spec: spec, token: token.isEmpty ? nil : token)
+            marketsRevision &+= 1
+            deletedIDsBeforeFirstLoad.remove(m.id)
             markets.removeAll { $0.id == m.id }
             markets.append(m)
-            return nil
+            return .saved
         } catch {
-            return error.localizedDescription
+            if error.isCancellation || Task.isCancelled { return .cancelled }
+            return .failed(error.settingsFailureText)
         }
+    }
+
+    /// Combines a first list read with markets added or changed locally while it was in flight. Markets deleted
+    /// after that read started are dropped from its snapshot, so a late answer cannot restore them.
+    private func mergeLoadedMarkets(_ loaded: [ExtensionMarket]) -> [ExtensionMarket] {
+        var merged = loaded.filter { !deletedIDsBeforeFirstLoad.contains($0.id) }
+        for m in markets where !deletedIDsBeforeFirstLoad.contains(m.id) {
+            if let i = merged.firstIndex(where: { $0.id == m.id }) {
+                merged[i] = m
+            } else {
+                merged.append(m)
+            }
+        }
+        return merged
     }
 
     /// Reads the default manager's installed extensions for the confirmation. A failed or ambiguous read stays unknown.
@@ -466,31 +625,39 @@ enum ExtensionMarketText {
     }
 
     func removeMarket(_ id: String) async {
+        marketsRevision &+= 1
         await busy(id) {
             try await $0.deleteExtensionMarket(id)
+            self.marketsRevision &+= 1
             self.removalRequest += 1
             self.removalMarket = nil
             self.removalCount = nil
             self.markets.removeAll { $0.id == id }
+            if !self.marketsLoaded { self.deletedIDsBeforeFirstLoad.insert(id) }
             if self.market == id { self.market = nil }
         }
     }
 
     func refreshMarket(_ id: String) async {
+        marketsRevision &+= 1
         await busy(id) { self.replace(try await $0.refreshExtensionMarket(id)) }
     }
 
-    /// A new token (empty: none); the hub reads the index again with it. nil: done.
-    func setToken(_ id: String, token: String) async -> String? {
+    /// A new token (empty: none); the hub reads the index again with it.
+    func setToken(_ id: String, token: String) async -> ExtensionMarketSaveResult {
+        marketsRevision &+= 1
         do {
             replace(try await api().setExtensionMarket(id, token: token.trimmingCharacters(in: .whitespacesAndNewlines)))
-            return nil
+            return .saved
         } catch {
-            return error.localizedDescription
+            if error.isCancellation || Task.isCancelled { return .cancelled }
+            return .failed(error.settingsFailureText)
         }
     }
 
     private func replace(_ m: ExtensionMarket) {
+        marketsRevision &+= 1
+        deletedIDsBeforeFirstLoad.remove(m.id)
         if let i = markets.firstIndex(where: { $0.id == m.id }) { markets[i] = m } else { markets.append(m) }
     }
 
@@ -501,12 +668,18 @@ enum ExtensionMarketText {
             try await run(try api())
             error = nil
         } catch {
-            self.error = error.localizedDescription
+            if !error.isCancellation, !Task.isCancelled { self.error = error.settingsFailureText }
         }
     }
 
     private func api() throws -> APIClient {
-        if capturedAPI == nil { capturedAPI = deps.api()?.currentAssistantSettings() }
+        if capturedAPI == nil {
+            if let normalizedManager {
+                capturedAPI = deps.api()?.manager(normalizedManager)
+            } else {
+                capturedAPI = deps.api()?.currentAssistantSettings()
+            }
+        }
         guard let api = capturedAPI else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
         return api
     }
@@ -545,6 +718,8 @@ enum ExtensionMarketText {
     private(set) var retainedDataKeptOnUninstall = false
     /// An install blocked by incompatible retained data (#30916): shown until explicitly resolved or dismissed.
     var retainedDataConflict: ExtensionRetainedDataConflict?
+    /// Server-localized reason data must be kept (a claimed Health module, #50017); the uninstall sheet hides delete.
+    private(set) var keepDataReason: String?
     /// The last uninstall went through with cleanup warnings: shown until its OK (acknowledgeRemoval), not as a toast.
     var removalNotice: ExtensionRemovalNotice?
     var uninstallConfirmation: ExtensionDisableConfirmation?
@@ -558,15 +733,19 @@ enum ExtensionMarketText {
     @ObservationIgnored private var lastRemoval = (keepData: true, cascade: false, members: false)
     @ObservationIgnored private let deps: ExtensionMarketModel.Deps
     @ObservationIgnored private let operations: ExtensionOperations
+    @ObservationIgnored private let explicitManager: String?
     @ObservationIgnored private var capturedAPI: APIClient?
     var manager: String? {
         if let capturedAPI { return capturedAPI.managerID }
+        if let explicitManager { return explicitManager }
         return deps.api()?.currentAssistantSettings().managerID
     }
 
-    init(market: String, id: String, deps: ExtensionMarketModel.Deps = .live, operations: ExtensionOperations? = nil) {
+    init(market: String, id: String, manager: String? = nil, deps: ExtensionMarketModel.Deps = .live, operations: ExtensionOperations? = nil) {
         self.market = market
         self.pluginID = id
+        let trimmed = manager?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.explicitManager = trimmed?.isEmpty == false ? trimmed : nil
         self.deps = deps
         self.operations = operations ?? (deps.live ? .shared : ExtensionOperations(deps: .init(api: deps.api, features: { [] }, hub: { nil })))
     }
@@ -606,9 +785,11 @@ enum ExtensionMarketText {
             if it.installed != nil, let detail = try? await api().plugin(pluginID) {
                 isPack = detail.plugin.kind == "extension_pack"
                 members = detail.extensionPack ?? []
+                keepDataReason = detail.keepDataReason
             } else {
                 isPack = false
                 members = []
+                keepDataReason = nil
             }
             if !members.isEmpty { await nameMembers() }
             error = nil
@@ -699,7 +880,10 @@ enum ExtensionMarketText {
             do {
                 op = try await operations.agree(pluginID, preview: pv, discardRetained: discardRetained, manager: manager)
             } catch {
-                if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(error: error) {
+                if ExtensionStorageChoice.matches(error: error) {
+                    retainedDataConflict = nil
+                    self.error = ExtensionStorageChoice.guidance()
+                } else if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(error: error) {
                     retainedDataConflict = ExtensionRetainedDataConflict(
                         extensionID: pluginID,
                         name: item?.name ?? pv.manifest.name ?? pluginID,
@@ -722,7 +906,10 @@ enum ExtensionMarketText {
             )
         }
         guard op.state == .succeeded else {
-            if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(operation: op) {
+            if ExtensionStorageChoice.matches(operation: op) {
+                retainedDataConflict = nil
+                self.error = ExtensionStorageChoice.guidance()
+            } else if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(operation: op) {
                 retainedDataConflict = ExtensionRetainedDataConflict(
                     extensionID: pluginID,
                     name: item?.name ?? pv.manifest.name ?? pluginID,
@@ -931,7 +1118,13 @@ enum ExtensionMarketText {
     }
 
     private func api() throws -> APIClient {
-        if capturedAPI == nil { capturedAPI = deps.api()?.currentAssistantSettings() }
+        if capturedAPI == nil {
+            if let explicitManager {
+                capturedAPI = deps.api()?.manager(explicitManager)
+            } else {
+                capturedAPI = deps.api()?.currentAssistantSettings()
+            }
+        }
         guard let api = capturedAPI else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
         return api
     }

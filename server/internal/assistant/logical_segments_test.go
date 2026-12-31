@@ -13,9 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -390,37 +394,38 @@ func TestLogicalModesPersistOnlyAfterPhysicalAcknowledgement(t *testing.T) {
 func TestLogicalPreparationRecoversTheDurablePositiveReceipt(t *testing.T) {
 	s, f, d, _ := logicalPair(t, "codex")
 	ctx := t.Context()
-	if err := d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "rejected", ""); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "rejected", ""))
 	request, _ := json.Marshal(logicalSwitchRequest{OperationID: "recover", ExpectedEpoch: 1, MachineID: "server", Launcher: "codex"})
-	if err := d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "recover", ExpectedEpoch: 1, SourceSegment: "one", Request: request}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutConversationHandoff(ctx, "server", "side-chat", "recover", json.RawMessage(`{"summary":"saved summary"}`)); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "recover", ExpectedEpoch: 1, SourceSegment: "one", Request: request}))
+	mustDo(t, d.PutConversationHandoff(ctx, "server", "side-chat", "recover", json.RawMessage(`{"summary":"saved summary"}`)))
 	if won, err := d.ClaimConversationPreparation(ctx, "server", "side-chat", "recover", ""); err != nil || !won {
 		t.Fatalf("claim: %v %v", won, err)
 	}
-	if err := d.RecordConversationPreparedCandidate(ctx, db.ConversationPreparedCandidate{MachineID: "server", SessionID: "recovered-target", LogicalMachine: "server", LogicalSession: "side-chat", OperationID: "recover"}); err != nil {
-		t.Fatal(err)
+	f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
+		return segmentTarget{Registered: true, Engine: "codex", Prepare: true, SupervisionPolicy: true}, nil
+	})
+	// Without a receipt that says so the source keeps the conversation, whatever session the node names.
+	asked, retired := 0, 0
+	f.answerNode("assistant.segment.retire", func(string, json.RawMessage) (any, error) { retired++; return map[string]bool{"ok": true}, nil })
+	for _, reply := range []map[string]any{{"unknown": true}, {"session_id": "recovered-target"}, {"prepared": true}} {
+		f.answerNode("assistant.segment.receipt", func(string, json.RawMessage) (any, error) { asked++; return reply, nil })
+		c, _ := d.LogicalConversation(ctx, "server", "side-chat")
+		mustDo(t, s.advanceLogicalConversation(ctx, d, c))
+		if c, _ = d.LogicalConversation(ctx, "server", "side-chat"); c.Epoch != 1 || retired != 0 || asked == 0 {
+			t.Fatalf("asked %d times, %d retired, on %v: %+v", asked, retired, reply, c)
+		}
 	}
+	mustDo(t, d.RecordConversationPreparedCandidate(ctx, db.ConversationPreparedCandidate{MachineID: "server", SessionID: "recovered-target", LogicalMachine: "server", LogicalSession: "side-chat", OperationID: "recover"}))
 	for _, method := range []string{"assistant.segment.prepare", "assistant.segment.receipt"} {
 		f.answerNode(method, func(string, json.RawMessage) (any, error) {
 			t.Fatal("persisted positive receipt was ignored")
 			return nil, errors.New("node receipt cache lost")
 		})
 	}
-	f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
-		return segmentTarget{Registered: true, Engine: "codex", Prepare: true, SupervisionPolicy: true}, nil
-	})
 	// Recreate the manager's projection book; no in-memory start receipt survives.
 	s.logicalHistory().ResetDeviceState()
 	c, _ := d.LogicalConversation(ctx, "server", "side-chat")
-	if err := s.advanceLogicalConversation(ctx, d, c); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.advanceLogicalConversation(ctx, d, c))
 	c, _ = d.LogicalConversation(ctx, "server", "side-chat")
 	a, _ := c.Active()
 	if a.SessionID != "recovered-target" || c.Epoch != 2 {
@@ -512,14 +517,10 @@ func TestLogicalForwardRollbackRestoresALaterSourceSegment(t *testing.T) {
 	s, f, d, _ := logicalPair(t, "codex")
 	ctx := t.Context()
 	activatePair(t, d)
-	if err := d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "accepted", ""); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, d.ResolveConversationSwitch(ctx, "server", "side-chat", "operation", "accepted", ""))
 	// Start the next switch from segment two, rather than from the original root.
 	p, _ := json.Marshal(logicalSwitchRequest{OperationID: "second-switch", ExpectedEpoch: 2, MachineID: "server", Launcher: "pi"})
-	if err := d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "second-switch", ExpectedEpoch: 2, SourceSegment: "two", Request: p}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "second-switch", ExpectedEpoch: 2, SourceSegment: "two", Request: p}))
 	if err := d.PutConversationHandoff(ctx, "server", "side-chat", "second-switch", json.RawMessage(`{"summary":"second summary"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -583,10 +584,8 @@ func TestLogicalInteractionEndEventsAreFencedByPhysicalEpoch(t *testing.T) {
 	if err := d.ReserveConversationInteraction(ctx, active, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[old.ID] = &pending{ix: old, done: make(chan proto.Resolution, 1)}
-	s.ixMapLocked()[active.ID] = &pending{ix: active, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: old})
+	pendCard(s, cardbooktest.Card{Ix: active})
 	s.NodeEvent("server", "interaction.cancel", json.RawMessage(`{"id":"retired-card"}`))
 	s.NodeEvent("other-node", "interaction.cancel", json.RawMessage(`{"id":"active-card"}`))
 	s.NodeEvent("server", "interaction.cancel", json.RawMessage(`{"id":"active-card","session_id":"side-chat"}`))
@@ -594,9 +593,7 @@ func TestLogicalInteractionEndEventsAreFencedByPhysicalEpoch(t *testing.T) {
 		t.Fatal("stale or wrong-source event settled a card")
 	}
 	s.NodeEvent("server", "interaction.cancel", json.RawMessage(`{"id":"active-card","session_id":"target-chat"}`))
-	s.fleet.mu.Lock()
-	oldPending, activePending := s.fleet.interactions[old.ID] != nil, s.fleet.interactions[active.ID] != nil
-	s.fleet.mu.Unlock()
+	oldPending, activePending := s.fleet.cards.Has(old.ID), s.fleet.cards.Has(active.ID)
 	if !oldPending || activePending {
 		t.Fatal("active physical cancellation was not isolated")
 	}
@@ -715,15 +712,12 @@ func TestLogicalAnswerRetainsOccurrenceFence(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 
 	stale := created.Add(time.Second)
 	err := s.resolveAnswerAt(ctx, ix.ID, proto.Resolution{Dismiss: true}, true, nil, nil, &interactionExpectation{createdAt: &stale})
-	if !errors.Is(err, errNotPending) {
-		t.Fatalf("stale occurrence answer = %v, want errNotPending", err)
+	if !errors.Is(err, cardanswer.ErrNotPending) {
+		t.Fatalf("stale occurrence answer = %v, want cardanswer.ErrNotPending", err)
 	}
 	if current, ok := s.pendingIx(ix.ID); !ok || !current.CreatedAt.Equal(created) {
 		t.Fatalf("stale occurrence changed the pending card: %+v, pending=%v", current, ok)
@@ -746,14 +740,11 @@ func TestLogicalRetiredAnswerUsesOccurrenceAwareResolver(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "side-chat", 1); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 	activatePair(t, d)
 
 	err := s.resolveAnswerAt(ctx, ix.ID, proto.Resolution{Dismiss: true}, true, nil, nil, &interactionExpectation{occurrence: &ix})
-	if err == nil || errors.Is(err, errNotPending) {
+	if err == nil || errors.Is(err, cardanswer.ErrNotPending) {
 		t.Fatalf("retired logical answer = %v, want epoch refusal", err)
 	}
 	if _, ok := s.pendingIx(ix.ID); !ok {
@@ -773,10 +764,7 @@ func TestLogicalReusedIDDoesNotOverwriteDurableOccurrenceBeforeRejection(t *test
 	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: original, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[original.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: original})
 
 	replacement := original
 	replacement.CreatedAt = created.Add(time.Second)
@@ -992,10 +980,9 @@ func TestLogicalNonResumableGraceEndDoesNotReopenCancelledRow(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: original, done: make(chan proto.Resolution, 1), graceEnded: true}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[original.ID] = p
-	s.fleet.mu.Unlock()
+	if left := s.fleet.cards.Leave(pendCard(s, cardbooktest.Card{Ix: original}), false, s.cardGrace()); left.Left() != cardbook.LeftClaimed {
+		t.Fatalf("the card's hook went away, and it did not end: %d", left.Left()) // its end is claimed, and it is not out yet
+	}
 
 	res, err := s.waitInteraction(ctx, original)
 	if err != nil || !res.Dismiss {
@@ -1122,10 +1109,7 @@ func TestLogicalUnreachableClaimedLiveCardDoesNotWriteDismissal(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), claimed: true}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix, Claimed: true})
 	fresh, err := s.logicalHistory().LogicalPublishInteraction(ctx, ix)
 	if err != nil || fresh {
 		t.Fatalf("claimed live unreachable publication: fresh=%v err=%v", fresh, err)
@@ -1147,10 +1131,7 @@ func TestLogicalUnreachableZeroTimeLiveReplayUsesLiveResolver(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: original, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[original.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: original})
 	replay := original
 	replay.CreatedAt = time.Time{}
 	res, err := s.waitInteraction(ctx, replay)
@@ -1523,7 +1504,9 @@ func TestHealthMainChatFollowsActiveLogicalSegment(t *testing.T) {
 	f.setSessions("server",
 		proto.Session{SessionID: "side-chat", Assistant: true, Space: SpaceHealth, Cwd: cwd, Agent: "claude", Rev: 100},
 		proto.Session{SessionID: "target-chat", Assistant: true, Space: SpaceHealth, Cwd: cwd, Agent: "codex", Rev: 100})
-	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	setSettings(t, s, func(v *Settings) {
+		v.Features = choicetest.Labs(assistantwire.UILabs{HealthMainChat: assistantwire.LabOn})
+	})
 	if err := d.PutSetting(ctx, "health.main_chat", SessionRef{MachineID: "server", SessionID: "side-chat"}); err != nil {
 		t.Fatal(err)
 	}

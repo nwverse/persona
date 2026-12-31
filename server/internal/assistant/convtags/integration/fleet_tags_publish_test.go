@@ -265,14 +265,24 @@ func TestFleetUnknownTagsRecoverViaSeedAndRetryAfterFailedTell(t *testing.T) {
 		hub.waitRow(t, "chat", `retry resync "tags":[]`, func(row proto.Session, raw string) bool {
 			return row.Tags != nil && *row.Tags != nil && len(*row.Tags) == 0 && strings.Contains(raw, `"tags":[]`)
 		})
+		// The main chat's origin is backfilled asynchronously and publishes once more. Wait for that unrelated
+		// decoration before counting, so it cannot be mistaken for a tag republish.
+		hub.waitRow(t, "chat", `origin backfill`, func(row proto.Session, raw string) bool {
+			return row.Origin != ""
+		})
 		settled := hub.count()
+
+		// An identical resync after the mark is cleared publishes nothing.
 		s.Resync(t.Context())
-		select {
-		case <-hub.notify:
-			if got := hub.count(); got != settled {
-				t.Fatalf("redundant publish after clearing unknownTags: got %d, want %d", got, settled)
-			}
-		case <-time.After(50 * time.Millisecond):
+
+		// One visible tag change is the barrier: it must produce exactly one publication, proving the cleared
+		// unknown-tags mark does not schedule redundant lists.
+		new(g.Trace).Do(t, s, http.MethodPut, g.Root+"/conversations/chat/tags", `{"tags":["work"]}`, http.StatusOK)
+		hub.waitRow(t, "chat", `barrier tags ["work"]`, func(row proto.Session, raw string) bool {
+			return row.Tags != nil && len(*row.Tags) == 1 && (*row.Tags)[0] == "work" && strings.Contains(raw, `"tags":["work"]`)
+		})
+		if got := hub.count(); got != settled+1 {
+			t.Fatalf("visible tag change published %d lists, want exactly 1 (settled=%d, got=%d)", got-settled, settled, got)
 		}
 	})
 }
@@ -285,6 +295,35 @@ type partialSnapshotDevices struct {
 func (d *partialSnapshotDevices) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
 	list, ok := d.Devices.AppendSessions(dst, id)
 	return list, ok, d.complete.Load()
+}
+
+// olderHub is a hub that does not announce incomplete_sessions, as one older than #41555.
+type olderHub struct{ *fleetCaptureHub }
+
+func (h olderHub) Hello(ctx context.Context) (w.Hello, error) {
+	hello, err := h.fleetCaptureHub.Hello(ctx)
+	hello.IncompleteSessions = false
+	return hello, err
+}
+
+// A hub that does not announce incomplete_sessions is sent no partial machine list, which could make it prune what
+// it keeps; it gets the list once a complete one is seen (#41687: "When the Hub does not advertise
+// incomplete_sessions, the manager now rejects any live partial snapshot fail-closed").
+func TestFleetPartialListWaitsForACompleteOneOnAHubWithoutIncompleteSessions(t *testing.T) {
+	n := g.Inventory("mac", "chat")
+	hub := &fleetCaptureHub{Node: n, notify: make(chan struct{}, 16)}
+	devs := &partialSnapshotDevices{Devices: n.Fleet()}
+	s := assistant.New(assistant.Options{Store: func() assistant.Store { return new(g.Store) }, Hub: olderHub{hub}, Devices: devs})
+
+	pushNodeSessions(t, s, n)
+	select {
+	case <-hub.notify:
+		t.Fatalf("a partial list reached a hub without incomplete_sessions: %d publications", hub.count())
+	case <-time.After(200 * time.Millisecond):
+	}
+	devs.complete.Store(true)
+	pushNodeSessions(t, s, n)
+	hub.waitCount(t, 1)
 }
 
 func TestFleetUnknownTagsTrackedOnPartialLogicalPublication(t *testing.T) {

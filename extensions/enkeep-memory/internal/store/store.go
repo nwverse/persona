@@ -247,6 +247,22 @@ type Proposal struct {
 	Shadow   bool   `json:"shadow,omitempty"`
 	Needs    string `json:"needs,omitempty"` // the hub method it waits for (status blocked)
 	ApplyLog string `json:"apply_log,omitempty"`
+
+	// LastEvidenceAt includes newer citations received after deduplication.
+	LastEvidenceAt string `json:"last_evidence_at,omitempty"`
+}
+
+// EvidenceDay returns the latest dated citation, independent of replay order.
+func EvidenceDay(evidence []Evidence) string {
+	var latest string
+	for _, e := range evidence {
+		if e.Day > latest {
+			if _, err := time.Parse(time.DateOnly, e.Day); err == nil {
+				latest = e.Day
+			}
+		}
+	}
+	return latest
 }
 
 // Applied is one write to the knowledge base, with what was there before.
@@ -382,6 +398,9 @@ type Usage struct {
 	Calls      int    `json:"calls"`
 	CacheRead  int    `json:"cache_read,omitempty"`
 	CacheWrite int    `json:"cache_write,omitempty"`
+	// JournalSeq is the last record of the daily usage journal (curate/usage_journal.go) this row holds
+	// (RecordJournaled); zero when it holds none.
+	JournalSeq int64 `json:"journal_seq,omitempty"`
 }
 
 // State is everything.
@@ -453,9 +472,10 @@ type State struct {
 
 	// v4: every facet's entries in one structure (internal/entry), and what feeds and uses them. The event log is
 	// not here: it is append-only in events.jsonl (AppendEvents).
-	Entries    map[string]*entry.Entry         `json:"entries,omitempty"`
-	Tombstones []entry.Tombstone               `json:"tombstones,omitempty"`
-	Types      map[entry.Facet][]entry.TypeDef `json:"types,omitempty"`
+	Entries       map[string]*entry.Entry         `json:"entries,omitempty"`
+	Tombstones    []entry.Tombstone               `json:"tombstones,omitempty"`
+	WrongLineages []entry.LineageTombstone        `json:"wrong_lineages,omitempty"`
+	Types         map[entry.Facet][]entry.TypeDef `json:"types,omitempty"`
 	// RulesMerged names the set of rules the rule merge last looked at (curate/rules_merge.go, 0.2.6).
 	RulesMerged   string                         `json:"rules_merged,omitempty"`
 	Contacts      map[string]*entry.Contact      `json:"contacts,omitempty"` // by "person:<id>"
@@ -498,12 +518,11 @@ type State struct {
 	ForgetEpoch             uint64            `json:"forget_epoch,omitempty"`
 	ForgottenSources        map[string]uint64 `json:"forgotten_sources,omitempty"`
 	AuthoritativeReadEpochs map[string]uint64 `json:"authoritative_read_epochs,omitempty"`
-	// Independent migration/cache versions (never bump State.Version):
-	// SessionBackfillVersion tracks historical SeenSessions backfill passes;
+	// Independent migration/cache version (never bump State.Version):
 	// ProvenanceCacheVersion tracks one-shot recomputation of
 	// Entry.ObservedUserWeeks, Entry.ObservedSceneTypes, and MemberSummary.
-	SessionBackfillVersion int `json:"session_backfill_version,omitempty"`
 	ProvenanceCacheVersion int `json:"provenance_cache_version,omitempty"`
+	DomainRelabelVersion   int `json:"domain_relabel_version,omitempty"`
 
 	// quotes resolves externalized entry.Evidence.QuoteRef on demand from quotes-v3.jsonl (never serialized).
 	quotes *QuoteSidecar
@@ -524,6 +543,9 @@ type State struct {
 
 	// readOnlyProjection is set on immutable CoW snapshots returned by Store.ReadProjection.
 	readOnlyProjection bool
+	// fastSeenSaveSeq records Store.saveSeq when this snapshot was taken, so FastSeenSnapshot can tell
+	// whether a synced downward FastSeen reset is already reflected in this snapshot.
+	fastSeenSaveSeq uint64
 	// proposalsSlimmed is set on serving projections where proposals were cleared
 	// or stripped to lightweight display summaries without Change/Detail/Evidence/ApplyLog.
 	proposalsSlimmed bool
@@ -554,11 +576,33 @@ type State struct {
 	quoteHints         map[string]entry.SessionQuoteHint
 	quoteHintsWarmed   bool
 	s3ReadIssues       []S3SessionReadIssue
+	privacyIdx         *PrivacyIndex
+}
+
+func (s *State) PrivacyIndex() *PrivacyIndex {
+	if s != nil {
+		return s.privacyIdx
+	}
+	return nil
+}
+func (s *State) PrivacyLookup() entry.PrivacyLookup {
+	if s != nil && !s.privacyIdx.Empty() {
+		return s.privacyIdx.Lookup
+	}
+	return nil
 }
 
 // IsProjection reports whether s is an immutable CoW snapshot returned by Store.ReadProjection.
 func (s *State) IsProjection() bool {
 	return s != nil && s.readOnlyProjection
+}
+
+// FastSeenSaveSeq reports Store.saveSeq at the time this snapshot was taken (0 for untracked states).
+func (s *State) FastSeenSaveSeq() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.fastSeenSaveSeq
 }
 
 // ProposalsSlimmed reports whether s is a serving projection whose Proposals
@@ -712,11 +756,14 @@ type Funnel struct {
 }
 
 // Store is the state in a directory.
+var nextStoreInstanceSeq atomic.Uint64
+
 type Store struct {
-	Dir string
-	mu  sync.Mutex
-	S   *State
-	Now func() time.Time
+	Dir        string
+	instanceID string
+	mu         sync.Mutex
+	S          *State
+	Now        func() time.Time
 	// NoEvents: a dry run's copy of the store; AppendEvents writes nothing.
 	NoEvents bool
 
@@ -859,13 +906,17 @@ type Store struct {
 	// The daily pass's transaction (txn.go): txnActive fences the writes (also set while poisoned), txnPoisoned
 	// says an abort left memory the disk does not hold, txnEvents stages events, txnItemsStaged says the Items were
 	// released to the staged sidecar, txnDone keeps the Done records other holders released meanwhile.
-	txnActive      atomic.Bool
-	txnPoisoned    atomic.Bool
-	txnFenced      atomic.Int64
-	txnReloads     atomic.Int64
-	txnEvents      bool
-	txnItemsStaged atomic.Bool
-	txnDone        []*Done
+	txnActive              atomic.Bool
+	txnPoisoned            atomic.Bool
+	txnFenced              atomic.Int64
+	txnReloads             atomic.Int64
+	lastReloadHist         int
+	lastReloadSwappedSplit bool
+	txnEvents              bool
+	txnItemsStaged         atomic.Bool
+	txnDone                []*Done
+	coldPrivacyIdx         *ColdPrivacyIndex
+	privacyExplicit        map[string]string
 	// doneJournal notes the keys PutDone writes while doneJournalOn (guarded by doneMu).
 	doneJournal   []string
 	doneJournalOn bool
@@ -951,6 +1002,29 @@ func cleanupOrphanTemps(dir string) {
 	}
 }
 
+// OpenReadOnly loads the state in dir strictly read-only: it never creates
+// directories, cleans temp files, deletes migration/stale files, truncates
+// logs, or mutates disk in any way. Staged history entries are overlaid in
+// memory (matching Open's logical state view) without truncating the stage file.
+func OpenReadOnly(dir string) (*Store, error) {
+	st := &Store{Dir: dir, Now: time.Now}
+	if err := st.loadStateInternalLocked(true); err != nil {
+		return nil, err
+	}
+	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
+	st.S.quotes = st.quoteSidecar
+	st.S.ensureReadCacheLocked()
+	st.S.wireReadCacheToSidecars()
+	if err := st.openColdTier(); err != nil {
+		return nil, err
+	}
+	if st.cold == nil {
+		st.coldLoaded = true
+	}
+	st.replayHistoryStageReadOnlyLocked()
+	return st, nil
+}
+
 // Open loads (or starts) the state in dir using streaming JSON decoding and string interning.
 func Open(dir string) (*Store, error) {
 	return OpenWithOptions(dir, OpenOptions{})
@@ -963,7 +1037,13 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 		return nil, err
 	}
 	cleanupOrphanTemps(dir)
-	st := &Store{Dir: dir, Now: time.Now, openOpts: opts}
+	st := &Store{
+		Dir:             dir,
+		instanceID:      fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), nextStoreInstanceSeq.Add(1)),
+		Now:             time.Now,
+		openOpts:        opts,
+		privacyExplicit: maps.Clone(opts.PrivacyExplicit),
+	}
 	if err := st.loadStateLocked(); err != nil {
 		return nil, err
 	}
@@ -982,12 +1062,19 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 		st.coldLoaded = true // nothing cold: every entry is in state.json
 	}
 	st.replayHistoryStageLocked()
+	if err := st.refreshPrivacyIndexLocked(); err != nil {
+		return nil, err
+	}
 	return st, nil
 }
 
 // loadStateLocked reads state.json (and the split layout's sidecars) into s.S: Open's reading of the state, shared
 // with ReloadFromDiskLocked.
 func (s *Store) loadStateLocked() error {
+	return s.loadStateInternalLocked(false)
+}
+
+func (s *Store) loadStateInternalLocked(readOnly bool) error {
 	dir := s.Dir
 	prevGraphHot := (*GraphHotIndex)(nil)
 	if s.S != nil {
@@ -1014,18 +1101,22 @@ func (s *Store) loadStateLocked() error {
 		if closeErr != nil {
 			return closeErr
 		}
-		if err := recoverPrevSplitManifest(dir, s.S); err != nil {
-			return err
+		if !readOnly {
+			if err := recoverPrevSplitManifest(dir, s.S); err != nil {
+				return err
+			}
 		}
 		if err := checkStateReaderVersion(dir, s.S); err != nil {
 			return err
 		}
 	}
-	// A migration that stopped before its swap leaves its pending core behind; state.json is still in charge.
-	_ = os.Remove(filepath.Join(dir, splitPendingStateName))
-	_ = os.Remove(filepath.Join(dir, splitPendingManifestName))
-	_ = os.Remove(filepath.Join(dir, rehydratePendingStateName))
-	_ = os.Remove(filepath.Join(dir, rehydratePendingManifestName))
+	if !readOnly {
+		// A migration that stopped before its swap leaves its pending core behind; state.json is still in charge.
+		_ = os.Remove(filepath.Join(dir, splitPendingStateName))
+		_ = os.Remove(filepath.Join(dir, splitPendingManifestName))
+		_ = os.Remove(filepath.Join(dir, rehydratePendingStateName))
+		_ = os.Remove(filepath.Join(dir, rehydratePendingManifestName))
+	}
 	if isSplitState(s.S) {
 		rt, err := loadSplitIntoWith(dir, s.S, splitLoadOptions{
 			lazyEvidence:      s.openOpts.LazyEvidence,
@@ -1042,22 +1133,26 @@ func (s *Store) loadStateLocked() error {
 		}
 		s.splitOn.Store(true)
 		s.initLedgerSlotsLocked(rt, s.openOpts.LazyLedgers)
-		// A crash after state.json named a new sidecar generation and before the old one was deleted leaves the old
-		// one behind (it may hold what a forget removed): delete it now.
-		removeStaleEvidenceGens(dir, rt.ev.gen)
-		if rt.hot != nil && rt.hot.gen > 0 {
-			removeStaleEntriesGens(dir, hotEntriesFilePrefix, rt.hot.gen)
-		}
-		if rt.ms != nil && rt.ms.gen > 0 {
-			removeStaleEntriesGens(dir, memberSummaryFilePrefix, rt.ms.gen)
+		if !readOnly {
+			// A crash after state.json named a new sidecar generation and before the old one was deleted leaves the old
+			// one behind (it may hold what a forget removed): delete it now.
+			removeStaleEvidenceGens(dir, rt.ev.gen)
+			if rt.hot != nil && rt.hot.gen > 0 {
+				removeStaleEntriesGens(dir, hotEntriesFilePrefix, rt.hot.gen)
+			}
+			if rt.ms != nil && rt.ms.gen > 0 {
+				removeStaleEntriesGens(dir, memberSummaryFilePrefix, rt.ms.gen)
+			}
 		}
 	} else {
 		s.split = nil
 		s.splitOn.Store(false)
 		s.initLedgerSlotsLocked(nil, false)
-		// An interrupted split migration leaves split-manifest.json beside a single-file state.json;
-		// remove the uncommitted manifest so tools and the next migration see a clean single-file directory.
-		_ = os.Remove(filepath.Join(dir, SplitManifestName))
+		if !readOnly {
+			// An interrupted split migration leaves split-manifest.json beside a single-file state.json;
+			// remove the uncommitted manifest so tools and the next migration see a clean single-file directory.
+			_ = os.Remove(filepath.Join(dir, SplitManifestName))
+		}
 		if _, err := mergeDirtyRecordingsFile(dir, s.S); err != nil {
 			return err
 		}
@@ -1321,8 +1416,11 @@ func (s *Store) LockWithin(d time.Duration) bool {
 // Save writes the state atomically using true field-by-field streaming JSON encoding (avoiding whole-state buffers).
 // Call it with the lock held.
 func (s *Store) Save() error {
-	if s.Dir == "" || s.fenced() {
+	if s.fenced() {
 		return nil
+	}
+	if s.Dir == "" {
+		return s.refreshPrivacyIndexLocked()
 	}
 	if s.NeedsColdRetier() {
 		// Re-tier at a coldRefs==0 commit boundary whenever:
@@ -1353,7 +1451,7 @@ func (s *Store) SaveHotStateOnly() (bool, error) {
 		return false, nil
 	}
 	if s.Dir == "" {
-		return true, nil
+		return true, s.refreshPrivacyIndexLocked()
 	}
 	if s.fenced() {
 		return false, nil
@@ -1717,20 +1815,55 @@ func (s *Store) Record(day, step string, in, out int) {
 
 // RecordCache keeps token usage and its cache portions by day and step (model.CacheUsage).
 func (s *Store) RecordCache(day, step string, in, out, cacheRead, cacheWrite int) {
-	_ = s.ensureLedgerLoadedLocked(LedgerDomainTelemetry)
-	s.MarkLedgerDirty(LedgerDomainTelemetry)
+	s.RecordJournaled(day, step, in, out, cacheRead, cacheWrite, 0)
+}
+
+// UsageJournalSeq is the last usage journal record any row holds: the journal numbers its next ones above it. Call it
+// with the store's lock held.
+func (s *Store) UsageJournalSeq() (int64, error) {
+	release, err := s.AcquireLedger(LedgerDomainTelemetry)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	var last int64
 	for _, u := range s.S.Usage {
-		if u.Day == day && u.Step == step {
-			u.In += in
-			u.Out += out
-			u.CacheRead += cacheRead
-			u.CacheWrite += cacheWrite
-			u.Calls++
-			return
+		if u != nil {
+			last = max(last, u.JournalSeq)
 		}
 	}
-	s.S.Usage = append(s.S.Usage, &Usage{Day: day, Step: step, In: in, Out: out, Calls: 1,
-		CacheRead: cacheRead, CacheWrite: cacheWrite})
+	return last, nil
+}
+
+// RecordJournaled is RecordCache for a call that is also record seq of the usage journal (zero: in no journal). A
+// record its row already holds is skipped, so the journal can be noted again whatever part of it reached the state
+// before; its records come in order. It reports whether the call was noted.
+func (s *Store) RecordJournaled(day, step string, in, out, cacheRead, cacheWrite int, seq int64) bool {
+	_ = s.ensureLedgerLoadedLocked(LedgerDomainTelemetry)
+	var row *Usage
+	for _, u := range s.S.Usage {
+		if u.Day == day && u.Step == step {
+			row = u
+			break
+		}
+	}
+	if seq > 0 && row != nil && seq <= row.JournalSeq {
+		return false
+	}
+	s.MarkLedgerDirty(LedgerDomainTelemetry)
+	if row == nil {
+		row = &Usage{Day: day, Step: step}
+		s.S.Usage = append(s.S.Usage, row)
+	}
+	row.In += in
+	row.Out += out
+	row.CacheRead += cacheRead
+	row.CacheWrite += cacheWrite
+	row.Calls++
+	if seq > 0 {
+		row.JournalSeq = seq
+	}
+	return true
 }
 
 // ItemsBy returns items in a stable order (by last seen, newest first).

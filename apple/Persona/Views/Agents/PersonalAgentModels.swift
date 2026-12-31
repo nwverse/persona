@@ -240,7 +240,7 @@ extension APIClient {
     func personalAgentMessages(_ id: String, cursor: String? = nil, limit: Int = 30) async throws -> PersonalAgentPage {
         var q = ["limit": String(limit)]
         if let cursor { q["cursor"] = cursor }
-        return try await get(Self.agentPath(id) + "/messages", query: q, as: PersonalAgentPage.self)
+        return try await getDecodedOffMain(Self.agentPath(id) + "/messages", query: q, as: PersonalAgentPage.self)
     }
 
     /// Same clientId again is safe: the hub answers the first result with duplicate=true and sends nothing.

@@ -15,7 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,7 +24,7 @@ import (
 // TestOpGuardCoversPythonWhichAbsolutePathAndPathReorder proves the two-layer defense catches:
 //  1. Indirect invocation via Python `shutil.which("op")` (hits the shim and is refused);
 //  2. Direct absolute path `/path/to/real/op` (inherits OP_BIOMETRIC_UNLOCK_ENABLED=false + isolated OP_CONFIG_DIR);
-//  3. Interactive shell rc files reordering PATH (environment layer stays inherited, and codexNativeStartScript
+//  3. Interactive shell rc files reordering PATH (environment layer stays inherited, and codexstart.NativeStartScript
 //     restores both env vars and PATH ordering).
 func TestOpGuardCoversPythonWhichAbsolutePathAndPathReorder(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -71,29 +72,29 @@ print(r.stderr)
 		}
 	}
 
-	// 3. codexNativeStartScript restores guard env and shim PATH even after rc file overwrites both.
+	// 3. codexstart.NativeStartScript restores guard env and shim PATH even after rc file overwrites both.
 	if bash, err := exec.LookPath("bash"); err == nil {
 		home := t.TempDir()
 		writeFile(t, filepath.Join(home, ".bashrc"),
 			"export PATH="+shellQuote(realBin+":/usr/bin:/bin")+"\nexport OP_BIOMETRIC_UNLOCK_ENABLED=true\nexport OP_CONFIG_DIR=/tmp/user-op\n")
 		cwd := t.TempDir()
 		explicit := append(secgate.OpGuardEnvList(nodeDir), secgate.OpGuardBinCarrierEnv+"="+secgate.OpGuardBinDir(nodeDir))
-		carriers, extraEnv := codexShellEnvCarriers(explicit)
+		carriers, extraEnv := codexstart.ShellEnvCarriers(explicit)
 		probeBin := filepath.Join(t.TempDir(), "probe-codex")
 		fakeProgram(t, probeBin, `printf 'WHICH=%s|BIO=%s|CFG=%s\n' "$(command -v op)" "${OP_BIOMETRIC_UNLOCK_ENABLED-unset}" "${OP_CONFIG_DIR-unset}"`)
-		args := append([]string{"-ic", codexNativeStartScript, "persona-codex-start", cwd}, carriers...)
+		args := append([]string{"-ic", codexstart.NativeStartScript(secgate.OpGuardShellRestorePathSnippet), "persona-codex-start", cwd}, carriers...)
 		args = append(args, probeBin)
 		cmd := exec.Command(bash, args...)
 		cmd.Env = append(withOpGuardEnv([]string{"HOME=" + home, "PATH=" + realBin + ":/usr/bin:/bin"}, nodeDir), extraEnv...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
-			t.Fatalf("codexNativeStartScript failed: %v\n%s", err, out)
+			t.Fatalf("codexstart.NativeStartScript failed: %v\n%s", err, out)
 		}
 		text := string(out)
 		if !strings.Contains(text, "WHICH="+secgate.OpGuardShimPath(nodeDir)) ||
 			!strings.Contains(text, "BIO=false") ||
 			!strings.Contains(text, "CFG="+secgate.OpGuardConfigDir(nodeDir)) {
-			t.Fatalf("codexNativeStartScript did not restore op guard after rc:\n%s", text)
+			t.Fatalf("codexstart.NativeStartScript did not restore op guard after rc:\n%s", text)
 		}
 	}
 }
@@ -133,13 +134,13 @@ func TestOpGuardDoesNotPolluteNodeOrExtensionProcesses(t *testing.T) {
 	fakeProgram(t, filepath.Join(realBin, "op"), `printf 'REAL_OP\n'`)
 	t.Setenv("PATH", realBin+":"+os.Getenv("PATH"))
 
-	pluginsDir := filepath.Join(nodeDir, nodePluginsDir)
-	ph := &pluginHost{dir: pluginsDir, running: map[string]*pluginRun{}, uploads: map[string]*pluginUpload{}, logf: func(string, ...any) {}, now: time.Now}
-	extDir := ph.versionDir("onepassword", "0.4.6")
+	pluginsDir := filepath.Join(nodeDir, program.DirName)
+	ph := program.Acquire(nodeDir, func(string, ...any) {}, nil, pluginBuiltins{})
+	extDir := filepath.Join(pluginsDir, "onepassword", "0.4.6")
 	if err := os.MkdirAll(extDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(pluginsDir, "onepassword", pluginOwnMark), "ok")
+	writeFile(t, filepath.Join(pluginsDir, "onepassword", ".persona-node"), "ok")
 	writeFile(t, filepath.Join(extDir, ".persona-digest"), "ok")
 	envDump := filepath.Join(t.TempDir(), "ext-env.txt")
 	prog := filepath.Join(extDir, "ext-probe")
@@ -154,15 +155,16 @@ sleep 30
 `)
 	initRaw, _ := json.Marshal(extension.InitializeParams{})
 	spec := proto.PluginNodeStart{
-		ID: "onepassword", Version: "0.4.6", Revision: 1, Keep: extension.KeepAlways,
+		ID: "onepassword", Version: "0.4.6", Keep: extension.KeepAlways,
 		Command: "ext-probe", Init: proto.PluginNodeInitPayload(initRaw),
 	}
-	run, err := ph.run(spec, nodekit.PluginSpecSum(spec))
-	if err != nil {
-		t.Fatalf("pluginHost.run: %v", err)
+	startRaw, _ := json.Marshal(spec)
+	if _, err := ph.Handle(context.Background(), "plugin.node.start", startRaw, nil); err != nil {
+		t.Fatalf("plugin.node.start: %v", err)
 	}
-	t.Cleanup(func() { ph.stop("onepassword") })
-	_ = run
+	t.Cleanup(func() {
+		_, _ = ph.Handle(context.Background(), "plugin.node.stop", json.RawMessage(`{"id":"onepassword"}`), nil)
+	})
 
 	var dumped string
 	waitFor(t, "extension probe environment", func() bool {

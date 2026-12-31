@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -385,12 +386,21 @@ def full_publish_probe_helpers():
     return text[start:end]
 
 
+# publish.sh finds its supersedes helper next to itself (#41563). A block run through bash -c has no BASH_SOURCE, and
+# under set -u that line stops the block, so the block sources the helper by its path in this checkout instead.
+SUPERSEDES_SOURCE = '. "$(dirname "${BASH_SOURCE[0]}")/supersedes_args.sh"'
+SUPERSEDES_HELPER = ROOT / "scripts/release/supersedes_args.sh"
+
+
 def full_publish_manifest_probe_block():
     """The dl/latest.json probe executed before release check-next in publish.sh."""
     text = PUBLISHER.read_text()
     start = text.index("# Releases only move forward:")
     end = text.index("RETRY_SAME_BUILD=0", start)
-    return text[start:end]
+    block = text[start:end]
+    if block.count(SUPERSEDES_SOURCE) != 1:
+        raise AssertionError("publish.sh's manifest probe no longer sources the supersedes helper as this test expects")
+    return block.replace(SUPERSEDES_SOURCE, ". " + shlex.quote(str(SUPERSEDES_HELPER)))
 
 
 def full_publish_slot_probe_block():
@@ -469,7 +479,10 @@ class FullPublishServedStateProbeTests(unittest.TestCase):
             "PERSONA_PUBLISH_URL": url or self.url,
             "OUT": str(self.out),
             "TMPDIR": str(self.tmpdir),
+            "VERSION": "0.26.0",  # the candidate the supersedes helper is loaded for; no supersedes list is set
         }
+        env.pop("PERSONA_RELEASE_SUPERSEDES", None)
+        env.pop("PERSONA_RELEASE_PLAN", None)
         return subprocess.run([host_bash.bash(), "-c", script], env=env, capture_output=True, text=True, timeout=30)
 
     def run_slot_probe(self, url=None, with_exit_trap=False):

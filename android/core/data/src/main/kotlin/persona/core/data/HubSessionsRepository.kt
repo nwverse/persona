@@ -83,6 +83,9 @@ class HubSessionsRepository(
         }
     }
 
+    /** [sessions] from the kept list on: what changes in it afterwards is the hub's word, not this phone's memory. */
+    val sinceRestored: Flow<List<Session>> = flow { restored.await(); emitAll(sessions) }
+
     private suspend fun persist() {
         snapshots.save("machines", mutableMachines.value)
         // A cache is a first-paint hint, not a row checkpoint or a complete verified baseline. Keep folded rows' parents
@@ -267,6 +270,15 @@ class HubSessionsRepository(
     }
 
     override suspend fun refresh() = request { epoch, filter -> firstPage(epoch, filter) }
+
+    override fun requestSessionChanges() {
+        // Fold a return to a visible page into any pending list hints. Offline and initial loads
+        // already reconcile on connection, and legacy hubs push the full list.
+        if (connection.state.value == ConnectionState.Online && mutableListStatus.value.loaded &&
+            "sessions_list" in connection.lastHello?.features.orEmpty()) {
+            invalidations.trySend(ListInvalidation(""))
+        }
+    }
 
     private suspend fun firstPage(epoch: Long, filter: SessionListFilter) {
         if (filter.requiresCompleteMembership) {

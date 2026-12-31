@@ -160,10 +160,8 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 			if err != nil || len(activities) != 1 || activities[0].DeviceID != "phone-kept" || activities[0].PushToken != "phone-kept-update" {
 				t.Fatalf("retired activity rows returned or unrelated activity changed: %+v (%v)", activities, err)
 			}
-			h.live.mu.Lock()
-			defer h.live.mu.Unlock()
-			if len(h.live.rows) != 1 || h.live.rows["phone-kept"].PushToken != "phone-kept-update" {
-				t.Fatalf("wrong activities retained in memory: %+v", h.live.rows)
+			if kept, ok := h.live.Row("phone-kept"); h.live.RowCount() != 1 || !ok || kept.PushToken != "phone-kept-update" {
+				t.Fatalf("wrong activities retained in memory: count=%d kept=%+v", h.live.RowCount(), kept)
 			}
 		})
 	}

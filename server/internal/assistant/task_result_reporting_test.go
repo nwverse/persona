@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,7 +22,7 @@ import (
 
 const resultFixtureText = "The requested checks passed."
 
-func takeReportingTurn(t *testing.T, s *Service, f *fakeHub, todo Todo, turn string, rev int64) taskTurn {
+func takeReportingTurn(t *testing.T, s *Service, f *fakeHub, todo Todo, turn string, rev int64) turns.TaskTurn {
 	t.Helper()
 	items := turnPage(turn, resultFixtureText, true)
 	f.setItems(items...)
@@ -33,7 +36,7 @@ func takeReportingTurn(t *testing.T, s *Service, f *fakeHub, todo Todo, turn str
 	if work.IsZero() {
 		work = time.Now()
 	}
-	e, _ := s.takeTurn(t.Context(), todo, row, items, end, true, work, turnDone)
+	e, _ := s.tasks.turns.Take(t.Context(), todo.ID, todo.ReopenedAt, row, items, end, true, work, turns.Done, "", "", nil)
 	return e
 }
 
@@ -82,10 +85,10 @@ func TestTaskResultPassiveEventsDoNotExtendOwnerInputProtection(t *testing.T) {
 	clock.advance(taskUserIdle - time.Minute)
 	setTaskViewer(t, s, "box", "s1", true)
 	s.markSeen(ctx, "box", "s1")
-	seen := s.seenAt("box", "s1")
+	seen := s.fleet.list.SeenAt("box", "s1")
 	clock.advance(time.Second)
 	setTaskViewer(t, s, "box", "s1", false)
-	if seen.IsZero() || s.seenAt("box", "s1") != seen {
+	if seen.IsZero() || s.fleet.list.SeenAt("box", "s1") != seen {
 		t.Fatal("leaving changed the read receipt")
 	}
 	if err := s.taskCloseActivityError(ctx, todo, spokenAt.Add(taskUserIdle-time.Second)); err == nil {
@@ -115,7 +118,7 @@ func TestTaskResultVerdictSurvivesHoldAndRestart(t *testing.T) {
 	s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "s1"})
 	e := takeReportingTurn(t, s, f, todo, "held-result", 10)
 	s.autoFinishTask(todo, e.Work, true)
-	if got, _ := s.turnOf(ctx, todo.ID); got.Judged == nil || got.Judged.Check.Verdict != verdictDone {
+	if got, _, _ := s.tasks.turns.Lookup(ctx, todo.ID); got.Judged == nil || got.Judged.Check.Verdict != verdictDone {
 		t.Fatal("the result was held without storing its successful verdict")
 	}
 	wait := readTestResult(t, s, todo.ID)
@@ -140,7 +143,7 @@ func TestTaskResultVerdictSurvivesHoldAndRestart(t *testing.T) {
 	if got := countTurns(t, next, todo.ID, f, nextHub); got.judgments != 1 || got.messages != 1 {
 		t.Fatalf("expiry after restart: %+v, want one judge call and one parent delivery", got)
 	}
-	next.taskWorking(ctx, "box", "s1", startRow{})
+	next.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	if got := readTestResult(t, next, todo.ID); got.ID != "" {
 		t.Fatalf("new work kept the previous result eligible: %+v", got)
 	}
@@ -170,7 +173,7 @@ func TestTaskResultManualAndAutomaticSendDeliverOnce(t *testing.T) {
 		t.Errorf("stale result send: %d %s", rec.Code, rec.Body.String())
 	}
 	clock.advance(taskUserIdle)
-	saved, _ := s.turnOf(ctx, todo.ID)
+	saved, _, _ := s.tasks.turns.Lookup(ctx, todo.ID)
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -234,13 +237,13 @@ func TestTaskResultSendNowKeepsCloseProtectionAndCanRetry(t *testing.T) {
 		t.Fatalf("retry should use the same judgment and produce one delivery: %+v", got)
 	}
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
-		"todo_id": todo.ID, "verdict": reviewAccepted, "user_check": true,
+		"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "user_check": true,
 		"checks": completeReviewChecks(todo),
 	}); err != nil {
 		t.Fatalf("personal verification could not keep the child available: %v", err)
 	}
 	todo = todoNow(s, todo.ID)
-	if todo.DoneAt != nil || todo.Supervision.State != reviewUserCheck || len(f.retires()) != 0 {
+	if todo.DoneAt != nil || todo.Supervision.State != todobook.ReviewUserCheck || len(f.retires()) != 0 {
 		t.Fatalf("personal verification closed or retired the Agent: %+v", todo)
 	}
 }
@@ -274,7 +277,7 @@ func TestTaskResultFromPriorRunCannotBeSent(t *testing.T) {
 func TestMainBackgroundHoldsTurnExemptsTaskResultDigest(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := t.Context()
-	setSettings(t, s, func(v *Settings) { v.MainBackgroundHoldsTurn = new(true) })
+	setSettings(t, s, func(v *Settings) { v.MainBackground.Turn(mainbackground.HoldsTurnKey, true) })
 	clock := &fakeClock{now: time.Now()}
 	s.taskActivity.now = clock.Now
 	s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "s1"})
@@ -293,11 +296,11 @@ func TestMainBackgroundHoldsTurnExemptsTaskResultDigest(t *testing.T) {
 	}
 }
 
-func readTestResult(t *testing.T, s *Service, id string) taskResultReport {
+func readTestResult(t *testing.T, s *Service, id string) assistantwire.TaskResultReport {
 	t.Helper()
 	var body struct {
 		Todo struct {
-			Result taskResultReport `json:"result_report"`
+			Result assistantwire.TaskResultReport `json:"result_report"`
 		} `json:"todo"`
 	}
 	if err := json.Unmarshal(getJSON(t, s, "/api/v1/todos/"+id), &body); err != nil {

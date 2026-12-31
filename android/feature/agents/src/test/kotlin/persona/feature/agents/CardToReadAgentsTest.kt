@@ -100,7 +100,7 @@ class CardToReadAgentsTest {
         rule.onAllNodesWithText("main").assertCountEquals(0)
         rule.onAllNodesWithText("release").assertCountEquals(0)
         rule.onAllNodesWithText(
-            "This version of Orca takes the answer only in Orca itself, on the computer or in its phone app.",
+            "Only Orca can accept this answer. Open Orca on your computer or phone.",
             useUnmergedTree = true,
         ).assertCountEquals(2)
         assertTrue(answered.isEmpty())

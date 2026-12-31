@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,10 @@ const (
 )
 
 var errAuthEpochChanged = errors.New("authorization scope changed or was revoked during in-flight request")
+
+// newSettingsCheckClient is indirected so tests can observe idle-connection
+// cleanup of the short-lived settings.check client.
+var newSettingsCheckClient = ext.SettingsCheckClient
 
 type collectedKey struct {
 	scopeFP string
@@ -47,6 +52,7 @@ type app struct {
 	authEpoch            uint64
 	authCtx              context.Context
 	authCancel           context.CancelFunc
+	watchCancel          context.CancelFunc
 	metaSeqCounter       uint64
 	appliedMetaSeq       uint64
 	hub                  *ext.Hub
@@ -236,12 +242,15 @@ func sanitizeToolError(err error, apiKey string) error {
 func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
 	var rawCfg config
 	if in != nil {
-		if err := in.Config(&rawCfg); err != nil {
-			return nil, fmt.Errorf("invalid hpc-mail configuration: %w", err)
+		if err := decodeStrictObjectInto(in.InitializeParams.Config, &rawCfg, maxConfigBytes); err != nil {
+			initErr := fmt.Errorf("invalid hpc-mail configuration: %w", err)
+			a.failInitCleanup(initErr)
+			return nil, initErr
 		}
 	}
 	norm, err := rawCfg.normalize(a.allowLoopbackHTTP)
 	if err != nil {
+		a.failInitCleanup(err)
 		return nil, err
 	}
 
@@ -249,7 +258,9 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if in != nil && strings.TrimSpace(in.Secrets["api_key"]) != "" {
 		validatedKey, err := validateAPIKey(in.Secrets["api_key"])
 		if err != nil {
-			return nil, errors.New(redactSecrets(err.Error(), in.Secrets["api_key"]))
+			initErr := errors.New(redactSecrets(err.Error(), in.Secrets["api_key"]))
+			a.failInitCleanup(initErr)
+			return nil, initErr
 		}
 		apiKey = validatedKey
 	}
@@ -260,6 +271,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	}
 	store, err := openStateStore(dataDir)
 	if err != nil {
+		a.failInitCleanup(err)
 		return nil, err
 	}
 
@@ -273,7 +285,17 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		scopeFP = accountScopeFingerprint(norm.BaseURL, nil, apiKey, policy)
 	}
 
+	nextClient := newHPCClient(norm.BaseURL, apiKey, a.customHTTP)
+	var watchCtx context.Context
+	var watchCancel context.CancelFunc
+	if norm.BaseURL != "" && apiKey != "" && ctx != nil {
+		watchCtx, watchCancel = context.WithCancel(ctx)
+	}
+
 	a.mu.Lock()
+	previousClient := a.client
+	prevWatchCancel := a.watchCancel
+	a.watchCancel = watchCancel
 	a.bumpAuthEpochLocked()
 	a.metaSeqCounter = 0
 	a.appliedMetaSeq = 0
@@ -281,7 +303,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	a.dataDir = dataDir
 	a.cfg = norm
 	a.triageRules = rules
-	a.client = newHPCClient(norm.BaseURL, apiKey, a.customHTTP)
+	a.client = nextClient
 	a.store = store
 	a.policy = policy
 	a.scopeFP = scopeFP
@@ -307,16 +329,85 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	a.pendingAnchorID = 0
 	a.historyAnchorID = 0
 	a.historyWaitStreak = 0
+	if watchCtx != nil {
+		a.watchWG.Add(1)
+	}
 	a.mu.Unlock()
 
-	if norm.BaseURL != "" && apiKey != "" && ctx != nil {
-		a.watchWG.Add(1)
+	if prevWatchCancel != nil {
+		prevWatchCancel()
+	}
+
+	// Close the previous client's pooled idle connections outside the lock so
+	// key/base-url rotation cannot reuse a stale credential on a keep-alive
+	// connection. In-flight requests are unaffected by CloseIdleConnections.
+	if previousClient != nil && previousClient.http != nil && previousClient != nextClient {
+		previousClient.http.CloseIdleConnections()
+	}
+
+	if watchCtx != nil {
 		go func() {
 			defer a.watchWG.Done()
-			a.watchLoop(ctx)
+			defer watchCancel()
+			a.watchLoop(watchCtx)
 		}()
 	}
 	return nil, nil
+}
+
+// failInitCleanup closes a failed (re)initialization fail-closed: it clears
+// every credential, path and cached state left by a previous successful init,
+// bumps the generation so old requests and the old auth context are revoked,
+// and closes the previous client's pooled connections outside the lock.
+func (a *app) failInitCleanup(cause error) {
+	a.mu.Lock()
+	previousClient := a.client
+	prevWatchCancel := a.watchCancel
+	a.watchCancel = nil
+	a.bumpAuthEpochLocked()
+	a.metaSeqCounter = 0
+	a.appliedMetaSeq = 0
+	a.hub = nil
+	a.dataDir = ""
+	a.cfg = normalizedConfig{}
+	a.triageRules = ""
+	a.client = nil
+	a.store = nil
+	a.me = nil
+	a.hasMailboxRead = false
+	a.ownedMailboxes = nil
+	a.sharedMailboxes = nil
+	a.policy = isolationPolicy{}
+	a.scopeFP = ""
+	a.missingMailRead = false
+	a.missingIsolationPerm = false
+	a.lastErr = cause
+	a.lastOK = time.Time{}
+	a.lastEvent = time.Time{}
+	a.detailCache = make(map[string]messageDetail)
+	a.detailOrder = nil
+	a.publishedReady = false
+	a.publishedEpoch = 0
+	a.publishedMetaSeq = 0
+	a.publishedScopeFP = ""
+	a.publishedPolicy = isolationPolicy{}
+	a.publishedPending = nil
+	a.publishedHistory = nil
+	a.publishedRecoverySum = recoveryStatusSummary{}
+	a.publishedErr = cause
+	a.collectedInMem = make(map[collectedKey]struct{})
+	a.pendingAnchorID = 0
+	a.historyAnchorID = 0
+	a.historyWaitStreak = 0
+	a.mu.Unlock()
+
+	if prevWatchCancel != nil {
+		prevWatchCancel()
+	}
+
+	if previousClient != nil && previousClient.http != nil {
+		previousClient.http.CloseIdleConnections()
+	}
 }
 
 func (a *app) waitWatchLoopDone() {
@@ -363,6 +454,11 @@ func (a *app) currentAuthEpoch() uint64 {
 }
 
 func (a *app) beginMetaRefresh() (epoch uint64, metaSeq uint64) {
+	snap, seq := a.beginMetaRefreshSnapshot()
+	return snap.authEpoch, seq
+}
+
+func (a *app) beginMetaRefreshSnapshot() (snap appSnapshot, metaSeq uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.authCtx == nil {
@@ -373,7 +469,7 @@ func (a *app) beginMetaRefresh() (epoch uint64, metaSeq uint64) {
 		a.authEpochAtomic.Store(1)
 	}
 	a.metaSeqCounter++
-	return a.authEpoch, a.metaSeqCounter
+	return a.snapshotLocked(), a.metaSeqCounter
 }
 
 func mailboxesRemoved(prev, next []mailbox) bool {
@@ -706,6 +802,9 @@ func (a *app) nowUTC() time.Time {
 }
 
 func (a *app) recordStatusErrorForEpoch(expectedEpoch uint64, err error, missingMailRead, missingIsolationPerm bool) {
+	if err != nil && errors.Is(err, context.Canceled) && !missingMailRead && !missingIsolationPerm {
+		return
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.authEpoch != expectedEpoch {
@@ -828,13 +927,13 @@ func (a *app) settingsNamespace(ctx context.Context, method string, raw json.Raw
 	}
 	var in wire.SettingsCheckParams
 	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &in); err != nil {
+		if err := decodeStrictObjectInto(raw, &in, maxParamsBytes); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: "invalid settings parameters"}
 		}
 	}
 	var rawCfg config
-	if len(in.Config) > 0 && string(in.Config) != "null" {
-		if err := json.Unmarshal(in.Config, &rawCfg); err != nil {
+	if len(in.Config) > 0 && !bytes.Equal(bytes.TrimSpace(in.Config), nullLiteral) {
+		if err := decodeStrictObjectInto(in.Config, &rawCfg, maxConfigBytes); err != nil {
 			return wire.SettingsCheckResult{Ok: false, Error: "Unable to parse hpc-mail settings"}, nil
 		}
 	}
@@ -856,9 +955,16 @@ func (a *app) settingsNamespace(ctx context.Context, method string, raw json.Raw
 	}
 
 	httpClient := a.customHTTP
+	temporaryClient := false
 	if httpClient == nil {
-		httpClient = ext.SettingsCheckClient(in)
+		httpClient = newSettingsCheckClient(in)
 		httpClient.Timeout = settingsCheckBudget
+		temporaryClient = true
+	}
+	// The settings check client is short-lived and the hub revokes its proxy
+	// when the check answers; release its idle connections either way.
+	if temporaryClient {
+		defer httpClient.CloseIdleConnections()
 	}
 	checkClient := newHPCClient(norm.BaseURL, key, httpClient)
 	checkCtx, cancel := context.WithTimeout(ctx, settingsCheckBudget)
