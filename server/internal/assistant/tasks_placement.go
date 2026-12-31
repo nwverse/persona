@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"maps"
 	"slices"
 	"strings"
@@ -22,8 +21,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -75,38 +76,24 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 		p.hit(alt.ID, key, args)
 		return false
 	}
+	if key, args, err := placementrank.CheckSameOSDeviceReroute(s.devs, task.Machine, from, alt, s.canonical, task.PlacementConstraints); err != nil {
+		p.hit(alt.ID, key, args)
+		return false
+	}
 	if s.checkRolePipelineMachine(ctx, task, alt.ID, true, false) != nil {
 		return false
 	}
-	if task.spaceWorkspace() {
-		p.hit(alt.ID, "space_host_fixed", nil)
-		return false // a Space workspace exists only on its host; health/capacity detours must not move it
-	}
-	if task.scratchWorkspace() {
-		if !alt.ScratchWorkspace {
-			p.hit(alt.ID, "scratch_unsupported", nil)
-		}
-		return alt.ScratchWorkspace
-	}
-	if task.Cwd == "" || task.backendWorkspace() {
-		return true
-	}
-	cwd := s.rerouteCwd(ctx, task, from, alt)
-	if strings.HasPrefix(cwd, "~") && alt.Home == "" {
-		p.hit(alt.ID, "directory_unknown", nil)
+	cwd, probe, failKey := placementrank.CheckRerouteWorkspaceLocal(task.spaceWorkspace(), task.scratchWorkspace(), task.backendWorkspace(), task.Cwd, alt, func() string { return s.rerouteCwd(ctx, task, from, alt) }, assistantWorkspace)
+	if failKey != "" {
+		p.hit(alt.ID, failKey, nil)
 		return false
 	}
-	cwd = proto.ExpandHome(cwd, alt.Home)
-	if assistantWorkspace(alt, cwd) {
-		p.hit(alt.ID, "assistant_workspace", nil)
-		return false
-	}
-	return s.taskDirectoryExists(ctx, alt.ID, cwd)
+	return !probe || s.taskDirectoryExists(ctx, alt.ID, cwd)
 }
 
 // rerouteCwd keeps the probed repository mapping when a task is persisted on the target machine.
 func (s *Service) rerouteCwd(ctx context.Context, task PlanTask, from, alt Device) string {
-	fallback := models.Rehome(task.Cwd, from, alt)
+	fallback := placementrank.RehomeFallback(s.devs, task.Cwd, from, alt, models.Rehome)
 	return standing.MappedRepoPath(ctx, s, s.admissionSettings(ctx).RepoPaths, from.ID, taskRunDir(task), alt.ID, alt.Name, fallback)
 }
 
@@ -252,8 +239,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	t.NativePermission = ""
 	ctx = requestrole.WithVisitor(context.WithValue(ctx, placementTaskKey{}, t.TodoID), s.visitorTodo(ctx, t.TodoID)) // a visitor's to-do's Agent is theirs, whatever its node takes
-	if t.OwnerStep == ownerStepIrreversible && !t.OwnerStarted {
-		return "", "", i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	if err := gates.OwnerStartError(t.OwnerStep, t.OwnerStarted); err != nil {
+		return "", "", err
 	}
 	shareDel := t.shareDelegation
 	t.shareDelegation = nil
@@ -542,7 +529,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if withDefaults { // only what the task left open, after the fit, which may itself have filled some in
 		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.Agent, params, presetNote)
 	}
-	defaultGoal := s.applyStartGoal(ctx, t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
+	defaultGoal := s.applyStartGoal(ctx, t, defaults, withDefaults, fit.Agent, models.DefaultGoalRefusedOn(m, params, fit), params)
 	if t.startAttempt == nil && (placementrank.IsFixed(t.MachinePolicy) || (t.Tier != "" && !t.startFilled.Preset) || retry || t.autoRetrying) {
 		launcher := s.models().StartLauncher(ctx, t.Launcher)
 		r, bad := s.models().LauncherUnusableNowFor(ctx, m.ID, launcher, t.Model)
@@ -1110,7 +1097,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err := checkStopLossPostStart(s, ctx, t.TodoID, mid, cmp.Or(sess.Launcher, sess.Agent, startLauncher), cmp.Or(sess.Model, resolved.EffectiveModel(), t.Model), sess.SessionID); err != nil {
 			return "", "", err
 		}
-		s.nameAgentTabLater(agentTabNameStart(mid, sess, params["tab_name"].(string), t.Title))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(mid, sess, params["tab_name"].(string), t.Title))
 		return mid, sess.SessionID, nil
 	}
 	if err != nil {

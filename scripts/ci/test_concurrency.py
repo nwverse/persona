@@ -99,12 +99,21 @@ class ConcurrencyTests(unittest.TestCase):
         jobs = workflow('web-test.yml')['jobs']
         self.assertIn('build', jobs)
         self.assertEqual(jobs['build']['env']['PERSONA_WEB_MODE'], 'build-only')
+        self.assertEqual(jobs['build']['env']['PERSONA_TYPECHECK_JOBS'], '8')
+        self.assertEqual(jobs['build']['env']['PERSONA_WEB_LINT_CONCURRENCY'], '6')
+        build_steps = jobs['build']['steps']
+        restore_tsc = next(s for s in build_steps if s.get('name') == 'Restore Web TypeScript incremental cache')
+        self.assertEqual(restore_tsc['with']['path'], 'web/node_modules/.cache/tsc')
+        self.assertIn('web-tsc-v1-', restore_tsc['with']['key'])
+        save_tsc = next(s for s in build_steps if s.get('name') == 'Save Web TypeScript incremental cache')
+        self.assertIn("github.ref == 'refs/heads/main'", save_tsc['if'])
+        self.assertIn("github.event_name == 'push'", save_tsc['if'])
         job = jobs['web']
         self.assertIn('strategy', job)
         strategy = job['strategy']
-        self.assertEqual(int(strategy['max-parallel']), 12)
+        self.assertEqual(int(strategy['max-parallel']), 20)
         self.assertEqual(strategy['fail-fast'], 'false')
-        self.assertEqual(strategy['matrix']['shard'], [f'{i}/12' for i in range(1, 13)])
+        self.assertEqual(strategy['matrix']['shard'], [f'{i}/20' for i in range(1, 21)])
         self.assertEqual(job['env']['PERSONA_WEB_TEST_SHARD'], '${{ matrix.shard }}')
         self.assertEqual(job['env']['PERSONA_WEB_SKIP_BUILD_ON_SHARD'], '1')
 
@@ -112,7 +121,7 @@ class ConcurrencyTests(unittest.TestCase):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
                                               ('android-test.yml', 'android', 23, 23),
                                               ('scripts-tests.yml', 'scripts', 8, 8),
-                                              ('runtimes-test.yml', 'runtimes', 5, 5)]:
+                                              ('runtimes-test.yml', 'runtimes', 6, 6)]:
             with self.subTest(filename=filename):
                 strategy = workflow(filename)['jobs'][job]['strategy']
                 self.assertEqual(int(strategy['max-parallel']), maximum)
@@ -121,10 +130,13 @@ class ConcurrencyTests(unittest.TestCase):
         runtimes_entries = workflow('runtimes-test.yml')['jobs']['runtimes']['strategy']['matrix']['include']
         self.assertEqual(
             [entry['shard'] for entry in runtimes_entries],
-            ['antigravity-1', 'antigravity-2', 'opencode-1', 'opencode-2', 'sdk-and-integrations'],
+            ['antigravity-1', 'antigravity-2', 'antigravity-3', 'opencode-1', 'opencode-2', 'sdk-and-integrations'],
         )
+        for entry in runtimes_entries:
+            if entry['shard'].startswith('antigravity-'):
+                self.assertLessEqual(int(entry['test_concurrency']), 3)
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
-        self.assertEqual(int(server_build['max-parallel']), 29)
+        self.assertEqual(int(server_build['max-parallel']), 45)
         self.assertEqual(server_build['fail-fast'], 'false')
 
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):
@@ -409,8 +421,8 @@ class ConcurrencyTests(unittest.TestCase):
                 calls,
                 [
                     'npm run prebuild',
-                    'node scripts/heap.mjs vite build',
-                    'node scripts/build-subapps.mjs',
+                    'npm exec -c node scripts/heap.mjs vite build',
+                    'npm exec -c node scripts/build-subapps.mjs',
                 ],
             )
 
@@ -431,8 +443,8 @@ class ConcurrencyTests(unittest.TestCase):
                 [
                     'npm --prefix web ci --no-audit --no-fund',
                     'npm run prebuild',
-                    'node scripts/heap.mjs vite build',
-                    'node scripts/build-subapps.mjs',
+                    'npm exec -c node scripts/heap.mjs vite build',
+                    'npm exec -c node scripts/build-subapps.mjs',
                 ],
             )
 
@@ -445,9 +457,9 @@ class ConcurrencyTests(unittest.TestCase):
             (root / 'web/dist/pake/client.wasm').write_bytes(b'wasm')
             (root / 'web/dist/assets/main-abc.js').write_text('main')
             fake_exe.write(
-                root / 'bin/node',
+                root / 'bin/npm',
                 '#!/usr/bin/env bash\n'
-                'printf \'node %s\\n\' "$*" >> "$MOCK_LOG"\n'
+                'printf \'npm %s\\n\' "$*" >> "$MOCK_LOG"\n'
                 'if [[ "$*" == *"vite build"* ]]; then\n'
                 '  echo "error during build:"\n'
                 '  echo "the ja first screen is over its budget of 480000 B (ja 480100 B; over by 100 B)"\n'

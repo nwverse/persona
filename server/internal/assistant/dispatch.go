@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
@@ -196,7 +197,8 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		if !ok {
 			return "", errors.New("the calling computer is unknown; nothing was started")
 		}
-		task := PlanTask{Cwd: a.Cwd, Machine: from.ID, Launcher: a.Launcher, Tier: a.Tier}
+		// Keep Machine empty ("auto") so same-OS reroute checks do not pin an automatic dispatch to the caller's OS.
+		task := PlanTask{Cwd: a.Cwd, Launcher: a.Launcher, Tier: a.Tier}
 		task.Model, task.Effort, task.Runtime, task.Channel, task.Speed, task.Capability = a.Model, a.Effort, a.Runtime, a.Channel, a.Speed, a.Capability
 		task.PlacementConstraints = a.PlacementConstraints
 		if err := s.normalizePlacementConstraints(ctx, &task); err != nil {
@@ -361,7 +363,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	s.finishDispatchA2A(sctx, tracker, started, true, nil)
 	finished = true
 	title = s.nameStartedAgent(sctx, am.ID, started, title)
-	s.nameAgentTabLater(agentTabNameStart(am.ID, started, title, a.Prompt))
+	s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, started, title, a.Prompt))
 	if tracker == nil {
 		s.addDispatched(ctx, dispatchTask{FromMachine: machine, FromSession: session, Machine: s.canonical(am.ID),
 			Session: started.SessionID, Cwd: a.Cwd, Title: title, At: now})
