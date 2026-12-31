@@ -98,7 +98,7 @@ func ExternalTombstoneBlocks(e *entry.Entry, ids, texts []string, entryTS, allTS
 		fp := norm.Q(ts.TextFingerprint)
 		textMatch := false
 		for _, text := range texts {
-			if norm.Q(text) == fp {
+			if fp != "" && norm.Q(text) == fp {
 				textMatch = true
 				break
 			}

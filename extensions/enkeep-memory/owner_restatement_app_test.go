@@ -343,6 +343,39 @@ func TestOwnerRestatementRealRecallSameDayAndNextDay(t *testing.T) {
 	}
 }
 
+func TestExternalEmptyTextTombstoneDoesNotBlockUnrelatedRecall(t *testing.T) {
+	a, _ := newDispositionApp(t, nil)
+	a.c.Loc = time.UTC
+	a.c.Now = func() time.Time { return time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC) }
+	targetText := "Keep deployment checklist explicit"
+	unrelatedText := "Review release notes before deployment"
+	targetID := rootObserveOwnerWorkRows(t, a, targetText, "2026-12-29", map[int]string{
+		2: targetText + " direct wording",
+		3: targetText + " second wording",
+	})
+	unrelatedID := rootObserveOwnerWorkRows(t, a, unrelatedText, "2026-12-29", map[int]string{
+		4: unrelatedText + " direct wording",
+		5: unrelatedText + " second wording",
+	})
+	a.c.St.Lock()
+	a.c.St.S.Entries[targetID].LedgerRef = "lr-empty-text-lineage"
+	a.c.St.Unlock()
+	if ids := recallOwnerIDs(t, a, targetText, "sess-empty-text-before", targetID); !containsID(ids, targetID) {
+		t.Fatalf("target missing before rejection: %v", ids)
+	}
+	if ids := recallOwnerIDs(t, a, unrelatedText, "sess-unrelated-before", unrelatedID); !containsID(ids, unrelatedID) {
+		t.Fatalf("unrelated entry missing before rejection: %v", ids)
+	}
+
+	a.syncLedgerRejection("lr-empty-text-lineage", nil, "", "user", "2026-12-30", "synthetic empty-text rejection", "")
+	if ids := recallOwnerIDs(t, a, targetText, "sess-empty-text-after", targetID); containsID(ids, targetID) {
+		t.Fatalf("same-ledger entry was not blocked: %v", ids)
+	}
+	if ids := recallOwnerIDs(t, a, unrelatedText, "sess-unrelated-after", unrelatedID); !containsID(ids, unrelatedID) {
+		t.Fatalf("empty fingerprint blocked unrelated recall: %v", ids)
+	}
+}
+
 func TestOwnerRestatementLaterLedgerRejectionBlocksEntry(t *testing.T) {
 	a, _ := newDispositionApp(t, nil)
 	a.c.Loc = time.UTC
