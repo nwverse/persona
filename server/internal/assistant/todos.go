@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
@@ -231,6 +232,14 @@ type todoBook struct {
 // touched and unlockMutated name the to-dos whose agents or lifecycle changed, or none when any may have (b.mu held).
 func (b *todoBook) touched(ids ...string)       { b.cutoffs.Touch(ids...); b.gen.Add(1) }
 func (b *todoBook) unlockMutated(ids ...string) { b.touched(ids...); b.mu.Unlock() }
+
+// reread has the to-dos read from the store again before their next use: what is in memory may not be what is stored.
+func (b *todoBook) reread() {
+	b.mu.Lock()
+	b.loaded = false
+	b.unlockMutated()
+}
+
 func (b *todoBook) bumpGen() {
 	if b.gen.Load() != 0 {
 		b.gen.Add(1)
@@ -2454,7 +2463,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		if !storeUsed && !recoveredFailed && target.DoneAt == nil && startError == "" && (leavesSomeday || !hadActiveAgentBefore) {
 			target.StateRevision++
 		}
-		if target.Supervision != nil && target.Supervision.Progress != nil && target.Supervision.Progress.Kind == upReportDone &&
+		if target.Supervision != nil && target.Supervision.Progress != nil && target.Supervision.Progress.Kind == supervisequeue.UpReportDone &&
 			(target.Supervision.Progress.Machine != mid || target.Supervision.Progress.Session != sid) {
 			v := target.Supervision.Clone()
 			v.Progress = nil

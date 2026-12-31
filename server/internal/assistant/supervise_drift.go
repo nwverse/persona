@@ -441,7 +441,7 @@ func todoReopenedAt(t Todo) time.Time {
 	return t.ReopenedAt.UTC()
 }
 
-func clearSignalDriftCheck(g *superviseSignal) {
+func clearSignalDriftCheck(g *supervisequeue.Signal) {
 	if g == nil {
 		return
 	}
@@ -513,7 +513,7 @@ func (s *Service) driftRecipientPolicyBlocked(ctx context.Context, to string) bo
 //  2. recipient to, t.Origin, Supervisor, g.Session, e.AgentID (live sessions + noted spaces, fail-closed);
 //  3. every worker in t.Agents (identity.SpaceAt(a.Cwd) + live session + noted space);
 //  4. when payloadText is non-empty, s.exitPolicy on the serialized payload before calling the model.
-func (s *Service) driftCheckPolicyBlocked(ctx context.Context, to string, t Todo, e prompts.SuperviseEntry, g superviseSignal, payloadText string) bool {
+func (s *Service) driftCheckPolicyBlocked(ctx context.Context, to string, t Todo, e prompts.SuperviseEntry, g supervisequeue.Signal, payloadText string) bool {
 	if s.todoPolicyBlocked(ctx, "", t) || driftTrackPolicyBlocked(s.todoPolicy(ctx, t)) {
 		return true
 	}
@@ -604,7 +604,7 @@ func (s *Service) driftCheckPolicyBlocked(ctx context.Context, to string, t Todo
 
 // driftCheckStillValid reports whether a persisted DriftCheck advisory on a queued signal
 // remains valid for the task's current policy, round, reopen generation, state, and privacy boundary.
-func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e prompts.SuperviseEntry, g superviseSignal) bool {
+func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e prompts.SuperviseEntry, g supervisequeue.Signal) bool {
 	if g.DriftCheck == "" || !s.autonomousOrchestration(ctx) {
 		return false
 	}
@@ -621,13 +621,13 @@ func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e
 	return !s.driftCheckPolicyBlocked(ctx, to, t, e, g, "")
 }
 
-func driftCheckSignalEligible(g superviseSignal) bool {
+func driftCheckSignalEligible(g supervisequeue.Signal) bool {
 	switch g.Kind {
-	case supervisequeue.SigReview, sigIdle, supervisequeue.SigUnjudged, sigStalled, sigNoProgress, sigLoopNoop,
-		sigAllStopped, sigInterrupted, sigTimedOut, sigOverdue, sigEstimateDue, sigStuck:
+	case supervisequeue.SigReview, supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigLoopNoop,
+		supervisequeue.SigAllStopped, supervisequeue.SigInterrupted, supervisequeue.SigTimedOut, supervisequeue.SigOverdue, supervisequeue.SigEstimateDue, supervisequeue.SigStuck:
 		return true
-	case sigReport:
-		return g.Report == upReportBlocked || g.Report == upReportDone || g.Report == upReportQuestion
+	case supervisequeue.SigReport:
+		return g.Report == supervisequeue.UpReportBlocked || g.Report == supervisequeue.UpReportDone || g.Report == supervisequeue.UpReportQuestion
 	default:
 		return false
 	}
@@ -714,7 +714,7 @@ func hasFreshCleanAutoReview(v *Supervision) bool {
 
 // shouldTriggerDriftCheck applies objective thresholds to decide whether task t warrants
 // a read-only stage drift audit during supervision.
-func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g superviseSignal, now time.Time) (bool, string) {
+func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g supervisequeue.Signal, now time.Time) (bool, string) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false, ""
@@ -731,7 +731,7 @@ func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g superviseSignal,
 		return false, ""
 	}
 
-	if g.Kind == sigIdle && supervisepure.RepeatedIncompleteStop(v.Round) {
+	if g.Kind == supervisequeue.SigIdle && supervisepure.RepeatedIncompleteStop(v.Round) {
 		return true, "repeated_incomplete_stop"
 	}
 	if v.Round >= driftCheckMinRounds || stalled >= driftCheckMinRounds {
@@ -741,13 +741,13 @@ func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g superviseSignal,
 		return true, "multi_cycle_supervision"
 	}
 	switch g.Kind {
-	case sigNoProgress, sigLoopNoop:
+	case supervisequeue.SigNoProgress, supervisequeue.SigLoopNoop:
 		return true, "progress_loop"
-	case sigTimedOut:
+	case supervisequeue.SigTimedOut:
 		return true, "timed_out"
-	case sigOverdue, sigEstimateDue:
+	case supervisequeue.SigOverdue, supervisequeue.SigEstimateDue:
 		return true, "overdue"
-	case sigStalled:
+	case supervisequeue.SigStalled:
 		if v.Round >= 1 || g.Minutes >= driftCheckStalledMinMinutes {
 			return true, "stalled"
 		}
@@ -868,7 +868,7 @@ func driftCloseoutGap(c *prompts.SuperviseCloseout) string {
 	return outboundtext.SingleLine(strings.Join(parts, "; "), driftCheckCloseoutMaxRunes)
 }
 
-func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEntry, g superviseSignal, trigger string, now time.Time) driftCheckInput {
+func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEntry, g supervisequeue.Signal, trigger string, now time.Time) driftCheckInput {
 	v := t.Supervision
 	in := driftCheckInput{
 		Trigger:       trigger,
@@ -885,7 +885,7 @@ func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEn
 		LatestReply:   outboundtext.SingleLine(cmp.Or(e.Last, e.Said), driftCheckReplyMaxRunes),
 		CloseoutGap:   driftCloseoutGap(e.Closeout),
 	}
-	if g.Kind == sigReport && g.Report != "" {
+	if g.Kind == supervisequeue.SigReport && g.Report != "" {
 		in.Signal = g.Kind + ":" + g.Report
 	}
 	if brief != nil {
@@ -914,7 +914,7 @@ func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEn
 // driftProgressFingerprint hashes the task's observable supervision and progress state
 // (excluding wall-clock elapsed minutes/timestamps) so unchanged states do not trigger
 // redundant drift audits across sweeps or after cooldowns expire.
-func driftProgressFingerprint(t Todo, e prompts.SuperviseEntry, g superviseSignal) string {
+func driftProgressFingerprint(t Todo, e prompts.SuperviseEntry, g supervisequeue.Signal) string {
 	v := t.Supervision
 	var latestReview string
 	if v != nil && len(v.Reviews) > 0 {
@@ -994,7 +994,7 @@ func (s *Service) resolveDriftCheckModel(ctx context.Context) (driftChatModel, b
 // evaluateTaskDriftCheck runs one read-only drift audit for task e/g destined for supervisor
 // conversation to. Always fail-open: returns ("", 0, zero, attempted) on any skip, policy block,
 // throttle, or error.
-func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDigestBudget, to string, e prompts.SuperviseEntry, g superviseSignal) (advisory string, round int, reopenedAt time.Time, attempted bool) {
+func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDigestBudget, to string, e prompts.SuperviseEntry, g supervisequeue.Signal) (advisory string, round int, reopenedAt time.Time, attempted bool) {
 	if !s.autonomousOrchestration(ctx) || strings.TrimSpace(g.Todo) == "" {
 		return "", 0, time.Time{}, false
 	}
@@ -1090,7 +1090,7 @@ func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDiges
 // supervision entries destined for a Leader/Main conversation under model_led orchestration.
 // It never emits user cards or pushes, never blocks delivery on error, and bounds both per-digest
 // check count and total time spent (shared across recipients when invoked from sendDigestLocked).
-func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to string, entries []prompts.SuperviseEntry, kept []superviseSignal) {
+func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to string, entries []prompts.SuperviseEntry, kept []supervisequeue.Signal) {
 	if !s.autonomousOrchestration(ctx) || len(entries) == 0 || len(entries) != len(kept) {
 		return
 	}
@@ -1105,7 +1105,7 @@ func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to strin
 		budget = s.newDriftDigestBudget()
 	}
 	// Identify todos that already carry a drift check or carry a primary turn-end signal in this
-	// digest so we avoid duplicate audits and evaluate the primary signal rather than a folded sigReport.
+	// digest so we avoid duplicate audits and evaluate the primary signal rather than a folded supervisequeue.SigReport.
 	evaluatedTodos := map[string]bool{}
 	hasStopSignal := map[string]bool{}
 	for _, g := range kept {
@@ -1115,7 +1115,7 @@ func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to strin
 		if g.DriftCheck != "" {
 			evaluatedTodos[g.Todo] = true
 		}
-		if g.Kind == supervisequeue.SigReview || g.Kind == sigIdle || g.Kind == supervisequeue.SigUnjudged || g.Kind == sigInterrupted {
+		if g.Kind == supervisequeue.SigReview || g.Kind == supervisequeue.SigIdle || g.Kind == supervisequeue.SigUnjudged || g.Kind == supervisequeue.SigInterrupted {
 			hasStopSignal[g.Todo] = true
 		}
 	}
@@ -1129,7 +1129,7 @@ func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to strin
 			if g.Todo == "" || g.DriftCheck != "" || !g.Rewound.IsZero() || evaluatedTodos[g.Todo] || !driftCheckSignalEligible(g) {
 				continue
 			}
-			isFoldedReport := g.Kind == sigReport && hasStopSignal[g.Todo]
+			isFoldedReport := g.Kind == supervisequeue.SigReport && hasStopSignal[g.Todo]
 			if pass == 0 && isFoldedReport {
 				continue
 			}

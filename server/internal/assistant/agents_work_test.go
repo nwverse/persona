@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1182,7 +1183,7 @@ func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
 	if !ok || !stored.Work.Deferred {
 		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
 	}
-	g, pending := pendingSuperviseSignal(s, todo.ID, sigIdle)
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
 	}
@@ -1219,7 +1220,7 @@ func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
 	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
 		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
 	}
-	g, pending := pendingSuperviseSignal(s, todo.ID, sigIdle)
+	g, pending := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
 	}

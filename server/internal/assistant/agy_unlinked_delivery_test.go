@@ -4,6 +4,8 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
@@ -15,12 +17,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (s *Service) agyRelayText(ctx context.Context, machine, to string, msg relayMsg) string {
+func (s *Service) agyRelayText(ctx context.Context, machine, to string, msg relay.Message) string {
 	return s.agyRelayBlock(ctx, machine, to, msg) + relayDeliveryText(msg, s.quoteWords(ctx, msg.Quote))
 }
 
 func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
-	for _, kind := range []string{supervisequeue.SigUnjudged, sigNeedsUserExternalInfo} {
+	for _, kind := range []string{supervisequeue.SigUnjudged, supervisequeue.SigNeedsUserExternalInfo} {
 		t.Run(kind, func(t *testing.T) {
 			s, f, todo, pane := unlinkedPaneFixture(t, "en")
 			ctx := context.Background()
@@ -36,7 +38,7 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 			if err != nil || check.ReasonKey != testUnlinkedReason {
 				t.Fatalf("judge: %+v, %v", check, err)
 			}
-			if kind == sigNeedsUserExternalInfo {
+			if kind == supervisequeue.SigNeedsUserExternalInfo {
 				todo.Supervision = todo.Supervision.Clone()
 				todo.Supervision.State = todobook.ReviewNeedsUser
 				pane.MachineID = "box"
@@ -45,7 +47,7 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 			putTodo(s, todo)
 			s.superviseJudged(ctx, todo, todo.CreatedAt, check, nil)
 			s.supervise.mu.Lock()
-			var signal superviseSignal
+			var signal supervisequeue.Signal
 			for _, g := range s.supervise.pending {
 				if g.Kind == kind {
 					signal = g
@@ -60,7 +62,7 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 				t.Fatal("the unlinked signal is missing from the digest")
 			}
 			body := s.renderQueuedDigest(ctx, "conv1", []prompts.SuperviseEntry{entry})
-			msg := relayMsg{Tool: superviseTool, Text: body, Signals: encodeDigestSignals([]superviseSignal{signal})}
+			msg := relay.Message{Tool: relay.SuperviseTool, Text: body, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{signal})}
 			if strings.Contains(msg.Text+msg.Signals, candidate.SessionID) {
 				t.Fatalf("durable relay contains a candidate: %+v", msg)
 			}
@@ -72,7 +74,7 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 				t.Fatal("no relay reached the original supervisor")
 			}
 			rendered := sent[len(sent)-1]
-			if !strings.Contains(rendered, candidate.SessionID) || relayWords(rendered) != relayWords(body) {
+			if !strings.Contains(rendered, candidate.SessionID) || agentdelivery.RelayWords(rendered) != agentdelivery.RelayWords(body) {
 				t.Fatalf("original recipient didn't get a confirmable candidate detail: %s", rendered)
 			}
 			f.setSessions("box", pane)
@@ -90,16 +92,14 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 			if n := s.queueRelay("conv1", msg); n != 1 {
 				t.Fatalf("queue depth %d", n)
 			}
-			s.relays.mu.Lock()
-			head := queueIn(s.relays.st.Queue, "conv1")[0]
-			s.relays.mu.Unlock()
+			rs := relayNow(t, s)
+			head := rs.Queue["conv1"][0]
 			_, stale, keep := s.recheckQueuedDigest(ctx, "conv1", head)
 			if !stale || keep {
 				t.Fatal("the queued signal did not move away from its previous recipient")
 			}
-			s.relays.mu.Lock()
-			moved := queueIn(s.relays.st.Queue, "health-lead")
-			s.relays.mu.Unlock()
+			rs = relayNow(t, s)
+			moved := rs.Queue["health-lead"]
 			if len(moved) != 1 || strings.Contains(moved[0].Text+moved[0].Signals, candidate.SessionID) {
 				t.Fatalf("unexpected retargeted queue: %+v", moved)
 			}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -199,7 +200,7 @@ func memoMatchesWholeLists(t *testing.T, rng *rand.Rand, steps int, deletions bo
 			ref.h.takeFleetSessions(p)  // the whole list, decoded and encoded as before
 		}
 		memoCompare(t, step, fast, ref)
-		if len(fast.m.deletedConversations) > 0 && len(fast.m.rawsFor(fast.m.keptSessions())) > 0 {
+		if slices.ContainsFunc(fast.m.keptSessions(), func(row proto.Session) bool { return row.IsDeleted() }) && len(fast.m.rawsFor(fast.m.keptSessions())) > 0 {
 			reused++
 		}
 	}
@@ -288,7 +289,7 @@ func TestDeletionsDuringDelayedLists(t *testing.T) {
 			}
 		}
 	}
-	if sent := x.h.sessionsSent["box"]; len(sent) != 6 || !sameSessions(sent, encodeStamped(x.h.shown("box", x.m.keptSessions()), x.h.machineOwner("box"))) {
+	if sent := x.h.sessionsSent["box"]; len(sent) != 6 || !sameSessions(sent, encodeStamped(x.h.deletions().Shown("box", x.m.keptSessions()), x.h.machineOwner("box"))) {
 		t.Errorf("%d rows sent last, want the 6 left", len(sent))
 	}
 }
@@ -345,7 +346,11 @@ func memoCompare(t *testing.T, step int, fast, ref *memoHub) {
 		t.Fatalf("step %d: indexed rows differ:\n got %+v\nwant %+v", step, got, want)
 	}
 	raws := fast.m.rawsFor(fast.m.keptSessions())
-	for id := range fast.m.deletedConversations {
+	for _, row := range fast.m.keptSessions() {
+		if !row.IsDeleted() {
+			continue
+		}
+		id := row.SessionID
 		if raws[id] != "" {
 			t.Fatalf("step %d: deleted %s has its bytes", step, id)
 		}

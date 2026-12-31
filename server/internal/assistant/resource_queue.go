@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -65,10 +66,10 @@ func (h sharedresourcesHost) LaneSession(ctx context.Context, machine, session s
 	if row.Archived || row.IsDeleted() {
 		return proto.Session{}, true
 	}
-	if !h.s.a2aEndpointAllowed(ctx, h.s.a2aConfig(ctx), a2aRef{machine, session}, true) {
+	if !h.s.a2aHop.A2AEndpointAllowed(ctx, h.s.a2aHop.A2AConfig(ctx), a2ahop.Ref{machine, session}, true) {
 		return proto.Session{}, false
 	}
-	return h.s.a2aDecorated(row), false
+	return h.s.a2aHop.A2ADecorated(row), false
 }
 
 // Nodes is the Service's devices, read at each call as the queue read s.devs before it moved: nil when the Service has

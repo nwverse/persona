@@ -26,7 +26,7 @@ import (
 
 // Host is what the kept messages take from the rest of the assistant: the platform's base and routes, the hub and the
 // computers as their ports, and what they ask of the other parts, each one narrow question (docs/server/architecture.md
-// "The assistant root package"). The root's relay_later.go supplies the narrow ports; kernel/assembly implements the
+// "The assistant root package"). The root's quiet_messages.go supplies the narrow ports; kernel/assembly implements the
 // Host and registers the routes and loop.
 type Host interface {
 	platform.Base
@@ -47,7 +47,7 @@ type Host interface {
 	// DrainQueued sends conversation id's queued messages on machine, if it has any, now that no kept owner message
 	// waits ahead of them.
 	DrainQueued(machine string, id string)
-	// ForgetOwnerRelayLater is Service.forgetOwnerRelayLater (relay_later.go), for kept message clientMsgID the owner
+	// ForgetOwnerRelayLater is Service.forgetOwnerRelayLater (quiet_messages.go), for kept message clientMsgID the owner
 	// deleted.
 	ForgetOwnerRelayLater(ctx context.Context, sid string, clientMsgID string)
 	// Hub is the hub, which says whether a kept message's device credential was signed out.
@@ -67,12 +67,12 @@ type Host interface {
 	// ReapSupervisorSettles is Service.reapSupervisorSettles: the supervisor's choices that waited on kept messages
 	// which failed meanwhile are dropped.
 	ReapSupervisorSettles(now time.Time)
-	// RelayLaterOwnerOutcome is Service.relayLaterOwnerOutcome (relay_later.go): kept message clientMsgID went in
+	// RelayLaterOwnerOutcome is Service.relayLaterOwnerOutcome (quiet_messages.go): kept message clientMsgID went in
 	// (delivered) or not, which settles the relays it carried.
 	RelayLaterOwnerOutcome(ctx context.Context, sid string, clientMsgID string, delivered bool)
 	// VoidHumanSend forgets the owner's send id to conversation session, which will not go (secret_handoff.go).
 	VoidHumanSend(session string, id string)
-	// WithOwnerRelayLater is Service.withOwnerRelayLater (relay_later.go): the relays waiting for the owner's next
+	// WithOwnerRelayLater is Service.withOwnerRelayLater (quiet_messages.go): the relays waiting for the owner's next
 	// message go in front of p's text, and the returned func settles them once the send's outcome is known.
 	WithOwnerRelayLater(ctx context.Context, machine string, sid string, clientMsgID string, p map[string]any, allowNewCarry bool) (func(bool), error)
 }
@@ -85,7 +85,7 @@ type logicalInputConversationHost interface {
 }
 
 // Component is the kept owner messages: the book a Service gets at their first use through the root's
-// keptMessages entry (relay_later.go), constructed by kernel/assembly.
+// keptMessages entry (quiet_messages.go), constructed by kernel/assembly.
 type Component struct {
 	host        Host
 	undelivered undeliveredBook

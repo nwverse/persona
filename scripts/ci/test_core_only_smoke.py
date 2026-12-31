@@ -27,8 +27,8 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
         self.assertEqual(extensions.get("mail"), ["mail"])
         self.assertNotIn("volc", extensions)
 
-    def test_module_connectors_finds_standard_github_and_mail(self):
-        self.assertEqual(smoke.module_connectors(), {"github": ["github"], "mail": ["mail"]})
+    def test_module_connectors_finds_standard_mail(self):
+        self.assertEqual(smoke.module_connectors(), {"mail": ["mail"]})
 
     def test_mail_uses_the_existing_accounts_route(self):
         for present in (True, False):

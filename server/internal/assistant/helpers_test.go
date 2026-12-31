@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -121,6 +122,9 @@ func (s *Service) waitWorkEvents() { s.work.eventWrites.Wait() }
 // withKnowledge gives s, a Service a test built as a literal, the knowledge component and the Inbox's book New gives
 // every Service, with no knowledge base: a literal's knowledge field is nil.
 func withKnowledge(s *Service) *Service {
+	if s.relays == nil {
+		s.relays = relay.New(relayHosts(s), &s.sendFanout.Woken, nil, nil)
+	}
 	s.inbox.assemble(inboxHost{s})
 	s.knowledge = newKnowledge(s, nil)
 	return s

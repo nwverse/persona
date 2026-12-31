@@ -659,7 +659,7 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		s.sendAutoReviewRework(ctx, cur, worker, ended, v.Round, beforeRework, text)
 	case pending:
 		s.logf("task %s: waits for review (reviewed: %s)", todoID, ended.State)
-		s.signal(superviseSignal{Todo: todoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: ended.Judged})
+		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: ended.Judged})
 	}
 	host := s.codeReviewHost()
 	if ended.State == autoCancelled {
@@ -754,12 +754,12 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 		}
 		if skip != "" {
 			if changed {
-				s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: run.Judged})
+				s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: run.Judged})
 			}
 			return
 		}
 		s.logf("task %s: review rework: %v", t.ID, err)
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: "review@" + run.ID, Handoff: true,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: "review@" + run.ID, Handoff: true,
 			Detail: reason})
 		return
 	}

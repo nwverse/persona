@@ -4,7 +4,7 @@
 // always wakes), a to-do's P0 priority, and when the pending notices are due under the enabled digest. It moved out of
 // the root package as one component
 // (docs/server/architecture.md "The assistant root package"; step 5 of the plan on #19908): it reads a supervision
-// signal only as a Notice, which the root's superviseSignal answers, and the to-do book and the model only through
+// signal only as a Notice, which a supervisequeue.Signal answers, and the to-do book and the model only through
 // its Host. The supervise book, the gate that holds and releases its notices, and the signal's own vocabulary stay in
 // the root. It also checks the transcript a supervised task's owner result is read from (OwnerResultItemsSafe).
 //

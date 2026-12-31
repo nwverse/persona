@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -437,8 +438,8 @@ func (s *Service) keepPRFollowup(ctx context.Context, sub repository.PRFollowup,
 		ID: sub.TodoID, Title: title, PRURL: sub.PRURL, Event: event,
 		Language: answerLanguage(s.hello(ctx).Locale),
 	})
-	_, kept := s.keepRelayLater(supervisor, relayMsg{
-		From: sub.TodoID, FromTitle: title, Tool: prFollowupTool, Text: text, At: time.Now().UTC(),
+	_, kept := s.keepRelayLater(supervisor, relay.Message{
+		From: sub.TodoID, FromTitle: title, Tool: relay.PrFollowupTool, Text: text, At: time.Now().UTC(),
 		OnceID: sub.ID + ":" + event + ":" + head,
 	})
 	return kept

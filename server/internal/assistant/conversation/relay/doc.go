@@ -1,4 +1,4 @@
-// Package relay delivers messages between conversations. It owns how a message waits for its receiver: that a queue holds
+// package relay delivers messages between conversations. It owns how a message waits for its receiver: that a queue holds
 // each message once, in which order the queue and what belongs with it are saved, and what is put back when a save fails.
 // It does not know what a message is about. The feature a message comes from decides its words, its identity and how long
 // it is worth sending, and what that feature has saved beside the queue is carried, not read.
@@ -29,9 +29,10 @@
 //     in the queue and only finishes: a second copy under the same ID could not be told from the first when it leaves.
 //   - Release, when the owner asks for them now. The queue, the rows and their wakes change in one transaction or not at all.
 //
-// Attempts and Occupancy hold what they say. The queues and the lock over all of it still lie in the assistant root, which
-// lends them through Book (#43445). They come here last; archguard's TestRelayStateAccess lists who still touches them, and
-// which step takes each one away.
+// Ledger has all of it: the queues, what is saved with them, Attempts, Occupancy, the timers and the one lock. It is the only
+// type of the package with a state of its own, and everybody else calls its methods, each of which takes the lock and gives
+// back copies. Book, Queues, Stock and the other interfaces above are how its parts work together inside the package. What it
+// needs of others it asks through Hosts, and never while it holds up a send.
 //
 //persona:layer application
 package relay

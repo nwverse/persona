@@ -1608,7 +1608,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		ParkWatchAutoApprove:            parkWatchAutoApproveOn(v),
 		View:                            watchstall.Projection(v.WatchStall),
 		UrgentRelay:                     v.UrgentRelay,
-		RelayMaxHops:                    v.relayHopLimit(),
+		RelayMaxHops:                    autonomy.EffectiveRelayMaxHops(v.Permissions.SavedPolicy(), v.RelayMaxHops),
 		RelayQueueAlertMinutes:          relaypriority.AlertMinutesOf(v.RelayQueueAlertMinutes),
 		RelayNoInterruptOwnerTurn:       relaypriority.BoolPtrOn(v.RelayNoInterruptOwnerTurn),
 		AutoSupervisionMessages:         autoSupervisionOf(v),

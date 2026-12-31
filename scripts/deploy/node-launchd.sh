@@ -119,9 +119,9 @@ if canon_svc.is_file() and not canon_svc.is_symlink():
         os.chmod(canon_svc, mode)
         changed = True
 dropin_dir = canon_svc.with_name(canon_svc.name + '.d')
-if dropin_dir.is_dir():
+if dropin_dir.is_dir() and not os.path.islink(dropin_dir):
     for conf in sorted(dropin_dir.glob('*.conf')):
-        if conf.name == '90-persona-compat.conf' or conf.is_symlink():
+        if os.path.islink(conf):
             continue
         orig = conf.read_text()
         updated = scrub(orig)

@@ -3,11 +3,14 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,7 +43,7 @@ func (h *Hub) archiveManagerHas(id, capability string) int {
 }
 
 func (h *Hub) archiveManagers(ctx context.Context) []string {
-	ids := h.listManagers(ctx)
+	ids := h.lists().Managers(ctx)
 	for _, m := range h.machinesNow() {
 		owner := h.machineOwner(m.cfg.ID)
 		if !slices.Contains(ids, owner) {
@@ -142,7 +145,7 @@ func (h *Hub) forwardAgentArchives(w http.ResponseWriter, r *http.Request) {
 		h.forwardArchiveList(w, r, owner)
 		return
 	}
-	named, err := impliedManager(r)
+	named, err := h.managerSelector().Implied(r)
 	if err != nil {
 		writeErrCode(w, http.StatusForbidden, codeOtherManager, err)
 		return
@@ -161,12 +164,12 @@ func (h *Hub) forwardAgentArchives(w http.ResponseWriter, r *http.Request) {
 	}
 	// The general merged-list API permits partial results. Archives must not:
 	// a failed manager is not an empty archive, even after readiness was checked.
-	merged := newBufferedWriter()
-	var failed *bufferedWriter
-	h.mergeList(merged, r, "sessions", func(dst http.ResponseWriter, req *http.Request, owner string) {
-		reply := newBufferedWriter()
+	merged := lists.NewBuffer()
+	var failed *lists.Buffer
+	h.lists().Merge(merged, r, "sessions", func(dst http.ResponseWriter, req *http.Request, owner string) {
+		reply := lists.NewBuffer()
 		h.forwardArchiveList(reply, req, owner)
-		if reply.status >= 400 && failed == nil {
+		if reply.Reply().Status >= 400 && failed == nil {
 			failed = reply
 		}
 		h.copyBufferedArchive(dst, reply)
@@ -181,19 +184,16 @@ func (h *Hub) forwardAgentArchives(w http.ResponseWriter, r *http.Request) {
 // forwardArchiveList filters a manager's actual response with exactly the same
 // legacy deletion projection used by normal session lists. It stores no state.
 func (h *Hub) forwardArchiveList(w http.ResponseWriter, r *http.Request, owner string) {
-	response := newBufferedWriter()
+	response := lists.NewBuffer()
 	h.forwardHTTP(response, r, owner)
-	status := response.status
-	if status == 0 {
-		status = http.StatusOK
-	}
-	if status < 200 || status >= 300 {
+	res := response.Reply()
+	if res.Status < 200 || res.Status >= 300 {
 		h.copyBufferedArchive(w, response)
 		return
 	}
 	var body map[string]json.RawMessage
 	var rows []proto.Session
-	if err := json.Unmarshal(response.body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(res.Body, &body); err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
@@ -202,7 +202,7 @@ func (h *Hub) forwardArchiveList(w http.ResponseWriter, r *http.Request, owner s
 		return
 	}
 	out := make([]proto.Session, 0, len(rows))
-	deletes := map[string]map[string]time.Time{}
+	deletes := map[string]sessioncache.DeletionView{}
 	for _, row := range rows {
 		if h.spacesHidden(r) && spaceSession(&row) {
 			continue
@@ -213,10 +213,10 @@ func (h *Hub) forwardArchiveList(w http.ResponseWriter, r *http.Request, owner s
 		row.Manager = owner
 		del, ok := deletes[row.MachineID]
 		if !ok {
-			del = h.deletedAt(row.MachineID)
+			del = h.deletions().For(row.MachineID)
 			deletes[row.MachineID] = del
 		}
-		if !sessionHiddenByDeletion(row, del) {
+		if !del.Hides(row) {
 			out = append(out, row)
 		}
 	}
@@ -229,14 +229,11 @@ func (h *Hub) forwardArchiveList(w http.ResponseWriter, r *http.Request, owner s
 	writeJSON(w, body)
 }
 
-func (h *Hub) copyBufferedArchive(w http.ResponseWriter, response *bufferedWriter) {
-	copyHeader(w.Header(), response.header)
-	status := response.status
-	if status == 0 {
-		status = http.StatusOK
-	}
-	w.WriteHeader(status)
-	if _, err := w.Write(response.body.Bytes()); err != nil {
+func (h *Hub) copyBufferedArchive(w http.ResponseWriter, response *lists.Buffer) {
+	maps.Copy(w.Header(), response.Header())
+	res := response.Reply()
+	w.WriteHeader(res.Status)
+	if _, err := w.Write(res.Body); err != nil {
 		h.logf("write agent archive response: %v", err)
 	}
 }

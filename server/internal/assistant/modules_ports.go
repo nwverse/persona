@@ -727,7 +727,7 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 	h.s.ensureLegacySubagentsLoaded(ctx)
 	idx := &h.s.fleet.subagents
 	if h.s.store() != nil {
-		if st, err := h.s.a2aStore(); err == nil {
+		if st, err := h.s.a2aHop.A2AStore(); err == nil {
 			if len(idx.MissingChecked(canon, []string{session})) > 0 {
 				rows, err := st.A2ALaunchesForTargets(ctx, canon, []string{session})
 				if err != nil {

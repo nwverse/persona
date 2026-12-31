@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -56,9 +57,9 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 	if phase == "" && wait == nil && t.Phase == assistantwire.TaskPhaseWaiting &&
 		!isObservedRuntimeWait(t, t.WaitState, t.RuntimeObservedWait) && !s.isSpawnedSubagentWithActivePrimary(t, machine, session) {
 		switch kind {
-		case upReportProgress:
+		case supervisequeue.UpReportProgress:
 			phase = assistantwire.TaskPhaseWorking
-		case upReportDone:
+		case supervisequeue.UpReportDone:
 			phase = assistantwire.TaskPhaseDone
 		}
 	}
@@ -70,9 +71,9 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 		brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 		if deliveryPR != "" || brief.WorkModeNow.Valid() {
 			switch kind {
-			case upReportProgress, upReportQuestion, upReportBlocked:
+			case supervisequeue.UpReportProgress, supervisequeue.UpReportQuestion, supervisequeue.UpReportBlocked:
 				initial = assistantwire.TaskPhaseWorking
-			case upReportDone:
+			case supervisequeue.UpReportDone:
 				initial = assistantwire.TaskPhaseDone
 			}
 		}

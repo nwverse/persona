@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -26,9 +27,6 @@ import (
 // handling chat (what it is told goes into that chat, never into the Inbox). A task waiting for the owner's decision
 // hears nothing, as with the other signals, and neither does a task leader's worker: a task leader is a coding agent
 // working without permission prompts, and the Inbox's text is other people's.
-
-// sigInbox: new Inbox messages from other people about the task.
-const sigInbox = "inbox"
 
 // inboxSignalsOn: assistant.inbox_signals is on (off by default).
 func (s *Service) inboxSignalsOn(ctx context.Context) bool {
@@ -122,9 +120,9 @@ func (s *Service) superviseInbox(ctx context.Context, items []ledger.Ref, linked
 	}
 	type needsUserInboxWake struct {
 		task Todo
-		sig  superviseSignal
+		sig  supervisequeue.Signal
 	}
-	var out []superviseSignal
+	var out []supervisequeue.Signal
 	var needsUserOut []needsUserInboxWake
 	afterAcceptance := func(i int, openPR string) bool {
 		r := tasks[todos[i]]
@@ -168,7 +166,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []ledger.Ref, linked
 // owner waits still need the supervisor, as does a failed delivery. The Agent reports scope or authority questions
 // through report_to_supervisor; a clipped Inbox preview is not a semantic classifier. In the background: the twin's
 // pass does not wait on a node.
-func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
+func (s *Service) inboxToAgent(ctx context.Context, g supervisequeue.Signal) {
 	if g.Inbox == nil {
 		return
 	}
@@ -264,8 +262,8 @@ func (s *Service) inboxSignalHolds(t Todo) bool {
 	return v != nil && t.DoneAt == nil && v.StateOf(t) != todobook.ReviewNeedsUser && !s.agentSupervised(t)
 }
 
-func inboxSignal(n inboxlink.News) superviseSignal {
-	return superviseSignal{Todo: n.Todo(), Kind: sigInbox, Key: n.Key(), Inbox: n.Inbox()}
+func inboxSignal(n inboxlink.News) supervisequeue.Signal {
+	return supervisequeue.Signal{Todo: n.Todo(), Kind: supervisequeue.SigInbox, Key: n.Key(), Inbox: n.Inbox()}
 }
 
 // inboxItemSendable reports whether an inbox item about t may reach a model prompt now: it is not another task's PR
@@ -288,16 +286,4 @@ func (s *Service) inboxSignalAllowed(ctx context.Context, id string) (bool, erro
 		return s.inboxVisibilityModelAllowed(ctx, nil)
 	}
 	return s.inboxItemModelAllowed(ctx, id)
-}
-
-// joinInbox is inbox signal g in the place of cur, which still waits to be told: the newest item, with the messages of
-// both.
-func joinInbox(cur, g superviseSignal) superviseSignal {
-	if cur.Inbox == nil || g.Inbox == nil {
-		return g
-	}
-	in := *g.Inbox
-	in.Count += cur.Inbox.Count
-	g.Inbox = &in
-	return g
 }

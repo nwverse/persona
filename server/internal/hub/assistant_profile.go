@@ -398,10 +398,10 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 		out = h.forwardSettingsCopyTarget(ctx, from, req)
 	case assistantwire.AppSettings + " " + assistantwire.SettingsListFiltered:
 		// Return the hub's own settings unfiltered; the manager applies filtering (settingscatalog, #23437).
-		out = assistantwire.SettingsCatalog{Settings: h.selfCatalog()}
+		out = assistantwire.SettingsCatalog{Settings: h.selfSettings().Catalog()}
 	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
-		list := h.selfCatalog()
-		for _, s := range h.managerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
+		list := h.selfSettings().Catalog()
+		for _, s := range (settingsHost{h}).ManagerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
 			list = append(list, assistantwire.Setting{Key: s.Key, Title: s.Title, About: s.About, Value: s.Value, Actions: s.Actions})
 		}
 		out = assistantwire.SettingsCatalog{Settings: list}

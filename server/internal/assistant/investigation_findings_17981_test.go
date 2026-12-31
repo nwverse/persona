@@ -19,6 +19,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1148,8 +1149,8 @@ func waitForFindingHandoff(t *testing.T, s *Service, row db.TodoDecisionRow) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
 		signals := slices.Concat(slices.Collect(maps.Values(s.supervise.queued))...)
-		return slices.ContainsFunc(slices.AppendSeq(signals, maps.Values(s.supervise.pending)), func(g superviseSignal) bool {
-			return g.Todo == row.TodoID && g.Kind == sigIdle && g.Handoff && strings.Contains(g.Detail, row.ID) && strings.Contains(g.Detail, row.Choice)
+		return slices.ContainsFunc(slices.AppendSeq(signals, maps.Values(s.supervise.pending)), func(g supervisequeue.Signal) bool {
+			return g.Todo == row.TodoID && g.Kind == supervisequeue.SigIdle && g.Handoff && strings.Contains(g.Detail, row.ID) && strings.Contains(g.Detail, row.Choice)
 		})
 	})
 }

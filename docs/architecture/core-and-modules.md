@@ -400,9 +400,9 @@ Without an active installation, Mail routes return 404 and the Manager offers ne
 See [Mail](../extensions/mail.md) for handoff and credential storage.
 
 People who already use GitHub keep the same account, subscriptions, Inbox threads and archived conversations
-when they update the connector (#31852). The build-tagged composition root in `server/internal/modules/all/github.go`
-registers the standard program from `server/extensions/github`. The built-in runs as `personad github`.
-The standalone executable in `server/extensions/github/cmd/github` serves the same program over stdio.
+when they update the connector (#31852, #51770). The build-tagged composition root in `server/internal/modules/all/github.go`
+keeps lightweight `githubMetadata` for the `module.github` feature flag, live switch and Settings integration target,
+while the standalone official extension in `extensions/github` serves the connector over stdio.
 The Manager checks computer logins for the owner page without forwarding unselected credentials to the
 program. The existing auth route forwards the selected source and the Inbox adapter accepts older mute options.
 

@@ -478,7 +478,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 		if code, ids := managers(); code != 200 || !slices.Contains(ids, "m-0b0b0b") {
 			t.Fatalf("%d %v", code, ids)
 		}
-		if ids, err := h.retainedListManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
+		if ids, err := h.lists().RetainedManagers(t.Context()); err != nil || !slices.Contains(ids, "m-0b0b0b") {
 			t.Fatalf("%v %v", ids, err)
 		}
 	}
@@ -496,7 +496,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 	if _, ids := managers(); slices.Contains(ids, "m-0b0b0b") {
 		t.Fatalf("a revoked token: %v", ids)
 	}
-	if ids, _ := h.retainedListManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
+	if ids, _ := h.lists().RetainedManagers(t.Context()); slices.Contains(ids, "m-0b0b0b") {
 		t.Fatalf("a revoked token in the kept lists: %v", ids)
 	}
 
@@ -505,7 +505,7 @@ func TestRosterKeptAMoment(t *testing.T) {
 	if code, _ := managers(); code != http.StatusServiceUnavailable {
 		t.Fatalf("the roster unreadable: %d", code)
 	}
-	if _, err := h.retainedListManagers(t.Context()); err == nil {
+	if _, err := h.lists().RetainedManagers(t.Context()); err == nil {
 		t.Fatal("the roster unreadable, yet the kept lists' managers")
 	}
 	reads.away.Store(false)

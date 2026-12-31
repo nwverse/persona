@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
@@ -139,7 +140,7 @@ func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t Plan
 	if !ok || todo.Supervision == nil || todo.DoneAt != nil || todo.Cancelled() {
 		return
 	}
-	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Machine: t.Machine,
+	s.signal(supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigAdmissionWait, Machine: t.Machine,
 		Key: admissionWaitKey(planID, &q), At: at,
 		Detail: i18n.T(s.lang(ctx), detailKey, i18n.Args{"reason": q.Reason}),
 	})
@@ -157,7 +158,7 @@ func (s *Service) noticeLongPrerequisiteQueue(ctx context.Context, p *TaskPlan, 
 	reason, labels := s.queuedPlanDetails(t)
 	detail := dispatchguard.QueuedReceipt(t.Title, reason, labels)
 	key := "prerequisite-wait:" + p.ID + "@" + t.Queue.QueuedAt.UTC().Format(time.RFC3339Nano)
-	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigAdmissionWait, Key: key, At: now, Detail: detail})
+	s.signal(supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigAdmissionWait, Key: key, At: now, Detail: detail})
 }
 
 func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string) {
@@ -176,7 +177,7 @@ func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string)
 }
 
 // prerequisiteQueueSignalHolds verifies that the exact queue episode and blockers remain before delivery.
-func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g superviseSignal) bool {
+func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if err != nil || p.State != planStarted || i < 0 || i >= len(p.Tasks) {
 		return false
@@ -185,7 +186,7 @@ func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g su
 	return q != nil && len(q.Blockers) > 0 && g.Key == "prerequisite-wait:"+p.ID+"@"+q.QueuedAt.UTC().Format(time.RFC3339Nano)
 }
 
-func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g superviseSignal) (holds bool, err error) {
+func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g supervisequeue.Signal) (holds bool, err error) {
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if errors.Is(err, errTaskNotInPlan) || errors.Is(err, errPlanNotFound) {
 		// Automatic placement queues before Agent binding; match its pending queue by fingerprint.
