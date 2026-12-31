@@ -389,7 +389,7 @@ With a module left out, its subcommand is unknown and the host registers no such
 
 Mail users keep the same accounts, Inbox choices, subscriptions and approval cards across upgrades (#31852).
 The tagged composition root in `server/internal/modules/all/mail.go` registers the original Settings target and
-`module.mail` feature alongside the standard program from `server/extensions/mail/program`. The built-in runs as
+`module.mail` feature alongside the standard program from `extensions/mail/internal/program`. The built-in runs as
 `personad mail`. The verified official package runs the same program over stdio. Only the active installation
 opens IMAP connections. The Manager drains it before starting its replacement.
 

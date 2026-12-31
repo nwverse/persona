@@ -460,6 +460,7 @@ export interface Contributes {
   repository_providers?: RepositoryProviderItem[];
   deployment_verifiers?: DeploymentVerifierItem[];
   text_lookup?: TextLookupItem[];
+  people_lookup?: PeopleLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
   web_shells?: WebShellItem[];
@@ -929,6 +930,30 @@ export interface TextLookupItem {
   name?: string;
   /** The languages it looks up. Only "en" is accepted for now; omitted means ["en"]. */
   languages?: string[];
+}
+
+/**
+ * Identifies one people_lookup provider within its extension.
+ */
+export type PeopleLookupContributionID = string & { readonly __brand: "PeopleLookupContributionID" };
+/** A PeopleLookupContributionID from its raw string. */
+export function peopleLookupContributionID(raw: string): PeopleLookupContributionID {
+  return raw as PeopleLookupContributionID;
+}
+
+/**
+ * A provider that resolves exact, unambiguous person identifiers in message text into inline person pills and profile
+ * cards (people_lookup.resolve, people_lookup.card; people_lookup.schema.json). Needs the program to speak the
+ * protocol.
+ */
+export interface PeopleLookupItem {
+  id: PeopleLookupContributionID;
+  /** Short display label for this people source, shown on profile cards. */
+  name?: string;
+  /**
+   * Optional explicit source prefixes (for example github, lark) matched by persona://person/<prefix>/<id> links.
+   */
+  prefixes?: string[];
 }
 
 /**

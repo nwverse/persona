@@ -10,7 +10,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/clitext"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
@@ -163,4 +166,32 @@ func VoidBuiltinCode(ctx context.Context, code string) error {
 		return err
 	}
 	return voidBuiltinCode(ctx, cfg, code)
+}
+
+// builtinCode makes a one-time code (10 minutes) that binds the built-in manager's own service to the hub of cfg, in
+// its database: `persona-hub manager-code` and setup. No temporary Hub and no roster/bus callbacks are constructed.
+func builtinCode(ctx context.Context, cfg *Config) (string, time.Time, error) {
+	if cfg.DatabaseURL == "" {
+		return "", time.Time{}, errors.New("hub.json has no database_url")
+	}
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMaxConns(1))
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	defer database.Close()
+	return federation.Mint(ctx, database, assistantwire.AssistantID, "助手") // i18n-ignore: its identity's name, as assistant-token gives it
+}
+
+// voidBuiltinCode voids the built-in manager's code when it is still good (not traded): ExpireManagerInstallCode.
+func voidBuiltinCode(ctx context.Context, cfg *Config, code string) error {
+	if cfg.DatabaseURL == "" || code == "" {
+		return nil
+	}
+	database, err := db.Open(ctx, cfg.DatabaseURL, db.HubSet, db.WithMaxConns(1))
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	_, err = federation.ExpireCode(ctx, database, code)
+	return err
 }

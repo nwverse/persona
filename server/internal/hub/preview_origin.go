@@ -57,7 +57,7 @@ func (h *Hub) previewOriginDeps() previeworigin.OriginDeps {
 				PrivateNetworkOnly:    h.cfg.Security.PrivateNetworkOnly,
 				PlaintextLoopbackOnly: h.cfg.Security.PlaintextLoopbackOnly,
 				AllowPublicPlaintext:  h.cfg.Security.AllowPublicPlaintext,
-				CheckPreview:          h.cfg.checkPreview,
+				CheckPreview:          func() error { return h.cfg.originSite().CheckPreview() },
 				TLSPin:                func() int { port, _ := h.tlsPin(); return port },
 			}
 		},

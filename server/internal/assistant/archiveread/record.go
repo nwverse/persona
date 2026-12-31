@@ -130,6 +130,10 @@ func (r record) OfOrca() bool {
 	return r.Orca || r.Session.SourceKind == proto.SourceRuntime && r.Session.SourceInstanceID == proto.EngineOrca
 }
 
+// NamesNoApp: the record does not say where the session ran. One from Orca is so too when an earlier version wrote it again while the chat was
+// listed from its transcript, before records kept that (Orca).
+func (r record) NamesNoApp() bool { return !r.Orca && !proto.NamesItsApp(r.Session.SourceKind) }
+
 // Replaces has r, which takes the place of old, still say whose chat it is and that it is from Orca, where the row that it was made of
 // does not.
 func (r *record) Replaces(old record) {
@@ -142,10 +146,11 @@ func (r *record) Replaces(old record) {
 }
 
 // Continues is r, made of machine's row and written under row's own key, as it takes over what the record says that row goes by (RowRecord):
-// that one may be under an id that the conversation went by before. A row that says where it runs has that of itself. Another tool's session
-// that went on from the chat, or was forked from it, is no chat of Orca's or of the bot's.
+// that one may be under an id that the conversation went by before. A row that another app lists as its own has that of itself: its session
+// went on from the chat, or was forked from it, and is no chat of Orca's or of the bot's. One that its agent's own files or daemon list, a
+// Codex rollout's too, says nothing of that.
 func (r record) Continues(machine string, row proto.Session, records map[string]Record) Record {
-	elsewhere := row.SourceKind != "" || row.AgentSurface == transcript.SurfaceDesktop || row.AgentSurface == transcript.SurfaceT3Code
+	elsewhere := proto.NamesItsApp(row.SourceKind) || row.AgentSurface == transcript.SurfaceDesktop || row.AgentSurface == transcript.SurfaceT3Code
 	if old, ok := RowRecord(machine, &row, records, nil); ok && !elsewhere {
 		r.Replaces(old)
 	}

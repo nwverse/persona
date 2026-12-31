@@ -144,6 +144,13 @@
           "push": true
         }
       }
+    ],
+    "people_lookup": [
+      {
+        "id": "larkx",
+        "name": "Lark",
+        "prefixes": ["lark", "feishu", "larkx"]
+      }
     ]
   },
   "configuration": {

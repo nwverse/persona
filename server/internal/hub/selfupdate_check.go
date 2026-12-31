@@ -2,45 +2,20 @@ package hub
 
 import (
 	"context"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
-	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/updatelayers"
-	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
 
-type (
-	preflightResult  = updateprogram.PreflightResult
-	upgradeRequester = updateprogram.Requester
-)
-
-func upgradeRequestedBy(ctx context.Context) upgradeRequester {
+func upgradeRequestedBy(ctx context.Context) updateprogram.Requester {
 	c := requestClientOf(ctx)
-	version, build, _ := strings.Cut(c.Version, "+")
-	if c.Build > 0 {
-		build = strconv.FormatInt(c.Build, 10)
-	}
-	return updateprogram.NewRequester(principalOf(ctx).ID, assistantwire.ClientApp{
-		Platform: updateprogram.ClientAppPlatform(c.Platform), Channel: updateprogram.ClientAppChannel(c.Channel),
-		Version: updateprogram.VersionToken(version), Build: updateprogram.VersionToken(build),
+	return updateprogram.UpgradeRequester(principalOf(ctx).ID, updateprogram.RequestClient{
+		Platform: c.Platform, Channel: c.Channel, Version: c.Version, Build: c.Build,
 		ClientProtocol: c.ClientProtocol, MinHubProtocol: c.MinHubProtocol,
 	})
-}
-
-func (h *Hub) upgradeDeviceNames(ctx context.Context, now time.Time) (map[string]string, error) {
-	if h.store == nil {
-		return nil, nil
-	}
-	tokens, err := h.store.DeviceTokens(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return installupgrade.RegisteredDevices(tokens, now), nil
 }
 
 // Snapshot implements updateprogram.ClientInventory.
@@ -50,13 +25,14 @@ func (h *Hub) Snapshot(ctx context.Context, now time.Time) (map[string]assistant
 
 // DeviceNames implements updateprogram.ClientInventory.
 func (h *Hub) DeviceNames(ctx context.Context, now time.Time) (map[string]string, error) {
-	return h.upgradeDeviceNames(ctx, now)
+	return updateprogram.UpgradeDeviceNames(ctx, h.store, now)
 }
 
 // IsRevoked implements updateprogram.ClientInventory.
 func (h *Hub) IsRevoked(id string) bool { return h.devtok.devices.Revoked(id) }
 
-// LiveClients implements updateprogram.ClientInventory.
+// LiveClients implements updateprogram.ClientInventory. h.mu → c.mu is the established client lock order: take the
+// client pointers and each metadata snapshot while h.mu is held, in that order.
 func (h *Hub) LiveClients() []updateprogram.LiveClient {
 	h.mu.Lock()
 	out := make([]updateprogram.LiveClient, 0, len(h.clients))
@@ -66,9 +42,8 @@ func (h *Hub) LiveClients() []updateprogram.LiveClient {
 			meta := c.meta
 			c.mu.Unlock()
 			app, _ := clientAppOf(meta) // empty without a usable version; the client is judged all the same
-			app.Platform, app.Channel = updateprogram.ClientAppPlatform(meta.Platform), updateprogram.ClientAppChannel(meta.Channel)
-			app.ClientProtocol, app.MinHubProtocol = max(0, meta.ClientProtocol), max(0, meta.MinHubProtocol)
-			out = append(out, updateprogram.LiveClient{ID: c.device, Role: c.role, App: app})
+			out = append(out, updateprogram.ProjectLiveClient(c.device, c.role, app, meta.Platform, meta.Channel,
+				meta.ClientProtocol, meta.MinHubProtocol))
 		}
 	}
 	h.mu.Unlock()
@@ -76,22 +51,98 @@ func (h *Hub) LiveClients() []updateprogram.LiveClient {
 }
 
 // layerInputs gathers what the status layers merge: the online managers' switch objects and the computers' deploy
-// states. It takes the roster's and the machine list's own locks, so no update lock may be held when it is called.
+// states. It takes the roster's and machine list's own locks, so no update lock may be held when it is called. The
+// pure construction belongs to updateprogram.
 func (h *Hub) layerInputs() ([]updatelayers.ManagerInput, []updatelayers.NodeInput) {
-	var managers []updatelayers.ManagerInput
+	var managers []updateprogram.LayerManager
 	for _, p := range h.busRoster() {
 		if p.Role != bus.RoleManager {
 			continue
 		}
-		managers = append(managers, updatelayers.NewManagerInput(p.ID, p.Name, true, p.Switch))
+		managers = append(managers, updateprogram.LayerManager{ID: p.ID, Name: p.Name, Switch: p.Switch})
 	}
-	var nodes []updatelayers.NodeInput
+	var nodes []updateprogram.LayerNode
 	for _, m := range h.machineList() {
-		nodes = append(nodes, updatelayers.NewNodeInput(m.ID, m.Name, m.DeployPhase, m.LegacyRunners))
+		nodes = append(nodes, updateprogram.LayerNode{ID: m.ID, Name: m.Name, DeployPhase: m.DeployPhase, LegacyRunners: m.LegacyRunners})
 	}
-	return managers, nodes
+	return updateprogram.LayerInputs(managers, nodes)
 }
 
-func controlledDatabaseTarget(cfg *Config, part string) (backup.Target, error) {
-	return updateprogram.ControlledDatabaseTarget(cfg.DatabaseURL, cfg.dir, updateConfig(cfg).Topology(), part)
+// busyFleet snapshots the machine facts and authoritative pending cards the update projection reads. Each machine
+// lock is released before the next machine is read; no node RPC happens here.
+func (h *Hub) busyFleet() updateprogram.BusyFleet {
+	pendingCards, _ := h.reported.cards.Snapshot()
+	f := updateprogram.BusyFleet{Cards: pendingCards, LocalSlot: h.slot != nil,
+		HubOnly: h.slot != nil && !h.upd.nodesEnabled(), Lang: h.userLang()}
+	for _, m := range h.machinesNow() {
+		deploying := m.snapshot().Deploying
+		m.mu.Lock()
+		info := m.info
+		m.mu.Unlock()
+		list, archived := m.keptWhole()
+		f.Machines = append(f.Machines, updateprogram.MachineActivity{
+			ID: m.cfg.ID, Name: m.name(), Info: info, Local: m.cfg.Kind == "local", Deploying: deploying,
+			Sessions: list, Archived: archived,
+		})
+	}
+	return f
+}
+
+func (h *Hub) updateBusy() []busyItem { return updateprogram.ActivityBusy(h.busyFleet()) }
+
+// idleRefusalBusy adapts the refusing machine's sessions to the pure refusal projection in updateprogram.
+func (h *Hub) idleRefusalBusy(err error, shown []busyItem) []busyItem {
+	device, reason, ok := updateprogram.IdleRefusalParts(err)
+	if !ok {
+		return nil
+	}
+	lang := h.userLang()
+	name := device
+	var sessions []busyItem
+	if m := h.machineByID(device); m != nil {
+		pendingCards, _ := h.reported.cards.Snapshot()
+		cards := updateprogram.UnwaitedCards(pendingCards)
+		m.mu.Lock()
+		name = m.name()
+		if reason == "session_busy_or_unknown" {
+			sessions = updateprogram.ActivitySwitchBlockers(device, name, m.sessions, cards, lang)
+		}
+		m.mu.Unlock()
+	}
+	return updateprogram.ActivityRefusalBusy(err, shown, name, sessions, lang)
+}
+
+// verifyIdleRoster checks the live fleet. Only the final check reserves admission. The computers of a built-in
+// assistant that this update stopped have answered before (AssistantGate.Asked) and are left out.
+func (h *Hub) verifyIdleRoster(reserve bool) error {
+	return h.verifyIdleOf(reserve, func(owner string) bool { return owner != busAssistant || !h.assistantProc.Asked() })
+}
+
+// verifyIdleOf supplies the Hub's roster and connection facts to updateprogram's idle checker. Source is called under
+// m.mu and only constructs an IdleSource; the checker performs every RPC after releasing that lock.
+func (h *Hub) verifyIdleOf(reserve bool, asked func(owner string) bool) error {
+	f := updateprogram.IdleFleet[*Machine]{
+		Machines: h.machinesNow,
+		MissingEntry: func() (string, bool) {
+			for _, entry := range h.knownEntries() {
+				if h.machineByID(entry.ID) == nil {
+					return entry.ID, true
+				}
+			}
+			return "", false
+		},
+		DevicesOwner: h.devicesOwner,
+		DevicesUp:    h.devicesUp,
+		Owner:        func(m *Machine) string { return m.ownerOrCarrier() },
+		Source: func(m *Machine) updateprogram.IdleSource {
+			pendingCards, _ := h.reported.cards.Snapshot()
+			cards := updateprogram.UnwaitedCards(pendingCards)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.info, m.owner, m.cfg.ID, m.sessions, cards,
+				m.online, m.listedOnce && !time.Now().Before(m.warmUntil))
+		},
+		Busy: h.updateBusy,
+	}
+	return updateprogram.VerifyIdleOf(f, asked, reserve)
 }

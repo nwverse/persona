@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -236,15 +237,15 @@ func (n *Node) assistantCheckFor(ctx context.Context, launcher string, o launche
 	// Its personad mcp names the check's directory, no conversation of the assistant's: the node answers its tool
 	// list as an Agent's, which loads every Persona tool, while Claude Code still defers its own built-ins.
 	id := filepath.Base(dir)
-	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(dir), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(dir), false)
 	check, err := launchers.NewAssistantCheck(o.effort, configDir, configPath, flags)
 	if err != nil {
 		return launchers.AssistantCheck{}, err
 	}
 	return check.WithToolSearch(launcher, o.model, n.profiles().ProcessEnv(os.Environ(), configDir), func(name, model string) (string, bool) {
 		policy := n.assistantCompactionPolicy(name, dir, "", modelExecution{Model: model, ConfigDir: selected})
-		search := n.assistantToolSearch(name, model, policy)
-		return search.env, search.forceOff
+		search := nodeassistant.ToolSearchFor(policy.endpoint, policy.endpointKnown, policy.ownToolSearch, nodeassistant.DefaultToolSearchRefusals().Refused(n.dir, name, model, policy.endpoint))
+		return search.Env(), search.ForceOff()
 	}), nil
 }
 

@@ -20,7 +20,6 @@ import (
 // extensions/recording/ ships as a standalone official package.
 var publishedAutoHandoffExtensions = []string{
 	"imessage",
-	"mail",
 	"recording",
 }
 

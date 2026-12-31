@@ -58,7 +58,6 @@ module captures
 # Module roots, standard extensions and portable driver clients.
 go server/extensions/imessage/... imessage
 go server/extensions/lark/... lark
-go server/extensions/mail/... mail
 go server/extensions/recording/... recording
 go server/internal/modules/*/... *
 go server/internal/node/agentexec/bridgehub core
@@ -772,6 +771,7 @@ go server/internal/connector core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
+go server/internal/connector/conformance/mailtest core
 go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
@@ -851,6 +851,7 @@ go server/internal/extmgr/outboundhooks core
 go server/internal/extmgr/outwardpreview core
 go server/internal/extmgr/outwardwrite core
 go server/internal/extmgr/owneraction core
+go server/internal/extmgr/peoplelookup core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
 go server/internal/extmgr/reviewowner core
@@ -863,6 +864,7 @@ go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/spacetools core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/syncsucc core
+go server/internal/extmgr/textlookup core
 go server/internal/extmgr/twinmigrate core
 go server/internal/extmgr/workspacetarget core
 go server/internal/extmgr/workspacetarget/workspacetargettest core

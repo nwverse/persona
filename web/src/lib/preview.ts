@@ -238,6 +238,40 @@ export interface PreviewSize {
 /** A phone's viewport (CSS pixels): what "Phone" shows, scaled to the panel. */
 export const PHONE_SIZE = { w: 390, h: 844 };
 
+/** Logical viewport bounds, matching the node's clamp (preview.go previewMinSide/previewMax*). */
+export const PREVIEW_MIN_SIDE = 200;
+export const PREVIEW_MAX_WIDTH = 3840;
+export const PREVIEW_MAX_HEIGHT = 2400;
+export const PREVIEW_MAX_DPR = 2;
+/** Debounce before a panel resize becomes a backend `size` message (initial connect size is sent immediately). */
+export const PREVIEW_RESIZE_DEBOUNCE_MS = 220;
+
+/** The single logical viewport the panel asks the node for: the panel's desktop area or a phone's, clamped the
+ *  same way the node clamps it, with the display's capped DPR. */
+export function previewViewportSize(area: { w: number; h: number } | null, phone: boolean, dprRaw: number): PreviewSize | null {
+  if (!area) return null;
+  const dpr = Math.min(Math.max(dprRaw > 0 && Number.isFinite(dprRaw) ? dprRaw : 1, 1), PREVIEW_MAX_DPR);
+  if (phone) return { ...PHONE_SIZE, dpr, mobile: true };
+  return {
+    w: Math.min(Math.max(Math.floor(area.w), PREVIEW_MIN_SIDE), PREVIEW_MAX_WIDTH),
+    h: Math.min(Math.max(Math.floor(area.h), PREVIEW_MIN_SIDE), PREVIEW_MAX_HEIGHT),
+    dpr,
+    mobile: false,
+  };
+}
+
+/** Whether two logical viewports are identical (same CSS size, DPR and mode). */
+export function samePreviewSize(a: PreviewSize, b: PreviewSize): boolean {
+  return a.w === b.w && a.h === b.h && a.dpr === b.dpr && a.mobile === b.mobile;
+}
+
+/** Whether a decoded frame's logical CSS dimensions still match the requested viewport. Frames from a previous
+ *  viewport generation (arriving after a resize) are rejected rather than drawn or used for input mapping. */
+export function frameMatchesViewport(frame: { w: number; h: number }, viewport: { w: number; h: number } | null | undefined): boolean {
+  if (!viewport) return true;
+  return frame.w === viewport.w && frame.h === viewport.h;
+}
+
 /** The preview's tokenless WebSocket address (callers sign via `signSocketURL` before opening the socket). */
 export function previewSocketURL(loc: { protocol: string; host: string }, mid: string, port: number, path: string, size: PreviewSize): string {
   const scheme = loc.protocol === "https:" ? "wss" : "ws";
@@ -292,11 +326,13 @@ export function frameImageMime(data: Uint8Array): "image/png" | "image/jpeg" | n
 }
 
 /** Display dimensions (CSS px) for the preview canvas inside `area`, preserving aspect ratio and aligning desktop
- *  display size to physical pixels where possible without altering layout on higher-DPR displays. */
+ *  display size to physical pixels where possible without altering layout on higher-DPR displays. The CSS box
+ *  depends only on the requested logical viewport and the panel area, never on transient frame or backing sizes,
+ *  so a late or mismatched frame cannot shrink or bounce the canvas. */
 export function canvasFit(
   area: { w: number; h: number },
   page: { w: number; h: number },
-  opts: { mobile: boolean; dpr: number; backing?: { w: number; h: number } | null },
+  opts: { mobile: boolean; dpr: number },
 ): { w: number; h: number; scale: number } {
   const pw = Math.max(1, page.w);
   const ph = Math.max(1, page.h);
@@ -304,15 +340,8 @@ export function canvasFit(
   const ah = Math.max(0, area.h);
   const scale = Math.min(aw / pw, ah / ph, 1);
   const dpr = opts.dpr > 0 && Number.isFinite(opts.dpr) ? opts.dpr : 1;
-  if (!opts.mobile && scale >= 1) {
-    // At 1:1 desktop CSS scale, if the node floored int(w * dpr) on a fractional DPR (e.g. 1.25/1.5),
-    // align the CSS box to backing / dpr so each backing pixel lands on one physical pixel.
-    const b = opts.backing;
-    const w = b && b.w > 0 && Math.abs(b.w - pw * dpr) <= 1 && b.w / dpr <= aw ? b.w / dpr : pw;
-    const h = b && b.h > 0 && Math.abs(b.h - ph * dpr) <= 1 && b.h / dpr <= ah ? b.h / dpr : ph;
-    return { w, h, scale: 1 };
-  }
   if (!opts.mobile) {
+    if (scale >= 1) return { w: pw, h: ph, scale: 1 };
     return { w: Math.floor(pw * scale * dpr) / dpr, h: Math.floor(ph * scale * dpr) / dpr, scale };
   }
   return { w: Math.floor(pw * scale), h: Math.floor(ph * scale), scale };

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -193,4 +194,51 @@ func TestABlockedBotsCodexChatInAnyHome(t *testing.T) {
 	}
 	s.configures(map[string]any{"agent_dirs_blocked": []string{}})
 	want("lifted", true)
+}
+
+// A chat of the Codex App's that has no rollout is searched in what the node wrote of the App's database. It goes by the rules of now as any
+// session at rest does, in each Codex home and by the id that it is listed by there: in a blocked folder it is found only when the hub keeps
+// it, and it is found again after the lift. The App's rows and what was written of them are made up, so this needs no sqlite3.
+func TestASearchOfTheCodexAppGoesByTheRulesOfNow(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	s := searchedNode(t)
+	const inside, outside = "019a0000-0000-7000-8000-0000000000a1", "019a0000-0000-7000-8000-0000000000a2"
+	homes := []string{s.codexHome, filepath.Join(filepath.Dir(s.codexHome), "codex-of-work")}
+	var insides, outsides []string
+	for _, home := range homes {
+		rows := map[string]appdb.Thread{inside: {ID: inside, Title: "App chat", Cwd: filepath.Join(s.bots, "site"), UpdatedAtMs: 1}, outside: {ID: outside, Title: "App chat", Cwd: "/work/open", UpdatedAtMs: 1}}
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		appdb.StateRows.Begin(home, time.Now().Add(time.Hour), true, false)
+		appdb.StateRows.Finish(home, "made up", home, nil, rows, nil)
+		t.Cleanup(func() { appdb.StateRows.Invalidate(home) })
+		for id := range rows {
+			written := filepath.Join(filepath.Dir(s.socket), "codex-app-history", codexhome.CodexHomeTag(home)+"-"+id+".jsonl")
+			if err := os.MkdirAll(filepath.Dir(written), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(written, []byte(`{"timestamp":"2026-12-20T10:00:00Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"i0","content":[{"type":"text","text":"look for quokka7"}]}}}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		insides, outsides = append(insides, codexhome.SourceID(home, inside, s.codexHome)), append(outsides, codexhome.SourceID(home, outside, s.codexHome))
+	}
+	s.configures(map[string]any{"engine": "none", "machine_id": "box", "codex": map[string]any{"homes": homes, "legacy_home": s.codexHome, "discovery": false}})
+	want := func(what string, told ...string) {
+		t.Helper()
+		found, err := s.finds()
+		for _, id := range slices.Concat(insides, outsides) {
+			if err != nil || slices.Contains(found, id) != (slices.Contains(told, id) || slices.Contains(outsides, id)) {
+				t.Errorf("%s: %s is found: %t, %v", what, id, slices.Contains(found, id), err)
+			}
+		}
+	}
+	want("no rule", insides...)
+	s.configures(map[string]any{"agent_dirs_blocked": []string{s.bots + "/*"}})
+	want("its folder is blocked")
+	s.configures(map[string]any{"keep_sessions": insides[1:]})
+	want("the hub keeps the one of the second home", insides[1])
+	s.configures(map[string]any{"keep_sessions": []string{}, "agent_dirs_blocked": []string{}})
+	want("lifted", insides...)
 }
