@@ -40,6 +40,6 @@ func HandoffCardOf(it *record.InboxItem, g *record.InboxSuggestion, outcome stri
 		return nil
 	}
 	return &handoffCard{Version: g.Version, Kind: g.Kind, Outcome: outcome, Text: g.Text, Mentions: slices.Clone(g.Mentions),
-		Note: g.Note, Recap: it.Recap, Title: textfmt.ClipRunes(textfmt.OneLine(it.Title), 200), Source: it.Source,
+		Note: g.Note, Recap: it.Recap, Title: textfmt.Clip(textfmt.OneLine(it.Title), 200), Source: it.Source,
 		Account: it.AccountName, Sender: it.Sender, Card: proto.WriteBackCard()}
 }
