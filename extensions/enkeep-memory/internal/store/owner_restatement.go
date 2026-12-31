@@ -94,6 +94,7 @@ func IsCurrentLineageBlocked(e *entry.Entry, id string, tombstones []entry.Linea
 func ExternalTombstoneBlocks(e *entry.Entry, ids, texts []string, entryTS, allTS []entry.LineageTombstone, loc *time.Location) bool {
 	latest, _ := latestTombstone(MatchingTombstones(e, e.ID, entryTS), loc)
 	_, entryDay, _ := tombstoneAt(latest, loc)
+	candidates := MatchingTombstones(e, e.ID, allTS)
 	for _, ts := range allTS {
 		fp := norm.Q(ts.TextFingerprint)
 		textMatch := false
@@ -103,9 +104,11 @@ func ExternalTombstoneBlocks(e *entry.Entry, ids, texts []string, entryTS, allTS
 				break
 			}
 		}
-		if !ts.MatchesLineage(e.LedgerRef, ids) && !textMatch {
-			continue
+		if ts.MatchesLineage(e.LedgerRef, ids) || textMatch {
+			candidates = append(candidates, ts)
 		}
+	}
+	for _, ts := range candidates {
 		_, day, _ := tombstoneAt(ts, loc)
 		if entryDay == "" || day > entryDay {
 			return true
