@@ -134,7 +134,7 @@ export class CoreStorageDriver {
   private queue: Promise<void> = Promise.resolve();
   private closed: boolean = false;
   private disabled: boolean = false;
-  private joined: Promise<void> = Promise.resolve();
+  private joining?: Promise<boolean>;
   private timer: number = -1;
   private due: Map<string, number> = new Map();
   private written: Map<string, number> = new Map();
@@ -149,17 +149,22 @@ export class CoreStorageDriver {
 
   private directory(hub: string): string { return this.root + '/' + sha256Hex(JSON.stringify(hub)); }
 
-  private release(): Promise<void> {
-    const client = this.client;
-    this.client = undefined;
+  private release(): Promise<boolean> {
+    if (this.joining) return this.joining;
     this.cancelTimer();
     this.due.clear();
     this.written.clear();
     this.scopes.clear();
-    if (client) {
-      this.joined = Promise.resolve().then(() => client.close()).catch((): void => { storageDiagnostic('close'); });
-    }
-    return this.joined;
+    const client = this.client;
+    if (!client) return Promise.resolve(true);
+    this.joining = Promise.resolve().then(() => client.close()).then((): boolean => {
+      this.client = undefined;
+      return true;
+    }, (): boolean => {
+      storageDiagnostic('join failed');
+      return false;
+    }).finally((): void => { this.joining = undefined; });
+    return this.joining;
   }
 
   private submit(work: () => Promise<string>): Promise<string> {
@@ -288,17 +293,20 @@ export class CoreStorageDriver {
       this.schedule();
       return this.client && actions.length ? this.client.execute({ actions }) : '';
     });
-    await this.joined;
-    if (this.erase) await this.erase(this.directory(hub));
+    if (this.closed) await this.queue;
+    if ((this.disabled || this.closed) && !await this.release()) throw new Error('storage_close');
+    if (!this.erase) throw new Error('storage_erase');
+    await this.erase(this.directory(hub));
   }
 
-  close(): Promise<void> {
+  async close(): Promise<void> {
     if (!this.closed) {
       const pending = this.flush();
       this.closed = true;
       this.cancelTimer();
-      this.queue = pending.then((): Promise<void> => this.release());
+      this.queue = pending;
     }
-    return this.queue;
+    await this.queue;
+    if (!await this.release()) throw new Error('storage_close');
   }
 }

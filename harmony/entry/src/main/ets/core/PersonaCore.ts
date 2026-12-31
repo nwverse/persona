@@ -37,12 +37,12 @@ export class PersonaCore {
     return work(this.handle);
   }
 
-  /** Relinquish ownership once, before scheduling the potentially blocking worker join. */
+  /** The serialized storage owner retains close responsibility if the taskpool refuses the join. */
   async closeOnWorker(join: (handle: number) => Promise<void>): Promise<void> {
     const handle = this.handle;
     if (handle === null) return;
-    this.handle = null;
     await join(handle);
+    this.handle = null;
   }
 
   static joinWorker(handle: number): void { native.coreClose(handle); }

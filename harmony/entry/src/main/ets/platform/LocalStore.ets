@@ -200,6 +200,7 @@ export class LocalStore {
           }
           if (pending.size === 0) LocalStore.pendingPurges.delete(this.name);
         }
+        if (!LocalStore.openStores.has(this.name)) await this.closeCoreCache();
         this.store = opened;
         let active = LocalStore.openStores.get(this.name);
         if (!active) { active = new Set(); LocalStore.openStores.set(this.name, active); }
@@ -445,13 +446,22 @@ export class LocalStore {
     return keys;
   }
   private async removeCoreHub(hub: string, context?: common.Context): Promise<void> {
-    const cache = this.cache(context);
+    // An unopened handle can forget through an open peer's database. Its file owner must be the same one.
+    const cache = LocalStore.caches.get(this.name) ?? this.activeHandle()?.cache() ?? this.cache(context);
     if (!cache) return;
     try { await cache.removeHub(hub); } finally {
-      if (!LocalStore.openStores.has(this.name) && LocalStore.caches.get(this.name) === cache) {
-        LocalStore.caches.delete(this.name);
-        await cache.close();
-      }
+      if (!LocalStore.openStores.has(this.name)) await this.closeCoreCache();
+    }
+  }
+  private async closeCoreCache(): Promise<void> {
+    const cache = LocalStore.caches.get(this.name);
+    if (!cache) return;
+    try {
+      await cache.close();
+      LocalStore.caches.delete(this.name);
+    } catch (_) {
+      // A rejected join keeps the owner and lease for the next close, open or purge. SQLite remains usable.
+      storageDiagnostic('join deferred');
     }
   }
   async purgeHub(hub: string, context: common.Context | undefined = this.context): Promise<void> {
@@ -494,12 +504,8 @@ export class LocalStore {
       this.store = undefined;
       feedMemoryCacheFor(this as Object).clear();
       const active = LocalStore.openStores.get(this.name);
-      if (active?.delete(this) && active.size === 0) {
-        LocalStore.openStores.delete(this.name);
-        const cache = LocalStore.caches.get(this.name);
-        LocalStore.caches.delete(this.name);
-        if (cache) await cache.close();
-      }
+      if (active?.delete(this) && active.size === 0) LocalStore.openStores.delete(this.name);
+      if (!LocalStore.openStores.has(this.name)) await this.closeCoreCache();
       if (!this.persist && !active?.size) {
         LocalStore.epochs.delete(this.name);
         LocalStore.retired.delete(this.name);

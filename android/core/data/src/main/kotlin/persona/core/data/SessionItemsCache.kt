@@ -85,14 +85,13 @@ class SessionItemsCache(
 
     override suspend fun clear(session: SessionKey) {
         try {
-            ledgerTransaction {
+            ledgerTransaction(committed = { StorageAdapters.cleared(this, session) }) {
                 val dao = database.items()
                 dao.clear(scope.path, session.machineId, session.sessionId)
                 database.reactions().clear(scope.path, session.machineId, session.sessionId, null)
                 dao.clearCursor(scope.path, session.machineId, session.sessionId)
                 ledger.clear()
             }
-            if (StorageAdapters.enabled) StorageAdapters.cleared(this, session)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -134,10 +133,15 @@ class SessionItemsCache(
         if (ledger.total.let { it == null || it > budget }) trim()
     }
 
-    /** A transaction that uses [ledger]; when it fails, nothing it recorded is trusted and the next save scans again. */
-    private suspend fun <T> ledgerTransaction(block: suspend () -> T): T = ledgerLock.withLock {
-        try { database.withTransaction { block() } }
+    /** Publish successful commits before unlocking: a concurrent clear must not overtake an older save in the FIFO. */
+    private suspend inline fun <T> ledgerTransaction(
+        committed: (T) -> Unit = {},
+        crossinline block: suspend () -> T,
+    ): T = ledgerLock.withLock {
+        val result = try { database.withTransaction { block() } }
         catch (failure: Throwable) { ledger.clear(); throw failure }
+        if (StorageAdapters.enabled) committed(result)
+        result
     }
 
     private data class DecodedRows(val items: List<Item>, val corruptIds: List<String>)
@@ -191,7 +195,7 @@ class SessionItemsCache(
         }
 
     override suspend fun load(session: SessionKey): CachedChat = try {
-        ledgerTransaction {
+        ledgerTransaction(committed = { StorageAdapters.loaded(this, session, it) }) {
             val dao = database.items()
             dao.touch(scope.path, session.machineId, session.sessionId, System.currentTimeMillis())
             trimIfNeeded()
@@ -206,9 +210,7 @@ class SessionItemsCache(
                 CachedChat(decoded.items)
             } else {
                 CachedChat(decoded.items, cursor?.history, cursor?.covered ?: 0, cursor?.has_more)
-                    .withoutDuplicateUserProjections().also {
-                        if (StorageAdapters.enabled) StorageAdapters.loaded(this@SessionItemsCache, session, it)
-                    }
+                    .withoutDuplicateUserProjections()
             }
         }
     } catch (cancelled: CancellationException) {
@@ -264,7 +266,7 @@ class SessionItemsCache(
             val cached = item.forItemsCache()
             ItemRow(scope.path, session.machineId, session.sessionId, item.seq, part(item), item.id, JsonCodec.encodeToString(cached))
         }
-        ledgerTransaction {
+        ledgerTransaction(committed = { StorageAdapters.saved(this, session, snapshot, ordered, rows) }) {
             val dao = database.items()
             // The same rows as deleting the session and inserting the window, written as a difference: a streaming
             // update changes an item or two of a window of hundreds, and rewriting every row went to the WAL each time.
@@ -290,7 +292,6 @@ class SessionItemsCache(
             // starts) or not known yet. Under budget the full scan evicted nothing either.
             if (ledger.needsScan(session, dao.size(scope.path, session.machineId, session.sessionId), budget)) trim()
         }
-        if (StorageAdapters.enabled) StorageAdapters.saved(this, session, snapshot, ordered, rows)
     }
 
     private fun part(item: Item): Int = item.id.substringAfterLast('#').toIntOrNull() ?: 0

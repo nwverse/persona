@@ -197,6 +197,41 @@ test('profile retirement cancels pending launches, erases inactive managers and 
   await c.close();
 });
 
+test('failed worker joins defer cleanup across LocalStore lifetimes and do not acknowledge an unpair', async t => {
+  const open = localStoreDatabase(t), env = sandbox(t);
+  const events = [];
+  let busy = true;
+  registerStorageCoreFactory(() => ({
+    async execute() {return '';},
+    async close() { if (busy) throw Error('busy'); events.push('joined'); },
+  }), async () => {events.push('erased');});
+  const a = await open('retry.db', env);
+  await a.put(launchKey, launch);
+  await a.close();
+  await assert.rejects(a.purgeHub('hub'), /storage_close/);
+  a.allowHub('hub');
+  assert.equal(a.accepts(launchKey, a.revision(launchKey)), false, 'purge is still pending');
+  assert.deepEqual(events, []);
+  busy = false;
+  const b = await open('retry.db', env);
+  assert.equal(await b.get(launchKey), '');
+  assert.deepEqual(events, ['joined', 'erased']);
+  assert.equal(b.accepts(launchKey, b.revision(launchKey)), true);
+  await b.close();
+});
+
+test('an unopened handle retires the live peer worker before acknowledging deletion', async t => {
+  const open = localStoreDatabase(t), env = sandbox(t);
+  const active = await open('shared.db', env);
+  await active.put(launchKey, launch);
+  const detached = new active.constructor('shared.db');
+  await detached.purgeHub('hub');
+  await active.close();
+  assert.equal(existsSync(env.path()), false);
+  assert.ok(env.actions.some(action => action.kind === 'remove_scope' && action.id === scope));
+  assert.equal(env.handles.size, 0);
+});
+
 test('last-window close and forget cannot recreate a retired file in either enqueue order', async t => {
   const open = localStoreDatabase(t), env = sandbox(t);
   for (const closeFirst of [true, false]) {

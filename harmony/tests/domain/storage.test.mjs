@@ -87,7 +87,8 @@ test('bounded failure traces: unavailable, rejected, timed out and stale reads r
     });
     const value = await driver.restore(key, undefined, () => current);
     assert.equal(value, failure === 'close' ? text : '', failure);
-    await driver.close();
+    if (failure === 'close') await assert.rejects(driver.close(), /storage_close/);
+    else await driver.close();
     assert.equal(closed, ['absent', 'open'].includes(failure) ? 0 : 1);
     assert.equal(await driver.restore(chat, '', () => true), '');
   }

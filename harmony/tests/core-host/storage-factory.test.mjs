@@ -80,4 +80,23 @@ test('production registration probes the launch ABI and only borrows the handle 
   assert.deepEqual(trace[0], [10, 'create', false]);
   assert.deepEqual(trace.slice(1), ['add_scope', 'tick', 'save_launch', 'wait', 'restore_launch', 'wait', 'drain',
     'tick', 'flush_storage', 'wait', 'join'].map(name => [10, name, true]));
+
+  const retry = new CoreStorageDriver('/sandbox');
+  await retry.save(key, '{}');
+  let refuse = true, erased = 0;
+  const tasks = taskpool.execute;
+  t.mock.method(taskpool, 'execute', async task => {
+    if (refuse && task.fn.name === 'joinStorage') throw Error('worker rejected');
+    return tasks(task);
+  });
+  fileIo.lstat = async () => { erased++; throw {code:13900002}; };
+  t.after(() => { delete fileIo.lstat; });
+  await assert.rejects(retry.close(), /storage_close/);
+  await assert.rejects(retry.removeHub('profile'), /storage_close/);
+  assert.equal(erased, 0, 'a refused join is not a deletion barrier');
+  refuse = false;
+  await retry.removeHub('profile');
+  await retry.close();
+  assert.equal(erased, 1);
+  assert.equal(trace.filter(([, name]) => name === 'join').length, 2, 'one completed join per handle');
 });

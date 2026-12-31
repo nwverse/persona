@@ -11,7 +11,7 @@ import persona.core.contracts.SessionKey
 
 /** Only the pairing owner registers its caches. Other list stores, including private preferences, are never mirrored. */
 internal object StorageAdapters {
-    const val enabled = BuildConfig.COMPARE_STORAGE
+    @Volatile internal var enabled = BuildConfig.COMPARE_STORAGE
     private val observers = WeakHashMap<Any, ShadowStorageAdapter>()
 
     @Synchronized fun open(items: ChatItemsCache, scope: HubScope, directory: File) {
