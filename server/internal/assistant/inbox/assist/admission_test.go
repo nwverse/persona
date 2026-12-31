@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -19,7 +20,9 @@ func (admitCore) Now() time.Time        { return time.Now() }
 func (admitCore) Lang() i18n.Lang       { return i18n.ZhHans }
 func (admitCore) Logf(string, ...any)   {}
 
-type admitHost struct{}
+type admitHost struct {
+	*platformtest.FakeBase
+}
 
 func (admitHost) OwnerActive(string, time.Time, time.Time) {}
 func (admitHost) Claim(string) string                      { return "" }
@@ -27,7 +30,7 @@ func (admitHost) Claim(string) string                      { return "" }
 func admitSorter(t *testing.T) (*Sorter, *ledger.Book) {
 	t.Helper()
 	b := ledger.New(admitCore{}, nil, nil, nil, nil, nil, nil)
-	desk := source.NewDesk(b, admitHost{}, nil)
+	desk := source.NewDesk(b, admitHost{FakeBase: &platformtest.FakeBase{}}, nil)
 	return NewSorter(b, desk, &triagepace.Book{}), b
 }
 
