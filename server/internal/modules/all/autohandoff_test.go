@@ -14,13 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// publishedAutoHandoffExtensions are the standard built-ins whose same-ID
-// packages are published on the official marketplace. Issue #41259 (Phase
-// U3-1) opted the first 14 in, and Wave C6 (#36339) adds recording now that
-// extensions/recording/ ships as a standalone official package.
-var publishedAutoHandoffExtensions = []string{
-	"recording",
-}
+// publishedAutoHandoffExtensions are the compiled standard built-ins whose
+// same-ID packages are published on the official marketplace. All previously
+// bundled standard extensions have been retired into standalone extensions/*
+// packages (#51770).
+var publishedAutoHandoffExtensions []string
 
 func registeredStandardManifest(t *testing.T, id string) (builtinext.StandardExtension, *extension.Manifest, bool) {
 	t.Helper()

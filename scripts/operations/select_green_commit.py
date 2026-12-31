@@ -142,6 +142,9 @@ REQUIRED_JOBS = (
     "runtimes / Runtime integrations and TypeScript SDK (antigravity-1)",
     "runtimes / Runtime integrations and TypeScript SDK (antigravity-2)",
     "runtimes / Runtime integrations and TypeScript SDK (antigravity-3)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-4)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-5)",
+    "runtimes / Runtime integrations and TypeScript SDK (antigravity-6)",
     "runtimes / Runtime integrations and TypeScript SDK (opencode-1)",
     "runtimes / Runtime integrations and TypeScript SDK (opencode-2)",
     "runtimes / Runtime integrations and TypeScript SDK (sdk-and-integrations)",
@@ -159,6 +162,10 @@ REQUIRED_JOBS = (
     "scripts / Scripts and guards shard 5",
     "scripts / Scripts and guards shard 6",
     "scripts / Scripts and guards shard 7",
+    "scripts / Scripts and guards shard 8",
+    "scripts / Scripts and guards shard 9",
+    "scripts / Scripts and guards shard 10",
+    "scripts / Scripts and guards shard 11",
 )
 ALLOWED_CONCLUSIONS = frozenset(("success", "skipped", "neutral"))
 

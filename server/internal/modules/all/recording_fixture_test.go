@@ -6,44 +6,25 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/recording/docwriter"
-	"github.com/nwverse/persona/server/extensions/recording/materialalgo"
-	matwire "github.com/nwverse/persona/server/extensions/recording/materialalgo/wire"
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // The recordings the module gates start their hubs on (scripts/ci/core-only-smoke.py, scripts/ci/module-e2e.py):
-// written through the recording extension's document/summary writers and KB audio range store so the gates can check
-// that a core-only or module-off hub still lists, opens, and searches them byte for byte unchanged.
+// written through the Core kbdoc / recordingwire storage contracts so the gates can check that a core-only or
+// module-off hub still lists, opens, and searches them byte for byte unchanged.
 const (
 	fixtureRecording         = "6f1c2a3b-0000-4000-8000-00000000c0de"
 	fixturePendingRecording  = "6f1c2a3b-0000-4000-8000-00000000beef"
 	fixtureAudioRecording    = "6f1c2a3b-0000-4000-8000-00000000a0d1"
 	fixtureSpeakersRecording = "6f1c2a3b-0000-4000-8000-000000005bea"
 )
-
-type fixtureMinutesModel struct{}
-
-func (fixtureMinutesModel) CompleteJSON(_ context.Context, _, _, user string, _ int) ([]byte, error) {
-	if strings.Contains(user, "Ada proposed keeping speaker timelines") {
-		return []byte(`{"title": "Kept recording, speakers",
-			"points": [{"text": "Speaker timelines stay readable without the module", "line": 1}],
-			"decisions": [{"text": "Stored speaker names survive module switches", "line": 3}],
-			"debates": [{"question": "Keep timelines in the knowledge base or only in memory?", "status": "settled",
-				"positions": [
-					{"stance": "Keep timelines in the knowledge base", "line": 1, "who": "Ada", "speaker": "s1"},
-					{"stance": "Keep names readable without the module", "line": 2, "who": "Grace", "speaker": "s2"}
-				],
-				"outcome": {"text": "Stored speaker names survive module switches", "line": 3}}]}`), nil
-	}
-	return []byte(`{"title": "Kept recording review", "points": [{"text": "The wombat checklist stays readable without the module", "line": 2}],
-		"decisions": [{"text": "Stored recordings are never hidden by a switch", "line": 3}]}`), nil
-}
 
 // TestWriteRecordingFixture writes the gates' recordings into the knowledge base at PERSONA_RECORDING_FIXTURE_DIR;
 // skipped without it.
@@ -59,56 +40,100 @@ func TestWriteRecordingFixture(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	e := &kb.Engine{Store: st, Owner: "Owner", Logf: func(string, ...any) {}}
-	docs, newSummaries := recordingWriters(t, e, fixtureMinutesModel{}, func() time.Time { return now })
-	summaries := newSummaries()
+	docs := kbdocadapt.New(e)
 
-	put := func(id, title string, start time.Time, complete bool, trans string, texts ...string) {
+	mustJSON := func(v any) []byte {
 		t.Helper()
-		segs := make([]materialalgo.Segment, 0, len(texts))
-		for i, text := range texts {
-			segs = append(segs, materialalgo.Segment{Start: float64(10 * i), End: float64(10*i + 9), Text: text})
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
 		}
-		req := docwriter.PutRecordingRequest{
-			ID: docwriter.RecordID(id),
-			Upload: materialalgo.Upload{
-				Revision:  1,
-				StartedAt: start,
-				Language:  "en-US",
-				Device:    "phone",
-				Title:     title,
-				Kind:      materialalgo.KindMeeting,
-				Segments:  segs,
-			},
-			Duration:      float64(10 * len(texts)),
-			Complete:      complete,
-			Transcription: trans,
-		}
-		if _, err := docs.PutRecording(ctx, req); err != nil {
-			t.Fatalf("put %s: %v", id, err)
+		return raw
+	}
+
+	commit := func(id string, meta recordingwire.Recording, segs []kbwire.RecordingSegment, extra ...kbdoc.DocPart) {
+		t.Helper()
+		parts := append([]kbdoc.DocPart{
+			{Kind: kbdoc.DocMeta, Content: mustJSON(meta)},
+			{Kind: kbdoc.DocSegments, Content: mustJSON(segs)},
+		}, extra...)
+		if _, err := docs.Commit(ctx, kbdoc.Commit{
+			DomainID:       kbdoc.DomainID(id),
+			BaseRevision:   0,
+			IdempotencyKey: "fixture-create-" + id,
+			Docs:           parts,
+		}); err != nil {
+			t.Fatalf("commit %s: %v", id, err)
 		}
 	}
 
-	put(fixtureRecording, "Kept recording", now.Add(-2*time.Hour), true, "",
+	makeSegs := func(texts ...string) []kbwire.RecordingSegment {
+		out := make([]kbwire.RecordingSegment, 0, len(texts))
+		for i, text := range texts {
+			out = append(out, kbwire.RecordingSegment{Start: float64(10 * i), End: float64(10*i + 9), Text: text})
+		}
+		return out
+	}
+
+	// 1. Complete meeting with minutes and one photo (both kbdoc asset and legacy attachments/p1.jpg).
+	recSegs := makeSegs(
 		"This made-up meeting is the module gate's fixture",
 		"The quokka transcript stays readable without the module",
-		"Stored recordings are never hidden by a switch")
+		"Stored recordings are never hidden by a switch",
+	)
+	recMinutes := recordingwire.Minutes{
+		Version:  1,
+		Title:    "Kept recording review",
+		Language: "en-US",
+		Points:   []recordingwire.MinutesPoint{{Text: "The wombat checklist stays readable without the module", At: 10}},
+		Decisions: []recordingwire.MinutesPoint{
+			{Text: "Stored recordings are never hidden by a switch", At: 20},
+		},
+		Markdown: "# Kept recording review\n\n- The wombat checklist stays readable without the module\n- Stored recordings are never hidden by a switch\n",
+	}
+	recStart := now.Add(-2 * time.Hour)
+	commit(fixtureRecording, recordingwire.Recording{
+		ID:             recordingwire.ID(fixtureRecording),
+		Kind:           recordingwire.RecordingMeeting,
+		Title:          "Kept recording",
+		Name:           "Kept recording",
+		Revision:       1,
+		StartedAt:      recStart,
+		Duration:       30,
+		Language:       "en-US",
+		Device:         "phone",
+		Complete:       true,
+		Segments:       len(recSegs),
+		Chars:          recordingwire.RecordChars(recSegs),
+		MinutesState:   recordingwire.MinutesReady,
+		MinutesRev:     1,
+		MinutesVersion: 1,
+		Updated:        now,
+	}, recSegs, kbdoc.DocPart{Kind: kbdoc.DocMinutes, Content: mustJSON(recMinutes)})
 
 	photoBytes := []byte("\xff\xd8 the module gate's made-up photo \xff\xd9")
-	if _, err := docs.AddPhoto(ctx, fixtureRecording, docwriter.PhotoInput{
-		ID:      matwire.PhotoID("6f1c2a3b-0000-4000-8000-0000000000f1"),
-		At:      12,
-		Mime:    matwire.MIME("image/jpeg"),
-		Width:   1600,
-		Height:  1200,
-		Data:    photoBytes,
-		Text:    "whiteboard",
-		Caption: "Plan",
-		Digest:  "fixture-photo",
-	}, false); err != nil {
-		t.Fatalf("add photo: %v", err)
+	if _, err := docs.PutAsset(ctx, kbdoc.DomainID(fixtureRecording), kbdoc.AssetPut{
+		ID:   kbdoc.AssetID("p1.jpg"),
+		Kind: kbdoc.AssetImage,
+		MIME: "image/jpeg",
+		Data: photoBytes,
+	}); err != nil {
+		t.Fatalf("PutAsset photo: %v", err)
 	}
-	// Mirror the legacy attachments/p1.jpg copy alongside kbdoc-assets so historical-layout smoke checks
-	// (scripts/ci/core-only-smoke.py) verify both legacy attachment reads and kbdoc asset reads.
+	photoBook := recordingwire.PhotoBook{
+		Next: 2,
+		Photos: []recordingwire.StoredPhoto{{
+			N: 1, ID: "6f1c2a3b-0000-4000-8000-0000000000f1",
+			At: 12, Mime: "image/jpeg", Width: 1600, Height: 1200,
+			Text: "whiteboard", Caption: "Plan", AddedAt: now,
+			Digest: "fixture-photo",
+		}},
+	}
+	if _, err := docs.UpdateBook(ctx, kbdoc.DomainID(fixtureRecording), kbdoc.BookPatch{
+		Book: kbdoc.BookPhotos, Revision: 0, Data: mustJSON(photoBook),
+	}); err != nil {
+		t.Fatalf("UpdateBook photos: %v", err)
+	}
 	photoDir := st.Path(kb.KindRecording, fixtureRecording, "attachments")
 	if err := os.MkdirAll(photoDir, 0o700); err != nil {
 		t.Fatalf("mkdir photo attachments: %v", err)
@@ -117,64 +142,134 @@ func TestWriteRecordingFixture(t *testing.T) {
 		t.Fatalf("write legacy photo copy: %v", err)
 	}
 
-	put(fixtureSpeakersRecording, "Kept recording, speakers", now.Add(-90*time.Minute), true, "hub",
-		"Ada proposed keeping speaker timelines in the knowledge base.",
-		"Grace agreed and noted that names stay readable without the module.",
-		"Ada confirmed stored speaker names survive module switches.")
-	if _, err := docs.WriteHubTranscriptFinal(ctx, fixtureSpeakersRecording, "turn", []docwriter.HubSegment{
-		{Start: 0, End: 28, Text: "Ada proposed keeping speaker timelines in the knowledge base."},
-		{Start: 29, End: 58, Text: "Grace agreed and noted that names stay readable without the module."},
-		{Start: 59, End: 86, Text: "Ada confirmed stored speaker names survive module switches."},
-	}); err != nil {
-		t.Fatalf("WriteHubTranscriptFinal: %v", err)
+	// 2. Hub-transcribed meeting with speaker timeline, synthetic names (Ada, Grace), and minutes.
+	speakerSegs := []kbwire.RecordingSegment{
+		{Start: 0, End: 28, Text: "Ada proposed keeping speaker timelines in the knowledge base.", Source: recordingwire.SourceHub},
+		{Start: 29, End: 58, Text: "Grace agreed and noted that names stay readable without the module.", Source: recordingwire.SourceHub},
+		{Start: 59, End: 86, Text: "Ada confirmed stored speaker names survive module switches.", Source: recordingwire.SourceHub},
 	}
-	if err := docs.UpdateTranscription(ctx, fixtureSpeakersRecording, func(tr *docwriter.TranscriptionInfo) (bool, error) {
-		tr.Mode = "hub"
-		tr.State = "final"
-		tr.FinalFrom = now
-		tr.FinalAt = now
-		return true, nil
-	}); err != nil {
-		t.Fatalf("UpdateTranscription: %v", err)
+	speakerMinutes := recordingwire.Minutes{
+		Version:  1,
+		Title:    "Kept recording, speakers",
+		Language: "en-US",
+		Points:   []recordingwire.MinutesPoint{{Text: "Speaker timelines stay readable without the module", At: 0}},
+		Decisions: []recordingwire.MinutesPoint{
+			{Text: "Stored speaker names survive module switches", At: 59},
+		},
+		Debates: []recordingwire.MinutesDebate{{
+			Question: "Keep timelines in the knowledge base or only in memory?",
+			Status:   recordingwire.DebateSettled,
+			Positions: []recordingwire.MinutesDebatePosition{
+				{Stance: "Keep timelines in the knowledge base", At: 0, Who: "Ada", Speaker: "s1"},
+				{Stance: "Keep names readable without the module", At: 29, Who: "Grace", Speaker: "s2"},
+			},
+			Outcome: &recordingwire.MinutesDebateOutcome{Text: "Stored speaker names survive module switches", At: 59},
+		}},
+		Markdown: "# Kept recording, speakers\n\n- Speaker timelines stay readable without the module\n- Stored speaker names survive module switches\n",
 	}
-	if _, err := docs.ImportSpeakerTurns(ctx, fixtureSpeakersRecording, docwriter.SpeakerTurnsImportRequest{
+	speakerMeeting := recordingwire.Meeting{
+		Transcription: &recordingwire.MeetingTranscription{
+			Mode: recordingwire.TranscriptionHub, State: recordingwire.TranscriptionFinal,
+			FinalFrom: now, FinalAt: now,
+		},
+		Speakers: &recordingwire.MeetingSpeakers{
+			State:   recordingwire.SpeakerStateReady,
+			Since:   now,
+			Tries:   1,
+			Quality: recordingwire.SpeakerQualityOk,
+			Next:    3,
+			People: []recordingwire.SpeakerPerson{
+				{ID: "s1", Name: "Ada"},
+				{ID: "s2", Name: "Grace", Me: true},
+			},
+			Stats: map[recordingwire.SpeakerID]recordingwire.SpeakerStat{
+				"s1": {Seconds: 55, Lines: 2},
+				"s2": {Seconds: 29, Lines: 1},
+			},
+		},
+		Revs: map[string]int64{recordingwire.PartTranscription: 1, recordingwire.PartSpeakers: 2},
+	}
+	speakerStart := now.Add(-90 * time.Minute)
+	commit(fixtureSpeakersRecording, recordingwire.Recording{
+		ID:             recordingwire.ID(fixtureSpeakersRecording),
+		Kind:           recordingwire.RecordingMeeting,
+		Title:          "Kept recording, speakers",
+		Name:           "Kept recording, speakers",
+		Revision:       1,
+		StartedAt:      speakerStart,
+		Duration:       90,
+		Language:       "en-US",
+		Device:         "phone",
+		Complete:       true,
+		Segments:       len(speakerSegs),
+		Chars:          recordingwire.RecordChars(speakerSegs),
+		MinutesState:   recordingwire.MinutesReady,
+		MinutesRev:     1,
+		MinutesVersion: 1,
+		Updated:        now,
+	}, speakerSegs,
+		kbdoc.DocPart{Kind: kbdoc.DocMinutes, Content: mustJSON(speakerMinutes)},
+		kbdoc.DocPart{Kind: kbdoc.DocMeeting, Content: mustJSON(speakerMeeting)},
+	)
+	hubTranscript := recordingwire.HubTranscript{
+		Rev: 1, Pass: recordingwire.HubPassFinal, Timing: recordingwire.TimingTurn, Segments: speakerSegs,
+	}
+	if err := os.WriteFile(st.Path(kb.KindRecording, fixtureSpeakersRecording, string(recordingwire.FileHubSegments)),
+		append(mustJSON(hubTranscript), '\n'), 0o600); err != nil {
+		t.Fatalf("write hub_segments.json: %v", err)
+	}
+	speakerTurns := recordingwire.SpeakerTurnsFile{
 		Run:     "fixture-run-1",
+		Source:  recordingwire.SpeakerSourceHub,
 		Engine:  "fixture-engine 1.0",
-		Source:  "hub",
-		Covered: [][2]float64{{0, 90}},
-		Turns: []docwriter.RawSpeakerTurn{
-			{Start: 0, End: 28, Cluster: "c1"},
-			{Start: 29, End: 58, Cluster: "c2"},
-			{Start: 59, End: 86, Cluster: "c1"},
+		Covered: []recordingwire.SpeakerSpan{{0, 90}},
+		Turns: []recordingwire.SpeakerTurn{
+			{Start: 0, End: 28, Speaker: "s1"},
+			{Start: 29, End: 58, Speaker: "s2"},
+			{Start: 59, End: 86, Speaker: "s1"},
 		},
-	}); err != nil {
-		t.Fatalf("ImportSpeakerTurns: %v", err)
 	}
-	if _, err := docs.EditSpeakers(ctx, fixtureSpeakersRecording, docwriter.SpeakerEditRequest{
-		Rev: 1,
-		Ops: []docwriter.SpeakerEditOp{
-			{Op: "name", ID: matwire.SpeakerID("s1"), Name: "Ada"},
-			{Op: "name", ID: matwire.SpeakerID("s2"), Name: "Grace", Me: true},
-		},
-	}, "Grace"); err != nil {
-		t.Fatalf("EditSpeakers: %v", err)
+	if err := os.WriteFile(st.Path(kb.KindRecording, fixtureSpeakersRecording, string(recordingwire.FileSpeakerTurns)),
+		append(mustJSON(speakerTurns), '\n'), 0o600); err != nil {
+		t.Fatalf("write speaker_turns.json: %v", err)
 	}
 
-	if n, err := summaries.WriteMinutes(ctx, 2); err != nil || n != 2 {
-		t.Fatalf("WriteMinutes = %d, %v; want 2", n, err)
-	}
+	// 3. Complete meeting whose minutes are still pending.
+	pendingSegs := makeSegs("A second made-up meeting", "Its minutes were never written")
+	commit(fixturePendingRecording, recordingwire.Recording{
+		ID:           recordingwire.ID(fixturePendingRecording),
+		Kind:         recordingwire.RecordingMeeting,
+		Title:        "Kept recording, minutes pending",
+		Name:         "Kept recording, minutes pending",
+		Revision:     1,
+		StartedAt:    now.Add(-time.Hour),
+		Duration:     20,
+		Language:     "en-US",
+		Device:       "phone",
+		Complete:     true,
+		Segments:     len(pendingSegs),
+		Chars:        recordingwire.RecordChars(pendingSegs),
+		MinutesState: recordingwire.MinutesPending,
+		Updated:      now,
+	}, pendingSegs)
 
-	put(fixturePendingRecording, "Kept recording, minutes pending", now.Add(-time.Hour), true, "",
-		"A second made-up meeting", "Its minutes were never written")
-	// Mark minutes_state pending on the fixture recording so core-only-smoke verifies it stays pending with module off.
-	if r, ok := st.Recording(fixturePendingRecording); ok {
-		r.MinutesState = recordingwire.MinutesPending
-		raw, _ := json.MarshalIndent(r, "", "  ")
-		_ = os.WriteFile(st.Path(kb.KindRecording, fixturePendingRecording, "meta.json"), append(raw, '\n'), 0o600)
-	}
-
-	put(fixtureAudioRecording, "Kept recording, audio held", now.Add(-30*time.Minute), false, "hub",
-		"Audio is still held")
+	// 4. Hub-transcribed meeting in flight with 2 s of PCM audio held on disk.
+	audioSegs := makeSegs("Audio is still held")
+	commit(fixtureAudioRecording, recordingwire.Recording{
+		ID:        recordingwire.ID(fixtureAudioRecording),
+		Kind:      recordingwire.RecordingMeeting,
+		Title:     "Kept recording, audio held",
+		Name:      "Kept recording, audio held",
+		Revision:  1,
+		StartedAt: now.Add(-30 * time.Minute),
+		Duration:  10,
+		Language:  "en-US",
+		Device:    "phone",
+		Complete:  false,
+		Segments:  len(audioSegs),
+		Chars:     recordingwire.RecordChars(audioSegs),
+		Updated:   now,
+	}, audioSegs)
 	pcm := make([]byte, 4*recordingwire.AudioRate)
 	for i := range pcm {
 		pcm[i] = byte(i*7 + 1)
@@ -184,5 +279,12 @@ func TestWriteRecordingFixture(t *testing.T) {
 	}
 	if _, err := st.ReadMinutes(fixtureRecording); err != nil {
 		t.Fatal(err)
+	}
+	detail, err := e.Get(kb.KindRecording, fixtureSpeakersRecording, 20000)
+	if err != nil {
+		t.Fatalf("Get speaker fixture: %v", err)
+	}
+	if detail.Speakers == nil || detail.Speakers.State != recordingwire.SpeakerStateReady || len(detail.Speakers.People) != 2 {
+		t.Fatalf("speaker fixture detail.speakers = %+v", detail.Speakers)
 	}
 }

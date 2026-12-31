@@ -13,14 +13,10 @@ import (
 )
 
 // autohandoffMarketIDs are the compiled published standard extensions as in
-// server/internal/modules/all/autohandoff_test.go. The extmgr white-box test
-// registers the real server/extensions/<id>/manifest.json through the same
-// addStandardBuiltin path the composition root uses and feeds the published
-// extensions/<id>/persona-extension.json through the real market-upgrade
-// predicates.
-var autohandoffMarketIDs = []string{
-	"recording",
-}
+// server/internal/modules/all/autohandoff_test.go. All previously bundled
+// standard extensions have been retired into standalone extensions/* packages
+// (#51770).
+var autohandoffMarketIDs []string
 
 // autohandoffConsentOnly lists the packages whose published manifest asks for
 // a capability the compiled predecessor's stored grant does not cover, so the
