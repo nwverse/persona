@@ -438,9 +438,7 @@ func ParseAskLaterAnswers(text string) []AskTodoChoice {
 	return nil
 }
 
-// ParseAskTodoAnswers extracts the owner's choices from an assistant/ask_answer notice whose state is
-// ask_todo_answered; the caller has already classified that state with ParseInjected. Defaulted and dropped
-// notices carry the same bullets but are different states and must not be read as the owner's choice.
+// ParseAskTodoAnswers extracts owner choices from an ask_todo_answered notice (classified by ParseInjected).
 func ParseAskTodoAnswers(text string) []AskTodoChoice {
 	lines := strings.Split(text, "\n")
 	for i, l := range lines {
