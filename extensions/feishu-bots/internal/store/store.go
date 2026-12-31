@@ -503,9 +503,9 @@ type MeetingRecord struct {
 	CalendarStartAt time.Time `json:"calendar_start_at,omitzero"`
 	// CalendarAttemptSeq is the monotonic join-attempt order assigned by the
 	// manager for calendar-triggered attempts. A late failure result with a
-	// smaller sequence must not overwrite a newer failed row. Rows written by
-	// older versions leave it at zero.
-	CalendarAttemptSeq uint64 `json:"calendar_attempt_seq,omitempty"`
+	// smaller sequence must not overwrite a newer failed row. The counter
+	// restarts with the manager, so ignore even previously persisted values.
+	CalendarAttemptSeq uint64 `json:"-"`
 	Topic              string `json:"topic,omitempty"`
 	Status             string `json:"status"` // joining | active | ended | failed
 	EndReason          string `json:"end_reason,omitempty"`
@@ -1947,18 +1947,11 @@ func (s *Store) SaveFailedMeetingAttempt(rec MeetingRecord) (MeetingRecord, erro
 		if len(candidates) > 0 {
 			idx := chooseFailedCandidate(candidates)
 			existing := s.data.Meetings[idx]
-			// Out-of-order results must not overwrite a newer failure. Manager
-			// attempts carry monotonic sequences; rows written by older versions
-			// (or direct store callers) fall back to the recorded end time.
-			older := false
-			switch {
-			case rec.CalendarAttemptSeq != 0 && existing.CalendarAttemptSeq != 0:
-				older = rec.CalendarAttemptSeq < existing.CalendarAttemptSeq
-			case rec.CalendarAttemptSeq != 0:
-				// The existing row predates sequence tracking; its wall-clock
-				// time is the only order available.
-				older = !rec.EndedAt.IsZero() && rec.EndedAt.Before(existing.EndedAt)
-			default:
+			// A fresh manager attempt supersedes a restored row (sequence zero)
+			// even if the clock moved backwards across the restart. Only callers
+			// without an attempt sequence need to compare timestamps.
+			older := rec.CalendarAttemptSeq < existing.CalendarAttemptSeq
+			if rec.CalendarAttemptSeq == 0 {
 				older = !rec.EndedAt.IsZero() && !existing.EndedAt.IsZero() &&
 					rec.EndedAt.Before(existing.EndedAt)
 			}

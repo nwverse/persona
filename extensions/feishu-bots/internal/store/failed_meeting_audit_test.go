@@ -101,3 +101,25 @@ func TestAuditConcurrentFailureAndRollback(t *testing.T) {
 		t.Fatal("durable state diverged")
 	}
 }
+
+func TestCalendarAttemptSequenceBeatsLaterEndTime(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
+	newer := failedCalendarAttempt("bot", "A", "123456789", at, "new", at.Add(time.Minute))
+	older := failedCalendarAttempt("bot", "A", "123456789", at, "old", at.Add(2*time.Minute))
+	newer.ID = "mt_new"
+	newer.CalendarAttemptSeq = 2
+	older.CalendarAttemptSeq = 1
+	for _, r := range []MeetingRecord{newer, older} {
+		if _, err := s.SaveFailedMeetingAttempt(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := s.ListMeetings("bot")
+	if len(rows) != 1 || rows[0].ID != newer.ID || rows[0].Error != "new" || !rows[0].EndedAt.Equal(newer.EndedAt) {
+		t.Fatal("later end time overrode attempt order")
+	}
+}
