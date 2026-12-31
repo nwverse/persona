@@ -144,7 +144,7 @@ func TestRemoteProfileMigrationLeavesExistingDurableTargetUntouched(t *testing.T
 	}
 }
 
-func TestRemoteProfileMigrationSkipsChromiumLockFiles(t *testing.T) {
+func TestRemoteProfileMigrationWaitsForChromiumLockFiles(t *testing.T) {
 	for _, lock := range remoteLockFiles {
 		t.Run(lock, func(t *testing.T) {
 			cacheRoot, stateRoot := remoteStateEnv(t)
@@ -160,17 +160,34 @@ func TestRemoteProfileMigrationSkipsChromiumLockFiles(t *testing.T) {
 			}
 
 			durable := filepath.Join(stateRoot, "remote-browser", "strict")
-			if dir, err := remoteProfileDir(false); err != nil || dir != durable {
-				t.Fatalf("remote profile at %q (%v), want %q", dir, err, durable)
+			if dir, err := remoteProfileDir(false); err == nil {
+				t.Fatalf("remote profile at %q while legacy profile locked, want error", dir)
+			} else if !errors.Is(err, errLegacyRemoteProfileLocked) {
+				t.Fatalf("locked legacy error = %v, want errLegacyRemoteProfileLocked", err)
 			}
-			if exists(filepath.Join(durable, "Cookies")) {
-				t.Fatal("migrated a locked legacy profile")
+			if _, statErr := os.Lstat(durable); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("durable target %s was created before migration: %v", durable, statErr)
 			}
 			if got := readProfileFile(t, legacy, "Cookies"); got != "legacy-cookie" {
-				t.Fatalf("legacy Cookies = %q after skipped migration", got)
+				t.Fatalf("legacy Cookies = %q after deferred migration", got)
 			}
 			if !exists(lockPath) {
 				t.Fatalf("legacy lock file %s disappeared", lock)
+			}
+
+			// The old browser exits and its lock file is gone: reopening migrates the legacy sign-in state once.
+			if err := os.Remove(lockPath); err != nil {
+				t.Fatal(err)
+			}
+			got, err := remoteProfileDir(false)
+			if err != nil || got != durable {
+				t.Fatalf("remote profile after unlock at %q (%v), want %q", got, err, durable)
+			}
+			if data := readProfileFile(t, durable, "Cookies"); data != "legacy-cookie" {
+				t.Fatalf("migrated Cookies = %q", data)
+			}
+			if exists(legacy) {
+				t.Fatal("legacy profile still exists after unlocked migration")
 			}
 		})
 	}

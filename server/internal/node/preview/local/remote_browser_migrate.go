@@ -20,6 +20,10 @@ import (
 // running browser, so migration leaves it alone.
 var remoteLockFiles = []string{"SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"}
 
+// errLegacyRemoteProfileLocked reports that a legacy cache profile holds a Chromium lock file. Migration waits until
+// that browser closes instead of creating an empty durable target that would prevent migrating the profile later.
+var errLegacyRemoteProfileLocked = errors.New("the remote browser's legacy cache profile is in use by another browser; close it and try again")
+
 // remoteMigrationMu serializes legacy profile migration inside this process.
 var remoteMigrationMu sync.Mutex
 
@@ -75,8 +79,12 @@ func migrateLegacyRemoteProfile(sub, base, dir string) error {
 		return nil // not a private real directory owned by this user: leave it alone
 	}
 	for _, name := range remoteLockFiles {
-		if _, err := os.Lstat(filepath.Join(legacy, name)); !errors.Is(err, os.ErrNotExist) {
-			return nil // locked or unreadable: a running browser may own the legacy profile
+		_, err := os.Lstat(filepath.Join(legacy, name))
+		if err == nil {
+			return errLegacyRemoteProfileLocked
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	if err := moveRemoteProfileDir(legacy, base, dir); err != nil {

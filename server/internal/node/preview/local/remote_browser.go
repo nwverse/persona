@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localpath"
@@ -105,6 +106,24 @@ func checkRemotePrivateDir(dir string) error {
 // startRemoteBrowserFn launches the remote browser for a Host; tests swap it.
 var startRemoteBrowserFn = startRemotePreviewBrowser
 
+// startRemoteBrowserProcessFn launches the configured remote browser process; tests swap it to avoid starting a real
+// browser.
+var startRemoteBrowserProcessFn = startBrowserProcess
+
+// remoteBrowserEphemeral records, for each running remote browser, whether its profile folder is ephemeral.
+// previewBrowser is shared with the dev-server preview browser, so the profile metadata is attached to the running
+// remote browser here and removed when it stops.
+var remoteBrowserEphemeral sync.Map // *previewBrowser -> bool
+
+// remoteBrowserEphemeralProfile reports whether b is a running remote browser with an ephemeral profile folder.
+func remoteBrowserEphemeralProfile(b *previewBrowser) bool {
+	if b == nil {
+		return false
+	}
+	v, ok := remoteBrowserEphemeral.Load(b)
+	return ok && v == true
+}
+
 // remoteBrowserArgs adds the per-instance policy proxy switches to the headless browser's arguments. All traffic
 // (including loopback, which Chromium would otherwise bypass) goes through the loopback proxy, QUIC is off so UDP
 // cannot bypass it, and the browser's own resolver maps hostnames to NOTFOUND so only the proxy resolves and checks
@@ -128,16 +147,16 @@ func remoteBrowserArgs(profile, proxyAddr string) []string {
 // prepareRemoteBrowser makes the policy's profile folder, loopback policy proxy and browser arguments. The proxy
 // credential stays out of the arguments: --proxy-server names only the loopback address, and the tab answers the
 // proxy's Basic challenge over CDP.
-func prepareRemoteBrowser(allowPrivate bool) (string, *remoteProxy, []string, error) {
-	profile, err := remoteProfileDir(allowPrivate)
+func prepareRemoteBrowser(allowPrivate bool) (remoteProfile, *remoteProxy, []string, error) {
+	profile, err := remoteProfileFor(allowPrivate)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("the remote browser's profile folder: %w", err)
+		return remoteProfile{}, nil, nil, fmt.Errorf("the remote browser's profile folder: %w", err)
 	}
 	proxy, err := startRemoteProxy(allowPrivate)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("could not start the remote browser's network filter: %w", err)
+		return remoteProfile{}, nil, nil, fmt.Errorf("could not start the remote browser's network filter: %w", err)
 	}
-	return profile, proxy, remoteBrowserArgs(profile, proxy.addr()), nil
+	return profile, proxy, remoteBrowserArgs(profile.Dir, proxy.addr()), nil
 }
 
 // startRemotePreviewBrowser starts a browser instance of its own with the policy proxy for allowPrivate.
@@ -146,15 +165,25 @@ func startRemotePreviewBrowser(ctx context.Context, allowPrivate bool) (*preview
 	if err != nil {
 		return nil, err
 	}
-	_, proxy, args, err := prepareRemoteBrowser(allowPrivate)
+	profile, proxy, args, err := prepareRemoteBrowser(allowPrivate)
 	if err != nil {
 		return nil, err
 	}
-	b, err := startBrowserProcess(ctx, bin, args, proxy.close)
+	b, err := startRemoteBrowserProcessFn(ctx, bin, args, proxy.close)
 	if err != nil {
 		return nil, err
 	}
 	// Downloads are already denied by startBrowserProcess for every preview browser instance.
 	b.proxyAuth = proxy.auth
+	if profile.Ephemeral {
+		remoteBrowserEphemeral.Store(b, true)
+	}
+	stop := b.stop
+	b.stop = func() {
+		remoteBrowserEphemeral.Delete(b)
+		if stop != nil {
+			stop()
+		}
+	}
 	return b, nil
 }
