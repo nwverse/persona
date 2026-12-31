@@ -29,31 +29,11 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
-
-// A caller is the assistant's when its process, or one of its ancestors, is an assistant process the node started.
-func TestAssistantOf(t *testing.T) {
-	n, _ := testNode(t)
-	n.processes.Register("s1", "", testProc(agentexec.ProcessStart{ID: "s1", Cmd: &exec.Cmd{Process: &os.Process{Pid: 100}}}))
-	n.processes.Register("s2", "", testProc(agentexec.ProcessStart{ID: "s2"})) // not started yet
-	parents := map[int]int{300: 200, 200: 100, 100: 1, 400: 1, 500: 500}
-	parent := func(pid int) (int, error) {
-		if p, ok := parents[pid]; ok {
-			return p, nil
-		}
-		return 0, os.ErrNotExist
-	}
-	for _, c := range []struct {
-		pid  int
-		want string
-	}{{300, "s1"}, {100, "s1"}, {400, ""}, {500, ""}, {999, ""}} {
-		if got, ok := n.assistantOf(c.pid, parent); got != c.want || ok != (c.want != "") {
-			t.Errorf("pid %d: %q %v, want %q", c.pid, got, ok, c.want)
-		}
-	}
-}
 
 func TestAssistantCLICallerUsesOnlyVerifiedRuntimeWorkers(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
@@ -101,7 +81,7 @@ func assistantPeerTree(t *testing.T) (map[string]net.Conn, map[string]int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		pid, err := peerPID(conn)
+		pid, err := localrpc.PeerPID(conn)
 		if err != nil || pid <= 1 {
 			t.Fatalf("peer PID for %q: %d, %v", line, pid, err)
 		}
@@ -121,17 +101,17 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 	n.runtimes.claim(host, assistantID)
 	n.runtimes.claim(host, agentID)
 	report := func(pids map[string]int) {
-		n.runtimes.setAssistantPIDs(host, pids, func(id string) bool { return n.runtimeAssistantChat(host, id) })
+		n.runtimes.setAssistantPIDs(host, pids, func(id string) bool { return n.assistantCallers().RuntimeAssistantChat(host, id) })
 	}
 	check := func(role, want string) {
 		t.Helper()
-		if got, ok := n.assistantCaller(peers[role]); got != want || ok != (want != "") {
+		if got, ok := n.assistantCallers().AssistantCaller(peers[role]); got != want || ok != (want != "") {
 			t.Errorf("%s: assistantCaller = (%q, %v), want %q", role, got, ok, want)
 		}
 	}
 	for _, pid := range []int{pids["runtime"], os.Getpid(), pids["unrelated"], 1, 0, -1} {
 		report(map[string]int{assistantID: pid})
-		if roots := n.assistantRoots(); len(roots) != 0 {
+		if roots := n.assistantCallers().AssistantRoots(); len(roots) != 0 {
 			t.Fatalf("accepted non-worker PID %d: %v", pid, roots)
 		}
 	}
@@ -158,7 +138,7 @@ func testAssistantCLICallerVerifiedRuntimeWorkers(t *testing.T, engine string) {
 		recordtest.Put(n.state, assistantID, recordtest.Row{Cwd: stateCwd})
 		calls := assistantHub(hub)
 		call := func(role, name string) proto.ToolResult {
-			return n.cliCall(t.Context(), peers[role], sockRequest{Name: name, SessionID: "forged", Assistant: true})
+			return n.toolCLI().Call(t.Context(), peers[role], sockRequest{Name: name, SessionID: "forged", Assistant: true})
 		}
 		if res := call("assistant", "example_list"); res.IsError {
 			t.Fatalf("prepared runtime assistant denied: %+v", res)
@@ -242,36 +222,6 @@ func TestAssistantWorkerPeerProcess(t *testing.T) {
 	}
 	if _, err := io.Copy(os.Stdout, conn); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// The other end of the node's socket is known on the systems the node runs on, and so are its parents.
-func TestPeerProcess(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("no peer process here: every caller is refused")
-	}
-	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() {
-		c, err := net.Dial("unix", ln.Addr().String())
-		if err == nil {
-			defer c.Close()
-			_, _ = c.Read(make([]byte, 1))
-		}
-	}()
-	c, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if pid, err := peerPID(c); err != nil || pid != os.Getpid() {
-		t.Fatalf("peer %d %v, want %d", pid, err, os.Getpid())
-	}
-	if pid, err := parentPID(os.Getpid()); err != nil || pid != os.Getppid() {
-		t.Fatalf("parent %d %v, want %d", pid, err, os.Getppid())
 	}
 }
 
@@ -370,12 +320,12 @@ func TestCLICallTaskSpawnUsesLivePaneSession(t *testing.T) {
 	// An unknown pane is rejected before the peer/hub call, regardless of forged request identity fields.
 	peer := n.peer
 	n.peer = nil
-	missing := n.cliCall(context.Background(), nil, sockRequest{Name: "task_spawn", Pane: "w9:p9", SessionID: "forged", Assistant: true})
+	missing := n.toolCLI().Call(context.Background(), nil, sockRequest{Name: "task_spawn", Pane: "w9:p9", SessionID: "forged", Assistant: true})
 	n.peer = peer
 	if !missing.IsError || !strings.Contains(missing.Content[0].Text, "no Agent session is known") {
 		t.Fatalf("unknown pane: %+v", missing)
 	}
-	empty := n.cliCall(context.Background(), nil, sockRequest{Name: "task_spawn", SessionID: "forged", Assistant: true})
+	empty := n.toolCLI().Call(context.Background(), nil, sockRequest{Name: "task_spawn", SessionID: "forged", Assistant: true})
 	if !empty.IsError || !strings.Contains(empty.Content[0].Text, "no Agent session is known") {
 		t.Fatalf("empty pane: %+v", empty)
 	}
@@ -385,7 +335,7 @@ func TestCLICallTaskSpawnUsesLivePaneSession(t *testing.T) {
 	if got["name"] != "task_spawn" || got["session_id"] != "sess-live" || got["assistant"] != false || got["guest"] != false {
 		t.Fatalf("hub request %v: want live pane session, assistant false, guest false", got)
 	}
-	denied := n.cliCall(context.Background(), nil, sockRequest{Name: "example_list", Pane: "w1:p1"})
+	denied := n.toolCLI().Call(context.Background(), nil, sockRequest{Name: "example_list", Pane: "w1:p1"})
 	if !denied.IsError || !strings.Contains(denied.Content[0].Text, "只能在助手的对话里用") {
 		t.Fatalf("ordinary connector tool from Agent: %+v", denied)
 	}
@@ -454,7 +404,7 @@ func TestCLICallAgentToolsRefuseUnknownCallers(t *testing.T) {
 	const notAssistant = "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的" // i18n-ignore: the node's refusal, matched as it is
 	refused := func(what string, req sockRequest, want string) {
 		t.Helper()
-		res := n.cliCall(context.Background(), nil, req)
+		res := n.toolCLI().Call(context.Background(), nil, req)
 		if !res.IsError || res.ErrorKind != proto.ToolErrorUnavailable || len(res.Content) == 0 || res.Content[0].Text != want {
 			t.Fatalf("%s: %+v, want the refusal %q", what, res, want)
 		}
@@ -530,13 +480,13 @@ func TestTaskSpawnCodexCallerDoesNotUseAStalePane(t *testing.T) {
 		t.Fatalf("pane-less Codex caller: %+v", got)
 	}
 	for _, raw := range []string{"unknown", "20000000-0000-0000-0000-000000000002"} {
-		res := n.cliCall(context.Background(), nil, sockRequest{Name: "task_spawn", Pane: "w1:p1", CodexThreadID: raw})
+		res := n.toolCLI().Call(context.Background(), nil, sockRequest{Name: "task_spawn", Pane: "w1:p1", CodexThreadID: raw})
 		if !res.IsError {
 			t.Fatalf("unknown Codex thread fell back to another pane: %+v", res)
 		}
 	}
 	fixtureSource(n.codexPool, "another-home", codexdaemon.NewSource("/other/codex", thread, ""))
-	if got := n.taskCodexCaller(thread); got != "" {
+	if got := n.agentCallers().TaskCodexCaller(thread); got != "" {
 		t.Fatalf("ambiguous raw thread chose %q", got)
 	}
 }
@@ -556,11 +506,10 @@ func TestPrepareTakesAwayTheBuiltInTg(t *testing.T) {
 	}
 	tg := filepath.Join(n.dir, "assistant-bin", "tg")
 	_ = os.MkdirAll(filepath.Dir(tg), 0o755)
-	old := "#!/bin/sh\n# Telegram through the hub (the telegram skill), on the assistant's PATH while it is signed in (node/clicall.go).\n" +
-		"exec /opt/example/personad tg \"$@\"\n"
-	_ = os.WriteFile(tg, []byte(old), 0o755)
+	legacy := fakeexe.Script(fakeexe.Write(t, tg, "#!/bin/sh\n# Telegram through the hub (the telegram skill), on the assistant's PATH while it is signed in (node/clicall.go).\n"+
+		"exec /opt/example/personad tg \"$@\"\n"))
 	prepare([]string{"telegram"}, nil)
-	if _, err := os.Stat(tg); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 		t.Fatalf("the built-in's tg stayed: %v", err)
 	}
 	prepare([]string{"telegram"}, map[string]string{"tg": "telegram"})
@@ -568,7 +517,7 @@ func TestPrepareTakesAwayTheBuiltInTg(t *testing.T) {
 		t.Fatalf("the extension's tg: %q %v", b, err)
 	}
 	prepare(nil, nil)
-	if n.mayCall(assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"), "telegram_list_chats") {
+	if n.preparations.MayCall(assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant"), "telegram_list_chats") {
 		t.Fatal("Telegram signed out, its tools are still called")
 	}
 }
@@ -592,7 +541,7 @@ func TestConnectorCommandLines(t *testing.T) {
 	bin := filepath.Join(n.dir, "assistant-bin")
 	_ = os.MkdirAll(bin, 0o755)
 	gate := filepath.Join(bin, "ol") // a plugin's gate command: not the node's to take away
-	_ = os.WriteFile(gate, []byte("#!/bin/sh\nexec sh /x/ol.sh \"$@\"\n"), 0o755)
+	gate = fakeexe.Write(t, gate, "#!/bin/sh\nexec sh /x/ol.sh \"$@\"\n")
 
 	prepare([]string{"telegram", "example"}, map[string]string{"tg": "telegram", "ex": "example"})
 	for name, id := range map[string]string{"tg": "telegram", "ex": "example"} {
@@ -600,7 +549,7 @@ func TestConnectorCommandLines(t *testing.T) {
 			t.Fatalf("%s: %q %v", name, b, err)
 		}
 	}
-	if !n.mayCall(cwd, "example_list") || !n.mayCall(cwd, "telegram_cli") || n.mayCall(cwd, "phone_contacts") || n.mayCall(cwd, "examplex_list") {
+	if !n.preparations.MayCall(cwd, "example_list") || !n.preparations.MayCall(cwd, "telegram_cli") || n.preparations.MayCall(cwd, "phone_contacts") || n.preparations.MayCall(cwd, "examplex_list") {
 		t.Fatal("the command lines call the signed-in connectors' tools, and only those")
 	}
 
@@ -611,7 +560,7 @@ func TestConnectorCommandLines(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(bin, "ex")); !os.IsNotExist(err) {
 		t.Fatalf("example signed out, ex stayed: %v", err)
 	}
-	if n.mayCall(cwd, "example_list") {
+	if n.preparations.MayCall(cwd, "example_list") {
 		t.Fatal("example signed out, its tools are still called")
 	}
 	prepare(nil, nil)
@@ -856,7 +805,7 @@ func TestMCPAssistantRetainedAgy(t *testing.T) {
 	b.childStart, b.reconnectBy = procStartMarkOf(b.pid), time.Now().Add(companionHelloGrace)
 	check := func(role, id string, want bool) {
 		t.Helper()
-		got, _, ok := n.mcpAssistantOf(pids[role], nil, parentPID, id)
+		got, _, ok := n.assistantCallers().MCPAssistantOf(pids[role], nil, parentPID, id)
 		if ok != want || ok && got != id {
 			t.Fatalf("%s named %q, got %q, %v, want %v", role, id, got, ok, want)
 		}
@@ -885,7 +834,7 @@ func TestMCPAssistantWithoutPeer(t *testing.T) {
 	check := func(cases map[string]bool) {
 		t.Helper()
 		for session, want := range cases {
-			got, rt, ok := n.mcpAssistantOf(0, errNoPeer, nil, session)
+			got, rt, ok := n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, nil, session)
 			if ok != want || ok && got != session {
 				t.Errorf("%q: %q %v, want %v", session, got, ok, want)
 			}
@@ -912,11 +861,11 @@ func TestMCPAssistantWithoutPeer(t *testing.T) {
 	n.runtimes.claim(dsh, "session-r")
 	n.runtimes.claim(connect("dsh2", true), "session-w") // not an assistant conversation
 	check(map[string]bool{"session-r": true, "session-p": false, "session-w": false})
-	if _, rt, _ := n.mcpAssistantOf(0, errNoPeer, nil, "session-r"); rt != dsh {
+	if _, rt, _ := n.assistantCallers().MCPAssistantOf(0, localrpc.ErrNoPeer, nil, "session-r"); rt != dsh {
 		t.Errorf("session-r: runtime %v, want the one that has it", rt)
 	}
 	// Any other reason the peer is not known (not a unix socket) is no assistant's.
-	if got, _, ok := n.mcpAssistantOf(0, errors.New("not a unix socket"), nil, "s1"); ok {
+	if got, _, ok := n.assistantCallers().MCPAssistantOf(0, errors.New("not a unix socket"), nil, "s1"); ok {
 		t.Errorf("a peer not known for another reason: %q", got)
 	}
 }
@@ -992,7 +941,7 @@ func TestMCPAssistantOfForcesAttestedInboxWorkerSessionID(t *testing.T) {
 	h.mu.Unlock()
 	n.runtimes.claim(h, inboxID)
 
-	gotID, gotRT, ok := n.mcpAssistantOf(300, nil, parent, ordinaryID)
+	gotID, gotRT, ok := n.assistantCallers().MCPAssistantOf(300, nil, parent, ordinaryID)
 	if !ok || gotRT != h || gotID != inboxID {
 		t.Fatalf("mcpAssistantOf with forged ordinary session_id = (%q, %v, %v), want (%q, h, true)", gotID, gotRT, ok, inboxID)
 	}
@@ -1009,7 +958,7 @@ func TestMCPAssistantOfForcesAttestedInboxWorkerSessionID(t *testing.T) {
 
 	// Child of the attested inbox worker forges PERSONA_SESSION_ID=agy-ordinary-owner.
 	// Verify mcpAssistantOf resolves the real peer connection to inboxID and relays origin="inbox" to the hub.
-	gotLiveID, gotLiveRT, liveOK := n.mcpAssistantOf(pids["assistant"], nil, parentPID, ordinaryID)
+	gotLiveID, gotLiveRT, liveOK := n.assistantCallers().MCPAssistantOf(pids["assistant"], nil, parentPID, ordinaryID)
 	if !liveOK || gotLiveRT != liveHost || gotLiveID != inboxID {
 		t.Fatalf("real-process mcpAssistantOf = (%q, %v, %v), want (%q, liveHost, true)", gotLiveID, gotLiveRT, liveOK, inboxID)
 	}
@@ -1068,7 +1017,7 @@ func TestMCPAssistantOfForcesAttestedInboxWorkerSessionID(t *testing.T) {
 	// An originInbox worker forging another pane on an agent callerTool (todo_decisions) must be refused locally
 	// (never spoofing the forged pane's Agent session).
 	peerConn, _ := dialLocalUnixPair(t)
-	forgedPaneRes := n.cliCall(t.Context(), peerConn, sockRequest{Name: "todo_decisions", Pane: "w9:p9", SessionID: ordinaryID})
+	forgedPaneRes := n.toolCLI().Call(t.Context(), peerConn, sockRequest{Name: "todo_decisions", Pane: "w9:p9", SessionID: ordinaryID})
 	if !forgedPaneRes.IsError {
 		t.Fatalf("originInbox worker spoofed forged pane on todo_decisions: %+v", forgedPaneRes)
 	}
@@ -1149,13 +1098,13 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 		return 1, nil
 	}
 
-	if got := n.a2aAgentCallerOf(101, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, ""); got != "claude-sess-1" {
+	if got := n.agentCallers().A2AAgentCallerOf(101, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, ""); got != "claude-sess-1" {
 		t.Fatalf("Claude Code caller = %q, want claude-sess-1", got)
 	}
-	if got := n.a2aAgentCallerOf(101, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, "forged-other"); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(101, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, "forged-other"); got != "" {
 		t.Fatalf("Claude Code forged claim = %q, want empty", got)
 	}
-	if got := n.a2aAgentCallerOf(201, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, CodexThreadID: codexThread}, ""); got != codexThread {
+	if got := n.agentCallers().A2AAgentCallerOf(201, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, CodexThreadID: codexThread}, ""); got != codexThread {
 		t.Fatalf("Codex caller = %q, want %q", got, codexThread)
 	}
 
@@ -1168,13 +1117,13 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 	publishRuntimeSessions(t, n, rt, sessCLI, sessDesk)
 	setRuntimeConnPID(t, n, "desktop-agy", 4000)
 
-	if got := n.a2aAgentCallerOf(301, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, ""); got != sessCLI {
+	if got := n.agentCallers().A2AAgentCallerOf(301, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, ""); got != sessCLI {
 		t.Fatalf("Antigravity CLI caller = %q, want %q", got, sessCLI)
 	}
-	if got := n.a2aAgentCallerOf(510, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, MCPConversationID: rawDesk}, ""); got != sessDesk {
+	if got := n.agentCallers().A2AAgentCallerOf(510, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, MCPConversationID: rawDesk}, ""); got != sessDesk {
 		t.Fatalf("Antigravity Desktop caller = %q, want %q", got, sessDesk)
 	}
-	if got := n.a2aAgentCallerOf(510, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, MCPConversationID: "unowned-conv"}, ""); got != "" {
+	if got := n.agentCallers().A2AAgentCallerOf(510, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, MCPConversationID: "unowned-conv"}, ""); got != "" {
 		t.Fatalf("Antigravity Desktop unowned conversation = %q, want empty", got)
 	}
 }
@@ -1199,7 +1148,7 @@ func TestCLIWorkerKnowledgeRefusal(t *testing.T) {
 	}
 	refusal := func(name string) string {
 		t.Helper()
-		res := n.cliCall(t.Context(), c, sockRequest{Name: name, SessionID: thread, CodexThreadID: thread})
+		res := n.toolCLI().Call(t.Context(), c, sockRequest{Name: name, SessionID: thread, CodexThreadID: thread})
 		if !res.IsError || res.ErrorKind != proto.ToolErrorUnavailable || len(res.Content) != 1 {
 			t.Fatalf("%s: %+v", name, res)
 		}

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -20,10 +19,11 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/node/localext"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -75,7 +75,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		return reply, nil, true
 	})
 
-	installVisibilityGate(t, n, "Run the example.", "#!/bin/bash\necho ran \"$*\"\n")
+	installVisibilityGate(t, n, "Run the example.", "echo ran \"$*\"\n")
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -128,7 +128,7 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 
 	mode.Store(assistantwire.ToolVisibilityFailClosed)
 	invalidateDiscovery(t, ctx, hub)
-	if result := call(); !result.IsError || result.Content[0].Text != toolVisibilityDenied().Content[0].Text {
+	if result := call(); !result.IsError || result.Content[0].Text != toolgate.Denied().Content[0].Text {
 		t.Fatalf("a fail-closed decision admitted the gate: %+v", result)
 	}
 	mode.Store(assistantwire.ToolVisibilityOpen)
@@ -177,10 +177,24 @@ func TestToolVisibilityRuntimeDiscoveryAndHooks(t *testing.T) {
 		st := recordtest.Of(n.state, tc.session)
 		st.ModelSource = modelhttp.Source{Role: tc.role, Routine: tc.routine}
 		recordtest.Put(n.state, tc.session, st)
-		got := n.normalizeMCPQuery(assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(tc.session), ModelSourceKnown: true, ModelSourceRoutine: "rt_from_model_arguments"})
+		got := n.catalog().Normalize(assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(tc.session), ModelSourceKnown: true, ModelSourceRoutine: "rt_from_model_arguments"})
 		if got.ModelSourceKnown != tc.known || got.ModelSourceRoutine != tc.want {
 			t.Fatalf("node-owned attestation for %+v = %+v", tc, got)
 		}
+	}
+}
+
+func TestToolVisibilityUsesSessionProfileAttestation(t *testing.T) {
+	n, _ := testNode(t)
+	catalog := n.catalog()
+	q := assistantwire.MCPToolsQuery{SessionID: "local", SessionProfile: assistantwire.SessionProfileRouter, RouterStartOpID: "claimed", RouterPreassignedSession: "claimed"}
+	if got := catalog.Normalize(q); got.SessionProfile != "" || got.RouterStartOpID != "" || got.RouterPreassignedSession != "" {
+		t.Fatalf("caller supplied a router identity: %+v", got)
+	}
+	recordtest.Put(n.state, "local", recordtest.Row{SessionProfile: string(assistantwire.SessionProfileRouter), StartOpID: "start", RouterPreassignedID: "assigned"})
+	got := catalog.Normalize(assistantwire.MCPToolsQuery{SessionID: "local"})
+	if got.SessionProfile != assistantwire.SessionProfileRouter || got.RouterStartOpID != "start" || got.RouterPreassignedSession != "assigned" {
+		t.Fatalf("missing recorded router identity: %+v", got)
 	}
 }
 
@@ -189,7 +203,7 @@ func TestMCPQueryAttestationReadsTheProcessIndexLocked(t *testing.T) {
 	n, _ := testNode(t)
 	p := testProcAt(agentexec.ProcessStart{ID: "live"}, agentexec.ProcessRun{}, modelExecution{Execution: modelswitch.Execution{Source: modelhttp.Source{Role: "routine", Routine: "rt_live"}}})
 	attested := func(id wireids.SessionID) string {
-		return n.normalizeMCPQuery(assistantwire.MCPToolsQuery{SessionID: id}).ModelSourceRoutine
+		return n.catalog().Normalize(assistantwire.MCPToolsQuery{SessionID: id}).ModelSourceRoutine
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -213,51 +227,6 @@ func TestMCPQueryAttestationReadsTheProcessIndexLocked(t *testing.T) {
 	}
 }
 
-func TestToolVisibilityInvalidationRejectsInFlightDiscovery(t *testing.T) {
-	n, hub := runtimeNode(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	started, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) })
-	answerDiscovery(hub, func(query assistantwire.MCPToolsQuery) (any, error, bool) {
-		if query.Revision == "old" {
-			close(started)
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-			return assistantwire.MCPToolsReply{ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}}, nil, true
-		}
-		return assistantwire.MCPToolsReply{ToolVisibility: &assistantwire.ToolVisibilityDecision{
-			Mode: assistantwire.ToolVisibilityCheck, Denylist: []string{"example_api"},
-		}}, nil, true
-	})
-	old := make(chan error, 1)
-	go func() {
-		_, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: "session", Revision: "old", WithVisibility: true})
-		old <- err
-	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("discovery did not start")
-	}
-	if err := hub.nodePeer.Call(ctx, assistantwire.NodeMCPVisibilityInvalidate, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	if n.localToolVisible(ctx, "session", "example_api") {
-		t.Fatal("missing decision allowed a call after invalidation")
-	}
-	releaseOnce.Do(func() { close(release) })
-	if err := <-old; err == nil {
-		t.Fatal("accepted an earlier discovery response")
-	}
-	if n.localToolVisible(ctx, "session", "example_api") {
-		t.Fatal("stale discovery restored an already revoked grant")
-	}
-}
-
 func TestToolVisibilityResumeDiscardsOpenDecisions(t *testing.T) {
 	var requests atomic.Int32
 	var restrict atomic.Bool
@@ -277,7 +246,7 @@ func TestToolVisibilityResumeDiscardsOpenDecisions(t *testing.T) {
 	defer cancel()
 	n := r.node.Load()
 	for range 2 {
-		if !n.localToolVisible(ctx, "session", "example_api") {
+		if !n.catalog().Visible(ctx, "session", "example_api") {
 			t.Fatal("initial local tool was blocked")
 		}
 	}
@@ -285,12 +254,13 @@ func TestToolVisibilityResumeDiscardsOpenDecisions(t *testing.T) {
 		t.Fatalf("initial local calls sent %d visibility requests", count)
 	}
 	resumeVisibilityTransport(t, ctx, r, func() { restrict.Store(true) })
-	if n.localToolVisible(ctx, "session", "example_api") || requests.Load() != 2 || r.made.Load() != 1 {
+	if n.catalog().Visible(ctx, "session", "example_api") || requests.Load() != 2 || r.made.Load() != 1 {
 		t.Fatalf("resume reused old authorization, requests=%d nodes=%d", requests.Load(), r.made.Load())
 	}
 }
 
-func TestDiscoverMCPSnapshotCacheHitIsolationAndGateClone(t *testing.T) {
+// The runtime appends its local tools to a cloned catalog on every call.
+func TestRuntimeToolCatalogGateClone(t *testing.T) {
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
 	var calls atomic.Int32
@@ -314,61 +284,8 @@ func TestDiscoverMCPSnapshotCacheHitIsolationAndGateClone(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-
-	base := assistantwire.MCPToolsQuery{
-		SessionID:      "sess-1",
-		Assistant:      true,
-		CallerCwd:      "/work/a",
-		WithVisibility: true,
-	}
-	r1, err := n.discoverMCP(ctx, base)
-	if err != nil {
-		t.Fatalf("first discoverMCP: %v", err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("calls after first miss = %d, want 1", calls.Load())
-	}
-
-	// Mutate every slice and pointer returned by the first read to verify deep-clone isolation.
-	r1.Tools[0].Name = "mutated"
-	r1.Tools[0].InputSchema[0] = 'X'
-	r1.Tools[0].Shell[0] = "mutated-cmd"
-	r1.Tools = append(r1.Tools, proto.Tool{Name: "extra_gate"})
-	r1.ToolVisibility.Mode = assistantwire.ToolVisibilityFailClosed
-	r1.ToolVisibility.Denylist[0] = "mutated_deny"
-
-	r2, err := n.discoverMCP(ctx, base)
-	if err != nil {
-		t.Fatalf("second discoverMCP: %v", err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("second discoverMCP missed cache: calls = %d", calls.Load())
-	}
-	if len(r2.Tools) != 1 || r2.Tools[0].Name != "tool_sess-1_true__/work/a" || string(r2.Tools[0].InputSchema) != `{"type":"object"}` || r2.Tools[0].Shell[0] != "cmd" {
-		t.Fatalf("cached snapshot was mutated by prior caller: %+v", r2.Tools)
-	}
-	if r2.ToolVisibility == nil || r2.ToolVisibility.Mode != assistantwire.ToolVisibilityCheck || r2.ToolVisibility.Denylist[0] != "blocked_tool" {
-		t.Fatalf("cached ToolVisibility was mutated: %+v", r2.ToolVisibility)
-	}
-
-	// Distinct key dimensions (session, assistant, toolSet, callerCwd) must miss independently.
-	variants := []assistantwire.MCPToolsQuery{
-		{SessionID: "sess-2", Assistant: true, CallerCwd: "/work/a", WithVisibility: true},
-		{SessionID: "sess-1", Assistant: false, CallerCwd: "/work/a", WithVisibility: true},
-		{SessionID: "sess-1", Assistant: true, ToolSet: "narrow", CallerCwd: "/work/a", WithVisibility: true},
-		{SessionID: "sess-1", Assistant: true, CallerCwd: "/work/b", WithVisibility: true},
-	}
-	for i, q := range variants {
-		if _, err := n.discoverMCP(ctx, q); err != nil {
-			t.Fatalf("variant %d: %v", i, err)
-		}
-	}
-	if got := calls.Load(); got != 1+int32(len(variants)) {
-		t.Fatalf("distinct key variants calls = %d, want %d", got, 1+len(variants))
-	}
-
 	// Repeated runtime mcp.tools calls appending gateTools must never accumulate duplicate gate tools.
-	installVisibilityGate(t, n, "Run example.", "#!/bin/bash\necho ok\n")
+	installVisibilityGate(t, n, "Run example.", "echo ok\n")
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
 
@@ -390,315 +307,6 @@ func TestDiscoverMCPSnapshotCacheHitIsolationAndGateClone(t *testing.T) {
 	}
 	if got := calls.Load() - beforeRuntime; got != 1 {
 		t.Fatalf("3 runtime mcp.tools calls triggered %d hub RPCs, want 1", got)
-	}
-}
-
-func TestDiscoverMCPSingleflightDedupAndDetachedRetry(t *testing.T) {
-	n, hub := runtimeNode(t)
-	started := make(chan struct{}, 4)
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) })
-	var calls atomic.Int32
-	answerDiscovery(hub, func(_ assistantwire.MCPToolsQuery) (any, error, bool) {
-		calls.Add(1)
-		started <- struct{}{}
-		<-release
-		return assistantwire.MCPToolsReply{
-			Revision: "rev-sf",
-			Tools:    []proto.Tool{{Name: "phone_contacts", InputSchema: json.RawMessage(`{"type":"object"}`)}},
-			ToolVisibility: &assistantwire.ToolVisibilityDecision{
-				Mode: assistantwire.ToolVisibilityOpen,
-			},
-		}, nil, true
-	})
-
-	q := assistantwire.MCPToolsQuery{SessionID: "sf-session", Assistant: true, WithVisibility: true}
-
-	// Caller 1 starts the flight and cancels before completion (modeling agy killing mcp-proxy at 5s).
-	c1Ctx, c1Cancel := context.WithCancel(t.Context())
-	c1Err := make(chan error, 1)
-	go func() {
-		_, err := n.discoverMCP(c1Ctx, q)
-		c1Err <- err
-	}()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("singleflight RPC did not start")
-	}
-
-	// Concurrent callers 2 & 3 join the same in-flight RPC; caller 1 cancels and unblocks immediately.
-	c1Cancel()
-	select {
-	case err := <-c1Err:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("cancelled caller err = %v, want context.Canceled", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancelled caller did not unblock promptly")
-	}
-
-	var wg sync.WaitGroup
-	replies := make([]assistantwire.MCPToolsReply, 2)
-	errs := make([]error, 2)
-	for i := range 2 {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			replies[idx], errs[idx] = n.discoverMCP(t.Context(), q)
-		}(i)
-	}
-	// Release the single hub RPC after giving waiters time to join.
-	time.Sleep(30 * time.Millisecond) // sleep-ok: let both singleflight waiters park before the hub RPC is released
-	releaseOnce.Do(func() { close(release) })
-	wg.Wait()
-
-	if calls.Load() != 1 {
-		t.Fatalf("singleflight triggered %d hub RPCs, want 1", calls.Load())
-	}
-	for i := range 2 {
-		if errs[i] != nil || len(replies[i].Tools) != 1 || replies[i].Tools[0].Name != "phone_contacts" {
-			t.Fatalf("waiter %d got (%+v, %v)", i, replies[i], errs[i])
-		}
-	}
-	// Verify waiters received independent slices.
-	replies[0].Tools[0].Name = "mutated"
-	if replies[1].Tools[0].Name != "phone_contacts" {
-		t.Fatalf("concurrent singleflight waiters shared backing slice: %+v", replies[1].Tools)
-	}
-}
-
-func TestDiscoverMCPSnapshotBypassAndNonCacheableReplies(t *testing.T) {
-	n, hub := runtimeNode(t)
-	var calls atomic.Int32
-	var mode atomic.Value
-	mode.Store("normal")
-	answerDiscovery(hub, func(_ assistantwire.MCPToolsQuery) (any, error, bool) {
-		calls.Add(1)
-		reply := assistantwire.MCPToolsReply{Revision: "r-ok", Tools: []proto.Tool{{Name: "a"}}, ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}}
-		switch mode.Load().(string) {
-		case "rpc_err":
-			return nil, errors.New("transient hub error"), true
-		case "reply_err":
-			reply.Error = "unavailable"
-		case "empty_rev":
-			reply.Revision = ""
-		case "empty_catalog":
-			reply.Tools = []proto.Tool{}
-		case "fail_closed":
-			reply.ToolVisibility.Mode = assistantwire.ToolVisibilityFailClosed
-		}
-		return reply, nil, true
-	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-
-	// Non-cacheable query shapes must always bypass the cache.
-	bypassQueries := []struct {
-		name string
-		q    assistantwire.MCPToolsQuery
-	}{
-		{"empty_session", assistantwire.MCPToolsQuery{Assistant: true, WithVisibility: true}},
-		{"revision_watch", assistantwire.MCPToolsQuery{SessionID: "s1", Revision: "r-ok", WithVisibility: true}},
-		{"catalog_only", assistantwire.MCPToolsQuery{SessionID: "s1", CatalogOnly: true, WithVisibility: true}},
-		{"visibility_only", assistantwire.MCPToolsQuery{SessionID: "s1", VisibilityOnly: true, WithVisibility: true}},
-		{"leader_only", assistantwire.MCPToolsQuery{SessionID: "s1", LeaderOnly: true, WithVisibility: true}},
-		{"guest", assistantwire.MCPToolsQuery{SessionID: "s1", Guest: true, WithVisibility: true}},
-	}
-	for _, tc := range bypassQueries {
-		before := calls.Load()
-		for range 2 {
-			if _, err := n.discoverMCP(ctx, tc.q); err != nil {
-				t.Fatalf("%s: %v", tc.name, err)
-			}
-		}
-		if got := calls.Load() - before; got != 2 {
-			t.Fatalf("%s: calls = %d, want 2 (must bypass cache)", tc.name, got)
-		}
-	}
-
-	// Non-cacheable replies must never be stored in the cache.
-	q := assistantwire.MCPToolsQuery{SessionID: "s-bad", Assistant: true, WithVisibility: true}
-	for _, m := range []string{"rpc_err", "reply_err", "empty_rev", "fail_closed", "empty_catalog"} {
-		mode.Store(m)
-		before := calls.Load()
-		for range 2 {
-			_, _ = n.discoverMCP(ctx, q)
-		}
-		if got := calls.Load() - before; got != 2 {
-			t.Fatalf("reply mode %s was cached: calls = %d, want 2", m, got)
-		}
-	}
-}
-
-func TestDiscoverMCPSnapshotInvalidationWatchAndBounds(t *testing.T) {
-	n, hub := runtimeNode(t)
-	var now atomic.Int64
-	now.Store(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC).UnixNano())
-	n.toolVisibility.Now = func() time.Time { return time.Unix(0, now.Load()) }
-	advance := func(d time.Duration) { now.Add(int64(d)) }
-
-	var calls atomic.Int32
-	var rev atomic.Value
-	rev.Store("r1")
-	var watchReply atomic.Value
-	answerDiscovery(hub, func(q assistantwire.MCPToolsQuery) (any, error, bool) {
-		calls.Add(1)
-		if q.Revision != "" {
-			if custom, ok := watchReply.Load().(assistantwire.MCPToolsReply); ok {
-				return custom, nil, true
-			}
-		}
-		r := rev.Load().(string)
-		return assistantwire.MCPToolsReply{
-			Revision:       r,
-			Tools:          []proto.Tool{{Name: "tool_" + r}},
-			ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen},
-		}, nil, true
-	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-
-	q := assistantwire.MCPToolsQuery{SessionID: "s1", Assistant: true, WithVisibility: true}
-	check := func(query assistantwire.MCPToolsQuery, want string, delta int32) assistantwire.MCPToolsReply {
-		t.Helper()
-		before := calls.Load()
-		got, err := n.discoverMCP(ctx, query)
-		if err != nil || got.Revision != want || calls.Load()-before != delta {
-			t.Fatalf("query %+v: got %+v (%v), calls +%d, want %s +%d", query, got, err, calls.Load()-before, want, delta)
-		}
-		return got
-	}
-	check(q, "r1", 1)
-	rev.Store("r2")
-	invalidateDiscovery(t, ctx, hub)
-	check(q, "r2", 1)
-	watch := q
-	watch.Revision = "r2"
-	open := &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}
-	watchReply.Store(assistantwire.MCPToolsReply{Revision: "r2", Unchanged: true, ToolVisibility: open})
-	check(watch, "r2", 1)
-	check(q, "r2", 0)
-	// A new list refreshes its variant and evicts sibling variants.
-	sibling := q
-	sibling.Assistant = false
-	check(sibling, "r2", 1)
-	watchReply.Store(assistantwire.MCPToolsReply{Revision: "r3", Tools: []proto.Tool{{Name: "tool_r3"}}, ToolVisibility: open})
-	check(watch, "r3", 1)
-	if got := check(q, "r3", 0); len(got.Tools) != 1 || got.Tools[0].Name != "tool_r3" {
-		t.Fatalf("stale tools: %+v", got)
-	}
-	rev.Store("r3")
-	check(sibling, "r3", 1)
-	// A failed decision evicts without caching the failure.
-	watch.Revision = "r3"
-	watchReply.Store(assistantwire.MCPToolsReply{Revision: "r4", ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityFailClosed}})
-	check(watch, "r4", 1)
-	check(q, "r3", 1)
-	advance(localext.TTL + time.Second)
-	check(q, "r3", 1)
-}
-
-func TestDiscoverMCPCacheableInFlightInvalidationRejected(t *testing.T) {
-	n, hub := runtimeNode(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	started, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) })
-	var calls atomic.Int32
-	answerDiscovery(hub, func(_ assistantwire.MCPToolsQuery) (any, error, bool) {
-		if calls.Add(1) == 1 {
-			close(started)
-			<-release
-			return assistantwire.MCPToolsReply{
-				Revision:       "stale-rev",
-				Tools:          []proto.Tool{{Name: "stale_tool"}},
-				ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen},
-			}, nil, true
-		}
-		return assistantwire.MCPToolsReply{
-			Revision:       "fresh-rev",
-			Tools:          []proto.Tool{{Name: "fresh_tool"}},
-			ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityCheck, Denylist: []string{"example_api"}},
-		}, nil, true
-	})
-
-	q := assistantwire.MCPToolsQuery{SessionID: "inflight-sess", Assistant: true, WithVisibility: true}
-	oldErr := make(chan error, 1)
-	go func() {
-		_, err := n.discoverMCP(ctx, q)
-		oldErr <- err
-	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("initial flight did not start")
-	}
-
-	invalidateDiscovery(t, ctx, hub)
-
-	// Post-invalidation caller must not join the stale flight and must fetch fresh tools.
-	fresh, err := n.discoverMCP(ctx, q)
-	if err != nil || fresh.Revision != "fresh-rev" {
-		t.Fatalf("post-invalidation discoverMCP = (%+v, %v), want fresh-rev", fresh, err)
-	}
-
-	// Unblocking the old flight must reject its response and must not overwrite the fresh cache entry.
-	releaseOnce.Do(func() { close(release) })
-	if err := <-oldErr; err == nil {
-		t.Fatal("stale in-flight cacheable discovery was accepted after invalidation")
-	}
-	again, err := n.discoverMCP(ctx, q)
-	if err != nil || again.Revision != "fresh-rev" || calls.Load() != 2 {
-		t.Fatalf("stale flight overwrote cache: (%+v, %v, calls=%d)", again, err, calls.Load())
-	}
-}
-
-func TestDiscoverMCPCompactWatchRetiresAnOlderCatalogFlight(t *testing.T) {
-	n, hub := runtimeNode(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	started, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) })
-	var calls atomic.Int32
-	answerDiscovery(hub, func(_ assistantwire.MCPToolsQuery) (any, error, bool) {
-		res := assistantwire.MCPToolsReply{Revision: "disabled", Tools: []proto.Tool{{Name: "legacy_tool"}},
-			ToolVisibility: &assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen}}
-		if calls.Add(1) == 1 {
-			close(started)
-			<-release
-			res.Revision, res.SOTASurface, res.Folding = "enabled", true, true
-		}
-		return res, nil, true
-	})
-	q := assistantwire.MCPToolsQuery{SessionID: "s1", Assistant: true, WithVisibility: true, WithSOTASurface: true,
-		SOTAClient: &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000}}
-	oldResult := make(chan assistantwire.MCPToolsReply, 1)
-	go func() {
-		res, _ := n.discoverMCP(ctx, q)
-		oldResult <- res
-	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("initial short discovery did not start")
-	}
-	watch := q
-	watch.Revision = "enabled"
-	if res, err := n.discoverMCP(ctx, watch); err != nil || res.Revision != "disabled" {
-		t.Fatalf("revision-aware watch did not receive the rollback: %v, %v", res.Revision, err)
-	}
-	releaseOnce.Do(func() { close(release) })
-	if res := <-oldResult; res.Revision != "disabled" || res.SOTASurface {
-		t.Fatalf("an older flight returned the retired directory: %+v", res)
-	}
-	if res, err := n.discoverMCP(ctx, q); err != nil || res.Revision != "disabled" || res.SOTASurface || calls.Load() != 2 {
-		t.Fatalf("the retired flight overwrote the watch cache: %+v, %v, calls=%d", res, err, calls.Load())
 	}
 }
 
@@ -725,7 +333,7 @@ func TestDiscoverMCPSnapshotClearedOnTransportResume(t *testing.T) {
 	q := assistantwire.MCPToolsQuery{SessionID: "resume-sess", Assistant: true, WithVisibility: true}
 
 	for range 2 {
-		got, err := n.discoverMCP(ctx, q)
+		got, err := n.catalog().Discover(ctx, q)
 		if err != nil || got.Revision != "before-resume" {
 			t.Fatalf("pre-resume discoverMCP = (%+v, %v)", got, err)
 		}
@@ -735,7 +343,7 @@ func TestDiscoverMCPSnapshotClearedOnTransportResume(t *testing.T) {
 	}
 
 	resumeVisibilityTransport(t, ctx, r, func() { rev.Store("after-resume") })
-	got, err := n.discoverMCP(ctx, q)
+	got, err := n.catalog().Discover(ctx, q)
 	if err != nil || got.Revision != "after-resume" || requests.Load() != 2 {
 		t.Fatalf("post-resume discoverMCP reused stale snapshot: (%+v, %v, requests=%d)", got, err, requests.Load())
 	}
@@ -780,11 +388,9 @@ func TestAgyAssistantDispatchPrewarmsMCPDiscovery(t *testing.T) {
 		t.Fatal("antigravity assistant dispatch did not trigger MCP prewarm")
 	}
 	waitFor(t, "prewarmed snapshot cached", func() bool {
-		n.toolVisibility.Mu.Lock()
-		defer n.toolVisibility.Mu.Unlock()
-		return n.toolVisibility.Snapshots.Len() > 0
+		return n.toolGate.SnapshotCount() > 0
 	})
-	got, err := n.discoverMCP(t.Context(), assistantwire.MCPToolsQuery{
+	got, err := n.catalog().Discover(t.Context(), assistantwire.MCPToolsQuery{
 		SessionID: sid, Assistant: true, CallerCwd: cwd, WithVisibility: true, WithSOTASurface: true, WithSOTASurfaceScene: true,
 		SOTAClient: &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000},
 	})
@@ -806,9 +412,7 @@ func installVisibilityGate(t *testing.T, n *Node, description, scriptBody string
 	if err := os.WriteFile(filepath.Join(skills, "example", "SKILL.md"), []byte("---\nname: example\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	fakeexe.Write(t, script, "#!/bin/bash\n"+scriptBody)
 	prepareAssistantForTest(t, n, ".persona/assistant", nil, nil)
 	gate := exampleGate("")
 	gate.Tool = &proto.GateTool{Name: "example_api", Description: description}

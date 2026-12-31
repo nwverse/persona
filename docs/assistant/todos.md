@@ -3577,7 +3577,7 @@ source lookup or fetch is recorded as `source_fetch_timeout` in its receipt.
     return the result. Per-repository single-flight
     locking coalesces concurrent calls. Git runs with empty hooks
     (`core.hooksPath`) and symlink/path guards (`~/.persona/repos` is also
-    protected from remote file-browsing APIs in `server/internal/node/pathguard.go`).
+    protected from remote file-browsing APIs in `server/internal/node/secgate/paths/pathguard.go`).
   - `repo.mirror.status`: reports one mirror or lists all mirrors with
     `default_ref`, `head_commit`, `last_synced_at` and recursive `disk_bytes`.
   - `repo.mirror.remove`: waits for any in-flight sync on that repository,

@@ -1,13 +1,18 @@
-package node
+package tools
 
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -21,24 +26,77 @@ const (
 
 type mcpFlightKey = assistantwire.FlightKey[localext.Key]
 type mcpDiscoverFlight = assistantwire.DiscoverFlight
-type toolVisibilityCache = assistantwire.VisibilityCache[localext.Key, localext.Snapshots]
 
-func init() {
-	nodeRPC(assistantwire.NodeMCPVisibilityInvalidate, (*Node).invalidateToolVisibility)
+// State is per node. Each approval object owns its own lock and transitions.
+// Only the catalog can access the visibility cache, including its in-flight calls.
+type State struct {
+	cache      assistantwire.VisibilityCache[localext.Key, localext.Snapshots]
+	authorizer hooks.Authorizer
+	questions  hooks.Questions
+	receipts   hookreceipt.Queue
 }
 
-func (n *Node) invalidateToolVisibility(_ context.Context, _ struct{}) (struct{}, error) {
-	c := &n.toolVisibility
+func (s *State) Authorizer() *hooks.Authorizer { return &s.authorizer }
+func (s *State) Questions() *hooks.Questions   { return &s.questions }
+func (s *State) Receipts() *hookreceipt.Queue  { return &s.receipts }
+
+// CatalogSessions supplies trusted launch metadata. These reads can take session
+// locks, so they always precede acquisition of the cache lock.
+type CatalogSessions interface {
+	Origin(string) string
+	CanonicalSession(string) string
+}
+
+type CatalogGuests interface {
+	MCPSessionID(string) string
+	Lookup(string, string, bool) (bool, bool, string, []string, string)
+}
+
+type Catalog struct {
+	state                 *State
+	peer                  *rpc.Peer
+	managerToolVisibility *atomic.Bool
+	sessions              CatalogSessions
+	guests                CatalogGuests
+	flags                 nodeassistant.SessionFlags
+	records               *record.Store
+	processes             *nodeassistant.Owner
+}
+
+func (s *State) Catalog(peer *rpc.Peer, manager *atomic.Bool, sessions CatalogSessions, guests CatalogGuests, flags nodeassistant.SessionFlags, records *record.Store, processes *nodeassistant.Owner) Catalog {
+	return Catalog{s, peer, manager, sessions, guests, flags, records, processes}
+}
+
+func (s *State) SnapshotCount() int {
+	c := &s.cache
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
+	return c.Snapshots.Len()
+}
+
+func (s *State) Evict(session string) { localext.EvictSession(&s.cache, session) }
+
+func (s *State) Invalidate() {
+	c := &s.cache
 	c.Mu.Lock()
 	defer c.Mu.Unlock()
 	c.Epoch++
 	localext.ClearLocked(c)
-	return struct{}{}, nil
+}
+
+// Launch starts with a fresh snapshot, including retries and cold compactions.
+func (n Catalog) Launch(ctx context.Context, id, cwd, set string, guest, claudePrewarm bool) string {
+	session := n.guests.MCPSessionID(id)
+	return localext.ProbePrepareAndWarm(ctx, &n.state.cache, n.Discover, session, id, cwd, set, guest, func() {
+		if claudePrewarm && !guest {
+			n.Prewarm(id, true, localext.ClaudePrewarmQuery(id, cwd, set))
+		}
+	})
 }
 
 // visibilityStateLocked also notices transport resumes, when the same Node and runtimes remain in use.
-func (n *Node) visibilityStateLocked() (epoch uint64, transport uint64, live bool) {
-	c := &n.toolVisibility
+func (n Catalog) visibilityStateLocked() (epoch uint64, transport uint64, live bool) {
+	c := &n.state.cache
 	if n.peer == nil {
 		return c.Epoch, c.Transport, false
 	}
@@ -51,35 +109,30 @@ func (n *Node) visibilityStateLocked() (epoch uint64, transport uint64, live boo
 	return c.Epoch, c.Transport, live
 }
 
-func (n *Node) visibilityEpochLocked() (uint64, bool) {
-	epoch, _, live := n.visibilityStateLocked()
-	return epoch, live
-}
-
-func (n *Node) normalizeMCPQuery(params assistantwire.MCPToolsQuery) assistantwire.MCPToolsQuery {
-	if params.ToolSet == "" && params.SessionID != "" && n.assistantOrigin(params.SessionID.String()) == originAside {
-		params.ToolSet = asideToolSet
+func (n Catalog) Normalize(params assistantwire.MCPToolsQuery) assistantwire.MCPToolsQuery {
+	if params.ToolSet == "" && params.SessionID != "" && n.sessions.Origin(params.SessionID.String()) == "aside" {
+		params.ToolSet = "aside"
 	}
 	params.ModelSourceKnown, params.ModelSourceRoutine = false, ""
 	if routine, known := n.assistantRoutineAttestation(params.SessionID.String()); known {
 		params.ModelSourceKnown, params.ModelSourceRoutine = true, routine
 	}
-	n.sessionFlags().RouterMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
+	n.flags.RouterMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
 	return params
 }
 
 // assistantRoutineAttestation reads only node-owned start/process metadata. Discovery fields arriving from a runtime
 // are deliberately overwritten above, so a model cannot turn a routine id into page authority.
-func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
+func (n Catalog) assistantRoutineAttestation(id string) (string, bool) {
 	if id == "" {
 		return "", false
 	}
-	if n.state != nil {
-		if st, ok := n.state.Get(id); ok && st.ModelSource().Role == "routine" && st.ModelSource().Routine != "" {
+	if n.records != nil {
+		if st, ok := n.records.Get(id); ok && st.ModelSource().Role == "routine" && st.ModelSource().Routine != "" {
 			return st.ModelSource().Routine, true
 		}
 	}
-	idn, ok := n.Assistants().Local(id)
+	idn, ok := n.processes.Local(id)
 	if !ok {
 		return "", false
 	}
@@ -89,13 +142,30 @@ func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
 	return "", false
 }
 
-func (n *Node) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params assistantwire.MCPToolsQuery, key localext.Key, fkey mcpFlightKey, flight *mcpDiscoverFlight) {
+// recordLocked publishes a decision only for a named session with a successful reply.
+func (n Catalog) recordLocked(session string, res assistantwire.MCPToolsReply) {
+	if session == "" || res.Error != "" {
+		return
+	}
+	c := &n.state.cache
+	if c.Decisions == nil {
+		c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
+	}
+	c.Decisions[session] = localext.DiscoveryVisibility(res)
+}
+
+// A manager that negotiated visibility must include the decision in a fresh reply.
+func (n Catalog) missingVisibility(params assistantwire.MCPToolsQuery, res assistantwire.MCPToolsReply) bool {
+	return n.managerToolVisibility.Load() && (params.SessionID != "" || params.VisibilityOnly) && res.Error == "" && res.ToolVisibility == nil
+}
+
+func (n Catalog) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params assistantwire.MCPToolsQuery, key localext.Key, fkey mcpFlightKey, flight *mcpDiscoverFlight) {
 	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpDiscoverFlightTimeout)
 	defer cancel()
 	var res assistantwire.MCPToolsReply
 	err := peer.Call(flightCtx, assistantwire.NodeMCPTools, params, &res)
 
-	c := &n.toolVisibility
+	c := &n.state.cache
 	c.Mu.Lock()
 	retired := c.Flights[fkey] != flight
 	if !retired {
@@ -113,16 +183,11 @@ func (n *Node) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params 
 			if res, ok = c.Snapshots.Get(key, curTransport, current, localext.NowTime(c)); !ok {
 				err = i18n.Err("assistant-tool_visibility.unavailable")
 			}
-		} else if n.managerToolVisibility.Load() && (params.SessionID.String() != "" || params.VisibilityOnly) && res.Error == "" && res.ToolVisibility == nil {
+		} else if n.missingVisibility(params, res) {
 			res = assistantwire.MCPToolsReply{}
 			err = i18n.Err("assistant-tool_visibility.unavailable")
 		} else {
-			if params.SessionID.String() != "" && res.Error == "" {
-				if c.Decisions == nil {
-					c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
-				}
-				c.Decisions[params.SessionID.String()] = localext.DiscoveryVisibility(res)
-			}
+			n.recordLocked(params.SessionID.String(), res)
 			if localext.Cacheable(res) {
 				c.Snapshots.Put(key, curTransport, current, res, localext.NowTime(c))
 			}
@@ -134,24 +199,24 @@ func (n *Node) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params 
 	c.Mu.Unlock()
 }
 
-// prewarmMCPDiscovery starts a bounded, non-blocking tool-snapshot discovery for session so a cold cache miss
+// Prewarm starts a bounded, non-blocking tool-snapshot discovery for session so a cold cache miss
 // overlaps with runtime process startup instead of counting against a runtime's MCP preload deadline.
-func (n *Node) prewarmMCPDiscovery(session string, assistant bool, override ...assistantwire.MCPToolsQuery) {
-	if n == nil || session == "" {
+func (n Catalog) Prewarm(session string, assistant bool, override ...assistantwire.MCPToolsQuery) {
+	if session == "" {
 		return
 	}
 	if assistant {
-		session = n.canonicalAssistantSession(session)
+		session = n.sessions.CanonicalSession(session)
 	}
-	if isGuest, _, _, _, _ := n.guests(nil).Lookup(session, "", false); session == "" || isGuest {
+	if isGuest, _, _, _, _ := n.guests.Lookup(session, "", false); session == "" || isGuest {
 		return
 	}
-	params := n.normalizeMCPQuery(localext.PrewarmQuery(session, assistant, override...))
+	params := n.Normalize(localext.PrewarmQuery(session, assistant, override...))
 	key, cacheable := localext.CacheKey(params)
 	if !cacheable {
 		return
 	}
-	c := &n.toolVisibility
+	c := &n.state.cache
 	c.Mu.Lock()
 	epoch, transport, live := n.visibilityStateLocked()
 	if !live {
@@ -171,16 +236,16 @@ func (n *Node) prewarmMCPDiscovery(session string, assistant bool, override ...a
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), mcpPrewarmTimeout)
 		defer cancel()
-		_, _ = n.discoverMCP(ctx, params)
+		_, _ = n.Discover(ctx, params)
 	}()
 }
 
-func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
-	params = n.normalizeMCPQuery(params)
+func (n Catalog) Discover(ctx context.Context, params assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
+	params = n.Normalize(params)
 	session := params.SessionID.String()
 	key, cacheable := localext.CacheKey(params)
 
-	c := &n.toolVisibility
+	c := &n.state.cache
 	c.Mu.Lock()
 	epoch, transport, live := n.visibilityStateLocked()
 	if !live {
@@ -190,12 +255,7 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 	peer := n.peer
 	if cacheable {
 		if hit, ok := c.Snapshots.Get(key, transport, epoch, localext.NowTime(c)); ok {
-			if session != "" && hit.Error == "" {
-				if c.Decisions == nil {
-					c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
-				}
-				c.Decisions[session] = localext.DiscoveryVisibility(hit)
-			}
+			n.recordLocked(session, hit)
 			c.Mu.Unlock()
 			return hit, nil
 		}
@@ -236,15 +296,10 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 	if !curLive || epoch != current || transport != curTransport {
 		return assistantwire.MCPToolsReply{}, i18n.Err("assistant-tool_visibility.unavailable")
 	}
-	if n.managerToolVisibility.Load() && (session != "" || params.VisibilityOnly) && res.Error == "" && res.ToolVisibility == nil {
+	if n.missingVisibility(params, res) {
 		return assistantwire.MCPToolsReply{}, i18n.Err("assistant-tool_visibility.unavailable")
 	}
-	if session != "" && res.Error == "" {
-		if c.Decisions == nil {
-			c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
-		}
-		c.Decisions[session] = localext.DiscoveryVisibility(res)
-	}
+	n.recordLocked(session, res)
 	if params.Revision != "" && session != "" && !res.Unchanged {
 		c.Snapshots.Evict(session)
 		if params.WithSOTASurface && params.SOTAClient != nil {
@@ -262,14 +317,14 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 	return res, nil
 }
 
-func (n *Node) localToolVisible(ctx context.Context, session, name string) bool {
-	return n.localToolVisibleThrough(ctx, session, name, name)
+func (n Catalog) Visible(ctx context.Context, session, name string) bool {
+	return n.VisibleThrough(ctx, session, name, name)
 }
 
-func (n *Node) localToolVisibleThrough(ctx context.Context, session, name, authority string) bool {
-	c := &n.toolVisibility
+func (n Catalog) VisibleThrough(ctx context.Context, session, name, authority string) bool {
+	c := &n.state.cache
 	c.Mu.Lock()
-	_, live := n.visibilityEpochLocked()
+	_, _, live := n.visibilityStateLocked()
 	decision := c.Decisions[session]
 	c.Mu.Unlock()
 	if !live {
@@ -281,12 +336,12 @@ func (n *Node) localToolVisibleThrough(ctx context.Context, session, name, autho
 	// Recheck missing, restricted and fail-closed decisions. An empty session never borrows any cached decision.
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{
+	res, err := n.Discover(ctx, assistantwire.MCPToolsQuery{
 		SessionID: wireids.SessionID(session), VisibilityOnly: true,
 	})
 	return err == nil && res.Error == "" && localext.DiscoveryVisibility(res).AllowsAdapter(name, authority)
 }
 
-func toolVisibilityDenied() proto.ToolResult {
+func Denied() proto.ToolResult {
 	return proto.TextResult(i18n.Err("assistant-tool_visibility.refused").Error(), true)
 }

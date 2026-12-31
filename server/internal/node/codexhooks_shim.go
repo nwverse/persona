@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
@@ -79,12 +80,12 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	if report.At.IsZero() || report.At.After(now) {
 		report.At = now
 	}
-	path, thread := stripWinExtendedPath(report.TranscriptPath), report.SessionID
+	path, thread := localpath.StripWinExtendedPath(report.TranscriptPath), report.SessionID
 	if child := report.AgentID; rolloutUUID(child) && child != thread {
 		thread = child
-		path = stripWinExtendedPath(firstNonEmpty(report.AgentTranscriptPath, path))
+		path = localpath.StripWinExtendedPath(firstNonEmpty(report.AgentTranscriptPath, path))
 	}
-	report.Cwd = stripWinExtendedPath(report.Cwd)
+	report.Cwd = localpath.StripWinExtendedPath(report.Cwd)
 	home := canonicalCodexHome(firstNonEmpty(report.Home, codexHomeOf(path), n.codexHome()), n.home)
 	if home == "" || !filepath.IsAbs(path) || !strings.HasPrefix(filepath.Base(path), "rollout-") || !strings.EqualFold(rolloutID(path), thread) ||
 		!codexdesktop.PathWithin(realPath(path), filepath.Join(home, "sessions")) {

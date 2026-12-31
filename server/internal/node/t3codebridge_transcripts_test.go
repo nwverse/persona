@@ -596,7 +596,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	curExe = map[int]string{srv: "/bin/t3", launcher: "/bin/t3", proc: "/usr/local/bin/codex"}
 	assertCaller := func(label, thread, claimed, want string) {
 		t.Helper()
-		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: thread, SessionID: claimed}, claimed); got != want {
+		if got := n.agentCallers().A2AAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: thread, SessionID: claimed}, claimed); got != want {
 			t.Fatalf("%s = %q, want %q", label, got, want)
 		}
 	}
@@ -624,7 +624,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	} {
 		parents[proc], curArgv[proc], curExe[proc], curExe[launcher] = launcher, []string{"/usr/local/bin/codex", "app-server"}, "/usr/local/bin/codex", "/bin/t3"
 		mutate()
-		if got := n.a2aAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got == t3Thread {
+		if got := n.agentCallers().A2AAgentCallerOf(cli, parent, sockRequest{Name: "a2a_get", CodexThreadID: codexThread}, ""); got == t3Thread {
 			t.Fatalf("%s resolved to %s", name, t3Thread)
 		}
 		assertCaller(name+" claimed "+t3Thread, codexThread, t3Thread, "")

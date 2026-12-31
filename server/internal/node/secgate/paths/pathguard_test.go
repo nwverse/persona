@@ -1,4 +1,4 @@
-package node
+package paths
 
 import (
 	"errors"
@@ -16,7 +16,7 @@ import (
 // in the middle of the path. Everything else resolves through its links.
 func TestPathGuard(t *testing.T) {
 	home := t.TempDir()
-	n := &Node{home: home}
+	n := testGuard(home)
 	write := func(rel, body string) {
 		p := filepath.Join(home, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -50,7 +50,7 @@ func TestPathGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stat := n.filesService().StatPaths([]string{
+	stat := testFiles(n).StatPaths([]string{
 		"~/Library/Mobile Documents/com~apple~CloudDocs/a.md",
 		"~/library/mobile documents/com~apple~CloudDocs/a.md", // macOS: case-insensitive
 		"~/cloud/com~apple~CloudDocs/a.md",                    // a link into iCloud Drive
@@ -74,27 +74,27 @@ func TestPathGuard(t *testing.T) {
 		}
 	}
 
-	if _, err := n.filesService().ReadFile("~/cloud/com~apple~CloudDocs/a.md", "", 0, false, n.fileReadDeps); !errors.Is(err, errICloud) {
+	if _, err := testFiles(n).ReadFile("~/cloud/com~apple~CloudDocs/a.md", "", 0, false, nil); !errors.Is(err, ErrICloud) {
 		t.Errorf("read through a link into iCloud Drive: %v", err)
 	}
-	if _, err := n.filesService().ReadFile("keys/id_ed25519", filepath.Join(home, "code"), 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+	if _, err := testFiles(n).ReadFile("keys/id_ed25519", filepath.Join(home, "code"), 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Errorf("read a key through a link: %v", err)
 	}
-	if _, err := n.filesService().ListDir("~/code/keys", ""); !errors.Is(err, localpath.ErrOffLimits) {
+	if _, err := testFiles(n).ListDir("~/code/keys", ""); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Errorf("list ~/.ssh through a link: %v", err)
 	}
-	if _, _, _, err := n.filesService().OpenRegular("~/.persona/hub.json", ""); !errors.Is(err, localpath.ErrOffLimits) {
+	if _, _, _, err := testFiles(n).OpenRegular("~/.persona/hub.json", ""); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Errorf("download hub.json: %v", err)
 	}
-	if err := (&Node{home: filepath.Join(home, "gone")}).offLimits(filepath.Join(home, ".ssh/config")); !errors.Is(err, localpath.ErrOffLimits) {
+	if err := testGuard(filepath.Join(home, "gone")).OffLimits(filepath.Join(home, ".ssh/config")); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Errorf("a credential's name with the home unresolved: %v", err)
 	}
-	fc, err := n.filesService().ReadFile("main.go", filepath.Join(home, "repo"), 0, false, n.fileReadDeps)
+	fc, err := testFiles(n).ReadFile("main.go", filepath.Join(home, "repo"), 0, false, nil)
 	if err != nil || fc.Text != "package main\n" || fc.Path != filepath.Join(home, "repo/main.go") {
 		t.Fatalf("read through links: %+v %v", fc, err)
 	}
 	// A listing marks a link to a directory as one, except a link into iCloud Drive (not looked at).
-	ls, err := n.filesService().ListDir("~", "")
+	ls, err := testFiles(n).ListDir("~", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,14 +129,14 @@ func TestPathGuardHomeBehindALink(t *testing.T) {
 		t.Skip("symlinks:", err)
 	}
 	_ = os.Symlink("../.ssh", filepath.Join(real, "code", "keys"))
-	n := &Node{home: home}
-	if _, err := n.filesService().ListDir("~/code/keys", ""); !errors.Is(err, localpath.ErrOffLimits) {
+	n := testGuard(home)
+	if _, err := testFiles(n).ListDir("~/code/keys", ""); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Errorf("list ~/.ssh through a link: %v", err)
 	}
-	if _, err := n.filesService().ReadFile("~/code/keys/config", "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+	if _, err := testFiles(n).ReadFile("~/code/keys/config", "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Errorf("read ~/.ssh/config through a link: %v", err)
 	}
-	if _, err := n.filesService().ListDir("~/code", ""); err != nil {
+	if _, err := testFiles(n).ListDir("~/code", ""); err != nil {
 		t.Errorf("list ~/code: %v", err)
 	}
 }
@@ -147,11 +147,11 @@ func TestRealPathLoop(t *testing.T) {
 		t.Skip("symlinks:", err)
 	}
 	_ = os.Symlink("a", filepath.Join(dir, "b"))
-	if _, err := (&Node{}).realPath(filepath.Join(dir, "a")); err == nil || !strings.Contains(err.Error(), "too many links") {
+	if _, err := testGuard("").RealPath(filepath.Join(dir, "a")); err == nil || !strings.Contains(err.Error(), "too many links") {
 		t.Fatalf("a loop of links: %v", err)
 	}
 	// A missing component ends the walk with the error looking at it gave.
-	if _, err := (&Node{}).realPath(filepath.Join(dir, "nope", "x")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := testGuard("").RealPath(filepath.Join(dir, "nope", "x")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing: %v", err)
 	}
 }
@@ -162,7 +162,7 @@ func TestPathGuardDataDirCredentials(t *testing.T) {
 	home := t.TempDir()
 	state := filepath.Join(t.TempDir(), "persona-state")
 	t.Setenv("PERSONA_HOME", state)
-	n := &Node{home: home}
+	n := testGuard(home)
 	write := func(p, body string) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 			t.Fatal(err)
@@ -231,16 +231,16 @@ func TestPathGuardDataDirCredentials(t *testing.T) {
 		write(p, `{"token":"x"}`)
 	}
 	for _, p := range refused {
-		if _, err := n.filesService().ReadFile(p, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile(p, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read %s: %v, want it refused", p, err)
 		}
 	}
 	for _, p := range readable {
-		if _, err := n.filesService().ReadFile(p, "", 0, false, n.fileReadDeps); err != nil {
+		if _, err := testFiles(n).ReadFile(p, "", 0, false, nil); err != nil {
 			t.Errorf("read %s: %v", p, err)
 		}
 	}
-	if _, err := n.filesService().ListDir(state, ""); err != nil {
+	if _, err := testFiles(n).ListDir(state, ""); err != nil {
 		t.Errorf("list the data folder: %v", err)
 	}
 }
@@ -251,7 +251,7 @@ func TestPathGuardDataDirCredentials(t *testing.T) {
 func TestPathGuardDataDirIsHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PERSONA_HOME", "~")
-	n := &Node{home: home}
+	n := testGuard(home)
 	refused := []string{
 		"hub.json", "hub.json.bak-20261106", "secret.key", "handles.key", "link.json", "tailcat.json", "tailcat-hub.json",
 		"daemons.json", "relay.json", "relay.secret", "relay-tunnel.token", "edge.token", "edge.secret", "edge.password",
@@ -276,12 +276,12 @@ func TestPathGuardDataDirIsHome(t *testing.T) {
 		}
 	}
 	for _, rel := range refused {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read ~/%s: %v, want it refused", rel, err)
 		}
 	}
 	for _, rel := range readable {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); err != nil {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); err != nil {
 			t.Errorf("read ~/%s: %v", rel, err)
 		}
 	}
@@ -290,11 +290,11 @@ func TestPathGuardDataDirIsHome(t *testing.T) {
 		t.Skip("symlinks:", err)
 	}
 	for _, rel := range []string{"code/back/hub.json", "code/back/managers/m1/manager.json", "code/../link.json", "code/app/../../tls/hub.key"} {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read ~/%s: %v, want it refused", rel, err)
 		}
 	}
-	if _, err := n.filesService().ListDir("~/code/app", ""); err != nil {
+	if _, err := testFiles(n).ListDir("~/code/app", ""); err != nil {
 		t.Errorf("list ~/code/app: %v", err)
 	}
 }
@@ -304,7 +304,7 @@ func TestPathGuardDataDirIsHome(t *testing.T) {
 func TestPathGuardDataDirDefaultLayout(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PERSONA_HOME", "")
-	n := &Node{home: home}
+	n := testGuard(home)
 	refused := []string{
 		".persona/hub.json", ".persona/hub.json.bak-20261106", ".persona/secret.key", ".persona/handles.key",
 		".persona/link.json", ".persona/tailcat.json", ".persona/tailcat-hub.json", ".persona/daemons.json",
@@ -330,21 +330,21 @@ func TestPathGuardDataDirDefaultLayout(t *testing.T) {
 		t.Skip("symlinks:", err)
 	}
 	for _, rel := range refused {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read ~/%s: %v, want it refused", rel, err)
 		}
 	}
 	for _, rel := range []string{"code/state/hub.json", "code/state/managers/m1/manager.json", "code/state/tls/hub.key", "code/../.persona/link.json"} {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read ~/%s: %v, want it refused", rel, err)
 		}
 	}
 	for _, rel := range readable {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); err != nil {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); err != nil {
 			t.Errorf("read ~/%s: %v", rel, err)
 		}
 	}
-	if _, err := n.filesService().ListDir("~/.persona", ""); err != nil {
+	if _, err := testFiles(n).ListDir("~/.persona", ""); err != nil {
 		t.Errorf("list the data folder: %v", err)
 	}
 }
@@ -354,7 +354,7 @@ func TestPathGuardDataDirDefaultLayout(t *testing.T) {
 func TestPathGuardDataDirNestedInPersona(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PERSONA_HOME", "~/.persona/inst2")
-	n := &Node{home: home}
+	n := testGuard(home)
 	refused := []string{
 		".persona/inst2/hub.json", ".persona/inst2/secret.key", ".persona/inst2/tls/hub.key",
 		".persona/inst2/managers/m1/manager.json", ".persona/inst2/launcher-settings/work-env-settings.json",
@@ -371,12 +371,12 @@ func TestPathGuardDataDirNestedInPersona(t *testing.T) {
 		}
 	}
 	for _, rel := range refused {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read ~/%s: %v, want it refused", rel, err)
 		}
 	}
 	for _, rel := range readable {
-		if _, err := n.filesService().ReadFile("~/"+rel, "", 0, false, n.fileReadDeps); err != nil {
+		if _, err := testFiles(n).ReadFile("~/"+rel, "", 0, false, nil); err != nil {
 			t.Errorf("read ~/%s: %v", rel, err)
 		}
 	}
@@ -389,7 +389,7 @@ func TestPathGuardManagerDirAnywhere(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("PERSONA_HOME", filepath.Join(t.TempDir(), "persona-state"))
 	t.Setenv("PERSONA_HOME", "")
-	n := &Node{home: home}
+	n := testGuard(home)
 	mgr := filepath.Join(t.TempDir(), "srv", "mgr2")
 	project := filepath.Join(home, "code", "app")
 	write := func(p, body string) {
@@ -426,16 +426,16 @@ func TestPathGuardManagerDirAnywhere(t *testing.T) {
 		}
 	}
 	for _, p := range refused {
-		if _, err := n.filesService().ReadFile(p, "", 0, false, n.fileReadDeps); !errors.Is(err, localpath.ErrOffLimits) {
+		if _, err := testFiles(n).ReadFile(p, "", 0, false, nil); !errors.Is(err, localpath.ErrOffLimits) {
 			t.Errorf("read %s: %v, want it refused", p, err)
 		}
 	}
 	for _, p := range readable {
-		if _, err := n.filesService().ReadFile(p, "", 0, false, n.fileReadDeps); err != nil {
+		if _, err := testFiles(n).ReadFile(p, "", 0, false, nil); err != nil {
 			t.Errorf("read %s: %v", p, err)
 		}
 	}
-	if _, err := n.filesService().ListDir(mgr, ""); err != nil {
+	if _, err := testFiles(n).ListDir(mgr, ""); err != nil {
 		t.Errorf("list the manager's folder: %v", err)
 	}
 }

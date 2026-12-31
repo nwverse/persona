@@ -1,4 +1,4 @@
-package node
+package paths
 
 import (
 	"encoding/json"
@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
-
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
@@ -32,13 +31,13 @@ func errManagerReadOnly(path string) error {
 	return &rpc.Error{Code: proto.CodeReadOnly, Message: fmt.Sprintf("%s is in a manager's folder, which is read-only from the phone", path)}
 }
 
-func errReadOnly(path string) error {
+func ErrReadOnly(path string) error {
 	return &rpc.Error{Code: proto.CodeReadOnly, Message: fmt.Sprintf("%s is read-only from the phone (only folders in the home are writable)", path)}
 }
 
-// writable says whether real (absolute, clean, links already followed) is a place a client may change.
-func (n *Node) writable(real string) error {
-	if err := n.offLimitsResolved(real); err != nil {
+// Writable says whether real (absolute, clean, links already followed) is a place a client may change.
+func (n Guard) Writable(real string) error {
+	if err := n.OffLimitsResolved(real); err != nil {
 		return err
 	}
 	// A manager's own folder wherever its --dir put it (#5877), whole, as the data folder: its extensions' programs,
@@ -50,17 +49,17 @@ func (n *Node) writable(real string) error {
 		start = real
 	}
 	for d := start; d != filepath.Dir(d); d = filepath.Dir(d) {
-		if isManagerDir(d) && !isHome(fold(d), n.home) {
+		if n.IsManagerDir(d) && !isHome(fold(d), n.home) {
 			return errManagerReadOnly(real)
 		}
 	}
 	// Nor is a manager.json written by a client: one naming a hub and a token would make a folder a manager's, its
 	// credentials refused and the folder read-only, with nothing the client could undo.
 	if strings.HasPrefix(fold(filepath.Base(real)), "manager.json") {
-		return errReadOnly(real)
+		return ErrReadOnly(real)
 	}
 	if n.home == "" {
-		return errReadOnly(real)
+		return ErrReadOnly(real)
 	}
 	p := fold(real)
 	rel, ok := homeRel(p, n.home)
@@ -68,20 +67,20 @@ func (n *Node) writable(real string) error {
 		if isHome(p, n.home) || n.workRoots.IsConfiguredWorkScratch(p, n.home, n.dir) {
 			return nil
 		}
-		return errReadOnly(real)
+		return ErrReadOnly(real)
 	}
 	if n.workRoots.IsInConfiguredWorkDir(p, n.home, n.dir) {
 		if n.workRoots.IsConfiguredWorkScratch(p, n.home, n.dir) {
 			return nil
 		}
-		return errReadOnly(real)
+		return ErrReadOnly(real)
 	}
 	for _, d := range noWriteDirs {
 		if d = strings.ToLower(d); rel == d || strings.HasPrefix(rel, d+"/") {
 			if machineops.IsPersonaScratchRel(rel) {
 				continue
 			}
-			return errReadOnly(real)
+			return ErrReadOnly(real)
 		}
 	}
 	// The data folder wherever PERSONA_HOME puts it (its extensions, knowledge base, managers), as the read guard
@@ -89,26 +88,26 @@ func (n *Node) writable(real string) error {
 	for _, dir := range n.dataDirs.Get(n.home) {
 		if !isHome(dir, n.home) {
 			if (p == dir || strings.HasPrefix(p, dir+"/")) && !machineops.IsDataDirScratch(p, dir) {
-				return errReadOnly(real)
+				return ErrReadOnly(real)
 			}
 			if drel, ok := homeRel(dir, n.home); ok && (rel == drel || strings.HasPrefix(rel, drel+"/")) && !machineops.IsDataDirScratch(rel, drel) {
-				return errReadOnly(real)
+				return ErrReadOnly(real)
 			}
 		}
 	}
 	return nil
 }
 
-// writableTree says whether real (absolute, clean, links already followed) may be relocated, trashed, or placed as a
-// whole entry (file.rename, file.move, file.trash, file.restore, file.copy). Beyond writable(real), it refuses any
+// WritableTree says whether real (absolute, clean, links already followed) may be relocated, trashed, or placed as a
+// whole entry (file.rename, file.move, file.trash, file.restore, file.copy). Beyond Writable(real), it refuses any
 // path equal to or an ancestor of a protected secret/state directory or known agent config directory so relocating an
 // ancestor cannot move secrets outside the guard and placing a directory or symlink there cannot plant protected files.
-func (n *Node) writableTree(real string) error {
-	if err := n.writable(real); err != nil {
+func (n Guard) WritableTree(real string) error {
+	if err := n.Writable(real); err != nil {
 		return err
 	}
-	if n.hasProtectedDescendant(real) {
-		return errReadOnly(real)
+	if n.HasProtectedDescendant(real) {
+		return ErrReadOnly(real)
 	}
 	return nil
 }
@@ -117,7 +116,7 @@ func pathIsOrContains(dir, target string) bool {
 	return target == dir || strings.HasPrefix(target, dir+"/")
 }
 
-func (n *Node) protectedTargetUnder(p, rel string, hasRel bool, target string) bool {
+func (n Guard) protectedTargetUnder(p, rel string, hasRel bool, target string) bool {
 	tf := fold(target)
 	if isHome(tf, n.home) {
 		return false
@@ -139,7 +138,7 @@ func (n *Node) protectedTargetUnder(p, rel string, hasRel bool, target string) b
 	return false
 }
 
-func (n *Node) hasProtectedDescendant(real string) bool {
+func (n Guard) HasProtectedDescendant(real string) bool {
 	p := fold(filepath.Clean(real))
 	if isHome(p, n.home) {
 		return true
@@ -184,8 +183,8 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 			}
 		}
 	}
-	claude, codex := n.knownAgentDirs()
-	for _, list := range [][]string{claude, codex, n.knownAgyDirs()} {
+	claude, codex, agyDirs := n.configs.AgentConfigDirs()
+	for _, list := range [][]string{claude, codex, agyDirs} {
 		for _, c := range list {
 			if n.protectedTargetUnder(p, rel, hasRel, c) {
 				return true
@@ -208,29 +207,31 @@ func isHome(p, home string) bool {
 	return err == nil && p == fold(real)
 }
 
-func realHome(home string) string { return localpath.RealHome(home) }
-
-// writableDir resolves a folder to write into like a listing does (~/, relative to cwd) and checks it is an
+// WritableDir resolves a folder to write into like a listing does (~/, relative to cwd) and checks it is an
 // existing directory a client may change. shown is the path as the app knows it, real the one behind its links.
-// An optional check replaces the ordinary data-dir guard for the narrowly scoped assistant migration exception.
-func (n *Node) writableDir(path, cwd string, checks ...func(string) error) (shown, real string, err error) {
+func (n Guard) WritableDir(path, cwd string) (string, string, error) {
+	return n.UploadDir(path, cwd, false)
+}
+
+// UploadDir admits the trusted manager migration as the only exception to the data directory policy.
+func (n Guard) UploadDir(path, cwd string, migration bool) (shown, real string, err error) {
 	if strings.TrimSpace(path) == "" {
 		return "", "", errors.New("empty path")
 	}
-	shown, real, err = n.resolveDir(path, cwd)
+	shown, real, err = n.ResolveDir(path, cwd)
 	if err != nil {
 		return "", "", err
 	}
-	check := n.writable
-	if len(checks) > 0 && checks[0] != nil {
-		check = checks[0]
+	check := n.Writable
+	if migration {
+		check = n.AssistantMigrationWritable
 	}
 	if err := check(real); err != nil {
 		return "", "", err
 	}
 	st, err := os.Stat(real)
 	if err != nil {
-		return "", "", explainDenied(shown, n.home, err)
+		return "", "", n.explainDenied(shown, n.home, err)
 	}
 	if !st.IsDir() {
 		return "", "", fmt.Errorf("%s is not a folder", shown)
@@ -238,24 +239,24 @@ func (n *Node) writableDir(path, cwd string, checks ...func(string) error) (show
 	return shown, real, nil
 }
 
-// assistantMigrationWritable allows the migration exception only in the trusted manager's own assistant directory.
+// AssistantMigrationWritable allows the migration exception only in the trusted manager's own assistant directory.
 // The policy checks the exact identity and physical path; off-limits secrets and agent-startup protection still run.
-func (n *Node) assistantMigrationWritable(real string) error {
+func (n Guard) AssistantMigrationWritable(real string) error {
 	absolute := filelocal.AbsLocal(real)
-	if err := workspace.CheckAssistantMigrationPath(n.assistantManagerID.Load(), n.dataDirs.Get(n.home), absolute, n.realPath); err != nil {
+	if err := workspace.CheckAssistantMigrationPath(n.assistantManagerID.Load(), n.dataDirs.Get(n.home), absolute, n.RealPath); err != nil {
 		if errors.Is(err, workspace.ErrAssistantMigrationDenied) {
-			return errReadOnly(absolute)
+			return ErrReadOnly(absolute)
 		}
-		return explainDenied(absolute, n.home, err)
+		return n.explainDenied(absolute, n.home, err)
 	}
-	if err := n.offLimitsResolved(absolute); err != nil {
+	if err := n.OffLimitsResolved(absolute); err != nil {
 		return err
 	}
-	return filelocal.AgentStartupWritable(absolute, n.home, filesHost{n: n})
+	return filelocal.AgentStartupWritable(absolute, n.home, n)
 }
 
-// errExists: a file of that name is already in the folder; the app asks to replace it or keep both.
-func errExists(name string) error {
+// ErrExists: a file of that name is already in the folder; the app asks to replace it or keep both.
+func ErrExists(name string) error {
 	data, _ := json.Marshal(map[string]any{"name": name})
 	return &rpc.Error{Code: proto.CodeExists, Message: fmt.Sprintf("%s already exists", name), Data: data}
 }

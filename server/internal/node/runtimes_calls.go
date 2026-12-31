@@ -947,7 +947,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					return gateErr
 				}
 				if h.traits().mcpAhead && p.SessionID != "" && !n.isAssistantSession(p.SessionID) && !visitorSession {
-					n.prewarmMCPDiscovery(p.SessionID, false)
+					n.catalog().Prewarm(p.SessionID, false)
 				}
 				if err := admissionFrom(ctx).Check(); err != nil {
 					return err
@@ -966,7 +966,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				var sendPendingGuest *runtimereg.PendingToken[*runtimeConn]
 				if visitorIsolated {
-					tools := assistantguest.VisitorRuntimeTools(n.discoverMCP, ctx, p.SessionID, stRuntimeAsst)
+					tools := assistantguest.VisitorRuntimeTools(n.catalog().Discover, ctx, p.SessionID, stRuntimeAsst)
 					roomMarker := ""
 					if !stRuntimeAsst {
 						roomMarker = assistantguest.VisitorAgentRoom
@@ -1215,7 +1215,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			guestKind = sessionassistant.GuestRuntimeKind(guestKind)
 		} else if visitorIsolated {
 			guestKind = sessionassistant.GuestVisitor
-			guestTools = assistantguest.VisitorRuntimeTools(n.discoverMCP, ctx, p.SessionID, st.RuntimeAssistant())
+			guestTools = assistantguest.VisitorRuntimeTools(n.catalog().Discover, ctx, p.SessionID, st.RuntimeAssistant())
 			guestCwd = cmp.Or(st.Cwd(), n.runtimeAssistantCwd(p.SessionID, "", st))
 		}
 		if isInbox && !n.runtimeSupportsInbox(h) {

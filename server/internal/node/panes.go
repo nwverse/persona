@@ -285,7 +285,7 @@ func (n *Node) shellFolder(dir string) (string, error) {
 	if strings.TrimSpace(dir) == "" {
 		return "", nil
 	}
-	_, real, err := n.resolveDir(dir, "")
+	_, real, err := n.pathGuard().ResolveDir(dir, "")
 	if err != nil {
 		return "", err
 	}

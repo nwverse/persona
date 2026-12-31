@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
+	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 )
@@ -30,7 +31,7 @@ func (d gitopsDeps) GuardRepoPath(root, path string) error {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(root, p)
 	}
-	if _, err := d.n.realPath(filepath.Clean(p)); errors.Is(err, localpath.ErrOffLimits) || errors.Is(err, errICloud) {
+	if _, err := d.n.pathGuard().RealPath(filepath.Clean(p)); errors.Is(err, localpath.ErrOffLimits) || errors.Is(err, pathgate.ErrICloud) {
 		return err
 	}
 	return nil

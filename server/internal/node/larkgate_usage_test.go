@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -114,7 +115,7 @@ func TestCommandGateUsagePermission(t *testing.T) {
 func TestCommandGateUsageRequiresManagedWrapper(t *testing.T) {
 	n, fh, cwd := commandGateUsageNode(t)
 	n.noteModes(testThread, proto.ModeDefault, "")
-	if err := os.WriteFile(filepath.Join(n.assistantBin(cwd), "ats"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "ats"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	ix := proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}
@@ -131,7 +132,7 @@ func TestCommandGateUsageRequiresManagedWrapper(t *testing.T) {
 
 func TestCommandGateUsageWrapper(t *testing.T) {
 	n, _, cwd := commandGateUsageNode(t)
-	wrapper := filepath.Join(n.assistantBin(cwd), "ats")
+	wrapper := filepath.Join(toolgate.AssistantBin(n.dir, n.home, cwd), "ats")
 	ctx := t.Context()
 	for _, flag := range []string{"--help", "-h", "help", "--version"} {
 		out, err := exec.CommandContext(ctx, wrapper, flag).CombinedOutput()

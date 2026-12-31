@@ -343,7 +343,7 @@ func TestBackendWorkspaceTypedRefsAndFrozenSource(t *testing.T) {
 			if err != nil || inspect.State != "ready" || string(before) != string(after) {
 				t.Fatal("inspect changed receipt", inspect, err)
 			}
-			if err := n.offLimits(journalPath); err == nil {
+			if err := n.pathGuard().OffLimits(journalPath); err == nil {
 				t.Fatal("file API can edit ownership receipt")
 			}
 		})
