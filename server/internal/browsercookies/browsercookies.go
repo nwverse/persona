@@ -25,7 +25,26 @@ const (
 	MaxExportSites = 100
 	// MaxImport bounds one import or one export: a browser's whole jar is a few thousand cookies.
 	MaxImport = 20000
+	// MaxCookieValueBytes bounds one imported or exported cookie value.
+	MaxCookieValueBytes = 8192
 )
+
+// ValidateCookieProfile canonicalizes a browser.cookies.* profile name. The empty profile is the existing assistant
+// browser (ego lite / loopback CDP); remote_strict and remote_private_allowed are the sidebar remote browser's two
+// isolated profiles. Any other non-empty value is refused fail-closed.
+func ValidateCookieProfile(profile string) (string, error) {
+	switch profile {
+	case proto.BrowserCookieProfileAssistant, proto.BrowserCookieProfileRemoteStrict, proto.BrowserCookieProfileRemotePrivateAllowed:
+		return profile, nil
+	default:
+		return "", fmt.Errorf("browser.cookies: unknown profile %q", profile)
+	}
+}
+
+// IsRemoteCookieProfile reports whether profile names one of the sidebar remote browser profiles.
+func IsRemoteCookieProfile(profile string) bool {
+	return profile == proto.BrowserCookieProfileRemoteStrict || profile == proto.BrowserCookieProfileRemotePrivateAllowed
+}
 
 // IsStrictDNSLabel reports whether label is a non-empty DNS label of at most 63 bytes: lowercase ASCII letters and
 // digits, with an optional hyphen inside the label.
@@ -254,7 +273,7 @@ func ToCDP(in []proto.BrowserCookie, now time.Time) (out []browsercookieswire.CD
 	for _, c := range in {
 		d := strings.ToLower(strings.TrimSpace(c.Domain))
 		host := strings.TrimPrefix(d, ".")
-		if c.Name == "" || host == "" || strings.ContainsAny(host, "/ :") || len(c.Value) > 8192 || (c.Expires > 0 && c.Expires < float64(now.Unix())) {
+		if c.Name == "" || host == "" || strings.ContainsAny(host, "/ :") || len(c.Value) > MaxCookieValueBytes || (c.Expires > 0 && c.Expires < float64(now.Unix())) {
 			skipped++
 			continue
 		}
