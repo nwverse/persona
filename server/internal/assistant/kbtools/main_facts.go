@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -193,7 +194,7 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	project, leader := ctx.Value(memoryProjectKey{}).(string)
-	main := !leader && ctx.Value(ownerMainKey{}) != nil
+	main := personal && !leader && ctx.Value(ownerMainKey{}) != nil
 	if leader {
 		params.CallerScene = wire.MemoryCallerSceneOwnerLeader
 		if project != "" {
@@ -201,12 +202,26 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 		}
 	} else if main {
 		params.CallerScene = wire.MemoryCallerSceneOwnerMain
+		params.Layers = nil
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
 	bounds.TimeoutScope = extwire.MemoryTimeoutScopeMain
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, params, personal)
 	classifyPrimaryReads(ctx, reads)
+	if main {
+		// Reject malformed conditional entries without changing the provider's shared pages.
+		reads = slices.Clone(reads)
+		for i, read := range reads {
+			reads[i].Pages = slices.Clone(read.Pages)
+			for j, page := range read.Pages {
+				reads[i].Pages[j].Entries = slices.DeleteFunc(slices.Clone(page.Entries), func(row wire.MemoryEntry) bool {
+					_, _, _, valid := memoryapp.Decode(row)
+					return !valid
+				})
+			}
+		}
+	}
 	merged, ok := mergePrimaryRecall(ctx, reads, true)
 	if !ok {
 		return semanticFacts{}
@@ -223,11 +238,15 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 			noteInjectReason(ctx, injectTimeout)
 			return semanticFacts{}
 		}
-		if project == "" && !entry.AutoFact() || project != "" && !entry.WorkerFact(project) {
+		if project == "" && !entry.AutoFact(main) || project != "" && !entry.WorkerFact(project) {
 			continue
 		}
 		fact := entry.Assistant("")
 		if kb.AutomatedStatus(fact.Text) {
+			continue
+		}
+		if main && entry.StandaloneWorkflow() {
+			out = append(out, entry)
 			continue
 		}
 		shared := true
