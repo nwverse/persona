@@ -229,7 +229,6 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 	if project != "" && (!workerProject(e, project) || e.ArchiveHidden(kb.KindProject, project)) {
 		return semanticFacts{completed: true, filtered: true}
 	}
-	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
 	places := lookup.conversationPlaces(ctx, merged.Entries())
@@ -242,16 +241,12 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 			continue
 		}
 		fact := entry.Assistant("")
-		if kb.AutomatedStatus(fact.Text) {
-			continue
-		}
 		if main && entry.StandaloneWorkflow() {
 			out = append(out, entry)
 			continue
 		}
 		shared := true
 		if entry.AllSources(func(src string) bool {
-			original := src // Resolve access by project, but keep revision checks on the original source.
 			if p := places[conversationSource{fact.MemoryExtension, src}]; strings.HasPrefix(src, "conversation:") {
 				if p.Project == "" || !personal || !main && !leader {
 					shared = false
@@ -272,15 +267,13 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 					return false
 				}
 			}
-			if !searchSourceMatches(src, "", "", true) || !visibleRecallEntry(ctx, e, src, fact.Text, &chats) {
+			if !searchSourceMatches(src, "", "", true) || !visibleRecallEntry(ctx, e, src, &chats) {
 				return false
 			}
 			// visibleRecallEntry checks the live document grant and revision
 			// for shared coordinates. Mixed evidence is never wholly shared.
 			shared = shared && known && kind == kb.KindDoc && strings.HasPrefix(src, "shared:")
-			stamp, valid := checks.verify(e, original, fact.Text)
-			entry = entry.AtObservation(stamp)
-			return valid
+			return true
 		}) {
 			if shared {
 				entry = entry.WithVerifiedWorkerShare()
@@ -348,7 +341,7 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 			continue
 		}
 		text := strings.TrimSpace(hit.Line)
-		if text == "" || len(text) > memoryapp.HandoffFactMax || kb.AutomatedStatus(text) {
+		if text == "" || len(text) > memoryapp.HandoffFactMax {
 			continue
 		}
 		key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
@@ -423,9 +416,6 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			if ctx.Err() != nil {
 				break
 			}
-			if kb.AutomatedStatus(text) {
-				continue
-			}
 			path := kb.KindProject + "/" + p.Slug + "/memory.jsonl"
 			key := fmt.Sprintf("decision-%x", sha256.Sum256([]byte(path+"\x00"+r.ID)))
 			row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: key, Text: text, UpdatedAt: r.RecordedAt, SourceRef: path, Layer: "fact", Status: "active"})
@@ -455,7 +445,7 @@ func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
 		if ctx.Err() != nil {
 			break
 		}
-		if text == "" || len(text) > memoryapp.HandoffFactMax || kb.AutomatedStatus(text) {
+		if text == "" || len(text) > memoryapp.HandoffFactMax {
 			continue
 		}
 		row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprintf("rule-%x", sha256.Sum256([]byte(text))), Text: text, SourceRef: "owner:working-rules", Layer: "fact", Status: "active"})

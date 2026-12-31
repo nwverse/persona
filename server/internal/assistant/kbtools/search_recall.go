@@ -161,7 +161,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 					return false
 				}
 			}
-			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, picked.Text, &chatSources)
+			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, &chatSources)
 		}) {
 			continue
 		}
@@ -210,7 +210,7 @@ func searchChatSourceNotSensitive(e *kb.Engine, id, ref string) bool {
 		return false
 	}
 	chat, found, err := e.Store.ChatStrict(id)
-	return err == nil && found && (ref == "" || string(kb.ChatRetainSourceID(chat)) == ref) && len(chat.SensitiveCategories) == 0 && !kb.AutomatedFeed(chat)
+	return err == nil && found && (ref == "" || string(kb.ChatRetainSourceID(chat)) == ref) && len(chat.SensitiveCategories) == 0
 }
 
 // retainedSourceEntity resolves the coordinate of a retained document or backfill chunk to its local entity.
@@ -282,15 +282,15 @@ func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 	return exists && !kb.DocSensitive(sensitive, category)
 }
 
-// visibleRecallEntry applies the same chat noise and source checks to search and automatic facts.
-func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref, text string, chats *map[kbwire.SourceID]string) bool {
+// visibleRecallEntry applies the same source checks to search and automatic facts.
+func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref string, chats *map[kbwire.SourceID]string) bool {
 	// Incremental messages use a digest. Older archive imports can name
 	// the same chat by entity or by path. Keep curated summaries separate.
 	if isHexDigest(ref) {
 		if *chats == nil {
 			*chats = searchChatSources(ctx, e)
 		}
-		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref) && !kb.AutomatedStatus(text)
+		return searchChatSourceNotSensitive(e, (*chats)[kbwire.SourceID(ref)], ref)
 	}
 	if !searchSourceNotSensitive(e, ref) {
 		return false
@@ -302,5 +302,5 @@ func visibleRecallEntry(ctx context.Context, e *kb.Engine, ref, text string, cha
 			kind, id = kb.KindChat, chat
 		}
 	}
-	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "") && !kb.AutomatedStatus(text)
+	return kind != kb.KindChat || searchChatSourceNotSensitive(e, id, "")
 }
