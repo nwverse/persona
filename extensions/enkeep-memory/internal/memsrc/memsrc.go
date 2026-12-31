@@ -2475,7 +2475,6 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 	var projectScopeTags []string
 	var entityNames []string
 	hasNamedProjectScope := false
-	projectTrackHint := false
 	hasGlobalScope := false
 	add := func(s string) {
 		s = strings.TrimSpace(s)
@@ -2549,17 +2548,16 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 			}
 		}
 		addEntity(sc.Name)
-		if (includeProjectScopes || suppressLegacyProjectScopes) && sc.Kind == entry.ScopeProject {
+		if (includeProjectScopes || allowInferredProjectScope) && sc.Kind == entry.ScopeProject {
 			if canonical := canonicalRegisteredProjectSlug(sc.Name, getProjIndex()); canonical != "" {
-				projectTrackHint = true
 				hasNamedProjectScope = true
-				if includeProjectScopes && !slices.Contains(projectScopeTags, ProjectScopeSubject(canonical)) {
-					projectScopeTags = append(projectScopeTags, ProjectScopeSubject(canonical))
+				if ps := ProjectScopeSubject(canonical); includeProjectScopes && ps != "" && !slices.Contains(projectScopeTags, ps) {
+					projectScopeTags = append(projectScopeTags, ps)
 				}
 			}
 		}
 	}
-	if (suppressLegacyProjectScopes || (includeProjectScopes && allowInferredProjectScope)) && !hasNamedProjectScope && !hasGlobalScope && st != nil {
+	if allowInferredProjectScope && !hasNamedProjectScope && !hasGlobalScope && st != nil {
 		// An object, runtime, or world entity reference inherits a project-scope marker only when
 		// all candidate fields together resolve to a single canonical registered project without
 		// ambiguity and the entry does not declare explicit global claims. Unknown words, generic
@@ -2607,11 +2605,13 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 				}
 			}
 			if !ambiguous && matchedCanonical != "" && !entryHasExplicitGlobalClaims(st, e) {
-				projectTrackHint = true
-				if suppressLegacyProjectScopes {
+				hasNamedProjectScope = true
+				if includeProjectScopes {
+					if ps := ProjectScopeSubject(matchedCanonical); ps != "" && !slices.Contains(projectScopeTags, ps) {
+						projectScopeTags = append(projectScopeTags, ps)
+					}
+				} else {
 					addEntity(matchedCanonical)
-				} else if ps := ProjectScopeSubject(matchedCanonical); ps != "" && !slices.Contains(projectScopeTags, ps) {
-					projectScopeTags = append(projectScopeTags, ps)
 				}
 			}
 		}
@@ -2657,7 +2657,7 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 				add("关于我")
 			}
 		}
-		if tr := entryTrackTag(e, originSpace, projectTrackHint || len(projectScopeTags) > 0); tr != "" {
+		if tr := entryTrackTag(e, originSpace, hasNamedProjectScope || len(projectScopeTags) > 0); tr != "" {
 			trackTags = append(trackTags, tr)
 		}
 	}
@@ -5930,18 +5930,11 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 				}
 			}
 		}
-		legacyProjectScopeReview := !ledgerScopeUserOwned(r) && settle.SuppressLegacyProjectBinding("", "", r.Origin, true)
-		hadLedgerProjectScope := len(projectScopeTags) > 0
-		blockProjectScopes := isGlobal || isGenericProj || (isRuntimeOrObjectScope && universalReading) || legacyProjectScopeReview
+		blockProjectScopes := isGlobal || isGenericProj || (isRuntimeOrObjectScope && universalReading) ||
+			(!ledgerScopeUserOwned(r) && settle.SuppressLegacyProjectBinding("", "", r.Origin, true))
+		emittedProjectScopes := projectScopeTags
 		if blockProjectScopes {
-			projectScopeTags = nil
-		}
-		if legacyProjectScopeReview {
-			for _, s := range r.Subjects {
-				if hasProjectScopePrefix(s) && canonicalRegisteredProjectSlug(s, getProjIndex()) != "" {
-					scopeTags = append(scopeTags, stripLedgerScopePrefixes(s))
-				}
-			}
+			emittedProjectScopes = nil
 		}
 		var enriched []string
 		enrichInput := rawText
@@ -5985,13 +5978,13 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			switch {
 			case isPersonalLifeSpace(space):
 				ledgerSpaceTrack = append(ledgerSpaceTrack, "life", "生活", TrackLife)
-			case ops || hadLedgerProjectScope || facet == string(entry.Tools) || facet == string(entry.Workflow) || facet == string(entry.World):
+			case ops || len(projectScopeTags) > 0 || facet == string(entry.Tools) || facet == string(entry.Workflow) || facet == string(entry.World):
 				ledgerSpaceTrack = append(ledgerSpaceTrack, TrackWork)
 			}
 		}
 		var subjs []string
 		if isStandingWinner || !tier1 {
-			subjs = collectBoundedSubjects(ruleSubjects, scopeTags, enriched, projectScopeTags, ledgerSpaceTrack)
+			subjs = collectBoundedSubjects(ruleSubjects, scopeTags, enriched, emittedProjectScopes, ledgerSpaceTrack)
 		} else {
 			scenarioWords := entry.ScenarioSubjects(r.ScenarioTags)
 			var prefixSeen [MaxSubjects]string
@@ -6002,7 +5995,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			for _, s := range scopeTags {
 				appendUniqueBoundedSubjectKey(&prefixSeen, &prefixSeenN, s)
 			}
-			for _, s := range projectScopeTags {
+			for _, s := range emittedProjectScopes {
 				appendUniqueBoundedSubjectKey(&prefixSeen, &prefixSeenN, s)
 			}
 			skipRuleProjInSeed := !blockProjectScopes && len(projectScopeTags) == 0
@@ -6015,7 +6008,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			for _, s := range enriched {
 				appendUniqueBoundedSubjectKey(&prefixSeen, &prefixSeenN, s)
 			}
-			backingSubjects, unanimousBackingProject := backingSubjectsForLedgerFiltered(st, r.CoveredIDs, &ledgerRenderCtx, blockProjectScopes, legacyProjectScopeReview, projectScopeTags, &prefixSeen, prefixSeenN)
+			backingSubjects, unanimousBackingProject := backingSubjectsForLedgerFiltered(st, r.CoveredIDs, &ledgerRenderCtx, blockProjectScopes, projectScopeTags, &prefixSeen, prefixSeenN)
 			// When a non-global runtime/object rule has no own project scope, prevent stale
 			// non-unanimous scope:project:* markers in r.Subjects from locking it to one project.
 			if !blockProjectScopes && len(projectScopeTags) == 0 && len(r.CoveredIDs) > 0 && len(ruleSubjects) > 0 {
@@ -6027,7 +6020,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			}
 			// Explicit project scope tags precede backing-derived subjects so backing entries
 			// cannot crowd out or hijack the reserved project-scope slot.
-			subjs = collectBoundedSubjects(scenarioWords, scopeTags, projectScopeTags, ruleSubjects, enriched, backingSubjects, ledgerSpaceTrack)
+			subjs = collectBoundedSubjects(scenarioWords, scopeTags, emittedProjectScopes, ruleSubjects, enriched, backingSubjects, ledgerSpaceTrack)
 		}
 
 		e := Entry{
@@ -6082,7 +6075,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 //   - Otherwise (unregistered runtime/object rule with no own project scope), a scope:project:*
 //     marker is inherited only when every live backing entry unanimously carries the exact same
 //     single canonical project scope.
-func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *pageRenderCtx, blockProjectScopes, preserveProjectNames bool, allowedProjectScopes []string, prefixSeen *[MaxSubjects]string, prefixSeenN int) (out []string, unanimousProject string) {
+func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *pageRenderCtx, blockProjectScopes bool, allowedProjectScopes []string, prefixSeen *[MaxSubjects]string, prefixSeenN int) (out []string, unanimousProject string) {
 	if st == nil || len(ids) == 0 {
 		return nil, ""
 	}
@@ -6110,7 +6103,7 @@ func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *
 		}
 		seen[e.ID] = true
 		liveCount++
-		entrySubjs := subjectsWithCtxOpts(st, e, true, renderCtx, includeProjectScopes || preserveProjectNames, includeProjectScopes || preserveProjectNames)
+		entrySubjs := subjectsWithCtxOpts(st, e, true, renderCtx, includeProjectScopes, true)
 		var entryProjects []string
 		for _, s := range entrySubjs {
 			if !hasProjectScopePrefix(s) {
@@ -6123,16 +6116,6 @@ func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *
 				continue
 			}
 			if blockProjectScopes {
-				if !preserveProjectNames {
-					continue
-				}
-				s = stripLedgerScopePrefixes(s)
-				if s != "" && seenSubjN < MaxSubjects {
-					out = append(out, s)
-					if prefixSeen != nil {
-						appendUniqueBoundedSubjectKey(prefixSeen, &seenSubjN, s)
-					}
-				}
 				continue
 			}
 			ps := ProjectScopeSubject(s)
