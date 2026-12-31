@@ -74,6 +74,7 @@ spec/
     markdown/         shared Markdown dialect fixtures (double-tilde-only strikethrough across web, Apple, Android, Go and Harmony)
     counterexamples/  minimized cross-client MBT counterexamples for shared UX invariants, replayed by Web and Go
     html-preview-reads/ which files beside an HTML page its preview reads with scripts and network on, checked by iOS and the web
+    preview-rtc/      remote browser preview WebRTC signaling, reference fallback FSM model and rolling-upgrade cases, checked by the hub (Go)
     session-info/     exact /info read-only detail decoding and HTTP error classification across hub, web, Apple and Android
     tokens/           设计 token 的校验夹具（如该领域提供）
   tokens/             设计 token 的来源文件，见 D7
@@ -140,6 +141,7 @@ spec/
 | markdown | [README](fixtures/markdown/README.md): shared Markdown dialect rules (`#23667`: double-tilde-only `~~...~~` strikethrough, keeping single-tilde approximations and ranges literal), replayed by Web, Server (Go), Android, Apple, and Harmony |
 | counterexamples | [README](fixtures/counterexamples/README.md): minimized cross-client MBT counterexamples for the shared UX review invariants (`docs/review/ux-invariants.md`), produced by the seeded MBT engine (`web/src/test/mbt-engine.ts`), checked by `scripts/test/test_counterexample_fixtures.py` and replayed by both the Go permission confirmation tests and the Web plan card tests (#40625) |
 | html-preview-reads | [README](fixtures/html-preview-reads/README.md): which files beside an `.html` page its preview reads when the page's scripts and network are both on: below the page's folder or the conversation's folder (not the home folder or above it), no hidden name, a web file type |
+| preview-rtc | [README](fixtures/preview-rtc/README.md): remote browser preview WebRTC signaling envelope, reference transport/fallback FSM model (`idle`/`connecting` -> `webrtc` -> `degraded_cdp`/`closed`, not yet instantiated by the Hub runtime) and `New Hub + Old Node` / `Old Hub + New Node` CDP fallback cases, replayed by `server/internal/hub/previeworigin` |
 | session-info | [README](fixtures/session-info/README.md): exact `/info` read-only detail decoding, identity-before-tombstone rejection, conflicting capability rejection, recoverable `session_hidden` vs permanent `conversation_deleted`, and confirmed-miss error gating for short-prefix archive lookup across hub (Go) and web |
 | agent-bots | [README](fixtures/agent-bots/README.md): the `bot` object of an Orca bot's row (#41188), a case for every status and for what is left out, checked by the server (Go) and iOS (Swift) |
 | bot-sessions | [README](fixtures/bot-sessions/README.md): an Orca bot's session row (`bot` on `Session`, `state`, `awaits_reply`, `unseen_result`, `asks`) for Home Chats and other bot chats vs the same row without `bot` (#42034), checked by the server (Go `fleetstate` and `proto`), Android (`WireFixturesTest`) and Web (`agent-bot.test.ts`) |

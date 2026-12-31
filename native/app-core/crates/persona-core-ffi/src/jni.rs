@@ -159,6 +159,7 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_dispatch(
     .map_or(JNI_FALSE, boolean)
 }
 
+#[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_persona_core_rustcore_NativeBridge_sync(
     env: JNIEnv,

@@ -136,9 +136,10 @@ func (host *Host) openURL(ctx context.Context, p previewOpenParams, mux *streams
 		t.run(p.URL)
 	}()
 	return struct {
-		Browser string `json:"browser"`
-		Mode    string `json:"mode"`
-	}{b.name, "url"}, nil
+		Browser          string `json:"browser"`
+		Mode             string `json:"mode"`
+		EphemeralProfile bool   `json:"ephemeral_profile,omitempty"`
+	}{b.name, "url", remoteBrowserEphemeralProfile(b)}, nil
 }
 
 func rpcPolicyError(err error) error {

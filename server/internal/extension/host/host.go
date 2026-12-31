@@ -1996,8 +1996,15 @@ func (s *Spec) launchEnv(base, wrapEnv []string, containerLimit func() int64) []
 			env = append(env, extensionMemoryEnv+"="+strconv.FormatInt(int64(r.MemoryMB)*1024*1024, 10))
 		}
 	}
+	// Python must not cache bytecode next to its imported modules: an installed package directory is fully
+	// fingerprinted and any added __pycache__ file makes rollback verification fail. Force it after every merge so
+	// neither the inherited hub environment nor the manifest's runtime.env can clear or override it.
+	env = identity.Environment(env, pythonNoBytecodeEnv+"=1")
 	return env
 }
+
+// pythonNoBytecodeEnv is the interpreter switch that disables writing .pyc files.
+const pythonNoBytecodeEnv = "PYTHONDONTWRITEBYTECODE"
 
 // canonicalLaunchEnvName applies the old-name alias rule to one KEY=VALUE entry.
 func canonicalLaunchEnvName(entry string) string {
