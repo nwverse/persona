@@ -2467,14 +2467,15 @@ func subjectsWithCtx(st *store.State, e *entry.Entry, allowRecallEnrichment bool
 }
 
 func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment bool, renderCtx *pageRenderCtx, includeProjectScopes bool, allowInferredProjectScope bool) []string {
-	if e != nil && settle.SuppressLegacyProjectBinding(string(e.Facet), string(e.EffectiveMemoryClass()), e.OriginVersion, false) {
+	suppressLegacyProjectScopes := e != nil && settle.SuppressLegacyProjectBinding(string(e.Facet), string(e.EffectiveMemoryClass()), e.OriginVersion, false)
+	if suppressLegacyProjectScopes {
 		includeProjectScopes = false
-		allowInferredProjectScope = false
 	}
 	var regular []string
 	var projectScopeTags []string
 	var entityNames []string
 	hasNamedProjectScope := false
+	projectTrackHint := false
 	hasGlobalScope := false
 	add := func(s string) {
 		s = strings.TrimSpace(s)
@@ -2548,18 +2549,17 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 			}
 		}
 		addEntity(sc.Name)
-		if includeProjectScopes && sc.Kind == entry.ScopeProject {
+		if (includeProjectScopes || suppressLegacyProjectScopes) && sc.Kind == entry.ScopeProject {
 			if canonical := canonicalRegisteredProjectSlug(sc.Name, getProjIndex()); canonical != "" {
-				if ps := ProjectScopeSubject(canonical); ps != "" {
-					if !slices.Contains(projectScopeTags, ps) {
-						projectScopeTags = append(projectScopeTags, ps)
-					}
-					hasNamedProjectScope = true
+				projectTrackHint = true
+				hasNamedProjectScope = true
+				if includeProjectScopes && !slices.Contains(projectScopeTags, ProjectScopeSubject(canonical)) {
+					projectScopeTags = append(projectScopeTags, ProjectScopeSubject(canonical))
 				}
 			}
 		}
 	}
-	if includeProjectScopes && allowInferredProjectScope && !hasNamedProjectScope && !hasGlobalScope && st != nil {
+	if (suppressLegacyProjectScopes || (includeProjectScopes && allowInferredProjectScope)) && !hasNamedProjectScope && !hasGlobalScope && st != nil {
 		// An object, runtime, or world entity reference inherits a project-scope marker only when
 		// all candidate fields together resolve to a single canonical registered project without
 		// ambiguity and the entry does not declare explicit global claims. Unknown words, generic
@@ -2607,7 +2607,10 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 				}
 			}
 			if !ambiguous && matchedCanonical != "" && !entryHasExplicitGlobalClaims(st, e) {
-				if ps := ProjectScopeSubject(matchedCanonical); ps != "" && !slices.Contains(projectScopeTags, ps) {
+				projectTrackHint = true
+				if suppressLegacyProjectScopes {
+					addEntity(matchedCanonical)
+				} else if ps := ProjectScopeSubject(matchedCanonical); ps != "" && !slices.Contains(projectScopeTags, ps) {
 					projectScopeTags = append(projectScopeTags, ps)
 				}
 			}
@@ -2654,7 +2657,7 @@ func subjectsWithCtxOpts(st *store.State, e *entry.Entry, allowRecallEnrichment 
 				add("关于我")
 			}
 		}
-		if tr := entryTrackTag(e, originSpace, len(projectScopeTags) > 0); tr != "" {
+		if tr := entryTrackTag(e, originSpace, projectTrackHint || len(projectScopeTags) > 0); tr != "" {
 			trackTags = append(trackTags, tr)
 		}
 	}

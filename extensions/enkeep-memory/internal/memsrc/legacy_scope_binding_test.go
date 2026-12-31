@@ -15,10 +15,17 @@ func TestLegacyProjectSubjectAndNucleusAdmissionUseFinalScope(t *testing.T) {
 		ID: "i-old-interaction", Facet: entry.Interaction, OriginVersion: "daily/20@rules/5",
 		Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "project-alpha"}},
 	}
+	bareProject := false
 	for _, subject := range subjectsWithCtxOpts(st, e, false, nil, true, true) {
 		if strings.HasPrefix(subject, ProjectScopePrefix) {
 			t.Fatalf("suppressed scope emitted Hub marker: %v", subject)
 		}
+		if subject == "project-alpha" {
+			bareProject = true
+		}
+	}
+	if !bareProject {
+		t.Fatal("suppressed scope lost its bare project topic")
 	}
 	e.Facet, e.MemoryClassV06 = entry.Judgement, entry.ClassOpsRunbook
 	foundMarker := false
