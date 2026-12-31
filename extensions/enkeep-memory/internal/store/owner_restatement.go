@@ -40,10 +40,8 @@ func RestatementID(oldID, markedAt, level string) string {
 func (s *State) LiveRestatement(e *entry.Entry, id string, removed []entry.LineageTombstone) (string, bool) {
 	for _, ts := range MatchingTombstones(e, id, removed) {
 		want := RestatementID(LineageStableKey(ts), ts.MarkedAt, string(e.Grain))
-		if want != stripDeltaIDPrefix(id) {
-			if r := s.Entries[want]; r != nil && r.Live() {
-				return want, true
-			}
+		if r := s.Entries[want]; want != stripDeltaIDPrefix(id) && r != nil && r.Live() {
+			return want, true
 		}
 	}
 	return "", false
