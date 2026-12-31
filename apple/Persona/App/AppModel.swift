@@ -1904,6 +1904,7 @@ final class AppModel {
         // Items the Handle Notification shortcut kept while this hub could not be reached (#3848).
         if let api = api(group) { Task { await ShortcutItemFlow.flush(api) } }
         #if os(iOS)
+        LiveActivityController.shared.reconnected(group: group)
         if group == hub?.group { Task { _ = await HealthOfflineCacheSync.shared.retryPending(model: self) } }
         #endif
         // The hub resumed its broadcasts (docs/operations/hub-restart.md): what this app missed follows the hello, and the

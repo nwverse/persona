@@ -163,6 +163,7 @@ struct PersonaApp: App {
                     await LiveActivityController.shared.lookAsync(model.fleetLook, persona: model.persona, personas: model.personas)
                 }
                 #if os(iOS)
+                LiveActivityController.shared.foreground()
                 ClipboardOfferWatcher.shared.returned(model) // copied something elsewhere: offer to send it to a computer
                 #endif
                 if old != new {
