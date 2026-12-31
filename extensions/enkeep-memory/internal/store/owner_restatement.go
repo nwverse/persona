@@ -134,10 +134,10 @@ func (s *State) lineageEvidenceKeys(matches []entry.LineageTombstone) (map[strin
 	return keys, nil
 }
 
-func liveRestatementLanding(s *State, e *entry.Entry) *entry.Entry {
+func liveRestatementLanding(s *State, e *entry.Entry, exclude string) *entry.Entry {
 	var best *entry.Entry
 	for id, cand := range s.Entries {
-		if cand == nil || !cand.Live() || norm.Q(cand.Text) != norm.Q(e.Text) ||
+		if id == exclude || cand == nil || !cand.Live() || norm.Q(cand.Text) != norm.Q(e.Text) ||
 			cand.Facet != e.Facet || cand.Grain != e.Grain || cand.Person != e.Person ||
 			entry.ToolErrorKey(cand) != entry.ToolErrorKey(e) || IsCurrentLineageBlocked(cand, cand.ID, s.WrongLineages) {
 			continue
@@ -147,6 +147,10 @@ func liveRestatementLanding(s *State, e *entry.Entry) *entry.Entry {
 		}
 	}
 	return best
+}
+
+func (s *State) LiveRestatement(e *entry.Entry, exclude string) *entry.Entry {
+	return liveRestatementLanding(s, e, exclude)
 }
 
 func CheckOwnerRestatement(s *State, e *entry.Entry, id string, now time.Time, loc *time.Location) OwnerRestatementDecision {
@@ -199,7 +203,7 @@ func CheckOwnerRestatement(s *State, e *entry.Entry, id string, now time.Time, l
 		d.Blocked = true
 		return d
 	}
-	if target := liveRestatementLanding(s, e); target != nil {
+	if target := liveRestatementLanding(s, e, ""); target != nil {
 		d.NewID = target.ID
 		return d
 	}

@@ -1,6 +1,8 @@
 package curate
 
 import (
+	"time"
+
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -76,23 +78,38 @@ func (c *Curator) restoreWrongLineages(specs []entry.LineageTombstone, v entry.V
 	s := c.St.S
 	probe := *s
 	var removed []entry.LineageTombstone
+	targets := map[string]bool{}
 	for _, ts := range specs {
+		for _, id := range ts.EvidenceIDs {
+			targets[id] = true
+		}
 		removed = append(removed, probe.ClearWrongLineages(ts)...)
-	}
-	if len(removed) == 0 {
-		return nil
 	}
 	if err := c.faultInWrongLineages(removed); err != nil {
 		return err
 	}
 	s.WrongLineages = probe.WrongLineages
+	day := ""
+	if at, err := time.Parse(time.RFC3339Nano, v.At); err == nil {
+		day = at.In(c.loc()).Format(time.DateOnly)
+	}
 	for _, id := range sortedKeys(s.Entries) {
 		e := s.Entries[id]
-		if e == nil || !store.IsEntrySuppressedByTombstones(e, id, removed) ||
-			store.IsEntrySuppressedByTombstones(e, id, s.WrongLineages) {
+		if e == nil || (!targets[id] && !store.IsEntrySuppressedByTombstones(e, id, removed)) {
 			continue
 		}
 		e = c.mutateEntry(id)
+		entry.SetOwnerRelease(e, v.At, day)
+		if store.IsCurrentLineageBlocked(e, id, s.WrongLineages) {
+			c.commitFullAt(entry.EvUser, e, "", ActRestore+" release recorded by "+v.By, "", v.At)
+			continue
+		}
+		if r := s.LiveRestatement(e, id); r != nil {
+			if err := c.Merge(id, r.ID, "restored wrong lineage merged into restatement", "restore"); err != nil {
+				return err
+			}
+			continue
+		}
 		if e.RestoreWrong(v) {
 			c.commitFullAt(entry.EvUser, e, "", ActRestore+" by "+v.By, "", v.At)
 		}

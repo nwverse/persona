@@ -94,17 +94,41 @@ func (s *State) EventWrongLineages(ev LiveDeltaEvent) []entry.LineageTombstone {
 	return specs
 }
 
+// RestoreLineageRecords removes the named entry IDs from matching records.
+// A record with no remaining IDs is removed entirely. Text-only restores and
+// text-only records still use the main repository's overlap semantics.
+func RestoreLineageRecords(list []entry.LineageTombstone, target entry.LineageTombstone) (kept, removed []entry.LineageTombstone) {
+	targets := map[string]bool{}
+	for _, id := range target.EvidenceIDs {
+		targets[stripDeltaIDPrefix(id)] = true
+	}
+	for _, existing := range list {
+		ids := existing.EvidenceIDs
+		if len(targets) > 0 && len(ids) > 0 {
+			remaining := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return targets[stripDeltaIDPrefix(id)] })
+			if len(remaining) != len(ids) {
+				removed = append(removed, existing)
+				if len(remaining) == 0 {
+					continue
+				}
+				existing.EvidenceIDs = entry.NormalizeLineageIDs(remaining)
+				kept = append(kept, existing)
+				continue
+			}
+		}
+		if len(targets) == 0 && tombstonesOverlap(existing, target) {
+			removed = append(removed, existing)
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	return kept, removed
+}
+
 // ClearWrongLineages returns the removed tombstones so callers can restore
 // the entries those tombstones retired.
 func (s *State) ClearWrongLineages(ts entry.LineageTombstone) []entry.LineageTombstone {
-	var removed, kept []entry.LineageTombstone
-	for _, existing := range s.WrongLineages {
-		if tombstonesOverlap(existing, ts) {
-			removed = append(removed, existing)
-		} else {
-			kept = append(kept, existing)
-		}
-	}
+	kept, removed := RestoreLineageRecords(s.WrongLineages, ts)
 	if len(removed) > 0 {
 		s.WrongLineages = kept
 	}

@@ -325,7 +325,9 @@ func correctionRestatementReleased(ls *ledger.State, st *store.State, e *entry.E
 	if st == nil || e == nil {
 		return false
 	}
-	decision := store.CheckOwnerRestatement(st, e, e.ID, slices.Concat(st.WrongLineages, ls.RejectedLineages), time.Local)
+	probe := *st
+	probe.WrongLineages = slices.Concat(st.WrongLineages, ls.RejectedLineages)
+	decision := store.CheckOwnerRestatement(&probe, e, e.ID, time.Now(), time.Local)
 	return !decision.Blocked && decision.NewID != ""
 }
 

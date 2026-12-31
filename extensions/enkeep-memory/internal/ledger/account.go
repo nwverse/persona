@@ -405,7 +405,9 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 			(ev.LedgerRef != "" && s.IsLineageTombstoned(ev.LedgerRef, nil, ""))
 		if tombstoned && st != nil && hydrateEntry != nil {
 			allLineages := slices.Concat(st.WrongLineages, s.RejectedLineages)
-			decision := store.CheckOwnerRestatement(st, hydrateEntry, baseEntryID, allLineages, time.Local)
+			probeState := *st
+			probeState.WrongLineages = allLineages
+			decision := store.CheckOwnerRestatement(&probeState, hydrateEntry, baseEntryID, time.Now(), time.Local)
 			if !decision.Blocked && decision.NewID != "" {
 				releasedRuleID = RuleID(kind, scope, ev.Text+"\x00"+baseEntryID)
 				tombstoned = false

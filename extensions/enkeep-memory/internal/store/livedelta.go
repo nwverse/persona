@@ -985,16 +985,30 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 				removed = append(removed, out.ClearWrongLineages(spec)...)
 			}
 			for id, e := range out.Entries {
-				if e != nil && IsEntrySuppressedByTombstones(e, id, removed) &&
-					!IsEntrySuppressedByTombstones(e, id, out.WrongLineages) {
-					mutableEntry(id).RestoreWrong(verdict)
+				if e == nil || !IsEntrySuppressedByTombstones(e, id, removed) {
+					continue
+				}
+				e = mutableEntry(id)
+				entry.SetOwnerRelease(e, ev.At, ev.Day)
+				if IsCurrentLineageBlocked(e, id, out.WrongLineages) {
+					continue
+				}
+				if r := out.LiveRestatement(e, id); r != nil {
+					e.MergedInto = r.ID
+				} else {
+					e.RestoreWrong(verdict)
 				}
 			}
 			restoreEntry := func(id string) {
 				if e := mutableEntry(id); e != nil {
 					e.Deleted = false
-					if !IsEntrySuppressedByTombstones(e, id, out.WrongLineages) {
-						e.RestoreWrong(verdict)
+					entry.SetOwnerRelease(e, ev.At, ev.Day)
+					if !IsCurrentLineageBlocked(e, id, out.WrongLineages) {
+						if r := out.LiveRestatement(e, id); r != nil {
+							e.MergedInto = r.ID
+						} else {
+							e.RestoreWrong(verdict)
+						}
 					}
 					e.Updated = ev.At
 				}
@@ -1474,21 +1488,16 @@ func tombstonesOverlap(a, b entry.LineageTombstone) bool {
 }
 
 func matchesAnyTombstone(ts entry.LineageTombstone, list []entry.LineageTombstone) bool {
-	for _, other := range list {
-		if tombstonesOverlap(ts, other) {
-			return true
-		}
-	}
-	return false
+	_, removed := RestoreLineageRecords(list, ts)
+	return len(removed) > 0
 }
 
 func removeMatchingTombstones(list []entry.LineageTombstone, target entry.LineageTombstone) []entry.LineageTombstone {
 	if len(list) == 0 || target.Empty() {
 		return list
 	}
-	return slices.DeleteFunc(list, func(ts entry.LineageTombstone) bool {
-		return tombstonesOverlap(ts, target)
-	})
+	kept, _ := RestoreLineageRecords(list, target)
+	return kept
 }
 
 func addUniqueTombstone(list []entry.LineageTombstone, ts entry.LineageTombstone) []entry.LineageTombstone {
