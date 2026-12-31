@@ -1147,7 +1147,7 @@ func TestHistoryR2SecurityAndConsistencyRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("P1-03_Shared_Ref_Periodic_Kept_And_ReplayUndo_Merged_Cleaned", func(t *testing.T) {
+	t.Run("P1-03_Shared_Ref_Periodic_Kept_On_Audit_Withdraw", func(t *testing.T) {
 		dir := t.TempDir()
 		st, err := store.Open(dir)
 		if err != nil {

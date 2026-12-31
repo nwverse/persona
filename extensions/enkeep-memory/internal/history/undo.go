@@ -140,6 +140,7 @@ type UndoJournal struct {
 	ExpectedSidecarDigests []SidecarDigest `json:"expected_sidecar_digests,omitempty"`
 	PostDigests            []EntryDigest   `json:"post_digests,omitempty"`
 	SidecarDigests         []SidecarDigest `json:"sidecar_digests,omitempty"`
+	EventsBaseOffset       int64           `json:"events_base_offset,omitempty"`
 	EventsAppendedIDs      []string        `json:"events_appended_ids,omitempty"`
 	SealedFile             string          `json:"sealed_file,omitempty"`
 	CleanupPending         bool            `json:"cleanup_pending,omitempty"`
@@ -924,6 +925,109 @@ func MarkUndoJournalUndoing(hs *Store, path string, j *UndoJournal) error {
 	return UpdateUndoJournal(hs, path, j)
 }
 
+// VerifyUndoJournalMAC verifies j.MetadataMAC against <state>/history/undo/.journal-key.
+func VerifyUndoJournalMAC(hs *Store, j *UndoJournal) error {
+	if hs == nil {
+		return ErrStoreMissing
+	}
+	if j == nil {
+		return fmt.Errorf("%w: nil journal", ErrUndoJournalCorrupt)
+	}
+	dir, err := resolveConfinedUndoDir(hs, false)
+	if err != nil {
+		return err
+	}
+	keyPath := filepath.Join(dir, undoKeyFileName)
+	if err := checkRegularNoSymlink(keyPath, true); err != nil {
+		return fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+	}
+	key, err := os.ReadFile(keyPath)
+	if err != nil || len(key) != 32 {
+		return fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+	}
+	wantMAC, merr := computeJournalMAC(key, j)
+	if merr != nil || !undoSHA256HexRe.MatchString(j.MetadataMAC) || !hmac.Equal([]byte(j.MetadataMAC), []byte(wantMAC)) {
+		return fmt.Errorf("%w: metadata integrity MAC mismatch", ErrUndoJournalCorrupt)
+	}
+	return nil
+}
+
+// CleanupOrphanSealedPayloads removes any unpublished *.sealed file under
+// <state>/history/undo/ that is not referenced by any existing journal's
+// SealedFile or CleanupSealedFile. Must only be called while holding the
+// exclusive serve lock (R4-P1-30).
+func CleanupOrphanSealedPayloads(hs *Store) error {
+	if hs == nil {
+		return ErrStoreMissing
+	}
+	dir, err := resolveConfinedUndoDir(hs, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	referenced := make(map[string]bool)
+	var sealedFiles []string
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if strings.HasSuffix(name, ".json") {
+			if validateJournalBasename(name) != nil {
+				return fmt.Errorf("%w: invalid journal metadata entry", ErrUndoJournalCorrupt)
+			}
+			j, rerr := ReadUndoJournal(filepath.Join(dir, name))
+			if rerr != nil {
+				return rerr
+			}
+			if j.SealedFile != "" {
+				referenced[j.SealedFile] = true
+			}
+			if j.CleanupSealedFile != "" {
+				referenced[j.CleanupSealedFile] = true
+			}
+			continue
+		}
+		if strings.HasSuffix(name, ".sealed") {
+			sealedFiles = append(sealedFiles, name)
+		}
+	}
+	removed := false
+	for _, sf := range sealedFiles {
+		if referenced[sf] || validateSealedBasename(sf) != nil {
+			continue
+		}
+		target := filepath.Join(dir, sf)
+		if checkRegularNoSymlink(target, false) != nil {
+			continue
+		}
+		if err := os.Remove(target); err == nil {
+			removed = true
+		}
+	}
+	if removed {
+		_ = syncDir(dir)
+	}
+	return nil
+}
+
+// RecordUndoEventsBaseOffset persists the pre-append events.jsonl byte boundary
+// so undo retries can heal mid-line partial tails and scan already-written undo
+// events without duplicating them (R4-P0-27-tail).
+func RecordUndoEventsBaseOffset(hs *Store, path string, j *UndoJournal, offset int64) error {
+	if offset < 0 {
+		offset = 0
+	}
+	j.EventsBaseOffset = offset
+	return UpdateUndoJournal(hs, path, j)
+}
+
 // RecordUndoEventsAppended records entry IDs whose undo events have already been
 // durably appended to the event log so retries after partial failure never
 // duplicate or skip undo events (P1-27).
@@ -975,6 +1079,9 @@ func RetryUndoPayloadCleanup(hs *Store, path string, j *UndoJournal) error {
 	if err := validateSealedBasename(targetName); err != nil {
 		return fmt.Errorf("%w: invalid cleanup_sealed_file", ErrUndoJournalCorrupt)
 	}
+	if targetName != j.OpID+".sealed" {
+		return fmt.Errorf("%w: cleanup_sealed_file does not match op_id", ErrUndoJournalCorrupt)
+	}
 	realUndo, err := resolveConfinedUndoDir(hs, false)
 	if err != nil {
 		return err
@@ -1003,7 +1110,7 @@ func ReadUndoJournal(path string) (*UndoJournal, error) {
 	}
 	var j UndoJournal
 	if err := json.Unmarshal(b, &j); err != nil {
-		return nil, fmt.Errorf("%w: parse %s: %v", ErrUndoJournalCorrupt, filepath.Base(path), err)
+		return nil, fmt.Errorf("%w: parse undo journal metadata: %v", ErrUndoJournalCorrupt, err)
 	}
 	if err := ValidateUndoJournal(&j); err != nil {
 		return nil, err
@@ -1062,33 +1169,56 @@ func LatestPendingUndoJournal(hs *Store, op string) (string, *UndoJournal, error
 		j    *UndoJournal
 	}
 	var cands []candidate
+	var cleanupCands []candidate
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
 			continue
 		}
 		if err := validateJournalBasename(de.Name()); err != nil {
-			return "", nil, fmt.Errorf("unsafe undo journal %s: %w", de.Name(), err)
+			return "", nil, fmt.Errorf("unsafe undo journal entry: %w", err)
 		}
 		p := filepath.Join(dir, de.Name())
 		j, rerr := ReadUndoJournal(p)
 		if rerr != nil {
 			// Fail closed on corrupt journals so a damaged newer journal can
 			// never be silently skipped in favor of an older one.
-			return "", nil, fmt.Errorf("corrupt undo journal %s: %w", de.Name(), rerr)
+			return "", nil, fmt.Errorf("corrupt undo journal entry: %w", rerr)
 		}
 		k, kerr := loadKeyOnce()
 		if kerr != nil {
-			return "", nil, fmt.Errorf("verify undo journal %s: %w", de.Name(), kerr)
+			return "", nil, fmt.Errorf("verify undo journal entry: %w", kerr)
 		}
 		wantMAC, merr := computeJournalMAC(k, j)
 		if merr != nil || !undoSHA256HexRe.MatchString(j.MetadataMAC) || !hmac.Equal([]byte(j.MetadataMAC), []byte(wantMAC)) {
-			return "", nil, fmt.Errorf("corrupt undo journal %s: %w: metadata integrity MAC mismatch", de.Name(), ErrUndoJournalCorrupt)
+			return "", nil, fmt.Errorf("corrupt undo journal entry: %w: metadata integrity MAC mismatch", ErrUndoJournalCorrupt)
 		}
-		if j.Op != op || j.Phase == UndoPhaseConsumed {
+		if j.Op != op {
+			continue
+		}
+		if j.Phase == UndoPhaseConsumed {
+			if j.CleanupPending {
+				parsedAt, perr := time.Parse(time.RFC3339Nano, j.UndoneAt)
+				if perr != nil {
+					parsedAt, _ = time.Parse(time.RFC3339Nano, j.CreatedAt)
+				}
+				cleanupCands = append(cleanupCands, candidate{path: p, name: de.Name(), at: parsedAt, j: j})
+			}
 			continue
 		}
 		parsedAt, _ := time.Parse(time.RFC3339Nano, j.CreatedAt)
 		cands = append(cands, candidate{path: p, name: de.Name(), at: parsedAt, j: j})
+	}
+	// R4-P0-31-auto: prioritize any consumed journal with pending payload
+	// cleanup so retrying default undo finishes THIS batch's cleanup instead
+	// of falling through and accidentally undoing an earlier batch.
+	if len(cleanupCands) > 0 {
+		sort.Slice(cleanupCands, func(i, j int) bool {
+			if !cleanupCands[i].at.Equal(cleanupCands[j].at) {
+				return cleanupCands[i].at.After(cleanupCands[j].at)
+			}
+			return cleanupCands[i].name > cleanupCands[j].name
+		})
+		return cleanupCands[0].path, cleanupCands[0].j, nil
 	}
 	if len(cands) == 0 {
 		return "", nil, ErrUndoJournalNotFound

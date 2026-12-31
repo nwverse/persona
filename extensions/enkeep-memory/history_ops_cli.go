@@ -375,6 +375,8 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
 		}
+		// R4-P1-30: clean any orphaned unpublished .sealed files under exclusive lock.
+		_ = history.CleanupOrphanSealedPayloads(hs)
 	} else {
 		hs = history.OpenReadOnly(dir)
 	}
@@ -408,11 +410,26 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		return nil, fmt.Errorf("%w: got %q, want %q", history.ErrUndoJournalOpMismatch, j.Op, expectedOp)
 	}
 	if j.Phase == history.UndoPhaseConsumed || strings.TrimSpace(j.UndoneAt) != "" {
-		// P1-31: allow idempotent payload cleanup retry on consumed journals
-		// without ever re-executing entry undo.
+		// R4-P0-31-auto & R4-P1-31: verify MetadataMAC, StoreID, and
+		// CleanupSealedFile == OpID+".sealed" before allowing idempotent
+		// payload cleanup retry on a consumed journal (never re-running undo).
 		if j.Phase == history.UndoPhaseConsumed && j.CleanupPending {
 			if dryRun {
 				return nil, fmt.Errorf("%w: consumed at %s (sealed payload cleanup pending)", history.ErrUndoJournalConsumed, j.UndoneAt)
+			}
+			if merr := history.VerifyUndoJournalMAC(hs, j); merr != nil {
+				return nil, fmt.Errorf("refusing %s cleanup: %w", cmdName, merr)
+			}
+			roSt, rerr := store.OpenReadOnly(dir)
+			if rerr != nil {
+				return nil, fmt.Errorf("refusing %s cleanup: open state read-only: %w", cmdName, rerr)
+			}
+			wantStoreID := history.ComputeStoreID(roSt.S.Installed, dir)
+			if j.StoreID == "" || j.StoreID != wantStoreID {
+				return nil, fmt.Errorf("refusing %s cleanup: undo journal store_id does not match target state store", cmdName)
+			}
+			if j.CleanupSealedFile != j.OpID+".sealed" {
+				return nil, fmt.Errorf("refusing %s cleanup: cleanup_sealed_file does not match op_id", cmdName)
 			}
 			if cerr := history.RetryUndoPayloadCleanup(hs, jp, j); cerr != nil {
 				return nil, fmt.Errorf("retry consumed undo payload cleanup: %w", cerr)
@@ -651,6 +668,35 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			return nil, fmt.Errorf("mark undo journal undoing: %w", uerr)
 		}
 	}
+	// R4-P0-27-tail: capture pre-append events.jsonl boundary once, heal any
+	// torn partial line from a previous mid-line crash, and scan already-written
+	// (opID, entryID) undo events so retries never duplicate or corrupt lines.
+	runTag := cmdName + ":" + j.OpID
+	st.Lock()
+	if j.EventsBaseOffset == 0 {
+		if sz, serr := st.EventsFileSize(); serr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("stat events.jsonl before undo: %w", serr)
+		} else if sz > 0 {
+			if rerr := history.RecordUndoEventsBaseOffset(hs, jp, j, sz); rerr != nil {
+				st.Unlock()
+				return nil, fmt.Errorf("record events base offset: %w", rerr)
+			}
+		}
+	}
+	if _, terr := st.RepairEventTailFrom(j.EventsBaseOffset); terr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("repair events.jsonl tail before undo: %w", terr)
+	}
+	if alreadyWritten, serr := st.ScanEventRunEntries(j.EventsBaseOffset, runTag); serr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("scan events.jsonl for prior undo events: %w", serr)
+	} else {
+		for id := range alreadyWritten {
+			appendedEventSet[id] = true
+		}
+	}
+	st.Unlock()
 
 	now := time.Now().UTC()
 	atStr := now.Format(time.RFC3339)
@@ -729,7 +775,7 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			evs = append(evs, entry.Event{
 				V:      entry.EventVersionV2,
 				At:     atStr,
-				Run:    cmdName,
+				Run:    runTag,
 				Kind:   entry.EvObserve,
 				Entry:  snap.ID,
 				Detail: cmdName + " restore",
@@ -739,7 +785,7 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			evs = append(evs, entry.Event{
 				V:      entry.EventVersionV2,
 				At:     atStr,
-				Run:    cmdName,
+				Run:    runTag,
 				Kind:   entry.EvObserve,
 				Entry:  snap.ID,
 				Detail: cmdName + " delete",
@@ -879,6 +925,8 @@ func runHistoryQueueClean(stateDir string, opts historyQueueCleanOptions) (*hist
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
 		}
+		// R4-P1-30: clean any orphaned unpublished .sealed files under exclusive lock.
+		_ = history.CleanupOrphanSealedPayloads(hs)
 	} else {
 		hs = history.OpenReadOnly(dir)
 	}
@@ -1026,6 +1074,8 @@ func runHistoryWatermarkReset(stateDir string, opts historyWatermarkResetOptions
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
 		}
+		// R4-P1-30: clean any orphaned unpublished .sealed files under exclusive lock.
+		_ = history.CleanupOrphanSealedPayloads(hs)
 	} else {
 		hs = history.OpenReadOnly(dir)
 	}
@@ -1251,6 +1301,8 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
 		}
+		// R4-P1-30: clean any orphaned unpublished .sealed files under exclusive lock.
+		_ = history.CleanupOrphanSealedPayloads(hs)
 		if customJournal {
 			resolvedJournalPath, err = history.ResolveUndoJournalPath(hs, opts.Journal)
 			if err != nil {
@@ -1611,7 +1663,10 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			expectedPostDigests = append(expectedPostDigests, history.EntryDigest{ID: a.id, Existed: false})
 			continue
 		}
-		_, expDig, derr := history.ComputeEntryDigestWithEvidence(a.updatedEnt, a.updatedEnt.Evidence)
+		// R4-P0-08: simulate Save()'s quotes-v3.jsonl externalization so
+		// ExpectedPostDigests matches the actual post-save persisted digest.
+		previewEv := st.PreviewExternalizedEvidence(a.updatedEnt.Evidence)
+		_, expDig, derr := history.ComputeEntryDigestWithEvidence(a.updatedEnt, previewEv)
 		if derr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("compute expected post digest for %s: %w", a.id, derr)

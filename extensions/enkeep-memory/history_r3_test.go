@@ -409,7 +409,9 @@ func TestR3_P1_29_LegacyArchiveCLIKBVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawAnswer := `{"summary":[],"observations":[{"facet":"world","type":"fact","text":"Legacy KB verified fact","kind":"state","ctx":"real","evidence":[{"n":1,"quote":"verified quote from kb","speaker":"Me"}]}]}`
-	item := history.QueueItem{Chat: "synth-legacy", Day: "2025-04-10", Fingerprint: "fp-legacy-1", Era: history.EraHistory}
+	dayLines := []string{"09:00 Me: verified quote from kb"}
+	realFP := history.FingerprintDay("synth-legacy", "2025-04-10", dayLines, time.Time{}).Fingerprint
+	item := history.QueueItem{Chat: "synth-legacy", Day: "2025-04-10", Fingerprint: realFP, Era: history.EraHistory}
 	ak := history.ArchiveKeyFor(item.Chat, item.Day, item.Fingerprint)
 	if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
 		Key: history.QueueKey(item.Chat, item.Day, item.Fingerprint),

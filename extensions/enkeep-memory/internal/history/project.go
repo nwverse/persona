@@ -145,6 +145,8 @@ type UnitProjection struct {
 	DoneRecord       *ExtractDoneRecord `json:"-"`
 	IdentityVerified bool               `json:"-"`
 	KBVerified       bool               `json:"-"`
+	KBMeta           *KBMeta            `json:"-"`
+	KBDay            *KBDay             `json:"-"`
 	AnswerBytes      int                `json:"answer_bytes"`
 	Observations    int                `json:"observations"`
 	Facts           int                `json:"facts,omitempty"`
@@ -310,10 +312,15 @@ func projectObservationWithOptions(item QueueItem, idx int, o contractObsWire, n
 				}
 			}
 		} else {
+			// R4-P1-20: when LineWho is absent/nil, keep unknown instead of
+			// promoting a model-supplied speaker label to WhoSelf.
 			if actualSpeaker := strings.TrimSpace(opts.LineSpeaker[ce.N]); actualSpeaker != "" {
 				speakerLabel = actualSpeaker
 			}
-			who, role = whoFromSpeaker(speakerLabel)
+			_, labelRole := whoFromSpeaker(speakerLabel)
+			if labelRole == "assistant" {
+				role = "assistant"
+			}
 		}
 		ev := entry.Evidence{
 			Source:  entry.SrcChat,

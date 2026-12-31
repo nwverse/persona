@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
@@ -239,15 +240,31 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 			rc := rec
 			recCopy = &rc
 		}
-		var lineBody map[int]string
-		kbVerified := false
+		var (
+			lineBody   map[int]string
+			kbVerified bool
+			kbMetaPtr  *KBMeta
+			kbDayPtr   *KBDay
+		)
 		if opts.KB != nil && item.Chat != "" && item.Day != "" {
 			if day, derr := opts.KB.ReadDay(ctx, item.Chat, item.Day); derr == nil {
-				lineBody = make(map[int]string, len(day.Messages))
-				for _, m := range day.Messages {
-					lineBody[m.N] = m.Text
+				dayCopy := day
+				kbDayPtr = &dayCopy
+				if meta, merr := opts.KB.GetChatMeta(ctx, item.Chat); merr == nil {
+					metaCopy := meta
+					kbMetaPtr = &metaCopy
 				}
-				kbVerified = true
+				// R4-P0-05-source & R4-P1-29: verify day source fingerprint
+				// against the done marker fingerprint, and match quotes strictly
+				// against parsed message bodies (excluding timestamp/speaker prefix).
+				gotFP := FingerprintDay(item.Chat, item.Day, CanonicalDayLines(day.Messages), time.Time{}).Fingerprint
+				if hasRec && rec.Fingerprint != "" && gotFP == rec.Fingerprint {
+					lineBody = make(map[int]string, len(day.Messages))
+					for _, m := range day.Messages {
+						lineBody[m.N] = norm.Parse(m.N, m.Text).Body
+					}
+					kbVerified = true
+				}
 			}
 		}
 		p, perr := ProjectUnitWithOptions(item, e.Text, nowRFC, ProjectOptions{
@@ -263,6 +280,8 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 			p.DoneRecord = recCopy
 			p.IdentityVerified = identityVerified
 			p.KBVerified = kbVerified
+			p.KBMeta = kbMetaPtr
+			p.KBDay = kbDayPtr
 		}
 		return p, identityVerified, kbVerified, perr
 	}

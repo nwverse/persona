@@ -256,6 +256,139 @@ func (s *Store) writeEventsChunk(evs []entry.Event, syncFile bool) error {
 	return s.maybeRotateEvents(eventMonth(evs[len(evs)-1].At))
 }
 
+// EventsFileSize returns the current byte length of the active events.jsonl
+// file (0 when missing or disabled).
+func (s *Store) EventsFileSize() (int64, error) {
+	if s == nil || s.NoEvents || s.Dir == "" {
+		return 0, nil
+	}
+	fi, err := os.Stat(s.eventsPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return fi.Size(), nil
+}
+
+// RepairEventTailFrom inspects events.jsonl at/after minOffset and truncates an
+// incomplete or corrupt trailing partial line left by a mid-line crash so
+// subsequent appends never concatenate onto broken JSON (R4-P0-27-tail).
+func (s *Store) RepairEventTailFrom(minOffset int64) (bool, error) {
+	if s == nil || s.NoEvents || s.Dir == "" {
+		return false, nil
+	}
+	if minOffset < 0 {
+		minOffset = 0
+	}
+	path := s.eventsPath()
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	size := fi.Size()
+	if size <= minOffset {
+		return false, nil
+	}
+	if _, err := f.Seek(minOffset, io.SeekStart); err != nil {
+		return false, err
+	}
+	br := bufio.NewReaderSize(f, eventStreamBufSize)
+	offset := minOffset
+	goodEnd := minOffset
+	repaired := false
+	for {
+		line, rerr := br.ReadBytes('\n')
+		if len(line) > 0 {
+			hasNL := line[len(line)-1] == '\n'
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				if hasNL {
+					offset += int64(len(line))
+					goodEnd = offset
+				} else {
+					repaired = true
+					break
+				}
+			} else {
+				var ev entry.Event
+				if hasNL && json.Unmarshal(trimmed, &ev) == nil {
+					offset += int64(len(line))
+					goodEnd = offset
+				} else {
+					repaired = true
+					break
+				}
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return false, rerr
+		}
+	}
+	if !repaired || goodEnd >= size {
+		return false, nil
+	}
+	if err := f.Truncate(goodEnd); err != nil {
+		return false, err
+	}
+	if err := f.Sync(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ScanEventRunEntries reads complete JSON events from events.jsonl starting at
+// minOffset and returns the set of entry IDs whose event Run equals runTag
+// (used for idempotent undo event backfill after post-append crashes).
+func (s *Store) ScanEventRunEntries(minOffset int64, runTag string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if s == nil || s.NoEvents || s.Dir == "" || strings.TrimSpace(runTag) == "" {
+		return out, nil
+	}
+	if minOffset < 0 {
+		minOffset = 0
+	}
+	f, err := os.Open(s.eventsPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if fi.Size() <= minOffset {
+		return out, nil
+	}
+	if _, err := f.Seek(minOffset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	if err := streamEventReader(f, func(ev *entry.Event) error {
+		if ev != nil && ev.Run == runTag && ev.Entry != "" {
+			out[ev.Entry] = true
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func firstEventMonthInFile(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

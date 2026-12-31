@@ -68,6 +68,17 @@ func loadHistoryCLIFullConfig(configPath string) (curate.Config, string, error) 
 	if err != nil {
 		return curate.Config{}, "", fmt.Errorf("read config: %w", err)
 	}
+	// R4-P0-05-config: reject zero-byte/whitespace-only files and non-object
+	// JSON (e.g. null, arrays, primitives) so an empty/null config can never
+	// silently degrade to an empty privacy policy.
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return curate.Config{}, "", fmt.Errorf("parse config: file is empty")
+	}
+	var topObj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &topObj); err != nil || topObj == nil {
+		return curate.Config{}, "", fmt.Errorf("parse config: top-level JSON must be an object")
+	}
 	cfg, err := curate.ParseConfig(raw)
 	if err != nil {
 		return curate.Config{}, "", fmt.Errorf("parse config: %w", err)
@@ -535,21 +546,17 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	})
 }
 
-func blockChatsMatchesUnit(ctx context.Context, kb history.KBReader, blockChats []string, chatID string, raw *history.RawEntry) (blocked bool, unverifiable bool) {
+func blockChatsMatchesUnit(blockChats []string, chatID string, kbMeta *history.KBMeta, raw *history.RawEntry) (blocked bool, unverifiable bool) {
 	if len(blockChats) == 0 {
 		return false, false
 	}
 	if triage.BlockedChat(blockChats, chatID, "") {
 		return true, false
 	}
-	// P0-05: InputMeta is a mixed metadata set and cannot prove the current
-	// (or renamed) chat display name is unblocked. Require a live KB lookup.
-	if kb != nil {
-		meta, err := kb.GetChatMeta(ctx, chatID)
-		if err != nil {
-			return false, true
-		}
-		if triage.BlockedChat(blockChats, chatID, meta.Name) {
+	// R4-P0-05-source: verify against the single-read current KB chat metadata
+	// rather than relying on extraction-time InputMeta.
+	if kbMeta != nil {
+		if triage.BlockedChat(blockChats, chatID, kbMeta.Name) {
 			return true, false
 		}
 		return false, false
@@ -564,7 +571,7 @@ func blockChatsMatchesUnit(ctx context.Context, kb history.KBReader, blockChats 
 	return false, true
 }
 
-func filterReplayProjectionForPrivacyAndForget(ctx context.Context, kb history.KBReader, p *history.UnitProjection, cfg curate.Config, hasEffectivePolicy bool, forgotten map[string]uint64) (*history.UnitProjection, int) {
+func filterReplayProjectionForPrivacyAndForget(_ context.Context, _ history.KBReader, p *history.UnitProjection, cfg curate.Config, hasEffectivePolicy bool, forgotten map[string]uint64) (*history.UnitProjection, int) {
 	if p == nil {
 		return nil, 0
 	}
@@ -578,37 +585,38 @@ func filterReplayProjectionForPrivacyAndForget(ctx context.Context, kb history.K
 	if p.DoneRecord != nil && p.DoneRecord.PrivacyGuard != "" && !hasEffectivePolicy {
 		return nil, len(p.Entries)
 	}
-	// P0-05: check block_chats against chat ID + current KB display name,
-	// failing closed when current display name cannot be verified.
-	if blocked, unverifiable := blockChatsMatchesUnit(ctx, kb, cfg.BlockChats, p.Item.Chat, p.ArchivedRaw); blocked || unverifiable {
+	// R4-P0-05-source: check block_chats against chat ID + single-read current
+	// KB display name, failing closed when current display name cannot be verified.
+	if blocked, unverifiable := blockChatsMatchesUnit(cfg.BlockChats, p.Item.Chat, p.KBMeta, p.ArchivedRaw); blocked || unverifiable {
 		return nil, len(p.Entries)
 	}
 	if len(cfg.PrivateKeywords) > 0 && triage.PrivateLine(p.Item.Chat, cfg.PrivateKeywords) {
+		return nil, len(p.Entries)
+	}
+	// R4-P0-05-source: also check private_keywords against current/renamed chat
+	// display name from the single-read KB metadata even when block_chats is empty.
+	if len(cfg.PrivateKeywords) > 0 && p.KBMeta != nil && p.KBMeta.Name != "" && triage.PrivateLine(p.KBMeta.Name, cfg.PrivateKeywords) {
 		return nil, len(p.Entries)
 	}
 	// P0-05: reuse runtime extraction-time metadata privacy check.
 	if p.ArchivedRaw != nil && history.ArchivedMetadataMatchesPrivacy(*p.ArchivedRaw, pf) {
 		return nil, len(p.Entries)
 	}
-	// P0-05: when the active privacy policy differs from the archive's policy,
-	// re-verify against live KB source messages & chat metadata; fail closed
-	// if KB is unavailable.
+	// R4-P0-05-source: when the active privacy policy differs from the archive's
+	// policy, re-verify against the single-read fingerprint-verified KB day and
+	// chat metadata (no second ReadDay call); fail closed if unverifiable.
 	policyChanged := p.DoneRecord == nil || p.DoneRecord.PrivacyGuard != activeGuard
 	if activeGuard != "" && policyChanged {
-		if kb == nil || !p.KBVerified {
+		if !p.KBVerified || p.KBDay == nil || p.KBMeta == nil {
 			return nil, len(p.Entries)
 		}
-		if day, derr := kb.ReadDay(ctx, p.Item.Chat, p.Item.Day); derr != nil {
-			return nil, len(p.Entries)
-		} else {
-			for _, m := range day.Messages {
-				parsed := norm.Parse(m.N, m.Text)
-				if len(cfg.PrivateKeywords) > 0 && (triage.PrivateLine(m.Text, cfg.PrivateKeywords) || triage.PrivateLine(parsed.Speaker, cfg.PrivateKeywords)) {
-					return nil, len(p.Entries)
-				}
-				if len(cfg.BlockSenders) > 0 && triage.BlockedSender(parsed.Speaker, cfg.BlockSenders) {
-					return nil, len(p.Entries)
-				}
+		for _, m := range p.KBDay.Messages {
+			parsed := norm.Parse(m.N, m.Text)
+			if len(cfg.PrivateKeywords) > 0 && (triage.PrivateLine(parsed.Body, cfg.PrivateKeywords) || triage.PrivateLine(parsed.Speaker, cfg.PrivateKeywords)) {
+				return nil, len(p.Entries)
+			}
+			if len(cfg.BlockSenders) > 0 && triage.BlockedSender(parsed.Speaker, cfg.BlockSenders) {
+				return nil, len(p.Entries)
 			}
 		}
 	}
@@ -728,6 +736,8 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
 		}
+		// R4-P1-30: clean any orphaned unpublished .sealed files under exclusive lock.
+		_ = history.CleanupOrphanSealedPayloads(hs)
 		st, err = store.Open(dir)
 		if err != nil {
 			return nil, fmt.Errorf("open state for slot population: %w", err)
@@ -926,7 +936,10 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		snap := preSnapshots[id]
 		snaps = append(snaps, snap)
 		fw := finalWrites[id]
-		_, expDig, derr := history.ComputeEntryDigestWithEvidence(fw, fw.Evidence)
+		// R4-P0-08: simulate Save()'s quotes-v3.jsonl externalization so
+		// ExpectedPostDigests matches the actual post-save persisted digest.
+		previewEv := st.PreviewExternalizedEvidence(fw.Evidence)
+		_, expDig, derr := history.ComputeEntryDigestWithEvidence(fw, previewEv)
 		if derr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("compute expected post digest for %s: %w", id, derr)
