@@ -1,6 +1,6 @@
 import { HindsightClient } from '@vectorize-io/hindsight-client'
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, readdir, writeFile, rm } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { text } from 'node:stream/consumers'
@@ -26,12 +26,13 @@ async function retain({ id, project, messages }) {
   const transcript_path = join(cwd, 'turns.jsonl')
   const config = join(cwd, 'config.json'), diag = join(cwd, 'stop.jsonl')
   await mkdir(cwd, { recursive: true, mode: 0o700 })
-  await writeFile(config, JSON.stringify({
+  await writeFile(config + '.tmp', JSON.stringify({
     serverMode: 'self-hosted', apiUrl: endpoint, bankId: bank,
     retainMetadata: { project, conversation: id }, retainTags: [tag(project)],
     manageBankConfig: false, sessionsApi: false, gitIngest: 'none', autoSeed: false,
     autoUpdate: false, codebaseSurvey: false, writeTools: false,
   }), { mode: 0o600 })
+  await rename(config + '.tmp', config)
   await writeFile(transcript_path, messages.map(({role, text, at}) =>
     JSON.stringify({type: role, timestamp: at, message: {role, content: text}})).join('\n') + '\n', {mode: 0o600})
   await writeFile(diag, '', { mode: 0o600 })
@@ -49,13 +50,17 @@ async function sync() {
   await mkdir(root, {recursive: true, mode: 0o700})
   for (const id of await readdir(root)) {
     if (!valid(id)) continue
-    const {retainMetadata: {project}} = JSON.parse(await readFile(join(root,id,'config.json')))
+    let project
+    try { project = JSON.parse(await readFile(join(root,id,'config.json'))).retainMetadata.project }
+    catch (err) {
+      if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err
+      if (!excluded(id)) continue
+    }
     const current = rows.find(r => r.id === id)
     if (excluded(id) || (project && !projects.includes(project)) || (current && current.project !== project)) await remove(id)
   }
   for (const row of rows) await retain(row)
 }
-
 async function recall() {
   const result = await client.recall(bank, query, {
     minScores: access.recall_min_score == null ? undefined : {final: access.recall_min_score},

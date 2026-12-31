@@ -131,3 +131,48 @@ func TestConversationSharedProjects(t *testing.T) {
 		t.Fatal("empty grant")
 	}
 }
+
+func TestConversationInterruptedConfig(t *testing.T) {
+	script := os.Getenv("CONVERSATION_SCRIPT")
+	if script == "" {
+		script = "assets/conversations/run.mjs"
+		if _, err := os.Stat("assets/conversations/node_modules/@vectorize-io/hindsight-client"); os.IsNotExist(err) {
+			t.Skip("install optional conversation dependencies first")
+		}
+	}
+	for _, state := range []string{"missing", "partial"} {
+		t.Run(state, func(t *testing.T) {
+			root := t.TempDir()
+			for _, id := range []string{"broken", "other"} {
+				dir := filepath.Join(root, id)
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				config := `{"retainMetadata":{"project":"old"}}`
+				if id == "broken" {
+					if state == "missing" {
+						continue
+					}
+					config = `{"retainMetadata":`
+				}
+				if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "DELETE" || r.URL.Path != "/v1/default/banks/example/documents/conversation:other" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer s.Close()
+			in := conversationInput{Endpoint: s.URL, Bank: "example", Root: root, Rows: []conversationRow{}}
+			if _, err := nodeRunner(script)(t.Context(), in); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "other")); !os.IsNotExist(err) {
+				t.Fatal("interrupted config blocked cleanup of another conversation")
+			}
+		})
+	}
+}
