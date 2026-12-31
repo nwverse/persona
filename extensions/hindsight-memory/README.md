@@ -100,6 +100,6 @@ The remaining repository-wide checks are left to CI.
 
 Disabled by default. The standard packager installs locked dependencies into the output directory. Provide Node 22.5+ on PATH or at `assets/conversations/node`.
 Grant `assistant.read`, set `conversation_bank` to a dedicated empty bank on a local endpoint without an API key, set `allowed_projects`, then enable `conversation_enabled`.
-Set `allowed_projects` to `["*"]` to include new project conversations automatically. Configure `excluded_projects` first. Exclusions take precedence and remove matching documents on sync. A project absent from a partial or recent inventory stays eligible. Worker queries use only explicit project tags and wait for discovery in wildcard mode.
+Set `allowed_projects` to `["*"]` to include new project conversations automatically. Configure `excluded_projects` first. Exclusions take precedence and remove matching documents on sync. A project absent from a partial or recent inventory stays eligible. Worker queries use only explicit project tags. Cross-project queries read locally retained project tags even before the first sync completes.
 The official Stop hook sends plain text, one document per conversation. Up to ten attributed hits precede legacy results on the first v2 page.
 Keep private data with the bank. Removing explicitly allowed projects or setting `forget_conversations` deletes affected documents on sync. Drain pending writes and verify deletion. Setting `conversation_enabled=false` stops reads and sync but retains documents.

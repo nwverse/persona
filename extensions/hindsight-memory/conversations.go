@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -19,13 +18,11 @@ type conversationHub interface {
 	AssistantConversations(context.Context, wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error)
 	AssistantMessages(context.Context, wire.AssistantMessagesParams) (wire.AssistantMessagesResult, error)
 }
-
 type conversationRow struct {
 	ID       string                  `json:"id"`
 	Project  string                  `json:"project"`
 	Messages []wire.AssistantMessage `json:"messages"`
 }
-
 type conversationInput struct {
 	RecallMinScore *float64          `json:"recall_min_score,omitempty"`
 	Endpoint       string            `json:"endpoint"`
@@ -39,14 +36,12 @@ type conversationInput struct {
 	Leader         string            `json:"leader,omitempty"`
 	Worker         []string          `json:"worker"`
 }
-
 type conversations struct {
-	input      conversationInput
-	run        func(context.Context, conversationInput) ([]labeledEntry, error)
-	seen       map[string]wire.AssistantConversation
-	recent     bool
-	discovered atomic.Value // immutable []string for wildcard queries
-	cancel     context.CancelFunc
+	input  conversationInput
+	run    func(context.Context, conversationInput) ([]labeledEntry, error)
+	seen   map[string]wire.AssistantConversation
+	recent bool
+	cancel context.CancelFunc
 }
 
 func startConversations(ctx context.Context, c config, endpoint, dir string, h conversationHub) *conversations {
@@ -124,7 +119,6 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire
 		p.Offset = *page.NextOffset
 	}
 }
-
 func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: !c.recent, Limit: 200}
 	if c.recent {
@@ -182,17 +176,12 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 		return err
 	}
 	c.recent = complete
-	projects, _ := c.discovered.Load().([]string)
 	if c.seen == nil {
 		c.seen = make(map[string]wire.AssistantConversation)
 	}
 	for _, row := range in.Rows {
 		c.seen[row.ID] = current[row.ID]
-		if row.Project != "" && row.Project != "*" && !slices.Contains(projects, row.Project) {
-			projects = append(projects, row.Project)
-		}
 	}
-	c.discovered.Store(projects)
 	return nil
 }
 
@@ -202,10 +191,25 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	}
 	in := c.input
 	in.Query = p.Query
-	if slices.Contains(in.Projects, "*") {
-		in.Projects, _ = c.discovered.Load().([]string)
+	if slices.Contains(in.Projects, "*") && p.CallerScene != "owner_main" {
+		in.Projects = []string{p.Project}
+		if p.AllSharedProjects && validSharedRequest(p) {
+			dirs, _ := os.ReadDir(in.Root)
+			for _, dir := range dirs {
+				if !dir.IsDir() {
+					continue
+				}
+				data, err := os.ReadFile(filepath.Join(in.Root, dir.Name(), "config.json"))
+				var cfg struct{ RetainMetadata map[string]string }
+				if err == nil && json.Unmarshal(data, &cfg) == nil && !slices.Contains(in.Projects, cfg.RetainMetadata["project"]) {
+					in.Projects = append(in.Projects, cfg.RetainMetadata["project"])
+				}
+			}
+		}
 	}
-	in.Projects = slices.DeleteFunc(slices.Clone(in.Projects), func(project string) bool { return project == "" || slices.Contains(in.Excluded, project) })
+	in.Projects = slices.DeleteFunc(slices.Clone(in.Projects), func(id string) bool {
+		return id == "" || id == "*" && p.CallerScene != "owner_main" || slices.Contains(in.Excluded, id)
+	})
 	switch {
 	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space"):
 		if p.AllSharedProjects && validSharedRequest(p) && len(in.Projects) > 0 {

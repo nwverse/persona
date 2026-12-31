@@ -4,7 +4,6 @@ import { mkdir, readFile, readdir, rename, writeFile, rm } from 'node:fs/promise
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { text } from 'node:stream/consumers'
-
 const { endpoint, bank, root, rows, query, worker, ...access } = JSON.parse(await text(process.stdin))
 const scope = access.leader ? [access.leader] : worker
 const denied = project => access.excluded_projects?.includes(project) || !(access.projects?.includes('*') || access.projects?.includes(project))
@@ -17,12 +16,10 @@ async function remove(id) {
   if (!response.ok && response.status !== 404) throw Error('Conversation deletion failed')
   await rm(join(root, id), { recursive: true, force: true })
 }
-
 async function retain({ id, project, messages }) {
   if (!messages?.some(m => m.role === 'user')) return access.projects?.includes('*') ? undefined : remove(id)
   const turns = messages.map(m => m.via === 'voice' && !m.spoken?.length ? {...m, role: 'assistant'} : m)
-  const cwd = join(root, id)
-  const transcript_path = join(cwd, 'turns.jsonl')
+  const cwd = join(root, id), transcript_path = join(cwd, 'turns.jsonl')
   const config = join(cwd, 'config.json'), diag = join(cwd, 'stop.jsonl')
   await mkdir(cwd, { recursive: true, mode: 0o700 })
   await writeFile(config + '.tmp', JSON.stringify({
@@ -41,7 +38,6 @@ async function retain({ id, project, messages }) {
   const events = (await readFile(diag,'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse)
   if (!events.some(e => e.event === 'retain_ok' && e.session === id)) throw Error('Conversation submission failed')
 }
-
 if (!query) {
   await mkdir(root, {recursive: true, mode: 0o700})
   for (const id of await readdir(root)) {
