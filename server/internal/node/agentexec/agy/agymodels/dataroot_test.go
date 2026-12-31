@@ -1,6 +1,4 @@
-//go:build !node_shard || node_runtime
-
-package node
+package agymodels
 
 import (
 	"context"
@@ -256,8 +254,7 @@ func TestModelRunAgyWarmManagedConfigDirAndHome(t *testing.T) {
 		}
 
 		t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-		n := &Node{home: defaultHome}
-		gotData, gotHome := n.agyDataRootForEnv([]string{"HOME=" + altHome})
+		gotData, gotHome := modelpool.AgyDataRootForEnv([]string{"HOME=" + altHome}, defaultHome, agyDataRootForHome(defaultHome))
 		if gotData != altData || gotHome != altHome {
 			t.Fatalf("agyDataRootForEnv = (%q, %q), want (%q, %q)", gotData, gotHome, altData, altHome)
 		}

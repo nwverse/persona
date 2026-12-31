@@ -49,8 +49,9 @@ func AboutChats(ctx context.Context, method string, raw json.RawMessage, path fu
 	return nil, err, err != nil
 }
 
-// chatsOfBots are those of sessions that the book at path has as a bot's chat, closed ones and earlier Home Chats too. It goes by the
-// session's id and the bot's: a chat whose bot the book knows by its name alone is left out.
+// chatsOfBots says of sessions what the book at path has: which are a bot's chat, closed ones and earlier Home Chats too, and which were
+// seen to be nobody's (Entry.Nobodys). It goes by the session's id and the bot's. Any other is not known: one that the book does not
+// have, one whose bot it has by its name alone, and one that it has without a word on whose it is, or in a bot's own folder.
 func chatsOfBots(path string, sessions []wireids.SessionID) proto.SessionsBots {
 	asked := map[string]bool{}
 	for _, id := range sessions {
@@ -62,10 +63,17 @@ func chatsOfBots(path string, sessions []wireids.SessionID) proto.SessionsBots {
 			living[e.BotID] = e.Cwd
 		}
 	}
+	atHome := func(e *Entry) bool {
+		return slices.ContainsFunc(slices.Collect(maps.Values(living)), func(home string) bool { return orcahost.UnderBot(e.Cwd, home) })
+	}
 	for _, e := range book {
-		if e.BotID != "" && asked[e.Persona] {
+		switch {
+		case !asked[e.Persona]:
+		case e.BotID != "":
 			got.Chats = append(got.Chats, proto.SessionOfBot{SessionID: wireids.SessionID(e.Persona), Bot: proto.BotRef{ID: proto.BotID(e.BotID), Name: e.Bot},
 				Folder: e.Cwd, Home: living[e.BotID]})
+		case e.Nobodys && e.Bot == "" && !atHome(e):
+			got.Nobodys = append(got.Nobodys, wireids.SessionID(e.Persona))
 		}
 	}
 	return got

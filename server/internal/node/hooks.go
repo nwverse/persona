@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -75,7 +76,10 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if req.ReportOnly && !n.takesReport(in) {
 		return nil, nil // before the counters: a session the plugin reports for would count each prompt twice
 	}
-	n.ultracodeHook(req, in)
+	if ultracode.StartsProcess(in, req.Resume) {
+		n.rememberTranscript(in)
+		n.ultraSwitches().Hooked(in)
+	}
 	if repair := n.assistantViewStop(ctx, req, in); repair != nil {
 		return repair, nil
 	}

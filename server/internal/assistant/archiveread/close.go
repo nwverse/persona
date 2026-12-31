@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Publication protects the one field updated in place in a published record.
@@ -22,6 +24,28 @@ func (p *Publication) Load() *map[string]Record { return p.current.Load() }
 
 // Store publishes a new record set while the archive gate is held.
 func (p *Publication) Store(records *map[string]Record) { p.current.Store(records) }
+
+// Row is the row the archive as last published has of machine's session, if it has one, and read is false before it has published any. It
+// does not wait for the archive gate.
+func (p *Publication) Row(machine, session string) (row proto.Session, archived, read bool) {
+	defer p.Read()()
+	records := p.Load()
+	if records == nil {
+		return proto.Session{}, false, false
+	}
+	row, archived = RowOf(machine, session, *records)
+	return row, archived, true
+}
+
+// All is the archive as last published, with no rows and no keys to tell.
+func (p *Publication) All() Part {
+	defer p.Read()()
+	records := p.Load()
+	if records == nil {
+		return Part{}
+	}
+	return Part{Publication: p, Records: *records, Of: records}
+}
 
 type settingWriter interface {
 	PutSetting(context.Context, string, any) error

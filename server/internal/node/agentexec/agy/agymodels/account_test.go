@@ -1,6 +1,4 @@
-//go:build !node_shard || node_runtime
-
-package node
+package agymodels
 
 import (
 	"context"
@@ -13,19 +11,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The warm model.run worker follows a new agy sign-in kept in the macOS login keychain, and is not reused after agy
-// answered with an account error (#17860). agy's hourly refresh of the same account's token is not a new sign-in
-// (#20670). The pure sign-in identity and keychain resolution tests live with the extracted
-// server/internal/node/agentexec/agy package; these tests cover the warm-worker integration through the node shim.
-
 func TestAgyWarmKeyRequiresConfirmedKeychain(t *testing.T) {
 	fx := setupFakeAgyWarm(t, nil)
 	if err := os.Remove(filepath.Join(fx.realAgy, agy.LegacyTokenFile)); err != nil {
 		t.Fatal(err)
 	}
-	prevOS := agyRuntimeGOOS
-	t.Cleanup(func() { agyRuntimeGOOS = prevOS })
-	agyRuntimeGOOS = "darwin"
+	prevOS := runtimeGOOS
+	t.Cleanup(func() { runtimeGOOS = prevOS })
+	runtimeGOOS = "darwin"
 	lookups := 0
 	fx.node.agyRuns().keychain = func(context.Context) string { lookups++; return "" }
 	p := proto.ModelRunParams{Launcher: "agy"}

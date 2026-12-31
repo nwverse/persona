@@ -92,7 +92,7 @@ func TestClaudeTerminalSpeed(t *testing.T) {
 	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","version":"2.1.331","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"Done"}],"usage":{"speed":"standard"}}}`)
 	n.localTranscripts.Paths().SetNow(sidA, path)
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, cxPane, "w1:t1", "w1", cwd, ""))
-	ultraScreens(t, f, cxPane)
+	f.setScreens(cxPane, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	f.after(func(c herdrCall) {
 		if c.Method != "agent.prompt" {
 			return

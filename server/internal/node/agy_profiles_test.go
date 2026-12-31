@@ -196,21 +196,21 @@ func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 			mustAgyWarmRun(t, fx.node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 		}
 	}
-	pool := fx.node.agyRuns().agyPool()
+	startups := countAgyStartups(t, fx.tracePath)
 	seen := map[string]string{}
-	for launcherKey, w := range pool.WorkersByLauncher() {
-		worker := agyWarmWorkerFromMP(w)
-		if worker == nil {
-			t.Fatalf("%s has no warm worker", launcherKey)
+	for _, st := range startups {
+		if st.Profile == "" {
+			t.Fatalf("worker startup without a profile: %+v", st)
 		}
-		target, err := os.Readlink(filepath.Join(worker.ISOData(), agyProfileToken))
-		if err != nil || target != filepath.Join(worker.Key().RealDataRoot(), agyProfileToken) {
-			t.Fatalf("worker %s token link = %q, %v", launcherKey, target, err)
+		dataDir := filepath.Join(st.GeminiDir, "antigravity-cli")
+		target, err := os.Readlink(filepath.Join(dataDir, agyProfileToken))
+		wantRoot := agyProfileData(agyProfileHome(fx.home, st.Profile))
+		if err != nil || target != filepath.Join(wantRoot, agyProfileToken) {
+			t.Fatalf("worker %s token link = %q, %v; want %s", st.Profile, target, err, wantRoot)
 		}
-		seen[launcherKey] = worker.ISOData()
+		seen[st.Profile] = dataDir
 	}
-	if len(seen) != 2 || seen["agy-profile:alpha"] == "" || seen["agy-profile:beta"] == "" ||
-		seen["agy-profile:alpha"] == seen["agy-profile:beta"] {
+	if len(seen) != 2 || seen["alpha"] == "" || seen["beta"] == "" || seen["alpha"] == seen["beta"] {
 		t.Fatalf("warm worker homes = %v", seen)
 	}
 }
@@ -228,7 +228,7 @@ func TestModelRunAgyProfileFailureStaysOnItsAccount(t *testing.T) {
 	findAgyExecutable = func() string { return filepath.Join(home, "bin", "agy") }
 	t.Cleanup(func() { findAgyExecutable = oldFind })
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	t.Cleanup(n.agyRuns().close)
+	t.Cleanup(n.adapters.agy.Close)
 	if ans, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: "agy@work", Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "quota exhausted") {
 		t.Fatalf("got %+v, %v, want the account's own error", ans, err)
 	}

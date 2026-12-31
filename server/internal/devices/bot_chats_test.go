@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -66,100 +67,342 @@ func TestABotsChatsAreKnownAfterARestart(t *testing.T) {
 	}
 }
 
-// Of the sessions something is kept of from before that, the computer is asked, once on a connection and while a folder is blocked. Only its
-// word about one that it was asked of counts, for the next manager too.
-func TestTheComputerSaysWhoseChatsOldSessionsAre(t *testing.T) {
-	st := newHeldMem()
-	putHeld(t, st, "maybe", "a", db.HeldFailed, db.HeldUnclear, time.Now())
-	d, _ := heldDevices(t, st, time.Hour)
-	var told []string
-	var mu sync.Mutex
-	d.opts.HiddenAgentDirsChanged = func(machine string) { mu.Lock(); defer mu.Unlock(); told = append(told, machine) }
-	n, up := botNode(), make(chan struct{})
-	n.listed = []string{"second"}
-	close(up)
-	var asked [][]wireids.SessionID
-	failing := true
-	n.whose = func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		slices.Sort(sessions)
-		if asked = append(asked, sessions); failing {
-			return proto.SessionsBots{}, errors.New("busy")
+// later is d later on a test's virtual clock.
+func later(d time.Duration) {
+	time.Sleep(d) // sleep-ok: the clock of synctest
+}
+
+// unknownThere are the sessions, of those that an archive has of machine's Orca in folder, that nobody is given.
+func unknownThere(d *Devices, machine, folder string, sessions ...string) (unknown []string) {
+	owners := d.UnknownOwners(machine)
+	for _, session := range sessions {
+		if owners != nil && owners(session, folder) {
+			unknown = append(unknown, session)
 		}
+	}
+	return unknown
+}
+
+// Of the sessions something is kept of from before that, the computer is asked while a folder is blocked, until it answers and again when it
+// may know more. Only its word about one that it was asked of counts, for the next manager too. One that it says nothing of stays unknown.
+func TestTheComputerSaysWhoseChatsOldSessionsAre(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newHeldMem()
+		putHeld(t, st, "maybe", "a", db.HeldFailed, db.HeldUnclear, time.Now())
+		d, _ := heldDevices(t, st, time.Hour)
+		var mu sync.Mutex
+		var told []string
+		d.opts.HiddenAgentDirsChanged = func(machine string) { mu.Lock(); defer mu.Unlock(); told = append(told, machine) }
+		n, up := botNode(), make(chan struct{})
+		n.listed = []string{"second"}
+		var asked [][]wireids.SessionID
+		var answer proto.SessionsBots
+		failing := errors.New("busy")
+		n.whose = func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			slices.Sort(sessions)
+			asked = append(asked, sessions)
+			return answer, failing
+		}
+		t.Cleanup(func() { later(time.Minute) }) // a question that is under way when the machine is let go ends
+		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
+		all := []string{"archived", "plain", "second", "gone", "archived"}
+		var archive any = "first"
+		learn := func() { d.LearnBotChats("mac", archive, func() []string { return all }) }
+		want := func(what string, times, tellings int, last ...wireids.SessionID) {
+			t.Helper()
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			if len(asked) != times || len(told) != tellings || times > 0 && last != nil && !slices.Equal(asked[times-1], last) {
+				t.Errorf("%s: asked %v, want %d times and last %v; told %d times, want %d", what, asked, times, last, len(told), tellings)
+			}
+		}
+		unknown := func(what string, want ...string) {
+			t.Helper()
+			if got := unknownThere(d, "mac", "/bots/helper", "archived", "plain", "maybe", "gone"); !slices.Equal(got, want) {
+				t.Errorf("%s: %q are given to nobody, want %q", what, got, want)
+			}
+		}
+		learn()
+		d.LearnBotChats("nope", archive, nil)
+		unknown("no rule")
+		block(t, m, "/bots/helper")
+		learn()
+		want("away", 0, 1)
+		unknown("away", "archived", "plain", "maybe", "gone")
+		close(up)
+		later(time.Second)
+		learn()
+		want("a computer that does not answer", 1, 1, "archived", "gone", "maybe", "plain")
+		learn()
+		later(botChatsAgain - time.Second)
+		want("not at once again", 1, 1)
+		unknown("not answered", "archived", "plain", "maybe", "gone")
+		mu.Lock()
 		chat := func(id wireids.SessionID, bot proto.BotID) proto.SessionOfBot {
 			return proto.SessionOfBot{SessionID: id, Bot: proto.BotRef{ID: bot, Name: "Helper"}, Folder: "/work/site", Home: "/bots/helper"}
 		}
-		return proto.SessionsBots{Chats: []proto.SessionOfBot{chat("archived", "b1"), chat("maybe", "b1"), chat("not-asked", "b1"), chat("plain", "")}}, nil
-	}
-	m := laterMachine(t, d, "mac", "Studio Mac", n, up)
-	eventually(t, 5*time.Second, "the list", func() bool { return len(m.sessionList()) == 1 })
-	times := func() int { mu.Lock(); defer mu.Unlock(); return len(asked) }
-	learn := func() {
-		d.LearnBotChats("mac", func() []string { return []string{"archived", "plain", "second", "archived"} })
-	}
-	learn()
-	m.botChats.mu.Lock()
-	early := m.botChats.asked
-	m.botChats.mu.Unlock()
-	if d.LearnBotChats("nope", nil); early != nil {
-		t.Fatal("asked while nothing is blocked")
-	}
-	block(t, m, "/bots/helper")
-	learn()
-	eventually(t, 5*time.Second, "the question", func() bool { return times() == 1 })
-	eventually(t, 5*time.Second, "that it was not answered", func() bool {
-		m.botChats.mu.Lock()
-		defer m.botChats.mu.Unlock()
-		return m.botChats.asked == nil
+		failing, answer = nil, proto.SessionsBots{Chats: []proto.SessionOfBot{chat("archived", "b1"), chat("maybe", "b1"), chat("not-asked", "b1"), chat("gone", "")},
+			Nobodys: []wireids.SessionID{"plain", "archived", "not-asked-either"}}
+		mu.Unlock()
+		later(2 * time.Second)
+		want("by itself a while later", 2, 2, "archived", "gone", "maybe", "plain")
+		unknown("answered", "gone")
+		if got := blockedNow(d, "mac"); got != "[archived maybe]" {
+			t.Errorf("the bot's chats: %s", got)
+		}
+		if got := unknownThere(d, "mac", "/bots/helper", "not-asked", "not-asked-either"); len(got) != 2 {
+			t.Errorf("its word of one that it was not asked of counts: only %q are unknown", got)
+		}
+		learn()
+		later(time.Hour)
+		want("answered", 2, 2)
+
+		say := func() { _ = n.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{}) }
+		say()
+		want("its bots changed", 3, 2, "gone")
+		mu.Lock()
+		answer = proto.SessionsBots{Nobodys: []wireids.SessionID{"gone"}}
+		mu.Unlock()
+		say()
+		want("and again at once", 3, 2)
+		later(botChatsPause)
+		want("a moment later", 4, 3, "gone")
+		unknown("all known")
+		say()
+		later(time.Hour)
+		want("nothing left to ask", 4, 3)
+
+		archive, all = "second", append(all, "new")
+		learn()
+		want("another archive", 5, 3, "new")
+		learn()
+		later(time.Hour)
+		want("the same archive", 5, 3)
+		block(t, m, "")
+		putHeld(t, st, "held-later", "b", db.HeldFailed, db.HeldUnclear, time.Now())
+		d.held.mu.Lock()
+		d.held.loaded = false
+		d.held.mu.Unlock()
+		learn()
+		want("a message held later, while nothing is blocked", 5, 4)
+		block(t, m, "/bots/helper")
+		learn()
+		want("a message held later", 6, 5, "held-later")
+		n.drop()
+		later(time.Minute)
+		learn()
+		want("another connection", 7, 5, "held-later", "new")
+
+		block(t, m, "/work")
+		if got := blockedNow(d, "mac"); got != "[archived maybe]" {
+			t.Errorf("by the folder they work in: %s", got)
+		}
+		if got := unknownThere(d, "mac", "/bots/helper", "new"); len(got) != 0 {
+			t.Errorf("in a folder that is not blocked: %q", got)
+		}
+		block(t, m, "")
+		unknown("lifted")
+		if d.UnknownOwners("mac") != nil || d.UnknownOwners("nope") != nil {
+			t.Error("unknown owners while nothing is blocked")
+		}
+		later(time.Minute)
+		next := newTestDevices(t)
+		next.opts.Store = st
+		block(t, offlineMachine(next, "mac", "Studio Mac"), "/bots/helper")
+		block(t, offlineMachine(next, "win", "Office PC"), "/bots/helper")
+		if got := blockedNow(next, "mac"); got != "[archived maybe]" {
+			t.Errorf("after a restart, away: %s", got)
+		}
+		if got := unknownThere(next, "mac", "/bots/helper", "archived", "plain", "maybe", "gone", "new"); !slices.Equal(got, []string{"new"}) {
+			t.Errorf("after a restart, away: %q are unknown", got)
+		}
+		if got := unknownThere(next, "win", "/bots/helper", "plain"); len(got) != 1 {
+			t.Errorf("the same id on another computer: %q", got)
+		}
 	})
-	learn() // not at once
-	mu.Lock()
-	failing = false
-	mu.Unlock()
-	m.botChats.mu.Lock()
-	m.botChats.askAgain = time.Time{}
-	m.botChats.mu.Unlock()
-	learn()
-	eventually(t, 5*time.Second, "the answer", func() bool { return blockedNow(d, "mac") == "[archived maybe]" })
-	learn()
-	if want := []wireids.SessionID{"archived", "maybe", "plain"}; times() != 2 || !slices.Equal(asked[1], want) {
-		t.Errorf("asked %v, want %v twice", asked, want)
-	}
-	eventually(t, 5*time.Second, "the rows told anew", func() bool { mu.Lock(); defer mu.Unlock(); return len(told) == 2 }) // the rule, and this
-	eventually(t, 5*time.Second, "that it is kept", func() bool {
-		var book botChatBook
-		found, err := st.Setting(t.Context(), botChatsKey("mac"), &book)
-		return found && err == nil && book.Chats["maybe"].Bot.ID == "b1" && book.Homes["b1"] == "/bots/helper"
+}
+
+// What the computer says while the answer to a question is on its way may be news that the answer does not have: it is asked again.
+func TestNewsWhileTheComputerAnswers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newTestDevices(t)
+		d.opts.Store = newMemStore()
+		up, asked := make(chan struct{}), atomic.Int32{}
+		close(up)
+		n := botNode()
+		n.whose = func([]wireids.SessionID) (proto.SessionsBots, error) {
+			if asked.Add(1) == 1 {
+				_ = n.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+				later(time.Second)
+				return proto.SessionsBots{}, nil
+			}
+			return proto.SessionsBots{Nobodys: []wireids.SessionID{"old"}}, nil
+		}
+		t.Cleanup(func() { later(time.Minute) })
+		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
+		later(time.Second)
+		block(t, m, "/bots/helper")
+		d.LearnBotChats("mac", "archive", func() []string { return []string{"old"} })
+		later(time.Minute)
+		if got := unknownThere(d, "mac", "/bots/helper", "old"); len(got) != 0 || asked.Load() != 2 {
+			t.Errorf("unknown %q, asked %d times", got, asked.Load())
+		}
 	})
-	next := newTestDevices(t)
-	next.opts.Store = st
-	offlineMachine(next, "mac", "Studio Mac")
-	if got := blockedNow(next, "mac"); got != "[archived maybe]" {
-		t.Errorf("after a restart, away: %s", got)
+}
+
+// An older computer does not know the question, or has no word for a chat of nobody's. It is asked again only as seldom as one that fails,
+// or not at all, and nothing is known meanwhile.
+func TestAnOlderComputerIsNoWordOfWhoseChatItIs(t *testing.T) {
+	t.Run("without the method", func(t *testing.T) {
+		olderComputer(t, 11, &rpc.Error{Code: "method_not_found", Message: "unknown method"})
+	})
+	t.Run("without a word for nobody's", func(t *testing.T) { olderComputer(t, 1, nil) })
+}
+
+func olderComputer(t *testing.T, most int32, answer error) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newTestDevices(t)
+		d.opts.Store = newMemStore()
+		up, asked := make(chan struct{}), atomic.Int32{}
+		close(up)
+		n := botNode()
+		n.whose = func([]wireids.SessionID) (proto.SessionsBots, error) {
+			asked.Add(1)
+			return proto.SessionsBots{}, answer
+		}
+		t.Cleanup(func() { later(time.Minute) })
+		m := laterMachine(t, d, "mac", "Studio Mac", n, up)
+		later(time.Second)
+		block(t, m, "/bots/helper")
+		for range 10 {
+			d.LearnBotChats("mac", "archive", func() []string { return []string{"gone"} })
+			later(botChatsAgain)
+		}
+		if got := unknownThere(d, "mac", "/bots/helper", "gone"); len(got) != 1 || asked.Load() == 0 || asked.Load() > most {
+			t.Errorf("unknown %q, asked %d times", got, asked.Load())
+		}
+	})
+}
+
+// What nobody is given: a session of an unknown owner in a blocked folder, or one whose folder is not known. The computer's own words, the
+// sessions it is to list whatever the rules say, a rule that is off or only hides, and other folders keep one from it. While the rules
+// cannot be read, any may be.
+func TestWhatNobodyIsGiven(t *testing.T) {
+	st := &unreadStore{memStore: newMemStore()}
+	d := newTestDevices(t)
+	d.opts.Store = st
+	m := offlineMachine(d, "mac", "Studio Mac")
+	m.info.Home = "/home/user"
+	st.unread.Store(true)
+	if got := unknownThere(d, "mac", "/work/site", "old"); len(got) != 1 {
+		t.Errorf("rules that are not read: %q", got)
+	}
+	st.unread.Store(false)
+	m.hiddenDirs.failedAt = time.Time{}
+	block(t, m, "~/bots")
+	d.SetKeep(map[string][]string{"mac": {"kept"}})
+	m.takeRows([]proto.Session{{SessionID: "chat", Cwd: "/work/site", Hierarchy: &proto.SessionHierarchy{Bot: &proto.BotRef{ID: "b1"}}}, {SessionID: "row", Cwd: "/home/user/bots/helper"}})
+	for _, c := range []struct {
+		what, session, folder string
+		want                  bool
+	}{
+		{"nobody knows", "old", "/home/user/bots/helper", true},
+		{"no folder", "old", "", true},
+		{"another folder", "old", "/work/site", false},
+		{"a bot's", "chat", "/home/user/bots/helper", false}, // blocked by what is known of it (BlockedBotChats)
+		{"kept", "kept", "/home/user/bots/helper", false},
+		{"listed without a word of a bot", "row", "/home/user/bots/helper", true},
+	} {
+		if got := len(unknownThere(d, "mac", c.folder, c.session)) == 1; got != c.want {
+			t.Errorf("%s: %t", c.what, got)
+		}
 	}
 }
 
-// A computer is asked once on each connection, and once more a while after it did not answer.
-func TestWhenTheComputerIsAskedWhoseChats(t *testing.T) {
-	var c botChats
-	first, second, now := new(rpc.Peer), new(rpc.Peer), time.Now()
-	want := func(what string, peer *rpc.Peer, at time.Duration, asks bool) {
+// A call about an archived session of Orca's whose owner is unknown is answered as for one that is not there, and gets nowhere: it is not
+// sent, not held for later, and not said to be a bot's. What lets go of something goes, and any other session is as before.
+func TestCallsAboutASessionOfAnUnknownOwner(t *testing.T) {
+	d := newTestDevices(t)
+	d.opts.Store = newMemStore()
+	m := offlineMachine(d, "mac", "Studio Mac")
+	block(t, m, "/bots/helper")
+	m.sessions = []proto.Session{{SessionID: "listed", Cwd: "/work/site"}}
+	m.sessionOffsets = m.takeRows(m.sessions)
+	row := func(folder, source string) proto.Session {
+		return proto.Session{Cwd: folder, SourceKind: proto.SourceRuntime, SourceInstanceID: source}
+	}
+	archive := map[string]proto.Session{"old": row("/bots/helper", proto.EngineOrca), "elsewhere": row("/work/site", proto.EngineOrca), "other": row("/bots/helper", "another")}
+	refused := func(method, session string) bool {
 		t.Helper()
-		if got := c.asks(peer, now.Add(at)); got != asks {
-			t.Errorf("%s: %t", what, got)
+		err := m.refuseBlockedBot(t.Context(), method, map[string]string{"session_id": session})
+		var said *rpc.Error
+		if err != nil && (!errors.As(err, &said) || said.Code != proto.CodeNotFound) {
+			t.Errorf("%s %s: %v", method, session, err)
+		}
+		return err != nil
+	}
+	if refused("session.items", "old") {
+		t.Error("refused where there is no archive")
+	}
+	read := false
+	d.opts.ArchivedRow = func(machine, session string) (proto.Session, bool, bool) {
+		row, ok := archive[session]
+		return row, ok && read && machine == "mac", read
+	}
+	for session, want := range map[string]bool{"old": true, "elsewhere": true, "listed": false} {
+		if got := refused("session.items", session); got != want {
+			t.Errorf("before the archive is read: %s: %t", session, got)
 		}
 	}
-	want("before the book is read", first, 0, false)
-	c.read = true
-	want("away", nil, 0, false)
-	want("here", first, 0, true)
-	want("the same connection", first, time.Hour, false)
-	want("back", second, 0, true)
-	c.unanswered(now)
-	want("no answer, at once", second, botChatsAgain-time.Second, false)
-	want("no answer, later", second, botChatsAgain, true)
-	want("and once", second, 2*botChatsAgain, false)
+	read = true
+	for _, method := range []string{"session.items", "session.send", "session.watch"} {
+		for session, want := range map[string]bool{"old": true, "elsewhere": false, "other": false, "not archived": false, "listed": false} {
+			if got := refused(method, session); got != want {
+				t.Errorf("%s: %s: %t", method, session, got)
+			}
+		}
+	}
+	if refused("session.unwatch", "old") {
+		t.Error("the end of a watch is refused")
+	}
+	d.opts.HeldChanged = func(string) { t.Error("something is held") }
+	if _, err := d.Call(t.Context(), heldSend("mac", "old", "a", "hello")); err == nil || len(d.heldSessions("mac")) != 0 {
+		t.Errorf("a message to it: %v, held %v", err, d.heldSessions("mac"))
+	}
+	block(t, m, "")
+	if refused("session.items", "old") {
+		t.Error("refused after the lift")
+	}
+}
+
+// A computer that has been away since this manager started has not said where its home is. A rule with "~", or with another name of the
+// home, holds then too: for the chats known as a bot's, for those nobody knows, and for its cards.
+func TestARuleHoldsBeforeTheComputerSaysItsHome(t *testing.T) {
+	for _, rule := range []string{"~/.orca/bots/helper", "/home/user/.orca/bots/helper", "/data/home/user/.orca/bots/*"} {
+		d := newTestDevices(t)
+		d.opts.Store = newMemStore()
+		m := offlineMachine(d, "mac", "Studio Mac")
+		m.takeRows([]proto.Session{{SessionID: "chat", Cwd: "/data/home/user/.orca/bots/helper", Hierarchy: &proto.SessionHierarchy{Bot: &proto.BotRef{ID: "b1", Home: true}}}})
+		block(t, m, rule)
+		check := func(home string) {
+			t.Helper()
+			const folder, other = "/data/home/user/.orca/bots/helper", "/data/home/user/work/helper"
+			if got := blockedNow(d, "mac"); got != "[chat]" || len(unknownThere(d, "mac", folder, "old")) != 1 || !d.BlocksAgentSession("mac", "s", folder) || !d.BlocksAgentFolder("mac", folder) {
+				t.Errorf("%s, home %q: the bot's chats %s, unknown %q", rule, home, got, unknownThere(d, "mac", folder, "old"))
+			}
+			if len(unknownThere(d, "mac", other, "old")) != 0 || d.BlocksAgentSession("mac", "s", other) || d.BlocksAgentFolder("mac", other) {
+				t.Errorf("%s, home %q: another folder is blocked too", rule, home)
+			}
+		}
+		check("")
+		m.mu.Lock()
+		m.info.Home, m.info.HomeReal = "/home/user", "/data/home/user"
+		m.mu.Unlock()
+		check("/home/user")
+	}
 }
 
 // unreadStore is a store that can be written while it cannot be read.
@@ -220,6 +463,27 @@ func TestTheBookOfABotsChatsIsBounded(t *testing.T) {
 	}
 	if len(c.book.Chats) != botChatsKept || c.folders("0") != nil || c.folders("1") != nil || c.folders("2") == nil {
 		t.Errorf("%d kept, the oldest %v %v %v", len(c.book.Chats), c.folders("0"), c.folders("1"), c.folders("2"))
+	}
+}
+
+// Those seen to be nobody's are bounded too, and none is one that is known as a bot's.
+func TestTheBookOfNobodysChatsIsBounded(t *testing.T) {
+	var c botChats
+	now := time.Now()
+	c.put("chat", botChat{Bot: proto.BotRef{ID: "b1"}, Seen: now}, "")
+	c.putNobodys("chat", now)
+	for i := range botChatsKept + 1 {
+		c.putNobodys(fmt.Sprint(i), now.Add(time.Duration(i)*time.Second))
+	}
+	if len(c.book.Nobodys) != botChatsKept || !c.unknown("0") || c.unknown("1") || c.unknown("chat") || c.bot("chat").ID != "b1" {
+		t.Errorf("%d kept, unknown: %t %t %t", len(c.book.Nobodys), c.unknown("0"), c.unknown("1"), c.unknown("chat"))
+	}
+	c.changed = false
+	if c.putNobodys("1", now.Add(time.Hour)); c.changed {
+		t.Error("the same again is written")
+	}
+	if c.put("1", botChat{Bot: proto.BotRef{ID: "b1"}, Seen: now}, ""); c.bot("1").ID != "b1" || len(c.book.Nobodys) != botChatsKept-1 {
+		t.Error("one that is given to a bot is still nobody's")
 	}
 }
 

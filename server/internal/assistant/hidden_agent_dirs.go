@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,11 +58,8 @@ func (s *Service) hiddenByDirectory(machine string, sess proto.Session) bool {
 	if fleetIsAssistant(m, sess) {
 		return false
 	}
-	if home == "" {
-		home = m.Home
-	}
-	matched := proto.DirPatternMatchedOn(sess.Cwd, home, m.HomeReal, patterns) != ""
-	return matched && !s.directorySessionSupervised(machine, sess.SessionID)
+	matched := proto.DirPatternMatchedOn(sess.Cwd, cmp.Or(home, m.Home), m.HomeReal, patterns) != ""
+	return matched && !s.directorySessionSupervised(machine, sess.SessionID) || fleetinventory.Withheld(s.agentDirs, machine, &sess)
 }
 
 func (s *Service) directoryHiddenSession(machine, sid string) bool {
@@ -81,9 +80,7 @@ func (s *Service) workspaceDirHidden(ctx context.Context, machine string) func(s
 		return nil
 	}
 	m, _ := s.fleetMachineByID(canon, false)
-	if home == "" {
-		home = m.Home
-	}
+	home = cmp.Or(home, m.Home)
 	return func(cwd string) bool {
 		return cwd != "" && proto.DirPatternMatchedOn(cwd, home, m.HomeReal, patterns) != ""
 	}

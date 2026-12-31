@@ -25,7 +25,7 @@ var goalVerdictWait = 5 * time.Second
 const goalVerdictPoll = 200 * time.Millisecond
 
 // Why a start's goal cannot be had: refused before anything starts, in the words the node's other start refusals use
-// (ultracode.go), which the caller may put on the task.
+// (agentexec/claude/ultracode), which the caller may put on the task.
 const (
 	goalNotClaude  = "只有新起的 Claude Code 或 Codex Agent 才能设开始时目标"
 	goalResumed    = "恢复的会话不设开始时目标（会覆盖它原来的目标）"

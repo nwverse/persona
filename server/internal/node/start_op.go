@@ -703,7 +703,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 			return nil, errors.New("creation identifier cannot adopt existing history")
 		}
 	}
-	if !wantsUltracode(p.Ultracode) {
+	if p.Ultracode != nil && !*p.Ultracode {
 		p.Ultracode = nil // off is what a new process is anyway: as if left out (no checks, no command)
 	}
 	if p.Ultracode != nil {
@@ -720,7 +720,7 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil { // what runtimeStart below would start it in
 			kind = "runtime"
 		}
-		if err := n.checkUltracodeStart(ctx, p.Ultracode, kind); err != nil {
+		if err := n.checkUltracodeStart(ctx, kind); err != nil {
 			return nil, err
 		}
 	}

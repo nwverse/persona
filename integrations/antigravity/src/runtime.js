@@ -46,7 +46,7 @@ import {
 } from "./start-gate.js";
 import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createPendingModels,PENDING_MODEL}from"./pending-model.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead,isScheduledHead,resolveEffectiveContextWindow}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{nonDaemonShell,backgroundNotice,backgroundRow,backgroundStart,extractBackground,foldBackgroundSteps,isFailedPlannerStep,isServerRestartNotice,sameBgSteps,toolName}from"./background.js";import{daemonBinary,mcpServers,contextOpening}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,rmSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir,stateDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,isPidDead,sanitizeCancelToken,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,findConfiguredModel,isOrchestratorModel,mapModels,SIGNIN_TIMEOUT}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo,streamedNotFound}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import { usageAccountFromQuota } from "./usage.js";
 import { createUsageWindows } from "./usage-windows.js";
-import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyDirsOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicyChunks,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy,TASK_RULES_DIR_NAME}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,applyHandoffIdentities,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,itemsStateCacheStats,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,markImmutableSteps,plannerHasMoreCalls,resolveProjectedHistory,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,isSilentFinishTailNoise,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",SIGN_IN_ERROR="agy reported a sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",PERSONA_TITLE=".persona-title",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
+import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyDirsOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicyChunks,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy,TASK_RULES_DIR_NAME}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,applyHandoffIdentities,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,indexMediaSteps,indexMediaStepsAsync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,itemsStateCacheStats,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,markImmutableSteps,plannerHasMoreCalls,resolveProjectedHistory,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,readTranscriptTailSliceAsync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,isSilentFinishTailNoise,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",SIGN_IN_ERROR="agy reported a sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",PERSONA_TITLE=".persona-title",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
 const AGY_FAILED_STEP_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"]);
 function isPlannerErrorStepMeta(step) {
   if (step?.type !== "PLANNER_RESPONSE") return false;
@@ -4683,7 +4683,206 @@ async function item(params, ctx = {}) {
   return found;
 }
 
-async function image(params, ctx = {}){if(ctx?.signal?.aborted)throw abortErr(ctx.signal);const rawId=ownedId(params.session_id);if(typeof params.item_id=="string"){const bDir=brainDirOf(rawId),cpMedia=await tryCheckpointItemAsync(rawId,params.item_id,"interactive",ctx?.signal,!0),cpFound=cpMedia&&await readMediaImage(cpMedia,bDir);if(cpFound)return cpFound;const{steps}=await prepareTranscript(rawId,{checkError:!1,signal:ctx?.signal,priority:"interactive"}),{media}=await stepsToItemsAsync(steps,{brainDir:bDir,includeMedia:!0,mediaItemId:params.item_id,signal:ctx?.signal,priority:"interactive"}),found=media&&await readMediaImage(media,bDir);if(found)return found}throw new RpcError("Antigravity image not found","not_found")}const a2aTokens=new Map;async function mcpServersFor(pid,isAsst,isGuest){const guest=isGuest===!0||typeof pid=="string"&&pid.startsWith(PREFIX)&&isGuestSession(pid.slice(PREFIX.length));if (!existsSync(personadBin)) {
+const IMAGE_MEDIA_CACHE_MAX_SESSIONS = 64;
+const IMAGE_MEDIA_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const imageIndexFlights = new Map();
+const imageTailFlights = new Map();
+const imageMediaCache = new Map();
+const baseStepsMediaCache = new WeakMap();
+let imageMediaCacheBytes = 0;
+
+function imageMediaMapBytes(mediaMap) {
+  let bytes = 64;
+  for (const [id, ref] of mediaMap) {
+    bytes += 128 + id.length * 2;
+    if (typeof ref?.uri === "string") bytes += ref.uri.length * 2;
+    if (typeof ref?.data === "string") bytes += ref.data.length * 2;
+  }
+  return bytes;
+}
+
+function imageDiskVersionKey(rawId, ver) {
+  if (!ver) return "";
+  const notice = modeNotices.get(rawId);
+  const noticeKey = notice ? `${notice.at}:${notice.created_at || ""}` : "";
+  return `${ver.target}|${ver.dev}|${ver.ino}|${ver.size}|${ver.fileMeta}|${ver.receiptVersion}|m${sentMsgVersionOf(rawId)}|n${noticeKey}`;
+}
+
+function getCachedImageMedia(rawId, versionKey) {
+  if (!versionKey) return null;
+  const entry = imageMediaCache.get(rawId);
+  if (!entry || entry.versionKey !== versionKey) return null;
+  imageMediaCache.delete(rawId);
+  imageMediaCache.set(rawId, entry);
+  return entry.media;
+}
+
+function saveCachedImageMedia(rawId, versionKey, media) {
+  if (!versionKey || !(media instanceof Map)) return;
+  const prev = imageMediaCache.get(rawId);
+  if (prev) {
+    imageMediaCacheBytes = Math.max(0, imageMediaCacheBytes - prev.bytes);
+    imageMediaCache.delete(rawId);
+  }
+  const bytes = imageMediaMapBytes(media);
+  if (bytes > IMAGE_MEDIA_CACHE_MAX_BYTES) return;
+  while (
+    imageMediaCache.size >= IMAGE_MEDIA_CACHE_MAX_SESSIONS ||
+    (imageMediaCache.size > 0 && imageMediaCacheBytes + bytes > IMAGE_MEDIA_CACHE_MAX_BYTES)
+  ) {
+    const oldestKey = imageMediaCache.keys().next().value;
+    const oldest = imageMediaCache.get(oldestKey);
+    if (oldest) imageMediaCacheBytes = Math.max(0, imageMediaCacheBytes - oldest.bytes);
+    imageMediaCache.delete(oldestKey);
+  }
+  imageMediaCache.set(rawId, { versionKey, media, bytes });
+  imageMediaCacheBytes += bytes;
+}
+
+async function tryLiveTurnMediaAsync(rawId, pid, itemId, signal) {
+  const turn = liveOverlay(pid);
+  if (!turn || awaitingEcho(pid) || modeNotices.has(rawId)) return null;
+  const proj = [...turn.priorPending, ...turn.liveSteps];
+  stampProjectedIdentities(proj, turn.base.branch || "");
+  const liveMedia = indexMediaSteps(proj, { stepOffset: turn.base.steps.length });
+  const liveHit = liveMedia.get(itemId);
+  if (liveHit) return liveHit;
+  const baseSteps = turn.base.steps;
+  let baseMedia = baseStepsMediaCache.get(baseSteps);
+  if (!baseMedia) {
+    baseMedia = await joinCoalescedFlight(
+      imageIndexFlights,
+      `${rawId}:live-base:${baseSteps.length}`,
+      "interactive",
+      signal,
+      async (ctrl) => {
+        const indexed = await indexMediaStepsAsync(baseSteps, {
+          signal: ctrl.signal,
+          priority: priorityName(ctrl.prio),
+          _ctrl: ctrl,
+        });
+        baseStepsMediaCache.set(baseSteps, indexed);
+        return indexed;
+      },
+    );
+  }
+  return baseMedia.get(itemId) || null;
+}
+
+async function tryCheckpointTailMediaAsync(rawId, pid, bDir, itemId, signal) {
+  if ((liveOverlay(pid) && !awaitingEcho(pid)) || unexportedTurns.has(rawId) || modeNotices.has(rawId)) {
+    return null;
+  }
+  const m = /^(\d+)(?:@|#)/.exec(itemId);
+  if (!m) return null;
+  const targetSeq = Number(m[1]);
+  if (!(targetSeq > 0)) return null;
+  const ver = transcriptVersion(bDir, true);
+  if (!ver) return null;
+  const cpIndex = getCheckpointIndex(ver.target);
+  if (!cpIndex || !Array.isArray(cpIndex.blocks) || cpIndex.blocks.length < 2) return null;
+  if (ver.dev !== cpIndex.dev || ver.ino !== cpIndex.ino || ver.size <= cpIndex.byteLength) return null;
+  const lastBlk = cpIndex.blocks[cpIndex.blocks.length - 1];
+  if (!lastBlk || targetSeq < lastBlk.minStepSeq) return null;
+  const pastCheckpoint = targetSeq > cpIndex.maxSeq;
+  const byteStart = pastCheckpoint ? cpIndex.byteLength : lastBlk.byteOffset;
+  const stepOffset = pastCheckpoint ? cpIndex.stepCount : lastBlk.stepIndex;
+  const sliceBytes = ver.size - byteStart;
+  if (byteStart <= 0 || sliceBytes <= 0 || sliceBytes > HUGE_TRANSCRIPT_READ_BYTES || sliceBytes >= ver.size) {
+    return null;
+  }
+  const flightKey = `${rawId}:${ver.fileMeta}:${byteStart}:${ver.size}`;
+  const tailMedia = await joinCoalescedFlight(imageTailFlights, flightKey, "interactive", signal, async (ctrl) => {
+    const rawTail = await readTranscriptTailSliceAsync(ver.target, byteStart, ver.size, {
+      dev: cpIndex.dev,
+      ino: cpIndex.ino,
+      minStepIndex: pastCheckpoint ? cpIndex.maxSeq : lastBlk.minStepSeq - 1,
+      signal: ctrl.signal,
+      priority: priorityName(ctrl.prio),
+      _parentCtrl: ctrl,
+    });
+    if (!rawTail) return null;
+    const steps = applyHandoffIdentities(rawTail, cpIndex.branch || "", bDir, stepOffset);
+    return indexMediaStepsAsync(steps, {
+      stepOffset,
+      signal: ctrl.signal,
+      priority: priorityName(ctrl.prio),
+      _ctrl: ctrl,
+    });
+  });
+  return tailMedia?.get(itemId) || null;
+}
+
+async function loadCoalescedImageMediaAsync(rawId, bDir, signal) {
+  return joinCoalescedFlight(imageIndexFlights, rawId, "interactive", signal, async (ctrl) => {
+    const verBefore = transcriptVersion(bDir, true);
+    const keyBefore = imageDiskVersionKey(rawId, verBefore);
+    const transcript = await prepareTranscript(rawId, {
+      checkError: false,
+      signal: ctrl.signal,
+      priority: priorityName(ctrl.prio),
+      _parentCtrl: ctrl,
+    });
+    const media = await indexMediaStepsAsync(transcript.steps, {
+      signal: ctrl.signal,
+      priority: priorityName(ctrl.prio),
+      _ctrl: ctrl,
+    });
+    const verAfter = transcriptVersion(bDir, true);
+    const keyAfter = imageDiskVersionKey(rawId, verAfter);
+    const stableKey = !transcript.synthetic && keyBefore && keyBefore === keyAfter ? keyAfter : "";
+    if (stableKey) saveCachedImageMedia(rawId, stableKey, media);
+    return { media, versionKey: stableKey || keyAfter, synthetic: !!transcript.synthetic };
+  });
+}
+
+async function image(params, ctx = {}) {
+  if (ctx?.signal?.aborted) throw abortErr(ctx.signal);
+  const rawId = ownedId(params.session_id);
+  if (typeof params.item_id === "string" && params.item_id) {
+    const pid = toPersonaId(rawId);
+    const bDir = brainDirOf(rawId);
+    const itemId = params.item_id;
+    const hasLive = !!(liveOverlay(pid) && !awaitingEcho(pid));
+    if (!hasLive && !unexportedTurns.has(rawId)) {
+      const cached = getCachedImageMedia(rawId, imageDiskVersionKey(rawId, transcriptVersion(bDir, true)));
+      if (cached) {
+        const hit = cached.get(itemId);
+        if (hit) {
+          const decoded = await readMediaImage(hit, bDir);
+          if (decoded) return decoded;
+        }
+        throw new RpcError("Antigravity image not found", "not_found");
+      }
+    }
+    if (hasLive) {
+      const liveMedia = await tryLiveTurnMediaAsync(rawId, pid, itemId, ctx?.signal);
+      const liveFound = liveMedia && await readMediaImage(liveMedia, bDir);
+      if (liveFound) return liveFound;
+    }
+    const tailMedia = await tryCheckpointTailMediaAsync(rawId, pid, bDir, itemId, ctx?.signal);
+    const tailFound = tailMedia && await readMediaImage(tailMedia, bDir);
+    if (tailFound) return tailFound;
+    const cpMedia = await tryCheckpointItemAsync(rawId, itemId, "interactive", ctx?.signal, true);
+    const cpFound = cpMedia && await readMediaImage(cpMedia, bDir);
+    if (cpFound) return cpFound;
+    let indexed = await loadCoalescedImageMediaAsync(rawId, bDir, ctx?.signal);
+    let media = indexed.media.get(itemId);
+    if (!media) {
+      const liveNow = !!(liveOverlay(pid) && !awaitingEcho(pid));
+      const keyNow = !liveNow && !unexportedTurns.has(rawId)
+        ? imageDiskVersionKey(rawId, transcriptVersion(bDir, true))
+        : "";
+      if (liveNow !== hasLive || indexed.synthetic || (keyNow && keyNow !== indexed.versionKey)) {
+        indexed = await loadCoalescedImageMediaAsync(rawId, bDir, ctx?.signal);
+        media = indexed.media.get(itemId);
+      }
+    }
+    const found = media && await readMediaImage(media, bDir);
+    if (found) return found;
+  }
+  throw new RpcError("Antigravity image not found", "not_found");
+}const a2aTokens=new Map;async function mcpServersFor(pid,isAsst,isGuest){const guest=isGuest===!0||typeof pid=="string"&&pid.startsWith(PREFIX)&&isGuestSession(pid.slice(PREFIX.length));if (!existsSync(personadBin)) {
   if (options.verifyPersonaMcp) {
     log(JSON.stringify({event:"agy_mcp_preload",outcome:"failed",reason:"node_program_missing"}));
     throw new RpcError("Antigravity could not find the Persona node program.", "agy_mcp_unavailable", { delivered: "none", retryable: true });

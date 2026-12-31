@@ -168,6 +168,12 @@ class Store:
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA secure_delete = ON")
+        # WAL lets the WebSocket receive loop and background history/feed writes read and write concurrently
+        # without "database is locked"; busy_timeout waits out short contention instead of failing, and NORMAL is
+        # crash-safe enough for this cache. secure_delete still zeroes deleted bytes inside the database.
+        self._db.execute("PRAGMA busy_timeout = 5000")
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = NORMAL")
         self._db.executescript(SCHEMA)
         columns = {r["name"] for r in self._db.execute("PRAGMA table_info(sends)")}
         if "account" not in columns:
@@ -316,8 +322,17 @@ class Store:
                     "UPDATE trusted_requests SET account = ? WHERE id = ? AND account = ''", (owner, req_id),
                 )
 
+    def _checkpoint_wal(self):
+        """Truncate the WAL sidecar so deleted plaintext does not linger in larkx.db-wal after pruning. Best effort:
+        a concurrent reader or a filesystem without WAL must not break pruning or shutdown."""
+        try:
+            self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+
     def close(self):
         with self._lock:
+            self._checkpoint_wal()
             self._db.close()
 
     def _all(self, sql, *args):
@@ -744,6 +759,9 @@ class Store:
             self._db.commit()
             if gone > 0:
                 self._db.execute("VACUUM")
+            # VACUUM rebuilds the main file, but in WAL mode the deleted frames can still sit in the -wal sidecar.
+            # Truncate it so neither file keeps pruned plaintext on disk.
+            self._checkpoint_wal()
             return gone
 
     def owner_reactions(self, ids, account=""):
