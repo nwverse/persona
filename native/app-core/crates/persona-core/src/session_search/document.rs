@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::{Context, Query, Record, Time, markdown, valid_machine};
 use crate::agent_view_wire::{AgentPhase, AgentReason, AgentView};
 use crate::ids_wire::{MachineID, SessionID};
-use crate::state::AgentState;
+use crate::state::{AgentState, LegacySession, infer_view};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -20,17 +20,24 @@ pub(super) struct Session {
     state: Option<String>,
     status: Option<String>,
     view: Option<Record<AgentView>>,
+    #[serde(rename = "locallySeen")]
+    locally_seen: bool,
     assistant: bool,
     hidden_by_directory: bool,
     session_hidden: bool,
     hidden_in_agents: bool,
     archived: bool,
-    title: String,
+    bot: Option<Record<Bot>>,
+    title: Option<String>,
     cwd: String,
     repo_root: String,
     workspace_cwd: String,
     space_name: String,
-    slot_name: String,
+    space_kind: Option<String>,
+    host: Option<String>,
+    slot_id: Option<String>,
+    tab_id: Option<String>,
+    slot_name: Option<String>,
     branch: String,
     activity: String,
     agent: String,
@@ -40,8 +47,10 @@ pub(super) struct Session {
     launcher: String,
     model: String,
     pending_interactions: u32,
-    start_error: String,
-    turn_error: String,
+    start_error: Option<String>,
+    start_error_code: Option<String>,
+    turn_error: Option<String>,
+    turn_error_kind: Option<String>,
     failure_reason: String,
     attention_reason: String,
     asks: String,
@@ -49,6 +58,12 @@ pub(super) struct Session {
     todo: Option<Record<Todo>>,
     last_text: String,
     work: Option<Record<Work>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Bot {
+    #[serde(default)]
+    untitled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +113,28 @@ fn base(path: &str) -> &str {
     }
 }
 
+// ECMAScript trim includes the byte-order mark, but not NEXT LINE.
+fn web_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+}
+
+// Web's SHELL_PROMPT_TITLE on an already trimmed title. A space or tab after the colon
+// must therefore have text after it; only '/' and '~' can stand on their own.
+fn shell_prompt(title: &str) -> bool {
+    fn name(s: &str) -> bool {
+        let mut bytes = s.bytes();
+        bytes.next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    }
+    let Some((identity, path)) = title.split_once(':') else {
+        return false;
+    };
+    let Some((user, host)) = identity.split_once('@') else {
+        return false;
+    };
+    name(user) && name(host) && path.starts_with(['/', '~', ' ', '\t']) && !path.contains(['\r', '\n'])
+}
+
 fn any(targets: &[&str], fields: &[&str]) -> bool {
     targets.is_empty() || targets.iter().any(|t| fields.iter().any(|field| field.contains(t)))
 }
@@ -111,24 +148,31 @@ impl Session {
                 || self.status.as_ref().is_some_and(|s| !s.trim().is_empty()))
     }
 
-    // As in activityOf, use the manager's view when provided. A supplied state wins over host status.
+    // Web's activityOf reads a nonempty explicit state directly, otherwise it reads the
+    // view. Let the shared old-hub decoder decide which errors outrank the host status.
     fn activity_state(&self) -> AgentState {
-        let Some(view) = &self.view else {
-            let state = self.state.as_deref().filter(|s| !s.is_empty());
-            if state.is_none() {
-                if self.pending_interactions > 0 {
-                    return AgentState::NeedsYou;
-                }
-                // In the palette a legacy restart interruption is idle, not a host of unknown status.
-                if self.status.as_deref() == Some("interrupted") {
-                    return AgentState::Idle;
-                }
-            }
-            return AgentState::from_client(state, self.status.as_deref());
+        let inferred;
+        let view: &AgentView = if let Some(view) = &self.view {
+            view
+        } else if let Some(state) = self.state.as_deref().filter(|s| !s.is_empty()) {
+            return AgentState::from_client(Some(state), None);
+        } else {
+            inferred = infer_view(&LegacySession {
+                state: self.state.clone(),
+                status: self.status.clone(),
+                pending_interactions: Some(self.pending_interactions.into()),
+                start_error: self.start_error.clone(),
+                start_error_code: self.start_error_code.clone(),
+                turn_error: self.turn_error.clone(),
+                turn_error_kind: self.turn_error_kind.clone(),
+                ..LegacySession::default()
+            });
+            &inferred
         };
         match view.phase {
             AgentPhase::Working => AgentState::Working,
             AgentPhase::NeedsYou => AgentState::NeedsYou,
+            AgentPhase::Done if self.locally_seen => AgentState::Idle,
             AgentPhase::Unknown(_) => AgentState::Unknown,
             _ => match &view.reason {
                 Some(AgentReason::Unseen(_)) => AgentState::Unread,
@@ -138,6 +182,29 @@ impl Session {
                 _ => AgentState::Idle,
             },
         }
+    }
+
+    // sessionTitle with preferTab=false. The palette searches the original title as well,
+    // even when the tab replaces it. Localized placeholders are not part of the snapshot.
+    fn display_title(&self) -> &str {
+        if self.bot.as_ref().is_some_and(|bot| bot.untitled) {
+            return "";
+        }
+        let title = web_trim(self.title.as_deref().unwrap_or_default());
+        let tab = web_trim(self.slot_name.as_deref().unwrap_or_default());
+        let kind = self
+            .space_kind
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.host.as_deref());
+        if !tab.is_empty()
+            && matches!(kind, None | Some("" | "herdr" | "herdr-core"))
+            && self.slot_id.iter().chain(&self.tab_id).any(|id| !id.is_empty())
+            && (title.is_empty() || shell_prompt(title))
+        {
+            return tab;
+        }
+        if title.is_empty() { base(&self.cwd) } else { title }
     }
 
     fn failure(&self, state: AgentState) -> &str {
@@ -154,8 +221,8 @@ impl Session {
         }
         state == AgentState::NeedsYou
             || self.pending_interactions > 0
-            || !self.start_error.is_empty()
-            || !self.turn_error.is_empty()
+            || self.start_error.as_ref().is_some_and(|s| !s.is_empty())
+            || self.turn_error.as_ref().is_some_and(|s| !s.is_empty())
             || !self.attention_reason.is_empty()
             || !self.failure(state).is_empty()
             || self.work.as_ref().is_some_and(|work| work.phase == "blocked")
@@ -231,7 +298,7 @@ impl Session {
         if q.terms.is_empty() {
             return Some(if q.empty { 1 } else { 30 } + bonus);
         }
-        let title = first([&self.title, base(&self.cwd)]).to_lowercase();
+        let title = self.display_title().to_lowercase();
         if title.starts_with(&q.phrase) {
             return Some(100 + bonus);
         }
@@ -240,11 +307,12 @@ impl Session {
         }
         let place = [
             &title,
+            self.title.as_deref().unwrap_or_default(),
             &project,
             &machine,
             name,
             &self.space_name,
-            &self.slot_name,
+            self.slot_name.as_deref().unwrap_or_default(),
             base(&self.cwd),
         ]
         .join("\n")
@@ -263,8 +331,8 @@ impl Session {
                 &self.asks,
                 self.goal.as_ref().map_or("", |g| &g.objective),
                 self.todo.as_ref().map_or("", |t| &t.title),
-                &self.start_error,
-                &self.turn_error,
+                self.start_error.as_deref().unwrap_or_default(),
+                self.turn_error.as_deref().unwrap_or_default(),
                 self.failure(state),
                 &self.attention_reason,
             ]
