@@ -28,25 +28,39 @@ func writeAgyTestTranscript(t *testing.T, rootDir, conv, body string) string {
 	return path
 }
 
+func waitRuntimeCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-tick.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
 func waitRuntimeListed(t *testing.T, n *Node, rtID string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	waitRuntimeCond(t, "runtime "+rtID+" initial sessions list", func() bool {
 		n.runtimes.mu.Lock()
-		listed := false
+		defer n.runtimes.mu.Unlock()
 		for _, h := range n.runtimes.conns {
 			if h.id() == rtID && h.listedSessions() {
-				listed = true
-				break
+				return true
 			}
 		}
-		n.runtimes.mu.Unlock()
-		if listed {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("runtime %q did not publish initial sessions list", rtID)
+		return false
+	})
 }
 
 func dialTestAgyCompanion(t *testing.T, n *Node, agedOutID string) *fakeRuntime {
@@ -232,13 +246,10 @@ func TestUnlistedAgySessionInfoPreservesLiveUnlistedBoundary(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("notify listed runtime.sessions: %v", err)
 		}
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, _, ok := n.runtimes.rowOf(sid); ok {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		waitRuntimeCond(t, "listed runtime row "+sid, func() bool {
+			_, _, ok := n.runtimes.rowOf(sid)
+			return ok
+		})
 		got := assertNotOfflineHistory(t, n, sid)
 		if got["status"] != proto.StatusWorking {
 			t.Fatalf("listed session status = %v, want working", got["status"])
@@ -324,13 +335,10 @@ func TestUnlistedAgySubagentSessionInfo(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("notify parent listed: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, _, ok := n.runtimes.rowOf(parentSID); ok {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitRuntimeCond(t, "listed parent row "+parentSID, func() bool {
+		_, _, ok := n.runtimes.rowOf(parentSID)
+		return ok
+	})
 	rawLive, err := nodeCall(t, n, "session.info", map[string]any{"session_id": subSID})
 	if err != nil {
 		t.Fatalf("live parent subagent session.info failed: %v", err)
