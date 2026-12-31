@@ -60,6 +60,7 @@ func DefaultDoctorOptions() (doctor.Options, error) {
 	if runtime.GOOS == "linux" {
 		opts.MemoryProtection = doctor.CheckMemoryProtection
 	}
+	opts.LegacyServiceNames = doctor.CheckLegacyServiceNames(home)
 	ensureDoctorPorts(&opts)
 	return opts, nil
 }
@@ -181,6 +182,7 @@ func (n *Node) doctorOptions() doctor.Options {
 	if runtime.GOOS == "linux" {
 		opts.MemoryProtection = doctor.CheckMemoryProtection
 	}
+	opts.LegacyServiceNames = doctor.CheckLegacyServiceNames(n.home)
 	ensureDoctorPorts(&opts)
 	return opts
 }
