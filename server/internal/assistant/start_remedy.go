@@ -34,15 +34,16 @@ const startRemedyRetries = 3
 
 // StartRemedy is a task's start being remedied, or how that ended.
 type StartRemedy struct {
-	State   string    `json:"state"`             // remedying, started, failed
-	Attempt int       `json:"attempt,omitempty"` // the assistant's retries so far
-	By      string    `json:"by,omitempty"`      // who acted last: assistant, user, hub
-	Machine string    `json:"machine,omitempty"` // the machine id of the kept tab
-	Pane    string    `json:"pane,omitempty"`    // the kept tab, while remedying
-	Until   time.Time `json:"until,omitzero"`    // until when the computer keeps it
-	Code    string    `json:"code,omitempty"`    // why it did not start: shell_waiting, agent_start_stalled…
-	Reason  string    `json:"reason,omitempty"`  // the same in the user's language
-	At      time.Time `json:"at"`                // when it last changed
+	State       string    `json:"state"`                  // remedying, started, failed
+	Attempt     int       `json:"attempt,omitempty"`      // explicit retry identity, always increasing
+	AutoAttempt int       `json:"auto_attempt,omitempty"` // hub automatic remedy/retry count, capped separately
+	By          string    `json:"by,omitempty"`           // who acted last: assistant, user, hub
+	Machine     string    `json:"machine,omitempty"`      // the machine id of the kept tab
+	Pane        string    `json:"pane,omitempty"`         // the kept tab, while remedying
+	Until       time.Time `json:"until,omitzero"`         // until when the computer keeps it
+	Code        string    `json:"code,omitempty"`         // why it did not start: shell_waiting, agent_start_stalled…
+	Reason      string    `json:"reason,omitempty"`       // the same in the user's language
+	At          time.Time `json:"at"`                     // when it last changed
 }
 
 // StartRemedy.State values.
@@ -87,17 +88,19 @@ func (s *Service) beginRemedy(ctx context.Context, planID string, i int, t PlanT
 		return false
 	}
 	attempt := 0
+	autoAttempt := 0
 	if t.Start != nil {
 		attempt = t.Start.Attempt
+		autoAttempt = t.Start.AutoAttempt
 	}
-	if attempt >= startRemedyRetries {
+	if autoAttempt >= startRemedyRetries {
 		return false
 	}
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok {
 		return false
 	}
-	r := &StartRemedy{State: remedying, Attempt: attempt, By: "hub", Machine: m.ID, Pane: pane, Until: until,
+	r := &StartRemedy{State: remedying, Attempt: attempt, AutoAttempt: autoAttempt + 1, By: "hub", Machine: m.ID, Pane: pane, Until: until,
 		Code: code, Reason: reason, At: time.Now().UTC()}
 	if perr := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
 		pt.Error = err.Error()
@@ -271,11 +274,6 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 		attempt = pt.Start.Attempt + 1
 	}
 	from := s.ranLauncher(ctx, pt) // what the failed start ran, which a tier or a policy may have chosen
-	// The cap bounds automatic retries only. An explicit launcher switch or the owner's own retry starts a fresh
-	// count; the supervisor's task_retry is an explicit action too and is never refused by the old attempt cap.
-	if with.launcher != "" && with.launcher != from || with.by == "user" {
-		attempt = 1
-	}
 	step := startRemedyBody{Action: "retry", By: cmp.Or(with.by, "assistant"), Attempt: attempt, Reason: reason}
 	switch {
 	case remedied:
@@ -319,12 +317,16 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 			s.remedyStep(ctx, p.Conversation, todo.ID, step)
 			s.logf("task %s: retrying its start via placement queue (plan %s)", todo.ID, p.ID)
 			s.onPendingPlacementEnqueued(ctx, p.ID, todo.ID, 1)
-			return startfailure.RetryReceipt("", step.LauncherTo, attempt, startRemedyRetries), nil
+			return startfailure.RetryReceipt("", step.LauncherTo, attempt, 0), nil
 		}
 	case todo.FailedStart(): // failed for good: reopened, in a new tab
 		// Marked first: the start retryTask runs reads its task as the plan has it, and tells the supervisor how it ends.
 		prev := pt.Start
-		mark := &StartRemedy{State: remedying, Attempt: attempt, By: "assistant", Reason: todo.StartError, At: time.Now().UTC()}
+		autoAttempt := 0
+		if prev != nil {
+			autoAttempt = prev.AutoAttempt
+		}
+		mark := &StartRemedy{State: remedying, Attempt: attempt, AutoAttempt: autoAttempt, By: "assistant", Reason: todo.StartError, At: time.Now().UTC()}
 		if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.Start = mark }); err != nil {
 			return "", err
 		}
@@ -347,7 +349,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 			step.LauncherFrom, step.LauncherTo = from, with.launcher
 		}
 		s.remedyStep(ctx, p.Conversation, todo.ID, step)
-		return startfailure.RetryReceipt("", step.LauncherTo, attempt, startRemedyRetries), nil
+		return startfailure.RetryReceipt("", step.LauncherTo, attempt, 0), nil
 	default:
 		return "", fmt.Errorf("task %s did not fail to start", todo.ID)
 	}
@@ -412,7 +414,7 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 	pt.inPane = inPane
 	pt.startClaim = st
 	s.startPlanTaskAsync(p.ID, p.Conversation, i, pt, true, nil)
-	return startfailure.RetryReceipt(inPane, step.LauncherTo, attempt, startRemedyRetries), nil
+	return startfailure.RetryReceipt(inPane, step.LauncherTo, attempt, 0), nil
 }
 
 // retryUnsettledStart is task_retry on an open task whose start has no outcome yet. One that waits for its computer is
@@ -640,8 +642,12 @@ func (s *Service) remedyEntry(ctx context.Context, t Todo, e *prompts.SuperviseE
 	}
 	e.KeptUntil = r.Until.In(s.location(ctx)).Format("15:04")
 	e.Question, e.Screen = pt.ErrorArgs["line"], strings.TrimRight(pt.ErrorArgs["screen"], "\n")
-	e.RetriesLeft = startRemedyRetries - r.Attempt
+	e.RetriesLeft = remedyRetriesLeft(r.AutoAttempt)
 	if r.Code == proto.CodeShellWaiting {
 		e.Detail = "" // the question says it, with the screen
 	}
 }
+
+// remedyRetriesLeft reports the supervisor retries still offered under the automatic remedy budget. The hub's first
+// arming (AutoAttempt 1) keeps the full startRemedyRetries; each later arming consumes one. It never goes negative.
+func remedyRetriesLeft(autoAttempt int) int { return max(0, startRemedyRetries-autoAttempt+1) }

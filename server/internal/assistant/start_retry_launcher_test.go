@@ -235,7 +235,7 @@ func TestToolTaskRetryWithLauncher(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res, "with launcher claude") || !strings.Contains(res, "retry 1 of 3") {
+	if !strings.Contains(res, "with launcher claude") || !strings.Contains(res, "retry 1") {
 		t.Fatalf("answer %q", res)
 	}
 	waitFor(t, "the agent to start on claude", func() bool { return len(onlyTodo(s).Agents) == 1 })

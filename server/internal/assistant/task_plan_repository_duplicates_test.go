@@ -39,10 +39,12 @@ func TestTaskPlanRepositoryDuplicateAdvisoryOnly(t *testing.T) {
 		"http://gitlab.example.com:8080/group/project/-/issues/17",
 		"https://github.example.com/group/project/pull/17",
 	}
-	s, _, database, todo := repositoryDuplicateService(t, links...)
 	for _, link := range links {
 		for _, field := range []string{"title", "goal", "prompt"} {
 			t.Run(field+"/"+link, func(t *testing.T) {
+				// A fresh service per case: advisory dispatch starts a real task, so a shared service would
+				// accumulate same-titled running Agents and turn later cases into overlap matches.
+				s, _, database, todo := repositoryDuplicateService(t, link)
 				got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{field: "Follow up on " + link, "readonly": false}))
 				if isErr {
 					t.Fatalf("shared link must dispatch with a hint: %s", got)
@@ -322,18 +324,23 @@ func TestTaskPlanRepositoryDuplicateRechecksWaitingCards(t *testing.T) {
 	const link = "https://github.com/example/project/issues/17"
 	for _, edit := range []bool{false, true} {
 		t.Run(fmt.Sprintf("edited=%t", edit), func(t *testing.T) {
-			s, f, _, _ := repositoryDuplicateService(t)
+			s, f, _, todo := repositoryDuplicateService(t)
 			prompt := link
 			if edit {
 				prompt = "Unrelated work"
+				addRepositoryDuplicateLinks(t, s, todo.ID, link)
 			}
-			got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "prompt": prompt}))
+			got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "owner_step": ownerStepOutward, "prompt": prompt}))
 			if isErr {
 				t.Fatal(got)
 			}
 			rows, err := s.store().TaskPlans(t.Context(), "conv1")
 			if err != nil || len(rows) != 1 {
 				t.Fatal(rows, err)
+			}
+			if !edit {
+				// The shared link is bound after the card was planned; Start rechecks it and only warns.
+				addRepositoryDuplicateLinks(t, s, todo.ID, link)
 			}
 			var edits []PlanTask
 			if edit {

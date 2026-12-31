@@ -42,16 +42,17 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 		t.Fatalf("writable follow-up plan refused: %s", got)
 	}
 
-	// Missing description fields are advisory and never refuse planning.
+	// Missing description fields are advisory and never refuse planning. The done_when hint is only for writable
+	// tasks: a read-only task's acceptance is enforced by its read-only gate, not by the owner-facing hint.
 	for _, c := range []struct {
-		name  string
-		title string
-		over  map[string]any
-		want  string
+		name         string
+		title        string
+		over         map[string]any
+		wantDoneWhen bool
 	}{
-		{"writable, nothing", "missing criteria one", map[string]any{"readonly": false, "cwd": "/code/missing-one", "done_when": nil, "expect_minutes": nil}, "without done_when criteria"},
-		{"writable, blank criteria", "missing criteria two", map[string]any{"readonly": false, "cwd": "/code/missing-two", "done_when": []string{" ", ""}}, "without done_when criteria"},
-		{"read-only, no goal", "missing goal one", map[string]any{"cwd": "/code/missing-three", "goal": nil, "done_when": nil}, "without done_when criteria"},
+		{"writable, nothing", "missing criteria one", map[string]any{"readonly": false, "cwd": "/code/missing-one", "done_when": nil, "expect_minutes": nil}, true},
+		{"writable, blank criteria", "missing criteria two", map[string]any{"readonly": false, "cwd": "/code/missing-two", "done_when": []string{" ", ""}}, true},
+		{"read-only, no goal", "missing goal one", map[string]any{"cwd": "/code/missing-three", "goal": nil, "done_when": nil}, false},
 	} {
 		over := map[string]any{"title": c.title}
 		for k, v := range c.over {
@@ -61,8 +62,8 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 		if isErr {
 			t.Fatalf("%s: refused: %s", c.name, got)
 		}
-		if !strings.Contains(got, c.want) {
-			t.Errorf("%s: missing advisory %q: %s", c.name, c.want, got)
+		if strings.Contains(got, "without done_when criteria") != c.wantDoneWhen {
+			t.Errorf("%s: done_when advisory present=%v, want %v: %s", c.name, !c.wantDoneWhen, c.wantDoneWhen, got)
 		}
 	}
 }

@@ -255,8 +255,9 @@ func TestPlanOverlapSameRequestFanOut(t *testing.T) {
 	linked := plan.Tasks[0]
 	linked.InboxItem = "inbox_todo_guide"
 	match := service.deterministicTaskOverlap(ctx, plan.Conversation, plan.ID, 0, linked, service.overlapCandidateTodos(ctx))
-	if match == nil || !match.hardIdentity || match.overlap.Certainty != assistantwire.PlanOverlapCertaintyConfirmed {
-		t.Fatal("the same Inbox item must still confirm a cross-direction overlap")
+	// The same Inbox item with a different title is a hint only; without a running Agent there is no overlap card.
+	if match != nil {
+		t.Fatalf("same Inbox item with a different title must not overlap: %+v", match)
 	}
 
 	add("todo_tests", "Add regression tests", "app")
@@ -271,8 +272,9 @@ func TestPlanOverlapSameRequestFanOut(t *testing.T) {
 	}
 	plan.Tasks[0].Title = "  UPDATE the  guide "
 	plan.Tasks[0].DistinctFrom = nil
-	if overlaps := service.planOverlaps(ctx, plan); len(overlaps) != 1 || overlaps[0].TodoID != "todo_guide" || overlaps[0].Certainty != assistantwire.PlanOverlapCertaintyConfirmed {
-		t.Fatalf("matching title across directions must take precedence: %+v", overlaps)
+	// A matching title across directions still needs a running Agent in the same scope to become an overlap.
+	if overlaps := service.planOverlaps(ctx, plan); len(overlaps) != 0 {
+		t.Fatalf("same title without a running Agent must stay advisory: %+v", overlaps)
 	}
 }
 
@@ -733,5 +735,82 @@ func TestStaleContinuationAllowOverlapRequiresOwner(t *testing.T) {
 	}
 	if got := todoNow(e.s, "todo_stale_owner"); got.DoneAt == nil || !got.DoneAt.Equal(done) || got.ReopenedAt != nil {
 		t.Fatalf("non-owner Start changed the closed todo: %+v", got)
+	}
+}
+
+// A running same task in a host directory still returns the localized user-facing conflict and link; host-dir
+// matches stay suspected and are shown on the card rather than auto-covered.
+func TestHTTPPlanStartOverlapReturnsLocalizedUserMessageAndLink(t *testing.T) {
+	s, f, _ := briefService(t, "Can you reproduce it with a rotated phone?")
+	home := "/home/me"
+	f.devices = []Device{{ID: "box", Name: "box", Home: home, Online: true, Reachable: true}}
+	title := "Fix the landscape crash on login"
+	planArgs := briefTask(map[string]any{"title": title, "prompt": "Reproduce the landscape login crash", "owner_step": "outward", "cwd": home})
+	got, refused := tool(t, s, "task_plan", planArgs)
+	planID := planIDRe.FindString(got)
+	if refused || planID == "" {
+		t.Fatalf("waiting plan: refused=%v got=%s", refused, got)
+	}
+
+	existing, err := s.createTodo(t.Context(), title, "", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.linkTodoAgent(t.Context(), existing.ID, "box", "previous", title, home, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	f.setSessions("box", proto.Session{SessionID: "previous", MachineID: "box", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking})
+	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		return FeishuStatus{Ready: true, Enabled: true, PublicURL: "https://hub.example.com"}, nil
+	})
+
+	for _, tc := range []struct {
+		lang       string
+		wantSubstr string
+	}{
+		{"en", "This work may already be covered by “" + existing.Title + "”."},
+		{"zh-Hans", "这项工作可能已由「" + existing.Title + "」处理。"}, // i18n-ignore: verifying localized server response
+		{"ja", "この作業はすでに「" + existing.Title + "」で進めている可能性があります。"},
+	} {
+		t.Run(tc.lang, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/task-plans/"+planID+"/start", strings.NewReader(`{}`))
+			req.Header.Set("Accept-Language", tc.lang)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+			}
+			var body struct {
+				Error     string                          `json:"error"`
+				Code      string                          `json:"code"`
+				TodoID    string                          `json:"todo_id"`
+				TodoTitle string                          `json:"todo_title"`
+				TodoURL   string                          `json:"todo_url"`
+				Conflicts []assistantwire.PlanTaskOverlap `json:"conflicts"`
+				Plan      *TaskPlan                       `json:"plan"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if body.Code != "plan_overlap" || body.TodoID != existing.ID || body.TodoTitle != existing.Title {
+				t.Fatalf("unexpected conflict body: %+v", body)
+			}
+			if !strings.Contains(body.Error, tc.wantSubstr) {
+				t.Fatalf("error = %q, want %q", body.Error, tc.wantSubstr)
+			}
+			if !strings.Contains(body.TodoURL, existing.ID) || len(body.Conflicts) != 1 {
+				t.Fatalf("missing link/conflicts: %+v", body)
+			}
+			if body.Conflicts[0].Certainty != assistantwire.PlanOverlapCertaintySuspected {
+				t.Fatalf("host-dir overlap must stay suspected: %+v", body.Conflicts[0])
+			}
+		})
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/task-plans?conversation=conv1", nil)
+	getRec := httptest.NewRecorder()
+	s.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", getRec.Code)
 	}
 }

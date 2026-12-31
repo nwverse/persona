@@ -85,9 +85,9 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 	}
 	eligible := s.todos.dispatchCandidates(self, excludePlanID)
 
-	// Exact title candidates. Only an active Agent in the same origin/direction and effective scope is a real
-	// duplicate; the read-only scope approval gate below still applies regardless of scope. Differently scoped
-	// titles and recently closed reusable to-dos only contribute receipt hints.
+	// Exact title candidates. Only a still-running Agent in the same machine/directory scope is a real duplicate;
+	// the read-only scope approval gate below still applies regardless of scope. Different scopes, stopped Agents
+	// and recently closed reusable to-dos only contribute receipt hints.
 	for _, todo := range eligible {
 		if strings.TrimSpace(task.Title) == "" || !dispatchmatch.SameTitle(task.Title, todo.Title) {
 			continue
@@ -97,11 +97,12 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		if !active && !reusable {
 			continue
 		}
+		running, confirmed := s.runningSameWork(ctx, self, task, todo)
 		certainty := assistantwire.PlanOverlapCertaintySuspected
-		if active && dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) {
+		if confirmed {
 			certainty = assistantwire.PlanOverlapCertaintyConfirmed
 		}
-		if err := s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, false, strictReadonly, excludePlanID != ""); err != nil {
+		if err := s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, false, running, strictReadonly, excludePlanID != ""); err != nil {
 			return err
 		}
 	}
@@ -123,9 +124,51 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		return explicit, sameRequest, sameInbox, sameRequest && dispatchmatch.SameTitle(task.Title, todo.Title)
 	})
 	if index >= 0 {
-		return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, eligible[index], false, certainty, hardIdentity, strictReadonly, excludePlanID != "")
+		todo := eligible[index]
+		running, confirmed := s.runningSameWork(ctx, self, task, todo)
+		if confirmed {
+			certainty = assistantwire.PlanOverlapCertaintyConfirmed
+		}
+		return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, hardIdentity, running, strictReadonly, excludePlanID != "")
 	}
 	return nil
+}
+
+// activeScopeLocations lists the live agents' working locations for scope comparison.
+func (s *Service) activeScopeLocations(todo Todo) []dispatchmatch.Location {
+	var agents []dispatchmatch.Location
+	for _, a := range todo.Agents {
+		if a.Active() && a.StartError == "" {
+			agents = append(agents, dispatchmatch.NewLocation(a.MachineID, a.Cwd))
+		}
+	}
+	return agents
+}
+
+// runningSameWork is the single definition of a blocking duplicate: same title, machine/directory scope and a
+// still-running Agent. confirmed=true for a real repository scope; a host/non-repository directory such as a
+// home matches as suspected so its plan card is shown but never auto-dismissed.
+func (s *Service) runningSameWork(ctx context.Context, self string, task PlanTask, todo Todo) (running bool, confirmed bool) {
+	if strings.TrimSpace(task.Title) == "" || !dispatchmatch.SameTitle(task.Title, todo.Title) {
+		return false, false
+	}
+	if todo.DoneAt != nil || !s.todoHasActiveAgent(ctx, todo) {
+		return false, false
+	}
+	// Scheduled rounds run in fresh conversations, so origin alone is not a reliable identity; the schedule
+	// layer (NoteRoundOverlap) verifies the same schedule before recording a skipped run. Title, directory and a
+	// live Agent are the blocking facts.
+	if s.effectiveScopeMatches(ctx, self, task, todo) {
+		return true, true
+	}
+	dir := taskRunDir(task)
+	if m, ok := s.machineByName(ctx, task.Machine); ok {
+		dir = proto.ExpandHome(dir, m.Home)
+	}
+	if dispatchmatch.SameDirectoryMatch(task.Machine, dir, s.activeScopeLocations(todo), func(a, b string) bool { return s.samePlanScopeMachine(ctx, a, b) }) {
+		return true, false
+	}
+	return false, false
 }
 
 func distinctReasonMap(task PlanTask) map[string]string {
@@ -145,7 +188,7 @@ func (s *Service) isInternalClosedReadonlyTodo(ctx context.Context, todo Todo) b
 		slices.ContainsFunc(brief.Log, func(e briefs.BriefEvent) bool { return e.Approval != nil || e.DecisionID != "" }), rows)
 }
 
-func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity, strictReadonly, fromPlan bool) error {
+func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity, runningDuplicate, strictReadonly, fromPlan bool) error {
 	reasons := distinctReasonMap(task)
 	// At execution/Start time the read-only scope gate is stronger than a bare distinct_from declaration (#29999).
 	// A parked historical investigation is the narrow exception: an explicit, non-internal distinct_from reason
@@ -167,8 +210,8 @@ func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string
 	if !strictReadonly && s.taskStage(ctx, todo.ID).Readonly && !task.Readonly {
 		return nil
 	}
-	if certainty != assistantwire.PlanOverlapCertaintyConfirmed && !hardIdentity {
-		// Title-only, scope-different, link-only and multiple-reference matches are receipt hints, not refusals.
+	if !runningDuplicate {
+		// A same Inbox item or originating message, a stopped Agent or a different scope/title is only a hint.
 		return nil
 	}
 	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)

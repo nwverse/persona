@@ -190,7 +190,7 @@ func TestRemedyAutomaticBudgetStopsBeginRemedy(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
-	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = startRemedyRetries }))
+	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = 9; pt.Start.AutoAttempt = startRemedyRetries }))
 	loaded, _ := s.loadPlan(ctx, p.ID)
 	if s.beginRemedy(ctx, p.ID, 0, loaded.Tasks[0], keptRefusal(proto.CodeShellWaiting), proto.CodeShellWaiting,
 		map[string]string{"pane": "w1:p2", "kept_until": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}, "x") {
@@ -459,5 +459,18 @@ func TestFormerSideSupervisorCannotRemedy(t *testing.T) {
 	failSupervisionIf(t, got != "conv1", "kept start handed to %q, want conv1", got)
 	for _, name := range []string{"task_start_screen", "task_start_keys", "task_retry"} {
 		checkRemedyRefused(t, s, "side1", name, task.ID, "Ask the main conversation")
+	}
+}
+
+func TestRemedyRetriesLeftNeverNegative(t *testing.T) {
+	// The first arming still offers the full budget, matching the supervision copy.
+	if got := remedyRetriesLeft(1); got != startRemedyRetries {
+		t.Fatalf("remaining = %d, want %d", got, startRemedyRetries)
+	}
+	if got := remedyRetriesLeft(2); got != startRemedyRetries-1 {
+		t.Fatalf("remaining = %d, want %d", got, startRemedyRetries-1)
+	}
+	if got := remedyRetriesLeft(startRemedyRetries + 4); got != 0 {
+		t.Fatalf("remaining = %d, want 0", got)
 	}
 }

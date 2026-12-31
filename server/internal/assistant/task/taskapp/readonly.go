@@ -221,7 +221,7 @@ func CheckPlanBrief(title string, goal, continuesWhy *string, continues bool, do
 	if *goal == "" {
 		notes = append(notes, "goal was empty; the task title is used as the goal")
 	}
-	if len(doneWhen) == 0 {
+	if !readonly && len(doneWhen) == 0 {
 		notes = append(notes, fmt.Sprintf("Task %q was planned without done_when criteria (open acceptance); verify results against the prompt before accepting.", title))
 	}
 	return strings.Join(notes, " "), nil

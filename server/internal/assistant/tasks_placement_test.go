@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -438,38 +437,29 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 	}
 }
 
-// A fixed task's machine has a failing record (left by a start that never got an answer, periodic checks off): the
-// start probes it once on the spot, as a detour does, and starts there when the launcher works. A probe that still
-// fails refuses as before, without starting anything.
-func TestFixedTaskRechecksAStaleRecordBeforeRefusing(t *testing.T) {
+// An explicitly named launcher is tried once despite a stale start record (a timeout left without an answer); the
+// real start result updates the health record. Current account/quota problems still refuse before the start.
+func TestExplicitLauncherTriesOnceAfterStaleStartRecord(t *testing.T) {
 	s, f := launcherHealthHubOn(t, newStorelessService)
 	ctx := context.Background()
 	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "context deadline exceeded", Source: models.HealthSourceStart})
-	if r := healthState(s, "l4", "work"); !r.Unusable() {
-		t.Fatalf("seed record: %+v", r)
+	if _, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false); err != nil {
+		t.Fatalf("explicit launcher should try once past a stale start record: %v", err)
 	}
-	_, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false)
-	var msg *i18n.Message
-	if !errors.As(err, &msg) || msg.Key != "assistant-tasks.fixed_launcher_unhealthy" {
-		t.Fatalf("a probe that still fails did not refuse: %v", err)
+	if starts := taskStartMachines(f); len(starts) != 1 || starts[0] != "l4" {
+		t.Fatalf("starts = %v, want one on l4", starts)
 	}
-	if starts := taskStartMachines(f); len(starts) != 0 || len(f.checked) != 1 || f.checked[0] != "l4/work" {
-		t.Fatalf("refusal: starts %v, probes %v", starts, f.checked)
+	if r := healthState(s, "l4", "work"); r.State != models.HealthOK {
+		t.Fatalf("the real start result should update the record to ok: %+v", r)
 	}
 
-	delete(f.checks, "l4/work") // the launcher works now; the record is what is stale
-	s.models().HealthState().Mu.Lock()
-	delete(s.models().HealthState().RecheckAt, models.HealthKey("l4", "work"))
-	s.models().HealthState().Mu.Unlock()
-	mid, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false)
-	if err != nil || mid != "l4" {
-		t.Fatalf("stale record refused the start: %s, %v", mid, err)
+	// A current sign-in problem is not stale evidence: the explicit attempt is refused without starting.
+	s.models().RecordHealth(ctx, "l4", "work", models.HealthResult{Err: "not logged in", Kind: models.ErrKindNotLoggedIn, Source: models.HealthSourceCheck})
+	if _, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work", MachinePolicy: machineFixed}, false); err == nil {
+		t.Fatal("a current sign-in failure must still block an explicit launcher")
 	}
-	if starts := taskStartMachines(f); len(starts) != 1 || starts[0] != "l4" || len(f.checked) != 2 {
-		t.Fatalf("recovered start: starts %v, probes %v", starts, f.checked)
-	}
-	if r := healthState(s, "l4", "work"); r.State != models.HealthOK || r.Source != models.HealthSourceCheck {
-		t.Fatalf("the passing probe did not clear the record: %+v", r)
+	if starts := taskStartMachines(f); len(starts) != 1 {
+		t.Fatalf("blocked attempt started again: %v", starts)
 	}
 }
 

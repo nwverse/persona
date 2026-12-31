@@ -135,8 +135,9 @@ func Covered(todoID string, reasons map[string]string) bool {
 }
 
 // ExistingTodoEntryError points the caller at the to-do that already runs the same work. It is the only
-// duplicate refusal left: same origin, title and scope with a live Agent, or the same launch request/Inbox
-// identity. Differently scoped titles and shared repository links are hints only and never reach here.
+// duplicate refusal left: the same title and directory scope with a live Agent, plus the read-only approval
+// gate. Same launch request/Inbox identity without a running Agent, differently scoped titles and shared
+// repository links are hints only and never reach here.
 func ExistingTodoEntryError(todoID, title, match, target string, canSend, todoDone bool) error {
 	if canSend {
 		if todoDone {
@@ -147,11 +148,11 @@ func ExistingTodoEntryError(todoID, title, match, target string, canSend, todoDo
 		return fmt.Errorf("existing to-do %s (%q) %s. Use agent_send to %s if available, "+
 			"or use task_plan with continues and continues_why to replace it on the original to-do. "+
 			"For follow-up requirements use task_scope with the full expanded done_when, then agent_send "+
-			"(resume=true and resume_why if stopped) to the original session. Nothing was dispatched",
+			"(resume=true and resume_why if stopped) to the original session. If this is genuinely separate work, use a title that distinguishes it. Nothing was dispatched",
 			todoID, title, match, target)
 	}
 	return fmt.Errorf("existing to-do %s (%q) %s. "+
-		"Use task_plan with continues and continues_why to replace it on the original to-do. Nothing was dispatched",
+		"Use task_plan with continues and continues_why to replace it on the original to-do. If this is genuinely separate work, use a title that distinguishes it. Nothing was dispatched",
 		todoID, title, match)
 }
 

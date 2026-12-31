@@ -282,18 +282,6 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 		}
 	}
 
-	// 3. Strong InboxItem identity match against an open non-cancelled to-do.
-	if inboxID := strings.TrimSpace(task.InboxItem); inboxID != "" {
-		for _, todo := range candidates {
-			if todo.DoneAt != nil || (excludePlanID != "" && todo.PlanID == excludePlanID) {
-				continue
-			}
-			if todo.InboxItem == inboxID {
-				return s.makeOverlapMatch(ctx, taskIndex, assistantwire.PlanOverlapCertaintyConfirmed, true, todo)
-			}
-		}
-	}
-
 	var req *briefs.BriefRequest
 	if task.Brief != nil {
 		req = task.Brief.Request
@@ -319,7 +307,6 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 		if excludePlanID != "" && todo.PlanID == excludePlanID {
 			continue
 		}
-		covered := dispatchmatch.Covered(todo.ID, distinct)
 		// An explicit task/session reference to a read-only to-do still feeds the read-only approval gate;
 		// it is not a general duplicate refusal.
 		if explicitCount == 1 && todo.ID == explicitID && !task.Readonly && s.taskStage(ctx, todo.ID).Readonly &&
@@ -327,44 +314,25 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 			priority.Add(candidateIndex, wireids.TodoID(todo.ID), true)
 			continue
 		}
-		// 4. Same originating message: an exact title match is the same launch operation. Splitting one request
-		// into distinct subtasks (different titles) is not an overlap.
-		sameReq := false
-		if req != nil && req.Conversation != "" && req.MessageID != "" && todo.DoneAt == nil {
-			if brief, ok := s.tbriefs.OfTodo(s, todo.ID); ok && brief.Request != nil {
-				sameReq = brief.Request.Conversation == req.Conversation && brief.Request.MessageID == req.MessageID
-			}
+		// 4. Only a still-running Agent for the same title and directory scope is a duplicate. Same Inbox item or
+		// originating message with a different title, or no running Agent, is a hint only. The read-only approval
+		// gate for an explicit task/session reference is handled above.
+		running, confirmed := s.runningSameWork(ctx, self, task, todo)
+		if !running {
+			continue
 		}
-		sameTitle := dispatchmatch.SameTitle(task.Title, todo.Title)
-		if sameReq && sameTitle {
-			if task.Readonly || !s.taskStage(ctx, todo.ID).Readonly {
-				priority.Confirm(candidateIndex)
-				break
-			}
+		if !task.Readonly && s.taskStage(ctx, todo.ID).Readonly {
 			if s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, distinct, excludePlanID != "", true) {
 				priority.Add(candidateIndex, wireids.TodoID(todo.ID), true)
 			}
 			continue
 		}
-
-		// 5. Exact normalized title against an Agent that is still running. Same origin/direction and effective
-		// scope make it the same work; a different scope is a receipt hint and starts independently.
-		if !sameTitle || todo.DoneAt != nil {
-			continue
-		}
-		if !s.todoHasActiveAgent(ctx, todo) {
-			continue
-		}
-		if dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) &&
-			(task.Readonly || !s.taskStage(ctx, todo.ID).Readonly) {
+		if confirmed {
 			priority.Confirm(candidateIndex)
 			break
 		}
-		// A read-only to-do keeps its approval gate even when the scope differs.
-		if !task.Readonly && s.taskStage(ctx, todo.ID).Readonly &&
-			s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, distinct, excludePlanID != "", true) {
-			priority.Add(candidateIndex, wireids.TodoID(todo.ID), covered)
-		}
+		// Host/non-repository directories such as a home stay suspected and are shown, never auto-dismissed.
+		priority.Add(candidateIndex, wireids.TodoID(todo.ID), false)
 	}
 	candidateIndex, confirmed, ok := priority.Winner()
 	if !ok {

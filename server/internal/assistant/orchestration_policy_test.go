@@ -192,17 +192,12 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 				DoneWhen: []string{"comments addressed"},
 			}}
 			warnings, dupErr := s.checkPlanRepositoryDuplicatesForPolicy(ctx, tasks, policy == permissions.OrchestrationAutonomous)
-			if policy == permissions.OrchestrationGuided {
-				if dupErr == nil {
-					t.Fatalf("guided allowed duplicate repo link without distinct_from")
-				}
-			} else {
-				if dupErr != nil {
-					t.Fatalf("model_led refused duplicate repo link: %v", dupErr)
-				}
-				if len(warnings) != 1 || !strings.Contains(warnings[0], link) || len(tasks[0].RepositoryDuplicateWarnings) != 1 {
-					t.Fatalf("model_led missing duplicate link advisory/brief metadata: warnings=%v task=%+v", warnings, tasks[0].RepositoryDuplicateWarnings)
-				}
+			// Sharing a repository link is advisory under both orchestration policies; it never refuses.
+			if dupErr != nil {
+				t.Fatalf("duplicate repo link refused under %s: %v", policy, dupErr)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], link) || len(tasks[0].RepositoryDuplicateWarnings) != 1 {
+				t.Fatalf("%s missing duplicate link advisory/brief metadata: warnings=%v task=%+v", policy, warnings, tasks[0].RepositoryDuplicateWarnings)
 			}
 			raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 				"title":          "Follow up on " + link,
@@ -214,17 +209,11 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 				"user_requested": true,
 			}}})
 			res, err := s.toolTaskPlan(ctx, "conv1", raw)
-			if policy == permissions.OrchestrationGuided {
-				if err == nil {
-					t.Fatalf("guided toolTaskPlan allowed duplicate repo link: %s", res)
-				}
-			} else {
-				if err != nil {
-					t.Fatalf("model_led toolTaskPlan refused duplicate repo link: %v", err)
-				}
-				if !strings.Contains(res, "Advisory:") || !strings.Contains(res, link) {
-					t.Fatalf("model_led toolTaskPlan missing duplicate link advisory: %s", res)
-				}
+			if err != nil {
+				t.Fatalf("%s toolTaskPlan refused duplicate repo link: %v", policy, err)
+			}
+			if !strings.Contains(res, "Advisory:") || !strings.Contains(res, link) {
+				t.Fatalf("%s toolTaskPlan missing duplicate link advisory: %s", policy, res)
 			}
 		}
 	})

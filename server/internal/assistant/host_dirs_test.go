@@ -2,9 +2,15 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -83,5 +89,79 @@ func TestIdlePlanReuseSkipsHostDirs(t *testing.T) {
 				t.Errorf("%s: receipt %q, want only %q", tc.dir, got, tc.want)
 			}
 		}
+	}
+}
+
+func TestPlanOverlapInHostDirStaysSuspected(t *testing.T) {
+	s, f := newQuietService(t)
+	ctx := context.Background()
+	f.devices = []Device{{ID: "box", Name: "box", Home: "/home/me", Online: true, Reachable: true}}
+	f.answerNode("worktree.status", func(_ string, raw json.RawMessage) (any, error) {
+		var a struct {
+			Cwd string `json:"cwd"`
+		}
+		_ = json.Unmarshal(raw, &a)
+		if strings.HasPrefix(a.Cwd, "/home/me") { // a home kept in Git
+			return proto.WorktreeStatus{Path: "/home/me"}, nil
+		}
+		return proto.WorktreeStatus{Path: a.Cwd}, nil
+	})
+	confirmOutbound := false
+	for _, tc := range []struct {
+		title, dir string
+		want       assistantwire.PlanOverlapCertainty
+	}{
+		{title: "Rotate host logs", dir: "/home/me", want: assistantwire.PlanOverlapCertaintySuspected},
+		{title: "Fix parser crash", dir: "/code/app", want: assistantwire.PlanOverlapCertaintyConfirmed},
+	} {
+		existing, err := s.createTodo(ctx, tc.title, "", "conv1", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := "sess-" + strings.ReplaceAll(strings.ToLower(tc.title), " ", "-")
+		if err := s.linkTodoAgent(ctx, existing.ID, "box", session, tc.title, tc.dir, "claude"); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		list := append([]proto.Session(nil), f.sessions["box"]...)
+		f.mu.Unlock()
+		f.setSessions("box", append(list, proto.Session{SessionID: session, MachineID: "box",
+			Status: proto.StatusWorking, State: proto.StateWorking})...)
+		if _, err := s.taskWorktreeStatus(ctx, "box", tc.dir, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		task := PlanTask{Title: tc.title, Prompt: "again", Machine: "box", Cwd: tc.dir, Repo: map[bool]string{true: "/home/me"}[tc.dir == "/home/me"],
+			ConfirmOutbound: &confirmOutbound}
+		ovs := s.planOverlaps(ctx, &TaskPlan{ID: "plan_" + session, Conversation: "conv1", State: planOpen, Tasks: []PlanTask{task}})
+		if len(ovs) != 1 || ovs[0].Certainty != tc.want || string(ovs[0].TodoID) != existing.ID {
+			t.Fatalf("%s: overlaps = %+v, want one %s overlap with %s", tc.dir, ovs, tc.want, existing.ID)
+		}
+		var overlap dispatchOverlap
+		if err := s.checkDispatchReuse(ctx, "conv1", task, nil); !errors.As(err, &overlap) || overlap.todoID != existing.ID || overlap.certainty != tc.want {
+			t.Fatalf("%s: dispatch check = %v (%+v), want a %s refusal naming %s", tc.dir, err, overlap, tc.want, existing.ID)
+		}
+	}
+}
+
+func TestRoundInHomeIsStillSkippedForItsPreviousRound(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	out, err := roundTaskPlan(g, machine, session, "~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{"schedule_grant":true}`)))
+	waitFor(t, "the first round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	g.s.schedule().EndRound(machine, session, "deps")
+
+	machine, session2 := g.round("deps", nil)
+	_, err = roundTaskPlan(g, machine, session2, "~")
+	var overlap dispatchOverlap
+	if !errors.As(err, &overlap) || overlap.certainty != assistantwire.PlanOverlapCertaintySuspected {
+		t.Fatalf("the next round's same task in the home while the first runs: %v (%+v), want a suspected overlap", err, overlap)
+	}
+	if run := newestRun(t, g.s, "deps", session2); run.Status != schedule.RunSkipped || !strings.Contains(run.Error, "Update dependencies") {
+		t.Fatalf("the refused round's run = %+v, want skipped with the previous round's task named", run)
 	}
 }
