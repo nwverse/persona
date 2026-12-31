@@ -143,7 +143,11 @@ func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending b
 
 // wrongLineageDecision checks persisted and pending corrections for writes.
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {
-	return store.CheckOwnerRestatement(c.St.S, e, id, c.wrongLineageTombstones(includePending), c.loc())
+	st := c.St.S
+	if includePending {
+		st, _, _ = c.EffectiveState(st)
+	}
+	return store.CheckOwnerRestatement(st, e, id, c.now(), c.loc())
 }
 
 func (c *Curator) nextEpochLocked(stateEpoch uint64) uint64 {

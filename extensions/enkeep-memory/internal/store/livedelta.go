@@ -975,8 +975,8 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 			for id, e := range out.Entries {
 				if e != nil && len(MatchingTombstones(e, id, removed)) > 0 &&
 					!IsCurrentLineageBlocked(e, id, out.WrongLineages) {
-					if want, live := out.LiveRestatement(e, id, removed); live {
-						mutableEntry(id).MergedInto = want
+					if r := out.LiveRestatement(e, id); r != nil {
+						mutableEntry(id).MergedInto = r.ID
 					} else {
 						mutableEntry(id).RestoreWrong(verdict)
 					}
@@ -986,7 +986,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 				if e := mutableEntry(id); e != nil {
 					e.Deleted = false
 					if len(MatchingTombstones(e, id, out.WrongLineages)) == 0 {
-						if _, live := out.LiveRestatement(e, id, removed); !live {
+						if out.LiveRestatement(e, id) == nil {
 							e.RestoreWrong(verdict)
 						}
 					}

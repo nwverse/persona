@@ -408,10 +408,15 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	if lineageDecision.Blocked {
 		return ""
 	}
-	restatement := lineageDecision.NewID != ""
-	if restatement {
+	fresh := lineageDecision.NewID != ""
+	if lineageDecision.TargetID != "" || fresh {
 		e.Evidence = lineageDecision.Evidence
-		id = lineageDecision.NewID
+		e.Claims = nil
+		if lineageDecision.TargetID != "" {
+			id = lineageDecision.TargetID
+		} else {
+			id = lineageDecision.NewID
+		}
 		e.ID = id
 	}
 	now := opts.stampOverride
@@ -422,7 +427,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	day := maxDay
 	if opts.pinnedTargetID != "" && opts.pinnedViaOverlapTwin {
 		old := s.Entries[opts.pinnedTargetID]
-		if old != nil && (!restatement || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
+		if old != nil && (!fresh || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
 			if isHistory && isProtectedHistoryTarget(old) {
 				return ""
 			}
@@ -479,7 +484,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	if diagnosticKey == "" && opts.pinnedTargetID == "" {
 		twin = overlapTwin(s, e)
 	}
-	if old := twin; old != nil && (!restatement || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
+	if old := twin; old != nil && (!fresh || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
 		if isHistory && isProtectedHistoryTarget(old) {
 			return ""
 		}
@@ -494,8 +499,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(old.ID, e.Evidence)
 		return old.ID
 	}
-	if restatement {
+	if fresh {
 		e.First, e.Last, e.Count = "", "", 0
+		entry.SetOwnerRelease(e, lineageDecision.ReleaseAt, lineageDecision.ReleaseDay)
 		if day != "" && entry.KindOf(e) == entry.KindRules {
 			entry.SetFastHot(e, day)
 		}
