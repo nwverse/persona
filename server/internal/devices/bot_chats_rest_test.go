@@ -23,9 +23,10 @@ type restNode struct {
 	d       *Devices
 	m       *Machine
 	node    *heldNode
-	mu      sync.Mutex
+	mu      sync.Mutex // guards the next three, which the node goes by
 	asked   [][]string
 	answer  func(sessions []wireids.SessionID) (proto.SessionsBots, error)
+	bots    proto.OrcaBotRoster
 	folders map[string]string    // of the archive's sessions
 	changed map[string]time.Time // when their records changed
 	of      int
@@ -45,20 +46,31 @@ func newRestNode(t *testing.T, st Store, id string, up chan struct{}, folders ma
 		return proto.Session{SessionID: session, Cwd: folder}, ok, true
 	}
 	r.node.whose = func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
-		r.mu.Lock()
-		defer r.mu.Unlock()
 		var ids []string
 		for _, id := range sessions {
 			ids = append(ids, id.String())
 		}
+		r.mu.Lock()
 		r.asked = append(r.asked, ids)
-		if r.answer == nil {
+		answer := r.answer
+		r.mu.Unlock()
+		if answer == nil {
 			return proto.SessionsBots{}, nil
 		}
-		return r.answer(sessions)
+		return answer(sessions)
 	}
+	r.node.says = map[string]any{"agentbot.roster": rosterOf{r}}
 	r.m = laterMachine(t, r.d, id, id, r.node, up)
 	return r
+}
+
+// rosterOf is what the node says of its bots as it is asked.
+type rosterOf struct{ r *restNode }
+
+func (o rosterOf) MarshalJSON() ([]byte, error) {
+	o.r.mu.Lock()
+	defer o.r.mu.Unlock()
+	return json.Marshal(o.r.bots)
 }
 
 // learns has the archive told, as with every list of the computer's (fleetinventory.ArchivedBots).
@@ -73,7 +85,9 @@ func (r *restNode) learns() {
 // roster has the bots read, as the extensions' manager does. blocked: the bot's folder is, as the computer has it.
 func (r *restNode) roster(blocked bool) {
 	r.t.Helper()
-	r.node.says = map[string]any{"agentbot.roster": proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Name: "Helper", Folder: "/bots/helper", Blocked: blocked}}}}
+	r.mu.Lock()
+	r.bots = proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Name: "Helper", Folder: "/bots/helper", Blocked: blocked}}}
+	r.mu.Unlock()
 	if _, err := r.d.Call(r.t.Context(), devicewire.NodeCall{MachineID: r.m.cfg.ID, Method: "agentbot.roster", TimeoutMS: 2000}); err != nil {
 		r.t.Fatal(err)
 	}
@@ -117,9 +131,21 @@ func (r *restNode) want(what, asked, keptBack string) {
 }
 
 func (r *restNode) answers(got proto.SessionsBots, err error) {
+	r.answersBy(func([]wireids.SessionID) (proto.SessionsBots, error) { return got, err })
+}
+
+func (r *restNode) answersBy(answer func([]wireids.SessionID) (proto.SessionsBots, error)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.answer = func([]wireids.SessionID) (proto.SessionsBots, error) { return got, err }
+	r.answer = answer
+}
+
+// botsChange has the node say that its bots changed.
+func (r *restNode) botsChange() {
+	r.node.mu.Lock()
+	peer := r.node.peer
+	r.node.mu.Unlock()
+	_ = peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
 }
 
 // whoseTheyAre is what the computer knows: a chat of the blocked bot's in a folder no rule names, one of another bot's, one that is nobody's
@@ -193,7 +219,7 @@ func TestTheRestOfTheArchiveIsNotAskedAboutOverAndOver(t *testing.T) {
 		r.want("at first", allOfRest, "bots")
 		changes := func(times int) {
 			for range times {
-				_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+				r.botsChange()
 				later(3 * time.Second)
 				r.learns()
 				later(3 * time.Second)
@@ -311,7 +337,7 @@ func TestTheRestOfTheArchiveWaitsForTheOthers(t *testing.T) {
 		later(10 * time.Second)
 		r.want("one after the other", "plain there | bots fork nobodys orcas other bot's", "")
 		r.answers(proto.SessionsBots{}, errors.New("busy"))
-		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		r.botsChange()
 		later(65 * time.Second)
 		if got := r.questions(); got != "plain there | plain there | plain there" {
 			t.Errorf("those that cannot wait are asked about again as before: %q", got)
@@ -372,7 +398,7 @@ func TestTheRestOfTheArchiveOfABotThatIsGone(t *testing.T) {
 		later(time.Second)
 		r.want("one of them is known to have lived there", "old older", "old")
 		for range 10 {
-			_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+			r.botsChange()
 			later(2 * time.Minute)
 			r.learns()
 		}
@@ -388,26 +414,25 @@ func TestASlowAnswerAboutTheRestHoldsNothingUp(t *testing.T) {
 		r := newRestNode(t, newMemStore(), "mac", up, restFolders())
 		t.Cleanup(func() { later(time.Minute) })
 		var urgent sync.Map
-		began := time.Now()
-		r.node.whose = func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
+		r.answersBy(func(sessions []wireids.SessionID) (proto.SessionsBots, error) {
 			if slices.Contains(sessions, "kept") {
-				urgent.LoadOrStore("kept", time.Since(began))
+				urgent.LoadOrStore("kept", time.Now())
 				return proto.SessionsBots{}, nil
 			}
 			later(40 * time.Second)
 			return whoseTheyAre, nil
-		}
+		})
 		later(time.Second)
 		block(t, r.m, "/bots/helper")
 		r.learns()
-		began = time.Now()
+		began := time.Now()
 		r.roster(true)
 		later(time.Second)
 		r.d.SetKeep(map[string][]string{"mac": {"kept"}})
-		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		r.botsChange()
 		later(45 * time.Second)
-		if after, asked := urgent.Load("kept"); !asked || after.(time.Duration) > restWait+botChatsPause {
-			t.Errorf("asked %t, after %v", asked, after)
+		if at, asked := urgent.Load("kept"); !asked || at.(time.Time).Sub(began) > restWait+botChatsPause {
+			t.Errorf("asked %t, at %v", asked, at)
 		}
 		if got := r.keptBack(); got != "" {
 			t.Errorf("an answer that nobody waits for any more counts: %s", got)
@@ -457,7 +482,7 @@ func TestARecordWithoutAFolderIsAskedAboutToo(t *testing.T) {
 			t.Errorf("it connects again: asked %q, %q are kept back", got, r.keptBack())
 		}
 		r.answers(proto.SessionsBots{Chats: []proto.SessionOfBot{{SessionID: "ordinary", Bot: proto.BotRef{ID: "b1"}, Folder: "/work/site", Home: "/bots/helper"}}, Nobodys: []wireids.SessionID{"nobodys"}}, nil)
-		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		r.botsChange()
 		later(10 * time.Second)
 		if got := r.keptBack(); got != "lost ordinary" {
 			t.Errorf("one is given to the blocked bot, and there is no word of another any more: %q are kept back", got)
@@ -499,7 +524,7 @@ func TestARecordWithoutAFolderAndWithoutAnAnswer(t *testing.T) {
 		later(botChatsAgain)
 		r.want("an older one has no word for it", "lost ordinary", "")
 		r.answers(proto.SessionsBots{Unknown: []wireids.SessionID{"lost"}}, nil)
-		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		r.botsChange()
 		later(10 * time.Second)
 		r.want("it is updated, and says so", "lost ordinary", "lost")
 	})
@@ -525,8 +550,9 @@ func TestTheRestOfALargeArchive(t *testing.T) {
 			block(t, r.m, "/bots/helper")
 			r.learns()
 			began, bytes, sessions, last, first := time.Now(), 0, 0, time.Duration(0), ""
-			r.mu.Lock()
-			r.answer = func(ids []wireids.SessionID) (proto.SessionsBots, error) {
+			r.answersBy(func(ids []wireids.SessionID) (proto.SessionsBots, error) {
+				r.mu.Lock()
+				defer r.mu.Unlock()
 				raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: ids})
 				if first == "" {
 					first = ids[0].String()
@@ -536,14 +562,16 @@ func TestTheRestOfALargeArchive(t *testing.T) {
 				}
 				bytes, sessions, last = bytes+len(raw), sessions+len(ids), time.Since(began)
 				return proto.SessionsBots{}, nil
-			}
-			r.mu.Unlock()
+			})
 			r.roster(true)
 			for range 50 {
 				later(time.Minute)
-				_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+				r.botsChange()
 				r.learns()
 			}
+			synctest.Wait()
+			r.mu.Lock()
+			defer r.mu.Unlock()
 			t.Logf("%d records: %d ids in %d questions, %d KB, the last after %v", n, sessions, len(r.asked), bytes/1000, last)
 			if want := min(n, restMost); sessions != want || len(r.asked) != (want+restBatch-1)/restBatch || last > time.Duration(want/restBatch)*botChatsPause || first != fmt.Sprintf("00000000-0000-4000-8000-%012d", n-1) {
 				t.Errorf("asked about %d, want %d; the first is %s", sessions, want, first)
