@@ -100,6 +100,22 @@ nonisolated extension Interaction {
     /// The card a blocked bot leaves: the same one in the same place, counted as before, without what it asks. Only Orca takes
     /// the answer, and nothing here says it was given.
     @inline(never) func withheld() -> Interaction {
+        var card = withoutWords()
+        (card.terminalOnly, card.answerIn) = (true, .orca)
+        card.bot = (bot ?? SessionBot()).shut
+        return card
+    }
+
+    /// The card while nobody has said yet whether the user hides its chat (#51949): the same one in the same place, counted, and a tap opens
+    /// the chat. What it asks is not said, and nothing answers it unread.
+    func unchecked() -> Interaction {
+        var card = withoutWords()
+        (card.terminalOnly, card.answerIn, card.questionSourceUnavailable) = (terminalOnly, answerIn, questionSourceUnavailable) // where it is answered
+        card.requiresReview = true
+        return card
+    }
+
+    private func withoutWords() -> Interaction {
         var card = Interaction(id: id, machineID: machineID, sessionID: sessionID, kind: kind)
         card.createdAt = createdAt
         card.createdAtOccurrence = createdAtOccurrence
@@ -113,8 +129,6 @@ nonisolated extension Interaction {
         (card.foldedAsText, card.foldedSideText) = (foldedAsText, foldedSideText)
         // What became of an answer given before stays as it is known.
         (card.answerDelivery, card.answerQueuedAt) = (answerDelivery, answerQueuedAt)
-        (card.terminalOnly, card.answerIn) = (true, .orca)
-        card.bot = (bot ?? SessionBot()).shut
         return card
     }
 }

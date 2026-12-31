@@ -186,10 +186,39 @@ nonisolated enum IntentSupport {
 
     /// Every group's sessions, or one group's, as the Agents list has them: a side session folded into its parent's
     /// chat (`folded`).
-    static func sessions(group: String? = nil) async throws -> [Session] {
+    static func sessions(group: String? = nil) async throws -> [Session] { folded(try await rows(group: group)) }
+
+    /// Every row of theirs, the folded ones and those of folders the user hides too, each with its mark.
+    private static func rows(group: String? = nil) async throws -> [Session] {
         var out: [Session] = []
         for api in try clients() where group == nil || api.group == group { out += try await api.sessions() }
-        return folded(out)
+        return out
+    }
+
+    /// What waits as the app itself shows it: without the cards of folders the user hides, and a blocked bot's without their words,
+    /// also where an older hub still sends them (`BotBlocks`). The hub is asked by id for the first one's chat where no list has it.
+    @MainActor static func waiting() async throws -> (sessions: [Session], cards: [Interaction], mutes: [String: Pins]) {
+        let hubs = try clients()
+        async let rowsRequest = rows()
+        async let cardsRequest = interactions()
+        async let mutesRequest = mutes()
+        let all = try await rowsRequest, cards = try await cardsRequest, mutes = try await mutesRequest, app = AppModel.shared
+        let sessions = folded(all), told = cards.map { app.withholdingBlocked($0, toldAt: .now) }
+        let checked = await IntentPicker.checkingFirst(told, rows: all, sessions: sessions, mutes: mutes, hidden: app.hiddenChats.contains) {
+            await chat($0, of: hubs, noting: app.hiddenChats, waiting: Set(told.map(\.sessionKey)))
+        }
+        return (sessions, checked, mutes)
+    }
+
+    /// What the hub that told of a card has of a chat, by its id: the one paired when Siri was asked, in the chat's own group. The same
+    /// computer and id can be another chat for another hub or account, so neither says anything here.
+    @MainActor static func chat(_ key: SessionKey, of hubs: [APIClient], noting hiddenChats: HiddenChats, waiting: Set<SessionKey>) async -> APIClient.CardSession {
+        guard var api = hubs.first(where: { $0.group == key.group }) else { return .failed }
+        api.sessionLookup = true // an older hub answers with a list, and the chat is in it or not
+        let account = hiddenChats.account(key.group), answer = await api.cardSession(key, proof: false)
+        guard hiddenChats.account(key.group) == account else { return .failed }
+        if case .row(let row) = answer, row.hiddenByDirectory == true { hiddenChats.note(key, hidden: true, waiting: waiting) }
+        return answer
     }
 
     /// A side session lives in its parent's chat (#7944, `SideFold`): Siri and Shortcuts list, count and send to the
@@ -248,7 +277,7 @@ nonisolated enum IntentPicker {
     /// neither reads it out nor settles it.
     static func visible(_ interactions: [Interaction], sessions: [Session], mutes: [String: Pins]) -> [Interaction] {
         let byKey = Dictionary(sessions.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
-        return interactions.filter { ix in
+        return shown(interactions, rows: sessions).filter { ix in
             guard !ix.isDisplayMirror, ix.answerableHere else { return false }
             let s = byKey[ix.sessionKey]
             switch TabBadges.place(ix.sessionKey, session: s, quiet: s?.quiet == true, mutes: mutes[ix.group]) {
@@ -259,20 +288,57 @@ nonisolated enum IntentPicker {
         }
     }
 
+    /// `interactions` without those of folders the user hides (`CardVisibility`): by the hub's `rows`, and where they lack the chat by
+    /// `hidden`, what the app knows of it. The hub leaves a chat out while it cannot ask the chat's computer.
+    static func shown(_ interactions: [Interaction], rows: [Session], hidden: (SessionKey) -> Bool = { _ in false }) -> [Interaction] {
+        let marks = CardVisibility.rows(rows)
+        return interactions.filter { ix in !CardVisibility.hides(ix) { marks[$0] ?? (hidden($0) ? true : nil) } }
+    }
+
+    /// `shown`, once the hub was asked by id (`ask`) about the first card where neither its chat nor the one it is folded under has a row:
+    /// Siri neither reads out nor settles what may be of a folder the user hides. Where the hub has no row either, or does not answer, the
+    /// card stays the first and is only said to wait (`Interaction.unchecked`). A hidden one leaves, and the next is read out, but not settled
+    /// in the same breath: Siri may just have spoken of the other. Each chat is asked for once, and `limit` of them in all.
+    @MainActor static func checkingFirst(_ interactions: [Interaction], rows: [Session], sessions: [Session], mutes: [String: Pins],
+                                         hidden: (SessionKey) -> Bool, limit: Int = 3,
+                                         ask: @MainActor (SessionKey) async -> APIClient.CardSession) async -> [Interaction] {
+        var marks = CardVisibility.rows(rows), cards = shown(interactions, rows: rows, hidden: hidden), left = limit
+        while let first = waiting(cards, sessions: sessions, mutes: mutes).first, !first.isSessionless {
+            let places = first.requestHomeKey == first.sessionKey ? [first.sessionKey] : [first.sessionKey, first.requestHomeKey]
+            guard places.allSatisfy({ marks[$0] == nil }), let at = cards.firstIndex(where: { $0.uid == first.uid }) else { return cards }
+            for key in places where places.allSatisfy({ marks[$0] == nil }) {
+                left -= 1
+                let answer = left < 0 ? .failed : await ask(key)
+                if case .row(let row) = answer { marks[key] = row.hiddenByDirectory == true }
+                if case .failed = answer { break }
+            }
+            guard places.contains(where: { marks[$0] != nil }) else {
+                cards[at] = first.unchecked()
+                return cards
+            }
+            let count = cards.count
+            cards.removeAll { card in CardVisibility.hides(card) { marks[$0] ?? (hidden($0) ? true : nil) } }
+            guard cards.count < count, let next = waiting(cards, sessions: sessions, mutes: mutes).first else { return cards }
+            for i in cards.indices where cards[i].uid == next.uid { cards[i].requiresReview = true }
+        }
+        return cards
+    }
+
     /// How many agents 「Persona 状态」 says are working, as the island counts them (#180): the Agents tab's at work by
     /// the hub's `state` (not herdr's raw status). Persona's own conversations, quiet tasks' agents and muted ones are
     /// left out, by the same rule as the waiting cards (`TabBadges.place`).
     static func working(_ sessions: [Session], mutes: [String: Pins]) -> Int {
         sessions.filter { s in
-            s.agentView.phase == .working && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
+            s.agentView.phase == .working && s.hiddenByDirectory != true && TabBadges.place(s.key, session: s, quiet: s.quiet, mutes: mutes[s.group]) == .agents
         }.count
     }
 
     /// What Siri reads out as waiting and the first of it: 「Persona 状态」 says how many and reads `first`;
-    /// 「批准第一个待处理」 settles that same `first` (#5257).
+    /// 「批准第一个待处理」 settles that same `first` (#5257). A blocked bot's card counts, and is neither read out nor settled: only
+    /// Orca answers it.
     static func waiting(_ interactions: [Interaction], sessions: [Session], mutes: [String: Pins])
         -> (cards: [Interaction], first: Interaction?) {
         let cards = visible(interactions, sessions: sessions, mutes: mutes)
-        return (cards, pending(cards))
+        return (cards, pending(cards.filter { !$0.isWithheld }))
     }
 }

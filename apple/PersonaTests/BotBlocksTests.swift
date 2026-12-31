@@ -133,12 +133,14 @@ import PersonaWire
         alone(blocks, "at once")
         #expect(try !blocks.shuts(card("ix2", chat: "home", blocked: false), toldAt: told))
         #expect(try blocks.shuts(card("ix3", chat: "side", blocked: false), toldAt: told)) // told before
-        #expect(try !blocks.shuts(card("ix3", chat: "side", blocked: false), toldAt: .now)) // told since: the card ends by itself
+        // Told since: a card that the hub had marked ends by itself, and one of a refused chat goes with it.
+        #expect(try blocks.shuts(card("ix3", chat: "side", blocked: false), toldAt: .now) == (way == "refusal"))
         await CacheWrites.drain()
         let again = store()
         again.restore()
         alone(again, "the app started again")
         #expect(try again.shuts(card("ix3", chat: "side", blocked: false), toldAt: .distantPast)) // kept from the last run
+        #expect(try again.shuts(card("ix3", chat: "side", blocked: false), toldAt: .now) == (way == "refusal"))
 
         for blocks in [blocks, again] {
             hear(try row(bot: ["botId": "b-1", "sessionId": "side", "waiting": [["id": "ix", "sessionId": "side"]]]), by: blocks)
@@ -1083,12 +1085,13 @@ import PersonaWire
         }
     }
 
-    /// The card and its chat end each by its own: the card as the hub tells it whole, while its chat still waits for a list.
+    /// The card and its chat end each by its own: the card as the hub that marked it tells it whole, while its chat still waits for a list.
     @Test func aCardIsWholeAgainBeforeItsChatIs() async throws {
         let app = AppModel(stateFolder: folder), key = chat("side")
         let open = try card("ix", chat: "side", blocked: false), old = Date.now
         app.receiveLiveInteraction(open)
         app.botBlocks.refuse(.chat(key))
+        app.botBlocks.hear(try card("ix", chat: "side", blocked: true)) // as the hub tells it at once
         app.replaceInteractions("", [open], askedAt: old) // asked for before the refusal
         #expect(app.withholdingBlocked(open, toldAt: old).isWithheld)
         app.replaceInteractions("", [open], askedAt: .now)
@@ -1098,6 +1101,48 @@ import PersonaWire
         app.botBlocks.refuse(.chat(key)) // once more: what was told in between is old, and the app is told so
         #expect(again.map(\.shut) == [[.chat(key)]])
         #expect(app.withholdingBlocked(open, toldAt: old).isWithheld && !app.withholdingBlocked(open, toldAt: .now).isWithheld)
+    }
+
+    /// An older hub refuses a blocked bot's chat and goes on telling what its card asks, with the bot or without. However often it does,
+    /// and after a restart, the card of the refused chat stays quiet, and no other's. It is whole once a list has the chat again.
+    @Test(arguments: [true, false]) func aHubThatMarksNoCardOpensNoneByTellingItAgain(namesTheBot: Bool) async throws {
+        func plain(_ id: String, _ chat: String, on machine: String = "m1") throws -> Interaction {
+            var ix = try card(id, chat: chat, blocked: false)
+            ix.machineID = machine
+            if !namesTheBot { ix.bot = nil }
+            return ix
+        }
+        let app = AppModel(stateFolder: folder), key = chat("side"); var buzzes = 0
+        app.interactionStore.attention = { buzzes += 1 }
+        try helpers(app.botBlocks, "home", "side")
+        let asked = try plain("ix", "side"), others = [try plain("ix-home", "home"), try plain("ix-far", "side", on: "m2")]
+        for ix in [asked] + others { app.receiveLiveInteraction(ix) }
+        #expect(buzzes == 3)
+        app.botBlocks.refuse(.chat(key))
+        func stays(_ app: AppModel, _ when: String) {
+            #expect(app.pendingInteractions.filter(\.isWithheld).map(\.id) == ["ix"], "\(when)")
+            #expect(Set(app.pendingInteractions.map(\.id)) == ["ix", "ix-home", "ix-far"], "\(when)") // each counts as before
+        }
+        func tell(_ app: AppModel) { // what each new connection reads, and an event for the card that waits
+            app.replaceInteractions("", [asked] + others, askedAt: .now)
+            app.botBlocks.hear(asked)
+            app.receiveLiveInteraction(app.withholdingBlocked(asked, toldAt: .now))
+        }
+        for _ in 0 ..< 3 { tell(app) }
+        stays(app, "told again")
+        await CacheWrites.drain()
+        let again = AppModel(stateFolder: folder)
+        again.interactionStore.attention = { buzzes += 1 }
+        again.botBlocks.restore()
+        tell(again)
+        stays(again, "after a restart")
+        let before = buzzes
+        for app in [app, again] {
+            try helpers(app.botBlocks, "side") // the hub's list has it again
+            tell(app)
+            #expect(app.pendingInteractions.allSatisfy { !$0.isWithheld })
+        }
+        #expect(buzzes == before) // and none of it is news
     }
 
     @Test func aCardGoesQuietInPlaceAndComesBackWholeFromTheHub() async throws {

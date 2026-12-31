@@ -84,8 +84,37 @@ extension AppModel {
     /// The pending cards whose session is not directory-hidden, oldest first.
     var directoryVisibleInteractions: [Interaction] { directoryVisibleInteractions(reading: cardSessionResolver()) }
 
+    /// Whether the user hides the folder of the card's chat (`CardVisibility`): by the hub's last word on the chat, else by `session`'s row.
+    func hidesCard(_ card: Interaction, reading session: (SessionKey) -> Session?) -> Bool {
+        CardVisibility.hides(card) { key in hiddenChats.contains(key) ? true : session(key).map { $0.hiddenByDirectory == true } }
+    }
+
+    /// The same for one card, for what does not follow the lists: a tray, an alert, the watch.
+    func hidesCard(_ card: Interaction) -> Bool {
+        hidesCard(card) { interactionStore.cardSessionRows[$0] ?? session($0) }
+    }
+
+    /// Nobody knows yet whether the user hides the card's chat: no list has it, and the first answer for it is still to come. Where that
+    /// had no row, the same of the chat the card is folded under.
+    func awaitsCardSession(_ card: Interaction) -> Bool {
+        let awaited = interactionStore.cardSessionsAwaited, key = card.sessionKey
+        guard !awaited.isEmpty, !card.isSessionless else { return false }
+        return awaited.contains(key) || awaited.contains(card.requestHomeKey) && !interactionStore.cardSessionsListed.contains(key)
+            && interactionStore.cardSessionRows[key] == nil && !hiddenChats.contains(key)
+    }
+
+    /// Until then a card of a chat that the app has no row of at all is in its place without what it asks (`Interaction.unchecked`). One that
+    /// was on the screen before keeps its words.
+    func keepsWordsBack(_ card: Interaction, reading session: (SessionKey) -> Session?) -> Bool {
+        awaitsCardSession(card) && session(card.sessionKey) == nil && session(card.requestHomeKey) == nil
+            && !interactionStore.cardsRestored.contains(card.uid)
+    }
+
+    /// Whether what a card asks can be told where there is no place for one without words: a tray, a task's line.
+    func tellsCard(_ card: Interaction) -> Bool { !hidesCard(card) && !keepsWordsBack(card, reading: session) }
+
     private var visibilityWatchedSessions: Set<SessionKey> {
-        let keys = Set(interactionStore.interactions.values.lazy.filter { !$0.isSessionless }.map(\.sessionKey))
+        let keys = Set(interactionStore.interactions.values.lazy.filter { !$0.isSessionless }.flatMap { [$0.sessionKey, $0.requestHomeKey] })
         let waiting = agentsNeedingYouNow
             ?? Set(sessionsNow.lazy.filter { !$0.assistant && $0.countedState == .needsYou }.map(\.key))
         agentsNeedingYouNow = waiting
@@ -95,60 +124,47 @@ extension AppModel {
     /// Asks for the rows of pending cards' sessions that no list holds, four at a time until each is answered.
     func lookUpCardSessions() {
         let keys = visibilityWatchedSessions
+        keepCardSessionsOfTheAccounts(Set(keys.map(\.group)))
         if interactionStore.cardSessionRows.keys.contains(where: { !keys.contains($0) }) {
             interactionStore.cardSessionRows = interactionStore.cardSessionRows.filter { keys.contains($0.key) }
         }
         interactionStore.cardLookups = interactionStore.cardLookups.filter { keys.contains($0.key) }
-        var listed: [String: Set<SessionKey>] = [:]
-        for group in Set(keys.map(\.group)) {
-            if let rows = listedSessionRows(group) { listed[group] = Set(rows.keys) }
+        var listed: [String: [SessionKey: Session]] = [:]
+        for group in Set(keys.map(\.group)).union(hiddenChats.now.map(\.group)) { listed[group] = listedSessionRows(group) }
+        // A list that has the chat without the mark was read after the user showed the folder again.
+        for key in hiddenChats.now where listed[key.group]?[key].map({ $0.hiddenByDirectory != true }) == true {
+            hiddenChats.note(key, hidden: false, waiting: keys)
         }
-        let nowListed = keys.filter { listed[$0.group]?.contains($0) == true }
+        let nowListed = keys.filter { listed[$0.group]?[$0] != nil }
         for key in interactionStore.cardSessionsListed.subtracting(nowListed) where keys.contains(key) {
-            if interactionStore.cardLookupsOut.contains(key) {
+            if interactionStore.cardLookupsOut[key] != nil {
                 interactionStore.cardLookupsStale.insert(key)
             } else {
-                interactionStore.cardLookups[key] = InteractionStore.CardLookup(
-                    nextAt: interactionStore.cardLookups[key]?.nextAt ?? .distantPast
-                )
+                interactionStore.cardLookups[key] = again(key, at: interactionStore.cardLookups[key]?.nextAt ?? .distantPast)
             }
         }
         interactionStore.cardSessionsListed = nowListed
+        let asks = Set(keys.map(\.group)).filter { listed[$0] != nil && api($0)?.sessionLookup == true }
+        let awaited = keys.filter { key in
+            asks.contains(key.group) && !nowListed.contains(key) && interactionStore.cardSessionRows[key] == nil
+                && !hiddenChats.contains(key) && interactionStore.cardLookups[key]?.landed != true
+        }
+        if awaited != interactionStore.cardSessionsAwaited { interactionStore.cardSessionsAwaited = awaited }
+        announceCards()
         interactionStore.cardSessionsGone = interactionStore.cardSessionsGone.filter { keys.contains($0) && !nowListed.contains($0) }
         let now = Date()
         var wake: Date?
         for key in keys
-        where interactionStore.cardLookupsOut.count < 4 && !interactionStore.cardLookupsOut.contains(key) && !nowListed.contains(key) {
+        where interactionStore.cardLookupsOut.count < 4 && interactionStore.cardLookupsOut[key] == nil && !nowListed.contains(key) {
             guard listed[key.group] != nil, let api = api(key.group), api.sessionLookup else { continue }
             let lookup = interactionStore.cardLookups[key] ?? InteractionStore.CardLookup()
             if lookup.answered || lookup.tries >= 4 { continue }
             if lookup.nextAt > now { wake = min(wake ?? lookup.nextAt, lookup.nextAt); continue }
-            interactionStore.cardLookupsOut.insert(key)
+            let turn = UUID(), asked = botBlocks.ask(), counts = agentsNeedingYouNow?.contains(key) == true
+            interactionStore.cardLookupsOut[key] = turn
             Task { [weak self] in
-                let answer: Session??
-                do { answer = .some(try await api.sessionListDetail(key, title: "")) } catch { answer = nil }
-                guard let self else { return }
-                self.interactionStore.cardLookupsOut.remove(key)
-                let stale = self.interactionStore.cardLookupsStale.remove(key) != nil
-                guard self.visibilityWatchedSessions.contains(key) else { return self.lookUpCardSessions() }
-                if let answer {
-                    self.interactionStore.cardLookups[key] = InteractionStore.CardLookup(
-                        answered: !stale, nextAt: Date().addingTimeInterval(5)
-                    )
-                    self.interactionStore.cardSessionRows[key] = answer
-                    if answer == nil {
-                        self.interactionStore.cardSessionsGone.insert(key)
-                    } else {
-                        self.interactionStore.cardSessionsGone.remove(key)
-                    }
-                    self.countBadges()
-                } else {
-                    var failed = self.interactionStore.cardLookups[key] ?? InteractionStore.CardLookup()
-                    failed.tries += 1
-                    failed.nextAt = Date().addingTimeInterval(pow(2, Double(failed.tries - 1)))
-                    self.interactionStore.cardLookups[key] = failed
-                }
-                self.lookUpCardSessions()
+                let answer = await api.cardSession(key, proof: counts)
+                self?.landCardSession(key, answer, turn: turn, asked: asked)
             }
         }
         if let wake, wake < interactionStore.cardLookupWake?.at ?? .distantFuture {
@@ -161,18 +177,79 @@ extension AppModel {
         }
     }
 
+    /// What the hub answered of one chat. Only a row says whether its folder is hidden, and only `over` that it waits no more: without
+    /// either, what is known of it stands. An answer from before a change that a hint told of never takes the place of a newer one.
+    private func landCardSession(_ key: SessionKey, _ answer: APIClient.CardSession, turn: UUID, asked: Int) {
+        guard interactionStore.cardLookupsOut[key] == turn else { return } // another account's (`keepCardSessionsOfTheAccounts`)
+        interactionStore.cardLookupsOut[key] = nil
+        let isOld = interactionStore.cardLookupsStale.remove(key) != nil, keys = visibilityWatchedSessions
+        guard keys.contains(key) else { return lookUpCardSessions() }
+        var lookup = interactionStore.cardLookups[key] ?? InteractionStore.CardLookup()
+        let isFirst = !lookup.landed, was = hiddenChats.contains(key)
+        lookup.landed = true
+        if case .failed = answer {
+            lookup.tries += 1
+            lookup.nextAt = Date().addingTimeInterval(pow(2, Double(lookup.tries - 1)))
+        } else {
+            (lookup.answered, lookup.tries, lookup.nextAt) = (!isOld, 0, Date().addingTimeInterval(5))
+        }
+        interactionStore.cardLookups[key] = lookup
+        switch answer {
+        case .row(let row):
+            if !isOld || interactionStore.cardSessionRows[key] == nil && !was {
+                interactionStore.cardSessionRows[key] = row
+                interactionStore.cardSessionsGone.remove(key)
+                hiddenChats.note(key, hidden: row.hiddenByDirectory == true, waiting: keys)
+            }
+            if row.archived != true { botBlocks.hear(sessions: [row], group: key.group, asked: asked) } // as a list that has the chat
+        case .over where !isOld: interactionStore.cardSessionsGone.insert(key)
+        case .over, .none, .failed: break
+        }
+        countBadges()
+        lookUpCardSessions() // first: what still waits for an answer is in no summary
+        if isFirst || was != hiddenChats.contains(key) { summariesChanged() }
+    }
+
+    /// The cards that waited for the first word on their chat (`receiveLiveInteraction`): one buzz for those the user sees.
+    private func announceCards() {
+        guard !interactionStore.cardsToAnnounce.isEmpty else { return }
+        let cards = interactionStore.cardsToAnnounce.compactMap { interactionStore.interactions[$0] }
+        let due = cards.filter { !awaitsCardSession($0) }
+        interactionStore.cardsToAnnounce = Set(cards.map(\.uid)).subtracting(due.map(\.uid))
+        if due.contains(where: { !$0.isWithheld && !hidesCard($0) }) { interactionStore.attention() }
+    }
+
+    /// Asked anew from `at` on. What came back before counts as that.
+    private func again(_ key: SessionKey, at: Date) -> InteractionStore.CardLookup {
+        InteractionStore.CardLookup(nextAt: at, landed: interactionStore.cardLookups[key]?.landed == true)
+    }
+
+    /// A computer and a chat can have the same ids for another account: what one was told is dropped with it, and what is still on its way.
+    private func keepCardSessionsOfTheAccounts(_ groups: Set<String>) {
+        for group in groups {
+            let account = hiddenChats.account(group) ?? ""
+            guard let was = interactionStore.cardAccounts.updateValue(account, forKey: group), was != account else { continue }
+            func others(_ key: SessionKey) -> Bool { key.group != group }
+            interactionStore.cardSessionRows = interactionStore.cardSessionRows.filter { others($0.key) }
+            interactionStore.cardLookups = interactionStore.cardLookups.filter { others($0.key) }
+            interactionStore.cardLookupsOut = interactionStore.cardLookupsOut.filter { others($0.key) }
+            interactionStore.cardLookupsStale = interactionStore.cardLookupsStale.filter(others)
+            interactionStore.cardSessionsListed = interactionStore.cardSessionsListed.filter(others)
+            interactionStore.cardSessionsGone = interactionStore.cardSessionsGone.filter(others)
+            hiddenChats.publish()
+        }
+    }
+
     /// A `sessions_list` hint: re-query named card sessions at most every 5 s.
     func cardSessionsListChanged(_ group: String, _ changes: SessionListChanges?) {
         let now = Date()
-        for key in interactionStore.cardLookupsOut where key.group == group && changes?.names(key) == true {
+        for key in interactionStore.cardLookupsOut.keys where key.group == group && changes?.names(key) == true {
             interactionStore.cardLookupsStale.insert(key)
         }
         var stale = false
         for (key, lookup) in interactionStore.cardLookups where key.group == group && (lookup.answered || lookup.tries > 0) {
             guard changes?.names(key) ?? (lookup.answered && lookup.nextAt < now.addingTimeInterval(-25)) else { continue }
-            interactionStore.cardLookups[key] = InteractionStore.CardLookup(
-                nextAt: lookup.answered ? lookup.nextAt : max(lookup.nextAt, now.addingTimeInterval(5))
-            )
+            interactionStore.cardLookups[key] = again(key, at: lookup.answered ? lookup.nextAt : max(lookup.nextAt, now.addingTimeInterval(5)))
             stale = true
         }
         if stale { lookUpCardSessions() }
@@ -264,7 +341,10 @@ extension AppModel {
             interactionStore.interactions[ix.uid] = ix
         }
         noteScreenCard(ix, live: true)
-        if announces { Haptics.attention() }
+        // A blocked bot's card is Orca's, and one of a folder the user hides nobody's here: neither calls for attention.
+        if announces, !ix.isWithheld, !hidesCard(ix) {
+            if awaitsCardSession(ix) { interactionStore.cardsToAnnounce.insert(ix.uid) } else { interactionStore.attention() }
+        }
         summariesChanged()
     }
 

@@ -305,4 +305,29 @@ struct WatchGroupRefreshTests {
         )
         #expect(afterConfigChange == ["": appCompat, "home": hubCompat])
     }
+
+    /// #51949: neither the phone's summary nor the watch's own read shows a card of a folder the user hides, and such an agent is not in the
+    /// list either.
+    @Test func whatTheUserHidesIsNotOnTheWrist() throws {
+        func session(_ id: String, hidden: Bool) throws -> Session {
+            try JSON.decoder.decode(Session.self, from: Data(#"{"machine_id":"m","session_id":"\#(id)","title":"t","cwd":"/w","status":"working","state":"working","hidden_by_directory":\#(hidden)}"#.utf8))
+        }
+        func card(_ id: String) -> Interaction { Interaction(id: "ix-" + id, machineID: "m", sessionID: id, kind: .permission) }
+        let rows = [try session("open", hidden: false), try session("hidden", hidden: true)], cards = [card("open"), card("hidden")]
+        let chats = WatchChats().reading(rows, cards: cards, isNewer: true)
+        for sessions in [rows, [rows[0]]] { // with its row, and while the hub leaves it out
+            let applied = WatchGroupRefresh.apply(sessions: sessions, interactions: cards, chats: chats)
+            #expect(applied.sessions.map(\.sessionID) == ["open"])
+            #expect(applied.interactions.map(\.id) == ["ix-open"] && applied.petInteractions.map(\.id) == ["ix-open"])
+        }
+    }
+
+    /// A summary from an older phone says nothing of the chats, and one from this phone reaches the watch whole.
+    @Test func theSummaryCarriesWhatThePhoneKnowsOfTheChats() throws {
+        let key = SessionKey(group: "g1", machineID: "m", sessionID: "s")
+        var summary = WatchSummary(sessions: [], interactions: [], machines: [])
+        #expect(try JSON.decoder.decode(WatchSummary.self, from: JSON.encoder.encode(summary)).chats == nil)
+        summary.chats = WatchChats(hidden: [key], shut: [key])
+        #expect(try JSON.decoder.decode(WatchSummary.self, from: JSON.encoder.encode(summary)).chats == summary.chats)
+    }
 }

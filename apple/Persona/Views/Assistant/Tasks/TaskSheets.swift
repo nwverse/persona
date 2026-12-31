@@ -495,7 +495,7 @@ struct TaskBoardSheet: View {
     private func agentSubtitle(_ agent: DockAgent) -> String {
         let model = AppModel.shared
         let session = model.session(agent.key)
-        let asks = session?.state == .needsYou ? TaskAsk.line(model.pendingInteractions.filter { $0.sessionKey == agent.key }) : nil
+        let asks = session?.state == .needsYou ? TaskAsk.line(model.pendingInteractions.filter { $0.sessionKey == agent.key && model.tellsCard($0) }) : nil
         let last = asks ?? session?.lastText?.trimmingCharacters(in: .whitespacesAndNewlines)
         return [model.machine(agent.key.machineRef)?.name ?? agent.key.machineID, session?.folderName, session?.agentLabel, last]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")

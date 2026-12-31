@@ -33,6 +33,8 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     /// The agents of each to-do not done (or failed to start), as the store finds them.
     var sessions: [String: [Session]]
     var interactions: [Interaction]
+    /// Those of `interactions` that say nothing here, by `uid` (`AppModel.tellsCard`): their agents still ask.
+    var hiddenCards: Set<String> = []
     /// Sessions for currently pending interactions, used to resolve task-sourced dock card answerability off-main-thread.
     var interactionSessions: [SessionKey: Session] = [:]
     var plans: [String: TaskPlan]
