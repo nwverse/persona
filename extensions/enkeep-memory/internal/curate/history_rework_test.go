@@ -637,12 +637,17 @@ func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
 	}
 	c := &Curator{St: st}
 
-	// Two overlapping candidates from the same line with high Jaccard similarity
-	// (overlapTwin threshold) so Observe merges candidate 2 into candidate 1's ID.
+	// R3-P1-1: use genuinely DIFFERENT norm.Q IDs (EntryID(cand1) != EntryID(cand2))
+	// with high Jaccard similarity (>= overlapSame=0.6) on the same line, DIFFERENT
+	// Scopes (project vs global), and unset Grain/Origin/Clock so we prove:
+	//   1) cand2 actually takes the overlapTwin path (NOT exact-ID merge);
+	//   2) pre-stage and Observe both use withScopes=false for overlap twin (so
+	//      cand2's "global" scope does NOT pollute cand1's project scope);
+	//   3) pre-ID normalization (Grain/Origin/Clock) & Claims match field-for-field.
 	cand1 := &entry.Entry{
 		Facet:  entry.World,
-		Grain:  entry.Action,
-		Text:   "Project Cedar deploys Postgres cluster to harbor-west.",
+		Text:   "Project Cedar deploys Postgres cluster to harbor-west production region",
+		Scopes: []entry.Scope{{Kind: "project", Name: "proj-cedar"}},
 		Status: entry.Candidate,
 		Count:  0,
 		First:  "2025-07-10",
@@ -654,14 +659,14 @@ func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
 			N:       5,
 			Speaker: "Owner",
 			Who:     entry.WhoSelf,
-			Quote:   "Project Cedar deploys Postgres cluster to harbor-west.",
+			Quote:   "Project Cedar deploys Postgres cluster to harbor-west production region.",
 			Era:     entry.EraHistory,
 		}},
 	}
 	cand2 := &entry.Entry{
 		Facet:  entry.World,
-		Grain:  entry.Action,
-		Text:   "Project Cedar deploys Postgres cluster to harbor-west",
+		Text:   "Project Cedar deploys Postgres cluster to harbor-west primary region",
+		Scopes: []entry.Scope{{Kind: "global"}},
 		Status: entry.Candidate,
 		Count:  0,
 		First:  "2025-07-10",
@@ -674,9 +679,17 @@ func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
 			Seq:     1,
 			Speaker: "Owner",
 			Who:     entry.WhoSelf,
-			Quote:   "Project Cedar deploys Postgres cluster to harbor-west.",
+			Quote:   "Project Cedar deploys Postgres cluster to harbor-west production region.",
 			Era:     entry.EraHistory,
 		}},
+	}
+	id1 := EntryID(entry.World, entry.Action, cand1.Text, "")
+	id2 := EntryID(entry.World, entry.Action, cand2.Text, "")
+	if id1 == id2 {
+		t.Fatalf("test setup error: cand1 and cand2 must have distinct norm.Q IDs to exercise overlapTwin")
+	}
+	if jac := norm.Jaccard(cand1.Text, cand2.Text); jac < overlapSame {
+		t.Fatalf("test setup error: Jaccard=%v < overlapSame=%v", jac, overlapSame)
 	}
 
 	var stagedSnap []*entry.Entry
@@ -700,10 +713,24 @@ func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
 	st.Unlock()
 
 	if len(stagedSnap) != 1 || liveCount != 1 || len(written) != 1 {
-		t.Fatalf("P1-2 violation: overlap twins split! staged=%d live=%d written=%d", len(stagedSnap), liveCount, len(written))
+		t.Fatalf("P1-2/R3-P1-1 violation: overlap twins split! staged=%d live=%d written=%d", len(stagedSnap), liveCount, len(written))
 	}
-	if stagedSnap[0].ID != liveEntry.ID {
-		t.Fatalf("P1-2 violation: staged ID %q != observed ID %q", stagedSnap[0].ID, liveEntry.ID)
+	if stagedSnap[0].ID != id1 || liveEntry.ID != id1 {
+		t.Fatalf("P1-2/R3-P1-1 violation: staged ID=%q live ID=%q, want %q", stagedSnap[0].ID, liveEntry.ID, id1)
+	}
+	// R3-P1-1: verify withScopes=false parity, Grain/Origin/Clock normalization, and Updated equality!
+	if fmt.Sprint(stagedSnap[0].Scopes) != fmt.Sprint(liveEntry.Scopes) {
+		t.Fatalf("R3-P1-1 violation: staged Scopes=%v != live Scopes=%v", stagedSnap[0].Scopes, liveEntry.Scopes)
+	}
+	for _, sc := range stagedSnap[0].Scopes {
+		if sc.Kind == "global" {
+			t.Fatalf("R3-P1-1 violation: overlap twin merge must NOT widen scopes with cand2's global scope: %v", stagedSnap[0].Scopes)
+		}
+	}
+	if stagedSnap[0].Grain != liveEntry.Grain || stagedSnap[0].Origin != liveEntry.Origin || stagedSnap[0].Clock != liveEntry.Clock || stagedSnap[0].Updated != liveEntry.Updated {
+		t.Fatalf("R3-P1-1 violation: staged normalized fields (%q/%q/%q/%q) != live (%q/%q/%q/%q)",
+			stagedSnap[0].Grain, stagedSnap[0].Origin, stagedSnap[0].Clock, stagedSnap[0].Updated,
+			liveEntry.Grain, liveEntry.Origin, liveEntry.Clock, liveEntry.Updated)
 	}
 	if stagedSnap[0].Claims == nil {
 		t.Fatalf("P1-2 violation: staged preview missing initialized Claims")
@@ -716,7 +743,7 @@ func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
 	}
 
 	// Simulate crash before st.Save(): reopening store replays history/staged-entries.jsonl
-	// and MUST recover exactly 1 entry (matching liveEntry.ID, zero split)!
+	// and MUST recover exactly 1 entry (matching liveEntry.ID, Scopes, Claims, zero split)!
 	reopened, err := store.Open(dir)
 	if err != nil {
 		t.Fatalf("reopen store after crash: %v", err)
@@ -729,6 +756,9 @@ func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
 	recEnt := reopened.S.Entries[liveEntry.ID]
 	if recEnt == nil || recEnt.Claims == nil {
 		t.Fatalf("P1-2 violation: recovered entry missing or lacks Claims: %+v", recEnt)
+	}
+	if fmt.Sprint(recEnt.Scopes) != fmt.Sprint(liveEntry.Scopes) {
+		t.Fatalf("R3-P1-1 violation: recovered Scopes=%v != live Scopes=%v", recEnt.Scopes, liveEntry.Scopes)
 	}
 	recEv := reopened.S.EntryEvidence(recEnt)
 	if len(recEv) != 2 {

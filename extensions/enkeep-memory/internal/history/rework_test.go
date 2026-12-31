@@ -549,13 +549,37 @@ func TestP1_4_MultiDayArchiveFailureOnLaterDayDoesNotAckEarlierDay(t *testing.T)
 	}
 
 	sink := &memorySink{}
+	// R3-P1-5: return a real non-empty cross-day fact attributed to Day 2 (citing BOTH Day 1 and Day 2)
+	// so Day 1 has 0 entries while Day 2 owns the cross-day fact.
+	crossDayPipe := &stubDailyPipeline{
+		verifyFn: func(req DailyVerifyRequest) (*DailyVerifyResult, error) {
+			return &DailyVerifyResult{
+				Facts: 1,
+				Entries: []*entry.Entry{{
+					ID:     "w-cross-day-p14",
+					Facet:  entry.World,
+					Grain:  entry.Action,
+					Text:   "Project Cedar uses Postgres and runs in harbor-west.",
+					Status: entry.Candidate,
+					Count:  0,
+					First:  "2025-10-01",
+					Last:   "2025-10-02",
+					Evidence: []entry.Evidence{
+						{Source: entry.SrcChat, Ref: "chats/p14-chat", Day: "2025-10-01", N: 1, Quote: "Project Cedar uses Postgres.", Era: entry.EraHistory},
+						{Source: entry.SrcChat, Ref: "chats/p14-chat", Day: "2025-10-02", N: 1, Quote: "Project Cedar runs in harbor-west.", Era: entry.EraHistory},
+					},
+				}},
+			}, nil
+		},
+	}
 	caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
-		return `{"observations":[],"facts":[]}`, nil
+		return `{"observations":[],"facts":[{"claim":"Project Cedar uses Postgres and runs in harbor-west.","evidence":[{"n":1,"quote":"Project Cedar uses Postgres."},{"n":2,"quote":"Project Cedar runs in harbor-west."}]}]}`, nil
 	})
 	cfg := DefaultExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = caller
+	cfg.DailyPipeline = crossDayPipe
 	cfg.Sink = sink
 	cfg.MaxUnitsPerRun = 10
 	cfg.MemorySample = func() int64 { return 10 }
@@ -581,6 +605,16 @@ func TestP1_4_MultiDayArchiveFailureOnLaterDayDoesNotAckEarlierDay(t *testing.T)
 	if outcomeCalls != rep.ModelCalls || rep.ModelCalls != 1 {
 		t.Fatalf("P1-4/H14 violation: sum(outcome.ModelCalls)=%d rep.ModelCalls=%d, want 1/1", outcomeCalls, rep.ModelCalls)
 	}
+
+	// Retry round after transient disk error clears: BOTH days pack again and commit the cross-day fact!
+	arch.writeMemberHook = nil
+	rep2, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute retry: %v", err)
+	}
+	if rep2.Acked != 2 || rep2.EntriesProduced != 1 {
+		t.Fatalf("P1-4 retry failed to recover cross-day fact: %+v", rep2)
+	}
 }
 
 func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
@@ -601,10 +635,29 @@ func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
 		}
 	}
 
+	// R3-P1-5: trigger memory spike AFTER Phase A finishes archiving BOTH days
+	// (on the 2nd archive write completion) so we specifically exercise the
+	// Phase B Day-0 stop check rather than stopping earlier in Phase A!
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appendCalls atomic.Int32
 	var memSpike atomic.Bool
+	arch.writeMemberHook = func(f *os.File, data []byte) error {
+		if _, werr := f.Write(data); werr != nil {
+			return werr
+		}
+		if serr := f.Sync(); serr != nil {
+			return serr
+		}
+		if appendCalls.Add(1) == 2 {
+			memSpike.Store(true)
+		}
+		return nil
+	}
+
 	caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
-		// Trigger memory pressure right as the model call finishes, BEFORE Phase B Day 0 commits!
-		memSpike.Store(true)
 		return `{"observations":[],"facts":[]}`, nil
 	})
 	sink := &memorySink{}
@@ -626,8 +679,14 @@ func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunExecute: %v", err)
 	}
+	if appendCalls.Load() != 2 {
+		t.Fatalf("R3-P1-5 setup check: expected Phase A to archive both days (2 writes), got %d", appendCalls.Load())
+	}
 	if !rep.Yielded || rep.Acked != 0 {
-		t.Fatalf("P1-5 violation: expected memory yield BEFORE committing Day 0 (Yielded=%v Acked=%d rep=%+v)", rep.Yielded, rep.Acked, rep)
+		t.Fatalf("P1-5 violation: expected memory yield BEFORE committing Day 0 in Phase B (Yielded=%v Acked=%d rep=%+v)", rep.Yielded, rep.Acked, rep)
+	}
+	if len(sink.commits) != 0 {
+		t.Fatalf("P1-5 violation: Day 0 committed to sink despite memory spike before Phase B")
 	}
 	pending, err := q.Pending()
 	if err != nil {
@@ -714,6 +773,189 @@ func TestP1_6_RawArchiveMaxSizeGuardTruncateRollbackAndTailRepair(t *testing.T) 
 	if len(got) != 1 || got[0].Key != "k-good-1" {
 		t.Fatalf("P1-6 violation: expected [k-good-1] after tail repair, got %+v", got)
 	}
+
+	// 4. R3-P1-4: Mid-archive corruption (Valid A -> Corrupt B -> Valid C) MUST
+	//    refuse destructive truncation so Valid C is NEVER silently deleted!
+	archMid, err := NewMonthlyRawArchive(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archMid.Append("2025-12", RawEntry{Key: "k-valid-A", Chat: "c1", Day: "2025-12-01", Text: `{"observations":[],"facts":[]}`}); err != nil {
+		t.Fatal(err)
+	}
+	midPath := filepath.Join(archMid.Dir(), "2025-12.jsonl.gz")
+	// Inject corrupt bytes B in the middle.
+	mf, err := os.OpenFile(midPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = mf.Write([]byte{0x1f, 0x8b, 0x08, 0x00, 0xba, 0xad, 0xf0, 0x0d})
+	_ = mf.Close()
+	// Append valid member C AFTER corrupt B.
+	if err := archMid.Append("2025-12", RawEntry{Key: "k-valid-C", Chat: "c1", Day: "2025-12-03", Text: `{"observations":[],"facts":[]}`}); err != nil {
+		t.Fatal(err)
+	}
+	beforeSize, err := os.Stat(midPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairedMid, midErr := archMid.RepairCorruptTail("2025-12")
+	if midErr == nil || repairedMid {
+		t.Fatalf("R3-P1-4 violation: expected RepairCorruptTail to refuse mid-archive truncation (repaired=%v err=%v)", repairedMid, midErr)
+	}
+	afterSize, err := os.Stat(midPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSize.Size() != beforeSize.Size() {
+		t.Fatalf("R3-P1-4 violation: mid-archive file size changed from %d to %d despite refusal", beforeSize.Size(), afterSize.Size())
+	}
+
+	// 5. R3-P1-4: Verify writable RunExecute startup automatically invokes
+	//    RepairCorruptTail on a proven trailing tear and recovers cleanly!
+	hsRec, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archRec, err := hsRec.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archRec.Append("2025-11", good1); err != nil {
+		t.Fatal(err)
+	}
+	rp := filepath.Join(archRec.Dir(), "2025-11.jsonl.gz")
+	rf, err := os.OpenFile(rp, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rf.Write([]byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad})
+	_ = rf.Close()
+	cfgRec := DefaultExecConfig()
+	cfgRec.Mode = ModeShadow
+	cfgRec.Now = fixedClock()
+	cfgRec.MemorySample = func() int64 { return 10 }
+	if _, err := RunExecute(context.Background(), ExecDeps{Store: hsRec, KB: newFakeKB(), Queue: hsRec.TypedQueue(), Config: cfgRec}); err != nil {
+		t.Fatalf("RunExecute startup tail recovery: %v", err)
+	}
+	var recovered []RawEntry
+	if err := archRec.StreamMonth("2025-11", func(e RawEntry) error {
+		recovered = append(recovered, e)
+		return nil
+	}); err != nil {
+		t.Fatalf("R3-P1-4 violation: StreamMonth failed after RunExecute startup repair: %v", err)
+	}
+	if len(recovered) != 1 || recovered[0].Key != "k-good-1" {
+		t.Fatalf("R3-P1-4 violation: expected [k-good-1] after RunExecute recovery, got %+v", recovered)
+	}
+}
+
+func TestR3_P1_3_SingleDayCommitAndArchiveReplayRespectYieldCheck(t *testing.T) {
+	t.Run("single_day_yield_triggered_during_model_call_blocks_commit", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.addDay("r3p13-a", "2025-11-15", []string{"09:00 " + norm.Me + ": Single day message long enough for admission."}, "")
+		q := hs.TypedQueue()
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "r3p13-a", Day: "2025-11-15", Fingerprint: "fp-r3p13-a", Era: EraHistory, Kind: QueueKindEnqueued}); err != nil {
+			t.Fatal(err)
+		}
+
+		var dailyStarted atomic.Bool
+		caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+			// Foreground daily task starts DURING the single-day model call!
+			dailyStarted.Store(true)
+			return `{"observations":[],"facts":[]}`, nil
+		})
+		sink := &memorySink{}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.Model = caller
+		cfg.Sink = sink
+		cfg.MaxUnitsPerRun = 10
+		cfg.MemorySample = func() int64 { return 10 }
+		cfg.YieldCheck = func(context.Context) (bool, string) {
+			if dailyStarted.Load() {
+				return true, "daily_run_active"
+			}
+			return false, ""
+		}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if !rep.Yielded || rep.Acked != 0 || len(sink.commits) != 0 {
+			t.Fatalf("R3-P1-3 violation: single-day commit was not blocked by YieldCheck after model call (Yielded=%v Acked=%d commits=%d rep=%+v)",
+				rep.Yielded, rep.Acked, len(sink.commits), rep)
+		}
+		outcomeCalls := 0
+		for _, oc := range rep.Outcomes {
+			outcomeCalls += oc.ModelCalls
+		}
+		if rep.ModelCalls != 1 || outcomeCalls != 1 {
+			t.Fatalf("R3-P1-3/H14 violation: ModelCalls=%d sum(outcome.ModelCalls)=%d, want 1/1", rep.ModelCalls, outcomeCalls)
+		}
+	})
+
+	t.Run("archive_replay_respects_yield_check_before_finalize", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.addDay("r3p13-b", "2025-11-16", []string{"09:00 " + norm.Me + ": Archived single day message for replay yield."}, "")
+		q := hs.TypedQueue()
+		it := QueueItem{Chat: "r3p13-b", Day: "2025-11-16", Fingerprint: "fp-r3p13-b", Era: EraHistory, Kind: QueueKindEnqueued}
+		if _, err := q.EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+		// Seed shadow archive + done marker.
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+		re := RawEntry{Key: ak, Chat: it.Chat, Day: it.Day, At: "2026-12-01T00:00:00Z", Text: `{"observations":[],"facts":[]}`}
+		if err := arch.Append("2025-11", re); err != nil {
+			t.Fatal(err)
+		}
+		if err := hs.ExtractDone().Append(ExtractDoneRecord{
+			Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+			Mode: "shadow", Month: "2025-11", ArchiveKey: ak, ArchiveDigest: ArchiveDigest(re),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Trigger YieldCheck on the 3rd call (1=pre-run, 2=processWork, 3=right before replay finalizeDay!).
+		var yc atomic.Int32
+		sink := &memorySink{}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.Model = &fakeCaller{failIfCalled: true}
+		cfg.Sink = sink
+		cfg.MaxUnitsPerRun = 10
+		cfg.MemorySample = func() int64 { return 10 }
+		cfg.YieldCheck = func(context.Context) (bool, string) {
+			if yc.Add(1) >= 3 {
+				return true, "daily_run_active"
+			}
+			return false, ""
+		}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute replay yield: %v", err)
+		}
+		if !rep.Yielded || rep.Acked != 0 || len(sink.commits) != 0 {
+			t.Fatalf("R3-P1-3 violation: archive replay bypassed YieldCheck before finalize (Yielded=%v Acked=%d commits=%d rep=%+v)",
+				rep.Yielded, rep.Acked, len(sink.commits), rep)
+		}
+	})
 }
 
 func TestP2_1_EarlyChunkStopReconcilesModelCallsAndReplayRestoresNonReal(t *testing.T) {

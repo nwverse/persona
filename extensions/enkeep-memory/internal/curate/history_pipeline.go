@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
@@ -597,26 +596,37 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 	// detached clones using the exact same initialization & merge helpers as
 	// Curator.Observe (P1-2), without mutating state or events.
 	type readyCandidate struct {
-		entry    *entry.Entry
-		targetID string
+		entry          *entry.Entry
+		targetID       string
+		viaOverlapTwin bool
 	}
 	ready := make([]readyCandidate, 0, len(candidates))
 	stagedByID := make(map[string]*entry.Entry, len(candidates))
 	var stagedOrder []string
 	cPreview := &Curator{St: c.St}
 	mergeMode := c.applicabilityMergeMode()
-	nowStr := c.now().UTC().Format(time.RFC3339)
+	nowStr := c.stamp()
 
 	for i, e := range candidates {
 		if blocked[i] {
 			continue
 		}
-		id := canonicalHistoryEntryID(e)
-		if c.wrongLineageBlocks(e, id, true) {
+		// R3-P1-1: apply the exact same pre-ID normalization as Curator.Observe
+		// (secret redaction, single primary domain unification, Grain/Origin,
+		// guardrail exemptions, v0.6 memory class, and Clock) on a detached copy
+		// used by BOTH Phase 1 preview and Phase 3 commit.
+		normCand := e.Clone()
+		normalizeIncomingObservedEntry(st.S, normCand)
+		if normCand.Clock == "" {
+			normCand.Clock = st.S.EntryClockOf(normCand)
+		}
+		id := canonicalHistoryEntryID(normCand)
+		if c.wrongLineageBlocks(normCand, id, true) {
 			continue
 		}
 		var base *entry.Entry
 		var inBatchPreview *entry.Entry
+		viaOverlapTwin := false
 		if prev := stagedByID[id]; prev != nil {
 			inBatchPreview = prev
 		} else if ex := st.S.Entries[id]; ex != nil {
@@ -640,26 +650,34 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 				base = coldOld
 			}
 		}
-		// P1-2: ALWAYS check overlapTwin when exact ID was not found in staged/hot/cold
-		// (matching Curator.Observe even when a cold tier is attached), checking both
-		// hot store entries and earlier newly staged entries in this batch.
-		if inBatchPreview == nil && base == nil && entry.ToolErrorKey(e) == "" {
-			if twin := overlapTwin(st.S, e); twin != nil {
-				if isProtected(twin) || c.wrongLineageBlocks(twin, twin.ID, true) {
+		// P1-2 & R3-P1-1: ALWAYS check overlapTwin when exact ID was not found in
+		// staged/hot/cold (matching Curator.Observe even when a cold tier is
+		// attached), picking the lexicographically smallest matching twin across
+		// hot store entries and earlier staged entries in this batch. Record
+		// viaOverlapTwin and targetID so Phase 1 preview and Phase 3 commit target
+		// the exact same entry with withScopes=false.
+		if inBatchPreview == nil && base == nil && entry.ToolErrorKey(normCand) == "" {
+			hotTwin := overlapTwin(st.S, normCand)
+			batchTwin := overlapTwinInMap(st.S, stagedByID, normCand)
+			useBatch := batchTwin != nil && (hotTwin == nil || batchTwin.ID <= hotTwin.ID)
+			if useBatch {
+				inBatchPreview = batchTwin
+				id = batchTwin.ID
+				viaOverlapTwin = true
+			} else if hotTwin != nil {
+				if isProtected(hotTwin) || c.wrongLineageBlocks(hotTwin, hotTwin.ID, true) {
 					continue
 				}
-				fullTwin, herr := st.HydrateEntryFullStrictLocked(twin.ID)
+				fullTwin, herr := st.HydrateEntryFullStrictLocked(hotTwin.ID)
 				if herr != nil {
-					return nil, fmt.Errorf("hydrate overlap twin %s before Curator.Observe: %w", twin.ID, herr)
+					return nil, fmt.Errorf("hydrate overlap twin %s before Curator.Observe: %w", hotTwin.ID, herr)
 				}
 				base = fullTwin
-				id = twin.ID
+				id = hotTwin.ID
+				viaOverlapTwin = true
 				if prev := stagedByID[id]; prev != nil {
 					inBatchPreview = prev
 				}
-			} else if batchTwin := overlapTwinInMap(st.S, stagedByID, e); batchTwin != nil {
-				inBatchPreview = batchTwin
-				id = batchTwin.ID
 			}
 		}
 
@@ -670,20 +688,21 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 				preview = base.Clone()
 				stagedOrder = append(stagedOrder, id)
 			} else {
-				preview = e.Clone()
+				preview = normCand.Clone()
 				initNewObservedEntryCore(cPreview, st.S, preview, id, minDay, maxDay, true, nowStr, mergeMode, claimObserveOpts{})
 				stagedOrder = append(stagedOrder, id)
 				stagedByID[id] = preview
-				ready = append(ready, readyCandidate{entry: e, targetID: id})
+				ready = append(ready, readyCandidate{entry: normCand, targetID: id, viaOverlapTwin: false})
 				continue
 			}
 		}
 		// Merge onto the detached preview clone using the exact same mergeSighting/Claims
-		// rules without touching c.fastObsSink, c.claimsReread, or any store/event state.
-		mergeSightingDeltaCoreWithOpts(cPreview, preview, e.Clone(), maxDay, true, mergeMode, false, true, runID, claimObserveOpts{})
+		// rules (including withScopes=!viaOverlapTwin) without touching c.fastObsSink,
+		// c.claimsReread, or any store/event state.
+		mergeSightingDeltaCoreWithOpts(cPreview, preview, normCand.Clone(), maxDay, !viaOverlapTwin, mergeMode, false, true, runID, claimObserveOpts{})
 		preview.Updated = nowStr
 		stagedByID[id] = preview
-		ready = append(ready, readyCandidate{entry: e, targetID: id})
+		ready = append(ready, readyCandidate{entry: normCand, targetID: id, viaOverlapTwin: viaOverlapTwin})
 	}
 	if len(ready) == 0 {
 		return nil, nil
@@ -702,11 +721,18 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 		}
 	}
 
-	// Phase 3: apply through Curator.Observe now that staging is durable.
+	// Phase 3: apply through Curator.Observe with the exact same timestamp,
+	// pre-normalized candidates, and pinned targetID/viaOverlapTwin so live
+	// state matches the staged snapshot byte-for-byte.
 	written := make([]*entry.Entry, 0, len(ready))
 	seenWritten := make(map[string]int, len(ready))
 	for _, rc := range ready {
-		gotID := c.Observe(rc.entry.Clone(), runID)
+		gotID := c.observePrimaryWithClaimsLocked(rc.entry.Clone(), runID, true, claimObserveOpts{
+			stampOverride:        nowStr,
+			pinnedTargetID:       rc.targetID,
+			pinnedViaOverlapTwin: rc.viaOverlapTwin,
+			preNormalized:        true,
+		})
 		if gotID == "" {
 			continue
 		}

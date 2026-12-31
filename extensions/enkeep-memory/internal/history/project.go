@@ -742,13 +742,19 @@ func PrepareEntryForCommit(incoming, existing *entry.Entry, incomingEv, existing
 	}
 	newerLast := incoming.Last != "" && incoming.Last > existing.Last
 	earlierFirst := incoming.First != "" && (existing.First == "" || incoming.First < existing.First)
-	addsSpaceOrCats := (incoming.OriginSpace != "" && existing.OriginSpace == "") ||
-		slices.ContainsFunc(incoming.Cats(), func(c string) bool { return !slices.Contains(existing.Cats(), c) })
-	if len(addedEv) == 0 && !newerLast && !earlierFirst && !addsSpaceOrCats {
+
+	// R3-P1-2: compute actual post-MergeCategories state on a clone first so
+	// user-removed categories or work-method facets where MergeCategories is a
+	// no-op never trigger spurious CommitWrite / undo journal records.
+	out := existing.Clone()
+	out.MergeCategories(incoming)
+	catsOrSpaceChanged := out.OriginSpace != existing.OriginSpace ||
+		!slices.Equal(out.Categories, existing.Categories) ||
+		!slices.Equal(out.CatsRemoved, existing.CatsRemoved)
+	if len(addedEv) == 0 && !newerLast && !earlierFirst && !catsOrSpaceChanged {
 		return existing, nil, CommitUnchanged
 	}
 
-	out := existing.Clone()
 	if out.Status == "" {
 		out.Status = entry.Candidate
 	}
@@ -761,9 +767,6 @@ func PrepareEntryForCommit(incoming, existing *entry.Entry, incomingEv, existing
 	if incoming.Updated != "" && incoming.Updated > out.Updated {
 		out.Updated = incoming.Updated
 	}
-	// P1-3: inherit space sensitivity and default categories (e.g. health space)
-	// when merging history sightings onto an existing entry, matching Curator.Observe.
-	out.MergeCategories(incoming)
 	mergedEv := make([]entry.Evidence, 0, len(existingEv)+len(addedEv))
 	mergedEv = append(mergedEv, existingEv...)
 	mergedEv = append(mergedEv, addedEv...)

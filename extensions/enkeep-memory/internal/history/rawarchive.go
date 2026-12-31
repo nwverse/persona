@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +84,40 @@ type RawEntry struct {
 	// NonRealFiltered records how many hypothetical/quote/test/joke/fiction items
 	// were filtered for this day so zero-model replays preserve accurate counts (P2-1).
 	NonRealFiltered int `json:"non_real_filtered,omitempty"`
+}
+
+// ArchiveDigest returns a deterministic 32-hex SHA-256 revision digest binding
+// an ExtractDoneRecord to the exact RawEntry written by the same extraction
+// (key, timestamp, prompt, pipeline version, text, source days, and source-day
+// fingerprints) so an older done marker can never vouch for a newer uncommitted
+// RawEntry appended under the same ArchiveKey (R3-P0-1).
+func ArchiveDigest(e RawEntry) string {
+	h := sha256.New()
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(e.Key)
+	writePart(e.At)
+	writePart(e.Prompt)
+	writePart(e.PipelineVersion)
+	writePart(e.Text)
+	days := append([]string(nil), e.SourceDays...)
+	sort.Strings(days)
+	for _, d := range days {
+		writePart("d:" + d)
+	}
+	if len(e.SourceDayFingerprints) > 0 {
+		fpKeys := make([]string, 0, len(e.SourceDayFingerprints))
+		for k := range e.SourceDayFingerprints {
+			fpKeys = append(fpKeys, k)
+		}
+		sort.Strings(fpKeys)
+		for _, k := range fpKeys {
+			writePart("fp:" + k + "=" + e.SourceDayFingerprints[k])
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
 // MonthlyRawArchive appends historical raw answers to history/raw/YYYY-MM.jsonl.gz.
@@ -182,19 +218,63 @@ func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 		return f.Sync()
 	}
 	if werr := writeAndSync(); werr != nil {
-		_ = f.Truncate(origSize)
-		_ = f.Sync()
-		_ = f.Close()
+		// R3-P1-4: never silently discard rollback Truncate/Sync/Close errors.
+		rollbackErr := errors.Join(f.Truncate(origSize), f.Sync(), f.Close())
+		if rollbackErr != nil {
+			return fmt.Errorf("%w (archive rollback failed: %v)", werr, rollbackErr)
+		}
 		return werr
 	}
 	return f.Close()
 }
 
+// hasValidGzipMemberAfter scans data[start:] for any complete, valid gzip
+// member carrying a valid RawEntry JSON line. Used by RepairCorruptTail to
+// distinguish genuine tail tears from mid-archive corruption (R3-P1-4).
+func hasValidGzipMemberAfter(data []byte, start int64) (int64, bool) {
+	if start < 0 || int(start) >= len(data) {
+		return 0, false
+	}
+	for off := int(start); off+10 <= len(data); off++ {
+		if data[off] != 0x1f || data[off+1] != 0x8b || data[off+2] != 0x08 {
+			continue
+		}
+		rd := bytes.NewReader(data[off:])
+		gz, err := gzip.NewReader(rd)
+		if err != nil {
+			continue
+		}
+		gz.Multistream(false)
+		line, rerr := readLineBounded(bufio.NewReaderSize(gz, 64*1024))
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			_ = gz.Close()
+			continue
+		}
+		if _, derr := io.Copy(io.Discard, gz); derr != nil {
+			_ = gz.Close()
+			continue
+		}
+		if cerr := gz.Close(); cerr != nil {
+			continue
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			continue
+		}
+		var probe RawEntry
+		if json.Unmarshal(trimmed, &probe) == nil && probe.Key != "" {
+			return int64(off), true
+		}
+	}
+	return 0, false
+}
+
 // RepairCorruptTail inspects a monthly gzip archive member-by-member and
-// truncates any torn/corrupt trailing member back to the exact byte offset of
-// the last intact gzip member, preserving all earlier valid members (P1-6).
-// Returns (true, nil) when a corrupt tail was removed, (false, nil) when the
-// file is absent or already clean.
+// truncates ONLY a proven torn/corrupt trailing member back to the exact byte
+// offset of the last intact gzip member, preserving all earlier valid members
+// (P1-6 & R3-P1-4). If any valid gzip member exists after the corrupt offset
+// (mid-archive corruption, e.g. valid A -> corrupt B -> valid C), it refuses
+// destructive truncation and returns an error.
 func (a *MonthlyRawArchive) RepairCorruptTail(month string) (bool, error) {
 	p, err := a.path(month)
 	if err != nil {
@@ -250,12 +330,21 @@ func (a *MonthlyRawArchive) RepairCorruptTail(month string) (bool, error) {
 	if validEnd >= int64(len(data)) {
 		return false, nil
 	}
+	// R3-P1-4: prove this is strictly a trailing tear, not mid-file corruption.
+	if laterOff, hasLater := hasValidGzipMemberAfter(data, validEnd+1); hasLater {
+		return false, fmt.Errorf("history: mid-archive corruption in %s at offset %d followed by valid member at offset %d; refusing destructive truncation", month, validEnd, laterOff)
+	}
 	if err := os.Truncate(p, validEnd); err != nil {
 		return false, err
 	}
 	if rf, err := os.OpenFile(p, os.O_RDWR, 0o600); err == nil {
-		_ = rf.Sync()
-		_ = rf.Close()
+		if serr := rf.Sync(); serr != nil {
+			_ = rf.Close()
+			return true, serr
+		}
+		if cerr := rf.Close(); cerr != nil {
+			return true, cerr
+		}
 	}
 	return true, syncDir(a.dir)
 }

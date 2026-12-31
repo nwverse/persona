@@ -1456,6 +1456,26 @@ func TestP0_2_CrossDaySourceDriftBlocksPrivacyBypassOnReplayAndCLI(t *testing.T)
 	if err != nil || shadowRep.Shadow != 2 || shadowRep.EntriesProduced != 1 {
 		t.Fatalf("shadow run failed: err=%v rep=%+v", err, shadowRep)
 	}
+	// R3-P1-5: assert Day B's archived RawEntry carries complete SourceDays and SourceDayFingerprints.
+	archCheck, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dayBRaw history.RawEntry
+	if err := archCheck.StreamMonth("2025-08", func(e history.RawEntry) error {
+		if e.Day == "2025-08-02" {
+			dayBRaw = e
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(dayBRaw.SourceDays) != 2 || dayBRaw.SourceDays[0] != "2025-08-01" || dayBRaw.SourceDays[1] != "2025-08-02" {
+		t.Fatalf("R3-P1-5 violation: Day B archive SourceDays = %v, want [2025-08-01 2025-08-02]", dayBRaw.SourceDays)
+	}
+	if dayBRaw.SourceDayFingerprints["2025-08-01"] != fpA || dayBRaw.SourceDayFingerprints["2025-08-02"] != fpB {
+		t.Fatalf("R3-P1-5 violation: Day B archive SourceDayFingerprints = %v, want A=%s B=%s", dayBRaw.SourceDayFingerprints, fpA, fpB)
+	}
 	a.Close()
 
 	// Now EDIT Day A on disk to remove "amber-codename" AND add "amber-codename" to PrivateKeywords!
@@ -1511,6 +1531,28 @@ func TestP0_2_CrossDaySourceDriftBlocksPrivacyBypassOnReplayAndCLI(t *testing.T)
 	if pilotRep.SkippedUnsafeArchive < 1 || pilotRep.Committed != 0 {
 		t.Fatalf("P0-2 violation: Pilot replay did not block drifted Day B archive (SkippedUnsafeArchive=%d Committed=%d rep=%+v)",
 			pilotRep.SkippedUnsafeArchive, pilotRep.Committed, pilotRep)
+	}
+	// R3-P1-5: explicitly assert Day B (2025-08-02) specifically was skipped as
+	// unsafe_archived_answer (either in Outcomes or recorded durably in
+	// privacy-skip.jsonl during scan-phase validation).
+	dayBBlocked := false
+	for _, oc := range pilotRep.Outcomes {
+		if oc.Day == "2025-08-02" && oc.Status == "skipped" && oc.Reason == "unsafe_archived_answer" {
+			dayBBlocked = true
+		}
+	}
+	if !dayBBlocked {
+		hs2 := history.OpenReadOnly(stateDir)
+		ps := hs2.PrivacySkips()
+		if err := ps.Load(); err != nil {
+			t.Fatalf("load privacy skips: %v", err)
+		}
+		guard := history.PrivacyGuardID(cfgPriv.PrivateKeywords, cfgPriv.BlockSenders)
+		rec, ok := ps.Match(history.QueueKey("drift-dm", "2025-08-02", fpB), guard)
+		if !ok || rec.Reason != "unsafe_archived_answer" {
+			t.Fatalf("R3-P1-5 violation: expected Day B (2025-08-02) specifically blocked as unsafe_archived_answer; outcomes=%+v skipFound=%v skipRec=%+v",
+				pilotRep.Outcomes, ok, rec)
+		}
 	}
 	st2.Lock()
 	entryCount := len(st2.S.Entries)
@@ -1646,6 +1688,11 @@ func TestP0_3_CrossMonthShadowArchiveNeverLeaksOutsidePilotMonths(t *testing.T) 
 	}
 	st.Lock()
 	defer st.Unlock()
+	// R3-P1-5: explicitly assert the expected February target entry was written (empty set must NOT pass).
+	wantFebID := curate.EntryID(entry.World, entry.Action, "Project Cedar runs in harbor-west in February.", "")
+	if len(st.S.Entries) != 1 || st.S.Entries[wantFebID] == nil {
+		t.Fatalf("R3-P1-5/P0-3 violation: expected exactly 1 February entry %s in state, got %d entries", wantFebID, len(st.S.Entries))
+	}
 	for _, ent := range st.S.Entries {
 		for _, ev := range st.S.EntryEvidence(ent) {
 			if !strings.HasPrefix(ev.Day, "2025-02") {
@@ -1939,6 +1986,416 @@ func TestP1_3_CLIReplaySameIDMultiCandidatesAndHealthSpaceMerge(t *testing.T) {
 	}
 	if rep2.Added != 0 || rep2.Merged != 0 {
 		t.Fatalf("P1-3 violation: second CLI apply not idempotent: added=%d merged=%d", rep2.Added, rep2.Merged)
+	}
+}
+
+func TestR3_P0_1_OldDoneCannotVouchForNewerUncommittedArchive(t *testing.T) {
+	pinned := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	kbDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(kbDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+	writeFile("projects/proj-cedar/meta.json", `{"id":"proj-cedar","name":"Project Cedar"}`)
+	writeFile("chats/p01-bind-dm/meta.json", `{
+		"id":"p01-bind-dm",
+		"source":"synth-im",
+		"kind":"dm",
+		"name":"Bind DM",
+		"projects":["proj-cedar"],
+		"messages":3,
+		"last_at":"2025-09-03T11:00:00Z"
+	}`)
+	// Day A (clean), Day B (primary), Day C (later edited to contain private keyword "restricted-delta-term").
+	writeFile("chats/p01-bind-dm/messages/2025-09-01.md", "- 09:00 我: Project Cedar uses Postgres for state.\n")
+	writeFile("chats/p01-bind-dm/messages/2025-09-02.md", "- 10:00 我: Project Cedar deploys to harbor-west.\n")
+	writeFile("chats/p01-bind-dm/messages/2025-09-03.md", "- 11:00 我: Project Cedar discusses restricted-delta-term rollout.\n")
+
+	fx, err := kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbr := history.NewKBSourceAdapter(fx)
+	dayA, _ := kbr.ReadDay(t.Context(), "p01-bind-dm", "2025-09-01")
+	dayB, _ := kbr.ReadDay(t.Context(), "p01-bind-dm", "2025-09-02")
+	dayC, _ := kbr.ReadDay(t.Context(), "p01-bind-dm", "2025-09-03")
+	fpA := history.FingerprintDay("p01-bind-dm", "2025-09-01", history.CanonicalDayLines(dayA.Messages), time.Time{}).Fingerprint
+	fpB := history.FingerprintDay("p01-bind-dm", "2025-09-02", history.CanonicalDayLines(dayB.Messages), time.Time{}).Fingerprint
+	fpC := history.FingerprintDay("p01-bind-dm", "2025-09-03", history.CanonicalDayLines(dayC.Messages), time.Time{}).Fingerprint
+
+	for _, withDigest := range []bool{true, false} {
+		name := "legacy_done_no_digest_validates_actual_archive"
+		if withDigest {
+			name = "bound_done_digest_ignores_uncommitted_newer_raw"
+		}
+		t.Run(name, func(t *testing.T) {
+			sdir := t.TempDir()
+			st, err := store.Open(sdir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs, err := history.Open(sdir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			itB := history.QueueItem{Chat: "p01-bind-dm", Day: "2025-09-02", Fingerprint: fpB, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued}
+			if _, err := hs.TypedQueue().EnqueueIfNew(itB); err != nil {
+				t.Fatal(err)
+			}
+			ak := history.ArchiveKeyFor(itB.Chat, itB.Day, itB.Fingerprint)
+			arch, err := hs.RawArchive()
+			if err != nil {
+				t.Fatal(err)
+			}
+			safeID := curate.EntryID(entry.World, entry.Action, "Project Cedar deploys to harbor-west.", "")
+			safeEntry := &entry.Entry{
+				ID: safeID, Facet: entry.World, Grain: entry.Action, Text: "Project Cedar deploys to harbor-west.",
+				Status: entry.Candidate, First: "2025-09-01", Last: "2025-09-02",
+				Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/p01-bind-dm", Day: "2025-09-02", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar deploys to harbor-west.", Era: entry.EraHistory}},
+			}
+			rawAB := history.RawEntry{
+				Key: ak, Chat: itB.Chat, Day: itB.Day, At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: "daily/25",
+				Text: `{"facts":[],"observations":[]}`, PipelineVersion: "daily/25@rules/5",
+				LineWho: map[int]string{1: entry.WhoSelf}, VerifiedEntries: []*entry.Entry{safeEntry},
+				SourceDays: []string{"2025-09-01", "2025-09-02"}, SourceDayFingerprints: map[string]string{"2025-09-01": fpA, "2025-09-02": fpB},
+			}
+			if err := arch.Append("2025-09", rawAB); err != nil {
+				t.Fatal(err)
+			}
+			// Old done marker for {A, B}.
+			doneDigest := ""
+			if withDigest {
+				doneDigest = history.ArchiveDigest(rawAB)
+			}
+			if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+				Key: history.QueueKey(itB.Chat, itB.Day, itB.Fingerprint), Chat: itB.Chat, Day: itB.Day, Fingerprint: itB.Fingerprint,
+				Mode: "shadow", Prompt: "daily/25", At: "2026-12-01T00:00:00Z", Month: "2025-09", ArchiveKey: ak, ArchiveDigest: doneDigest,
+				PrivacyGuard: history.PrivacyGuardID([]string{"unrelated"}, nil),
+				SourceDays:   []string{"2025-09-01", "2025-09-02"}, SourceDayFingerprints: map[string]string{"2025-09-01": fpA, "2025-09-02": fpB},
+				ViaDailyPipeline: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Interrupted Phase A appends a NEW uncommitted RawEntry {C, B} under the SAME ArchiveKey!
+			leakedID := curate.EntryID(entry.World, entry.Action, "Project Cedar plans neutral rollout.", "")
+			leakedEntry := &entry.Entry{
+				ID: leakedID, Facet: entry.World, Grain: entry.Action, Text: "Project Cedar plans neutral rollout.",
+				Status: entry.Candidate, First: "2025-09-02", Last: "2025-09-03",
+				Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/p01-bind-dm", Day: "2025-09-02", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar deploys to harbor-west.", Era: entry.EraHistory}},
+			}
+			rawCB := history.RawEntry{
+				Key: ak, Chat: itB.Chat, Day: itB.Day, At: "2026-12-02T00:00:00Z", Step: "daily", Prompt: "daily/25",
+				Text: `{"facts":[],"observations":[]}`, PipelineVersion: "daily/25@rules/5",
+				LineWho: map[int]string{1: entry.WhoSelf}, VerifiedEntries: []*entry.Entry{leakedEntry},
+				SourceDays: []string{"2025-09-02", "2025-09-03"}, SourceDayFingerprints: map[string]string{"2025-09-02": fpB, "2025-09-03": fpC},
+			}
+			if err := arch.Append("2025-09", rawCB); err != nil {
+				t.Fatal(err)
+			}
+
+			// Now privacy policy adds "restricted-delta-term" (present in Day C, NOT in Day A or Day B!).
+			cfg := curate.Defaults()
+			cfg.Language = "en"
+			cfg.PrivateKeywords = []string{"restricted-delta-term"}
+			cfg.HistoryLane.Enabled = true
+			cfg.HistoryLane.Mode = curate.HistoryModePilot
+			cfg.HistoryLane.PilotMonths = []string{"2025-09"}
+			cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+
+			a := newApp()
+			a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
+			a.openLedger(st.Dir)
+			t.Cleanup(a.Close)
+			a.histSeams = &historyRunSeams{
+				Caller:       &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) { return "", os.ErrInvalid }},
+				Now:          func() time.Time { return pinned },
+				MemorySample: func() int64 { return 12 },
+			}
+			rep, err := a.RunHistoryExecute(t.Context())
+			if err != nil {
+				t.Fatalf("RunHistoryExecute: %v", err)
+			}
+			st.Lock()
+			gotLeaked := st.S.Entries[leakedID]
+			gotSafe := st.S.Entries[safeID]
+			st.Unlock()
+			if gotLeaked != nil {
+				t.Fatalf("R3-P0-1 violation: uncommitted {C,B} archive bypassed privacy check on C and committed leaked entry %s!", leakedID)
+			}
+			if withDigest {
+				if gotSafe == nil || rep.Replayed != 1 {
+					t.Fatalf("expected ArchiveDigest-bound done to replay exact safe {A,B} entry; rep=%+v", rep)
+				}
+			} else {
+				if rep.SkippedUnsafeArchive != 1 || gotSafe != nil {
+					t.Fatalf("R3-P0-1 violation: legacy done without digest failed to block newer {C,B} archive matching privacy keyword on C; rep=%+v", rep)
+				}
+			}
+		})
+	}
+}
+
+func TestR3_P0_2_PhaseBInterruptAfterDayAAckPreservesCrossDayFactForDayB(t *testing.T) {
+	pinned := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	kbDir := t.TempDir()
+	stateDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(kbDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+	writeFile("projects/proj-cedar/meta.json", `{"id":"proj-cedar","name":"Project Cedar"}`)
+	writeFile("chats/p02-rec-dm/meta.json", `{
+		"id":"p02-rec-dm",
+		"source":"synth-im",
+		"kind":"dm",
+		"name":"Recovery DM",
+		"projects":["proj-cedar"],
+		"messages":2,
+		"last_at":"2025-10-02T11:00:00Z"
+	}`)
+	writeFile("chats/p02-rec-dm/messages/2025-10-01.md", "- 10:00 我: Project Cedar uses Postgres for state and staging.\n")
+	writeFile("chats/p02-rec-dm/messages/2025-10-02.md", "- 11:00 我: Project Cedar deploys to harbor-west.\n")
+
+	fx, err := kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := curate.Defaults()
+	cfg.Language = "en"
+	cfg.HistoryLane.Enabled = true
+	cfg.HistoryLane.Mode = curate.HistoryModePilot
+	cfg.HistoryLane.PilotMonths = []string{"2025-10"}
+	cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+
+	a := newApp()
+	a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
+	a.openLedger(st.Dir)
+	t.Cleanup(a.Close)
+
+	hs, err := history.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range []history.QueueItem{
+		{Chat: "p02-rec-dm", Day: "2025-10-01", Fingerprint: "fp-rec-a", Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+		{Chat: "p02-rec-dm", Day: "2025-10-02", Fingerprint: "fp-rec-b", Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+	} {
+		if _, err := hs.TypedQueue().EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Round 1: A+B pack produces ONE cross-day fact attributed to Day B (Day A has 0 entries).
+	// Once Day A finishes & Acks in Phase B (pending drops from 2 -> 1), YieldCheck stops Phase B
+	// BEFORE Day B commits!
+	var r1Calls atomic.Int32
+	a.histSeams = &historyRunSeams{
+		Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+			r1Calls.Add(1)
+			return `{
+			  "facts": [{
+			    "claim": "Project Cedar deploys to harbor-west and uses Postgres.",
+			    "about": "projects/proj-cedar",
+			    "when": "2025-10-02",
+			    "kind": "status",
+			    "moment": "kb_lookup",
+			    "impact": "report Project Cedar deployment and storage",
+			    "impact_object": "Project Cedar",
+			    "domain": "work",
+			    "confidence": "high",
+			    "evidence": [
+			      {"n": 1, "quote": "Project Cedar uses Postgres for state", "speaker": "我"},
+			      {"n": 2, "quote": "Project Cedar deploys to harbor-west", "speaker": "我"}
+			    ]
+			  }],
+			  "observations": []
+			}`, nil
+		}},
+		Now: func() time.Time { return pinned },
+		MemorySample: func() int64 {
+			// Once Day A has been Acked (pending count drops to 1), trigger memory yield
+			// right before Day B commits in Phase B!
+			if pc, perr := hs.TypedQueue().PendingCount(); perr == nil && pc == 1 {
+				return 350
+			}
+			return 12
+		},
+	}
+
+	rep1, err := a.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("Round 1 RunHistoryExecute: %v", err)
+	}
+	if r1Calls.Load() != 1 || rep1.Acked != 1 || !rep1.Yielded {
+		t.Fatalf("R3-P0-2 setup check: want Day A Acked (1) and Yielded before Day B; calls=%d rep1=%+v", r1Calls.Load(), rep1)
+	}
+
+	// Round 2: ONLY Day B remains pending (Day A is already Acked!).
+	// With Model forbidden to be called (0 model calls!), Day B MUST recover its
+	// durable ArchiveDigest-bound cross-day archive and commit the FULL cross-day fact!
+	var r2Calls atomic.Int32
+	a.histSeams = &historyRunSeams{
+		Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+			r2Calls.Add(1)
+			return "", os.ErrInvalid
+		}},
+		Now:          func() time.Time { return pinned.Add(time.Minute) },
+		MemorySample: func() int64 { return 12 },
+	}
+	rep2, err := a.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("Round 2 recovery RunHistoryExecute: %v", err)
+	}
+	if r2Calls.Load() != 0 || rep2.Replayed != 1 || rep2.Acked != 1 {
+		t.Fatalf("R3-P0-2 violation: Day B failed zero-model recovery after Day A Ack; r2Calls=%d rep2=%+v", r2Calls.Load(), rep2)
+	}
+	wantID := curate.EntryID(entry.World, entry.Action, "Project Cedar deploys to harbor-west and uses Postgres.", "")
+	st.Lock()
+	defer st.Unlock()
+	ent := st.S.Entries[wantID]
+	if ent == nil {
+		t.Fatalf("R3-P0-2 violation: cross-day fact %s lost after Phase B interrupt!", wantID)
+	}
+	ev := st.S.EntryEvidence(ent)
+	hasA, hasB := false, false
+	for _, row := range ev {
+		if row.Day == "2025-10-01" {
+			hasA = true
+		}
+		if row.Day == "2025-10-02" {
+			hasB = true
+		}
+	}
+	if !hasA || !hasB {
+		t.Fatalf("R3-P0-2 violation: recovered cross-day fact missing Day A or Day B evidence: %+v", ev)
+	}
+}
+
+func TestR3_P1_2_CLICategoryMergeNoOpReturnsCommitUnchangedNoUndoJournal(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "East Clinic runs morning checkups."
+	canonID := curate.EntryID(entry.World, entry.Action, text, "")
+
+	// Seed existing entry where the user explicitly REMOVED CatHealth, already
+	// carrying the exact evidence row and OriginSpace="health".
+	st.Lock()
+	st.PutNewEntry(&entry.Entry{
+		ID:          canonID,
+		Facet:       entry.World,
+		Grain:       entry.Action,
+		Text:        text,
+		Status:      entry.Stable,
+		Count:       1,
+		First:       "2025-05-10",
+		Last:        "2026-06-01",
+		OriginSpace: "health",
+		CatsRemoved: []string{entry.CatHealth},
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcChat, Ref: "chats/health-dm", Day: "2025-05-10", N: 1,
+			Speaker: "我", Who: entry.WhoSelf, Quote: text, Era: entry.EraHistory,
+		}},
+	})
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
+
+	hs, err := history.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archKey := history.ArchiveKeyFor("health-dm", "2025-05-10", "fp-r3p12")
+	cand := &entry.Entry{
+		ID:          canonID,
+		Facet:       entry.World,
+		Grain:       entry.Action,
+		Text:        text,
+		Status:      entry.Candidate,
+		Count:       0,
+		First:       "2025-05-10",
+		Last:        "2025-05-10",
+		OriginSpace: "health",
+		Categories:  []entry.Category{{Name: entry.CatHealth, By: entry.BySpaceDefault}},
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcChat, Ref: "chats/health-dm", Day: "2025-05-10", N: 1,
+			Speaker: "我", Who: entry.WhoSelf, Quote: text, Era: entry.EraHistory,
+		}},
+	}
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEnt := history.RawEntry{
+		Key: archKey, Chat: "health-dm", Day: "2025-05-10", At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: "daily/25",
+		Text: `{"facts":[],"observations":[]}`, LineWho: map[int]string{1: entry.WhoSelf},
+		VerifiedQuotes:  []string{history.VerifiedQuoteDigest(1, text)},
+		PipelineVersion: "daily/25@rules/5", VerifiedEntries: []*entry.Entry{cand},
+	}
+	if err := arch.Append("2025-05", rawEnt); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+		Key: history.QueueKey("health-dm", "2025-05-10", "fp-r3p12"), Chat: "health-dm", Day: "2025-05-10", Fingerprint: "fp-r3p12",
+		Mode: "shadow", Prompt: "daily/25", At: "2026-12-01T00:00:00Z", Month: "2025-05", ArchiveKey: archKey, ArchiveDigest: history.ArchiveDigest(rawEnt),
+		ViaDailyPipeline: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := curate.Defaults()
+	cfgPath := filepath.Join(stateDir, "config.json")
+	b, _ := json.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	eventsPath := filepath.Join(stateDir, "events.jsonl")
+	beforeEvSize := int64(0)
+	if fi, serr := os.Stat(eventsPath); serr == nil {
+		beforeEvSize = fi.Size()
+	}
+
+	rep, err := runHistoryReplayWithOptions(stateDir, "2025-05", historyReplayOptions{
+		AsOf:       "2026-12-10",
+		Apply:      true,
+		ConfigPath: cfgPath,
+	})
+	if err != nil {
+		t.Fatalf("runHistoryReplayWithOptions -apply: %v", err)
+	}
+	if rep.Added != 0 || rep.Merged != 0 || rep.SkippedUnchanged != 1 || rep.JournalID != "" {
+		t.Fatalf("R3-P1-2 violation: user-removed category triggered spurious CommitWrite/journal: added=%d merged=%d skipped_unchanged=%d journal=%q",
+			rep.Added, rep.Merged, rep.SkippedUnchanged, rep.JournalID)
+	}
+	afterEvSize := int64(0)
+	if fi, serr := os.Stat(eventsPath); serr == nil {
+		afterEvSize = fi.Size()
+	}
+	if afterEvSize != beforeEvSize {
+		t.Fatalf("R3-P1-2 violation: events.jsonl grew on no-op apply (%d -> %d)", beforeEvSize, afterEvSize)
 	}
 }
 

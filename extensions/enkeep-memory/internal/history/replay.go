@@ -474,9 +474,23 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 
 	asOf := asOfDay(opts.AsOf)
 	for _, g := range groups {
-		chosen, err := selectLastValidRawEntry(g.records)
-		if err != nil {
-			return rep, err
+		var chosen RawEntry
+		var err error
+		// R3-P0-1: when extract-done binds this key to a specific ArchiveDigest,
+		// select that exact committed revision rather than an orphaned uncommitted
+		// Phase-A RawEntry appended later under the same ArchiveKey.
+		if len(g.records) > 0 {
+			if rec, hasRec := doneByArchiveKey[g.records[0].Key]; hasRec && rec.ArchiveDigest != "" {
+				if matched, ok := selectRawEntryByDigest(g.records, rec.ArchiveDigest); ok {
+					chosen = matched
+				}
+			}
+		}
+		if chosen.Key == "" {
+			chosen, err = selectLastValidRawEntry(g.records)
+			if err != nil {
+				return rep, err
+			}
 		}
 		p, verifiedID, kbVerified, perr := projectRaw(chosen)
 		if perr != nil {
@@ -586,6 +600,24 @@ func EntryCitationsVerified(ent *entry.Entry, raw *RawEntry, kbVerified bool) bo
 		}
 	}
 	return true
+}
+
+// selectRawEntryByDigest scans archived records for a single key in reverse
+// append order and returns the last parseable record whose ArchiveDigest
+// matches wantDigest (R3-P0-1).
+func selectRawEntryByDigest(records []RawEntry, wantDigest string) (RawEntry, bool) {
+	wantDigest = strings.TrimSpace(wantDigest)
+	if wantDigest == "" {
+		return RawEntry{}, false
+	}
+	for i := len(records) - 1; i >= 0; i-- {
+		if ArchiveDigest(records[i]) == wantDigest {
+			if _, err := parseContractAnswer(records[i].Text); err == nil {
+				return records[i], true
+			}
+		}
+	}
+	return RawEntry{}, false
 }
 
 // selectLastValidRawEntry scans archived records for a single key in reverse

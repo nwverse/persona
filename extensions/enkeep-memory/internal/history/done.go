@@ -34,7 +34,12 @@ type ExtractDoneRecord struct {
 	// Month is the YYYY-MM archive month.
 	Month string `json:"month"`
 	// ArchiveKey is RawEntry.Key inside the monthly archive.
-	ArchiveKey      string `json:"archive_key"`
+	ArchiveKey string `json:"archive_key"`
+	// ArchiveDigest binds this done marker to the exact RawEntry revision
+	// (ArchiveDigest(rawEntry)) written by the same extraction so an older done
+	// marker can never vouch for a later uncommitted RawEntry appended under the
+	// same ArchiveKey (R3-P0-1).
+	ArchiveDigest   string `json:"archive_digest,omitempty"`
 	AnswerBytes     int    `json:"answer_bytes"`
 	Observations    int    `json:"observations"`
 	Facts           int    `json:"facts,omitempty"`

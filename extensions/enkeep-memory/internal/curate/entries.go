@@ -340,21 +340,17 @@ func isProtectedHistoryTarget(old *entry.Entry) bool {
 	return false
 }
 
-func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, checkLiveDelta bool, opts claimObserveOpts) string {
-	s := c.St.S
-	if tombstoned(s, e.Facet, e.Text, e.Person) {
-		return ""
+// normalizeIncomingObservedEntry applies Curator.Observe's pre-ID normalization
+// (secret quote redaction, single primary domain unification, default Grain and
+// Origin, guardrail exemption, and v0.6 memory class). Shared with
+// ObserveHistoryLockedWithPreStage so pre-staged snapshots match live commits
+// field-for-field (R3-P1-1). Callers set Clock separately (entry.ClockOf in
+// observePrimaryWithClaimsLocked; State.EntryClockOf in lazy-checked paths).
+func normalizeIncomingObservedEntry(s *store.State, e *entry.Entry) {
+	if e == nil {
+		return
 	}
-	if s.SecondaryObservation(e) || blockedUntrustedAgentAuthority(s, e) {
-		return ""
-	}
-	// Pre-ingest credential guard: never persist a raw credential inside an inline quote.
-	for i := range e.Evidence {
-		if e.Evidence[i].Quote != "" && verify.Secret(e.Evidence[i].Quote) {
-			e.Evidence[i].Quote = verify.Redact(e.Evidence[i].Quote)
-		}
-	}
-	isHistory := allHistoryEvidenceRows(e.Evidence)
+	e.RedactSecretQuotes(verify.Secret, verify.Redact)
 	unifySinglePrimaryDomain(s, e)
 	if e.Grain == "" {
 		e.Grain = entry.Action
@@ -375,22 +371,59 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	} else if e.MemoryClass == "" && entry.ClassifyOpsRunbook(e) {
 		entry.ApplyMemoryClassV06(e, entry.ClassEnvProcedure)
 	}
+}
+
+func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, checkLiveDelta bool, opts claimObserveOpts) string {
+	s := c.St.S
+	if tombstoned(s, e.Facet, e.Text, e.Person) {
+		return ""
+	}
+	if s.SecondaryObservation(e) || blockedUntrustedAgentAuthority(s, e) {
+		return ""
+	}
+	if !opts.preNormalized {
+		normalizeIncomingObservedEntry(s, e)
+	}
 	if e.Clock == "" {
 		e.Clock = entry.ClockOf(e)
 	}
+	isHistory := allHistoryEvidenceRows(e.Evidence)
 	id := EntryID(e.Facet, e.Grain, e.Text, e.Person)
 	diagnosticKey := entry.ToolErrorKey(e)
 	if diagnosticKey != "" {
 		id = "t-" + diagnosticKey
+	}
+	if opts.pinnedTargetID != "" && !opts.pinnedViaOverlapTwin {
+		id = opts.pinnedTargetID
 	}
 	// Check un-drained LiveDelta tombstones BEFORE creating or incrementing an entry so
 	// concurrent mark_wrong events arriving while Daily/Weekly runs never get resurrected.
 	if c.wrongLineageBlocks(e, id, checkLiveDelta) {
 		return ""
 	}
-	now := c.stamp()
+	now := opts.stampOverride
+	if now == "" {
+		now = c.stamp()
+	}
 	minDay, maxDay := evidenceDaySpan(e.Evidence)
 	day := maxDay
+	if opts.pinnedTargetID != "" && opts.pinnedViaOverlapTwin {
+		old := s.Entries[opts.pinnedTargetID]
+		if old != nil {
+			if isHistory && isProtectedHistoryTarget(old) {
+				return ""
+			}
+			if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
+				return ""
+			}
+			old = c.mutateEntry(old.ID)
+			patch := c.mergeSightingDeltaForModeWithOpts(old, e, day, false, run, opts)
+			old.Updated = now
+			c.commitPatchAt(entry.EvObserve, old, "", "again (overlapping part)", run, now, patch)
+			c.recordObservedForClaimsReread(old.ID, e.Evidence)
+			return old.ID
+		}
+	}
 	old := s.Entries[id]
 	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
@@ -430,7 +463,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return id
 	}
 	var twin *entry.Entry
-	if diagnosticKey == "" {
+	if diagnosticKey == "" && opts.pinnedTargetID == "" {
 		twin = overlapTwin(s, e)
 	}
 	if old := twin; old != nil {
