@@ -11,6 +11,9 @@ import (
 // refusalFallbackOff is the variable that keeps Claude Code from moving a refused reply to a fallback model of its own.
 const refusalFallbackOff = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"
 
+// refusalRetryOff is the variable that keeps Claude Code from retrying a structured refusal on the same model.
+const refusalRetryOff = "CLAUDE_CODE_DISABLE_REFUSAL_RETRY"
+
 // lackingList is a model list without Claude Code's fallback models, servingList one with all of them (the gateway's
 // own model besides).
 var (
@@ -93,6 +96,63 @@ func TestProviderEnvTurnsRefusalFallbackOffForAnUnservedFallback(t *testing.T) {
 			if !set || got != tc.value {
 				t.Errorf("%s (main %v): %s=%q (set %v), want %q", tc.name, main, refusalFallbackOff, got, set, tc.value)
 			}
+		}
+	}
+}
+
+// A refused turn can also be retried once on the same model inside Claude Code before Persona sees the outcome: any
+// managed provider behind a custom gateway or relay turns that retry off by default beside the refusal fallback
+// switch. Direct official Anthropic API endpoints stay unset, and the launcher's own environment wins either way.
+func TestProviderEnvTurnsRefusalRetryOffBehindAGateway(t *testing.T) {
+	t.Parallel()
+	const gw = "https://gw.example.com"
+	gateway := proto.ManagedLauncher{Name: "gw", Kind: "api", BaseURL: gw, APIKey: "sk-test-1", Model: "m1", Models: lackingList}
+	with := func(f func(*proto.ManagedLauncher)) proto.ManagedLauncher {
+		l := gateway
+		f(&l)
+		return l
+	}
+	for _, tc := range []struct {
+		name  string
+		l     proto.ManagedLauncher
+		value string // "-" for unset
+		clear bool   // whether envClearFor drops the launcher's explicit value from the shell
+	}{
+		{"a gateway", gateway, "1", false},
+		{"a gateway listing every fallback model", with(func(l *proto.ManagedLauncher) { l.Models = servingList }), "1", false},
+		{"a gateway without a list", with(func(l *proto.ManagedLauncher) { l.Models = nil }), "1", false},
+		{"a gateway with a path and /v1", with(func(l *proto.ManagedLauncher) { l.BaseURL = gw + "/prefix/v1/" }), "1", false},
+		{"a host that only starts like the official one", with(func(l *proto.ManagedLauncher) { l.BaseURL = "https://api.anthropic.com.gw.example.com" }), "1", false},
+		// A launcher from before #2455 behind a custom gateway also disables refusal retry by default.
+		{"a launcher from before #2455, which has no list", proto.ManagedLauncher{Name: "gw", BaseURL: gw, APIKey: "sk-test-1", Model: "m1"}, "1", false},
+		{"its own environment turns the retry back on", with(func(l *proto.ManagedLauncher) { l.Env = refusalRetryOff + "=0" }), "0", true},
+		{"its own environment empties it", with(func(l *proto.ManagedLauncher) { l.Env = refusalRetryOff + "=" }), "", true},
+		{"its own environment turns the retry back on while refusal fallback stays off", with(func(l *proto.ManagedLauncher) {
+			l.Env = refusalFallbackOff + "=1\n" + refusalRetryOff + "=0"
+		}), "0", true},
+		{"a gateway overridden back to the official API", with(func(l *proto.ManagedLauncher) {
+			l.Env = "ANTHROPIC_BASE_URL=https://api.anthropic.com/v1"
+		}), "-", false},
+		{"the official API", with(func(l *proto.ManagedLauncher) { l.BaseURL = "https://api.anthropic.com" }), "-", false},
+		{"no base URL", with(func(l *proto.ManagedLauncher) { l.BaseURL = "" }), "-", false},
+		{"its own environment sets it on the official API", with(func(l *proto.ManagedLauncher) {
+			l.BaseURL, l.Env = "https://api.anthropic.com", refusalRetryOff+"=1"
+		}), "1", true},
+	} {
+		for _, main := range []bool{false, true} {
+			got, set := providerEnv(tc.l, "", "", main)[refusalRetryOff]
+			if tc.value == "-" {
+				if set {
+					t.Errorf("%s (main %v): %s=%q, want unset", tc.name, main, refusalRetryOff, got)
+				}
+				continue
+			}
+			if !set || got != tc.value {
+				t.Errorf("%s (main %v): %s=%q (set %v), want %q", tc.name, main, refusalRetryOff, got, set, tc.value)
+			}
+		}
+		if got := slices.Contains(envClearFor(tc.l), refusalRetryOff); got != tc.clear {
+			t.Errorf("%s: envClearFor contains %s = %v, want %v", tc.name, refusalRetryOff, got, tc.clear)
 		}
 	}
 }

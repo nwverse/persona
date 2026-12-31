@@ -319,6 +319,14 @@ either way: `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=` (empty) or `CLAUDE_CODE_DISA
 Claude Code's fallback on a gateway, and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` turns it off on Anthropic's own API; the next process start
 picks it up. Plain `claude` and direct official Anthropic API endpoints keep their own environment.
 
+Beside it, `providerEnv` sets `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1` for the same managed providers (#51986). In Claude
+Code 2.1.358, a structured refusal (`stop_reason: "refusal"`) can be retried once on the same model inside the CLI
+before Persona sees the outcome, even with refusal fallback off, so one invocation makes two requests; with the retry
+off it makes one, and a normal completion still makes one. The launcher's own environment wins the same way:
+`CLAUDE_CODE_DISABLE_REFUSAL_RETRY=` (empty) or `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=0` opts back into the retry. A
+per-start alias dispatch sets the same variable in its settings env and keeps an explicit value there. Official
+Anthropic API endpoints leave it unset by default.
+
 ### Going on after a refusal (#38992)
 
 A turn that ends on a safeguards refusal, whether of the first model or of the fallback Claude Code moved to, stays

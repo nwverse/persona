@@ -1,0 +1,180 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type HubHandler = (msg: Record<string, unknown>) => void;
+
+const hub = vi.hoisted(() => ({
+  apiMock: vi.fn(),
+  handlers: new Map<string, Set<HubHandler>>(),
+  features: ["people_lookup"] as string[],
+}));
+
+vi.mock("./api", async () => {
+  const real = await vi.importActual<typeof import("./api")>("./api");
+  return {
+    ...real,
+    api: (...args: unknown[]) => hub.apiMock(...args),
+    onCredentialChange: () => () => {},
+  };
+});
+
+vi.mock("./store", async () => {
+  const real = await vi.importActual<typeof import("./store")>("./store");
+  return {
+    ...real,
+    getState: () => ({ ...real.getState(), features: [...hub.features] }),
+    onHubEvent: (type: string, fn: HubHandler) => {
+      let set = hub.handlers.get(type);
+      if (!set) {
+        set = new Set();
+        hub.handlers.set(type, set);
+      }
+      set.add(fn);
+      return () => {
+        set?.delete(fn);
+      };
+    },
+  };
+});
+
+import {
+  askPeople,
+  resetPeopleLookup,
+  resolvedPerson,
+  usePeopleLookup,
+  type ResolvedPerson,
+} from "./people-lookup";
+
+function emitHub(type: string, msg: Record<string, unknown> = {}) {
+  hub.handlers.get(type)?.forEach((fn) => fn(msg));
+}
+
+async function flush(ms = 120) {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, ms));
+  });
+}
+
+function Probe({ queries }: { queries: string[] }) {
+  const { resolvedQueries } = usePeopleLookup(true, queries);
+  return <div data-resolved={resolvedQueries.join(",")} />;
+}
+
+describe("people-lookup reconnect cache invalidation", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    hub.apiMock.mockReset();
+    hub.features = ["people_lookup"];
+    resetPeopleLookup();
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    resetPeopleLookup();
+  });
+
+  it("clears positive cache and re-queries subscribed components on non-resumed hello", async () => {
+    let providerEnabled = true;
+    const alice: ResolvedPerson = {
+      query: "@alice",
+      extension: "github",
+      contribution: "github",
+      id: "alice",
+      name: "Alice",
+      handle: "@alice",
+      source_label: "GitHub",
+      has_card: true,
+    };
+
+    hub.apiMock.mockImplementation((path: string) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve(
+          providerEnabled
+            ? { available: true, providers: [{ extension: "github", contribution: "github", name: "GitHub" }] }
+            : { available: false, providers: [] },
+        );
+      }
+      if (path === "/people-lookup/resolve") {
+        return Promise.resolve({ matches: providerEnabled ? [alice] : [] });
+      }
+      return Promise.resolve({});
+    });
+
+    const queries = ["@alice"];
+    act(() => {
+      root.render(<Probe queries={queries} />);
+    });
+    await flush();
+
+    expect(resolvedPerson("@alice")?.name).toBe("Alice");
+    expect(host.querySelector("[data-resolved]")?.getAttribute("data-resolved")).toBe("@alice");
+    const callsAfterInitial = hub.apiMock.mock.calls.length;
+
+    // A resumed hello replays missed broadcasts, so positive cache stays intact.
+    act(() => {
+      emitHub("hello", { resumed: true, event_stream: "s1" });
+    });
+    await flush();
+    expect(resolvedPerson("@alice")?.name).toBe("Alice");
+    expect(hub.apiMock.mock.calls.length).toBe(callsAfterInitial);
+
+    // Disable provider while disconnected, then deliver a non-resumed hello.
+    providerEnabled = false;
+    act(() => {
+      emitHub("hello", { resumed: false, event_stream: "s2" });
+    });
+    expect(resolvedPerson("@alice")).toBeUndefined();
+    await flush();
+
+    expect(resolvedPerson("@alice")).toBeUndefined();
+    expect(host.querySelector("[data-resolved]")?.getAttribute("data-resolved")).toBe("");
+    expect(hub.apiMock.mock.calls.filter(([p]) => p === "/people-lookup/state").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("invalidates positive cache for direct askPeople callers on non-resumed hello", async () => {
+    let version = 1;
+    hub.apiMock.mockImplementation((path: string) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({ available: true, providers: [{ extension: "github", contribution: "github", name: "GitHub" }] });
+      }
+      if (path === "/people-lookup/resolve") {
+        return Promise.resolve({
+          matches: [
+            {
+              query: "@bob",
+              extension: "github",
+              contribution: "github",
+              id: "bob",
+              name: `Bob v${version}`,
+              source_label: "GitHub",
+            },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    askPeople(["@bob"]);
+    await flush();
+    expect(resolvedPerson("@bob")?.name).toBe("Bob v1");
+
+    version = 2;
+    emitHub("hello", { resumed: false });
+    expect(resolvedPerson("@bob")).toBeUndefined();
+
+    askPeople(["@bob"]);
+    await flush();
+    expect(resolvedPerson("@bob")?.name).toBe("Bob v2");
+    expect(hub.apiMock.mock.calls.filter(([p]) => p === "/people-lookup/resolve")).toHaveLength(2);
+  });
+});

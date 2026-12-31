@@ -270,7 +270,9 @@ class PeopleLookup:
             if hit and hit[0] > now:
                 return hit[1]
 
-        cand = self._lookup_exact_unique(token)
+        cand, cacheable = self._lookup_exact_unique(token)
+        if not cacheable:
+            return cand
         ttl = POSITIVE_TTL if cand is not None else NEGATIVE_TTL
         expires = self._clock() + ttl
         with self._lock:
@@ -311,19 +313,21 @@ class PeopleLookup:
 
         # 2. Backend live search when signed in (only if local store didn't already yield a rich match,
         # or to enrich handle/email/department/avatar).
+        backend_failed = False
         signed_in = bool(getattr(self._connector, "_signed_in", False))
         backend = getattr(self._connector, "backend", None)
         if signed_in and backend is not None and hasattr(backend, "search"):
             try:
                 found = backend.search(token) or []
             except Exception:
+                backend_failed = True
                 found = []
             for item in found:
                 add_candidate(item)
 
         if len(candidates) != 1:
-            return None
-        return next(iter(candidates.values()))
+            return None, not backend_failed
+        return next(iter(candidates.values())), True
 
     @staticmethod
     def _to_match(query, cand, ui_lang=""):
