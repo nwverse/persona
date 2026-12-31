@@ -237,7 +237,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		}
 		item, timing := first.Item(), first.Timing()
 		todoID, chat := item.Agent.TodoID, b.sources.KBChat(item)
-		promptAgent := b.inboxAgentForIn(item, owner, linked[todoID], larkDefault, loc, language)
+		promptAgent := b.sorter.AgentFor(item, owner, linked[todoID], larkDefault, loc, language)
 		promptAgent.ResponseTier = string(item.ResponseTier)
 		promptAgent.ReplyPolicy = record.ReplyPolicyApplies(jobCfg.ReplyPolicy, item)
 		promptAgent.AutoStartAgent, promptAgent.AutoStartDelayMinutes, promptAgent.AutoStartDelaySeconds = inboxautoagent.PromptAutoStartDelayForTier(jobCfg.Agent, first.AutoAgent(), item.ResponseTier, now, loc)
@@ -527,25 +527,6 @@ func (s *Service) judgeInboxTurn(ctx context.Context, t ledger.Turn, cfg InboxAg
 }
 
 // inboxAgentFor is what the AI twin's first message is made of, but the knowledge base's part.
-func (b *inboxBook) inboxAgentFor(it *record.InboxItem, owner string, linked *prompts.InboxTask, larkDefault int, loc *time.Location) prompts.InboxAgent {
-	return b.inboxAgentForIn(it, owner, linked, larkDefault, loc, answerLanguage(string(b.UserLang())))
-}
-
-func (b *inboxBook) inboxAgentForIn(it *record.InboxItem, owner string, linked *prompts.InboxTask, larkDefault int, loc *time.Location, language string) prompts.InboxAgent {
-	a := prompts.InboxAgent{Language: language, Owner: owner, EventID: it.ID, Title: it.Title, Item: b.sorter.PromptItemIn(it, language), Task: it.Agent.Task, Reason: it.Agent.Reason,
-		Linked: linked}
-	a.Resumed = len(it.Agent.Lost) > 0
-	if a.Resumed || it.Agent.HasRetryNote() {
-		a.Recap = it.Recap
-		a.Chain = inboxreconcile.CollectMapped(it.Chain, func(e record.InboxChainEntry) (string, bool) { return chainLine(e, loc), true })
-	}
-	a.Notes = inboxreconcile.CollectFiltered(it.Agent.Pending,
-		func(n record.InboxNote) bool { return !n.Deferred && n.Name != prompts.NoteNewMessages },
-		func(n record.InboxNote) string { return renderNoteIn(n, owner, language) })
-	b.agentSourceRefLocked(it, larkDefault).ApplyToInboxAgent(&a)
-	return a
-}
-
 // twinPlace is the tone-card place the AI twin in conversation sessionID writes at (its item's target) when twin, with its
 // first message's card; busy while the book is held (TryLock: a send made under b.mu must not wait), known false for an unknown item.
 func (s *Service) twinPlace(sessionID string, twin bool) (p assistantwire.TonePlace, first proto.ToneCardRef, known, busy bool) {

@@ -175,7 +175,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 				t.Errorf("the judge input gained triage-only content:\n%s", got)
 			}
 
-			agent := h.Service.inbox.inboxAgentFor(it, "Example owner", nil, 1, time.UTC)
+			agent := h.Service.inbox.sorter.AgentFor(it, "Example owner", nil, 1, time.UTC, answerLanguage(string(h.Service.inbox.UserLang())))
 			agent.Item = plain
 			want = prompts.RenderInboxAgent(agent)
 			if got := h.Service.inbox.inboxAgentPrompt(it, "Example owner", nil); got != want {

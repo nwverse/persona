@@ -408,26 +408,6 @@ func (s *Service) confirmHandedAgent(ctx context.Context, r ledger.Ref, g *recor
 	return out, err
 }
 
-func (b *inboxBook) agentSourceRefLocked(it *record.InboxItem, larkDefault int) inboxcontext.AgentSourceRef {
-	switch {
-	case it.Lark != nil:
-		return inboxcontext.NewLarkAgentSourceRef(it.Lark.FeedID, it.LarkAccount(), larkDefault)
-	case it.Doc != nil:
-		return inboxcontext.NewDocAgentSourceRef(it.Doc.URL, len(it.Doc.Rows) > 0)
-	case it.Moment != nil:
-		return inboxcontext.NewMomentAgentSourceRef(it.Moment.PostID)
-	case it.Connector != nil:
-		var name, via, viaSource string
-		if v, ok := b.sources.Subscription(it.Source); ok {
-			name, via, viaSource = b.sources.Said(it.Source), v.Connector(), v.Source()
-		}
-		return inboxcontext.NewConnectorAgentSourceRef(it.Source, it.Connector.URL, it.Connector.ReplyTo, name, via, viaSource)
-	case it.Mail != nil && len(it.Mail.UIDs) > 0:
-		return inboxcontext.NewMailAgentSourceRef(it.Mail.AccountID, it.Mail.Mailbox, it.Mail.UIDs[len(it.Mail.UIDs)-1])
-	}
-	return inboxcontext.AgentSourceRef{}
-}
-
 // draftable is a copy of the item when a reply may be drafted for it, held to vis when checked.
 func (s *Service) draftable(id string, vis *assistantwire.InboxVisibilityConfig, checked bool) (*record.InboxItem, error) {
 	it, err := s.inbox.DraftableItem(id, vis, checked)
@@ -458,7 +438,7 @@ func draftReplyWithAgent(s *Service, ctx context.Context, id string, in inboxcon
 	}
 	item, source, title := b.sorter.PromptItemIn(it, language), record.SuggestionReplyTarget(it), clip(oneLine(it.Title), 80)
 	generation := it.ExternalReviewGen
-	ref, styleTarget := b.agentSourceRefLocked(it, b.larkDefault()), b.ownerStyleTargetLocked(it)
+	ref, styleTarget := b.sorter.AgentSourceRef(it, b.larkDefault()), b.ownerStyleTargetLocked(it)
 	styleTarget.TargetLang = outboundvoice.InferTargetLang(it.Context, it.Summary, it.Title, in.Instruction())
 	draftSnap, policyApplied := b.richContextSnapshotLocked(it, styleTarget.KbChat), policy.AppliesTo(it)
 	var policyItem record.ReplyPolicySubject
