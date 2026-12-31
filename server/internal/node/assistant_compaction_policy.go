@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -79,7 +81,7 @@ func smallerCapacity(a, b int) int { return nodeassistant.SmallerCapacity(a, b) 
 // node-free policy core, keeping the typed map at the JSON boundary. Numeric
 // env values keep the historical truncating coercion.
 func nodeSettingsEnvReader(arg, cwd, home string) (map[string]string, error) {
-	s, err := readLauncherSettings(arg, cwd, home)
+	s, err := launchers.ReadSettings(arg, cwd, home)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +180,7 @@ func w12ProbeEnv(p mprobe.Probe) nodeassistant.ProbeEnv {
 // w12ClaudeStringEnv stringifies a settings file's env object with the
 // historical fmt.Sprint coercion used by the endpoint layers.
 func w12ClaudeStringEnv(arg, cwd, home string) (map[string]string, error) {
-	s, err := readLauncherSettings(arg, cwd, home)
+	s, err := launchers.ReadSettings(arg, cwd, home)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +212,9 @@ func (d *w12CompactionDeps) AssistantAgent(ctx context.Context, launcher string)
 	return d.n.assistantAgent(ctx, launcher)
 }
 
-func (d *w12CompactionDeps) ClaudeConfigPath(dir string) string { return d.n.assistantConfigPath(dir) }
+func (d *w12CompactionDeps) ClaudeConfigPath(dir string) string {
+	return d.n.profiles().ConfigPath(dir)
+}
 
 func (d *w12CompactionDeps) ClaudeStartDir() (string, bool) {
 	dir := d.n.claudeStartDir.Load()
@@ -224,15 +228,19 @@ func (d *w12CompactionDeps) ManagedLauncher(launcher string) (proto.ManagedLaunc
 	return d.n.managed.Launcher(launcher)
 }
 
-func (d *w12CompactionDeps) LauncherEnvVars(env string) [][2]string { return launcherEnvVars(env) }
-
-func (d *w12CompactionDeps) ProviderEnv(l proto.ManagedLauncher, model, effort string, mainConversation bool) map[string]string {
-	return providerEnv(l, model, effort, mainConversation)
+func (d *w12CompactionDeps) LauncherEnvVars(env string) [][2]string {
+	return modelswitch.LauncherEnvVars(env)
 }
 
-func (d *w12CompactionDeps) SettingsArg(args []string) string { return settingsArg(args) }
+func (d *w12CompactionDeps) ProviderEnv(l proto.ManagedLauncher, model, effort string, mainConversation bool) map[string]string {
+	return modelswitch.ProviderEnv(l, model, effort, mainConversation)
+}
 
-func (d *w12CompactionDeps) ManagedBaseURL(l proto.ManagedLauncher) string { return managedBaseURL(l) }
+func (d *w12CompactionDeps) SettingsArg(args []string) string { return launchers.SettingsArg(args) }
+
+func (d *w12CompactionDeps) ManagedBaseURL(l proto.ManagedLauncher) string {
+	return modelswitch.ManagedBaseURL(l)
+}
 
 func (d *w12CompactionDeps) KeptProbe(ctx context.Context, launcher string) (nodeassistant.ProbeEnv, bool) {
 	p, err := d.n.keptProbe(ctx, launcher)
@@ -288,7 +296,7 @@ func (d *w12SettingsDoc) EnvString(key string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	s, _ := settingsEnvString(v)
+	s, _ := launchers.SettingsEnvString(v)
 	return s, true
 }
 
@@ -334,7 +342,7 @@ func (d *w12CompactionSettingsDeps) LoadSettings(arg, cwd string) (nodeassistant
 	s := map[string]any{}
 	if arg != "" {
 		var err error
-		s, err = readLauncherSettings(arg, cwd, d.n.home)
+		s, err = launchers.ReadSettings(arg, cwd, d.n.home)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				return nil, err
@@ -353,7 +361,7 @@ func (d *w12CompactionSettingsDeps) MergeOwnSettings(doc nodeassistant.SettingsD
 	if !ok {
 		return nil
 	}
-	theirs, err := readLauncherSettings(ownSettings, cwd, d.n.home)
+	theirs, err := launchers.ReadSettings(ownSettings, cwd, d.n.home)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -369,7 +377,7 @@ func (d *w12CompactionSettingsDeps) MergeOwnSettings(doc nodeassistant.SettingsD
 				mergedEnv[k] = v
 			}
 		}
-		rootDoc.s = mergeClaudeSettings(theirs, rootDoc.s)
+		rootDoc.s = launchers.MergeClaudeSettings(theirs, rootDoc.s)
 		rootDoc.s["env"] = mergedEnv
 	}
 	return nil
@@ -377,7 +385,7 @@ func (d *w12CompactionSettingsDeps) MergeOwnSettings(doc nodeassistant.SettingsD
 
 func (d *w12CompactionSettingsDeps) Origin(id string) string { return d.n.assistantOrigin(id) }
 
-func (d *w12CompactionSettingsDeps) Visitor(id string) bool { return d.n.isVisitorSession(id) }
+func (d *w12CompactionSettingsDeps) Visitor(id string) bool { return d.n.sessionFlags().Visitor(id) }
 
 func (d *w12CompactionSettingsDeps) LocalMemoryOff(cwd string) bool {
 	return d.n.localMemoryOff(context.Background(), cwd)
@@ -390,7 +398,7 @@ func (d *w12CompactionSettingsDeps) ConversationMemoryDir(id, cwd string) string
 func (d *w12CompactionSettingsDeps) InboxOrigin() string { return originInbox }
 
 func (d *w12CompactionSettingsDeps) AddNoProxy(base string, lookup func(string) string) (string, string) {
-	return addNoProxy(base, lookup)
+	return modelswitch.AddNoProxy(base, lookup)
 }
 
 func (d *w12CompactionSettingsDeps) Write(id string, b []byte) (string, error) {
@@ -398,5 +406,5 @@ func (d *w12CompactionSettingsDeps) Write(id string, b []byte) (string, error) {
 	if dir == "" {
 		dir = filepath.Join(d.n.home, ".persona")
 	}
-	return writeSettings(dir, "assistant-compact-"+id+".json", b)
+	return launchers.WriteSettings(dir, "assistant-compact-"+id+".json", b)
 }

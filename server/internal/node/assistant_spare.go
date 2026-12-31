@@ -34,7 +34,7 @@ func (plainCLI) spareProfile(_ context.Context, _, asked string) (string, error)
 // adopted by a conversation that asked for interactive.
 func (claudeCLI) keepsSpare(execution modelExecution) bool { return !execution.Interactive }
 func (c claudeCLI) spareProfile(ctx context.Context, launcher, asked string) (string, error) {
-	return c.n.assistantProfileSelection(ctx, "", launcher, asked, false)
+	return c.n.selectProfile(ctx, "", launcher, asked, false)
 }
 
 // TRAE requires the origin at startup.
@@ -52,7 +52,7 @@ func (n *Node) adoptSpareFor(cwd, launcher, mode string, options ...modelExecuti
 }
 
 func (n *Node) adoptSpareProc(cwd, launcher, mode string, options ...modelExecution) *nodeassistant.Process {
-	writePolicy := n.assistantWriteLaunchPolicy(context.Background(), executionOption(options))
+	writePolicy := n.writes().LaunchPolicy(context.Background(), executionOption(options).Execution)
 	n.mu.Lock()
 	p := n.processes.Spare()
 	n.mu.Unlock()
@@ -90,7 +90,7 @@ func (n *Node) adoptSpareProc(cwd, launcher, mode string, options ...modelExecut
 func (n *Node) spareNeedLocked(p *nodeassistant.Process, cwd, launcher string, execution modelExecution, writePolicy proto.AssistantWriteBoundary) agentexec.SpareNeed {
 	with := p.StartedWith()
 	return agentexec.SpareNeed{Launcher: launcher, Cwd: cwd, Fingerprint: n.executionFingerprint(with.Launcher, execution), WritePolicy: writePolicy,
-		SameProfile: sameAssistantProfile(p.ConfigDir(), execution.ConfigDir), MCPRevision: n.assistantPrepared[assistantPrepareDir(with.Cwd)].mcpMounts.Revision,
+		SameProfile: nodeassistant.SameAssistantProfile(p.ConfigDir(), execution.ConfigDir), MCPRevision: n.assistantPrepared[assistantPrepareDir(with.Cwd)].mcpMounts.Revision,
 		Categories: n.processCategoriesLocked(with.Cwd, ""), ToolSearchRefused: n.toolSearchRefused(with.Launcher, p.RunningModel(), with.Endpoint)}
 }
 
@@ -118,7 +118,7 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	if err := n.validAssistantModes(context.Background(), launcher, "", execution.Effort); err != nil {
 		return err
 	}
-	if err := n.ensureManaged(context.Background(), launcher); err != nil {
+	if err := n.managed.Ensure(context.Background(), launcher, n); err != nil {
 		return err
 	}
 	// The main chat's spare starts with its window as the main conversation's start carries it (admitAssistant, #7314).
@@ -143,7 +143,7 @@ func (n *Node) assistantWarm(cwd, launcher string, options ...modelExecution) er
 	if execution.FixedInstructions == "" {
 		execution.FixedInstructions, _ = nodeassistant.ReadPreparedInstructions(cwd, !cli.readsClaudeFile())
 	}
-	writePolicy := n.assistantWriteLaunchPolicy(context.Background(), execution)
+	writePolicy := n.writes().LaunchPolicy(context.Background(), execution.Execution)
 	n.mu.Lock()
 	old := n.processes.Spare()
 	if old != nil && old.Fits(n.spareNeedLocked(old, cwd, launcher, execution, writePolicy), nodeassistant.SpareMaxAge/2) {

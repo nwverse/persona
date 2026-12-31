@@ -44,6 +44,7 @@ interface FakeHub {
   readonly sockets: Set<Socket>;
   clearGrants(): void;
   setOpenStatus(status: number | undefined): void;
+  setMachines(ids: readonly string[]): void;
   setDelayMs(ms: number | undefined): void;
   close(): Promise<void>;
 }
@@ -68,7 +69,7 @@ function frame(opcode: number, payload: Buffer): Buffer {
 }
 
 function startFakeHub(options: FakeHubOptions = {}): Promise<FakeHub> {
-  const machines = options.machines ?? ["m1"];
+  let machines = [...(options.machines ?? ["m1"])];
   let openStatus = options.openStatus;
   let machinesStatus = options.machinesStatus;
   let delayMs = options.delayMs;
@@ -269,6 +270,7 @@ function startFakeHub(options: FakeHubOptions = {}): Promise<FakeHub> {
         sockets,
         clearGrants: () => { grants?.clear(); },
         setOpenStatus: (status) => { openStatus = status; },
+        setMachines: (ids) => { machines = [...ids]; },
         setDelayMs: (ms) => { delayMs = ms; },
         close: () => new Promise<void>((done) => {
           for (const socket of [...sockets]) socket.destroy();
@@ -864,6 +866,228 @@ test("closeIfUnused releases only an exclusive idle listener and preserves share
     await wait(10);
   }
   await assert.rejects(() => connectLocal(activeFirst.localPort));
+});
+
+test("transient refresh failures preserve the live listener and active connections", async () => {
+  type FaultKind = "timeout" | "network" | "body-abort" | "body-network" | "429" | "503" | "500";
+  interface Fault {
+    readonly at: "machines" | "open";
+    readonly kind: FaultKind;
+  }
+  const abortError = () => Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+  const makeFetch = (currentFault: () => Fault | undefined): TunnelFetch => {
+    const realFetch: TunnelFetch = (url, init) => (globalThis.fetch as unknown as TunnelFetch)(url, init);
+    return (url, init) => {
+      const fault = currentFault();
+      const atMachines = url.endsWith("/api/v1/machines");
+      const atOpen = url.endsWith("/open");
+      if (fault && ((fault.at === "machines" && atMachines) || (fault.at === "open" && atOpen))) {
+        if (fault.kind === "timeout") {
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => reject(abortError());
+            if (init.signal?.aborted) onAbort();
+            else init.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        if (fault.kind === "network") return Promise.reject(new TypeError("fetch failed"));
+        if (fault.kind === "body-abort" || fault.kind === "body-network") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => {
+              throw fault.kind === "body-abort" ? abortError() : new TypeError("connection reset while reading body");
+            },
+          });
+        }
+        return Promise.resolve({ ok: false, status: Number(fault.kind), json: async () => ({ error: "fault" }) });
+      }
+      return realFetch(url, init);
+    };
+  };
+  const cases: ReadonlyArray<{ readonly name: string; readonly fault: Fault; readonly expectedReason: "unavailable" | "limit" | "failed" }> = [
+    { name: "timeout/abort during machines refresh", fault: { at: "machines", kind: "timeout" }, expectedReason: "unavailable" },
+    { name: "network error during open grant refresh", fault: { at: "open", kind: "network" }, expectedReason: "unavailable" },
+    { name: "body read abort during machines refresh", fault: { at: "machines", kind: "body-abort" }, expectedReason: "unavailable" },
+    { name: "body read network error during open grant refresh", fault: { at: "open", kind: "body-network" }, expectedReason: "unavailable" },
+    { name: "HTTP 429 during open grant refresh", fault: { at: "open", kind: "429" }, expectedReason: "limit" },
+    { name: "HTTP 503 during machines refresh", fault: { at: "machines", kind: "503" }, expectedReason: "unavailable" },
+    { name: "HTTP 500 during open grant refresh", fault: { at: "open", kind: "500" }, expectedReason: "failed" },
+  ];
+  for (const entry of cases) {
+    const hub = await startFakeHub();
+    let fault: Fault | undefined;
+    const { manager, servers } = managerFor(hub, { fetch: makeFetch(() => fault), requestTimeoutMs: 40 });
+    try {
+      const first = await manager.open({ machineId: "m1", port: 5173 });
+      assert.equal(first.ok, true, entry.name);
+      if (!first.ok) continue;
+      assert.equal(first.reused, false, entry.name);
+      const connection = await connectLocal(first.localPort);
+      connection.write(Buffer.from("before"));
+      assert.equal((await readExactly(connection, 6)).toString(), "before", entry.name);
+
+      fault = entry.fault;
+      assert.deepEqual(await manager.open({ machineId: "m1", port: 5173 }), { ok: false, reason: entry.expectedReason }, entry.name);
+      assert.equal(servers.length, 1, `${entry.name}: transient failure must keep the existing listener`);
+      assert.equal(servers[0]?.listening, true, `${entry.name}: listener must stay bound`);
+      assert.equal(connection.destroyed, false, `${entry.name}: active connection must stay open`);
+      connection.write(Buffer.from("after"));
+      assert.equal((await readExactly(connection, 5)).toString(), "after", entry.name);
+
+      // A failed transient refresh still marks the listener shared, so closeIfUnused keeps it and its connections.
+      manager.closeIfUnused({ machineId: "m1", port: 5173 });
+      assert.equal(servers[0]?.listening, true, `${entry.name}: closeIfUnused must keep shared listener`);
+      connection.write(Buffer.from("kept"));
+      assert.equal((await readExactly(connection, 4)).toString(), "kept", entry.name);
+
+      fault = undefined;
+      const reused = await manager.open({ machineId: "m1", port: 5173 });
+      assert.deepEqual(reused, { ok: true, localPort: first.localPort, reused: true }, entry.name);
+      assert.equal(servers.length, 1, `${entry.name}: later reuse must reuse the preserved listener`);
+      connection.destroy();
+      await closed(connection);
+    } finally {
+      manager.closeAll();
+      await hub.close();
+    }
+  }
+});
+
+test("deterministic refresh invalidations close the live listener and return unavailable", async () => {
+  type FaultKind = "401" | "403" | "404";
+  interface Fault {
+    readonly at: "machines" | "open";
+    readonly kind: FaultKind;
+  }
+  interface Controls {
+    readonly hub: FakeHub;
+    readonly setFault: (fault: Fault | undefined) => void;
+    readonly setHub: (hub: HubAddress) => void;
+    readonly setToken: (token: string | undefined) => void;
+    readonly setPin: (pin: { origin: string; fp: string } | undefined) => void;
+  }
+  const makeFetch = (currentFault: () => Fault | undefined): TunnelFetch => {
+    const realFetch: TunnelFetch = (url, init) => (globalThis.fetch as unknown as TunnelFetch)(url, init);
+    return (url, init) => {
+      const fault = currentFault();
+      const atMachines = url.endsWith("/api/v1/machines");
+      const atOpen = url.endsWith("/open");
+      if (fault && ((fault.at === "machines" && atMachines) || (fault.at === "open" && atOpen))) {
+        return Promise.resolve({ ok: false, status: Number(fault.kind), json: async () => ({ error: "fault" }) });
+      }
+      return realFetch(url, init);
+    };
+  };
+  const cases: ReadonlyArray<{
+    readonly name: string;
+    readonly arm: (controls: Controls) => void;
+    readonly expectNoRequest?: boolean;
+  }> = [
+    { name: "HTTP 401 during machines refresh", arm: (c) => c.setFault({ at: "machines", kind: "401" }) },
+    { name: "HTTP 403 during open grant refresh", arm: (c) => c.setFault({ at: "open", kind: "403" }) },
+    { name: "HTTP 404 during open grant refresh", arm: (c) => c.setFault({ at: "open", kind: "404" }) },
+    { name: "machine ownership removed", arm: (c) => c.hub.setMachines([]) },
+    { name: "Hub origin changed", arm: (c) => c.setHub(parseHubAddress("https://hub-b.example/")), expectNoRequest: true },
+    { name: "TLS pin configured", arm: (c) => c.setPin({ origin: c.hub.hub.url.origin, fp: "R".repeat(43) }), expectNoRequest: true },
+    { name: "token missing", arm: (c) => c.setToken(undefined), expectNoRequest: true },
+    { name: "token changed", arm: (c) => c.setToken(`${TOKEN}-rotated`), expectNoRequest: true },
+  ];
+  for (const entry of cases) {
+    const hub = await startFakeHub();
+    let fault: Fault | undefined;
+    let currentHub: HubAddress | undefined = hub.hub;
+    let token: string | undefined = TOKEN;
+    let pin: { origin: string; fp: string } | undefined;
+    const { manager, servers } = managerFor(hub, {
+      hub: () => currentHub,
+      token: () => token,
+      pin: () => pin,
+      fetch: makeFetch(() => fault),
+    });
+    try {
+      const first = await manager.open({ machineId: "m1", port: 5173 });
+      assert.equal(first.ok, true, entry.name);
+      if (!first.ok) continue;
+      const connection = await connectLocal(first.localPort);
+      connection.write(Buffer.from("before"));
+      assert.equal((await readExactly(connection, 6)).toString(), "before", entry.name);
+      const requestsBefore = hub.requests.length;
+
+      entry.arm({
+        hub,
+        setFault: (next) => { fault = next; },
+        setHub: (next) => { currentHub = next; },
+        setToken: (next) => { token = next; },
+        setPin: (next) => { pin = next; },
+      });
+      assert.deepEqual(await manager.open({ machineId: "m1", port: 5173 }), { ok: false, reason: "unavailable" }, entry.name);
+      if (entry.expectNoRequest) assert.equal(hub.requests.length, requestsBefore, `${entry.name}: fails before Hub request`);
+      await closed(connection);
+      await assert.rejects(() => connectLocal(first.localPort), entry.name);
+      assert.equal(servers.length, 1, `${entry.name}: invalidation must not bind an extra listener`);
+      assert.equal(servers[0]?.listening, false, `${entry.name}: invalidated listener must close`);
+
+      fault = undefined;
+      currentHub = hub.hub;
+      token = TOKEN;
+      pin = undefined;
+      hub.setMachines(["m1"]);
+      const reopened = await manager.open({ machineId: "m1", port: 5173 });
+      assert.equal(reopened.ok, true, `${entry.name}: replacement open must succeed`);
+      if (!reopened.ok) continue;
+      assert.equal(reopened.reused, false, entry.name);
+      assert.equal(servers.length, 2, `${entry.name}: replacement must bind a fresh listener`);
+      const replacement = await connectLocal(reopened.localPort);
+      replacement.write(Buffer.from("fresh"));
+      assert.equal((await readExactly(replacement, 5)).toString(), "fresh", entry.name);
+      replacement.destroy();
+      await closed(replacement);
+    } finally {
+      manager.closeAll();
+      await hub.close();
+    }
+  }
+});
+
+test("identity changes during a pending refresh close the tunnel and discard the response", async () => {
+  for (const entry of ["token", "hub"] as const) {
+    const hub = await startFakeHub();
+    let currentHub: HubAddress = hub.hub;
+    let token: string | undefined = TOKEN;
+    const { manager, servers } = managerFor(hub, { hub: () => currentHub, token: () => token });
+    try {
+      const first = await manager.open({ machineId: "m1", port: 5173 });
+      assert.equal(first.ok, true, entry);
+      if (!first.ok) continue;
+      const connection = await connectLocal(first.localPort);
+      connection.write(Buffer.from("live"));
+      assert.equal((await readExactly(connection, 4)).toString(), "live", entry);
+      hub.setDelayMs(60);
+      const reuse = manager.open({ machineId: "m1", port: 5173 });
+      await waitFor(() => hub.requests.filter((r) => r.method === "GET" && r.url === "/api/v1/machines").length === 2);
+      if (entry === "token") token = `${TOKEN}-rotated`;
+      else currentHub = parseHubAddress("https://hub-b.example/");
+      assert.deepEqual(await reuse, { ok: false, reason: "unavailable" }, entry);
+      await closed(connection);
+      assert.equal(servers[0]?.listening, false, `${entry}: pending refresh must close the stale listener`);
+      hub.setDelayMs(0);
+      token = TOKEN;
+      currentHub = hub.hub;
+      const reopened = await manager.open({ machineId: "m1", port: 5173 });
+      assert.equal(reopened.ok, true, `${entry}: replacement must open after restoring identity`);
+      if (!reopened.ok) continue;
+      assert.equal(reopened.reused, false, entry);
+      assert.equal(servers.length, 2, entry);
+      const replacement = await connectLocal(reopened.localPort);
+      replacement.write(Buffer.from("new"));
+      assert.equal((await readExactly(replacement, 3)).toString(), "new", entry);
+      replacement.destroy();
+      await closed(replacement);
+    } finally {
+      manager.closeAll();
+      await hub.close();
+    }
+  }
 });
 
 test("rejects missing credentials, non-owned machines, refusals and limits", async (t) => {

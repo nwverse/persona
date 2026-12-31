@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -275,7 +276,7 @@ type Manager struct {
 	logger        *log.Logger
 	store         Store
 	kbHealth      kbHealthCache
-	voiceModels   xcall.VoiceModelCache
+	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
@@ -291,7 +292,8 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
-	larkDocs                 larkDocsProbe // whether lark-cli runs here, for the document reader (lark_docs.go)
+	feeds                    syncsucc.Feeds // the extension connectors that only feed one of the hub's
+	larkDocs                 larkDocsProbe  // whether lark-cli runs here, for the document reader (lark_docs.go)
 	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. The documented
 	// lock order for the Messages switch machinery is:
 	//

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -189,6 +190,11 @@ func (n *Node) ensureCodexRemote(ctx context.Context, spec proto.CodexServer) {
 	r.mu.Lock()
 	old = r.remotes[spec.ID]
 	if old != nil && old.spec == spec || old == nil && !r.retryBook.Due(spec.ID, spec, now, print) { // codex_backoff.go
+		r.mu.Unlock()
+		return
+	}
+	// The hub's inventory may have replaced this discovery since the attach loop took its snapshot.
+	if codexhome.DiscoveredControlServer(spec) && !slices.Contains(r.config.Servers, spec) {
 		r.mu.Unlock()
 		return
 	}
@@ -1937,7 +1943,7 @@ func (t *remoteThread) markLiveItemCompleted(id string) {
 }
 
 func (c *codexRemote) maybeSampleThread(t remoteThread, turnID string, turnOK bool) {
-	if !turnOK || t.id == "" || t.publicID == "" || turnID == "" || t.parent != "" || t.archived || t.provisional || !t.joined || t.plan != nil || c.n.codices.exits.IsExited(t.publicID) {
+	if !turnOK || t.id == "" || t.publicID == "" || turnID == "" || t.parent != "" || t.archived || t.provisional || !t.joined || t.plan != nil || c.n.CodexExits().IsExited(t.publicID) {
 		return
 	}
 	c.mu.Lock()

@@ -27,6 +27,8 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -140,10 +142,10 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
-	if execution.Visitor && resume != "" && !n.isVisitorSession(resume) {
+	if execution.Visitor && resume != "" && !n.sessionFlags().Visitor(resume) {
 		return nil, nodekit.ErrVisitorMismatch
 	}
-	visitor := (resume == "" && execution.Visitor) || n.isVisitorSession(resume) || n.isVisitorSession(newID)
+	visitor := (resume == "" && execution.Visitor) || n.sessionFlags().Visitor(resume) || n.sessionFlags().Visitor(newID)
 	before := n.sessionsBefore(visitor)
 	if visitor {
 		if execution.SecretTicket != "" {
@@ -157,18 +159,18 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			mode = proto.ModeDefault
 		}
 	}
-	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(resume, cwd); isGuest {
+	if isGuest, isRoom, _, _, _ := n.guests(nil).Resolve(resume, cwd); isGuest {
 		if isRoom {
-			return nil, errRoomRecord
+			return nil, assistantguest.ErrRoomRecord
 		}
-		return nil, errGuestAgent
+		return nil, assistantguest.ErrAgent
 	}
 	if newID != "" {
-		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(newID, cwd); isGuest {
+		if isGuest, isRoom, _, _, _ := n.guests(nil).Resolve(newID, cwd); isGuest {
 			if isRoom {
-				return nil, errRoomRecord
+				return nil, assistantguest.ErrRoomRecord
 			}
-			return nil, errGuestAgent
+			return nil, assistantguest.ErrAgent
 		}
 	}
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
@@ -472,7 +474,7 @@ func (o *claudeStart) windowsStartDirectory(ctx context.Context, cwd string) (st
 	if err != nil {
 		return "", err
 	}
-	selected := claudeHomeStartDirectory(runtime.GOOS, "claude", cwd, home, o.n.assistantDirOf(".persona/assistant"))
+	selected := claudeHomeStartDirectory(runtime.GOOS, "claude", cwd, home, assistantguest.AssistantDirOf(o.n.dir, o.n.home, ".persona/assistant"))
 	if selected != cwd {
 		if err := os.MkdirAll(selected, 0o700); err != nil {
 			return "", err
@@ -488,7 +490,7 @@ func (o *claudeStart) checkResume(ctx context.Context, resume string, execution 
 	}
 	if execution.ConfigDir == "" {
 		o.n.healClaudeRefusalTranscript(resume)
-	} else if profile := claude.TranscriptProfile(o.n.claudeTranscript(resume, true)); profile == "" || !sameScopePath(profile, execution.ConfigDir) {
+	} else if profile := claude.TranscriptProfile(o.n.claudeTranscript(resume, true)); profile == "" || !nodeassistant.SameScopePath(profile, execution.ConfigDir) {
 		return claudeTakeoverRefusal("changed")
 	}
 	return nil
@@ -557,7 +559,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	}
 	// A resume can arrive without a launcher in its RPC params. Resolve the provider before writing settings, which
 	// override parts of the environment personad launch will supply.
-	managed, err := n.readyManagedLauncher(ctx, launcher)
+	managed, err := n.managed.Ready(ctx, launcher, n)
 	if err != nil {
 		return nil, err
 	}
@@ -585,7 +587,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	}
 	execution.Source = sourceSession(execution.Source, id)
 	if visitor {
-		settings, err = n.visitorSettingsFile(id, cwd, execution.ConfigDir, settings, hooks == "")
+		settings, err = n.isolatedSettingsFile(id, cwd, execution.ConfigDir, settings, hooks == "", true)
 		if err != nil {
 			return nil, err
 		}
@@ -596,15 +598,15 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	modelArg := n.claudeModelArg(launcher, execution.Model)
+	modelArg := n.launcherConfig().ClaudeModelArg(launcher, execution.Model)
 	managed, managedHere := n.managed.Launcher(launcher)
 	// A local launcher's program maps model aliases itself.
-	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
+	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !modelswitch.AnthropicEndpoint(modelswitch.ManagedBaseURL(managed))) {
 		var aliases proto.ModelAliases
 		if execution.ModelAliases != nil {
 			aliases = *execution.ModelAliases
 		}
-		settings, modelArg, err = n.claudeModelAliasSettings(ctx, launcher, cwd, settings, aliases, claudeAliasRequest(execution, managed, managedHere))
+		settings, modelArg, err = n.launcherConfig(ctx).ClaudeModelAliasSettings(ctx, launcher, cwd, settings, aliases, launchers.ClaudeAliasRequest(execution.Model, execution.ExplicitModel, managed, managedHere))
 		if err != nil {
 			return nil, err
 		}
@@ -677,7 +679,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor, lineSpec.Display, lineSpec.SkipLiveReplies = effectiveMode, enforceReadonly, visitor, spec.Display, skipLive
 	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+secgate.PlanThenFlags(effectiveMode, planThen, proto.PermissionModes), localShellQuote)
 	if execution.SecretTicket != "" {
-		line = req.Handoff.Command(line, n.launcherCommandQ(launcher, localShellQuote), n.bin, localShellQuote)
+		line = req.Handoff.Command(line, n.launcherConfig().LauncherCommandQ(launcher, localShellQuote), n.bin, localShellQuote)
 	}
 	line = termherdr.WithVisitorEnv(termherdr.WithDispatchReadonlyEnv(line, enforceReadonly), visitor)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
@@ -721,7 +723,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	probe := n.probeFor(ctx, id, launcher, shells)
 	probe.typed(typed)
 	probe.acceptBypass = acceptBypass
-	probe.declineExternalImports = claude.PluginWorktreeStartCwd(cwd, n.pluginWorktreesDir()) != ""
+	probe.declineExternalImports = claude.PluginWorktreeStartCwd(cwd, n.launcherConfig().PluginWorktreesDir()) != ""
 	a, err := n.waitReady(ctx, pane, probe)
 	if rejected := (*startLineRejected)(nil); errors.As(err, &rejected) {
 		// Nothing of it ran: typed once more as it was, once the shell is at rest again. A second refusal ends the start.
@@ -953,7 +955,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 	if launcher == "" {
 		launcher = "claude"
 	}
-	if !validNodeLauncherName(launcher) && n.runtimeOf(launcher) == nil {
+	if !launchers.ValidName(launcher) && n.runtimeOf(launcher) == nil {
 		return "", "", fmt.Errorf("invalid launcher %q", launcher)
 	}
 	if resume != "" && !validID(resume) {
