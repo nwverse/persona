@@ -61,6 +61,8 @@ final class InteractionStore {
 
     /// Pending cards' sessions no list holds, from an exact lookup each (#8584).
     var cardSessionRows: [SessionKey: Session] = [:]
+    /// Those of which the first answer is still to come, and the chats that such cards are folded under.
+    var cardSessionsAwaited: Set<SessionKey> = []
     /// The terminal dialogs of several questions this device answers in, by session (#2970, ScreenStepsLogic).
     var screenTrails: [SessionKey: ScreenTrail] = [:]
     /// A screen card answered in such a dialog, shown greyed until the next card of the dialog comes.
@@ -100,6 +102,8 @@ final class InteractionStore {
     @ObservationIgnored var cardAccounts: [String: String] = [:]
     /// Cards that came while nobody knew whether their chat is hidden: each buzzes once that is known, if the user sees it.
     @ObservationIgnored var cardsToAnnounce: Set<String> = []
+    /// Cards of the last run, by `uid`: what they ask was on the screen before anybody could be asked of their chat.
+    @ObservationIgnored var cardsRestored: Set<String> = []
     @ObservationIgnored var cardLookupWake: (at: Date, task: Task<Void, Never>)?
     @ObservationIgnored var cardLookupsStale: Set<SessionKey> = []
     @ObservationIgnored var cardSessionsListed: Set<SessionKey> = []

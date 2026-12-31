@@ -364,7 +364,7 @@ struct AssistantActionBar: View {
         let hasWrapUp = isMain && model.api != nil ? HandoffWrapUp.hasItems(InboxStore.shared.scopedHandedOff, sessionID: conversation) : false
         return ActionBarInputs(
             conversation: conversation, main: main, group: group, isMain: isMain, todos: todos,
-            sessions: sessions, interactions: interactions, hiddenCards: Set(interactions.lazy.filter(model.hidesCard).map(\.uid)),
+            sessions: sessions, interactions: interactions, hiddenCards: Set(interactions.lazy.filter { !model.tellsCard($0) }.map(\.uid)),
             interactionSessions: interactionSessions,
             plans: plans, feed: feed, now: now,
             restored: TodoRestores.load(), going: going, views: views,

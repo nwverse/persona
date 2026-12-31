@@ -1271,7 +1271,7 @@ final class TasksStore {
         let group = model.hub?.group ?? ""
         let keys = Set(activeAgents.map { SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID) })
         return pending.filter { ix in
-            guard keys.contains(ix.sessionKey), !model.hidesCard(ix) else { return false }
+            guard keys.contains(ix.sessionKey), model.tellsCard(ix) else { return false }
             let owner = ix.manager.flatMap { $0.isEmpty ? nil : $0 } ?? model.latest(ix.sessionKey)?.manager
             return model.sameManager(owner, todo.manager)
         }

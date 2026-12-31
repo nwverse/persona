@@ -16,6 +16,8 @@ import Testing
         private(set) var asked: [String] = [], infos = 0
         /// Holds an exact read, which has the chat as it was when it was asked for.
         var hold: (() async -> Void)?
+        /// Chats of which the hub has no row, whatever it has of the others: their computer is away.
+        var away: Set<String> = []
 
         func put(_ id: String, hidden: Bool = false, listed: Bool = true, state: String = "needs_you") {
             chats[id] = ["machine_id": "m1", "session_id": id, "title": "Private plan", "cwd": "/w", "status": "idle", "state": state,
@@ -36,7 +38,7 @@ import Testing
                 let (mode, chat) = (exact, chats[id])
                 await hold?()
                 if mode == .fail { throw APIError(status: 502, message: "x") }
-                rows = mode == .row && request.query["machine_id"] == "m1" ? [chat].compactMap(\.self) : []
+                rows = mode == .row && !away.contains(id) && request.query["machine_id"] == "m1" ? [chat].compactMap(\.self) : []
             }
             return try JSONSerialization.data(withJSONObject: ["sessions": rows.map { $0.filter { $0.key != "listed" } }, "remove": [], "has_more": false,
                                                                "revision": "r1", "total": rows.count] as [String: Any])
@@ -79,7 +81,7 @@ import Testing
 
     private func card(_ chat: String, id: String? = nil, on machine: String = "m1", under parent: String? = nil, blocked: Bool = false) throws -> Interaction {
         var json: [String: Any] = ["id": id ?? "ix-\(chat)" + (machine == "m1" ? "" : "-" + machine), "machine_id": machine, "session_id": chat, "kind": "permission",
-                                   "tool_name": "Bash", "created_at": "2026-12-30T10:00:00Z"]
+                                   "tool_name": "Bash", "summary": "asks in \(chat)", "created_at": "2026-12-30T10:00:00Z"]
         if let parent { json["folded_under"] = parent }
         if blocked { json["bot"] = ["id": "b-1", "name": "Helper", "blocked": true] }
         return try JSON.decoder.decode(Interaction.self, from: JSONSerialization.data(withJSONObject: json))
@@ -166,6 +168,77 @@ import Testing
         model.lookUpCardSessions()
         await settle()
         #expect(shown(model).isEmpty == hiddenNow && model.interactionStore.cardLookups[key("chat")]?.answered == true)
+    }
+
+    // MARK: Before the first answer
+
+    /// Until the hub has said something of a chat that no list has, its card stands in its place, counts and opens the chat, and does not say
+    /// what it asks. After that it is hidden or as ever: a hub without a row, or without an answer, keeps nothing back.
+    @Test(arguments: ["shown", "hidden", "no row", "fails"]) func aCardSaysNothingBeforeTheFirstAnswer(answer: String) async throws {
+        let hub = Hub()
+        hub.put("open", state: "idle"); hub.put("far", hidden: answer == "hidden", listed: false)
+        hub.exact = answer == "fails" ? .fail : answer == "no row" ? .none : .row
+        let model = try await app(hub), far = try card("far"), open = try card("open")
+        var go: CheckedContinuation<Void, Never>?
+        hub.hold = { await withCheckedContinuation { go = $0 } }
+        model.replaceInteractions("", [far, open], askedAt: .now)
+        #expect(shown(model) == ["ix-far", "ix-open"]) // from the first frame on
+        await settle()
+        let neutral = try #require(model.scopedInteractions.first { $0.id == "ix-far" })
+        #expect(neutral.summary == nil && neutral.toolName == nil && neutral.sessionTitle == nil && neutral.requiresInput)
+        #expect(neutral.sessionKey == key("far") && neutral.kind == far.kind && neutral.createdAt == far.createdAt)
+        #expect(!model.tellsCard(far) && model.tellsCard(open))
+        #expect(model.scopedInteractions.first { $0.id == "ix-open" } == open)
+        #expect(model.pendingInteractions.contains(far)) // the chat itself has it whole
+
+        hub.hold = nil
+        go?.resume()
+        await settle()
+        #expect(model.scopedInteractions.first { $0.id == "ix-far" } == (answer == "hidden" ? nil : far))
+        #expect(model.tellsCard(far) == (answer != "hidden"))
+        await hint("far", in: model) // and it is not kept back again
+        #expect(model.scopedInteractions.contains(far) == (answer != "hidden"))
+    }
+
+    /// Words that were on the screen are not taken away for as long as a read takes: a card of the last run, one whose chat leaves the list.
+    @Test func whatWasShownKeepsItsWords() async throws {
+        let hub = Hub()
+        hub.put("open"); hub.put("last", listed: false)
+        let model = try await app(hub), open = try card("open"), last = try card("last"), new = try card("last", id: "ix-new")
+        let folded = try card("open", id: "ix-under", under: "unlisted")
+        model.interactionStore.cardsRestored = [last.uid]
+        model.replaceInteractions("", [open, last, new, folded], askedAt: .now)
+        #expect(model.scopedInteractions.contains(last) && !model.scopedInteractions.contains(new))
+        #expect(shown(model) == ["ix-last", "ix-new", "ix-open", "ix-under"])
+        await settle()
+        #expect(model.scopedInteractions.contains(new))
+        hub.hold = { try? await Task.sleep(for: .seconds(1)) }
+        hub.put("open", listed: false); hub.put("other", state: "idle")
+        try await land(hub, in: model)
+        #expect(model.scopedInteractions.contains(open) && model.tellsCard(open) && model.scopedInteractions.contains(folded))
+    }
+
+    /// The hub has no row of the chat that asks, and the one it is folded under is in no list: that one is asked for as well.
+    @Test(arguments: ["shown", "hidden", "no row"]) func aFoldedCardWaitsForTheChatItIsUnder(parent: String) async throws {
+        let hub = Hub(), buzzes = Buzzes()
+        hub.put("open", state: "idle"); hub.put("parent", hidden: parent == "hidden", listed: false)
+        hub.away = parent == "no row" ? ["child", "parent"] : ["child"]
+        let model = try await app(hub, buzzes: buzzes), child = try card("child", under: "parent")
+        var go: [String: CheckedContinuation<Void, Never>] = [:]
+        hub.hold = { let id = hub.asked.last ?? ""; await withCheckedContinuation { go[id] = $0 } }
+        model.receiveLiveInteraction(child)
+        await settle()
+        #expect(hub.asked.sorted() == ["child", "parent"])
+        go["child"]?.resume()
+        await settle()
+        #expect(shown(model) == ["ix-child"] && model.scopedInteractions.first?.summary == nil && buzzes.count == 0)
+        #expect(model.watchSummary().interactions.isEmpty)
+        hub.hold = nil
+        go["parent"]?.resume()
+        await settle()
+        let isShown = parent != "hidden"
+        #expect(model.scopedInteractions == (isShown ? [child] : []) && buzzes.count == (isShown ? 1 : 0))
+        #expect(model.watchSummary().interactions.map(\.id) == (isShown ? ["ix-child"] : []))
     }
 
     // MARK: Whose word it is

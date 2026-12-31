@@ -447,6 +447,7 @@ final class AppModel {
     func directoryVisibleInteractions(reading session: (SessionKey) -> Session?) -> [Interaction] {
         aggregatePendingInteractions.filter { session($0.sessionKey)?.hiddenByDirectory != true }
             .filter { !hidesCard($0, reading: session) } // and by what was said of a chat that has no row now
+            .map { keepsWordsBack($0, reading: session) ? $0.unchecked() : $0 }
     }
     /// Pending cards' sessions no list holds, from an exact lookup each (#8584).
     var cardSessionRows: [SessionKey: Session] { interactionStore.cardSessionRows }
@@ -3406,6 +3407,7 @@ final class AppModel {
                 interactionsUpdated = true
             }
             if interactionsUpdated {
+                interactionStore.cardsRestored = Set(restoredInteractions.map(\.uid))
                 interactionStore.interactions = nextInteractions
             }
         }

@@ -61,6 +61,43 @@ import Testing
         #expect(ApproveFirstIntent.target(IntentPicker.shown([open, hidden], rows: shown, hidden: { _ in true }), sessions: shown, mutes: [:])?.id == "ix-hidden")
     }
 
+    /// The first card's chat, and the one it is folded under, have no row. The hub is asked by id before Siri says or settles anything.
+    @Test func siriAsksBeforeItReadsOrSettlesACardNobodyPlaces() async throws {
+        let rows = [try session("open"), try session("later")], open = try card("open", at: 8)
+        let shown = APIClient.CardSession.row(try session("x")), hidden = APIClient.CardSession.row(try session("x", hidden: true))
+        func far(_ chat: String = "far", at second: Int = 1, under parent: String? = nil) throws -> Interaction { try card(chat, at: second, under: parent) }
+        struct Ask { let name: String, cards: [Interaction], answers: [String: APIClient.CardSession], asked: [String], counted: Int, first: String, says: Bool, settles: Bool }
+        let cases = [
+            Ask(name: "hidden", cards: [try far()], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: true),
+            Ask(name: "shown", cards: [try far()], answers: ["far": shown], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: false),
+            Ask(name: "no row", cards: [try far()], answers: ["far": .none], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: false),
+            Ask(name: "no answer", cards: [try far()], answers: [:], asked: ["far"], counted: 2, first: "ix-far", says: false, settles: false),
+            Ask(name: "folded, hidden itself", cards: [try far(under: "p")], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: true),
+            Ask(name: "folded, shown itself", cards: [try far(under: "p")], answers: ["far": shown], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: true),
+            Ask(name: "folded under a hidden one", cards: [try far(under: "p"), try far("two", at: 2, under: "p")], answers: ["far": .none, "p": hidden],
+                asked: ["far", "p"], counted: 1, first: "ix-open", says: true, settles: true),
+            Ask(name: "folded under a shown one", cards: [try far(under: "p")], answers: ["far": .none, "p": shown], asked: ["far", "p"], counted: 2, first: "ix-far", says: true, settles: true),
+            Ask(name: "folded, no row of either", cards: [try far(under: "p")], answers: ["far": .none, "p": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: true, settles: false),
+            Ask(name: "folded, no answer for the other", cards: [try far(under: "p")], answers: ["far": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: false, settles: false),
+            Ask(name: "folded under one that is listed", cards: [try far(under: "later")], answers: [:], asked: [], counted: 2, first: "ix-far", says: true, settles: true),
+            Ask(name: "not the first", cards: [try far(at: 9)], answers: [:], asked: [], counted: 2, first: "ix-open", says: true, settles: true),
+            Ask(name: "more hidden ones than are asked for", cards: try (1 ... 4).map { try far("h\($0)", at: $0) }, answers: ["h1": hidden, "h2": hidden, "h3": hidden, "h4": hidden],
+                asked: ["h1", "h2", "h3"], counted: 2, first: "ix-h4", says: false, settles: false),
+        ]
+        for c in cases {
+            var asked: [String] = []
+            let cards = await IntentPicker.checkingFirst([open] + c.cards, rows: rows, sessions: rows, mutes: [:], hidden: { _ in false }) {
+                asked.append($0.sessionID)
+                return c.answers[$0.sessionID] ?? .failed
+            }
+            let waiting = IntentPicker.waiting(cards, sessions: rows, mutes: [:]), target = try #require(ApproveFirstIntent.target(cards, sessions: rows, mutes: [:]))
+            #expect(asked == c.asked && waiting.cards.count == c.counted && target.id == c.first, "\(c.name)")
+            #expect((ApproveFirstIntent.resolution(for: target) != nil && target.canAnswer(session: rows.first { $0.key == target.sessionKey })) == c.settles, "\(c.name)")
+            let says = PersonaStatusIntent.text(sessions: rows, interactions: cards, mutes: [:])
+            #expect(says.contains("asks in \(target.sessionID)") == c.says && says.components(separatedBy: "asks in").count == (c.says ? 2 : 1), "\(c.name)")
+        }
+    }
+
     // MARK: The watch
 
     private func key(_ id: String, group: String = "") -> SessionKey { SessionKey(group: group, machineID: "m1", sessionID: id) }

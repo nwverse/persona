@@ -94,17 +94,27 @@ extension AppModel {
         hidesCard(card) { interactionStore.cardSessionRows[$0] ?? session($0) }
     }
 
-    /// Nobody knows yet whether the user hides the card's chat: no list has it, and the first answer for it is still to come.
+    /// Nobody knows yet whether the user hides the card's chat: no list has it, and the first answer for it is still to come. Where that
+    /// had no row, the same of the chat the card is folded under.
     func awaitsCardSession(_ card: Interaction) -> Bool {
-        let key = card.sessionKey
-        guard !card.isSessionless, interactionStore.cardSessionRows[key] == nil, !hiddenChats.contains(key),
-              interactionStore.cardLookups[key]?.landed != true, api(key.group)?.sessionLookup == true,
-              let rows = listedSessionRows(key.group) else { return false }
-        return rows[key] == nil
+        let awaited = interactionStore.cardSessionsAwaited, key = card.sessionKey
+        guard !awaited.isEmpty, !card.isSessionless else { return false }
+        return awaited.contains(key) || awaited.contains(card.requestHomeKey) && !interactionStore.cardSessionsListed.contains(key)
+            && interactionStore.cardSessionRows[key] == nil && !hiddenChats.contains(key)
     }
 
+    /// Until then a card of a chat that the app has no row of at all is in its place without what it asks (`Interaction.unchecked`). One that
+    /// was on the screen before keeps its words.
+    func keepsWordsBack(_ card: Interaction, reading session: (SessionKey) -> Session?) -> Bool {
+        awaitsCardSession(card) && session(card.sessionKey) == nil && session(card.requestHomeKey) == nil
+            && !interactionStore.cardsRestored.contains(card.uid)
+    }
+
+    /// Whether what a card asks can be told where there is no place for one without words: a tray, a task's line.
+    func tellsCard(_ card: Interaction) -> Bool { !hidesCard(card) && !keepsWordsBack(card, reading: session) }
+
     private var visibilityWatchedSessions: Set<SessionKey> {
-        let keys = Set(interactionStore.interactions.values.lazy.filter { !$0.isSessionless }.map(\.sessionKey))
+        let keys = Set(interactionStore.interactions.values.lazy.filter { !$0.isSessionless }.flatMap { [$0.sessionKey, $0.requestHomeKey] })
         let waiting = agentsNeedingYouNow
             ?? Set(sessionsNow.lazy.filter { !$0.assistant && $0.countedState == .needsYou }.map(\.key))
         agentsNeedingYouNow = waiting
@@ -134,7 +144,13 @@ extension AppModel {
             }
         }
         interactionStore.cardSessionsListed = nowListed
-        if !interactionStore.cardsToAnnounce.isEmpty { for key in nowListed { announceCards(of: key) } } // the list brought it first
+        let asks = Set(keys.map(\.group)).filter { listed[$0] != nil && api($0)?.sessionLookup == true }
+        let awaited = keys.filter { key in
+            asks.contains(key.group) && !nowListed.contains(key) && interactionStore.cardSessionRows[key] == nil
+                && !hiddenChats.contains(key) && interactionStore.cardLookups[key]?.landed != true
+        }
+        if awaited != interactionStore.cardSessionsAwaited { interactionStore.cardSessionsAwaited = awaited }
+        announceCards()
         interactionStore.cardSessionsGone = interactionStore.cardSessionsGone.filter { keys.contains($0) && !nowListed.contains($0) }
         let now = Date()
         var wake: Date?
@@ -190,15 +206,15 @@ extension AppModel {
         case .over, .none, .failed: break
         }
         countBadges()
-        announceCards(of: key)
+        lookUpCardSessions() // first: what still waits for an answer is in no summary
         if isFirst || was != hiddenChats.contains(key) { summariesChanged() }
-        lookUpCardSessions()
     }
 
     /// The cards that waited for the first word on their chat (`receiveLiveInteraction`): one buzz for those the user sees.
-    private func announceCards(of key: SessionKey) {
+    private func announceCards() {
+        guard !interactionStore.cardsToAnnounce.isEmpty else { return }
         let cards = interactionStore.cardsToAnnounce.compactMap { interactionStore.interactions[$0] }
-        let due = cards.filter { $0.sessionKey == key }
+        let due = cards.filter { !awaitsCardSession($0) }
         interactionStore.cardsToAnnounce = Set(cards.map(\.uid)).subtracting(due.map(\.uid))
         if due.contains(where: { !$0.isWithheld && !hidesCard($0) }) { interactionStore.attention() }
     }
