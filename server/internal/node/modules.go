@@ -99,7 +99,7 @@ func (h *nodeScreenHost) Logf() func(string, ...any) {
 
 func (h *nodeScreenHost) Streams() screenport.StreamHost { return h.n.streams }
 
-func (h *nodeScreenHost) AwakeWatch() func() { return awake.watch() }
+func (h *nodeScreenHost) AwakeWatch() func() { return awake.Watch() }
 
 func (h *nodeScreenHost) Session(pair string) screenport.Session { return h.n.screenSession(pair) }
 

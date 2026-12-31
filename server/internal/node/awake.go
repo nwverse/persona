@@ -1,10 +1,7 @@
 package node
 
-// Keeping a Mac awake while it is operated or watched (docs/extensions/computer-use.md "Locking, preventing sleep and per-App approval"): one
-// caffeinate -dimsu at a time, held for awakeAfter past the last operation and for as long as its live screen is
-// open, then let go. macOS locks when the display dims from idleness; Cua Driver holds that off itself for its own
-// calls (0.37+), but not while someone only watches the screen. No system setting is changed: the assertion is
-// caffeinate's and goes with it, and -w ties it to this node.
+// The node core's side of keeping this computer awake (machineops/keepawake holds it while it is operated or watched),
+// and the Mac-only holds: idle sleep while the node runs, no auto-lock, and locking.
 
 import (
 	"context"
@@ -18,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/machineops/keepawake"
 )
 
 var caffeinatePath = "/usr/bin/caffeinate"
@@ -63,128 +62,15 @@ func lockScreen(ctx context.Context) error {
 	if installOS != "darwin" {
 		return errors.New("只有 Mac 能锁上")
 	}
-	awake.mu.Lock()
-	awake.opsUntil = time.Time{}
-	awake.reconcile()
-	awake.mu.Unlock()
+	awake.Forget()
 	if out, err := exec.CommandContext(ctx, pmsetPath, "displaysleepnow").CombinedOutput(); err != nil {
 		return fmt.Errorf("没锁上：%s", strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-// awakeAfter is how long the last operation keeps the Mac awake, and how far ahead the screen being watched does.
-var awakeAfter = 10 * time.Minute
-
-type awakeHold struct {
-	mu       sync.Mutex
-	proc     *exec.Cmd
-	ends     time.Time // when the running caffeinate lets go by itself
-	opsUntil time.Time
-	watching int
-	renew    *time.Timer
-}
-
-var awake awakeHold
-
-// operated: an operation on this Mac now.
-func (a *awakeHold) operated() {
-	if installOS != "darwin" {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.opsUntil = time.Now().Add(awakeAfter)
-	a.reconcile()
-}
-
-// watch: its live screen opened; done, when it closes.
-func (a *awakeHold) watch() (done func()) {
-	if installOS != "darwin" {
-		return func() {}
-	}
-	a.mu.Lock()
-	a.watching++
-	a.reconcile()
-	a.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			a.mu.Lock()
-			a.watching--
-			a.reconcile()
-			a.mu.Unlock()
-		})
-	}
-}
-
-// reconcile holds what is wanted now (a.mu held): while watched, awakeAfter ahead, renewed shortly before it ends
-// (a tenth of it, at most a minute); else until the last operation's awakeAfter; nothing once that has passed.
-func (a *awakeHold) reconcile() {
-	if a.renew != nil {
-		a.renew.Stop()
-		a.renew = nil
-	}
-	now := time.Now()
-	want := a.opsUntil
-	if a.watching > 0 {
-		want = now.Add(awakeAfter)
-	}
-	if !want.After(now) {
-		a.stop()
-		return
-	}
-	margin := min(awakeAfter/10, time.Minute)
-	if a.proc == nil || a.ends.Before(want.Add(-margin)) || a.ends.After(want.Add(margin)) {
-		a.start(want.Sub(now))
-	}
-	if a.watching > 0 && a.proc != nil {
-		a.renew = time.AfterFunc(time.Until(a.ends.Add(-margin)), func() {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			a.reconcile()
-		})
-	}
-}
-
-// start a caffeinate for d, then let the one before go (no gap between them).
-func (a *awakeHold) start(d time.Duration) {
-	secs := int((d + time.Second - 1) / time.Second)
-	cmd := exec.Command(caffeinatePath, "-dimsu", "-t", strconv.Itoa(secs), "-w", strconv.Itoa(os.Getpid()))
-	if err := cmd.Start(); err != nil {
-		return
-	}
-	old := a.proc
-	a.proc, a.ends = cmd, time.Now().Add(time.Duration(secs)*time.Second)
-	go func() {
-		_ = cmd.Wait()
-		a.mu.Lock()
-		if a.proc == cmd {
-			a.proc = nil
-		}
-		a.mu.Unlock()
-	}()
-	if old != nil && old.Process != nil {
-		_ = old.Process.Kill()
-	}
-}
-
-func (a *awakeHold) stop() {
-	if a.proc != nil && a.proc.Process != nil {
-		_ = a.proc.Process.Kill()
-	}
-	a.proc = nil
-}
-
-// held is how long the caffeinate there is now has left; 0 when there is none (tests).
-func (a *awakeHold) held() time.Duration {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.proc == nil {
-		return 0
-	}
-	return time.Until(a.ends)
-}
+// awake is held for 10 minutes past the last operation and for as long as the live screen has a viewer.
+var awake = keepawake.New(installOS, caffeinatePath, 10*time.Minute)
 
 // watchedConn is the live screen's connection (port.dial of 5900 with keep_awake): closing it ends the watch.
 type watchedConn struct {

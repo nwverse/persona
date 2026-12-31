@@ -1593,11 +1593,14 @@ Flags used:
 
 - **Keep Awake During Control and VNC** (implemented, `cua` extension `keep_awake`, on by default):
   - One global extension switch, not per Mac. The extension's per-machine switches can't default to on; this only applies during control and VNC and withdraws itself afterward, so per-machine settings add little. Only No Automatic Lock below is per machine.
-  - The node holds one `caffeinate -dimsu -t <seconds> -w <node pid>` at a time (`node/awake.go`):
+  - The node keeps one hold at a time (`internal/node/machineops/keepawake`); on a Mac it is `caffeinate -dimsu -t <seconds> -w <node pid>`:
     - assistant `computer_*` calls: hub includes `keep_awake` in `computer.call`; expires 10 minutes after the last call;
     - someone on VNC: hub includes `keep_awake` in 5900 `port.dial`; continually renews while the stream is open (replace before expiration without a gap), withdraws on stream close. Watching without tapping isn't local activity, so previously the Mac locked while being watched.
   - An Agent's own Cua MCP (`mcp__cua-driver__*`) bypasses the node. Cua 0.37+ keeps awake for 10 minutes after each call itself, so the node doesn't scan sessions.
-  - Mac only. Verified (`TestAwakeOnThisMac`, `PERSONA_AWAKE_E2E=1`): `pmset -g assertions` shows this caffeinate's `PreventUserIdleDisplaySleep`, disappearing on removal.
+  - Windows: `SetThreadExecutionState` (system and display required), set and cleared on one dedicated OS thread. Not yet verified on a Windows machine.
+  - Linux: `systemd-inhibit --what=idle:sleep`, released when the node closes its pipe or exits; nothing without the command. logind refuses the block sleep lock to a node outside a login session, which then holds `idle` only: that stops logind's idle action, not a suspend requested by a desktop environment's own power settings.
+  - The hub asks for the hold on the 5900 relay and the live video; a Linux VNC server on another port is not covered.
+  - Mac verification (`TestAwakeOnThisMac`, `PERSONA_AWAKE_E2E=1`): `pmset -g assertions` shows this caffeinate's `PreventUserIdleDisplaySleep`, disappearing on removal.
 - **Unlock entry while locked** (implemented): Control Computer says "This Mac is locked; unlock it to control it". With Screen Sharing enabled, Unlock opens live view: switch to Take Over and enter the login password on the lock screen. Node guidance now also says "With Screen Sharing enabled, enter your login password in its view to unlock".
 - **Prevent Automatic Lock While Extension Is Enabled** (implemented, #1507 b2, `cua` extension `no_auto_lock`: per-Mac list, empty by default):
   - Confirm on enable: the machine page switch shows a confirmation; the extension page's per-machine switch reads schema `x-confirm` (generic extension form convention, [extensions.md](extensions.md)), with an App confirmation dialog and web `window.confirm`. No confirmation when disabling.

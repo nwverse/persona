@@ -163,7 +163,7 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 		return nil, err
 	}
 	if p.KeepAwake {
-		c = &watchedConn{Conn: c, done: awake.watch()}
+		c = &watchedConn{Conn: c, done: awake.Watch()}
 	}
 	if p.Port == termhost.ScreenSharingPort && p.Pair != "" {
 		if media := n.screenMedia(); media != nil {

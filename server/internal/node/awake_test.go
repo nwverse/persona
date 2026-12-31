@@ -2,18 +2,16 @@ package node
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/keepawake"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -26,60 +24,10 @@ func fakeCaffeinate(t *testing.T) (log string) {
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho \"$@\" >> "+log+"\nexec sleep \"$3\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	oldPath, oldOS, oldAfter := caffeinatePath, installOS, awakeAfter
-	caffeinatePath, installOS, awakeAfter = bin, "darwin", 4*time.Second
-	t.Cleanup(func() { caffeinatePath, installOS, awakeAfter = oldPath, oldOS, oldAfter })
+	oldPath, oldOS, oldAwake := caffeinatePath, installOS, awake
+	caffeinatePath, installOS, awake = bin, "darwin", keepawake.New("darwin", bin, time.Minute)
+	t.Cleanup(func() { awake.Forget(); caffeinatePath, installOS, awake = oldPath, oldOS, oldAwake })
 	return log
-}
-
-// An operation keeps the Mac awake for a while and no longer; the live screen as long as it is open, then not at all.
-func TestTheMacStaysAwakeWhileOperatedOrWatched(t *testing.T) {
-	testkit.Slow(t, "waits out the 4 s awake window twice")
-	log := fakeCaffeinate(t)
-	var a awakeHold
-	t.Cleanup(func() { a.mu.Lock(); a.opsUntil, a.watching = time.Time{}, 0; a.reconcile(); a.mu.Unlock() })
-
-	a.operated()
-	if h := a.held(); h <= 0 || h > awakeAfter {
-		t.Fatalf("an operation: held %v", h)
-	}
-	calls := ""
-	for deadline := time.Now().Add(3 * time.Second); calls == "" && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		calls = readFile(t, log)
-	}
-	if want := "-dimsu -t 4 -w " + strconv.Itoa(os.Getpid()); strings.TrimSpace(calls) != want {
-		t.Fatalf("caffeinate %q, want %q", calls, want)
-	}
-	a.operated()
-	if n := strings.Count(readFile(t, log), "\n"); n != 1 {
-		t.Fatalf("another operation within the window renews nothing yet: %d caffeinates", n)
-	}
-	time.Sleep(awakeAfter + 500*time.Millisecond)
-	if a.held() != 0 {
-		t.Fatal("let go after the last operation's window")
-	}
-
-	done := a.watch()
-	time.Sleep(awakeAfter + time.Second)
-	if a.held() <= 0 {
-		t.Fatal("watched past the window: still held (renewed)")
-	}
-	done()
-	done() // a second close is nothing
-	if a.held() != 0 {
-		t.Fatal("the screen closed, nothing operated lately: let go at once")
-	}
-}
-
-func TestNothingIsHeldOffAMac(t *testing.T) {
-	log := fakeCaffeinate(t)
-	installOS = "linux"
-	var a awakeHold
-	a.operated()
-	a.watch()()
-	if a.held() != 0 || readFile(t, log) != "" {
-		t.Fatal("only a Mac")
-	}
 }
 
 func TestIdleSleepHoldFollowsResidentNode(t *testing.T) {
@@ -127,33 +75,6 @@ func readFile(t *testing.T, p string) string {
 	return string(b)
 }
 
-// The real caffeinate on this Mac (PERSONA_AWAKE_E2E=1): an operation holds the display awake (pmset lists the
-// assertion under its pid), and nothing of it is left once let go.
-func TestAwakeOnThisMac(t *testing.T) {
-	if os.Getenv("PERSONA_AWAKE_E2E") == "" {
-		t.Skip("holds this Mac's display awake for a moment: PERSONA_AWAKE_E2E=1")
-	}
-	var a awakeHold
-	a.operated()
-	a.mu.Lock()
-	pid := a.proc.Process.Pid
-	a.mu.Unlock()
-	time.Sleep(500 * time.Millisecond)
-	out, _ := exec.Command("/usr/bin/pmset", "-g", "assertions").Output()
-	if !regexp.MustCompile(fmt.Sprintf(`pid %d\(caffeinate\):[^\n]*PreventUserIdleDisplaySleep`, pid)).Match(out) {
-		t.Fatalf("no display assertion from caffeinate %d:\n%s", pid, out)
-	}
-	a.mu.Lock()
-	a.opsUntil = time.Time{}
-	a.reconcile()
-	a.mu.Unlock()
-	time.Sleep(500 * time.Millisecond)
-	if out, _ := exec.Command("/usr/bin/pmset", "-g", "assertions").Output(); strings.Contains(string(out), fmt.Sprintf("pid %d(caffeinate)", pid)) {
-		t.Fatal("still held after letting go")
-	}
-	t.Logf("caffeinate %d held PreventUserIdleDisplaySleep, then let go", pid)
-}
-
 // "Lock": the operations' hold goes, then the display sleeps now.
 func TestLockScreen(t *testing.T) {
 	fakeCaffeinate(t)
@@ -166,12 +87,12 @@ func TestLockScreen(t *testing.T) {
 	old := pmsetPath
 	pmsetPath = bin
 	t.Cleanup(func() { pmsetPath = old })
-	awake.operated()
+	awake.Operated()
 	if err := lockScreen(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if awake.held() != 0 || strings.TrimSpace(readFile(t, log)) != "displaysleepnow" {
-		t.Fatalf("held %v, pmset %q", awake.held(), readFile(t, log))
+	if awake.Held() != 0 || strings.TrimSpace(readFile(t, log)) != "displaysleepnow" {
+		t.Fatalf("held %v, pmset %q", awake.Held(), readFile(t, log))
 	}
 	installOS = "linux"
 	if lockScreen(context.Background()) == nil {
