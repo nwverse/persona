@@ -123,7 +123,7 @@ def node_commands():
 
 
 # Standard programs that expose a connector and its account route on first start.
-ALWAYS_CONNECTORS = {"github": "github", "mail": "mail"}
+ALWAYS_CONNECTORS = {"mail": "mail"}
 # Built-in modules registered as standard extensions that add a built-in extension row in /api/v1/extensions.
 MODULE_EXTENSIONS = {"imessage": "imessage", "mail": "mail"}
 

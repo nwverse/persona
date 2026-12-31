@@ -24,7 +24,6 @@ require (
 	github.com/nwaples/rardecode/v2 v2.4.6
 	github.com/nwverse/persona/sdk/go v0.0.0
 	github.com/nwverse/persona/server/extensions/engines-extra v0.0.0
-	github.com/nwverse/persona/server/extensions/github v0.0.0
 	github.com/nwverse/persona/server/extensions/imessage v0.0.0
 	github.com/nwverse/persona/server/extensions/lark v0.0.0
 	github.com/nwverse/persona/server/extensions/mail v0.0.0
@@ -216,8 +215,6 @@ require (
 replace github.com/nwverse/persona/sdk/go => ../sdk/go
 
 replace github.com/nwverse/persona/server/extensions/engines-extra => ./extensions/engines-extra
-
-replace github.com/nwverse/persona/server/extensions/github => ./extensions/github
 
 replace github.com/nwverse/persona/server/extensions/imessage => ./extensions/imessage
 

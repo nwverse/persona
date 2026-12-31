@@ -23,7 +23,7 @@ Discord (the user's own bot, extension, #917): the first step (D1) is the `disco
 
 | id | Name | How it runs | Knowledge base | Inbox | Assistant tools | Writes | Login |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `github` | GitHub | Standard program (`server/extensions/github`) | `Archive` (`updated_at` cursor) | Yes, rule-based tiers + noise reduction (`rules.go`) | `github_search/read/diff/checks` | `github_comment`, `github_review` (gated) | Reads `gh` login from a computer (`credential.gh_token`) |
+| `github` | GitHub | Standalone extension (`extensions/github`) | `Archive` (`updated_at` cursor) | Yes, rule-based tiers + noise reduction (`rules.go`) | `github_search/read/diff/checks` | `github_comment`, `github_review` (gated) | Reads `gh` login from a computer (`credential.gh_token`) |
 | `imessage` | Messages | The same standard connector in `server/extensions/imessage` runs as a built-in or verified official package and reads one selected Mac. | `Archive` (ROWID) | Yes; its rows also as `inbox_things` in its subscription catalog (#6317) | `imessage_chats/read/search` | None | None (grant personad Full Disk Access on the Mac; the package reader runs as the node's child and inherits the grant) |
 | `telegram` | Telegram | [Standalone Telegram extension](../../extensions/telegram/) in the `nwverse/persona-extensions` marketplace (previous tracker `#1704`, `#2057`), called by the hub over the process extension protocol (`connector/proc`) | `Archive` | Yes | Read-only tools; reads through the `tg` CLI (`Unlisted`) | `telegram_send/forward/react/mark_read` (`tg` CLI, `Unlisted`, gated) | Stepwise `Login` (phone number, code, two-step verification password), session encrypted in `connector_secrets` |
 | `x` | X | Extension `x` in the `nwverse/persona-extensions` marketplace (nwverse/persona-extensions#179, `docs/plans/plan-x.md`), called by the hub over the process extension protocol (`connector/proc`); two optional sources: the X API (the user's own developer app, pay-per-use) or the `grok` CLI on the hub machine (the user's subscription) | None: X's deletion rules keep posts in the extension's data directory with short retention (`docs/plans/plan-x.md` ("X's rules")) | Yes, `mention` (X API source only) | `x_digest/feed/following/post/search` (`x_search` runs a Grok search) | None (read-only) | Stepwise `Login` (one step: the four X API keys), keys encrypted in `connector_secrets`; the Grok source needs no sign-in here (`grok login` on the hub machine) |
@@ -92,7 +92,7 @@ snapshot for one repository, PR and head. Only complete pages with the same head
 read can produce a fingerprint. The four model tools keep their text and subscription JSON answers,
 including log excerpts for `github_checks`.
 
-The shared implementation in `server/extensions/github/` describes comments and reviews and sends an
+The implementation in `extensions/github/` describes comments and reviews and sends an
 approved POST. The host keeps the approval decision, the original call context and the sent ledger.
 A known read-only grant removes both actions, including at approval time. A lost response leaves the
 outcome uncertain. Reapplying that approval cannot send another POST.
@@ -432,7 +432,7 @@ Lark, mail and GitHub stay in the hub and only run conformance tests.
 
 **Agreed on hub-managed merge keys, sender kinds, tags and supersession; disagreed on declarative conditions for "automatically resolved".**
 
-The GitHub connector uses the standard extension's Inbox rules (`server/extensions/github/rules.go` and `server/extensions/github/inbox_ci.go`).
+The GitHub connector uses the standalone extension's Inbox rules (`extensions/github/internal/github/rules.go`).
 It groups CI notifications by repository and branch (`ci:<repo>@<branch>`), recognizes bots, and applies muted repositories and ignored branches from the connector's options.
 `FollowUpCI` closes items after a successful run, branch deletion or PR merge. `Settle` closes items excluded by the current rules.
 A PR's or issue's thing names its move by the newest comment or submitted review (#7471), not by the notification: a push, an edit of the body or title or a label bumps the notification but adds no message, so the hub records nothing new and nothing downstream (supervisor signals, the task Agent's note) runs again. `Last` is opaque: it includes the message time and the distinct comment/review IDs at that time, so two messages in one second are distinct. Deleting a comment or dismissing a review cannot move the cursor back or replay an older message. The cursor is kept per account in the connector's existing sealed store across restarts, with the inbox's eight-day retention. Submitted inline-only reviews advance it even when the preview omits their empty body; pending reviews do not. A thread with no comment or review yet, and CI items, keep the notification's time.
@@ -507,7 +507,7 @@ The App then has **one** generic login page (field entry, web authorization, cod
   Keep old `/api/v1/mail/oauth/*` for old Apps.
 - **GitHub**: device-code login uses the built-in GitHub CLI Client ID; users need not register an OAuth App (decided #1089, replacing user-entered IDs).
   This is `oauthClientID` in `internal/authflow/flow.go` of `cli/cli` (`178c6fc778ccc68e1d6a`, whose source comment explicitly permits committing it),
-  hardcoded as `CLIClientID` in `server/extensions/github/login.go`; device-code login needs no client secret. The first step gets the code directly, and the App shows it and automatically waits for authorization.
+  hardcoded as `cliClientID` in `extensions/github/internal/github/login.go`; device-code login needs no client secret. The first step gets the code directly, and the App shows it and automatically waits for authorization.
   Older hubs stored a user-entered client ID: stop reading it and discard it on the next save; tokens obtained with it remain valid. If GitHub refuses to issue a code, report the error directly, not another ID form.
   Keep "read gh login from a computer" as an alternative.
 
