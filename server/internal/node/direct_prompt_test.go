@@ -123,7 +123,7 @@ func TestDirectPromptKeepsBundledSkills(t *testing.T) {
 
 // claudeAssistantMCPAndToolsWith is claudeAssistantMCPAndTools with the direct prompt profile's built-ins when direct.
 func (n *Node) claudeAssistantMCPAndToolsWith(id, cwd string, toolSet string, direct bool) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), direct)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, toolSet, n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(cwd), direct)
 	return flags
 }
 

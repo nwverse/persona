@@ -4414,7 +4414,7 @@ writing the file is the whole interface.
 ## MCP servers
 
 An extension contributes `mcp_servers`: when the computer running the assistant has a certain command-line tool (usually the MCP server bundled with the upstream tool the extension corresponds to), the node attaches it as
-one more MCP server when it starts the **Claude assistant**, with tool names `mcp__<id>__<tool>` (`node/assistant_mcp.go`; only for the Claude assistant, not attached to Codex or runtime assistants). It is purely declarative; the extension does not need to run a process.
+one more MCP server when it starts the **Claude assistant**, with tool names `mcp__<id>__<tool>` (`node/assistant/mcp_mounts.go`; only for the Claude assistant, not attached to Codex or runtime assistants). It is purely declarative; the extension does not need to run a process.
 
 | Field | Meaning |
 | --- | --- |

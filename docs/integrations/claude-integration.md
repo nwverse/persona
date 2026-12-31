@@ -359,7 +359,7 @@ So Persona decides per start and keeps Claude Code's own rule where it cannot te
   alike (settings env beats the process environment), so herdr Agents, `personad launch` typed in a terminal or from the
   assistant's Bash, and the assistant all load every tool there. `personad launch` drops an inherited value when the
   provider sets one. The provider's `env` is applied last: `ENABLE_TOOL_SEARCH=true` opts back in.
-- **The assistant's start** (`toolSearchFor`, `node/assistant_tool_search.go`): Anthropic's own API (no Base URL, or the
+- **The assistant's start** (`ToolSearchFor`, `node/assistant/tool_search.go`): Anthropic's own API (no Base URL, or the
   host `api.anthropic.com`) gets `true`, which also lifts Claude Code's hold-off for a conversation that once ran without
   `ToolSearch` (#7317); a known gateway gets `false`; a start that cannot tell where its requests go (a launcher the probe
   did not see) gets nothing, so Claude Code's rule decides, as before #7371; a launcher that sets the variable itself

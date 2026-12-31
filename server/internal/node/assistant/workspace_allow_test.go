@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,5 +68,42 @@ func TestHealthReportRulesBothSpellings(t *testing.T) {
 	want := []string{"Edit(/" + filepath.Join(health, "reports") + "/**)", "Edit(/" + filepath.Join(realPath(health), "reports") + "/**)"}
 	if len(rules) != 2 || rules[0] != want[0] || rules[1] != want[1] {
 		t.Fatalf("rules %q, want %q", rules, want)
+	}
+}
+
+func TestAllowOwnWorkspaceAndReadOutsidePolicies(t *testing.T) {
+	configured, real := linkedStateDir(t)
+	outside := t.TempDir()
+	inFile, _ := json.Marshal(map[string]any{"file_path": filepath.Join(real, "designs", "a.md")})
+	outFile, _ := json.Marshal(map[string]any{"file_path": filepath.Join(outside, "notes.md")})
+	settingsFile, _ := json.Marshal(map[string]any{"file_path": filepath.Join(real, ".claude", "settings.local.json")})
+
+	if !AllowOwnWorkspace("default", "Write", inFile, false, "", configured) {
+		t.Fatal("owner write in workspace refused")
+	}
+	if AllowOwnWorkspace("plan", "Write", inFile, false, "", configured) {
+		t.Fatal("plan mode write allowed")
+	}
+	if AllowOwnWorkspace("default", "Write", inFile, true, "", configured) {
+		t.Fatal("guest write allowed")
+	}
+	if AllowOwnWorkspace("default", "Write", inFile, false, "inbox", configured) {
+		t.Fatal("inbox write allowed")
+	}
+	if AllowOwnWorkspace("default", "Write", settingsFile, false, "", configured) {
+		t.Fatal("workspace settings write allowed")
+	}
+	if AllowOwnWorkspace("default", "Write", outFile, false, "", configured) {
+		t.Fatal("outside write allowed")
+	}
+
+	if !AllowReadOutside("Read", outFile, false, "", configured, t.TempDir(), nil) {
+		t.Fatal("owner outside read refused")
+	}
+	if AllowReadOutside("Read", outFile, true, "", configured, t.TempDir(), nil) {
+		t.Fatal("guest outside read allowed")
+	}
+	if AllowReadOutside("Read", outFile, false, "inbox", configured, t.TempDir(), nil) {
+		t.Fatal("inbox outside read allowed")
 	}
 }

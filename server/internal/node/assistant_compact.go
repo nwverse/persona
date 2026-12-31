@@ -78,7 +78,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	}
 	if p.CacheWarmTripped() {
 		if !n.recycleTrippedCacheWarm(p) {
-			return cacheWarmBusy(ctx)
+			return nodeassistant.CacheWarmBusy(ctx)
 		}
 		p = nil
 	}

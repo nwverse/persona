@@ -315,12 +315,17 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if hooks == "" && n.launcherConfig(startCtx).LauncherOwnSettings(startCtx, launcher) != "" {
 		compaction.ownSettings = ""
 	}
-	toolSearch := n.assistantToolSearch(launcher, execution.Model, compaction)
+	toolSearch := nodeassistant.ToolSearchFor(
+		compaction.endpoint,
+		compaction.endpointKnown,
+		compaction.ownToolSearch,
+		nodeassistant.DefaultToolSearchRefusals().Refused(n.dir, launcher, execution.Model, compaction.endpoint),
+	)
 	if visitor {
-		toolSearch = toolSearchStart{env: "false", forceOff: true}
+		toolSearch = nodeassistant.ToolSearchFor("", false, false, true)
 	}
-	compaction.toolSearchOff = toolSearch.forceOff
-	if toolSearch.forceOff && !visitor {
+	compaction.toolSearchOff = toolSearch.ForceOff()
+	if toolSearch.ForceOff() && !visitor {
 		n.logger.Printf("assistant %s: starts with every tool loaded: %s refused tool search for model %q", short(id), launcher, execution.Model)
 	}
 	// The node resolves the original upstream before substituting the local endpoint.
@@ -413,7 +418,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	} else if visitor || router {
 		args = append(args, n.visitorMCPAndTools(id)...)
 	} else {
-		mounts = n.preparedMCPMounts(cwd)
+		mounts = n.assistantState.mcpMounts.Get(cwd)
 		var mcpFlags []string
 		mcpFlags, privateMCP = n.claudeAssistantMCPFlags(id, cwd, round.toolSet, procOrigin == originInbox, mounts, compaction.direct)
 		args = append(args, mcpFlags...)
@@ -443,10 +448,10 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if procOrigin == originInbox || visitor || n.localMemoryOff(context.Background(), cwd) {
 		startEnv = append(startEnv, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
 	}
-	if toolSearch.env != "" {
-		startEnv = append(startEnv, toolSearchEnv+"="+toolSearch.env)
+	if toolSearch.Env() != "" {
+		startEnv = append(startEnv, nodeassistant.ToolSearchEnv+"="+toolSearch.Env())
 	}
-	env := identity.Environment(modelswitch.WithoutEnv(os.Environ(), []string{toolSearchEnv, categoriesEnv, categoriesFileEnv}), append(startEnv, compaction.Env()...)...)
+	env := identity.Environment(modelswitch.WithoutEnv(os.Environ(), []string{nodeassistant.ToolSearchEnv, categoriesEnv, categoriesFileEnv}), append(startEnv, compaction.Env()...)...)
 	env = n.profiles().ProcessEnv(env, configDir)
 	if cacheProxy != nil {
 		env = identity.Environment(env,
@@ -580,7 +585,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		Categories: categories.Value, CategoriesKnown: categories.Known, CategoriesFile: categoriesFile,
 		Origin: procOrigin, Guest: guest, Visitor: visitor, Direct: compaction.direct,
 		CompactIdleAt: compaction.IdleThreshold(), DeclaredWindow: compaction.DeclaredWindow(), Endpoint: compaction.endpoint,
-		ToolSearchEnv: toolSearch.env, ToolSearchOff: toolSearch.forceOff,
+		ToolSearchEnv: toolSearch.Env(), ToolSearchOff: toolSearch.ForceOff(),
 		Round: round.anchor != "" && !round.rewind, RequireInit: round.anchor != "", ToolSet: round.toolSet,
 		TUI: wantTUI, TUINote: tuiNote, PromptSuggestions: promptSuggestions, InputJournal: inputJournal, InputLaunch: inputLaunch, ControlWait: n.controlWait, StartupWait: n.startupWait},
 		processExecution.Execution, processExecution.opening, runner, effects).Resumes(resume).Through(cacheProxy).Says(tuiLine).

@@ -411,8 +411,8 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if webBundleSessionReserved(id, assistant.NewIDFrom(ctx)) {
 		return "", errWebBundleReviewSession
 	}
-	if text != "" || len(images) != 0 {
-		n.inputCacheWarm(id)
+	if (text != "" || len(images) != 0) && id != "" {
+		n.cacheWarmPool().Input(id)
 	}
 	clientID := sessionexec.SendTrace(ctx)
 	timing := telemetry.NodeSendIn(ctx, n.logf, proto.SendTraceID(clientID), rpc.CallerTrace(ctx)).Via("assistant")
@@ -578,7 +578,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	policyResolved := executionOption(options).SupervisionResolved || policy != ""
 	policyRole := executionOption(options).SupervisionRole
 	policyRoleResolved := executionOption(options).SupervisionRoleResolved || policyRole != assistantwire.SupervisionRoleNone
-	stoppedBackgroundTasks := stoppedBackgroundTasksFrom(ctx)
+	stoppedBackgroundTasks := nodeassistant.StoppedBackgroundTasksFrom(ctx)
 	if !policyResolved {
 		policy = st.SupervisionInstructions()
 	}
@@ -1390,7 +1390,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if guest == nil && p != nil && !categoriesStale {
 		n.updateLiveCategories(p, cwd) // a relaxing change, such as a tag that came after an unknown one
 	}
-	noAskStale := p != nil && (p.NoAskStale() || p.StartedWith().Agent == "claude" && p.StartedWith().MCPRevision != n.preparedMCPMounts(cwd).Revision)
+	noAskStale := p != nil && (p.NoAskStale() || p.StartedWith().Agent == "claude" && p.StartedWith().MCPRevision != n.assistantState.mcpMounts.Revision(cwd))
 	if proto.IsExternalLauncher(launcher) && p != nil && p.Alive() && !otherTools && !mcpSchemaStale && !restartForRecovery && !p.NeedsRestartFor(want) && !noAskStale && !categoriesStale {
 		execution.Execution = p.PinnedExternal(launcher, execution.Execution)
 	}
@@ -1472,7 +1472,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		// Re-sync the authoritative inventory; an empty result makes the idle process replaceable so
 		// the restart below starts it with the new PERSONA_CATEGORIES. A still-listed task keeps the
 		// busy refusal (the #13246 work-protection guard).
-		if categoriesStale && active && !restartForRecovery && p.StartedWith().Agent == "claude" && n.categoriesIdleRecycleAllowed(ctx, p) {
+		if categoriesStale && active && !restartForRecovery && p.StartedWith().Agent == "claude" && nodeassistant.CategoriesIdleRecycleAllowed(ctx, p, n.hasRunningSubagent) {
 			active = false
 			n.logf("assistant %s: idle resident with stale categories task inventory re-synced empty; recycling with updated categories (#20009)", short(id))
 		}
@@ -1527,7 +1527,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 				if categoriesStale {
 					return "", nodeassistant.BusyRefusal(ctx, p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks")
 				}
-				return "", cacheWarmBusy(ctx)
+				return "", nodeassistant.CacheWarmBusy(ctx)
 			}
 			if cleanCodex {
 				p.Codex().CleanBackgroundTerminals(context.WithoutCancel(ctx))
@@ -2306,7 +2306,9 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 				p.AwaitSuggestion(n.listPolicy.Suggestions(), n)
 			}
 			n.notifySessionsSoon() // not here on the reader: a long build held up the control answers a send waits on
-			go n.checkTurnUsage(p, again)
+			go func() {
+				nodeassistant.CheckTurnUsage(p, n.transcriptPath(p.ID()), again, &n.usageRetried, n.cacheWarmPool(), n.turnUsageActions(), n.logger.Printf)
+			}()
 			if p.CacheWarmTripped() {
 				go func() {
 					n := ownerOf(p, n)
@@ -2316,6 +2318,41 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 			}
 		}
 	}
+}
+
+func (n *Node) turnUsageActions() nodeassistant.TurnUsageActions {
+	return nodeassistant.NewTurnUsageActions(
+		func(id string, p *nodeassistant.Process) bool {
+			unlock, ok := n.assistantExec().Life().TryTake(id)
+			if !ok {
+				return false
+			}
+			defer unlock()
+			if !n.stopIdleAssistant(id, p) {
+				return false
+			}
+			n.cancelAssistantRecovery(id)
+			return true
+		},
+		func(id string, p *nodeassistant.Process) bool {
+			release := n.execution().Writes().Take(id)
+			n.mu.Lock()
+			var taken *nodeassistant.Process
+			if n.processes.Session(id) == p {
+				taken, _ = n.takeUnlessTurningLocked(id)
+			}
+			n.mu.Unlock()
+			release()
+			return taken != nil
+		},
+		func(ctx context.Context, p *nodeassistant.Process, text string, again *nodeassistant.Again) error {
+			_, cwd, ran, _ := p.StartedAs()
+			execution := executionOf(p, ran)
+			execution.OriginDecisionRequired = true
+			_, err := n.admitAssistant(ctx, assistantMessage{id: p.ID(), cwd: cwd, launcher: p.StartedWith().Launcher, text: text, again: again}, execution)
+			return err
+		},
+	)
 }
 
 func (n *Node) showText(p *nodeassistant.Process, delta string, active bool) {

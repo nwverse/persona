@@ -2588,7 +2588,7 @@ The assistant's profile check (#4310) ran the launcher probe before every messag
 shell sourcing the user's startup files, and some resume paths ran it twice. On one install every message to a running
 conversation waited about a second per probe, and in three days none reached it within a second. A check on the send
 path reuses its probe the way `launcherProbeCached` and `modelProbeCache` do: kept for a bounded time, and taken again at
-once when the files it depends on change (`shellStamp` in `server/internal/node/assistant_profile_probe.go`). A change the
+once when the files it depends on change (`ShellStampWithDiscovery` in `server/internal/node/assistant/profile_probe.go`). A change the
 stamp cannot see waits out the bound. In a test, count the shells a send starts with a launcher that appends to a file
 each time it runs, not only the send's result.
 
