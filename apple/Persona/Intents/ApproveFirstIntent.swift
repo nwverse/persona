@@ -58,8 +58,9 @@ struct ApproveFirstIntent: AppIntent {
 
     /// What to send, or nil when this kind cannot be settled from Siri. Plans approve in acceptEdits, like the
     /// notification button: Siri never shows the plan in full, so commands still ask. "Approve & Auto-Run" stays in the app.
+    /// Outward message cards also need the complete card, since Siri does not show the message preview.
     static func resolution(for ix: Interaction) -> Resolution? {
-        guard !ix.requiresInput, ix.codexSourceBlock == nil else { return nil }
+        guard ix.allowsQuickApproval, ix.codexSourceBlock == nil else { return nil }
         return switch ix.kind {
         case .permission: Resolution(allow: true)
         case .plan: Resolution(approve: true, mode: "acceptEdits")

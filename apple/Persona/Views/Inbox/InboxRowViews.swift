@@ -230,7 +230,8 @@ struct InboxRow: View {
     }
 }
 
-/// The AI twin's reply under an inbox row: one tap sends it as it is, Edit opens it in the draft sheet.
+/// The AI twin's reply under an inbox row: folded to four lines, so Send and Edit both open `InboxDraftSheet`
+/// for the full text and sender choice; the list never sends the folded preview directly.
 struct InboxDraftCard: View {
     var draft: String
     /// Status moves made with it (document items), one line each.
