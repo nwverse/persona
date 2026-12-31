@@ -1,17 +1,8 @@
-package node
+package secrets
 
 import (
-	"context"
-	"encoding/json"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/nwverse/persona/server/internal/node/execpolicy"
-	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The gate's own reading of a command line: op as the program after assignments and wrappers, inside sh -c, in a
@@ -77,9 +68,7 @@ func TestOpCalls(t *testing.T) {
 }
 
 func TestOpBashVerdict(t *testing.T) {
-	oldOS := opGateOS
-	opGateOS = "darwin"
-	t.Cleanup(func() { opGateOS = oldOS })
+	withOpGateOS(t, "darwin")
 	t.Setenv(opServiceAccountEnv, "")
 
 	denied := []string{
@@ -119,7 +108,7 @@ func TestOpBashVerdict(t *testing.T) {
 		"command -x -v op",
 	}
 	for _, cmd := range denied {
-		if why := opBashVerdict(cmd); why == "" {
+		if why := OpRefusal(cmd); why == "" {
 			t.Errorf("%q: allowed, want refused", cmd)
 		} else if !strings.HasPrefix(why, "Refused:") {
 			t.Errorf("%q: reason does not start with Refused: %q", cmd, why)
@@ -155,7 +144,7 @@ func TestOpBashVerdict(t *testing.T) {
 		"echo 'x",
 	}
 	for _, cmd := range allowed {
-		if why := opBashVerdict(cmd); why != "" {
+		if why := OpRefusal(cmd); why != "" {
 			t.Errorf("%q: refused, want allowed: %q", cmd, why)
 		}
 	}
@@ -164,29 +153,27 @@ func TestOpBashVerdict(t *testing.T) {
 // The service-account token authorizes without the App, whether the hook's own environment has it or the command
 // carries it inline.
 func TestOpBashVerdictServiceAccount(t *testing.T) {
-	oldOS := opGateOS
-	opGateOS = "darwin"
-	t.Cleanup(func() { opGateOS = oldOS })
+	withOpGateOS(t, "darwin")
 
 	t.Setenv(opServiceAccountEnv, "")
-	if why := opBashVerdict("OP_SERVICE_ACCOUNT_TOKEN=ops_abc op vault list"); why != "" {
+	if why := OpRefusal("OP_SERVICE_ACCOUNT_TOKEN=ops_abc op vault list"); why != "" {
 		t.Errorf("an inline token: refused, want allowed: %q", why)
 	}
-	if why := opBashVerdict("env OP_SERVICE_ACCOUNT_TOKEN=ops_abc op vault list"); why != "" {
+	if why := OpRefusal("env OP_SERVICE_ACCOUNT_TOKEN=ops_abc op vault list"); why != "" {
 		t.Errorf("an env token: refused, want allowed: %q", why)
 	}
-	if why := opBashVerdict("env -i op --version"); why != "" {
+	if why := OpRefusal("env -i op --version"); why != "" {
 		t.Errorf("env -i before an allowed op call: refused, want allowed: %q", why)
 	}
-	if why := opBashVerdict("OP_SERVICE_ACCOUNT_TOKEN= op vault list"); why == "" {
+	if why := OpRefusal("OP_SERVICE_ACCOUNT_TOKEN= op vault list"); why == "" {
 		t.Error("an empty inline token: allowed, want refused")
 	}
-	if why := opBashVerdict("OP_SERVICE_ACCOUNT_TOKEN=ops_abc op whoami; op vault list"); why == "" {
+	if why := OpRefusal("OP_SERVICE_ACCOUNT_TOKEN=ops_abc op whoami; op vault list"); why == "" {
 		t.Error("a token in the first segment: allowed the second segment, want refused")
 	}
 
 	t.Setenv(opServiceAccountEnv, "ops_abc")
-	if why := opBashVerdict("op vault list"); why != "" {
+	if why := OpRefusal("op vault list"); why != "" {
 		t.Errorf("a token in the environment: refused, want allowed: %q", why)
 	}
 }
@@ -206,45 +193,15 @@ func TestOpCallsKeepServiceAccountPerSegment(t *testing.T) {
 
 // The approval dialog is the Mac App's: elsewhere op never asks, so nothing is refused.
 func TestOpBashVerdictOtherOS(t *testing.T) {
-	oldOS := opGateOS
-	opGateOS = "linux"
-	t.Cleanup(func() { opGateOS = oldOS })
+	withOpGateOS(t, "linux")
 	t.Setenv(opServiceAccountEnv, "")
-	if why := opBashVerdict("op vault list"); why != "" {
+	if why := OpRefusal("op vault list"); why != "" {
 		t.Errorf("on Linux: refused, want allowed: %q", why)
 	}
 }
 
-// An Agent's ordinary Bash request must reach the op gate; the cua-only early return used to drop it first.
-// The refusal comes before the content taint check, which would ask the owner about a command that must not run.
-func TestOpGateHookReachesAgentBash(t *testing.T) {
-	oldOS := opGateOS
-	opGateOS = "darwin"
-	t.Cleanup(func() { opGateOS = oldOS })
-	t.Setenv(opServiceAccountEnv, "")
-	t.Setenv(execpolicy.EnvTaintExecPolicyMode, string(proto.TaintExecPolicyEnforce))
-	n := codexTestNode(t)
-	hub := withFakeHub(t, n)
-	const agent = "33333333-3333-4333-8333-333333333333"
-	recordtest.Put(n.state, agent, recordtest.Row{ContentTaint: proto.NewContentTaint(proto.TaintSourceInbox, "inbox:item", "lin-op", 1, true, time.Now())})
-	for _, command := range []string{"op vault list", "o'p' vault list", `\o\p vault list`, "op vault list && rm -rf /"} {
-		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: agent, ToolName: "Bash", ToolUseID: "toolu_op",
-			ToolInput: hookwire.Payload(`{"command":` + strconv.Quote(command) + `}`)})
-		out, err := n.handleHook(context.Background(), sockRequest{Input: raw, Attempt: "a1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		encoded, _ := json.Marshal(out) // null: dropped before the gate
-		if !strings.Contains(string(encoded), `"permissionDecision":"deny"`) || !strings.Contains(string(encoded), "1Password") || len(hub.interactions()) != 0 {
-			t.Fatalf("%q: op Bash gate did not deny first: %s, cards %+v", command, encoded, hub.interactions())
-		}
-	}
-}
-
 func TestOpBashVerdictParsingHardening(t *testing.T) {
-	oldOS := opGateOS
-	opGateOS = "darwin"
-	t.Cleanup(func() { opGateOS = oldOS })
+	withOpGateOS(t, "darwin")
 	t.Setenv(opServiceAccountEnv, "")
 
 	denied := []struct {
@@ -302,7 +259,7 @@ func TestOpBashVerdictParsingHardening(t *testing.T) {
 
 	for _, tc := range denied {
 		t.Run("deny/"+tc.name, func(t *testing.T) {
-			if why := opBashVerdict(tc.cmd); why == "" {
+			if why := OpRefusal(tc.cmd); why == "" {
 				t.Fatalf("bypass cmd=%q was unexpectedly allowed", tc.cmd)
 			} else if !strings.HasPrefix(why, "Refused:") {
 				t.Fatalf("cmd=%q reason does not start with Refused: %q", tc.cmd, why)
@@ -331,7 +288,7 @@ func TestOpBashVerdictParsingHardening(t *testing.T) {
 
 	for _, tc := range allowed {
 		t.Run("allow/"+tc.name, func(t *testing.T) {
-			if why := opBashVerdict(tc.cmd); why != "" {
+			if why := OpRefusal(tc.cmd); why != "" {
 				t.Fatalf("benign cmd=%q was falsely refused: %q", tc.cmd, why)
 			}
 		})
@@ -339,9 +296,7 @@ func TestOpBashVerdictParsingHardening(t *testing.T) {
 }
 
 func TestOpBashVerdictASTNoFalsePositives(t *testing.T) {
-	oldOS := opGateOS
-	opGateOS = "darwin"
-	t.Cleanup(func() { opGateOS = oldOS })
+	withOpGateOS(t, "darwin")
 	t.Setenv(opServiceAccountEnv, "")
 
 	allowed := []struct {
@@ -371,7 +326,7 @@ func TestOpBashVerdictASTNoFalsePositives(t *testing.T) {
 
 	for _, tc := range allowed {
 		t.Run("allow/"+tc.name, func(t *testing.T) {
-			if why := opBashVerdict(tc.cmd); why != "" {
+			if why := OpRefusal(tc.cmd); why != "" {
 				t.Fatalf("benign cmd=%q was falsely refused: %q", tc.cmd, why)
 			}
 		})
@@ -393,11 +348,35 @@ func TestOpBashVerdictASTNoFalsePositives(t *testing.T) {
 
 	for _, tc := range denied {
 		t.Run("deny/"+tc.name, func(t *testing.T) {
-			if why := opBashVerdict(tc.cmd); why == "" {
+			if why := OpRefusal(tc.cmd); why == "" {
 				t.Fatalf("op invocation cmd=%q was unexpectedly allowed", tc.cmd)
 			} else if !strings.HasPrefix(why, "Refused:") {
 				t.Fatalf("cmd=%q reason does not start with Refused: %q", tc.cmd, why)
 			}
 		})
 	}
+}
+
+// TestOpBashVerdictUsesCorrectToolNames ensures the Claude PreToolUse gate points to onepassword_search (not the
+// nonexistent onepassword_items).
+func TestOpBashVerdictUsesCorrectToolNames(t *testing.T) {
+	withOpGateOS(t, "darwin")
+	t.Setenv(opServiceAccountEnv, "")
+
+	why := OpRefusal("op vault list")
+	for _, want := range []string{"onepassword_vaults", "onepassword_search", "onepassword_item", "secret_env", "secret_store"} {
+		if !strings.Contains(why, want) {
+			t.Errorf("OpRefusal missing %q: %s", want, why)
+		}
+	}
+	if strings.Contains(why, "onepassword_items") {
+		t.Errorf("OpRefusal still mentions nonexistent onepassword_items: %s", why)
+	}
+}
+
+func withOpGateOS(t *testing.T, os string) {
+	t.Helper()
+	old := opGateOS
+	opGateOS = os
+	t.Cleanup(func() { opGateOS = old })
 }

@@ -1,4 +1,4 @@
-package node
+package secrets
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// secret.run (secretrun.go). The password is a made-up value that must never come back.
+// secret.run (run.go). The password is a made-up value that must never come back.
 
 const testSecret = "hunter2-SECRET-xyz"
 
@@ -33,12 +33,12 @@ func secretRunCallWith(t *testing.T, password string, commands []string, timeout
 	if runtime.GOOS == "windows" {
 		t.Skip("secret.run refuses Windows")
 	}
-	n := &Node{home: t.TempDir()}
+	home := t.TempDir()
 	params, err := json.Marshal(proto.SecretRunParams{Commands: commands, Password: []byte(password), TimeoutMS: timeout.Milliseconds()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := n.handle(context.Background(), proto.MethodSecretRun, params)
+	out, err := Run(context.Background(), home, params)
 	var ans proto.SecretRunAnswer
 	if err == nil {
 		b, _ := json.Marshal(out)
@@ -133,7 +133,7 @@ func TestSecretRunStopsAtTheFirstFailure(t *testing.T) {
 	if strings.TrimSpace(ans.Results[1].Output) != "two" {
 		t.Fatalf("second output = %q", ans.Results[1].Output)
 	}
-	if fileExists(marker) {
+	if exists(marker) {
 		t.Fatal("the command after the failure ran")
 	}
 }
@@ -143,8 +143,8 @@ func TestSecretRunTermTrapZeroExitRemainsTimedOut(t *testing.T) {
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, "blocked-input")
 	marker := filepath.Join(dir, "next-command")
-	command := "mkfifo " + shellQuote(fifo) + " || exit 1; exec 3<>" + shellQuote(fifo) + "; trap 'echo term; exit 0' TERM; echo ready; read ignored <&3"
-	ans, err, _ := secretRunCall(t, []string{command, "echo never > " + shellQuote(marker)}, 700*time.Millisecond)
+	command := "mkfifo " + osproc.ShellQuote(fifo) + " || exit 1; exec 3<>" + osproc.ShellQuote(fifo) + "; trap 'echo term; exit 0' TERM; echo ready; read ignored <&3"
+	ans, err, _ := secretRunCall(t, []string{command, "echo never > " + osproc.ShellQuote(marker)}, 700*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestSecretRunTermTrapZeroExitRemainsTimedOut(t *testing.T) {
 	if len(ans.Results) != 1 || !ans.Results[0].TimedOut || ans.Results[0].ExitCode != -1 {
 		t.Fatalf("results = %+v, want one timed out with exit -1", ans.Results)
 	}
-	if fileExists(marker) {
+	if exists(marker) {
 		t.Fatal("the command after the deadline ran")
 	}
 }
@@ -253,7 +253,7 @@ func TestSecretRunTimeoutStopsAChildHoldingTheOutputOfAShellThatExited(t *testin
 	if osproc.Alive(child) { // the run returns once the group is empty (endGroup)
 		t.Fatalf("the background child %d outlived the run", child)
 	}
-	if fileExists(marker) {
+	if exists(marker) {
 		t.Fatal("the command after the deadline ran")
 	}
 }
@@ -267,7 +267,7 @@ func TestSecretRunCommandAfterTheDeadlineDoesNotRun(t *testing.T) {
 	if r, inTime := runSecretCommand(ctx, t.TempDir(), "touch "+marker, []byte(testSecret), proto.SecretRunDeliveryStdin); inTime {
 		t.Fatalf("result %+v, want none: the run's time was used up", r)
 	}
-	if fileExists(marker) {
+	if exists(marker) {
 		t.Fatal("the command ran after the deadline")
 	}
 }
@@ -380,8 +380,8 @@ func TestSecretRedactorCutKeepsNoPiece(t *testing.T) {
 
 // check asks only whether the node can run one: nothing runs and no password is needed.
 func TestSecretRunCheck(t *testing.T) {
-	n := &Node{home: t.TempDir()}
-	out, err := n.handle(context.Background(), proto.MethodSecretRun, json.RawMessage(`{"check":true}`))
+	home := t.TempDir()
+	out, err := Run(context.Background(), home, json.RawMessage(`{"check":true}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,9 +395,9 @@ func TestSecretRunRefusesWindows(t *testing.T) {
 	old := secretRunGOOS
 	secretRunGOOS = "windows"
 	t.Cleanup(func() { secretRunGOOS = old })
-	n := &Node{home: t.TempDir()}
+	home := t.TempDir()
 	for _, params := range []string{`{"check":true}`, `{"commands":["true"],"password":"aHVudGVyMg==","timeout_ms":1000}`} {
-		if _, err := n.handle(context.Background(), proto.MethodSecretRun, json.RawMessage(params)); err == nil {
+		if _, err := Run(context.Background(), home, json.RawMessage(params)); err == nil {
 			t.Fatalf("%s: no refusal on Windows", params)
 		}
 	}
@@ -429,12 +429,17 @@ func TestSecretRunRefusesOutOfLimits(t *testing.T) {
 		p := proto.SecretRunParams{Commands: []string{"true"}, Password: []byte(testSecret), TimeoutMS: 1000}
 		change(&p)
 		raw, _ := json.Marshal(p)
-		n := &Node{home: t.TempDir()}
-		_, err := n.handle(context.Background(), proto.MethodSecretRun, raw)
+		home := t.TempDir()
+		_, err := Run(context.Background(), home, raw)
 		if err == nil {
 			t.Errorf("%s: not refused", name)
 		} else if strings.Contains(err.Error(), testSecret) {
 			t.Errorf("%s: the error carries the password: %v", name, err)
 		}
 	}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

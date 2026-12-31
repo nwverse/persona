@@ -1,4 +1,4 @@
-package node
+package secrets
 
 import (
 	"bytes"
@@ -47,11 +47,9 @@ var secretRunGrace = 5 * time.Second
 
 const secretRunSweep = 2 * time.Second
 
-// The password card's commands. The handler gets the params themselves, never a decoded copy, so that it can zero them.
-func init() { nodeRPC(proto.MethodSecretRun, (*Node).secretRun) }
-
-// secretRun answers secret.run. It zeroes params: their base64 is the password's, and nothing reads the request after.
-func (n *Node) secretRun(ctx context.Context, params json.RawMessage) (any, error) {
+// Run answers secret.run on a node whose home directory is home. It zeroes params: their base64 is the password's, and
+// nothing reads the request after. The caller hands over the params themselves, never a decoded copy.
+func Run(ctx context.Context, home string, params json.RawMessage) (any, error) {
 	var p proto.SecretRunParams
 	err := json.Unmarshal(params, &p)
 	clear(params)
@@ -80,7 +78,7 @@ func (n *Node) secretRun(ctx context.Context, params json.RawMessage) (any, erro
 	defer cancel()
 	results := make([]proto.SecretRunResult, 0, len(p.Commands))
 	for _, c := range p.Commands {
-		r, inTime := runSecretCommand(rctx, n.home, c, p.Password, delivery)
+		r, inTime := runSecretCommand(rctx, home, c, p.Password, delivery)
 		if ctx.Err() != nil { // the caller went away (the connection ended): nobody is left to answer
 			return nil, errors.New("secret.run: interrupted, the commands were stopped")
 		}
@@ -141,7 +139,7 @@ func runSecretCommand(ctx context.Context, home, command string, password []byte
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
 	cmd.Dir = home
 	cmd.Env = secretRunEnv(password, delivery)
-	killGroupOnCancel(cmd) // its own session and group
+	osproc.KillGroupOnCancel(cmd) // its own session and group
 	// When ctx ends the group gets SIGTERM: sudo passes it on to the command it runs as root, which this user cannot
 	// signal (SIGKILL would end sudo alone). Wait gives it secretRunGrace, then endGroup kills what is left.
 	var stopped atomic.Int64

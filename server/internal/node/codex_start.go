@@ -647,7 +647,7 @@ func runStartFile(f codexStartFile, isCodex bool) error {
 		return err
 	}
 	if dir := nodeclient.DataDir(); secgate.OpGuardActive(dir) {
-		l.Guard(func(env []string) []string { return withOpGuardEnv(env, dir) },
+		l.Guard(func(env []string) []string { return secgate.WithOpGuardEnv(env, dir) },
 			append(secgate.OpGuardEnvList(dir), secgate.OpGuardBinCarrierEnv+"="+secgate.OpGuardBinDir(dir))...)
 	}
 	shell := codexLoginShell()

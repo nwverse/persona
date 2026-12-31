@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -129,8 +130,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, refused
 	}
 	launcher = runs
-	if execution.SecretTicket != "" && resume != "" { // a hand-off goes only to a new start (secretenv.go)
-		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
+	if execution.SecretTicket != "" && resume != "" { // a hand-off goes only to a new start (secgate/secrets)
+		return nil, secrets.RefuseStart()
 	}
 	if resume != "" || newID != "" || execution.Visitor {
 		if err := n.awaitStateLoaded(ctx); err != nil {
@@ -198,13 +199,15 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
+	var handoff secrets.Start
 	if execution.SecretTicket != "" {
-		if err := n.secretStartProblem(kind, launcher, resume, execution.SecretTicket); err != nil {
+		handoff, err = secrets.Process().Reserve(execution.SecretTicket, kind, resume, n.secretLauncher(launcher))
+		if err != nil {
 			return nil, err
 		}
-		defer func() { // this start took the ticket: failed, nothing else may fetch its values (secretenv.go)
+		defer func() { // this start took the ticket: failed, nothing else may fetch its values (secgate/secrets)
 			if startErr != nil {
-				n.handoffs().take(execution.SecretTicket, false)
+				handoff.Drop()
 				startErr = withoutAnswers(startErr) // nor can an answer start it again with them (start.continue)
 			}
 		}()
@@ -278,8 +281,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !execution.EnforceReadonly {
 		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexstart.ValueFlags)
 	}
-	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
-		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
+	if codex && execution.SecretTicket != "" { // Codex would start without the values (secgate/secrets)
+		return nil, secrets.RefuseStart()
 	}
 	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
 		if codex {
@@ -431,7 +434,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		Ctx: ctx, Cwd: cwd, Launcher: launcher, Prompt: prompt,
 		Resume: resume, Mode: mode, Effort: effort, TabName: tabName, NewID: newID,
 		ResumeWithTranscript: resumeWithTranscript, Execution: execution, Launch: launch,
-		Workspace: ws, InstructionFile: instructionFile, InstructionChannel: instructionChannel, Visitor: visitor,
+		Workspace: ws, InstructionFile: instructionFile, InstructionChannel: instructionChannel, Visitor: visitor, Handoff: handoff,
 	}
 	started, startErr = owner.Start(req)
 	prompt = req.Prompt // the start-echo defer records the text actually sent
@@ -517,6 +520,7 @@ type claudeStartRequest struct {
 	InstructionFile      string
 	InstructionChannel   string
 	Visitor              bool
+	Handoff              secrets.Start // set when Execution has a secret ticket
 }
 
 func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
@@ -669,7 +673,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor, lineSpec.Display, lineSpec.SkipLiveReplies = effectiveMode, enforceReadonly, visitor, spec.Display, skipLive
 	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+secgate.PlanThenFlags(effectiveMode, planThen, proto.PermissionModes), localShellQuote)
 	if execution.SecretTicket != "" {
-		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
+		line = req.Handoff.Command(line, n.launcherCommandQ(launcher, localShellQuote), n.bin, localShellQuote)
 	}
 	line = termherdr.WithVisitorEnv(termherdr.WithDispatchReadonlyEnv(line, enforceReadonly), visitor)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)

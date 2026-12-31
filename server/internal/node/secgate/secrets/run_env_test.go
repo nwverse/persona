@@ -1,4 +1,4 @@
-package node
+package secrets
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,8 +36,7 @@ func secretRunDeliveryCall(t *testing.T, delivery string, commands []string) (pr
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: home}
-	out, callErr := n.handle(context.Background(), proto.MethodSecretRun, params)
+	out, callErr := Run(context.Background(), home, params)
 	var ans proto.SecretRunAnswer
 	if callErr == nil {
 		b, _ := json.Marshal(out)
@@ -158,11 +158,11 @@ func TestSecretRunEnvRetainsOutputWithholdingAndBounds(t *testing.T) {
 // An unknown mode is not silently treated as either stdin or env, and its command never starts.
 func TestSecretRunRefusesUnknownDeliveryBeforeRunning(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "unknown-delivery-ran")
-	ans, err, params, _ := secretRunDeliveryCall(t, "environment", []string{"touch " + shellQuote(marker)})
+	ans, err, params, _ := secretRunDeliveryCall(t, "environment", []string{"touch " + osproc.ShellQuote(marker)})
 	if err == nil {
 		t.Errorf("unknown delivery was accepted: %+v", ans.Results)
 	}
-	if fileExists(marker) {
+	if exists(marker) {
 		t.Error("the command for an unknown delivery ran")
 	}
 	if strings.Trim(string(params), "\x00") != "" {

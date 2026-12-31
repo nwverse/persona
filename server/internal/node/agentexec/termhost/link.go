@@ -29,13 +29,13 @@ type Site interface {
 type Link struct {
 	peer  *rpc.Peer
 	hosts *host.Registry
-	scrub *scrub.SecretScrubber
+	scrub scrub.ReadOnly
 	dir   string
 	lease time.Duration
 }
 
 // NewLink builds the connection's values.
-func NewLink(peer *rpc.Peer, hosts *host.Registry, hide *scrub.SecretScrubber, dir string, lease time.Duration) Link {
+func NewLink(peer *rpc.Peer, hosts *host.Registry, hide scrub.ReadOnly, dir string, lease time.Duration) Link {
 	return Link{peer: peer, hosts: hosts, scrub: hide, dir: dir, lease: lease}
 }
 

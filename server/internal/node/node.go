@@ -84,7 +84,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -522,8 +524,6 @@ type Node struct {
 	larkCfgTransportLive bool
 	larkCfgTransportSeen bool
 	gateAlways           larkgate.Always // what "Always allow in this session" covers
-	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
-	secrets *secretStage
 	// gateProxies has the proxy that adds the gates' credentials when no process-long share owns one (gateOwner, #1317).
 	gateProxies larkgate.Gates
 	// sharedGates is the resident process's gate proxy from residentShare, shared by every connection generation;
@@ -846,7 +846,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	runtimeextras.ApplyNodeLimits(n.peer, n.logger.Printf)
 	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (admitAssistant)
 	n.peer.AcceptEpoch = true
-	// Every outbound line hides values handed to Agent starts (secretenv.go).
+	// Every outbound line hides values handed to Agent starts (secgate/secrets).
 	// Terminal frames have already been scrubbed for both output paths.
 	n.peer.LineFilter = n.scrubRPCLine
 	n.peer.LineWritten = n.updater.LineWritten()
@@ -3366,6 +3366,34 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 	return n.connectionInfo(ctx, false)
 }
 
+// capabilities is what this node announces: hand-offs of secrets only from a resident node (secrets.Announced).
+func (n *Node) capabilities() []string {
+	capabilities := secrets.Announced(nodeproto.Announced, n.handsOn != nil)
+	if n.external != nil {
+		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)
+	}
+	if n.repoAdapters.Available() {
+		capabilities = append(capabilities, nodeproto.RepoAdapters)
+	}
+	if n.resumeWindow > 0 { // a resident node's only (attach_resume.go)
+		capabilities = append(capabilities, nodeproto.NodeResume)
+	}
+	if n.residentPending() { // serving itself where a resident node is installed: it moves there (attach_watch.go)
+		capabilities = append(capabilities, nodeproto.ResidentPending)
+	}
+	if n.updater.ManagedBy() == proto.UpdateManagedByPersonaLinkApp {
+		capabilities = append(capabilities, nodeproto.MacBundleUpdate)
+	}
+	// A resident node that hands its sessions over at an update's exit announces session_host_v1, and reports
+	// node.info.handover for the hub's verified deployment (devices/deploy_rpc.go). The legacy node_runner_v1 and
+	// node_hot_update_v1 names are no longer announced by the current node; they remain reserved wire identifiers for
+	// older nodes and the hub's retained legacy deployment path.
+	if n.announcesHotUpdate() {
+		capabilities = append(capabilities, nodeproto.SessionHost)
+	}
+	return capabilities
+}
+
 func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.NodeInfo {
 	choice := n.engineChoice()
 	host, _ := os.Hostname()
@@ -3386,7 +3414,7 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 		Edition:            nodeproto.Edition(n.Edition.Marker()), // left out by a full build
 		Executable:         cmp.Or(n.exe, n.bin),                  // the update target: the file, never a link to it
 		ProtocolMin:        nodeproto.MinManagerVersion,
-		Capabilities:       capabilities, // secret_env only from a resident node (secretenv.go)
+		Capabilities:       capabilities, // secret_env only from a resident node (secrets.Announced)
 		NodeUpdate:         canUpdate,
 		NodeUpdateReason:   updateReason,
 		UpdateManagedBy:    n.updater.ManagedBy(),
@@ -3848,7 +3876,11 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		}
 	}
 	if c.OpGuard != nil {
-		n.setOpGuard(*c.OpGuard)
+		// Whether sessions started from now on get the 1Password CLI guard: a marker on disk, since environment builders
+		// only know the node's directory and a running shim reads it.
+		if err := secgate.SetOpGuardAllowed(n.dir, !*c.OpGuard); err != nil {
+			n.logf("op guard: keep the owner's choice (on=%t): %v", *c.OpGuard, err)
+		}
 	}
 	if c.AgyIdleCompaction != nil {
 		n.setAgyIdleCompaction(*c.AgyIdleCompaction)
