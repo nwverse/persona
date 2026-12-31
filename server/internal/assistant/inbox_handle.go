@@ -40,17 +40,6 @@ import (
 // The processing conversation (docs/assistant/inbox.md): each Needs you event binds one conversation by event id.
 // Later notes go to that conversation instead of starting over; a gone or cross-engine session is replaced with recap and chain.
 
-func renderNote(n record.InboxNote, owner string) string { return renderNoteIn(n, owner, "") }
-
-func renderNoteIn(n record.InboxNote, owner, language string) string {
-	return assist.RenderHandlingNote(n, owner, language)
-}
-
-// chainLine is a chain entry as the conversation reads it, its time in loc (the user's zone).
-func chainLine(e record.InboxChainEntry, loc *time.Location) string {
-	return inboxreconcile.FormatChainLine(e.At, e.Text, e.Detail, loc)
-}
-
 // escalate hands the manager its work, under b.mu: a newly triaged Needs you event (recent) gets a processing
 // conversation (queued); new content of an event that has one — being handled, or triaged Needs you again — is sent into
 // that conversation. It returns the items it moved, settled (inbox/ledger/rollback.go).
@@ -183,7 +172,7 @@ func (s *Service) deliverNotes(ctx context.Context, r ledger.Ref) {
 	if visibilityErr != nil || !allowed || ctx.Err() != nil {
 		return
 	}
-	texts := inboxcontext.MapStrings(d.Notes(), func(n record.InboxNote) string { return renderNoteIn(n, owner, language) })
+	texts := inboxcontext.MapStrings(d.Notes(), func(n record.InboxNote) string { return assist.RenderHandlingNote(n, owner, language) })
 	prompt := inboxProcessingPrompt(d.Turn(), strings.Join(texts, "\n\n---\n\n"))
 	if !d.Begin(ctx, turnDraftSeq, turnDraftSeqErr == nil) {
 		return
