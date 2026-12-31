@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -203,7 +204,7 @@ func (s *Service) agentRepositoryTool(ctx context.Context, machine, session, nam
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", err
 	}
-	todo, ok := s.openTodoOfAgent(machine, session)
+	todo, ok := s.todos.activeTodo([2]string{machine, session})
 	if !ok {
 		return "", errors.New("you are not working on an open todo")
 	}
@@ -303,7 +304,7 @@ func (s *Service) importOwnedTaskRepositoryLinks(ctx context.Context, todo Todo,
 
 func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, machine, session string,
 	links []repository.LinkInput, reportedPR, reportText string, reportAt time.Time) ([]repository.LinkInput, error) {
-	linked := taskRepositoryAgentLinkedAt(todo, machine, session)
+	linked := todobook.TaskRepositoryAgentLinkedAt(todo, machine, session)
 	if linked.IsZero() || len(links) == 0 {
 		return nil, nil
 	}
@@ -432,8 +433,8 @@ func (s *Service) ownedTaskRepositoryLinkInputs(ctx context.Context, todo Todo, 
 	if len(owned) == 0 {
 		return nil, proofErr
 	}
-	current, active := s.openTodoOfAgent(machine, session)
-	if !active || current.ID != todo.ID || !taskRepositoryAgentLinkedAt(current, machine, session).Equal(linked) {
+	current, active := s.todos.activeTodo([2]string{machine, session})
+	if !active || current.ID != todo.ID || !todobook.TaskRepositoryAgentLinkedAt(current, machine, session).Equal(linked) {
 		return nil, nil
 	}
 	return inputs, nil
@@ -462,21 +463,10 @@ func (s *Service) checkTaskPRCheckout(ctx context.Context, machine, cwd string) 
 	return nil
 }
 
-func taskRepositoryAgentLinkedAt(todo Todo, machine, session string) time.Time {
-	if todo.DoneAt == nil && !todo.Cancelled() {
-		for _, a := range todo.Agents {
-			if a.MachineID == machine && a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil {
-				return a.LinkedAt
-			}
-		}
-	}
-	return time.Time{}
-}
-
 // taskRepositoryReportTurn matches the report, even when its session has other exchanges after the task link.
 func (s *Service) taskRepositoryReportTurn(ctx context.Context, todo Todo, machine, session, text string, at time.Time) []proto.Item {
 	at = at.Truncate(time.Microsecond)
-	linked := taskRepositoryAgentLinkedAt(todo, machine, session).Truncate(time.Microsecond)
+	linked := todobook.TaskRepositoryAgentLinkedAt(todo, machine, session).Truncate(time.Microsecond)
 	if at.IsZero() || linked.IsZero() || at.Before(linked) {
 		return nil
 	}
@@ -581,7 +571,7 @@ func (s *Service) importTaskRepositoryArtifacts(ctx context.Context, e db.Sessio
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	todo, ok := s.openTodoOfAgent(e.MachineID, e.SessionID)
+	todo, ok := s.todos.activeTodo([2]string{e.MachineID, e.SessionID})
 	if !ok {
 		return nil
 	}

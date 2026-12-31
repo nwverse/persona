@@ -1,5 +1,14 @@
 # Lessons: testing and validation
 
+- In a `synctest` bubble, a goroutine waiting for a mutex keeps virtual time from advancing (#50413).
+  If the lock holder needs a timer, even its context deadline cannot fire. For offline fleet reads, load
+  preferences as `fleetStart` does so background retries do not compete for `sentMu` during a timed store read.
+
+- Parallel Go tests can print their failures in different orders (#50408). Two runs with the same seven
+  `archguard` failures wrote separate cache entries because the order became part of `-run`. Sort names when
+  building the comparison command and keep the original order for reporting. For a possible regression under
+  load, wait for the other reruns to finish before confirming it.
+
 - One package-level map keyed by the assistant's Service kept every service the root package's tests made, and a full run
   grew to 30.9 GB (#44525). A constructor that needs one component per service stores it on the service. The rest were
   timers hours away and channel run watchers, which `endLoops` (`fake_test.go`) ends with each test.
@@ -283,7 +292,7 @@
 - A short deadline meant to run out in one step races every step before it (2026-11-18, #10332). `TestRuntimeWorktreeCreateHasOneDeadline` and `TestRuntimeWorktreeDeleteHasOneDeadline` cut the node's one deadline to 600 / 500 ms and expected it to run out in `workspace.create` / `workspace.archive`. The git checks before those steps take longer the busier the machine is, so the deadline ran out in a check or in prepare instead (34 of 200 runs at `-cpu 1,4` with another test binary running). Run the deadline out on cue: pass the call a context whose `Done` the test closes (its `Err` `context.DeadlineExceeded`) when the fake receives the step under test, and time the return from that moment. Check that the node's own deadline ends a call nothing else ends as a separate step, with an upper bound only.
 - A listener's `Accept` returning does not mean the client's `DialContext` has (2026-11-14, #7574). `TestDialSocketCancel` cancelled as soon as its fake node accepted, to check that `nodeclient.Dial` keeps waiting for the answer; but Go checks the ctx once the connect completes, so a cancel in that gap failed the dial itself with `operation was canceled` (30 of 100 runs on Linux with 4 CPUs). To cancel "after connecting", wait for something the client sends only after connecting: the fake reads the request line first.
 - A child's `/proc/<pid>/environ` can read empty right after `exec.Cmd.Start` returns (2026-11-14, #7028). `Start` returns once the new program's close-on-exec has run, but the kernel lays out that program's environment later, in the ELF loader; reading it at once came back empty 1835 times in 2000 on the hub machine. `TestCodexTakeoverUsesOnlyTheSelectedWritersTerminalBridge` started `sleep 60` as its stand-in Codex writer and the takeover read the writer's environment a few calls later, so it refused with `codex_takeover_unavailable` about 3% of the time per subtest. A fixture whose code under test reads a child's `/proc` environment (or anything else set up after exec) waits until the child runs its own code: `/bin/sh -c 'echo ready; read -r line'` with stdin held open, then read that line. Keep the blocking step a builtin, since dash execs a last simple command such as `sleep` in place, which opens the same window again. A real process found by a scan has long been running.
-- A recovering assistant conversation's `busy` alone does not mark the end of its turn (2026-11-10, #3815). When recovery moves to the next model, `assistantSend` registers the replacement process (`spawnAssistant`) before it marks it busy and sends the retry, with the context snapshot and the mode sync in between. `sdkFixture.idle` waited for the registered process's `!busy`, so `TestAssistantRecoveryStopsAfterBothModelsAndTheirRetries` counted 2 of its 4 requests (9 of 400 runs on a busy Mac). The node publishes that gap as working (`busy || recovering` in `assistantSessions`); a wait for the end of a turn must use the same rule. To find such a gap, log the internal state at the moment the wait returns in a scratch test: slowing the fake CLI's `initialize`, the first guess, did not widen it.
+- A recovering assistant conversation's `busy` alone does not mark the end of its turn (2026-11-10, #3815). When recovery moves to the next model, `admitAssistant` registers the replacement process (`spawnAssistant`) before it marks it busy and sends the retry, with the context snapshot and the mode sync in between. `sdkFixture.idle` waited for the registered process's `!busy`, so `TestAssistantRecoveryStopsAfterBothModelsAndTheirRetries` counted 2 of its 4 requests (9 of 400 runs on a busy Mac). The node publishes that gap as working (`busy || recovering` in `assistantSessions`); a wait for the end of a turn must use the same rule. To find such a gap, log the internal state at the moment the wait returns in a scratch test: slowing the fake CLI's `initialize`, the first guess, did not widen it.
 
 - Fixtures must use real response shapes (2026-11-06, #2938 / #2017). Assistant-feed `view_actions` is an object indexed by card key, empty as `{}` too. When both web and acceptance drivers mistook it for an array, array fixtures kept unit tests green while the real model lost answered state after reload. Use protocol objects covering empty objects, answered snapshots, and pagination; in a real browser also reload and check latest version, answered state, and no repeat sends.
 
@@ -834,6 +843,15 @@ the call weighs before it sends it on), then trigger what it races with. A longe
 seeded their agent (which lists the sessions, and listing scans for the pane's data directory) and only then stubbed
 the clock and the scan, so the real scan recorded the real time and the earlier stubbed time never passed the rescan
 limit; both failed on every run (#17724, fixed by #17739).
+
+## `ctx, cancel := …` can write to the variable a goroutine reads (2026-12-30, #50659)
+
+At the top level of a function `ctx, cancel := context.WithTimeout(ctx, …)` declares only `cancel` and sets the parameter
+`ctx`. A goroutine started above it that uses `ctx` reads that same variable, so it may go by the shorter context. The
+tests passed, since both contexts carry the same values, and no lane runs these packages under `-race`. Give the second
+context a name of its own, run `go test -race` for a new goroutine, and keep a test that fails without the detector: a
+context's `fmt.Sprint` names what it is derived from, and `runtime.GOMAXPROCS(1)` lets the function get to the write first
+(`TestStartBotChatGoesByTheContextOfItsRequest`).
 
 ## Take a baseline after the background work already scheduled (2026-12-01, #19497, #19483, #19484)
 

@@ -190,8 +190,10 @@ export interface Dependency {
 }
 
 /**
- * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"] and depend
- * on it.
+ * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+ * Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+ * or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+ * is listed in depends, those same cases block the contributor with needs_setup as before.
  */
 export interface Exports {
   extension_points: ExportedPoint[];
@@ -1908,6 +1910,10 @@ export interface ChannelCapabilities {
    */
   images_out?: boolean;
   files_in?: boolean;
+  /**
+   * It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text.
+   */
+  files_out?: boolean;
   voice_in?: boolean;
   format?: string;
   max_text?: number;
@@ -9250,6 +9256,12 @@ export interface ChannelSendParams {
    */
   images?: ChannelBlob[];
   /**
+   * Files to send after text and images, in order, to a channel with capabilities.files_out only: at most 4 files per
+   * answer and at most 16 MiB each. text may then be empty. They belong to this ref: sent once with it, like the
+   * text.
+   */
+  files?: ChannelBlob[];
+  /**
    * The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
    * in full, so it still reads without them.
    */
@@ -11108,6 +11120,11 @@ export interface SupervisorProjectionCounts {
   stuck: number;
   review: number;
   user_check?: number;
+  /**
+   * Open owner decisions listed under Can wait (deferred for the briefing), not counted in needs_you (U8
+   * listed-not-counted). Absent from an older hub and when zero.
+   */
+  can_wait?: number;
   waiting?: number;
   planned: number;
 }
@@ -11891,12 +11908,12 @@ export interface AssistantMessagesResult {
 /**
  * An RFC 3339 expiry timestamp, or null when absent.
  */
-export type AssistantEntryNullableTime = unknown;
+export type AssistantEntryNullableTime = string | null;
 
 /**
  * Whether the choice is reversible; null means unknown.
  */
-export type AssistantEntryNullableBool = unknown;
+export type AssistantEntryNullableBool = boolean | null;
 
 export interface AssistantEntrySource {
   machine: string;
@@ -11928,7 +11945,7 @@ export interface AssistantEntryDecision {
   selected: string[];
   rejected: string[];
   reason: string;
-  reversible: unknown;
+  reversible: AssistantEntryNullableBool;
 }
 
 /**
@@ -11997,7 +12014,7 @@ export interface AssistantLedgerEntry {
   relayed_via: string[];
   scope: AssistantEntryScope;
   at: string;
-  expires_at: unknown;
+  expires_at: AssistantEntryNullableTime;
   supersedes: string;
   trust: string;
   status: string;

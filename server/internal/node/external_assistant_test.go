@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -38,8 +39,8 @@ func TestExternalAdapterPersistedPickLoadsColdInventory(t *testing.T) {
 		t.Fatal("fixture warmed the inventory before the persisted pick")
 	}
 	cwd := t.TempDir()
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, Model: execution.Model, IsMain: true})
-	if _, err := f.n.assistantSend(t.Context(), id, cwd, launcher, "cold main-chat pick", nil, "default", "", execution); err != nil {
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, Model: execution.Model, IsMain: true})
+	if _, err := f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "cold main-chat pick", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -55,18 +56,17 @@ func TestExternalAdapterPersistedPickLoadsColdInventory(t *testing.T) {
 func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	f, launcher, execution, update := externalAssistantFixture(t)
 	id, cwd := execution.External.SessionID, t.TempDir()
-	if _, err := f.n.assistantSend(t.Context(), id, cwd, launcher, "before handover", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "before handover", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	p := f.proc(id)
 	pid := nowOf(p).Cmd.Process.Pid
-	state, _ := f.n.state.get(id)
-	keeper := newAssistantKeeper()
-	f.n.keeperState = keeper
+	state, _ := recordtest.Get(f.n.state, id)
+	keeper := residentOf(f.n)
 	f.n.handOverAssistants()
 	f.n.external.Close()
-	t.Cleanup(keeper.stopAll)
+	t.Cleanup(keeper.end)
 	update("sha256:" + strings.Repeat("2", 64))
 	binding := *execution.External
 	binding.Revision = "sha256:" + strings.Repeat("2", 64)
@@ -74,8 +74,8 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 
 	next := codexTestNode(t)
 	next.home, next.dir, next.bin = f.n.home, f.n.dir, f.n.bin
-	next.keeperState = keeper
-	next.state.put(id, state)
+	keeper.joins(next)
+	recordtest.Put(next.state, id, state)
 	withFakeHub(t, next)
 	var err error
 	next.external, err = loadExternalAdapterRegistry()
@@ -87,10 +87,10 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	if _, ok := next.external.lookup(launcher); ok {
 		t.Fatal("new resident connection unexpectedly inherited the old registry cache")
 	}
-	if adopted := keeper.adopt(next); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
+	if adopted := next.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
 		t.Fatal("resident handover did not adopt the existing process")
 	}
-	if _, err := next.assistantSend(t.Context(), id, cwd, launcher, "after handover", nil, "default", "", execution); err != nil {
+	if _, err := next.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "after handover", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	g := &cliFixture{n: next, dir: f.dir}
@@ -137,7 +137,7 @@ func TestExternalAdapterColdInventoryStillValidatesTarget(t *testing.T) {
 			if err := os.WriteFile(path, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, err = f.n.assistantSend(t.Context(), execution.External.SessionID, t.TempDir(), launcher, "must not be delivered", nil, "default", "", execution)
+			_, err = f.n.admitAssistant(t.Context(), assistantMessage{id: execution.External.SessionID, cwd: t.TempDir(), launcher: launcher, text: "must not be delivered", mode: "default"}, execution)
 			requireExternalCode(t, err, test.code)
 			if f.file("external-argv") != "" {
 				t.Fatal("a refused cold binding started the native CLI")
@@ -206,7 +206,7 @@ func TestExternalAdapterMainChatLifecycleAndRevision(t *testing.T) {
 	f, launcher, execution, update := externalAssistantFixture(t)
 	id := execution.External.SessionID
 	cwd := t.TempDir()
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "hello", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "hello", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -224,7 +224,7 @@ func TestExternalAdapterMainChatLifecycleAndRevision(t *testing.T) {
 	binding := *execution.External
 	binding.Revision = "sha256:" + strings.Repeat("2", 64)
 	execution.External = &binding
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "again", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "again", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -241,7 +241,7 @@ func TestExternalAdapterMainChatLifecycleAndRevision(t *testing.T) {
 		t.Fatalf("private settings survived process cleanup: %v", err)
 	}
 	controlTranscript(t, f, id)
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "resume", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "resume", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -342,7 +342,7 @@ func TestExternalAdapterChecksLowerSettingsWithoutChangingNetworkPolicy(t *testi
 func TestExternalAdapterBusySelectionDoesNotInheritOldAuthority(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id, cwd := execution.External.SessionID, t.TempDir()
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, launcher, "first", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "first", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -350,7 +350,7 @@ func TestExternalAdapterBusySelectionDoesNotInheritOldAuthority(t *testing.T) {
 	p.HoldTurn()
 	before := f.file("external-stdin")
 	ordinary := modelExecution{IsMain: true, Fingerprint: "ordinary-default"}
-	_, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "must not reach the old connection", nil, "default", "", ordinary)
+	_, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "must not reach the old connection", mode: "default"}, ordinary)
 	requireExternalCode(t, err, "adapter_busy")
 	if f.file("external-stdin") != before {
 		t.Fatal("changing away from an external pick sent new input to its old busy process")
@@ -404,7 +404,7 @@ func TestExternalAdapterConfiguredProgram(t *testing.T) {
 		AdapterID: chosen.External.AdapterID, TargetID: chosen.External.ID, Revision: chosen.External.Revision,
 	}
 	id := execution.External.SessionID
-	if _, err := f.n.assistantSend(context.Background(), id, t.TempDir(), chosen.Name, "synthetic adapter check", nil, "default", "", execution); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: t.TempDir(), launcher: chosen.Name, text: "synthetic adapter check", mode: "default"}, execution); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -419,7 +419,7 @@ func TestExternalAdapterStderrIsSanitized(t *testing.T) {
 	buf := &syncBuffer{}
 	f := cliTest(t)
 	f.n.logger.SetOutput(buf)
-	p.WatchStderr(f.n.logger, io.NopCloser(strings.NewReader("error: synthetic-private-credential\nadapter_source_options_ignored\nadapter_revision_mismatch\n")))
+	p.WatchStderr(f.n.logf, io.NopCloser(strings.NewReader("error: synthetic-private-credential\nadapter_source_options_ignored\nadapter_revision_mismatch\n")))
 	if strings.Contains(buf.String(), "synthetic-private-credential") || strings.Contains(strings.Join(p.LastState().Stderr, " "), "synthetic-private-credential") {
 		t.Fatal("adapter stderr leaked a credential to logs or session state")
 	}

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -138,7 +140,7 @@ trust_level = "trusted"
 		if err := c.wire.Call(ctx, "thread/settings/update", map[string]any{"threadId": thread.raw, "effort": "high"}, nil); err != nil {
 			t.Fatal(err)
 		}
-		if codexRolloutExists(reply.Thread.Path) {
+		if codexstart.RolloutExists(reply.Thread.Path) {
 			t.Fatal("fixture unexpectedly persisted a rollout before the first turn")
 		}
 		startTUI(t, thread.raw, "no rollout found for thread id")
@@ -167,7 +169,7 @@ trust_level = "trusted"
 				t.Fatalf("shared start preparation failed: %v", err)
 			}
 			t.Cleanup(thread.discard)
-			if route, note := n.codexRoute(thread.public); route != codexRouteAppServer {
+			if route, note := n.codexRoute(thread.public); route != codexdaemon.RouteAppServer {
 				t.Fatalf("route %q: %s", route, note)
 			}
 			startTUI(t, thread.raw, "for shortcuts")

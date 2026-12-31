@@ -121,7 +121,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	if !t.ReadDue(snap.Seen, look.Now) {
 		return
 	}
-	rd, err := s.transcript(&snap).ReadTurn(ctx, &snap)
+	rd, err := s.transcript(&snap).ReadTurnOrLive(ctx, &snap, look)
 	if err != nil {
 		s.logf("channels: read the answer: %v", err)
 		return // next tick
@@ -189,7 +189,7 @@ func (s *Service) checkChannelReceipt(ctx context.Context, t *channelbook.Turn, 
 		return
 	}
 
-	result, err := channel.ReadReceipt(ctx, s.transcript(&snap), snap, look, step)
+	result, err := s.transcript(&snap).ReadReceiptOrLive(ctx, snap, look, step, func() bool { return t.RetryReceiptDeadline(channelpace.DeadlineReceiptRetries) })
 	if err != nil {
 		s.logf("channels: %s: read pending receipt: %v", snap.ID, err)
 	}
@@ -209,9 +209,9 @@ func (s *Service) askAgain(ctx context.Context, t *channelbook.Turn, rd channel.
 	}
 	locale := s.hello(ctx).Locale
 	name := r.Channel
-	if r.Channel == channel.Feishu {
+	if v, _ := s.messageChannel(ctx, r.Channel); v.Source == channel.SourceBuiltin {
 		name = i18n.T(i18n.Lang(locale), "assistant-channels_runs.feishu")
-	} else if v, ok := s.pluginChannel(ctx, r.Channel); ok && v.Name != "" {
+	} else if v.Source == channel.SourcePlugin && v.Name != "" {
 		name = v.Name
 	}
 	text := prompts.RenderChannelAnswerAgain(prompts.ChannelAnswerAgain{Name: name, Language: answerLanguage(locale), Mixed: rd.Mixed, Requests: rd.Requests})

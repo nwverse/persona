@@ -30,7 +30,7 @@ func runtimePush(tb testing.TB, rows int) (*RuntimeHost, *runtimeConn, json.RawM
 	rh := testRuntimeHost(tb, "test", "")
 	rh.logger = log.New(io.Discard, "", 0)
 	h := rh.reg.add(nil)
-	h.hello = runtimeHello{Runtime: "load", Name: "Load"}
+	h.acceptHello(runtimeHello{Runtime: "load", Name: "Load"})
 	h.hello.Caps.Send = true
 	h.ready = true
 	text := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 5)[:200]
@@ -96,7 +96,7 @@ func TestRuntimeSessionsPushKeepsTheLastList(t *testing.T) {
 	n := &Node{runtimes: rh.reg}
 	for _, mutate := range []func(){func() { n.noteRuntimeWorking(h, "s-1", nil) }, func() { rh.reg.markClosed(h, "s-1") }} {
 		list := []proto.Session{{SessionID: "s-1", Status: proto.StatusDone}, {SessionID: "s-2", Status: proto.StatusIdle}}
-		rh.reg.takeSessionList(h, list, agyRowExtras{}, nil)
+		rh.reg.takeSessionList(h, list, agyRowExtras{}, nil, nil)
 		var wg sync.WaitGroup
 		wg.Go(mutate)
 		wg.Go(func() {

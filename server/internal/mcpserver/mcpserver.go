@@ -550,6 +550,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		}
 		appendFoldParams(&res, p.Name, p.Arguments, foldSchema)
 		appendCurrentSchema(ctx, p.Name, &res)
+		// Apply the resolved tool's page policy after upstream error recovery.
 		guardToolResult(p.Name, &res, p.Arguments)
 		return toolResult(res), nil
 	}
@@ -730,16 +731,16 @@ func callNode(ctx context.Context, req any) ([]byte, error) {
 	canResend := opIDDedupEnabled(ctx) && hasOpID && !codeWrite
 	for attempt := 0; ; attempt++ {
 		line, err := dialNode(ctx, req)
-		if ctx.Err() != nil {
-			return line, err
-		}
 		retryTransientReply := false
 		if err == nil {
 			if !hotHandover || !isRetryableHandoverReply(line, canResend) {
 				return line, nil
 			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			retryTransientReply = true
-		} else if !errors.Is(err, nodeclient.ErrNoNode) && !canResend {
+		} else if ctx.Err() != nil || (!errors.Is(err, nodeclient.ErrNoNode) && !canResend) {
 			return line, err
 		}
 		now := time.Now()
@@ -822,7 +823,7 @@ func callFailure(ctx context.Context, err error) string {
 	switch {
 	case errors.Is(err, nodeclient.ErrNoNode):
 		return fmt.Sprintf("Persona node is not reachable (%v), so the call was not run. Is the hub connected to this machine?", err)
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return "The Persona node timed out before returning the result; the call may still have run, so check its effect before retrying."
 	}
 	return fmt.Sprintf("Lost the connection to the Persona node after sending the call; it may have run, so check its effect before retrying (%v).", err)

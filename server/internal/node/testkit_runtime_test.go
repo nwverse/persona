@@ -82,11 +82,9 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 	n.runtimes = newRuntimeRegistry()
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")}) // herdr unreachable: no socket, no binary
 	// No running claude to find: the real scan found the hub's assistant, and the list read its transcripts.
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	n.modes = map[string]sessionModes{}
-
+	testConfigDirs(n, nil)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	resetSettingsBook(n)
 	ctx, cancel := context.WithCancel(context.Background())
 	n2hR, n2hW := io.Pipe()
 	h2nR, h2nW := io.Pipe()
@@ -175,7 +173,7 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 		ownRH.waitDone()
 	})
 	// Drain both list producers while the hub reads, before later tests replace botmuxBin.
-	t.Cleanup(n.listPush.drain)
+	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.engLists.Wait)
 	return n, end
 }

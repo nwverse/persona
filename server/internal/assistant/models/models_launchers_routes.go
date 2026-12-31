@@ -785,7 +785,7 @@ func (c *Component) MachineLauncherRoutes() {
 			return
 		}
 		if purpose == PurposeSupervise {
-			list, unavailable = c.host.SupervisionPickerLaunchers(list, unavailable, c.host.RequestLang(r))
+			list, unavailable = supervisionPickerLaunchers(list, unavailable, c.host.RequestLang(r))
 		}
 		// A launcher whose latest check failed is left out of the pickers and of the presets that name it; the launcher
 		// the configuration runs with no pick stays, with its record, so the form can still say why this start may fail.
@@ -824,9 +824,11 @@ func (c *Component) MachineLauncherRoutes() {
 		}
 		for i, l := range shown {
 			shown[i].DisplayName = shownName(l.ConfiguredLauncher)
+			shown[i].QuotaRoute = c.launcherQuotaRoute(ctx, d.ID, l.Launcher)
 		}
 		for i, l := range left {
 			left[i].DisplayName = shownName(l.ConfiguredLauncher)
+			left[i].QuotaRoute = c.launcherQuotaRoute(ctx, d.ID, l.Launcher)
 		}
 		if purpose == "" || purpose == "agent.new" {
 			c.populateDefaultPermissionModes(ctx, mid, d.Reachable, shown, stored)

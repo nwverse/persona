@@ -3,6 +3,9 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,8 +25,7 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 			n := f.n
 			n.home = os.Getenv("HOME")
 			n.dir = filepath.Join(n.home, ".persona")
-			n.cdirs = newClaudeDirs()
-			n.cdirs.scan = func() map[int]procEnv { return nil }
+			testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			os.Unsetenv("CLAUDE_CONFIG_DIR")
 			profile := filepath.Join(n.home, ".config", "claude-code", "profiles", "work")
@@ -56,7 +58,7 @@ func TestAssistantResumeWithoutARecordedCopyStaysInTheWrapperProfile(t *testing.
 			if got := envValue(nowOf(f.proc(id)).Cmd.Environ(), "CLAUDE_CONFIG_DIR"); got != profile {
 				t.Fatalf("process profile %q, want %q", got, profile)
 			}
-			if st, _ := n.state.get(id); st.ConfigDir != profile {
+			if st, _ := recordtest.Get(n.state, id); st.ConfigDir != profile {
 				t.Fatalf("recorded profile %q, want %q", st.ConfigDir, profile)
 			}
 		})
@@ -102,7 +104,7 @@ func TestAssistantResumeIntoTheDefaultProfileReadsItsModelSetting(t *testing.T) 
 	if model != "sonnet" {
 		t.Fatalf("resumed on --model %q, want ~/.claude/settings.json's %q", model, "sonnet")
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != "default" {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != "default" {
 		t.Fatalf("recorded profile %q, want default", st.ConfigDir)
 	}
 }

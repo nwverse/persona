@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/health/internal/recordio"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -369,8 +370,8 @@ func TestRecordStoreTellLifecycleAndPagination(t *testing.T) {
 		t.Fatalf("second page = %+v, %v", rest, err)
 	}
 
-	if _, err := store.MarkTellExecuted(ctx, "tell-0", "execution-early", time.Now()); !errors.Is(err, ErrInvalidTransition) {
-		t.Fatalf("execute before delivery = %v", err)
+	if _, changed, err := store.MarkTellExecuted(ctx, "tell-0", "execution-early", time.Now()); changed || !errors.Is(err, ErrInvalidTransition) {
+		t.Fatalf("execute before delivery: changed=%v, err=%v", changed, err)
 	}
 	if _, err := store.RecordTellAttempt(ctx, "missing", "timeout", time.Now()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing attempt = %v", err)
@@ -380,23 +381,23 @@ func TestRecordStoreTellLifecycleAndPagination(t *testing.T) {
 		t.Fatalf("attempt = %+v, %v", attempted, err)
 	}
 	deliveredAt := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
-	delivered, err := store.MarkTellDelivered(ctx, "tell-0", "delivery-1", deliveredAt)
-	if err != nil || delivered.State != TellDelivered || delivered.DeliveryID != "delivery-1" ||
+	delivered, changed, err := store.MarkTellDelivered(ctx, "tell-0", "delivery-1", deliveredAt)
+	if err != nil || !changed || delivered.State != TellDelivered || delivered.DeliveryID != "delivery-1" ||
 		!delivered.DeliveredAt.Equal(deliveredAt) || delivered.LastFailure != "" {
-		t.Fatalf("delivered = %+v, %v", delivered, err)
+		t.Fatalf("delivered = %+v, changed=%v, err=%v", delivered, changed, err)
 	}
-	repeated, err := store.MarkTellDelivered(ctx, "tell-0", "delivery-2", deliveredAt.Add(time.Minute))
-	if err != nil || repeated.DeliveryID != "delivery-1" {
-		t.Fatalf("repeated delivery = %+v, %v", repeated, err)
+	repeated, changed, err := store.MarkTellDelivered(ctx, "tell-0", "delivery-2", deliveredAt.Add(time.Minute))
+	if err != nil || changed || repeated.DeliveryID != "delivery-1" {
+		t.Fatalf("repeated delivery = %+v, changed=%v, err=%v", repeated, changed, err)
 	}
 	executedAt := deliveredAt.Add(time.Minute)
-	executed, err := store.MarkTellExecuted(ctx, "tell-0", "execution-1", executedAt)
-	if err != nil || executed.State != TellExecuted || executed.ExecutionID != "execution-1" || !executed.ExecutedAt.Equal(executedAt) {
-		t.Fatalf("executed = %+v, %v", executed, err)
+	executed, changed, err := store.MarkTellExecuted(ctx, "tell-0", "execution-1", executedAt)
+	if err != nil || !changed || executed.State != TellExecuted || executed.ExecutionID != "execution-1" || !executed.ExecutedAt.Equal(executedAt) {
+		t.Fatalf("executed = %+v, changed=%v, err=%v", executed, changed, err)
 	}
-	late, err := store.MarkTellDelivered(ctx, "tell-0", "delivery-3", executedAt.Add(time.Minute))
-	if err != nil || late.State != TellExecuted || late.DeliveryID != "delivery-1" {
-		t.Fatalf("late delivery = %+v, %v", late, err)
+	late, changed, err := store.MarkTellDelivered(ctx, "tell-0", "delivery-3", executedAt.Add(time.Minute))
+	if err != nil || changed || late.State != TellExecuted || late.DeliveryID != "delivery-1" {
+		t.Fatalf("late delivery = %+v, changed=%v, err=%v", late, changed, err)
 	}
 	afterAttempt, err := store.RecordTellAttempt(ctx, "tell-0", "late failure", time.Now())
 	if err != nil || afterAttempt.Attempts != 1 || afterAttempt.LastFailure != "" {
@@ -451,7 +452,7 @@ func TestRecordStoreTrustedCallerBindingAndQuickReceipt(t *testing.T) {
 	if _, err := tells.MarkExecuted(ctx, callerB, stored.ID, "execution-x"); !errors.Is(err, ErrSpaceMismatch) {
 		t.Fatalf("wrong caller execution = %v", err)
 	}
-	if _, err := store.MarkTellDelivered(ctx, stored.ID, "delivery-1", clock.Now()); err != nil {
+	if _, _, err := store.MarkTellDelivered(ctx, stored.ID, "delivery-1", clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tells.MarkExecuted(ctx, callerA, stored.ID, "execution-1"); err != nil {
@@ -510,5 +511,57 @@ func TestNilRecordStoreFailsClosed(t *testing.T) {
 	}
 	if _, _, err := store.GetWorkoutReceipt(ctx, "key"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("GetWorkoutReceipt = %v", err)
+	}
+}
+
+func TestReceiptWindowContinuesAfterShortHostPage(t *testing.T) {
+	store := newDevicesRecordStore(t)
+	reader := &Workouts{store: store}
+	for i := range 3 {
+		id := fmt.Sprintf("workout-%d", i)
+		if _, _, err := store.SaveWorkoutReceipt(t.Context(), WorkoutReceipt{Key: id, WorkoutID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := reader.ReceiptWindow(t.Context(), "")
+	if err != nil || !first.HasMore || len(first.Items) != 2 || first.Items[0].WorkoutID != "workout-0" {
+		t.Fatalf("%+v %v", first, err)
+	}
+	second, err := reader.ReceiptWindow(t.Context(), first.NextCursor)
+	if err != nil || second.HasMore || len(second.Items) != 1 || second.Items[0].WorkoutID != "workout-2" {
+		t.Fatalf("%+v %v", second, err)
+	}
+}
+
+func TestWorkoutIntervalsResumeAndReadSplitReports(t *testing.T) {
+	store := newDevicesRecordStore(t)
+	reader := &Workouts{store: store}
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	for i := range 129 {
+		id := fmt.Sprintf("session-%03d", i)
+		at := start.Add(-time.Duration(i) * time.Hour)
+		if i == 128 {
+			at = start.Add(time.Hour)
+		}
+		report := WorkoutReport{ID: id, Start: at, End: at.Add(time.Minute), Activity: "Strength training"}
+		if i == 128 {
+			report.Title = strings.Repeat("x", workoutRawChunkBytes)
+		}
+		raw, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.SaveWorkoutReceipt(t.Context(), WorkoutReceipt{Key: IdempotencyKey(id), WorkoutID: id, CompatRaw: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	until := start.AddDate(0, 0, 1)
+	rows, err := reader.Intervals(t.Context(), start, until)
+	if !errors.Is(err, recordio.ErrHistoryPending) || len(rows) != 0 || store.history.High != 128 {
+		t.Fatal(rows, err, store.history.High)
+	}
+	rows, err = reader.Intervals(t.Context(), start, until)
+	if err != nil || len(rows) != 2 || !rows[0].Strength || !rows[0].Start.Equal(start.Add(time.Hour)) || !rows[1].Start.Equal(start) {
+		t.Fatal(rows, err)
 	}
 }

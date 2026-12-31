@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -511,12 +512,12 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 			continue
 		}
 		v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-			if v.State == reviewNeedsUser {
+			if v.State == todobook.ReviewNeedsUser {
 				return false // never replace an unrelated owner decision
 			}
 			previous := v.State
-			v.State = reviewNeedsUser
-			v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewNeedsUser, Round: v.Round,
+			v.State = todobook.ReviewNeedsUser
+			v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: todobook.ReviewNeedsUser, Round: v.Round,
 				OutwardPreviousState: previous,
 				Note:                 "outward-promise:" + e.Reply.ID, WhyOwner: whyVisible, Reason: detail,
 				Recommend:     s.outboundText(ctx, "review_update", nil),
@@ -527,7 +528,7 @@ func (s *Service) watchOutboundCommitments(ctx context.Context, now time.Time) {
 				}})
 			return true
 		})
-		ownDecision := len(v.Reviews) > 0 && v.State == reviewNeedsUser &&
+		ownDecision := len(v.Reviews) > 0 && v.State == todobook.ReviewNeedsUser &&
 			v.Reviews[len(v.Reviews)-1].Note == "outward-promise:"+e.Reply.ID
 		if err != nil || !changed && !ownDecision {
 			continue
@@ -560,7 +561,7 @@ func (s *Service) outboundRunReply(ctx context.Context, r *channel.Run, text str
 		URL: outboundTopicURL(chat, thread, r.ReplyTo), Text: text, Origin: r.SessionID}
 	if t, ok := s.taskOf(ctx, r.MachineID, r.SessionID); ok {
 		out.TodoID = t.ID
-	} else if t, ok := s.todoOfThread(TodoThread{Channel: channel.Feishu, ChatID: chat, ThreadID: thread}); ok {
+	} else if t, ok := s.todos.todoInThread(TodoThread{Channel: channel.Feishu, ChatID: chat, ThreadID: thread}); ok {
 		out.TodoID = t.ID
 	}
 	return out
@@ -580,7 +581,7 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 		}
 	}
 	_, changed, err := s.updateSupervision(ctx, e.Reply.TodoID, func(v *Supervision) bool {
-		if v.State != reviewNeedsUser || len(v.Reviews) == 0 ||
+		if v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 ||
 			v.Reviews[len(v.Reviews)-1].Note != "outward-promise:"+e.Reply.ID {
 			return false
 		}
@@ -588,7 +589,7 @@ func (s *Service) clearOutboundDecision(ctx context.Context, e outboundCommitmen
 		decision := v.Reviews[last]
 		v.State = decision.OutwardPreviousState
 		v.Reviews = v.Reviews[:last]
-		if parked := v.parking(); parked != nil && parked.ParkEndedAt.Equal(decision.At) {
+		if parked := v.Parking(); parked != nil && parked.ParkEndedAt.Equal(decision.At) {
 			parked.ParkEndedAt = time.Time{}
 		}
 		return true

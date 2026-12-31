@@ -145,6 +145,8 @@ internal fun ChatAppBindings.inGroup(names: GroupNames): ChatAppBindings {
         skillCatalog = skillCatalog?.inGroup(names),
         swarmBoard = swarmBoard?.inGroup(names),
         artifacts = artifacts?.inGroup(names),
+        bots = bots?.inGroup(names),
+        botChats = botChats?.inGroup(names),
     )
 }
 
@@ -621,6 +623,11 @@ internal fun AssistantManagement.inGroup(names: GroupNames): AssistantManagement
                     sourceMachineId = names.rawMachine(request.sourceMachineId),
                     machineId = names.rawMachine(request.machineId),
                 ),
+            )
+        override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest) =
+            source.clearDirection(
+                names.raw(session),
+                request.copy(machineId = names.rawMachine(request.machineId)),
             )
         override suspend fun endConversation(session: SessionKey) = source.endConversation(names.raw(session))
         override suspend fun compactConversation(session: SessionKey) = source.compactConversation(names.raw(session))

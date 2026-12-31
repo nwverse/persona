@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -51,11 +53,11 @@ func TestPRCoalesceCrossChannelSuppression(t *testing.T) {
 	if got := s.prCoalesceVerdict(prRoutedEvent{TodoID: "todo-1", PRURL: url, HeadSHA: "abc123", Kind: prEventKindCIFailure}, true); got != coalesce.VerdictEmit {
 		t.Fatalf("PR verdict = %v, want emit", got)
 	}
-	todo := Todo{ID: "todo-1", PRURL: url, PRStatus: &stages.TodoPRStatus{URL: url, HeadOID: "abc123", Checks: "failure"}, Supervision: &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked}}}}
+	todo := Todo{ID: "todo-1", PRURL: url, PRStatus: &stages.TodoPRStatus{URL: url, HeadOID: "abc123", Checks: "failure"}, Supervision: &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked}}}}
 	if got := s.prFeedback.prWindow.Peek(s.inboxPRObservation(todo, url)); got != coalesce.VerdictDuplicate {
 		t.Fatalf("inbox verdict = %v, want duplicate", got)
 	}
-	res := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil)
+	res := s.deliverInboxForwardToTodo(t.Context(), &record.InboxItem{ID: "github:pr42", Source: "github", Last: "c1"}, todo, url, "", nil, false)
 	if !res.coalesced || !res.commitLedger || res.status != TodoForwardFallback || res.sessionID != "" {
 		t.Fatalf("parked inbox fallback = %+v, want coalesced with ledger and no relay", res)
 	}
@@ -171,7 +173,7 @@ func TestPREventsRouteSettingOffUnchanged(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 		t.Fatal(err)
 	}
-	at := todoNow(s, task.ID).Supervision.parking().At
+	at := todoNow(s, task.ID).Supervision.Parking().At
 	reviewAt := at.Add(time.Second)
 	parkedStatus := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-off-1", Conflicts: true, Checks: "failure", Review: "changes_requested",
@@ -222,7 +224,7 @@ func TestParkedPREventsResumeBoundAgent(t *testing.T) {
 				if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 					t.Fatal(err)
 				}
-				at := todoNow(s, task.ID).Supervision.parking().At
+				at := todoNow(s, task.ID).Supervision.Parking().At
 				status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "parked-head", CheckedAt: at.Add(2 * time.Second)}
 				switch kind {
 				case prEventKindReview:
@@ -305,7 +307,7 @@ func TestPREventsRouteIdleAgent(t *testing.T) {
 				if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 					t.Fatal(err)
 				}
-				at := todoNow(s, task.ID).Supervision.parking().At
+				at := todoNow(s, task.ID).Supervision.Parking().At
 				reviewAt := at.Add(time.Second)
 				tc.status.ChangesRequestedAt = &reviewAt
 				tc.status.ActionableReview.SubmittedAt = reviewAt
@@ -565,11 +567,11 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 				t.Fatalf("CI failure fallback digestEntry = %+v, holds=%v", entry, holds)
 			}
 
-			// 2. Parked changes_requested falls back to existing reviewPending + sigReview.
+			// 2. Parked changes_requested falls back to existing reviewPending + supervisequeue.SigReview.
 			if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 				t.Fatal(err)
 			}
-			parkAt := todoNow(s, task.ID).Supervision.parking().At
+			parkAt := todoNow(s, task.ID).Supervision.Parking().At
 			reviewAt := parkAt.Add(time.Second)
 			parkedStatus := stages.TodoPRStatus{
 				URL:                task.PRURL,
@@ -589,7 +591,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 			if got := len(sentToAgent(f)) - beforeSends; got != 0 {
 				t.Fatalf("unavailable Agent unexpectedly got %d sends after park", got)
 			}
-			if cur := todoNow(s, task.ID); cur.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) {
+			if cur := todoNow(s, task.ID); cur.Supervision.State != todobook.ReviewPending || !pendingReviewSignal(s, task.ID) {
 				t.Fatalf("parked review fallback failed: state=%q reviewSignal=%v", cur.Supervision.State, pendingReviewSignal(s, task.ID))
 			}
 
@@ -701,7 +703,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 	if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 		t.Fatal(err)
 	}
-	parkAt := todoNow(s, task.ID).Supervision.parking().At
+	parkAt := todoNow(s, task.ID).Supervision.Parking().At
 	reviewAt := parkAt.Add(time.Second)
 	status := stages.TodoPRStatus{
 		URL: task.PRURL, State: "open", HeadOID: "head-uncertain-1", Conflicts: true, Checks: "failure", Review: "changes_requested",
@@ -718,7 +720,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 			t.Fatal("expected deterministic client_msg_id on uncertain send")
 		}
 	}
-	if cur := todoNow(s, task.ID); cur.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) {
+	if cur := todoNow(s, task.ID); cur.Supervision.State != todobook.ReviewPending || !pendingReviewSignal(s, task.ID) {
 		t.Fatalf("pass 1b uncertain delivery suppressed parked review wake: state=%q reviewSignal=%v", cur.Supervision.State, pendingReviewSignal(s, task.ID))
 	}
 
@@ -731,7 +733,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 	}
 
 	// Simulate restart before supervision handled the conflict (unparked) & review (parked):
-	// Pass 2 must NOT resend to the Agent, yet must still preserve sigPRConflict and parked sigReview wakes.
+	// Pass 2 must NOT resend to the Agent, yet must still preserve sigPRConflict and parked supervisequeue.SigReview wakes.
 	s.supervise.mu.Lock()
 	clear(s.supervise.pending)
 	s.supervise.pendingLoaded = false
@@ -838,7 +840,7 @@ func TestPRStatusSupersededCancelledCheckHoldsParkAndRoutesRealFailures(t *testi
 			}
 			if !tc.wantFail {
 				red := prEventFallbackSignal(id, prRoutedEvent{PRURL: externalPRSource, HeadSHA: head, Kind: prEventKindCIFailure}, errors.New("unreachable"))
-				if len(sent) != 0 || queued || got.Supervision.State != reviewParked || got.Supervision.parking() == nil || s.prEventSignalStillHolds(ctx, got, red) {
+				if len(sent) != 0 || queued || got.Supervision.State != todobook.ReviewParked || got.Supervision.Parking() == nil || s.prEventSignalStillHolds(ctx, got, red) {
 					t.Fatalf("superseded cancelled check broke park or held fallback: sent=%q queued=%v state=%s", sent, queued, got.Supervision.State)
 				}
 				return
@@ -853,7 +855,7 @@ func TestPRStatusSupersededCancelledCheckHoldsParkAndRoutesRealFailures(t *testi
 			drain := make(chan struct{})
 			s.logicalHistory().InOrder(func() { close(drain) })
 			<-drain
-			if st := todoNow(s, id).Supervision.State; st == reviewParked {
+			if st := todoNow(s, id).Supervision.State; st == todobook.ReviewParked {
 				t.Fatalf("real ci_failure turn did not end park: state=%s", st)
 			}
 		})
@@ -1169,11 +1171,11 @@ func TestPREventsRouteOnlyToTheDeliveringTask(t *testing.T) {
 	})
 	for _, role := range roles[1:] {
 		t.Run(role, func(t *testing.T) {
-			if o := open[role]; len(o.sent) != 0 || len(o.queued) != 0 || o.state != reviewParked {
+			if o := open[role]; len(o.sent) != 0 || len(o.queued) != 0 || o.state != todobook.ReviewParked {
 				t.Fatalf("a PR the task only waits on gave it delivery work or ended its wait: sent %q, queued %v, %s", o.sent, o.queued, o.state)
 			}
 			for _, m := range []seen{merged[role], again[role]} {
-				if len(m.sent) != 0 || !slices.Equal(m.queued, []string{sigReview}) || m.state != reviewPending {
+				if len(m.sent) != 0 || !slices.Equal(m.queued, []string{supervisequeue.SigReview}) || m.state != todobook.ReviewPending {
 					t.Fatalf("the merge did not wake the waiting task once: sent %q, queued %v, %s", m.sent, m.queued, m.state)
 				}
 			}
@@ -1265,7 +1267,7 @@ func TestPRInboxEventsReachOnlyTheDeliveringTask(t *testing.T) {
 		}
 	})
 	t.Run("review reminder", func(t *testing.T) {
-		if got := parkFollowUpSignals(waiter, now.Add(parkPRReviewAfter)); len(got) != 0 || waiter.Supervision.State != reviewParked {
+		if got := parkFollowUpSignals(waiter, now.Add(parkPRReviewAfter)); len(got) != 0 || waiter.Supervision.State != todobook.ReviewParked {
 			t.Fatalf("the waiting task was told to chase a review of a PR it does not deliver: %+v, %s", got, waiter.Supervision.State)
 		}
 	})
@@ -1280,9 +1282,9 @@ func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
 		review               int64
 		want                 []string
 	}{
-		{"conflict wake saved before the flag", prEventTerminal, externalPRSource, 0, []string{sigReview}},
-		{"conflict and review wake saved before the flag", prEventTerminalOrReview, externalPRSource, 77, []string{sigPRConflict + "@" + externalPRSource, sigReview}},
-		{"review wake, then the task delivers the PR", prEventTerminalOrReview, "", 88, []string{sigPRConflict + "@" + externalPRSource, sigReview}},
+		{"conflict wake saved before the flag", prEventTerminal, externalPRSource, 0, []string{supervisequeue.SigReview}},
+		{"conflict and review wake saved before the flag", prEventTerminalOrReview, externalPRSource, 77, []string{sigPRConflict + "@" + externalPRSource, supervisequeue.SigReview}},
+		{"review wake, then the task delivers the PR", prEventTerminalOrReview, "", 88, []string{sigPRConflict + "@" + externalPRSource, supervisequeue.SigReview}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _, _, ids := prRoleTasks(t, prWorker("delivery", proto.StopUser)) // its owner stopped the Agent: the conflict wakes the park
@@ -1294,7 +1296,7 @@ func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
 			s.deploy.forge = &prsForge{byNumber: map[int]stages.TodoPRStatus{12: {State: "open", HeadOID: "head-x", Own: true, Conflicts: true, SubmittedReview: stages.PrSubmittedReview{State: "COMMENTED", ID: c.review, SubmittedAt: now}}}}
 			s.sweepPRStatuses(ctx, now)
 			_, saved, err := s.updateSupervision(ctx, id, func(v *Supervision) (woke bool) {
-				if r := v.externalPRWake(); r != nil {
+				if r := v.ExternalPRWake(); r != nil {
 					r.ExternalPR.Delivers, woke = false, true // as a hub from before the flag saved it (a waited PR's wake has it false anyway)
 				}
 				return woke
@@ -1302,7 +1304,7 @@ func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
 			s.setTaskStage(ctx, id, "review", externalPRSource) // the task delivers the PR now (unchanged where it did)
 			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 			_, told := s.digestEntry(ctx, prConflictSignal(id, externalPRSource, "head-x"), "")
-			wake, ok := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
+			wake, ok := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
 			if got := pendingKinds(s, id); !saved || !ok || told != (c.review > 0) || !slices.Equal(got, c.want) || strings.Contains(wake.Detail, "merge conflicts at head head-x") == told {
 				t.Fatalf("the conflict is not told once (%v): saved %v, pending %v, the digest tells it %v, wake %v %q", errors.Join(parkErr, err), saved, got, told, ok, wake.Detail)
 			}
@@ -1453,7 +1455,7 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 				shape.set(it)
 				it.Last = last
 				s.inbox.Release()
-				s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+				s.superviseInbox(t.Context(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
 				for k, p := range s.supervise.pending {
@@ -1498,10 +1500,10 @@ func TestInboxSignalsOnAPRReachOnlyTheDeliveringTask(t *testing.T) {
 			shape.set(it)
 			putItems(s, it)
 			fault.Down.Store(true) // the comment waits uncounted, in no queued signal's place, for the next pass
-			s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+			s.superviseInbox(t.Context(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 			unread := pendingKinds(s, ids["former"])
 			fault.Down.Store(false)
-			s.superviseInbox(t.Context(), []*record.InboxItem{it}, nil)
+			s.superviseInbox(t.Context(), s.inbox.inboxRefs([]*record.InboxItem{it}), nil)
 			s.supervise.mu.Lock()
 			g, queued := s.supervise.pending[ids["former"]+"|"+sigInbox]
 			s.supervise.mu.Unlock()
@@ -2158,9 +2160,17 @@ func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit fu
 	return st.inboxMemStore.UpdateSetting(ctx, key, edit)
 }
 
+// holdInboxPasses keeps the background passes that forward too from running, so that a test runs every pass itself.
+func holdInboxPasses(t *testing.T, s *Service) {
+	s.inbox.handing.Lock()
+	t.Cleanup(s.inbox.handing.Unlock)
+	s.inbox.forwarding.Lock()
+	t.Cleanup(s.inbox.forwarding.Unlock)
+}
+
 func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck", "otherForge",
-		"missedRecovery", "missedRecoveryStopped", "unsupervised", "unsupervisedStopped"} {
+		"missedRecovery", "missedRecoveryStopped", "unsupervised", "unsupervisedStopped", "unsupervisedQueued"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			st := &ciHandoffStore{inboxMemStore: newInboxMemStore(), cut: mode == "switch"}
@@ -2179,11 +2189,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			}
 			turnInboxSignalsOn(t, s)
 			mustDo(t, s.inboxReady(ctx))
-			// Collection starts background passes that forward too. Hold them: a case runs every pass itself.
-			s.inbox.handing.Lock()
-			defer s.inbox.handing.Unlock()
-			s.inbox.forwarding.Lock()
-			defer s.inbox.forwarding.Unlock()
+			holdInboxPasses(t, s)
 			if mode == "parked" {
 				if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 					t.Fatal(err)
@@ -2235,6 +2241,8 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				mustDo(t, s.replayPRStatusClaims(ctx))
 			case "external":
 				mustDo(t, s.applyPRStatusClaim(ctx, prStatusClaim{TodoID: task.ID, Status: p, ExternalOnly: true}))
+			case "unsupervisedQueued":
+				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
 			case "upgrade":
 				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
 				old := p
@@ -2325,7 +2333,17 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				if mode == "missedRecoveryStopped" && (!strings.Contains(g.Key, "#") || !s.prEventSignalStillHolds(ctx, todoNow(s, task.ID), g)) {
 					t.Fatalf("the supervisor is not told of the second failure: %s", g.Key)
 				}
-			case "unsupervisedStopped":
+			case "unsupervisedStopped", "unsupervisedQueued":
+				if mode == "unsupervisedQueued" { // its Agent stops with the message unread, while no conversation can be reached
+					f.setSessions("box", prWorker("worker-ci", proto.StopUser))
+					from := func(conv string) { s.todos.mu.Lock(); defer s.todos.mu.Unlock(); s.todos.todos[task.ID].Origin = conv }
+					from("")
+					if s.replayTodoOutbox(ctx) == nil {
+						t.Fatal("a message nobody got was settled")
+					}
+					from("conv1")
+					observe(task)
+				}
 				observe(task)
 				if got := f.sentTexts("conv1"); len(got) != 1 || !strings.Contains(got[0], p.URL) {
 					t.Fatalf("the conversation got %q, want the failure once", got)
@@ -2369,10 +2387,7 @@ func TestNeedsUserCIFailureWakesSupervisorOnce(t *testing.T) {
 				v.InboxTodoForward, v.InboxSignals = &forward, &signals
 			})
 			mustDo(t, s.inboxReady(ctx))
-			s.inbox.handing.Lock()
-			defer s.inbox.handing.Unlock()
-			s.inbox.forwarding.Lock()
-			defer s.inbox.forwarding.Unlock()
+			holdInboxPasses(t, s)
 			p := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, HeadOID: "one", CheckedAt: time.Now().UTC(), FailingCheck: stages.PrFailingCheck{Name: "unit", Branch: "feature"}}
 			look := func(checks string) error {
 				p.Checks, p.CheckedAt = checks, p.CheckedAt.Add(time.Second)
@@ -2472,7 +2487,7 @@ func TestInboxTakesUpdatesWhileCISettingsAreRead(t *testing.T) {
 	s.hub = expiringHub{f, s.prefs.profile.Expire}
 	s.hubMu.Unlock()
 	s.prefs.profile.Expire()
-	s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(t.Context(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	if reads.Load() < 2 || updates.Load() != reads.Load() {
 		t.Fatalf("the Inbox took an update during %d of %d settings reads", updates.Load(), reads.Load())
 	}
@@ -2510,6 +2525,107 @@ func TestNeedsUserCIFailureKnownOnlyWithoutRecovery(t *testing.T) {
 		}
 		if got := told() - before; before != 1 || len(rows) == 0 || got != want {
 			t.Fatalf("recovered=%t: told %d times at first and %d after, want 1 and %d", recovered, before, got, want)
+		}
+	}
+}
+
+// One failure is filed and told once, whoever looks. A step is what the forge shows: failing checks, "running", "passed", "push".
+func TestCIFailureIsAnnouncedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		steps       []string
+		items, told int
+	}{
+		{"part of a rerun still shows the old result", []string{"cross:cancelled,gate", "gate", "cross:cancelled,gate"}, 1, 1}, // #50124
+		{"the same check fails again after running", []string{"unit", "running", "unit"}, 1, 1},
+		{"a list that shrinks and comes back", []string{"lint,unit", "lint", "unit", "lint,unit"}, 1, 1},
+		{"a check runs again just before the message goes out", []string{"unit/running", "unit"}, 1, 1},
+		{"two tasks read different lists", []string{"gate,unit", "other:gate", "other:gate,unit"}, 1, 1},
+		{"a check not told of before", []string{"gate", "running", "gate,unit"}, 2, 2},
+		{"a cancelled check fails for real", []string{"unit:cancelled", "running", "unit", "unit:cancelled"}, 2, 2},
+		{"after a pass", []string{"unit", "running", "passed", "running", "unit"}, 2, 2},
+		{"after a pass another task saw", []string{"unit", "other:passed", "unit"}, 2, 2},
+		{"after a push", []string{"unit", "push", "unit"}, 2, 2},
+		{"asks: a rerun", []string{"asks", "gate,unit", "gate", "running", "gate,unit"}, 1, 1},
+		{"asks: a notification follows", []string{"asks", "unit", "notice", "unit"}, 1, 1},
+		{"asks: a notification comes first", []string{"asks", "notice", "unit", "notice"}, 1, 1},
+		{"asks: after a wait of its Agent", []string{"waits", "unit", "asks", "unit", "unit"}, 1, 1},
+		{"asks: after its Agent heard", []string{"unit", "asks", "unit"}, 1, 1},
+		{"asks: again before the supervisor heard", []string{"asks", "unit", "asks", "unit", "unit"}, 1, 1},
+		{"asks: again after a pass", []string{"asks", "unit", "passed", "unit", "notice"}, 2, 2},
+	} {
+		for i, forward := range []bool{true, false, true, false} { // the task may spell the repository its own way
+			t.Run(fmt.Sprintf("%s/forward=%t/%s", tc.name, forward, []string{"example", "Example"}[i/2]), func(t *testing.T) {
+				ctx, st := t.Context(), &ciHandoffStore{inboxMemStore: newInboxMemStore()}
+				s, f, task := newBoundPRTask(t, st, prWorker("worker-ci"))
+				s.stopSuperviseTimers()
+				turnInboxSignalsOn(t, s)
+				setSettings(t, s, func(v *Settings) { v.InboxTodoForward, v.PREventsRouteToAgent = &forward, new(true) })
+				mustDo(t, s.inboxReady(ctx))
+				holdInboxPasses(t, s)
+				s.setTaskStage(ctx, task.ID, "review", strings.Replace(task.PRURL, "example", []string{"example", "Example"}[i/2], 1))
+				p := stages.TodoPRStatus{State: "open", Own: true, HeadOID: "one", CheckedAt: time.Now().UTC()}
+				other, asks := "", false
+				for _, step := range append([]string{"running"}, tc.steps...) {
+					id, checks := task.ID, step
+					if rest, ok := strings.CutPrefix(step, "other:"); ok {
+						if other == "" {
+							other = supervisedTodo(t, s, "second task").ID
+							s.setTaskStage(ctx, other, "review", task.PRURL)
+						}
+						id, checks = other, rest
+					}
+					checks, late, _ := strings.Cut(checks, "/")
+					p.URL, p.CheckedAt = todoNow(s, id).PRURL, p.CheckedAt.Add(time.Second)
+					switch checks {
+					case "asks":
+						if asks {
+							reviewTask(t, s, task.ID, map[string]any{"verdict": "rework", "note": "Go on."})
+						}
+						reviewTask(t, s, task.ID, rolloutDecision())
+						asks = true
+						continue
+					case "waits":
+						held := TaskReview{At: p.CheckedAt, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, AgentWait: &agentWaitState{ID: "wait"}}
+						_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+							v.State, v.Reviews = todobook.ReviewParked, append(v.Reviews, held)
+							return true
+						})
+						mustDo(t, err)
+						continue
+					case "push":
+						p.HeadOID = "two"
+						continue
+					case "notice":
+						mustDo(t, s.InboxCollected(ctx, platformtest.CINotification("github", p.URL, p.CheckedAt)))
+					case "running", "passed":
+						p.Checks = map[string]string{"running": "pending", "passed": "success"}[checks]
+					default:
+						p.Checks, p.FailingCheck = "failure", stages.PrFailingCheck{Name: checks, Digest: checks, Branch: "feature"}
+					}
+					now := p
+					now.Checks = cmp.Or(map[string]string{"running": "pending"}[late], p.Checks)
+					s.deploy.forge = &statusForge{status: now}
+					if checks != "notice" {
+						mustDo(t, s.applyPRStatus(ctx, todoNow(s, id), p))
+					}
+					s.linkInboxTaskURLs(ctx)
+					s.forwardInboxToTodos(ctx)
+					mustDo(t, s.replayTodoOutbox(ctx))
+				}
+				told := len(slices.DeleteFunc(sentToAgent(f), func(m string) bool { return !strings.Contains(m, "/pull/12") }))
+				wakes := slices.DeleteFunc(pendingKinds(s, task.ID), func(k string) bool {
+					return strings.Contains(k, ":checks:success") || !strings.HasPrefix(k, sigNeedsUserExternalInfo) && !strings.HasPrefix(k, sigInbox) && !strings.HasPrefix(k, sigPREvent)
+				})
+				if !asks && len(wakes) != 0 || asks && told*len(wakes) != 0 {
+					t.Fatalf("both the Agent (%d) and the supervisor heard: %v", told, wakes)
+				}
+				s.inbox.Hold()
+				defer s.inbox.Release()
+				if items := len(s.inbox.look().Items()); items != tc.items || told+len(wakes) != tc.told {
+					t.Fatalf("%d items, told %d times, want %d and %d: %v", items, told+len(wakes), tc.items, tc.told, wakes)
+				}
+			})
 		}
 	}
 }

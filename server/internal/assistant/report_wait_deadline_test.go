@@ -4,6 +4,8 @@ package assistant
 
 import (
 	"encoding/json"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +68,7 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 			c.State, c.Status, c.UpdatedAt = proto.StateIdle, proto.StatusDone, now.Add(time.Minute)
 			f.setSessions(c.MachineID, c)
 			got, _ = s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now.Add(2*time.Minute))
-			if p := got.Supervision.parking(); p == nil || p.Reason != reason || !p.Until.Equal(deadline) {
+			if p := got.Supervision.Parking(); p == nil || p.Reason != reason || !p.Until.Equal(deadline) {
 				t.Fatalf("not automatically parked: %+v", p)
 			}
 			if early := watchSignals(got, nil, deadline.Add(-time.Nanosecond)); len(early) != 0 {
@@ -82,9 +84,9 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 			// Exercise the normal Agent-start event, not a direct rewrite of the parking ledger.
 			c.State, c.Status, c.UpdatedAt = proto.StateWorking, proto.StatusWorking, time.Now().UTC()
 			f.setSessions(c.MachineID, c)
-			s.taskWorking(t.Context(), c.MachineID, c.SessionID, startRow{})
+			s.taskWorking(t.Context(), c.MachineID, c.SessionID, turns.StartRow{})
 			resumed := todoNow(s, task.ID)
-			if resumed.Supervision.parking() != nil || resumed.WaitState != nil || resumed.Phase != assistantwire.TaskPhaseWorking {
+			if resumed.Supervision.Parking() != nil || resumed.WaitState != nil || resumed.Phase != assistantwire.TaskPhaseWorking {
 				t.Fatalf("new Agent turn retained the old wait: phase=%s wait=%+v supervision=%+v", resumed.Phase, resumed.WaitState, resumed.Supervision)
 			}
 			if _, ok := parkedDueSignal(resumed, deadline); ok {
@@ -121,7 +123,7 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 			}
 			c.UpdatedAt = now
 			f.setSessions(c.MachineID, c)
-			if s.parkCloseout(t.Context(), current, c, now) || todoNow(s, task.ID).Supervision.parking() != nil {
+			if s.parkCloseout(t.Context(), current, c, now) || todoNow(s, task.ID).Supervision.Parking() != nil {
 				t.Fatal("unparseable wait was automatically parked")
 			}
 			s.supervise.mu.Lock()
@@ -180,7 +182,7 @@ func TestReportedMergeWaitUsesExistingEventBinding(t *testing.T) {
 		t.Fatal("reported merge wait was not parked")
 	}
 	got = todoNow(s, task.ID)
-	if p := got.Supervision.parking(); p == nil || p.Evidence.PREvent != prEventMerged || externalParkPRURL(p) != url {
+	if p := got.Supervision.Parking(); p == nil || p.Evidence.PREvent != prEventMerged || todobook.ExternalParkPRURL(p) != url {
 		t.Fatalf("lost exact merge subscription: %+v", p)
 	}
 }
@@ -214,7 +216,7 @@ func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
 			c.Status, c.State, c.UpdatedAt = proto.StatusDone, proto.StateIdle, now.Add(time.Second)
 			f.setSessions(c.MachineID, c)
 			recovered, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now.Add(delay))
-			p := recovered.Supervision.parking()
+			p := recovered.Supervision.Parking()
 			if p == nil || !p.Until.Equal(deadline) {
 				t.Fatalf("accepted deadline lost on late recovery: %+v", p)
 			}

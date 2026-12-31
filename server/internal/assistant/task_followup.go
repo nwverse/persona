@@ -23,18 +23,18 @@ func (s *Service) noteTaskFollowup(ctx context.Context, self, mid, sid string) {
 		return
 	}
 	now := time.Now().UTC()
-	v := t.Supervision.clone()
+	v := t.Supervision.Clone()
 	v.FollowedUpAt = &now
 	// UpdatedAt identifies the review round. A send is follow-up, not a new review.
 	if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
-		if err := records.SaveReviews(ctx, st, v.row(t.ID), &v.Reviews); err != nil {
+		if err := records.SaveReviews(ctx, st, v.Row(t.ID), &v.Reviews); err != nil {
 			s.logf("task %s: record supervisor follow-up: %v", t.ID, err)
 			return
 		}
 	}
 	s.todos.mu.Lock()
 	if cur := s.todos.todos[t.ID]; cur != nil && cur.Supervision != nil {
-		next := cur.Supervision.clone()
+		next := cur.Supervision.Clone()
 		next.FollowedUpAt = &now
 		next.Reviews = v.Reviews
 		cur.Supervision = next
@@ -68,7 +68,7 @@ func (s *Service) noteSupervisorDirective(ctx context.Context, self, mid, sid st
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	agent := supervisequeue.ScopedTurnAgent(len(t.Agents), s.canonical(mid), sid)
-	s.recordTurnDirective(ctx, t.ID, agent, sentAt)
+	s.tasks.turns.RecordDirective(ctx, t.ID, agent, sentAt)
 	if !s.retractSupervisedTurnSignals(ctx, t.ID, supervisequeue.DirectiveRetraction(agent, sentAt)) {
 		s.logf("task %s: could not retire turn signals before supervisor directive; durable forms stay for retry", t.ID)
 	}

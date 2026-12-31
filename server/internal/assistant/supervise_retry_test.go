@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,13 +24,13 @@ func TestDigestWaitsForTheMainConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	f.hello.Assistant.MachineID = "" // the hub is not reachable: no hello
 	f.mu.Unlock()
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "1", Detail: "做完了"})
+	s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "1", Detail: "做完了"})
 	time.Sleep(10 * shortSuperviseTimings.gather) // the digest was due, and found nowhere to go
 	if n := f.notices(); len(n) != 0 {
 		t.Fatalf("sent with no main conversation: %q", n)
@@ -56,12 +58,12 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
-	g := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "1", Detail: "做完了", At: time.Now().Add(-time.Minute)}
+	g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "1", Detail: "做完了", At: time.Now().Add(-time.Minute)}
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()

@@ -43,11 +43,11 @@ func TestWireUpdatedAtNormalizedToRFC3339(t *testing.T) {
 
 	// Standing entry gets RFC3339; non-standing recall entry keeps date-only unchanged.
 	st := &store.State{}
-	stand := enrichContract2WireEntry(st, Entry{ID: "lr-stand-1", Standing: true, Text: "Verify first."}, nil, "2026-12-10")
+	stand := enrichContract2WireEntry(st, Entry{ID: "lr-stand-1", Standing: true, Text: "Verify first."}, nil, "2026-12-10", "")
 	if stand.UpdatedAt != "2026-12-10T00:00:00Z" {
 		t.Fatalf("standing UpdatedAt = %q, want RFC3339", stand.UpdatedAt)
 	}
-	recall := enrichContract2WireEntry(st, Entry{ID: "lr-recall-1", Standing: false, Text: "Verify first."}, nil, "2026-12-10")
+	recall := enrichContract2WireEntry(st, Entry{ID: "lr-recall-1", Standing: false, Text: "Verify first."}, nil, "2026-12-10", "")
 	if recall.UpdatedAt != "2026-12-10" {
 		t.Fatalf("non-standing recall UpdatedAt = %q, want unchanged date-only 2026-12-10", recall.UpdatedAt)
 	}
@@ -615,8 +615,15 @@ func TestNucleus4KStandingEntriesPassHubFromWireContract(t *testing.T) {
 			t.Errorf("%s: len(Categories)=%d > 16", e.ID, len(e.Categories))
 		}
 	}
-	if standingCount != 1 {
-		t.Fatalf("expected the single eligible hard rule in standing, got %d", standingCount)
+	if standingCount != 2 {
+		t.Fatalf("expected the hard rule and confirmed active catalog row in standing, got %d", standingCount)
+	}
+	for _, e := range res.Entries {
+		if e.ID == "lg-contract-1" {
+			if e.Who == nil || e.Who.Mode != settle.WireModeLimited || len(e.Who.Executors) != 2 {
+				t.Fatalf("catalog who = %+v, want limited main/leader", e.Who)
+			}
+		}
 	}
 }
 
@@ -825,9 +832,10 @@ func TestNucleus4KExitTraceMatchesServedStandingSet(t *testing.T) {
 	}
 
 	want := map[string]bool{
-		"lr-e2e-direct":  true,
-		"lr-e2e-hard":    true,
-		"ov:profile:e2e": true,
+		"lr-e2e-direct":          true,
+		"lr-e2e-hard":            true,
+		"lr-e2e-active-opponent": true,
+		"ov:profile:e2e":         true,
 	}
 	assertSameIDSet := func(name string, got map[string]bool) {
 		t.Helper()

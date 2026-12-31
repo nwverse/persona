@@ -49,7 +49,7 @@ import { TERMINAL_LOCAL_OUTPUT_FIELD, terminalLocalOutputLabsSource } from "../.
 import { Icon } from "../../ui/icons";
 import { Button, cx, Dialog, Loading } from "../../ui/atoms";
 import { ConfigurationForm, ConfigurationFormView, FieldMarksContext } from "./configuration/ConfigurationForm";
-import { FeatureChannelChoice, useFeatureMarks } from "./FeatureChannel";
+import { FeatureChannelChoice, useFeatureChannels, useFeatureMarks } from "./FeatureChannel";
 import { CollaborationWorkspacePreview, type CollaborationWorkspacePreviewField } from "./CollaborationWorkspacePreviews";
 import { VisualCardStylePreview, VisualDensityPreview } from "./VisualAnswerPreviews";
 import { GraphNarrowPreview } from "./GraphNarrowPreview";
@@ -390,8 +390,10 @@ function LabCards({
   labCard: boolean;
 }) {
   const healthManager = useKnownDefault();
-  const decisions = useStore(({ assistant }) =>
+  const storeDecisions = useStore(({ assistant }) =>
     assistant && (!manager || sameManager(assistant.manager, manager)) ? assistant.features : undefined);
+  const channels = useFeatureChannels(manager);
+  const decisions = channels?.features ?? storeDecisions;
   const agentsHighlightsPlacement = resolveFeaturePlacement("agents_highlights", decisions);
   const sidebarKeepPlacePlacement = resolveFeaturePlacement("sidebar_keep_place", decisions);
   const badge = (id: LabId, field: string = id) => newIds.includes(id)
@@ -445,7 +447,7 @@ function LabCards({
     kb_topic_tree: form(kbTopicTreeLabsSource(manager), { fieldBadge: badge("kb_topic_tree", "topic_tree") }),
     code_projects: form(codeProjectsLabsSource(manager), { fieldBadge: badge("code_projects", "enabled") }),
     verify_drawer: anchored("verify-drawer-lab", form(verifyDrawerLabsSource(manager), { fieldBadge: badge("verify_drawer", "enabled") })),
-    extension_conversation: discussions && form(extensionConversationSource),
+    extension_conversation: discussions && form(extensionConversationSource(manager), { fieldBadge: badge("extension_conversation") }),
     side_workspace: anchored("side-workspace-lab", form(workspaceLabsSource(manager), { fieldBadge: badge("side_workspace", "enabled") })),
     review_report: anchored("review-report-lab", form(reviewReportLabsSource(manager), { fieldBadge: badge("review_report") })),
     session_insights: anchored("session-insights-lab", form(sessionInsightsLabsSource(manager), { fieldBadge: badge("session_insights") })),
@@ -518,17 +520,21 @@ function LabsVisit({ manager }: { manager: string }) {
 }
 
 export function LabsSettings({
+  manager: explicitManager,
   modules,
   trackVisit = true,
   inDialog = false,
 }: {
+  manager?: string;
   modules?: readonly LabsModule[];
   trackVisit?: boolean;
   inDialog?: boolean;
 }) {
   const chosen = useChosenManager();
   const knownDefault = useKnownDefault();
-  const manager = chosen ?? knownDefault;
+  const shown = useShownManager();
+  const manager = explicitManager ?? chosen ?? knownDefault;
+  const isLinkedOther = Boolean(explicitManager && !sameManager(explicitManager, shown));
   // The feature channel heads the page and marks each registered lab (docs/architecture/feature-channels.md).
   const marks = useFeatureMarks(manager);
   return (
@@ -538,7 +544,7 @@ export function LabsSettings({
         <div key={source.key} className="mb-6">
           <ConfigurationForm source={source} guidance={guidance} tocTitle={labTocTitle} />
         </div>
-      )) : trackVisit ? <LabsVisit key={manager} manager={manager} /> : <LabCards manager={manager} labCard={!inDialog} />}
+      )) : trackVisit && !isLinkedOther ? <LabsVisit key={manager} manager={manager} /> : <LabCards key={manager} manager={manager} labCard={!inDialog} />}
     </FieldMarksContext>
   );
 }

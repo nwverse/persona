@@ -579,7 +579,7 @@ The current mechanisms are generic; specific commands, routes, and variables are
 - **Delivery to the assistant**: extension contribution `assistant` (`docs/extensions/extensions.md` ("Assistant")) supplies a skill directory and instructions. Skills **aren't in personad** (upstream redistribution isn't allowed, `docs/operations/hub-update.md` ("1. Skills move out of the binary"));
   node places them on the assistant machine and links them into `~/.persona/assistant/.claude/skills/` at each process start. User skills of the same name in `~/.persona/skills/` take precedence.
   Gated commands get a one-line wrapper in the assistant directory's command bin (the default assistant uses `~/.persona/assistant-bin/<command>`), first on the process PATH. Without the skill there is no command, and assistant CLAUDE.md mentions only MCP `lark_*`.
-- **Credentials**: hub gives them only to the assistant node (RPC `assistant.lark`), from extension `assistant.credentials`. They stay in node's local proxy (`node/gateproxy.go`);
+- **Credentials**: hub gives them only to the assistant node (RPC `assistant.lark`), from extension `assistant.credentials`. They stay in node's local proxy (`node/larkgate/gate_proxy.go`);
   the assistant gets only a local-only address that still requires write confirmation. `env` / `printenv` can't expose credentials.
 - **Gate** (`node/larkgate.go`): the assistant uses separate hooks (plugin `assistant-hooks`, or `assistant-settings.json` for older Claude Code, `docs/integrations/claude-integration.md` ("Hooks")), with an extra Bash PreToolUse hook (herdr Agents unaffected).
   It reads the whole command:
@@ -589,7 +589,7 @@ The current mechanisms are generic; specific commands, routes, and variables are
     For a gate without `Auth` in default mode, an `@file` body never selects a body-scoped `allow` (and cannot silently clear an earlier body-scoped restriction): the call is confirmed or denied by fallback rules because no proxy can verify the eventual request body at send time. Inline bodies, body-independent rules without an earlier body-scoped restriction, authenticated proxy gates (where the proxy enforces rules on the received body), and bypass mode are unchanged (#8413).
     `@file` body and `--url-query @file` reads pin the resolved parent directory with `os.OpenRoot`, open without blocking or following a final symlink, accept only regular files up to 1 MiB (with `os.DevNull` kept as an empty `--url-query` sentinel), reject lexical and resolved `/proc`, `/dev` and `/sys` paths, and keep the 4000-character whole-character clip for bodies.
     `sort -o` / `--output` / `--compress-program`, `date -s` / `--set` / positional clock-setting operands, and `uniq` with a second output-file operand are not treated as output-only filters.
-    On Claude Code, local `assistant_environment` runtimes (such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`), one static authenticated send/reply with a top-level text body declares `editable_text`: the web may replace that text on a plain Allow or attach a denial note. When the text changes, the node skips granting the original call, validates the edited body against the current gate and rules, and grants only the edited call once with all other fields and call identity unchanged (rebuilding `updatedInput.command` on Claude Code, or rewriting the JSON body inside `gateProxy` on local `assistant_environment` runtimes and `assistantGateTool`). Codex, remote/non-`assistant_environment` Bash runtimes, lark-cli, dynamic/file bodies and other routes keep ordinary Allow/Deny.
+    On Claude Code, local `assistant_environment` runtimes (such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`), one static authenticated send/reply with a top-level text body declares `editable_text`: the web may replace that text on a plain Allow or attach a denial note. When the text changes, the node skips granting the original call, validates the edited body against the current gate and rules, and grants only the edited call once with all other fields and call identity unchanged (rebuilding `updatedInput.command` on Claude Code, or rewriting the JSON body inside the gate proxy on local `assistant_environment` runtimes and `assistantGateTool`). Codex, remote/non-`assistant_environment` Bash runtimes, lark-cli, dynamic/file bodies and other routes keep ordinary Allow/Deny.
   - A write that went out through the proxy (the API answered 2xx) is kept in the sent-as-user ledger (`docs/extensions/connectors.md` "Sent as the user"): the node tells the manager (`lark.sent`) how the gate let it through. Not in it: lark-cli writes and gates without `auth`.
   - A health conversation's writes are confirmed each time, rules' allow included (`docs/assistant/health.md` "Outbound"), at both entrances: `larkCheck` turns an allow into a card, and the proxy address opened for a process started in the health space
     lets a write through only by taking the grant that card left (a conversation's own: a new Codex conversation's addresses are given its id once its thread starts, and take nothing before). Both decide the space from a record made when
@@ -1174,7 +1174,7 @@ the same as normal Codex startup. Enabled entries with real regular instruction 
 mark the inventory incomplete. At send time the resolved file becomes a typed `skill` input in `turn/start` or
 `turn/steer`, alongside the unchanged reference text.
 
-Claude resolves the same effective profile as `assistantSend`, then reads only immediate skill directories under
+Claude resolves the same effective profile as `admitAssistant`, then reads only immediate skill directories under
 that profile's `skills` and the working directory's ancestor `.claude/skills` roots (at most 64 ancestors, 512 entries,
 16 KiB frontmatter per file). Names/descriptions are data, not executed YAML or shell substitutions; bodies are not
 read for the menu. `user-invocable: false` and local `skillOverrides: off` are respected.
@@ -1309,7 +1309,7 @@ then the whole chat. Any earlier byte change prevents reading the later history 
 - What really breaks post-restart cache reads is **changed tool definitions**: copy a real 275k-token assistant chat (new session id, temporary directory, same exported Persona definitions),
   then restart; results below. Schema key order doesn't matter; removing one MCP tool rewrites everything. Persona definitions come from prompt files (deployment changes them)
   and phone-reported `phone_*` (the last connected device and its permissions), so node now compares tool lists at each start, logging
-  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `readAssistant`).
+  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `AssistantLine`).
 - Idle over an hour (cache lifetime) always rewrites; only smaller context helps then, see "Compaction" below.
 
 | Main-chat copy (275k tokens) | First token | cache_read | cache_creation |
@@ -2246,8 +2246,11 @@ execution, the scheduler also requires the owner's exact answer relay, paired ac
 and the usual checks for that run. A recurring task only needs to save its note when the note changes. The scheduler
 records an unchanged close of the original draft separately from a saved revision. A missing draft or a placeholder
 rebuilt after a restart cannot establish that nothing changed (#49805). Reconnect uses the same bounded history read.
-A later input can supersede the session status, so only a native end tied to the earlier answer can settle it then.
-Missing or ambiguous evidence leaves the result unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
+When a later input or compaction overtakes the reply, the scheduler can use the exact answer relay's completed
+execution record in place of a missing native end (#50350). Committing that record triggers another receipt check
+if the earlier observation ran first. A pending or cancelled answer cannot be counted as successful. The original
+scheduled input can itself have been superseded by the answer. Missing or ambiguous evidence leaves the result
+unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
 
 A user edit takes precedence over updates from a run that started before that edit. The editor sends the note's
 revision when changing its text. If a run already saved a newer note, the hub rejects the stale edit so the user can
@@ -3413,7 +3416,7 @@ An ordinary extension conversation is an assistant conversation (the assistant d
   The manager registers the guest's session id and tools before starting the node, as it does for a meeting's room:
   Claude Code lists the Persona MCP server's tools as it starts, and a first list asked for before the registration
   would be empty. A start that fails drops that registration.
-  The guest flag and tools live in its session state (`sessionState.Guest`) and follow a fork; a later message naming another launcher or runtime is ignored and it runs on what it started on. It gets no live snapshot and no gate proxy addresses. The node relays its MCP calls with `guest: true`.
+  The guest flag and tools live in its session state (`record.View.Guest`) and follow a fork; a later message naming another launcher or runtime is ignored and it runs on what it started on. It gets no live snapshot and no gate proxy addresses. The node relays its MCP calls with `guest: true`.
 - **Hub** (`assistant/guest.go`, setting `assistant.guests`, kept 30 days): `mcp.tools` lists and `mcp.call` runs only its tools; `assistant.context` gives it an empty snapshot; `SendParams` drops a launcher, model, runtime or permission mode picked for a message.
   While the record can't be read, every tool call is refused (the user's own conversations keep their snapshot and picks: the node enforces those for a guest itself), and a conversation the node calls a guest but the hub doesn't know gets no tools.
 
@@ -3898,9 +3901,15 @@ The model consolidates durable preferences and explicit corrections into `dreami
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if
 the note and index still match the version reviewed by the model. The assistant stores the last attempt time and checkpoints processed messages so they survive a restart. If the transcript is replaced, the new history starts a fresh checkpoint.
 
-The same switch also allows Persona to learn how the owner writes from eligible edits made before sending a message. This
-pass has its own daily limit and only updates existing contact or conversation styles after enough examples pass the
-personal-space and visibility checks. Finished-task lessons have their own switch and history.
+Setting `assistant.auto_memory` to `false` skips background preference consolidation from the main conversation and any
+enabled direction-lead sources. Once the manager reads the setting, it stops starting preference reads, model requests,
+and writes. It can still settle a write that already reached the node and honor Undo for earlier changes. With
+`assistant.auto_memory` set to `true` or omitted, `assistant.memory_dreaming` controls whether preference consolidation runs.
+
+`assistant.memory_dreaming` also allows Persona to learn how the owner writes from eligible edits made before sending a message.
+Those style proposals remain available with `assistant.auto_memory` off. The style pass has its own daily limit and only
+updates existing contact or conversation styles after enough examples pass the personal-space and visibility checks.
+Finished-task lessons have their own switch and history.
 
 The **Memory** settings page shows whether automatic organization is off, waiting or running, with the last result and
 recent history alongside it. A completed review records whether it changed a memory, found no change or failed. Changes

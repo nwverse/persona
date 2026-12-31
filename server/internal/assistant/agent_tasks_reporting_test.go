@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -100,7 +101,7 @@ func TestReportingReportSourceUsesOwnerLanguage(t *testing.T) {
 				b := &s.relays
 				b.mu.Lock()
 				defer b.mu.Unlock()
-				return append([]relayMsg(nil), b.st.Queue["lark1"]...)
+				return append([]relayMsg(nil), queueIn(b.st.Queue, "lark1")...)
 			}
 			waitFor(t, "the localized queued report", func() bool { return len(queued()) == 1 })
 			if got := queued()[0].FromTitle; got != tt.title {
@@ -180,7 +181,7 @@ func TestReportFromAReportingTodoSurvivesLaterQuietNotice(t *testing.T) {
 		b := &s.relays
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		return append([]relayMsg(nil), b.st.Queue["lark1"]...)
+		return append([]relayMsg(nil), queueIn(b.st.Queue, "lark1")...)
 	}
 	waitFor(t, "the queued reporting report", func() bool { return len(queued()) == 1 })
 	agentTurn(s, f, proto.StatusDone, "MR 提好了", 0)
@@ -307,7 +308,7 @@ func TestReportingTaskCompletionKeepsLegacyAutoClose(t *testing.T) {
 	if todo.Supervision != nil {
 		t.Fatalf("reporting fixture gained a ledger: %+v", todo.Supervision)
 	}
-	s.applyTaskDone(context.Background(), todo, time.Now(), true, taskDoneCheck{Verdict: verdictDone, Reason: "finished"}, nil)
+	s.applyTaskDone(context.Background(), todo, time.Now(), true, turns.TaskDoneCheck{Verdict: verdictDone, Reason: "finished"}, nil)
 	got := todoNow(s, todo.ID)
 	if got.DoneAt == nil || got.DoneBy != db.DoneByAuto || got.Supervision != nil {
 		t.Fatalf("reporting completion did not keep its ordinary auto-close: %+v", got)

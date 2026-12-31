@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,18 +112,18 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 func TestFoldLeavesReviewersOut(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
-		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: sourceReview}}}}
+		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}}
 	again := []proto.Session{
 		foldRow("lead", proto.StateIdle, nil),
 		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),
 	}
 	s.foldInventory("m1", again)
-	if under, _, _ := s.foldedUnder("m1", "reviewer"); again[0].Hierarchy != nil || under != "" {
+	if _, under, _, _ := s.foldedUnderWithMachine("m1", "reviewer"); again[0].Hierarchy != nil || under != "" {
 		t.Fatalf("a reviewer folded: %+v", again[0].Hierarchy)
 	}
 	other := []proto.Session{again[0], foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" })}
 	s.foldInventory("m2", other)
-	if under, _, _ := s.foldedUnder("m2", "reviewer"); under != "lead" {
+	if _, under, _, _ := s.foldedUnderWithMachine("m2", "reviewer"); under != "lead" {
 		t.Fatal("another machine's session of the reviewer's id was left out")
 	}
 }

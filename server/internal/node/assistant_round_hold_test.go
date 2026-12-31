@@ -43,7 +43,7 @@ func stoppedNow(n *Node, p *nodeassistant.Process) bool {
 
 func writeText(t *testing.T, p *nodeassistant.Process, text string) string {
 	t.Helper()
-	if err := p.WriteInput(agentexec.ProcessInput{Text: text, Content: contentOf([]map[string]any{{"type": "text", "text": text}})}); err != nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: text, Content: contentOf([]map[string]any{{"type": "text", "text": text}})}); err != nil {
 		t.Fatal(err)
 	}
 	lines := nowOf(p).Stdin.(*fakeClaudeIn).userLines()
@@ -61,7 +61,7 @@ func TestALifecycleLineBeforeTheWriteReturnsIsKept(t *testing.T) {
 		t.Fatalf("queued %q, want the message Claude Code queued as it was written", got)
 	}
 	f.failUsers = errors.New("broken pipe")
-	if err := p.WriteInput(agentexec.ProcessInput{Text: "lost", Content: contentOf([]map[string]any{{"type": "text", "text": "lost"}})}); err == nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "lost", Content: contentOf([]map[string]any{{"type": "text", "text": "lost"}})}); err == nil {
 		t.Fatal("the failed write went through")
 	}
 	if left := len(p.HeldInputs()); left != 1 {
@@ -119,7 +119,7 @@ func TestAMessageClaudeCodeHasNotSpokenOfHoldsTheProcess(t *testing.T) {
 // the reader is back at the pipe.
 func TestALineNotReadYetKeepsTheProcess(t *testing.T) {
 	n, p, _ := holdTestProc(t)
-	n.deltaMu.Lock() // the result's live-text clear waits: the reader stays on that line
+	n.deltaOrder.Lock() // the result's live-text clear waits: the reader stays on that line
 	read := make(chan struct{})
 	go func() {
 		defer close(read)
@@ -131,7 +131,7 @@ func TestALineNotReadYetKeepsTheProcess(t *testing.T) {
 	ended := time.Now()
 	waitFor(t, "the reader to be on that line for longer than a settle", func() bool { return time.Since(ended) > settleFor() })
 	stopped := stoppedNow(n, p)
-	n.deltaMu.Unlock()
+	n.deltaOrder.Unlock()
 	<-read
 	if stopped {
 		t.Fatal("stopped while a line behind the result was not read yet")
@@ -158,7 +158,7 @@ func TestARetiringRoundProcessWaitsForAQueueEdit(t *testing.T) {
 	n, p, f := holdTestProc(t, "a", "b")
 	held := p.HeldInputs()
 	ids := []string{string(held[0].ID), string(held[1].ID)}
-	p.RetireOnceSettled() // a message joined it while it worked, and the look is on its way
+	retires(t, n, p) // a message joined it while it worked, and the look is on its way
 	n.settleSoon(p)
 	feedAssistant(n, p, turnResult) // the turn they waited behind ended; both still queued
 	paused, resume := make(chan struct{}), make(chan struct{})
@@ -267,7 +267,7 @@ func TestStopSettledReleasesLockGuardsActiveAndCleansCodexKey(t *testing.T) {
 		}},
 		{name: "active recovery", set: func(n *Node, p *nodeassistant.Process) func() {
 			n.mu.Lock()
-			n.recoveryReg().Replace(map[string]*assistantTurnRecovery{p.ID(): {proc: p}})
+			n.retried(p)
 			n.mu.Unlock()
 			return func() {}
 		}},
@@ -307,7 +307,7 @@ func TestStopSettledReleasesLockGuardsActiveAndCleansCodexKey(t *testing.T) {
 
 		const sid = "77777777-7777-4777-8777-777777777777"
 		p := testProcAt(agentexec.ProcessStart{ID: sid, Agent: "codex", Cmd: &exec.Cmd{}, Stdin: &closeProbeStdin{}, Born: time.Now().Add(-time.Minute)}, agentexec.ProcessRun{TasksObserved: true}, modelExecution{})
-		nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "codex-settled-key"}, nil, nil, nil)
+		nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "codex-settled-key"}, nil)
 		quietNow(t, p)
 		n.mu.Lock()
 		n.processes.Register(sid, "", p)

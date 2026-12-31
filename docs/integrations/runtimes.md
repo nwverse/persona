@@ -595,7 +595,7 @@ its system prompt before each turn. Neither needs a memory pointer in the compac
 internal continuation keeps the current session's setting. An explicit empty directory clears it. Guest, meeting and Inbox
 sessions never receive shared memory. Remote runtimes keep the first-message index and memory tools.
 
-A **local** runtime can opt into `caps.assistant_environment`. Node then supplies `env` as an object mapping environment variable names to values on `session.start`, `session.send`, `session.modes`, and an assistant `session.fork`. This is the existing generic Assistant environment: the generated `assistant-bin` / `assistant-bins` command directory first on `PATH`, `PERSONA_ASSISTANT_BIN`, `PERSONA_SPACE`, non-proxied gate variables, and—for Auth-backed or relayed (`socket_env`) command gates—a session-scoped local gate proxy address in `base_env` reused idempotently per `(session, command)` across turns, mode changes, forks, interrupt-only assistant closes, and same-instance reconnects until an explicit runtime close, instance replacement, or disconnect past the reconnect grace window. It never contains Auth-held credentials, raw `socket_env` paths, a direct upstream replacing their proxy address, or raw secret references; the node's gate proxy injects credentials and enforces gate and space rules. Missing credentials stay absent rather than substituting the raw configuration. For eligible static proxy-authenticated Lark send/reply commands routed through `assistant_command_gate` or the node's MCP command-gate tool (`assistantGateTool`), node also declares `editable_text`, applies edited Allow answers by rewriting the JSON body inside `gateProxy` (bound once to the unmodified original request), preserves detached `pending: true` dismissals so the runtime cancels or finishes the turn cleanly without executing or retrying, and returns explicit owner deny notes (without `reason: "gate_rule"` on `assistant_command_gate`, and in the tool error result on `assistantGateTool`).
+A **local** runtime can opt into `caps.assistant_environment`. Node then supplies `env` as an object mapping environment variable names to values on `session.start`, `session.send`, `session.modes`, and an assistant `session.fork`. This is the existing generic Assistant environment: the generated `assistant-bin` / `assistant-bins` command directory first on `PATH`, `PERSONA_ASSISTANT_BIN`, `PERSONA_SPACE`, non-proxied gate variables, and—for Auth-backed or relayed (`socket_env`) command gates—a session-scoped local gate proxy address in `base_env` reused idempotently per `(session, command)` across turns, mode changes, forks, interrupt-only assistant closes, and same-instance reconnects until an explicit runtime close, instance replacement, or disconnect past the reconnect grace window. It never contains Auth-held credentials, raw `socket_env` paths, a direct upstream replacing their proxy address, or raw secret references; the node's gate proxy injects credentials and enforces gate and space rules. Missing credentials stay absent rather than substituting the raw configuration. For eligible static proxy-authenticated Lark send/reply commands routed through `assistant_command_gate` or the node's MCP command-gate tool (`assistantGateTool`), node also declares `editable_text`, applies edited Allow answers by rewriting the JSON body inside the gate proxy (bound once to the unmodified original request), preserves detached `pending: true` dismissals so the runtime cancels or finishes the turn cleanly without executing or retrying, and returns explicit owner deny notes (without `reason: "gate_rule"` on `assistant_command_gate`, and in the tool error result on `assistantGateTool`).
 
 A local Antigravity runtime that advertises `caps.assistant_write_boundary` accepts `assistant_write_boundary` and an optional
 `assistant_sandbox` argv prefix for its main conversations. While enabled, it forwards native file writes and shell calls before
@@ -937,6 +937,18 @@ limits concurrent probes to two and never resumes or resends a prompt. An unavai
 the existing session state unchanged. When the CLI streams only a generic execution error with its native warning
 prefix, the companion reports an unclassified failure without replaying the request.
 
+An answer given in Persona to a Desktop card (a permission, a question, a plan) goes to the exact trajectory and step
+that asked, after the companion has read both again. Desktop keeps the whole turn running while a step waits for the
+user, on the trajectory and on the conversation, so "running" alone does not mean that it has moved on. Desktop also
+answers without an error to a call it ignores, and may have taken an answer whose call failed, so the companion sends an
+answer once and then reads the step back. If the step still waits or cannot be read, the card stays as one to read
+(`terminal_only`) that says to check in Desktop. Only an answer that certainly never left (nothing listened, or the checks
+refused it) is asked once more, on a card that says so; after a second one the card is only to read too. Questions with
+the same text cannot be answered apart, so their card is only to read from the start. A permission to run a command
+shows the command. Desktop can name it in several places of the step; where these differ in any way, the card shows all of
+them under a sentence that says so (`integrations/antigravity/src/desktop-answers.ts`). The web
+app shows the reason of these cards on their face, not in Details.
+
 The built-in supervisor yields cleanly whenever an external `antigravity-desktop` companion is already
 connected or connects later (draining pending calls before handing over, with no duplicate processes or
 sessions), and resumes automatically if the manual companion disconnects while Antigravity Desktop is still
@@ -949,12 +961,36 @@ conversations, watches exported transcript items, starts new conversations throu
 and `session.start`), forwards text replies and settled interrupts, and supports native `rename`,
 `archive`, and `unarchive` controls through `ConversationService/UpdateConversation`.
 Desktop-UI-created conversations without an initialized configuration still require an initial turn
-in the desktop app so replies can reuse their model and tool configuration, and approvals stay in
-Antigravity Desktop. The desktop and CLI companions can run together. Override the desktop data
+in the desktop app so replies can reuse their model and tool configuration. The desktop and CLI
+companions can run together. Override the desktop data
 directory with `--desktop-dir` (or `ANTIGRAVITY_APP_DATA_DIR`), the Persona runtime socket with
 `--socket`, or the runtime identity and default model with `--runtime`, `--launcher`, `--display-name`,
 `--instance`, and `--model` (pass `--parent-stdin` when supervised over stdin). The desktop RPC
 is private and version dependent.
+
+**Permission mode** (`integrations/antigravity/src/desktop-permissions.ts`). Desktop keeps a permission preset on each
+conversation (the `permissionPreset` annotation), which counts before its project's and the global one. A row lists
+`capabilities.permission_modes` `["default","bypassPermissions"]`, and its `permission_mode` is `bypassPermissions` when the
+preset in effect is Turbo, wherever it comes from, and `default` for every other. It is left out where Desktop does not say
+what the conversation's project has. Lists wait only for the first read of the settings; later reads run beside them and
+push a new list when they change a row.
+
+`session.modes` writes only the conversation's annotation (`LanguageServerService/UpdateConversationAnnotations` with
+`mergeAnnotations`), never the project or global settings, then reads it back: Desktop accepts a field it does not know
+without an error, so a preset that does not read back is refused (`desktop_modes_not_applied`). Changes of one conversation
+run one after another, so the last one asked for stays. `bypassPermissions` writes Turbo. `default` goes back to what the
+conversation had before Persona switched it, and to Request Review where that is unknown or would be Turbo again. Where it
+had no preset of its own, `AGENT_PERMISSION_PRESET_UNSPECIFIED` takes the annotation off again (checked on 2.43.1). The
+companion keeps the earlier preset in memory from before the write, so a lost connection does not lose it; it is unknown
+after a companion restart or a profile change, or when Turbo was chosen in Desktop. The other Persona modes have no
+counterpart.
+
+A row says `modes: false`, and a change is refused with its reason, where Desktop does not have both the `permission-v2` and
+`enable-conversation-scoped-permissions` flags on (`desktop_modes_outdated`) or an organization locks or caps the preset
+below Turbo (`desktop_modes_managed`), and for sub-agents, which the row and the change tell by the same rule. A change is
+also refused for a conversation archived in Desktop and when Desktop moves to another profile meanwhile. Persona's guards
+are the same as for any runtime: an Agent's `agent_modes` needs the owner's approval, and a read-only dispatch or a visitor
+is refused before Desktop is asked.
 
 The desktop runtime implements `listHistory` and advertises `caps.history`: it enumerates every
 `brain/<uuid>` directory on disk as the uncapped catalog (the live list asks the hub for at most 200

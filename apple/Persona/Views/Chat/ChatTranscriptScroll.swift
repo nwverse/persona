@@ -1348,7 +1348,7 @@ extension ChatView {
                 .overlay(alignment: .bottom) {
                     if !floatingCollapsed {
                         Self.footerFog(under: under, floatsComposer: floatsComposer,
-                                       hasStatusRows: style == .assistant || footerPlan != nil, layout: layout)
+                                       hasStatusRows: hasFooterStatusBackdrop, layout: layout)
                     }
                 }
                 // The navigator and the arrow keep to the part of the list over the footer.
@@ -1406,6 +1406,11 @@ extension ChatView {
             // Never wider than the page offers, whatever it holds (#18438). Pinning leading alignment keeps
             // the action bar and composer horizontally anchored across keyboard height transitions (#32101).
             .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+            .background {
+                if !compactFloatingLayoutCollapsed && hasFooterStatusBackdrop {
+                    Theme.pageBackground.ignoresSafeArea(.container, edges: .bottom)
+                }
+            }
             .layoutPriority(usesShellComposer ? 1 : 0)
             #if os(iOS)
             .overlay(alignment: .top) { MessageCopyToast(menu: menu) }
@@ -2048,7 +2053,10 @@ extension ChatView {
     }
 
     @inline(never) func resolveScrollLines() -> [ChatLine] {
-        VisibleScenePolicy.permits(scenePhase) && scratch.presentationActive ? currentLines() : scratch.lines
+        _ = linesHydration.round // the rest of a chat opened with its newest blocks (`ChatTailFirst`)
+        let lines = VisibleScenePolicy.permits(scenePhase) && scratch.presentationActive ? currentLines() : scratch.lines
+        scratch.showsTail = scratch.tailWindow != nil
+        return lines
     }
 
     @inline(never) func chatScroll() -> AnyView {
@@ -2069,6 +2077,7 @@ extension ChatView {
         // Two statements: as one expression Swift 6.2 could not type-check it in time.
         let list = ScrollView {
             chatRows(store: store, lines: lines, pending: pending, questionLayout: questionLayout)
+                .environment(\.markdownUnboundedProse, usesUnboundedMarkdownProse)
                 .frame(maxWidth: readingMeasure, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 // A long code block's title bar stays under the header while the block scrolls (#25186).
@@ -2091,7 +2100,11 @@ extension ChatView {
         .onScrollTargetVisibilityChange(idType: String.self, threshold: drawnThreshold) { ids in
             guard scratch.presentationActive else { return }
             scratch.drawnLines = ids
-            if !ids.isEmpty { SDKOperations.chatDrawn(shownKey, lines: lines.count, streaming: liveShown) } // #40918
+            if !ids.isEmpty { // #40918
+                SDKOperations.chatDrawn(shownKey, lines: scratch.tailWindow?.estimatedLines(drawnLines: lines.count) ?? lines.count,
+                                        streaming: liveShown)
+                hydrateTail() // the newest blocks are on screen: now the rest of the chat
+            }
             // The oldest dozen lines start loading the page before them: by the time you reach the top it is usually
             // there (pages with screenshots run to megabytes and take seconds). Here, not an `onAppear` on every row:
             // each row the lazy list made while scrolling then ran an action and an update of the page for nothing.

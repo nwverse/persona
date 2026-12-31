@@ -216,6 +216,7 @@ type orcaAsk struct {
 	byReply bool // an asynchronous question answered with an owner message
 	toRead  bool // its card is one to read: this Orca takes the answer only in its own apps (answers.go)
 	atOnce  int  // how many times in a row its card to read ended at once
+	back    bool // its card was handed back or ran out: Orca's own window has it, and it is not put up again
 }
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
@@ -300,8 +301,16 @@ func (b *Bridge) refresh(ctx context.Context) {
 	trees = b.trees
 	snapshot := b.treesID
 	b.mu.Unlock()
+	if b.botChatsMoved(trees) {
+		b.mu.Lock()
+		b.tabsAt = time.Time{}
+		b.mu.Unlock()
+	}
 	tabs, tabTitles, tabCustomTitles := b.chatTabs(ctx, running)
 	chats := orcaOpenChats(trees, tabs)
+	if running {
+		b.recheckBots(ctx, chats)
+	}
 	names := chatNames(chats, tabTitles, tabCustomTitles, b.bots.botMeta())
 	var st *orcart.Status
 	var agents []string // the agents Orca found installed and runs as chats (bridge_start.go)
@@ -336,7 +345,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 			continue
 		}
 		entry, name := bookEntry(c.orca, c.agent, h.provider, c.tree, c.rev), names[c.orca]
-		entry.Title, entry.Named, entry.BotID, entry.Bot, entry.Home = name.title, name.named, name.botID, name.bot, name.home
+		entry.Title, entry.Named, entry.BotID, entry.Bot, entry.Home, entry.Untitled = name.title, name.named, name.botID, name.bot, name.home, name.untitled
 		entry = b.local.NoteChat(entry, now)
 		persona := entry.Persona
 		if orcaOf[persona] != "" {
@@ -373,7 +382,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	b.pushLaunchers(orcaLaunchers(agents, st, opts, b.local.LauncherModelLimit()))
 	closed, stillOpen := map[string]bool{}, len(rows)
 	rows = b.local.AppendClosed(rows, open, orcaOf, closed, now)
-	nameSpaces(rows[stillOpen:], trees, b.bots.botMeta())
+	nameSpaces(rows[stillOpen:], trees, b.bots.botMeta(), orcaOf)
 	b.mu.Lock()
 	changed := !maps.Equal(b.orcaOf, orcaOf)
 	b.mu.Unlock()
@@ -412,6 +421,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.mu.Unlock()
 	b.noteRows(rows)
+	b.keepOwn()
 	if raw, err := json.Marshal(rows); err == nil && string(raw) != b.pushed {
 		// unlisted_transcripts: none. The bridge lists the chats Orca closed itself (orcaClosedRow), so none of their
 		// Claude transcripts is left to the node as an ordinary session, which a Resume would open in a terminal.
@@ -645,7 +655,7 @@ func (b *Bridge) orcaRow(c orcaChat, h *orcaHead, e orcawire.BookEntry) *orcawir
 		Status: status, UpdatedAt: updated, Rev: rev, SpaceID: orcawire.SpaceID(c.tree.WorktreeID),
 		SpaceName: spaceName(c.tree)}
 	if e.BotID != "" || e.Bot != "" {
-		row.Bot = &orcawire.BotRef{ID: e.BotID, Name: e.Bot, Home: e.Home}
+		row.Bot = &orcawire.BotRef{ID: e.BotID, Name: e.Bot, Home: e.Home, Untitled: e.Untitled}
 	}
 	AgentFields(row, c.agent, h.provider)
 	if p := parent(c.tree.WorktreeID, c.tree.ParentWorktreeID); p != "" {
@@ -837,6 +847,8 @@ func (b *Bridge) ask(ctx context.Context, mine *orcaAsk, persona string, prompt 
 			if toRead { // nobody can answer or hand it back: it ran out, or the hub did not put it up
 				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
 				again(func(a *orcaAsk) { a.readAgain(b.now().Sub(up), b.now()) })
+			} else {
+				again(func(a *orcaAsk) { a.back = true })
 			}
 			return // else handed back to the computer: Orca's own window answers it
 		}

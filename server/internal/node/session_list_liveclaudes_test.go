@@ -91,16 +91,23 @@ func TestListStartedBoundsListPushWait(t *testing.T) {
 	listPushWait = 40 * time.Millisecond
 	t.Cleanup(func() { listPushWait = oldWait })
 
-	// Simulate an in-flight slow sessionList build in listPush.
-	n.listPush.mu.Lock()
-	n.listPush.building = true
-	n.listPush.mu.Unlock()
+	// Start a real in-flight build so listStarted must wait at most listPushWait and queue a coalesced follow-up.
+	startedBuild := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	n.listPush.Run(func(bool) {
+		select {
+		case <-startedBuild:
+		default:
+			close(startedBuild)
+		}
+		<-releaseBuild
+	}, false)
+	<-startedBuild
 	t.Cleanup(func() {
-		n.listPush.mu.Lock()
-		n.listPush.building = false
-		n.listPush.again = false
-		n.listPush.next = nil
-		n.listPush.mu.Unlock()
+		_ = c1.Close()
+		_ = c2.Close()
+		close(releaseBuild)
+		n.listPush.Drain()
 	})
 
 	start := time.Now()
@@ -120,9 +127,7 @@ func TestListStartedBoundsListPushWait(t *testing.T) {
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("listStarted blocked for %v with listPushWait=%v", elapsed, listPushWait)
 	}
-	n.listPush.mu.Lock()
-	again := n.listPush.again
-	n.listPush.mu.Unlock()
+	again := n.listPush.Again()
 	if !again {
 		t.Errorf("listStarted did not queue a coalesced follow-up list push")
 	}

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/wakemarks"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -37,11 +39,11 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	if got.DoneAt != nil {
 		t.Fatal("merged PR blindly auto-closed the open task")
 	}
-	if got.Supervision.State != beforeState || got.Supervision.State == reviewPending {
+	if got.Supervision.State != beforeState || got.Supervision.State == todobook.ReviewPending {
 		t.Fatalf("pr_merged mutated unparked supervision state %q -> %q", beforeState, got.Supervision.State)
 	}
 	if pendingReviewSignal(s, task.ID) {
-		t.Fatal("unparked PR merge emitted sigReview instead of sigPRMerged")
+		t.Fatal("unparked PR merge emitted supervisequeue.SigReview instead of sigPRMerged")
 	}
 	g, ok := pendingPRMerged(s, task.ID, task.PRURL)
 	if !ok {
@@ -77,7 +79,7 @@ func TestPRMergedWakeUnparkedStageMergeAndNeedsUser(t *testing.T) {
 				s.setTaskStage(ctx, task.ID, "merge", task.PRURL)
 			case "needs_user":
 				if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-					v.State = reviewNeedsUser
+					v.State = todobook.ReviewNeedsUser
 					return true
 				}); err != nil {
 					t.Fatal(err)
@@ -193,7 +195,7 @@ func TestPRMergedWakeReferenceOnlyPRDoesNotWake(t *testing.T) {
 }
 
 func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
-	t.Run("merge park uses sigReview without duplicate sigPRMerged", func(t *testing.T) {
+	t.Run("merge park uses supervisequeue.SigReview without duplicate sigPRMerged", func(t *testing.T) {
 		s, _, task := newPRConflictTask(t, &memStore{})
 		ctx := context.Background()
 		if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
@@ -206,7 +208,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		forge.status.State = "merged"
 		s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 		got := todoNow(s, task.ID)
-		if got.Supervision.State != reviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+		if got.Supervision.State != todobook.ReviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 			t.Fatalf("merge-parked task state=%q signals=%v, want reviewPending + [review]", got.Supervision.State, pendingKinds(s, task.ID))
 		}
 	})
@@ -223,7 +225,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		forge.status.State = "merged"
 		s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 		got := todoNow(s, task.ID)
-		if got.Supervision.State != reviewParked {
+		if got.Supervision.State != todobook.ReviewParked {
 			t.Fatalf("unrelated park was ended: state=%q", got.Supervision.State)
 		}
 		if _, ok := pendingPRMerged(s, task.ID, task.PRURL); !ok || pendingReviewSignal(s, task.ID) {
@@ -235,7 +237,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		s, _, task := newPRConflictTask(t, &memStore{})
 		ctx, now := context.Background(), time.Now()
 		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-			v.State = reviewUserCheck
+			v.State = todobook.ReviewUserCheck
 			return true
 		}); err != nil {
 			t.Fatal(err)

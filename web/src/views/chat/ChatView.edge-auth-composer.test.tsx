@@ -156,6 +156,135 @@ afterEach(() => {
 });
 
 describe("ChatView + real Composer edge-auth recovery", () => {
+  it("clears a bound workspace feed and card drafts and drops late replies after reopening", async () => {
+    const { ExtensionConversation, readConversation } = await import("../../lib/extension-conversation");
+    const { createEphemeralChat } = await import("../../lib/extension-conversation-api");
+    const { getFeedState, loadFeed, receiveFeedItems } = await import("../../lib/feed");
+    const { applyAction, getCards, getDraft, submitAction, updateDraft } = await import("../../lib/assistant-views");
+    const binding = { status: "active", mid: "hub", sid: "c1" } as const;
+    const intent = readConversation({ conversation: { scope: "list", object_ref: "obj_aaaa" } })!;
+    const origin = { manager: "work", extension: "sample", ui: "main" };
+    const visit = new ExtensionConversation(origin, intent, undefined, { binding });
+    const feedPage = (conversation: string, id: string) => json({
+      items: [{ conversation, id, at: "2026-01-01T12:00:00Z", kind: "notice", body: { text: id } }],
+    });
+    let replyFeed!: (response: Response) => void;
+    let replyCard!: (response: Response) => void;
+    const oldFeed = new Promise<Response>((resolve) => { replyFeed = resolve; });
+    const oldCard = new Promise<Response>((resolve) => { replyCard = resolve; });
+    let waitForOldFeed = false;
+    let feedMarker = "first-workspace-item";
+    const fetchFeed = vi.fn(() => waitForOldFeed ? oldFeed : Promise.resolve(feedPage("c1", feedMarker)));
+    vi.stubGlobal("fetch", (path: string) => {
+      if (path.includes("/c1/feed?")) return fetchFeed();
+      if (path.includes("/c2/feed?")) return Promise.resolve(feedPage("c2", "ordinary-item"));
+      if (path.endsWith("/views/view_example/actions")) return oldCard;
+      return Promise.resolve(json({}));
+    });
+    try {
+      await act(async () => {
+        root.render(<ChatView mid="hub" sid="c1" assistant embedded ephemeral={createEphemeralChat(visit, vi.fn())} />);
+        await loadFeed("c2");
+      });
+      await flush();
+      expect(getFeedState().feeds.c1?.map((item) => item.id)).toContain(feedMarker);
+      updateDraft("c2", "view_example", (draft) => ({ ...draft, values: { note: "ordinary draft" } }));
+      updateDraft("c1", "view_example", (draft) => ({ ...draft, values: { note: "workspace draft" } }));
+      const draws = fetchFeed.mock.calls.length;
+      waitForOldFeed = true;
+      let refresh!: Promise<void>;
+      let submit!: ReturnType<typeof submitAction>;
+      await act(async () => {
+        refresh = loadFeed("c1");
+        submit = submitAction("c1", "view_example", { action: "save", page: "", values: { note: "workspace draft" }, expectedVersion: 1, confirmed: true });
+      });
+      expect(getDraft("c1", "view_example")?.sending?.inFlight).toBe(true);
+      expect(fetchFeed).toHaveBeenCalledTimes(draws + 1);
+      act(() => { visit.dispose(); root.render(null); });
+      receiveFeedItems([{ conversation: "c1", id: "late-live-item", at: "2026-01-01T12:00:00Z", kind: "notice", body: {} }]);
+      applyAction("c1", {
+        key: "view_example", action: "save", client_msg_id: "late-live", status: "sent", revision: 1, at: "2026-01-01T12:00:00Z",
+      });
+      expect(getFeedState().feeds.c1).toBeUndefined();
+      expect(getCards().conversations.c1).toBeUndefined();
+      expect(getDraft("c1", "view_example")).toBeUndefined();
+
+      waitForOldFeed = false;
+      feedMarker = "new-visit-item";
+      const reopened = new ExtensionConversation(origin, intent, undefined, { binding });
+      try {
+        await act(async () => {
+          root.render(<ChatView mid="hub" sid="c1" assistant embedded ephemeral={createEphemeralChat(reopened, vi.fn())} />);
+        });
+        await flush();
+        expect(getFeedState().feeds.c1?.map((item) => item.id)).toEqual([feedMarker]);
+        await act(async () => {
+          replyFeed(feedPage("c1", "stale-workspace-item"));
+          replyCard(json({ action: { key: "view_example", client_msg_id: "stale", revision: 1 } }));
+          await Promise.all([refresh, submit]);
+        });
+        expect(getFeedState().feeds.c1?.map((item) => item.id)).toEqual([feedMarker]);
+        expect(getCards().conversations.c1?.actions.view_example).toBeUndefined();
+        expect(getDraft("c1", "view_example")).toBeUndefined();
+        expect(getFeedState().feeds.c2?.map((item) => item.id)).toEqual(["ordinary-item"]);
+        expect(getDraft("c2", "view_example")?.values.note).toBe("ordinary draft");
+      } finally {
+        act(() => { reopened.dispose(); root.render(null); });
+      }
+    } finally {
+      act(() => visit.dispose());
+    }
+  });
+
+  it.each([200, 403, 503])("isolates a workspace composer and send across a %i response", async (status) => {
+    const { ExtensionConversation, readConversation } = await import("../../lib/extension-conversation");
+    const { createEphemeralChat } = await import("../../lib/extension-conversation-api");
+    const { getQuotes } = await import("../../lib/drafts");
+    const visit = new ExtensionConversation({ manager: "work", extension: "sample", ui: "main" },
+      readConversation({ conversation: { scope: "list", object_ref: "obj_aaaa" } })!);
+    const { draftKey, signal } = visit;
+    const posted: string[] = [];
+    const onUncertain = vi.fn();
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      if (!path.endsWith("/messages")) return json({ items: [] });
+      posted.push(String(init.body));
+      return json({ delivered: status === 200 }, status);
+    });
+    storeDraft("hub/c1", "regular draft");
+    const writes = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      act(() => root.render(<ChatView mid="hub" sid="c1" assistant embedded
+        ephemeral={createEphemeralChat(visit, onUncertain)} />));
+      await flush();
+      expect(textarea().value).toBe("");
+      act(() => {
+        addQuote(draftKey, { text: "private-quote" });
+        addContext(draftKey, newContext("context", "Note", "/notes/example", "private-context"));
+        restoreFiles(draftKey, [{ kind: "file", path: "/uploads/private-file", name: "private-file", size: 20 }]);
+      });
+      typeText("private-body");
+      act(() => window.dispatchEvent(new Event("pagehide")));
+      await act(async () => { sendButton().click(); });
+      await flush();
+      expect(posted).toHaveLength(1);
+      for (const word of ["private-body", "private-quote", "private-context", "private-file"]) expect(posted[0]).toContain(word);
+      expect(signal.aborted).toBe(status === 403);
+      expect(onUncertain).toHaveBeenCalledTimes(status === 503 ? 1 : 0);
+      if (status === 503) expect(textarea().value).toContain("private-body");
+      expect(getState().outbox["hub/c1"] ?? []).toEqual([]);
+      expect(localStorage.getItem("draft:hub/c1")).toBe("regular draft");
+      expect(JSON.stringify(writes.mock.calls)).not.toContain("private-");
+      act(() => { visit.dispose(); root.render(null); });
+      expect(getQuotes(draftKey).list).toEqual([]);
+      expect(getContexts(draftKey)).toEqual([]);
+      expect(getComposerFiles(draftKey)).toEqual([]);
+      expect(JSON.stringify([localStorage, sessionStorage])).not.toContain("private-");
+    } finally {
+      writes.mockRestore();
+      act(() => visit.dispose());
+    }
+  });
+
   it("keeps plain-text sends out of the failed outbox and immediately restores them to the real composer and storage", async () => {
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) =>
       String(input).endsWith("/messages") ? Promise.resolve(new Response(null, { status: 302 })) : Promise.resolve(json({}))));

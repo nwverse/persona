@@ -13,6 +13,9 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // profileProbeLauncher writes a ~/.zshrc whose launcher work runs claude in profile, counting every time the shell
@@ -53,7 +56,7 @@ func TestAssistantMessageDoesNotProbeTheLauncherEachTime(t *testing.T) {
 		t.Fatalf("send: %s (%v)", answer, err)
 	}
 	f.idle(t, res.SessionID)
-	if st, _ := n.state.get(res.SessionID); st.ConfigDir != profile {
+	if st, _ := recordtest.Get(n.state, res.SessionID); st.ConfigDir != profile {
 		t.Fatalf("the conversation did not start in its launcher's profile: %q, want %q", st.ConfigDir, profile)
 	}
 	before := launcherRuns(t, runs)
@@ -159,11 +162,7 @@ func sendFirst(t *testing.T, f *cliFixture, params map[string]any) string {
 // agent-kind and model-check results kept from them (launcherProbeCached, launcherModelCheck) with them.
 func ageProbes(home string, d time.Duration) {
 	nodeassistant.DefaultProfileProbeCache().AgeHome(home, d)
-	probeCache.Lock()
-	for k, at := range probeCache.at {
-		probeCache.at[k] = at.Add(-d)
-	}
-	probeCache.Unlock()
+	mprobe.DefaultLauncherCache.ForTestAge("", d)
 	modelProbeCache.Lock()
 	for k, r := range modelProbeCache.results {
 		if strings.HasPrefix(k, home+"\x00") {
@@ -201,7 +200,7 @@ func TestAssistantStartRunsTheLauncherOnlyToStartIt(t *testing.T) {
 	if got := launcherRuns(t, runs) - before; got != 1 {
 		t.Fatalf("a cold start of the conversation ran its launcher %d times; want 1, the start itself", got)
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != profile {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != profile {
 		t.Fatalf("the restarted conversation is not in its launcher's profile: %q, want %q", st.ConfigDir, profile)
 	}
 	// A resume with no model configured asks what the launcher would run on (resumeModel): the same probe again.

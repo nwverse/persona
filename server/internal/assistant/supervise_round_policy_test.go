@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -118,7 +120,7 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 			}
 			waitsForReview(t, s, f, todo.ID, "Two ways: roll out to 10% first, or to everyone.")
 			bg := withBackgroundBG1(t, s, f)
-			wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
+			wakeRound(s, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-review"})
 			waitFor(t, "the background supervisor's message", func() bool { return len(f.noticesTo(bg)) == 1 })
 
 			raw, _ := json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo.ID, "verdict": "needs_user",
@@ -131,8 +133,8 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 			if r.IsError {
 				t.Fatalf("the background supervisor's needs_user: %s", res)
 			}
-			if st := todoNow(s, todo.ID).Supervision.State; st != reviewNeedsUser {
-				t.Fatalf("the task's state is %q, not %q", st, reviewNeedsUser)
+			if st := todoNow(s, todo.ID).Supervision.State; st != todobook.ReviewNeedsUser {
+				t.Fatalf("the task's state is %q, not %q", st, todobook.ReviewNeedsUser)
 			}
 			if bot {
 				// The decision card's header, in the bots' language, from the same string decisionConclusionCard uses

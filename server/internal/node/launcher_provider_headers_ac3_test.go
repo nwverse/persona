@@ -15,6 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -253,10 +255,10 @@ func TestProbeGatewaySendsEveryConfiguredHeader(t *testing.T) {
 	defer gw.Close()
 
 	headers := "X-Custom-Header: " + ac3HeaderValue + "\nX-Team: blue"
-	if !probeGateway(context.Background(), gw.URL, "probe-key", "primary-model", headers) {
+	if !nodeassistant.ProbeGateway(context.Background(), gw.URL, "probe-key", "primary-model", headers) {
 		t.Fatal("recovery probe did not carry every configured provider header")
 	}
-	if probeGateway(context.Background(), gw.URL, "probe-key", "primary-model", "") {
+	if nodeassistant.ProbeGateway(context.Background(), gw.URL, "probe-key", "primary-model", "") {
 		t.Fatal("header-dependent recovery probe passed without the configured headers")
 	}
 	if calls != 2 {
@@ -267,7 +269,7 @@ func TestProbeGatewaySendsEveryConfiguredHeader(t *testing.T) {
 // Header names can remain visible for configuration diagnostics, but arbitrary values are secrets too: a name without
 // "key", "token", or "auth" must not make its value safe to expose through launcher details.
 func TestLauncherDetailRedactsArbitraryProviderHeaderValues(t *testing.T) {
-	detail := LauncherDetail(Probe{Agent: "claude", Env: map[string]string{
+	detail := mprobe.LauncherDetail(mprobe.Probe{Agent: "claude", Env: map[string]string{
 		"ANTHROPIC_CUSTOM_HEADERS": "X-Custom-Header: " + ac3HeaderValue + "\nX-Team: team-secret-value",
 	}})
 	raw, err := json.Marshal(detail)
