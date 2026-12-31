@@ -399,6 +399,7 @@ type Contributes struct {
 	RepositoryProviders    []RepositoryProviderItem   `json:"repository_providers,omitempty"`
 	DeploymentVerifiers    []DeploymentVerifierItem   `json:"deployment_verifiers,omitempty"`
 	TextLookup             []TextLookupItem           `json:"text_lookup,omitempty"`
+	PeopleLookup           []PeopleLookupItem         `json:"people_lookup,omitempty"`
 	MemorySources          []MemorySourceItem         `json:"memory_sources,omitempty"`
 	DiskOffload            []DiskOffloadItem          `json:"disk_offload,omitempty"`
 	WebShells              []WebShellItem             `json:"web_shells,omitempty"`
@@ -418,7 +419,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "people_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -450,7 +451,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging":
+		case "connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "people_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -926,6 +927,23 @@ type TextLookupItem struct {
 	Name string `json:"name,omitempty"`
 	// The languages it looks up. Only "en" is accepted for now; omitted means ["en"].
 	Languages []string `json:"languages,omitempty"`
+}
+
+// PeopleLookupContributionID: identifies one people_lookup provider within its extension.
+type PeopleLookupContributionID string
+
+// String returns the ID as it is on the wire.
+func (v PeopleLookupContributionID) String() string { return string(v) }
+
+// PeopleLookupItem: A provider that resolves exact, unambiguous person identifiers in message text into inline person
+// pills and profile cards (people_lookup.resolve, people_lookup.card; people_lookup.schema.json). Needs the program
+// to speak the protocol.
+type PeopleLookupItem struct {
+	ID PeopleLookupContributionID `json:"id"`
+	// Short display label for this people source, shown on profile cards.
+	Name string `json:"name,omitempty"`
+	// Optional explicit source prefixes (for example github, lark) matched by persona://person/<prefix>/<id> links.
+	Prefixes []string `json:"prefixes,omitempty"`
 }
 
 // CodeIntelligenceContributionID: identifies one code_intelligence provider within its extension.
@@ -15714,6 +15732,108 @@ type CodeIntelError struct {
 	Revision string                  `json:"revision,omitempty"`
 }
 
+// PeopleLookupField: one labeled attribute shown on a person's profile card (for example department, team, company,
+// location, email, bio).
+type PeopleLookupField struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
+}
+
+// PeopleLookupActionKind: the safe action kind a profile card button represents: open_url opens an https external
+// page, copy_id copies a value to the clipboard, and open_chat opens a direct conversation in a messaging source when
+// supported.
+// A value this side does not know keeps its raw string and is not Valid.
+type PeopleLookupActionKind string
+
+const (
+	PeopleLookupActionKindOpenURL  PeopleLookupActionKind = "open_url"
+	PeopleLookupActionKindCopyID   PeopleLookupActionKind = "copy_id"
+	PeopleLookupActionKindOpenChat PeopleLookupActionKind = "open_chat"
+)
+
+// PeopleLookupActionKinds are the values of PeopleLookupActionKind, in order.
+var PeopleLookupActionKinds = []PeopleLookupActionKind{PeopleLookupActionKindOpenURL, PeopleLookupActionKindCopyID, PeopleLookupActionKindOpenChat}
+
+// Valid reports whether v is one of PeopleLookupActionKinds.
+func (v PeopleLookupActionKind) Valid() bool {
+	switch v {
+	case PeopleLookupActionKindOpenURL, PeopleLookupActionKindCopyID, PeopleLookupActionKindOpenChat:
+		return true
+	}
+	return false
+}
+
+// PeopleLookupAction: one safe action offered on a person's profile card.
+type PeopleLookupAction struct {
+	Kind            PeopleLookupActionKind `json:"kind"`
+	Label           string                 `json:"label"`
+	URL             string                 `json:"url,omitempty"`
+	Value           string                 `json:"value,omitempty"`
+	MessagingSource string                 `json:"messaging_source,omitempty"`
+	UserID          string                 `json:"user_id,omitempty"`
+}
+
+// PeopleLookupMatch: one exact, unambiguous person match returned by people_lookup.resolve.
+type PeopleLookupMatch struct {
+	// The exact candidate identifier from params.queries that matched.
+	Query string `json:"query"`
+	// The provider-scoped stable person identifier.
+	ID string `json:"id"`
+	// Human display name shown in the inline pill and card header.
+	Name string `json:"name"`
+	// Optional handle, login, or account prefix shown as secondary identity.
+	Handle string `json:"handle,omitempty"`
+	// Optional short subtitle such as title, department, or company.
+	Subtitle string `json:"subtitle,omitempty"`
+	// Optional https image URL or connector/messaging media ref; the manager rewrites it to /api/v1/avatars/... before
+	// returning to clients.
+	AvatarRef string `json:"avatar_ref,omitempty"`
+	// Optional https profile link.
+	URL string `json:"url,omitempty"`
+	// Optional short source badge label; falls back to the contribution's manifest name.
+	SourceLabel string               `json:"source_label,omitempty"`
+	CardFields  []PeopleLookupField  `json:"card_fields,omitempty"`
+	Actions     []PeopleLookupAction `json:"actions,omitempty"`
+	// True when people_lookup.card can fetch richer on-demand profile details.
+	HasCard bool `json:"has_card,omitempty"`
+}
+
+// PeopleLookupResolveParams: people_lookup.resolve's parameters: a bounded batch of deduplicated candidate
+// identifiers. Providers must return only exact, unambiguous matches.
+type PeopleLookupResolveParams struct {
+	Contribution PeopleLookupContributionID `json:"contribution"`
+	Queries      []string                   `json:"queries"`
+	UILang       string                     `json:"ui_lang,omitempty"`
+}
+
+// PeopleLookupResolveResult: what people_lookup.resolve answers: only the exact unique matches among the requested
+// queries.
+type PeopleLookupResolveResult struct {
+	Matches []PeopleLookupMatch `json:"matches"`
+}
+
+// PeopleLookupCardParams: people_lookup.card's parameters: fetch the full profile card for one resolved person id.
+type PeopleLookupCardParams struct {
+	Contribution PeopleLookupContributionID `json:"contribution"`
+	ID           string                     `json:"id"`
+	UILang       string                     `json:"ui_lang,omitempty"`
+}
+
+// PeopleLookupCardResult: what people_lookup.card answers: found false when the person no longer exists or cannot be
+// read.
+type PeopleLookupCardResult struct {
+	Found       bool                 `json:"found"`
+	ID          string               `json:"id,omitempty"`
+	Name        string               `json:"name,omitempty"`
+	Handle      string               `json:"handle,omitempty"`
+	Subtitle    string               `json:"subtitle,omitempty"`
+	AvatarRef   string               `json:"avatar_ref,omitempty"`
+	URL         string               `json:"url,omitempty"`
+	SourceLabel string               `json:"source_label,omitempty"`
+	CardFields  []PeopleLookupField  `json:"card_fields,omitempty"`
+	Actions     []PeopleLookupAction `json:"actions,omitempty"`
+}
+
 type RoutineFactsParams struct {
 	Contribution RoutineContributionID `json:"contribution"`
 	// Calendar date in the routine's time zone.
@@ -17539,6 +17659,7 @@ var newDef = map[string]func() any{
 	"RepositoryProviderItem":              func() any { return new(RepositoryProviderItem) },
 	"DeploymentVerifierItem":              func() any { return new(DeploymentVerifierItem) },
 	"TextLookupItem":                      func() any { return new(TextLookupItem) },
+	"PeopleLookupItem":                    func() any { return new(PeopleLookupItem) },
 	"CodeIntelligenceItem":                func() any { return new(CodeIntelligenceItem) },
 	"DiskOffloadItem":                     func() any { return new(DiskOffloadItem) },
 	"CloudHostItem":                       func() any { return new(CloudHostItem) },
@@ -18348,6 +18469,13 @@ var newDef = map[string]func() any{
 	"CodeIntelQuery":                      func() any { return new(CodeIntelQuery) },
 	"CodeIntelFileQuery":                  func() any { return new(CodeIntelFileQuery) },
 	"CodeIntelError":                      func() any { return new(CodeIntelError) },
+	"PeopleLookupField":                   func() any { return new(PeopleLookupField) },
+	"PeopleLookupAction":                  func() any { return new(PeopleLookupAction) },
+	"PeopleLookupMatch":                   func() any { return new(PeopleLookupMatch) },
+	"PeopleLookupResolveParams":           func() any { return new(PeopleLookupResolveParams) },
+	"PeopleLookupResolveResult":           func() any { return new(PeopleLookupResolveResult) },
+	"PeopleLookupCardParams":              func() any { return new(PeopleLookupCardParams) },
+	"PeopleLookupCardResult":              func() any { return new(PeopleLookupCardResult) },
 	"RoutineFactsParams":                  func() any { return new(RoutineFactsParams) },
 	"RoutineReportSection":                func() any { return new(RoutineReportSection) },
 	"RoutineFactsResult":                  func() any { return new(RoutineFactsResult) },

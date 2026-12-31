@@ -44,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -368,6 +369,7 @@ type Manager struct {
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
 	inbox               inboxSources
+	peopleLookup        *peoplelookup.Service
 	larkDefault         larkDefault
 	admin               struct {
 		extensions extensionGate

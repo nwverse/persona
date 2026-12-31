@@ -44,6 +44,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    /api/v1/messaging
 -                    /api/v1/messaging/
 -                    /api/v1/messaging/{source}/{rest...}
+-                    /api/v1/people-lookup/
 -                    /api/v1/plugins
 -                    /api/v1/plugins/
 -                    /api/v1/subscriptions
@@ -179,7 +180,6 @@ todos.write          DELETE /api/v1/tasks/{id}/external-run
 todos.write          DELETE /api/v1/tasks/{id}/spaces/{mid}/{space...}
 -                    DELETE /api/v1/tasks/{id}/terminal-cleanup
 -                    DELETE /api/v1/tasks/{id}/thread
--                    DELETE /api/v1/text-lookup/words/{word}
 -                    DELETE /api/v1/todos/{id}
 todos.write          DELETE /api/v1/todos/{id}/agents/{mid}/{sid}
 -                    DELETE /api/v1/todos/{id}/blockers/{blockerId}
@@ -787,7 +787,6 @@ tasks.plan           GET /api/v1/tasks/{id}/plans/{plan_id}
 -                    GET /api/v1/tasks/{id}/reports/{report}
 todos.read           GET /api/v1/tasks/{id}/rounds
 todos.read           GET /api/v1/tasks/{id}/timeline
--                    GET /api/v1/text-lookup
 todos.read           GET /api/v1/todos
 -                    GET /api/v1/todos/categories
 -                    GET /api/v1/todos/decisions/groups
@@ -1468,8 +1467,6 @@ tasks.plan           POST /api/v1/tasks/{id}/plans
 -                    POST /api/v1/telemetry/envelope
 -                    POST /api/v1/telemetry/web
 -                    POST /api/v1/templates/settings
--                    POST /api/v1/text-lookup/lookup
--                    POST /api/v1/text-lookup/words
 todos.write          POST /api/v1/todos
 -                    POST /api/v1/todos/accept-verifications
 -                    POST /api/v1/todos/decisions/batch

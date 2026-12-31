@@ -3,7 +3,7 @@
 A single-page, source-verified lookup for humans and Agents: **which extension point
 already covers this feature**, how it runs, and how to build and mount it. The full
 contracts, field tables and examples live in [`extensions.md`](extensions.md); this page
-is the index. It is checked against the manifest schema and the Go registry (49
+is the index. It is checked against the manifest schema and the Go registry (51
 contribution points today).
 
 > **Marketplace first.** A new vertical feature is an extension in the official
@@ -58,6 +58,7 @@ unix socket.
 | `memory_sources` | Feed the extension's graded memory entries (`memory.entries`); one per extension | RPC |
 | `repository_providers` | Add a code host to Repositories and to to-do links (`repo.parse/check/link/describe/pr_status`) | RPC |
 | `text_lookup` | Provide a dictionary for tapped words (`text_lookup.*`; English only today) | RPC |
+| `people_lookup` | Resolve exact, unambiguous person identifiers in message text into inline person pills and profile cards (`people_lookup.resolve`, `people_lookup.card`) | RPC |
 | `code_intelligence` | Provide definition/reference/hover/symbols for the file viewer (`code_intel.*`) | RPC |
 
 ## HTTP, channels and messaging

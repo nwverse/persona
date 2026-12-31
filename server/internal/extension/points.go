@@ -1126,6 +1126,16 @@ var Points = map[string]Point{
 		}
 		return id, nil
 	}},
+	// people_lookup: a provider that resolves exact person identifiers in message text into inline person pills
+	// and profile cards (people_lookup.resolve / card, people_lookup.schema.json; docs/extensions/extensions.md
+	// "Looking up people").
+	"people_lookup": {Name: "people_lookup", Namespace: "people_lookup", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a PeopleLookupItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		return a.ID.String(), checkPeopleLookup(a)
+	}},
 	// code_intelligence: a provider the built-in file viewer asks where a name is defined, implemented and used, what it
 	// is and what a file holds (code_intel.status / definition / implementation / references / hover / symbols,
 	// code_intelligence.schema.json; docs/extensions/extensions.md "Code intelligence for the file viewer").

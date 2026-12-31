@@ -107,6 +107,7 @@ var Routes = []string{
 	"/api/v1/subscriptions/",
 	"/api/v1/text-lookup",
 	"/api/v1/text-lookup/",
+	"/api/v1/people-lookup/",
 	"/api/v1/avatars/",   // AvatarsRoute
 	"/api/v1/map-tiles",  // MapTilesRoute
 	"/api/v1/map-tiles/", // MapTileRoute
