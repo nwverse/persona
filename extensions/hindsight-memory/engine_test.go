@@ -1695,6 +1695,8 @@ func TestHindsightRecallOptions(t *testing.T) {
 	for _, tc := range []struct{ settings, rerank, floor string }{
 		{`{}`, `{"prune":true}`, `{"reranker":0.25}`},
 		{`{"recall_rerank_prune":false,"recall_min_score":0.4}`, `{"prune":false}`, `{"reranker":0.4}`},
+		{`{"recall_min_score":0.5}`, `{"prune":true}`, `{"reranker":0.5}`},
+		{`{"recall_min_score":1.08}`, `{"prune":true}`, `{"reranker":0.25}`}, // saved for min_scores.final
 		{`{"recall_min_score":0}`, `{"prune":true}`, ""},
 	} {
 		cfg := config{Endpoint: e.cfg.Endpoint, Enabled: true, OwnerID: e.cfg.OwnerID}

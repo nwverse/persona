@@ -138,7 +138,7 @@ func TestConcurrentReinitAndMemoryReadsAreRaceFree(t *testing.T) {
 }
 
 func TestNormalizeConfigRejectsRecallMinScoreOutsideRange(t *testing.T) {
-	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.01, 1.01} {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.01} {
 		score := v
 		_, err := normalizeConfig(config{
 			Endpoint:       "http://127.0.0.1:8888",
