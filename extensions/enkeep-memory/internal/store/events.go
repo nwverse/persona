@@ -272,9 +272,19 @@ func (s *Store) EventsFileSize() (int64, error) {
 	return fi.Size(), nil
 }
 
-// RepairEventTailFrom inspects events.jsonl at/after minOffset and truncates an
-// incomplete or corrupt trailing partial line left by a mid-line crash so
-// subsequent appends never concatenate onto broken JSON (R4-P0-27-tail).
+// EventsFileMonth returns the YYYY-MM month of the first valid event in the
+// active events.jsonl file (empty when missing or empty).
+func (s *Store) EventsFileMonth() (string, error) {
+	if s == nil || s.NoEvents || s.Dir == "" {
+		return "", nil
+	}
+	return firstEventMonthInFile(s.eventsPath())
+}
+
+// RepairEventTailFrom inspects events.jsonl at/after minOffset and truncates
+// strictly a torn/incomplete trailing partial line at the very end of the file.
+// If any valid JSON event exists AFTER a corrupt/incomplete line (middle
+// corruption), it returns an error and refuses to truncate (R5 P0-2).
 func (s *Store) RepairEventTailFrom(minOffset int64) (bool, error) {
 	if s == nil || s.NoEvents || s.Dir == "" {
 		return false, nil
@@ -305,28 +315,31 @@ func (s *Store) RepairEventTailFrom(minOffset int64) (bool, error) {
 	br := bufio.NewReaderSize(f, eventStreamBufSize)
 	offset := minOffset
 	goodEnd := minOffset
-	repaired := false
+	sawBad := false
 	for {
 		line, rerr := br.ReadBytes('\n')
 		if len(line) > 0 {
 			hasNL := line[len(line)-1] == '\n'
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) == 0 {
-				if hasNL {
+				if !sawBad && hasNL {
 					offset += int64(len(line))
 					goodEnd = offset
-				} else {
-					repaired = true
-					break
+				} else if !hasNL {
+					sawBad = true
 				}
 			} else {
 				var ev entry.Event
-				if hasNL && json.Unmarshal(trimmed, &ev) == nil {
+				isValid := hasNL && json.Unmarshal(trimmed, &ev) == nil
+				if sawBad {
+					if isValid || json.Unmarshal(trimmed, &ev) == nil {
+						return false, errors.New("events.jsonl has middle corruption followed by valid event(s); refusing tail truncation")
+					}
+				} else if isValid {
 					offset += int64(len(line))
 					goodEnd = offset
 				} else {
-					repaired = true
-					break
+					sawBad = true
 				}
 			}
 		}
@@ -337,7 +350,7 @@ func (s *Store) RepairEventTailFrom(minOffset int64) (bool, error) {
 			return false, rerr
 		}
 	}
-	if !repaired || goodEnd >= size {
+	if !sawBad || goodEnd >= size {
 		return false, nil
 	}
 	if err := f.Truncate(goodEnd); err != nil {

@@ -668,27 +668,33 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			return nil, fmt.Errorf("mark undo journal undoing: %w", uerr)
 		}
 	}
-	// R4-P0-27-tail: capture pre-append events.jsonl boundary once, heal any
-	// torn partial line from a previous mid-line crash, and scan already-written
-	// (opID, entryID) undo events so retries never duplicate or corrupt lines.
+	// R5 P0-2: distinguish legal 0-byte offset via EventsBaseRecorded and bind
+	// offset to EventsFileMonth so cross-month rotation never applies a stale
+	// large offset to the newly rotated active events.jsonl.
 	runTag := cmdName + ":" + j.OpID
 	st.Lock()
-	if j.EventsBaseOffset == 0 {
-		if sz, serr := st.EventsFileSize(); serr != nil {
+	curMonth, _ := st.EventsFileMonth()
+	curSize, _ := st.EventsFileSize()
+	if !j.EventsBaseRecorded {
+		sz, serr := st.EventsFileSize()
+		if serr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("stat events.jsonl before undo: %w", serr)
-		} else if sz > 0 {
-			if rerr := history.RecordUndoEventsBaseOffset(hs, jp, j, sz); rerr != nil {
-				st.Unlock()
-				return nil, fmt.Errorf("record events base offset: %w", rerr)
-			}
+		}
+		if rerr := history.RecordUndoEventsBaseOffset(hs, jp, j, sz, curMonth); rerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("record events base offset: %w", rerr)
 		}
 	}
-	if _, terr := st.RepairEventTailFrom(j.EventsBaseOffset); terr != nil {
+	effectiveOffset := j.EventsBaseOffset
+	if (j.EventsFileMonth != "" && curMonth != j.EventsFileMonth) || curSize < j.EventsBaseOffset {
+		effectiveOffset = 0
+	}
+	if _, terr := st.RepairEventTailFrom(effectiveOffset); terr != nil {
 		st.Unlock()
 		return nil, fmt.Errorf("repair events.jsonl tail before undo: %w", terr)
 	}
-	if alreadyWritten, serr := st.ScanEventRunEntries(j.EventsBaseOffset, runTag); serr != nil {
+	if alreadyWritten, serr := st.ScanEventRunEntries(effectiveOffset, runTag); serr != nil {
 		st.Unlock()
 		return nil, fmt.Errorf("scan events.jsonl for prior undo events: %w", serr)
 	} else {
@@ -1689,6 +1695,12 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		OpID:             opID,
 		Snapshots:        snaps,
 		SidecarSnapshots: sealedSidecars,
+	}
+	if evSz, serr := st.EventsFileSize(); serr == nil {
+		evMonth, _ := st.EventsFileMonth()
+		journal.EventsBaseRecorded = true
+		journal.EventsBaseOffset = evSz
+		journal.EventsFileMonth = evMonth
 	}
 	journalPath, jerr := history.CreatePreparedUndoJournal(hs, resolvedJournalPath, journal, payload)
 	if jerr != nil {

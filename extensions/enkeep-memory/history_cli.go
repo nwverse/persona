@@ -546,6 +546,20 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	})
 }
 
+func kbMetaMatchesChat(meta *history.KBMeta, chatID string) bool {
+	if meta == nil {
+		return false
+	}
+	if mid := strings.TrimSpace(meta.ID); mid != "" {
+		want := strings.TrimPrefix(strings.TrimSpace(chatID), "chats/")
+		got := strings.TrimPrefix(mid, "chats/")
+		if got != want {
+			return false
+		}
+	}
+	return true
+}
+
 func blockChatsMatchesUnit(blockChats []string, chatID string, kbMeta *history.KBMeta, raw *history.RawEntry) (blocked bool, unverifiable bool) {
 	if len(blockChats) == 0 {
 		return false, false
@@ -553,9 +567,12 @@ func blockChatsMatchesUnit(blockChats []string, chatID string, kbMeta *history.K
 	if triage.BlockedChat(blockChats, chatID, "") {
 		return true, false
 	}
-	// R4-P0-05-source: verify against the single-read current KB chat metadata
-	// rather than relying on extraction-time InputMeta.
+	// R5 P0-1: require identity-matching KB metadata AND non-empty display name
+	// so blank/whitespace or mismatched chat metadata can never pass unchecked.
 	if kbMeta != nil {
+		if !kbMetaMatchesChat(kbMeta, chatID) || strings.TrimSpace(kbMeta.Name) == "" {
+			return false, true
+		}
 		if triage.BlockedChat(blockChats, chatID, kbMeta.Name) {
 			return true, false
 		}
@@ -593,21 +610,26 @@ func filterReplayProjectionForPrivacyAndForget(_ context.Context, _ history.KBRe
 	if len(cfg.PrivateKeywords) > 0 && triage.PrivateLine(p.Item.Chat, cfg.PrivateKeywords) {
 		return nil, len(p.Entries)
 	}
-	// R4-P0-05-source: also check private_keywords against current/renamed chat
-	// display name from the single-read KB metadata even when block_chats is empty.
-	if len(cfg.PrivateKeywords) > 0 && p.KBMeta != nil && p.KBMeta.Name != "" && triage.PrivateLine(p.KBMeta.Name, cfg.PrivateKeywords) {
-		return nil, len(p.Entries)
+	// R5 P0-1: when private_keywords is active and KB metadata is present,
+	// require identity match and non-empty display name, and match against it.
+	if len(cfg.PrivateKeywords) > 0 && p.KBMeta != nil {
+		if !kbMetaMatchesChat(p.KBMeta, p.Item.Chat) || strings.TrimSpace(p.KBMeta.Name) == "" {
+			return nil, len(p.Entries)
+		}
+		if triage.PrivateLine(p.KBMeta.Name, cfg.PrivateKeywords) {
+			return nil, len(p.Entries)
+		}
 	}
 	// P0-05: reuse runtime extraction-time metadata privacy check.
 	if p.ArchivedRaw != nil && history.ArchivedMetadataMatchesPrivacy(*p.ArchivedRaw, pf) {
 		return nil, len(p.Entries)
 	}
-	// R4-P0-05-source: when the active privacy policy differs from the archive's
-	// policy, re-verify against the single-read fingerprint-verified KB day and
-	// chat metadata (no second ReadDay call); fail closed if unverifiable.
+	// R4-P0-05-source & R5 P0-1: when the active privacy policy differs from the
+	// archive's policy, re-verify against the single-read fingerprint-verified KB
+	// day and identity-matching non-empty chat metadata; fail closed otherwise.
 	policyChanged := p.DoneRecord == nil || p.DoneRecord.PrivacyGuard != activeGuard
 	if activeGuard != "" && policyChanged {
-		if !p.KBVerified || p.KBDay == nil || p.KBMeta == nil {
+		if !p.KBVerified || p.KBDay == nil || !kbMetaMatchesChat(p.KBMeta, p.Item.Chat) || strings.TrimSpace(p.KBMeta.Name) == "" {
 			return nil, len(p.Entries)
 		}
 		for _, m := range p.KBDay.Messages {
@@ -991,6 +1013,12 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		OpID:                 opID,
 		Snapshots:            snaps,
 		ReplayAddedCitations: replayAddedCitations,
+	}
+	if evSz, serr := st.EventsFileSize(); serr == nil {
+		evMonth, _ := st.EventsFileMonth()
+		journal.EventsBaseRecorded = true
+		journal.EventsBaseOffset = evSz
+		journal.EventsFileMonth = evMonth
 	}
 	journalPath, jerr := history.CreatePreparedUndoJournal(hs, resolvedJournalPath, journal, payload)
 	if jerr != nil {

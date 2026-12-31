@@ -140,7 +140,9 @@ type UndoJournal struct {
 	ExpectedSidecarDigests []SidecarDigest `json:"expected_sidecar_digests,omitempty"`
 	PostDigests            []EntryDigest   `json:"post_digests,omitempty"`
 	SidecarDigests         []SidecarDigest `json:"sidecar_digests,omitempty"`
+	EventsBaseRecorded     bool            `json:"events_base_recorded,omitempty"`
 	EventsBaseOffset       int64           `json:"events_base_offset,omitempty"`
+	EventsFileMonth        string          `json:"events_file_month,omitempty"`
 	EventsAppendedIDs      []string        `json:"events_appended_ids,omitempty"`
 	SealedFile             string          `json:"sealed_file,omitempty"`
 	CleanupPending         bool            `json:"cleanup_pending,omitempty"`
@@ -954,8 +956,10 @@ func VerifyUndoJournalMAC(hs *Store, j *UndoJournal) error {
 
 // CleanupOrphanSealedPayloads removes any unpublished *.sealed file under
 // <state>/history/undo/ that is not referenced by any existing journal's
-// SealedFile or CleanupSealedFile. Must only be called while holding the
-// exclusive serve lock (R4-P1-30).
+// SealedFile, CleanupSealedFile, or OpID+".sealed". It verifies full
+// MetadataMAC integrity on EVERY *.json journal FIRST; if ANY journal fails
+// parsing, validation, or MAC check, it aborts immediately without deleting
+// any .sealed file (R5-P0-30-orphan). Must only be called under exclusive lock.
 func CleanupOrphanSealedPayloads(hs *Store) error {
 	if hs == nil {
 		return ErrStoreMissing
@@ -971,6 +975,25 @@ func CleanupOrphanSealedPayloads(hs *Store) error {
 	if err != nil {
 		return err
 	}
+	var key []byte
+	keyRead := false
+	loadKeyOnce := func() ([]byte, error) {
+		if keyRead {
+			return key, nil
+		}
+		keyRead = true
+		keyPath := filepath.Join(dir, undoKeyFileName)
+		if err := checkRegularNoSymlink(keyPath, true); err != nil {
+			return nil, fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+		}
+		b, err := os.ReadFile(keyPath)
+		if err != nil || len(b) != 32 {
+			return nil, fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+		}
+		key = b
+		return key, nil
+	}
+
 	referenced := make(map[string]bool)
 	var sealedFiles []string
 	for _, de := range entries {
@@ -986,11 +1009,22 @@ func CleanupOrphanSealedPayloads(hs *Store) error {
 			if rerr != nil {
 				return rerr
 			}
+			k, kerr := loadKeyOnce()
+			if kerr != nil {
+				return kerr
+			}
+			wantMAC, merr := computeJournalMAC(k, j)
+			if merr != nil || !undoSHA256HexRe.MatchString(j.MetadataMAC) || !hmac.Equal([]byte(j.MetadataMAC), []byte(wantMAC)) {
+				return fmt.Errorf("%w: metadata integrity MAC mismatch", ErrUndoJournalCorrupt)
+			}
 			if j.SealedFile != "" {
 				referenced[j.SealedFile] = true
 			}
 			if j.CleanupSealedFile != "" {
 				referenced[j.CleanupSealedFile] = true
+			}
+			if j.OpID != "" {
+				referenced[j.OpID+".sealed"] = true
 			}
 			continue
 		}
@@ -1018,13 +1052,17 @@ func CleanupOrphanSealedPayloads(hs *Store) error {
 }
 
 // RecordUndoEventsBaseOffset persists the pre-append events.jsonl byte boundary
-// so undo retries can heal mid-line partial tails and scan already-written undo
-// events without duplicating them (R4-P0-27-tail).
-func RecordUndoEventsBaseOffset(hs *Store, path string, j *UndoJournal, offset int64) error {
+// (with EventsBaseRecorded=true to distinguish legal 0-byte offsets from unset)
+// and active file month so retries handle empty files and month rotation cleanly.
+func RecordUndoEventsBaseOffset(hs *Store, path string, j *UndoJournal, offset int64, fileMonth ...string) error {
 	if offset < 0 {
 		offset = 0
 	}
+	j.EventsBaseRecorded = true
 	j.EventsBaseOffset = offset
+	if len(fileMonth) > 0 {
+		j.EventsFileMonth = strings.TrimSpace(fileMonth[0])
+	}
 	return UpdateUndoJournal(hs, path, j)
 }
 
