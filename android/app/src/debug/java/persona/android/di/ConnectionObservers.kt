@@ -2,6 +2,7 @@ package persona.android.di
 
 import android.content.Context
 import android.util.Log
+import androidx.core.content.edit
 import persona.core.data.ShadowSyncDriverAdapter
 import persona.core.hub.ConnectionObserver
 
@@ -11,7 +12,7 @@ internal object ConnectionObservers {
     private const val TAG = "PersonaCoreShadow"
 
     fun persist(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY, enabled).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean(KEY, enabled) }
         Log.i(TAG, "sync selection saved; applies to new connections")
     }
 
