@@ -745,14 +745,9 @@ extension AssistantSidebar {
             if s.status.isLive, !builtIn {
                 Button(role: .destructive) { ui.ending = s } label: { Label("End…", systemImage: Theme.Icon.end) }
             }
-            if menuLayout.shows(.delete, available: model.canDeleteAssistantConversation(s)) {
-                Button(role: .destructive) {
-                    ui.deleting.requestConfirmation(for: s, canDelete: true)
-                } label: {
-                    Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete)
-                }
-                .accessibilityIdentifier("sidebar-conversation-delete")
-            }
+            // Whether it can be deleted is read by the item itself, not by the row: the row neither works it out each time
+            // it is drawn nor follows what it reads (the leaders, pins and groups).
+            SidebarDeleteMenuItem(session: s, menuLayout: menuLayout) { ui.deleting.requestConfirmation(for: s, canDelete: true) }
         }, preview: {
             // The long-press preview: what it last said (the row itself shows only the title).
             VStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -1087,6 +1082,10 @@ struct ConversationRoleMenuItems: View {
 /// Reminders and Files: the menu opens, and a finger that moves on drags the row instead. Its last message is then not
 /// shown in a preview of its own: with a custom preview the press stays in the menu once it has opened, and the row no
 /// longer drags. The other rows keep that preview.
+///
+/// `.contextMenu` runs its content when the view holding it runs its body, not when the menu opens
+/// (docs/lessons/ios.md, #10231): the menu and the preview are built by views of their own (`SidebarDeferredContent`), so
+/// drawing a row neither builds its menu nor follows what the menu reads.
 struct SidebarRowMenu<Menu: View, Preview: View>: ViewModifier {
     let arranges: Bool
     @ViewBuilder let menu: () -> Menu
@@ -1094,9 +1093,34 @@ struct SidebarRowMenu<Menu: View, Preview: View>: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         if arranges {
-            content.contextMenu { menu() }
+            content.contextMenu { SidebarDeferredContent(build: menu) }
         } else {
-            content.contextMenu { menu() } preview: { preview() }
+            content.contextMenu { SidebarDeferredContent(build: menu) } preview: { SidebarDeferredContent(build: preview) }
+        }
+    }
+}
+
+/// Builds `build`'s content in a body of its own: what it reads is followed by this view, not by the one holding it.
+struct SidebarDeferredContent<Content: View>: View {
+    let build: () -> Content
+
+    var body: some View { build() }
+}
+
+/// A conversation row's Delete… item: shown only when the conversation may be deleted, which it reads itself
+/// (`AppModel.sidebarConversationRemoval`, shared by the rows drawn together); the confirmation checks again.
+struct SidebarDeleteMenuItem: View {
+    @Environment(AppModel.self) private var model
+    let session: Session
+    let menuLayout: ConversationMenuLayout
+    let delete: () -> Void
+
+    var body: some View {
+        if menuLayout.shows(.delete, available: model.sidebarConversationRemoval().canDelete(session)) {
+            Button(role: .destructive, action: delete) {
+                Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete)
+            }
+            .accessibilityIdentifier("sidebar-conversation-delete")
         }
     }
 }
