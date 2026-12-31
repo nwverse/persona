@@ -1840,7 +1840,7 @@ func routineEditRequiresOrigin(a routineEditArgs, hasDelivery bool) bool {
 	if a.Enabled != nil && *a.Enabled {
 		return true
 	}
-	if a.Title != "" || a.Prompt != "" || len(a.RunIf) != 0 || a.Time != "" || len(a.Weekdays) != 0 || a.Cron != "" ||
+	if a.Title != "" || a.Prompt != "" || len(a.RunIf) != 0 || a.Time != "" || a.Weekdays != nil || a.Cron != "" ||
 		len(a.Until) != 0 || a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.taskInboxDestination.present() ||
 		a.ExecutionMachineID != nil || a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil ||
 		a.TodoID != nil || a.Report != nil || a.CatchUp != nil || a.PageID != nil || hasDelivery || len(a.Delivery) != 0 {

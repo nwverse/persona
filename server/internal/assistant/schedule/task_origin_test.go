@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func originResolverFixture(t *testing.T, tasks []Task, runs []ScheduleRun, ledger string) (*Component, *memSettingsCAS) {
@@ -166,12 +169,17 @@ func TestToolScheduleRoutineRejectsForeignProtectedEdit(t *testing.T) {
 		{"execution_machine_id", `"execution_machine_id":"remote"`},
 		{"todo_id_clear", `"todo_id":""`},
 		{"delivery", `"delivery":{}`},
+		{"weekdays_empty", `"weekdays":[]`},
 	} {
 		t.Run(field.name, func(t *testing.T) {
 			f := newFakeHubST().withMachine()
 			h := newTestServiceSK(t, f)
 			original := Task{ID: "rt1", Title: "Routine", Prompt: "old prompt", Repeat: RepeatDaily,
-				Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "conv1"}
+				Time: "09:00", Weekdays: []int{1, 3}, Enabled: true,
+				OriginMachineID: "server", OriginSessionID: "conv1",
+				ExecutionMachineID: "server", TodoID: "todo-base",
+				RunIf:    &RoutineCheck{RoutineCheckParams: proto.RoutineCheckParams{Command: "true"}},
+				Delivery: &assistantwire.TaskDelivery{ThreadID: "om_base"}}
 			setTasks(h, original)
 			_, err := h.ToolScheduleRoutine(context.Background(), "server", "main",
 				json.RawMessage(`{"id":"rt1",`+field.raw+`}`))
@@ -180,7 +188,10 @@ func TestToolScheduleRoutineRejectsForeignProtectedEdit(t *testing.T) {
 			}
 			got, ok := taskByID(h, "rt1")
 			if !ok || got.Title != original.Title || got.Prompt != original.Prompt ||
-				got.ExecutionMachineID != original.ExecutionMachineID || got.TodoID != original.TodoID {
+				got.ExecutionMachineID != original.ExecutionMachineID || got.TodoID != original.TodoID ||
+				got.Weekdays == nil || len(got.Weekdays) != len(original.Weekdays) || got.Weekdays[0] != 1 ||
+				got.RunIf == nil || got.RunIf.Command != "true" || got.Delivery == nil ||
+				got.Delivery.ThreadID != "om_base" {
 				t.Fatalf("%s edit mutated the task: %+v", field.name, got)
 			}
 		})
@@ -214,6 +225,34 @@ func TestFollowupOnceUnauthorizedLeavesNoTask(t *testing.T) {
 	}
 }
 
+type allowTodoBook struct {
+	testPorts
+	todo ScheduledTodo
+}
+
+func (d *allowTodoBook) EnsureScheduledTodos(context.Context) error { return nil }
+func (d *allowTodoBook) ScheduledTodo(string) (ScheduledTodo, bool) { return d.todo, true }
+func (d *allowTodoBook) CanSuperviseScheduledTodo(context.Context, string, string, string) bool {
+	return true
+}
+
+func TestFollowupAuthorizedTodoIDPersists(t *testing.T) {
+	f := newFakeHubST().withMachine()
+	c := newTestServiceSK(t, f)
+	c.host = originCreationHost{Host: c.host}
+	c.todoBook = &allowTodoBook{todo: evidenceTodo{sv: evidenceSupervision{}}}
+	setTasks(c)
+	_, err := c.ToolScheduleFollowup(context.Background(), "server", "main",
+		json.RawMessage(`{"prompt":"Advance","at":"30m","todo_id":"todo-1"}`))
+	if err != nil {
+		t.Fatalf("authorized follow-up failed: %v", err)
+	}
+	tasks, _ := scheduleState(c)
+	if len(tasks) != 1 || tasks[0].TodoID != "todo-1" {
+		t.Fatalf("todo_id not persisted: %+v", tasks)
+	}
+}
+
 func TestRoutineProtectedEditMatrix(t *testing.T) {
 	sp := func(v string) *string { return &v }
 	bp := func(v bool) *bool { return &v }
@@ -241,6 +280,7 @@ func TestRoutineProtectedEditMatrix(t *testing.T) {
 		{"enabled_true", func(a *routineEditArgs) { a.Enabled = bp(true) }},
 		{"time", func(a *routineEditArgs) { a.Time = "09:00" }},
 		{"weekdays", func(a *routineEditArgs) { a.Weekdays = []int{1} }},
+		{"weekdays_empty", func(a *routineEditArgs) { a.Weekdays = []int{} }},
 		{"cron", func(a *routineEditArgs) { a.Cron = "0 * * * *" }},
 		{"until", func(a *routineEditArgs) { a.Until = json.RawMessage(`"2099-01-01T00:00:00Z"`) }},
 		{"page_id", func(a *routineEditArgs) { a.PageID = sp("page") }},

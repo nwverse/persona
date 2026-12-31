@@ -2,6 +2,7 @@ package schedule
 
 import (
 	"context"
+	"strings"
 )
 
 // originsSettingsKey and originTaskKind mirror conversation/origins.Key and conversationhistory.OriginTask. The
@@ -35,6 +36,8 @@ func (c *Component) VerifiedRunTaskFor(ctx context.Context, machine, self, taskI
 }
 
 func (c *Component) taskOriginClaim(ctx context.Context, machine, self string) (taskID, originMachine, originSession string, ok bool) {
+	machine = strings.TrimSpace(machine)
+	self = strings.TrimSpace(self)
 	if machine == "" || self == "" {
 		return "", "", "", false
 	}
