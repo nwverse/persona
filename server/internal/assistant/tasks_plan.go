@@ -755,7 +755,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			cp.ID = pending.ID
 			auditPlan = &cp
 		}
-		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, confirmOutbound, step, auditPlan, eligible) {
+		if taskapp.ReadonlyPlanAutoStartAllowed(readonlyChange, eligible, hardGate, fresh, s.autonomousCaller(ctx, machine, sessionID).Allowed() && !s.sessionSpacePolicyBlocked(ctx, machine, sessionID)) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, confirmOutbound, step, auditPlan, eligible) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
 				ctx = taskapp.WithAuditedStart(ctx, machine)
