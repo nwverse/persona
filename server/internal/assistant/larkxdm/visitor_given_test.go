@@ -347,11 +347,17 @@ func TestVisitorStartRefusedBeforeDispatchCanRetryUnderSameID(t *testing.T) {
 				if _, _, err := s.KeepStart(ctx, root, "", "mac", lc.method, p, runs, before); err == nil {
 					t.Fatalf("expected pre-dispatch refusal (%s), got nil", refusal)
 				}
-				if gave, err := s.starts.gave(s.host, lc.id); err != nil || gave {
-					t.Fatalf("refused start poisoned Given[%q]: gave=%v err=%v", lc.id, gave, err)
+				effectiveID := lc.id
+				if lc.method == send && (lc.launcher == "kiro" || lc.launcher == "opencode") && !strings.HasPrefix(lc.id, lc.launcher+"-") {
+					effectiveID = lc.launcher + "-" + lc.id
 				}
-				if kept, err := s.VisitorKept(ctx, lc.id); err != nil || kept != "" {
-					t.Fatalf("refused start kept %q as %q (err=%v)", lc.id, kept, err)
+				for _, checkID := range []string{lc.id, effectiveID} {
+					if gave, err := s.starts.gave(s.host, checkID); err != nil || gave {
+						t.Fatalf("refused start poisoned Given[%q]: gave=%v err=%v", checkID, gave, err)
+					}
+					if kept, err := s.VisitorKept(ctx, checkID); err != nil || kept != "" {
+						t.Fatalf("refused start kept %q as %q (err=%v)", checkID, kept, err)
+					}
 				}
 
 				// Clear the refusal condition and retry under the exact same id.
@@ -481,14 +487,21 @@ func TestVisitorStartConcurrentSameID(t *testing.T) {
 			s := &Service{}
 			s.Bind(h, WithWorkspaceHost(h))
 
+			// Enter the refused call BEFORE the valid call starts, hold it inside runs()
+			// until the valid call has committed, then let the refused call return UnreadLauncher.
+			refuseEntered := make(chan struct{})
 			validCommitted := make(chan struct{})
 			refuseDone := make(chan error, 1)
 			go func() {
-				<-validCommitted
 				_, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": launcher, "session_id": "shared-id"},
-					func(context.Context, string, string) (string, string, bool) { return models.UnreadLauncher, "", false }, noKnown)
+					func(context.Context, string, string) (string, string, bool) {
+						close(refuseEntered)
+						<-validCommitted
+						return models.UnreadLauncher, "", false
+					}, noKnown)
 				refuseDone <- err
 			}()
+			<-refuseEntered
 			p := map[string]any{"launcher": launcher, "session_id": "shared-id"}
 			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, p, runsFor(launcher), noKnown); err != nil {
 				t.Fatalf("%s valid start failed: %v", launcher, err)
@@ -514,18 +527,26 @@ func TestVisitorStartConcurrentSameID(t *testing.T) {
 		s := &Service{}
 		s.Bind(h, WithWorkspaceHost(h))
 
+		refuseEntered := make(chan struct{})
+		ownerCommitted := make(chan struct{})
 		var wg sync.WaitGroup
 		var ownerErr, visitorErr error
 		wg.Go(func() {
+			_, _, visitorErr = s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-race-id"},
+				func(context.Context, string, string) (string, string, bool) {
+					close(refuseEntered)
+					<-ownerCommitted
+					return models.UnreadLauncher, "", false
+				}, noKnown)
+		})
+		wg.Go(func() {
+			<-refuseEntered
 			_, finish, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-race-id"}, runsFor("codex"), noKnown)
 			ownerErr = err
+			close(ownerCommitted)
 			if finish != nil {
 				_, _ = finish("")
 			}
-		})
-		wg.Go(func() {
-			_, _, visitorErr = s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-race-id"},
-				func(context.Context, string, string) (string, string, bool) { return models.UnreadLauncher, "", false }, noKnown)
 		})
 		wg.Wait()
 		if ownerErr != nil || visitorErr == nil {
@@ -539,36 +560,60 @@ func TestVisitorStartConcurrentSameID(t *testing.T) {
 		}
 	})
 
-	t.Run("valid visitor racing owner start preserves mutual isolation", func(t *testing.T) {
-		h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
-		s := &Service{}
-		s.Bind(h, WithWorkspaceHost(h))
+	t.Run("valid visitor and owner with same explicit id are mutually exclusive", func(t *testing.T) {
+		for _, order := range []string{"owner-first", "visitor-first"} {
+			t.Run(order, func(t *testing.T) {
+				h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+				s := &Service{}
+				s.Bind(h, WithWorkspaceHost(h))
 
-		var wg sync.WaitGroup
-		var ownerFinish func(string) (bool, error)
-		var ownerErr, visitorErr error
-		wg.Go(func() {
-			_, ownerFinish, ownerErr = s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-vs-visitor"}, runsFor("codex"), noKnown)
-		})
-		wg.Go(func() {
-			_, _, visitorErr = s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-vs-visitor"}, runsFor("codex"), noKnown)
-		})
-		wg.Wait()
-		if ownerErr != nil || ownerFinish == nil {
-			t.Fatalf("owner start failed: %v", ownerErr)
-		}
-		if visitorErr == nil {
-			// Visitor committed before owner; owner answering under that id must be refused.
-			res, err := s.KeepAnswer(ctx, "", "mac", start, map[string]any{"session_id": "owner-vs-visitor"},
-				json.RawMessage(`{"session":{"session_id":"owner-vs-visitor"}}`), nil, ownerFinish)
-			if err == nil || res != nil {
-				t.Fatalf("owner answer accepted under visitor-kept id: res=%s err=%v", res, err)
-			}
-		} else {
-			_, _ = ownerFinish("")
-			if kept, err := s.VisitorKept(ctx, "owner-vs-visitor"); err != nil || kept != "" {
-				t.Fatalf("refused visitor start kept id: %q %v", kept, err)
-			}
+				const id = "owner-vs-visitor"
+				if order == "owner-first" {
+					// Hold visitor inside before() until owner commits, then let visitor attempt commit.
+					visitorEntered := make(chan struct{})
+					ownerCommitted := make(chan struct{})
+					var visitorErr error
+					var wg sync.WaitGroup
+					wg.Go(func() {
+						_, _, visitorErr = s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": id},
+							runsFor("codex"), func(context.Context, string) (func(string) (bool, error), error) {
+								close(visitorEntered)
+								<-ownerCommitted
+								return func(string) (bool, error) { return false, nil }, nil
+							})
+					})
+					<-visitorEntered
+					_, ownerFinish, ownerErr := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": id}, runsFor("codex"), noKnown)
+					close(ownerCommitted)
+					wg.Wait()
+					if ownerErr != nil || visitorErr == nil {
+						t.Fatalf("owner-first expected owner ok + visitor refused, got ownerErr=%v visitorErr=%v", ownerErr, visitorErr)
+					}
+					// Owner answering under a distinct native thread id succeeds cleanly.
+					if res, err := s.KeepAnswer(ctx, "", "mac", start, map[string]any{"session_id": id},
+						json.RawMessage(`{"session":{"session_id":"native-owner-t1"}}`), nil, ownerFinish); err != nil || res == nil {
+						t.Fatalf("owner answer under distinct native thread failed: %v", err)
+					}
+					if kept, err := s.VisitorKept(ctx, id); err != nil || kept != "" {
+						t.Fatalf("refused visitor start kept id: %q %v", kept, err)
+					}
+				} else {
+					// Visitor commits first, then owner tries to start with the same explicit id.
+					visitorP := map[string]any{"launcher": "codex", "session_id": id}
+					if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, visitorP, runsFor("codex"), noKnown); err != nil {
+						t.Fatalf("visitor-first start failed: %v", err)
+					}
+					if _, _, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": id}, runsFor("codex"), noKnown); err == nil {
+						t.Fatal("owner start unexpectedly succeeded for an explicit id already owned by a visitor")
+					}
+					// Owner starts without an explicit id remain unaffected.
+					if _, finish, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex"}, runsFor("codex"), noKnown); err != nil {
+						t.Fatalf("unkeyed owner start failed: %v", err)
+					} else if finish != nil {
+						_, _ = finish("")
+					}
+				}
+			})
 		}
 	})
 }
@@ -610,20 +655,21 @@ func TestVisitorStartReadOwnersFailureAndRecovery(t *testing.T) {
 			return true
 		})
 
-		// Restart with ownersKey unreadable.
+		// Restart with ownersKey unreadable: every launcher (including Claude with an explicit id)
+		// must reject rather than claim an id that may be in persisted Given/Stopped.
 		store.down = true
 		s := boot()
-		for _, launcher := range []string{"codex", "agy", "kiro", "pi"} {
+		for _, launcher := range []string{"codex", "agy", "kiro", "pi", "claude"} {
 			for _, id := range []string{"fresh-" + launcher, "saved-owner", "saved-stopped"} {
 				if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": launcher, "session_id": id}, runsFor(launcher), noKnown); err == nil {
 					t.Fatalf("%s/%s unexpectedly succeeded while ownersKey was unreadable", launcher, id)
 				}
 			}
 		}
-		// A refused Claude start during the outage must not poison a fresh id either.
-		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "claude", "session_id": "fresh-claude"},
-			func(context.Context, string, string) (string, string, bool) { return models.UnreadLauncher, "", false }, noKnown); err == nil {
-			t.Fatal("refused claude start unexpectedly succeeded")
+		// A fresh hub-allocated Claude id (no caller-supplied id) keeps existing degradation behavior.
+		autoClaude := map[string]any{"launcher": "claude"}
+		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, autoClaude, runsFor("claude"), noKnown); err != nil {
+			t.Fatalf("claude with fresh hub-allocated id failed while ownersKey was down: %v", err)
 		}
 
 		// Recover ownersKey readability.
@@ -652,19 +698,19 @@ func TestVisitorStartReadOwnersFailureAndRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("startsKey outage and recovery", func(t *testing.T) {
-		st := &flakyStore{testStore: &testStore{}}
+	t.Run("startsKey only outage and recovery", func(t *testing.T) {
+		// Seed ONLY startsKey (no ownersKey/Given entry) so Given cannot mask a startsKey read failure.
+		base := &testStore{}
+		if err := base.PutSetting(ctx, startsKey, map[string]string{"already-kept": "root"}); err != nil {
+			t.Fatal(err)
+		}
+		st := &startsBookDown{testStore: base, down: true}
 		boot := func() *Service {
 			h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
 			s := &Service{newID: h.allocSessionID}
 			s.Bind(h, WithWorkspaceHost(h))
 			return s
 		}
-		seed := boot()
-		if _, _, err := seed.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "already-kept"}, runsFor("codex"), noKnown); err != nil {
-			t.Fatal(err)
-		}
-		st.down = true
 		s := boot()
 		for _, id := range []string{"fresh-after-starts-down", "already-kept"} {
 			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": id}, runsFor("codex"), noKnown); err == nil {
@@ -673,10 +719,264 @@ func TestVisitorStartReadOwnersFailureAndRecovery(t *testing.T) {
 		}
 		st.down = false
 		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "already-kept"}, runsFor("codex"), noKnown); err == nil {
-			t.Fatal("codex reused already-kept id after startsKey recovered")
+			t.Fatal("codex reused already-kept id from startsKey after recovery")
 		}
 		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "fresh-after-starts-down"}, runsFor("codex"), noKnown); err != nil {
 			t.Fatalf("codex could not retry fresh id after startsKey recovered: %v", err)
 		}
 	})
+
+	t.Run("owner start during readOwners outage flushes on recovery before restart", func(t *testing.T) {
+		store := &ownerBookDown{testStore: &testStore{}, down: true}
+		boot := func() *Service {
+			h := storeHost{stopHost{testHost: &testHost{store: store.testStore}, stopped: &[]string{}}, store}
+			s := &Service{newID: h.allocSessionID}
+			s.Bind(h, WithWorkspaceHost(h))
+			return s
+		}
+		s := boot()
+		// Owner starts with explicit id while ownersKey is unreadable: kept in memory & marked dirty.
+		if _, finish, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-dirty-id"}, runsFor("codex"), noKnown); err != nil || finish == nil {
+			t.Fatalf("owner start failed during ownersKey outage: %v", err)
+		}
+		// Storage recovers. A visitor hits conflict and returns an error, but recovery must flush dirty ownerBook.
+		store.down = false
+		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-dirty-id"}, runsFor("codex"), noKnown); err == nil {
+			t.Fatal("visitor reused in-memory owner id after recovery")
+		}
+		// Manager restarts before owner answers: persisted Owners and Given must survive.
+		restarted := boot()
+		if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-dirty-id"}, runsFor("codex"), noKnown); err == nil {
+			t.Fatal("visitor reused owner id after restart; dirty ownerBook was not flushed on recovery")
+		}
+		if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "agy", "session_id": "another-fresh"}, runsFor("agy"), noKnown); err == nil {
+			t.Fatal("agy binding allowed while persisted owner start on mac was still under way after restart")
+		}
+	})
+}
+
+type startsBookDown struct {
+	*testStore
+	down bool
+}
+
+func (s *startsBookDown) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if s.down && key == startsKey {
+		return false, errLost
+	}
+	return s.testStore.Setting(ctx, key, out)
+}
+
+func (s *startsBookDown) PutSetting(ctx context.Context, key string, v any) error {
+	if s.down && key == startsKey {
+		return errLost
+	}
+	return s.testStore.PutSetting(ctx, key, v)
+}
+
+type writeThenErrStore struct {
+	*testStore
+	errOnPut bool
+}
+
+func (w *writeThenErrStore) PutSetting(ctx context.Context, key string, v any) error {
+	err := w.testStore.PutSetting(ctx, key, v)
+	if err != nil {
+		return err
+	}
+	if w.errOnPut && key == startsKey {
+		return errLost
+	}
+	return nil
+}
+
+// Kiro and OpenCode conversations prefix caller-supplied ids with "<agent>-". Both the raw caller id
+// and the prefixed runtime id must be checked for conflicts and recorded together on commit, and
+// neither may be written on refusal.
+func TestVisitorStartPrefixedRawIDProtection(t *testing.T) {
+	ctx := t.Context()
+	send, start := assistantwire.DeviceAssistantSend, assistantwire.DeviceSessionStart
+	noKnown := func(context.Context, string) (func(string) (bool, error), error) {
+		return func(string) (bool, error) { return false, nil }, nil
+	}
+	runsFor := func(launcher string) func(context.Context, string, string) (string, string, bool) {
+		return func(context.Context, string, string) (string, string, bool) {
+			return launcher, "", false
+		}
+	}
+
+	for _, rt := range []string{"kiro", "opencode"} {
+		t.Run(rt+"/owner raw blocks prefixed visitor", func(t *testing.T) {
+			h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+			s := &Service{}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			if _, finish, err := s.KeepStart(ctx, "", "", "mac", send, map[string]any{"launcher": "claude", "new_session_id": "raw-1"}, runsFor("claude"), noKnown); err != nil {
+				t.Fatal(err)
+			} else if finish != nil {
+				_, _ = finish("")
+			}
+			p := map[string]any{"launcher": rt, "new_session_id": "raw-1"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", send, p, runsFor(rt), noKnown); err == nil {
+				t.Fatalf("%s accepted raw-1 already given to owner", rt)
+			}
+			if kept, err := s.VisitorKept(ctx, rt+"-raw-1"); err != nil || kept != "" {
+				t.Fatalf("refused %s kept %s-raw-1 as %q", rt, rt, kept)
+			}
+		})
+
+		t.Run(rt+"/stopped raw blocks prefixed visitor", func(t *testing.T) {
+			h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+			s := &Service{}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			s.starts.owners(h, func(now time.Time) bool {
+				made(&s.starts.Stopped)["raw-stopped"] = now
+				return true
+			})
+			p := map[string]any{"launcher": rt, "new_session_id": "raw-stopped"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", send, p, runsFor(rt), noKnown); err == nil {
+				t.Fatalf("%s accepted stopped raw id", rt)
+			}
+		})
+
+		t.Run(rt+"/prefixed visitor blocks subsequent raw owner and visitor", func(t *testing.T) {
+			h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+			s := &Service{}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			p := map[string]any{"launcher": rt, "new_session_id": "chosen-raw"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", send, p, runsFor(rt), noKnown); err != nil {
+				t.Fatalf("%s initial start failed: %v", rt, err)
+			}
+			if p["new_session_id"] != rt+"-chosen-raw" {
+				t.Fatalf("expected prefixed id, got %v", p["new_session_id"])
+			}
+			for _, id := range []string{"chosen-raw", rt + "-chosen-raw"} {
+				if gave, err := s.starts.gave(s.host, id); err != nil || !gave {
+					t.Fatalf("expected Given[%q] to be recorded after %s commit", id, rt)
+				}
+			}
+			// Another visitor or Codex/Claude trying raw or prefixed id must be refused.
+			for _, other := range []string{"codex", "claude"} {
+				if _, _, err := s.KeepStart(ctx, "other-root", "", "mac", start, map[string]any{"launcher": other, "session_id": "chosen-raw"}, runsFor(other), noKnown); err == nil {
+					t.Fatalf("%s reused raw id committed by %s", other, rt)
+				}
+			}
+			// Owner trying raw id or prefixed id must also be refused.
+			for _, id := range []string{"chosen-raw", rt + "-chosen-raw"} {
+				if _, _, err := s.KeepStart(ctx, "", "", "mac", send, map[string]any{"launcher": "claude", "new_session_id": id}, runsFor("claude"), noKnown); err == nil {
+					t.Fatalf("owner reused %q already owned by %s visitor", id, rt)
+				}
+			}
+			// Same-root idempotent retry with either raw or prefixed id still works.
+			for _, id := range []string{"chosen-raw", rt + "-chosen-raw"} {
+				retryP := map[string]any{"launcher": rt, "new_session_id": id}
+				if _, _, err := s.KeepStart(ctx, "root", "", "mac", send, retryP, runsFor(rt), noKnown); err != nil {
+					t.Fatalf("same-root %s retry under %q failed: %v", rt, id, err)
+				}
+			}
+		})
+	}
+}
+
+// Once a self-ID launcher (Codex, Antigravity, Pi) commits a session id, even the same visitor root
+// must not reuse that id by switching to a retryable launcher (Hermes, Kiro, Claude), including
+// across manager restarts and after Given expires.
+func TestVisitorStartSelfIDLauncherNoCrossLauncherReuse(t *testing.T) {
+	ctx := t.Context()
+	start := assistantwire.DeviceSessionStart
+	noKnown := func(context.Context, string) (func(string) (bool, error), error) {
+		return func(string) (bool, error) { return false, nil }, nil
+	}
+	runsFor := func(launcher string) func(context.Context, string, string) (string, string, bool) {
+		return func(context.Context, string, string) (string, string, bool) {
+			if launcher == "pi" {
+				return "pi", "", true
+			}
+			return launcher, "", false
+		}
+	}
+
+	for _, selfLauncher := range []string{"codex", "agy", "pi"} {
+		t.Run(selfLauncher+" blocks same-root hermes/claude reuse", func(t *testing.T) {
+			st := &testStore{}
+			boot := func() *Service {
+				h := &stopHost{testHost: &testHost{store: st}, stopped: &[]string{}}
+				s := &Service{}
+				s.Bind(h, WithWorkspaceHost(h))
+				return s
+			}
+			s := boot()
+			const id = "self-id-committed"
+			p := map[string]any{"launcher": selfLauncher, "session_id": id}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, p, runsFor(selfLauncher), noKnown); err != nil {
+				t.Fatalf("%s initial start failed: %v", selfLauncher, err)
+			}
+			if selfLauncher == "agy" {
+				s.EndBinding(p)
+			}
+			for _, target := range []string{"hermes", "claude"} {
+				if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": target, "session_id": id}, runsFor(target), noKnown); err == nil {
+					t.Fatalf("%s bypassed non-retryable %s commit for same root (in-memory)", target, selfLauncher)
+				}
+			}
+			// Simulate restart AND Given TTL expiry (> givenFor ago): NoRetry must still block reuse.
+			var saved ownerBook
+			if _, err := st.Setting(ctx, ownersKey, &saved); err != nil {
+				t.Fatal(err)
+			}
+			saved.Given[id] = time.Now().Add(-2 * givenFor)
+			if err := st.PutSetting(ctx, ownersKey, saved); err != nil {
+				t.Fatal(err)
+			}
+			restarted := boot()
+			for _, target := range []string{"hermes", "claude"} {
+				if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": target, "session_id": id}, runsFor(target), noKnown); err == nil {
+					t.Fatalf("%s bypassed non-retryable %s commit after restart and Given expiry", target, selfLauncher)
+				}
+			}
+		})
+	}
+}
+
+// If PutSetting(startsKey) writes the reservation to storage and then returns an error (e.g. ack loss),
+// keep() reads back under b.mu, confirms the reservation landed, and completes commit instead of
+// falsely failing and permanently locking out the id.
+func TestVisitorStartWriteThenErrorStartsKey(t *testing.T) {
+	ctx := t.Context()
+	start := assistantwire.DeviceSessionStart
+	noKnown := func(context.Context, string) (func(string) (bool, error), error) {
+		return func(string) (bool, error) { return false, nil }, nil
+	}
+	runsFor := func(launcher string) func(context.Context, string, string) (string, string, bool) {
+		return func(context.Context, string, string) (string, string, bool) {
+			if launcher == "pi" {
+				return "pi", "", true
+			}
+			return launcher, "", false
+		}
+	}
+
+	for _, launcher := range []string{"codex", "agy", "pi"} {
+		t.Run(launcher+"/write-then-error completes commit", func(t *testing.T) {
+			st := &writeThenErrStore{testStore: &testStore{}, errOnPut: true}
+			h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
+			s := &Service{newID: h.allocSessionID}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			p := map[string]any{"launcher": launcher, "session_id": "ack-lost-id"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, p, runsFor(launcher), noKnown); err != nil {
+				t.Fatalf("%s failed despite committed startsKey write: %v", launcher, err)
+			}
+			if launcher == "agy" {
+				s.EndBinding(p)
+			}
+			st.errOnPut = false
+			// Subsequent retry must be rejected because the start was committed and dispatched.
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": launcher, "session_id": "ack-lost-id"}, runsFor(launcher), noKnown); err == nil {
+				t.Fatalf("%s allowed duplicate start after committed write-then-error", launcher)
+			}
+		})
+	}
 }
