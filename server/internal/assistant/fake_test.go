@@ -835,6 +835,8 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		return json.Marshal(map[string]any{"session": sess, "instead": instead})
 	case "session.interrupt": // a node whose agent's turn ended (settled); tests answer otherwise through f.nodes
 		return json.RawMessage(`{"ok":true,"settled":true}`), nil
+	case "session.close": // the node's receipt (okResult); tests answer otherwise through f.nodes
+		return json.RawMessage(`{"ok":true}`), nil
 	case DeviceSessionSend, proto.MethodSessionSendUnseen:
 		if f.failSend != nil {
 			return nil, f.failSend

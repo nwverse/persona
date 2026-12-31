@@ -201,6 +201,7 @@ type todoBook struct {
 	byWorkIdentity   todoMembership
 	deleted          fleetinventory.DeletedTodos
 	activeBySession  map[[2]string]string        // (machine_id, session_id) -> the open todo it works for
+	handoffHeld      map[[2]string]bool          // sessions a continuation is stopping: no link moves them (todo_handoff_hold.go)
 	refusedResumes   map[resumeAttempt]time.Time // pending manual-resume decisions, scoped to this binding
 	snapshotSyncing  map[[2]string]bool          // (machine_id, session_id) whose title is being written
 	spacesByKey      map[string]string           // "<machine_id>/<space>" -> todo_id
@@ -2339,6 +2340,12 @@ func (s *Service) writeTodoAgentLink(ctx context.Context, todoID, mid, sid, titl
 }
 
 func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, mode todoAgentLinkMode, runs ...*db.TodoRun) error {
+	s.todos.mu.RLock()
+	held := s.todos.handoffAgentHeldLocked(mid, sid) // writing is held, so no hold starts before this write ends
+	s.todos.mu.RUnlock()
+	if held {
+		return errHandoffAgentHeld
+	}
 	bound, isolated, err := s.taskConversationOf(ctx, mid, sid)
 	if err != nil {
 		return err

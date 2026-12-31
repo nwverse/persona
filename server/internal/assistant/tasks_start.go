@@ -963,6 +963,30 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 	return row, stopped, listed, nil
 }
 
+// continuedAgentPresenceRow is todoAgentStopPresenceRow for a continuation that stops a: a runtime-owned row is live
+// whatever its cached status says (taskapp.RuntimeOwned), so the handoff closes it through its runtime and keeps the
+// link when the runtime cannot confirm the close (#12475).
+func (s *Service) continuedAgentPresenceRow(ctx context.Context, a TodoAgent) (row proto.Session, stopped, listed bool, listErr error) {
+	list, err := s.sessions(ctx, a.MachineID)
+	if errors.Is(err, ErrNoDevice) {
+		return proto.Session{}, true, false, nil
+	}
+	if err != nil {
+		return proto.Session{}, false, false, err
+	}
+	row, stopped, listed = taskapp.StopPresenceRowBy(list, a.SessionID, continuedAgentDone)
+	return row, stopped, listed, nil
+}
+
+// continuedAgentDone: nothing runs row c of a continuation's predecessor. A runtime-owned row needs its runtime's
+// confirmed stop; any other row is done when it is archived or switchStopped.
+func continuedAgentDone(c proto.Session) bool {
+	if taskapp.RuntimeOwned(c) {
+		return stoppedAgent(c)
+	}
+	return c.Archived || switchStopped(c)
+}
+
 // sessionNamesID reports whether row is id or names id as another of its machine-known ids (proto.Session.Aliases).
 func sessionNamesID(row proto.Session, id string) bool {
 	return proto.SessionNamesID(row, id)
@@ -1137,13 +1161,14 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			stopped = append(stopped, a)
 			continue
 		}
-		if _, ok := s.device(ctx, a.MachineID); !ok {
+		if d, ok := s.device(ctx, a.MachineID); !ok || !d.Reachable {
+			// A computer the hub lists but cannot reach answers from its cached rows, which prove nothing stopped.
 			return nil, fmt.Errorf("continues: cannot confirm agent %s/%s stopped: its computer is unavailable", a.MachineID, a.SessionID)
 		}
 		readState := func(c context.Context) taskapp.ContinuedStopState {
 			return taskapp.ReadContinuedStopState(c, a.MachineID, a.SessionID, s.decoratedSession, s.session,
 				func(ctx context.Context) (proto.Session, bool, bool, error) {
-					return s.todoAgentStopPresenceRow(ctx, a)
+					return s.continuedAgentPresenceRow(ctx, a)
 				}, s.queuedFor)
 		}
 		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
@@ -1161,6 +1186,13 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			},
 			func() { s.endSessionCards(a.MachineID, a.SessionID) },
 			func(target proto.Session, listed bool, listErr error) error {
+				// The session list was read without the to-do's locks: check again that this to-do still owns the
+				// Agent, and hold its membership until the node answers, so no link moves it to another to-do mid-close.
+				release, err := s.todos.holdHandoffAgent(todo.ID, a)
+				if err != nil {
+					return err
+				}
+				defer release()
 				return s.stopContinuedAgent(ctx, a, target, listed, listErr)
 			},
 			func(err error) bool { return taskapp.StopErrSaysSessionGone(err, a.SessionID) },

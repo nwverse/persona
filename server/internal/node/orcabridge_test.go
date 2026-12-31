@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -299,6 +300,46 @@ func TestOrcaBridgeDoesNotClaimOtherSessions(t *testing.T) {
 	}
 	if n.runtimes.ownerOf(orcaisotest.ChatUUID) == nil {
 		t.Fatal("the bridge's own chat lost its owner")
+	}
+}
+
+// #12475: a continuation that moves a to-do off this computer closes its Orca chat through the bridge. Terminal-only
+// session.stop never reaches the chat; session.close goes to Orca under the chat's own id; a close Orca refuses or
+// cannot account for comes back to the manager as an error, never a receipt; and only a close Orca confirmed is
+// answered with the ok receipt the manager requires before it lets the Agent go.
+func TestOrcaBridgeContinuationCloseReceipt(t *testing.T) {
+	n, _, o := orcaBridgeNode(t)
+	if raw, err := nodeCall(t, n, "session.stop", map[string]any{"session_id": orcaisotest.ChatUUID}); err == nil {
+		t.Fatalf("terminal stop answered %s for an Orca chat", raw)
+	}
+	if c := o.Fake.Count("agentSession.close"); c != 0 {
+		t.Fatalf("session.stop closed the chat in Orca %d times", c)
+	}
+	for _, refused := range []any{
+		orcarttest.Fail{Code: "agent_session_operation_unknown"},
+		orcarttest.Refuse("agent_session_busy", "the chat is answering"),
+	} {
+		o.Fake.Handle("agentSession.close", func(map[string]any) any { return refused })
+		if raw, err := nodeCall(t, n, "session.close", map[string]any{"session_id": orcaisotest.ChatUUID}); err == nil {
+			t.Fatalf("a close Orca did not confirm answered %s", raw)
+		}
+	}
+	o.Fake.Handle("agentSession.close", func(map[string]any) any { return map[string]any{} })
+	raw, err := nodeCall(t, n, "session.close", map[string]any{"session_id": orcaisotest.ChatUUID})
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if err != nil || json.Unmarshal(raw, &out) != nil || !out.OK {
+		t.Fatalf("confirmed close answered %s %v, want the ok receipt", raw, err)
+	}
+	closes := o.Fake.Params("agentSession.close")
+	if len(closes) != 3 {
+		t.Fatalf("%d closes in Orca, want 3", len(closes))
+	}
+	for _, c := range closes {
+		if c["sessionId"] != orcaisotest.ChatID {
+			t.Fatalf("closed %v in Orca, want the chat %s", c, orcaisotest.ChatID)
+		}
 	}
 }
 

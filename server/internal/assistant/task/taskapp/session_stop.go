@@ -133,13 +133,18 @@ func SessionConfirmedMissing(err error) bool {
 // StopPresenceRow chooses the live terminal over stopped or non-terminal aliases
 // for continuation and replacement. Parking checks all aliases independently.
 func StopPresenceRow(list []proto.Session, id string, stoppedRow func(proto.Session) bool) (row proto.Session, stopped, listed bool) {
+	return StopPresenceRowBy(list, id, func(c proto.Session) bool { return c.Archived || stoppedRow(c) })
+}
+
+// StopPresenceRowBy is StopPresenceRow with done, not the archived flag and stoppedRow, deciding that nothing runs a row.
+func StopPresenceRowBy(list []proto.Session, id string, done func(proto.Session) bool) (row proto.Session, stopped, listed bool) {
 	live := false
 	liveHasTerminal := false
 	for _, c := range list {
 		if !proto.SessionNamesID(c, id) {
 			continue
 		}
-		cLive := !(c.Archived || stoppedRow(c))
+		cLive := !done(c)
 		cTerm := c.PaneID != "" || (c.Capabilities != nil && c.Capabilities.Terminal)
 		if !listed {
 			row = c
@@ -275,6 +280,36 @@ func StopConfirmsGone(err error, id string, legacyPane func(string) bool) bool {
 		re.Code == "" && re.Message == fmt.Sprintf("invalid session id %q", id) && legacyPane(id))
 }
 
+// RuntimeOwned reports whether a runtime, not a terminal or the assistant, owns c's process. Its row's offline,
+// interrupted or archived status is the runtime's last report, which a disconnected runtime keeps listing while its
+// Agents run on, so only the runtime's confirmed close proves such a session stopped (#12475).
+func RuntimeOwned(c proto.Session) bool {
+	return c.SourceKind == proto.SourceRuntime && !c.Assistant && c.PaneID == ""
+}
+
+// ErrStopUnconfirmed is a node answer to session.close or session.stop without its receipt: no error, but no
+// confirmation that the Agent stopped either. A handoff keeps the predecessor linked and may be retried.
+var ErrStopUnconfirmed = errors.New("the computer did not confirm that the Agent stopped")
+
+// stopReceipt is the node's answer to session.close (ok) and session.stop (stopped, false when it had already stopped).
+type stopReceipt struct {
+	OK      bool  `json:"ok"`
+	Stopped *bool `json:"stopped"`
+}
+
+// callConfirmed calls method and requires its receipt: ok for session.close, a stopped answer for any stop method.
+func callConfirmed(ctx context.Context, machineID, method, closeMethod, targetID string,
+	call func(context.Context, string, string, any, any) error) error {
+	var r stopReceipt
+	if err := call(ctx, machineID, method, map[string]any{"session_id": targetID}, &r); err != nil {
+		return err
+	}
+	if method == closeMethod && !r.OK || method != closeMethod && r.Stopped == nil {
+		return ErrStopUnconfirmed
+	}
+	return nil
+}
+
 // RuntimeCanInterruptOnly reports whether c is a non-terminal runtime session without session.close
 // whose execution is controlled by session.interrupt.
 func RuntimeCanInterruptOnly(c proto.Session) bool {
@@ -313,21 +348,25 @@ func StopContinuedAgent(
 	defer cancel()
 	switch {
 	case listErr == nil && canClose(sess):
-		return call(cctx, machineID, closeMethod, map[string]any{"session_id": targetID}, nil)
+		return callConfirmed(cctx, machineID, closeMethod, closeMethod, targetID, call)
 	case listed && RuntimeCanInterruptOnly(sess):
+		if sess.Status == proto.StatusOffline {
+			// The runtime's last report: it cannot be reached to say whether its Agent still runs.
+			return fmt.Errorf("its runtime is offline: %w", ErrStopUnconfirmed)
+		}
 		if !RuntimeSessionBusy(sess) {
 			return nil
 		}
 		return call(cctx, machineID, "session.interrupt", map[string]any{"session_id": targetID}, nil)
 	default:
-		err := call(cctx, machineID, stopMethod, map[string]any{"session_id": targetID}, nil)
+		err := callConfirmed(cctx, machineID, stopMethod, closeMethod, targetID, call)
 		canFallbackClose := listErr == nil &&
 			!sess.Assistant &&
 			sess.PaneID == "" &&
 			!(listed && UncontrollableIdleSession(sess)) &&
 			(sess.Capabilities == nil || (!sess.Capabilities.Terminal && (sess.Capabilities.Close == nil || *sess.Capabilities.Close)))
 		if canFallbackClose && IsNoTerminalStopError(err) {
-			return call(cctx, machineID, closeMethod, map[string]any{"session_id": targetID}, nil)
+			return callConfirmed(cctx, machineID, closeMethod, closeMethod, targetID, call)
 		}
 		return err
 	}
