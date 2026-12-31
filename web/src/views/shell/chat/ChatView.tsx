@@ -157,7 +157,7 @@ import { AGENT_COMMANDS, Composer, StopButton, type Outgoing } from "./Composer"
 import { CollapsibleComposer } from "./CollapsibleComposer";
 import { agentCommands, canClearTerminalSession, canRequestTerminalClear, canUseGoalCommand } from "../../../lib/composer-commands";
 import { goalCommand } from "../../../lib/goal-command";
-import { ACCOUNT_RESTRICTED_CODE, compactResendKind } from "../../../lib/api-errors";
+import { ACCOUNT_RESTRICTED_CODE, accountRestrictedError, compactResendKind } from "../../../lib/api-errors";
 import { canStartFreshSession, ASSISTANT_SEGMENTS_FEATURE, COMPACT_FEATURE } from "../../../lib/compaction";
 import { canResendFailedTurn, compactResendSupport, failedTurnHasCompletedWork, failedTurnToResend, resolveFailedTurnPayload, type OutgoingPayload } from "../../../lib/compact-resend";
 import { CLEAR_MAIN_FEATURE, clearMainContext, isClearCommand, mainCommands } from "../../../lib/main-clear";
@@ -5490,12 +5490,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const failureNote = Boolean(session && !assistant && showsFailureNote(session, { retried }));
   const botmuxNotes = Boolean(session && !assistant && (failureNote || attentionReason(session) || session.also_open_in?.length));
   const tailErrorLine = trailingTurnError(lines);
+  const accountRestricted = Boolean(
+    session && (session.turn_error_code === ACCOUNT_RESTRICTED_CODE || accountRestrictedError(session.turn_error)),
+  ) || Boolean(!detached && !viewingHistory && tailErrorLine?.info.code === ACCOUNT_RESTRICTED_CODE);
   // a turn that failed on the refusal fallback's missing model (#2528): "Continue" would send it to the same model; the
   // main conversation's setup gate would only open its missing step, as it does for every send while it holds (`deliver`)
   const canRetry =
     Boolean(tailErrorLine) && state !== "working" && !outgoing && sessionCan(session, "send") &&
     session?.turn_error_code !== FALLBACK_UNAVAILABLE && session?.turn_error_code !== "compaction_sealed" &&
-    session?.turn_error_code !== ACCOUNT_RESTRICTED_CODE &&
+    !accountRestricted &&
     compactResendKind(undefined, session?.turn_error_code) === null &&
     session?.turn_error_kind !== "unrecoverable" && !gate.blocked;
   // An exhausted recovery chain (#7824): the last error card names the cause and reset time, and Retry stays offered
@@ -5878,9 +5881,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
         onStopWait={canStopForeground && !offlineLine ? interrupt : undefined}
         stoppingWait={stopping}
         onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
+        accountRestricted={accountRestricted}
       />
     ) : null),
-    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, readOnlySession, unverifiedRestored.length, short, assistant, persona.name, echoedMessageIds, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
+    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, readOnlySession, unverifiedRestored.length, short, assistant, persona.name, echoedMessageIds, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask, accountRestricted],
   );
   // with the plan's pill showing and no status bar, "Jump to bottom" goes beside it (over the chat, they hid each other);
   // beside the bar it floats, so the bar keeps its place and width (#24239). The plan's pill keeps one wrapper either
@@ -7028,7 +7032,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
             refused={{ itemId: bannerError.item.id, items: live.items, open: openRewindAt }}
             onDismiss={dismissBanner}
             pausedUpdates={session?.assistant && session.updates_paused && !detached && !viewingHistory
-              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline) }
+              ? { session, canEdit: !readOnlySession && !archivedHere && !session.guest, offline: Boolean(offline), accountRestricted }
               : null}
           />
         ) : session?.assistant && session.updates_paused && !detached && !viewingHistory ? (
@@ -7037,6 +7041,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               session={session}
               canEdit={!readOnlySession && !archivedHere && !session.guest}
               offline={Boolean(offline)}
+              accountRestricted={accountRestricted}
             />
           </Suspense>
         ) : null}
