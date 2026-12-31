@@ -622,6 +622,23 @@ fn since_query_filters_by_updated_at() {
 }
 
 #[test]
+fn since_and_row_order_use_instants_not_local_clock_times() {
+    let input: Input = serde_json::from_value(serde_json::json!({
+        "sessions": [
+            {"machine_id":"m", "session_id":"early", "state":"idle", "updated_at":"2026-01-01T08:00:00+08:00"},
+            {"machine_id":"m", "session_id":"later", "state":"idle", "updated_at":"2025-12-31T18:30:00.001-05:30"},
+            {"machine_id":"m", "session_id":"old", "state":"idle", "updated_at":"2025-12-31T23:59:59Z"},
+            {"machine_id":"m", "session_id":"invalid", "state":"idle", "updated_at":"2026-01-01T01:00:00+00:60"}
+        ],
+        "machines":[{"id":"m", "name":"Machine"}], "pins":{}, "mutes":{},
+        "settings":{"grouping":"state", "quick":"all", "query":"since:24h", "now":"2026-01-02T08:00:00+08:00"}
+    }))
+    .unwrap();
+    let result = persona_core::sort::project(&input);
+    assert_eq!(result.groups[0].rows, ["m/later", "m/early"]);
+}
+
+#[test]
 fn background_waiting_quick_filter_shows_only_rank_4() {
     // BackgroundWaiting quick filter should only show rank-4 (background waiting) section.
     let input: Input = serde_json::from_value(serde_json::json!({
