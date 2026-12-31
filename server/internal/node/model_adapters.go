@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agymodels"
@@ -19,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/omp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,7 +34,7 @@ import (
 type modelAdapters struct {
 	once  sync.Once
 	table agentexec.Registry
-	agy   *agyModelRuns
+	agy   *agymodels.Runs
 }
 
 func (n *Node) modelAdapterTable() *agentexec.Registry {
@@ -50,7 +52,10 @@ func (n *Node) modelAdapterTable() *agentexec.Registry {
 				panic("node model adapters: " + err.Error())
 			}
 		}
-		n.adapters.agy = newAgyModelRuns(n)
+		if n.adapters.agy == nil {
+			wire := agyModelRunWire{n: n}
+			n.adapters.agy = agymodels.New(wire, wire, agy.ConfirmedKeychainStamp, agyModelRunSanitizer{}, n.bin)
+		}
 		for family, invoker := range map[agentexec.Family]agentexec.ModelInvoker{
 			agentexec.FamilyClaude: claudemodels.NewInvoker(claudeRunHost{n}),
 			agentexec.FamilyCodex:  codexmodels.NewInvoker(n.codexRunDeps()),
@@ -323,4 +328,117 @@ func (c nativeAgyCompanion) Same() bool {
 	dir := c.h.agyDataDir()
 	return err == nil && (c.n.isBuiltinAgyRuntime(c.h) || c.h.localAgyRuntime()) &&
 		filepath.IsAbs(dir) && sameDir(dir, c.root) && sameDir(dir, c.n.agyDataRoot())
+}
+
+// agyModelRunWire resolves the node facts the Antigravity model.run owner asks for. It holds no run state: one
+// Resolve gathers the launcher channel, executable and shell facts that the execution package reads by value.
+type agyModelRunWire struct{ n *Node }
+
+func (w agyModelRunWire) Resolve(ctx context.Context, p proto.ModelRunParams, builtinBacked bool) (context.Context, agymodels.Facts, func()) {
+	n := w.n
+	id, isProfile := strings.CutPrefix(p.Launcher, agyProfilePrefix)
+	var done func()
+	finish := func() {}
+	if isProfile {
+		ctx, done = n.trackAgyProfileCall(ctx, id)
+		finish = func() {
+			n.quotaWindows().NoteProfileUse(p.Launcher) // its quota is read again shortly
+			done()
+		}
+	} else if n.launcherRemoteAgent(p.Launcher) {
+		return ctx, agymodels.NewFacts(agymodels.WithRemoteAgentOnly(true)), nil
+	}
+
+	home, dataRoot := n.home, n.agyDataRoot()
+	var builtinBin string
+	if isProfile || builtinBacked {
+		builtinBin = n.builtinAgyExecutable()
+	}
+	l, env, provider, channelReady := n.agyManagedChannel(ctx, p.Launcher)
+	_, channelRegistered := n.managed.Launcher(p.Launcher)
+	launcherCommand := ""
+	shell, shellFlagValue := "", ""
+	if !isProfile {
+		launcherCommand = n.launcherForScript(p.Launcher)
+		shell = loginShellProgram()
+		shellFlagValue = shellFlag(shell)
+	}
+	var warmProxy *sourceproxy.Lazy
+	if channelReady {
+		warmProxy = n.sourceProxyLazy()
+	}
+	facts := agymodels.NewFacts(
+		agymodels.WithLocations(home, dataRoot),
+		agymodels.WithBuiltinExecutable(builtinBin),
+		agymodels.WithLauncherCommand(launcherCommand),
+		agymodels.WithChannel(l, env, provider, channelRegistered, channelReady),
+		agymodels.WithWarmProxy(warmProxy),
+		agymodels.WithShell(shell, shellFlagValue),
+		agymodels.WithBinary(func(ctx context.Context, managed bool, launcher string) (string, error) {
+			if managed {
+				return agentExecutable("agy")
+			}
+			path, _ := shellAgentPath(ctx, launcher)
+			return path, nil
+		}),
+	)
+	if !isProfile {
+		return ctx, facts, nil
+	}
+	return ctx, facts, finish
+}
+
+func (w agyModelRunWire) ColdSourceProxy() *sourceproxy.Lazy {
+	n := w.n
+	if n == nil {
+		return nil
+	}
+	return n.sourceProxyLazy()
+}
+
+func (w agyModelRunWire) OrchestratorCatalog(ctx context.Context, name string) []proto.AgentModel {
+	n := w.n
+	if c, err := n.launcherModels(ctx, name, agyAgent, false); err == nil {
+		return c.Models
+	}
+	if c, ok := n.agyRuntimeModels(); ok {
+		return c.Models
+	}
+	return nil
+}
+
+func (w agyModelRunWire) Runtime(name string) (managed, hasRuntime, builtin bool, label, quotaScope string) {
+	n := w.n
+	_, managed = n.managed.Launcher(name)
+	rt := n.runtimeOf(name)
+	if rt == nil {
+		return managed, false, false, "", ""
+	}
+	if !n.isBuiltinAgyRuntime(rt) {
+		return managed, true, false, rt.label(), ""
+	}
+	rt.mu.Lock()
+	runtimeName := rt.hello.Runtime
+	rt.mu.Unlock()
+	return managed, true, true, "", n.runtimeQuotaScope(runtimeName, name)
+}
+
+func (w agyModelRunWire) QuotaScope(name string) string {
+	for _, l := range usagequota.LauncherQuotaScopes(w.n.cachedLaunchers(), realPath) {
+		if l.Name == name {
+			return l.QuotaScope
+		}
+	}
+	return ""
+}
+
+// agyModelRunSanitizer adapts checkOutput/redactCheck/clipText to the warm worker output port.
+type agyModelRunSanitizer struct{}
+
+func (agyModelRunSanitizer) SummarizeOutput(s string) string {
+	return textfmt.LauncherErrorSummary(redactCheck(textfmt.StripTerminalEscapes(s)), 400)
+}
+
+func (agyModelRunSanitizer) RedactAndClip(s string, n int) string {
+	return textfmt.ClipText(redactCheck(s), n)
 }
