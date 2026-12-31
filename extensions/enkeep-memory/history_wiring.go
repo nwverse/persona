@@ -438,6 +438,58 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			preEv = inPlanEvByID[e.ID]
 			needHydrate = false
 		}
+		// R4-P1-2: align CLI/replay commit planning with runtime Curator.Observe
+		// overlap-twin merging so two different-ID candidates citing the same
+		// line/quote with high text similarity merge into the lexicographically
+		// smallest matching live twin instead of splitting into a second entry.
+		if preBase == nil && entry.ToolErrorKey(e) == "" {
+			var bestTwin *entry.Entry
+			var bestSrc string // "plan", "overlay", or "hot"
+			consider := func(t *entry.Entry, src string) {
+				if t == nil {
+					return
+				}
+				if bestTwin == nil || t.ID < bestTwin.ID {
+					bestTwin = t
+					bestSrc = src
+				} else if t.ID == bestTwin.ID {
+					// Prefer newer overlay/in-plan version for the same ID.
+					if src == "plan" || (src == "overlay" && bestSrc == "hot") {
+						bestTwin = t
+						bestSrc = src
+					}
+				}
+			}
+			consider(curate.FindOverlapTwin(st.S, inPlanByID, e), "plan")
+			if len(overlay) > 0 {
+				consider(curate.FindOverlapTwin(st.S, overlay, e), "overlay")
+			}
+			consider(curate.FindOverlapTwin(st.S, st.S.Entries, e), "hot")
+			if bestTwin != nil {
+				if isProtected(bestTwin) {
+					plan.SkippedProtected++
+					continue
+				}
+				// Always bind to the newest in-plan/overlay snapshot for bestTwin.ID if present.
+				if pTwin, ok := inPlanByID[bestTwin.ID]; ok {
+					preBase = pTwin
+					preEv = inPlanEvByID[bestTwin.ID]
+					needHydrate = false
+				} else if oTwin, ok := overlay[bestTwin.ID]; ok && oTwin != nil {
+					preBase = oTwin
+					preEv = oTwin.Evidence
+					needHydrate = false
+				} else {
+					hotEv, evErr := st.S.EntryEvidenceStrict(bestTwin)
+					if evErr != nil {
+						return nil, fmt.Errorf("read lazy evidence for overlap twin %s: %w", bestTwin.ID, evErr)
+					}
+					preBase = bestTwin
+					preEv = hotEv
+					needHydrate = true
+				}
+			}
+		}
 		merged, mergedEv, action := history.PrepareEntryForCommit(e, preBase, e.Evidence, preEv, st.S.Tombstones)
 		switch action {
 		case history.CommitSkip:
@@ -451,13 +503,14 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			// Hydrate all lazy dimensions (Evidence, MemberSummary, and serve-slimmed
 			// cold fields such as ActiveDays and Impact.Action) strictly before writing
 			// so PutNewEntry's lazy-key cleanup can never drop unloaded fields.
-			fullEx, herr := st.HydrateEntryFullStrictLocked(e.ID)
+			hydrateID := preBase.ID
+			fullEx, herr := st.HydrateEntryFullStrictLocked(hydrateID)
 			if herr != nil {
-				return nil, fmt.Errorf("hydrate existing entry %s before history merge: %w", e.ID, herr)
+				return nil, fmt.Errorf("hydrate existing entry %s before history merge: %w", hydrateID, herr)
 			}
 			fullEv, evErr := st.S.EntryEvidenceStrict(fullEx)
 			if evErr != nil {
-				return nil, fmt.Errorf("read hydrated evidence for entry %s: %w", e.ID, evErr)
+				return nil, fmt.Errorf("read hydrated evidence for entry %s: %w", hydrateID, evErr)
 			}
 			preBase = fullEx
 			preEv = fullEv
@@ -507,7 +560,7 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			inPlanPosByID[merged.ID] = len(plan.ToWrite)
 			plan.ToWrite = append(plan.ToWrite, merged)
 			plan.Sizes = append(plan.Sizes, int64(len(b)))
-			if existingByIdx[i] == nil {
+			if preBase == nil {
 				plan.AddedIDs = append(plan.AddedIDs, merged.ID)
 			} else {
 				plan.MergedIDs = append(plan.MergedIDs, merged.ID)

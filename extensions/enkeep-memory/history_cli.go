@@ -835,14 +835,15 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 
 	out := &historyReplayReport{
-		Command:        "history-replay",
-		DryRun:         !opts.Apply,
-		Apply:          opts.Apply,
-		Month:          month,
-		AsOf:           opts.AsOf,
-		Report:         rep,
-		EntryIDsAdded:  []string{},
-		EntryIDsMerged: []string{},
+		Command:                        "history-replay",
+		DryRun:                         !opts.Apply,
+		Apply:                          opts.Apply,
+		Month:                          month,
+		AsOf:                           opts.AsOf,
+		Report:                         rep,
+		SkippedUnverifiedIdentityUnits: rep.SkippedUnverifiedIdentityUnits,
+		EntryIDsAdded:                  []string{},
+		EntryIDsMerged:                 []string{},
 	}
 
 	st.Lock()

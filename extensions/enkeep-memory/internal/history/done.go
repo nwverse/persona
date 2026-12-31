@@ -1,7 +1,9 @@
 package history
 
 import (
+	"bytes"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -103,20 +105,83 @@ func (s *Store) ExtractDone() *ExtractDoneStore {
 
 // Append persists one done marker and updates the folded index.
 func (d *ExtractDoneStore) Append(rec ExtractDoneRecord) error {
+	return d.AppendBatch([]ExtractDoneRecord{rec})
+}
+
+// AppendBatch persists one or more done markers atomically in a single
+// contiguous log write+fsync (with truncate rollback on failure) and updates
+// the folded index only after durable sync succeeds (R4-P0-2).
+func (d *ExtractDoneStore) AppendBatch(recs []ExtractDoneRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if rec.Key == "" {
-		rec.Key = QueueKey(rec.Chat, rec.Day, rec.Fingerprint)
+	if err := d.loadLocked(); err != nil {
+		return err
 	}
-	if err := d.log.AppendJSON(rec); err != nil {
+	normRecs := make([]ExtractDoneRecord, len(recs))
+	lines := make([][]byte, len(recs))
+	for i, rec := range recs {
+		if rec.Key == "" {
+			rec.Key = QueueKey(rec.Chat, rec.Day, rec.Fingerprint)
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(rec); err != nil {
+			return err
+		}
+		normRecs[i] = rec
+		lines[i] = bytes.TrimRight(buf.Bytes(), "\n")
+	}
+	if err := d.log.AppendLines(lines); err != nil {
 		return err
 	}
 	if d.cache == nil {
 		d.cache = map[string]ExtractDoneRecord{}
 	}
-	d.cache[rec.Key] = rec
+	for _, rec := range normRecs {
+		d.cache[rec.Key] = rec
+	}
 	d.cacheOK = true
 	return nil
+}
+
+// PeerRecordsForDay returns committed ExtractDoneRecords of the same chat
+// whose multi-day pack SourceDays/SourceDayFingerprints cover (day, fp),
+// ordered newest-first by At. Used as defense-in-depth recovery when a crash
+// persisted a peer day's done marker in a multi-day pack before this day's
+// own done marker was written (R4-P0-2).
+func (d *ExtractDoneStore) PeerRecordsForDay(chat, day, fp string) ([]ExtractDoneRecord, error) {
+	if chat == "" || day == "" || fp == "" {
+		return nil, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.loadLocked(); err != nil {
+		return nil, err
+	}
+	var out []ExtractDoneRecord
+	for _, rec := range d.cache {
+		if rec.Chat != chat || rec.Day == day || len(rec.SourceDays) <= 1 {
+			continue
+		}
+		if !slices.Contains(rec.SourceDays, day) {
+			continue
+		}
+		if rec.SourceDayFingerprints[day] != fp {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].At != out[j].At {
+			return out[i].At > out[j].At
+		}
+		return out[i].Key > out[j].Key
+	})
+	return out, nil
 }
 
 // loadLocked folds the whole log into the latest record per key.

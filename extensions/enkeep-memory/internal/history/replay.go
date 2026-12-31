@@ -234,6 +234,11 @@ func doneRecordMatchesArchive(rec ExtractDoneRecord, e RawEntry, month string) b
 	if rec.Key != "" && rec.Key != QueueKey(rec.Chat, rec.Day, rec.Fingerprint) {
 		return false
 	}
+	// R4-P0-1: when extract-done binds an exact ArchiveDigest, strictly require
+	// the selected RawEntry to match that digest (never vouch for another version).
+	if rec.ArchiveDigest != "" && ArchiveDigest(e) != rec.ArchiveDigest {
+		return false
+	}
 	return true
 }
 
@@ -476,14 +481,19 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 	for _, g := range groups {
 		var chosen RawEntry
 		var err error
-		// R3-P0-1: when extract-done binds this key to a specific ArchiveDigest,
-		// select that exact committed revision rather than an orphaned uncommitted
-		// Phase-A RawEntry appended later under the same ArchiveKey.
+		// R3-P0-1 & R4-P0-1: when extract-done binds this key to a specific
+		// ArchiveDigest, strictly require that exact committed revision. If it
+		// is missing from the monthly archive, refuse to fall back to another
+		// uncommitted/different RawEntry under the same ArchiveKey. Only legacy
+		// records with ArchiveDigest == "" use the last-valid compatibility path.
 		if len(g.records) > 0 {
 			if rec, hasRec := doneByArchiveKey[g.records[0].Key]; hasRec && rec.ArchiveDigest != "" {
-				if matched, ok := selectRawEntryByDigest(g.records, rec.ArchiveDigest); ok {
-					chosen = matched
+				matched, ok := selectRawEntryByDigest(g.records, rec.ArchiveDigest)
+				if !ok {
+					rep.SkippedUnverifiedIdentityUnits++
+					continue
 				}
+				chosen = matched
 			}
 		}
 		if chosen.Key == "" {

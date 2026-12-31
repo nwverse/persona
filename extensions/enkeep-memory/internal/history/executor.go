@@ -572,21 +572,6 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	} else {
 		rep.DoneTailRepaired = repaired
 	}
-	// R3-P1-4: repair proven trailing gzip member tears on monthly raw archives
-	// at startup of a writable execution round; mid-archive corruption is
-	// reported via addError without destructive truncation.
-	if arch, aerr := deps.Store.RawArchive(); aerr == nil {
-		if months, merr := arch.Months(); merr == nil {
-			for _, m := range months {
-				repaired, rerr := arch.RepairCorruptTail(m)
-				if rerr != nil {
-					addError("repair raw archive tail %s: %v", m, rerr)
-				} else if repaired {
-					logf("history raw archive: repaired torn trailing gzip member in %s", m)
-				}
-			}
-		}
-	}
 
 	// With a horizon configured, current-era days are owned by the online lane. Terminate
 	// any stale pending current items left by older builds before loading the queue. The
@@ -945,6 +930,58 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		return finish(), nil
 	}
 
+	// R4-P1-3: run streaming, ctx-cancellable trailing-tear verification ONLY on
+	// the target months actually needed by this round's ranked units, strictly
+	// AFTER window/memory/yield/scope guards. Unrelated historical months are
+	// never opened, and any month proven to have unrepairable corruption is
+	// marked so subsequent Append calls refuse to write into it.
+	if arch, aerr := deps.Store.RawArchive(); aerr == nil {
+		targetMonthSet := make(map[string]bool, len(ranked))
+		for _, r := range ranked {
+			if len(r.Item.Day) >= 7 {
+				targetMonthSet[r.Item.Day[:7]] = true
+			}
+			if rec, has, derr := done.Latest(r.Item.Chat, r.Item.Day, r.Item.Fingerprint); derr == nil && has && rec.Month != "" {
+				targetMonthSet[rec.Month] = true
+			}
+		}
+		targetMonths := make([]string, 0, len(targetMonthSet))
+		for m := range targetMonthSet {
+			targetMonths = append(targetMonths, m)
+		}
+		sort.Strings(targetMonths)
+		for _, m := range targetMonths {
+			if ctx.Err() != nil {
+				return finish(), nil
+			}
+			if yield, miB := guard.ShouldYield(); yield {
+				rep.Yielded = true
+				rep.YieldReason = "memory_pressure"
+				if miB > rep.MemoryPeakMiB {
+					rep.MemoryPeakMiB = miB
+				}
+				rep.MemoryYields++
+				return finish(), nil
+			}
+			if cfg.YieldCheck != nil {
+				if y, reason := cfg.YieldCheck(ctx); y {
+					rep.Yielded = true
+					rep.YieldReason = reason
+					return finish(), nil
+				}
+			}
+			repaired, rerr := arch.EnsureMonthReady(ctx, m)
+			if rerr != nil {
+				if errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+					return finish(), nil
+				}
+				addError("repair raw archive tail %s: %v", m, rerr)
+			} else if repaired {
+				logf("history raw archive: repaired torn trailing gzip member in %s", m)
+			}
+		}
+	}
+
 	gate := NewModelGate(cfg.MaxConcurrency, cfg.MaxRPM, cfg.Now, cfg.Sleep)
 	var modelCalls atomic.Int64
 	var archived atomic.Int64
@@ -1077,7 +1114,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	// extraction-done marker, sink commit, periodic checkpoint flush) for one
 	// projected day. Callers do not hold commitMu.
 	finalizeDay := func(r RankedQueueItem, p *UnitProjection, raw, answerPrompt, month, archiveKey, archiveDigest string,
-		replayed, hadDone, skipDoneAppend bool, existingRec ExtractDoneRecord, unitModelCalls int, sourceDays []string, sourceDayFPs map[string]string, viaDailyPipeline bool, nowRFCUnit string) UnitOutcome {
+		replayed, hadDone, skipDoneAppend, alreadySettled bool, existingRec ExtractDoneRecord, unitModelCalls int, sourceDays []string, sourceDayFPs map[string]string, viaDailyPipeline bool, nowRFCUnit string) UnitOutcome {
 		it := r.Item
 		oc := UnitOutcome{
 			Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
@@ -1087,17 +1124,19 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		commitMu.Lock()
 		defer commitMu.Unlock()
 
-		if cfg.Population != nil && !popIdxLoaded {
-			pop, perr := cfg.Population.SlotPopulation(ctx)
-			if perr != nil {
-				addError("slot population %s: %v", oc.Key, perr)
-			} else {
-				popIdx = indexPopulationBySlot(pop)
-				popIdxLoaded = true
+		if !alreadySettled {
+			if cfg.Population != nil && !popIdxLoaded {
+				pop, perr := cfg.Population.SlotPopulation(ctx)
+				if perr != nil {
+					addError("slot population %s: %v", oc.Key, perr)
+				} else {
+					popIdx = indexPopulationBySlot(pop)
+					popIdxLoaded = true
+				}
 			}
+			asOf := cfg.Now().Format("2006-01-02")
+			settleUnitProjectionWithIndex(p, popIdx, cfg.Corrections, asOf, cfg.Aliases)
 		}
-		asOf := cfg.Now().Format("2006-01-02")
-		settleUnitProjectionWithIndex(p, popIdx, cfg.Corrections, asOf, cfg.Aliases)
 
 		cur, hist := 0, 0
 		for _, sr := range p.SlotResults {
@@ -1280,6 +1319,23 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			} else if aerr != nil {
 				addError("archive replay %s: %v", oc.Key, aerr)
 			}
+		} else if peerRaw, synthRec, ok := findPeerPackArchiveForDay(deps.Store, done, it); ok {
+			// R4-P0-2 defense-in-depth: if a crash persisted a peer day's done
+			// marker in a multi-day pack before this day's own done marker landed,
+			// recover this day's exact archived cross-day RawEntry through the
+			// full privacy / pilot-scope / verified-projection checks and write
+			// this day's own ArchiveDigest-bound done marker in finalizeDay.
+			archivedEntry = peerRaw
+			existingRec = synthRec
+			hadDone = true
+			raw = peerRaw.Text
+			replayed = true
+			month = synthRec.Month
+			archiveKey = synthRec.ArchiveKey
+			answerPrompt = peerRaw.Prompt
+			if answerPrompt == "" {
+				answerPrompt = schema.DailyPrompt
+			}
 		}
 
 		if privacy.contentActive() {
@@ -1416,7 +1472,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				if stopped, ok := checkPackStop([]packCandidate{{Ranked: r}}, true); ok && len(stopped) > 0 {
 					return packCandidate{}, &stopped[0]
 				}
-				doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, ArchiveDigest(archivedEntry), true, hadDone, false, existingRec, 0, sourceDays, sourceDayFPs, p.ViaDailyPipeline, nowRFCUnit)
+				doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, ArchiveDigest(archivedEntry), true, hadDone, false, false, existingRec, 0, sourceDays, sourceDayFPs, p.ViaDailyPipeline, nowRFCUnit)
 				return packCandidate{}, &doneOc
 			}
 		}
@@ -1890,6 +1946,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				SourceLineWho:         sourceLineWho,
 				NonRealFiltered:       dayProjs[i].NonRealFiltered,
 			}
+			// R4-P1-3: ensure target month archive is verified/healthy before
+			// appending so unrepairable mid-archive corruption fails closed.
+			if _, merr := arch.EnsureMonthReady(ctx, month); merr != nil {
+				return makePackOutcomes(days, "error", "", "archive raw answer: "+merr.Error(), packModelCalls)
+			}
 			if aerr := arch.Append(month, rawEntry); aerr != nil {
 				// P1-4: do NOT finalize/Ack any earlier day when a later day's
 				// archive append fails; return error outcomes with packModelCalls
@@ -1906,26 +1967,46 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 		}
 
-		// Phase A2 (R3-P0-2): for multi-day packs, durably persist ALL days'
-		// ArchiveDigest-bound ExtractDoneRecords BEFORE finalizing or Acking any
-		// day in Phase B so an interrupt after Day 0 Acks can never orphan Day 1+'s
-		// cross-day archive.
+		// Phase A2 (R3-P0-2, R4-P0-2, R4-P2-1): for multi-day packs, check stop
+		// ONCE before Phase A2, pre-settle all projections under commitMu so
+		// Slots counts match final outcomes, and durably persist ALL days'
+		// ArchiveDigest-bound ExtractDoneRecords in ONE atomic AppendBatch call
+		// BEFORE Phase B commits or Acks any day.
 		preMarked := false
+		alreadySettled := false
 		if len(days) > 1 {
-			for i, d := range days {
-				if stopped, ok := checkPackStop(days, true); ok {
-					if len(stopped) > 0 && packModelCalls > 0 {
-						stopped[0].ModelCalls += packModelCalls
-					}
-					return stopped
+			if stopped, ok := checkPackStop(days, true); ok {
+				if len(stopped) > 0 && packModelCalls > 0 {
+					stopped[0].ModelCalls += packModelCalls
 				}
+				return stopped
+			}
+			commitMu.Lock()
+			if cfg.Population != nil && !popIdxLoaded {
+				pop, perr := cfg.Population.SlotPopulation(ctx)
+				if perr != nil {
+					addError("slot population pack %s: %v", days[0].Ranked.Item.Chat, perr)
+				} else {
+					popIdx = indexPopulationBySlot(pop)
+					popIdxLoaded = true
+				}
+			}
+			asOf := cfg.Now().Format("2006-01-02")
+			for i := range days {
+				settleUnitProjectionWithIndex(dayProjs[i], popIdx, cfg.Corrections, asOf, cfg.Aliases)
+			}
+			commitMu.Unlock()
+			alreadySettled = true
+
+			doneRecs := make([]ExtractDoneRecord, len(days))
+			for i, d := range days {
 				it := d.Ranked.Item
 				pd := preparedDays[i]
 				unitMC := 0
 				if i == 0 {
 					unitMC = packModelCalls
 				}
-				doneRec := ExtractDoneRecord{
+				doneRecs[i] = ExtractDoneRecord{
 					Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
 					Batch: it.Batch, Mode: string(cfg.Mode), Prompt: schema.DailyPrompt, At: nowRFCUnit,
 					Month: pd.month, ArchiveKey: pd.archiveKey, ArchiveDigest: pd.archiveDigest,
@@ -1936,11 +2017,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					PrivacyGuard: guardID, InputHasContext: true,
 					SourceDays: pd.sourceDays, SourceDayFingerprints: pd.sourceFPs, ViaDailyPipeline: pipelineVer != "",
 				}
-				if derr := done.Append(doneRec); derr != nil {
-					return makePackOutcomes(days, "error", "", "write done marker: "+derr.Error(), packModelCalls)
-				}
-				doneMarked.Add(1)
 			}
+			if derr := done.AppendBatch(doneRecs); derr != nil {
+				return makePackOutcomes(days, "error", "", "write done marker: "+derr.Error(), packModelCalls)
+			}
+			doneMarked.Add(int64(len(doneRecs)))
 			preMarked = true
 		}
 
@@ -1961,7 +2042,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				unitMC = packModelCalls
 			}
 			pd := preparedDays[i]
-			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, pd.month, pd.archiveKey, pd.archiveDigest, false, false, preMarked, ExtractDoneRecord{}, unitMC, pd.sourceDays, pd.sourceFPs, pipelineVer != "", nowRFCUnit)
+			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, pd.month, pd.archiveKey, pd.archiveDigest, false, false, preMarked, alreadySettled, ExtractDoneRecord{}, unitMC, pd.sourceDays, pd.sourceFPs, pipelineVer != "", nowRFCUnit)
 			outcomes = append(outcomes, oc)
 		}
 		return outcomes
@@ -2477,6 +2558,95 @@ func loadArchivedAnswerForDone(store *Store, rec ExtractDoneRecord) (RawEntry, e
 		return chosen, nil
 	}
 	return RawEntry{}, fmt.Errorf("archived answer key %q digest %q not found in %s", rec.ArchiveKey, rec.ArchiveDigest, rec.Month)
+}
+
+func sameStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// findPeerPackArchiveForDay locates a multi-day archived RawEntry for it when
+// a peer day from the same pack already has a committed ExtractDoneRecord
+// vouching for (At, SourceDays, SourceDayFingerprints, ViaDailyPipeline),
+// allowing full cross-day fact recovery even if a crash split Phase A2 (R4-P0-2).
+func findPeerPackArchiveForDay(store *Store, done *ExtractDoneStore, it QueueItem) (RawEntry, ExtractDoneRecord, bool) {
+	if store == nil || done == nil || len(it.Day) < 7 {
+		return RawEntry{}, ExtractDoneRecord{}, false
+	}
+	peers, err := done.PeerRecordsForDay(it.Chat, it.Day, it.Fingerprint)
+	if err != nil || len(peers) == 0 {
+		return RawEntry{}, ExtractDoneRecord{}, false
+	}
+	month := it.Day[:7]
+	archiveKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+	arch, err := store.RawArchive()
+	if err != nil {
+		return RawEntry{}, ExtractDoneRecord{}, false
+	}
+	var cands []RawEntry
+	if err := arch.StreamMonth(month, func(e RawEntry) error {
+		if e.Key == archiveKey && e.Text != "" {
+			cands = append(cands, e)
+		}
+		return nil
+	}); err != nil || len(cands) == 0 {
+		return RawEntry{}, ExtractDoneRecord{}, false
+	}
+	for _, peer := range peers {
+		for i := len(cands) - 1; i >= 0; i-- {
+			e := cands[i]
+			if peer.At != "" && e.At != peer.At {
+				continue
+			}
+			if !sameStringSlice(e.SourceDays, peer.SourceDays) {
+				continue
+			}
+			if !sameStringMap(e.SourceDayFingerprints, peer.SourceDayFingerprints) {
+				continue
+			}
+			if (e.PipelineVersion != "") != peer.ViaDailyPipeline {
+				continue
+			}
+			synth := ExtractDoneRecord{
+				Key:                   QueueKey(it.Chat, it.Day, it.Fingerprint),
+				Chat:                  it.Chat,
+				Day:                   it.Day,
+				Fingerprint:           it.Fingerprint,
+				Batch:                 it.Batch,
+				Mode:                  "", // force finalizeDay to persist this day's own done record
+				Prompt:                e.Prompt,
+				At:                    e.At,
+				Month:                 month,
+				ArchiveKey:            archiveKey,
+				ArchiveDigest:         ArchiveDigest(e),
+				PrivacyGuard:          peer.PrivacyGuard,
+				InputHasContext:       peer.InputHasContext,
+				SourceDays:            append([]string(nil), e.SourceDays...),
+				SourceDayFingerprints: cloneStringMap(e.SourceDayFingerprints),
+				ViaDailyPipeline:      peer.ViaDailyPipeline,
+			}
+			return e, synth, true
+		}
+	}
+	return RawEntry{}, ExtractDoneRecord{}, false
 }
 
 // loadArchivedAnswer streams one month archive and returns the last parseable

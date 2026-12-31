@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -86,38 +87,36 @@ type RawEntry struct {
 	NonRealFiltered int `json:"non_real_filtered,omitempty"`
 }
 
-// ArchiveDigest returns a deterministic 32-hex SHA-256 revision digest binding
-// an ExtractDoneRecord to the exact RawEntry written by the same extraction
-// (key, timestamp, prompt, pipeline version, text, source days, and source-day
-// fingerprints) so an older done marker can never vouch for a newer uncommitted
-// RawEntry appended under the same ArchiveKey (R3-P0-1).
+// ArchiveDigest returns a deterministic 32-hex SHA-256 revision digest covering
+// the complete canonical persisted payload of e (Key, Chat, Day, At, Step,
+// Prompt, Text, Provenance, LineWho, LineSpeaker, InputMeta, VerifiedQuotes,
+// PipelineVersion, VerifiedEntries, SourceDays, SourceDayFingerprints,
+// SourceLineWho, and NonRealFiltered) so an older done marker can never match
+// an altered or uncommitted RawEntry under the same ArchiveKey (R3-P0-1 & R4-P1-1).
+// Round-tripping through JSON normalizes empty vs nil omitempty fields and
+// sorts all map keys deterministically, guaranteeing identical digests before
+// Append and after StreamMonth.
 func ArchiveDigest(e RawEntry) string {
-	h := sha256.New()
-	writePart := func(s string) {
-		_, _ = h.Write([]byte(s))
-		_, _ = h.Write([]byte{0})
+	var raw bytes.Buffer
+	enc := json.NewEncoder(&raw)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(e); err != nil {
+		// Fallback should never trigger for plain JSON-serializable RawEntry.
+		sum := sha256.Sum256([]byte(e.Key + "\x00" + e.At + "\x00" + e.Text))
+		return hex.EncodeToString(sum[:])[:32]
 	}
-	writePart(e.Key)
-	writePart(e.At)
-	writePart(e.Prompt)
-	writePart(e.PipelineVersion)
-	writePart(e.Text)
-	days := append([]string(nil), e.SourceDays...)
-	sort.Strings(days)
-	for _, d := range days {
-		writePart("d:" + d)
-	}
-	if len(e.SourceDayFingerprints) > 0 {
-		fpKeys := make([]string, 0, len(e.SourceDayFingerprints))
-		for k := range e.SourceDayFingerprints {
-			fpKeys = append(fpKeys, k)
-		}
-		sort.Strings(fpKeys)
-		for _, k := range fpKeys {
-			writePart("fp:" + k + "=" + e.SourceDayFingerprints[k])
+	var canonical RawEntry
+	if err := json.Unmarshal(raw.Bytes(), &canonical); err == nil {
+		var normBuf bytes.Buffer
+		enc2 := json.NewEncoder(&normBuf)
+		enc2.SetEscapeHTML(false)
+		if enc2.Encode(canonical) == nil {
+			sum := sha256.Sum256(normBuf.Bytes())
+			return hex.EncodeToString(sum[:])[:32]
 		}
 	}
-	return hex.EncodeToString(h.Sum(nil))[:32]
+	sum := sha256.Sum256(raw.Bytes())
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 // MonthlyRawArchive appends historical raw answers to history/raw/YYYY-MM.jsonl.gz.
@@ -128,6 +127,14 @@ func ArchiveDigest(e RawEntry) string {
 type MonthlyRawArchive struct {
 	dir string
 	mu  sync.Mutex
+	// verifiedMonths caches months already verified or tail-repaired by this
+	// archive handle so per-minute execution rounds never rescan healthy months
+	// (R4-P1-3).
+	verifiedMonths map[string]bool
+	// corruptMonths records months with proven unrepairable corruption (such as
+	// mid-archive corruption or intact unreadable members) so Append refuses to
+	// write new records into an unreadable stream (R4-P1-3).
+	corruptMonths map[string]error
 	// writeMemberHook is an optional test seam that overrides writing+syncing
 	// the compressed gzip member to f so write/sync failures and Truncate
 	// rollback can be tested deterministically.
@@ -170,6 +177,9 @@ func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if cerr := a.corruptMonths[month]; cerr != nil {
+		return fmt.Errorf("history: refusing to append to corrupt raw archive %s: %w", month, cerr)
+	}
 	var line bytes.Buffer
 	enc := json.NewEncoder(&line)
 	enc.SetEscapeHTML(false)
@@ -228,74 +238,209 @@ func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 	return f.Close()
 }
 
-// hasValidGzipMemberAfter scans data[start:] for any complete, valid gzip
-// member carrying a valid RawEntry JSON line. Used by RepairCorruptTail to
-// distinguish genuine tail tears from mid-archive corruption (R3-P1-4).
-func hasValidGzipMemberAfter(data []byte, start int64) (int64, bool) {
-	if start < 0 || int(start) >= len(data) {
-		return 0, false
-	}
-	for off := int(start); off+10 <= len(data); off++ {
-		if data[off] != 0x1f || data[off+1] != 0x8b || data[off+2] != 0x08 {
-			continue
-		}
-		rd := bytes.NewReader(data[off:])
-		gz, err := gzip.NewReader(rd)
-		if err != nil {
-			continue
-		}
-		gz.Multistream(false)
-		line, rerr := readLineBounded(bufio.NewReaderSize(gz, 64*1024))
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			_ = gz.Close()
-			continue
-		}
-		if _, derr := io.Copy(io.Discard, gz); derr != nil {
-			_ = gz.Close()
-			continue
-		}
-		if cerr := gz.Close(); cerr != nil {
-			continue
-		}
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) == 0 {
-			continue
-		}
-		var probe RawEntry
-		if json.Unmarshal(trimmed, &probe) == nil && probe.Key != "" {
-			return int64(off), true
-		}
-	}
-	return 0, false
+// countingReader tracks exact bytes read from an underlying reader so streaming
+// gzip verification computes exact member boundaries without loading whole
+// archives into RAM.
+type countingReader struct {
+	r io.Reader
+	n int64
 }
 
-// RepairCorruptTail inspects a monthly gzip archive member-by-member and
-// truncates ONLY a proven torn/corrupt trailing member back to the exact byte
-// offset of the last intact gzip member, preserving all earlier valid members
-// (P1-6 & R3-P1-4). If any valid gzip member exists after the corrupt offset
-// (mid-archive corruption, e.g. valid A -> corrupt B -> valid C), it refuses
-// destructive truncation and returns an error.
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// probeValidGzipMemberAt checks whether f starting at off contains a complete,
+// structurally valid gzip member (valid header, DEFLATE stream, CRC32 & ISIZE)
+// carrying a valid RawEntry JSON line, without loading the whole file.
+func probeValidGzipMemberAt(f *os.File, off, fileSize int64) bool {
+	if off < 0 || off+10 > fileSize {
+		return false
+	}
+	sr := io.NewSectionReader(f, off, fileSize-off)
+	gz, err := gzip.NewReader(sr)
+	if err != nil {
+		return false
+	}
+	gz.Multistream(false)
+	limited, rerr := io.ReadAll(io.LimitReader(gz, maxLogLine+1))
+	if rerr != nil {
+		_ = gz.Close()
+		return false
+	}
+	if len(limited) > maxLogLine {
+		// Drain to verify structural gzip CRC32/ISIZE: an intact >16 MiB member
+		// after a corrupt block is STILL a valid later member!
+		if _, derr := io.Copy(io.Discard, gz); derr != nil {
+			_ = gz.Close()
+			return false
+		}
+		return gz.Close() == nil
+	}
+	if _, derr := io.Copy(io.Discard, gz); derr != nil {
+		_ = gz.Close()
+		return false
+	}
+	if cerr := gz.Close(); cerr != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(limited)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var probe RawEntry
+	return json.Unmarshal(trimmed, &probe) == nil && probe.Key != ""
+}
+
+// hasValidGzipMemberAfterStreaming scans f[start:fileSize] in bounded 64 KiB
+// streaming chunks (with 2-byte overlap so gzip magic spanning chunk boundaries
+// is never missed) for any complete, valid gzip member, checking ctx.Err() on
+// every chunk (R3-P1-4 & R4-P1-3).
+func hasValidGzipMemberAfterStreaming(ctx context.Context, f *os.File, start, fileSize int64) (int64, bool, error) {
+	if start < 0 || start+10 > fileSize {
+		return 0, false, nil
+	}
+	const chunkSize = 64 * 1024
+	buf := make([]byte, chunkSize+2)
+	off := start
+	for off+10 <= fileSize {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		readLen := int64(len(buf))
+		if off+readLen > fileSize {
+			readLen = fileSize - off
+		}
+		n, err := f.ReadAt(buf[:readLen], off)
+		if n < 3 {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return 0, false, err
+			}
+			break
+		}
+		// Only scan candidate magic positions up to n-2 (the last 2 bytes are
+		// revisited via chunk overlap on the next iteration).
+		limit := n - 2
+		for i := 0; i < limit; i++ {
+			if buf[i] != 0x1f || buf[i+1] != 0x8b || buf[i+2] != 0x08 {
+				continue
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return 0, false, ctx.Err()
+			}
+			candOff := off + int64(i)
+			if probeValidGzipMemberAt(f, candOff, fileSize) {
+				return candOff, true, nil
+			}
+		}
+		if off+int64(n) >= fileSize {
+			break
+		}
+		off += int64(n) - 2
+	}
+	return 0, false, nil
+}
+
+// markCorruptMonthLocked records an unrepairable corruption error for month so
+// future Append calls refuse to write into the unreadable stream (R4-P1-3).
+func (a *MonthlyRawArchive) markCorruptMonthLocked(month string, err error) {
+	if a.corruptMonths == nil {
+		a.corruptMonths = make(map[string]error)
+	}
+	a.corruptMonths[month] = err
+	if a.verifiedMonths != nil {
+		delete(a.verifiedMonths, month)
+	}
+}
+
+// EnsureMonthReady runs RepairCorruptTailContext at most once per month for
+// this archive handle (cached in verifiedMonths/corruptMonths) so execution
+// rounds only inspect target months actually being read or written (R4-P1-3).
+func (a *MonthlyRawArchive) EnsureMonthReady(ctx context.Context, month string) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if _, err := a.path(month); err != nil {
+		return false, err
+	}
+	a.mu.Lock()
+	if cerr := a.corruptMonths[month]; cerr != nil {
+		a.mu.Unlock()
+		return false, cerr
+	}
+	if a.verifiedMonths[month] {
+		a.mu.Unlock()
+		return false, nil
+	}
+	a.mu.Unlock()
+	return a.RepairCorruptTailContext(ctx, month)
+}
+
+// RepairCorruptTail inspects a monthly gzip archive streaming member-by-member
+// and truncates ONLY a proven physical gzip trailing tear (gzip header,
+// DEFLATE stream, or CRC32/ISIZE truncation with no valid gzip member after
+// the corrupt offset). Structurally intact gzip members that exceed maxLogLine
+// (16 MiB) or contain malformed/incompatible JSON are NEVER truncated: the
+// original file is preserved intact and an error is returned (R4-P0-3 & R4-P1-3).
 func (a *MonthlyRawArchive) RepairCorruptTail(month string) (bool, error) {
+	return a.RepairCorruptTailContext(context.Background(), month)
+}
+
+// RepairCorruptTailContext is RepairCorruptTail with context cancellation and
+// bounded streaming I/O (never reads the whole month into memory).
+func (a *MonthlyRawArchive) RepairCorruptTailContext(ctx context.Context, month string) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
 	p, err := a.path(month)
 	if err != nil {
 		return false, err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	data, err := os.ReadFile(p)
-	if errors.Is(err, os.ErrNotExist) || len(data) == 0 {
+
+	f, err := os.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		if a.verifiedMonths == nil {
+			a.verifiedMonths = make(map[string]bool)
+		}
+		a.verifiedMonths[month] = true
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return false, err
+	}
+	fileSize := fi.Size()
+	if fileSize == 0 {
+		_ = f.Close()
+		if a.verifiedMonths == nil {
+			a.verifiedMonths = make(map[string]bool)
+		}
+		a.verifiedMonths[month] = true
+		return false, nil
+	}
+
 	var validEnd int64
-	rd := bytes.NewReader(data)
-	br := bufio.NewReader(rd)
+	cr := &countingReader{r: f}
+	br := bufio.NewReaderSize(cr, 64*1024)
 	var gz *gzip.Reader
+	var physicalGzipErr error
+	var intactInvalidErr error
+
 	for {
-		consumed := int64(len(data)) - int64(rd.Len()) - int64(br.Buffered())
-		if consumed >= int64(len(data)) {
+		if ctx != nil && ctx.Err() != nil {
+			_ = f.Close()
+			return false, ctx.Err()
+		}
+		memberStart := cr.n - int64(br.Buffered())
+		if memberStart >= fileSize {
 			break
 		}
 		if gz == nil {
@@ -304,35 +449,77 @@ func (a *MonthlyRawArchive) RepairCorruptTail(month string) (bool, error) {
 			err = gz.Reset(br)
 		}
 		if err != nil {
+			physicalGzipErr = err
 			break
 		}
 		gz.Multistream(false)
-		line, rerr := readLineBounded(bufio.NewReaderSize(gz, 64*1024))
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
+
+		// Read up to maxLogLine+1 bytes while verifying the full gzip stream
+		// (DEFLATE + CRC32 + ISIZE). Only a gzip stream error proves physical
+		// tail truncation; an intact gzip member exceeding maxLogLine or with
+		// incompatible JSON MUST NOT be truncated (R4-P0-3).
+		payload, rerr := io.ReadAll(io.LimitReader(gz, maxLogLine+1))
+		if rerr != nil {
+			physicalGzipErr = rerr
+			_ = gz.Close()
 			break
 		}
-		// Drain member trailer / verify gzip CRC32 & ISIZE.
+		oversized := len(payload) > maxLogLine
 		if _, derr := io.Copy(io.Discard, gz); derr != nil {
+			physicalGzipErr = derr
+			_ = gz.Close()
 			break
 		}
 		if cerr := gz.Close(); cerr != nil {
+			physicalGzipErr = cerr
 			break
 		}
-		trimmed := bytes.TrimSpace(line)
+
+		// Reached here => gzip member is 100% structurally intact (valid header,
+		// valid DEFLATE, valid CRC32 & ISIZE trailer). NEVER truncate it!
+		if oversized {
+			intactInvalidErr = fmt.Errorf("history: raw archive %s member at offset %d exceeds %d byte record limit (preserved intact): %w",
+				month, memberStart, maxLogLine, ErrLogLineTooLong)
+			break
+		}
+		trimmed := bytes.TrimSpace(payload)
 		if len(trimmed) > 0 {
 			var probe RawEntry
 			if uerr := json.Unmarshal(trimmed, &probe); uerr != nil {
+				intactInvalidErr = fmt.Errorf("history: raw archive %s intact gzip member at offset %d has invalid JSON (preserved intact): %w",
+					month, memberStart, uerr)
 				break
 			}
 		}
-		validEnd = int64(len(data)) - int64(rd.Len()) - int64(br.Buffered())
+		validEnd = cr.n - int64(br.Buffered())
 	}
-	if validEnd >= int64(len(data)) {
+
+	if intactInvalidErr != nil {
+		_ = f.Close()
+		a.markCorruptMonthLocked(month, intactInvalidErr)
+		return false, intactInvalidErr
+	}
+	if physicalGzipErr == nil && validEnd >= fileSize {
+		_ = f.Close()
+		if a.verifiedMonths == nil {
+			a.verifiedMonths = make(map[string]bool)
+		}
+		a.verifiedMonths[month] = true
+		delete(a.corruptMonths, month)
 		return false, nil
 	}
-	// R3-P1-4: prove this is strictly a trailing tear, not mid-file corruption.
-	if laterOff, hasLater := hasValidGzipMemberAfter(data, validEnd+1); hasLater {
-		return false, fmt.Errorf("history: mid-archive corruption in %s at offset %d followed by valid member at offset %d; refusing destructive truncation", month, validEnd, laterOff)
+
+	// R3-P1-4 & R4-P1-3: prove this is strictly a physical trailing tear, not
+	// mid-file corruption, using bounded streaming chunk scans.
+	laterOff, hasLater, serr := hasValidGzipMemberAfterStreaming(ctx, f, validEnd+1, fileSize)
+	_ = f.Close()
+	if serr != nil {
+		return false, serr
+	}
+	if hasLater {
+		midErr := fmt.Errorf("history: mid-archive corruption in %s at offset %d followed by valid member at offset %d; refusing destructive truncation", month, validEnd, laterOff)
+		a.markCorruptMonthLocked(month, midErr)
+		return false, midErr
 	}
 	if err := os.Truncate(p, validEnd); err != nil {
 		return false, err
@@ -346,7 +533,15 @@ func (a *MonthlyRawArchive) RepairCorruptTail(month string) (bool, error) {
 			return true, cerr
 		}
 	}
-	return true, syncDir(a.dir)
+	if err := syncDir(a.dir); err != nil {
+		return true, err
+	}
+	if a.verifiedMonths == nil {
+		a.verifiedMonths = make(map[string]bool)
+	}
+	a.verifiedMonths[month] = true
+	delete(a.corruptMonths, month)
+	return true, nil
 }
 
 // StreamMonth reads every entry of one month across all concatenated gzip members. A

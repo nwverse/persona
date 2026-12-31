@@ -1,6 +1,8 @@
 package history
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -635,15 +637,14 @@ func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
 		}
 	}
 
-	// R3-P1-5: trigger memory spike AFTER Phase A finishes archiving BOTH days
-	// (on the 2nd archive write completion) so we specifically exercise the
-	// Phase B Day-0 stop check rather than stopping earlier in Phase A!
+	// R4-P1-4: trigger memory spike STRICTLY AFTER Phase A2 finishes writing BOTH
+	// multi-day done records (done.Count() == 2) so we specifically exercise the
+	// Phase B Day-0 stop check rather than stopping before Phase A2!
 	arch, err := hs.RawArchive()
 	if err != nil {
 		t.Fatal(err)
 	}
 	var appendCalls atomic.Int32
-	var memSpike atomic.Bool
 	arch.writeMemberHook = func(f *os.File, data []byte) error {
 		if _, werr := f.Write(data); werr != nil {
 			return werr
@@ -651,9 +652,7 @@ func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
 		if serr := f.Sync(); serr != nil {
 			return serr
 		}
-		if appendCalls.Add(1) == 2 {
-			memSpike.Store(true)
-		}
+		appendCalls.Add(1)
 		return nil
 	}
 
@@ -669,7 +668,8 @@ func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
 	cfg.MaxUnitsPerRun = 10
 	cfg.MemoryYieldMiB = 200
 	cfg.MemorySample = func() int64 {
-		if memSpike.Load() {
+		// Only spike memory once Phase A2 has persisted BOTH done markers!
+		if cnt, cerr := hs.ExtractDone().Count(); cerr == nil && cnt >= 2 {
 			return 350
 		}
 		return 50
@@ -680,7 +680,10 @@ func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
 		t.Fatalf("RunExecute: %v", err)
 	}
 	if appendCalls.Load() != 2 {
-		t.Fatalf("R3-P1-5 setup check: expected Phase A to archive both days (2 writes), got %d", appendCalls.Load())
+		t.Fatalf("R4-P1-4 setup check: expected Phase A to archive both days (2 writes), got %d", appendCalls.Load())
+	}
+	if doneCnt, derr := hs.ExtractDone().Count(); derr != nil || doneCnt != 2 {
+		t.Fatalf("R4-P1-4 setup check: expected Phase A2 to persist both done markers (2), got cnt=%d err=%v", doneCnt, derr)
 	}
 	if !rep.Yielded || rep.Acked != 0 {
 		t.Fatalf("P1-5 violation: expected memory yield BEFORE committing Day 0 in Phase B (Yielded=%v Acked=%d rep=%+v)", rep.Yielded, rep.Acked, rep)
@@ -810,9 +813,94 @@ func TestP1_6_RawArchiveMaxSizeGuardTruncateRollbackAndTailRepair(t *testing.T) 
 	if afterSize.Size() != beforeSize.Size() {
 		t.Fatalf("R3-P1-4 violation: mid-archive file size changed from %d to %d despite refusal", beforeSize.Size(), afterSize.Size())
 	}
+	// R4-P1-3: once mid-archive corruption is detected in a month, Append MUST
+	// refuse to write new records into that unreadable stream!
+	if aerr := archMid.Append("2025-12", RawEntry{Key: "k-after-corrupt", Chat: "c1", Day: "2025-12-04", Text: `{"observations":[],"facts":[]}`}); aerr == nil {
+		t.Fatalf("R4-P1-3 violation: expected Append to refuse writing to mid-archive corrupt month 2025-12")
+	}
+	afterRefusedAppend, err := os.Stat(midPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRefusedAppend.Size() != beforeSize.Size() {
+		t.Fatalf("R4-P1-3 violation: corrupt month file grew from %d to %d despite refused Append", beforeSize.Size(), afterRefusedAppend.Size())
+	}
 
-	// 5. R3-P1-4: Verify writable RunExecute startup automatically invokes
-	//    RepairCorruptTail on a proven trailing tear and recovers cleanly!
+	// 5. R4-P0-3: A structurally intact gzip member (> 16 MiB decompressed OR
+	//    malformed/incompatible JSON inside a valid gzip CRC32/ISIZE member)
+	//    MUST NEVER be truncated by RepairCorruptTail!
+	writeRawGzipMember := func(path string, payload []byte) {
+		t.Helper()
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		if _, werr := gz.Write(payload); werr != nil {
+			t.Fatal(werr)
+		}
+		if cerr := gz.Close(); cerr != nil {
+			t.Fatal(cerr)
+		}
+		if werr := os.WriteFile(path, gzBuf.Bytes(), 0o600); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+
+	archIntact, err := NewMonthlyRawArchive(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 5a: Valid gzip member > 16 MiB (single member in file; must NOT truncate to 0!).
+	bigPayload := append([]byte(`{"key":"k-legacy-big","day":"2025-07-01","text":"`), bytes.Repeat([]byte("a"), maxLogLine+2048)...)
+	bigPayload = append(bigPayload, []byte("\"}\n")...)
+	bigPath := filepath.Join(archIntact.Dir(), "2025-07.jsonl.gz")
+	writeRawGzipMember(bigPath, bigPayload)
+	bigBefore, err := os.Stat(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairedBig, errBig := archIntact.RepairCorruptTail("2025-07")
+	if errBig == nil || !errors.Is(errBig, ErrLogLineTooLong) || repairedBig {
+		t.Fatalf("R4-P0-3 violation: >16 MiB intact gzip member should return ErrLogLineTooLong without truncation; got repaired=%v err=%v", repairedBig, errBig)
+	}
+	bigAfter, err := os.Stat(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bigAfter.Size() != bigBefore.Size() || bigAfter.Size() == 0 {
+		t.Fatalf("R4-P0-3 violation: >16 MiB intact gzip member was truncated (%d -> %d)", bigBefore.Size(), bigAfter.Size())
+	}
+	if aerr := archIntact.Append("2025-07", good1); aerr == nil {
+		t.Fatalf("R4-P1-3 violation: expected Append to refuse writing to intact-oversized unreadable month 2025-07")
+	}
+
+	// 5b: Valid gzip member with malformed JSON (must NOT be truncated!).
+	badJSONPath := filepath.Join(archIntact.Dir(), "2025-06.jsonl.gz")
+	writeRawGzipMember(badJSONPath, []byte("{corrupt-json-schema-incompatible\n"))
+	badJSONBefore, err := os.Stat(badJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairedJSON, errJSON := archIntact.RepairCorruptTail("2025-06")
+	if errJSON == nil || repairedJSON {
+		t.Fatalf("R4-P0-3 violation: intact gzip member with bad JSON should error without truncation; got repaired=%v err=%v", repairedJSON, errJSON)
+	}
+	badJSONAfter, err := os.Stat(badJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badJSONAfter.Size() != badJSONBefore.Size() || badJSONAfter.Size() == 0 {
+		t.Fatalf("R4-P0-3 violation: intact gzip member with bad JSON was truncated (%d -> %d)", badJSONBefore.Size(), badJSONAfter.Size())
+	}
+
+	// 5c: Streaming RepairCorruptTailContext respects context cancellation.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if repC, cerr := archIntact.RepairCorruptTailContext(cancelCtx, "2025-07"); !errors.Is(cerr, context.Canceled) || repC {
+		t.Fatalf("R4-P1-3 violation: expected context.Canceled on cancelled ctx, got (%v, %v)", repC, cerr)
+	}
+
+	// 6. R4-P1-3: RunExecute must NOT scan unrelated historical months when idle
+	//    or running a different month; it repairs ONLY target months actually
+	//    referenced by planned queue items (after memory/yield guards).
 	hsRec, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -831,22 +919,209 @@ func TestP1_6_RawArchiveMaxSizeGuardTruncateRollbackAndTailRepair(t *testing.T) 
 	}
 	_, _ = rf.Write([]byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad})
 	_ = rf.Close()
+	tornSize, err := os.Stat(rp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 6a: Idle round (empty queue) must NOT touch unrelated 2025-11 archive!
 	cfgRec := DefaultExecConfig()
 	cfgRec.Mode = ModeShadow
 	cfgRec.Now = fixedClock()
 	cfgRec.MemorySample = func() int64 { return 10 }
 	if _, err := RunExecute(context.Background(), ExecDeps{Store: hsRec, KB: newFakeKB(), Queue: hsRec.TypedQueue(), Config: cfgRec}); err != nil {
-		t.Fatalf("RunExecute startup tail recovery: %v", err)
+		t.Fatalf("idle RunExecute: %v", err)
+	}
+	afterIdle, err := os.Stat(rp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterIdle.Size() != tornSize.Size() {
+		t.Fatalf("R4-P1-3 violation: idle RunExecute scanned and modified unrelated month 2025-11 (%d -> %d)", tornSize.Size(), afterIdle.Size())
+	}
+
+	// 6b: Round targeting 2025-11 repairs ONLY 2025-11's proven trailing tear cleanly!
+	kbRec := newFakeKB()
+	kbRec.addDay("c-rec", "2025-11-05", []string{"10:00 " + norm.Me + ": Target month content long enough for structural admission."}, "")
+	if _, err := hsRec.TypedQueue().EnqueueIfNew(QueueItem{
+		Chat: "c-rec", Day: "2025-11-05", Fingerprint: "fp-rec-11", Era: EraHistory, Kind: QueueKindEnqueued,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgRec.Model = funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+		return `{"observations":[],"facts":[]}`, nil
+	})
+	if _, err := RunExecute(context.Background(), ExecDeps{Store: hsRec, KB: kbRec, Queue: hsRec.TypedQueue(), Config: cfgRec}); err != nil {
+		t.Fatalf("target-month RunExecute tail recovery: %v", err)
 	}
 	var recovered []RawEntry
 	if err := archRec.StreamMonth("2025-11", func(e RawEntry) error {
 		recovered = append(recovered, e)
 		return nil
 	}); err != nil {
-		t.Fatalf("R3-P1-4 violation: StreamMonth failed after RunExecute startup repair: %v", err)
+		t.Fatalf("R4-P1-3 violation: StreamMonth failed after target-month RunExecute repair: %v", err)
 	}
-	if len(recovered) != 1 || recovered[0].Key != "k-good-1" {
-		t.Fatalf("R3-P1-4 violation: expected [k-good-1] after RunExecute recovery, got %+v", recovered)
+	if len(recovered) < 1 || recovered[0].Key != "k-good-1" {
+		t.Fatalf("R4-P1-3 violation: expected k-good-1 preserved after target-month repair, got %+v", recovered)
+	}
+}
+
+func TestR4_P0_2_AppendBatchAtomicRollbackAndSlotsCount(t *testing.T) {
+	// 1. Atomic AppendBatch rollback on partial write/sync failure leaves 0 partial lines.
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	doneStore := hs.ExtractDone()
+	doneStore.log.writeBatchHook = func(f *os.File, payload []byte) error {
+		// Write ONLY the first line of the 2-line batch and then fail!
+		nl := bytes.IndexByte(payload, '\n')
+		if nl > 0 {
+			_, _ = f.Write(payload[:nl+1])
+		}
+		return errors.New("simulated EIO after line 1 of batch")
+	}
+	err = doneStore.AppendBatch([]ExtractDoneRecord{
+		{Key: "k-batch-1", Chat: "c1", Day: "2025-10-01", Fingerprint: "fp1"},
+		{Key: "k-batch-2", Chat: "c1", Day: "2025-10-02", Fingerprint: "fp2"},
+	})
+	if err == nil {
+		t.Fatalf("expected AppendBatch error from writeBatchHook")
+	}
+	doneStore.log.writeBatchHook = nil
+	if cnt, cerr := doneStore.Count(); cerr != nil || cnt != 0 {
+		t.Fatalf("R4-P0-2 violation: failed AppendBatch left %d done records (err=%v), want 0", cnt, cerr)
+	}
+	if fi, serr := os.Stat(doneStore.log.Path()); serr == nil && fi.Size() != 0 {
+		t.Fatalf("R4-P0-2 violation: failed AppendBatch left %d bytes on disk, want 0 after Truncate rollback", fi.Size())
+	}
+
+	// 2. R4-P2-1: Multi-day fresh pack persists accurate settled Slots > 0 in ExtractDoneRecord.
+	hs2, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	kb.addDay("slots-chat", "2025-10-01", []string{"09:00 " + norm.Me + ": I completed my master degree in computer science at Harbor University."}, "")
+	kb.addDay("slots-chat", "2025-10-02", []string{"10:00 " + norm.Me + ": I currently live in Seattle near the waterfront."}, "")
+	q := hs2.TypedQueue()
+	for _, it := range []QueueItem{
+		{Chat: "slots-chat", Day: "2025-10-01", Fingerprint: "fp-slot-1", Era: EraHistory, Kind: QueueKindEnqueued},
+		{Chat: "slots-chat", Day: "2025-10-02", Fingerprint: "fp-slot-2", Era: EraHistory, Kind: QueueKindEnqueued},
+	} {
+		if _, err := q.EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+		return `{
+			"observations": [
+				{
+					"facet":"persona","type":"edu.highest",
+					"text":"My highest education is a master degree in computer science at Harbor University.",
+					"domain":"life","kind":"state","vt":{"f":"2020","p":"year","b":"event"},"ctx":"real",
+					"impact":{"moment":"kb_lookup","action":"answer education history","object":"education"},
+					"evidence":[{"n":1,"quote":"I completed my master degree in computer science at Harbor University.","speaker":"Me"}]
+				},
+				{
+					"facet":"persona","type":"edu.highest",
+					"text":"My highest education is a master degree in computer science confirmed.",
+					"domain":"life","kind":"state","vt":{"f":"2020","p":"year","b":"event"},"ctx":"real",
+					"impact":{"moment":"kb_lookup","action":"answer education history","object":"education"},
+					"evidence":[{"n":2,"quote":"I currently live in Seattle near the waterfront.","speaker":"Me"}]
+				}
+			],
+			"facts": []
+		}`, nil
+	})
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModeShadow
+	cfg.Now = fixedClock()
+	cfg.Model = caller
+	cfg.MaxUnitsPerRun = 10
+	cfg.MemorySample = func() int64 { return 10 }
+
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs2, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute slots check: %v", err)
+	}
+	if len(rep.Outcomes) != 2 {
+		t.Fatalf("expected 2 outcomes, got %d", len(rep.Outcomes))
+	}
+	for _, oc := range rep.Outcomes {
+		rec, ok, derr := hs2.ExtractDone().Latest(oc.Chat, oc.Day, oc.Fingerprint)
+		if derr != nil || !ok {
+			t.Fatalf("missing done record for %s: err=%v", oc.Day, derr)
+		}
+		if oc.Slots == 0 || rec.Slots != oc.Slots {
+			t.Fatalf("R4-P2-1 violation: day %s ExtractDoneRecord.Slots=%d != outcome.Slots=%d (want > 0)", oc.Day, rec.Slots, oc.Slots)
+		}
+	}
+}
+
+func TestR4_P1_1_ArchiveDigestCoversAllRecoveryFields(t *testing.T) {
+	base := RawEntry{
+		Key:                   "h3/c1/2025-10-02#abc",
+		Chat:                  "c1",
+		Day:                   "2025-10-02",
+		At:                    "2026-12-01T00:00:00Z",
+		Step:                  "daily",
+		Prompt:                "daily/25",
+		Text:                  `{"observations":[],"facts":[]}`,
+		Provenance:            &schema.Provenance{System: "S1", Space: "work"},
+		LineWho:               map[int]string{1: entry.WhoSelf},
+		LineSpeaker:           map[int]string{1: "Me"},
+		InputMeta:             []string{"chat:c1"},
+		VerifiedQuotes:        []string{"q1"},
+		PipelineVersion:       "daily/25@rules/5",
+		VerifiedEntries:       []*entry.Entry{{ID: "w-1", Facet: entry.World, Grain: entry.Action, Text: "Original fact."}},
+		SourceDays:            []string{"2025-10-01", "2025-10-02"},
+		SourceDayFingerprints: map[string]string{"2025-10-01": "fp1", "2025-10-02": "fp2"},
+		SourceLineWho:         map[string]string{"2025-10-01#1": entry.WhoSelf},
+		NonRealFiltered:       1,
+	}
+	baseDigest := ArchiveDigest(base)
+
+	// Round-trip via MonthlyRawArchive must preserve the exact digest.
+	arch, err := NewMonthlyRawArchive(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := arch.Append("2025-10", base); err != nil {
+		t.Fatal(err)
+	}
+	var decoded RawEntry
+	if err := arch.StreamMonth("2025-10", func(e RawEntry) error {
+		decoded = e
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ArchiveDigest(decoded); got != baseDigest {
+		t.Fatalf("R4-P1-1 round-trip mismatch: before=%s after=%s", baseDigest, got)
+	}
+
+	// Mutating any single persisted recovery/privacy/attribution field MUST change ArchiveDigest.
+	mutations := []struct {
+		name string
+		edit func(r *RawEntry)
+	}{
+		{"VerifiedEntries", func(r *RawEntry) {
+			r.VerifiedEntries = []*entry.Entry{{ID: "w-1", Facet: entry.World, Grain: entry.Action, Text: "Altered fact."}}
+		}},
+		{"VerifiedQuotes", func(r *RawEntry) { r.VerifiedQuotes = []string{"q2"} }},
+		{"LineWho", func(r *RawEntry) { r.LineWho = map[int]string{1: "person:bob"} }},
+		{"SourceLineWho", func(r *RawEntry) { r.SourceLineWho = map[string]string{"2025-10-01#1": "person:bob"} }},
+		{"InputMeta", func(r *RawEntry) { r.InputMeta = []string{"chat:c1", "meta:secret"} }},
+		{"Provenance", func(r *RawEntry) { r.Provenance = &schema.Provenance{System: "S1", Space: "health"} }},
+		{"NonRealFiltered", func(r *RawEntry) { r.NonRealFiltered = 2 }},
+	}
+	for _, tc := range mutations {
+		cp := base
+		tc.edit(&cp)
+		if d := ArchiveDigest(cp); d == baseDigest {
+			t.Fatalf("R4-P1-1 violation: mutating %s produced identical ArchiveDigest %s", tc.name, d)
+		}
 	}
 }
 

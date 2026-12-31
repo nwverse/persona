@@ -2184,6 +2184,9 @@ func TestR3_P0_2_PhaseBInterruptAfterDayAAckPreservesCrossDayFactForDayB(t *test
 	cfg.HistoryLane.Mode = curate.HistoryModePilot
 	cfg.HistoryLane.PilotMonths = []string{"2025-10"}
 	cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+	// R4-P1-4: pin explicit MemoryYieldMiB so the 350 MiB sample triggers yield
+	// deterministically regardless of host RAM / adaptive soft limits.
+	cfg.HistoryLane.MemoryYieldMiB = 200
 
 	a := newApp()
 	a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
@@ -2396,6 +2399,472 @@ func TestR3_P1_2_CLICategoryMergeNoOpReturnsCommitUnchangedNoUndoJournal(t *test
 	}
 	if afterEvSize != beforeEvSize {
 		t.Fatalf("R3-P1-2 violation: events.jsonl grew on no-op apply (%d -> %d)", beforeEvSize, afterEvSize)
+	}
+}
+
+func TestR4_P0_1_CLIMissingArchiveDigestRefusesFallbackAndRejectsAlteredProjection(t *testing.T) {
+	t.Run("missing_bound_digest_refuses_fallback_to_v2", func(t *testing.T) {
+		stateDir := t.TempDir()
+		if _, err := store.Open(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		hs, err := history.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak := history.ArchiveKeyFor("cli-bind-dm", "2025-09-02", "fp-bind-b")
+		v1Entry := &entry.Entry{
+			ID:    curate.EntryID(entry.World, entry.Action, "Project Cedar uses harbor-west.", ""),
+			Facet: entry.World, Grain: entry.Action, Text: "Project Cedar uses harbor-west.",
+			Status: entry.Candidate, First: "2025-09-02", Last: "2025-09-02",
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/cli-bind-dm", Day: "2025-09-02", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar uses harbor-west.", Era: entry.EraHistory}},
+		}
+		rawV1 := history.RawEntry{
+			Key: ak, Chat: "cli-bind-dm", Day: "2025-09-02", At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: "daily/25",
+			Text: `{"facts":[],"observations":[]}`, LineWho: map[int]string{1: entry.WhoSelf},
+			VerifiedQuotes:  []string{history.VerifiedQuoteDigest(1, "Project Cedar uses harbor-west.")},
+			PipelineVersion: "daily/25@rules/5", VerifiedEntries: []*entry.Entry{v1Entry},
+		}
+		v1Digest := history.ArchiveDigest(rawV1)
+
+		// ONLY uncommitted V2 is present in the monthly archive (V1 is missing!).
+		v2ID := curate.EntryID(entry.World, entry.Action, "Uncommitted V2 projection must not apply.", "")
+		v2Entry := &entry.Entry{
+			ID: v2ID, Facet: entry.World, Grain: entry.Action, Text: "Uncommitted V2 projection must not apply.",
+			Status: entry.Candidate, First: "2025-09-02", Last: "2025-09-02",
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/cli-bind-dm", Day: "2025-09-02", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Uncommitted V2 projection must not apply.", Era: entry.EraHistory}},
+		}
+		rawV2 := history.RawEntry{
+			Key: ak, Chat: "cli-bind-dm", Day: "2025-09-02", At: "2026-12-02T00:00:00Z", Step: "daily", Prompt: "daily/25",
+			Text: `{"facts":[],"observations":[]}`, LineWho: map[int]string{1: entry.WhoSelf},
+			VerifiedQuotes:  []string{history.VerifiedQuoteDigest(1, "Uncommitted V2 projection must not apply.")},
+			PipelineVersion: "daily/25@rules/5", VerifiedEntries: []*entry.Entry{v2Entry},
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := arch.Append("2025-09", rawV2); err != nil {
+			t.Fatal(err)
+		}
+		// Done marker explicitly binds V1's ArchiveDigest.
+		if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+			Key: history.QueueKey("cli-bind-dm", "2025-09-02", "fp-bind-b"), Chat: "cli-bind-dm", Day: "2025-09-02", Fingerprint: "fp-bind-b",
+			Mode: "shadow", Prompt: "daily/25", At: "2026-12-01T00:00:00Z", Month: "2025-09", ArchiveKey: ak, ArchiveDigest: v1Digest,
+			ViaDailyPipeline: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg := curate.Defaults()
+		cfgPath := filepath.Join(stateDir, "config.json")
+		b, _ := json.Marshal(cfg)
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, apply := range []bool{false, true} {
+			rep, err := runHistoryReplayWithOptions(stateDir, "2025-09", historyReplayOptions{
+				AsOf:       "2026-12-10",
+				Apply:      apply,
+				ConfigPath: cfgPath,
+			})
+			if err != nil {
+				t.Fatalf("CLI replay (apply=%v): %v", apply, err)
+			}
+			if rep.Added != 0 || rep.Merged != 0 || rep.SkippedUnverifiedIdentityUnits != 1 {
+				t.Fatalf("R4-P0-1 violation (apply=%v): CLI fell back to V2 instead of rejecting missing bound digest! rep=%+v", apply, rep)
+			}
+		}
+		stCheck, err := store.OpenReadOnly(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(stCheck.S.Entries) != 0 {
+			t.Fatalf("R4-P0-1 violation: V2 leaked into state (%d entries)", len(stCheck.S.Entries))
+		}
+	})
+
+	t.Run("altered_verified_entries_rejected_by_full_payload_digest", func(t *testing.T) {
+		stateDir := t.TempDir()
+		if _, err := store.Open(stateDir); err != nil {
+			t.Fatal(err)
+		}
+		hs, err := history.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak := history.ArchiveKeyFor("cli-alt-dm", "2025-09-03", "fp-alt")
+		origEntry := &entry.Entry{
+			ID:    curate.EntryID(entry.World, entry.Action, "Original safe projection.", ""),
+			Facet: entry.World, Grain: entry.Action, Text: "Original safe projection.",
+			Status: entry.Candidate, First: "2025-09-03", Last: "2025-09-03",
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/cli-alt-dm", Day: "2025-09-03", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Original safe projection.", Era: entry.EraHistory}},
+		}
+		origRaw := history.RawEntry{
+			Key: ak, Chat: "cli-alt-dm", Day: "2025-09-03", At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: "daily/25",
+			Text: `{"facts":[],"observations":[]}`, LineWho: map[int]string{1: entry.WhoSelf},
+			VerifiedQuotes:  []string{history.VerifiedQuoteDigest(1, "Original safe projection.")},
+			PipelineVersion: "daily/25@rules/5", VerifiedEntries: []*entry.Entry{origEntry},
+			SourceDays: []string{"2025-09-03"}, SourceDayFingerprints: map[string]string{"2025-09-03": "fp-alt"},
+		}
+		origDigest := history.ArchiveDigest(origRaw)
+
+		// Tampered/different projection with IDENTICAL Key/At/Text/SourceDays/Fingerprints.
+		alteredEntry := &entry.Entry{
+			ID:    curate.EntryID(entry.World, entry.Action, "Altered projection same metadata.", ""),
+			Facet: entry.World, Grain: entry.Action, Text: "Altered projection same metadata.",
+			Status: entry.Candidate, First: "2025-09-03", Last: "2025-09-03",
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/cli-alt-dm", Day: "2025-09-03", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Altered projection same metadata.", Era: entry.EraHistory}},
+		}
+		alteredRaw := origRaw
+		alteredRaw.VerifiedEntries = []*entry.Entry{alteredEntry}
+		if history.ArchiveDigest(alteredRaw) == origDigest {
+			t.Fatalf("R4-P1-1 violation: altering VerifiedEntries produced identical ArchiveDigest %s", origDigest)
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := arch.Append("2025-09", alteredRaw); err != nil {
+			t.Fatal(err)
+		}
+		if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+			Key: history.QueueKey("cli-alt-dm", "2025-09-03", "fp-alt"), Chat: "cli-alt-dm", Day: "2025-09-03", Fingerprint: "fp-alt",
+			Mode: "shadow", Prompt: "daily/25", At: "2026-12-01T00:00:00Z", Month: "2025-09", ArchiveKey: ak, ArchiveDigest: origDigest,
+			SourceDays: []string{"2025-09-03"}, SourceDayFingerprints: map[string]string{"2025-09-03": "fp-alt"},
+			ViaDailyPipeline: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg := curate.Defaults()
+		cfgPath := filepath.Join(stateDir, "config.json")
+		b, _ := json.Marshal(cfg)
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := runHistoryReplayWithOptions(stateDir, "2025-09", historyReplayOptions{
+			AsOf:       "2026-12-10",
+			Apply:      true,
+			ConfigPath: cfgPath,
+		})
+		if err != nil {
+			t.Fatalf("CLI replay altered projection: %v", err)
+		}
+		if rep.Added != 0 || rep.Merged != 0 || rep.SkippedUnverifiedIdentityUnits != 1 {
+			t.Fatalf("R4-P1-1 violation: altered VerifiedEntries matched old done digest! rep=%+v", rep)
+		}
+	})
+}
+
+func TestR4_P0_2_PhaseA2SplitCrashRecoversCrossDayFactShadowAndActive(t *testing.T) {
+	for _, mode := range []string{curate.HistoryModeShadow, curate.HistoryModeActive} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			pinned := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+			kbDir := t.TempDir()
+			stateDir := t.TempDir()
+			writeFile := func(rel, content string) {
+				t.Helper()
+				full := filepath.Join(kbDir, rel)
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+			writeFile("projects/proj-cedar/meta.json", `{"id":"proj-cedar","name":"Project Cedar"}`)
+			writeFile("chats/a2-split-dm/meta.json", `{
+				"id":"a2-split-dm",
+				"source":"synth-im",
+				"kind":"dm",
+				"name":"A2 Split DM",
+				"projects":["proj-cedar"],
+				"messages":2,
+				"last_at":"2025-10-02T11:00:00Z"
+			}`)
+			writeFile("chats/a2-split-dm/messages/2025-10-01.md", "- 10:00 我: Project Cedar uses Postgres for state and staging.\n")
+			writeFile("chats/a2-split-dm/messages/2025-10-02.md", "- 11:00 我: Project Cedar deploys to harbor-west.\n")
+
+			fx, err := kbsrc.LoadFixture(kbDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kbr := history.NewKBSourceAdapter(fx)
+			dayA, _ := kbr.ReadDay(t.Context(), "a2-split-dm", "2025-10-01")
+			dayB, _ := kbr.ReadDay(t.Context(), "a2-split-dm", "2025-10-02")
+			fpA := history.FingerprintDay("a2-split-dm", "2025-10-01", history.CanonicalDayLines(dayA.Messages), time.Time{}).Fingerprint
+			fpB := history.FingerprintDay("a2-split-dm", "2025-10-02", history.CanonicalDayLines(dayB.Messages), time.Time{}).Fingerprint
+
+			st, err := store.Open(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs, err := history.Open(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			itA := history.QueueItem{Chat: "a2-split-dm", Day: "2025-10-01", Fingerprint: fpA, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued}
+			itB := history.QueueItem{Chat: "a2-split-dm", Day: "2025-10-02", Fingerprint: fpB, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued}
+			for _, it := range []history.QueueItem{itA, itB} {
+				if _, err := hs.TypedQueue().EnqueueIfNew(it); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Simulate Phase A writing BOTH Day A (empty) and Day B (cross-day fact
+			// referencing both Day A and Day B), followed by a hard crash that wrote
+			// ONLY Day A's done marker in Phase A2 (leaving Day B without a done marker!).
+			packAt := "2026-12-10T02:00:00Z"
+			srcDays := []string{"2025-10-01", "2025-10-02"}
+			srcFPs := map[string]string{"2025-10-01": fpA, "2025-10-02": fpB}
+			akA := history.ArchiveKeyFor(itA.Chat, itA.Day, itA.Fingerprint)
+			akB := history.ArchiveKeyFor(itB.Chat, itB.Day, itB.Fingerprint)
+			crossText := "Project Cedar deploys to harbor-west and uses Postgres."
+			crossID := curate.EntryID(entry.World, entry.Action, crossText, "")
+			crossEnt := &entry.Entry{
+				ID: crossID, Facet: entry.World, Grain: entry.Action, Text: crossText,
+				Status: entry.Candidate, First: "2025-10-01", Last: "2025-10-02",
+				Evidence: []entry.Evidence{
+					{Source: entry.SrcChat, Ref: "chats/a2-split-dm", Day: "2025-10-01", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar uses Postgres for state", Era: entry.EraHistory},
+					{Source: entry.SrcChat, Ref: "chats/a2-split-dm", Day: "2025-10-02", N: 1, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar deploys to harbor-west", Era: entry.EraHistory},
+				},
+			}
+			rawA := history.RawEntry{
+				Key: akA, Chat: itA.Chat, Day: itA.Day, At: packAt, Step: "daily", Prompt: "daily/25",
+				Text: `{"facts":[],"observations":[]}`, PipelineVersion: "daily/25@rules/5",
+				SourceDays: srcDays, SourceDayFingerprints: srcFPs,
+			}
+			rawB := history.RawEntry{
+				Key: akB, Chat: itB.Chat, Day: itB.Day, At: packAt, Step: "daily", Prompt: "daily/25",
+				Text: `{"facts":[],"observations":[]}`, PipelineVersion: "daily/25@rules/5",
+				LineWho:       map[int]string{1: entry.WhoSelf},
+				SourceLineWho: map[string]string{"2025-10-01#1": entry.WhoSelf},
+				VerifiedQuotes: []string{
+					history.VerifiedQuoteDigest(1, "Project Cedar deploys to harbor-west"),
+				},
+				VerifiedEntries: []*entry.Entry{crossEnt},
+				SourceDays:      srcDays, SourceDayFingerprints: srcFPs,
+			}
+			arch, err := hs.RawArchive()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := arch.Append("2025-10", rawA); err != nil {
+				t.Fatal(err)
+			}
+			if err := arch.Append("2025-10", rawB); err != nil {
+				t.Fatal(err)
+			}
+			// Only Day A's done marker survived the simulated Phase A2 crash!
+			if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+				Key: history.QueueKey(itA.Chat, itA.Day, itA.Fingerprint), Chat: itA.Chat, Day: itA.Day, Fingerprint: itA.Fingerprint,
+				Mode: mode, Prompt: "daily/25", At: packAt, Month: "2025-10", ArchiveKey: akA, ArchiveDigest: history.ArchiveDigest(rawA),
+				SourceDays: srcDays, SourceDayFingerprints: srcFPs, ViaDailyPipeline: true,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Restart RunHistoryExecute with Model FORBIDDEN (0 model calls!).
+			cfg := curate.Defaults()
+			cfg.Language = "en"
+			cfg.HistoryLane.Enabled = true
+			cfg.HistoryLane.Mode = mode
+			cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+			cfg.HistoryLane.MemoryYieldMiB = 200
+
+			a := newApp()
+			a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned.Add(time.Minute) }}
+			a.openLedger(st.Dir)
+			t.Cleanup(a.Close)
+
+			var modelCalls atomic.Int32
+			a.histSeams = &historyRunSeams{
+				Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+					modelCalls.Add(1)
+					return "", os.ErrInvalid
+				}},
+				Now:          func() time.Time { return pinned.Add(time.Minute) },
+				MemorySample: func() int64 { return 12 },
+			}
+			rep, err := a.RunHistoryExecute(t.Context())
+			if err != nil {
+				t.Fatalf("recovery RunHistoryExecute (%s): %v", mode, err)
+			}
+			if modelCalls.Load() != 0 {
+				t.Fatalf("R4-P0-2 violation (%s): Day B fell back to single-day model call (%d) instead of recovering cross-day archive; rep=%+v", mode, modelCalls.Load(), rep)
+			}
+			// Day B must now have its own durable ArchiveDigest-bound done marker!
+			hsCheck := history.OpenReadOnly(stateDir)
+			recB, okB, derr := hsCheck.ExtractDone().Latest(itB.Chat, itB.Day, itB.Fingerprint)
+			if derr != nil || !okB || recB.ArchiveDigest != history.ArchiveDigest(rawB) {
+				t.Fatalf("R4-P0-2 violation (%s): Day B done marker missing or wrong digest after recovery: ok=%v err=%v rec=%+v", mode, okB, derr, recB)
+			}
+			if mode == curate.HistoryModeActive {
+				st.Lock()
+				ent := st.S.Entries[crossID]
+				var ev []entry.Evidence
+				if ent != nil {
+					ev = st.S.EntryEvidence(ent)
+				}
+				st.Unlock()
+				if ent == nil || len(ev) != 2 {
+					t.Fatalf("R4-P0-2 violation (active): cross-day fact not fully recovered (ent=%v ev=%+v)", ent, ev)
+				}
+			} else {
+				// Shadow: verify CLI replay with the newly persisted Day B done marker yields the full cross-day fact!
+				cfgPath := filepath.Join(stateDir, "config.json")
+				b, _ := json.Marshal(cfg)
+				if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cliRep, cerr := runHistoryReplayWithOptions(stateDir, "2025-10", historyReplayOptions{
+					AsOf: "2026-12-10", Apply: false, ConfigPath: cfgPath, KBDir: kbDir,
+				})
+				if cerr != nil || cliRep.Added != 1 || len(cliRep.EntryIDsAdded) != 1 || cliRep.EntryIDsAdded[0] != crossID {
+					t.Fatalf("R4-P0-2 violation (shadow): recovered Day B archive failed CLI replay: err=%v rep=%+v", cerr, cliRep)
+				}
+			}
+		})
+	}
+}
+
+func TestR4_P1_2_CLIReplayOverlapTwinNeverSplitsEntry(t *testing.T) {
+	// Two genuinely distinct norm.Q IDs citing the exact same line with Jaccard >= 0.6
+	// and different Scopes (project vs global). Runtime merges them into ONE entry;
+	// subsequent CLI history-replay -apply MUST NOT split out a second entry (both
+	// onto the already-populated store AND onto a fresh empty store)!
+	textA := "Project Cedar deploys Postgres cluster to harbor-west primary"
+	textB := "Project Cedar deploys Postgres cluster to harbor-west"
+	idA := curate.EntryID(entry.World, entry.Action, textA, "")
+	idB := curate.EntryID(entry.World, entry.Action, textB, "")
+	if idA == idB {
+		t.Fatalf("test setup error: expected distinct canonical IDs, both %s", idA)
+	}
+	evA := entry.Evidence{Source: entry.SrcChat, Ref: "chats/twin-dm", Day: "2025-08-10", N: 5, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar deploys Postgres cluster to harbor-west primary", Era: entry.EraHistory}
+	evB := entry.Evidence{Source: entry.SrcChat, Ref: "chats/twin-dm", Day: "2025-08-10", N: 5, Speaker: "我", Who: entry.WhoSelf, Quote: "Project Cedar deploys Postgres cluster to harbor-west", Era: entry.EraHistory}
+	candA := &entry.Entry{
+		ID: idA, Facet: entry.World, Grain: entry.Action, Text: textA,
+		Status: entry.Candidate, First: "2025-08-10", Last: "2025-08-10",
+		Scopes:   []entry.Scope{{Kind: "project", Name: "proj-cedar"}},
+		Evidence: []entry.Evidence{evA},
+	}
+	candB := &entry.Entry{
+		ID: idB, Facet: entry.World, Grain: entry.Action, Text: textB,
+		Status: entry.Candidate, First: "2025-08-10", Last: "2025-08-10",
+		Scopes:   []entry.Scope{{Kind: "global"}},
+		Evidence: []entry.Evidence{evB},
+	}
+
+	// 1. Runtime merges candA + candB into 1 entry via ObserveHistoryLockedWithPreStage.
+	stateDir := t.TempDir()
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := &curate.Curator{St: st, Cfg: curate.Defaults(), Loc: time.UTC, Now: func() time.Time {
+		return time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	}}
+	st.Lock()
+	if _, err := cur.ObserveHistoryLockedWithPreStage([]*entry.Entry{candA.Clone(), candB.Clone()}, "history-twin", nil); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	runtimeCount := len(st.S.Entries)
+	st.Unlock()
+	if runtimeCount != 1 {
+		t.Fatalf("setup check: runtime should have merged overlap twin into 1 entry, got %d", runtimeCount)
+	}
+
+	// Write the pre-observe archive row carrying BOTH [candA, candB] (just like executeFreshPack).
+	writeArchive := func(dir string) string {
+		t.Helper()
+		hs, err := history.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak := history.ArchiveKeyFor("twin-dm", "2025-08-10", "fp-twin")
+		rawEnt := history.RawEntry{
+			Key: ak, Chat: "twin-dm", Day: "2025-08-10", At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: "daily/25",
+			Text: `{"facts":[],"observations":[]}`, LineWho: map[int]string{5: entry.WhoSelf},
+			VerifiedQuotes: []string{
+				history.VerifiedQuoteDigest(5, evA.Quote),
+				history.VerifiedQuoteDigest(5, evB.Quote),
+			},
+			PipelineVersion: "daily/25@rules/5",
+			VerifiedEntries: []*entry.Entry{candA.Clone(), candB.Clone()},
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := arch.Append("2025-08", rawEnt); err != nil {
+			t.Fatal(err)
+		}
+		if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
+			Key: history.QueueKey("twin-dm", "2025-08-10", "fp-twin"), Chat: "twin-dm", Day: "2025-08-10", Fingerprint: "fp-twin",
+			Mode: "active", Prompt: "daily/25", At: "2026-12-01T00:00:00Z", Month: "2025-08", ArchiveKey: ak, ArchiveDigest: history.ArchiveDigest(rawEnt),
+			ViaDailyPipeline: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg := curate.Defaults()
+		cfgPath := filepath.Join(dir, "config.json")
+		b, _ := json.Marshal(cfg)
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return cfgPath
+	}
+
+	// 1a. CLI history-replay -apply onto the already-populated store MUST NOT split!
+	cfgPath1 := writeArchive(stateDir)
+	rep1, err := runHistoryReplayWithOptions(stateDir, "2025-08", historyReplayOptions{
+		AsOf: "2026-12-10", Apply: true, ConfigPath: cfgPath1,
+	})
+	if err != nil {
+		t.Fatalf("CLI replay -apply onto populated store: %v", err)
+	}
+	stAfter1, err := store.OpenReadOnly(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stAfter1.S.Entries) != 1 {
+		t.Fatalf("R4-P1-2 violation: CLI replay split overlap twin on populated store (%d entries, rep=%+v)", len(stAfter1.S.Entries), rep1)
+	}
+	if rep1.Added != 0 {
+		t.Fatalf("R4-P1-2 violation: expected Added=0 on populated store, got %+v", rep1)
+	}
+
+	// 2. CLI history-replay -apply onto a FRESH empty store MUST also merge into 1 entry (not 2)!
+	freshDir := t.TempDir()
+	if _, err := store.Open(freshDir); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath2 := writeArchive(freshDir)
+	rep2, err := runHistoryReplayWithOptions(freshDir, "2025-08", historyReplayOptions{
+		AsOf: "2026-12-10", Apply: true, ConfigPath: cfgPath2,
+	})
+	if err != nil {
+		t.Fatalf("CLI replay -apply onto fresh store: %v", err)
+	}
+	stAfter2, err := store.OpenReadOnly(freshDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stAfter2.S.Entries) != 1 || rep2.Added != 1 {
+		t.Fatalf("R4-P1-2 violation: CLI replay onto fresh store split overlap twin into %d entries (rep=%+v)", len(stAfter2.S.Entries), rep2)
+	}
+	onlyEnt := stAfter2.S.Entries[idA]
+	if onlyEnt == nil {
+		t.Fatalf("R4-P1-2 violation: expected merged entry %s, got keys %v", idA, stAfter2.S.Entries)
+	}
+	if len(stAfter2.S.EntryEvidence(onlyEnt)) != 2 {
+		t.Fatalf("R4-P1-2 violation: expected merged entry to carry both evidence rows, got %d", len(stAfter2.S.EntryEvidence(onlyEnt)))
 	}
 }
 

@@ -98,6 +98,12 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 	return overlapTwinInMap(s, s.Entries, e)
 }
 
+// FindOverlapTwin returns the lexicographically smallest live overlap twin of e
+// across pool using the exact same matching rules as Curator.Observe (R4-P1-2).
+func FindOverlapTwin(s *store.State, pool map[string]*entry.Entry, e *entry.Entry) *entry.Entry {
+	return overlapTwinInMap(s, pool, e)
+}
+
 func overlapTwinInMap(s *store.State, pool map[string]*entry.Entry, e *entry.Entry) *entry.Entry {
 	if e == nil || e.Grain != entry.Action || s.EntryEvidenceCount(e) == 0 || len(pool) == 0 {
 		return nil
