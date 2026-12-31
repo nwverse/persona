@@ -7,7 +7,7 @@
 // row that had it, by its id, as one that its owner registered by hand has no `bot` at all while nothing is blocked.
 // A chat waits for more: a row of its own that came after, or its bot's row naming it.
 import { changedListeners, personalSessions, type AgentSession } from "./agents";
-import { api, enc, onCredentialChange } from "./api";
+import { api, ApiError, enc, onCredentialChange, sessionPath } from "./api";
 import { again, botNews, bots, chatOfCard, closedCards, hearBotNews, keptBot, restoreShut, saidOf, shut, shutChanged, shutKey, waits, type BotNews } from "./bot-shut";
 import { removeStoredValue, storeValue } from "./compatibility";
 import { SESSIONS_LOOKUP_FEATURE } from "./runtime-list";
@@ -95,8 +95,23 @@ const answersForOne = () => [SESSIONS_LIST_FEATURE, SESSIONS_LOOKUP_FEATURE].eve
 const toRead = new Map<string, Interaction>();
 const out = new Map<string, object>();
 /** Those whose row the hub has answered for since it was asked for last, that it has none too. A read that failed, was given up or came
- *  with something else is no answer. */
+ *  with something else is no answer. Nor is "none" alone, where a card would go by it now (isGone). */
 const answered = new Set<string>();
+/** Whether a chat is gone. The hub's answer without its row does not say so: it is the same when the computer's manager failed, was too
+ *  slow or is away, and for a moment after a block. Its computer's own word does (as in server taskapp.SessionConfirmedMissing), and
+ *  nothing else: not an error, and not that the chat is there. */
+async function isGone({ machine_id: mid, session_id: sid }: Interaction): Promise<boolean> {
+  try {
+    await api(`${sessionPath(mid, sid)}/info`, { dedupe: false, timeout: 8_000 });
+    return false;
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 404 || error.code !== "not_found") return false;
+    const { confirmed_missing: sure, reason, retryable } = error.body;
+    return retryable !== true && reason !== "no_transcript" && (sure ?? reason === "unknown_session") === true;
+  }
+}
+/** Whether a card of the chat goes by the next change of the list, unless its row comes. */
+const isLast = (chat: string) => getState().interactions.some((ix) => waits.get(ix.id) === 1 && chatOfCard(ix) === chat);
 let came: Session[] = [];
 const AT_ONCE = 4;
 function askRow(chat: string, ix: Interaction) {
@@ -111,7 +126,8 @@ function readChat(ix?: Interaction): void {
     const turn = {};
     toRead.delete(chat);
     out.set(chat, turn);
-    void readCardRow(card.machine_id, card.session_id).then((row) => {
+    void readCardRow(card.machine_id, card.session_id).then(async (row) => {
+      if (row === null && out.get(chat) === turn && isLast(chat) && !(await isGone(card))) row = undefined;
       if (out.get(chat) !== turn) return; // void since (dropRead), or somebody else signed in
       out.delete(chat);
       if (row !== undefined && !toRead.has(chat)) answered.add(chat);
@@ -208,8 +224,13 @@ function reopenCards(read: boolean) {
   }
   // over, and its card is open or gone. One that a list lacks while it waits can be back: it goes with the changes of the list
   for (const [id, left] of waits) if (!left && !interactionByID(id)?.bot?.blocked) waits.delete(id);
-  if (read) void refreshCards();
+  if (!read) return;
+  const mine = reading = {};
+  const done = () => { if (reading === mine) reading = undefined; };
+  void refreshCards().then(done, done);
 }
+/** The last read of the waiting cards, while it is out. */
+let reading: object | undefined;
 /** For so many changes of the list at most: then it goes by the row there is, as any card. */
 const CHANGES = 3;
 /** The hub's open copy of a closed card comes before any list has its chat again. What this page has of that chat is from the block,
@@ -224,14 +245,14 @@ function waitForRow(ix: Interaction) {
   if (waits.get(id)) askOpened(ix);
 }
 /** The list of chats changed, and says nothing of those that still wait. It counts for a card once the hub has answered that it has no row
- *  of its chat (`answered`), and otherwise has that asked again. A chat that was said to be blocked since its card came has no row read:
+ *  of its chat (`answered`), the last time once the chat is gone, and otherwise has that asked again. A chat that was said to be blocked since its card came has no row read:
  *  then the cards are read once more, in case their answer was lost. Returns whether they are to be. */
 function listChanged(): boolean {
   const known = new Set(answered);
   let read = false;
   for (const [id, left] of waits) {
     const ix = interactionByID(id);
-    if (!left) read ||= Boolean(ix?.bot?.blocked); // it is over, and the answer with its open copy has not come
+    if (!left) read ||= !reading && Boolean(ix?.bot?.blocked); // it is over, and the answer with its open copy was lost
     if (!left || (ix && !stillShut(ix))) continue;
     const chat = ix ? chatOfCard(ix) : "", lost = voided.has(chat), counts = !ix || lost || known.has(chat);
     if (ix && !lost && (left > 1 || !counts)) askRow(chat, ix);
@@ -423,6 +444,7 @@ function start() {
   voided.clear();
   doubted.clear();
   ask = false;
+  reading = undefined;
   came = [];
   botOf.clear();
   saidOf.clear();
