@@ -29,10 +29,11 @@
 //! | 10 | sort | UTF-8 JSON `sort::Input` | the `sort::Projection` as UTF-8 JSON |
 //! | 11 | state | UTF-8 JSON `{kind, input}` | the state fixture's expected-shaped JSON |
 //! | 12 | projection | UTF-8 JSON `{kind, input}` | the projection's complete result JSON |
+//! | 13 | drain launch | handle `i64`, scope as UTF-8 | the scope's `LaunchPatch` bytes |
 //!
 //! Wire types for `reencode`: 1 `Action`, 2 `ChatEvent`, 3 `ChatPatch`, 4 `ChatSnapshot`, 5 `Config`, 6 `Effect`,
-//! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`. It uses the decoder the worker uses for actions, which
-//! refuses trailing bytes.
+//! 7 `ListOp`, 8 `Request`, 9 `WireBatch`, 10 `Payload`, 11 `CoreConfig`, 12 `StorageScope`, 13 `LaunchSnapshot`,
+//! 14 `LaunchPatch`. It uses the decoder the worker uses for actions, which refuses trailing bytes.
 //!
 //! Transport kinds are 1 `Latest`, 2 `Newer`, 3 `Reloaded`, 4 `Older`, 5 `Range`, 6 `Frame`. `Latest`, `Reloaded`
 //! and `Older` all use `decode_latest`. The JSON result has `accepted`; a refused payload has `error` with only
@@ -82,7 +83,8 @@ use persona_core_ohos::registry;
 use persona_core_runtime::Host;
 use persona_core_runtime::transport::{self, Frame, LatestPage, NewerPage, RangePage};
 use persona_core_runtime::wire::{
-    self, Action, ChatEvent, ChatPatch, ChatSnapshot, Config, Effect, Item, ListOp, Payload, Request, WireBatch,
+    self, Action, ChatEvent, ChatPatch, ChatSnapshot, Config, CoreConfig, Effect, Item, LaunchPatch, LaunchSnapshot,
+    ListOp, Payload, Request, StorageScope, WireBatch,
 };
 
 const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -101,6 +103,7 @@ const TRANSPORT: u8 = 9;
 const SORT: u8 = 10;
 const STATE: u8 = 11;
 const PROJECTION: u8 = 12;
+const DRAIN_LAUNCH: u8 = 13;
 
 const OK: u8 = 1;
 const ERROR: u8 = 2;
@@ -253,6 +256,10 @@ fn reencode(kind: u8, bytes: &[u8]) -> Result<Result<Vec<u8>, String>, String> {
         8 => wire::decode::<Request>(bytes).map(|value| wire::encode(&value)),
         9 => wire::decode::<WireBatch>(bytes).map(|value| wire::encode(&value)),
         10 => wire::decode::<Payload>(bytes).map(|value| wire::encode(&value)),
+        11 => wire::decode::<CoreConfig>(bytes).map(|value| wire::encode(&value)),
+        12 => wire::decode::<StorageScope>(bytes).map(|value| wire::encode(&value)),
+        13 => wire::decode::<LaunchSnapshot>(bytes).map(|value| wire::encode(&value)),
+        14 => wire::decode::<LaunchPatch>(bytes).map(|value| wire::encode(&value)),
         other => return Err(format!("reencode: unknown wire type {other}")),
     })
 }
@@ -487,7 +494,78 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
     };
     let event = |event: ChatEvent| wire::encode(&event);
     let request = |request: Request| wire::encode(&request);
+    let scope = StorageScope {
+        id: "group/one".into(),
+        path: "/cache/group/one".into(),
+    };
+    let launch = LaunchSnapshot {
+        machines_json: "[]".into(),
+        sessions_json: r#"[ {"id":"sample"} ]"#.into(),
+        interactions_json: "[]".into(),
+        managers_json: Some("[]".into()),
+        default_manager: Some("default".into()),
+        picked_json: Some("{}".into()),
+        saved_at_unix: 4_294_967_310,
+        ..Default::default()
+    };
     vec![
+        ("StorageScope.full", wire::encode(&scope)),
+        (
+            "CoreConfig.scopes",
+            wire::encode(&CoreConfig {
+                scopes: vec![scope.clone()],
+            }),
+        ),
+        ("LaunchSnapshot.full", wire::encode(&launch)),
+        (
+            "LaunchPatch.hit",
+            wire::encode(&LaunchPatch {
+                version: 9,
+                snapshot: Some(launch.clone()),
+            }),
+        ),
+        (
+            "LaunchPatch.miss",
+            wire::encode(&LaunchPatch {
+                version: 10,
+                snapshot: None,
+            }),
+        ),
+        (
+            "Action.add_scope",
+            wire::encode(&Action::AddScope {
+                id: scope.id.clone(),
+                path: scope.path,
+            }),
+        ),
+        (
+            "Action.remove_scope",
+            wire::encode(&Action::RemoveScope { id: scope.id.clone() }),
+        ),
+        (
+            "Action.open_chat_stored",
+            wire::encode(&Action::OpenChatStored {
+                chat: "group/one|machine/session".into(),
+            }),
+        ),
+        (
+            "Action.save_launch",
+            wire::encode(&Action::SaveLaunch {
+                scope: scope.id.clone(),
+                snapshot: launch,
+            }),
+        ),
+        (
+            "Action.restore_launch",
+            wire::encode(&Action::RestoreLaunch { scope: scope.id }),
+        ),
+        (
+            "Action.tick",
+            wire::encode(&Action::Tick {
+                now_unix: 4_294_967_312,
+            }),
+        ),
+        ("Action.flush_storage", wire::encode(&Action::FlushStorage)),
         (
             "Action.open_chat",
             wire::encode(&Action::OpenChat {
@@ -766,6 +844,12 @@ fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
                     return Err("drain: the chat is not UTF-8".into());
                 };
                 write_result(output, registry::drain(handle, chat))?;
+            }
+            DRAIN_LAUNCH => {
+                let mut fields = fields("drain launch");
+                let handle = fields.handle()?;
+                let scope = std::str::from_utf8(fields.rest()).map_err(|_| "drain launch: the scope is not UTF-8")?;
+                write_result(output, registry::drain_launch(handle, scope))?;
             }
             CLOSE => {
                 let mut fields = fields("close");

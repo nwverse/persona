@@ -47,7 +47,14 @@ export type Action =
   | { readonly kind: "wire_payload"; readonly chat: string; readonly payload: Payload }
   | { readonly kind: "continue_fill"; readonly chat: string }
   | { readonly kind: "hub_changed"; readonly chat: string }
-  | { readonly kind: "ack"; readonly chat: string; readonly seq: number };
+  | { readonly kind: "ack"; readonly chat: string; readonly seq: number }
+  | { readonly kind: "add_scope"; readonly id: string; readonly path: string }
+  | { readonly kind: "remove_scope"; readonly id: string }
+  | { readonly kind: "open_chat_stored"; readonly chat: string }
+  | { readonly kind: "save_launch"; readonly scope: string; readonly snapshot: LaunchSnapshot }
+  | { readonly kind: "restore_launch"; readonly scope: string }
+  | { readonly kind: "tick"; readonly now_unix: number }
+  | { readonly kind: "flush_storage" };
 
 export type ChatEvent =
   | { readonly kind: "latest"; readonly batch: WireBatch }
@@ -85,9 +92,30 @@ export interface ChatSnapshot {
 export interface Config {
 }
 
+export interface CoreConfig {
+  readonly scopes: StorageScope[];
+}
+
 export type Effect =
   | { readonly kind: "fetch"; readonly chat: string; readonly request: Request }
   | { readonly kind: "rejected"; readonly reason: string };
+
+export interface LaunchPatch {
+  readonly version: number;
+  readonly snapshot: LaunchSnapshot | null;
+}
+
+export interface LaunchSnapshot {
+  readonly machines_json: string;
+  readonly sessions_json: string;
+  readonly interactions_json: string;
+  readonly assistant_json: string | null;
+  readonly managers_json: string | null;
+  readonly default_manager: string | null;
+  readonly picked_json: string | null;
+  readonly picked_manager: string | null;
+  readonly saved_at_unix: number;
+}
 
 export type ListOp =
   | { readonly kind: "remove"; readonly index: number }
@@ -108,6 +136,11 @@ export type Request =
   | { readonly kind: "subscribe"; readonly since_seq: number | null; readonly fold_work: boolean }
   | { readonly kind: "fetch_older"; readonly before_seq: number; readonly fold_work: boolean }
   | { readonly kind: "fetch_range"; readonly fold_id: string | null; readonly from_seq: number; readonly through_seq: number };
+
+export interface StorageScope {
+  readonly id: string;
+  readonly path: string;
+}
 
 export interface WireBatch {
   readonly items_json: string;
@@ -158,6 +191,35 @@ function writeAction(writer: Writer, value: Action): void {
       writer.string(value.chat);;
       writer.u64(value.seq);;
       break;
+    case "add_scope":
+      writer.u32(7);
+      writer.string(value.id);;
+      writer.string(value.path);;
+      break;
+    case "remove_scope":
+      writer.u32(8);
+      writer.string(value.id);;
+      break;
+    case "open_chat_stored":
+      writer.u32(9);
+      writer.string(value.chat);;
+      break;
+    case "save_launch":
+      writer.u32(10);
+      writer.string(value.scope);;
+      writer.LaunchSnapshot(value.snapshot);;
+      break;
+    case "restore_launch":
+      writer.u32(11);
+      writer.string(value.scope);;
+      break;
+    case "tick":
+      writer.u32(12);
+      writer.i64(value.now_unix);;
+      break;
+    case "flush_storage":
+      writer.u32(13);
+      break;
   }
 }
 
@@ -171,6 +233,13 @@ function readAction(reader: Reader): Action {
     case 4: return { kind: "continue_fill", chat: reader.string() };
     case 5: return { kind: "hub_changed", chat: reader.string() };
     case 6: return { kind: "ack", chat: reader.string(), seq: reader.u64() };
+    case 7: return { kind: "add_scope", id: reader.string(), path: reader.string() };
+    case 8: return { kind: "remove_scope", id: reader.string() };
+    case 9: return { kind: "open_chat_stored", chat: reader.string() };
+    case 10: return { kind: "save_launch", scope: reader.string(), snapshot: reader.LaunchSnapshot() };
+    case 11: return { kind: "restore_launch", scope: reader.string() };
+    case 12: return { kind: "tick", now_unix: reader.i64() };
+    case 13: return { kind: "flush_storage" };
     default: throw new Error('unknown Action variant: ' + variant);
   }
 }
@@ -313,6 +382,20 @@ function writeConfig(writer: Writer, value: Config): void {
 
 function readConfig(reader: Reader): Config { return {}; }
 
+function registerCoreConfig(writer: Writer, reader: Reader): void {
+  writer.register('CoreConfig', (value: CoreConfig) => writeCoreConfig(writer, value));
+  reader.register('CoreConfig', () => readCoreConfig(reader));
+}
+function writeCoreConfig(writer: Writer, value: CoreConfig): void {
+  writer.seq(value.scopes, (item: StorageScope) => { writer.StorageScope(item); });;
+}
+
+function readCoreConfig(reader: Reader): CoreConfig {
+  return {
+    scopes: reader.seq(() => reader.StorageScope()),
+  };
+}
+
 function registerEffect(writer: Writer, reader: Reader): void {
   writer.register('Effect', (value: Effect) => writeEffect(writer, value));
   reader.register('Effect', () => readEffect(reader));
@@ -338,6 +421,52 @@ function readEffect(reader: Reader): Effect {
     case 1: return { kind: "rejected", reason: reader.string() };
     default: throw new Error('unknown Effect variant: ' + variant);
   }
+}
+
+function registerLaunchPatch(writer: Writer, reader: Reader): void {
+  writer.register('LaunchPatch', (value: LaunchPatch) => writeLaunchPatch(writer, value));
+  reader.register('LaunchPatch', () => readLaunchPatch(reader));
+}
+function writeLaunchPatch(writer: Writer, value: LaunchPatch): void {
+  writer.u64(value.version);;
+  writer.option(value.snapshot, (item: LaunchSnapshot) => { writer.LaunchSnapshot(item); });;
+}
+
+function readLaunchPatch(reader: Reader): LaunchPatch {
+  return {
+    version: reader.u64(),
+    snapshot: reader.option(() => reader.LaunchSnapshot()),
+  };
+}
+
+function registerLaunchSnapshot(writer: Writer, reader: Reader): void {
+  writer.register('LaunchSnapshot', (value: LaunchSnapshot) => writeLaunchSnapshot(writer, value));
+  reader.register('LaunchSnapshot', () => readLaunchSnapshot(reader));
+}
+function writeLaunchSnapshot(writer: Writer, value: LaunchSnapshot): void {
+  writer.string(value.machines_json);;
+  writer.string(value.sessions_json);;
+  writer.string(value.interactions_json);;
+  writer.option(value.assistant_json, (item: string) => { writer.string(item); });;
+  writer.option(value.managers_json, (item: string) => { writer.string(item); });;
+  writer.option(value.default_manager, (item: string) => { writer.string(item); });;
+  writer.option(value.picked_json, (item: string) => { writer.string(item); });;
+  writer.option(value.picked_manager, (item: string) => { writer.string(item); });;
+  writer.i64(value.saved_at_unix);;
+}
+
+function readLaunchSnapshot(reader: Reader): LaunchSnapshot {
+  return {
+    machines_json: reader.string(),
+    sessions_json: reader.string(),
+    interactions_json: reader.string(),
+    assistant_json: reader.option(() => reader.string()),
+    managers_json: reader.option(() => reader.string()),
+    default_manager: reader.option(() => reader.string()),
+    picked_json: reader.option(() => reader.string()),
+    picked_manager: reader.option(() => reader.string()),
+    saved_at_unix: reader.i64(),
+  };
 }
 
 function registerListOp(writer: Writer, reader: Reader): void {
@@ -467,6 +596,22 @@ function readRequest(reader: Reader): Request {
   }
 }
 
+function registerStorageScope(writer: Writer, reader: Reader): void {
+  writer.register('StorageScope', (value: StorageScope) => writeStorageScope(writer, value));
+  reader.register('StorageScope', () => readStorageScope(reader));
+}
+function writeStorageScope(writer: Writer, value: StorageScope): void {
+  writer.string(value.id);;
+  writer.string(value.path);;
+}
+
+function readStorageScope(reader: Reader): StorageScope {
+  return {
+    id: reader.string(),
+    path: reader.string(),
+  };
+}
+
 function registerWireBatch(writer: Writer, reader: Reader): void {
   writer.register('WireBatch', (value: WireBatch) => writeWireBatch(writer, value));
   reader.register('WireBatch', () => readWireBatch(reader));
@@ -501,10 +646,14 @@ function register(writer: Writer, reader: Reader): void {
   registerChatPatch(writer, reader);
   registerChatSnapshot(writer, reader);
   registerConfig(writer, reader);
+  registerCoreConfig(writer, reader);
   registerEffect(writer, reader);
+  registerLaunchPatch(writer, reader);
+  registerLaunchSnapshot(writer, reader);
   registerListOp(writer, reader);
   registerPayload(writer, reader);
   registerRequest(writer, reader);
+  registerStorageScope(writer, reader);
   registerWireBatch(writer, reader);
 }
 export function encodeAction(value: Action): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.Action(value); return writer.finish(); }
@@ -517,13 +666,21 @@ export function encodeChatSnapshot(value: ChatSnapshot): Uint8Array { const writ
 export function decodeChatSnapshot(bytes: Uint8Array): ChatSnapshot { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.ChatSnapshot(); reader.finish(); return value; }
 export function encodeConfig(value: Config): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.Config(value); return writer.finish(); }
 export function decodeConfig(bytes: Uint8Array): Config { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.Config(); reader.finish(); return value; }
+export function encodeCoreConfig(value: CoreConfig): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.CoreConfig(value); return writer.finish(); }
+export function decodeCoreConfig(bytes: Uint8Array): CoreConfig { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.CoreConfig(); reader.finish(); return value; }
 export function encodeEffect(value: Effect): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.Effect(value); return writer.finish(); }
 export function decodeEffect(bytes: Uint8Array): Effect { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.Effect(); reader.finish(); return value; }
+export function encodeLaunchPatch(value: LaunchPatch): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.LaunchPatch(value); return writer.finish(); }
+export function decodeLaunchPatch(bytes: Uint8Array): LaunchPatch { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.LaunchPatch(); reader.finish(); return value; }
+export function encodeLaunchSnapshot(value: LaunchSnapshot): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.LaunchSnapshot(value); return writer.finish(); }
+export function decodeLaunchSnapshot(bytes: Uint8Array): LaunchSnapshot { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.LaunchSnapshot(); reader.finish(); return value; }
 export function encodeListOp(value: ListOp): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.ListOp(value); return writer.finish(); }
 export function decodeListOp(bytes: Uint8Array): ListOp { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.ListOp(); reader.finish(); return value; }
 export function encodePayload(value: Payload): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.Payload(value); return writer.finish(); }
 export function decodePayload(bytes: Uint8Array): Payload { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.Payload(); reader.finish(); return value; }
 export function encodeRequest(value: Request): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.Request(value); return writer.finish(); }
 export function decodeRequest(bytes: Uint8Array): Request { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.Request(); reader.finish(); return value; }
+export function encodeStorageScope(value: StorageScope): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.StorageScope(value); return writer.finish(); }
+export function decodeStorageScope(bytes: Uint8Array): StorageScope { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.StorageScope(); reader.finish(); return value; }
 export function encodeWireBatch(value: WireBatch): Uint8Array { const writer = new Writer(); register(writer, new Reader(new Uint8Array())); writer.WireBatch(value); return writer.finish(); }
 export function decodeWireBatch(bytes: Uint8Array): WireBatch { const reader = new Reader(bytes); register(new Writer(), reader); const value = reader.WireBatch(); reader.finish(); return value; }

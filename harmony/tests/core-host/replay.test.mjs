@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { Command, Record, ReplayedChat, at, frame, handleField, helperPath, hex, requestObject, startCore, wire, wireSource } from './host.mjs';
+import { Command, Record, ReplayedChat, WireType, at, frame, handleField, helperPath, hex, requestObject, startCore, wire, wireSource } from './host.mjs';
 
 // The same values as `samples()` in the helper, written by hand here and built in Rust there. Neither side is
 // generated from the other, and neither comes from the codec under test.
@@ -25,7 +25,24 @@ const sampleBareBatch = {items_json: '[]', history: null, from_seq: null, to_seq
 const sampleInsert = {kind: 'insert', index: 258, id: '7#1', json: '{"id":"7#1","kind":"text"}'};
 const sampleUpdate = {kind: 'update', index: 65537, id: '7#2', json: '{"id":"7#2","text":"new"}'};
 const sampleRange = {kind: 'fetch_range', fold_id: 'fold:3#0', from_seq: 2, through_seq: 8589934600};
+const sampleScope = {id: 'group/one', path: '/cache/group/one'};
+const sampleLaunch = {
+  machines_json: '[]', sessions_json: '[ {"id":"sample"} ]', interactions_json: '[]', assistant_json: null,
+  managers_json: '[]', default_manager: 'default', picked_json: '{}', picked_manager: null, saved_at_unix: 4294967310,
+};
 const expectedSamples = {
+  'CoreConfig.scopes': {scopes: [sampleScope]},
+  'StorageScope.full': sampleScope,
+  'LaunchSnapshot.full': sampleLaunch,
+  'LaunchPatch.hit': {version: 9, snapshot: sampleLaunch},
+  'LaunchPatch.miss': {version: 10, snapshot: null},
+  'Action.add_scope': {kind: 'add_scope', ...sampleScope},
+  'Action.remove_scope': {kind: 'remove_scope', id: sampleScope.id},
+  'Action.open_chat_stored': {kind: 'open_chat_stored', chat: 'group/one|machine/session'},
+  'Action.save_launch': {kind: 'save_launch', scope: sampleScope.id, snapshot: sampleLaunch},
+  'Action.restore_launch': {kind: 'restore_launch', scope: sampleScope.id},
+  'Action.tick': {kind: 'tick', now_unix: 4294967312},
+  'Action.flush_storage': {kind: 'flush_storage'},
   'Action.open_chat': {kind: 'open_chat', chat: 'chat/open', snapshot: sampleSnapshot},
   'Action.close_chat': {kind: 'close_chat', chat: 'chat/close'},
   'Action.chat': {kind: 'chat', chat: 'chat/event', event: {kind: 'open_fold', fold_id: 'fold:3#0'}},
@@ -72,8 +89,6 @@ const expectedSamples = {
   'WireBatch.full': sampleBatch,
   'WireBatch.bare': sampleBareBatch,
 };
-
-const WireType = {Action: 1, ChatEvent: 2, ChatPatch: 3, ChatSnapshot: 4, Config: 5, Effect: 6, ListOp: 7, Request: 8, WireBatch: 9, Payload: 10};
 
 // Every type the generated codec declares, with the variants of each union: what the samples have to cover.
 function declaredShapes() {

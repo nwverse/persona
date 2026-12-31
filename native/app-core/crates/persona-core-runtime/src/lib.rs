@@ -5,6 +5,7 @@
 //! - `changed` wakes the client once per batch of changes; the client then pulls the patch with `drain` on its next
 //!   frame, so a burst of pushes reaches the screen as one patch.
 
+mod storage;
 pub mod wire;
 
 pub use persona_core::transport;
@@ -25,7 +26,9 @@ use std::time::{Duration, Instant};
 use persona_core::Item;
 use persona_core::continuity::{Batch, Session, Step};
 use persona_core::transport::{DecodeError, Frame, LatestPage};
-use wire::{Action, ChatEvent, ChatPatch, ChatSnapshot, Effect, ListOp, Payload, WireBatch};
+#[cfg(test)]
+use wire::ChatSnapshot;
+use wire::{Action, ChatEvent, ChatPatch, Effect, ListOp, Payload, WireBatch};
 
 /// The client's side: called on the core's worker thread, so implementations must be thread-safe and quick.
 pub trait Host: Send + Sync + 'static {
@@ -78,6 +81,7 @@ struct Shared {
 #[derive(Default)]
 struct Patches {
     version: u64,
+    launches: HashMap<String, Vec<u8>>,
     chats: HashMap<String, ChatPatch>,
     /// Chats whose latest changes have not been drained. One chat's drain cannot consume another's wake-up.
     woken: HashSet<String>,
@@ -113,6 +117,23 @@ impl Runtime {
             worker: Mutex::new(Some(worker)),
             join_on_drop: true,
         }
+    }
+
+    /// Register initial scopes through the same ordered worker queue as later pairing changes.
+    pub fn with_config(host: Arc<dyn Host>, config: wire::CoreConfig) -> Runtime {
+        let runtime = Self::new(host);
+        for wire::StorageScope { id, path } in config.scopes {
+            runtime.dispatch_owned(wire::encode(&Action::AddScope { id, path }));
+        }
+        runtime
+    }
+
+    /// Pull one completed restore without consuming a chat patch. Version zero means no result is pending.
+    pub fn drain_launch(&self, scope: &str) -> Vec<u8> {
+        lock(&self.shared.patches)
+            .launches
+            .remove(scope)
+            .unwrap_or_else(|| wire::encode(&wire::LaunchPatch::default()))
     }
 
     /// Queues an encoded `wire::Action`. Never blocks on the worker and never takes this runtime's mutex: pending
@@ -382,8 +403,12 @@ impl Drop for Runtime {
     }
 }
 
+#[derive(Default)]
 struct Chat {
     session: Session,
+    key: Option<storage::Key>,
+    /// The commit watermark may advance without changing any of the visible patch fields.
+    stored_watermark: Option<i64>,
     /// The list as the client last received it, to diff against.
     published: Vec<Arc<Item>>,
     /// The highest acknowledged input sequence number, for `Action::Ack`.
@@ -394,6 +419,7 @@ struct Worker {
     host: Arc<dyn Host>,
     shared: Arc<Shared>,
     chats: HashMap<String, Chat>,
+    storage: storage::Storage,
 }
 
 impl Worker {
@@ -402,6 +428,7 @@ impl Worker {
             host,
             shared,
             chats: HashMap::new(),
+            storage: storage::Storage::default(),
         }
     }
 
@@ -414,7 +441,15 @@ impl Worker {
             match receiver.recv() {
                 Ok(Message::Stop) | Err(_) => return,
                 Ok(Message::Action(bytes)) => {
-                    self.guarded(|worker| worker.action(&bytes));
+                    self.guarded(|worker| {
+                        worker.action(&bytes);
+                        if worker
+                            .storage
+                            .batch_ready(worker.shared.pending.load(Ordering::Acquire) == 1)
+                        {
+                            worker.write_chats();
+                        }
+                    });
                     let previous = self.shared.pending.fetch_sub(1, Ordering::AcqRel);
                     if previous == 1 {
                         let _waiters = lock(&self.shared.idle.waiters);
@@ -459,35 +494,45 @@ impl Worker {
         };
         match action {
             Action::OpenChat { chat, snapshot } => {
-                let ChatSnapshot {
-                    items_json,
-                    history,
-                    covered,
-                    has_more,
-                    loaded_once,
-                } = snapshot;
-                let items = match items_from(&items_json) {
-                    Ok(items) => items,
+                let mut state = match Chat::restore(snapshot) {
+                    Ok(state) => state,
                     Err(error) => return self.reject(error),
                 };
-                let mut session = Session::new();
-                session.restore(items, history, covered, has_more, loaded_once);
-                self.chats.insert(
-                    chat.clone(),
-                    Chat {
-                        session,
-                        published: Vec::new(),
-                        acked: None,
-                    },
-                );
+                state.key = self.storage.pin(&chat);
+                if state.key.is_some()
+                    && let Some(previous) = self.chats.get(&chat)
+                {
+                    self.storage.freeze(&chat, previous);
+                }
+                self.chats.insert(chat.clone(), state);
                 self.publish(&chat);
             }
-            Action::CloseChat { chat } => {
-                self.chats.remove(&chat);
-                let mut patches = lock(&self.shared.patches);
-                patches.chats.remove(&chat);
-                patches.woken.remove(&chat);
-                patches.drained.remove(&chat);
+            Action::CloseChat { chat } => self.close_chat(&chat),
+            Action::AddScope { id, path } => self.add_scope(id, path),
+            Action::RemoveScope { id } => self.remove_scope(&id),
+            Action::OpenChatStored { chat } => {
+                if self.chats.contains_key(&chat) {
+                    self.close_chat(&chat);
+                }
+                let key = self.storage.pin(&chat);
+                let mut state = key
+                    .as_ref()
+                    .and_then(|key| self.storage.restore_chat(key))
+                    .unwrap_or_default();
+                state.key = key;
+                self.chats.insert(chat.clone(), state);
+                self.publish(&chat);
+            }
+            Action::SaveLaunch { scope, snapshot } => self.storage.save_launch(&scope, snapshot),
+            Action::RestoreLaunch { scope } => self.restore_launch(scope),
+            Action::Tick { now_unix } => {
+                self.storage.write_launches(Some(now_unix));
+            }
+            Action::FlushStorage => {
+                let chats = self.write_chats();
+                if !self.storage.write_launches(None) || !chats {
+                    self.reject("storage flush failed".into());
+                }
             }
             Action::Chat { chat, event } => {
                 let Some(state) = self.chats.get_mut(&chat) else {
@@ -568,6 +613,9 @@ impl Worker {
         let Some(state) = self.chats.get_mut(chat) else { return };
         let reducer = state.session.reducer();
         let current = reducer.items();
+        if state.key.is_some() && !state.session.verified() {
+            self.storage.freeze(chat, state);
+        }
         let ops = diff(&state.published, current);
         let items_changed = !ops.is_empty();
         if items_changed {
@@ -587,6 +635,13 @@ impl Worker {
                     || patch.verified != state.session.verified()
                     || patch.acked != state.acked
             });
+            if state.key.is_some()
+                && state.session.verified()
+                && (items_changed || state_changed || state.stored_watermark != reducer.committed_to_seq())
+            {
+                state.stored_watermark = reducer.committed_to_seq();
+                self.storage.changed(chat, state);
+            }
             if !items_changed && !state_changed && previous_version != 0 {
                 return;
             }
