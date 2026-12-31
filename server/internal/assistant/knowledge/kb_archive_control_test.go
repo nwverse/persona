@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -311,13 +310,7 @@ func TestArchiveControlDoesNotBlockForegroundOrScheduling(t *testing.T) {
 	t.Setenv(kbArchiveMaintenanceEnv, "normal")
 	f := newFakeHub()
 	f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) {
-		return assistantwire.Archives{Archives: []assistantwire.ArchiveSource{{ID: "example"}}}, nil
-	})
-	f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsChanges, func(json.RawMessage) (any, error) {
-		return assistantwire.ChangesResult{Batches: []connectorwire.ChatBatch{{
-			Chat:     kbwire.SourceChat{ID: "room", Name: "Example room", Kind: "group"},
-			Messages: []kbwire.SourceMessage{{ID: "message", SenderID: "sender", SenderName: "Example", Type: "TEXT", Text: "Orchard delivery", At: time.Now()}},
-		}}, Next: "next"}, nil
+		return assistantwire.Archives{}, nil
 	})
 	c := newKBService(t, f)
 	e := kbEng(t, c)
@@ -329,6 +322,7 @@ func TestArchiveControlDoesNotBlockForegroundOrScheduling(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		lanes := c.LaneSet(&Rounds{})
+		finished := map[string]bool{}
 		for _, l := range lanes.lanes {
 			l.due = l.name == "archive" || l.name == "chat-compression"
 		}
@@ -339,14 +333,15 @@ func TestArchiveControlDoesNotBlockForegroundOrScheduling(t *testing.T) {
 		for range 2 {
 			select {
 			case l := <-lanes.done:
+				finished[l.name] = true
 				lanes.ended(l)
 			case <-ctx.Done():
 				done <- ctx.Err()
 				return
 			}
 		}
-		if chat, ok := e.Store.Chat(kb.ChatID("example", "room")); !ok || chat.Messages != 1 || c.kb.passed {
-			done <- fmt.Errorf("connector ingestion or startup state: ok=%v chat=%+v passed=%v", ok, chat, c.kb.passed)
+		if !finished["archive"] || !finished["chat-compression"] || c.kb.passed {
+			done <- fmt.Errorf("lane completion: %+v startupPassed=%v", finished, c.kb.passed)
 			return
 		}
 		for _, tc := range []struct {

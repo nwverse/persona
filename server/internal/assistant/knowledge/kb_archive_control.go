@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 const (
@@ -240,7 +240,7 @@ func (c *Component) archiveMaintenance(cmd archiveCommand, actor string) (archiv
 
 // Reasons are short operational labels. Keep free-form payloads out of logs.
 // An omitted or empty reason is allowed.
-var archiveReason = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9 _-]{0,95}$`)
+var archiveReason = lazyre.New(`^[A-Za-z][A-Za-z0-9 _-]{0,95}$`)
 
 func (cmd *archiveCommand) decode(raw []byte) bool {
 	if !json.Valid(raw) {
