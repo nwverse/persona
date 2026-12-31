@@ -516,6 +516,9 @@ func TestRestoreWrongLineagesMergesOriginalAndDoesNotRestoreIt(t *testing.T) {
 	if got == nil || got.Live() || got.Status != entry.Retired || got.MergedInto != r {
 		t.Fatalf("original was restored instead of remaining merged: %+v", got)
 	}
+	if len(got.Verdicts) != 1 || got.Verdicts[0].Mark != "wrong" {
+		t.Fatalf("restore verdict was appended after the merge: %+v", got.Verdicts)
+	}
 }
 
 func TestRestoreWrongLineagesReturnsMergeErrorAndKeepsOriginalRetired(t *testing.T) {
