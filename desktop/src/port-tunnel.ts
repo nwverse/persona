@@ -114,6 +114,20 @@ function failureReason(status: number): DesktopPortTunnelError {
   return "failed";
 }
 
+/** Network, timeout/abort, rate-limit and server errors are transient; all other failures invalidate identity. */
+function transientStatus(status: number): boolean {
+  return status === 0 || status === 429 || (status >= 500 && status <= 599);
+}
+
+type PrepareResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: DesktopPortTunnelError; readonly transient: boolean };
+
+function sameIdentity(hub: HubAddress | undefined, token: string | undefined, expectedHub: HubAddress, expectedToken: string): boolean {
+  return !!hub && validToken(token) && token === expectedToken &&
+    hub.url.origin === expectedHub.url.origin && hub.prefix === expectedHub.prefix;
+}
+
 export interface DesktopPortTunnelOptions {
   /** Current Hub address only while the owning window is still on that Hub; else undefined. */
   readonly hub: () => HubAddress | undefined;
@@ -165,6 +179,8 @@ interface ActiveTunnel {
   readonly key: string;
   readonly request: DesktopPortTunnelRequest;
   readonly hub: HubAddress;
+  /** The credential this listener was authorized with; a later token change invalidates it. */
+  readonly token: string;
   readonly server: Server;
   localPort: number;
   readonly connections: Set<TunnelConnection>;
@@ -318,14 +334,20 @@ export class DesktopPortTunnel {
     if (stale()) return { ok: false, reason: "unavailable" };
     const hub = this.options.hub();
     const token = this.options.token();
-    if (!hub || !validToken(token)) return fail();
-    if (hub.url.origin !== tunnel.hub.url.origin || hub.prefix !== tunnel.hub.prefix) return fail();
+    if (!hub || !validToken(token) || token !== tunnel.token ||
+      hub.url.origin !== tunnel.hub.url.origin || hub.prefix !== tunnel.hub.prefix) return fail();
     const prepared = await this.prepare(hub, token, tunnel.request, AbortSignal.timeout(this.requestTimeoutMs));
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
-    if (prepared) return fail();
+    if (!sameIdentity(this.options.hub(), this.options.token(), tunnel.hub, tunnel.token)) return fail();
+    if (!prepared.ok) {
+      // A transient refresh failure cannot prove the listener's grant was revoked, so keep the live listener and
+      // its connections intact while reporting the failure to this open call. Deterministic invalidations close it.
+      return prepared.transient ? { ok: false, reason: prepared.reason } : fail();
+    }
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
+    if (!sameIdentity(this.options.hub(), this.options.token(), tunnel.hub, tunnel.token)) return fail();
     tunnel.lastActivity = this.now();
     return { ok: true, localPort: tunnel.localPort, reused: true };
   }
@@ -345,21 +367,25 @@ export class DesktopPortTunnel {
     const prepared = await this.prepare(hub, token, request, AbortSignal.timeout(this.requestTimeoutMs));
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
-    if (prepared) return { ok: false, reason: prepared };
+    if (!sameIdentity(this.options.hub(), this.options.token(), hub, token)) return { ok: false, reason: "unavailable" };
+    if (!prepared.ok) return { ok: false, reason: prepared.reason };
     // Verify the Hub can sign the connect URL before binding, so an older Hub or revoked session falls back to the
     // in-app remote preview instead of opening a dead loopback URL. The signed URL is discarded and never logged.
     const signed = await this.signedConnectURL(hub, token, request, AbortSignal.timeout(this.requestTimeoutMs));
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
+    if (!sameIdentity(this.options.hub(), this.options.token(), hub, token)) return { ok: false, reason: "unavailable" };
     if ("reason" in signed) return { ok: false, reason: signed.reason };
     if (this.blockIfPinned()) return { ok: false, reason: "unavailable" };
     if (stale()) return { ok: false, reason: "unavailable" };
+    if (!sameIdentity(this.options.hub(), this.options.token(), hub, token)) return { ok: false, reason: "unavailable" };
     const server = this.createServer();
     try { (server as { allowHalfOpen?: boolean }).allowHalfOpen = true; } catch {}
     const tunnel: ActiveTunnel = {
       key,
       request,
       hub,
+      token,
       server,
       localPort: 0,
       connections: new Set(),
@@ -396,6 +422,10 @@ export class DesktopPortTunnel {
       try { server.close(); } catch {}
       return { ok: false, reason: "unavailable" };
     }
+    if (!sameIdentity(this.options.hub(), this.options.token(), hub, token)) {
+      try { server.close(); } catch {}
+      return { ok: false, reason: "unavailable" };
+    }
     const address = server.address();
     if (!address || typeof address !== "object" || address.address !== PORT_TUNNEL_HOST || !Number.isSafeInteger(address.port) || address.port < 1 || address.port > 65535) {
       try { server.close(); } catch {}
@@ -414,12 +444,14 @@ export class DesktopPortTunnel {
     token: string,
     request: DesktopPortTunnelRequest,
     signal: AbortSignal,
-  ): Promise<DesktopPortTunnelError | undefined> {
+  ): Promise<PrepareResult> {
     const machines = await this.hubRequest(hub, token, "GET", "/api/v1/machines", undefined, signal);
-    if (this.blockIfPinned()) return "unavailable";
-    if (!machines.ok) return failureReason(machines.status);
+    if (this.blockIfPinned()) return { ok: false, reason: "unavailable", transient: false };
+    if (!machines.ok) return { ok: false, reason: failureReason(machines.status), transient: transientStatus(machines.status) };
     const list = record(machines.data)?.machines;
-    if (!Array.isArray(list) || !list.some((machine) => record(machine)?.id === request.machineId)) return "denied";
+    if (!Array.isArray(list) || !list.some((machine) => record(machine)?.id === request.machineId)) {
+      return { ok: false, reason: "denied", transient: false };
+    }
     const open = await this.hubRequest(
       hub,
       token,
@@ -428,9 +460,9 @@ export class DesktopPortTunnel {
       undefined,
       signal,
     );
-    if (this.blockIfPinned()) return "unavailable";
-    if (!open.ok) return failureReason(open.status);
-    return undefined;
+    if (this.blockIfPinned()) return { ok: false, reason: "unavailable", transient: false };
+    if (!open.ok) return { ok: false, reason: failureReason(open.status), transient: transientStatus(open.status) };
+    return { ok: true };
   }
 
   private async hubRequest(
@@ -453,7 +485,12 @@ export class DesktopPortTunnel {
       if (this.blockIfPinned()) return { ok: false, status: 0, data: undefined };
       let data: unknown;
       if (response.ok) {
-        try { data = await response.json(); } catch { data = undefined; }
+        try {
+          data = await response.json();
+        } catch {
+          // A body read can still abort or fail on the network after 200 headers; treat it as transient.
+          return { ok: false, status: 0, data: undefined };
+        }
         if (this.blockIfPinned()) return { ok: false, status: 0, data: undefined };
       }
       return { ok: response.ok, status: response.status, data };

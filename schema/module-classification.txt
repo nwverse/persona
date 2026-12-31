@@ -1116,6 +1116,7 @@ go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
 go server/internal/node/assistant core
+go server/internal/node/assistant/guest core
 go server/internal/node/assistant/memory core
 go server/internal/node/assistant/tui core
 go server/internal/node/assistant/tuisubmit core
@@ -1210,10 +1211,12 @@ go server/internal/node/sessionsearch core
 go server/internal/node/startreceipt core
 go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
+go server/internal/node/subagentlife/agentusage core
 go server/internal/node/subagentlife/integration core
 go server/internal/node/taskworkspace/local core
 go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core
+go server/internal/node/transcriptindex/livereply core
 go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
