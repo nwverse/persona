@@ -3,7 +3,6 @@
 # approval under docs/extensions/extensions.md "Extension admission".
 github
 imessage
-knowledge-history
 mail
 # Recording extraction (Tracking #34719, #36339 Wave C6/C7): standalone official package lives under
 # extensions/recording/ with controlled AutoHandoff; legacy internal/modules/recording and recordinghost are retired.

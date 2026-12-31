@@ -890,11 +890,13 @@ People can bring earlier conversations into the knowledge base and stop the impo
 conversations they already have. History collection stays off until configured and approved. The standard
 extension and its host binding share the ID `knowledge-history` (#31852).
 
-- **One installation.** `server/internal/modules/all/knowledge_history.go` registers the program from
-  `server/extensions/knowledge-history` and the host adapter. The registration preserves the original
-  identity and owner choice for verified marketplace replacement. Its only step response asks for an
-  update. Automatic handoff uses the existing official catalog and permission checks. An owner who
-  disabled the installation keeps that choice. The older `knowledge-ui` switch turns both features off.
+- **One installation.** `server/internal/modules/all/knowledge_history.go` registers the host adapter
+  (`knowledgeuihost.Provide`), while the standalone official package lives in `extensions/knowledge-history`
+  (bundled copy retired in #51770). `retired_builtins.go` and
+  `retired_manifests/knowledge-history.json` preserve the original identity and owner choice for verified
+  marketplace takeover on upgraded hubs. Automatic handoff uses the existing official catalog and permission
+  checks. An owner who disabled the installation keeps that choice. The older `knowledge-ui` switch turns both
+  features off.
 - **Scheduling.** At startup, on the timer or after approval, the manager binds the current process.
   The original engine in `extensions/knowledge-history` chooses each source, chat, page, window,
   search, retry and wait. Each private `POST /step` exchanges one answer for one instruction. The host offers approved facts, checks
@@ -913,8 +915,7 @@ extension and its host binding share the ID `knowledge-history` (#31852).
   return 404 and the ordinary knowledge base keeps working. The host still answers `kb.import_checkpoint`
   for a bound, approved import. `kb.sent_markers` requires the active importer and an approved binding.
   The sent ledger and day annotations remain readable independently through `server/internal/assistant/kbsent`.
-  `TestKnowledgeUIFollowsItsModule`, `TestHistoryHandoffPostgres` and
-  `TestHistoryImportUsesHostRulesAndFiles` exercise these boundaries.
+  `TestKnowledgeUIFollowsItsModule` and `TestHistoryImportUsesHostRulesAndFiles` exercise these boundaries.
 
 ### Lark
 
