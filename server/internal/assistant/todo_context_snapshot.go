@@ -44,13 +44,6 @@ type todoHandoffBuildInput struct {
 	refresh        bool
 }
 
-func handoffBriefRevision(brief *briefs.TaskBrief) string {
-	if brief == nil {
-		return ""
-	}
-	return brief.ID + "@" + brief.ScopeRevision().UTC().Format(time.RFC3339Nano)
-}
-
 // buildTodoContextHandoff reads a point-in-time snapshot. Transcript and workspace reads
 // enrich the brief and decisions when available, and record gaps otherwise.
 func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBuildInput) TodoContextHandoff {
@@ -67,7 +60,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 		TargetMachine:  wireids.MachineID(in.targetMachine),
 		TargetLauncher: in.targetLauncher,
 		TargetAgent:    in.targetAgent,
-		BriefRevision:  handoffBriefRevision(in.brief),
+		BriefRevision:  in.brief.HandoffRevision(),
 		Strategy:       handoffStrategyFreshFull,
 		Generator:      handoffGeneratorDeterministicV1,
 		SupersedesID:   in.supersedesID,
@@ -245,7 +238,7 @@ func (s *Service) archivedTodoRerunPrompt(ctx context.Context, todo Todo) string
 	read, cancel := context.WithTimeout(ctx, todoHandoffTranscriptTimeout)
 	defer cancel()
 	var opening historyPage
-	if err := s.physicalHistoryCall(read, first.MachineID, DeviceSessionItems, map[string]any{
+	if err := s.PhysicalHistoryCall(read, first.MachineID, DeviceSessionItems, map[string]any{
 		"session_id": first.SessionID, "from_seq": 1, "through_seq": 2, "lazy_images": true,
 	}, &opening); err != nil {
 		return ""

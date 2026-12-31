@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -55,8 +57,9 @@ func inboxRefMap(m map[*record.InboxItem]bool, b *inboxBook) map[ledger.Ref]bool
 func (b *inboxBook) bare() *source.Pass { return b.sources.At(b.look().Step()) }
 
 // forgetSources gives the inbox a source desk that knows nothing, and what works at that desk.
-func (b *inboxBook) forgetSources() {
-	b.sources = source.NewDesk(b.Book, sourceHost{b}, nil)
+func (b *inboxBook) forgetSources(s *Service) {
+	sh := sourceHost{Base: &platformtest.FakeBase{}, s: s, b: b}
+	b.sources = source.NewDesk(b.Book, sh, nil).WithFacts(sh.inboxConfig, sh.entityReconContext)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
 
@@ -72,10 +75,21 @@ func waitNeedsYouIdle(t *testing.T, s *Service) {
 	waitFor(t, "the inbox count teller to finish", func() bool { return !s.inbox.look().Telling() })
 }
 
+func renderNote(n record.InboxNote, owner string) string { return renderNoteIn(n, owner, "") }
+
+func renderNoteIn(n record.InboxNote, owner, language string) string {
+	return assist.RenderHandlingNote(n, owner, language)
+}
+
+// chainLine is a chain entry as the conversation reads it, its time in loc (the user's zone).
+func chainLine(e record.InboxChainEntry, loc *time.Location) string {
+	return inboxreconcile.FormatChainLine(e.At, e.Text, e.Detail, loc)
+}
+
 // speak has b write for people in lang, whatever the user's language is.
 func speak(b *inboxBook, lang i18n.Lang) { b.look().Speak(lang) }
 
-func inboxSignalOf(it *record.InboxItem, linked bool) (superviseSignal, bool) {
+func inboxSignalOf(it *record.InboxItem, linked bool) (supervisequeue.Signal, bool) {
 	n, ok := inboxlink.NewsOf(it, linked)
 	return inboxSignal(n), ok
 }

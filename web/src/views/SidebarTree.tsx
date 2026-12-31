@@ -11,6 +11,8 @@ import { activityOf, baseName, sessionTitle } from "../lib/format";
 import { filedSessionRoute } from "../lib/filed-session-route";
 import { holdSidebarScroll } from "../lib/sidebar-api";
 import { sessionRowKey } from "../lib/child-sessions";
+import { isPureBackgroundWait } from "../lib/conversation-subtask-status";
+import { waitClockTitle } from "../lib/background-wait-detail";
 import { sidebarKeepPlace } from "../lib/labs";
 import { openNewAgent } from "../lib/new-agent-open";
 import { useHeldSeenOrder } from "../lib/seen-rows";
@@ -355,6 +357,9 @@ export function ConversationAgentRow({ session, queuedTask, needsYou, alignDirec
   const key = session ? `${keyPrefix}${sessionRowKey(session.machine_id, session.session_id)}` : `${keyPrefix}q:${queuedTask!.id}`;
   const ref = useMemo(() => reg(key), [reg, key]);
   const state = session ? (needsYou ? "needs_you" : activityOf(session)) : (queuedTask!.state === "needs_you" ? "needs_you" : "idle");
+  const waiting = !!session && state === "working" && isPureBackgroundWait(session);
+  const waitTitle = useStore((s) => (waiting && session ? waitClockTitle(session, s.todos) : ""));
+  const shownState = waiting ? "waiting" : state;
   const title = session ? sessionTitle(session) : queuedTask!.title;
   const queuedState = queuedTask ? directionStateName(queuedTask.state, queuedTask.wait_kind) : "";
   const queuedTone = queuedTask ? DIRECTION_STATE_TONE[queuedTask.state] : "";
@@ -384,13 +389,13 @@ export function ConversationAgentRow({ session, queuedTask, needsYou, alignDirec
           {session && (rpgIcons ? <rpgIcons.RpgRoleIcon role={rpgIcons.sessionRpgRole(session)} size={16} decorative /> : <CodingAgentAvatar session={session} size={15} markSize={14} ring="canvas" showEngineBadge={state === "idle"} decorative />)}
           {(!session || state !== "idle") && (
             <span data-conversation-agent-status={session ? state : undefined} className={session ? "absolute -bottom-0.5 -right-0.5 flex rounded-full bg-canvas p-px" : "inline-flex items-center justify-center"}>
-              <StatusMark state={state} size="sm" label={false} />
+              <StatusMark state={state} size="sm" waiting={waiting} label={waiting} title={waitTitle || undefined} />
             </span>
           )}
         </span>
         <span className="min-w-0 flex-1 truncate">{title}</span>
         {session ? (
-          <span className={cx("shrink-0 whitespace-nowrap text-submeta", state === "working" ? "text-orange" : state === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(state)}</span>
+          <span className={cx("shrink-0 whitespace-nowrap text-submeta", shownState === "working" ? "text-orange" : shownState === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(shownState)}</span>
         ) : (
           <span data-task-state={queuedTask!.state} className={cx("shrink-0 whitespace-nowrap text-[11px] font-semibold", queuedTone)}>{queuedState}</span>
         )}

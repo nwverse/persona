@@ -52,7 +52,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds)
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds, p.s.tasks.starts.InFlight)
 }
 func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
 	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {
@@ -125,6 +125,8 @@ type receivePorts struct {
 	delivery *channelbook.Delivery
 }
 
+func (p receivePorts) SetProgressNotes(on bool) { p.delivery.SetProgressNotes(on) }
+
 func (p receivePorts) AnswerAsk(ctx context.Context, r channelpace.Binding, m channel.Message, text, action string, reply func(string)) (bool, error) {
 	return p.s.channels().Answer(ctx, p.channelPorts, r, p.delivery, m, text, action, reply)
 }
@@ -132,20 +134,14 @@ func (p receivePorts) AnswerAsk(ctx context.Context, r channelpace.Binding, m ch
 // channelReceiveHooks builds the delivery-bound callbacks the receive and command stages share; channelpace owns only
 // the ordering. A command that moves the route moves binding too, for what the later callbacks do.
 func (s *Service) channelReceiveHooks(ctx context.Context, binding *channelpace.Binding, messageID string, delivery *channelbook.Delivery) channelpace.ReceiveHooks {
-	reply := func(t string) {
-		if delivery == nil {
-			_ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote)
-		} else {
-			delivery.Tell(t)
-		}
+	tell := func(t string) { _ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote) }
+	reply, only := tell, tell
+	if delivery != nil {
+		reply, only = delivery.Tell, delivery.TellOnly
 	}
 	commandReply := func(t string) {
 		if s.channels().Current(*binding) {
-			if delivery != nil {
-				delivery.TellOnly(t)
-			} else {
-				_ = s.channelTell(ctx, binding.Channel(), messageID, t, channel.OutNote)
-			}
+			only(t)
 		}
 	}
 	applyRoute := func(target channel.Target) (_ channelpace.Binding, err error) {

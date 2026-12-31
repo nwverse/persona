@@ -213,7 +213,7 @@ func (n *Node) screenRefresh(id string) int64 {
 		pane = a.PaneID
 	} else if p, ok := strings.CutPrefix(id, panePrefix); ok {
 		pane = p
-	} else if p, ok := n.keptPane(id); ok {
+	} else if p, ok := n.reclaimer().KeptPane(id); ok {
 		pane = p.PaneID
 	}
 	if pane == "" {

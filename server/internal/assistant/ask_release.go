@@ -47,7 +47,7 @@ func (g guardedStore) MarkInteractionResumable(ctx context.Context, id string) (
 // Each ask_user it waits on that has waited askReleaseAfter lets go of the turn; a younger one is looked at again
 // once it is that old, if a message still waits then.
 func (s *Service) releaseHeldAsks(session string) {
-	if session == "" || s.queuedFor(session) == 0 {
+	if session == "" || s.relays.QueueCount(session) == 0 {
 		return
 	}
 	now := time.Now()

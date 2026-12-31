@@ -373,7 +373,7 @@ the gateway's models from it (`server/internal/node/codex_catalog_shim.go`).
   environment and the provider's: a proxy only the shell sets is not used for it, so such a computer may find no
   catalog its codex could read (it then starts as before); codex reads the catalog from the same gateway it talks to. The user's `~/.codex/config.toml` is never written.
 - **The picker**: the node lists a managed Codex launcher's models by running `personad launch <name> app-server` and
-  asking `model/list` (`node/launcher_models.go`). That is the same codex a start runs, with the same catalog, so the
+  asking `model/list` (`node/machineops/launchers/launcher_models.go`). That is the same codex a start runs, with the same catalog, so the
   picker's models and levels are the ones codex is given. A model whose catalog entry has no levels offers none, and no
   default level when Codex reports that default as `none`. Before #8797 the node ran `personad launch <name>` alone, whose
   codex started its TUI and exited with "stdin is not a terminal", so the picker had no list for these launchers.
@@ -384,9 +384,9 @@ the gateway's models from it (`server/internal/node/codex_catalog_shim.go`).
   every start; #8814: every required field of its kind, a cut-off body, `launcher.env`'s bounded wait for a slow gateway
   or `codex --version`, a `--version` whose child keeps the output open, a shim's upgrade read again in the background,
   a caller giving up, a missing codex, a gateway set in the provider's `env`, a panic in the lookup, the log line),
-  `nodecmd` `TestLaunchWaitsLongerThanTheCatalogLookup`, `node/managed_test.go`
+  `nodecmd` `TestLaunchWaitsLongerThanTheCatalogLookup`, `node/machineops/launchers/managed_test.go`
   `TestLaunchArgsCodexGateway` (the catalog goes in the provider table only; arguments unchanged without it),
-  `node/launcher_models_test.go` `TestManagedCodexModelsAskTheAppServer`, and `cmd/personad`
+  `node/integration/launchers/launcher_models_test.go` `TestManagedCodexModelsAskTheAppServer`, and `cmd/personad`
   `TestLaunchCodexGatewayCatalog` (a fake node and a fake codex: catalog, none, the caller's own provider, another
   codex than the node checked that reads one or is too old).
 
@@ -590,6 +590,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   `personad codex-start <file>`: it claims the file (renames it away, so a node that gave up on the start and withdrew the file the same way leaves it nothing, and the other way round), reads and deletes it, then runs the launcher words (preceding `VAR=…` enters the environment), adding `--` and the message only when one is supplied.
   On Unix, native `codex` runs through the user's interactive shell to preserve a same-name function. The shell executes only `"$@"`: launcher words and the message are positional arguments, never interpolated as shell code.
   On every OS, normal starts carry the complete prompt in the private launch file and pass it as one native argv value after `--` (#11145). The npm shim is resolved to the native executable; unknown batch shims with an argv prompt are refused. Windows keeps the fail-closed 32,767 UTF-16 command-line check (including quoting and the NUL terminator, without truncation) inside `personad codex-start` and managed launchers. When a Windows start's quoted command line would exceed the safe CLI argv budget (`WindowsPromptArgvLimit`, reserving headroom below 32,767 UTF-16 units for resolved paths and wrapper flags), the node withholds the prompt from `start.json`, waits for Codex's composer box (handling trust, update and hooks-review dialogs), delivers the normalized prompt through guarded composer input (one bracketed paste confirmed by two consecutive `BoxShows` looks before Enter on paste-capable hosts, or whole `Prompt` submission on Herdr Core), and still requires a complete first-user-message rollout match before confirming startup (#46160). Line endings become LF and terminal controls remain inert on Windows. Codex App uses structured IPC input instead.
+  Linux limits each single argument (`LinuxArgLimit`, 128 KiB including the NUL terminator), not only the whole command line. A prompt that does not fit takes the same guarded composer route on start and resume, with LF line endings and inert controls, because the rollout match compares it exactly with what Codex records. A shorter prompt stays in argv unaltered. Any other argument over the limit is refused before `exec` (`CheckCommandLine`). macOS has no limit for one argument (#51475).
   Quotes, newlines, `$`, backticks, Chinese, and thousands of characters all reach Codex unchanged (`codex_start.go`). Launcher words also stay off-screen and out of shell history
   (aliases may contain keys). With `--remote`, add `-C <directory>` (the TUI does not supply the directory itself when connecting to another app-server).
 - **Text only**: the first message carries no photos or files. New Agent offers no attachments for a Codex launcher on iPhone and iPad, and the web refuses such a start with "This launcher can't take attachments in the first message" (#2321).
@@ -1110,7 +1111,7 @@ New terminal Agent starts have a separate `speed` contract for Codex Fast / Ultr
 
 ## `config.toml` model validation and local defaults (#18753)
 
-When reading `$CODEX_HOME/config.toml`, a manually edited `model` value that fails `proto.ValidModelID` (for example a display name containing spaces) is never passed to `codex -m` and does not overwrite `$CODEX_HOME/config.toml` on read (`server/internal/node/codexconfig.go`):
+When reading `$CODEX_HOME/config.toml`, a manually edited `model` value that fails `proto.ValidModelID` (for example a display name containing spaces) is never passed to `codex -m` and does not overwrite `$CODEX_HOME/config.toml` on read (`server/internal/node/agentexec/codex/codexhome/settings.go`):
 
 - **Catalog matching and fallback**: the node reconciles `$CODEX_HOME/config.toml` against `$CODEX_HOME/models_cache.json`. When `model` fails `proto.ValidModelID`, it resolves `suggested_model` by matching normalized display names (or slugified fallbacks) against discovered slugs, sets `ignored_model`, emits an actionable `warning` (with `warning_target: "agent:codex"`) on `local_default`, and falls back to the catalog's default model rather than passing an invalid model string to the CLI.
 - **Validated settings writes**: `GET /api/v1/machines/{mid}/codex-settings` populates `model` options from the local Codex home catalog (`models_cache.json`), and `PUT /api/v1/machines/{mid}/codex-settings` rejects display names or invalid slugs (suggesting the matching slug when found) before writing `config.toml`.

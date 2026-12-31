@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## Check which badge projection answered (#51905)
+
+A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.
+Replay the registered hook with mixed RFC 3339 offsets from session and card fields, compare the complete ordered
+rows, and assert that the fallback was not called. The hub's `time.RFC3339Nano` writer preserves numeric offsets.
+
 ## Check every Live View publisher
 
 The quick command preview and recording updates can publish independently of the session list. Check the saved
@@ -129,6 +135,12 @@ Replacing a transcript file can reuse the same session and sequence numbers. The
 on paged items. If an earlier-page read first sees the change, discard the old snapshot before requesting the
 replacement's latest page. Fold ranges have no history field, so keep the request's owner through delivery.
 Exercise both orders in which the page and the replacement WebSocket batch can arrive.
+
+## Replace the retry owner when a network path changes (#51872)
+
+A path change invalidates the pending dial's epoch. Drop its retry lease as well. Seed a new driver with the current
+path, including offline startup, and replace an unowned retry if recovery and a socket failure cross. A live route
+with writes can defer replacement; a dead one still needs a retry. Test both orders with a retained voice socket.
 
 ## Size socket limits per stream, not per read
 

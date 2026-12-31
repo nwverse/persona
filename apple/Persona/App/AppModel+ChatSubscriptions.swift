@@ -19,6 +19,13 @@ extension AppModel {
         chatSubscriptions.open(key, latestAnswer: latestAnswer, reveal: reveal, revealKey: revealKey, in: self)
     }
 
+    /// A chat asked for by name: a question, a notification, its row in a list. A page that was opened with it and has
+    /// since switched to another chat in place comes back to it (`BotChatWatcher`), and one built for it starts there:
+    /// `chatSwitched` alone would answer with the other chat (#50237).
+    func askedFor(_ key: SessionKey) {
+        if let shown = chatSwitched[key], shown != key { chatSwitched[key] = key }
+    }
+
     func openInPage(_ key: SessionKey, push: ((SessionKey) -> Void)?) {
         chatSubscriptions.openInPage(key, push: push, in: self)
     }

@@ -127,10 +127,7 @@ func fixLegacyAgyLaunchAgents(ctx context.Context, opts Options, items []string)
 	if !opts.Fix || opts.InsideNode {
 		return false
 	}
-	domain := ""
-	if opts.LaunchdDomain != nil {
-		domain = opts.LaunchdDomain()
-	}
+	domain := launchdDomain()
 	if i := strings.LastIndex(opts.LaunchdTarget, "/"); i > 0 {
 		domain = opts.LaunchdTarget[:i]
 	}

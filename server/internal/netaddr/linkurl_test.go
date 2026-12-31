@@ -834,3 +834,249 @@ func mustAddr(t *rapid.T, raw net.IP) netip.Addr {
 	}
 	return addr.Unmap()
 }
+
+func TestCheckAddr(t *testing.T) {
+	mustParse := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	for _, tc := range []struct {
+		addr         string
+		allowPrivate bool
+		want         error
+	}{
+		{"93.184.216.34", false, nil},
+		{"10.0.0.5", false, ErrPrivateBlocked},
+		{"10.0.0.5", true, nil},
+		{"127.0.0.1", false, ErrPrivateBlocked},
+		{"::1", false, ErrPrivateBlocked},
+		{"100.64.0.1", false, ErrPrivateBlocked},
+		{"169.254.1.1", false, ErrPrivateBlocked},
+		{"169.254.169.254", false, ErrMetadataBlocked},
+		{"169.254.169.254", true, ErrMetadataBlocked},
+		{"100.100.100.200", true, ErrMetadataBlocked},
+		{"fd00:ec2::254", true, ErrMetadataBlocked},
+		{"::ffff:169.254.169.254", true, ErrMetadataBlocked},
+	} {
+		if err := CheckAddr(mustParse(tc.addr), tc.allowPrivate); !errors.Is(err, tc.want) {
+			t.Errorf("CheckAddr(%s, %v) = %v, want %v", tc.addr, tc.allowPrivate, err, tc.want)
+		}
+	}
+	if !errors.Is(CheckAddr(netip.Addr{}, false), ErrPrivateBlocked) {
+		t.Error("invalid address must fail closed")
+	}
+	if got := MethodError(ErrMetadataBlocked); got != "link_metadata_blocked" {
+		t.Errorf("MethodError(metadata) = %q", got)
+	}
+}
+
+func TestCheckAddrMetadataEndpointsAndTransitionAddresses(t *testing.T) {
+	m := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	metadata := []netip.Addr{
+		m("169.254.169.254"),
+		m("169.254.0.23"),
+		m("100.100.100.200"),
+		m("169.254.42.42"),
+		m("168.63.129.16"),
+		m("192.0.0.192"),
+		m("169.254.170.2"),
+		m("169.254.170.23"),
+		m("fd00:ec2::254"),
+		m("fd00:ec2::23"),
+		m("fd20:ce::254"),
+		m("fd00:c1::a9fe:a9fe"),
+		m("fd00:42::42"),
+		m("fd00:a9fe:a9fe::1"),
+		m("fd00:100::100:200"),
+		m("::ffff:168.63.129.16"),
+		m("::ffff:192.0.0.192"),
+	}
+	transitions := []struct {
+		raw   string
+		allow bool
+		want  error
+	}{
+		{"64:ff9b::a9fe:a9fe", false, ErrMetadataBlocked},
+		{"64:ff9b::a9fe:a9fe", true, ErrMetadataBlocked},
+		{"2002:a9fe:a9fe::1", true, ErrMetadataBlocked},
+		{"2001::5601:5601", true, ErrMetadataBlocked},
+		{"::a9fe:a9fe", true, ErrMetadataBlocked},
+		{"::ffff:0:a9fe:a9fe", true, ErrMetadataBlocked},
+		{"64:ff9b::a00:1", false, ErrPrivateBlocked},
+		{"64:ff9b::a00:1", true, nil},
+		{"2002:a00:1::1", false, ErrPrivateBlocked},
+		{"2002:a00:1::1", true, nil},
+		{"2001::f5ff:fffe", false, ErrPrivateBlocked},
+		{"2001::f5ff:fffe", true, nil},
+		{"::a00:1", false, ErrPrivateBlocked},
+		{"::a00:1", true, nil},
+		{"::ffff:0:a00:1", false, ErrPrivateBlocked},
+		{"::ffff:0:a00:1", true, nil},
+		{"64:ff9b::5db8:d822", false, nil},
+		{"2002:5db8:d822::1", false, nil},
+		{"::5db8:d822", false, nil},
+		{"::ffff:0:5db8:d822", false, nil},
+	}
+	for _, addr := range metadata {
+		for _, allow := range []bool{false, true} {
+			if err := CheckAddr(addr, allow); !errors.Is(err, ErrMetadataBlocked) {
+				t.Errorf("CheckAddr(%s, %v) = %v, want ErrMetadataBlocked", addr, allow, err)
+			}
+		}
+	}
+	for _, tc := range transitions {
+		if err := CheckAddr(m(tc.raw), tc.allow); !errors.Is(err, tc.want) {
+			t.Errorf("CheckAddr(%s, %v) = %v, want %v", tc.raw, tc.allow, err, tc.want)
+		}
+	}
+}
+
+func wrapTransition(form int, v4 netip.Addr) netip.Addr {
+	a := v4.As4()
+	var b [16]byte
+	switch form {
+	case 0: // NAT64 well-known 64:ff9b::/96
+		b[0], b[1], b[2], b[3] = 0x00, 0x64, 0xff, 0x9b
+		copy(b[12:], a[:])
+	case 1: // 6to4 2002::/16
+		b[0], b[1] = 0x20, 0x02
+		copy(b[2:6], a[:])
+	case 2: // Teredo 2001::/32, inverted in the last 32 bits
+		b[0], b[1] = 0x20, 0x01
+		for i := 0; i < 4; i++ {
+			b[12+i] = ^a[i]
+		}
+	case 3: // IPv4-compatible ::/96
+		copy(b[12:], a[:])
+	case 4: // IPv4-translated ::ffff:0:0:0/96
+		b[8], b[9] = 0xff, 0xff
+		copy(b[12:], a[:])
+	}
+	return netip.AddrFrom16(b)
+}
+
+// TestCheckAddrProperty checks the metadata/private/public policy across address families, transition forms and
+// explicit-private consent. Metadata is always refused; private-class addresses are refused only without consent.
+func TestCheckAddrProperty(t *testing.T) {
+	metadataV4 := []netip.Addr{
+		netip.MustParseAddr("169.254.169.254"),
+		netip.MustParseAddr("169.254.0.23"),
+		netip.MustParseAddr("100.100.100.200"),
+		netip.MustParseAddr("169.254.42.42"),
+		netip.MustParseAddr("168.63.129.16"),
+		netip.MustParseAddr("192.0.0.192"),
+		netip.MustParseAddr("169.254.170.2"),
+		netip.MustParseAddr("169.254.170.23"),
+	}
+	metadataV6 := []netip.Addr{
+		netip.MustParseAddr("fd00:ec2::254"),
+		netip.MustParseAddr("fd00:ec2::23"),
+		netip.MustParseAddr("fd20:ce::254"),
+		netip.MustParseAddr("fd00:c1::a9fe:a9fe"),
+		netip.MustParseAddr("fd00:42::42"),
+		netip.MustParseAddr("fd00:a9fe:a9fe::1"),
+		netip.MustParseAddr("fd00:100::100:200"),
+	}
+	metadata := append(append([]netip.Addr(nil), metadataV4...), metadataV6...)
+	rapid.Check(t, func(t *rapid.T) {
+		allow := rapid.Bool().Draw(t, "allowPrivate")
+		category := rapid.IntRange(0, 7).Draw(t, "category")
+		var addr netip.Addr
+		var want error
+		switch category {
+		case 0: // metadata endpoint, optionally wrapped in a transition form or IPv4-mapped IPv6
+			base := rapid.SampledFrom(metadata).Draw(t, "metadata")
+			addr = base
+			if base.Is4() && rapid.Bool().Draw(t, "transition") {
+				addr = wrapTransition(rapid.IntRange(0, 4).Draw(t, "form"), base)
+			} else if base.Is4() && rapid.Bool().Draw(t, "mapped") {
+				var mapped [16]byte
+				mapped[10], mapped[11] = 0xff, 0xff
+				a := base.As4()
+				copy(mapped[12:], a[:])
+				addr = netip.AddrFrom16(mapped)
+			}
+			want = ErrMetadataBlocked
+		case 1: // private
+			if rapid.Bool().Draw(t, "v6") {
+				addr = netip.AddrFrom16([16]byte{0xfd, byte(rapid.IntRange(0, 255).Draw(t, "b1")), byte(rapid.IntRange(0, 255).Draw(t, "b2")), 1})
+			} else {
+				addr = netip.AddrFrom4([4]byte{10, byte(rapid.IntRange(0, 255).Draw(t, "b1")), byte(rapid.IntRange(0, 255).Draw(t, "b2")), 1})
+			}
+			want = ErrPrivateBlocked
+			if allow {
+				want = nil
+			}
+		case 2: // loopback
+			if rapid.Bool().Draw(t, "v6") {
+				addr = netip.MustParseAddr("::1")
+			} else {
+				addr = netip.AddrFrom4([4]byte{127, byte(rapid.IntRange(0, 255).Draw(t, "b1")), byte(rapid.IntRange(0, 255).Draw(t, "b2")), 1})
+			}
+			want = ErrPrivateBlocked
+			if allow {
+				want = nil
+			}
+		case 3: // link-local; exact cloud metadata addresses stay hard-blocked
+			if rapid.Bool().Draw(t, "v6") {
+				addr = netip.AddrFrom16([16]byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, byte(rapid.IntRange(1, 255).Draw(t, "b1"))})
+			} else {
+				addr = netip.AddrFrom4([4]byte{169, 254, byte(rapid.IntRange(1, 254).Draw(t, "b1")), byte(rapid.IntRange(1, 255).Draw(t, "b2"))})
+			}
+			want = ErrPrivateBlocked
+			if allow {
+				want = nil
+			}
+			if metadataAddrExact(addr) {
+				want = ErrMetadataBlocked
+			}
+		case 4: // CGNAT
+			addr = netip.AddrFrom4([4]byte{100, byte(rapid.IntRange(64, 127).Draw(t, "b1")), byte(rapid.IntRange(0, 255).Draw(t, "b2")), 1})
+			want = ErrPrivateBlocked
+			if allow {
+				want = nil
+			}
+		case 5: // multicast
+			if rapid.Bool().Draw(t, "v6") {
+				addr = netip.MustParseAddr("ff02::1")
+			} else {
+				addr = netip.AddrFrom4([4]byte{224, 0, byte(rapid.IntRange(0, 255).Draw(t, "b1")), 1})
+			}
+			want = ErrPrivateBlocked
+			if allow {
+				want = nil
+			}
+		case 6: // unspecified
+			if rapid.Bool().Draw(t, "v6") {
+				addr = netip.IPv6Unspecified()
+			} else {
+				addr = netip.AddrFrom4([4]byte{0, byte(rapid.IntRange(0, 255).Draw(t, "b1")), byte(rapid.IntRange(0, 255).Draw(t, "b2")), 1})
+			}
+			want = ErrPrivateBlocked
+			if allow {
+				want = nil
+			}
+		case 7: // transition address carrying a metadata, private or public IPv4 address
+			form := rapid.IntRange(0, 4).Draw(t, "form")
+			inner := rapid.IntRange(0, 2).Draw(t, "inner")
+			var v4 netip.Addr
+			switch inner {
+			case 0:
+				v4 = rapid.SampledFrom(metadataV4).Draw(t, "metadata")
+				want = ErrMetadataBlocked
+			case 1:
+				v4 = netip.AddrFrom4([4]byte{10, byte(rapid.IntRange(0, 255).Draw(t, "b1")), byte(rapid.IntRange(0, 255).Draw(t, "b2")), 1})
+				want = ErrPrivateBlocked
+				if allow {
+					want = nil
+				}
+			default:
+				v4 = netip.AddrFrom4([4]byte{93, 184, 216, 34})
+				want = nil
+			}
+			addr = wrapTransition(form, v4)
+		default:
+			t.Fatalf("unreachable category %d", category)
+		}
+		if err := CheckAddr(addr, allow); !errors.Is(err, want) {
+			t.Fatalf("CheckAddr(%s, %v) = %v, want %v (category %d)", addr, allow, err, want, category)
+		}
+	})
+}

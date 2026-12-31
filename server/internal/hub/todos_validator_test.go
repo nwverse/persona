@@ -18,43 +18,6 @@ import (
 
 // The merged to-dos list carries a validator: the same list again answers 304 with no body, a changed one 200 with a
 // new tag, an error no tag (#9590).
-func TestTodosListValidator(t *testing.T) {
-	answers := func(title string, status int) []listAnswer {
-		return []listAnswer{{id: "assistant", status: status, header: http.Header{"Content-Type": {"application/json"}},
-			body: []byte(`{"todos":[{"id":"todo_example","title":"` + title + `"}]}`)}}
-	}
-	get := func(inm string, a []listAnswer) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil)
-		if inm != "" {
-			r.Header.Set("If-None-Match", inm)
-		}
-		w := httptest.NewRecorder()
-		writeTaggedList(w, r, "todos", a, todoListSums(a))
-		return w
-	}
-
-	first := get("", answers("a", http.StatusOK))
-	tag := first.Header().Get("ETag")
-	if first.Code != http.StatusOK || !strings.HasPrefix(tag, `W/"t1-`) || !strings.Contains(first.Body.String(), `"manager":"assistant"`) {
-		t.Fatalf("first: %d %q %s", first.Code, tag, first.Body)
-	}
-	same := get(tag, answers("a", http.StatusOK))
-	if same.Code != http.StatusNotModified || same.Body.Len() != 0 || same.Header().Get("ETag") != tag {
-		t.Fatalf("the same list: %d %q %d bytes, want 304 with its tag and no body", same.Code, same.Header().Get("ETag"), same.Body.Len())
-	}
-	if strong := get(strings.TrimPrefix(tag, "W/"), answers("a", http.StatusOK)); strong.Code != http.StatusNotModified {
-		t.Fatalf("a tag sent without W/: %d, want 304 (weak comparison)", strong.Code)
-	}
-	changed := get(tag, answers("b", http.StatusOK))
-	if changed.Code != http.StatusOK || changed.Header().Get("ETag") == tag || changed.Body.Len() == 0 {
-		t.Fatalf("a changed list: %d %q", changed.Code, changed.Header().Get("ETag"))
-	}
-	failed := get(tag, answers("a", http.StatusServiceUnavailable))
-	if failed.Code != http.StatusServiceUnavailable || failed.Header().Get("ETag") != "" {
-		t.Fatalf("an error: %d %q, want 503 and no tag", failed.Code, failed.Header().Get("ETag"))
-	}
-}
-
 func TestTodosListNotesMergeAndValidator(t *testing.T) {
 	const first, second = assistantwire.AssistantID, "m-example"
 	h := newTestHub(t)
@@ -67,7 +30,7 @@ func TestTodosListNotesMergeAndValidator(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/todos?closed_limit=2&fields="+fields, nil)
 		r.Header.Set("If-None-Match", tag)
 		w := httptest.NewRecorder()
-		h.mergeList(w, r, "todos", func(w http.ResponseWriter, asked *http.Request, id string) {
+		h.lists().Merge(w, r, "todos", func(w http.ResponseWriter, asked *http.Request, id string) {
 			if asked.URL.RawQuery != r.URL.RawQuery || asked.Header.Get("If-None-Match") != "" {
 				t.Errorf("%s received wrong query or client ETag", id)
 			}
@@ -111,7 +74,7 @@ func TestTodosListNotesMergeAndValidator(t *testing.T) {
 	if err := json.Unmarshal(merged.Body.Bytes(), &out); err != nil || !reflect.DeepEqual(out.Todos, want) {
 		t.Fatalf("merged notes: %s, decode error %v", merged.Body, err)
 	}
-	if h.todoOwner("todo_first") != first || h.todoOwner("todo_second") != second {
+	if h.listReads.TodoOwner("todo_first") != first || h.listReads.TodoOwner("todo_second") != second {
 		t.Fatal("the notes rows did not register their owners")
 	}
 	if same := get("notes", tag, false); same.Code != http.StatusNotModified || same.Body.Len() != 0 {
@@ -179,7 +142,7 @@ func TestTodosListFieldsMixedManagers(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, "/api/v1/todos?closed_limit=1"+fields, nil)
 		r.Header.Set("If-None-Match", tag)
 		w := httptest.NewRecorder()
-		h.mergeList(w, r, "todos", func(w http.ResponseWriter, asked *http.Request, id string) {
+		h.lists().Merge(w, r, "todos", func(w http.ResponseWriter, asked *http.Request, id string) {
 			if asked.URL.RawQuery != r.URL.RawQuery || asked.Header.Get("If-None-Match") != "" {
 				t.Errorf("manager %s received query %q and validator %q", id, asked.URL.RawQuery, asked.Header.Get("If-None-Match"))
 			}
@@ -221,7 +184,7 @@ func TestTodosListFieldsMixedManagers(t *testing.T) {
 		out.Todos[1]["notes_preview"] != nil || out.Todos[1]["brief"] == nil {
 		t.Fatalf("merged rows: %v", out.Todos)
 	}
-	if h.todoOwner("todo_new") != current || h.todoOwner("todo_old") != legacy {
+	if h.listReads.TodoOwner("todo_new") != current || h.listReads.TodoOwner("todo_old") != legacy {
 		t.Fatal("the hub did not register both row owners")
 	}
 	if out.Counts.Open != 3 || len(out.ClosedCursors) != 2 ||

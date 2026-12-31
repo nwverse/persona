@@ -227,7 +227,7 @@ func TestWaitUntilDialogRetryKeepsOriginalWake(t *testing.T) {
 					v.State = todobook.ReviewPending
 					return true
 				})
-				if !s.interceptAgentWaitReview(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigReview}) {
+				if !s.interceptAgentWaitReview(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReview}) {
 					t.Fatal("provider wake not intercepted")
 				}
 			} else {
@@ -246,7 +246,7 @@ func TestWaitUntilDialogRetryKeepsOriginalWake(t *testing.T) {
 				t.Fatalf("pending wake: %+v", wait)
 			}
 			s.supervise.mu.Lock()
-			var notice superviseSignal
+			var notice supervisequeue.Signal
 			count := 0
 			for _, g := range s.supervise.pending {
 				if strings.HasPrefix(g.Key, "wait-until-dialog@") {
@@ -585,7 +585,7 @@ func TestLinkedAgentWaitNotifiesSupervisorOnce(t *testing.T) {
 		defer svc.supervise.mu.Unlock()
 		n := 0
 		for _, g := range svc.supervise.pending {
-			if g.Kind == sigReport && strings.HasPrefix(g.Key, "agent-wait-linked@") {
+			if g.Kind == supervisequeue.SigReport && strings.HasPrefix(g.Key, "agent-wait-linked@") {
 				n++
 			}
 		}

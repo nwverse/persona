@@ -13,7 +13,7 @@
 // /api/v1/assistant/leaders and there are no counts.
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api";
-import { DIRECTION_TREE_PATH, directionTreeNow, leaderDirections, normalizeExternalDirection, readDirectionTreeOnce, refreshDirectionTree, resetDirectionTree, subscribeDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "./direction-tree";
+import { DIRECTION_TREE_PATH, directionExecuting, directionTreeNow, leaderDirections, normalizeExternalDirection, readDirectionTreeOnce, refreshDirectionTree, resetDirectionTree, subscribeDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "./direction-tree";
 
 export const LEADERS_PATH = "/assistant/leaders";
 export const TREE_PATH = DIRECTION_TREE_PATH;
@@ -24,7 +24,7 @@ export function treeLeaders(tree: DirectionTree | undefined): LeaderInfo[] {
     id: d.id,
     name: d.name,
     ...normalizeExternalDirection(d),
-    counts: { ...directionCounts(d), running: d.running || !!d.sessions?.some((session) => session.state === "working") },
+    counts: { ...directionCounts(d), running: d.executing ?? (d.running || !!d.sessions?.some((session) => session.state === "working" && !session.background_waiting)) },
   }));
 }
 
@@ -54,7 +54,7 @@ export interface LeaderCounts {
 
 export function directionCounts(node: Direction | undefined): LeaderCounts {
   const userCheck = node?.counts.user_check;
-  return { running: node?.running ?? false, needs_you: node?.counts.needs_you ?? 0, ...(userCheck ? { user_check: userCheck } : {}) };
+  return { running: directionExecuting(node), needs_you: node?.counts.needs_you ?? 0, ...(userCheck ? { user_check: userCheck } : {}) };
 }
 
 /** Standalone sessions are displayed alongside tasks under an ordinary conversation, each with one home. */

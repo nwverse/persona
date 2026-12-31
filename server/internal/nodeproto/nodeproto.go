@@ -47,6 +47,9 @@ const EventUpdateDraining = "node.update.draining"
 // change the node protocol floor or become a required capability.
 const PersonaContracts = "persona_contracts_v1"
 
+// QueuedInternal advertises sparse hidden queue counts and their busy/idle semantics.
+const QueuedInternal = "queued_internal_v1"
+
 // InTurnHook lets the manager signal pending updates for local tool results.
 const InTurnHook = "in_turn_hook_v1"
 
@@ -281,6 +284,10 @@ const (
 	// Preview: preview.servers / preview.start / preview.open, dev server previews in a headless browser on the
 	// computer (docs/web/preview.md).
 	Preview = "preview"
+	// PreviewURL: preview.open also accepts url and allow_private_network, showing an external http(s) URL in a
+	// Persona-managed remote browser profile on the computer (docs/web/preview.md "Remote URL browser"). An older node
+	// rejects the url mode and the hub answers node_outdated before calling it.
+	PreviewURL = "preview_url_v1"
 	// OpenURL: node.browsers.list discovers installed browsers/profiles and node.open_url opens a URL in one of them
 	// natively on this computer (cross-machine link routing PR1). An older node omits it and the hub answers node_outdated.
 	OpenURL = "open_url_v1"
@@ -336,6 +343,11 @@ const (
 	// steps/timeouts, bound revisions and per-step receipts. Optional; old nodes omit it and the hub keeps the
 	// legacy tree/actions paths.
 	PersonaBatchV1 = "persona_batch_v1"
+	// PersonaSkydiveV1: the node supports the Skydive real-time co-pilot channel: opt-in live screen frames,
+	// co-pilot/autopilot/emergency-stop mode state and immediate native HID human_preempted propagation. Optional and
+	// default off: old nodes omit it, a node announces it only when explicitly enabled, and the hub keeps Skydive
+	// features hidden unless both the node capability and the owner opt-in are present.
+	PersonaSkydiveV1 = "persona_skydive_v1"
 	// PersonaControlBackend is the computer.call backend value for the first-party persona_native control kernel.
 	PersonaControlBackend = "persona_native"
 	// Clipboard: clipboard.get / clipboard.set and node.info's clipboard (docs/operations/clipboard.md).
@@ -653,7 +665,7 @@ const MarkdownCloseout = "closeout.markdown.v1"
 const BoundaryConstraints = "boundary_constraints_v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, OpenURL, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NodeUpdatePull, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, WorkDirSetting, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq, PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1}
+var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, ShareInputTag, CreationReceipt, TodoCreationID, PersonaContracts, QueuedInternal, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, OpenURL, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, PreviewURL, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NodeUpdatePull, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, WorkDirSetting, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq, PersonaControlV1, PersonaControlTreeV1, PersonaHIDArbiterV1, PersonaBatchV1}
 
 // TelemetryRelay: the node answers telemetry.spans (proto.MethodTelemetrySpans) with the spans it kept for its manager,
 // and a call keeps it keeping them for a minute (docs/protocol/protocol.md "Spans a node relays"). A manager that
@@ -689,6 +701,10 @@ const ShareProjection = "share_projection.v1"
 // ShareProjectionAgy announces support for the agy-jsonl.v1 share projection adapter
 // (agy CLI, Antigravity Desktop, and live agy panes).
 const ShareProjectionAgy = "share_projection_agy.v1"
+
+// ShareInputTag lets the manager attach a per-input tag that the node can
+// return privately alongside a projected user message.
+const ShareInputTag = "share_input_tag.v1"
 
 // CreationReceipt preserves opaque creation IDs on every ordinary new-start path.
 const CreationReceipt = "creation_receipt.v1"
@@ -763,3 +779,12 @@ func ValidReportOpID(id string) bool {
 // may send again (#42030), and passes it on without asking its database whether it is a repeat. To a manager that does
 // not announce it, a node sends a first try without an id, as before.
 const NotifyFirstTry = "notify_first_try_v1"
+
+// WithOptionalCapability appends capability to capabilities when enabled is true. Nodes announce optional,
+// default-off capabilities only when their owner has enabled them.
+func WithOptionalCapability(capabilities []string, enabled bool, capability string) []string {
+	if enabled {
+		return append(capabilities, capability)
+	}
+	return capabilities
+}

@@ -126,6 +126,8 @@
   "composer_pool_with_quota": "Seats with quota left: {available}/{total}",
   "composer_pool_average": "average schedulable {percent}",
   "composer_pool_average_left": "average left {percent}",
+  "pool_current_readings": "current readings: {reading}",
+  "pool_name": "{name} pool",
   "composer_pool_note": "The gateway picks a seat for each request, so the next one isn't known in advance. The percentage is an equal-weight average across available seats.",
   "composer_pool_unreported": "The gateway doesn't say which seats it can use. These are quota readings only.",
   "composer_seat_count": "{label}: {count}",

@@ -1,0 +1,80 @@
+package cronrule
+
+import (
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
+)
+
+var (
+	timerDesc = lazyre.New(`(?i)^Timer:\s*((?:\d+(?:\.\d+)?[hms]\s*)+)(?:,|$)`)
+	timerUnit = lazyre.New(`(?i)(\d+(?:\.\d+)?)([hms])`)
+)
+
+// MonitorWake returns the Monitor's declared wake time, or zero if it is unknown. A recurring
+// wake is measured from observed activity so a missed tick does not roll forward.
+func MonitorWake(description string, startedAt time.Time, expiresAt *time.Time, after time.Time, loc *time.Location) (wake time.Time, recurring bool) {
+	if expiresAt != nil {
+		return *expiresAt, false
+	}
+	if !startedAt.IsZero() {
+		if duration := MonitorTimerDuration(description); duration > 0 {
+			return startedAt.Add(duration), false
+		}
+	}
+	if !after.IsZero() {
+		if rule := MonitorCron(description); !rule.IsZero() {
+			return rule.Next(after, loc), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// MonitorTimerDuration reads a legacy "Timer: 1h 2m 3s" Monitor description.
+func MonitorTimerDuration(description string) time.Duration {
+	m := timerDesc.FindStringSubmatch(strings.TrimSpace(description))
+	if m == nil {
+		return 0
+	}
+	var totalSec float64
+	for _, unit := range timerUnit.FindAllStringSubmatch(m[1], -1) {
+		n, err := strconv.ParseFloat(unit[1], 64)
+		if err != nil || n <= 0 {
+			continue
+		}
+		switch strings.ToLower(unit[2]) {
+		case "h":
+			totalSec += n * 3600
+		case "m":
+			totalSec += n * 60
+		default:
+			totalSec += n
+		}
+	}
+	if totalSec > 0 && totalSec < 1e9 {
+		return time.Duration(totalSec * float64(time.Second))
+	}
+	return 0
+}
+
+// MonitorCron parses the cadence at the start of a "Cron:" Monitor description.
+func MonitorCron(description string) Rule {
+	const prefix = "Cron:"
+	trimmed := strings.TrimSpace(description)
+	if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		return Rule{}
+	}
+	fields := strings.Fields(trimmed[len(prefix):])
+	switch {
+	case len(fields) > 0 && strings.HasPrefix(fields[0], "@"):
+		fields = fields[:1]
+	case len(fields) >= 5:
+		fields = fields[:5]
+	default:
+		return Rule{}
+	}
+	rule, _ := Parse(strings.TrimSuffix(strings.Join(fields, " "), ","), 1)
+	return rule
+}

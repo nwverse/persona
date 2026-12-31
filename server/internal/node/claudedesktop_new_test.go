@@ -213,7 +213,7 @@ func TestTheDesktopLauncherIsOfferedWhereTheAppKeepsSessions(t *testing.T) {
 	if err != nil || models.Agent != "claude" || len(models.Models) != 0 || models.Locked != "" {
 		t.Fatalf("models %+v, %v", models, err)
 	}
-	if c := n.launcherCheck(context.Background(), "claude-desktop"); c.Error != desktop.DesktopCheckMsg {
+	if c := n.launcherCheckWith(context.Background(), "claude-desktop", launcherCheckOpts{}); c.Error != desktop.DesktopCheckMsg {
 		t.Fatalf("check: %+v", c)
 	}
 
@@ -300,7 +300,7 @@ func TestADesktopStartRefusesWhatTheAppCannotRun(t *testing.T) {
 		{map[string]any{"cwd": filepath.Join(dir, "missing", "new"), "launcher": "claude-desktop", "prompt": "hi"}, "", "does not exist"},
 		{map[string]any{"cwd": "relative-new", "launcher": "claude-desktop", "prompt": "hi"}, "", "does not exist"},
 		{map[string]any{"cwd": file, "launcher": "claude-desktop", "prompt": "hi"}, "", "is not a directory"},
-		{map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, secretEnvAgentCode, ""},
+		{map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, "secret_env_agent", ""},
 	} {
 		_, err := startDesktop(t, n, c.params)
 		var re *rpc.Error

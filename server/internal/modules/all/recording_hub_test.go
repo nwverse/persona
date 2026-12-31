@@ -1,16 +1,23 @@
-//go:build !persona_without_recording && !persona_without_openai_speech && !persona_without_task_workspace && !persona_core_only
+//go:build !persona_without_recording && !persona_without_task_workspace && !persona_core_only
 
 package all
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,9 +30,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -33,6 +40,79 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
+
+var (
+	recordingSpeechOnce sync.Once
+	recordingSpeechDir  string
+	recordingSpeechErr  error
+)
+
+func recordingSpeechPackage(t *testing.T) string {
+	t.Helper()
+	recordingSpeechOnce.Do(func() {
+		extDir, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "extensions", "openai-speech"))
+		if err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		bundle, err := os.MkdirTemp("", "rec-speech-*")
+		if err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		rawAuthor, err := os.ReadFile(filepath.Join(extDir, extension.ManifestFile))
+		if err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		var parsed extension.Manifest
+		if err := json.Unmarshal(rawAuthor, &parsed); err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		binRel := "openai-speech"
+		if parsed.Runtime != nil && parsed.Runtime.Command.ByPlatform != nil {
+			if p := parsed.Runtime.Command.ByPlatform[extension.Platform()]; p != "" {
+				binRel = p
+			}
+		}
+		binary := filepath.Join(bundle, filepath.FromSlash(binRel))
+		if err := os.MkdirAll(filepath.Dir(binary), 0700); err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		build := exec.Command("go", "build", "-o", binary, ".")
+		build.Dir = extDir
+		build.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+		if out, err := build.CombinedOutput(); err != nil {
+			recordingSpeechErr = fmt.Errorf("build extensions/openai-speech: %w: %s", err, out)
+			return
+		}
+		manifest, err := exec.Command(binary, "manifest").Output()
+		if err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		manifest, err = extension.PackagedManifest(manifest, false)
+		if err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		if err := os.WriteFile(filepath.Join(bundle, extension.ManifestFile), manifest, 0600); err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		if err := os.CopyFS(filepath.Join(bundle, extension.L10nDir), os.DirFS(filepath.Join(extDir, extension.L10nDir))); err != nil {
+			recordingSpeechErr = err
+			return
+		}
+		recordingSpeechDir = bundle
+	})
+	if recordingSpeechErr != nil {
+		t.Fatal(recordingSpeechErr)
+	}
+	return recordingSpeechDir
+}
 
 // the meeting of the tests on a recordingHub
 const hubMeeting = "77777777-7777-4777-8777-777777777777"
@@ -84,21 +164,76 @@ func newRecordingHub(t *testing.T) *recordingHub {
 			t.Logf(format, args...)
 		}
 	}
-	store := &platformtest.MemStore{}
+	store := &marketRecordingStore{
+		rows:    map[string]extension.Record{},
+		markets: map[string]extension.MarketRecord{},
+	}
 	if err := store.PutSetting(t.Context(), settings.ProfileKey, assistant.Settings{MachineID: "m1", Main: "main"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.PutSetting(t.Context(), "extension_sandbox", map[string]any{"on": map[string]bool{"openai-speech": false, "recording": false}}); err != nil {
+		t.Fatal(err)
+	}
+	rawRec, err := os.ReadFile("../../../../extensions/recording/persona-extension.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recManifest map[string]any
+	if err := json.Unmarshal(rawRec, &recManifest); err != nil {
+		t.Fatal(err)
+	}
+	recManifest["runtime"].(map[string]any)["command"] = "bin/recording"
+	delete(recManifest, "icon")
+	rawRec, err = json.Marshal(recManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recBin := standaloneRecordingBinary(t)
+	recPkg := tarball(t, map[string]string{
+		extension.ManifestFile: string(rawRec),
+		"bin/recording":        fmt.Sprintf("#!/bin/sh\nexec '%s' \"$@\"\n", recBin),
+	})
+	recFiles := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(recPkg) }))
+	t.Cleanup(recFiles.Close)
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: recFiles.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	official := extension.Official
+	t.Cleanup(func() { extension.Official = official })
+	extension.Official = extension.OfficialMarket{Spec: "github:example/plugins", SigningKey: "ed25519:" + base64.StdEncoding.EncodeToString(pub)}
+	sum := sha256.Sum256(recPkg)
+	index, err := json.Marshal(map[string]any{"market_version": 1, "name": "Official", "extensions": []any{map[string]any{
+		"manifest": json.RawMessage(rawRec), "packages": []any{map[string]any{
+			"url": recFiles.URL + "/recording.tar.gz", "sha256": hex.EncodeToString(sum[:]), "size": len(recPkg)}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := json.Marshal(map[string]any{"payload": string(index), "signatures": []map[string]string{{
+		"alg": "ed25519", "key_id": extension.KeyID(pub), "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(priv, index))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAt := time.Now()
+	store.markets["official"] = extension.MarketRecord{ID: "official", Spec: extension.Official.Spec, Index: signed, FetchedAt: &readAt, SigningKey: extension.Official.SigningKey}
+
 	computer := &roomComputer{sent: make(chan map[string]any, 64)}
 	svc := assistant.New(assistant.Options{Hub: computer, Store: func() assistant.Store { return store },
 		KB: &knowledge.Options{Dir: h.kb}, Modules: []modapi.Module{}, Logf: logf})
 	var off []string
 	for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
-		if program.Module != "recording" && program.Module != "openai-speech" {
+		if program.Module != "recording" {
 			off = append(off, program.Module)
 		}
 	}
+	cfg := &extmgr.Config{Listen: ":18660", Token: "test"}
+	cfg.ExtensionMarket.CAFile = caFile
 	opts := extmgr.Options{
-		Dir: filepath.Join(dir, "m"), Config: &extmgr.Config{Listen: ":18660", Token: "test"}, Modules: moduleswitch.Off(off...),
+		Dir: filepath.Join(dir, "m"), Store: store, Config: cfg, Modules: moduleswitch.Off(off...),
 		Lang: func() i18n.Lang { return i18n.En }, Logf: logf,
 		RecordingBridge:  svc.RecordingBridge,
 		RecordingCapture: func() any { return svc.RecordingCapture() },
@@ -126,11 +261,18 @@ func newRecordingHub(t *testing.T) *recordingHub {
 			svc.ServeHTTP(w, r)
 			return
 		}
+		r.Header.Set(extwire.HeaderOwner, "1")
 		r.Header.Set(extwire.HeaderRole, "full")
 		manager.ServeHTTP(w, r)
 	}))
 	t.Cleanup(h.srv.Close)
 
+	recPV := h.ok("POST", "/api/v1/extensions/-/catalog/preview", `{"market":"official","extension":"recording"}`)
+	h.ok("POST", "/api/v1/extensions/-/install", fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, recPV["preview_id"], recPV["permissions_digest"]))
+	h.eventually("the standalone recording extension", h.recordingReady)
+
+	pv := h.ok("POST", "/api/v1/extensions/-/preview", fmt.Sprintf(`{"source":"dir:%s"}`, recordingSpeechPackage(t)))
+	h.ok("POST", "/api/v1/extensions/-/install", fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, pv["preview_id"], pv["permissions_digest"]))
 	h.ok("PUT", "/api/v1/extensions/openai-speech/-/enabled", `{"enabled":true}`)
 	h.ok("PUT", "/api/v1/extensions/openai-speech/-/config", fmt.Sprintf(`{"config":{"stt_url":%q,"stt_model":"whisper-1","read_answers":false}}`, stt.URL+"/v1"))
 	var named time.Time

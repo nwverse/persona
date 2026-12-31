@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +27,7 @@ func TestClaudeCanBypassReadsTheProcess(t *testing.T) {
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 		// Start can return between fork and exec, when the kernel still has no argv for the child.
 		waitFor(t, "the child's process arguments", func() bool {
-			_, err := updateProcessArgv(cmd.Process.Pid)
+			_, err := doctor.ProcessArgv(cmd.Process.Pid)
 			return err == nil
 		})
 		return cmd.Process.Pid

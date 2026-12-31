@@ -90,6 +90,8 @@ interface TasksApi {
     suspend fun pushIntercepts(): PushInterceptsResponse = PushInterceptsResponse(emptyList())
     /** Exact metadata for a bound agent, independent of the Agents list filter and page. */
     suspend fun taskAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? = null
+    /** [taskAgent], and an Agent's archived row too where the hub gives one: put away is something else than not found. */
+    suspend fun knownAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? = taskAgent(key)
     /**
      * The sessions changed or gone after [since], a revision an earlier answer gave; with no [since], only the current
      * revision. Bound agents follow `sessions_list` hints with this one changes-only read, re-reading exactly only the

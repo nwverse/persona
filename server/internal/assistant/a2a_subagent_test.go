@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -45,16 +47,16 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if resCross.IsError {
 		t.Fatalf("default cross-machine launch failed: %s", resultText(resCross))
 	}
-	var crossView a2aTaskView
+	var crossView assistantwire.A2ATaskView
 	if err := json.Unmarshal([]byte(resultText(resCross)), &crossView); err != nil {
 		t.Fatal(err)
 	}
-	cfg := s.a2aConfig(ctx)
+	cfg := s.a2aHop.A2AConfig(ctx)
 	processMemA2A(t, s, st, cfg, crossView.ID)
-	var tk *a2aTask
+	var tk *a2ahop.Task
 	waitFor(t, "cross launch finished", func() bool {
 		var err error
-		tk, err = decodeA2A(st.A2AGet(ctx, crossView.ID))
+		tk, err = a2ahop.DecodeA2A(st.A2AGet(ctx, crossView.ID))
 		return err == nil && tk != nil && tk.Launch != nil && !tk.Launch.Pending
 	})
 	if !tk.Launch.Subagent || len(h.starts) != 1 || h.starts[0]["permission_mode"] != "plan" {
@@ -76,13 +78,13 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if resSame.IsError {
 		t.Fatalf("same-machine cross-harness A2A launch with bypass attestation failed: %s", resultText(resSame))
 	}
-	var sameView a2aTaskView
+	var sameView assistantwire.A2ATaskView
 	if err := json.Unmarshal([]byte(resultText(resSame)), &sameView); err != nil {
 		t.Fatal(err)
 	}
 	processMemA2A(t, s, st, cfg, sameView.ID)
 	waitFor(t, "same-machine launch finished", func() bool {
-		t2, err := decodeA2A(st.A2AGet(ctx, sameView.ID))
+		t2, err := a2ahop.DecodeA2A(st.A2AGet(ctx, sameView.ID))
 		return err == nil && t2 != nil && t2.Launch != nil && !t2.Launch.Pending
 	})
 	if len(h.starts) != 2 || h.starts[1]["permission_mode"] != "acceptEdits" {
@@ -113,7 +115,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if retrySame.IsError {
 		t.Fatalf("idempotent retry of m-same-1 was blocked by changed permission/launch policy: %s", resultText(retrySame))
 	}
-	var retryView a2aTaskView
+	var retryView assistantwire.A2ATaskView
 	if err := json.Unmarshal([]byte(resultText(retrySame)), &retryView); err != nil || retryView.ID != sameView.ID {
 		t.Fatalf("retry returned wrong task: %+v vs %+v (%v)", retryView, sameView, err)
 	}
@@ -169,14 +171,14 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if disc.IsError || strings.Contains(resultText(disc), subRef.Session) || !strings.Contains(resultText(disc), peer.Session) {
 		t.Fatalf("a2a_sessions leaked subagent or missed peer: %s", resultText(disc))
 	}
-	if _, err := restarted.a2aStart(ctx, st, cfg, parent, subRef, "m-unsolicited", "", "Direct ping.", false, nil); !errors.Is(err, errA2AUnavailable) {
+	if _, err := restarted.a2aHop.A2AStart(ctx, st, cfg, parent, subRef, "m-unsolicited", "", "Direct ping.", false, nil); !errors.Is(err, a2ahop.ErrA2AUnavailable) {
 		t.Fatalf("unsolicited peer send to subagent got %v, want errA2AUnavailable", err)
 	}
 	tools, err := restarted.sessionMCPToolsChecked(ctx, subRef.Machine, subRef.Session, false, false)
 	if err != nil || !toolListed(tools, "a2a_report") || !toolListed(tools, "a2a_get") {
 		t.Fatalf("A2A subagent missing A2A tools: err=%v", err)
 	}
-	repArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-ask", "state": a2aInput, "text": "Which target?"})
+	repArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-ask", "state": a2ahop.Input, "text": "Which target?"})
 	if r := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_report", repArgs, false); r.IsError {
 		t.Fatalf("A2A subagent a2a_report failed: %s", resultText(r))
 	}
@@ -185,7 +187,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 		t.Fatalf("parent answer to subagent failed: %s", resultText(r))
 	}
 	tk = processMemA2A(t, restarted, st, cfg, tk.ID)
-	if tk.State != a2aWorking || len(h.sentCalls()) == 0 || !strings.Contains(string(h.sentCalls()[len(h.sentCalls())-1].Params), "Use integration.") {
+	if tk.State != a2ahop.Working || len(h.sentCalls()) == 0 || !strings.Contains(string(h.sentCalls()[len(h.sentCalls())-1].Params), "Use integration.") {
 		t.Fatalf("follow-up was not delivered to IsSubagent=true target: state=%s sends=%+v", tk.State, h.sentCalls())
 	}
 	// Depth-1 guard still prevents subagent from launching a grandchild.
@@ -193,7 +195,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if r := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_send", gcArgs, false); !r.IsError || !strings.Contains(resultText(r), "does not dispatch") {
 		t.Fatalf("subagent bypassed depth-1 guard: %s", resultText(r))
 	}
-	doneArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-done", "state": a2aComplete, "text": "All green."})
+	doneArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-done", "state": a2ahop.Complete, "text": "All green."})
 	if r := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_report", doneArgs, false); r.IsError {
 		t.Fatalf("subagent completion report failed: %s", resultText(r))
 	}
@@ -223,7 +225,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if resQueued.IsError {
 		t.Fatalf("offline queued launch failed to enqueue: %s", resultText(resQueued))
 	}
-	var queuedView a2aTaskView
+	var queuedView assistantwire.A2ATaskView
 	if err := json.Unmarshal([]byte(resultText(resQueued)), &queuedView); err != nil {
 		t.Fatal(err)
 	}
@@ -233,17 +235,17 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	if resInflight.IsError {
 		t.Fatalf("inflight launch enqueue failed: %s", resultText(resInflight))
 	}
-	var inflightView a2aTaskView
+	var inflightView assistantwire.A2ATaskView
 	if err := json.Unmarshal([]byte(resultText(resInflight)), &inflightView); err != nil {
 		t.Fatal(err)
 	}
-	inflightTask, err := decodeA2A(st.A2AGet(ctx, inflightView.ID))
+	inflightTask, err := a2ahop.DecodeA2A(st.A2AGet(ctx, inflightView.ID))
 	if err != nil || inflightTask == nil {
 		t.Fatalf("load inflight task: %v", err)
 	}
-	inflightTask.Events[0].Delivery = a2aSending
+	inflightTask.Events[0].Delivery = relaypriority.A2ASending
 	inflightTask.Events[0].Attempted = time.Now().UTC()
-	if err := restarted.a2aSave(ctx, st, inflightTask); err != nil {
+	if err := restarted.a2aHop.A2ASave(ctx, st, inflightTask); err != nil {
 		t.Fatal(err)
 	}
 
@@ -251,14 +253,14 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	off := false
 	h.hello.Agents.A2A = assistantwire.A2AConfig{Launch: &off}
 	// Target machine "box" is STILL OFFLINE: never-attempted queued launch must fail right away.
-	queuedDone := processMemA2A(t, restarted, st, restarted.a2aConfig(ctx), queuedView.ID)
-	if queuedDone.State != a2aFailed || queuedDone.Launch.Pending || len(h.starts) != startsBefore {
+	queuedDone := processMemA2A(t, restarted, st, restarted.a2aHop.A2AConfig(ctx), queuedView.ID)
+	if queuedDone.State != "failed" || queuedDone.Launch.Pending || len(h.starts) != startsBefore {
 		t.Fatalf("disabled offline queued launch did not fail immediately before online gate: state=%s pending=%v starts=%d (was %d)",
 			queuedDone.State, queuedDone.Launch.Pending, len(h.starts), startsBefore)
 	}
 	// Already-attempted launch stays pending reconciliation while offline.
-	inflightAfter := processMemA2A(t, restarted, st, restarted.a2aConfig(ctx), inflightView.ID)
-	if inflightAfter.State == a2aFailed || !inflightAfter.Launch.Pending {
+	inflightAfter := processMemA2A(t, restarted, st, restarted.a2aHop.A2AConfig(ctx), inflightView.ID)
+	if inflightAfter.State == "failed" || !inflightAfter.Launch.Pending {
 		t.Fatalf("already-attempted offline launch was prematurely failed by launch=false: state=%s pending=%v",
 			inflightAfter.State, inflightAfter.Launch.Pending)
 	}
@@ -366,11 +368,11 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 	ctx := context.Background()
 	s, _, st, _, _ := memA2AFixture(t)
 	// Seed one known A2A subagent on mac.
-	body, _ := json.Marshal(a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}})
+	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
 	if _, err := st.A2ACreate(ctx, db.A2ARow{
 		ID: "task-warm-1", Owner: "mac/lead", Request: "req-warm-1", Context: "ctx-warm-1",
 		SourceMachine: "mac", SourceSession: "lead", TargetMachine: "mac", TargetSession: "sub-1",
-		State: a2aWorking, Body: body,
+		State: a2ahop.Working, Body: body,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -613,11 +615,11 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
 		tb.Fatal(err)
 	}
-	body, _ := json.Marshal(a2aBody{Launch: &a2aLaunch{CWD: "/code/app", Subagent: true}})
+	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
 	if _, err := st.A2ACreate(ctx, db.A2ARow{
 		ID: "task-arch-cache-1", Owner: "mac/live-000", Request: "req-arch-cache-1", Context: "ctx-arch-cache-1",
 		SourceMachine: "mac", SourceSession: "live-000", TargetMachine: "mac", TargetSession: "sub-1",
-		State: a2aWorking, Body: body,
+		State: a2ahop.Working, Body: body,
 	}); err != nil {
 		tb.Fatal(err)
 	}
@@ -671,10 +673,8 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.Rows), len(archived.Keys))
 	}
 	// Archived cross-machine row must NOT enter foldMeta or crossParents during decoratedApart.
-	s.fleet.foldMu.Lock()
-	hasCrossParent := len(s.fleet.crossParents["mac"]) > 0
-	_, hasFoldMeta := s.fleet.foldMeta["mac"]
-	s.fleet.foldMu.Unlock()
+	hasCrossParent := len(s.fleet.foldBook.CrossParents("mac")) > 0
+	hasFoldMeta := s.fleet.foldBook.MetaPresent("mac")
 	if hasCrossParent || hasFoldMeta {
 		t.Fatalf("decoratedApart polluted visible fold metadata with archived rows: crossParents=%v foldMeta=%v", hasCrossParent, hasFoldMeta)
 	}
@@ -796,37 +796,37 @@ func BenchmarkSubagentCheckedAlternatingPublishAndRefresh(b *testing.B) {
 func TestInterruptConvergesWaitingA2ATask(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
-	task := &a2aTask{
+	task := &a2ahop.Task{
 		A2ARow:   db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
-		TaskBody: a2aBody{Wake: true, Launch: &a2aLaunch{CWD: "/code/app", Subagent: true, Pending: false}},
+		TaskBody: a2ahop.Body{Wake: true, Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true, Pending: false}},
 	}
-	task.Append(a2aEvent{ID: "m1", Kind: "message", Text: "do the work", State: a2aSubmitted, Delivery: a2aDelivered})
-	task.Append(a2aEvent{ID: "auth1", Kind: "status", State: a2aAuth, Text: "waiting for an interaction in Persona", Delivery: a2aQueued})
+	task.Append(a2ahop.Event{ID: "m1", Kind: "message", Text: "do the work", State: "submitted", Delivery: relaypriority.A2ADelivered})
+	task.Append(a2ahop.Event{ID: "auth1", Kind: "status", State: "auth_required", Text: "waiting for an interaction in Persona", Delivery: relaypriority.A2AQueued})
 	body, err := json.Marshal(task.TaskBody)
 	if err != nil {
 		t.Fatal(err)
 	}
 	task.Body = body
-	seeded, err := decodeA2A(st.A2ACreate(ctx, task.A2ARow))
+	seeded, err := a2ahop.DecodeA2A(st.A2ACreate(ctx, task.A2ARow))
 	if err != nil || seeded == nil {
 		t.Fatalf("A2ACreate/decode seed: %v %v", seeded, err)
 	}
 	s.recordA2ASubagent(seeded)
 	h.setSessions(peer.Machine, proto.Session{SessionID: peer.Session, MachineID: peer.Machine, Status: proto.StatusBlocked, Agent: "pi", SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}})
 	s.convergeInterruptedA2ATask(ctx, peer.Machine, peer.Session, parent.Ref.Machine, parent.Ref.Session)
-	got, err := decodeA2A(st.A2AGet(ctx, task.ID))
+	got, err := a2ahop.DecodeA2A(st.A2AGet(ctx, task.ID))
 	if err != nil || got == nil {
 		t.Fatalf("reload task: %v %v", got, err)
 	}
-	if got.State != a2aCanceled {
-		t.Fatalf("state=%q want %q", got.State, a2aCanceled)
+	if got.State != a2ahop.Canceled {
+		t.Fatalf("state=%q want %q", got.State, a2ahop.Canceled)
 	}
-	if last := got.Events[len(got.Events)-1]; last.Kind != "status" || last.State != a2aCanceled {
+	if last := got.Events[len(got.Events)-1]; last.Kind != "status" || last.State != a2ahop.Canceled {
 		t.Fatalf("last event=%+v", last)
 	}
 	s.convergeInterruptedA2ATask(ctx, peer.Machine, peer.Session, parent.Ref.Machine, parent.Ref.Session)
-	again, err := decodeA2A(st.A2AGet(ctx, task.ID))
-	if err != nil || again == nil || again.State != a2aCanceled {
+	again, err := a2ahop.DecodeA2A(st.A2AGet(ctx, task.ID))
+	if err != nil || again == nil || again.State != a2ahop.Canceled {
 		t.Fatalf("idempotent convergence failed: again=%v err=%v", again, err)
 	}
 	s.convergeInterruptedA2ATask(ctx, peer.Machine, "plain-terminal-session", parent.Ref.Machine, parent.Ref.Session)

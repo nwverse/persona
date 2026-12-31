@@ -62,11 +62,11 @@ type Site interface {
 type Link struct {
 	peer  *rpc.Peer
 	hosts *host.Registry
-	scrub *scrub.SecretScrubber
+	scrub scrub.ReadOnly
 }
 
 // NewLink builds the connection's values.
-func NewLink(peer *rpc.Peer, hosts *host.Registry, hide *scrub.SecretScrubber) Link {
+func NewLink(peer *rpc.Peer, hosts *host.Registry, hide scrub.ReadOnly) Link {
 	return Link{peer: peer, hosts: hosts, scrub: hide}
 }
 

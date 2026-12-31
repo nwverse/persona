@@ -22,6 +22,7 @@ val coreInputs = files(
     coreWorkspace.file("rust-toolchain.toml"),
     fileTree(coreWorkspace.dir("crates")) { include("**/*.rs", "**/Cargo.toml", "**/*.h") },
     coreWorkspace.file("scripts/build-android.sh"),
+    coreWorkspace.file("scripts/check-android-sort-shadow.py"),
 )
 val nativeOutput = objects.directoryProperty().convention(layout.buildDirectory.dir("native/jni"))
 val nativeReports = objects.directoryProperty().convention(layout.buildDirectory.dir("reports/native"))
@@ -92,7 +93,7 @@ abstract class BuildAndroidCore : Exec() {
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
             output.lineSequence().filter { it.isNotEmpty() }.forEach(logger::lifecycle)
-            check(exit == 0) { "Release sort-shadow native export check failed\n$output" }
+            check(exit == 0) { "Release native export check failed\n$output" }
         }
     }
 }
@@ -127,7 +128,7 @@ tasks.withType<BuildAndroidCore>().configureEach {
 }
 
 val buildAndroidReleaseCore by tasks.registering(BuildAndroidCore::class) {
-    description = "Builds Release native libraries without the DEBUG-only Agents-list sort JNI export."
+    description = "Builds both Release ABIs without DEBUG-only comparison exports."
     cargoFeatures.set("release-android")
     cargoProfile.set("release")
     abis.set(allAbis)

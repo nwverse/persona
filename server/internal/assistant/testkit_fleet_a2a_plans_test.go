@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
@@ -56,10 +57,10 @@ func (m *memA2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, err
 	if r.Created.IsZero() {
 		r.Created = time.Now().UTC()
 	}
-	if r.State == a2aSubmitted {
+	if r.State == "submitted" {
 		for _, old := range m.rows {
 			if old.TargetMachine == r.TargetMachine && old.TargetSession == r.TargetSession && !relaypriority.A2ATerminal(old.State) {
-				r.State = a2aQueued
+				r.State = relaypriority.A2AQueued
 				break
 			}
 		}
@@ -106,7 +107,7 @@ func (m *memA2AStore) A2AList(_ context.Context, owner, machine, session, contex
 		if contextID != "" && r.Context != contextID {
 			continue
 		}
-		if state != "" && r.State != state && !(state == a2aSubmitted && r.State == a2aQueued) {
+		if state != "" && r.State != state && !(state == "submitted" && r.State == relaypriority.A2AQueued) {
 			continue
 		}
 		out = append(out, r)
@@ -139,7 +140,7 @@ func (m *memA2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error
 	defer m.mu.Unlock()
 	var out []db.A2ARow
 	for _, r := range m.rows {
-		if !relaypriority.A2ATerminal(r.State) && r.State != a2aQueued {
+		if !relaypriority.A2ATerminal(r.State) && r.State != relaypriority.A2AQueued {
 			out = append(out, r)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -161,7 +162,7 @@ func (m *memA2AStore) A2ADispatches(_ context.Context, owner, machine, session s
 	defer m.mu.Unlock()
 	var out []db.A2ARow
 	for _, r := range m.rows {
-		var body a2aBody
+		var body a2ahop.Body
 		if json.Unmarshal(r.Body, &body) != nil || body.Launch == nil {
 			continue
 		}
@@ -189,7 +190,7 @@ func (m *memA2AStore) A2ALaunchesForTargets(_ context.Context, machine string, s
 		if r.TargetMachine != machine || !want[r.TargetSession] || r.SourceSession == "" {
 			continue
 		}
-		var body a2aBody
+		var body a2ahop.Body
 		if json.Unmarshal(r.Body, &body) != nil || body.Launch == nil {
 			continue
 		}
@@ -198,14 +199,14 @@ func (m *memA2AStore) A2ALaunchesForTargets(_ context.Context, machine string, s
 	return out, nil
 }
 
-func memA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCaller, a2aRef) {
+func memA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2ahop.Caller, a2ahop.Ref) {
 	t.Helper()
 	st := newMemA2AStore()
 	f := newFakeHub()
 	h := &a2aTestHub{fakeHub: f}
 	f.hello.Agents.A2A = assistantwire.A2AConfig{} // default scope: Machines == nil, Launch == nil
 	f.hello.Agents.Dispatch.Enabled = nil          // dispatch switch off by default
-	from, peer := a2aRef{"mac", "caller-0001"}, a2aRef{"box", "runtime.peer-0001"}
+	from, peer := a2ahop.Ref{"mac", "caller-0001"}, a2ahop.Ref{"box", "runtime.peer-0001"}
 	f.sessions[from.Machine] = []proto.Session{{SessionID: from.Session, Status: proto.StatusWorking, Agent: "claude", PermissionMode: "acceptEdits"}}
 	f.sessions[peer.Machine] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
@@ -786,7 +787,7 @@ func runSpeedTool11141(t *testing.T, s *Service, f *fakeHub, call ToolCall, allo
 
 // startedHostFixture is memA2AFixture (an Agent on mac, A2A on its default scope) with Agent dispatch on, answers in
 // English and the starts answered with the session id the launch reserved. Every computer lists launchers.
-func startedHostFixture(t *testing.T, launchers []proto.Launcher) (*Service, *a2aTestHub, *memA2AStore, a2aCaller) {
+func startedHostFixture(t *testing.T, launchers []proto.Launcher) (*Service, *a2aTestHub, *memA2AStore, a2ahop.Caller) {
 	t.Helper()
 	s, h, st, parent, _ := memA2AFixture(t)
 	h.fakeModel(t)
@@ -806,7 +807,7 @@ func startedHostFixture(t *testing.T, launchers []proto.Launcher) (*Service, *a2
 }
 
 // startedCall is the Agent's call of one of its tools.
-func startedCall(ctx context.Context, s *Service, parent a2aCaller, tool, args string) proto.ToolResult {
+func startedCall(ctx context.Context, s *Service, parent a2ahop.Caller, tool, args string) proto.ToolResult {
 	return s.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, tool, json.RawMessage(args), false)
 }
 

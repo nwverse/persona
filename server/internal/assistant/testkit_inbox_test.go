@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -948,7 +949,7 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	if on {
 		h.Service.inbox.sources.Extends([]string{id})
 	} else {
-		h.Service.inbox.forgetSources() // the next round says the others again
+		h.Service.inbox.forgetSources(h.Service) // the next round says the others again
 	}
 }
 
@@ -2733,10 +2734,8 @@ func (ct *callTest) report(id, body string) {
 	}
 }
 
-func keptFor(s *Service, to string) []relayMsg {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return slices.Clone(s.relays.st.Later[to])
+func keptFor(s *Service, to string) []relay.Message {
+	return laterFor(s, to)
 }
 
 type fakeToneModel struct {

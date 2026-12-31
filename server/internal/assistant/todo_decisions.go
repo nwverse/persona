@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
@@ -166,7 +167,7 @@ func (s *Service) reportConcernRoute(w http.ResponseWriter, r *http.Request, id,
 	case err != nil:
 		apierr.Write(w, http.StatusInternalServerError, err)
 	default:
-		apierr.WriteJSON(w, map[string]any{"todo": t, "closed": closed})
+		apierr.WriteJSON(w, map[string]any{"todo": t.Told(r.Context(), s.taskRunLinks), "closed": closed})
 	}
 }
 
@@ -242,7 +243,7 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 	// End the bound owner wait and wake the supervisor first: this must not depend on the decision-row eligibility
 	// or on a configured decision store.
 	if todoID := string(ix.TodoID); todoID != "" && s.clearAskUserOwnerWait(ctx, ix, r) {
-		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
+		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
 			Detail: "The owner answered the task's ask_user card."})
 	}
 	var last time.Time
@@ -428,7 +429,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	for _, id := range ids {
 		if t, ok := s.todoNow(id); ok {
 			todos[id] = t
-			for _, a := range t.Agents {
+			for _, a := range s.taskRunLinks(ctx, t.Agents) {
 				agents[[2]string{a.MachineID, a.SessionID}] = a.Title
 			}
 		}

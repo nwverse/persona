@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -67,7 +68,7 @@ func (a sharingHost) OtherOriginChecksValid() bool {
 	}
 	c := *a.h.cfg
 	view := artifactConfigView{cfg: &c, sharingCleared: true}
-	return artifactowner.ValidateConfig(c.Artifacts, view) == nil && c.checkPreview() == nil && c.checkSandboxOrigin() == nil
+	return artifactowner.ValidateConfig(c.Artifacts, view) == nil && c.originSite().CheckPreview() == nil && c.originSite().CheckSandboxOrigin() == nil
 }
 
 func (a sharingHost) HasStore() bool { return a.h.store != nil }
@@ -312,13 +313,13 @@ func (a sharingHost) PushAlert(kind, level string, system bool, build publicshar
 	if a.h.push == nil {
 		return
 	}
-	p := pushPolicy{kind: kind, level: level, system: system}
-	a.h.push.sendFromPolicy("", p, localized(build), collapseID, nil, quietNone, func(d Device) bool {
+	p := push.Policy{Kind: kind, Level: level, System: system}
+	a.h.push.SendFromPolicy("", p, push.Localized(build), collapseID, nil, push.QuietNone, func(d push.Device) bool {
 		return d.CredentialID != "" && allowed[d.CredentialID]
 	}, nil)
 }
 func (a sharingHost) NotifyCredentials(kind string, build publicshare.Localized, allowed map[string]bool) {
-	a.h.notifyWSForCredentials(kind, localized(build), allowed)
+	a.h.notifyWSForCredentials(kind, push.Localized(build), allowed)
 }
 
 // --- view adapters ---

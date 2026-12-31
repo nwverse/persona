@@ -502,6 +502,9 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 		groups = tb.directionLastSessions(s.todos.taskFollowers(s.canonical))
 		tb.result.partial = true
 	}
+	for id, rows := range groups {
+		groups[id] = s.taskVisibility().Directions(ctx, rows)
+	}
 	tb.directionTreeSessionRows(groups, out)
 	for i := range out.Directions {
 		d := &out.Directions[i]
@@ -700,7 +703,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	leads, names := s.currentLeadersNamed(ctx, cfg, projectNames, namesOK)
 	all := s.directionTreeTodos()
 	// Resolve attribution before a hot window drops history needed for umbrella inference.
-	effectiveDirs := s.directionOwners(all).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
+	effectiveDirs := s.directionOwners(all, true).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
 	if cutoff := todolist.FromContext(ctx); !cutoff.IsZero() {
 		all, _, _ = todolist.Select(all, cutoff, func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 	}
@@ -876,11 +879,15 @@ func hotTodoMeta(t *Todo) todolist.Meta {
 	return m
 }
 
-// directionOwners indexes the to-dos and their task-leader Agents for attribution. It asks no computer.
-func (s *Service) directionOwners(all []listedTodo) *treeBuild {
+// directionOwners indexes to-dos and their task-leader Agents for attribution. When leadersOnly is true,
+// only rows carrying a sourceLeader agent are stored in todos (avoiding copying thousands of non-leader rows).
+func (s *Service) directionOwners(all []listedTodo, leadersOnly ...bool) *treeBuild {
+	sparse := len(leadersOnly) > 0 && leadersOnly[0]
 	tb := &treeBuild{s: s, todos: map[string]listedTodo{}, leaderAgent: map[[2]string][]string{}}
-	for _, t := range all {
-		tb.index(t)
+	for i := range all {
+		if !sparse || slices.ContainsFunc(all[i].Agents, func(a TodoAgent) bool { return a.Source == sourceLeader }) {
+			tb.index(all[i])
+		}
 	}
 	return tb
 }
@@ -942,6 +949,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 	for machine, list := range lists {
 		tb.listed[machine] = true
 		for _, c := range list {
+			c = fleetinventory.TaskRow(s.agentDirs, machine, c)
 			c.MachineID = machine
 			tb.sessions[[2]string{machine, c.SessionID}] = c
 			if c.ParentSessionID != "" && !c.Archived && !c.IsDeleted() && !s.agentPrefs().SessionHiddenByHubDeletion(machine, c) && treeGoing(c) {
@@ -959,6 +967,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 	}
 	facts := make([]projection.Facts, len(all))
 	for i := range all {
+		all[i].Agents = s.taskRunLinks(ctx, all[i].Agents)
 		f := projectionFacts(all[i], tb.sessions, loc)
 		f.StartInFlight = all[i].DoneAt == nil && !all[i].Cancelled() && s.taskStartInFlight(all[i].ID)
 		applyTodoProjectionSettings(&f, cfg)
@@ -978,7 +987,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		facts[i] = f
 	}
 	// Hydrate role pipelines from the sessions and cards this build already read, rather than reading runs again.
-	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, now)
+	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, nil, now)
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		tb.views[all[i].ID] = v
 		if wait != nil {
@@ -1215,12 +1224,12 @@ func (tb *treeBuild) tree(names, conversations map[string]string) directionTree 
 	chats := make(map[string]*treeDirection, len(conversations))
 	out := directionTree{Directions: make([]treeDirection, 0, len(tb.leads)+1)}
 	for _, id := range tb.leads {
-		groups[id] = &treeDirection{ID: id, Name: names[id], Tasks: []treeTask{}}
+		groups[id] = &treeDirection{ID: id, Name: names[id], Tasks: []treeTask{}, Executing: proto.Bool(false)}
 	}
 	for id, name := range conversations {
-		chats[id] = &treeDirection{ID: id, Name: name, Tasks: []treeTask{}}
+		chats[id] = &treeDirection{ID: id, Name: name, Tasks: []treeTask{}, Executing: proto.Bool(false)}
 	}
-	sec := &treeDirection{ID: tb.main, Secretary: true, Tasks: []treeTask{}}
+	sec := &treeDirection{ID: tb.main, Secretary: true, Tasks: []treeTask{}, Executing: proto.Bool(false)}
 	for _, id := range tb.open {
 		if _, nested := tb.workerAt[id]; nested {
 			continue
@@ -1239,7 +1248,7 @@ func (tb *treeBuild) tree(names, conversations map[string]string) directionTree 
 		if state == treeReview && isUserCheck(t) {
 			g.Counts.UserCheck++
 		}
-		g.Running = g.Running || running
+		g.AddActivity(running, sidebar.TreeExecuting(agents))
 		var reason assistantwire.TodoReason
 		if state == treePlanned && tb.views[id].Reason == assistantwire.TodoReasonQueued {
 			reason = assistantwire.TodoReasonQueued
@@ -1359,7 +1368,7 @@ func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 		if st == proto.StateNeedsYou && tb.heldOnly[[2]string{tb.s.canonical(machine), id}] {
 			st = proto.StateWorking
 		}
-		n.Title, n.Agent, n.State = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st
+		n.Title, n.Agent, n.State, n.BackgroundWaiting = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st, sidebar.SessionBackgroundWaiting(st, &c)
 	}
 	return n
 }

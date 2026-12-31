@@ -30,10 +30,17 @@ type Box = Pick<DOMRect, "left" | "top" | "width" | "height">;
 const same = (a: number, b: number) => Math.abs(a - b) < 0.5;
 
 /** An element's children as boxes: one drawn as its children (`display: contents`, a header's group of buttons) is
- *  looked through. */
+ *  looked through. The pinned table scrollbar manages its own position against its table (table-scrollbar.ts), so
+ *  panel and sidebar motions skip its rail and bar instead of applying a separate column-delta transform to them. */
 function boxed(el: Element, out: HTMLElement[] = []): HTMLElement[] {
   for (const child of el.children) {
-    if (!(child instanceof HTMLElement)) continue;
+    if (
+      !(child instanceof HTMLElement) ||
+      child.hasAttribute("data-table-scrollbar") ||
+      child.firstElementChild?.hasAttribute("data-table-scrollbar")
+    ) {
+      continue;
+    }
     if (getComputedStyle(child).display === "contents") boxed(child, out);
     else out.push(child);
   }

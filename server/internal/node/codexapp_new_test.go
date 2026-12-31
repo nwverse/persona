@@ -345,7 +345,7 @@ func TestACodexAppStartRefusesWhatTheAppCannotRun(t *testing.T) {
 		{map[string]any{"cwd": dir, "launcher": "codex-app", "task_instructions": "Keep the task scope."}, "codex_needs_prompt", ""},
 		{map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "look", "permission_mode": "plan"}, "readonly_unsupported", ""},
 		{map[string]any{"cwd": filepath.Join(dir, "a", "b"), "launcher": "codex-app", "prompt": "hi"}, "", "does not exist"},
-		{map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, secretEnvAgentCode, ""},
+		{map[string]any{"cwd": dir, "launcher": "codex-app", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, "secret_env_agent", ""},
 	} {
 		_, err := startCodexApp(t, n, c.params)
 		var re *rpc.Error
@@ -392,7 +392,7 @@ func TestTheCodexAppLauncherIsOfferedWhereTheAppRuns(t *testing.T) {
 	if !n.knownLauncher(context.Background(), "codex-app") {
 		t.Fatal("not known")
 	}
-	if c := n.launcherCheck(context.Background(), "codex-app"); c.Error != codexAppCheckMsg {
+	if c := n.launcherCheckWith(context.Background(), "codex-app", launcherCheckOpts{}); c.Error != codexAppCheckMsg {
 		t.Fatalf("check %+v", c)
 	}
 	if _, err := n.runAgentInPane(context.Background(), "w1:p1", "codex-app"); !errors.Is(err, errCodexAppLauncherInTerminal) {

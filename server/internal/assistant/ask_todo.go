@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
@@ -19,7 +20,6 @@ import (
 // (#1617, docs/assistant/todos.md "Questions nobody answered"). Its record is in the settings (askTodosKey): no new column.
 
 const (
-	askAnswerTool  = "ask_answer"
 	askTitleRunes  = 200
 	askSnapshotMax = 8
 	askTodosKey    = askround.Key
@@ -167,8 +167,8 @@ func (s *Service) askTarget(ctx context.Context, a askTodo) (machine, to string,
 }
 
 // askTodoMsg is text for the conversation a came from, under the to-do's own label.
-func askTodoMsg(a askTodo, title, text string) relayMsg {
-	return relayMsg{From: string(a.TodoID), FromTitle: "待办「" + title + "」", Tool: askAnswerTool, Text: text, At: time.Now().UTC()} // i18n-ignore: a label of the relay queue, as a task notice's
+func askTodoMsg(a askTodo, title, text string) relay.Message {
+	return relay.Message{From: string(a.TodoID), FromTitle: "待办「" + title + "」", Tool: relay.AskAnswerTool, Text: text, At: time.Now().UTC()} // i18n-ignore: a label of the relay queue, as a task notice's
 }
 
 func (s *Service) tellAsker(ctx context.Context, a askTodo, title, text string) error {
@@ -176,20 +176,20 @@ func (s *Service) tellAsker(ctx context.Context, a askTodo, title, text string) 
 }
 
 // Keep the time of the delivery attempt out of the ID, including after a restart.
-func (msg relayMsg) askDeliveryID(to string) string {
-	return relayMsgIDText(to, relayMsg{From: msg.From, Tool: msg.Tool}, msg.Text)
+func askDeliveryID(msg relay.Message, to string) string {
+	return relay.MessageIDText(to, relay.Message{From: msg.From, Tool: msg.Tool}, msg.Text)
 }
 
 // relayToAskerMsg keeps one ID across retries after ErrNotSaved so a lost save receipt cannot duplicate an answer.
-func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relayMsg, queue func(to string, msg relayMsg) bool) error {
+func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relay.Message, queue func(to string, msg relay.Message) bool) error {
 	machine, to, err := s.askTarget(ctx, a)
 	if err != nil {
 		return err
 	}
-	msg.OnceID = msg.askDeliveryID(to)
+	msg.OnceID = askDeliveryID(msg, to)
 	c, ok := s.session(ctx, machine, to)
 	idle := ok && c.Status != proto.StatusWorking && !c.Starting
-	if idle && !s.relayWaits(to, msg) {
+	if idle && !s.relays.Waits(to, msg, false) {
 		err = s.tryDirectRelay(ctx, machine, to, &msg)
 		if err == nil || s.refusedDirect(ctx, machine, to, msg, err) {
 			return nil
@@ -242,7 +242,7 @@ func (s *Service) relayAskDecision(ctx context.Context, row db.TodoDecisionRow, 
 // returnAskTodoAnswer delivers the manual decision form's answer; inline choices commit theirs whole (commitExpiredQuestionAnswer).
 func (s *Service) returnAskTodoAnswer(a askTodo, title string, choices []askChoice, runs ...*db.TodoRun) {
 	id := string(a.TodoID)
-	askround.ReturnAnswer(s.runCtx().Done(), relayWriteBackoff, func(ctx context.Context) error {
+	askround.ReturnAnswer(s.runCtx().Done(), relay.ResaveAfter, func(ctx context.Context) error {
 		return s.tellAsker(ctx, a, title, askround.AnswerTo(a, s.location(ctx), choices, false, false, false))
 	}, func(ctx context.Context) error {
 		return askround.FinishAnswer(func() { s.recordLateAnswer(a, choices, "", "") },
@@ -283,7 +283,7 @@ func (s *Service) askTodoClosed(ctx context.Context, id, title string) {
 		defer cancel()
 		// Nothing tries this notice again, so a queue that cannot be saved keeps it in memory, as it does other notices.
 		msg := askTodoMsg(a, title, askround.AnswerTo(a, s.location(ctx), nil, false, true, false))
-		if err := s.relayToAskerMsg(ctx, a, msg, func(to string, msg relayMsg) bool { return s.queueRelay(to, msg) > 0 }); err != nil {
+		if err := s.relayToAskerMsg(ctx, a, msg, func(to string, msg relay.Message) bool { return s.queueRelay(to, msg) > 0 }); err != nil {
 			s.logf("ask_user to-do %s: closing it goes nowhere: %v", id, err)
 		}
 	}()

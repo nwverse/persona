@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -69,7 +70,7 @@ func TestTaskStrictBusyExecutionNeverAdoptsOldModel(t *testing.T) {
 							start.TUI, start.Effort = true, "high"
 						}
 						if change == "round model" {
-							start.Round, start.ToolSet = true, roundToolSet
+							start.Round, start.ToolSet = true, nodeassistant.W123RoundToolSet
 						}
 						run := agentexec.ProcessRun{Busy: !background}
 						if background {

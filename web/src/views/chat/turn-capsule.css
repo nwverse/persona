@@ -1,8 +1,8 @@
 /* Unified turn status capsule (views/chat/TurnStatusCapsuleBody.tsx) */
 .turn-capsule{border:1px solid var(--line);background:var(--surface);box-shadow:none;transition:background-color 180ms ease,border-color 180ms ease,opacity 150ms ease}
-.turn-capsule:not([data-surface="plain"])[data-lead="avatar"]{min-height:28px;padding:3px 10px 3px 5px}
-.turn-capsule:not([data-surface="plain"])[data-lead="mark"]{min-height:28px;padding:3px 10px 3px 8px}
-.turn-capsule[data-surface="plain"]{border:0;border-radius:var(--radius-chip);background:0 0;padding:2px 0;min-height:26px}
+.turn-capsule:not([data-surface="plain"])[data-lead="avatar"]{min-height:calc(28px * var(--text-scale, 1));padding:3px 10px 3px 5px}
+.turn-capsule:not([data-surface="plain"])[data-lead="mark"]{min-height:calc(28px * var(--text-scale, 1));padding:3px 10px 3px 8px}
+.turn-capsule[data-surface="plain"]{border:0;border-radius:var(--radius-chip);background:0 0;padding:2px 0;min-height:calc(26px * var(--text-scale, 1))}
 .turn-capsule:not([data-surface="plain"]):focus-visible{border-radius:9999px}
 .turn-capsule[data-surface="plain"][data-expandable="true"]:hover{opacity:.8}
 .turn-capsule[data-surface="glow"][data-tone="warm"]{background:color-mix(in srgb,var(--status-working) 7%,var(--surface));border-color:color-mix(in srgb,var(--status-working) 18%,var(--line))}
@@ -18,7 +18,7 @@
    chip's ring and count, and "N steps finished" with the dot after it gives the chip the room */
 @container session (width < 40rem){[data-work-head] .turn-capsule [data-work-steps],[data-work-head] .turn-capsule [data-work-steps]+.turn-capsule-line,[data-work-head]>.turn-capsule~* [data-plan-chip-step]{display:none}}
 .turn-verb-box{position:relative;display:inline-flex;height:calc(22px * var(--text-scale, 1));min-width:0;max-width:100%;align-items:center;overflow:hidden}
-.turn-capsule-line{line-height:22px}
+.turn-capsule-line{line-height:calc(22px * var(--text-scale, 1))}
 .turn-verb-box[data-rolling="true"]{mask-image:linear-gradient(to bottom,transparent 0%,#000 10%,#000 90%,transparent 100%)}
 .turn-verb-enter{animation:tv-in 220ms var(--ease-out-strong) both}
 .turn-verb-exit{animation:tv-out 170ms var(--ease-out-strong) both}

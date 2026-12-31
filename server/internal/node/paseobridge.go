@@ -11,6 +11,8 @@ import (
 	"sync"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -38,7 +40,7 @@ func (js jsRuntime) env(base []string) []string {
 }
 
 func commonNodePaths() []string {
-	return light.CommonNodePaths(agentSystemDirs, distroNodeDir, light.Home(), fnmNodePaths)
+	return light.CommonNodePaths(agentSystemDirs, distroNodeDir, light.Home(), launchhook.FnmNodePaths)
 }
 
 // processExecutable is the executable a process of this user runs, as the kernel says ("" when it cannot be told):
@@ -121,13 +123,13 @@ var paseoBridgeCommand = func(ctx context.Context, rh *RuntimeHost) (*exec.Cmd, 
 		return nil, fmt.Errorf("write the bridge: %w", err)
 	}
 	home := light.PaseoHome()
-	js, err := light.FindPaseoJSRuntime(ctx, home, agentSystemDirs, distroNodeDir, light.Home(), fnmNodePaths, processExecutable)
+	js, err := light.FindPaseoJSRuntime(ctx, home, agentSystemDirs, distroNodeDir, light.Home(), launchhook.FnmNodePaths, processExecutable)
 	if err != nil {
 		return nil, err
 	}
 	rh.logger.Printf("paseo bridge: Node.js %s, %s: %s", js.Version(), js.From(), js.Path())
 	cmd := exec.Command(js.Path(), light.PaseoBridgeArgs(dir, rh.dialPath(), rh.mcpConfig(), home)...)
-	cmd.Env = withOpGuardEnv(js.Env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), filepath.Dir(rh.path))
+	cmd.Env = secgate.WithOpGuardEnv(js.Env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), filepath.Dir(rh.path))
 	cmd.Dir = dir
 	return cmd, nil
 }

@@ -324,3 +324,28 @@ func TestARecordSaysWhoseChatItIs(t *testing.T) {
 		t.Errorf("a record that had ended was written again: %+v", next)
 	}
 }
+
+// The row that the archive as last published has of a session is read without waiting for the archive. Before the first there is no word of
+// any session, which is not that there is none.
+func TestThePublishedRow(t *testing.T) {
+	var p Publication
+	if _, archived, read := p.Row("studio", "old"); archived || read {
+		t.Errorf("nothing published: %t, %t", archived, read)
+	}
+	if all := p.All(); all.Of != nil || len(all.Records) != 0 {
+		t.Errorf("all of nothing: %+v", all)
+	}
+	records := map[string]Record{RuntimeListID("studio", "old"): {Session: KeepSession(proto.Session{MachineID: "studio", SessionID: "old", Cwd: "/work/site"}), Archived: true}}
+	p.Store(&records)
+	if row, archived, read := p.Row("studio", "old"); !archived || !read || row.Cwd != "/work/site" || !row.Archived {
+		t.Errorf("its record: %+v, %t, %t", row, archived, read)
+	}
+	if all := p.All(); all.Of != &records || len(all.Records) != 1 || len(all.Keys)+len(all.Rows) != 0 {
+		t.Errorf("all of it: %+v", all)
+	}
+	for _, of := range [][2]string{{"studio", "other"}, {"laptop", "old"}} {
+		if _, archived, read := p.Row(of[0], of[1]); archived || !read {
+			t.Errorf("%v: %t, %t", of, archived, read)
+		}
+	}
+}

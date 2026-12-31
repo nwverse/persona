@@ -12,6 +12,7 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -439,7 +440,7 @@ func TestTodoUpdateTransferSupervision(t *testing.T) {
 			got.Origin != "conv1" || len(got.Agents) != 1 || taskCardWake(s, "lead0001", task.ID) != wakeActive {
 			t.Fatalf("after hand-over: %+v", got)
 		}
-		requireSupervisionEqual(t, s.digestTo(ctx, s.settings(ctx), superviseSignal{Todo: task.ID, Kind: sigStalled}), "lead0001", "supervision goes to %s, want lead0001")
+		requireSupervisionEqual(t, s.digestTo(ctx, s.settings(ctx), supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigStalled}), "lead0001", "supervision goes to %s, want lead0001")
 		mustUpdateTodo(t, s, "server", "conv1", label(task.ID, "", true))
 		if got := todoNow(s, task.ID); got.Supervision.Supervisor != "conv1" || got.DirectionID != "" {
 			t.Fatalf("after hand-back: label %q, %+v", got.DirectionID, got.Supervision)

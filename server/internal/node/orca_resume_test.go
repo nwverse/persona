@@ -164,7 +164,7 @@ func TestOrcaResumesAStoppedCodexInItsKeptShell(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := n.hosts.Get(host.Orca).(*orcaHost)
-			n.agentTerminalOpened(h, host.PaneRef{Kind: host.Orca, ID: "tabOld:leafOld"}, startThread)
+			n.reclaimer().Opened(h, host.PaneRef{Kind: host.Orca, ID: "tabOld:leafOld"}, startThread)
 			if busy {
 				o.SetProcess("term_old", orcarttest.Running("npm", orcaShellPID))
 			} else {
@@ -271,7 +271,7 @@ func TestOrcaCodexResumeRefusesWhileAWriterHoldsIt(t *testing.T) {
 func TestOrcaSupervisorResumesAStoppedCodex(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, o, procs, cwd := orcaCodexNode(t, "cx")
-	if err := n.saveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
+	if err := n.SaveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
 		t.Fatal(err)
 	}
 	n.state.Stopped(startThread, proto.StopTaskCompleted)
@@ -290,7 +290,7 @@ func TestOrcaSupervisorResumesAStoppedCodex(t *testing.T) {
 func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex"}})
 	n, host, procs, cwd := orcaCodexNode(t, "cx")
-	if err := n.saveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
+	if err := n.SaveStopCause(t.Context(), startThread, proto.StopTaskCompleted); err != nil {
 		t.Fatal(err)
 	}
 	n.state.Stopped(startThread, proto.StopTaskCompleted)

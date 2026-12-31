@@ -18,13 +18,6 @@ type CodexThreadObserver interface {
 	ObserveUpdateThreads(context.Context) (UpdateCodexObservation, error)
 }
 
-// CodexThreadObserverFunc adapts a node-package observation function.
-type CodexThreadObserverFunc func(context.Context) (UpdateCodexObservation, error)
-
-func (f CodexThreadObserverFunc) ObserveUpdateThreads(ctx context.Context) (UpdateCodexObservation, error) {
-	return f(ctx)
-}
-
 // ObserveAssistantInventory verifies that the live assistant thread is the owned main thread and projects its activity.
 func ObserveAssistantInventory(ctx context.Context, key string, codex CodexInventory,
 	activity func() (busy, compacting bool), alive func() bool, observer CodexThreadObserver) (

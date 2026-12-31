@@ -667,7 +667,7 @@ and Kiro, conversations on Kiro and OpenCode. They run a session under the `sess
 visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` (for OpenCode
 `visitor_opencode_v1`; `proto.VisitorRuntimeCapability`) refuses a
 start that would go to another runtime, or to one the start does not name (`visitor_unsupported`, nothing started), and saves the visitor mark and the process the session will run in before it
-asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`), so both hold when the node starts again.
+asks the runtime (`StartVisitor` in `server/internal/node/assistant/guest/visitor_start.go`), so both hold when the node starts again.
 The same start may be asked again under its ID. An answer under another ID refuses the start: a session nothing was known
 of is noted as the visitor's and stopped, and one that was there, or that another start may have made meanwhile, is left as
 it is (`visitorAstray`). What the runtime started counts as the visitor's until it is stopped or has ended
@@ -1348,6 +1348,29 @@ session continuously stuck at `unknown` / `summary_behind` for 20 seconds, it st
 apply; recent external writes can defer the check further. A confirmed rewind masks the abandoned export tail without
 truncating files. Observation stops when the state recovers, the session leaves the list, or the runtime stops.
 
+The companion lists a conversation the agy CLI has open in a terminal too, but leaves it to that agy (#13451, #51469,
+`integrations/antigravity/src/cli-presence.ts`). It never takes the presence lock (#14561). A conversation counts as
+open when an agy has its presence lock or its `brain/<id>` directory open. That agy must be outside the companion's own
+process tree, and not an `agy acp`. The brain directory matters because an agy that opens a conversation while another
+process holds its lock runs it without one (#23231). On Linux the companion matches the lock file's device and inode
+against `/proc/locks`, and reads each agy's descriptors from `/proc/<pid>/fd`. One read answers for 3 seconds. On macOS
+it asks `lsof` and `ps` in the background and keeps the answer for 3 seconds. Until an answer comes, the conversation
+counts as open (#18988: the earlier fallback missed a terminal agy that had been idle for over a minute). Whenever the
+holders cannot be read, the conversation counts as open: a refused message is said, a forked conversation is lost.
+Windows can only see the presence file, so there it counts as open while another process wrote the conversation in the
+last minute. All of this applies only to a conversation with a presence file; one no CLI ever opened has none.
+
+For a conversation counted as open, the companion runs no native cut check and reads no native tail. It also refuses a
+send, Send Now, fork, rewind or mode change with `agy_in_terminal` (`delivered: none`), the code the node gives a call it
+stops itself (#13635). A driving call asks afresh before the refusal, so a cached answer cannot let it through. A cut
+check whose transcript changed while the native snapshot was taken installs no cut and retries later. A session the
+companion resumed only to read it is closed again with `session/close` once its last native read is done, unless a call
+of its own is loading it at that moment. A cut check and a tail read can share one such session. While agy's summary
+lags (`summary_behind`), or has no run state, for a conversation a CLI opened, the status comes from the transcript. The
+conversation reads `working` while another process wrote it in the last minute. It reads `done` once its last step is a
+complete reply and the CLI closed it or nobody wrote it for a minute. Anything else stays `unknown`. A status agy sets
+that the companion does not know stays `unknown` too.
+
 Foreground completion lets the runtime offer the first queued message to the same open ACP worker. The worker,
 model, mode, policy and origin must match. The runtime removes the queue head when it writes the request and keeps its
 message ID and input ordinal for matching against the native export. The new foreground settles on its own ACP result
@@ -1640,7 +1663,7 @@ and the keychain item's dates for the same account, and stamping those replaced 
 companion reads the item's dates without its secret, and reads the secret (`-w`) only after the dates changed; it keeps
 only the hash. A secret that cannot be read falls back to `cdat` initially and recovers once `-w` succeeds; while `cdat`
 is unchanged, transient `-w` read failures preserve an already-resolved identity without advancing the cached dates and retry `-w` after a bounded cooldown (60 seconds). The warm model.run worker's key uses the same
-identity (`server/internal/node/agentexec/agy/account.go`; the node-only GOOS/keychain composition `agyEffectiveSignInStamp` lives in `server/internal/node/launchercheck.go`). The
+identity (`server/internal/node/agentexec/agy/account.go`; the node-only GOOS/keychain composition `agyEffectiveSignInStamp` lives in `server/internal/node/machineops/launchers/launchercheck.go`). The
 companion compares the stamp every 15 seconds while a process runs and before each call; a change makes the processes
 that started under the old stamp stale. A sign-in error such as "please sign in" marks the affected channel's
 processes stale at most once every five minutes. "Verification Required" only marks the reporting process.

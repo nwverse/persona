@@ -144,12 +144,12 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		return n.close(ctx, id)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(n.panes.View(), p)
+	mark := n.terminals.Owner(n.state, n.panes.View(), p)
 	n.mu.Unlock()
 	if validID(mark) {
 		release := n.execution().Recovery().Take(mark)
 		defer release()
-		if err := n.saveStopCause(ctx, mark, proto.StopUser); err != nil {
+		if err := n.SaveStopCause(ctx, mark, proto.StopUser); err != nil {
 			return err
 		}
 		defer n.state.Stopped(mark, proto.StopUser)

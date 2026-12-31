@@ -114,7 +114,7 @@ func (s *Service) autoDoneSkipForWork(ctx context.Context, t Todo, work time.Tim
 
 // taskReplies are the last replies of t's active agents: the whole last answer read from the agent's transcript, or
 // the session list's clipped last_text when that cannot be read.
-func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply, sideTurnBlocked bool, unlinked []turns.UnlinkedPane) {
+func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply, sideTurnBlocked bool, unlinked []supervisequeue.UnlinkedPane) {
 	multiAgent := taskapp.DistinctActiveAgentCount(len(t.Agents), func(i int) (string, string, bool) {
 		if a := t.Agents[i]; a.ReleasedAt == nil && a.DismissedAt == nil {
 			if m, ok := s.device(ctx, a.MachineID); ok {
@@ -138,7 +138,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 			return nil, false, nil // one unfinished agent invalidates the whole task's completion evidence
 		}
 		if listed && isUnlinkedAgyPane(resolved, items) {
-			unlinked = append(unlinked, turns.UnlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			unlinked = append(unlinked, supervisequeue.UnlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
 			continue // the list's preview can predate the loss of the pane's binding
 		}
 		earlier, items = turnread.Answering(earlier, items)
@@ -689,7 +689,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	}
 	if err == nil && c.Verdict == verdictDone && t.Supervision.StateOf(t) != todobook.ReviewUserCheck &&
 		t.Supervision.Supervisor != "" && t.Origin != "" && !s.agentSupervised(t) &&
-		s.supervisionAllowed(ctx, superviseSignal{Kind: supervisequeue.SigReview}) {
+		s.supervisionAllowed(ctx, supervisequeue.Signal{Kind: supervisequeue.SigReview}) {
 		if until := s.taskInputDeadline(ctx, t); s.taskActivityNow().Before(until) &&
 			s.tasks.turns.SaveDeferred(ctx, t.ID, work, c, assistantwire.DeferredTaskAction{
 				DeferUntil: until, Parent: t.Supervision.Supervisor, ResultID: assistantwire.TaskResultID(randomHex(12)), Round: t.Supervision.Round,

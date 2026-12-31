@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1085,7 +1086,7 @@ func TestTodoContextHandoffSnapshotIsCommittedBeforeStop(t *testing.T) {
 	}
 	result := decodeTodoHandoffResponse(t, response)
 	if seen == nil || seen.ID != string(result.Handoff.ID) || seen.DeliveryStatus != handoffDeliveryPending ||
-		seen.BriefRevision != handoffBriefRevision(&brief) || seen.SupersedesID != string(prior.ID) ||
+		seen.BriefRevision != brief.HandoffRevision() || seen.SupersedesID != string(prior.ID) ||
 		seen.Summary != result.Handoff.Summary || !strings.Contains(seen.Summary, "pre-stop failure") ||
 		strings.Contains(seen.Summary, "post-stop failure") {
 		t.Fatalf("snapshot visible at stop = %+v", seen)
@@ -1634,7 +1635,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 		t.Fatalf("a start nobody asked for took the to-do out of Someday: %v", left.SomedayUntil)
 	}
 	report := func(mid, sid string) error {
-		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: upReportDone, Text: "ready"})
+		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "ready"})
 	}
 	if err := report("box", "agent01"); !errors.Is(err, db.ErrTodoRunChanged) {
 		t.Fatalf("old report: %v", err)
@@ -1649,7 +1650,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 
 func TestDispatchPendingTransferPostgres(t *testing.T) {
 	database, _, todo, brief, _ := qualityHandoffFixture(t)
-	plancheck.PendingTransfer(t, database, todo.ID, handoffBriefRevision(&brief))
+	plancheck.PendingTransfer(t, database, todo.ID, brief.HandoffRevision())
 }
 
 func TestDispatchRetryAndReplacementExchangePostgres(t *testing.T) {

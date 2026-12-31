@@ -128,6 +128,9 @@ func listKeyFmt(list []proto.Session) string {
 	var b strings.Builder
 	for _, s := range list {
 		fmt.Fprintf(&b, "%s|%s|%s|%s|%s|%s|%s|%s|%d|%q|%s|%s\n", s.SessionID, s.Status, s.Title, s.PaneID, s.SpaceName, s.ParentSpaceID, s.SlotName, s.LastText, s.UpdatedAt.Unix()/10, s.Queued, s.Suggestion, s.SpawnFrom)
+		if n := s.QueuedInternal(); n > 0 {
+			fmt.Fprintf(&b, "queued-internal:%d|", n)
+		}
 		fmt.Fprintf(&b, "hierarchy:%q/%q/%q/%q/%v/%q/%q/%q/%q/%q\n", s.ParentThreadID, s.ParentSessionID, s.ParentAgentID(), s.RootSessionID, s.IsSubagent, s.RepoRoot, s.Worktree, s.Branch, s.SpaceID, s.SpaceKind)
 		if h := s.Hierarchy; h != nil && (h.CurrentCwd != "" || h.CurrentWorktree != "" || h.CurrentBranch != "") {
 			fmt.Fprintf(&b, "current-place:%q/%q/%q\n", h.CurrentCwd, h.CurrentWorktree, h.CurrentBranch)
@@ -723,5 +726,28 @@ func TestListKeyHierarchy(t *testing.T) {
 	s.SetAliases(nil)
 	if s.SetParentAgentID(""); s.Hierarchy != nil {
 		t.Fatal("a hierarchy with nothing in it is kept")
+	}
+}
+
+func TestUltracodeListKeyTracksAllFields(t *testing.T) {
+	at := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
+	later := at.Add(time.Nanosecond)
+	variants := map[string]proto.Session{
+		"unknown":    {},
+		"off":        {Ultracode: new(false)},
+		"on":         {Ultracode: new(true)},
+		"note":       {UltracodeNote: "需要开启工作流"},
+		"pending":    {UltracodePending: true},
+		"lost":       {UltracodeLostAt: &at},
+		"lost later": {UltracodeLostAt: &later},
+	}
+	seen := map[string]string{}
+	for name, row := range variants {
+		row.SessionID = "abcdef01-0000-4000-8000-000000000001"
+		key := listKey([]proto.Session{row})
+		if other, ok := seen[key]; ok {
+			t.Fatalf("%s and %s have the same list key", name, other)
+		}
+		seen[key] = name
 	}
 }

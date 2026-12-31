@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	"github.com/nwverse/persona/server/internal/assistant/sessionspatch"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -131,7 +132,8 @@ type BusHub struct {
 	// events lost on it: the line does not wait for it again (eventsLost). takeEvents' own.
 	lossWaited uint64
 
-	events  *eventQueue   // the hub's events, taken in the order they came (bus_events.go)
+	events  *eventQueue // the hub's events, taken in the order they came (bus_events.go)
+	lists   sessionspatch.Publisher
 	conns   atomic.Uint64 // the connections whose hello was answered: the current one's number (busEvent.conn)
 	pending atomic.Int64  // events received and not yet taken
 	// taking, when set, sees each event as it is taken out of the line, before it is handled (tests).
@@ -311,7 +313,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityChannelProxyPreserve, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withRecording(withPools(slices.Clone(capabilities), svc), svc)
@@ -833,10 +835,7 @@ func (b *BusHub) serveCtx() context.Context {
 }
 
 func (b *BusHub) Tell(event string, params any) error {
-	if err := b.opts.SideEffectGate.TryPassOp("bus.tell:"+event, ""); err != nil {
-		return err
-	}
-	return b.client.Notify(event, params)
+	return b.lists.Tell(b.client, b.helloNow, b.opts.SideEffectGate, event, params)
 }
 
 func (b *BusHub) Broadcast(ctx context.Context, m Broadcast) {
@@ -1050,7 +1049,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
 			s.directions().OwnerNotesRefused(ctx, carry) // an approval is not a model turn or a conversation message
-			s.forgetUnusedOwnerRelayLater(ctx, p.SessionID, msg)
+			s.forgetUnusedCarry(ctx, p.SessionID, msg)
 			return map[string]any{"params": params}, nil
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
@@ -1272,8 +1271,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				_ = json.Unmarshal(p.Params, &of)
 				if s.refused(pre, machine, of.Session) { // the owner's edited message goes in before what waited,
-					s.userSpoke(of.Session) // also when the node lists the rewound conversation before it answers
-					defer s.userSpoke(of.Session)
+					s.relays.OwnerSpoke(of.Session) // also when the node lists the rewound conversation before it answers
+					defer s.relays.OwnerSpoke(of.Session)
 				}
 				out, err := s.logicalHistory().Rewind(pre, machine, p)
 				return out, entryDeadline(pre, err)
@@ -1487,7 +1486,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		s.nameAgentTabLater(p)
+		s.agentNaming().NameAgentTabLater(p)
 	case assistantwire.EventConversationSent:
 		var p ConversationSent
 		if err := decode(&p); err != nil {
@@ -1663,8 +1662,8 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 	}
 	// A direction's notes block counts as given only once the node took the send (direction_notes.go).
 	s.directions().OwnerNotesOutcome(ctx, hubConnOf(ctx), r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
-	// Quiet messages kept for this conversation leave only once the node accepted the send (relay_later.go).
-	s.relayLaterOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
+	// Quiet messages kept for this conversation leave only once the node accepted the send (quiet_messages.go).
+	s.relays.OwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
 	// An exact decision choice typed in a supervisor conversation settles only once delivered (#13041).
 	s.supervisorSettleOutcome(ctx, r)
 	s.northStar().RecordSend(ctx, r, outcome)

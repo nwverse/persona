@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +37,7 @@ type Host interface {
 	platform.SessionLookup
 	platform.Request
 
-	// ActiveExternalWatchWake is the watch of Service.activeExternalWatchWake's mark (1 uses).
+	// ActiveExternalWatchWake is the watch of source.Desk's active wake mark (1 uses).
 	ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
 	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
 	// The root implementation owns all safety fences and the activity-aware commit.
@@ -225,7 +224,7 @@ type ReadyGate interface {
 type TodoBook interface {
 	EnsureScheduledTodos(ctx context.Context) error
 	ScheduledTodo(id string) (ScheduledTodo, bool)
-	CanSuperviseScheduledTodo(ctx context.Context, self, id string) bool
+	CanSuperviseScheduledTodo(ctx context.Context, machine, self, id string) bool
 	ScheduledTodoAgent(id string) (machine, session string)
 	SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string)
 	BackfillScheduledReview(ctx context.Context, todoID string, at time.Time, note, verdict string) error
@@ -327,11 +326,6 @@ type Component struct {
 	scriptManagerID   string
 	scriptConsumersMu sync.RWMutex
 	scriptConsumers   map[string]func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error)
-
-	// ownedSlotResolver resolves the live module consumer for an owned task at
-	// dispatch. It is wired by the assistant composition root without widening Host.
-	ownedSlotsMu      sync.RWMutex
-	ownedSlotResolver func(Task) (modapi.ScheduleConsumer, error)
 }
 
 // SetScriptNodeCapable wires the fail-closed nodeproto.ScheduledScript capability check without widening Host.
@@ -377,12 +371,6 @@ func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push Rout
 
 // Option configures a schedule component at construction.
 type Option func(*Component)
-
-// WithOwnedSlotResolver wires the live module consumer resolver for owned
-// tasks at construction, avoiding a second composition-root call.
-func WithOwnedSlotResolver(fn func(Task) (modapi.ScheduleConsumer, error)) Option {
-	return func(c *Component) { c.ownedSlotResolver = fn }
-}
 
 // WithWaits wires the owners of the cards and of the conversations' own questions, and whether this manager runs the
 // fleet itself.

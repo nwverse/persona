@@ -126,7 +126,7 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (updateList, 
 	// on that same connection can stand in for its rows. A peer's own
 	// update_busy answer belongs exclusively to the RPC that supplied it.
 	m.mu.Lock()
-	ownCheck := nodeHas(m.info, nodeproto.NodeUpdateIdle) && list.UpdateBusy != nil
+	ownCheck := nodeHas(m.info, nodeproto.NodeUpdateIdle) && list.UpdateBusy != proto.BoolUnset
 	live := snapshot.peer == m.peer && m.currentConnectionListCompleteLocked(time.Now())
 	if ownCheck && (!accepted || snapshot.revision != m.sessionRevision || snapshot.seq != m.appliedListSeq) {
 		live = false
@@ -138,7 +138,8 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (updateList, 
 	}
 	if ownCheck {
 		// Only the node knows whether a conversation it runs headless is busy: its rows do not say so (#6364).
-		out.ownBusy = list.UpdateBusy
+		busy := list.UpdateBusy == proto.BoolTrue
+		out.ownBusy = &busy
 	}
 	return out, nil
 }
@@ -187,7 +188,7 @@ func uncertainUpdateRow(s proto.Session) bool {
 
 // sessionAtWork: the old commit check (nodes before node_update_idle) refuses while s is at work.
 func sessionAtWork(s proto.Session) bool {
-	if s.Starting || s.BlocksSteer() || s.State == proto.StateWorking || s.Status == proto.StatusWorking || len(s.Queued) > 0 || len(s.Background) > 0 {
+	if s.Starting || s.BlocksSteer() || s.State == proto.StateWorking || s.Status == proto.StatusWorking || proto.HasQueuedInput(s) || len(s.Background) > 0 {
 		return true
 	}
 	return slices.ContainsFunc(s.Subagents, func(sub proto.Subagent) bool { return sub.Running })

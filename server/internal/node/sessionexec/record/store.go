@@ -19,13 +19,13 @@ import (
 // Store remembers which sessions Persona started and with which launcher. It lives in the hub's Postgres:
 // loaded with `state.load` when the node starts and written through with `state.put` events. A session with a record
 // is Persona's (takesReport, close and decorateIn's StartedByPersona go by that): what the node only observes of the
-// user's own sessions never goes in (ultracode.go keeps that in memory, #5510).
+// user's own sessions never goes in (agentexec/claude/ultracode keeps that in memory, #5510).
 type Store struct {
 	// persistMu orders each snapshot and rows mutation with its persist callback. Acquire it before mu and release
 	// it only after persist returns; neither n.mu nor mu is held across persist. Node recovery/ultracode writers take
-	// their own lock (nodeassistant.Owner.RecordMark, ultracodeState.persistMu) before this one (releasing n.mu after their own
+	// their own lock (nodeassistant.Owner.RecordMark, the ultracode state's persistMu) before this one (releasing n.mu after their own
 	// snapshots),
-	// and switchShare.drain releases switchShare.mu before AdoptSwitch takes it.
+	// and switchflow.Book.drain releases the book's lock before AdoptSwitch takes it.
 	persistMu             sync.Mutex
 	mu                    sync.Mutex
 	visitorNotes          sync.Mutex // NoteVisitorProcesses alone, before the others

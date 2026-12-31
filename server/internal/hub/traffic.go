@@ -13,7 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
-	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/sessionlist"
 )
@@ -70,6 +70,13 @@ func trafficPlatform(platform string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// recordPushTraffic counts one push outcome as hub/push classified it.
+func (h *Hub) recordPushTraffic(e push.TrafficEvent) {
+	h.recordTraffic(trafficKey{minute: time.Now(), identity: e.Identity, registration: e.Registration, platform: trafficPlatform(e.DeviceKind),
+		source: e.Source, platformBasis: "push-registration", sourceBasis: "push-kind",
+		route: e.Route, event: e.Event, action: e.Action, status: e.Status}, e.Bytes, e.Elapsed)
 }
 
 func (h *Hub) recordTraffic(key trafficKey, bytes int64, elapsed time.Duration) {
@@ -329,43 +336,6 @@ func (c *client) recordSocketTraffic(event, action string, size int64, elapsed t
 	}
 }
 
-// notePush records one logical outcome across retries using only fixed classifications and hashes.
-func (p *Pusher) notePush(d Device, payload map[string]any, kind, route, action string, status int, bytes int64, elapsed time.Duration) {
-	if p.traffic == nil {
-		return
-	}
-	event := pushburst.TrafficEvent(payload, kind)
-	source := "app"
-	if strings.HasPrefix(event, "liveactivity") {
-		source = "liveactivity"
-	} else if event == "background_widget" {
-		source = "widget"
-	}
-	p.traffic(trafficKey{minute: time.Now(), identity: trafficIdentity(d.CredentialID), registration: trafficIdentity(d.DeviceID), platform: trafficPlatform(d.Kind), source: source, platformBasis: "push-registration", sourceBasis: "push-kind", route: route, event: event, action: action, status: status}, bytes, elapsed)
-}
-
-func (p *Pusher) noteRelayResult(d Device, payload map[string]any, kind string, err error, gone bool, bytes int64, elapsed time.Duration) {
-	status := 200
-	if gone {
-		status = 410
-	}
-	p.noteSendResult(d, payload, kind, "relay", err, status, bytes, elapsed)
-}
-
-func (p *Pusher) noteDirectResult(d Device, payload map[string]any, kind string, err error, status int, bytes int64, elapsed time.Duration) {
-	p.noteSendResult(d, payload, kind, "apns", err, status, bytes, elapsed)
-}
-
-func (p *Pusher) noteSendResult(d Device, payload map[string]any, kind, route string, err error, status int, bytes int64, elapsed time.Duration) {
-	action := "accepted"
-	if err != nil {
-		action, status = "failed", 0
-	} else if status != 200 {
-		action = "failed"
-	}
-	p.notePush(d, payload, kind, route, action, status, bytes, elapsed)
-}
-
 // Attribution is observational, never an authentication or authorization input.
 // Keep the basis: a native UA without an extension marker cannot prove the surface.
 type trafficAttribution struct {
@@ -470,12 +440,5 @@ func (h *Hub) iphoneCredential(id string) bool {
 	if h.push == nil || id == "" {
 		return false
 	}
-	h.push.mu.Lock()
-	defer h.push.mu.Unlock()
-	for _, d := range h.push.devices {
-		if d.CredentialID == id && d.Kind == "iphone" && d.APNSToken != "" {
-			return true
-		}
-	}
-	return false
+	return h.push.HasIPhone(id)
 }

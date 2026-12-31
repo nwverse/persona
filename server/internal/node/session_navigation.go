@@ -49,7 +49,7 @@ func navigationHistory(ctx context.Context, expected, actual string) error {
 func (n *Node) transcriptNavigation(ctx context.Context, id, method string, raw json.RawMessage) (any, error) {
 	f, err := n.file(id)
 	if err != nil {
-		if n.startingSession(id) {
+		if n.StartingSession(id) {
 			return serveSessionNavigation(ctx, new(transcript.File), method, raw)
 		}
 		return nil, n.readErr(id, err)

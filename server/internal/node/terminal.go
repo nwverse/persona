@@ -12,13 +12,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/fullclient"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Terminal streams, their frames, fits and local output sockets are termhost's: Node.terms holds them with their own
 // lock, and a termhost.Manager runs them over this connection. This file is the RPC and socket entry.
 
-// termLease is mutable so tests can shorten the hold; a stream keeps the one it was started with.
+// termLease is mutable so tests can doctor.Shorten the hold; a stream keeps the one it was started with.
 var termLease = termhost.Lease
 
 type termStream = termhost.Stream
@@ -88,12 +89,12 @@ func mapTerminalError(err error) error {
 
 // termManager runs this connection's terminals.
 func (n *Node) termManager() *termhost.Manager {
-	return termhost.NewManager(&n.terms, termhost.NewLink(n.peer, n.hosts, n.handoffs().scrub, n.dir, termLease), streamSite{n})
+	return termhost.NewManager(&n.terms, termhost.NewLink(n.peer, n.hosts, secrets.Process().Scrubber(), n.dir, termLease), streamSite{n})
 }
 
 // fullViews runs this connection's full herdr views.
 func (n *Node) fullViews() *fullclient.Manager {
-	return fullclient.NewManager(&n.fulls, fullclient.NewLink(n.peer, n.hosts, n.handoffs().scrub), streamSite{n})
+	return fullclient.NewManager(&n.fulls, fullclient.NewLink(n.peer, n.hosts, secrets.Process().Scrubber()), streamSite{n})
 }
 
 // streamSite is what the terminals and full views ask this computer (termhost.Site, fullclient.Site).
@@ -142,5 +143,5 @@ func (n *Node) scrubRPCLine(line []byte) []byte {
 	if termhost.IsFrameLine(line) {
 		return line
 	}
-	return n.handoffs().scrub.Filter(line)
+	return secrets.Process().Scrubber().Filter(line)
 }

@@ -133,6 +133,11 @@ type HealthResult struct {
 	// Observed is the record as read before a probe (nil: not a probe's result); a later version of it (another check
 	// time or rev) makes that probe's result obsolete.
 	Observed *LauncherHealth `json:"-"`
+	// reviewReplies captures stopped replies before a new terminal-review block. Digests only.
+	reviewReplies map[string]terminalReviewReply
+	// reviewSession is the stopped or freshly started row being considered for terminal-review recovery.
+	reviewSession  *proto.Session
+	reviewPrevious SessionTurnOutcome
 }
 
 // SignInChecked reports whether r is an explicit sign-in check's "signed out": the node's sign-in pre-check (a check's
@@ -157,6 +162,17 @@ const terminalBlockedReason = "not available in this computer's terminal: its sh
 
 const terminalReviewBlockedReason = "open this launcher's terminal on the computer and complete the requested review, then start an Agent again. " +
 	"Persona cannot approve, trust, select or dismiss that prompt for you"
+
+// Keep sources only for retained endpoints. Published health snapshots still own the previous map.
+func (r *LauncherHealth) replaceEndpoints(eps []assistantwire.EndpointHealth) {
+	sources := make(map[proto.WireProtocol]string, len(eps))
+	for _, ep := range eps {
+		if source := r.endpointSources[ep.Protocol]; source != "" {
+			sources[ep.Protocol] = source
+		}
+	}
+	r.Endpoints, r.endpointSources = eps, sources
+}
 
 func upsertEndpointHealth(eps []assistantwire.EndpointHealth, ep assistantwire.EndpointHealth) []assistantwire.EndpointHealth {
 	out := slices.Clone(eps)
@@ -385,6 +401,16 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 			return keep(changed)
 		}
 	}
+	if r.Ok && r.Source == HealthSourceSession && r.reviewSession != nil && rec != nil &&
+		rec.Kind == ErrKindTerminalReview && rec.Failing() {
+		proven, changed := terminalReviewReplyChanged(rec, r, rec.CheckedAt)
+		if !proven {
+			if changed {
+				c.healthSaveLocked(ctx)
+			}
+			return keep(false)
+		}
+	}
 	// Keep active usage limits across transient check errors (e.g. timeouts) and passive errors,
 	// but surface deterministic check/auth/incompatibility blockers instead of hiding them behind
 	// an old quota reset.
@@ -439,7 +465,7 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		}
 	}
 	if rec == nil {
-		rec = &LauncherHealth{Machine: machine, Launcher: launcher, Channel: channel, ChannelKind: target.channelKind}
+		rec = &LauncherHealth{Machine: machine, Launcher: launcher, Channel: channel, ChannelKind: target.channelKind, terminalReviewReplies: r.reviewReplies}
 		b.Recs[key] = rec
 	} else {
 		rec.Channel = channel
@@ -448,6 +474,9 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		}
 	}
 	before, old := rec.State, *rec
+	if r.Kind == ErrKindTerminalReview && (old.Kind != ErrKindTerminalReview || !old.Failing()) {
+		rec.terminalReviewReplies = r.reviewReplies
+	}
 	notInTerminal := false
 	if multiProtoEndpoints {
 		if epRec, ok := projectEndpointHealth(*rec, target); ok {
@@ -546,18 +575,33 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	}
 	if target.multiProto && target.protocol != "" {
 		var prevState assistantwire.LauncherHealthState
-		if idx := findEndpointIndex(old.Endpoints, target.protocol); idx >= 0 {
-			prevState = old.Endpoints[idx].State
+		oldEp, hasOldEp := func() (assistantwire.EndpointHealth, bool) {
+			if idx := findEndpointIndex(old.Endpoints, target.protocol); idx >= 0 {
+				return old.Endpoints[idx], true
+			}
+			return assistantwire.EndpointHealth{}, false
+		}()
+		if hasOldEp {
+			prevState = oldEp.State
 		} else if len(old.Endpoints) == 0 && (old.Launcher == "" || old.Launcher == launcher) {
 			prevState = assistantwire.LauncherHealthState(old.State)
 		}
+		var epLimitModels []string
+		if kind == ErrKindUsageLimit {
+			epFold := LauncherHealth{LimitModels: slices.Clone(oldEp.LimitModels)}
+			FoldLimit(&epFold, families, LimitResetOf(r, at))
+			epLimitModels = epFold.LimitModels
+		} else if hasOldEp {
+			epLimitModels = nil
+		}
 		ep := assistantwire.EndpointHealth{
-			Protocol:  target.protocol,
-			Runtime:   cmp.Or(r.Agent, target.runtime),
-			Launcher:  launcher,
-			Model:     r.Model,
-			Millis:    r.Millis,
-			CheckedAt: at,
+			Protocol:    target.protocol,
+			Runtime:     cmp.Or(r.Agent, target.runtime),
+			Launcher:    launcher,
+			Model:       r.Model,
+			LimitModels: epLimitModels,
+			Millis:      r.Millis,
+			CheckedAt:   at,
 		}
 		if r.Ok {
 			ep.State = assistantwire.LauncherHealthOK
@@ -589,9 +633,11 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		if (r.Ok || kind != ErrKindUsageLimit) && otherUsageLimited {
 			rec.LimitModels, rec.LimitResets, rec.ResetsAt = old.LimitModels, old.LimitResets, old.ResetsAt
 		}
-		rec.Endpoints = upsertEndpointHealth(keepEndpoints, ep)
+		rec.replaceEndpoints(upsertEndpointHealth(keepEndpoints, ep))
+		rec.endpointSources[ep.Protocol] = r.Source
 		aggregateEndpoints(rec, launcher)
 	} else if r.Ok {
+		rec.terminalReviewReplies = nil
 		rec.State, rec.Kind, rec.Error, rec.Fails, rec.Repairs, rec.BlockedReason = HealthOK, "", "", 0, 0, ""
 		rec.MissingFails = 0
 		rec.Model = r.Model
@@ -612,6 +658,9 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		rec.Repair = nil
 	} else {
 		rec.Fails++
+		if kind != ErrKindTerminalReview {
+			rec.terminalReviewReplies = nil
+		}
 		if r.failure.Is(startfailure.KindClaudeMissing()) {
 			rec.MissingFails++
 		} else {
@@ -841,8 +890,16 @@ func (c *Component) recordStartFailure(ctx context.Context, machine, launcher, t
 	if ignore {
 		return
 	}
+	var reviewReplies map[string]terminalReviewReply
+	if f.Is(startfailure.KindTerminalReview()) {
+		current, ok := c.LauncherHealth(ctx, machine, launcher)
+		if !ok || current.Kind != ErrKindTerminalReview || !current.Failing() {
+			reviewReplies = c.captureTerminalReviewReplies(ctx, machine, launcher)
+		}
+	}
 	rec := c.RecordHealth(ctx, machine, launcher, HealthResult{
 		Err: text, Source: HealthSourceStart, failure: f, Kind: launcherErrorKind(f), NotLoggedIn: signedOut,
+		reviewReplies: reviewReplies,
 	})
 	if f.Is(startfailure.KindTerminalReview()) && rec.Kind == ErrKindTerminalReview && rec.Failing() {
 		c.notifyTerminalReview(ctx, rec)
@@ -993,11 +1050,11 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 	if !ok || sess.Launcher == "" {
 		return
 	}
-	if (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) && strings.TrimSpace(sess.LastText) != "" {
-		if text, kind := c.host.LatestTurnError(sess); text == "" && kind == "" {
-			// A delayed settlement can reread an old reply after a metadata update.
-			// Without a previous reply to compare, only a fresh session proves recovery.
-			c.recoverTerminalReviews(ctx, machine, []proto.Session{sess}, false)
+	errText, errKind := c.host.LatestTurnError(sess)
+	if (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) && errText == "" && errKind == "" {
+		// An empty stop can establish a baseline for a newly reported start. Only a non-empty reply can recover.
+		c.recoverTerminalReviews(ctx, machine, []proto.Session{sess}, nil, true)
+		if strings.TrimSpace(sess.LastText) != "" {
 			agy := sess.Model != "" && (sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher))
 			var h LauncherHealth
 			if agy {
@@ -1018,7 +1075,6 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 			return
 		}
 	}
-	errText, _ := c.host.LatestTurnError(sess)
 	if observedModel := sessionObservedModel(&sess); observedModel != "" {
 		if kind, detail, ok := shortCooldownSessionFailure(sess, errText); ok {
 			c.recordModelCapacityCooldownAtWithKind(ctx, machine, sess.Launcher, sess.QuotaScope(), observedModel, sess.SessionID, kind, detail, sess.UpdatedAt, c.purposeHealth.clock())

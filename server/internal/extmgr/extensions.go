@@ -34,9 +34,11 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
+	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
@@ -731,7 +733,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// id/shape alone is not proof of admission, so a dev directory, browser upload, remote plugin or private-market
 	// package with the same shape keeps the gate.
 	reg.TriageRulesExempt = func(m *extension.Manifest, source extension.Source, official bool) bool {
-		return imessageTriageRulesExempt(m, source, official) || (source.Kind == extension.SourceBuiltin || source.Kind == "market" && official) && githubHandoff(m)
+		return imessageTriageRulesExempt(m, source, official) || h.successorRule().FeedsInbox(m, source, official) || (source.Kind == extension.SourceBuiltin || source.Kind == "market" && official) && githubHandoff(m)
 	}
 	var own []string
 	for _, c := range h.connectors.All() {
@@ -739,7 +741,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 			own = append(own, c.ID())
 		}
 	}
-	reg.Reserve("connectors", own...)
+	reg.Reserve("connectors", append(own, h.successorRule().IDs("connectors")...)...)
 	reg.Reserve("channel", channel.Reserved...)
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
@@ -1060,6 +1062,9 @@ func (ps *extensions) changed(c extension.Change) {
 	}
 	if ps.h != nil && textLookupTouched(c.Old, c.ID, ps.reg) {
 		ps.h.textLookupChanged() // the apps ask GET /api/v1/text-lookup again
+	}
+	if ps.h != nil && peoplelookup.Touched(c.Old, c.ID, ps.reg) {
+		ps.h.peopleLookupChanged()
 	}
 	if ps.h != nil && codeIntelTouched(c.Old, c.ID, ps.reg) {
 		ps.h.codeIntelChanged() // the file viewer asks GET /api/v1/machines/{mid}/code-intel/status again
@@ -1428,7 +1433,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 				ps.h.extensionPaused(id, name, oom, count, signal, func() bool { return ps.runtimeAt(id) == hp })
 			}
 		}
-		if spec.OnEvent != nil || spec.OnUp != nil || spec.OnPaused != nil {
+		if spec.OnEvent != nil || spec.OnUp != nil || spec.OnPaused != nil || p.Manifest.Exports != nil {
 			published = make(chan struct{})
 			if onEvent := spec.OnEvent; onEvent != nil {
 				spec.OnEvent = func(event string, params json.RawMessage) {
@@ -1438,13 +1443,12 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 					}
 				}
 			}
-			if onUp := spec.OnUp; onUp != nil {
-				spec.OnUp = func() {
-					<-published
-					if ps.runtimeAt(id) == hp {
-						onUp()
-					}
+			if onUp := spec.OnUp; onUp != nil || p.Manifest.Exports != nil {
+				var replay func()
+				if p.Manifest.Exports != nil {
+					replay = func() { ps.notifyContributions(ctx, id) }
 				}
+				spec.OnUp = contribsync.Ready(published, func() bool { return ps.runtimeAt(id) == hp }, onUp, replay)
 			}
 			if onPaused := spec.OnPaused; onPaused != nil {
 				spec.OnPaused = func(health host.RestartHealth) {
@@ -1814,7 +1818,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if full := p.Record.Granted.FullHub(); len(hubEnv) != 0 {
 			s.Env = append(s.Env, hubEnv...)
-		} else if (full || len(p.Record.Granted.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
+		} else if (full || len(p.Record.Granted.Hub) > 0 || p.Manifest.InvokeHTTP()) && ps.h != nil && p.SpeechProvider() == nil {
 			start, err := ps.hubStartEnv(&hubToken, p, full)
 			if err != nil {
 				return s, err
@@ -1887,7 +1891,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		// An attached package granted the full token the old way (hub_api) gets one of every scope instead: never the
 		// hub's own, whatever runs on its sockets. One installed from remote: gets none, as before.
 		attachedFull := p.Record.AttachedPackage() && p.Record.Granted.FullHub()
-		if g := p.Record.Granted; (attachedFull || !g.FullHub() && len(g.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
+		if g := p.Record.Granted; (attachedFull || !g.FullHub() && len(g.Hub) > 0 || p.Manifest.InvokeHTTP()) && ps.h != nil && p.SpeechProvider() == nil {
 			url, err := ps.hubURL()
 			if err != nil {
 				return extension.InitializeParams{}, err
@@ -2325,6 +2329,10 @@ func (h *Manager) addExtensionConnector(ctx context.Context, extID string, c *pr
 	var reg *extension.Registry
 	if h.extensions != nil {
 		reg = h.extensions.reg
+	}
+	if h.successorRule().MayFeed(c.ID(), extID, reg) {
+		h.feeds.Set(c.ID(), c)
+		return nil
 	}
 	// An owner that cannot be read is not the extension: the hub's own connector stays.
 	if owns, err := syncsucc.Owns(ctx, h.store, h.successorRule(), "connectors", c.ID(), extID, reg); err != nil || !owns {

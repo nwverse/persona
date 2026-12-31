@@ -334,3 +334,49 @@ describe("unsupported regex character classes", () => {
     }
   });
 });
+
+describe("open_mode in_app rules", () => {
+  it("returns an app decision for an open_machine rule with open_mode in_app", () => {
+    const r = rule({
+      action: "open_machine",
+      open_mode: "in_app",
+      host_pattern: "docs\\.example\\.com$",
+      target_machine_id: "macbook",
+      allow_private_network: true,
+    });
+    const decision = decideLinkRouting("https://docs.example.com/guide", config([r]), ctx);
+    expect(decision).toMatchObject({
+      kind: "app",
+      targetMachineId: "macbook",
+      allowPrivateNetwork: true,
+    });
+    expect(decision.rule?.id).toBe(r.id);
+  });
+
+  it("treats an omitted or browser open_mode as a browser machine decision", () => {
+    const omitted = rule({ action: "open_machine", target_machine_id: "macbook", browser_id: linkRoutingBrowserID("chromium-chrome") });
+    const explicit = rule({ action: "open_machine", open_mode: "browser", target_machine_id: "macbook", profile_id: linkRoutingProfileID("chromium-default") });
+    expect(decideLinkRouting("https://example.com/a", config([omitted]), ctx)).toMatchObject({
+      kind: "machine",
+      targetMachineId: "macbook",
+      browserId: "chromium-chrome",
+    });
+    expect(decideLinkRouting("https://example.com/a", config([explicit]), ctx)).toMatchObject({
+      kind: "machine",
+      targetMachineId: "macbook",
+      profileId: "chromium-default",
+    });
+  });
+
+  it("ignores an in_app rule without target_machine_id", () => {
+    const bad = rule({ action: "open_machine", open_mode: "in_app" });
+    const local = rule({ action: "open_local" });
+    expect(decideLinkRouting("https://example.com/a", config([bad, local]), ctx)).toMatchObject({ kind: "local", rule: local });
+  });
+
+  it("prefers a session-scoped in_app rule over broader rules", () => {
+    const app = rule({ action: "open_machine", open_mode: "in_app", source_machine_id: "m1", session_id: "s1", target_machine_id: "macbook" });
+    const machine = rule({ action: "open_machine", target_machine_id: "other", priority: 10 });
+    expect(decideLinkRouting("https://example.com/a", config([machine, app]), ctx)).toMatchObject({ kind: "app", targetMachineId: "macbook" });
+  });
+});

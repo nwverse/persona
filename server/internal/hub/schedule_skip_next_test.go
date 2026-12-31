@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 const skipNextTestPath = "/api/v1/assistant/tasks/example/skip-next"
@@ -16,7 +17,7 @@ func TestScheduleSkipNextRelayOwnerScope(t *testing.T) {
 	tokens := extTokensOf(t, h)
 	token := tokens.issue("schedule-check", "Schedule check", []string{extwire.ScopeAgentsRead, extwire.ScopeAgentsControl})
 	for _, method := range []string{http.MethodPost, http.MethodDelete} {
-		if allowed(principal{Role: roleAnswer}, method, skipNextTestPath) || allowed(principal{Role: roleLink}, method, skipNextTestPath) {
+		if httpauth.Allowed(roleAnswer, method, skipNextTestPath) || httpauth.Allowed(roleLink, method, skipNextTestPath) {
 			t.Fatalf("%s widened a restricted device's task permissions", method)
 		}
 		if status, _ := call(t, api, method, skipNextTestPath, token, "{}"); status != http.StatusForbidden {

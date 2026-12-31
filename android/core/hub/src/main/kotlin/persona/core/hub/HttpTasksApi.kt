@@ -478,10 +478,15 @@ class HttpTasksApi internal constructor(
         return PushInterceptsResponse(rows)
     }
 
-    override suspend fun taskAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? {
+    override suspend fun taskAgent(key: persona.core.contracts.SessionKey) = exactRow(key, archived = false)
+
+    override suspend fun knownAgent(key: persona.core.contracts.SessionKey) =
+        exactRow(key, archived = features?.value?.contains(persona.core.contracts.api.AgentArchives.FEATURE) == true)
+
+    private suspend fun exactRow(key: persona.core.contracts.SessionKey, archived: Boolean): persona.core.contracts.Session? {
         if (features?.value?.contains("sessions_lookup") != true) return null
         val response = call(path("sessions", query = mapOf("summary" to "0", "limit" to "1",
-            "machine_id" to key.machineId, "session_id" to key.sessionId)))
+            "machine_id" to key.machineId, "session_id" to key.sessionId) + if (archived) mapOf("include_archived" to "1") else emptyMap()))
         return JsonCodec.decodeFromJsonElement<persona.core.contracts.SessionsResponse>(response)
             .sessions.firstOrNull { it.key == key }
     }

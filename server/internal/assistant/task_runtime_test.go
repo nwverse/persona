@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -118,13 +119,13 @@ func TestRuntimeDeliveryEventOrder(t *testing.T) {
 		_, _, err := store.ImportTodoRepositoryLinkDetails(ctx, task.ID, []repository.LinkInput{{URL: first, Role: repository.LinkRoleDelivery}, {URL: second, Role: repository.LinkRoleDelivery}}, "explicit")
 		mustDo(t, err)
 		service.setTaskStage(ctx, task.ID, "review", first)
-		mustDo(t, service.recordTaskRuntimeReport(ctx, todoNow(service, task.ID), agent.MachineID, agent.SessionID, upReportProgress, assistantwire.TaskPhaseReviewing, nil, second, nil, time.Now()))
+		mustDo(t, service.recordTaskRuntimeReport(ctx, todoNow(service, task.ID), agent.MachineID, agent.SessionID, supervisequeue.UpReportProgress, assistantwire.TaskPhaseReviewing, nil, second, nil, time.Now()))
 		at := time.Now().UTC()
 		for _, event := range strings.Fields(order) {
 			current := todoNow(service, task.ID)
 			switch event {
 			case "report":
-				mustDo(t, service.recordTaskRuntimeReport(ctx, current, agent.MachineID, agent.SessionID, upReportProgress, assistantwire.TaskPhaseReviewing, nil, first, nil, at.Add(time.Second)))
+				mustDo(t, service.recordTaskRuntimeReport(ctx, current, agent.MachineID, agent.SessionID, supervisequeue.UpReportProgress, assistantwire.TaskPhaseReviewing, nil, first, nil, at.Add(time.Second)))
 			case "mergeA", "mergeB":
 				mustDo(t, service.applyPRStatus(ctx, current, stages.TodoPRStatus{URL: map[string]string{"mergeA": first, "mergeB": second}[event], State: "merged", CheckedAt: at}))
 			case "inA":
@@ -296,7 +297,7 @@ func TestStaleRuntimeExternalWaitClearedOnParkMergeAndReload(t *testing.T) {
 	mustDo(t, s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, Wake: true}))
 	s.setTaskStage(ctx, task.ID, "review", pr)
 	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: pr, State: "open", HeadOID: "head1", Checks: "pending", CheckedAt: now}))
-	mustDo(t, s.recordTaskRuntimeReport(ctx, todoNow(s, task.ID), a.MachineID, a.SessionID, upReportProgress, assistantwire.TaskPhaseWaiting,
+	mustDo(t, s.recordTaskRuntimeReport(ctx, todoNow(s, task.ID), a.MachineID, a.SessionID, supervisequeue.UpReportProgress, assistantwire.TaskPhaseWaiting,
 		&assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: pr}, Reason: "PR checks pending"}, pr, nil, now))
 	c := proto.Session{MachineID: a.MachineID, SessionID: a.SessionID, Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now}
 	f.setSessions(a.MachineID, c)

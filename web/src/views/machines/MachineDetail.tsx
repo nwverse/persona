@@ -6,7 +6,7 @@
 // while the page scrolls, and does not wait for Cua Driver, which the screen does not use. The screen is the screen-share
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
-import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
+import { ensureCloud, readBinding } from "../../lib/cloud-hosts";
 import { offlineManagerOf, useRoster } from "../../lib/managers";
 import { hostedManagersForMachine } from "../../lib/managers-admin";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -40,7 +40,7 @@ import {
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherHealthStale, launcherModelLimited, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherEndpointFailing, launcherEndpointModelLimited, launcherFailing, launcherHealthStale, launcherModelLimited, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel } from "../../lib/mesh";
 import { routeText } from "../../lib/hub-route";
@@ -176,8 +176,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const m = machines.find((x) => x.id === mid);
   const online = m?.online ?? false;
   const timedOut = m && connectionTimedOut(m);
-  const cloudBound = !!bindingOf(useCloudStore(), mid);
-  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel
+  useEffect(() => void ensureCloud(), []); // read ahead, so that Reconnect knows at once whether it is rented
+  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel, while Management is open
+  const managing = useRef(management);
+  managing.current = management;
+  useEffect(() => {
+    if (!management) setCloudShown(0); // left: opening Management again is no press
+  }, [management]);
   const deployment = m ? machineDeployment(m) : null;
   const expectedDisconnect = deployment?.expectedDisconnect ?? false;
 
@@ -200,7 +205,10 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const [channelHealth, setChannelHealth] = useState<LauncherHealthRecord[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
   const alive = useRef(true);
-  useEffect(() => () => void (alive.current = false), []);
+  useEffect(() => {
+    alive.current = true; // React's StrictMode unmounts and mounts once more
+    return () => void (alive.current = false);
+  }, []);
 
   const setRange = (r: MetricRange) => {
     navigate({ name: "machine", mid, subview: "monitoring", range: r === "1h" ? undefined : r }, true);
@@ -261,12 +269,14 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // Asks the hub to reconnect, then watches the machine list (up to 15 s) for it to come online.
   // A rented computer may be powered off, where that does nothing: its cloud panel has what brings it back.
   const reconnect = async () => {
-    if (cloudBound) {
-      if (!management) navigate({ name: "machine", mid, subview: "management" });
+    setReconnecting(true);
+    if (await readBinding(mid)) {
+      if (!alive.current) return;
+      setReconnecting(false);
+      if (!managing.current) navigate({ name: "machine", mid, subview: "management" });
       setCloudShown((n) => n + 1);
       return;
     }
-    setReconnecting(true);
     try {
       await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
     } catch (e) {
@@ -386,7 +396,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <h2 className="truncate text-[15px] font-semibold text-ink">{m.name}</h2>
+                <h2 className="truncate text-body font-semibold text-ink">{m.name}</h2>
                 <MachineStatusBadgeAtom online={online} tone={timedOut ? "timeout" : undefined}
                   label={online ? t("machines-machinedetail.online") : t(timedOut ? "node-health.timeout_title" : "machines-machinedetail.offline")} />
                 {hub && (
@@ -591,7 +601,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         <section>
           <Heading title={t("machines-machinedetail.configuration")} />
           <PersonaSessionFilter key={`persona-filter-${m.id}`} machineID={m.id} manager={m.manager} />
-          <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
+          <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-meta font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
           <div className="my-3 flex flex-wrap items-center gap-2">
             {canRename && (renaming ? <RenameMachine m={m} onDone={() => setRenaming(false)} /> :
               <Button icon="write" onClick={() => setRenaming(true)}>{t("machines-machinedetail.rename")}</Button>)}
@@ -681,8 +691,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                       return (
                         <div className="flex flex-wrap gap-1 pt-0.5">
                           {eps.map((ep) => (
-                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : launcherModelLimited(ep) ? "orange" : undefined}>
-                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : launcherModelLimited(ep) ? t("machines-machinedetail.channel_model_limited") : t("machines-machinedetail.channel_failing")}
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherEndpointFailing(r, ep) ? "red" : launcherEndpointModelLimited(r, ep) ? "orange" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : launcherEndpointModelLimited(r, ep) ? t("machines-machinedetail.channel_model_limited") : t("machines-machinedetail.channel_failing")}
                             </Pill>
                           ))}
                         </div>
@@ -707,7 +717,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                   {item.model && <code className="break-all text-submeta">{item.model}</code>}
                 </div>
               ))}
-              heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-sm font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
+              heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-meta font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
           </div>
           <div className="overflow-hidden rounded-card bg-surface shadow-card">
             {!online ? (
@@ -790,7 +800,7 @@ function Page({ mid, subview, title, right, onToggleSidebar, children }: { mid: 
           <Icon name="chevronLeft" size={14} stroke={2.2} />
           {t(back || parent.name === "machine" ? "machines.view_back" : "machines-machinedetail.machines")}
         </a>
-        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink" title={mid}>
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink" title={mid}>
           {title}
         </h1>
         {right}
@@ -805,7 +815,7 @@ function Page({ mid, subview, title, right, onToggleSidebar, children }: { mid: 
 function Heading({ title, count, right }: { title: string; count?: number; right?: React.ReactNode }) {
   return (
     <div className="mb-2.5 flex min-h-7 items-center gap-2 px-1">
-      <h2 className="text-meta font-medium text-ink">{title}</h2>
+      <h2 className="text-body font-semibold text-ink">{title}</h2>
       {count !== undefined && <span className="text-label text-ink-3 tabular-nums">{count}</span>}
       <span className="flex-1" />
       {right}

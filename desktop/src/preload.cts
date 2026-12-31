@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge, DesktopDictationEvent, DesktopHtmlSandbox, DesktopHtmlSandboxEvent, DesktopHtmlSandboxOpenOptions, DesktopHtmlSandboxStatus, DesktopHtmlSandboxUpdateOptions, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopMeetingTranscriptionEvent, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome, DesktopHubRosterReport, DesktopHubRosterEntry, DesktopKnownHubEntry, DesktopOpenExternalResult, DesktopHubGroup, DesktopHubSessionReport, DesktopPairHubOptions, DesktopSwitchHubResult } from "../../spec/desktop-bridge";
+import type { DesktopBridge, DesktopDictationEvent, DesktopHtmlSandbox, DesktopHtmlSandboxEvent, DesktopHtmlSandboxOpenOptions, DesktopHtmlSandboxStatus, DesktopHtmlSandboxUpdateOptions, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopMeetingTranscriptionEvent, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSkydiveState, DesktopPortTunnel, DesktopPortTunnelRequest, DesktopPortTunnelResult, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome, DesktopHubRosterReport, DesktopHubRosterEntry, DesktopKnownHubEntry, DesktopOpenExternalResult, DesktopHubGroup, DesktopHubSessionReport, DesktopPairHubOptions, DesktopSwitchHubResult } from "../../spec/desktop-bridge";
 import type { DesktopTerminalLocal } from "../../spec/desktop-bridge";
 
 // The annotation makes every version-1 capability, including its signature, a compile-time requirement.
@@ -207,6 +207,18 @@ function readVerifiedHtmlSandbox(): DesktopHtmlSandbox | undefined {
 }
 
 const htmlSandbox = readVerifiedHtmlSandbox();
+const portTunnel = Object.freeze({
+  open(request: DesktopPortTunnelRequest): Promise<DesktopPortTunnelResult> {
+    return ipcRenderer.invoke("desktop:port-tunnel-open", request)
+      .catch(() => ({ ok: false, reason: "unavailable" as const })) as Promise<DesktopPortTunnelResult>;
+  },
+  close(request: DesktopPortTunnelRequest): Promise<void> {
+    return ipcRenderer.invoke("desktop:port-tunnel-close", request).catch(() => undefined) as Promise<void>;
+  },
+  closeIfUnused(request: DesktopPortTunnelRequest): Promise<void> {
+    return ipcRenderer.invoke("desktop:port-tunnel-close-if-unused", request).catch(() => undefined) as Promise<void>;
+  },
+}) satisfies DesktopPortTunnel;
 const terminalLocal = Object.freeze({
   prepare(target) {
     return ipcRenderer.invoke("desktop:terminal-local-prepare", target)
@@ -325,6 +337,14 @@ const api = Object.freeze({
   getIsland() { return ipcRenderer.invoke("desktop:island-get"); },
   setIslandEnabled(enabled: boolean) { return ipcRenderer.invoke("desktop:island-set", enabled); },
   setIslandState(state: DesktopIslandState) { ipcRenderer.send("desktop:island-state", state); },
+  getSkydive() { return ipcRenderer.invoke("desktop:skydive-get"); },
+  setSkydiveEnabled(enabled: boolean) { return ipcRenderer.invoke("desktop:skydive-set", enabled); },
+  setSkydiveState(state: DesktopSkydiveState | null) { ipcRenderer.send("desktop:skydive-state", { state }); },
+  onSkydiveEmergencyStop(callback: () => void): () => void {
+    const listener = () => callback();
+    ipcRenderer.on("desktop:skydive-emergency-stop", listener);
+    return () => { ipcRenderer.removeListener("desktop:skydive-emergency-stop", listener); };
+  },
   setDevDiagnostics(on: boolean) { return ipcRenderer.invoke("desktop:dev-diagnostics-set", on); },
   readDevDiagnostics() { return ipcRenderer.invoke("desktop:dev-diagnostics-read"); },
   windowChrome(): DesktopWindowChrome { return ipcRenderer.sendSync("desktop:window-chrome"); },
@@ -352,6 +372,7 @@ const api = Object.freeze({
     return () => { ipcRenderer.removeListener("desktop:ring-action", listener); };
   },
   ...(htmlSandbox ? { htmlSandbox } : {}),
+  ...(process.isMainFrame ? { portTunnel } : {}),
   ...(process.platform === "darwin" && process.isMainFrame ? { terminalLocal } : {}),
 } satisfies DesktopBridge);
 

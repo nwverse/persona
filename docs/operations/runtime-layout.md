@@ -38,8 +38,8 @@ older version can still use.
 | `tls/` | [Hub](../../server/internal/hub/tlscert.go) | Yes | Yes | Hub TLS identity and trust material used by paired clients. |
 | `docker/db-password` | [Container installer](../../deploy/docker/personad.sh) | Yes | Yes | Password for the managed Postgres cluster, kept with its Hub configuration. |
 | `hub.machines_kept/` | [Hub and legacy restore tooling](../../server/internal/operations/backup/files.go) | Yes | Yes | Retained machine ownership files on older installs. Current ownership is in Postgres. |
-| `apns.json` | [Hub push delivery](../../server/internal/hub/push.go) | Yes | Yes | Hub configuration for direct Apple push delivery. |
-| `apns_key.p8` | [Hub push delivery](../../server/internal/hub/push.go) | Yes | Yes | Conventional signing key file for the Hub's direct Apple pushes. |
+| `apns.json` | [Hub push delivery](../../server/internal/hub/push/push.go) | Yes | Yes | Hub configuration for direct Apple push delivery. |
+| `apns_key.p8` | [Hub push delivery](../../server/internal/hub/push/push.go) | Yes | Yes | Conventional signing key file for the Hub's direct Apple pushes. |
 | `tailcat-hub.json` | [Manager migration](../../server/internal/managerconf/files.go) | Yes | Yes | Hub-side tunnel identity that older builds or the Manager file migration may still read. |
 | `handles.key` | [Manager migration](../../server/internal/managerconf/files.go) | Yes | Yes | Legacy knowledge-base identity key that can be copied into the built-in Manager. |
 | `devices.json` | [Hub migration](../../server/internal/hub/legacy.go) | Yes | Yes | Device registrations that a Hub may still import into Postgres. |
@@ -60,7 +60,7 @@ older version can still use.
 | `skills/` | [Assistant skills](../../server/internal/assistantskills/embed.go) | Yes | Yes | User skills loaded into Assistant workspaces and referenced by their links. |
 | `plugin-skills/` | [Assistant skills](../../server/internal/assistantskills/plugins.go) | Yes | Yes | Deployed extension skills used by the Assistant at this version. |
 | `data/` | [Manager knowledge base](../../server/internal/managerconf/files.go) | Yes | Yes | The default knowledge base, including history, attachments and committed source event receipts referenced by the Manager. |
-| `uploads/` | [Node upload service](../../server/internal/node/upload.go) | Yes | Yes | Persisted conversation and task files referenced by Hub or Manager state. |
+| `uploads/` | [Node upload service](../../server/internal/node/machineops/local/upload_service.go) | Yes | Yes | Persisted conversation and task files referenced by Hub or Manager state. |
 
 ## Exclusions within collected trees
 
@@ -88,7 +88,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/owner-lines.json*` | [Node line report](../../server/internal/node/resident/ownerlines/report.go) | No | No | Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node. |
 | `managers/*/report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Worker reports a local Manager's Node has not delivered yet; never restored over newer reports. |
 | `managers/*/start-requests/` | [Node Agent starts](../../server/internal/node/startreceipt/store.go) | No | No | Agent start reservations and receipts of a local Manager's Node. |
-| `managers/*/finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/finished_close.go) | No | No | Terminal tails a local Manager's Node saved before reclaiming finished Agent panes. |
+| `managers/*/finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/agentexec/termhost/reclaim/finished_close.go) | No | No | Terminal tails a local Manager's Node saved before reclaiming finished Agent panes. |
 | `managers/*/manager.json.tmp-*` | [Manager configuration](../../server/internal/managerconf/object.go) | No | No | An unfinished atomic write of the Manager configuration. |
 | `managers/*/.lock` | [Manager configuration](../../server/internal/managerconf/lockdir_windows.go) | No | No | The Manager configuration lock file on Windows. |
 | `managers/*/.manager-update.lock` | [Manager updater](../../server/internal/managerupdate/transaction.go) | No | No | Process lock used by the Manager updater. |
@@ -103,7 +103,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/plugins/cache/` | [Extension Manager](../../server/internal/extmgr/extension_market.go) | No | No | Download cache at the local Manager's former extension location. |
 | `managers/*/plugins/run/` | [Extension Manager](../../server/internal/extmgr/extension_sandbox.go) | No | No | Runtime files at the local Manager's former extension location. |
 | `managers/*/plugins/machine-tools/` | [Extension Manager](../../server/internal/extension/toolinstall.go) | No | No | Links to host-installed tools at the local Manager's former extension location. |
-| `uploads/terminal/` | [Node upload service](../../server/internal/node/upload_sweep.go) | No | No | Short-lived terminal paste files are removed by the Node's upload sweep. |
+| `uploads/terminal/` | [Node upload service](../../server/internal/node/machineops/local/upload_sweep.go) | No | No | Short-lived terminal paste files are removed by the Node's upload sweep. |
 | `docker/*` | [Container installer](../../deploy/docker/personad.sh) | Yes | No | Container setup and upgrade artifacts. Only the declared database password is archived here. |
 
 ### Within each knowledge base
@@ -134,7 +134,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `task-workspaces/stores/` | [Node work stores](../../server/internal/node/taskworkspace/local/managedworkspace/store.go) | No | No | Node-managed bare Git repositories hold the objects and branches shared by each repository's task worktrees. |
 | `artifacts/` | [Hub web publishing](../../server/internal/hub/artifacts/artifacts_store.go) | No | No | Content-addressed static site blobs for published web pages survive Hub upgrades in place. |
 | `start-requests/` | [Node Agent starts](../../server/internal/node/startreceipt/store.go) | No | No | Durable Agent start reservations and recent receipts owned by the Node. Hub upgrades and rollbacks leave these in place. |
-| `finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/finished_close.go) | No | No | Node-local terminal tails saved before reclaiming finished Agent panes. |
+| `finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/agentexec/termhost/reclaim/finished_close.go) | No | No | Node-local terminal tails saved before reclaiming finished Agent panes. |
 | `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
 | `repos/` | [Node Git mirrors](../../server/internal/node/taskworkspace/local/repo_mirror.go) | No | No | Git mirrors and the repository locks shared with Node work stores. |
 | `runtime-packages/` | Node Agent bridges ([opencode](../../server/internal/node/opencodebridge.go), [Kiro](../../server/internal/node/kirobridge.go)) | No | No | Agent bridge packages installed and managed by the Node. |
@@ -182,8 +182,8 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `usage/` | [Node usage](../../server/internal/node/agentexec/usagequota/orchestrator/windows.go) and local collectors | No | No | The Node keeps its usage cache in `usage/windows.json`. Collectors can publish [local usage snapshots](../server/usage-windows.md#local-usage-snapshots) in `usage/sources/`. These files belong to the computer and stay in place during Hub upgrades and rollbacks. |
 | `assistant-bin/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated Node launcher shims for the Assistant. |
 | `assistant-bins/` | [Node Assistant launcher](../../server/internal/node/clicall.go) | No | No | Generated per-launcher variants of Assistant shims. |
-| `launcher-settings/` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Merged launcher settings are regenerated on launch by the Node. |
-| `model-settings.key` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
+| `launcher-settings/` | [Node launchers](../../server/internal/node/machineops/launchers/launcher_settings.go) | No | No | Merged launcher settings are regenerated on launch by the Node. |
+| `model-settings.key` | [Node launchers](../../server/internal/node/machineops/launchers/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
 | `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node: versioned plugin directories built from the built-in skills and the extension skills for Agents kept in `agent-plugin/extension-skills` (a round's files wait in `agent-plugin/extension-skills.incoming` until it finishes), which the manager sends again when the computer connects. |
 | `agent-rules.md` | [Node Agent dispatch](../../server/internal/node/agent_dispatch_guard.go) | No | No | Optional instructions for Agent dispatch are configured on the Node. |
 | `agent-mcp-policy.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/agent_policy.go) | No | No | Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions. It is read on the Node and stays there during Hub upgrades and rollbacks. |
@@ -210,7 +210,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `scratch/` | [Node workspaces](../../server/internal/node/taskworkspace/local/managed_workspace.go) | No | No | Node-managed scratch workspaces have their own lifecycle. |
 | `space-work/` | [Node Space task workspaces](../../server/internal/node/workspace_space.go) | No | No | Node-managed Space task execution directories, sibling to `tracks/`, with their own ownership receipts and lifecycle. |
 | `worktrees/` | [Node and terminal engines](../../server/internal/node/machineops/probe/storage.go) | No | No | Git worktrees stored under the runtime by a terminal or Node setup. |
-| `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant_guest.go) | No | No | Node-local work directories for short-lived meeting guests. |
+| `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant/guest/prepare.go) | No | No | Node-local work directories for short-lived meeting guests. |
 | `memory-merge/` | [Node memory merge](../../server/internal/node/assistant/memory/merge.go) | No | No | Node-local recovery files from Assistant memory merge runs. |
 | `memory-dream/` | [Node memory organization](../../server/internal/node/localext/dream_change.go) | No | No | Node-local receipts and recovery copies for Assistant memory organization. |
 | `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |

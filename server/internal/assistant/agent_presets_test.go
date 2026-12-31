@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,7 +21,7 @@ import (
 // presetsA2AFixture is memA2AFixture (an Agent on mac, A2A on its default scope) with Agent dispatch on and the starts
 // answered: mac has Claude Code and box a Codex wrapper, gateway. The profile in use has review, which runs gateway
 // and asks for Allow all, and plain, which runs claude.
-func presetsA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCaller) {
+func presetsA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2ahop.Caller) {
 	t.Helper()
 	s, h, st, parent, _ := memA2AFixture(t)
 	h.fakeModel(t)
@@ -46,7 +48,7 @@ func presetsA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCa
 	return s, h, st, parent
 }
 
-func presetsCall(ctx context.Context, s *Service, parent a2aCaller, tool, args string) proto.ToolResult {
+func presetsCall(ctx context.Context, s *Service, parent a2ahop.Caller, tool, args string) proto.ToolResult {
 	if tool == "dispatch_start" {
 		ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(parent.Ref.Session, tool, json.RawMessage(args), "bypass"))
 	}
@@ -56,7 +58,7 @@ func presetsCall(ctx context.Context, s *Service, parent a2aCaller, tool, args s
 // presetsTaskID is the A2A task an a2a_send answer is about.
 func presetsTaskID(t *testing.T, res proto.ToolResult) string {
 	t.Helper()
-	var view a2aTaskView
+	var view assistantwire.A2ATaskView
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &view) != nil || view.ID == "" {
 		t.Fatalf("a2a_send: %s", resultText(res))
 	}
@@ -71,7 +73,7 @@ func TestAgentStartsAnotherOnATier(t *testing.T) {
 	ctx := t.Context()
 	id := presetsTaskID(t, presetsCall(ctx, s, parent, "a2a_send",
 		`{"machine_id":"box","cwd":"/code/app","tier":"review","message_id":"m-review","text":"Review the change."}`))
-	processMemA2A(t, s, st, s.a2aConfig(ctx), id)
+	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
 	waitFor(t, "the launch on the tier", func() bool { return len(startsOf(h.fakeHub)) == 1 })
 	if got := startsOf(h.fakeHub)[0]; got["launcher"] != "gateway" || got["model"] != "gw-big" || got["effort"] != "max" ||
 		got["speed"] != "fast" || got["permission_mode"] != "plan" || got["explicit_model"] != "gw-big" {
@@ -80,7 +82,7 @@ func TestAgentStartsAnotherOnATier(t *testing.T) {
 
 	id = presetsTaskID(t, presetsCall(ctx, s, parent, "a2a_send",
 		`{"machine_id":"box","cwd":"/code/app","launcher":"codex","tier":"review","message_id":"m-own","text":"Review it with Codex."}`))
-	processMemA2A(t, s, st, s.a2aConfig(ctx), id)
+	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
 	waitFor(t, "the launch on its own launcher", func() bool { return len(startsOf(h.fakeHub)) == 2 })
 	if got := startsOf(h.fakeHub)[1]; got["launcher"] != "codex" || !unset(got["model"]) || !unset(got["explicit_model"]) || !unset(got["speed"]) || got["permission_mode"] != "plan" {
 		t.Fatalf("a launcher of the caller's own took from the tier: %v", got)

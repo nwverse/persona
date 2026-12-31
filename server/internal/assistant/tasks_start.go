@@ -28,7 +28,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
@@ -75,7 +77,7 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
 			continue
 		}
-		row, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		row, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a, false)
 		if listErr == nil && stopped {
 			continue // a confirmed-stopped row or an authoritative absence; unknown/unreachable stays closed
 		}
@@ -94,7 +96,7 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 
 func (s *Service) handleDuplicateQueuedStart(ctx context.Context, t *PlanTask, dup *errDuplicateQueuedStart) {
 	s.replaceTaskQueue(ctx, *t, nil, queueCAS)
-	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigCheck, Report: checkErrorReport,
+	s.signal(supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigCheck, Report: checkErrorReport,
 		Key: dup.key, Machine: t.Machine, Detail: dup.detail})
 }
 
@@ -169,10 +171,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}()
 	}
-	irreversible := planOwnerStep(p.Tasks) == ownerStepIrreversible
-	if irreversible {
-		if !ownerStarts(ctx) {
-			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_owner_start")}
+	if step := planOwnerStep(p.Tasks); gates.OwnerStartRequired(step) {
+		if err := gates.OwnerStartError(step, ownerStarts(ctx)); err != nil {
+			return nil, planInvalid{err}
 		}
 		if len(edits) > len(p.Tasks) {
 			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
@@ -221,12 +222,8 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}
 		if task.Continues != "" && task.HandoffOperationID != "" {
-			if strings.TrimSpace(task.Permission) == "plan" {
-				task.Readonly = true
-			}
-			if strings.TrimSpace(task.Permission) != "" || task.Readonly {
-				task.preservePermission = true
-			}
+			task.Readonly = task.Readonly || strings.TrimSpace(task.Permission) == "plan"
+			task.preservePermission = task.preservePermission || task.Readonly || strings.TrimSpace(task.Permission) != ""
 		}
 		p.Tasks[i].normalizeReadonlyPermission(s.settings(ctx).Permissions.Readonly())
 		p.Tasks[i].Machine = strings.TrimSpace(p.Tasks[i].Machine)
@@ -296,10 +293,13 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if task.Continues != "" {
 			if prevTodo, ok := s.todoNow(task.Continues); ok {
 				inheritTodoDispatchIsolation(prevTodo, task)
-				resolvedLauncher := cmp.Or(task.Launcher, preview.Launcher)
-				providerSwitch := s.isProviderSwitchContinuation(ctx, prevTodo, task.Machine, resolvedLauncher) || task.HandoffOperationID != ""
-				if providerSwitch && dispatchcap.ReadonlyIntent(task.Readonly, task.Permission, task.Capability) {
+				pred, _ := s.todoPredecessor(ctx, prevTodo)
+				readonly := dispatchcap.ReadonlyIntent(task.Readonly, task.Permission, task.Capability)
+				resolvedLauncher := cmp.Or(task.Launcher, preview.Launcher, permconfirm.SameRoleLauncher(readonly, task.Tier, pred.tier, pred.launcher()))
+				providerSwitch := s.continuationSwitchKind(ctx, prevTodo, task.Machine, resolvedLauncher, "", "", "").any() || task.HandoffOperationID != ""
+				if providerSwitch && readonly {
 					task.Readonly = true
+					task.Permission, task.preservePermission = permconfirm.ReadonlyCeiling(pred.permission(), task.Permission, task.preservePermission)
 				}
 				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Machine, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
 					return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
@@ -356,7 +356,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		return nil, planInvalid{repoErr}
 	} else if len(repoConflicts) > 0 {
 		if s.tasks.overlaps.Publish(p.ID, s.tasks.overlaps.Basis(), s.planConflictsToOverlaps(ctx, repoConflicts)) {
-			s.publishTaskPlan(ctx, p)
+			s.tasks.planBook.Republish(ctx, s.store(), id, func(row db.TaskPlanRow) { s.publishTaskPlan(ctx, planFromRow(row)) })
 		}
 		return nil, planInvalid{&planOverlapConflictsError{
 			plan:      s.planWithSpace(ctx, p),
@@ -377,7 +377,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
-		if irreversible {
+		if planOwnerStep(p.Tasks) == ownerStepIrreversible {
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
@@ -930,28 +930,17 @@ func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) error {
 // example, an aged-out Antigravity session still on disk beyond the recent list cap, an away runtime, a known
 // no_transcript session, or an unreachable computer) stays fail-closed as not stopped.
 func (s *Service) todoAgentStopped(ctx context.Context, a TodoAgent) bool {
-	_, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+	_, stopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a, false)
 	if stopped || listed || listErr != nil {
 		return stopped
 	}
 	return s.todoAgentConfirmedMissing(ctx, a)
 }
 
-// todoAgentStopPresence is todoAgentStopped plus listed: listed says a session list answered and some row names
-// a.SessionID as its own id or one of its aliases. Aliases matter for Antigravity: while an agy-<conversation> runs
-// in a terminal pane, the node lists the pane row and puts agy-<conversation> in its aliases, so matching the row id
-// alone would call a live Agent absent. A listed live session therefore stays fail-closed against a contradictory
-// stop answer; an id no row or alias names can still be settled by the computer's authoritative "no such session"
-// stop answer.
-func (s *Service) todoAgentStopPresence(ctx context.Context, a TodoAgent) (stopped, listed bool) {
-	_, stopped, listed, _ = s.todoAgentStopPresenceRow(ctx, a)
-	return stopped, listed
-}
-
-// todoAgentStopPresenceRow checks a's computer session list once, matching by SessionID or Aliases so an Antigravity
-// conversation running in a terminal pane under a pane row is still seen as live. Any live matching row wins, and among
-// live matches a terminal-backed row takes precedence so continuation never routes a terminal pane to session.close.
-func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (row proto.Session, stopped, listed bool, listErr error) {
+// todoAgentStopPresenceRow checks a's computer's list once by SessionID or Aliases (an agy conversation in a pane is the
+// pane row's alias): any live row wins, a terminal one first (never sent session.close), and a listed live one stays
+// fail-closed against a contradictory stop answer. forHandoff: a runtime row is live on cached words unless its node lists none.
+func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, forHandoff bool) (row proto.Session, stopped, listed bool, listErr error) {
 	list, err := s.sessions(ctx, a.MachineID)
 	if errors.Is(err, ErrNoDevice) {
 		return proto.Session{}, true, false, nil
@@ -959,7 +948,9 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent) (ro
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
-	row, stopped, listed = taskapp.StopPresenceRow(list, a.SessionID, switchStopped)
+	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func(name string) bool {
+		return s.probeUnlistedSession(ctx, a.MachineID, name, false) == sessionPresenceMissing // each of its names, only then
+	})
 	return row, stopped, listed, nil
 }
 
@@ -1137,14 +1128,14 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			stopped = append(stopped, a)
 			continue
 		}
-		if _, ok := s.device(ctx, a.MachineID); !ok {
+		if d, ok := s.device(ctx, a.MachineID); !ok || !d.Reachable { // a listed but unreachable computer's rows are only cached
 			return nil, fmt.Errorf("continues: cannot confirm agent %s/%s stopped: its computer is unavailable", a.MachineID, a.SessionID)
 		}
 		readState := func(c context.Context) taskapp.ContinuedStopState {
 			return taskapp.ReadContinuedStopState(c, a.MachineID, a.SessionID, s.decoratedSession, s.session,
 				func(ctx context.Context) (proto.Session, bool, bool, error) {
-					return s.todoAgentStopPresenceRow(ctx, a)
-				}, s.queuedFor)
+					return s.todoAgentStopPresenceRow(ctx, a, true)
+				}, s.relays.QueueCount)
 		}
 		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
 			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.StateOf(todo) == reviewTimedOut, todo.Cancelled(),
@@ -1160,8 +1151,13 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				return s.probeUnlistedSession(c, a.MachineID, a.SessionID, false) == sessionPresenceMissing
 			},
 			func() { s.endSessionCards(a.MachineID, a.SessionID) },
-			func(target proto.Session, listed bool, listErr error) error {
-				return s.stopContinuedAgent(ctx, a, target, listed, listErr)
+			func(target proto.Session, listed bool, listErr error) error { // the list was read unlocked: hold its links while stopping
+				return taskapp.StopHeld(&s.todos.writing, todo.ID, taskapp.HeldNames(a.SessionID, target), func() bool {
+					t, ok := s.todos.resident(todo.ID) // a copy the book lacks has only its own links to go by
+					return !ok || activeAgentLinks(t.Agents).Contains(a.MachineID, a.SessionID, a.LinkedAt)
+				}, func(id string) string { return s.ActiveTodoOf(a.MachineID, id) }, func(ids []string) func() {
+					return s.idleArchiveAudit.fences.Acquire(taskapp.SessionKeys(s.canonical(a.MachineID), ids))
+				}, func() error { return s.stopContinuedAgent(ctx, a, target, listed, listErr) })
 			},
 			func(err error) bool { return taskapp.StopErrSaysSessionGone(err, a.SessionID) },
 			s.logf); err != nil {
@@ -1495,23 +1491,19 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	if err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !taskapp.StopLossDrained(err) {
 		s.humanSent.planGrants.Drop(t.planID, t.planIndex, t.TodoID)
 	}
-	if !t.reconnectReplay && !t.startWithoutReplay() && errors.As(err, &lost) && lost.back {
-		// The link took the start's answer and the machine, back, does not show the agent: start it once more, with
-		// a whole start's time of its own (the first may have spent its own on the dead link). Not counted against
-		// the launcher (#7511).
+	// A missing session after reconnect does not prove an unkeyed queued start was never delivered.
+	mayRetry := !t.reconnectReplay && !t.startWithoutReplay() && !t.unansweredAdmission(err)
+	if mayRetry && errors.As(err, &lost) && lost.back {
+		// Give a safe retry a fresh start budget after reconnect (#7511).
 		s.logf("task %s: start: %v; the link to %s dropped and came back without the agent; starting once more", t.TodoID, err, t.Machine)
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		defer rcancel()
 		ctx = rctx
 		ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
-	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
+	} else if mayRetry && t.startAttempt == nil && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
 		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !stoploss.IsBlocked(err) && !errors.Is(err, db.ErrTodoPutOff) {
-		// The machine's link dropped (a node restarting, a tunnel blinking): try once more after a moment. Any other
-		// launcher failure may move a flexible task, after verifying its directory on the destination.
-		// An unknown result (the wait ran out or the link dropped while the answer was out) already went through
-		// adoption inside startTaskAgent: neither a blind retry nor a reroute may run, since the node can still be
-		// creating that first session and either one would open a second agent (#6540).
+		// An unknown start already went through adoption. Rerouting it could duplicate the session (#6540).
 		unknown := startResultUnknown(err)
 		shouldRetry := taskapp.TransientStartErr(err) && !unknown
 		if !shouldRetry && t.MachinePolicy == machineFlexible && !unknown {
@@ -2073,7 +2065,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 				if pt.reconnectQueued() {
 					return s.retryReconnectStart(ctx, p, i)
 				}
-				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), superviseSignal{Kind: sigFailed, Todo: todoID, Remedying: true}) {
+				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Kind: supervisequeue.SigFailed, Todo: todoID, Remedying: true}) {
 					if m, ok := s.machineByName(ctx, pt.Machine); pt.Machine == "" || !ok || !s.sameMachine(pt.Start.Machine, m.ID) ||
 						s.taskStage(ctx, todoID).Readonly && !pt.Readonly && pt.Continues != todoID {
 						return nil, false, permconfirm.ErrExecutionPermissionChanged

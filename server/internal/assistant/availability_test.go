@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,7 +64,7 @@ func TestAvailabilityReplyWaitAndRounds(t *testing.T) {
 	}
 
 	// A supervision message starts the next round; the owner writes while it runs.
-	if err := s.deliverRelay(t.Context(), "mac", "conv", relayMsg{Tool: superviseTool, Text: "Synthetic supervision."}); err != nil {
+	if err := s.deliverRelay(t.Context(), "mac", "conv", relay.Message{Tool: relay.SuperviseTool, Text: "Synthetic supervision."}); err != nil {
 		t.Fatal(err)
 	}
 	list(proto.StatusWorking, "Done.")
@@ -157,7 +158,7 @@ func availConv(t *testing.T) (ft *fleetTest, ref SessionRef, list func(status, t
 // superviseRound starts a supervision round in the conversation and waits for the book to have it.
 func superviseRound(t *testing.T, ft *fleetTest, list func(status, text string, queued ...string), text string) {
 	t.Helper()
-	if err := ft.s.deliverRelay(t.Context(), "mac", "conv", relayMsg{Tool: superviseTool, Text: "Synthetic supervision."}); err != nil {
+	if err := ft.s.deliverRelay(t.Context(), "mac", "conv", relay.Message{Tool: relay.SuperviseTool, Text: "Synthetic supervision."}); err != nil {
 		t.Fatal(err)
 	}
 	list(proto.StatusWorking, text)
@@ -328,21 +329,21 @@ func TestAvailabilityQueueWait(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.known["receiver"] = true
 	s := newTestService(t, f)
-	first := relayMsg{From: "c1", FromTitle: "Research", Tool: "conversation_send", Text: "Read the result.", Hop: 1, At: time.Now().UTC()}
+	first := relay.Message{From: "c1", FromTitle: "Research", Tool: "conversation_send", Text: "Read the result.", Hop: 1, At: time.Now().UTC()}
 	if n := s.queueRelay("receiver", first); n != 1 {
 		t.Fatalf("queued %d", n)
 	}
-	if n := s.queueRelay("receiver", relayMsg{Tool: superviseTool, Text: "Synthetic supervision."}); n != 2 {
+	if n := s.queueRelay("receiver", relay.Message{Tool: relay.SuperviseTool, Text: "Synthetic supervision."}); n != 2 {
 		t.Fatalf("queued %d", n)
 	}
-	queued := queueIn(s.relays.st.Queue, "receiver")[1]
+	queued := queuedRelays(s, "receiver")[1]
 	if queued.Depth != 2 || queued.QueuedAt.IsZero() {
 		t.Fatalf("queued %+v", queued)
 	}
-	if !s.replaceQueuedSupervise("receiver", relayMsg{Tool: superviseTool, Text: "A later one."}) {
+	if !s.replaceQueuedSupervise("receiver", relay.Message{Tool: relay.SuperviseTool, Text: "A later one."}) {
 		t.Fatal("not replaced")
 	}
-	if got := queueIn(s.relays.st.Queue, "receiver")[1]; got.Text != "A later one." || !got.QueuedAt.Equal(queued.QueuedAt) || got.Depth != 2 {
+	if got := queuedRelays(s, "receiver")[1]; got.Text != "A later one." || !got.QueuedAt.Equal(queued.QueuedAt) || got.Depth != 2 {
 		t.Fatalf("the replacement lost when the first was queued: %+v", got)
 	}
 	now := s.availabilityQueued(t.Context(), time.Now())

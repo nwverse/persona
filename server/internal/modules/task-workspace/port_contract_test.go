@@ -33,6 +33,7 @@ func TestWorkspacePortContracts(t *testing.T) {
 				Profile EditProfile AttentionPrefs SaveAttentionPrefs ProposeDirectionNotes ProposeProfile ProposeAttentionPrefs`,
 			declaredOnly: "CheckTarget WriteError",
 		},
+		{name: "WorkspaceDirectionProjectProposer", selected: "ProposeDirectionProject"},
 		{
 			name:         "WorkspaceOrchestrationPort",
 			selected:     "Hierarchy SetParent SplitTask MergeTasks WriteConflicts MergeTrain",

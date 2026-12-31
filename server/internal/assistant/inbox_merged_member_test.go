@@ -57,7 +57,7 @@ func TestInboxGroupSkipsMergedMember(t *testing.T) {
 			h.collectInbox(context.Background(), roundPoll)
 			h.waitGrouping()
 
-			for _, event := range h.Service.groupEvents("lark", "chat:F1", "", nil) {
+			for _, event := range h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil) {
 				if event.ID == member.ID {
 					t.Fatalf("merged member is a candidate: %+v", event)
 				}

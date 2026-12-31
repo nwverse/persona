@@ -298,6 +298,9 @@ export class ClientSessionStore {
   private savedConversationOrder: string[] = [];
   private conversationArrange: ConversationOrderCoordinator = new ConversationOrderCoordinator();
   private botmuxDisplayModeRevision: number = 0;
+  // A restored cache or a resolved refresh promise is not proof that this transport published a roster.
+  hasLiveRoster(): boolean { return this.liveRoster?.() === true; }
+  private liveRoster?: () => boolean;
   private hydratedRoster?: () => boolean;
   private refreshStartedWithSessionsList: boolean = false;
   private helloHydrationOwner?: () => boolean;
@@ -526,6 +529,7 @@ export class ClientSessionStore {
     this.savedConversationOrder = [];
     this.conversationArrange.resetPending();
     this.hydratedRoster = undefined;
+    this.liveRoster = undefined;
     this.refreshStartedWithSessionsList = false;
     this.helloHydrationOwner = undefined;
     this.helloHydrationPromise = undefined;
@@ -1550,6 +1554,7 @@ export class ClientSessionStore {
       this.model.sessions = ResourceRow.reconcile(this.model.sessions, liveSessions);
       this.rosterPublicationEpoch++;
       this.model.sessionsReady = true;
+      this.liveRoster = currentRoute;
       if (paged) this.hydratedRoster = currentRoute;
       this.model.machines = ResourceRow.reconcile(this.model.machines, machines);
       this.model.managers = ResourceRow.reconcile(this.model.managers, managers);

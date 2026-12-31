@@ -31,12 +31,12 @@ import (
 
 const (
 	a2aSubmitted = "submitted"
-	a2aWorking   = "working"
-	a2aInput     = "input_required"
+	Working      = "working"
+	Input        = "input_required"
 	a2aAuth      = "auth_required"
-	a2aComplete  = "completed"
+	Complete     = "completed"
 	a2aFailed    = "failed"
-	a2aCanceled  = "canceled"
+	Canceled     = "canceled"
 	a2aQueued    = relaypriority.A2AQueued
 	a2aSending   = relaypriority.A2ASending
 	a2aDelivered = relaypriority.A2ADelivered
@@ -437,7 +437,7 @@ func (s *Engine) A2ASave(ctx context.Context, st a2aStore, t *a2aTask) error {
 	if !ok {
 		return errA2AConflict
 	}
-	if relaypriority.A2ATerminal(t.State) || t.State == a2aInput || t.State == a2aAuth {
+	if relaypriority.A2ATerminal(t.State) || t.State == Input || t.State == a2aAuth {
 		s.A2ASignal()
 	}
 	return nil
@@ -937,7 +937,7 @@ func Return(t *a2aTask, ev a2aEvent) a2aEvent {
 }
 
 func (s *Engine) A2AContinueWithPlan(ctx context.Context, t *a2aTask, id, text string) (bool, error) {
-	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) || slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) || t.State != a2aInput {
+	if !relaypriority.ValidA2AID(id) || !relaypriority.ValidA2AText(text) || slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) || t.State != Input {
 		return Continue(t, id, text)
 	}
 	var reason string
@@ -986,7 +986,7 @@ func (s *Engine) A2AContinueTask(ctx context.Context, st a2aStore, cfg assistant
 	if opts.ExpectedContext != "" && opts.ExpectedContext != t.Context {
 		return nil, errA2AInvalid
 	}
-	if t.State == a2aInput && relaypriority.ValidA2AID(id) && relaypriority.ValidA2AText(text) &&
+	if t.State == Input && relaypriority.ValidA2AID(id) && relaypriority.ValidA2AText(text) &&
 		!slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) {
 		// An answer that would be sent, not a retry of one already sent (Continue).
 		if opts.CheckSendPolicy {
@@ -1038,7 +1038,7 @@ func Report(t *a2aTask, sender a2aRef, id, state, text string) (bool, error) {
 	switch state {
 	case "progress":
 		kind, state = "progress", ""
-	case a2aInput, a2aComplete, a2aFailed:
+	case Input, Complete, a2aFailed:
 	default:
 		return false, fmt.Errorf("%w: state must be progress, input_required, completed or failed", errA2AInvalid)
 	}
@@ -1062,7 +1062,7 @@ func Report(t *a2aTask, sender a2aRef, id, state, text string) (bool, error) {
 				return false, fmt.Errorf("%w: request is still queued; report failed or completed to clear it", errA2AInvalid)
 			}
 			if t.State == a2aSubmitted && kind == "progress" {
-				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aWorking})
+				t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Working})
 			}
 			break
 		}
@@ -1078,7 +1078,7 @@ func Continue(t *a2aTask, id, text string) (bool, error) {
 	if slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) {
 		return AppendOnce(t, ev)
 	}
-	if t.State != a2aInput {
+	if t.State != Input {
 		if relaypriority.A2ATerminal(t.State) {
 			return false, fmt.Errorf("%w: task is %s and not waiting for an answer; start a new task without task_id (optionally reusing context_id) to send a follow-up", errA2AInvalid, t.State)
 		}
@@ -1088,11 +1088,11 @@ func Continue(t *a2aTask, id, text string) (bool, error) {
 }
 
 func Cancel(t *a2aTask) (bool, error) {
-	if t.State == a2aCanceled {
+	if t.State == Canceled {
 		return false, nil
 	}
-	if t.State == a2aInput {
-		t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aCanceled})
+	if t.State == Input {
+		t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Canceled})
 		return true, nil
 	}
 	if t.State != a2aSubmitted && t.State != a2aQueued {
@@ -1100,7 +1100,7 @@ func Cancel(t *a2aTask) (bool, error) {
 	}
 	if e := relaypriority.LastRequest(t.Events); e != nil && e.Delivery == a2aQueued {
 		e.Delivery = a2aDiscarded
-		t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aCanceled})
+		t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Canceled})
 		return true, nil
 	}
 	return false, errA2ACancel
@@ -1109,7 +1109,7 @@ func Cancel(t *a2aTask) (bool, error) {
 // CancelReleased marks a running or waiting A2A task canceled after custody.Release(stop) stopped its target
 // session (design section 3.3.4 / G2). Already terminal tasks are left unchanged.
 func CancelReleased(t *a2aTask) (bool, error) {
-	if t.State == a2aCanceled {
+	if t.State == Canceled {
 		return false, nil
 	}
 	if relaypriority.A2ATerminal(t.State) {
@@ -1120,7 +1120,7 @@ func CancelReleased(t *a2aTask) (bool, error) {
 			t.Events[i].Delivery = a2aDiscarded
 		}
 	}
-	t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: a2aCanceled})
+	t.Append(a2aEvent{ID: randomHex(16), Kind: "status", State: Canceled})
 	return true, nil
 }
 

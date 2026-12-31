@@ -40,7 +40,8 @@ type terminal struct {
 	errors map[string]herdrError
 	ctrlCs int
 	// agentLeft makes snapshot/agent.get report no agent while the pane stays (the agent quit, the shell remains).
-	agentLeft bool
+	agentLeft            bool
+	finishedWithNeighbor bool // a marked shell beside an ordinary shell
 	// created records workspace.create/tab.create requests as "method params".
 	created []string
 	// startScripts records the exact bytes of each agent-start-*.sh file the node wrote, keyed by its path, read when
@@ -238,6 +239,10 @@ func (h *terminal) answer(method string, params json.RawMessage) (any, func(stri
 		panes := []any{}
 		if !h.gone {
 			panes = []any{agent}
+			if h.finishedWithNeighbor {
+				agent["tokens"] = map[string]any{"persona_tab": id}
+				panes = append(panes, map[string]any{"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "cwd": cwd})
+			}
 		}
 		snap := map[string]any{"workspaces": []any{}, "tabs": []any{}, "panes": panes, "agents": agents}
 		if h.focus != "" {
@@ -262,6 +267,10 @@ func (h *terminal) answer(method string, params json.RawMessage) (any, func(stri
 			"workspace": map[string]any{"id": "w1"},
 			"tab":       map[string]any{"tab_id": "w1:t1"},
 			"root_pane": map[string]any{"pane_id": pane},
+		}
+	case "pane.process_info":
+		if h.finishedWithNeighbor {
+			result = map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}}
 		}
 	case "pane.read":
 		text := h.screen

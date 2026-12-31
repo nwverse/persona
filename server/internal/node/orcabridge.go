@@ -40,8 +40,7 @@ var (
 	// orcaBridgePoll is how often the bridge reads worktree.ps (unchanged answers are a few bytes) and, for sessions
 	// waiting for an answer, their pending requests. Kept swappable for hostorca_update_test.go.
 	orcaBridgePoll = 1500 * time.Millisecond
-	// orcaBotsPoll is how often the bridge reads the bots: an item is answered by a person, so seconds do not matter.
-	// Kept swappable for hostorca_live_test.go.
+	// orcaBotsPoll is how often the bridge reads the bots: a person answers an item, so slowly. Swappable for hostorca_live_test.go.
 	orcaBotsPoll = 20 * time.Second
 	// orcaBookPath is the book's file; "" keeps it in memory only. Kept swappable for hostorca_test.go TestMain.
 	orcaBookPath = orca.BookPath
@@ -171,7 +170,7 @@ func (local orcaBridgeLocal) Flush()                               { local.Book.
 func (local orcaBridgeLocal) ForgetChat(orcaID string)             { local.Book.Forget(orcaID) }
 func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runtime.setOrcaChats(chats) }
 func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
-func (local orcaBridgeLocal) BotsChanged()                         { local.runtime.tellOrcaBots() }
+func (l orcaBridgeLocal) BotsChanged(c map[string]proto.BotRef)    { l.OfBots(c, l.runtime.tellOrcaBots) }
 func (local orcaBridgeLocal) Watched(id string) bool {
 	_, ok := local.runtime.reg.watches.Load().Watched(id)
 	return ok
@@ -197,7 +196,7 @@ func (orcaBridgeLocal) StartID(requested string) string {
 func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
 	dirs := n.claudeDirsOwner()
 	if !strings.HasPrefix(method, "agentbot.") {
-		return orca.AboutChats(ctx, method, raw, orcaBookPath, n.orcaBotHomes(), n.sessionFolder, dirs)
+		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.orcaBotHomes(), n.sessionFolder, dirs)
 	}
 	bots := new(orcahost.NodeBots)
 	if n.runtimeHost != nil {

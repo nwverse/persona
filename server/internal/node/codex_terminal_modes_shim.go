@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -44,7 +45,7 @@ var codexModelArgsMinVersion = [3]int{0, 169, 0}
 
 var (
 	// codexSettingsWait bounds how long the rollout has to record a typed /model; codexSettingsLook is the pause between
-	// two looks at the rollout and the screen. Tests shorten both.
+	// two looks at the rollout and the screen. Tests doctor.Shorten both.
 	codexSettingsWait = 15 * time.Second
 	codexSettingsLook = 250 * time.Millisecond
 	// codexStartingRetry is the wait before the one retry a Codex that says it is still starting gets.
@@ -142,7 +143,7 @@ func (n *Node) codexTerminalSettingsOf(id string, t codexTerminal, m quickMeta) 
 			}
 		}
 	}
-	settings.model = cmp.Or(st.Model(), modelArg(argv), launcherModel)
+	settings.model = cmp.Or(st.Model(), modelswitch.ModelArg(argv), launcherModel)
 	settings.effort = cmp.Or(settings.effort, st.ModelEffort())
 	if t.home == "" {
 		return settings

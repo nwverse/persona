@@ -7,6 +7,7 @@ import { SIDEBAR_USAGE_ALERT_KEY, usageAlertAt } from "../../lib/sidebar-usage";
 import { ComposerQuotaWindowRow } from "../settings/LookSettings";
 import { HOVER_OPEN_MS } from "../../ui/useHoverPopover";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as quotaTarget from "../../lib/composer-quota-target";
 import * as manualQuota from "../../lib/manual-quota";
 import * as models from "../../lib/session-models";
 import * as usageRefresh from "../../lib/usage-refresh";
@@ -478,6 +479,27 @@ describe("behind an account-pool gateway", () => {
     session({ requested_model: "best", pending_model: { model: "sonnet" } });
     expect(button().textContent).toBe("60%");
     session({ requested_model: "sonnet", pending_model: { model: "best", error: "refused" } });
+    expect(button().textContent).toBe("60%");
+  });
+
+  it("takes the replies' model for a launcher's unnamed default, but not for the default of another one it switches to", () => {
+    const sonnet = seat("A", 60, 0, { source: "src-2", models: [{ names: ["claude-sonnet-5-6"], state: "available" }] });
+    vi.mocked(usage.useUsageWindows).mockReturnValue([sonnet]);
+    vi.mocked(models.machineLauncherList).mockReturnValue(["work", "other"].map((name) => ({ name, quota_route: { source: "src-2", provider: "auto" } }) as never));
+    vi.spyOn(models, "modelList").mockReturnValue({} as never); // neither launcher's list is loaded
+    const resolve = vi.spyOn(quotaTarget, "composerQuotaTarget");
+    const session = { launcher: "work", agent: "claude", model: "claude-sonnet-5-6", requested_model: "" };
+    const draw = (provider: string, more: object = {}) => act(() => root.render(
+      <ComposerQuotaRing machineId="desktop" selection={{ engine: "claude", provider, model: "默认模型" }} session={{ ...session, ...more } as Session} />));
+    draw("work");
+    expect(resolve.mock.lastCall![2]).toMatchObject({ launcher: "work", modelIds: ["claude-sonnet-5-6"] });
+    expect(button().textContent).toBe("60%");
+    draw("other", { pending_switch: { launcher: "other" } });
+    expect(resolve.mock.lastCall![2]).toMatchObject({ launcher: "other", modelIds: [] });
+    expect(host.querySelector("button")).toBeNull();
+    // A model the switch names counts as before.
+    draw("other", { pending_switch: { launcher: "other", model: "claude-sonnet-5-6" } });
+    expect(resolve.mock.lastCall![2]).toMatchObject({ launcher: "other", modelIds: ["claude-sonnet-5-6"] });
     expect(button().textContent).toBe("60%");
   });
 

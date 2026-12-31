@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -269,7 +270,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		if err := setModel(t, n, sidA, "opus"); err == nil {
 			t.Fatal("confirmed with nothing to go by")
 		}
-		n.noteSwitchedModel(sidA, proto.PendingSwitch{}) // the session moved to another launcher's process
+		switchConnection{n}.NoteSwitchedModel(sidA, proto.PendingSwitch{}) // the session moved to another launcher's process
 		record("opus")
 		if got := shownModelOf(t, n); got == "opus" {
 			t.Fatalf("the old process's switch shows on the new launcher: %q", got)
@@ -514,7 +515,7 @@ func TestSetModelAndModesRefusesPluginDuringSwitch(t *testing.T) {
 	}
 	n.ccPlugins.Mu.Unlock()
 
-	done := n.markSwitching(sidA)
+	done := n.books().Switches().Mark(sidA)
 	defer done()
 
 	_, _, _, err := n.setModelAndModes(context.Background(), sidA, "opus", "", "high", false, nil)
@@ -526,5 +527,46 @@ func TestSetModelAndModesRefusesPluginDuringSwitch(t *testing.T) {
 	n.ccPlugins.Mu.Unlock()
 	if queued {
 		t.Fatal("plugin settings were queued while session was switching launchers")
+	}
+}
+
+// The ultracode switch goes by the model picked in the app before the transcript says it: a refusal for one model does
+// not stand once another was picked.
+func TestHerdrUltracodeRejectionAndModelChange(t *testing.T) {
+	n, f, home := herdrNode(t)
+	cwd := mkdir(t, filepath.Join(home, "project"))
+	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","version":"2.1.318","message":{"model":"sonnet","content":[{"type":"text","text":"Done"}]}}`)
+	n.localTranscripts.Paths().SetNow(sidA, path)
+	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""))
+	plain, ansi := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
+	f.setScreens("w1:p1", plain, ansi)
+	f.after(func(c herdrCall) {
+		if c.Method == "agent.prompt" {
+			f.setScreens("w1:p1", plain+"\n❯ /effort ultracode on\n  ⎿ Ultracode isn't available on Sonnet. Switch to Opus to use it.\n", ansi)
+		}
+	})
+	ask := func() error {
+		_, err := request(t, n, "session.ultracode", map[string]any{"session_id": sidA, "ultracode": true})
+		return err
+	}
+	if err := ask(); err == nil || !strings.Contains(err.Error(), "Sonnet") {
+		t.Fatalf("refusal: %v", err)
+	}
+	before := len(f.trace("agent.prompt"))
+	if err := ask(); err == nil {
+		t.Fatal("retry on rejected model accepted")
+	}
+	if len(f.trace("agent.prompt")) != before {
+		t.Fatal("repeated unsupported command")
+	}
+	n.noteModel(sidA, "opus", "sonnet")
+	f.setScreens("w1:p1", plain, ansi)
+	f.after(func(c herdrCall) {
+		if c.Method == "agent.prompt" {
+			f.setScreens("w1:p1", plain+"\n❯ /effort ultracode on\n  ⎿ Ultracode on (this session only): dynamic workflows on every task. Effort stays high.\n", ansi)
+		}
+	})
+	if err := ask(); err != nil {
+		t.Fatalf("model changed before transcript: %v", err)
 	}
 }

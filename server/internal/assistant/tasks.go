@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
@@ -341,7 +342,8 @@ type PlanTask struct {
 	// Queue is set while the admission gate has refused this start for now: the task stays open (not failed, no
 	// failure receipt) and the admission queue loop retries it on a timer (task_queue.go, #6909). Cleared the moment
 	// a retry starts; the task's card reads as waiting with the queue's reason while it is set.
-	Queue *TaskQueue `json:"queue,omitempty"`
+	Queue           *TaskQueue `json:"queue,omitempty"`
+	closedAdmission *TaskQueue
 	// StartOpID is the durable idempotency key for this planned task's in-flight/latest session.start RPC,
 	// persisted before dispatch so automatic retries and manual task_retry reconcile via start.status (#21106).
 	// Hub-owned; incoming tool arguments and plan edits clear or ignore it.
@@ -688,6 +690,7 @@ func (s *Service) conversationPlans(ctx context.Context, conversation string, de
 
 // storedPlanTask keeps the dispatch guard and admission failure provenance out of client plans.
 type storedPlanTask struct {
+	ClosedAdmission   *TaskQueue            `json:"closed_admission,omitempty"`
 	Stopped           taskapp.AgentLinks    `json:"stopped_links,omitempty"`
 	ActionKey         string                `json:"dispatch_action_key,omitempty"`
 	ConfirmedWorktree *permconfirm.Worktree `json:"confirmed_worktree,omitempty"`
@@ -703,7 +706,7 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 		stored = make([]storedPlanTask, len(tasks))
 		for i, task := range tasks {
 			task.Prerequisites = nil
-			stored[i] = storedPlanTask{ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
+			stored[i] = storedPlanTask{ClosedAdmission: task.closedAdmission, ConfirmedWorktree: task.confirmedWorktree, ActionKey: task.dispatchActionKey, PlanTask: task,
 				Run: task.run, AutomaticStartFailed: task.automaticStartFailed, StartAttempt: task.startAttempt, Stopped: task.stopped}
 		}
 	}
@@ -719,7 +722,7 @@ func planFromRow(row db.TaskPlanRow) *TaskPlan {
 		p.Tasks = make([]PlanTask, len(stored))
 		for i, task := range stored {
 			p.Tasks[i] = task.PlanTask
-			p.Tasks[i].stopped = task.Stopped
+			p.Tasks[i].stopped, p.Tasks[i].closedAdmission = task.Stopped, task.ClosedAdmission
 			p.Tasks[i].confirmedWorktree = task.ConfirmedWorktree
 			p.Tasks[i].dispatchActionKey, p.Tasks[i].run = task.ActionKey, task.Run
 			p.Tasks[i].automaticStartFailed = task.AutomaticStartFailed
@@ -806,13 +809,13 @@ func (e *planTaskPatch) EditStored(data json.RawMessage) (json.RawMessage, error
 		return nil, err
 	}
 	task.confirmedWorktree = task.ConfirmedWorktree
-	task.stopped = task.Stopped
+	task.stopped, task.closedAdmission = task.Stopped, task.ClosedAdmission
 	task.dispatchActionKey, task.run, task.startAttempt = task.ActionKey, task.Run, task.StartAttempt
 	if err := e.apply(&task.PlanTask); err != nil {
 		return nil, err
 	}
 	task.ConfirmedWorktree = task.confirmedWorktree
-	task.Stopped = task.stopped
+	task.Stopped, task.ClosedAdmission = task.stopped, task.closedAdmission
 	task.ActionKey, task.Run, task.StartAttempt = task.dispatchActionKey, task.run, task.startAttempt
 	return json.Marshal(task)
 }
@@ -1631,13 +1634,7 @@ func (s *Service) taskRoutes() {
 			r = r.WithContext(withOwnerFindingDrop(r.Context()))
 		}
 		taskapp.RouteConversation(w, r, s.startEventWrite, s.routeVerificationFeedback, s.routeDecisionAnswer, s.routeToTask,
-			writeTypedNothing, func(err error, answer bool) {
-				keys := routeInDoubtKeys
-				if answer {
-					keys = answerInDoubtKeys
-				}
-				writeRouteError(w, err, keys)
-			})
+			writeTypedNothing, writeRouteError, routeInDoubtKeys, answerInDoubtKeys, acceptance.ErrRoundOver, s.writeAskStale)
 	})
 }
 
@@ -1669,7 +1666,7 @@ func (h workflowBudgetHost) TaskOf(ctx context.Context, m, sid string) (string, 
 	return t.ID, t.Origin, ok
 }
 func (h workflowBudgetHost) A2ALaunchParent(ctx context.Context, m, sid string) (string, string, string, bool) {
-	st, err := h.s.a2aStore()
+	st, err := h.s.a2aHop.A2AStore()
 	if err != nil {
 		return "", "", "", false
 	}

@@ -27,7 +27,7 @@ internal/ai app-exported-record 6
 internal/ai app-named-primitive 1
 internal/apns app-exported-record 4
 internal/approval app-exported-record 2
-internal/assistant app-exported-record 26
+internal/assistant app-exported-record 23
 internal/assistant app-exported-record ConcernDirection #15068
 internal/assistant app-exported-record ConcernView #15068
 internal/assistant app-exported-record ConcernWord #15068
@@ -58,7 +58,7 @@ internal/assistant/kblark app-exported-record Minute #13449
 internal/assistant/kblark app-exported-record Result #13449
 internal/assistant/kernel app-exported-record 1
 internal/assistant/knowledge app-exported-record 1
-internal/assistant/models app-exported-record 86
+internal/assistant/models app-exported-record 90
 internal/assistant/models app-named-primitive 1
 internal/assistant/navprefs app-exported-record 4
 internal/assistant/northstar app-exported-record 11
@@ -151,9 +151,11 @@ internal/feishubot app-exported-record BotMenu #12964
 internal/herdr app-exported-record 20
 internal/herdrcore app-exported-record 7
 internal/host app-exported-record 12
-internal/hub app-exported-record 21
-internal/hub app-named-primitive 7
+internal/hub app-exported-record 16
+internal/hub app-named-primitive 5
 internal/hub/artifacts app-exported-record 1
+internal/hub/push app-exported-record 5
+internal/hub/push app-named-primitive 2
 internal/hubclient app-exported-record 1
 internal/hubedge app-exported-record 3
 internal/i18n app-exported-record 1
@@ -192,7 +194,6 @@ internal/modules/screen-share/screenlink app-exported-record 5
 internal/modules/screen-share/vncbench app-named-primitive 1
 internal/modules/voice app-exported-record 6
 internal/modules/voice app-named-primitive 4
-internal/modules/voice/voicetest app-exported-record 2
 internal/moduleswitch app-exported-record 1
 internal/netaddr app-exported-record 1
 internal/netaddr app-named-primitive 2
@@ -200,7 +201,7 @@ internal/netproxy app-exported-record 1
 internal/netshape app-exported-record 1
 internal/netshape app-named-primitive 1
 internal/node app-exported-record 3
-internal/node app-named-primitive 6
+internal/node app-named-primitive 3
 internal/node/agentexec/claude/desktop app-exported-record 5
 internal/node/agentexec/termhost/herdr/classic app-exported-record 3
 internal/node/assistant app-exported-record 1
@@ -210,6 +211,7 @@ internal/node/machineops/local app-exported-record 2
 internal/node/machineops/local/machinefile app-exported-record 1
 internal/node/machineops/probe app-exported-record 1
 internal/node/netdiag app-exported-record 2
+internal/node/subagentlife app-named-primitive 2
 internal/node/transcriptindex app-exported-record 1
 internal/node/workspace app-exported-record 1
 internal/node/workspace/gitops app-exported-record 11

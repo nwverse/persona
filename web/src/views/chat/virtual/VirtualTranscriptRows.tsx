@@ -604,6 +604,9 @@ export function VirtualTranscriptRows({
             key={row.key}
             ref={(el) => observeElement(item.index, el)}
             data-virtual-row=""
+            // the short-transcript flow sits in ChatView's `flex flex-col gap-3.5`; a row that renders several nodes
+            // (a split hand-off run, a usage line with its paused line) needs the same TRANSCRIPT_ROW_GAP between them
+            className="flex flex-col gap-3.5"
             data-virtual-index={item.index}
             data-virtual-key={row.key}
             data-line={row.lineId}

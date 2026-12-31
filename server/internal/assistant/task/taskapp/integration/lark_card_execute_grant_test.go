@@ -200,6 +200,23 @@ func (s *larkGrantStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, 
 func (s *larkGrantStore) LinkTodoAgentWithSource(_ context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time, _ ...*db.TodoRun) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for i := range s.agents {
+		if s.agents[i].TodoID == todoID && s.agents[i].MachineID == machineID && s.agents[i].SessionID == sessionID {
+			s.agents[i].LinkedAt = linkedAt
+			s.agents[i].ReleasedAt, s.agents[i].DismissedAt = nil, nil
+			s.agents[i].Source, s.agents[i].Via, s.agents[i].StartError = source, via, startError
+			if title != "" {
+				s.agents[i].Title = title
+			}
+			if cwd != "" {
+				s.agents[i].Cwd = cwd
+			}
+			if agent != "" {
+				s.agents[i].Agent = agent
+			}
+			return nil, nil
+		}
+	}
 	s.agents = append(s.agents, db.TodoAgentRow{
 		TodoID: todoID, MachineID: machineID, SessionID: sessionID,
 		Title: title, Cwd: cwd, Agent: agent, StartError: startError,
@@ -585,6 +602,10 @@ func (h *larkGrantHub) DeviceCall(_ context.Context, call w.DeviceCall) (json.Ra
 		h.sends = append(h.sends, string(call.Params))
 		return json.RawMessage(`{"ok":true}`), nil
 	case w.DeviceSessionRename, w.DeviceSessionRenameTabIfCurrent:
+		return json.RawMessage(`{"ok":true}`), nil
+	case "session.stop": // a node's stop receipt (#12475: an answer without it is no stop)
+		return json.RawMessage(`{"stopped":true}`), nil
+	case "session.close":
 		return json.RawMessage(`{"ok":true}`), nil
 	default:
 		return json.RawMessage(`{}`), nil

@@ -75,7 +75,7 @@ type hubL4 struct {
 	bases []*platformtest.FakeBase
 }
 
-// keptL4 is one notice the root's keepNoticeLater kept for conversation to (relay_later.go, wake: false).
+// keptL4 is one notice the root's keepNoticeLater kept for conversation to (quiet_messages.go, wake: false).
 type keptL4 struct{ to, src, title, text, onceID string }
 
 // newFakeHubL4 is the root's newFakeHub: no machine, nothing pushed.

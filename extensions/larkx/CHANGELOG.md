@@ -1,5 +1,44 @@
 # larkx changelog
 
+## 0.34.1 - 2026-12-31
+
+- Verify the `busy` status returned by `PRAGMA wal_checkpoint(TRUNCATE)` in `store.py`: when a concurrent SQLite reader blocks WAL truncation after pruning, mark the checkpoint pending, log the deferral, and automatically flush it on the next `_prune()` / `close()` once readers release their snapshots so deleted plaintext cannot linger silently in `-wal`.
+- Preserve live hook-first precedence during catch-up in `connector.py`: skip `_maybe_agent()` when a missed fresh message matches an enabled command hook prefix (without executing the hook during catch-up).
+- Tighten `WalConcurrencyTest` to verify all 1,000 burst catch-up messages persist with exact IDs and positions, and add regressions for busy WAL checkpoint recovery and hook-first catch-up precedence.
+
+## 0.34.0 - 2026-12-31
+
+- Keep post links, quotes, code blocks and visible card fields and actions in archived messages. Expand embedded merged forwards in time order, with limits of four levels, 200 messages and 20,000 characters. Skip removed and hidden children and omit anonymous sender names.
+
+## 0.35.0 - 2026-12-31
+
+- The `outbound_sender` extension point moves to version 2 with direct invocation (`invoke_http`). With exactly one registered sender that declares `invoke_path`, each final answer is persisted first and then POSTed once to that endpoint through the Hub; the result is read from the same response (`{"ok": true, "message_id": ..., "text": ...}` or `{"ok": false}`). With zero or several registrations, or when the Hub answers `extension_not_called` / the sender answers `ok:false`, larkx sends the answer itself immediately. Timeouts, dropped connections, invalid responses and other ambiguous failures keep the existing 25-second deadline and read-back confirmation, after which larkx sends once itself. The network wait runs off the locks and the receive thread.
+- Remove the long-poll claim/report protocol (`GET /outbound-sender/v1/claim`, `POST /outbound-sender/v1/report`), its waiter queue, constants and tests; there is no second protocol kept alongside. Senders written for 0.33.0 must register `invoke_path`, remove the polling loop and the `extensions.call:larkx` scope, and return the result after sending; an old-style registration is inactive with this version and larkx sends the answers itself, so no answer is lost but external delivery stops until migration. The offer fields and all read-back, single-transaction settlement, session-generation and lock-order behavior from 0.33.0 are unchanged.
+- Keep an outbound delivery record past its one-day cleanup window while its associated send still has no result, so a cross-day retry or restart re-entry cannot hand the same `ref` to the sender a second time.
+- Requires the Hub build that ships direct invocation of registered endpoints and the follow-up fix binding the call to the caller's own registration with `invoke_http` enabled (`engines.persona` floor `>=202612311251`).
+
+## 0.33.2 - 2026-12-31
+
+- Implement the process extension protocol `drain` method (`drain`, `status`, `resume`) so `extmgr` can gracefully drain in-flight `/agent` handovers during upgrades and shutdowns: new `/agent` triggers pause while draining, in-flight `_hand_over` tasks are waited on up to the drain deadline, and `resume` re-enables triggers and replays any deferred pending handovers.
+- Persist pending `/agent` handovers in `larkx.db` (`pending_agent_handovers`) until `channel.receive` succeeds or exhausts retries, and automatically recover still-fresh pending handovers (within the 10-minute freshness window) after restart/sign-in restoration while pruning expired entries and relying on hub-side per-message-ID admission deduplication to avoid duplicate execution.
+
+## 0.33.1 - 2026-12-31
+
+- Switch the local SQLite cache to WAL mode with `busy_timeout=5000` and `synchronous=NORMAL`, so long-connection reads, history/feed catch-up writes and concurrent inbox queries no longer fail with `database is locked`. `secure_delete=ON` stays enabled; pruning runs `VACUUM` followed by `wal_checkpoint(TRUNCATE)`, and closing checkpoints the WAL, so deleted message plaintext is removed from both the main database and the `-wal` sidecar.
+- Decouple WebSocket frame reading and immediate ACKs from packet processing: a bounded queue (256) feeds a single ordered consumer that performs Feishu pulls and SQLite writes, so a slow request no longer blocks later frames or their acknowledgements and avoids heartbeat-driven reconnect storms. The connection now reports `up` only after the WebSocket handshake succeeds; failed handshakes emit no link event, and every receive/heartbeat/process task is cancelled and awaited on shutdown with no leaked tasks.
+- Re-trigger the owner's own fresh `/agent` command when it was missed by the long connection and first arrives through feed sync, gap backfill, or unpushed-message recovery. Catch-up only accepts own messages sent after the current sign-in, within the 10-minute freshness window, with a timestamp and not recalled/deleted/history-only; visitor, trusted-sender, guest-DM, hook, auto-reaction and bot-mention paths are never replayed. Feed/gap/unpushed recovery carries the current account generation, and a persistent `agent:<message id>` claim makes live versus catch-up races and repeated pulls hand the command to the hub exactly once.
+
+## 0.33.0 - 2026-12-31
+
+- Tell an external sender where an answer goes and whom it mentions by Feishu's numeric ids, which the id exchange of the official API converts exactly, so it needs no permission to read chats or messages. An offer now has `chat_kind`, `mention_targets` (`id` and `name`, `[]` when the answer mentions nobody) and, for an answer that goes into a topic, `reply_to_id`. That covers groups, topic groups and direct chats, quoted requests and long tasks. `open_chat_id` is looked up instead of only read from the cache, for direct chats too, also in the assistant's context. Senders written for an earlier version keep working.
+- Confirm an answer only by its own read-back: in the topic it goes to, or in the main stream without a quote or with one of the request. The same words written by the user elsewhere used to end the wait, and the answer was lost. When a read-back fits several answers with the same words, none counts as delivered until a report, a failure or another read-back decides. Messages stored before the offer and messages without a time from Feishu no longer count. Read-backs that catch-up reads after a restart do.
+- Compare mentions in a read-back by account and place instead of by label. Feishu often labels a mention with another name or without its `@`, so such an answer could be sent a second time. An `@name` or `<at>` tag that is only typed is no mention.
+- Send an answer without offering it when its place or its mentions are not certain: the kind of the chat is contradictory or unknown, the message to answer under is recalled, deleted, missing or in another chat, or the members cannot be looked up. An answer that mentions the user is never offered, nor is one that mentions a bot while `bot_mention_wake` or `mention_hook_targets` is set, because a copy larkx does not recognize would start a new request.
+- Always answer inside the topic of the request in a topic group. The offer, its read-back and larkx's own message share one place, also after a restart.
+- Give an answer up, so that it can be asked for again, when the session it was asked for with ends before anyone sends it, also when the same account signs in again. Nothing looked up for an ended session is kept.
+- Send an answer after a restart when its failure was reported before the hub asked for it again. It used to count as possibly sent and was lost.
+- Keep the other mentions of an answer when an `@name` in it stands in code, a link or an address.
+
 ## 0.32.1 - 2026-12-30
 
 - Update existing cached Feishu messages in place when bots or users edit them (including `POST` rich text, `markdown`, `parts`, `media`, `mentions`, and `type`) across live pushes and history sync, marking `_dirty` so Persona refreshes views without re-triggering new-message hooks, `/agent`, unread increments, or archive duplicates.

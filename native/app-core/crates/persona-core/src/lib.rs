@@ -10,10 +10,16 @@ mod compat;
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod cache_format;
+pub mod cache_window;
 pub mod continuity;
+pub mod entries;
+#[rustfmt::skip]
+pub mod ids_wire;
 pub mod item;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod needs_you;
 pub mod recents;
 pub mod sort;
 pub mod state;

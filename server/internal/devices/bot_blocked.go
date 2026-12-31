@@ -24,12 +24,18 @@ func (m *Machine) blocksFolder(ctx context.Context, folder string) bool {
 	if folder == "" {
 		return err != nil || len(patterns) > 0
 	}
-	if len(patterns) == 0 {
-		return false
-	}
+	return m.folderMatches(folder, patterns)
+}
+
+// folderMatches: one of patterns covers folder there. As long as the computer has not said where its home is, one that may cover it does:
+// it has been away since this manager started.
+func (m *Machine) folderMatches(folder string, patterns []string) bool {
 	m.mu.Lock()
 	home, real := m.info.Home, m.info.HomeReal
 	m.mu.Unlock()
+	if home == "" {
+		return proto.DirPatternMayMatch(folder, patterns)
+	}
 	return proto.DirPatternMatchedOn(folder, home, real, patterns) != ""
 }
 
@@ -96,13 +102,19 @@ func (d *Devices) heldEndedByBlock(machine string) (sessions []string) {
 	return sessions
 }
 
-// refuseBlockedBot refuses a call about such a chat, before anything of it goes to the node or is kept to go later.
+// refuseBlockedBot refuses a call about such a chat, before anything of it goes to the node or is kept to go later. One about a session that
+// nobody is given as nobody knows whose it is is answered as for one that is not there (refuseUnknownOwner).
 func (m *Machine) refuseBlockedBot(ctx context.Context, method string, params any) error {
 	if !proto.RefusedForBlockedBot(method) || !m.blocksFolder(ctx, "") {
 		return nil
 	}
 	if slices.ContainsFunc(proto.SessionsOfCall(params), func(session string) bool { return m.blockedBotChat(ctx, session) }) {
 		return proto.BotBlockedRefusal(i18n.T(i18n.From(ctx), "rpc-errors.bot_blocked"))
+	}
+	for _, session := range proto.SessionsOfCall(params) {
+		if err := m.refuseUnknownOwner(ctx, session); err != nil {
+			return err
+		}
 	}
 	return nil
 }

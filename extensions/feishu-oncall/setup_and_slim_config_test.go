@@ -30,8 +30,9 @@ func TestManifestSlimConfigAndVersion(t *testing.T) {
 		} `json:"contributes"`
 		Configuration struct {
 			Properties map[string]struct {
-				Title   string `json:"title"`
-				Default any    `json:"default"`
+				Title    string `json:"title"`
+				Default  any    `json:"default"`
+				MaxItems int    `json:"maxItems"`
 			} `json:"properties"`
 		} `json:"configuration"`
 	}
@@ -81,7 +82,21 @@ func TestManifestSlimConfigAndVersion(t *testing.T) {
 		}
 	}
 
+	machines := raw.Configuration.Properties["diagnostic_machines"]
+	if ids, ok := machines.Default.([]any); !ok || len(ids) != 0 || machines.MaxItems != 1 {
+		t.Fatalf("diagnostic computers must default to local and allow at most one selection: %+v", machines)
+	}
+	for _, ids := range [][]string{nil, {}, {"first"}, {"first", "second"}} {
+		cfg := defaultExtConfig()
+		cfg.Machines = ids
+		if err := cfg.validateWorkflow(); (err == nil) != (len(ids) <= machines.MaxItems) {
+			t.Fatalf("manifest and runtime disagree on selection %v: %v", ids, err)
+		}
+	}
+
 	expectedGroups := map[string]string{
+		"test_chat_id": "[Core]", "diagnostic_machines": "[Optional]", "trace_directory": "[Archive]", "trace_chat_ids": "[Archive]",
+		"owner_join_mode": "[Optional]", "owner_join_profile": "[Optional]", "owner_join_chats": "[Optional]", "owner_join_inviters": "[Optional]",
 		"diagnostic_commands": "[Optional]", "alert_title_pattern": "[Optional]", "alert_url_pattern": "[Optional]", "playbook": "[Optional]",
 		"evidence_mode":            "[Core]",
 		"bot_name":                 "[Core]",

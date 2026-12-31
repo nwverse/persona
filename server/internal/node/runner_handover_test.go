@@ -224,7 +224,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if err := runnerHandoverConfirmable("v2"); !errors.Is(err, errRunnerHandoverIncomplete) {
 		t.Fatalf("confirmable before the takeover: %v", err)
 	}
-	if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
+	if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
 		t.Fatalf("node.update.confirm before the takeover: %v", err)
 	}
 	bf.n.installRunnerAdoptions()
@@ -270,7 +270,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		return strings.Count(fileText(t, filepath.Join(cliDir, "stdin.jsonl")), `"type":"user"`) >= 3
 	})
 	cliWait(t, "B's own turn answered", func() bool { return deltaHellos(bf) >= 2 })
-	if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
+	if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
 		t.Fatalf("node.update.confirm after the takeover: %v", err)
 	}
 	if _, err := os.Stat(runnerTxPath(dir)); !errors.Is(err, os.ErrNotExist) {

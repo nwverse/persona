@@ -140,6 +140,7 @@ class OkHttpHubConnection(
     private val access: (hubId: String) -> HubAccess? = { null },
     /** GroupRuntime defers the first dial until its data and reconciliation collectors are installed. */
     private val connectOnCreation: Boolean = true,
+    private val observer: ConnectionObserver? = null,
 ) : HubConnection, ConnectionDiagnosticsSource, AutoCloseable {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
@@ -538,6 +539,17 @@ class OkHttpHubConnection(
         val preferred: String?,
     )
 
+    // No snapshot allocation or extra clock read on the ordinary path. A diagnostics failure cannot fail a dial.
+    private inline fun observe(decision: () -> ConnectionDecision) {
+        val sink = observer ?: return
+        val _ = runCatching { sink.observe(clockMillis(), _state.value, decision()) }
+    }
+
+    private fun observeFailure(failure: HubFailure, delayMillis: Long?, sample: Double? = null) = observe {
+        val grace = synchronized(lock) { heldSince?.let { stateDeadline - it } }
+        ConnectionDecision.Failure(failure.status, delayMillis, sample, grace, failure.retryAfterSeconds != null)
+    }
+
     override fun reconnect() {
         restartConnection()
     }
@@ -573,6 +585,7 @@ class OkHttpHubConnection(
             if (network == value) return
             network = value
             _networkAvailable.value = value.available
+            observe { ConnectionDecision.Path(value.available) }
             recoveryTarget = null
             val compat = _compatibility.value
             if (compat == HubCompat.AppTooOld) {
@@ -699,12 +712,14 @@ class OkHttpHubConnection(
     fun setForeground(value: Boolean) {
         if (foreground == value) return
         foreground = value
+        observe { ConnectionDecision.Visibility(value, socket != null) }
         mailbox?.trySend(Signal.Foreground)
     }
 
     /** Validate the live connection when the Android service is woken after sleeping. */
     fun onWake() {
         val box = mailbox
+        observe { ConnectionDecision.Wake(box != null) }
         if (box != null) box.trySend(Signal.Wake) else retryWait?.complete(Unit)
     }
 
@@ -1001,17 +1016,25 @@ class OkHttpHubConnection(
                         deferFailedDirectRoute(routes, attemptNetwork.transport, failedRoute, failure, promoting?.route)
                 }
                 if (failure.kind == HubError.Timeout) http.evictConnections()
-                if (recovered) continue
+                if (recovered) { observeFailure(failure, 0); continue }
                 // A hub of the group refusing its credential is dropped; the next round tries the others at once.
-                if (recordFailure(failure)) { backoff = 1L; continue }
-                if (!failure.retryable || revoked) return
+                if (recordFailure(failure)) { observeFailure(failure, 0); backoff = 1L; continue }
+                if (!failure.retryable || revoked) { observeFailure(failure, null); return }
                 // A restarting hub is back within seconds: retry soon and steadily, and do not count it toward the backoff.
                 if (policy.restarting(restartSince, clockMillis())) {
-                    waitToRetry(policy.restartDelay(restartAttempts++))
+                    val attempt = restartAttempts++
+                    if (observer == null) waitToRetry(policy.restartDelay(attempt)) else {
+                        val sample = Random.nextDouble()
+                        val delay = policy.restartDelay(attempt) { sample }
+                        observeFailure(failure, delay, sample)
+                        waitToRetry(delay)
+                    }
                     continue
                 }
+                var factor: Double? = null
                 val retryMillis = failure.retryAfterSeconds?.let { it.coerceAtMost(86400) * 1000 }
-                    ?: (backoff * 1000 * Random.nextDouble(0.8, 1.0)).toLong()
+                    ?: (backoff * 1000 * Random.nextDouble(0.8, 1.0).also { factor = it }).toLong()
+                if (observer != null) observeFailure(failure, retryMillis, factor?.let { (it - 0.8) / 0.2 })
                 backoff = if (waitToRetry(retryMillis)) 1L else (backoff * 2).coerceAtMost(20)
             }
         }
@@ -1077,6 +1100,7 @@ class OkHttpHubConnection(
         resumed = false
         _heartbeat.value = Heartbeat(20, 15)
         publishHello(null)
+        observe { ConnectionDecision.Dial(state.socketNumber, state.resumeFrom) }
         val ws = webSocketFactory.newWebSocket(
             authorized(socketUrl(selected.endpoint.baseUrl(), state.resumeFrom), state.owner).build(),
             object : WebSocketListener() {
@@ -1142,6 +1166,7 @@ class OkHttpHubConnection(
                     }
                     // 1001 "going away": the hub is stopping (a deploy) and the next one takes over within seconds.
                     if (code == 1001) markRestart()
+                    observe { ConnectionDecision.Closing(state.socketNumber, code) }
                     webSocket.close(code, null)
                     val compatReason = reason.takeIf { HubCompat.fromErrorCode(it) != null }
                     if (code == 1008 && (compatReason != null || _compatibility.value != HubCompat.Ok)) {
@@ -1336,6 +1361,7 @@ class OkHttpHubConnection(
                     state.freshStream = null
                 }
                 if (!_weakNetwork.value) onlineIfLiveSocket(state, state.ws!!)
+                observe { ConnectionDecision.Synced(state.socketNumber, resumePoint) }
                 val previous = lastOverloadedSocket.get()
                 if (previous in 1L until state.socketNumber) {
                     refreshVisibleSnapshotsSocket(state)
@@ -1352,6 +1378,7 @@ class OkHttpHubConnection(
                     // A slow answer on a live socket, not a drop: shown as soon as it always was.
                     publishState(ConnectionState.Connecting, policy.otherStateDelayMillis)
                 }
+                observe { ConnectionDecision.Probe(state.socketNumber, signal.timely, _weakNetwork.value) }
             }
             is Signal.Failed -> throw signal.error
             Signal.Oversized -> {
@@ -1379,6 +1406,14 @@ class OkHttpHubConnection(
                 lastEventSeq.accumulateAndGet(seq, ::maxOf)
                 EventStreamRule.resumePoint(eventStream ?: state.freshStream, lastEventSeq.get())?.let { state.cursor = it }
             }
+        }
+        if (type != null && type != "hello") observe {
+            val kind = when (type) {
+                "extension_ui_stream" -> ConnectionDecision.Kind.Private
+                "hub_restarting" -> ConnectionDecision.Kind.Restart
+                else -> ConnectionDecision.Kind.Broadcast
+            }
+            ConnectionDecision.Frame(state.socketNumber, kind, (raw["event_seq"] as? JsonPrimitive)?.longOrNull, state.cursor)
         }
         if (type == "hub_restarting") {
             markRestart()
@@ -1566,6 +1601,10 @@ class OkHttpHubConnection(
             state.notifyReplay = ws.send(clientHello(state.features).toString()) &&
                 "ws_notify_replay_v1" in state.features && (raw["notify_replay"] as? JsonPrimitive)?.booleanOrNull == true
             state.canReplayOverflow.set(state.notifyReplay && state.replayThrough == null)
+        }
+        observe {
+            ConnectionDecision.Hello(state.socketNumber, event.eventStream, event.eventSeq, event.resumed == true,
+                decision, state.cursor, "client_hello" in state.features)
         }
         if (foreground) probeSocket(state, ws)
         else probeSocket(state, ws, immediate = false)
@@ -2049,7 +2088,12 @@ class OkHttpHubConnection(
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
             delay((deadline - clockMillis()).coerceAtLeast(0))
-            synchronized(lock) { if (pendingState === job) setState(value) }
+            synchronized(lock) {
+                if (pendingState === job) {
+                    setState(value)
+                    observe { ConnectionDecision.PhaseDeadline }
+                }
+            }
         }
         pendingState = job
         job.start()
@@ -2128,6 +2172,8 @@ class OkHttpHubConnection(
             scope.cancel()
         }
         toCancel?.cancel()
+        observe { ConnectionDecision.Stop(toCancel != null) }
+        observer?.let { sink -> val _ = runCatching { sink.close() } }
         http.close()
         closeTunnels(forget = false)
     }

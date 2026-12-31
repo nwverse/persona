@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -322,14 +323,14 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	if u := unattendedReport(s.unattendedBySupervisor(ctx, s.unattendedHandedOut())); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
-	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+	if sc := s.selfCheck().ReportText(ctx, now); sc != "" {
 		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
 		if main == "" {
 			return // nobody to tell yet: tried again on the next tick
 		}
-		if _, ok := s.keepRelayLater(main, relayMsg{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
+		if _, ok := s.keepRelayLater(main, relay.Message{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
 			return // the relay state could not be saved: tried again on the next tick
 		}
 		s.publish(ctx) // shown waiting above the main conversation's composer

@@ -31,8 +31,8 @@ ASSISTANT = ROOT / "server/internal/assistant"
 # touched): what is out, the file, the text, what stands there instead, the drills that must notice, what they say.
 PROOFS = [
     ("the look in the transcript before a second try", "relay_once.go",
-     "func (s *Service) scanRelayWithin(ctx context.Context, machine, to string, msg *relayMsg, leader ...string) (bool, error) {\n",
-     "func (s *Service) scanRelayWithin(ctx context.Context, machine, to string, msg *relayMsg, leader ...string) (bool, error) {\n\tif to != \"\" {\n\t\treturn false, nil\n\t}\n",
+     "func (s *Service) scanRelayWithin(ctx context.Context, machine, to string, msg *relay.Message, leader ...string) (bool, error) {\n",
+     "func (s *Service) scanRelayWithin(ctx context.Context, machine, to string, msg *relay.Message, leader ...string) (bool, error) {\n\tif to != \"\" {\n\t\treturn false, nil\n\t}\n",
      "TestMatrix/(approval|message)/2b", "arrived 2 time(s), today it is 1"),
     ("the save of a try before it is sent", "conversation/relay/change.go",
      "\td.replace(to, 0, now)\n\tif err := d.queues.Save(); err != nil {\n", "\td.replace(to, 0, now)\n\tif err := error(nil); err != nil {\n",

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
@@ -87,31 +88,37 @@ func (s *Service) projectionPipelines(ctx context.Context, list []listedTodo) (m
 	}
 	gen := s.todos.gen.Load()
 	host := rolePipelineStoreHost{s}
-	loaded, missing := s.rolePipelines.CachedMany(todoQueuedPlanIDs(list))
+	loaded, missing, pipeGen := s.rolePipelines.CachedManyWithGen(todoQueuedPlanIDs(list))
+	if len(missing) == 0 {
+		return loaded, ctx.Err()
+	}
 	fresh, err := todolist.ReadPipelines(ctx, host.Store(), missing)
 	if err != nil {
 		return nil, err
 	}
-	for id, p := range fresh {
-		// A late read may describe the previous owner of a deleted and reused ID.
-		s.todos.mu.RLock()
-		if gen == s.todos.gen.Load() && s.todos.todos[id] != nil {
-			host.SetCached(id, p)
-		}
-		s.todos.mu.RUnlock()
-		loaded[id] = p
-		if current := host.Cached(id); current != nil {
-			host.ScheduleTimeout(ctx, id, current)
-			// Expired seats can settle synchronously.
-			loaded[id] = host.Cached(id)
-		}
-	}
+	s.rolePipelines.MergeFetched(pipeGen, missing, fresh, loaded,
+		func(id string, p *assistantwire.RolePipeline) bool {
+			s.todos.mu.RLock()
+			resident := gen == s.todos.gen.Load() && s.todos.todos[id] != nil
+			if resident {
+				host.SetCached(id, p)
+			}
+			s.todos.mu.RUnlock()
+			return resident
+		},
+		func(id string, _ *assistantwire.RolePipeline) *assistantwire.RolePipeline {
+			if current := host.Cached(id); current != nil {
+				host.ScheduleTimeout(ctx, id, current)
+				return host.Cached(id)
+			}
+			return nil
+		})
 	return loaded, ctx.Err()
 }
 
 type taskFactsOnly struct{}
 
-func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, facts []projection.Facts, runs todoRunInputs, now time.Time) error {
+func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, facts []projection.Facts, runs todoRunInputs, superseded map[string][2]string, now time.Time) error {
 	if ctx.Value(taskFactsOnly{}) == true {
 		return nil
 	}
@@ -119,7 +126,15 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 	if err != nil {
 		return err
 	}
-	superseded := s.todoSupersededFor(list, now)
+	if len(loaded) == 0 {
+		for i := range list {
+			list[i].RolePipeline = nil
+		}
+		return ctx.Err()
+	}
+	if superseded == nil {
+		superseded = s.todoSupersededFor(list, now)
+	}
 	for i := range list {
 		id := list[i].ID
 		p := loaded[id]
@@ -127,13 +142,13 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 			list[i].RolePipeline = nil
 			continue
 		}
-		_, superseded := superseded[id]
-		if superseded && p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
+		_, isSuperseded := superseded[id]
+		if isSuperseded && p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
 			s.syncRolePipelineLifecycle(ctx, list[i].Todo, rolepipeline.TaskReviewSuperseded, now)
 			p = cmp.Or(s.rolePipelines.Cached(id), p)
 		}
 		tf := s.rolePipelineRowFacts(ctx, list[i], &facts[i])
-		tf.Superseded = superseded
+		tf.Superseded = isSuperseded
 		list[i].RolePipeline = todolist.PipelineSummary(p, tf, facts[i].Agents, runs.sessions, now)
 	}
 	return ctx.Err()
@@ -351,7 +366,7 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 	}
 	if changed {
 		s.todosChanged(ctx)
-		s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: fmt.Sprintf("role-pipeline:%s:%d", t.ID, p.Revision),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: fmt.Sprintf("role-pipeline:%s:%d", t.ID, p.Revision),
 			Detail: "Collaboration pipeline: the final stage passed; review the result with task_review.", At: now})
 	}
 	return nil
@@ -359,10 +374,10 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 
 // recordRoleStageProgress keeps the task card working after an intermediate stage or rework dispatch.
 func (s *Service) recordRoleStageProgress(ctx context.Context, t Todo, machine, session, note string, now time.Time) error {
-	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, upReportProgress, assistantwire.TaskPhaseWorking, nil, "", nil, now); err != nil {
+	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, supervisequeue.UpReportProgress, assistantwire.TaskPhaseWorking, nil, "", nil, now); err != nil {
 		return err
 	}
-	s.noteProgress(ctx, t.ID, TaskProgress{Kind: upReportProgress, Text: clip(oneLine(note), 200), At: now.UTC(),
+	s.noteProgress(ctx, t.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: clip(oneLine(note), 200), At: now.UTC(),
 		Machine: s.canonical(machine), Session: session})
 	return nil
 }
@@ -624,7 +639,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h.NotifySupervisorFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
 		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), h.SupervisorFn, func(_, k, detail string, at time.Time) error {
 			machine := s.conversationMachine(ctx, p.Supervisor, "")
-			msg := relayMsg{Tool: superviseTool, From: superviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relayMsgIDText(p.Supervisor, relayMsg{Tool: superviseTool}, k)}
+			msg := relay.Message{Tool: relay.SuperviseTool, From: relay.SuperviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relay.MessageIDText(p.Supervisor, relay.Message{Tool: relay.SuperviseTool}, k)}
 			return rolepipeline.SendOnce(func() (bool, error) { return s.relayArrived(machine, p.Supervisor, msg) },
 				func() (bool, error) { return s.tryDirectRelayWithHold(ctx, machine, p.Supervisor, &msg) })
 		})

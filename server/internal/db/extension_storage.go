@@ -936,6 +936,14 @@ func writeBuiltinStopShell(ctx context.Context, tx pgx.Tx, id string) error {
 	return err
 }
 
+// HasUninstallStopShell reports whether id has a durable uninstall receipt. The receipt survives later owner
+// writes, so callers combine it with the row revision and existing ownership proof.
+func (d *DB) HasUninstallStopShell(ctx context.Context, id string) (bool, error) {
+	var exists bool
+	err := d.pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM settings WHERE key=$1)`, builtinStopShellPrefix+id).Scan(&exists)
+	return exists, err
+}
+
 // RetainedSlotExists reports whether extension_retained_settings still holds an
 // uninstalled generation for storage slot id.
 func (d *DB) RetainedSlotExists(ctx context.Context, id string) (bool, error) {
@@ -961,7 +969,13 @@ func (d *DB) PrepareExtensionReinstall(ctx context.Context, candidate *extension
 	if err != nil {
 		return err
 	}
-	if id != candidate.ID || !candidate.AcceptsData(provider, version) {
+	if id != candidate.ID {
+		return extension.ErrIdentity
+	}
+	if !candidate.AcceptsData(provider, version) {
+		if provider != "" && provider == candidate.DataProvider() {
+			return extension.ErrRetainedDataVersion
+		}
 		return extension.ErrIdentity
 	}
 	if slot != id {

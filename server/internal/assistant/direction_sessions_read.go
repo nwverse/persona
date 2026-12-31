@@ -114,7 +114,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 	if err != nil {
 		return nil, err
 	}
-	rows := look.sessionRows(ctx, placed)[id]
+	rows := s.taskVisibility().Directions(ctx, look.sessionRows(ctx, placed)[id])
 	if private == nil && !ext {
 		return rows, nil
 	}
@@ -423,9 +423,9 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
+		row.BackgroundWaiting = found && sidebar.SessionBackgroundWaiting(state, &live)
 		if l.includeAgent {
-			row.Agent = live.Agent
-			row.Assistant = c.source == directionSourceLeader && live.Assistant
+			row.Agent, row.Assistant = live.Agent, c.source == directionSourceLeader && live.Assistant
 		}
 		if found && (row.Title == "" || c.source == directionSourceLeader) {
 			row.Title = live.Title

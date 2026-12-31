@@ -17,7 +17,9 @@ import { resetDirectionNames } from "../lib/direction-names";
 import { navigate, useRoute } from "../lib/router";
 import { refresh, reset, upsertSession, viewSession } from "../lib/store";
 import type { Interaction, Session } from "../lib/types";
+import SidebarDirectionContents from "./SidebarDirectionContents";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { PersonaRow } from "./shell/navigation/SidebarRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // the page is visible and focused, so an opened chat is seen at once (lib/store.ts viewSession)
@@ -100,6 +102,59 @@ async function show(active = false) {
 }
 
 describe("a working assistant conversation's sidebar mark", () => {
+  it.each([false, true])("shows the main chat's background wait in the sidebar (expanded: %s)", async (expanded) => {
+    const background = { running: false, needs_you: 0 };
+    const waiting: Session = { ...main, status: "done", state: "working", background_working: true, background_waiting: true };
+    await act(async () => root.render(<PersonaRow active={false} main={waiting} row={expanded} background={background} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"][data-shape="wait"]')).not.toBeNull();
+    expect(host.querySelector('[data-shape="arc"], [data-shape="bg"], [data-persona-orbit]')).toBeNull();
+    await act(async () => root.render(<PersonaRow active={false} main={waiting} row={expanded} background={{ ...background, running: true }} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"]')).toBeNull();
+    expect(host.querySelector('[data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+    expect(host.querySelector('[data-shape="arc"]')).toBeNull();
+    if (expanded) {
+      expect(host.querySelector('[data-persona-orbit][data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+    }
+    const foreground: Session = { ...main, status: "working", state: "working" };
+    await act(async () => root.render(<PersonaRow active={false} main={foreground} row={expanded} background={{ ...background, running: true }} go={() => () => {}} />));
+    expect(host.querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+  });
+
+  it("distinguishes foreground reply, background_working, subtaskRunning, and backgroundWaiting on PersonaRow classic and compact modes", async () => {
+    const fg: Session = { ...main, status: "working", state: "working" };
+    const bgWork: Session = { ...main, status: "done", state: "working", background_working: true };
+    const bgWait: Session = { ...main, status: "done", state: "working", background_working: true, background_waiting: true };
+    const idle: Session = { ...main, status: "idle", state: "idle" };
+
+    for (const expanded of [true, false]) {
+      // Classic mode (no conversation tree): foreground vs background_working vs backgroundWaiting.
+      await act(async () => root.render(<PersonaRow active={false} main={fg} row={expanded} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="arc"][data-state="working"]')).not.toBeNull();
+      await act(async () => root.render(<PersonaRow active={false} main={bgWork} row={expanded} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+      expect(host.querySelector('[data-shape="arc"]')).toBeNull();
+      await act(async () => root.render(<PersonaRow active={false} main={bgWait} row={expanded} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="wait"][data-state="bg_waiting"]')).not.toBeNull();
+
+      // Tree mode: idle main chat with running subordinate tasks shows neutral background ring/pulse, not orange arc.
+      await act(async () => root.render(<PersonaRow active={false} main={idle} row={expanded} background={{ running: true, needs_you: 0 }} go={() => () => {}} />));
+      expect(host.querySelector('[data-shape="bg"][data-state="bg_working"]')).not.toBeNull();
+      expect(host.querySelector('[data-shape="arc"]')).toBeNull();
+      expect(host.querySelector("a")?.getAttribute("aria-description")).toContain(t("lib-state-labels.background"));
+    }
+  });
+
+  it("uses the static wait mark and label on a direction's agent row", async () => {
+    const waiting: Session = { ...listed, status: "done", state: "working", background_working: true, background_waiting: true };
+    const node = {
+      id: "example", name: "Example", running: false, counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+      sessions: [{ machine_id: waiting.machine_id, session_id: waiting.session_id, title: "Scheduled follow-up", state: "working", source: "owner" }],
+    };
+    await act(async () => root.render(<SidebarDirectionContents node={node} mode="conversation" agentSessions={[waiting]} showDetailLink={false} reg={() => () => {}} hover={() => {}} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"][data-shape="wait"]')?.getAttribute("aria-label")).toBe(t("lib-state-labels.bg_waiting"));
+    expect(host.textContent).toContain(t("lib-state-labels.waiting"));
+  });
+
   it.each([
     { name: "a recent conversation", pinned: false, active: false, legacy: false },
     { name: "an open pinned /agent conversation", pinned: true, active: true, legacy: false },
@@ -366,20 +421,54 @@ describe("an unread Persona chat's sidebar mark (#13425)", () => {
     expect(rowOf("trip").querySelector(".text-status-needs-ink")).toBeNull();
   });
 
+  it("distinguishes foreground working, background_working, subtaskRunning, and backgroundWaiting on conversation rows", async () => {
+    running = ["review"];
+    others = [
+      { ...chat("fg", "Foreground reply"), state: "working", status: "working" },
+      { ...chat("bg-work", "Background command"), state: "working", status: "done", background_working: true },
+      { ...chat("bg-view", "Typed background reason"), state: "working", status: "done", view: { phase: "working", reason: { kind: "background" }, rank: 20 } },
+      { ...chat("bg-wait", "Pure background wait"), state: "working", status: "done", background_working: true, background_waiting: true },
+    ];
+    await show();
+
+    // 1. Foreground reply: spinning orange arc.
+    expect(markOf("fg")?.getAttribute("data-shape")).toBe("arc");
+    expect(markOf("fg")?.getAttribute("data-state")).toBe("working");
+    expect(markOf("fg")?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+
+    // 2. background_working (legacy flag and typed view.reason.kind === "background"): neutral breathing activity pulse.
+    for (const sid of ["bg-work", "bg-view"]) {
+      expect(markOf(sid)?.getAttribute("data-shape")).toBe("bg");
+      expect(markOf(sid)?.getAttribute("data-state")).toBe("bg_working");
+      expect(markOf(sid)?.getAttribute("style")).toContain("var(--ink-2)");
+      expect(markOf(sid)?.getAttribute("aria-label")).toBe(t("lib-state-labels.background"));
+    }
+
+    // 3. subtaskRunning (conversation itself idle, subordinate tasks running): neutral breathing activity pulse.
+    expect(markOf("review")?.getAttribute("data-shape")).toBe("bg");
+    expect(markOf("review")?.getAttribute("data-state")).toBe("bg_working");
+    expect(markOf("review")?.getAttribute("aria-label")).toBe(t("lib-state-labels.background"));
+
+    // 4. Pure backgroundWaiting: static clock icon.
+    expect(markOf("bg-wait")?.getAttribute("data-shape")).toBe("wait");
+    expect(markOf("bg-wait")?.getAttribute("data-state")).toBe("bg_waiting");
+    expect(markOf("bg-wait")?.getAttribute("aria-label")).toBe(t("lib-state-labels.bg_waiting"));
+  });
+
   it.each([
-    { name: "idle", patch: {}, state: "working" },
-    { name: "needs you", patch: { state: "needs_you", status: "blocked", pending_interactions: 1 } as const, state: "needs_you" },
-    { name: "unread", patch: unread, state: "unread" },
-    { name: "just finished", patch: justFinished, state: "working" },
-    { name: "stopped on a usage limit", patch: usageLimit, state: "working" },
-  ])("on a pinned lead with Agents running under it, its own $name state draws $state", async ({ patch, state }) => {
+    { name: "idle", patch: {}, state: "bg_working", shape: "bg" },
+    { name: "needs you", patch: { state: "needs_you", status: "blocked", pending_interactions: 1 } as const, state: "needs_you", shape: "alert" },
+    { name: "unread", patch: unread, state: "unread", shape: "glow" },
+    { name: "just finished", patch: justFinished, state: "bg_working", shape: "bg" },
+    { name: "stopped on a usage limit", patch: usageLimit, state: "bg_working", shape: "bg" },
+  ])("on a pinned lead with Agents running under it, its own $name state draws $state", async ({ patch, state, shape }) => {
     running = ["review"];
     listed = { ...listed, ...patch };
     await show();
-    // as iOS's RowStateMark: its own needs_you or Unread wins over the arc for what runs under it; Just finished,
-    // ranked after Working, and a turn a usage limit stopped (drawn seen) give way to it
+    // Own needs_you or Unread wins over subordinate background work; Just finished and usage-limit stops yield to the
+    // neutral background-working pulse so foreground replies remain clearly separated from background subtasks.
     expect(markOf("review")!.getAttribute("data-state")).toBe(state);
-    expect(markOf("review")!.getAttribute("data-shape")).toBe(state === "needs_you" ? "alert" : state === "unread" ? "glow" : "arc");
+    expect(markOf("review")!.getAttribute("data-shape")).toBe(shape);
   });
 
   it("clears the mark the moment the chat is opened, keeps it cleared while a list still says Unread, and brings it back with a later reply", async () => {

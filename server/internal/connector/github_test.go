@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/nwverse/persona/server/extensions/github"
 	"github.com/nwverse/persona/server/internal/connector/conformance"
 	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -68,7 +67,10 @@ func TestChangesArchiveAThreadOnce(t *testing.T) {
 	if q := requests()[0]; !strings.Contains(q, "involves%3A%40me+updated%3A%3E%3D") || !strings.Contains(q, "order=asc") {
 		t.Errorf("search %s", q)
 	}
-	var cur gh.ArchiveCursor
+	var cur struct {
+		Since   time.Time            `json:"since"`
+		Threads map[string]time.Time `json:"threads"`
+	}
 	_ = json.Unmarshal([]byte(next), &cur)
 	if !cur.Since.Equal(fixtureDay.Add(10*time.Hour)) || cur.Threads["example-org/example-repo#12"].IsZero() {
 		t.Fatalf("cursor %s", next)

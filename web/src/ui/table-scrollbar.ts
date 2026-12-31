@@ -81,6 +81,42 @@ function backdrop(from: Element): string {
   return "";
 }
 
+function parsePx(raw: string | undefined): number {
+  if (!raw) return 0;
+  const s = raw.trim();
+  if (!s.endsWith("px")) return 0;
+  const n = parseFloat(s);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** Horizontal translation applied to `el` itself (CSS or WAAPI `transform` / `translate`), in px. */
+function elementShiftX(el: Element): number {
+  const style = getComputedStyle(el);
+  let x = 0;
+  const t = style.transform;
+  if (t && t !== "none") {
+    const m = /matrix(3d)?\(([^)]*)\)/.exec(t);
+    if (m) {
+      const v = m[2].split(",").map(Number);
+      const tx = v.length === 16 ? v[12] : v[4];
+      if (Number.isFinite(tx)) x += tx;
+    } else {
+      // jsdom keeps uncomputed translate()/translateX()/translate3d() strings in computed styles
+      for (const fn of t.matchAll(/translate(?:3d|X)?\(\s*([^,)]+)/g)) x += parsePx(fn[1]);
+    }
+  }
+  const tr = style.translate;
+  if (tr && tr !== "none") x += parsePx(tr.trim().split(/\s+/)[0]);
+  return x;
+}
+
+/** Combined horizontal translation from `from` up to (but excluding) `stop`. */
+function ancestorShiftX(from: Element, stop: Element): number {
+  let x = 0;
+  for (let el: Element | null = from; el && el !== stop; el = el.parentElement) x += elementShiftX(el);
+  return x;
+}
+
 /** Watches a table in a chat; undefined for a table elsewhere (a document, a card's own scroll box, a fold) or under a touch screen. */
 export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | undefined {
   const chat = table.parentElement?.closest(SCROLL_BOXES);
@@ -92,6 +128,10 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
   /** The chat's bar while it shows for this table. */
   let held: Rail | undefined;
   let resize: ResizeObserver | undefined;
+  let syncFrame = 0;
+  let settleFrame = 0;
+  let showGen = 0;
+  const watchedAnims = new WeakSet<Animation>();
 
   const follow = () => {
     if (held && Math.abs(held.bar.scrollLeft - table.scrollLeft) >= 1) held.bar.scrollLeft = table.scrollLeft;
@@ -99,22 +139,98 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
   const drive = () => {
     if (held && Math.abs(table.scrollLeft - held.bar.scrollLeft) >= 1) table.scrollLeft = held.bar.scrollLeft;
   };
-  // Under the table's columns: from its left edge, as wide as its scrollport, scrolling as far as it does.
+  const applyShift = (dx: number) => {
+    if (!held) return;
+    const next = Math.abs(dx) >= 0.5 ? `translateX(${dx.toFixed(2)}px)` : "";
+    if (held.bar.style.transform !== next) held.bar.style.transform = next;
+  };
+  const stopSync = () => {
+    if (syncFrame) {
+      cancelAnimationFrame(syncFrame);
+      syncFrame = 0;
+    }
+    if (settleFrame) {
+      cancelAnimationFrame(settleFrame);
+      settleFrame = 0;
+    }
+  };
+  const isActiveAnim = (anim: Animation) => anim.playState === "running" || anim.playState === "paused";
+  const activeAncestorAnims = (): Animation[] => {
+    const anims: Animation[] = held ? (held.line.getAnimations?.() ?? []).filter(isActiveAnim) : [];
+    for (let el: Element | null = table; el && el !== chat; el = el.parentElement) {
+      anims.push(...(el.getAnimations?.() ?? []).filter(isActiveAnim));
+    }
+    return anims;
+  };
+  const syncDuringMotion = (gen: number) => {
+    if (!held || gen !== showGen) {
+      syncFrame = 0;
+      return;
+    }
+    if (activeAncestorAnims().length > 0 && typeof requestAnimationFrame === "function") {
+      applyShift(ancestorShiftX(table, chat) - elementShiftX(held.line));
+      syncFrame = requestAnimationFrame(() => syncDuringMotion(gen));
+    } else {
+      syncFrame = 0;
+      place();
+    }
+  };
+  const watchAnimations = (dx: number) => {
+    if (!held) return;
+    const anims = activeAncestorAnims();
+    applyShift(anims.length > 0 ? dx : 0);
+    const gen = showGen;
+    for (const anim of anims) {
+      if (watchedAnims.has(anim)) continue;
+      watchedAnims.add(anim);
+      const onSettle = () => {
+        if (!held || gen !== showGen) return;
+        place();
+        // A forwards-filled WAAPI animation can settle right before its owner cancels it; re-sync on the next frame if
+        // an intermediate transform shift is still active.
+        if (!settleFrame && typeof requestAnimationFrame === "function") {
+          const remaining = ancestorShiftX(table, chat) - elementShiftX(held.line);
+          if (Math.abs(remaining) >= 0.5) {
+            settleFrame = requestAnimationFrame(() => {
+              settleFrame = 0;
+              if (held && gen === showGen) place();
+            });
+          }
+        }
+      };
+      void anim.finished.then(onSettle, onSettle);
+    }
+    if (anims.length > 0 && !syncFrame && typeof requestAnimationFrame === "function") {
+      syncFrame = requestAnimationFrame(() => syncDuringMotion(gen));
+    } else if (anims.length === 0 && syncFrame) {
+      cancelAnimationFrame(syncFrame);
+      syncFrame = 0;
+    }
+  };
+  // Under the table's columns: from its untransformed layout left edge, as wide as its scrollport, scrolling as far as
+  // it does. Intermediate ancestor transforms (panel/sidebar WAAPI motions on [data-chat-content]) are stripped from
+  // `left` so ResizeObserver or mid-motion show() never pins a stale offset, and mirrored transiently while active.
   const place = () => {
     if (!held) return;
-    const left = table.getBoundingClientRect().left + table.clientLeft - held.line.getBoundingClientRect().left;
+    const tableShift = ancestorShiftX(table, chat);
+    const lineShift = elementShiftX(held.line);
+    const left = table.getBoundingClientRect().left - tableShift + table.clientLeft - (held.line.getBoundingClientRect().left - lineShift);
     held.bar.style.left = `${left}px`;
     held.bar.style.width = `${table.clientWidth}px`;
     held.run.style.width = `${table.scrollWidth}px`;
     follow();
+    watchAnimations(tableShift - lineShift);
   };
   const hide = () => {
     clearTimeout(timer);
+    showGen++;
+    stopSync();
     if (!held) return;
     table.removeEventListener("scroll", follow);
     held.bar.removeEventListener("scroll", drive);
     resize?.disconnect();
     if (held.hide === hide) {
+      held.bar.style.transform = "";
       held.line.hidden = true;
       held.hide = undefined;
     }
@@ -126,16 +242,19 @@ export function pinTableScrollbar(table: HTMLTableElement): TableScrollbarPin | 
     r.hide?.();
     r.hide = hide;
     held = r;
+    showGen++;
     // the band under the thumb hides the cut-off row under it, in the color the chat sits on (a page, a panel, a dialog)
     r.bar.style.backgroundColor = backdrop(chat);
     r.line.hidden = false;
     place();
     table.addEventListener("scroll", follow, { passive: true });
     r.bar.addEventListener("scroll", drive, { passive: true });
-    // the column is centered in the chat: a wider or narrower chat moves the table without resizing it
+    // the column is centered in the chat: a wider or narrower chat or reading column moves the table without resizing it
     if (typeof ResizeObserver !== "undefined") {
       resize = new ResizeObserver(place);
       resize.observe(chat);
+      const content = table.closest("[data-chat-content]");
+      if (content && content !== chat && chat.contains(content)) resize.observe(content);
     }
   };
   const cross: IntersectionObserverCallback = (entries) => {

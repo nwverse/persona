@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	portable "github.com/nwverse/persona/server/extensions/mail"
-	"github.com/nwverse/persona/server/extensions/mail/program"
+	sdk "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/conformance/mailtest"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -67,8 +67,6 @@ func (m *pagedMail) GetMessage(context.Context, string, uint32, string) (*mailwi
 	return nil, errors.New("not in this test")
 }
 
-// archive runs Changes as the knowledge base does (again while more), at most calls times, and returns the UIDs
-// archived in order and the cursor. The test with a failed gap expects a partial result.
 func archiveMail(t *testing.T, m *pagedMail, cursor string, calls int, wantPartial ...bool) ([]uint32, string, bool) {
 	t.Helper()
 	c := mailFixture{h: &Manager{mail: m}}
@@ -119,8 +117,6 @@ func cursorOf(t *testing.T, raw string) map[string]uint32 {
 	return c
 }
 
-// More than a page since the last run: everything between the cursor and the newest page is archived too (it was
-// skipped for good when the cursor jumped to the page's top), in one call, oldest first.
 func TestMailArchiveFillsGapAboveCursor(t *testing.T) {
 	m := &pagedMail{validity: 1}
 	m.add(1, 220)
@@ -133,8 +129,6 @@ func TestMailArchiveFillsGapAboveCursor(t *testing.T) {
 	}
 }
 
-// A gap larger than one call's pages goes on with more; mail that comes meanwhile waits for the gap and is archived
-// after it, each mail once.
 func TestMailArchiveLargeGapAcrossCalls(t *testing.T) {
 	m := &pagedMail{validity: 1}
 	m.add(1, 500)
@@ -145,7 +139,7 @@ func TestMailArchiveLargeGapAcrossCalls(t *testing.T) {
 	if c := cursorOf(t, cursor); c["acc"] != 500 || c["acc#f"] != 100 || c["acc#h"] == 0 {
 		t.Fatalf("cursor after the first call = %s", cursor)
 	}
-	m.add(501, 550) // more than a page above the cursor while the gap is open
+	m.add(501, 550)
 	rest, cursor, more := archiveMail(t, m, cursor, 10)
 	all := append(uids, rest...)
 	if !slices.Equal(sortedCopy(all), uidRange(101, 550)) || more {
@@ -156,12 +150,10 @@ func TestMailArchiveLargeGapAcrossCalls(t *testing.T) {
 	}
 }
 
-// The server numbered the mailbox anew (UIDVALIDITY changed): its UIDs are below the cursor, yet it is new mail;
-// only mail newer than the newest archived one goes in.
 func TestMailArchiveRestartsOnUIDValidityChange(t *testing.T) {
 	m := &pagedMail{validity: 2}
 	m.add(1, 15)
-	newest := mailTestBase.Add(5 * time.Minute).Unix() // mails 1–5 were archived under the old numbering
+	newest := mailTestBase.Add(5 * time.Minute).Unix()
 	uids, cursor, _ := archiveMail(t, m, fmt.Sprintf(`{"acc":500,"acc#v":1,"acc#t":%d}`, newest), 1)
 	if !slices.Equal(uids, uidRange(6, 15)) {
 		t.Fatalf("archived %v", uids)
@@ -175,7 +167,6 @@ func TestMailArchiveRestartsOnUIDValidityChange(t *testing.T) {
 	}
 }
 
-// A cursor from before UIDVALIDITY was kept ({"<account>": uid}) goes on where it was and learns the validity.
 func TestMailArchiveLegacyCursor(t *testing.T) {
 	m := &pagedMail{validity: 7}
 	m.add(1, 8)
@@ -188,7 +179,6 @@ func TestMailArchiveLegacyCursor(t *testing.T) {
 	}
 }
 
-// The first run reads only the newest page, as before: no gap below it.
 func TestMailArchiveFirstRunNewestPage(t *testing.T) {
 	m := &pagedMail{validity: 1}
 	m.add(1, 100)
@@ -201,7 +191,6 @@ func TestMailArchiveFirstRunNewestPage(t *testing.T) {
 	}
 }
 
-// A page of the hole that cannot be read keeps the hole for the next run (more), and nothing is archived twice.
 func TestMailArchiveHolePageFails(t *testing.T) {
 	m := &pagedMail{validity: 1, failOld: true}
 	m.add(1, 220)
@@ -222,7 +211,6 @@ func TestMailArchiveHolePageFails(t *testing.T) {
 	}
 }
 
-// An inbox that cannot be read at all leaves the cursor as it was.
 func TestMailArchiveUnreadableInbox(t *testing.T) {
 	m := &pagedMail{validity: 1}
 	m.add(1, 10)
@@ -240,38 +228,22 @@ func (failingMail) ListMessages(context.Context, mailwire.ListOptions) (*mailwir
 	return nil, errors.New("login failed")
 }
 
-type testArchive struct {
-	*portable.Archive
-	Mail
-}
+const (
+	mailArchivePage  = mailtest.ArchivePageSize
+	mailArchivePages = mailtest.ArchivePageLimit
+)
 
-const mailArchivePage = portable.ArchivePageSize
-const mailArchivePages = portable.ArchivePageLimit
-
-func (m *pagedMail) OpenArchive(cursor string) mailwire.Archive {
-	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
-}
-
-func (m *folderMail) OpenArchive(cursor string) mailwire.Archive {
-	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
-}
-
-func (m *multiReceiptMail) OpenArchive(cursor string) mailwire.Archive {
-	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
-}
-
-func (m failingMail) OpenArchive(cursor string) mailwire.Archive {
-	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
-}
-
-func (m *healthTestMail) OpenArchive(cursor string) mailwire.Archive {
-	return testArchive{portable.NewArchive(cursor, m.ListMessages, time.Now()), m}
-}
-
-// Exercise the same archive reader against injected account failures.
 func (c mailFixture) Changes(ctx context.Context, cursor string, _ int) ([]connector.ChatBatch, string, bool, error) {
 	round := c.h.startMailSync(kbMailPoll)
-	out, err := program.CollectArchive(ctx, c.h.mail.(program.ArchiveSource), cursor)
+	var (
+		out sdk.Changes
+		err error
+	)
+	if pf, ok := c.h.mail.(*programFixture); ok {
+		out, err = pf.Changes(ctx, cursor)
+	} else {
+		out, err = mailtest.CollectMockArchive(ctx, c.h.mail, cursor)
+	}
 	if err != nil {
 		return nil, cursor, false, err
 	}

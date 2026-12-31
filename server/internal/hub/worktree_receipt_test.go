@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -155,7 +156,7 @@ func TestWorktreeCreateReceiptRequiresFullCredentials(t *testing.T) {
 			})
 			w := httptest.NewRecorder()
 			worktreeReceiptRoutes(h).ServeHTTP(w, worktreeReceiptRequest(worktreeReceiptPath, worktreeReceiptBody, worktreeReceiptID, "device", role))
-			if w.Code != http.StatusForbidden || creates.Load() != 0 || allowed(principal{ID: "device", Role: role}, http.MethodPost, worktreeReceiptPath) {
+			if w.Code != http.StatusForbidden || creates.Load() != 0 || httpauth.Allowed(principal{ID: "device", Role: role}.Role, http.MethodPost, worktreeReceiptPath) {
 				t.Fatalf("restricted create: %d %s, creates=%d", w.Code, w.Body, creates.Load())
 			}
 		})

@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
@@ -66,15 +64,7 @@ func drainServiceWork(s *Service, timeout time.Duration, stopping bool) bool {
 	if stopping {
 		s.stopping.Store(true)
 	}
-	b := &s.relays
-	b.mu.Lock()
-	for id, t := range b.holds {
-		if t != nil {
-			t.Stop()
-		}
-		delete(b.holds, id)
-	}
-	b.mu.Unlock()
+	s.relays.StopHolds()
 	s.fleet.cards.StopReminders() // the planned times stay, for the card_reminders snapshot
 	s.supervise.mu.Lock()
 	if stopping {
@@ -87,7 +77,7 @@ func drainServiceWork(s *Service, timeout time.Duration, stopping bool) bool {
 	s.supervise.mu.Unlock()
 	timeout = cmp.Or(timeout, defaultShutdownDrainTimeout)
 	stage1 := []func(){
-		s.schedule().WaitInflight, s.relays.inflight.Wait, s.supervise.sentinelWg.Wait,
+		s.schedule().WaitInflight, s.relays.AwaitDelivery, s.supervise.sentinelWg.Wait,
 		s.parkWatchSweep.Wait, s.agentWaitWg.Wait, s.notifs.deliveryWG.Wait,
 		s.tasks.judging.Wait, s.tasks.recover.Wait, s.tasks.outcomeRuns.Wait,
 	}
@@ -106,7 +96,7 @@ func drainServiceWork(s *Service, timeout time.Duration, stopping bool) bool {
 		return true
 	}
 	s.logf("drain: timed out after %s waiting for in-flight work (%d scheduled task(s), %d relay handler(s) still running)",
-		timeout, s.schedule().InflightCount(), s.relays.inflightCount.Load())
+		timeout, s.schedule().InflightCount(), s.relays.InflightCount())
 	return false
 }
 func resumeServiceAfterHandover(s *Service) {
@@ -238,13 +228,6 @@ type handoverOwnerTurn struct {
 	At                       time.Time
 	Working, SinceInput, Agy bool
 }
-type handoverRelayMem struct {
-	db.DeliveryTries  // its fields are the payload's own
-	Sent, A2A         map[string][]time.Time
-	Woke, Quoted, Rnd map[string]time.Time
-	Owner             map[string]handoverOwnerTurn
-	Announced         []string
-}
 type handoverChannelPush struct {
 	Answered, Notified map[string]time.Time
 	StopSigs, Turns    []byte
@@ -306,8 +289,8 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 			}
 		}
 		for k, g := range b.pending {
-			if g.batchTo != "" || !g.batchUntil.IsZero() || g.digestUrgency != "" {
-				d.PendingMeta[k] = handoverPendingMeta{g.batchTo, g.digestUrgency, g.batchUntil.UTC()}
+			if g.BatchTo != "" || !g.BatchUntil.IsZero() || g.DigestUrgency != "" {
+				d.PendingMeta[k] = handoverPendingMeta{g.BatchTo, g.DigestUrgency, g.BatchUntil.UTC()}
 			}
 		}
 		for k, fs := range b.failSeen {
@@ -359,7 +342,7 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		}
 		for k, m := range d.PendingMeta {
 			if g, ok := b.pending[k]; ok {
-				g.batchTo, g.batchUntil, g.digestUrgency = m.To, m.Until, m.Urgency
+				g.BatchTo, g.BatchUntil, g.DigestUrgency = m.To, m.Until, m.Urgency
 				b.pending[k] = g
 			} else {
 				defMeta[k] = m
@@ -381,51 +364,8 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		}
 		return nil
 	}))
-	reg.Register(writerlease.NewParticipant("relay_mem", func(context.Context) (int, []byte, error) {
-		cut, b := time.Now().Add(-handoverDefaultMaxAge), &s.relays
-		b.mu.Lock()
-		d := handoverRelayMem{
-			Sent: writerlease.PackPairTimes(b.sent, cut, lim, 64), A2A: writerlease.PackPairTimes(b.a2aSent, cut, lim, 64),
-			Woke: writerlease.PruneTimeMap(b.woke, cut, lim), Quoted: writerlease.PruneTimeMap(b.quoted, cut, lim), Rnd: writerlease.PruneTimeMap(b.roundsFrom, cut, lim),
-			DeliveryTries: b.tries.Snapshot(cut, lim, 64), Owner: map[string]handoverOwnerTurn{},
-		}
-		for k, ot := range b.ownerTurns {
-			if !ot.at.Before(cut) {
-				d.Owner[k] = handoverOwnerTurn{ot.clientMsgID, ot.at.UTC(), ot.working, ot.workingSinceInput, ot.agyStatusUnknown}
-			}
-		}
-		if len(b.ownerNoticeAnnounced) > 0 {
-			keys := slices.Sorted(maps.Keys(b.ownerNoticeAnnounced))
-			d.Announced = keys[:min(len(keys), lim)]
-		}
-		b.mu.Unlock()
-		d.Owner = writerlease.CapMap(d.Owner, lim)
-		raw, err := writerlease.MarshalHandoverJSON(d)
-		return 1, raw, err
-	}, func(_ context.Context, ver int, raw []byte) error {
-		var d handoverRelayMem
-		if err := writerlease.UnmarshalHandoverJSON(ver, 1, raw, &d); err != nil {
-			return err
-		}
-		cut, b := time.Now().Add(-handoverDefaultMaxAge), &s.relays
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		writerlease.UnpackPairTimes(&b.sent, d.Sent, cut)
-		writerlease.UnpackPairTimes(&b.a2aSent, d.A2A, cut)
-		writerlease.CopyMapInto(&b.woke, writerlease.PruneTimeMap(d.Woke, cut, lim))
-		writerlease.CopyMapInto(&b.quoted, writerlease.PruneTimeMap(d.Quoted, cut, lim))
-		writerlease.CopyMapInto(&b.roundsFrom, writerlease.PruneTimeMap(d.Rnd, cut, lim))
-		b.tries.Restore(d.DeliveryTries, cut, lim, 64)
-		for k, ot := range d.Owner {
-			if !ot.At.Before(cut) {
-				writerlease.SetMapEntry(&b.ownerTurns, k, ownerTurn{ot.Msg, ot.At, ot.Working, ot.SinceInput, ot.Agy})
-			}
-		}
-		for _, k := range d.Announced {
-			writerlease.SetMapEntry(&b.ownerNoticeAnnounced, k, struct{}{})
-		}
-		return nil
-	}))
+	reg.Register(writerlease.NewParticipant("relay_mem", func(context.Context) (int, []byte, error) { return s.relays.ExportMemory() },
+		func(_ context.Context, ver int, raw []byte) error { return s.relays.ImportMemory(ver, raw) }))
 	reg.Register(writerlease.NewParticipant("channel_and_push_mem", func(context.Context) (int, []byte, error) {
 		now, cut := time.Now(), time.Now().Add(-handoverDefaultMaxAge)
 		keep := func(at time.Time) bool { return !at.Before(cut) }

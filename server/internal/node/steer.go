@@ -14,7 +14,7 @@ import (
 // steerBlocked covers local asks that have not reached the hub yet, and the
 // manager's pending cards that a runtime's working row may not show.
 func (n *Node) steerBlocked(id string) bool {
-	if n.hasPendingInteraction(id) || n.waitsForInput(id) || n.unrecordedSwitch(id) != nil {
+	if n.hasPendingInteraction(id) || n.waitsForInput(id) || n.books().Switches().Unrecorded(id) != nil {
 		return true
 	}
 	if n.state != nil {
@@ -23,7 +23,7 @@ func (n *Node) steerBlocked(id string) bool {
 			return true
 		}
 	}
-	return n.runtimes != nil && n.runtimes.compacting(id)
+	return n.runtimes != nil && n.runtimes.activeCompaction(id) != nil
 }
 
 // One interrupt, then wait for positive evidence of settlement. Only the

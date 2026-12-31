@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -54,9 +55,6 @@ var ownerResponses = []string{respondDecideYourself, respondNotAsked, respondExp
 
 // The supervision signals of a decision (supervise_signals.go).
 const (
-	sigRecheck      = "recheck"             // a decision waited over a day: confirm its facts and re-issue it, or close it
-	sigUndecidable  = "undecidable"         // a needs_user task with nothing the owner can answer: restate it, or close it
-	sigOwnerCannot  = "owner_cannot_answer" // the owner answered a decision with one of ownerResponses
 	workOwnerCannot = "owner_cannot_answer" // the work event that counts it (agents_routes.go)
 )
 
@@ -346,23 +344,22 @@ func findingDropTextMatchesDropOption(a *acceptance.Ask, text string) bool {
 	})
 }
 
-// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner. When freeText is true on a structured finding-drop card, the owner's custom reply is recorded for the supervisor and never authorizes dropping findings.
+// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner. When freeText is true on a structured finding-drop card, the owner's custom reply is recorded for the supervisor and never authorizes dropping findings. Only an option that drops findings needs them unchanged in the current report: any other answer settles the card however old its report is.
 func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.Ask, choice, leadsTo string, freeText bool) (acceptResult, error) {
 	if !ownerFindingDropRequested(ctx) || a.ByDefault {
 		return acceptResult{}, errFindingDropOwnerRequired
 	}
 	var drops []string
 	structured := hasFindingDropOption(a.Options)
-	if structured {
-		if err := validateFindingDropOptions(t, a.Options, a.AskedAt); err != nil {
-			return acceptResult{}, err
+	if structured && !freeText {
+		index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
+		if index < 0 {
+			return acceptResult{}, errDecisionOption
 		}
-		if !freeText {
-			index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
-			if index < 0 {
-				return acceptResult{}, errDecisionOption
+		if drops = a.Options[index].DropsFindings; len(drops) > 0 {
+			if err := validateFindingDropOptions(t, a.Options[index:index+1], a.AskedAt); err != nil {
+				return acceptResult{}, err
 			}
-			drops = a.Options[index].DropsFindings
 		}
 	}
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
@@ -404,8 +401,8 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.A
 		return acceptResult{}, err
 	}
 	completeDismissal()
-	s.signal(superviseSignal{
-		Todo: id, Kind: sigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
+	s.signal(supervisequeue.Signal{
+		Todo: id, Kind: supervisequeue.SigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
 		Detail: taskapp.FindingNotice(s.botLang(ctx), a.Reason, a.Options, row, grantedDrop),
 	})
 	return acceptResult{taken: true, supervisorHandled: true}, nil
@@ -608,7 +605,7 @@ func (s *Service) routeDecisionAnswer(ctx context.Context, conversation, id, ask
 		err = result.answered(&out, ownAsk{todo: id, round: asked})
 	}
 	if errors.Is(err, acceptance.ErrRoundOver) {
-		err = i18n.Err("assistant-feishu_cards.already_handled")
+		err = acceptance.RoundOverAs(i18n.Err("assistant-feishu_cards.already_handled"))
 	}
 	return item, out, err
 }
@@ -812,7 +809,7 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 	s.workEvent(ag.MachineID, ag.SessionID, workOwnerCannot, map[string]any{"todo": id, "response": response,
 		"supervisor": v.Supervisor, "why_owner": a.WhyOwner})
 	s.logf("task %s: the owner answered its decision %q: told its supervisor", id, response)
-	s.signal(superviseSignal{Todo: id, Kind: sigOwnerCannot, Key: response + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano),
+	s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigOwnerCannot, Key: response + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano),
 		Detail: response, Decision: s.signalDecision(ctx, a)})
 	return true, nil
 }
@@ -855,11 +852,7 @@ func (s *Service) releaseHold(ctx context.Context, id string) {
 
 // ownerDecisionReturned says the latest needs_user review is back with its supervisor, so neither its ask nor the bare review may still look like a live owner decision. Fixed responses deliberately keep their existing visibility rules.
 func ownerDecisionReturned(v *Supervision) bool {
-	if v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
-		return false
-	}
-	r := v.Reviews[len(v.Reviews)-1]
-	return r.Verdict == todobook.ReviewNeedsUser && (!r.RecheckAt.IsZero() || !r.RestateAt.IsZero() && r.OwnerResponse == "")
+	return v.OwnerDecisionReturned()
 }
 
 // agedTaskDecision is shared by the read-only digest and the recheck sweep. Only the sweep requires a recommendation and excludes park extensions.
@@ -958,7 +951,7 @@ func (s *Service) sweepDecisionAges(now time.Time, unread ...string) {
 		s.logf("task %s: its decision waited %s: back to its supervisor to confirm it", w.todo, schedule.HumanDuration(now.Sub(a.AskedAt)))
 		d := s.signalDecision(ctx, &a)
 		d.NeverDefault = d.NeverDefault || s.directionDecisionWaits(ctx, a.WhyOwner) // not on a fixed answer: "You decide" still decides one
-		s.signal(superviseSignal{Todo: w.todo, Kind: sigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: d})
+		s.signal(supervisequeue.Signal{Todo: w.todo, Kind: supervisequeue.SigRecheck, Key: "recheck@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Minutes: int(now.Sub(a.AskedAt).Minutes()), Decision: d})
 	}
 }
 
@@ -998,24 +991,24 @@ func (s *Service) raiseAgain(ctx context.Context, t Todo, returnedAt, now time.T
 }
 
 // undecidableSignal: supervised task t waits for the owner (needs_user) with nothing they can answer — no decision of its is up, or the one up recommends nothing — and its supervisor was not told yet: the signal that hands it back, once (kept on its latest review, so a restart does not tell it again).
-func (s *Service) undecidableSignal(ctx context.Context, t Todo, now time.Time) (superviseSignal, bool) {
+func (s *Service) undecidableSignal(ctx context.Context, t Todo, now time.Time) (supervisequeue.Signal, bool) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil || v.StateOf(t) != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	r := v.Reviews[len(v.Reviews)-1]
 	legacy := v.LegacyOwnerPriorityReview() != nil
 	if !r.RestateAt.IsZero() || !legacy && now.Sub(r.At) < decisionSettle {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	a, ok := s.accept.Ask(t.ID)
 	if !legacy && ok && a.IsDecision() && !a.Stale(taskFacts(t)) {
 		if a.AcceptedAt.IsZero() && a.Recommend != "" || !a.AcceptedAt.IsZero() && now.Sub(a.AcceptedAt) < decisionSettle {
-			return superviseSignal{}, false // answerable, or its answer is on its way to the agent
+			return supervisequeue.Signal{}, false // answerable, or its answer is on its way to the agent
 		}
 	}
 	if s.reporterStopped(ctx, t.Origin) {
-		return superviseSignal{}, false // signal would drop it under /stop (#3308): keep it untold until the user speaks
+		return supervisequeue.Signal{}, false // signal would drop it under /stop (#3308): keep it untold until the user speaks
 	}
 	_, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
 		n := len(v.Reviews)
@@ -1030,12 +1023,12 @@ func (s *Service) undecidableSignal(ctx context.Context, t Todo, now time.Time) 
 	})
 	if err != nil {
 		s.logf("task %s: undecidable: %v", t.ID, err)
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	if !changed {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	s.logf("task %s: waits for the owner with nothing they can answer: back to its supervisor to restate it", t.ID)
-	return superviseSignal{Todo: t.ID, Kind: sigUndecidable, Key: "undecidable@" + r.At.UTC().Format(time.RFC3339Nano),
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigUndecidable, Key: "undecidable@" + r.At.UTC().Format(time.RFC3339Nano),
 		Minutes: int(now.Sub(r.At).Minutes()), Detail: clip(oneLine(cmp.Or(r.Reason, r.Note)), 300)}, true
 }

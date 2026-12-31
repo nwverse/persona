@@ -10,7 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -115,7 +117,7 @@ func (n *Node) agyIdleGuarded(id, cwd string, checkGuestCwd bool) bool {
 		}
 	}
 	if checkGuestCwd {
-		if isGuest, _, _, _, _ := n.guestSessionInfoFast(id, cwd); isGuest {
+		if isGuest, _, _, _, _ := n.guests(nil).Lookup(id, cwd, false); isGuest {
 			return true
 		}
 	}
@@ -234,8 +236,7 @@ func (n *Node) runAgyIdleCompaction(ctx context.Context, h *runtimeConn, id stri
 	handOffSlot = true
 	go func() {
 		defer n.agyIdle.ReleaseSlot()
-		<-compaction.done
-		n.settleAgyIdle(run, compaction.result(), "idle")
+		n.settleAgyIdle(run, compaction.Wait(), "idle")
 	}()
 }
 
@@ -333,7 +334,7 @@ func (n *Node) sweepAgyIdleCompactions(ctx context.Context, now time.Time) {
 // context is close to the hard limit.
 func (n *Node) awaitSilentAgyCompaction(ctx context.Context, h *runtimeConn, id string) error {
 	active := n.runtimes.activeCompaction(id)
-	if active == nil || !active.silent {
+	if active == nil || !active.Silent() {
 		return nil
 	}
 	if n.agyIdle.Warming(id) {
@@ -342,8 +343,8 @@ func (n *Node) awaitSilentAgyCompaction(ctx context.Context, h *runtimeConn, id 
 		}
 	}
 	select {
-	case <-active.checkpoint:
-	case <-active.done:
+	case <-active.Checkpoint():
+	case <-active.Done():
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -371,7 +372,7 @@ func (n *Node) agyIdleCompactBeforeInput(ctx context.Context, h *runtimeConn, id
 	if err := n.agyRevokedGuest(id); err != nil {
 		return err
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfoFast(id, ""); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Lookup(id, "", false); isGuest {
 		return nil
 	}
 	row, ok := h.row(id)
@@ -392,10 +393,10 @@ func (n *Node) agyRevokedGuest(id string) error {
 	switch kind, revoked := n.state.RevokedGuestKind(id); {
 	case !revoked:
 		return nil
-	case kind == guestMeeting:
-		return errRoomRecord
+	case kind == sessionassistant.GuestMeeting:
+		return assistantguest.ErrRoomRecord
 	}
-	return errGuestAgent
+	return assistantguest.ErrAgent
 }
 
 // eligibleAgyCompact reports whether row on h may run an explicit require_idle_compact compaction before an input.
@@ -458,12 +459,12 @@ func (n *Node) compactAgyInput(ctx context.Context, h *runtimeConn, row proto.Se
 	if err != nil {
 		_ = finish(err)
 	} else {
-		checkpoint := compaction.checkpoint
+		checkpoint := compaction.Checkpoint()
 		if explicit {
 			checkpoint = nil
 		}
 		n.logger.Printf("agy %s: pre-input compaction with %d tokens (explicit=%t, warm=%t)", id, row.ContextTokens, explicit, match.Warm())
-		err = agy.AwaitIdleInput(ctx, compaction.done, checkpoint, func() error { return finish(compaction.result()) })
+		err = agy.AwaitIdleInput(ctx, compaction.Done(), checkpoint, func() error { return finish(compaction.Wait()) })
 	}
 	switch {
 	case !explicit:
@@ -473,7 +474,7 @@ func (n *Node) compactAgyInput(ctx context.Context, h *runtimeConn, row proto.Se
 	case !live() || n.segmentHasInteraction(id):
 		return refuse("the session changed during compaction")
 	}
-	return compaction.generation, nil
+	return compaction.Generation(), nil
 }
 
 func (n *Node) agyNow() time.Time { return n.agyIdle.Now() }

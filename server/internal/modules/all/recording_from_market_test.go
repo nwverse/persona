@@ -34,8 +34,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/sdk/go/ext"
-	recordingext "github.com/nwverse/persona/server/extensions/recording"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
@@ -56,18 +54,7 @@ import (
 
 const (
 	marketMeeting = "88888888-8888-4888-8888-888888888888"
-	marketProgram = "PERSONA_TEST_RECORDING_PROGRAM"
 )
-
-// The package's program is this test binary: the build under test has no recording subcommand to run.
-func init() {
-	if version := os.Getenv(marketProgram); version != "" {
-		program := recordingext.Program()
-		program.Version = version
-		ext.Main(program)
-		os.Exit(0)
-	}
-}
 
 // marketRecordingStore is the settings and extension rows that outlive a manager's restart.
 type marketRecordingStore struct {
@@ -85,6 +72,12 @@ func (s *marketRecordingStore) Extensions(context.Context) ([]extension.Record, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Collect(maps.Values(s.rows)), nil
+}
+
+func (s *marketRecordingStore) HasUninstallStopShell(ctx context.Context, id string) (bool, error) {
+	var stopped bool
+	_, err := s.Setting(ctx, "migrations.builtin_stop_shell."+id, &stopped)
+	return stopped, err
 }
 
 func (s *marketRecordingStore) PutExtension(_ context.Context, r extension.Record) error {
@@ -208,12 +201,9 @@ func newMarketRecording(t *testing.T, change func(manifest map[string]any)) *mar
 	if err != nil {
 		t.Fatal(err)
 	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	bin := standaloneRecordingBinary(t)
 	pkg := tarball(t, map[string]string{extension.ManifestFile: string(raw),
-		"bin/recording": fmt.Sprintf("#!/bin/sh\necho $$ >>'%s'\n%s=%s exec '%s' \"$@\"\n", filepath.Join(m.dir, "starts"), marketProgram, manifest["version"], self)})
+		"bin/recording": fmt.Sprintf("#!/bin/sh\necho $$ >>'%s'\nexec '%s' \"$@\"\n", filepath.Join(m.dir, "starts"), bin)})
 	files := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(pkg) }))
 	t.Cleanup(files.Close)
 	if err := os.WriteFile(m.ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: files.Certificate().Raw}), 0o600); err != nil {
@@ -553,13 +543,13 @@ func TestRecordingTakesOverTheBuiltInsRow(t *testing.T) {
 	withoutBuiltInRecording(t)
 	m := newMarketRecording(t, nil)
 	m.save(db.ModuleSwitch{Enabled: []string{"recording"}})
-	manifest, err := extension.Parse(recordingext.Manifest)
+	manifest, err := extension.Parse(retiredRecordingManifest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	at := time.Now().Add(-time.Hour)
 	m.store.rows["recording"] = extension.Record{ID: "recording", Source: extension.SourceBuiltin, Version: manifest.Version,
-		Manifest: recordingext.Manifest, Granted: manifest.Permissions, Config: json.RawMessage(`{}`), Enabled: true, InstalledAt: at, UpdatedAt: at}
+		Manifest: retiredRecordingManifest, Granted: manifest.Permissions, Config: json.RawMessage(`{}`), Enabled: true, InstalledAt: at, UpdatedAt: at}
 	m.restart()
 	m.absent("the built-in's row alone")
 	m.install()
@@ -886,7 +876,7 @@ func TestTheBuiltInWaitsForItsNewPermission(t *testing.T) {
 	}
 	m := newMarketRecording(t, nil)
 	m.save(db.ModuleSwitch{Enabled: []string{"recording"}})
-	manifest, err := extension.Parse(recordingext.Manifest)
+	manifest, err := extension.Parse(retiredRecordingManifest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -894,7 +884,7 @@ func TestTheBuiltInWaitsForItsNewPermission(t *testing.T) {
 	earlier.Hub = []string{extension.ScopeKBRead}
 	at := time.Now().Add(-time.Hour)
 	m.store.rows["recording"] = extension.Record{ID: "recording", Source: extension.SourceBuiltin, Version: "0.0.1",
-		Manifest: recordingext.Manifest, Granted: earlier, Config: json.RawMessage(`{}`), Enabled: true, InstalledAt: at, UpdatedAt: at}
+		Manifest: retiredRecordingManifest, Granted: earlier, Config: json.RawMessage(`{}`), Enabled: true, InstalledAt: at, UpdatedAt: at}
 	m.restart()
 	p := m.manager.Instance("recording").Package()
 	if p == nil || p.PendingBuiltin == nil || p.Problem != "" {
@@ -1036,6 +1026,9 @@ func TestACrashedPackageOfARemovedMarketDoesNotComeBack(t *testing.T) {
 	if !meetingbook.RecordingCompiled() {
 		t.Skip("this build has no built-in recording program")
 	}
+	saved := host.RestartFirst
+	host.RestartFirst = 200 * time.Millisecond      // tried again soon after a crash
+	t.Cleanup(func() { host.RestartFirst = saved }) // after the manager stopped
 	m := newMarketRecording(t, nil)
 	m.save(db.ModuleSwitch{Enabled: []string{"recording"}})
 	m.restart()

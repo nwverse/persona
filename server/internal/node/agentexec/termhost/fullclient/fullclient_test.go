@@ -46,9 +46,9 @@ esac
 }
 
 const (
-	fullIdle   = `  while :; do sleep 0.05; done`
+	fullIdle   = `  while :; do printf ' '; sleep 0.05; done`
 	fullFlood  = `  exec yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
-	fullSizing = `  last=""; while :; do s=$(stty size); if [ "$s" != "$last" ]; then echo "size $s"; last=$s; fi; sleep 0.05; done`
+	fullSizing = `  last=""; while :; do s=$(stty size); if [ "$s" != "$last" ]; then echo "size $s"; last=$s; fi; printf ' '; sleep 0.05; done`
 )
 
 // fullHub plays the hub: it records what the node sends about full clients.
@@ -312,7 +312,7 @@ func TestFullClientEventsForOtherClientsAreIgnored(t *testing.T) {
 
 func TestFullClientWithoutAHerdrSessionIsUnsupported(t *testing.T) {
 	hosts := herdrHosts(&herdr.Client{Bin: fakeFullHerdrBin(t, fullIdle), Socket: "/not/a/session.sock"})
-	m := NewManager(&Views{}, NewLink(nil, hosts, scrub.NewSecretScrubber()), testSite{})
+	m := NewManager(&Views{}, NewLink(nil, hosts, scrub.NewSecretScrubber().ReadOnly()), testSite{})
 	_, err := m.Open(context.Background(), json.RawMessage(`{"client_id":"c","cols":80,"rows":24}`))
 	if err == nil || !strings.HasPrefix(err.Error(), "unsupported") {
 		t.Fatalf("open = %v", err)

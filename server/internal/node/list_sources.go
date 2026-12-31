@@ -6,8 +6,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,6 +52,8 @@ type cliSource interface {
 	coldCompaction
 	// steerBeforeEscape runs this CLI's check immediately before the steer Escape; nil when it has none.
 	steerBeforeEscape(ctx context.Context, id, pane string, opts sendOpts) error
+	// checkUltracodeStart refuses a new session of this CLI that asks for ultracode where it cannot be had.
+	checkUltracodeStart(ctx context.Context) error
 }
 
 // rolloutReader is a CLI whose conversation file is a rollout rather than a <id>.jsonl Claude transcript. Only
@@ -102,8 +106,9 @@ func (plainCLI) live(r *listedPane) liveRow { return r }
 func (plainCLI) status(_ string, a host.Agent, _ time.Time, _ *listRound) string {
 	return a.AgentStatus
 }
-func (plainCLI) owesTranscript(string) bool           { return false }
-func (plainCLI) restored(*proto.Session, record.View) {}
+func (plainCLI) checkUltracodeStart(context.Context) error { return ultracode.OtherAgent() }
+func (plainCLI) owesTranscript(string) bool                { return false }
+func (plainCLI) restored(*proto.Session, record.View)      {}
 func (c plainCLI) canBypass(s *proto.Session, _ *listRound) bool {
 	return c.n.hooks.CanBypass(s.SessionID)
 }
@@ -119,7 +124,7 @@ func (plainCLI) contextSources(*proto.Session, bool) (profile, path string, tool
 
 // fillWindow is the generic launcher lookup every CLI without its own usage source keeps.
 func (c plainCLI) fillWindow(s *proto.Session, _ *agyRound) {
-	if s.ContextWindow != 0 && s.ContextWindow != claudeWindow {
+	if s.ContextWindow != 0 && s.ContextWindow != transcriptindex.ClaudeWindow {
 		return
 	}
 	l, ok := c.n.managed.Launcher(s.Launcher)
@@ -130,7 +135,7 @@ func (c plainCLI) fillWindow(s *proto.Session, _ *agyRound) {
 	if s.RequestedModel != nil {
 		req = *s.RequestedModel
 	}
-	w := launcherContextWindow(l, int(s.ContextTokens), s.Model, req)
+	w := transcriptindex.LauncherContextWindow(l, int(s.ContextTokens), s.Model, req)
 	if w > 0 {
 		s.ContextWindow = proto.Tokens32(w)
 		if existing := s.ContextBreakdown(); existing != nil {

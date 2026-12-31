@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -54,7 +55,7 @@ const (
 )
 
 // stopRounds and stopWait bound session.stop: each round presses Ctrl+C twice and waits up to stopWait for the agent
-// to leave its pane. A working Claude takes a round to interrupt its turn and another to quit (tests shorten them).
+// to leave its pane. A working Claude takes a round to interrupt its turn and another to quit (tests doctor.Shorten them).
 var (
 	stopRounds = 3
 	stopWait   = 2 * time.Second
@@ -63,7 +64,7 @@ var (
 // retire stops session id's agent when it is still and keeps its pane, or closes the pane when closeTerminal (the
 // user's "Archive and close", or the owner's setting to close an Agent's terminal when its session ends, #10355);
 // done false (and no error) when it was not running. With afterExit, an Agent that already quit has the marked, idle
-// shell it left closed too (closeAfterExit: Herdr only, refused when anything else is in it). cause is what the
+// shell it left closed too (reclaim.AfterExit verifies the original pane and shell). cause is what the
 // close records: an automatic one (idle, task_completed) keeps the supervisor's resume, anything else is the user's;
 // an after-exit close keeps the cause the Agent stopped with.
 // retireActivityGuard carries the session activity version and pane observed by the manager before requesting a
@@ -138,7 +139,7 @@ func (n *Node) retire(ctx context.Context, id string, closeTerminal, afterExit b
 		if !afterExit || guard.Active {
 			return false, "", nil
 		}
-		done, err = n.closeExited(ctx, id)
+		done, err = n.reclaimer().CloseExited(ctx, id, nil)
 		return done, "", err
 	}
 	defer unlock()
@@ -204,7 +205,7 @@ func (n *Node) checkRetireRuntimeIdle(ctx context.Context, id string) error {
 }
 
 func (n *Node) retireRuntimeGuarded(ctx context.Context, h *runtimeConn, expectGen, _ uint64, id string, cause proto.StopCause, guard retireActivityGuard) (bool, string, error) {
-	if n.restarting(id) {
+	if n.switching().UnderWay(id) {
 		return false, "", refusal(notRetirable, "still starting", nil)
 	}
 	rctx, rcancel := context.WithCancel(ctx)
@@ -340,7 +341,7 @@ func (n *Node) runtimeStopCause(ctx context.Context, h *runtimeConn, id string, 
 	}
 	wrote := func(v int64, was proto.StopCause) { at, recordCause = v, was }
 	if durable && cause == proto.StopUser {
-		return undo, n.saveStopCause(ctx, id, cause, wrote)
+		return undo, n.SaveStopCause(ctx, id, cause, wrote)
 	}
 	wrote(n.state.Stopped(id, cause))
 	return undo, nil
@@ -427,7 +428,7 @@ func (n *Node) currentSessionActivity(id string, a host.Agent) (rev int64, updat
 	}
 	if a.Agent == traexAgent {
 		if t, ok := n.traexThread(id); ok {
-			if u := t.updated(); !u.IsZero() && (updatedAt.IsZero() || u.After(updatedAt)) {
+			if u := t.Updated(); !u.IsZero() && (updatedAt.IsZero() || u.After(updatedAt)) {
 				updatedAt = u
 			}
 		}
@@ -435,16 +436,10 @@ func (n *Node) currentSessionActivity(id string, a host.Agent) (rev int64, updat
 	return rev, updatedAt, hasTranscript
 }
 
-// closeExited closes the shell session id's agent left when it quit (closeAfterExit), under the recovery lock its
-// caller holds; done false when there is no such shell. Its stop cause stays as it was.
-func (n *Node) closeExited(ctx context.Context, id string) (bool, error) {
-	return n.closeExitedChecked(ctx, id, nil)
-}
-
 // closeIdleTerminal applies the owner's close-on-end setting without bypassing automatic retirement's guard.
 // The running Agent's Close and an already exited Agent's shell both recheck input at their irreversible boundaries.
 func (n *Node) closeIdleTerminal(ctx context.Context, id string, cause proto.StopCause) (stopped, closed bool, err error) {
-	if !n.terminalReclaimAllowed(ctx, id, agentTerminalGrace()) {
+	if !n.reclaimer().Automatic(terminalGrace()).Allowed(ctx, id) {
 		stopped, err = n.stopWithGuard(ctx, id, true, cause, true)
 		return stopped, false, err
 	}
@@ -466,7 +461,7 @@ func (n *Node) closeIdleTerminal(ctx context.Context, id string, cause proto.Sto
 		err = n.closeWithCauseChecked(ctx, id, cause, before)
 		stopped, closed = err == nil, err == nil
 	} else {
-		closed, err = n.closeExitedChecked(ctx, id, before)
+		closed, err = n.reclaimer().CloseExited(ctx, id, before)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return false, false, ctxErr
@@ -485,49 +480,6 @@ func (n *Node) checkAutomaticStop(ctx context.Context, id string) error {
 		return refusal(notRetirable, "input is pending or was received within the last 10 minutes", nil)
 	}
 	return nil
-}
-
-func (n *Node) closeExitedChecked(ctx context.Context, id string, before func() error) (bool, error) {
-	if !validID(id) {
-		return false, fmt.Errorf("invalid session id %q", id)
-	}
-	if err := n.switchingRefusal(id); err != nil {
-		return false, err
-	}
-	unlock := n.execution().Writes().Take(id)
-	defer unlock()
-	if before != nil {
-		if err := before(); err != nil {
-			return false, err
-		}
-	}
-	if _, running := n.agent(id); running {
-		return false, refusal(notRetirable, "the agent is running again", nil)
-	}
-	st, mine := n.state.Get(id)
-	if !mine {
-		return false, nil // not Persona's: never closed
-	}
-	pane := st.Pane()
-	if pane == "" {
-		p, _ := n.keptPane(id)
-		pane = p.PaneID
-	}
-	if host.ParsePane(pane).Kind == host.Orca {
-		h, ref, err := n.paneHost(pane)
-		if err != nil {
-			return false, err
-		}
-		o, ok := h.(*orcaHost)
-		if !ok {
-			return false, unsupported(h)
-		}
-		return n.closeStoppedOrca(ctx, o, id, ref.String(), st, before)
-	}
-	if pane == "" || host.ParsePane(pane).Kind != host.Herdr {
-		return false, nil // no shell it left that Persona can tell apart safely: kept, as before
-	}
-	return n.closeAfterExit(ctx, id, st, before)
 }
 
 // stop quits session id's agent and keeps its pane (retire: only one that is still); stopped false (and no error)
@@ -550,7 +502,7 @@ func (n *Node) resolveStopRuntime(ctx context.Context, id string) error {
 		return nil
 	}
 	if n.hasOwnSession(id) || n.agyPaneRow(id) ||
-		n.isAssistantSession(id) || n.runtimeAssistant(id) || n.externalCodex(id) || n.restarting(id) {
+		n.isAssistantSession(id) || n.runtimeAssistant(id) || n.externalCodex(id) || n.switching().UnderWay(id) {
 		return nil
 	}
 	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
@@ -618,18 +570,18 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		return false, err
 	}
 	if cause == proto.StopUser {
-		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
+		if err := n.SaveStopCause(ctx, id, proto.StopUser); err != nil {
 			return false, err
 		}
 		defer n.state.Stopped(id, cause)
 		if n.peer != nil {
-			if ok, rerr := sessionexec.RecheckStopPane(ctx, id, a.PaneID, n.refreshPaneStrict, func(s string) (string, bool) { cur, ok := n.agent(s); return cur.PaneID, ok }, func(p string) (bool, string) { v := n.panes.View(); return v.AgentIn(p), v.Session(p) }, func() error { return n.agyStopAbsentVerdict(origID, id) }, orca.TerminalChangedRefusal); rerr != nil || !ok {
+			if ok, rerr := sessionexec.RecheckStopPane(ctx, id, a.PaneID, n.RefreshPaneStrict, func(s string) (string, bool) { cur, ok := n.agent(s); return cur.PaneID, ok }, func(p string) (bool, string) { v := n.panes.View(); return v.AgentIn(p), v.Session(p) }, func() error { return n.agyStopAbsentVerdict(origID, id) }, orca.TerminalChangedRefusal); rerr != nil || !ok {
 				return false, rerr
 			}
 		}
 	}
 	if conversation, isCompanion := agyConversationID(origID); isCompanion && id != origID {
-		// The routed unique pane could gain a twin or move while saveStopCause/stoppable ran; never
+		// The routed unique pane could gain a twin or move while SaveStopCause/stoppable ran; never
 		// Ctrl+C one pane while raw attribution now shows more than one.
 		if err := n.agyCompanionStopRecheck(conversation, id); err != nil {
 			return false, err
@@ -644,7 +596,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	}
 	stopped, err = n.quitAgentChecked(ctx, id, a.PaneID, before)
 	if herdr.IsPaneNotFound(err) {
-		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
+		if err := n.reclaimer().ConfirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
 			return false, err
 		}
 	} else if err != nil || !stopped {
@@ -664,27 +616,12 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	return stopped, nil
 }
 
-func (n *Node) refreshPaneStrict(ctx context.Context, pane string) error {
+func (n *Node) RefreshPaneStrict(ctx context.Context, pane string) error {
 	h, _, err := n.paneHost(pane)
 	if err != nil {
 		return err
 	}
 	return n.refreshHostForPaneStrict(ctx, h, pane)
-}
-
-// confirmHerdrPaneGone reconciles pane_not_found against current discovery for moved or reused panes.
-func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error {
-	return sessionexec.ConfirmPaneGone(ctx, id, pane, n.refreshPaneStrict,
-		func(s string) bool { _, running := n.panes.View().AgentOK(s); return running },
-		func(p string) bool {
-			l, _ := n.panes.View().LayoutOf(host.ParsePane(p).Kind)
-			for row := range l.Panes() {
-				if row.PaneID == p {
-					return true
-				}
-			}
-			return false
-		}, orca.TerminalChangedRefusal)
 }
 
 // stoppable checks that session id's agent may be stopped now (retire: only a still one) and holds its typing lock
@@ -716,7 +653,7 @@ func (n *Node) stoppable(ctx context.Context, id string, retire bool) (unlock fu
 			if n.isAssistantSession(id) || n.runtimeAssistant(id) {
 				return no(notRetirable, "assistant conversations are not stopped")
 			}
-			if n.restarting(id) {
+			if n.switching().UnderWay(id) {
 				return no(notRetirable, "still starting")
 			}
 			if r := n.starts.get(id); r != nil && r.ended.IsZero() {
@@ -736,9 +673,9 @@ func (n *Node) stoppable(ctx context.Context, id string, retire bool) (unlock fu
 	case n.externalCodex(id) || h != nil || known || terminalOnly:
 		return no(noTerminal, "this session belongs to another tool")
 	}
-	if n.restarting(id) {
+	if n.switching().UnderWay(id) {
 		// Refused at once rather than after the lock below, which a message carrying out a launcher switch holds for
-		// minutes: stopping the agent it starts then would leave the switch for nothing (launcher_switch.go).
+		// minutes: stopping the agent it starts then would leave the switch for nothing (sessionexec/switchflow/launcher.go).
 		return no(notRetirable, "still starting")
 	}
 	unlock = n.execution().Writes().Take(id) // not while a message is on its way in (a send may be resuming it right now)
@@ -923,9 +860,9 @@ func (n *Node) claudePinsOtherProfile(launcher, profile string) bool {
 	m, hasManaged := n.managed.Launcher(launcher)
 	managedDir, hasDir := "", false
 	if hasManaged {
-		managedDir, hasDir = providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]
+		managedDir, hasDir = modelswitch.ProviderEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]
 	}
-	return claude.LauncherPinsOtherProfile(launcher, profile, n.home, managedDir, hasManaged, hasDir, n.cachedLaunchers(), sameScopePath)
+	return claude.LauncherPinsOtherProfile(launcher, profile, n.home, managedDir, hasManaged, hasDir, n.cachedLaunchers(), nodeassistant.SameScopePath)
 }
 
 // resumeWith is how a Claude session that is not running comes back, by a message (send) or by a start that resumes
@@ -941,7 +878,7 @@ func (n *Node) resumeWith(id string, opts sendOpts) resumed {
 	if filepath.IsAbs(st.ConfigDir()) && !n.isAssistantSession(id) {
 		r.execution.ConfigDir = st.ConfigDir()
 	}
-	r.cwd, r.execution.ConfigDir = claude.ResolveResume(n.claudeTranscript(id, true), n.transcriptPath(id), n.home, r.launcher, r.cwd, r.execution.ConfigDir, n.isAssistantSession(id), n.transcriptMeta, n.claudePinsOtherProfile, nodeassistant.W122GuestClaudeProjectName, sameScopePath)
+	r.cwd, r.execution.ConfigDir = claude.ResolveResume(n.claudeTranscript(id, true), n.transcriptPath(id), n.home, r.launcher, r.cwd, r.execution.ConfigDir, n.isAssistantSession(id), n.transcriptMeta, n.claudePinsOtherProfile, sessionassistant.ClaudeProjectName, nodeassistant.SameScopePath)
 	r.mode, r.effort = n.modesOf(id)
 	return r
 }
@@ -1108,7 +1045,7 @@ var codexResumeWait = 60 * time.Second
 
 // resumeCodex runs `<launcher words> resume <id> -- <message>` (through codex-start, like a new Codex, in the thread's
 // directory) in a new tab and waits until the engine shows that Codex in it. In a pane it was given (adoptedPane: a
-// switch between engines, engine_switch.go) it runs there once its shell is at rest.
+// switch between engines, sessionexec/switchflow/move.go) it runs there once its shell is at rest.
 func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string, st codexResume, argv []string, prompt, ws, tabName string) error {
 	if st.visitor {
 		if codexOnRemote(argv) || n.codexScriptRemote(st.launcher, argv) {
@@ -1175,7 +1112,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(localInvocation(n.bin, shellQuote)+" codex-start "+localShellQuote(file), shellQuote, shells...), shells...) // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
-			return modelswitch.UnconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
+			return modelswitch.UnconfirmedStart(err) // a switch's message may be in it (sessionexec/switchflow/move.go)
 		}
 		return err // the tab is closed: no pane to bind
 	}
@@ -1227,7 +1164,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 			paneText, _ := n.readPane(context.WithoutCancel(ctx), pane, "recent-unwrapped", 30)
 			err := fmt.Errorf("Codex 没有在新标签页里接上会话 %s\n%s", id, lastLines(paneText, 12))
 			if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
-				return modelswitch.UnconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
+				return modelswitch.UnconfirmedStart(err) // a switch's message may be in it (sessionexec/switchflow/move.go)
 			}
 			return err
 		case <-time.After(500 * time.Millisecond):
@@ -1257,7 +1194,7 @@ func (n *Node) restoreArchivedCodex(ctx context.Context, id string) error {
 
 // newTab opens a tab in workspace ws for cwd, named tabName (or agent-<n>); with no workspace, a new one named after
 // the directory, whose first tab it is. Its shell starts with startShellEnv where the engine takes one (startenv.go).
-// The pane is marked as Persona's (personaTabToken, the session id when it is already known): once its agent exits,
+// The pane is marked as Persona's (reclaim.TabToken, the session id when it is already known): once its agent exits,
 // the tab stays with the shell, linked to the session (personatab.go).
 func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabName, id string) (*host.Created, error) {
 	ts := taskSpaceIn(ctx, launch)
@@ -1295,7 +1232,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 		// Orca opens the tab in the worktree that holds cwd: one Orca just made for this Agent (worktree.add) has a first
 		// shell that is Persona's, gone now as after a start into the workspace by id (#17050).
 		if _, orca := launch.(*orcaHost); orca && err == nil && created.SpaceID != "" {
-			n.closeWorktreeShells(ctx, launch, created.SpaceID, created.Pane.String())
+			n.reclaimer().CloseWorktreeShells(ctx, launch, created.SpaceID, created.Pane.String())
 		}
 	} else {
 		created, err = createStartSlotWithDir(ctx, launch, n.dir, ws, cwd, tabLabel(tabName, n.tabLabels(ctx, launch, ws)))
@@ -1308,7 +1245,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 			if ts != nil && created != nil && created.SpaceID == "" {
 				created.SpaceID = ws
 			}
-			n.closeWorktreeShells(ctx, launch, cmp.Or(created.SpaceID, ws), created.Pane.String()) // the Agent's tab is the worktree's tab now
+			n.reclaimer().CloseWorktreeShells(ctx, launch, cmp.Or(created.SpaceID, ws), created.Pane.String()) // the Agent's tab is the worktree's tab now
 		}
 	}
 	if err != nil {
@@ -1316,7 +1253,7 @@ func (n *Node) newTab(ctx context.Context, launch host.Launcher, cwd, ws, tabNam
 	}
 	n.forgetPane(created.Pane.String()) // a new tab: whatever ran in a pane of its id before, nothing runs in it yet
 	ts.opened(created.SpaceID)
-	n.markPersonaTab(ctx, launch, created.Pane, id)
+	n.reclaimer().MarkTab(ctx, launch, created.Pane, id)
 	markTaskTerminal(ctx, launch, created.Pane)
 	if h, ok := launch.(*orcaHost); ok {
 		h.markOrcaTerminal(ctx, created.Pane, id)

@@ -67,11 +67,9 @@ type Machine struct {
 	lastSeen       time.Time
 	// sessions is the manager's last list. A list once kept is never changed in place, only replaced (a change copies
 	// it first): keptSessions hands it out without a copy, to be read after m.mu is let go.
-	sessions             []proto.Session
-	deletedConversations map[string]proto.Session // Permanent manager tombstones, overlaid on delayed inventories; guarded by mu.
-	responseMu           sync.Mutex
-	responseFences       map[string]*conversationResponseFence
-	listedOnce           bool // a list of its sessions came since the hub started (hadList)
+	sessions      []proto.Session
+	conversations sessioncache.Conversations
+	listedOnce    bool // a list of its sessions came since the hub started (hadList)
 	// lists decodes the manager's lists (fleet.sessions), only the sessions whose bytes changed (fleet_link.go).
 	lists proto.SessionListDecoder
 	// fleetList is the patch base, before local changes such as the deleted-conversation overlay. Its lock orders
@@ -84,9 +82,9 @@ type Machine struct {
 	archivedAt   map[string]int
 	archivedBy   string
 	archivedList sessioncache.ArchivedList
-	// raws are the bytes each session of the list rawsOf names came in, by id ("" for an id the list names twice),
-	// when that list was decoded from them: a list kept any other way since has none (rawsFor). Never changed: a new
-	// list gets a new map.
+	// raws are the bytes each session of the list rawsOf names came in, by id ("" for one named twice, no entry for a
+	// deleted one), when that list was decoded from them: a list kept any other way since has none (rawsFor). Never
+	// changed: a new list gets a new map.
 	raws   map[string]string
 	rawsOf keptList
 	// kept rows are the sessions' rows as last pushed, by id (encodeKept), in the sessioncache KeptBook; never
@@ -264,6 +262,7 @@ func (m *Machine) snapshot() proto.Machine {
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
+	s.PreviewURL = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.PreviewURL)
 	if m.lastSeen.After(s.LastSeen) { // the session lists the hub got since the manager's last report
 		s.LastSeen = m.lastSeen
 	}
@@ -324,7 +323,7 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 			resultErr = rpc.NotSent(resultErr)
 		}
 	}()
-	if err := m.deletedCall(method, params); err != nil {
+	if err := sessioncache.DeletedCall(method, params, m.keptSessions, m.conversationDeleted); err != nil {
 		return err
 	}
 	m.mu.Lock()
@@ -365,7 +364,7 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	if err := p.Call(ctx, method, params, out); err != nil {
 		return err
 	}
-	return m.deletedCall(method, params)
+	return sessioncache.DeletedCall(method, params, m.keptSessions, m.conversationDeleted)
 }
 
 // reachable: a call would go out now (call answers errOffline otherwise).
@@ -509,44 +508,23 @@ func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
 
 func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) []proto.Session {
 	list = sessioncache.NormalizeLegacyOrigins(list)
-	var newDeletions []string
-	for _, row := range list {
-		if row.IsDeleted() && !m.conversationDeleted(row.SessionID) {
-			newDeletions = append(newDeletions, row.SessionID)
-		}
-	}
-	slices.Sort(newDeletions)
-	newDeletions = slices.Compact(newDeletions)
-	for _, id := range newDeletions {
-		defer m.lockConversationResponse(id)()
-	}
+	defer m.conversations.LockNew(list, m.conversationDeleted)()
 	m.mu.Lock()
-	for _, row := range list {
-		if row.IsDeleted() {
-			if m.deletedConversations == nil {
-				m.deletedConversations = map[string]proto.Session{}
-			}
-			m.deletedConversations[row.SessionID] = row
-		}
-	}
+	m.conversations.Observe(list)
 	if incomplete {
 		list, raws, m.archived, m.archivedAt = sessioncache.MergeIncompleteMachineLists(list, raws, m.archivedList.Without(m.sessions), m.archived, m.archivedAt)
 		m.archivedList.Reset()
 	}
-	if len(m.deletedConversations) > 0 {
-		list = m.overlayDeletedLocked(list)
-		raws = nil // A delayed row's original bytes must not bypass the tombstone.
-	}
+	list, m.raws = m.conversations.Inventory(list, raws)
 	defer m.forgetChats(sessioncache.BotChatsGone(m.sessions, list)) // once m.mu is free
-	m.sessions, m.listedOnce = list, true
-	m.raws, m.rawsOf = sessioncache.RawsByID(list, raws), keptList{}
+	m.sessions, m.listedOnce, m.rawsOf = list, true, keptList{}
 	if m.raws != nil {
 		m.rawsOf = keptListOf(list)
 	}
 	m.lastSeen = time.Now().UTC()
 	listed := make(map[string]bool, len(list))
-	for _, s := range list {
-		listed[s.SessionID] = true
+	for i := range list {
+		listed[list[i].SessionID] = true
 	}
 	// An archived row told apart (archived) is still the manager's, as when it came in the list.
 	gone := func(id string) bool {

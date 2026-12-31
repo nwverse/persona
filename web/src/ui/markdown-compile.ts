@@ -11,7 +11,8 @@ import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import { replyBreaks, remarkSoftBreaks } from "./reply-breaks";
 import { compactHast, type RenderRoot } from "./markdown-ir";
 import { hasMath, linkify, normalizeMath, textPaths } from "./markdown-syntax";
-import { rehypeAgentEmbeds, rehypeLinkedCode, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
+import { rehypeAgentEmbeds, rehypeLinkedCode, rehypePathLinks, rehypePersonPills, rehypeTableBreaks } from "./markdown-rehype";
+import { extractMarkdownPersonCandidates } from "../lib/person-refs";
 
 export type MarkdownCompileRequest = {
   /** The message's Markdown text as written (before math/link normalization). */
@@ -32,6 +33,8 @@ export type MarkdownCompileRequest = {
   linkable: string[];
   /** Paths whose labels shorten to a unique suffix when linked (an authored machine file link). */
   shorten: string[];
+  /** Person queries resolved by people_lookup: they become inline person pills (rehypePersonPills). */
+  people?: string[];
 };
 
 export type MarkdownCompileResult = {
@@ -39,11 +42,13 @@ export type MarkdownCompileResult = {
   tree: RenderRoot;
   /** Paths the text names, for the machine presence lookup (ui/PathLinks.tsx). */
   paths: string[];
+  /** Candidate person identifiers found in the text, for batched people_lookup resolution. */
+  people: string[];
   /** Whether the preprocessed text has a formula (KaTeX pending/loading). */
   hasMath: boolean;
 };
 
-export type PreparedMarkdown = { md: string; paths: string[]; hasMath: boolean };
+export type PreparedMarkdown = { md: string; paths: string[]; people: string[]; hasMath: boolean };
 
 /** The cache key of the preprocessing step: the text and the two flags that change what it writes. */
 export function markdownPrepKey(source: string, lineBreaks: boolean, sharePreview: boolean): string {
@@ -52,10 +57,10 @@ export function markdownPrepKey(source: string, lineBreaks: boolean, sharePrevie
 
 /** Bare-link/path/math preprocessing: the single source both the worker and the synchronous fallback use. */
 export function prepareMarkdown(source: string, opts: { lineBreaks: boolean; sharePreview: boolean }): PreparedMarkdown {
-  if (opts.sharePreview) return { md: linkify(source, { math: false }), paths: [], hasMath: false };
+  if (opts.sharePreview) return { md: linkify(source, { math: false }), paths: [], people: [], hasMath: false };
   const lines = opts.lineBreaks ? replyBreaks(source) : source;
   const md = linkify(normalizeMath(lines), { math: true });
-  return { md, paths: textPaths(source), hasMath: hasMath(md) };
+  return { md, paths: textPaths(source), people: extractMarkdownPersonCandidates(source), hasMath: hasMath(md) };
 }
 
 /** The remark plugin list of a compile request. */
@@ -86,6 +91,10 @@ function rehypePluginsFor(request: MarkdownCompileRequest, plugins: SyncPlugins)
     const shorten = new Set(request.shorten);
     list.push(rehypePathLinks((path) => linkable.has(path), (path) => shorten.has(path)));
   }
+  if (request.people && request.people.length > 0) {
+    const matched = new Set(request.people);
+    list.push(rehypePersonPills((query) => matched.has(query)));
+  }
   list.push(rehypeTableBreaks, rehypeLinkedCode);
   return list;
 }
@@ -110,7 +119,7 @@ export function compileMarkdownSync(request: MarkdownCompileRequest, plugins: Sy
     ...plugins,
     katex: prepared.hasMath ? plugins.katex : null,
   });
-  return { tree: runPipeline(prepared.md, remarkPluginsFor(request), rehype), paths: prepared.paths, hasMath: prepared.hasMath };
+  return { tree: runPipeline(prepared.md, remarkPluginsFor(request), rehype), paths: prepared.paths, people: prepared.people, hasMath: prepared.hasMath };
 }
 
 export class MarkdownCompileAborted extends Error {
@@ -152,7 +161,7 @@ export async function compileMarkdownAsync(request: MarkdownCompileRequest, canc
   const rehype = rehypePluginsFor(request, plugins);
   const tree = runPipeline(prepared.md, remarkPluginsFor(request), rehype);
   if (cancelled()) throw new MarkdownCompileAborted();
-  return { tree, paths: prepared.paths, hasMath: prepared.hasMath };
+  return { tree, paths: prepared.paths, people: prepared.people, hasMath: prepared.hasMath };
 }
 
 /** Runs a block's override rehype plugins (MarkdownOverride: bilingual slots, plan sections) on a compiled tree. These

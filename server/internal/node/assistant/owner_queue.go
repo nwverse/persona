@@ -5,12 +5,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // QueueNews hears what became of a conversation's queue, for whoever lists it and keeps what a move may lose.
 type QueueNews interface {
 	// QueueChanged: the queue is another one now. QueueChangesSoon: a read that is under way will say.
-	QueueChanged()
+	QueueChanged(id string, withdrawn []wireids.ClientMsgID)
 	QueueChangesSoon()
 	// QueueUncertain: whether a message is still waiting is not known, only its journal has it.
 	QueueUncertain(id string)
@@ -39,16 +40,17 @@ func (o *Owner) EditQueue(ctx context.Context, id string, keep []int, expected [
 		return proto.QueueEdit{}, err
 	}
 	if p.start.Agent == "codex" {
-		return p.cx.EditQueued(ctx, keep, expected, revision, news.QueueChanged, news.QueueChangesSoon)
+		return p.cx.EditQueued(ctx, keep, expected, revision, func() { news.QueueChanged(id, nil) }, news.QueueChangesSoon)
 	}
 	answer, edited, err := p.EditQueue(ctx, keep, expected, news.QueueJournal(id))
 	if err != nil {
 		news.QueueUncertain(id) // Even the first cancellation can leave an uncertain outcome.
 	}
 	if edited {
-		news.QueueChanged()
+		// An error on a later command does not undo an earlier confirmed removal.
+		news.QueueChanged(id, answer.withdrawn)
 	}
-	return answer, err
+	return answer.QueueEdit, err
 }
 
 // SendWaitingNow has conversation id's process take what waits for it now (#4342). sent is false when only an earlier
@@ -59,12 +61,12 @@ func (o *Owner) SendWaitingNow(ctx context.Context, id, revision string, news Qu
 		return false, err
 	}
 	if p.start.Agent != "codex" {
-		return p.SendWaitingNow(ctx)
+		return p.SendVisibleNow(ctx)
 	}
 	if sent, err = p.cx.SendQueuedNow(ctx, revision); err != nil {
 		news.QueueChangesSoon()
 	} else {
-		news.QueueChanged()
+		news.QueueChanged(id, nil)
 	}
 	return sent, err
 }

@@ -99,36 +99,139 @@ class ConcurrencyTests(unittest.TestCase):
         jobs = workflow('web-test.yml')['jobs']
         self.assertIn('build', jobs)
         self.assertEqual(jobs['build']['env']['PERSONA_WEB_MODE'], 'build-only')
+        self.assertEqual(jobs['build']['env']['PERSONA_TYPECHECK_JOBS'], '8')
+        self.assertEqual(jobs['build']['env']['PERSONA_WEB_LINT_CONCURRENCY'], '6')
+        build_steps = jobs['build']['steps']
+        restore_tsc = next(s for s in build_steps if s.get('name') == 'Restore Web TypeScript incremental cache')
+        self.assertEqual(restore_tsc['with']['path'], 'web/node_modules/.cache/tsc')
+        self.assertIn('web-tsc-v1-', restore_tsc['with']['key'])
+        save_tsc = next(s for s in build_steps if s.get('name') == 'Save Web TypeScript incremental cache')
+        self.assertIn("github.ref == 'refs/heads/main'", save_tsc['if'])
+        self.assertIn("github.event_name == 'push'", save_tsc['if'])
         job = jobs['web']
         self.assertIn('strategy', job)
         strategy = job['strategy']
-        self.assertEqual(int(strategy['max-parallel']), 12)
+        self.assertEqual(int(strategy['max-parallel']), 20)
         self.assertEqual(strategy['fail-fast'], 'false')
-        self.assertEqual(strategy['matrix']['shard'], [f'{i}/12' for i in range(1, 13)])
+        self.assertEqual(strategy['matrix']['shard'], [f'{i}/20' for i in range(1, 21)])
         self.assertEqual(job['env']['PERSONA_WEB_TEST_SHARD'], '${{ matrix.shard }}')
         self.assertEqual(job['env']['PERSONA_WEB_SKIP_BUILD_ON_SHARD'], '1')
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 21, 21),
-                                              ('scripts-tests.yml', 'scripts', 8, 8)]:
+                                              ('android-test.yml', 'android', 25, 25),
+                                              ('core-test.yml', 'core', 3, 3),
+                                              ('scripts-tests.yml', 'scripts', 12, 12),
+                                              ('runtimes-test.yml', 'runtimes', 9, 9)]:
             with self.subTest(filename=filename):
                 strategy = workflow(filename)['jobs'][job]['strategy']
                 self.assertEqual(int(strategy['max-parallel']), maximum)
                 self.assertEqual(strategy['fail-fast'], 'false')
                 self.assertEqual(len(next(iter(strategy['matrix'].values()))), size)
+        runtimes_entries = workflow('runtimes-test.yml')['jobs']['runtimes']['strategy']['matrix']['include']
+        self.assertEqual(
+            [entry['shard'] for entry in runtimes_entries],
+            ['antigravity-1', 'antigravity-2', 'antigravity-3', 'antigravity-4', 'antigravity-5', 'antigravity-6',
+             'opencode-1', 'opencode-2', 'sdk-and-integrations'],
+        )
+        for entry in runtimes_entries:
+            if entry['shard'].startswith('antigravity-'):
+                self.assertLessEqual(int(entry['test_concurrency']), 3)
+                self.assertEqual(entry['runs-on'], 'persona-linux-fast')
+        self.assertEqual(workflow('scripts-tests.yml')['jobs']['scripts']['runs-on'], 'persona-linux-fast')
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
-        self.assertEqual(int(server_build['max-parallel']), 23)
+        self.assertEqual(int(server_build['max-parallel']), 45)
         self.assertEqual(server_build['fail-fast'], 'false')
 
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):
-        steps = workflow('core-test.yml')['jobs']['core']['steps']
+        job = workflow('core-test.yml')['jobs']['core']
+        self.assertEqual(job['strategy']['matrix']['lane'], ['host', 'harmony', 'release'])
+        steps = job['steps']
+        cargo_env = next(step for step in steps if step.get('id') == 'cargo-env')
+        self.assertIn('${CARGO_HOME:-$HOME/.cargo}', cargo_env['run'])
+        restore = next(step for step in steps if step.get('name') == 'Restore Cargo caches')
         save = next(step for step in steps if step.get('name') == 'Save Cargo caches')
+        for step in (restore, save):
+            self.assertIn('${{ steps.cargo-env.outputs.cargo_home }}/registry/index', step['with']['path'])
+            self.assertIn('${{ steps.cargo-env.outputs.cargo_home }}/registry/cache', step['with']['path'])
+            self.assertNotIn('~/.cargo', step['with']['path'])
         cond = save['if']
         self.assertIn("github.event_name == 'workflow_dispatch'", cond)
         self.assertIn("github.event_name == 'push'", cond)
         self.assertIn("github.ref == 'refs/heads/main'", cond)
         self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", cond)
+
+    def test_core_sh_lanes_partition_all_checks_disjointly_and_harmony_host_concurrency(self):
+        with tempfile.TemporaryDirectory(prefix='persona-core-sh-') as tmp:
+            root = Path(tmp)
+            for rel in ('scripts/ci', 'native/app-core/target', 'native/app-core/scripts', 'harmony/tests/core-host', 'harmony/tests/domain', 'bin'):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            for name in ('core.sh', 'harmony-host.sh', 'common.sh', 'run.py'):
+                shutil.copyfile(ROOT / 'scripts/ci' / name, root / 'scripts/ci' / name)
+            (root / 'native/app-core/rust-toolchain.toml').write_text('[toolchain]\nchannel = "1.98.0"\n')
+            (root / 'harmony/tests/a.test.mjs').write_text('')
+            (root / 'harmony/tests/core-host/b.test.mjs').write_text('')
+            (root / 'harmony/tests/domain/c.test.mjs').write_text('')
+            log = root / 'cmd-log.txt'
+            fake_exe.write(
+                root / 'bin/rustup',
+                '#!/usr/bin/env bash\n'
+                'printf \'rustup %s\\n\' "$*" >> "$MOCK_CMD_LOG"\n'
+                'if [[ "$1 $2 $3" == "target list --installed" && "${MOCK_OHOS_INSTALLED:-0}" == "1" ]]; then\n'
+                '  printf \'aarch64-unknown-linux-ohos\\n\'\n'
+                'fi\n',
+            )
+            fake_exe.write(root / 'bin/cargo', '#!/usr/bin/env bash\nprintf \'cargo %s\\n\' "$*" >> "$MOCK_CMD_LOG"\n')
+            fake_exe.write(root / 'bin/node', '#!/usr/bin/env bash\nprintf \'node %s\\n\' "$*" >> "$MOCK_CMD_LOG"\n')
+            fake_exe.write(
+                root / 'bin/python3',
+                '#!/usr/bin/env bash\n'
+                'if [[ "$1" == */run.py ]]; then\n'
+                '  exec ' + sys.executable + ' "$@"\n'
+                'fi\n'
+                'printf \'python3 %s\\n\' "$*" >> "$MOCK_CMD_LOG"\n',
+            )
+            fake_exe.write(
+                root / 'native/app-core/scripts/test-c-abi.sh',
+                '#!/usr/bin/env bash\nprintf \'test-c-abi\\n\' >> "$MOCK_CMD_LOG"\n',
+            )
+            base_env = dict(
+                os.environ,
+                MOCK_CMD_LOG=str(log),
+                PATH=str(root / 'bin') + os.pathsep + os.environ.get('PATH', ''),
+            )
+            base_env.pop('PERSONA_HARMONY_HOST_CONCURRENCY', None)
+
+            def run_core(*args, **extra):
+                log.unlink(missing_ok=True)
+                env = dict(base_env, **extra)
+                res = subprocess.run([host_bash.bash(), str(root / 'scripts/ci/core.sh'), *args],
+                                     cwd=root, env=env, capture_output=True, text=True, timeout=30)
+                return res, (log.read_text().splitlines() if log.exists() else [])
+
+            full_res, full_cmds = run_core()
+            self.assertEqual(full_res.returncode, 0, full_res.stderr)
+            lane_cmds = []
+            for lane in ('host', 'harmony', 'release'):
+                res, cmds = run_core('--lane', lane)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                # Strip toolchain probe calls common to each lane invocation.
+                lane_cmds.extend(c for c in cmds if c != 'rustup run 1.98.0 cargo --version')
+            full_work = [c for c in full_cmds if c != 'rustup run 1.98.0 cargo --version']
+            self.assertEqual(lane_cmds, full_work)
+
+            # Preinstalled ohos target skips rustup target add; PERSONA_HARMONY_HOST_CONCURRENCY forwards --test-concurrency.
+            res, cmds = run_core('--lane', 'harmony', MOCK_OHOS_INSTALLED='1', PERSONA_HARMONY_HOST_CONCURRENCY='12')
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn('rustup target add aarch64-unknown-linux-ohos', cmds)
+            node_cmd = next(c for c in cmds if c.startswith('node '))
+            self.assertIn('--test-concurrency=12', node_cmd)
+
+            # Invalid lane or concurrency fails closed.
+            bad_lane, _ = run_core('--lane', 'typo')
+            self.assertEqual(bad_lane.returncode, 2)
+            bad_conc, _ = run_core('--lane', 'harmony', PERSONA_HARMONY_HOST_CONCURRENCY='0')
+            self.assertEqual(bad_conc.returncode, 2)
 
     def test_no_linux_workflows_remain_on_ubuntu_latest(self):
         # Container smoke/publish jobs in release.yml intentionally stay on ubuntu-latest (#50648) for DinD/QEMU binfmt.
@@ -403,8 +506,8 @@ class ConcurrencyTests(unittest.TestCase):
                 calls,
                 [
                     'npm run prebuild',
-                    'node scripts/heap.mjs vite build',
-                    'node scripts/build-subapps.mjs',
+                    'npm exec -c node scripts/heap.mjs vite build',
+                    'npm exec -c node scripts/build-subapps.mjs',
                 ],
             )
 
@@ -425,8 +528,8 @@ class ConcurrencyTests(unittest.TestCase):
                 [
                     'npm --prefix web ci --no-audit --no-fund',
                     'npm run prebuild',
-                    'node scripts/heap.mjs vite build',
-                    'node scripts/build-subapps.mjs',
+                    'npm exec -c node scripts/heap.mjs vite build',
+                    'npm exec -c node scripts/build-subapps.mjs',
                 ],
             )
 
@@ -439,9 +542,9 @@ class ConcurrencyTests(unittest.TestCase):
             (root / 'web/dist/pake/client.wasm').write_bytes(b'wasm')
             (root / 'web/dist/assets/main-abc.js').write_text('main')
             fake_exe.write(
-                root / 'bin/node',
+                root / 'bin/npm',
                 '#!/usr/bin/env bash\n'
-                'printf \'node %s\\n\' "$*" >> "$MOCK_LOG"\n'
+                'printf \'npm %s\\n\' "$*" >> "$MOCK_LOG"\n'
                 'if [[ "$*" == *"vite build"* ]]; then\n'
                 '  echo "error during build:"\n'
                 '  echo "the ja first screen is over its budget of 480000 B (ja 480100 B; over by 100 B)"\n'

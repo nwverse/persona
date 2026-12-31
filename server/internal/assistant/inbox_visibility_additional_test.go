@@ -170,7 +170,7 @@ func TestInboxVisibilityGroupingFiltersHistoricalMixedMerge(t *testing.T) {
 	survivor.Title = "SECRET-MIXED-MERGE-GROUP-TITLE"
 	survivor.Group = &InboxGroup{Connector: "lark", Thread: "chat:F1"}
 	linkVisibilityTestMerge(h, survivor, visibilityTestMergeMember(survivor))
-	events := h.Service.groupEvents("lark", "chat:F1", "", nil)
+	events := h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil)
 	for _, event := range events {
 		if event.ID == survivor.ID || strings.Contains(event.Title, "SECRET-MIXED-MERGE") {
 			t.Fatalf("a quarantined merged member kept its survivor in grouping: %+v", event)

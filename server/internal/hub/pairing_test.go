@@ -357,7 +357,7 @@ func TestPairTokenLifecycle(t *testing.T) {
 			t.Fatalf("empty %s must be omitted", key)
 		}
 	}
-	if who, ok := h.authenticate(context.Background(), p.Token); !ok || who.ID == "" || who.PairHash == "" {
+	if who, ok := h.devtok.devices.Authenticate[principal](context.Background(), p.Token, h.credentialLookupDeps()); !ok || who.ID == "" || who.PairHash == "" {
 		t.Fatal("pair token impersonated master")
 	}
 	// A new hub instance uses the persisted credential, including over public TLS.

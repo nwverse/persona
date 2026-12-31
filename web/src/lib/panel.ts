@@ -133,8 +133,10 @@ export type Panel =
    *  name the parent session; `call` is the parent transcript's launching call ID when known. */
   | { kind: "subagent"; mid: string; sid: string; parentMid?: string; parentSid?: string; call?: string; from?: "overview" | "card" | "link" }
   /** The session's dev server in a headless browser on its computer (docs/web/preview.md); `port` / `path`: the one to
-   *  show (a localhost link of a reply), else the one shown last or the first running one. */
-  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string }
+   *  show (a localhost link of a reply), else the one shown last or the first running one. For a remote in-app browser
+   *  opened from a link on another machine, `mid` stays the target machine and `sourceMid` / `sourceSid` name the chat
+   *  whose draft receives element comments. */
+  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string; url?: string; allowPrivateNetwork?: boolean; sourceMid?: string; sourceSid?: string }
   /** An extension's side panel page (placement side_panel, docs/extensions/extensions.md "Side panel pages"): drawn
    *  beside whatever page is open and, like a link, it stays open across navigation, so the page keeps its state while
    *  the user moves between pages. `manager`: whose extension (none: the default's). */
@@ -160,6 +162,14 @@ export type Panel =
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
   return JSON.stringify([panel.mid, panel.sid, panel.cwd]);
+}
+
+/** A remote URL preview renders on the target machine (`mid`/`sid: ""`) but belongs to the source conversation that
+ *  opened it for panel memory and chat chrome. Comments still use `sourceMid`/`sourceSid` directly; the target `mid`
+ *  is never paired with the source session id. */
+export function panelOwner(panel: Panel | null): { mid: string; sid: string } | undefined {
+  if (panel?.kind !== "preview" || panel.url === undefined || !panel.sourceMid || !panel.sourceSid) return undefined;
+  return { mid: panel.sourceMid, sid: panel.sourceSid };
 }
 
 let current: Panel | null = null;

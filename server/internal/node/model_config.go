@@ -70,7 +70,7 @@ func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
 	if n.runtimes != nil {
 		list = n.runtimes.withShell(n.runtimes.launchers(), list)
 	}
-	list = append(list, n.managedInferLaunchers()...)
+	list = append(list, n.managed.Infer()...)
 	names := proto.SupervisionLauncherNames(list)
 	return refusal(assistantwire.CodeSupervisionRuntime, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_runtime",
 		nodeassistant.SupervisionNamesArgs(i18n.From(ctx), names)), map[string]any{"launchers": names})
@@ -99,10 +99,6 @@ func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) strin
 	m = fingerprintFields(m, turn)
 	l, ok := n.managed.Catalog(launcher)
 	return modelswitch.FingerprintBytes(m.Execution, model, l, ok)
-}
-func (n *Node) catalogFingerprint(launcher string) string {
-	l, ok := n.managed.Catalog(launcher)
-	return modelswitch.CatalogFingerprintBytes(l, ok)
 }
 func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
 	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
@@ -169,11 +165,6 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	return launcher, modelExecution{Execution: exec}, true
 }
 
-// strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
-func strictProtectedExecution(m modelExecution) bool {
-	return m.Supervision || modelswitch.StrictProtectedExecution(m.Execution)
-}
-
 // --- modelswitch compatibility aliases ---
 // Compatibility aliases for the model-switch rule core moved to
 // node/agentexec/modelswitch. White-box tests and the remaining Node orchestration
@@ -186,6 +177,6 @@ type (
 
 const pendingModelTTL = modelswitch.PendingModelTTL
 
-// modelLook stays root-owned because white-box tests shorten the same variable
+// modelLook stays root-owned because white-box tests doctor.Shorten the same variable
 // the setModel poll loop reads.
 var modelLook = 200 * time.Millisecond

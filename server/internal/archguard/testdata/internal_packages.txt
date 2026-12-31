@@ -88,7 +88,6 @@ internal/assistant/channelimages legacy
 internal/assistant/channelpace legacy
 internal/assistant/channelroute legacy
 internal/assistant/checkpointfork legacy
-internal/assistant/checkup legacy
 internal/assistant/clientapps legacy
 internal/assistant/closeoutgate legacy
 internal/assistant/clubagentread legacy
@@ -374,6 +373,8 @@ internal/bgjobwire legacy
 internal/botcard legacy
 internal/botport legacy
 internal/breakerreg core-capability read-only circuit breaker snapshot registry aggregating existing breakers for deep health and hub doctor (PR-W1-3)
+internal/browsercookies core-capability pure stateless cookie and site validation, normalization, filtering, aggregation and CDP conversion rules extracted from the computer-use nodebrowser module (issue-51948)
+internal/browsercookieswire core-capability pure stdlib cookie wire records shared by internal/browsercookies and the computer-use nodebrowser module (issue-51948)
 internal/browsersite refactor-split Wave 8 P2 W8-2a (#33387) pure HTTPS-origin canonicalization and site-matching rules extracted from internal/extension so the computer-use nodebrowser module can share them through a leaf library
 internal/buildtags legacy
 internal/builtinext legacy
@@ -543,6 +544,7 @@ internal/outboundhookwire core-capability pure outbound hook DTOs, enums and Pro
 internal/outboxcli legacy
 internal/pageruntime legacy
 internal/passwordpake legacy
+internal/permissionmodel core-capability 3+1 orthogonal permission policy engine and formal model core (RFC issue-51621)
 internal/pgdocker legacy
 internal/pinneddial legacy
 internal/preview legacy

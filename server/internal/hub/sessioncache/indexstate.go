@@ -102,19 +102,21 @@ func (s *IndexState) MarkIndexed(mid string) {
 
 // ArchivedTold takes what came with mid's archived rows: rows, those that are new or changed, and withheld, the sessions the manager gives
 // nobody a row of, nil for those told before. What is kept here of one apart from the machine's lists goes: a start's answer, and the
-// pages still to come of a list or a search that has it. It may be called without sessionsMu.
-func (s *IndexState) ArchivedTold(mid string, rows []proto.Session, withheld *[]wireids.SessionID) {
+// pages still to come of a list or a search that has it. news are those that were not withheld before: what is kept of the chat itself is
+// the caller's to drop. It may be called without sessionsMu.
+func (s *IndexState) ArchivedTold(mid string, rows []proto.Session, withheld *[]wireids.SessionID) (news []string) {
 	s.recentStarts.ReconcileListed(mid, rows)
 	if withheld == nil {
-		return
+		return nil
 	}
-	s.recentStarts.Withhold(mid, *withheld)
+	news = s.recentStarts.Withhold(mid, *withheld)
 	ids := make([]string, len(*withheld))
 	for i, id := range *withheld {
 		ids[i] = sessionlist.ListID(mid, id.String())
 	}
 	s.index.Withhold(mid, ids)
 	s.told.Withhold(mid, ids)
+	return news
 }
 
 // Indexed reports whether mid has an indexed pass. Caller holds sessionsMu.

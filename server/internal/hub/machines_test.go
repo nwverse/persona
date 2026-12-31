@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // registerMachine adds m to the machines the apps see, under h.fleet.mu: a connected assistant reads them from its
@@ -40,7 +41,7 @@ func TestMachineDiagnosticRoutesRequireFullCredentials(t *testing.T) {
 		}
 		method, path, _ := strings.Cut(route, " ")
 		for _, p := range []principal{{ID: "dev_watch", Role: roleAnswer}, {ID: "dev_link", Role: roleLink}} {
-			if allowed(p, method, concrete.Replace(path)) {
+			if httpauth.Allowed(p.Role, method, concrete.Replace(path)) {
 				t.Errorf("%s may access %s", p.Role, route)
 			}
 		}

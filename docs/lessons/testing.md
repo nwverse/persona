@@ -337,7 +337,7 @@
 
 - `@MainActor` does not serialize Swift Testing (2026-11-06, #2025). Async `@Test`s interleave at await; the old real-WebView suite lacked `.serialized`, and mixed execution with the security suite timed out loading the network-positive-control page. Declare resource suites `@Suite(.serialized)` and validate the two WebKit suites in separate batches. Preserve original page-wait bounds, network positive controls, and zero-connection assertions; no extra time or skipped controls to pass.
 
-- Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/ports.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
+- Network-isolation regression listeners can also be probed by Agent port discovery (2026-11-06, #2025). `server/internal/node/machineops/ports_rpc.go` finds listeners in Agent process trees and sends `GET /`, `User-Agent: persona-ports` to actual bind addresses; another loopback address does not guarantee isolation. Attribute the noise only after an independent listener without WebView receives the same requests. Isolate only this task's test processes, retaining reachable-network controls and zero-new-connection assertions. Do not filter by UA or stop/change real node; preserve original failures.
 - JVM loopback mocks have the same port-discovery exposure (#6181): an independent listener received a resident probe while unrelated MockWebServer tests timed out or counted an extra request. Run offline JVM-only suites in a private user/network namespace with its own loopback; keep test servers and clients together, without filtering requests or changing the resident node. Set `GRADLE_USER_HOME` and Java's `user.home` explicitly to the existing development directories: mapping the namespace UID to root otherwise makes the JVM choose an inaccessible root home even when the shell's `HOME` is unchanged. Database-backed native UI fixtures still need their real routed connectivity and are verified separately.
 
 - Queued HTTP mocks need a private network when resident port discovery is active (2026-11-07, #5837). A probe can consume a MockWebServer response before the test's request, causing different tests to wait until their original read timeout. On Linux, run the same tests under `unshare -rn`, bring loopback up, and retain their assertions and deadlines; separate JVMs or lower worker counts do not isolate sockets. A mapped-root namespace also changes Java's default home, so set `-Duser.home` and `ANDROID_USER_HOME` to private temporary directories. Give it a private `GRADLE_USER_HOME` seeded with dependency caches but without lock files or daemon configuration: shared cache-lock coordination sockets are outside its network namespace. Inspect the current Gradle failure stage before reading test XML, which may be left over from a previous run. For offline Robolectric tests, provide cached public runtime jars through `robolectric.offline` and `robolectric.dependency.dir`; Gradle's `--offline` does not configure Robolectric's own resolver. Do not change production timeouts, filter away probe requests, or stop someone else's resident node.
@@ -551,6 +551,10 @@ Gradle then called the tests up to date and skipped them. A deliberately broken 
 
 **To check the setup**, break one rule on purpose and confirm the binding tests fail before trusting them.
 
+Run `scripts/ci/core.sh` and `:core:rustcore:test` serially in a checkout (#51759). The Gradle host build writes to
+the same Cargo debug directory. Cargo can finish linking the tests, then rustdoc can lose an `--extern` library
+while the other build replaces it. A missing JNI rlib at that point does not necessarily mean a missing dependency.
+
 ## Linux shows a child still in exec with an empty environment (2026-12-08, #25627)
 
 `exec.Cmd.Start` returns once the child has started its `exec`, not once it has finished: on Linux, for some
@@ -592,7 +596,7 @@ What a hit would save, measured the same day with the build already cached (110 
 guard packages check-fast runs on every server change took 12 s uncached and 1 s cached, and its guard tests 10 to
 14 s uncached. Only packages the change did not reach can hit at all: the edited package and every package that imports
 it get a new test binary and run again. Caching also changes the run itself: `go test` passes `-test.testlogfile` only
-when the result may be cached, and the Office generator tests (now in `server/extensions/office`) failed only in that mode, because a test that lowered the file size
+when the result may be cached, and the Office generator tests (now in `extensions/office`) failed only in that mode, because a test that lowered the file size
 limit also cut off that log (#8962, fixed by #8968).
 
 - Keep `-count=1` in every command whose result is reported as verification, and in any new entry point. A plain
@@ -1098,8 +1102,8 @@ Retain strict checks for the complete target set, existing modules, artifact pat
 ## Go tests requiring macOS built-in commands (2026-11-02)
 
 - The Messages reader needs SQLite with JSON output. For a portable run, install `sqlite3` on PATH and use the
-  synthetic home under `server/extensions/imessage/reader/testdata/home`. From `server/`, run
-  `go test -count=1 ./internal/connector/conformance/imessagetest`. The opt-in parity writer requires SQLite.
+  synthetic home under `extensions/imessage/testdata/home`. From `extensions/imessage/`, run
+  `go test -count=1 ./...` (and from `server/`, `go test -count=1 ./internal/connector/conformance/imessagetest`).
 - `sqlite3 -json` prints nothing for no rows, not `[]`; check empty before parsing.
 
 ## Go tests dependent on time of day (2026-11-03, #656, #664)
@@ -1921,3 +1925,24 @@ jobs of four daily runs restored no cache. Raising limits (#28111, #28119) did n
 - Checks and tests in one job hide each other: `node` and `other` ran no shard at all in those four runs, because a check
   before it failed or timed out each time. In the same way one unformatted file ended the build lane before it compiled
   anything, so the lane checks formatting last.
+
+## Desktop Link receipts: the sanitizer reads any `/…` as a path, and load starves the group observer (2026-12-31, #8724)
+
+`sanitize()` in `desktop/scripts/link-real-common.mjs` treats every `/` that starts a run of path characters as a local
+path, wherever it sits. A digest key `setup/setup.html` became `setup<path>`, two such keys collided and
+`sanitizeJSON` refused to write the receipt; `persona-setup://app/setup.html` became `persona-setu<path>`. Record such
+facts as booleans (`fromSetupPage`) or path segments (`["bin", "persona-link"]`), never as slash-joined text. Sanitize
+each record once: a second pass reads an earlier `<run>/home/…` as the new path `/home/…`.
+
+`runCaptured`'s owned-group check is a fresh Node process that scans `/proc`, bounded by `closeGrace` (default 1 s).
+At a load average of about 500 on 96 cores, it was stopped before its first scan, so `git rev-parse` reported "owned
+process group was not observed empty" with no remaining PIDs. Give captured commands a generous `closeGrace`. An empty
+group answers at once, so normal runs are not slowed. A failure with no `remaining` list is the observer, not a leak.
+
+## The real-Link check's expectations come from the host (2026-12-31, #51565)
+
+`persona-link status` asks `systemctl` only where `/run/systemd/system` exists, so a host without systemd sends the
+double no call. Derive expected calls from that fact; never fix a count. To test the branch here,
+`xvfb-run -a bwrap --dev-bind / / --tmpfs /run/systemd -- node desktop/scripts/link-real-smoke.mjs` hides systemd.
+On a loaded computer `git status` of the whole tree outlasted 60 s and was stopped, so give captured commands room.
+A relative `WAYLAND_DISPLAY` names a socket in `XDG_RUNTIME_DIR`: an isolated environment that keeps one must keep both.

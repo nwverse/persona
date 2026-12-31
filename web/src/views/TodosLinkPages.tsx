@@ -36,7 +36,7 @@ function LinkPage({ title, children, onToggleSidebar }: SidebarProps & { title: 
     <div className="flex h-full min-h-0 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
-        <h1 className="text-base font-semibold text-ink">{title}</h1>
+        <h1 className="text-card-title font-semibold text-ink">{title}</h1>
       </header>
       {children}
     </div>

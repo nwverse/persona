@@ -699,7 +699,7 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 // load's hooks would take again).
 func (s *Service) loadedTodoReport() *TodoReport {
 	now := time.Now()
-	origins := s.todos.originWork(now, s.briefingHolds) // before s.todos.mu (#39237)
+	origins := s.todos.originWork(now, s.briefingHolds, s.tasks.starts.InFlight) // before s.todos.mu (#39237)
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	if !s.todos.loaded {
@@ -751,7 +751,7 @@ func todoLinkOf(t *Todo, key [2]string, recent bool) TodoLink {
 
 // originWorkChanged reports whether the current todo-only conversation work differs from the last published report.
 func (s *Service) originWorkChanged() bool {
-	next := s.todos.originWork(time.Now(), s.briefingHolds)
+	next := s.todos.originWork(time.Now(), s.briefingHolds, s.tasks.starts.InFlight)
 	r := &s.fleet.rep
 	r.mu.RLock()
 	old := r.originWork

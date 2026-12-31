@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +54,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), exe: exe, bin: agentProgram(exe, home, filepath.Join(home, ".persona"))}
 	n.setManaged([]proto.ManagedLauncher{{Name: "gw", BaseURL: "http://gw.example.com", Model: "m1", APIKey: "k"},
 		{Name: "cx", Agent: "codex", BaseURL: "http://gw.example.com/v1", APIKey: "k"}})
-	if cmd := n.launcherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
+	if cmd := n.launcherConfig().LauncherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
 		t.Fatalf("managed launcher command %q names the resolved path (bin %q)", cmd, n.bin)
 	}
 	p := n.probeFor(t.Context(), probeID, "gw", []string{"/bin/bash"})
@@ -127,7 +128,7 @@ func TestDoctorAgreesWithNodeOnProgramSpelling(t *testing.T) {
 	if opts.Bin != bin || opts.Dir != dir {
 		t.Fatalf("doctor bin %q dir %q, node bin %q dir %q", opts.Bin, opts.Dir, bin, dir)
 	}
-	for _, c := range checkGenerated(DoctorOptions{Dir: opts.Dir, Bin: opts.Bin}) {
+	for _, c := range checkGeneratedTest(doctor.Options{Dir: opts.Dir, Bin: opts.Bin}) {
 		if c.State != "current" && c.Name != agentPluginGroup {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}

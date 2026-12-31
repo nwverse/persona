@@ -25,7 +25,7 @@ import (
 // screen is not one to type into, the session is listed as needing the user, with why, instead of idle.
 
 // firstPromptWait is how long the transcript has to show the first message after it was typed; firstPromptRecover how
-// long Claude then has to show its input box again before the message is typed once more. Tests shorten both.
+// long Claude then has to show its input box again before the message is typed once more. Tests doctor.Shorten both.
 var firstPromptWait, firstPromptRecover = 15 * time.Second, 30 * time.Second
 
 // firstPromptTries is how many times the first message is typed at most.
@@ -86,7 +86,7 @@ func (n *Node) firstPrompt(ctx context.Context, pane, id, prompt string, a *host
 }
 
 // firstAfterDialogWait is how long a first message held back by a dialog waits for it to be answered;
-// firstAfterDialogPoll how often the pane is looked at meanwhile. Tests shorten both.
+// firstAfterDialogPoll how often the pane is looked at meanwhile. Tests doctor.Shorten both.
 var firstAfterDialogWait, firstAfterDialogPoll = 30 * time.Minute, time.Second
 
 // holdFirstForDialog lists the session as needing the user (lostDialogHeld) and, in the background, types its first
@@ -282,7 +282,7 @@ const (
 	lostTimeout    = "等首条消息送进去超时了，Agent 还没开始：看看电脑上的终端，或者在这里把任务重发一遍。"
 	// lostTries: typed firstPromptTries times (the %d), and it never went in.
 	lostTries = "首条消息送了 %d 次都没进去，Agent 还没开始：看看电脑上的终端，或者在这里把任务重发一遍。"
-	// lostUltracode: the start's ultracode command may still sit in the input box (ultracode.go), or the box could
+	// lostUltracode: the start's ultracode command may still sit in the input box (agentexec/claude/ultracode), or the box could
 	// not be read after it.
 	lostUltracode = "ultracode 的开关命令可能还停在电脑上的输入框里，首条消息没有送进去，Agent 还没开始：看看电脑上的终端，再在这里把任务重发一遍。"
 )
@@ -464,7 +464,7 @@ func (n *Node) lostFirstPrompt(id, status string) string {
 	}
 	if status == proto.StatusWorking || n.promptedSince(id, p.at) {
 		n.lostFirst.clear(id)
-		n.state.ConsumeHandoff(id, nil) // a switch's handoff waiting for this message (engine_switch.go) missed it
+		n.state.ConsumeHandoff(id, nil) // a switch's handoff waiting for this message (sessionexec/switchflow/move.go) missed it
 		return ""
 	}
 	return p.why

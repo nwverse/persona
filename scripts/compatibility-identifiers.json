@@ -529,6 +529,7 @@
         "jarvis_wake",
         "jarvisd",
         "jarvisd-",
+        "jarvisd-node",
         "jarvisd-wechat",
         "jarvisd-wechat-",
         "mcp__jarvis__",
@@ -548,7 +549,8 @@
         "jarvis-pgdata",
         "jarvis-postgres",
         "jarvis_test",
-        "jarvisd"
+        "jarvisd",
+        "jarvisd-node.service"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -1169,6 +1171,7 @@
       "tokens": [
         "--jarvisd",
         "_jarvis-hub._tcp",
+        "com.jarvis.link",
         "com.jarvis.node",
         "jarvis-link",
         "jarvis-link-service.exe",
@@ -2309,39 +2312,6 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/extensions/recording/meetingprompts/room.go": {
-      "reason": "Meeting room message templates escape both canonical and legacy context tags in quoted speech.",
-      "tokens": [
-        "jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/recording/meetingroom/prompts.go": {
-      "reason": "Meetingroom prompt sanitizer escapes both canonical and legacy context tags.",
-      "tokens": [
-        "jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/recording/meetingroom/prompts_test.go": {
-      "reason": "Regression fixture verifying meetingroom prompt sanitization escapes legacy context tags.",
-      "tokens": [
-        "JARVIS-CONTEXT",
-        "jarvis-context"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/recording/meetingroom/room_test.go": {
-      "reason": "Regression fixture verifying read-only meeting turns refuse the normalized legacy voice tool alias.",
-      "tokens": [
-        "ask_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "server/internal/assistant/autonomy/credential_write_gate_test.go": {
       "reason": "Regression fixture verifying the legacy settings tool alias normalizes to the canonical tool name.",
       "tokens": [
@@ -2369,10 +2339,76 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/internal/hub/push_relay_test.go": {
+    "desktop/test/link-menu.test.ts": {
+      "reason": "Regression test verifying the legacy URL scheme is rejected by copyableLinkURL.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "extensions/search-as-code/remote_test.go": {
+      "reason": "Regression test clearing legacy extension socket environment variables alongside canonical ones.",
+      "tokens": [
+        "JARVIS_EXTENSION_SOCKET",
+        "JARVIS_PLUGIN_SOCKET"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/hub/push/push_relay_test.go": {
       "reason": "Regression test that verifies the retired wire name is ignored or absent.",
       "tokens": [
         "jarvis_wake"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/identity/workdir.go": {
+      "reason": "Work directory validation documents rejecting the legacy state directory root.",
+      "tokens": [
+        ".jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/identity/workdir_test.go": {
+      "reason": "Regression test clearing the legacy work-dir environment variable and verifying legacy state directory overlap rejection.",
+      "tokens": [
+        ".jarvis",
+        "JARVIS_WORK_DIR"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/integration/localops/work_dir_setting_test.go": {
+      "reason": "Regression test clearing the legacy work-dir environment variable to isolate work-dir setting tests.",
+      "tokens": [
+        "JARVIS_WORK_DIR"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/machineops/work_dir_setting_test.go": {
+      "reason": "Regression test clearing the legacy work-dir environment variable to isolate work-dir setting tests.",
+      "tokens": [
+        "JARVIS_WORK_DIR"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/machineops/workdirs_test.go": {
+      "reason": "Regression test clearing the legacy work-dir environment variable to isolate work-root resolution tests.",
+      "tokens": [
+        "JARVIS_WORK_DIR"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
+    "server/internal/node/taskworkspace/local/work_dir_test.go": {
+      "reason": "Regression test clearing the legacy work-dir environment variable to isolate scratch workspace tests.",
+      "tokens": [
+        "JARVIS_WORK_DIR"
       ],
       "path_tokens": [],
       "external_refs": []
@@ -2499,15 +2535,6 @@
       "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
       "tokens": [
         "jarvisd"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/web-publishing/program_validation_test.go": {
-      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
-      "tokens": [
-        "JARVIS_EXTENSION_SOCKET",
-        "JARVIS_PLUGIN_SOCKET"
       ],
       "path_tokens": [],
       "external_refs": []

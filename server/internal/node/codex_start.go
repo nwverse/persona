@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -103,7 +104,7 @@ func (n *Node) codexFunctionLauncher(ctx context.Context, launcher string, probe
 	}
 	var d proto.LauncherDetail
 	if probe {
-		d, _ = n.launcherProbeCached(ctx, launcher)
+		d, _ = n.launcherConfig().ProbeCached(ctx, launcher, n.keptProbe)
 	} else {
 		if cached, ok := mprobe.DefaultLauncherCache.FreshDetail(launcher, 10*time.Minute); ok {
 			d = cached
@@ -119,7 +120,6 @@ func (n *Node) codexFunctionLauncher(ctx context.Context, launcher string, probe
 }
 
 // A managed launcher's -- can precede every caller argument. Defer injection until Launch has assembled its argv.
-const codexBypassEnv = "PERSONA_CODEX_BYPASS_PERMISSIONS"
 
 // codexBypassArgv is launcher's words argv with the flag that runs Codex without approvals or sandbox, for a start in
 // bypassPermissions: a managed launcher whose own arguments end in "--" gets it through Launch (codexBypassEnv).
@@ -131,7 +131,7 @@ func (n *Node) codexBypassArgv(launcher string, argv []string) []string {
 			return argv
 		}
 		if slices.Contains(managed.Args, "--") {
-			return append([]string{codexBypassEnv + "=1"}, argv...)
+			return append([]string{launchers.CodexBypassEnv + "=1"}, argv...)
 		}
 	}
 	return codexstart.BypassArgs(argv, codexstart.ValueFlags)
@@ -282,9 +282,9 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			argv = append(argv, "-C", cwd)
 		}
 	}
-	deferPrompt := prepared == nil && !waiting && codexstart.ShouldDeferPrompt(runtime.GOOS, argv, filePrompt)
-	if deferPrompt {
-		filePrompt = ""
+	deferPrompt := false
+	if prepared == nil && !waiting {
+		prompt, filePrompt, deferPrompt = codexstart.PlanPromptDelivery(runtime.GOOS, argv, prompt, inertControls)
 	}
 	// A prepared thread carries the token in its thread/start MCP config, not the TUI environment.
 	fileReportToken := reportToken
@@ -324,7 +324,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	typed, err := n.runAgentCommand(ctx, launch, created, ws, anchor, cmd, shells...)                                           // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
-			return nil, modelswitch.UnconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
+			return nil, modelswitch.UnconfirmedStart(err) // a switch's message may be in it (sessionexec/switchflow/move.go)
 		}
 		return nil, err
 	}
@@ -356,7 +356,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		ctx, cancel = codexstart.ReviewContext(ctx, n.peer, ref != nil && n.handsOn != nil)
 		defer cancel()
 		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.codexStartWait(pane, codexStartPoll, codexStartWait),
-			Ask: n.askCodexReview, Connected: func() bool { return n.reviewOwner() != nil },
+			Ask: n.askCodexReview, Connected: func() bool { return n.reviewSeat().connected() },
 			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.codexSessionMatchesThread}
 		id, err = review.Wait(ctx, p, cwd, filePrompt, began)
 		if err != nil && review.Uncertain(filePrompt != "") {
@@ -365,14 +365,16 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		if err == nil {
 			startedAt = time.Now()
-			if next := n.reviewOwner(); ref != nil && next != nil && next != n {
-				if prepared == nil && id != "" {
+			if seat := n.reviewSeat(); ref != nil && seat.connected() && seat != (reviewSeat{n}) {
+				claimed := prepared == nil && id != ""
+				if claimed {
 					defer n.panes.Unclaim(id)
-					if !next.panes.Claim(pane, id) {
-						return nil, startreceipt.UnknownOutcome()
-					}
 				}
-				n, ref.owner = next, next
+				next, err := seat.takeStart(ref, pane, id, claimed)
+				if err != nil {
+					return nil, err
+				}
+				n = next
 			}
 		}
 	}
@@ -390,12 +392,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			Code: rpcCode(err), Error: err.Error(),
 		}, scriptName, scriptContent, shown)
 		if adoptedPane(ctx) != nil && (filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) || promptSent) {
-			// A switch's message (engine_switch.go) may be in the Codex the line started: no other start may get it too.
+			// A switch's message (sessionexec/switchflow/move.go) may be in the Codex the line started: no other start may get it too.
 			return nil, modelswitch.UnconfirmedStart(fmt.Errorf("%v\n%s", err, lastLines(shown, 12)))
 		}
 		var cleanupErr error
-		// A pane it did not open (a switch from Claude Code, engine_switch.go) is the user's terminal and is never
-		// closed: the switch quits what the start left in it (clearPane).
+		// A pane it did not open (a switch from Claude Code, sessionexec/switchflow/move.go) is the user's terminal and is never
+		// closed: the switch quits what the start left in it (switchflow.Terminal.Clear).
 		if adoptedPane(ctx) == nil {
 			start := codexAbandonedStart{launch: launch, created: created, workspace: ws}
 			if prepared == nil {
@@ -429,7 +431,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return nil, n.startTabFailed(ctx, launch, created, ws, "", nodekit.ErrVisitorMismatch)
 	}
 	n.bindPaneSeen(pane, id, time.Now)
-	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
+	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
 	n.state.StartCodex(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, execution.terminal(), execution.Source, codexStartFacts(mode, execution, began, dedicatedInstructions))
 	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
 	reportKeep = reportToken != "" && prepared == nil
@@ -509,13 +511,13 @@ func (n *Node) codexWrapperDoubt(launcher string, argv []string, readOnly bool) 
 	if _, managed := n.managed.Launcher(launcher); managed {
 		return "", ""
 	}
-	return codexwrapper.CodexWrapperDoubt(launcher, argv, n.bin, n.home, scriptMaxSize, readOnly, codexdiscovery.IsCLIExecutable,
-		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
+	return codexwrapper.CodexWrapperDoubt(launcher, argv, n.bin, n.home, launchers.ScriptMaxSize, readOnly, codexdiscovery.IsCLIExecutable,
+		func(p string) (bool, bool, bool, bool) { return launchers.CodexScriptStaticAudit(p, n.home) },
 		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.codexCanonicalBin())
 }
 
 func (n *Node) codexScriptProgram(path string) (string, string, bool) {
-	sp, err := scriptProbeIn(path, n.home, nil)
+	sp, err := launchers.ScriptProbeIn(path, n.home, nil)
 	return sp.Agent, sp.Program, err == nil
 }
 
@@ -647,7 +649,7 @@ func runStartFile(f codexStartFile, isCodex bool) error {
 		return err
 	}
 	if dir := nodeclient.DataDir(); secgate.OpGuardActive(dir) {
-		l.Guard(func(env []string) []string { return withOpGuardEnv(env, dir) },
+		l.Guard(func(env []string) []string { return secgate.WithOpGuardEnv(env, dir) },
 			append(secgate.OpGuardEnvList(dir), secgate.OpGuardBinCarrierEnv+"="+secgate.OpGuardBinDir(dir))...)
 	}
 	shell := codexLoginShell()

@@ -18,6 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -29,7 +32,7 @@ import (
 
 const effortAuto = modelpool.EffortAuto
 
-var processArgv = updateProcessArgv
+var processArgv = doctor.ProcessArgv
 
 func claudeCanBypass(pid int) bool { return modelpool.ProcessCanBypass(pid, processArgv) }
 
@@ -91,7 +94,7 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 		if !agentexec.IsClaudeAgentType(managed.AgentType()) {
 			return ""
 		}
-		args, configDir = managed.Args, cmp.Or(configDir, managedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
+		args, configDir = managed.Args, cmp.Or(configDir, launchers.ManagedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
 	} else {
 		if launcher != "" && !agentexec.IsClaudeAgentType(launcher) {
 			if agent := launcherAgentType(launcher); agent != "" && !agentexec.IsClaudeAgentType(agent) {
@@ -109,17 +112,17 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 	if configDir == "" && n.home != "" {
 		configDir = filepath.Join(n.home, ".claude")
 	}
-	own := settingsArg(args)
-	endpoint := managedBaseURL(managed)
+	own := launchers.SettingsArg(args)
+	endpoint := modelswitch.ManagedBaseURL(managed)
 	if !managedHere {
 		endpoint, _ = claudeEndpoint(probe, own, configDir, cwd, n.home)
 	}
-	anthropic := anthropicEndpoint(endpoint)
+	anthropic := modelswitch.AnthropicEndpoint(endpoint)
 	classifier, mode := "", ""
 	if !anthropic {
 		set := false
 		if managedHere {
-			for _, kv := range launcherEnvVars(managed.Env) {
+			for _, kv := range modelswitch.LauncherEnvVars(managed.Env) {
 				if kv[0] == modelpool.AutoModeServerEnv {
 					classifier, set = kv[1], true
 				}
@@ -247,7 +250,7 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 func (n *Node) modesOf(id string) (mode, effort string) {
 	m, a := n.metaOf(id), n.panes.View().Agent(id)
 	if a.Agent == "claude" && a.PaneID != "" {
-		confirmed, at := n.switches().EffortSnapshot(id, a.PaneID)
+		confirmed, at := n.books().Picks().EffortSnapshot(id, a.PaneID)
 		if !at.IsZero() {
 			return n.currentModesWithEffort(id, m, confirmed, at)
 		}
@@ -371,9 +374,9 @@ func (c conversationEditor) WantedModes(id string, p *nodeassistant.Process) (mo
 }
 
 func (c conversationEditor) CheckGuest(p *nodeassistant.Process, mode string) (bool, error) {
-	guest, _, _, _, _ := ownerOf(p, c.n).guestSessionInfo(p.ID(), p.StartedWith().Cwd)
+	guest, _, _, _, _ := ownerOf(p, c.n).guests(nil).Resolve(p.ID(), p.StartedWith().Cwd)
 	if guest && mode != "" && mode != proto.ModeDefault {
-		return true, errGuestAgent
+		return true, assistantguest.ErrAgent
 	}
 	return guest, nil
 }
@@ -462,26 +465,27 @@ func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string
 		return err
 	}
 	e := &modesEdit{id, mode, effort, pending, changed, appliedKind, queued}
-	guest, room, kind, tools, cwd := n.guestSessionInfo(id, "")
+	guest, room, kind, tools, cwd := n.guests(nil).Resolve(id, "")
 	if guest {
 		if strings.Contains(id, subagentSep) {
 			return fmt.Errorf("guest subagent sessions do not support mode changes")
 		}
 		if sessionassistant.CheckGuestToolsForKind(kind, tools) != nil {
 			if room {
-				return errRoomRecord
+				return assistantguest.ErrRoomRecord
 			}
-			return errGuestAgent
+			return assistantguest.ErrAgent
 		}
 		if mode != "" && mode != "default" {
 			return fmt.Errorf("guest sessions only support default permission mode")
 		}
-		return n.updateAssistantModes(ctx, e, &guestRuntimePolicy{Kind: kind, Tools: tools, Cwd: cwd, StripBuiltinTools: true, IsolateOwnerSetup: true}, room)
+		policy := assistantguest.Policy(kind, tools, cwd)
+		return n.updateAssistantModes(ctx, e, &policy, room)
 	}
 	if n.isAssistantSession(id) {
 		return n.updateAssistantModes(ctx, e, nil, false)
 	}
-	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
+	if err := n.switching().Refusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return err
 	}
 	// A Codex thread on its app-server takes Codex's efforts, checked against its model (codex_effort.go).
@@ -514,7 +518,7 @@ func (agyCLI) refuseInboxMode(mode string) error {
 }
 
 // updateAssistantModes changes the settings of an assistant conversation, or of a guest's (guest is its policy).
-func (n *Node) updateAssistantModes(ctx context.Context, e *modesEdit, guest *guestRuntimePolicy, room bool) error {
+func (n *Node) updateAssistantModes(ctx context.Context, e *modesEdit, guest *agentexec.GuestPolicy, room bool) error {
 	id, mode, effort := e.id, e.mode, e.effort
 	if err := n.validAssistantSessionModes(ctx, id, mode, effort); err != nil {
 		return err
@@ -586,7 +590,7 @@ func (n *Node) modeBeforePlan(id, mode string) (prev string) {
 // updateRuntimeModes asks the runtime that hosts session id for the change. It returns the mode to record, "" for
 // none, and whether the runtime took Full access in place of auto. A runtime that is away or did not answer changes
 // nothing about an ordinary conversation's pick: its next message carries it.
-func (n *Node) updateRuntimeModes(ctx context.Context, id, mode, effort string, guest *guestRuntimePolicy, room, inbox bool) (applied string, degraded bool, err error) {
+func (n *Node) updateRuntimeModes(ctx context.Context, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
 	readonly := func() bool { return guest == nil && n.isReadonlyProtected(nil, id) }
 	requested := mode
 	h, label, _ := n.runtimes.belongs(id)
@@ -611,9 +615,9 @@ func (n *Node) updateRuntimeModes(ctx context.Context, id, mode, effort string, 
 	return mode, degraded, nil
 }
 
-func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.View, id, mode, effort string, guest *guestRuntimePolicy, room, inbox bool) (applied string, degraded bool, err error) {
+func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.View, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
 	if guest != nil && !n.runtimeSupportsGuest(h) {
-		return "", false, errGuestAgent
+		return "", false, assistantguest.ErrAgent
 	}
 	if inbox && !n.runtimeSupportsInbox(h) {
 		return "", false, refusal("launcher_incompatible", i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
@@ -622,10 +626,10 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	params := map[string]any{"session_id": id, "permission_mode": mode, "effort": effort, "assistant": true}
 	var cwd string
 	if guest != nil {
-		if err := n.validateGuestRuntimePolicy(room, guest.Kind, guest.Tools, guest.Cwd); err != nil {
+		if err := n.guestPaths(nil).ValidateRuntimePolicy(room, string(guest.Kind), guest.Tools, guest.Cwd); err != nil {
 			return "", false, err
 		}
-		guest.Kind, cwd = sessionassistant.GuestRuntimeKind(guest.Kind), guest.Cwd
+		guest.Kind, cwd = agentexec.GuestPolicyKind(sessionassistant.GuestRuntimeKind(string(guest.Kind))), guest.Cwd
 		params["permission_mode"] = "default"
 		if env := n.guestEnvForRuntime(h); env != nil {
 			params["env"] = env
@@ -651,7 +655,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 	var started *runtimereg.PendingToken[*runtimeConn]
 	if guest != nil {
 		token := randHex(16)
-		started = n.runtimes.beginGuestStart(h, token, guest.Kind, guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
+		started = n.runtimes.beginGuestStart(h, token, string(guest.Kind), guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
 		defer n.runtimes.abortGuestStart(started)
 		params["guest_policy"], params["guest_token"] = guest, token
 	}
@@ -666,7 +670,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 		}
 	}
 	if guest != nil && err != nil {
-		if attested, ok := n.runtimes.abortGuestStartIfUnattested(started); ok && attested != "" {
+		if attested, ok := n.runtimes.AbortGuestStartIfUnattested(started); ok && attested != "" {
 			n.closeUnattestedRuntimeSession(ctx, h, attested)
 		}
 		return "", false, err
@@ -675,7 +679,7 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.Vi
 		return "", false, err
 	}
 	if guest != nil && modelpool.GuestModeEscalation(reply) {
-		n.state.RevokeGuest(id, guest.Kind, "")
+		n.state.RevokeGuest(id, string(guest.Kind), "")
 		n.closeUnattestedRuntimeSession(ctx, h, id)
 		return "", false, errors.New("guest runtime session escalated permission mode")
 	}
@@ -752,7 +756,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 			return err
 		}
 		defer unlock()
-		defer n.switches().modesInput.Take(id)()
+		defer n.books().Picks().Input().Take(id)()
 	}
 	applied := false // an earlier part of the request took effect: a later failure is a partial one
 	fail := func(err error) error {
@@ -774,7 +778,8 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 			}
 		}
 	} else if mode != "" {
-		applied = n.dropModeRestart(id, mode)
+		now, _ := n.modesOf(id)
+		applied = n.switching().CallOffRestart(id, mode, now)
 	}
 	pane, err := n.paneFor(ctx, id)
 	if !applied && (err != nil || n.paneProcessStopped(ctx, id, pane)) {
@@ -834,14 +839,14 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 }
 
 // bypassByRestart takes a pick of Allow All for a claude that has no bypass flag: no key reaches it, so it is
-// restarted in it once its turn is over (mode_restart.go, #6476). With restarts and answered false the pick goes on
+// restarted in it once its turn is over (sessionexec/switchflow, #6476). With restarts and answered false the pick goes on
 // as any other; answered says the session had stopped and keeps it for its next Resume.
 func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, answered bool, err error) {
 	canBypass, known := n.canBypassKnownIn(nil, e.id, nil)
 	if canBypass {
 		return false, false, nil
 	}
-	if err := n.restartable(ctx, e.id); err != nil {
+	if err := n.switching().Restartable(ctx, e.id); err != nil {
 		switch code := rpcCode(err); {
 		case code == proto.CodeModesOnComputer:
 			return false, false, err
@@ -857,7 +862,7 @@ func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, ans
 			return false, false, nil
 		}
 	}
-	if err := n.queueModeRestart(ctx, e.id, e.mode); err != nil {
+	if err := n.switching().QueueRestart(ctx, e.id, e.mode, errRestartProcessUnknown); err != nil {
 		if errors.Is(err, errRestartProcessUnknown) {
 			if pane, paneErr := n.paneFor(ctx, e.id); paneErr == nil && n.paneProcessStopped(ctx, e.id, pane) {
 				if answered, saveErr := n.saveForResume(ctx, e); saveErr != nil || answered {
@@ -905,7 +910,7 @@ func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, effort string) (saved, changed bool, err error) {
 	model = strings.TrimSpace(model)
 	notOrdinary := func() bool {
-		guest, _, _, _, _ := n.guestSessionInfo(id, "")
+		guest, _, _, _, _ := n.guests(nil).Resolve(id, "")
 		return guest || n.isAssistantSession(id) || n.runtimeAssistant(id)
 	}
 	if !validID(id) || model == "" && mode == "" && effort == "" || notOrdinary() {
@@ -917,7 +922,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if h, _, known := n.runtimes.belongs(id); h != nil || known {
 		return false, false, nil
 	}
-	if err := n.switchingRefusal(id); err != nil || n.state == nil {
+	if err := n.switching().Refusal(id); err != nil || n.state == nil {
 		return false, false, err
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil || notOrdinary() {
@@ -947,7 +952,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if !n.state.SaveStoppedChoice(id, cwd, had, recordwire.StoppedChoice{Mode: mode, PrevMode: prevMode, Effort: effort, RequestedModel: model, StoredModel: storedModel, ModeAt: modeAt}) && had {
 		return false, false, nil
 	}
-	n.switches().dropRestart(id)
+	n.books().Switches().Restarts().Drop(id)
 	if mode != "" || effort != "" {
 		n.noteModes(id, mode, effort)
 	}
@@ -972,13 +977,13 @@ func (n *Node) stoppedModel(ctx context.Context, launcher, model string) (string
 	if model == "" {
 		return "", nil
 	}
-	if _, err := modelswitch.ModelCommand(model); err != nil || isDefaultAlias(model) {
+	if _, err := modelswitch.ModelCommand(model); err != nil || modelswitch.IsDefaultAlias(model) {
 		return "", err
 	}
 	if launcher == "" {
 		return model, nil
 	}
-	resolved, err := n.resolveClaudeModelArg(ctx, launcher, model)
+	resolved, err := n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, model)
 	if err != nil || resolved == "" {
 		return "", err
 	}

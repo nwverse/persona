@@ -561,12 +561,12 @@ for (const [size, viewport, theme] of SIZES) {
   });
 
   // The row of the asking chat was read as the rule was set, and says hidden. The card without the mark comes first, the list much later.
-  for (const after of ["nothing hides it", "a rule still hides its folder", "a rule hides its folder from then on", "it is blocked once more, and a rule hides its folder after that"] as const) test(`the Inbox counts a card through the end of the block, when ${after} (${size})`, async ({ openApp, page }) => {
-    const h = hub(), hides = after !== "nothing hides it", again = after.startsWith("it is blocked"), posts: string[] = [], side = h.state.chats[1], open = h.card;
+  for (const after of ["nothing hides it", "nothing hides it, and a refusal from inside the block is the last to come", "a rule still hides its folder", "a rule hides its folder from then on", "it is blocked once more, and a rule hides its folder after that", "a refusal alone tells of the next block, and a rule hides its folder after that", "the bot's row alone tells of the next block, and a rule hides its folder after that", "the bot's row alone tells of both blocks, its card alone whose the chat is, and a rule hides its folder after that", "a refusal alone tells of the next block, and nothing hides it after that"] as const) test(`the Inbox counts a card through the end of the block, when ${after} (${size})`, async ({ openApp, page }) => {
+    const h = hub(), hides = !after.includes("nothing hides it"), rowOnly = after.includes("both blocks"), again = after.endsWith("after that"), posts: string[] = [], side = h.state.chats[1], open = h.card;
     const ordinary = (sid: string, over: Json = {}): Json => ({ ...h.card, id: `i-${sid}`, session_id: sid, session_title: `Chat ${sid}`, bot: undefined, questions: [{ question: `Ready with ${sid}?`, header: "", multi_select: false, options: [{ label: "Yes", description: "" }] }], ...over });
     const row = (sid: string, over: Json = {}): Json => ({ ...side, session_id: sid, title: `Chat ${sid}`, bot: undefined, ...over });
     const four = ["one", "two", "three", "four"], hidden = [row("away", { hidden_by_directory: true }), row("own", { session_hidden: true })];
-    let listed = [side, ...four.map((sid) => row(sid))], exact: Json[] = [side, ...hidden], delta: { sessions: Json[]; remove: string[] } = { sessions: [], remove: [] }, revision = 1;
+    let listed = [...(rowOnly ? [] : [side]), ...four.map((sid) => row(sid))], exact: Json[] = [side, ...hidden], delta: { sessions: Json[]; remove: string[] } = { sessions: [], remove: [] }, revision = 1;
     const asked: string[] = [];
     const api: typeof h.options.api = (request) => {
       const { path, search = "" } = request as { path: string; search?: string }, q = new URLSearchParams(search);
@@ -596,8 +596,8 @@ for (const [size, viewport, theme] of SIZES) {
     h.block();
     h.state.cards = [h.state.cards[0], ...four.map((sid) => ordinary(sid)), ordinary("away"), ordinary("own"), ordinary("one", { id: "i-copy", mirror_of: "i-one" })];
     exact = after.endsWith("from then on") ? hidden : [{ ...side, hidden_by_directory: true }, ...hidden]; // or no row at all, which says as little
-    listed = listed.slice(1);
-    h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+    listed = listed.filter((c) => c !== side);
+    if (!rowOnly) h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
     h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] });
     await change({ sessions: [], remove: [JSON.stringify(["studio", "side"])] });
     expect(asked).toContain("side");
@@ -617,15 +617,28 @@ for (const [size, viewport, theme] of SIZES) {
     }, [ASK, "Login page"]);
     h.lift();
     h.state.rows = [{ ...h.state.rows[0], bot: { ...(h.state.rows[0].bot as Json), status: "needs_you", needsYou: 1, openItems: 1, waiting: [{ id: "q1", terminalOnly: true }] } }, h.state.rows[1]];
-    let answer = () => {};
+    let answer = () => {}, tell = () => {};
     if (again) {
       // the first end: nothing hides the folder, and the answer that says so is late
       let read = 0;
+      // what the hub says of its cards inside the block is late as well
+      if (!hides) await page.route("**/api/v1/interactions", async (route) => { const has = h.state.cards, wait = new Promise<void>((done) => { tell = done; }); await wait; await route.fulfill({ json: { interactions: has } }).catch(() => {}); }, { times: 1 });
       const late = new Promise<void>((done) => { answer = done; });
       await page.route(/\/api\/v1\/sessions\?.*session_id=side/, async (route) => { if (read++) return route.fallback(); await late; await route.fulfill({ json: { sessions: [side], remove: [], added: [], has_more: false, total: 1, revision: "s2" } }); });
       h.state.send!({ type: "interaction", interaction: open });
       await expect.poll(() => read).toBe(1);
-      h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+      if (after.startsWith("it is")) h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+      else if (after.startsWith("a refusal")) h.state.send!({ type: "error", machine_id: "studio", session_id: "side", backlog: true, incomplete: true, code: "bot_blocked", retryable: false, delivered: "none", error: REFUSED.error });
+      else {
+        const lifted = h.state.rows;
+        h.state.rows = [{ ...lifted[0], canSend: false, bot: { ...(lifted[0].bot as Json), blocked: true } }, lifted[1]];
+        const told = page.waitForResponse((r) => new URL(r.url()).pathname.endsWith("/agents/sessions"));
+        h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] });
+        await told;
+        await page.waitForTimeout(200);
+        h.state.rows = lifted;
+      }
+      if (!hides) await page.waitForTimeout(300);
     }
     exact = hides ? [{ ...side, hidden_by_directory: true }, ...hidden] : hidden; // the hub has no row of it for the first moment, and sends the card again with that
     asked.length = 0;
@@ -640,15 +653,27 @@ for (const [size, viewport, theme] of SIZES) {
     h.state.send!({ type: "interaction", interaction: open });
     h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] });
     answer();
+    tell();
     if (again) await page.waitForTimeout(300);
     if (hides) await expect(rows).toHaveCount(4);
     else await expect(rows.filter({ hasText: ASK })).toHaveCount(1);
     expect(asked.filter((sid) => sid === "side").length).toBeGreaterThan(0); // its row was read, without waiting for the list
     if (!hides) { listed = [side, ...listed]; await change({ sessions: [side], remove: [] }); }
+    if (after.includes("the last to come")) {
+      asked.length = 0;
+      for (let i = 0; i < 2; i++) h.state.send!({ type: "error", machine_id: "studio", session_id: "side", backlog: true, incomplete: true, code: "bot_blocked", retryable: false, delivered: "none", error: REFUSED.error });
+      await expect.poll(() => asked.filter((sid) => sid === "side").length).toBe(1); // the hub says that the card is open, and has the row
+      await expect(rows.filter({ hasText: ASK })).toHaveCount(1);
+    }
     await page.waitForTimeout(500);
     expect(await watched(page)).toEqual(hides ? { words: [], counts: ["5", "4"] } : { words: [ASK, "Login page"], counts: ["5"] });
     await expect(main(page)).not.toContainText(/Ready with (away|own)\?|Answered/);
     await expect(main(page).getByText("Ready with one?")).toHaveCount(1); // not its copy too
+    if (!hides) {
+      await go("/s/studio/side"); // its chat is open too
+      await expect(main(page).getByText(SAID)).toBeVisible();
+      await expect(notice(page)).toHaveCount(0);
+    }
     await go("/requests/i1");
     await expect(card.locator("textarea, input[type=text]").first()).toHaveValue("Ask Mia first");
     expect(posts).toEqual([]);
@@ -1028,3 +1053,97 @@ test("a chat closed by its card or a refusal alone reads nothing by itself", asy
   await expect.poll(() => read.length).toBeGreaterThan(0);
   await expect(notice(page)).toContainText(TITLE);
 });
+
+// A hub that contradicts itself: the lists, the row and the card say that the chat is open, and what is asked in it is refused.
+for (const [size, viewport, theme] of SIZES) {
+  test(`a chat that is refused although every list has it is asked for no more than the lists bring it, and says nothing of its card (${size})`, async ({ openApp, page }) => {
+    refusals(page);
+    const h = hub(), asked: string[] = [], posts: string[] = [], inChat = () => asked.filter((path) => path.startsWith("/sessions/studio/side/items")).length;
+    const api: typeof h.options.api = (request) => {
+      const { path, search = "" } = request as { path: string; search?: string }, q = new URLSearchParams(search);
+      if (path !== "/sessions") return h.options.api(request);
+      const rows = h.state.chats.filter((c) => !q.has("session_id") || (c.machine_id === q.get("machine_id") && c.session_id === q.get("session_id")));
+      return { body: { sessions: q.has("since") ? [] : rows, remove: [], added: [], has_more: false, total: rows.length, revision: "s1" } };
+    };
+    await openApp({ ...h.options, api, viewport, theme, path: "/requests/i1", features: ["sessions_list", "sessions_lookup", "sessions_list_changes"] });
+    const card = page.locator("[data-pending-card]"), go = (path: string) => page.evaluate((to) => { history.pushState(null, "", to); dispatchEvent(new PopStateEvent("popstate")); }, path);
+    await card.locator("textarea, input[type=text]").first().fill("Ask Mia first");
+    page.on("request", (r) => { const { pathname } = new URL(r.url()); asked.push(pathname.replace("/api/v1", "")); if (r.method() !== "GET" && /\/(messages|chats|resolve)/.test(pathname)) posts.push(pathname); });
+    h.state.refuse = /^\/sessions\/studio\/side\//;
+    await go("/s/studio/side");
+    await expect.poll(inChat).toBeGreaterThan(0);
+    await page.waitForTimeout(1500);
+    asked.length = 0;
+    await page.waitForTimeout(4000);
+    // the list is read once in two seconds at most, and each time the chat asks for its page anew
+    expect([inChat() < 12, asked.filter((path) => path === "/interactions").length < 8, asked.length < 120]).toEqual([true, true, true]);
+    await expect(notice(page)).toContainText(TITLE);
+    await go("/inbox");
+    await expect(main(page).getByRole("heading", { name: /^Needs you/ })).toContainText("1 agent");
+    await expect(main(page).locator("a").filter({ hasText: "Studio" })).toContainText(TITLE);
+    await expect(main(page)).not.toContainText(ASK);
+    // the refusals just stop: what opens the chat opens its card
+    h.state.refuse = undefined;
+    await go("/s/studio/side");
+    await notice(page).getByRole("button", { name: "Try again" }).click();
+    await expect(main(page).getByText(SAID)).toBeVisible();
+    await go("/requests/i1");
+    await expect(card).toContainText(ASK);
+    await expect(card.locator("textarea, input[type=text]").first()).toHaveValue("Ask Mia first");
+    expect(posts).toEqual([]);
+  });
+}
+
+// The block is over, the waiting cards are read, and the last thing the page ever hears comes while they are: a change of the list.
+for (const [size, viewport, theme] of SIZES) for (const lost of [true, false]) {
+  test(`${lost ? "cards whose read fails are read once more for the last change of the list" : "cards that come are read once, whatever changes meanwhile"} (${size})`, async ({ openApp, page }) => {
+    if (lost) refusals(page, 500);
+    const h = hub(), side = h.state.chats[1], open = h.card, posts: string[] = [];
+    let revision = 1, exact: Json[] = [side], reads = 0, held: (() => void) | undefined;
+    const api: typeof h.options.api = (request) => {
+      const { path, search = "" } = request as { path: string; search?: string }, q = new URLSearchParams(search);
+      if (path !== "/sessions") return h.options.api(request);
+      const rows = q.has("session_id") ? exact.filter((c) => c.machine_id === q.get("machine_id") && c.session_id === q.get("session_id")) : q.has("since") ? [] : h.state.chats.filter((c) => c !== side);
+      return { body: { sessions: rows, remove: [], added: [], has_more: false, total: rows.length, revision: `s${revision}` } };
+    };
+    /** Something else in the list changed, and it is read. */
+    const change = async () => {
+      revision++;
+      await page.clock.setFixedTime(new Date(NOW + revision * 5_000));
+      h.state.send!({ type: "sessions_list", revision: `s${revision}`, since: `s${revision - 1}`, changed: [["attic", "home"]] });
+      await page.waitForTimeout(400);
+    };
+    await openApp({ ...h.options, api, viewport, theme, path: "/requests/i1", features: ["sessions_list", "sessions_lookup", "sessions_list_changes"] });
+    page.on("request", (r) => { if (r.method() !== "GET" && /\/(messages|chats|resolve)/.test(r.url())) posts.push(r.url()); });
+    const card = page.locator("[data-pending-card]"), draft = card.locator("textarea, input[type=text]").first(), go = (path: string) => page.evaluate((to) => { history.pushState(null, "", to); dispatchEvent(new PopStateEvent("popstate")); }, path);
+    await expect(card).toContainText(ASK);
+    await draft.fill("Ask Mia first");
+    exact = [];
+    h.block();
+    h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+    await expect(card).toContainText(TITLE);
+    await page.route("**/api/v1/interactions", async (route) => {
+      if (reads++) return route.fallback();
+      await new Promise<void>((done) => { held = done; });
+      return lost ? route.fulfill({ status: 500, json: { error: "failed", code: "internal" } }) : route.fallback();
+    });
+    // its end: the card comes, then its row, and the cards are read for the words
+    h.lift();
+    h.state.cards = [open];
+    exact = [side];
+    h.state.send!({ type: "interaction", interaction: open });
+    await expect.poll(() => reads).toBe(1);
+    await change();
+    await expect(card).toContainText(TITLE);
+    await expect(card).not.toContainText(ASK);
+    expect(reads).toBe(1);
+    held!();
+    // nothing else comes from here on
+    await expect(card).toContainText(ASK);
+    await expect(draft).toHaveValue("Ask Mia first");
+    await go("/inbox");
+    await expect(main(page).getByRole("heading", { name: /^Needs you/ })).toContainText("1 agent");
+    await page.waitForTimeout(1500);
+    expect([reads, posts]).toEqual([lost ? 2 : 1, []]);
+  });
+}
