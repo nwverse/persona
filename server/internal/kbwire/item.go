@@ -78,6 +78,27 @@ type SourceRef struct {
 	SeenAt  time.Time `json:"seen_at,omitzero"`
 }
 
+// ItemConflict is one batch entry that was refused before any source, alias, signal or body merge. Permanent is
+// always true: retrying the same item cannot make its channel or account identity compatible.
+type ItemConflict struct {
+	Index     int    `json:"index"`
+	Key       string `json:"key"`
+	Code      string `json:"code"`
+	Reason    string `json:"reason"`
+	Permanent bool   `json:"permanent"`
+}
+
+// ItemsWriteAck is the durable acknowledgement of an item batch. Conflicts and Rejected carry the same per-entry
+// list under both names so older readers keep the counts while newer connectors can use either field. Both are
+// omitted when every item was accepted by the source-isolation admission check.
+type ItemsWriteAck struct {
+	Written   int            `json:"written"`
+	Updated   int            `json:"updated"`
+	Skipped   int            `json:"skipped"`
+	Conflicts []ItemConflict `json:"conflicts,omitempty"`
+	Rejected  []ItemConflict `json:"rejected,omitempty"`
+}
+
 // What a source can tell about a document and the owner (Item.Signals).
 const (
 	SignalMentions        = "mentions"         // the document mentions the owner

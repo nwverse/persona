@@ -8610,6 +8610,8 @@ type ConnectorKBEvidence struct {
 type ConnectorDocTitleParams struct {
 	Contribution string `json:"contribution"`
 	URL          string `json:"url"`
+	// Optional account binding resolved from the stored item's independent sources; omitted for accountless connectors.
+	Account string `json:"account,omitempty"`
 }
 
 // ConnectorDocTitle: items.doc_title's answer: empty when it cannot be read.
@@ -8864,11 +8866,32 @@ type ConnectorItemsPutParams struct {
 
 // ConnectorItemsPut: connector.items.put's durable acknowledgment: counts of the single ingestion core for this
 // batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written
-// (idempotent unchanged, a selection or ownership gate, a stale revision or an expired document).
+// (idempotent unchanged, a selection or ownership gate, a stale revision, an expired document or a permanent source
+// conflict). conflicts and rejected contain the same per-entry permanent refusals; both are omitted when there are
+// none. Valid entries in the batch still commit.
 type ConnectorItemsPut struct {
 	Written int `json:"written"`
 	Updated int `json:"updated"`
 	Skipped int `json:"skipped"`
+	// Permanent per-entry source or account conflicts, in request batch order.
+	Conflicts []ConnectorItemConflict `json:"conflicts,omitempty"`
+	// The same rejected entries as conflicts, for connectors that read either field name.
+	Rejected []ConnectorItemConflict `json:"rejected,omitempty"`
+}
+
+// ConnectorItemConflict: one connector.items.put entry refused before any source, alias, signal or body merge.
+type ConnectorItemConflict struct {
+	// Zero-based index in the request items array.
+	Index int `json:"index"`
+	// The incoming canonical key, or the item id when it has no canonical key.
+	Key string `json:"key"`
+	// source_conflict for a cross-channel target, or account_conflict for an account mismatch or an attempted claim of
+	// an unscoped legacy shell.
+	Code string `json:"code"`
+	// cross_source_denied, account_mismatch or self_origin_cannot_claim_unscoped_shell.
+	Reason string `json:"reason"`
+	// Always true; the same entry must not be retried unchanged.
+	Permanent bool `json:"permanent"`
 }
 
 // ConnectorPostsCommentsParams: connector.posts.comments: replace one of its archived posts' comments, read when it
@@ -10505,6 +10528,67 @@ type KBReadRecordingAudioParams struct {
 	MaxBytes int `json:"max_bytes,omitempty"`
 }
 
+// KBRecordingAudioUploadComplete: whether the uploader marked an active day-audio staging window complete.
+// It has three values: KBRecordingAudioUploadCompleteDefault (absent from the JSON),
+// KBRecordingAudioUploadCompleteTrue and KBRecordingAudioUploadCompleteFalse.
+type KBRecordingAudioUploadComplete uint8
+
+const (
+	// KBRecordingAudioUploadCompleteDefault: absent.
+	KBRecordingAudioUploadCompleteDefault KBRecordingAudioUploadComplete = iota
+	// KBRecordingAudioUploadCompleteTrue: true.
+	KBRecordingAudioUploadCompleteTrue
+	// KBRecordingAudioUploadCompleteFalse: false.
+	KBRecordingAudioUploadCompleteFalse
+)
+
+// IsZero reports KBRecordingAudioUploadCompleteDefault, which omitzero leaves out of the JSON.
+func (v KBRecordingAudioUploadComplete) IsZero() bool {
+	return v == KBRecordingAudioUploadCompleteDefault
+}
+
+// Or is the boolean v says, or absent when v is the default.
+func (v KBRecordingAudioUploadComplete) Or(absent bool) bool {
+	switch v {
+	case KBRecordingAudioUploadCompleteTrue:
+		return true
+	case KBRecordingAudioUploadCompleteFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; KBRecordingAudioUploadCompleteDefault is null (a field tagged omitzero leaves it
+// out instead).
+func (v KBRecordingAudioUploadComplete) MarshalJSON() ([]byte, error) {
+	switch v {
+	case KBRecordingAudioUploadCompleteDefault:
+		return []byte("null"), nil
+	case KBRecordingAudioUploadCompleteTrue:
+		return []byte("true"), nil
+	case KBRecordingAudioUploadCompleteFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("KBRecordingAudioUploadComplete: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *KBRecordingAudioUploadComplete) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = KBRecordingAudioUploadCompleteDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = KBRecordingAudioUploadCompleteFalse
+	if b {
+		*v = KBRecordingAudioUploadCompleteTrue
+	}
+	return nil
+}
+
 type KBReadRecordingAudioResult struct {
 	ID KBRecordingID `json:"id"`
 	// Always pcm_s16le: signed 16-bit little-endian PCM.
@@ -10526,7 +10610,7 @@ type KBReadRecordingAudioResult struct {
 	NextFromSeconds *float64 `json:"next_from_seconds,omitempty"`
 	// Present for an active day-audio staging window: whether the uploader marked the set complete. Absent for meetings
 	// and after the window closes or expires.
-	AudioUploadComplete *bool `json:"audio_upload_complete,omitempty"`
+	AudioUploadComplete KBRecordingAudioUploadComplete `json:"audio_upload_complete,omitzero"`
 	// RFC 3339 time of the first completion mark; present only when audio_upload_complete is true.
 	AudioSealedAt string `json:"audio_sealed_at,omitempty"`
 	// RFC 3339 deadline of the active day-audio staging window; absent for meetings and after closure or expiry.
@@ -11733,7 +11817,7 @@ type AssistantMessage struct {
 	Origin string `json:"origin,omitempty"`
 	// Who produced the message: human, bot, agent, or system. Omitted when not known for certain; readers must never
 	// default an omitted value to human.
-	SenderKind string `json:"sender_kind,omitempty"`
+	SenderKind AssistantMessageSenderKind `json:"sender_kind,omitempty"`
 }
 
 // Values of AssistantRole.
@@ -11768,16 +11852,28 @@ const (
 // AssistantMessageOrigins are the values of AssistantMessageOrigin, in order.
 var AssistantMessageOrigins = []string{"human_direct", "channel_human", "channel_bot", "assistant_event", "alert", "a2a_relay", "system_snapshot", "cron"}
 
-// Values of AssistantMessageSenderKind.
+// AssistantMessageSenderKind is a closed set of values.
+// A value this side does not know keeps its raw string and is not Valid.
+type AssistantMessageSenderKind string
+
 const (
-	AssistantMessageSenderKindHuman  = "human"
-	AssistantMessageSenderKindBot    = "bot"
-	AssistantMessageSenderKindAgent  = "agent"
-	AssistantMessageSenderKindSystem = "system"
+	AssistantMessageSenderKindHuman  AssistantMessageSenderKind = "human"
+	AssistantMessageSenderKindBot    AssistantMessageSenderKind = "bot"
+	AssistantMessageSenderKindAgent  AssistantMessageSenderKind = "agent"
+	AssistantMessageSenderKindSystem AssistantMessageSenderKind = "system"
 )
 
 // AssistantMessageSenderKinds are the values of AssistantMessageSenderKind, in order.
-var AssistantMessageSenderKinds = []string{"human", "bot", "agent", "system"}
+var AssistantMessageSenderKinds = []AssistantMessageSenderKind{AssistantMessageSenderKindHuman, AssistantMessageSenderKindBot, AssistantMessageSenderKindAgent, AssistantMessageSenderKindSystem}
+
+// Valid reports whether v is one of AssistantMessageSenderKinds.
+func (v AssistantMessageSenderKind) Valid() bool {
+	switch v {
+	case AssistantMessageSenderKindHuman, AssistantMessageSenderKindBot, AssistantMessageSenderKindAgent, AssistantMessageSenderKindSystem:
+		return true
+	}
+	return false
+}
 
 // Values of AssistantPastedKind.
 const (
@@ -18362,6 +18458,7 @@ var newDef = map[string]func() any{
 	"ConnectorPostsPut":                   func() any { return new(ConnectorPostsPut) },
 	"ConnectorItemsPutParams":             func() any { return new(ConnectorItemsPutParams) },
 	"ConnectorItemsPut":                   func() any { return new(ConnectorItemsPut) },
+	"ConnectorItemConflict":               func() any { return new(ConnectorItemConflict) },
 	"ConnectorPostsCommentsParams":        func() any { return new(ConnectorPostsCommentsParams) },
 	"ConnectorPostsPendingParams":         func() any { return new(ConnectorPostsPendingParams) },
 	"ConnectorPostsPending":               func() any { return new(ConnectorPostsPending) },

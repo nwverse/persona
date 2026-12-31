@@ -224,13 +224,26 @@ function reopenCards(read: boolean) {
   }
   // over, and its card is open or gone. One that a list lacks while it waits can be back: it goes with the changes of the list
   for (const [id, left] of waits) if (!left && !interactionByID(id)?.bot?.blocked) waits.delete(id);
-  if (!read) return;
-  const mine = reading = {};
-  const done = () => { if (reading === mine) reading = undefined; };
+  if (read) readCards();
+}
+/** The last read of the waiting cards, while it is out. `again`: a change of the list has asked for them since (listChanged). */
+let reading: { again: boolean } | undefined;
+/** Whether a card is closed until the hub's cards say more: its wait is over, or with `doubted` too, its chat was said to be blocked since. */
+function isAwaited(id: string, doubted = false): boolean {
+  const ix = interactionByID(id), left = waits.get(id);
+  return Boolean(ix?.bot?.blocked) && (left === 0 || (doubted && left !== undefined && voided.has(chatOfCard(ix!))));
+}
+/** The change may be the last thing that happens, and the read can fail or be void, as a later one was taken: then they are read once more
+ *  when it is back, and never beside it. Without a change that is left to the next one, so this goes round no hub that fails on. */
+function readCards() {
+  const mine = reading = { again: false };
+  const done = () => {
+    if (reading !== mine) return; // a later one is out, or somebody else signed in
+    reading = undefined;
+    if (mine.again && [...waits.keys()].some((id) => isAwaited(id, true))) readCards();
+  };
   void refreshCards().then(done, done);
 }
-/** The last read of the waiting cards, while it is out. */
-let reading: object | undefined;
 /** For so many changes of the list at most: then it goes by the row there is, as any card. */
 const CHANGES = 3;
 /** The hub's open copy of a closed card comes before any list has its chat again. What this page has of that chat is from the block,
@@ -249,20 +262,21 @@ function waitForRow(ix: Interaction) {
  *  then the cards are read once more, in case their answer was lost. Returns whether they are to be. */
 function listChanged(): boolean {
   const known = new Set(answered);
-  let read = false;
+  let due = false;
   for (const [id, left] of waits) {
     const ix = interactionByID(id);
-    if (!left) read ||= !reading && Boolean(ix?.bot?.blocked); // it is over, and the answer with its open copy was lost
+    due ||= isAwaited(id);
     if (!left || (ix && !stillShut(ix))) continue;
     const chat = ix ? chatOfCard(ix) : "", lost = voided.has(chat), counts = !ix || lost || known.has(chat);
     if (ix && !lost && (left > 1 || !counts)) askRow(chat, ix);
     if (!counts) continue;
     waits.set(id, lost && left === 1 ? CHANGES : left - 1);
-    read ||= lost && left === 1;
+    due ||= lost && left === 1;
   }
   // after lib/store.ts has taken the change in: it voids what was asked for before that
   queueMicrotask(readChat);
-  return read;
+  if (due && reading) reading.again = true;
+  return due && !reading;
 }
 
 /** The bot is open again: its rows, and the chats that a list had before that. Its other chats wait for a list that has them. */

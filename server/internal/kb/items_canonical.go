@@ -224,7 +224,7 @@ func linkToken(raw string) string {
 // changes, or when a strong owner signal is added.
 //
 // It returns the item as stored now (old when nothing changed).
-func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
+func (e *Engine) mergeCanonical(old, it *Item, source string, completedAccount ...string) (*Item, error) {
 	owner := e.itemSource(old)
 	have := old.Sources
 	if len(have) == 0 && owner != "" {
@@ -237,6 +237,11 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 	next := *old
 	next.Sources = larksyncwire.MergeSources(have, it.Sources)
 	changed := len(next.Sources) != len(old.Sources)
+	if len(completedAccount) > 0 && completedAccount[0] != "" {
+		// The admission check filled account on the legacy refs; persist that binding even when the connector's
+		// revision and body are otherwise unchanged.
+		changed = true
+	}
 	decision := larksyncwire.Decide(larksyncwire.IndexRecord{Revision: old.Revision, BodyHash: old.BodyHash}, true, it.Revision, it.BodyHash)
 	if decision == larksyncwire.DecideSame && (old.Content == "" && old.BodyHash == "" || old.MetadataOnly() && !it.MetadataOnly()) && it.Content != "" {
 		// A first body or a source completing a partial body can arrive at the same revision.
@@ -289,7 +294,10 @@ func (e *Engine) mergeCanonical(old, it *Item, source string) (*Item, error) {
 		} else if it.Content != "" && strings.HasPrefix(old.Note, "unreadable:") {
 			next.Note = ""
 		}
-		next.Content, next.Revision, next.BodyHash, next.CanonicalKey = it.Content, it.Revision, it.BodyHash, it.CanonicalKey
+		next.Content, next.Revision, next.BodyHash = it.Content, it.Revision, it.BodyHash
+		if it.CanonicalKey != "" {
+			next.CanonicalKey = it.CanonicalKey
+		}
 		next.Aliases = mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...))
 		if next.taggingChanged(old) {
 			next.TaggedAt = time.Time{}

@@ -1692,7 +1692,8 @@
       "type": "object",
       "properties": {
         "contribution": {"type": "string"},
-        "url": {"type": "string"}
+        "url": {"type": "string"},
+        "account": {"type": "string", "description": "Optional account binding resolved from the stored item's independent sources; omitted for accountless connectors."}
       },
       "required": ["contribution", "url"]
     },
@@ -1969,14 +1970,28 @@
       "required": ["contribution", "items"]
     },
     "ConnectorItemsPut": {
-      "description": "connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a selection or ownership gate, a stale revision or an expired document).",
+      "description": "connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a selection or ownership gate, a stale revision, an expired document or a permanent source conflict). conflicts and rejected contain the same per-entry permanent refusals; both are omitted when there are none. Valid entries in the batch still commit.",
       "type": "object",
       "properties": {
         "written": {"type": "integer", "minimum": 0},
         "updated": {"type": "integer", "minimum": 0},
-        "skipped": {"type": "integer", "minimum": 0}
+        "skipped": {"type": "integer", "minimum": 0},
+        "conflicts": {"type": "array", "description": "Permanent per-entry source or account conflicts, in request batch order.", "items": {"$ref": "#/$defs/ConnectorItemConflict"}},
+        "rejected": {"type": "array", "description": "The same rejected entries as conflicts, for connectors that read either field name.", "items": {"$ref": "#/$defs/ConnectorItemConflict"}}
       },
       "required": ["written", "updated", "skipped"]
+    },
+    "ConnectorItemConflict": {
+      "description": "One connector.items.put entry refused before any source, alias, signal or body merge.",
+      "type": "object",
+      "properties": {
+        "index": {"type": "integer", "minimum": 0, "description": "Zero-based index in the request items array."},
+        "key": {"type": "string", "description": "The incoming canonical key, or the item id when it has no canonical key."},
+        "code": {"type": "string", "description": "source_conflict for a cross-channel target, or account_conflict for an account mismatch or an attempted claim of an unscoped legacy shell."},
+        "reason": {"type": "string", "description": "cross_source_denied, account_mismatch or self_origin_cannot_claim_unscoped_shell."},
+        "permanent": {"type": "boolean", "description": "Always true; the same entry must not be retried unchanged."}
+      },
+      "required": ["index", "key", "code", "reason", "permanent"]
     },
     "ConnectorPostsCommentsParams": {
       "description": "connector.posts.comments: replace one of its archived posts' comments, read when it had comment_count.",
