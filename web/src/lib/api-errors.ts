@@ -198,7 +198,7 @@ function errorValueHasAccountRestriction(v: unknown, depth: number): boolean {
   return false;
 }
 
-function errorObjectHasAccountRestriction(obj: Record<string, unknown>, depth: number): boolean {
+export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, depth = 0): boolean {
   if (depth > 4) return false;
   for (const field of ["type", "code", "status", "reason", "error_code", "subcode"] as const) {
     if (isAccountRestrictionToken(obj[field])) return true;

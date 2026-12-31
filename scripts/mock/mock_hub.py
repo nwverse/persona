@@ -4898,8 +4898,8 @@ def minutes_lang(body):
 _MINUTES_CATALOGS = {}
 # The summary card's words in the hub's catalog (kb-minutes.json), for a tree whose catalog does not have them yet.
 # The recording extension owns these labels after the minutes migration. Keep who and photo in sync with
-# server/extensions/recording/summarywriter/labels.go, and untitled with
-# server/extensions/recording/docwriter/naming.go.
+# extensions/recording/internal/recording/summarywriter/labels.go, and untitled with
+# extensions/recording/internal/recording/docwriter/naming.go.
 _MINUTES_WORDS = {  # i18n-ignore: the hub's words
     "en": {
         "untitled": "Recording {when}",

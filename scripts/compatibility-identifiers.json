@@ -2312,39 +2312,6 @@
       "path_tokens": [],
       "external_refs": []
     },
-    "server/extensions/recording/meetingprompts/room.go": {
-      "reason": "Meeting room message templates escape both canonical and legacy context tags in quoted speech.",
-      "tokens": [
-        "jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/recording/meetingroom/prompts.go": {
-      "reason": "Meetingroom prompt sanitizer escapes both canonical and legacy context tags.",
-      "tokens": [
-        "jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/recording/meetingroom/prompts_test.go": {
-      "reason": "Regression fixture verifying meetingroom prompt sanitization escapes legacy context tags.",
-      "tokens": [
-        "JARVIS-CONTEXT",
-        "jarvis-context"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
-    "server/extensions/recording/meetingroom/room_test.go": {
-      "reason": "Regression fixture verifying read-only meeting turns refuse the normalized legacy voice tool alias.",
-      "tokens": [
-        "ask_jarvis"
-      ],
-      "path_tokens": [],
-      "external_refs": []
-    },
     "server/internal/assistant/autonomy/credential_write_gate_test.go": {
       "reason": "Regression fixture verifying the legacy settings tool alias normalizes to the canonical tool name.",
       "tokens": [

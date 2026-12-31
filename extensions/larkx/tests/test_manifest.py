@@ -15,12 +15,19 @@ class ManifestTest(unittest.TestCase):
         cls.manifest = json.loads(path.read_text(encoding="utf-8"))
 
     def test_release_version(self):
-        self.assertEqual(self.manifest["version"], "0.34.1")
+        self.assertEqual(self.manifest["version"], "0.35.0")
 
     def test_persona_floor_supports_configuration_sections(self):
         requirement = self.manifest["engines"].get("persona", "")
         self.assertRegex(requirement, r"\A>=[0-9]{12}\Z")
         self.assertGreaterEqual(int(requirement[2:]), 202611250000)
+        # Direct invoke_http endpoints and the follow-up registration-binding fix need this build.
+        self.assertGreaterEqual(int(requirement[2:]), 202612311251)
+        point = next(p for p in self.manifest["exports"]["extension_points"]
+                     if p["id"] == "outbound_sender")
+        self.assertEqual(point["version"], 2)
+        self.assertTrue(point["invoke_http"])
+        self.assertEqual(point["schema"]["required"], ["id", "invoke_path"])
 
     def test_local_file_args_require_a_supporting_hub(self):
         items = self.manifest["contributes"]["connectors"]
