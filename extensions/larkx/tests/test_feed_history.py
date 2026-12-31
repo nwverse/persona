@@ -601,6 +601,61 @@ class ConnectorHistorySettleSnapshotRecallTest(unittest.TestCase):
         self.assertFalse(a2["more"])
         self.assertTrue(any(x.get("mention") and x["chat"] == "c_group" for x in a2["anchors"]))
 
+    def test_bot_peer_marks_dm_across_reply_feed_history_and_inbox(self):
+        self.c.on_message(_message("bot1", "peer", "dm", 1, "app", "notice", sender_type="bot"))
+        self.c.on_message(_message("mine1", "peer", "dm", 2, ME, "reply"))
+        self.store.upsert_feed_chat({"id": "peer", "kind": "dm", "bot": False, "unread": 1}, time.time())
+        self.c.on_message(_message("bot2", "peer", "dm", 3, "app", "notice"))
+        batches = {b["chat"]["id"]: b for b in self.c.archive_changes({})["batches"]}
+        self.assertEqual(len(batches["peer"]["messages"]), 3)
+        self.assertEqual(batches["peer"]["chat"]["kind"], "dm")
+        self.assertTrue(batches["peer"]["chat"]["bot"])
+        history = {x["id"]: x for x in self.c.history_chats({})["chats"]}
+        self.assertTrue(history["peer"]["bot"])
+        things = {x["thread"]: x for x in self.c.inbox_collect({})["things"]}
+        self.assertEqual(things["peer"]["kind"], "bot")
+        self.assertEqual(things["peer"]["extra"]["rule_tier"], "fyi")
+        self.c.inbox_exclude_direct_chats = True
+        self.assertTrue(self.c._is_excluded("peer"))
+
+    def test_bot_peer_requires_a_known_incoming_dm(self):
+        for chat, kind, sender, sender_type in (
+            ("person", "dm", "app", "user"), ("unknown", "dm", "app", ""),
+            ("group", "group", "app", "bot"), ("self", "dm", ME, "bot"),
+            ("unverified", "dm", "app", "bot"), ("system", "dm", "app", "bot"),
+        ):
+            msg = _message(chat, chat, kind, 1, sender, "Bot health check", sender_type=sender_type)
+            if chat == "unverified":
+                msg["chat_kind_unknown"] = True
+            if chat == "system":
+                msg["type"] = "SYSTEM"
+            self.c.on_message(msg)
+            self.assertFalse(self.store.chat(chat)["bot"], chat)
+
+    def test_outgoing_only_dm_checks_peer_account_type(self):
+        self.c.on_message(_message("mine", "out", "dm", 1, ME, "hello"))
+        for members, expected in (
+            ([], False),
+            ([{"id": ME, "kind": "user"}, {"id": "person", "kind": "user"}], False),
+            ([{"id": "other", "kind": "user"}, {"id": "app", "kind": "bot"}], False),
+            ([{"id": ME, "kind": "user"}, {"id": "app", "kind": "bot"}], True),
+        ):
+            with mock.patch.object(self.c, "_chat_members_cached", return_value=members):
+                batches = {b["chat"]["id"]: b for b in self.c.archive_changes({})["batches"]}
+                self.assertEqual(bool(batches["out"]["chat"].get("bot")), expected)
+                history = {r["id"]: r for r in self.c.history_chats({})["chats"]}
+                self.assertEqual(bool(history["out"].get("bot")), expected)
+
+    def test_cached_dm_peer_type_after_upgrade(self):
+        path = os.path.join(self.tmp.name, "upgrade.db")
+        store = Store(path)
+        store.add_message(_message("earlier", "old", "dm", 1, "app", "notice", sender_type="bot"), "", False)
+        store.touch_chat("old", "dm", time.time())
+        store.close()
+        store = Store(path)
+        self.addCleanup(store.close)
+        self.assertTrue(store.chat("old")["bot"])
+
     def test_bot_inbox_kind_and_opt_in_auto_react(self):
         # Bot chat produces kind="bot" with fallback rule_tier="fyi"
         self.store.upsert_feed_chat({

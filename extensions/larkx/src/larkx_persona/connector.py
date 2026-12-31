@@ -6737,6 +6737,16 @@ class Connector:
             if getattr(self.store, "wal_checkpoint_pending", False):
                 self._log("wal checkpoint busy after pruning; will retry")
 
+    def _archive_bot(self, row, kind):
+        if row.get("bot") or kind == "bot":
+            return True
+        # An outgoing-only DM has no peer sender type. Require a verified two-member roster.
+        if kind != "dm" or not self._signed_in or not self.store.only_owner_messages(row.get("id")):
+            return False
+        members = self._chat_members_cached(row["id"], limit=3)
+        return (len(members) == 2 and any(m["id"] == self._account_id for m in members)
+                and any(m["id"] != self._account_id and m.get("kind") == "bot" for m in members))
+
     def _batch(self, chat, rows):
         row = self.store.chat(chat) or {}
         rows = sorted(rows, key=lambda m: (m["at"], m["position"]))
@@ -6744,7 +6754,7 @@ class Connector:
         if kind not in CHAT_KINDS:
             kind = "group"
         info = {"id": chat, "name": _title(row), "kind": kind, "updated_at": rfc3339(rows[-1]["at"])}
-        if row.get("bot") or kind == "bot":
+        if self._archive_bot(row, kind):
             info["bot"] = True
         if row.get("topic"):
             info["topic"] = True
@@ -6794,7 +6804,7 @@ class Connector:
             entry = {"id": cid, "name": _title(row), "kind": kind}
             if est > 0:
                 entry["estimate"] = est
-            if row.get("bot") or kind == "bot":
+            if self._archive_bot(row, kind):
                 entry["bot"] = True
             if kind == "group":
                 if row.get("mute") != "normal":

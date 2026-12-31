@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.34.2 - 2027-01-01
+
+- Mark direct chats with bot peers using Feishu sender metadata, including cached messages. Keep the direct chat kind for privacy controls and command routing. Enable the bot archive rule before upgrading to keep full bot chat history.
+
 ## 0.34.1 - 2026-12-31
 
 - Verify the `busy` status returned by `PRAGMA wal_checkpoint(TRUNCATE)` in `store.py`: when a concurrent SQLite reader blocks WAL truncation after pruning, mark the checkpoint pending, log the deferral, and automatically flush it on the next `_prune()` / `close()` once readers release their snapshots so deleted plaintext cannot linger silently in `-wal`.

@@ -90,7 +90,8 @@ ON CONFLICT (id) DO UPDATE SET
   last_at = MAX(chats.last_at, excluded.last_at),
   mute = CASE WHEN excluded.mute != 'unknown' THEN excluded.mute ELSE chats.mute END,
   checked_at = CASE WHEN excluded.mute != 'unknown' THEN excluded.checked_at ELSE chats.checked_at END,
-  bot = excluded.bot,
+  bot = CASE WHEN chats.kind = 'dm' AND excluded.kind = 'dm' THEN MAX(chats.bot, excluded.bot)
+             ELSE excluded.bot END,
   topic = MAX(chats.topic, excluded.topic),
   collapsed = CASE WHEN ? THEN excluded.collapsed ELSE chats.collapsed END,
   done = CASE WHEN ? THEN excluded.done ELSE chats.done END,
@@ -268,6 +269,12 @@ class Store:
                          ("mentions", "TEXT NOT NULL DEFAULT ''"), ("topic_group", "INTEGER")):
             if col not in columns:
                 self._db.execute("ALTER TABLE outbound_deliveries ADD COLUMN %s %s" % (col, ddl))
+        # A generic P2P feed card does not say whether the peer is a bot. Recover that fact from cached DMs.
+        self._db.execute(
+            "UPDATE chats SET bot = 1 WHERE kind = 'dm' AND bot = 0 AND id IN"
+            " (SELECT chat FROM messages WHERE said_kind = 'dm' AND mine = 0 AND sender != ''"
+            " AND sender_type = 'bot' AND type != 'SYSTEM')"
+        )
         # 0.1 named a direct chat it saw only through the user's own messages 私聊 ("direct chat") for good.
         self._db.execute("UPDATE chats SET name = '' WHERE kind = 'dm' AND name = '私聊'")
         self._db.commit()
@@ -460,6 +467,9 @@ class Store:
                     1 if m.get("in_topic") else 0, int(history_only), said_kind(m), 1 if m.get("at_missing") else 0,
                 ),
             )
+            if (not mine and said_kind(m) == "dm" and m.get("sender") and m.get("sender_type") == "bot"
+                    and m.get("type") != "SYSTEM"):
+                self._db.execute("UPDATE chats SET bot = 1 WHERE id = ? AND kind = 'dm' AND bot = 0", (m["chat"],))
             inserted = cur.rowcount > 0
             updated = False if inserted else self._apply_existing_update(m)
             self._db.commit()
@@ -509,6 +519,11 @@ class Store:
         self._do("UPDATE messages SET text=? WHERE chat=? AND id=? AND position=?"
                  " AND type='GENERAL_CALENDAR' AND text=?",
                  m["text"], m["chat"], m["id"], m["position"], placeholder)
+
+    def only_owner_messages(self, chat):
+        return bool(self._one(
+            "SELECT 1 FROM messages WHERE chat = ? AND mine = 1 AND said_kind = 'dm'"
+            " AND NOT EXISTS (SELECT 1 FROM messages WHERE chat = ? AND mine = 0) LIMIT 1", chat, chat))
 
     def touch_chat(self, chat, kind, at):
         self._do(
