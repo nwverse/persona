@@ -296,7 +296,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	s.demoteOwnedPRCIItems(ctx, src.ID, things)
 	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now(), src.Trusted)...)
 	if src.Settles {
-		changed = append(changed, s.settleConnector(ctx, src.ID)...)
+		changed = append(changed, b.sources.SettleConnector(ctx, src.ID)...)
 	}
 	return changed
 }
