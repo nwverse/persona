@@ -33,10 +33,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupAction
+import persona.core.contracts.api.PeopleLookupActionKind
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupField
 import persona.core.contracts.api.PeopleLookupStore
+import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
 import persona.core.designsystem.ContentTokens
 import persona.core.designsystem.FeedbackStyle
@@ -83,13 +86,22 @@ internal fun safeHttpsUrl(raw: String?): String? {
     return uri.toASCIIString()
 }
 
-internal fun mergePersonCardModel(person: ResolvedPerson, card: PeopleLookupCard?): PersonCardModel {
+/** Messaging sources that Android's native conversation routes currently support (`LarkChatRoute` / `LarkMessagesRoute`). */
+fun supportsNativeMessagingSource(source: MessagingSourceID): Boolean =
+    source.raw.trim().equals("lark", ignoreCase = true)
+
+internal fun mergePersonCardModel(
+    person: ResolvedPerson,
+    card: PeopleLookupCard?,
+    canOpenMessagingSource: (MessagingSourceID) -> Boolean = { true },
+): PersonCardModel {
     val activeCard = card?.takeIf { it.found }
     val displayName = activeCard?.name?.takeIf { it.isNotBlank() } ?: person.name
     val handle = activeCard?.handle?.takeIf { it.isNotBlank() } ?: person.handle?.takeIf { it.isNotBlank() }
+    val personIdRaw = person.id.raw
     val secondaryId = when {
         handle != null && handle != displayName -> handle
-        handle == null && person.id.isNotBlank() && person.id != displayName -> person.id
+        handle == null && personIdRaw.isNotBlank() && personIdRaw != displayName -> personIdRaw
         else -> null
     }
     val subtitle = activeCard?.subtitle?.takeIf { it.isNotBlank() } ?: person.subtitle?.takeIf { it.isNotBlank() }
@@ -99,20 +111,34 @@ internal fun mergePersonCardModel(person: ResolvedPerson, card: PeopleLookupCard
     val fields = activeCard?.cardFields?.takeIf { it.isNotEmpty() } ?: person.cardFields
     val rawActions = activeCard?.actions?.takeIf { it.isNotEmpty() } ?: person.actions
 
-    val chatAction = rawActions.firstOrNull {
-        it.kind == PeopleLookupAction.KIND_OPEN_CHAT &&
-            !it.messagingSource.isNullOrBlank() &&
-            !it.userId.isNullOrBlank()
-    }
-    val externalAction = rawActions.firstOrNull {
-        it.kind == PeopleLookupAction.KIND_OPEN_URL && safeHttpsUrl(it.url) != null
+    var chatAction: PeopleLookupAction? = null
+    var externalAction: PeopleLookupAction? = null
+    var copyAction: PeopleLookupAction? = null
+    for (action in rawActions) {
+        when (action.kind) {
+            PeopleLookupActionKind.OpenChat -> {
+                val src = action.messagingSource
+                val uid = action.userId
+                if (chatAction == null && src != null && src.raw.isNotBlank() && uid != null && uid.raw.isNotBlank() && canOpenMessagingSource(src)) {
+                    chatAction = action
+                }
+            }
+            PeopleLookupActionKind.OpenUrl -> {
+                if (externalAction == null && safeHttpsUrl(action.url) != null) {
+                    externalAction = action
+                }
+            }
+            PeopleLookupActionKind.CopyId -> {
+                if (copyAction == null && !action.value.isNullOrBlank()) {
+                    copyAction = action
+                }
+            }
+            is PeopleLookupActionKind.Unknown -> Unit
+        }
     }
     val externalUrl = safeHttpsUrl(externalAction?.url) ?: profileUrl
     val externalLabel = externalAction?.label?.takeIf { it.isNotBlank() }
-    val copyAction = rawActions.firstOrNull {
-        it.kind == PeopleLookupAction.KIND_COPY_ID && !it.value.isNullOrBlank()
-    }
-    val copyTarget = copyAction?.value?.takeIf { it.isNotBlank() } ?: handle ?: person.id
+    val copyTarget = copyAction?.value?.takeIf { it.isNotBlank() } ?: handle ?: personIdRaw
     val copyLabel = copyAction?.label?.takeIf { it.isNotBlank() }
 
     return PersonCardModel(
@@ -135,7 +161,8 @@ internal fun mergePersonCardModel(person: ResolvedPerson, card: PeopleLookupCard
  * Native Compose bottom sheet for an inline person pill (`people_lookup`):
  * shows the resolved summary immediately, asynchronously fetches localized full details from
  * `POST /api/v1/people-lookup/card` when [ResolvedPerson.hasCard] is true, and exposes
- * `open_chat`, `open_url` (`https://` only), and `copy_id` actions.
+ * `open_chat` (only for messaging sources Android can navigate to), `open_url` (`https://` only),
+ * and `copy_id` actions.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -143,7 +170,8 @@ internal fun PersonCardSheet(
     person: ResolvedPerson,
     store: PeopleLookupStore?,
     onDismiss: () -> Unit,
-    onOpenChatConversation: ((messagingSource: String, conversationId: String) -> Unit)? = null,
+    canOpenMessagingSource: (MessagingSourceID) -> Boolean = ::supportsNativeMessagingSource,
+    onOpenChatConversation: ((messagingSource: MessagingSourceID, conversationId: String) -> Unit)? = null,
     onOpenExternalUrl: ((String) -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
@@ -182,7 +210,9 @@ internal fun PersonCardSheet(
         }
     }
 
-    val model = remember(person, card) { mergePersonCardModel(person, card) }
+    val model = remember(person, card, canOpenMessagingSource) {
+        mergePersonCardModel(person, card, canOpenMessagingSource)
+    }
     val fallbackCopyLabel = stringResource(
         if (model.handle != null) R.string.chat_people_lookup_copy_handle else R.string.chat_people_lookup_copy_id,
     )
@@ -254,7 +284,7 @@ internal fun PersonCardBody(
     fallbackExternalLabel: String,
     onCopyText: () -> Unit,
     onOpenProfileLink: (String) -> Unit,
-    onSendMessage: ((source: String, userId: String) -> Unit)?,
+    onSendMessage: ((source: MessagingSourceID, userId: PeopleLookupUserID) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val palette = PersonaTheme.palette
@@ -384,9 +414,9 @@ internal fun PersonCardBody(
             verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
         ) {
             val chatAction = model.chatAction
-            if (chatAction != null && onSendMessage != null) {
-                val source = chatAction.messagingSource.orEmpty()
-                val userId = chatAction.userId.orEmpty()
+            val source = chatAction?.messagingSource
+            val userId = chatAction?.userId
+            if (chatAction != null && source != null && userId != null && onSendMessage != null) {
                 val sendMessage = { onSendMessage(source, userId) }
                 JButton(
                     text = chatAction.label,

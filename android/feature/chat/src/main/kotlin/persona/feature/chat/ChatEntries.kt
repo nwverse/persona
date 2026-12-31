@@ -481,11 +481,14 @@ fun ChatDestination(
                         navigator.navigate(conversationRoute(target, assistant = true))
                     },
                     peopleLookup = wiring?.peopleLookup,
-                    onOpenMessagingChat = { _, conversationId ->
-                        if (conversationId.isNotBlank()) {
-                            navigator.navigate(persona.core.navigation.LarkChatRoute(conversationId))
-                        } else {
-                            navigator.navigate(persona.core.navigation.LarkMessagesRoute)
+                    canOpenMessagingSource = ::supportsNativeMessagingSource,
+                    onOpenMessagingChat = { source, conversationId ->
+                        if (supportsNativeMessagingSource(source)) {
+                            if (conversationId.isNotBlank()) {
+                                navigator.navigate(persona.core.navigation.LarkChatRoute(conversationId))
+                            } else {
+                                navigator.navigate(persona.core.navigation.LarkMessagesRoute)
+                            }
                         }
                     }),
                 renderStyle = style,

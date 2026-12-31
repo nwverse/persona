@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
+import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupStore
 import persona.core.contracts.api.ResolvedPerson
 import persona.core.designsystem.PersonCircleAvatar
@@ -40,7 +41,8 @@ import persona.core.inbox.larkAvatar
 internal class PeopleLookupHost(
     val store: PeopleLookupStore,
     val onOpenPerson: (ResolvedPerson) -> Unit,
-    val onOpenChatConversation: ((messagingSource: String, conversationId: String) -> Unit)? = null,
+    val canOpenMessagingSource: (MessagingSourceID) -> Boolean = { false },
+    val onOpenChatConversation: ((messagingSource: MessagingSourceID, conversationId: String) -> Unit)? = null,
 )
 
 internal val LocalPeopleLookupHost = staticCompositionLocalOf<PeopleLookupHost?> { null }

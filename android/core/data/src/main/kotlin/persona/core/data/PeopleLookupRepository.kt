@@ -13,13 +13,15 @@ import persona.core.contracts.FeaturesChangedEvent
 import persona.core.contracts.Hello
 import persona.core.contracts.PeopleLookupChangedEvent
 import persona.core.contracts.api.HubConnection
-import persona.core.contracts.api.MessagingChatOpened
+import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupApi
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupFeature
 import persona.core.contracts.api.PeopleLookupState
 import persona.core.contracts.api.PeopleLookupStore
+import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
+import persona.core.contracts.generated.ExtensionMessagingChatOpened
 
 /**
  * Pairing-scoped client batching, TTL cache, and invalidation store for `people_lookup`
@@ -173,7 +175,7 @@ class PeopleLookupRepository(
 
     override suspend fun loadAvatar(path: String): ByteArray = api.avatar(path)
 
-    override suspend fun openChat(messagingSource: String, userId: String): MessagingChatOpened =
+    override suspend fun openChat(messagingSource: MessagingSourceID, userId: PeopleLookupUserID): ExtensionMessagingChatOpened =
         api.openChat(messagingSource, userId)
 
     override fun reset() {

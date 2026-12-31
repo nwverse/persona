@@ -10,7 +10,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import persona.core.contracts.api.PeopleLookupAction
+import persona.core.contracts.api.MessagingSourceID
+import persona.core.contracts.api.PeopleLookupActionKind
+import persona.core.contracts.api.PeopleLookupPersonID
+import persona.core.contracts.api.PeopleLookupUserID
+import persona.core.contracts.generated.ExtensionID
+import persona.core.contracts.generated.ExtensionPeopleLookupContributionID
 
 class HttpPeopleLookupApiTest {
     private fun <T> withHub(block: suspend (MockWebServer, HttpPeopleLookupApi) -> T): T = runBlocking {
@@ -46,7 +51,7 @@ class HttpPeopleLookupApiTest {
         )
         server.enqueue(
             MockResponse().setBody(
-                """{"found":true,"id":"u_alice","name":"Alice Chen","handle":"alice_chen","source_label":"Directory","card_fields":[{"label":"Department","value":"Engineering"}],"actions":[{"kind":"open_chat","label":"Message","messaging_source":"chat_src","user_id":"u_alice"},{"kind":"copy_id","label":"Copy handle","value":"alice_chen"}]}""",
+                """{"found":true,"id":"u_alice","name":"Alice Chen","handle":"alice_chen","source_label":"Directory","card_fields":[{"label":"Department","value":"Engineering"}],"actions":[{"kind":"open_chat","label":"Message","messaging_source":"chat_src","user_id":"u_alice"},{"kind":"copy_id","label":"Copy handle","value":"alice_chen"},{"kind":"future_action","label":"Future"}]}""",
             ),
         )
         server.enqueue(MockResponse().setBody(okio.Buffer().write(byteArrayOf(1, 2, 3, 4))))
@@ -55,6 +60,8 @@ class HttpPeopleLookupApiTest {
         val state = api.state()
         assertTrue(state.available)
         assertEquals(1, state.providers.size)
+        assertEquals(ExtensionID("dir"), state.providers.single().extension)
+        assertEquals(ExtensionPeopleLookupContributionID("corp"), state.providers.single().contribution)
         val stateReq = server.takeRequest()
         assertEquals("GET", stateReq.method)
         assertEquals("/api/v1/people-lookup/state", stateReq.path)
@@ -62,16 +69,20 @@ class HttpPeopleLookupApiTest {
         val matches = api.resolve(listOf("alice_chen"))
         assertEquals(1, matches.size)
         assertEquals("Alice Chen", matches.single().name)
+        assertEquals(PeopleLookupPersonID("u_alice"), matches.single().id)
         assertEquals("/api/v1/avatars/dir/a1", matches.single().avatarUrl)
         val resolveReq = server.takeRequest()
         assertEquals("POST", resolveReq.method)
         assertEquals("/api/v1/people-lookup/resolve", resolveReq.path)
         assertEquals("""{"queries":["alice_chen"]}""", resolveReq.body.readUtf8())
 
-        val card = api.card("dir", "corp", "u_alice")
+        val card = api.card(ExtensionID("dir"), ExtensionPeopleLookupContributionID("corp"), PeopleLookupPersonID("u_alice"))
         assertTrue(card.found)
         assertEquals("Engineering", card.cardFields.single().value)
-        assertEquals(PeopleLookupAction.KIND_OPEN_CHAT, card.actions.first().kind)
+        assertEquals(PeopleLookupActionKind.OpenChat, card.actions[0].kind)
+        assertEquals(MessagingSourceID("chat_src"), card.actions[0].messagingSource)
+        assertEquals(PeopleLookupUserID("u_alice"), card.actions[0].userId)
+        assertEquals(PeopleLookupActionKind.Unknown("future_action"), card.actions[2].kind)
         val cardReq = server.takeRequest()
         assertEquals("POST", cardReq.method)
         assertEquals("/api/v1/people-lookup/card", cardReq.path)
@@ -84,7 +95,7 @@ class HttpPeopleLookupApiTest {
         assertEquals("GET", avatarReq.method)
         assertEquals("/api/v1/avatars/dir/a1?size=64", avatarReq.path)
 
-        val opened = api.openChat("chat_src", "u_alice")
+        val opened = api.openChat(MessagingSourceID("chat_src"), PeopleLookupUserID("u_alice"))
         assertEquals("conv_42", opened.conversationId)
         val chatReq = server.takeRequest()
         assertEquals("POST", chatReq.method)

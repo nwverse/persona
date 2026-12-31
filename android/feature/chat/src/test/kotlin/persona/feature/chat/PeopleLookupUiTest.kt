@@ -40,12 +40,18 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import persona.core.contracts.api.MessagingChatOpened
+import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupAction
+import persona.core.contracts.api.PeopleLookupActionKind
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupField
+import persona.core.contracts.api.PeopleLookupPersonID
 import persona.core.contracts.api.PeopleLookupStore
+import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
+import persona.core.contracts.generated.ExtensionID
+import persona.core.contracts.generated.ExtensionMessagingChatOpened
+import persona.core.contracts.generated.ExtensionPeopleLookupContributionID
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
@@ -65,8 +71,8 @@ class PeopleLookupUiTest {
         override val scopeKey: String = "test-hub"
         override val revision = MutableStateFlow(1L)
         val askedBatches = mutableListOf<List<String>>()
-        val openedChats = mutableListOf<Pair<String, String>>()
-        val cardRequests = mutableListOf<String>()
+        val openedChats = mutableListOf<Pair<MessagingSourceID, PeopleLookupUserID>>()
+        val cardRequests = mutableListOf<PeopleLookupPersonID>()
         private val entries = LinkedHashMap(initial)
 
         override fun ask(queries: Collection<String>) {
@@ -82,9 +88,9 @@ class PeopleLookupUiTest {
 
         override suspend fun loadAvatar(path: String): ByteArray = ByteArray(0)
 
-        override suspend fun openChat(messagingSource: String, userId: String): MessagingChatOpened {
+        override suspend fun openChat(messagingSource: MessagingSourceID, userId: PeopleLookupUserID): ExtensionMessagingChatOpened {
             openedChats += messagingSource to userId
-            return MessagingChatOpened(conversationId = openedConversationId)
+            return ExtensionMessagingChatOpened(conversationId = openedConversationId)
         }
 
         override fun reset() {
@@ -95,9 +101,9 @@ class PeopleLookupUiTest {
 
     private val alice = ResolvedPerson(
         query = "alice_chen",
-        extension = "directory",
-        contribution = "corp",
-        id = "u_alice",
+        extension = ExtensionID("directory"),
+        contribution = ExtensionPeopleLookupContributionID("corp"),
+        id = PeopleLookupPersonID("u_alice"),
         name = "Alice Chen",
         handle = "alice_chen",
         subtitle = "Staff Engineer",
@@ -109,9 +115,9 @@ class PeopleLookupUiTest {
 
     private val bob = ResolvedPerson(
         query = "@bob.42",
-        extension = "directory",
-        contribution = "corp",
-        id = "u_bob",
+        extension = ExtensionID("directory"),
+        contribution = ExtensionPeopleLookupContributionID("corp"),
+        id = PeopleLookupPersonID("u_bob"),
         name = "Bob Lin",
         handle = "bob.42",
         sourceLabel = "Directory",
@@ -120,9 +126,9 @@ class PeopleLookupUiTest {
 
     private val fullAliceCard = PeopleLookupCard(
         found = true,
-        extension = "directory",
-        contribution = "corp",
-        id = "u_alice",
+        extension = ExtensionID("directory"),
+        contribution = ExtensionPeopleLookupContributionID("corp"),
+        id = PeopleLookupPersonID("u_alice"),
         name = "Alice Chen",
         handle = "alice_chen",
         subtitle = "Platform Architecture",
@@ -133,18 +139,18 @@ class PeopleLookupUiTest {
         ),
         actions = listOf(
             PeopleLookupAction(
-                kind = PeopleLookupAction.KIND_OPEN_CHAT,
+                kind = PeopleLookupActionKind.OpenChat,
                 label = "发消息",
-                messagingSource = "teamchat",
-                userId = "u_alice",
+                messagingSource = MessagingSourceID("lark"),
+                userId = PeopleLookupUserID("u_alice"),
             ),
             PeopleLookupAction(
-                kind = PeopleLookupAction.KIND_OPEN_URL,
+                kind = PeopleLookupActionKind.OpenUrl,
                 label = "打开主页",
                 url = "https://directory.example.com/u/alice",
             ),
             PeopleLookupAction(
-                kind = PeopleLookupAction.KIND_COPY_ID,
+                kind = PeopleLookupActionKind.CopyId,
                 label = "复制账号",
                 value = "alice_chen",
             ),
@@ -208,14 +214,13 @@ class PeopleLookupUiTest {
             click(Offset(width * 0.35f, centerY))
         }
         rule.waitForIdle()
-        assertEquals(listOf("u_alice"), openedPeople.map { it.id })
+        assertEquals(listOf(PeopleLookupPersonID("u_alice")), openedPeople.map { it.id })
     }
 
     @Test fun personCardSheetLoadsCardAndExecutesCopyOpenUrlAndOpenChatActions() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
         val store = FakePeopleStore(mapOf("alice_chen" to alice), cardResult = fullAliceCard, openedConversationId = "oc_direct_1")
         val openedUrls = mutableListOf<String>()
-        val navigatedChats = mutableListOf<Pair<String, String>>()
+        val navigatedChats = mutableListOf<Pair<MessagingSourceID, String>>()
         var dismissed = false
         var clipboardManager: ClipboardManager? = null
 
@@ -226,6 +231,7 @@ class PeopleLookupUiTest {
                     person = alice,
                     store = store,
                     onDismiss = { dismissed = true },
+                    canOpenMessagingSource = ::supportsNativeMessagingSource,
                     onOpenChatConversation = { source, convId -> navigatedChats += source to convId },
                     onOpenExternalUrl = { openedUrls += it },
                 )
@@ -235,7 +241,7 @@ class PeopleLookupUiTest {
             rule.onAllNodesWithText("基础架构").fetchSemanticsNodes().isNotEmpty()
         }
         rule.onNodeWithTag(PERSON_CARD_SHEET_TAG).assertIsDisplayed()
-        assertEquals(listOf("u_alice"), store.cardRequests)
+        assertEquals(listOf(PeopleLookupPersonID("u_alice")), store.cardRequests)
         rule.onNodeWithText("Alice Chen").assertIsDisplayed()
         rule.onNodeWithText("Directory").assertIsDisplayed()
         rule.onNodeWithText("alice@example.com").assertIsDisplayed()
@@ -251,13 +257,38 @@ class PeopleLookupUiTest {
         assertEquals(listOf("https://directory.example.com/u/alice"), openedUrls)
         assertTrue(dismissed)
 
-        // open_chat action calls POST /api/v1/messaging/{source}/users/{id}/chat and navigates.
+        // open_chat action calls POST /api/v1/messaging/{source}/users/{id}/chat and navigates for supported sources.
         dismissed = false
         rule.onNodeWithText("发消息").performClick()
         rule.waitUntil(5_000) { navigatedChats.isNotEmpty() }
-        assertEquals(listOf("teamchat" to "u_alice"), store.openedChats)
-        assertEquals(listOf("teamchat" to "oc_direct_1"), navigatedChats)
+        assertEquals(listOf(MessagingSourceID("lark") to PeopleLookupUserID("u_alice")), store.openedChats)
+        assertEquals(listOf(MessagingSourceID("lark") to "oc_direct_1"), navigatedChats)
         assertTrue(dismissed)
+    }
+
+    @Test fun hidesOpenChatActionForUnsupportedMessagingSourceAndIgnoresUnknownKinds() {
+        val unsupportedCard = fullAliceCard.copy(
+            actions = listOf(
+                PeopleLookupAction(
+                    kind = PeopleLookupActionKind.OpenChat,
+                    label = "发消息",
+                    messagingSource = MessagingSourceID("unsupported_src"),
+                    userId = PeopleLookupUserID("u_alice"),
+                ),
+                PeopleLookupAction(
+                    kind = PeopleLookupActionKind.Unknown("future_kind"),
+                    label = "未来动作",
+                ),
+                PeopleLookupAction(
+                    kind = PeopleLookupActionKind.CopyId,
+                    label = "复制账号",
+                    value = "alice_chen",
+                ),
+            ),
+        )
+        val model = mergePersonCardModel(alice, unsupportedCard, canOpenMessagingSource = ::supportsNativeMessagingSource)
+        assertNull("Unsupported messaging source must not expose open_chat", model.chatAction)
+        assertEquals("alice_chen", model.copyTarget)
     }
 
     @Test fun safeHttpsUrlRejectsNonHttpsAndCredentialedUrls() {

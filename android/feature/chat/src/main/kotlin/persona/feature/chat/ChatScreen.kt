@@ -1436,11 +1436,12 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
         persona.core.domain.lines.awaitingApprovalStepIds(taps.shown(allRequests), ctx.projection.lines, ctx.key)
     }
     var activePersonCard by remember(ctx.key) { mutableStateOf<persona.core.contracts.api.ResolvedPerson?>(null) }
-    val peopleLookupHost = remember(chrome.peopleLookup, chrome.onOpenMessagingChat) {
+    val peopleLookupHost = remember(chrome.peopleLookup, chrome.canOpenMessagingSource, chrome.onOpenMessagingChat) {
         chrome.peopleLookup?.let { store ->
             PeopleLookupHost(
                 store = store,
                 onOpenPerson = { person -> activePersonCard = person },
+                canOpenMessagingSource = chrome.canOpenMessagingSource,
                 onOpenChatConversation = chrome.onOpenMessagingChat,
             )
         }
@@ -1510,6 +1511,7 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
                     person = selectedPerson,
                     store = chrome.peopleLookup,
                     onDismiss = { activePersonCard = null },
+                    canOpenMessagingSource = chrome.canOpenMessagingSource,
                     onOpenChatConversation = chrome.onOpenMessagingChat,
                 )
             }

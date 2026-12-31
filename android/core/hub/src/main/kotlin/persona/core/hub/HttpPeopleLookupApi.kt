@@ -13,12 +13,17 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import persona.core.contracts.JsonCodec
-import persona.core.contracts.api.MessagingChatOpened
+import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupApi
 import persona.core.contracts.api.PeopleLookupCard
+import persona.core.contracts.api.PeopleLookupPersonID
 import persona.core.contracts.api.PeopleLookupResolveResponse
 import persona.core.contracts.api.PeopleLookupState
+import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
+import persona.core.contracts.generated.ExtensionID
+import persona.core.contracts.generated.ExtensionMessagingChatOpened
+import persona.core.contracts.generated.ExtensionPeopleLookupContributionID
 import java.io.IOException
 
 /**
@@ -67,13 +72,20 @@ class HttpPeopleLookupApi internal constructor(
         return decode(PeopleLookupResolveResponse.serializer(), raw).matches
     }
 
-    override suspend fun card(extension: String, contribution: String, id: String): PeopleLookupCard {
+    override suspend fun card(
+        extension: ExtensionID,
+        contribution: ExtensionPeopleLookupContributionID,
+        id: PeopleLookupPersonID,
+    ): PeopleLookupCard {
         checkCurrent()
-        require(extension.isNotBlank() && contribution.isNotBlank() && id.isNotBlank())
+        val ext = extension.raw.trim()
+        val contrib = contribution.raw.trim()
+        val personId = id.raw.trim()
+        require(ext.isNotEmpty() && contrib.isNotEmpty() && personId.isNotEmpty())
         val payload = buildJsonObject {
-            put("extension", extension.trim())
-            put("contribution", contribution.trim())
-            put("id", id.trim())
+            put("extension", ext)
+            put("contribution", contrib)
+            put("id", personId)
         }
         val raw = request(
             "/api/v1/people-lookup/card",
@@ -108,10 +120,10 @@ class HttpPeopleLookupApi internal constructor(
         }
     }
 
-    override suspend fun openChat(messagingSource: String, userId: String): MessagingChatOpened {
+    override suspend fun openChat(messagingSource: MessagingSourceID, userId: PeopleLookupUserID): ExtensionMessagingChatOpened {
         checkCurrent()
-        val source = messagingSource.trim()
-        val user = userId.trim()
+        val source = messagingSource.raw.trim()
+        val user = userId.raw.trim()
         require(source.isNotEmpty() && user.isNotEmpty())
         val encodedPath = HttpUrl.Builder()
             .scheme("https")
@@ -133,7 +145,7 @@ class HttpPeopleLookupApi internal constructor(
             if (!response.isSuccessful) throw HubFailure.from(response)
             response.body?.string().orEmpty()
         }
-        return decode(MessagingChatOpened.serializer(), raw)
+        return decode(ExtensionMessagingChatOpened.serializer(), raw)
     }
 
     private fun <T> decode(serializer: kotlinx.serialization.DeserializationStrategy<T>, raw: String): T = try {

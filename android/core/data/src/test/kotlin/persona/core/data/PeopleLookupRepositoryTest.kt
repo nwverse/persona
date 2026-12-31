@@ -16,13 +16,18 @@ import persona.core.contracts.PeopleLookupChangedEvent
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
-import persona.core.contracts.api.MessagingChatOpened
+import persona.core.contracts.api.MessagingSourceID
 import persona.core.contracts.api.PeopleLookupApi
 import persona.core.contracts.api.PeopleLookupCard
 import persona.core.contracts.api.PeopleLookupFeature
+import persona.core.contracts.api.PeopleLookupPersonID
 import persona.core.contracts.api.PeopleLookupState
+import persona.core.contracts.api.PeopleLookupUserID
 import persona.core.contracts.api.ResolvedPerson
 import persona.core.contracts.api.SocketHello
+import persona.core.contracts.generated.ExtensionID
+import persona.core.contracts.generated.ExtensionMessagingChatOpened
+import persona.core.contracts.generated.ExtensionPeopleLookupContributionID
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PeopleLookupRepositoryTest {
@@ -60,20 +65,23 @@ class PeopleLookupRepositoryTest {
             return queries.mapNotNull { directory[it] }
         }
 
-        override suspend fun card(extension: String, contribution: String, id: String): PeopleLookupCard =
-            PeopleLookupCard(found = true, id = id, name = "Card $id")
+        override suspend fun card(
+            extension: ExtensionID,
+            contribution: ExtensionPeopleLookupContributionID,
+            id: PeopleLookupPersonID,
+        ): PeopleLookupCard = PeopleLookupCard(found = true, id = id, name = "Card ${id.raw}")
 
         override suspend fun avatar(path: String): ByteArray = byteArrayOf(1, 2, 3)
 
-        override suspend fun openChat(messagingSource: String, userId: String): MessagingChatOpened =
-            MessagingChatOpened(conversationId = "conv_$userId")
+        override suspend fun openChat(messagingSource: MessagingSourceID, userId: PeopleLookupUserID): ExtensionMessagingChatOpened =
+            ExtensionMessagingChatOpened(conversationId = "conv_${userId.raw}")
     }
 
     private fun person(query: String, name: String) = ResolvedPerson(
         query = query,
-        extension = "dir",
-        contribution = "corp",
-        id = "id_$query",
+        extension = ExtensionID("dir"),
+        contribution = ExtensionPeopleLookupContributionID("corp"),
+        id = PeopleLookupPersonID("id_$query"),
         name = name,
         handle = query,
         sourceLabel = "Directory",

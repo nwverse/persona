@@ -139,8 +139,13 @@ data class ChatChromeBindings(
     val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
     /** Pairing-scoped `people_lookup` store for inline person pills and profile cards; null when unavailable. */
     val peopleLookup: persona.core.contracts.api.PeopleLookupStore? = null,
-    /** Navigates to a messaging conversation opened by a person card's `open_chat` action. */
-    val onOpenMessagingChat: ((messagingSource: String, conversationId: String) -> Unit)? = null,
+    /**
+     * Navigates to a messaging conversation opened by a person card's `open_chat` action.
+     * Return whether Android has a native destination for [messagingSource]; callers also filter via
+     * [canOpenMessagingSource] so unsupported sources are never offered or misrouted.
+     */
+    val canOpenMessagingSource: (persona.core.contracts.api.MessagingSourceID) -> Boolean = { false },
+    val onOpenMessagingChat: ((messagingSource: persona.core.contracts.api.MessagingSourceID, conversationId: String) -> Unit)? = null,
 )
 
 /** Where a branch made by "Branch to new chat" opens: an assistant's branch is an assistant conversation, an agent's an agent chat. */
