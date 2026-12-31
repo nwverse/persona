@@ -786,3 +786,21 @@ func TestDirectStandingDropsChangedSettings(t *testing.T) {
 		t.Fatal("returned entries across a settings change")
 	}
 }
+
+func TestStandingGenerationChangeBeforeAssemblyIsUnconfirmed(t *testing.T) {
+	s := &Service{}
+	r := &kbtoolstest.PoolReader{Out: []extmgr.MemorySourceRead{{Extension: "qa-memory", Pages: qaMemoryPage(wire.MemoryEntry{ID: "qa-a", Text: "sample", Status: "active", Standing: true})}}}
+	s.setMemorySources(r)
+	ctx := memrecall.WithStandingTracker(t.Context())
+	b := s.extensionMemoryBatch(ctx).standingOnly()
+	if len(b.Entries) != 1 || !memrecall.StandingEmptyConfirmed(ctx, false) {
+		t.Fatal("expected a healthy standing read")
+	}
+	r.Gen++
+	if entries, _ := s.memorySources(ctx, nil, b, assembleFor{}); len(entries) != 0 {
+		t.Fatal("returned stale standing entries")
+	}
+	if memrecall.StandingEmptyConfirmed(ctx, false) {
+		t.Fatal("discarded standing read confirmed an empty set")
+	}
+}

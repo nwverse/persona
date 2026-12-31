@@ -129,6 +129,7 @@ func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(pro
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch, f assembleFor) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
 	if reader, ok := s.memoryExtension.(*memoryExtensionReader); ok && ext.SourceGeneration != nil &&
 		*ext.SourceGeneration != reader.r.MemorySourcesGeneration() {
+		memrecall.RecordStandingReadFailure(ctx)
 		ext = memoryExtensionBatch{}
 	}
 	return memoryapp.Sources(ledger, ext.Entries, f.Scene, f.MemoryLang, s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, ext.Tagged))
