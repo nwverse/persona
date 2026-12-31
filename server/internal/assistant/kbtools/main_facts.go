@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -191,17 +192,34 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	project, leader := ctx.Value(memoryProjectKey{}).(string)
+	main := personal && !leader && ctx.Value(ownerMainKey{}) != nil
 	if leader {
 		params.CallerScene = wire.MemoryCallerSceneOwnerLeader
 		if project != "" {
 			params.Projects = []string{project}
 		}
+	} else if main {
+		params.CallerScene = wire.MemoryCallerSceneOwnerMain
+		params.Layers = nil
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
 	bounds.TimeoutScope = extwire.MemoryTimeoutScopeMain
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, params, personal)
 	classifyPrimaryReads(ctx, reads)
+	if main {
+		// Reject malformed conditional entries without changing the provider's shared pages.
+		reads = slices.Clone(reads)
+		for i, read := range reads {
+			reads[i].Pages = slices.Clone(read.Pages)
+			for j, page := range read.Pages {
+				reads[i].Pages[j].Entries = slices.DeleteFunc(slices.Clone(page.Entries), func(row wire.MemoryEntry) bool {
+					_, _, _, valid := memoryapp.Decode(row)
+					return !valid
+				})
+			}
+		}
+	}
 	merged, ok := mergePrimaryRecall(ctx, reads, true)
 	if !ok {
 		return semanticFacts{}
@@ -220,11 +238,15 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			noteInjectReason(ctx, injectTimeout)
 			return semanticFacts{}
 		}
-		if project == "" && !entry.AutoFact() || project != "" && !entry.WorkerFact(project) {
+		if project == "" && !entry.AutoFact(main) || project != "" && !entry.WorkerFact(project) {
 			continue
 		}
 		text := entry.Assistant("").Text
 		if kb.AutomatedStatus(text) {
+			continue
+		}
+		if main && entry.StandaloneWorkflow() {
+			out = append(out, entry)
 			continue
 		}
 		shared := true
@@ -408,15 +430,15 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	return rows[:min(len(rows), memoryapp.FactCandidates)]
 }
 
-type mainRulesKey struct{}
+type ownerMainKey struct{}
 
-// WithMainWorkingRules binds a lazy owner-only working rule reader.
+// WithMainWorkingRules binds the authenticated main conversation and its lazy working rule reader.
 func WithMainWorkingRules(ctx context.Context, read func(context.Context) string) context.Context {
-	return context.WithValue(ctx, mainRulesKey{}, read)
+	return context.WithValue(ctx, ownerMainKey{}, read)
 }
 
 func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
-	read, _ := ctx.Value(mainRulesKey{}).(func(context.Context) string)
+	read, _ := ctx.Value(ownerMainKey{}).(func(context.Context) string)
 	if read == nil || ctx.Err() != nil {
 		return nil
 	}
