@@ -122,7 +122,7 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 	}
 	events := s.groupEvents(c.ID, t.Thread, "", fullCfg.Visibility)
 	plan, why := (*source.GroupPlan)(nil), "grouping by the model is switched off in Settings › Models"
-	scoped, off := s.externalGroupingConfigured(ctx, c, t), s.models().PurposeDisabled(ctx, assistantwire.PurposeInboxTriageGroup)
+	scoped, off := s.inbox.sources.ExternalGroupingConfigured(ctx, c, t), s.models().PurposeDisabled(ctx, assistantwire.PurposeInboxTriageGroup)
 	if scoped {
 		why = "scoped external routing uses structural grouping"
 	} else if !off {
@@ -428,8 +428,8 @@ func (s *Service) writeGroup(ctx context.Context, c assistantwire.InboxSource, t
 		}
 		g.Put(e, a, thing)
 	}
-	saved := g.End(s.entityReconContext(ctx))
-	s.prepareExternalInbox(ctx, saved)
+	saved := g.End(s.inbox.sources.EntityReconContext(ctx))
+	s.inbox.sources.PrepareExternalInbox(ctx, saved)
 	g.Publish()
 	for id := range s.inbox.Save(ctx, saved) {
 		s.logf("inbox: %s: event %s could not be saved; it stays in memory until its next save", c.ID, id)

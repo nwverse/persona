@@ -147,6 +147,16 @@ func (h sourceHost) InboxConfig(ctx context.Context) assistantwire.InboxConfig {
 	return h.s.inboxConfig(ctx)
 }
 
+func (h sourceHost) EntityReconContext(ctx context.Context) source.EntityStates {
+	cfg, err := h.s.inboxConfigFresh(ctx)
+	if err != nil {
+		return source.EntityStates{}
+	}
+	return source.NewEntityStates(cfg.Visibility, cfg.Agent.Enabled, func(src string) bool {
+		return h.s.inboxVisibilityProviderAllowed(cfg.Visibility, src)
+	})
+}
+
 func (h sourceHost) OwnerActive(chat string, at, now time.Time) {
 	h.b.activeChats.Record(chat, at, now)
 }

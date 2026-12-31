@@ -38,6 +38,8 @@ type Host interface {
 	Claim(event string) string
 	// InboxConfig is the hub's current Inbox configuration, read fresh.
 	InboxConfig(ctx context.Context) assistantwire.InboxConfig
+	// EntityReconContext gives the current visibility and agent-enabled facts for external entity reconciliation.
+	EntityReconContext(ctx context.Context) EntityStates
 }
 
 // What a desk and a pass can do includes the directory's and the step's, whose fields stay their own.

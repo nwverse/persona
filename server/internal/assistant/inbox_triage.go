@@ -88,7 +88,7 @@ func (s *Service) triageInbox(ctx context.Context) {
 				if w := s.triage(triageCtx, r); w != nil {
 					// Undone, the item is untriaged again: the next pass asks the model again.
 					if failed := s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its triage"); !failed[r.ID()] {
-						s.reconcileItemExternalEntityState(ctx, r)
+						if s.inbox.sources.ReconcileExternalEntityState(ctx, r) { s.handInbox(ctx) }
 					}
 				}
 			}(r)

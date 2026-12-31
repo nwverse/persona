@@ -47,7 +47,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		return nil
 	}
 	cfg := s.inboxConfig(ctx)
-	recon := s.entityReconContext(ctx)
+	recon := s.inbox.sources.EntityReconContext(ctx)
 	b.sources.Extends(cfg.Extensions)
 	b.sources.Read(r)
 	b.larkAccount.Store(int64(cfg.LarkAccount))
@@ -69,7 +69,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	readsChanged := !r.Replay && b.sources.RecordReads(r)
 	now := time.Now()
 	changed = b.sources.Gather(r, changed, now)
-	s.prepareExternalInbox(ctx, changed)
+	b.sources.PrepareExternalInbox(ctx, changed)
 	round := b.sources.Finish(changed, recon, now)
 	changed = round.Changed()
 	failed := b.SaveRound(ctx, changed, round.Silent(), round.Writes(), r.Replay)
@@ -437,7 +437,7 @@ func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, b
 
 func (s *Service) saveSyntheticInbox(ctx context.Context, from string, thing connector.InboxThing) error {
 	s.inbox.SyncRuleVisibility(ctx)
-	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.prepareExternalInbox)
+	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.inbox.sources.PrepareExternalInbox)
 	if err != nil {
 		return err
 	}

@@ -34,6 +34,7 @@ type orderHost struct {
 func (orderHost) OwnerActive(string, time.Time, time.Time) {}
 func (orderHost) Claim(string) string                      { return "" }
 func (orderHost) InboxConfig(context.Context) assistantwire.InboxConfig { return assistantwire.InboxConfig{} }
+func (orderHost) EntityReconContext(context.Context) EntityStates { return EntityStates{} }
 
 func orderDesk() *Desk {
 	return NewDesk(ledger.New(orderCore{}, nil, nil, nil, nil, nil, nil),
