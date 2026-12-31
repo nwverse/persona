@@ -101,6 +101,19 @@ func (s *Service) admitFanout(ctx context.Context, sender, target string, now ti
 	return ok, prev, hadPrev
 }
 
+// fanoutExempt reports whether the per-sender immediate-wake cap does not apply to sender: the owner's main
+// conversation and a direction leader fan out by role. Ordinary conversations keep the cap.
+func (s *Service) fanoutExempt(ctx context.Context, sender string) bool {
+	if sender == "" {
+		return false
+	}
+	cfg := s.settings(ctx)
+	if cfg.Main != "" && cfg.Main == sender {
+		return true
+	}
+	return s.isLeader(ctx, sender)
+}
+
 // scheduleDeferredWake persists and arms a deferred wake; notBefore zero is the cap slot, non-zero a wake_by deadline.
 func (s *Service) scheduleDeferredWake(ctx context.Context, sender, target, machine string, notBefore, now time.Time) time.Time {
 	now = now.UTC()
@@ -324,7 +337,7 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 	at := relayReceiver{s: s, to: target, now: now.UTC()}
 	route := s.relayRouteFor(ctx, sender)
 	route.queue = true
-	woken := relay.NewReceiver(&s.relays.mu, at).Wake(ctx, &quietWake{relayReceiver: at, sender: sender, route: route}, at.now)
+	woken := relay.NewReceiver(&s.relays.mu, at).Wake(ctx, &quietWake{relayReceiver: at, sender: sender, route: route, exempt: s.fanoutExempt(ctx, sender)}, at.now)
 	if why := woken.Refused(); why != nil {
 		s.logf("deferred fanout wake %s -> %s refused by relay limits: %v", short(sender), short(target), why)
 	}
@@ -388,6 +401,7 @@ type quietWake struct {
 	relayReceiver
 	sender string
 	route  relayRoute
+	exempt bool      // main conversation or direction leader: no per-sender wake cap
 	woke   time.Time // when sender woke the receiver before, if again
 	again  bool
 	hops   map[string]relayHop
@@ -402,6 +416,9 @@ func (w *quietWake) Message(due []relayMsg) relayMsg {
 	return relayMsg{From: w.sender, FromTitle: title, Tool: "conversation_send", Text: text, At: due[0].At}
 }
 func (w *quietWake) TakeSlot() (next time.Time, ok bool) {
+	if w.exempt {
+		return time.Time{}, true
+	}
 	ok, w.woke, w.again, next = w.s.sendFanout.AdmitReturningPrev(w.sender, w.to, w.now)
 	return next, ok
 }
