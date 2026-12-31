@@ -148,6 +148,14 @@ internal fun CoreTaskRowWire.isOwnerWaiting(): Boolean =
 internal fun CoreTaskRowWire.needsBoundedDetail(previous: Todo?, detailed: Boolean = false): Boolean {
     if (askPending == true && previous?.ask == null) return true
     if (askPending == true && previous?.ask?.isStaleDecisionFor(phase, needs, previous.view?.asks) == true) return true
+    // A leading non-decision ask (for example an Agent's run question) keeps the summary's `needs.since` on that ask,
+    // so it cannot prove which round a secondary decision ask is on: the cached decision only validates itself against
+    // its own cached view asks. Keep confirming that round through the bounded detail read while `ask_pending` stays
+    // true, decoupled from the narrow-summary stale-decision check that may keep the cached ask during a 503.
+    if (phase == CoreTaskPhase.NeedsYou && askPending == true &&
+        previous?.ask?.isDecisionOrBlocked() == true &&
+        needs?.kind != null && needs.kind != "decision"
+    ) return true
     if (phase == CoreTaskPhase.PendingReview && previous?.ask?.isDecisionOrBlocked() == true) return true
     // Undo leaves updated_at alone. Older summaries also omit seen_at, so confirm a disappearing mark
     // against the detail before clearing it, within the existing limit on detail reads.
@@ -555,8 +563,6 @@ private fun OwnerAsk.stepAskRef(): StepAskRef? {
 /** The step task id a cached `step:<stepId>/...` ask refers to, or null for a non-step ask. */
 internal fun OwnerAsk.stepAskStepId(): String? = stepAskRef()?.stepId
 
-private val STEP_RUN_ASK_KINDS = setOf("question", "plan", "tool", "secret", "form", "terminal")
-
 /**
  * Whether the cached [ask] is still open according to the step task's current authoritative [step].
  *
@@ -617,13 +623,21 @@ private fun stepAskOpen(ask: OwnerAsk, ref: StepAskRef, step: CoreStepAskAuthori
         return if (round == null || needsSince == null) true else sameRound
     }
     if (run) {
-        if (needsKind == null) return false
-        if (needsKind !in STEP_RUN_ASK_KINDS) return false
-        if (round == null || needsSince == null) return true
-        if (sameRound) return true
-        val needAt = parseTime(needsSince) ?: return true
-        val askAt = round ?: return true
-        return !needAt.isAfter(askAt)
+        val kind = needsKind?.let(CoreTaskNeedsKind::of) ?: return false
+        return when (kind) {
+            CoreTaskNeedsKind.Question, CoreTaskNeedsKind.Plan, CoreTaskNeedsKind.Tool,
+            CoreTaskNeedsKind.Secret, CoreTaskNeedsKind.Form, CoreTaskNeedsKind.Terminal -> {
+                if (round == null || needsSince == null || sameRound) return true
+                val needAt = parseTime(needsSince) ?: return true
+                val askAt = round ?: return true
+                !needAt.isAfter(askAt)
+            }
+            // A kind this build does not know yet is not proof that the leading run ask withdrew; keep the cached
+            // run ask conservatively until a known non-run need or a later round resolves it.
+            is CoreTaskNeedsKind.Unknown -> true
+            CoreTaskNeedsKind.Decision, CoreTaskNeedsKind.Verify, CoreTaskNeedsKind.Retry,
+            CoreTaskNeedsKind.Signin, CoreTaskNeedsKind.StepsProposed, CoreTaskNeedsKind.Duplicate -> false
+        }
     }
     val askKind = ask.kind.takeIf { it.isNotBlank() } ?: if (inner.startsWith("todo:decision@")) "decision" else null
     if (needsKind != null && askKind != null && needsKind == askKind) {

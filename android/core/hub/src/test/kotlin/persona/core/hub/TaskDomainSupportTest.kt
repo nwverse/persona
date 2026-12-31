@@ -1881,7 +1881,9 @@ class TaskDomainSupportTest {
         assertEquals(CoreTaskNeedsKind.Plan, switchedDetail.needs?.kind)
         assertEquals(listOf(riskAsk), switchedDetail.view?.asks)
         assertTrue(requiresDecisionDetailReview(switchedDetail))
-        assertFalse(switchedWire.needsBoundedDetail(switchedDetail, detailed = true))
+        // The leading plan need carries `needs.since` for the run ask, so the summary cannot prove which round the
+        // secondary decision ask is on; the bounded detail read keeps confirming it while ask_pending stays true.
+        assertTrue(switchedWire.needsBoundedDetail(switchedDetail, detailed = true))
 
         val omittedWire = switchedWire.copy(askPending = null)
         val omitted = omittedWire.mergeInto(switched, "assistant")
@@ -4513,6 +4515,174 @@ class TaskDomainSupportTest {
             modernObserved = { true },
         )
         assertNull(referencedOnly.getValue(promoted).parentId)
+    }
+
+    @Test fun leadingNonDecisionAskRefreshesSecondaryDecisionRoundWithFrozenUpdatedAt() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val runSince = "2026-12-31T04:30:00Z"
+        val decisionRound = "2026-12-31T04:50:00Z"
+        val nextDecisionRound = "2026-12-31T05:00:00Z"
+        val runAsk = OwnerAsk(
+            id = "run:m1/s1@$runSince",
+            kind = "question",
+            home = "run",
+            round = runSince,
+            text = "Which option?",
+        )
+        val decisionAsk = OwnerAsk(
+            id = "todo:decision@$decisionRound",
+            kind = "decision",
+            home = "todo",
+            round = decisionRound,
+            risk = "open",
+        )
+        fun cached(kind: String, since: String) = Todo(
+            id = "secondary_decision",
+            title = "Secondary decision",
+            origin = "main",
+            directionId = "main",
+            effectiveDirectionId = "main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            askPending = true,
+            needs = CoreTaskNeeds(CoreTaskNeedsKind.of(kind), since),
+            ask = TodoAsk(outcome = "decide", verdict = "Choose", askedAt = decisionRound, question = "Continue?"),
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = since,
+                asks = listOf(runAsk, decisionAsk),
+            ),
+        )
+        for (kind in listOf("question", "plan", "tool", "secret", "form", "terminal", "future_ask")) {
+            val previous = cached(kind, runSince)
+            val wire = CoreTaskRowWire(
+                id = "secondary_decision",
+                phase = CoreTaskPhase.NeedsYou,
+                updatedAt = updatedAt,
+                askPending = true,
+                needs = CoreTaskNeedsWire(kind = kind, since = runSince),
+            )
+            assertTrue(kind, wire.needsBoundedDetail(previous, detailed = true))
+            // A transient or skipped detail read keeps the narrow summary's cached decision ask and keeps retrying.
+            val narrow = wire.mergeInto(previous, "assistant")
+            assertEquals(decisionRound, narrow.ask?.askedAt)
+            assertEquals(listOf(runAsk, decisionAsk), narrow.view?.asks)
+            assertTrue(kind, wire.needsBoundedDetail(narrow, detailed = true))
+            val detailT2 = raw(
+                """
+                {
+                  "id": "secondary_decision", "title": "Secondary decision", "phase": "needs_you",
+                  "updated_at": "$updatedAt", "ask_pending": true,
+                  "needs": {"kind": "$kind", "since": "$runSince"},
+                  "ask": {"outcome": "decide", "verdict": "Choose", "asked_at": "$nextDecisionRound", "question": "Continue?"},
+                  "origin": "main", "agents": []
+                }
+                """.trimIndent(),
+            )
+            val detailed = requireNotNull(mergeCoreTaskDetail(narrow, detailT2, "assistant"))
+            assertEquals(nextDecisionRound, detailed.ask?.askedAt)
+            assertEquals(listOf(runAsk), detailed.view?.asks)
+            assertEquals(kind, detailed.needs?.kind?.raw)
+            // The leading non-decision need still cannot prove the secondary round, so confirmation continues.
+            assertTrue(kind, wire.needsBoundedDetail(detailed, detailed = true))
+        }
+        // Decision-leading same-round polls keep their detail dedup.
+        val decisionPrevious = Todo(
+            id = "secondary_decision",
+            title = "Decision",
+            origin = "main",
+            directionId = "main",
+            effectiveDirectionId = "main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            askPending = true,
+            freshness = "current",
+            needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, decisionRound),
+            ask = TodoAsk(outcome = "decide", verdict = "Choose", askedAt = decisionRound, question = "Continue?"),
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = decisionRound,
+                asks = listOf(decisionAsk),
+            ),
+        )
+        val decisionWire = CoreTaskRowWire(
+            id = "secondary_decision",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            askPending = true,
+            freshness = "current",
+            needs = CoreTaskNeedsWire(kind = "decision", since = decisionRound),
+        )
+        assertFalse(decisionWire.needsBoundedDetail(decisionPrevious, detailed = true))
+        // Old-hub rows omitting `needs` keep their dedup for a secondary decision ask too.
+        val legacyPrevious = cached("question", runSince).copy(
+            needs = null,
+            askPending = null,
+            freshness = null,
+            view = cached("question", runSince).view?.copy(since = decisionRound),
+        )
+        val legacyWire = CoreTaskRowWire(
+            id = "secondary_decision",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+        )
+        assertFalse(legacyWire.needsBoundedDetail(legacyPrevious, detailed = true))
+    }
+
+    @Test fun stepRunAskUsesExhaustiveNeedsKindAndKeepsUnknownFutureKind() {
+        val parentId = "todo_parent"
+        val runRound = "2026-12-31T05:00:00Z"
+        val earlier = "2026-12-31T04:50:00Z"
+        val later = "2026-12-31T05:10:00Z"
+        val runAsk = OwnerAsk(
+            id = "step:s1/run:m1/s1@$runRound",
+            kind = "question",
+            home = "run",
+            text = "Which guide?",
+        )
+        fun authority(kind: String, since: String?) = CoreStepAskAuthority(
+            parentId = parentId,
+            phase = CoreTaskPhase.NeedsYou,
+            needsKind = kind,
+            needsSince = since,
+            modernObserved = true,
+            partOfAuthoritative = true,
+        )
+        fun kept(kind: String, since: String?): Boolean? =
+            runAsk.keptByStepAuthority(mapOf("s1" to authority(kind, since)), parentId)
+        for (kind in listOf("decision", "verify", "retry", "signin", "steps_proposed", "duplicate")) {
+            assertEquals(kind, false, kept(kind, runRound))
+            assertEquals(kind, false, kept(kind, earlier))
+            assertEquals(kind, false, kept(kind, later))
+            assertEquals(kind, false, kept(kind, null))
+        }
+        for (kind in listOf("question", "plan", "tool", "secret", "form", "terminal")) {
+            assertEquals(kind, true, kept(kind, runRound))
+            assertEquals(kind, true, kept(kind, earlier))
+            assertEquals(kind, false, kept(kind, later))
+            assertEquals(kind, true, kept(kind, null))
+        }
+        // Unknown future kinds decode to CoreTaskNeedsKind.Unknown and conservatively keep the cached run ask
+        // whether needs.since is earlier or later than the ask round.
+        for (since in listOf(earlier, runRound, later, null)) {
+            assertEquals(true, kept("future_ask", since))
+            assertEquals(true, kept("permission", since))
+        }
+        val wireUnknown = CoreTaskRowWire(
+            id = "s1",
+            partOf = parentId,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = "2026-12-31T04:00:00Z",
+            askPending = true,
+            needs = CoreTaskNeedsWire(kind = "future_ask", since = later),
+        )
+        val unknownAuthority = wireUnknown.stepAskAuthority(modernObserved = true, partOfAuthoritative = true)
+        assertEquals(CoreTaskNeedsKind.Unknown("future_ask"), CoreTaskNeedsKind.of(unknownAuthority.needsKind!!))
+        assertEquals(true, runAsk.keptByStepAuthority(mapOf("s1" to unknownAuthority), parentId))
     }
 
     private fun view(

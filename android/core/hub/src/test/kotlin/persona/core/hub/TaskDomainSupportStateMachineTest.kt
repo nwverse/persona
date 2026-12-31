@@ -382,6 +382,11 @@ class TaskDomainSupportStateMachineTest {
         // A pending parent ask must be hydrated or confirmed stale.
         if (wire.askPending == true && prevAsk == null) return true
         if (wire.askPending == true && specStaleDecision(spec, wire)) return true
+        // A leading non-decision ask keeps the summary's `needs.since` on itself, so it cannot prove the round of a
+        // secondary cached decision ask: keep confirming that round through a bounded detail read.
+        if (wire.phase == CoreTaskPhase.NeedsYou && wire.askPending == true &&
+            refDecisionOrBlocked(prevAsk) && needsKind != null && needsKind != "decision"
+        ) return true
         if (wire.phase == CoreTaskPhase.PendingReview && refDecisionOrBlocked(prevAsk)) return true
         // Frozen updated_at: only a moved waiting state asks for detail.
         val held = specHeldDecisionRound(spec, wire)
@@ -2142,11 +2147,16 @@ class TaskDomainSupportStateMachineTest {
                 round == null || since == null -> true
                 else -> sameRound
             }
-            StepAskRole.RUN -> when {
-                kind == null || kind !in setOf("question", "plan", "tool", "secret", "form", "terminal") -> false
-                round == null || since == null -> true
-                sameRound -> true
-                else -> !(parseTime(since) ?: return true).isAfter(round)
+            StepAskRole.RUN -> when (kind) {
+                null -> false
+                "question", "plan", "tool", "secret", "form", "terminal" -> when {
+                    round == null || since == null -> true
+                    sameRound -> true
+                    else -> !(parseTime(since) ?: return true).isAfter(round)
+                }
+                // Known task-level needs are not run asks; an unknown future kind is not proof of withdrawal.
+                "decision", "verify", "retry", "signin", "steps_proposed", "duplicate" -> false
+                else -> true
             }
             else -> {
                 val inner = stepInnerOf(ask)
@@ -3232,6 +3242,111 @@ class TaskDomainSupportStateMachineTest {
             """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","ask_pending":false,"origin":"$OWNER","agents":[]}""",
         )
         assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(legacyStep))).view?.asks)
+    }
+
+    @Test fun witnessLeadingNonDecisionAskRefreshesSecondaryDecisionRound() {
+        val updatedAt = "2026-12-30T04:00:00Z"
+        val runSince = "2026-12-30T08:30:00Z"
+        val t1 = "2026-12-30T08:50:00Z"
+        val t2 = "2026-12-30T09:00:00Z"
+        val runAsk = OwnerAsk(id = "run:m1/s1@$runSince", kind = "question", home = "run", round = runSince, text = "Which option?")
+        val decisionAsk = OwnerAsk(id = "todo:decision@$t1", kind = "decision", home = "todo", round = t1, risk = "open")
+        val spec = SpecState(
+            modernObserved = true,
+            phase = CoreTaskPhase.NeedsYou,
+            needsKind = "question",
+            needsSince = runSince,
+            askPending = true,
+            activeAsk = decisionAsk(t1),
+            viewAsks = listOf(runAsk, decisionAsk),
+            viewSince = runSince,
+            itemType = "task",
+        )
+        val cached = materialize(spec).copy(updatedAt = updatedAt)
+        val wire = RefWire(CoreTaskPhase.NeedsYou, needsKind = "question", needsSince = runSince, askPending = true)
+        assertTrue(specNeedsBoundedDetail(spec, wire))
+        assertTrue(wire.toWire().needsBoundedDetail(cached, detailed = true))
+        // A skipped/transient detail read narrows but keeps the cached secondary decision ask and keeps retrying.
+        val narrow = wire.toWire().mergeInto(cached, OWNER)
+        assertEquals(decisionAsk(t1), narrow.ask)
+        assertEquals(listOf(runAsk, decisionAsk), narrow.view?.asks)
+        assertTrue(specNeedsBoundedDetail(specMergeInto(spec, wire), wire))
+        assertTrue(wire.toWire().needsBoundedDetail(narrow, detailed = true))
+        // The detail replaces the secondary decision round with T2 and drops only the old T1 ask.
+        val detail = RefDetail(
+            phase = CoreTaskPhase.NeedsYou,
+            needsKeyPresent = true,
+            needsKind = "question",
+            needsSince = runSince,
+            askPendingKeyPresent = true,
+            askPending = true,
+            ask = decisionAsk(t2),
+        )
+        val detailed = requireNotNull(mergeCoreTaskDetail(narrow, detail.toRaw(), OWNER))
+        val expected = specMergeDetail(specMergeInto(spec, wire), detail)
+        assertEquals(t2, detailed.ask?.askedAt)
+        assertEquals(listOf(runAsk), detailed.view?.asks)
+        assertEquals(expected.activeAsk, detailed.ask)
+        assertEquals(expected.viewAsks, detailed.view?.asks)
+        assertTrue(specNeedsBoundedDetail(expected, wire))
+        assertTrue(wire.toWire().needsBoundedDetail(detailed, detailed = true))
+
+        // Decision-leading same-round and old-hub omitted-needs rows keep their detail dedup.
+        val decisionSpec = spec.copy(
+            needsKind = "decision",
+            needsSince = t1,
+            activeAsk = decisionAsk(t1),
+            viewAsks = listOf(decisionAsk),
+            viewSince = t1,
+        )
+        val decisionWire = RefWire(CoreTaskPhase.NeedsYou, needsKind = "decision", needsSince = t1, askPending = true)
+        assertFalse(specNeedsBoundedDetail(decisionSpec, decisionWire))
+        assertFalse(decisionWire.toWire().needsBoundedDetail(materialize(decisionSpec).copy(updatedAt = updatedAt), detailed = true))
+        val legacySpec = spec.copy(needsKind = null, needsSince = null, askPending = null, viewSince = t1)
+        val legacyWire = RefWire(CoreTaskPhase.NeedsYou)
+        assertFalse(specNeedsBoundedDetail(legacySpec, legacyWire))
+        assertFalse(legacyWire.toWire().needsBoundedDetail(materialize(legacySpec).copy(updatedAt = updatedAt), detailed = true))
+    }
+
+    @Test fun witnessStepRunAskKeepsUnknownNeedsKindAndKnownKindsMatchOracle() {
+        val r0 = "2026-12-30T04:50:00Z"
+        val r1 = "2026-12-30T05:00:00Z"
+        val r2 = "2026-12-30T05:10:00Z"
+        val runAsk = stepRun("s1", r1, "question")
+        fun truth(kind: String, since: String?): StepTruth = StepTruth(
+            id = "s1",
+            modernObserved = true,
+            phase = CoreTaskPhase.NeedsYou,
+            needsKind = kind,
+            needsSince = since,
+            askPending = null,
+            askedAt = r1,
+            askKind = "question",
+            askRound = r1,
+        )
+        val knownRun = listOf("question", "plan", "tool", "secret", "form", "terminal")
+        val knownNonRun = listOf("decision", "verify", "retry", "signin", "steps_proposed", "duplicate")
+        for (kind in knownNonRun) {
+            for (since in listOf(r0, r1, r2, null)) {
+                val stepTruth = truth(kind, since)
+                assertFalse("$kind/$since oracle", refStepAskOpen(runAsk, stepTruth))
+                assertFalse("$kind/$since", runAsk.keptByStepAuthority(stepAuthorities(mapOf("s1" to stepTruth)), TASK_ID) == true)
+            }
+        }
+        for (kind in knownRun) {
+            for ((since, expected) in listOf(r0 to true, r1 to true, r2 to false, null to true)) {
+                val stepTruth = truth(kind, since)
+                assertEquals("$kind/$since oracle", expected, refStepAskOpen(runAsk, stepTruth))
+                assertEquals("$kind/$since", expected, runAsk.keptByStepAuthority(stepAuthorities(mapOf("s1" to stepTruth)), TASK_ID))
+            }
+        }
+        for (kind in listOf("future_ask", "permission")) {
+            for (since in listOf(r0, r1, r2, null)) {
+                val stepTruth = truth(kind, since)
+                assertTrue("$kind/$since oracle", refStepAskOpen(runAsk, stepTruth))
+                assertEquals("$kind/$since", true, runAsk.keptByStepAuthority(stepAuthorities(mapOf("s1" to stepTruth)), TASK_ID))
+            }
+        }
     }
 }
 
