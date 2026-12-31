@@ -17,7 +17,7 @@ Section 6 and the lines it changes were re-checked on `origin/main` at 81361c1dd
 
 - **The managers send few counts, and the hub computes almost none.** What travels: the Live Activity's FleetState, from
   the default manager only (`hub/fleet_link.go` fleetLiveOf); Persona Link's summary; the roster's `inbox_needs_you`;
-  TodoCounts on `GET /api/v1/todos`, which `hub/todo_view.go` adds up across managers; the direction tree's counts; and
+  TodoCounts on `GET /api/v1/todos`, which `hub/routeowner/lists/todo_view.go` adds up across managers; the direction tree's counts; and
   per-row numbers (`pending_interactions`, the children rollup). The hub's own counts are only the sessionlist state
   maps and the catalog (`counts=1`, `with_counts=1`, `catalog=1`). The hello, health and every push carry no count:
   nothing in `server/internal/hub` sets `aps.badge`, and no Android code calls `setNumber`.
@@ -71,7 +71,7 @@ Paths in the server rows are under `server/internal`. Every row was checked at e
 | Persona Link `needs_you` | manager: `assistant/fleetlive/fleet_attention.go` linkAttention | same inputs | Persona Link | Rows in needs_you, not the assistant's and not quiet. Muted agents and delegating cards count. At most 20 items plus `more`. Equal to the web badge's rule (`spec/fixtures/attention`) |
 | Roster `inbox_needs_you` | manager: `assistant/inbox/ledger/book.go` TellNeedsYou, counted in `assistant/inbox_store.go`; hub: `hub/managers.go` | inbox items' status() | every client's switcher | Open action items, read or not. Told on every change; the hub drops repeats and coalesces the push over 1 s |
 | Paged session counts and catalog | hub: `sessionlist/query.go` addCount; `hub/sessions_read.go` | the sessionlist index | web badge on bounded hubs; Android paged chips; the Rust core's aggregates | A state map over the whole filtered list. No mutes or quiet applied. `background_waiting` is a subset of working, `just_finished` of idle |
-| TodoCounts and places | manager: `assistant/todo/projection/list.go` Counts; hub sum: `hub/todo_view.go` | to-dos, linked sessions, cards | iOS only, behind the V1 gate (TodoCountsSource) | N is the Needs you section, each to-do once; quiet and Can wait are out; a step counts with its parent |
+| TodoCounts and places | manager: `assistant/todo/projection/list.go` Counts; hub sum: `hub/routeowner/lists/todo_view.go` | to-dos, linked sessions, cards | iOS only, behind the V1 gate (TodoCountsSource) | N is the Needs you section, each to-do once; quiet and Can wait are out; a step counts with its parent |
 | Direction tree counts | manager: `assistant/direction_tree.go` | todo_triage.go (triageCountsAsOpen) | web and Android leader rows | Tasks by tree state; quiet tasks included, unlike TodoCounts |
 | Row `pending_interactions`, state, children | manager: `assistant/fleet_sessions.go` decorateInventory, `assistant/fleet_fold.go` | pending cards, host status | every row | Per row; the basis of every state count. Possible gap, read from code only: the row count takes the active cards (`cardbook.Book`), while pendingCards (`assistant/fleet_ix.go`) also merges session-review cards from the review store |
 | iOS Persona tab | `AppModel.countBadges` | cards in scope | tab badges (iPad, visionOS, iPhone Duo) | Cards on Persona conversations and on quiet tasks' agents (#1731), one each; muted and directory-hidden cards out |

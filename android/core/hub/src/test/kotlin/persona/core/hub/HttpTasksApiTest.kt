@@ -1,5 +1,6 @@
 package persona.core.hub
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,7 +22,8 @@ import persona.core.contracts.generated.RolePipelineRecoveryKind
 
 /** "Retry" and "Remove" on a task (#1396): the hub's routes, the todo it answers, and its refusal kept for the user. */
 class HttpTasksApiTest {
-    private fun api(server: MockWebServer, lookup: Boolean = false): HttpTasksApi {
+    private fun api(server: MockWebServer, lookup: Boolean = false,
+        features: MutableStateFlow<Set<String>> = MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet())): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
         // Use the 4-arg requestWithOptions constructor so the test double forwards
         // TasksRequestOptions.headers (e.g. X-Persona-Features from feed reads, #23057); the
@@ -31,7 +33,7 @@ class HttpTasksApiTest {
             val builder = Request.Builder().url(server.url(path)).method(method, rb)
             options.headers.forEach { (name, value) -> builder.header(name, value) }
             http.newCall(builder.build()).execute()
-        }, kotlinx.coroutines.flow.MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet()))
+        }, features)
     }
 
     /** A successful read-only Core detail used to resolve an unknown id before its first write. */
@@ -110,6 +112,24 @@ class HttpTasksApiTest {
             assertEquals("0", request.requestUrl?.queryParameter("summary"))
             server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"other"}]}"""))
             assertNull(api.taskAgent(key))
+        }
+    }
+
+    /** Put away is a row where the hub gives one; the visible agent's own read does not ask for it. */
+    @Test fun anArchivedAgentsRowIsAskedForWhereTheHubGivesIt() = runBlocking {
+        val key = persona.core.contracts.SessionKey("box", "a")
+        MockWebServer().use { server ->
+            val features = MutableStateFlow(setOf("sessions_lookup"))
+            val api = api(server, features = features)
+            for ((has, asked) in listOf(emptySet<String>() to null, setOf(persona.core.contracts.api.AgentArchives.FEATURE) to "1")) {
+                features.value = setOf("sessions_lookup") + has
+                server.enqueue(MockResponse().setBody("""{"sessions":[{"machine_id":"box","session_id":"a","archived":true,"hidden_by_directory":true}]}"""))
+                assertEquals(true, api.knownAgent(key)?.archived)
+                assertEquals(asked, server.takeRequest().requestUrl?.queryParameter("include_archived"))
+            }
+            server.enqueue(MockResponse().setBody("""{"sessions":[],"total":0,"has_more":false,"revision":"r","remove":[]}"""))
+            assertNull("an empty answer is no failure and no row", api.taskAgent(key))
+            assertNull(server.takeRequest().requestUrl?.queryParameter("include_archived"))
         }
     }
 

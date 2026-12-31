@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
@@ -75,7 +76,7 @@ func TestReportedTimedSupervisorActionParksAndWakes(t *testing.T) {
 				t.Fatalf("early wake: %+v", early)
 			}
 			due := watchSignals(got, nil, deadline)
-			if len(due) != 1 || due[0].Kind != sigParkedDue {
+			if len(due) != 1 || due[0].Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("missing due wake: %+v", due)
 			}
 			if to := s.routeTo(t.Context(), s.settings(t.Context()), due[0], func(string) bool { return true }); to != task.Supervision.Supervisor {
@@ -129,7 +130,7 @@ func TestAmbiguousReportedWaitRequestsScheduling(t *testing.T) {
 			s.supervise.mu.Lock()
 			defer s.supervise.mu.Unlock()
 			for _, g := range s.supervise.pending {
-				if g.Kind == sigReport && strings.Contains(g.Detail, "task_review parked") {
+				if g.Kind == supervisequeue.SigReport && strings.Contains(g.Detail, "task_review parked") {
 					return
 				}
 			}
@@ -224,7 +225,7 @@ func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
 			if dueAt.Before(deadline) {
 				dueAt = deadline
 			}
-			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != sigParkedDue {
+			if g, ok := parkedDueSignal(recovered, dueAt); !ok || g.Kind != supervisequeue.SigParkedDue {
 				t.Fatalf("overdue wait not handed back: %+v %v", g, ok)
 			}
 		})

@@ -60,6 +60,32 @@ func CheckSuggestionFits(in SuggestIn, it *record.InboxItem, handed bool) error 
 		in.Handback, handed, it.ReplyInstruction != nil || record.ChainReplyInstruction(it.Chain) != nil)
 }
 
+// AppendShallowLookupHint appends the non-blocking keyword hint to an accepted inbox_suggest reply. The stored
+// suggestion text wins when reply composition rewrote the instruction; a missing item copy changes nothing.
+func AppendShallowLookupHint(reply string, it record.InboxItem, found bool, in SuggestIn, fromHandoff bool) string {
+	if !found {
+		return reply
+	}
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind != record.SuggestAgent {
+		// Recap-only, reported-only and follow calls have an empty/other kind while the ledger may
+		// retain the previous agent suggestion; that retained proposal must not become the current one.
+		return reply
+	}
+	text := in.Text
+	if g := record.CurrentSuggestion(&it); g != nil && g.Kind == record.SuggestAgent {
+		// Reply composition may have rewritten the instruction after the raw request was parsed.
+		text = g.Text
+	}
+	ownerInstructed := it.ReplyInstruction != nil || record.ChainReplyInstruction(it.Chain) != nil
+	hint := inboxautoagent.ShallowLookupAgentHint(it.ResponseTier, kind, text, in.Session, in.Cwd,
+		in.Handback, fromHandoff, ownerInstructed)
+	if hint == "" {
+		return reply
+	}
+	return reply + " " + hint
+}
+
 // SuggestionSuperseded reports whether the turn is not the item's any more.
 func SuggestionSuperseded(in SuggestIn, it *record.InboxItem, handed bool) bool {
 	return superseded(in, it, handed)

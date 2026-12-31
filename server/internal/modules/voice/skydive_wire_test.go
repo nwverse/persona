@@ -6,18 +6,19 @@ import (
 	"testing"
 	"time"
 
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 )
 
 func TestSkydiveProviderOrderAndCapabilities(t *testing.T) {
 	providers := []struct {
 		w    wire
-		want skydiveProvider
+		want skydivecore.Provider
 	}{
-		{realtimeWire{}, skydiveProviderRealtime},
-		{&volcWire{}, skydiveProviderVolc},
-		{geminiLiveWire{}, skydiveProviderGemini},
-		{fakeWire{}, skydiveProviderFake},
+		{realtimeWire{}, skydivecore.ProviderRealtime},
+		{&volcWire{}, skydivecore.ProviderVolc},
+		{geminiLiveWire{}, skydivecore.ProviderGemini},
+		{fakeWire{}, skydivecore.ProviderFake},
 	}
 	for _, tc := range providers {
 		sw, ok := tc.w.(skydiveWire)
@@ -31,12 +32,12 @@ func TestSkydiveProviderOrderAndCapabilities(t *testing.T) {
 		if !caps.Video || !caps.FunctionCalling || !caps.ToolResult || !caps.Interruption || !caps.Mode {
 			t.Fatalf("%T capabilities incomplete: %+v", tc.w, caps)
 		}
-		got, err := negotiateSkydive(tc.w, skydiveRequest{Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true})
+		got, err := negotiateSkydive(tc.w, skydivecore.Request{Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true})
 		if err != nil || got.Provider != tc.want {
 			t.Fatalf("negotiate %T = %+v, %v", tc.w, got, err)
 		}
 	}
-	if _, err := negotiateSkydive(liveWire{}, skydiveRequest{Video: true}); err == nil {
+	if _, err := negotiateSkydive(liveWire{}, skydivecore.Request{Video: true}); err == nil {
 		t.Fatal("liveWire without Skydive support must fail negotiation")
 	}
 }
@@ -49,12 +50,12 @@ func TestRealtimeGASkydiveWireCodec(t *testing.T) {
 		t.Fatalf("plain realtime start mentions skydive: %s", plain)
 	}
 	enabled, _ := json.Marshal(w.start(session{Model: "gpt-realtime", Voice: "alloy", InputRate: 24000,
-		Skydive: &skydiveOptions{Enabled: true, Mode: skydivecore.ModeCopilot, Video: true}}))
+		Skydive: &skydivecore.Options{Enabled: true, Mode: skydivecore.ModeCopilot, Video: true}}))
 	if !strings.Contains(string(enabled), `"skydive"`) || !strings.Contains(string(enabled), `"mode":"copilot"`) {
 		t.Fatalf("realtime start missing skydive options: %s", enabled)
 	}
 
-	frame, err := w.videoFrame(screenFrame{Data: []byte{1, 2, 3}, Width: 640, Height: 480, Format: videoFormatJPEG, Seq: 1})
+	frame, err := w.videoFrame(skydivecore.ScreenFrame{Data: []byte{1, 2, 3}, Width: 640, Height: 480, Format: skydivecore.VideoFormatJPEG, Seq: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,11 +63,11 @@ func TestRealtimeGASkydiveWireCodec(t *testing.T) {
 	if !strings.Contains(string(raw), `"input_image"`) || !strings.Contains(string(raw), `data:image/jpeg;base64,AQID`) {
 		t.Fatalf("realtime video frame = %s", raw)
 	}
-	if _, err := w.videoFrame(screenFrame{Format: videoFormatJPEG}); err == nil {
+	if _, err := w.videoFrame(skydivecore.ScreenFrame{Format: skydivecore.VideoFormatJPEG}); err == nil {
 		t.Fatal("empty video frame must fail")
 	}
 
-	callFrame, err := w.functionCall(typedFunctionCall{CallID: "call-1", Name: "skydive_control", Arguments: `{"a":1}`})
+	callFrame, err := w.functionCall(skydivecore.FunctionCall{CallID: "call-1", Name: "skydive_control", Arguments: `{"a":1}`})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +76,7 @@ func TestRealtimeGASkydiveWireCodec(t *testing.T) {
 		t.Fatalf("realtime function call frame = %s", raw)
 	}
 
-	results, err := w.toolResult(typedToolResult{CallID: "call-1", Output: `{"ok":true}`, Final: true})
+	results, err := w.toolResult(skydivecore.ToolResult{CallID: "call-1", Output: `{"ok":true}`, Final: true})
 	if err != nil || len(results) != 2 {
 		t.Fatalf("toolResult = %v, %v", results, err)
 	}
@@ -84,11 +85,11 @@ func TestRealtimeGASkydiveWireCodec(t *testing.T) {
 		t.Fatalf("realtime tool result = %s", raw)
 	}
 
-	barge := w.interrupt(interruption{Kind: skydivecore.InterruptBargeIn})
+	barge := w.interrupt(skydivecore.Interruption{Kind: skydivecore.InterruptBargeIn})
 	if len(barge) != 2 {
 		t.Fatalf("barge-in frames = %v", barge)
 	}
-	preempt := w.interrupt(interruption{Kind: skydivecore.InterruptHumanPreempt})
+	preempt := w.interrupt(skydivecore.Interruption{Kind: skydivecore.InterruptHumanPreempt})
 	if len(preempt) != 3 {
 		t.Fatalf("human preempt frames = %v", preempt)
 	}
@@ -135,12 +136,12 @@ func TestVolcSkydiveExplicitNegotiationPreservesAudio(t *testing.T) {
 	}
 
 	enabled, _ := json.Marshal(w.start(session{Model: volcModel, Voice: volcDefaultVoice,
-		Skydive: &skydiveOptions{Enabled: true, Mode: skydivecore.ModeCopilot, Video: true}}))
+		Skydive: &skydivecore.Options{Enabled: true, Mode: skydivecore.ModeCopilot, Video: true}}))
 	if !strings.Contains(string(enabled), `"capabilities"`) || !strings.Contains(string(enabled), `"skydive"`) {
 		t.Fatalf("volc start missing explicit capability negotiation: %s", enabled)
 	}
 	evs := w.decode([]byte(`{"type":"session.created","skydive":{"video":true,"function_calling":true,"tool_result":true,"interruption":true,"mode":true}}`))
-	if len(evs) != 1 || evs[0].kind != evStarted || evs[0].skydive == nil || evs[0].skydive.Provider != skydiveProviderVolc || !evs[0].skydive.Video {
+	if len(evs) != 1 || evs[0].kind != evStarted || evs[0].skydive == nil || evs[0].skydive.Provider != skydivecore.ProviderVolc || !evs[0].skydive.Video {
 		t.Fatalf("volc granted capabilities decode = %+v", evs)
 	}
 	// Existing audio decode still works unchanged.
@@ -148,7 +149,7 @@ func TestVolcSkydiveExplicitNegotiationPreservesAudio(t *testing.T) {
 	if len(evs) != 1 || evs[0].kind != evAudio || len(evs[0].audio) != 3 {
 		t.Fatalf("volc audio decode changed: %+v", evs)
 	}
-	frame, err := w.videoFrame(screenFrame{Data: []byte{1}, Width: 10, Height: 10, Format: videoFormatJPEG})
+	frame, err := w.videoFrame(skydivecore.ScreenFrame{Data: []byte{1}, Width: 10, Height: 10, Format: skydivecore.VideoFormatJPEG})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +157,7 @@ func TestVolcSkydiveExplicitNegotiationPreservesAudio(t *testing.T) {
 	if !strings.Contains(string(raw), `"input_image"`) {
 		t.Fatalf("volc video frame = %s", raw)
 	}
-	results, err := w.toolResult(typedToolResult{CallID: "c1", Output: "done", Final: true})
+	results, err := w.toolResult(skydivecore.ToolResult{CallID: "c1", Output: "done", Final: true})
 	if err != nil || len(results) != 1 {
 		t.Fatalf("volc tool result = %v, %v", results, err)
 	}
@@ -164,7 +165,7 @@ func TestVolcSkydiveExplicitNegotiationPreservesAudio(t *testing.T) {
 	if !strings.Contains(string(raw), `"role":"tool"`) || !strings.Contains(string(raw), `"call_id":"c1"`) {
 		t.Fatalf("volc tool result frame = %s", raw)
 	}
-	if frames := w.interrupt(interruption{Kind: skydivecore.InterruptHumanPreempt}); len(frames) != 3 {
+	if frames := w.interrupt(skydivecore.Interruption{Kind: skydivecore.InterruptHumanPreempt}); len(frames) != 3 {
 		t.Fatalf("volc human preempt frames = %v", frames)
 	}
 	if _, err := w.mode(skydivecore.ModeAutopilot); err != nil {
@@ -174,16 +175,16 @@ func TestVolcSkydiveExplicitNegotiationPreservesAudio(t *testing.T) {
 
 func TestGeminiLiveAdapterHooks(t *testing.T) {
 	w := geminiLiveWire{}
-	caps, err := negotiateSkydive(w, skydiveRequest{Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true})
-	if err != nil || caps.Provider != skydiveProviderGemini {
+	caps, err := negotiateSkydive(w, skydivecore.Request{Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true})
+	if err != nil || caps.Provider != skydivecore.ProviderGemini {
 		t.Fatalf("gemini capabilities = %+v, %v", caps, err)
 	}
 	start, _ := json.Marshal(w.start(session{Model: "gemini-live", Instructions: "hi",
-		Skydive: &skydiveOptions{Enabled: true, Mode: skydivecore.ModeCopilot, Video: true}}))
+		Skydive: &skydivecore.Options{Enabled: true, Mode: skydivecore.ModeCopilot, Video: true}}))
 	if !strings.Contains(string(start), `"setup"`) || !strings.Contains(string(start), `"skydive"`) {
 		t.Fatalf("gemini start = %s", start)
 	}
-	frame, err := w.videoFrame(screenFrame{Data: []byte{1, 2}, Width: 10, Height: 10, Format: videoFormatJPEG})
+	frame, err := w.videoFrame(skydivecore.ScreenFrame{Data: []byte{1, 2}, Width: 10, Height: 10, Format: skydivecore.VideoFormatJPEG})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +192,7 @@ func TestGeminiLiveAdapterHooks(t *testing.T) {
 	if !strings.Contains(string(raw), `"realtimeInput"`) || !strings.Contains(string(raw), `"mediaChunks"`) {
 		t.Fatalf("gemini video frame = %s", raw)
 	}
-	results, err := w.toolResult(typedToolResult{CallID: "c1", Output: "ok", Final: true})
+	results, err := w.toolResult(skydivecore.ToolResult{CallID: "c1", Output: "ok", Final: true})
 	if err != nil || len(results) != 1 {
 		t.Fatalf("gemini tool result = %v, %v", results, err)
 	}
@@ -199,7 +200,7 @@ func TestGeminiLiveAdapterHooks(t *testing.T) {
 	if !strings.Contains(string(raw), `"toolResponse"`) || !strings.Contains(string(raw), `"c1"`) {
 		t.Fatalf("gemini tool result = %s", raw)
 	}
-	frames := w.interrupt(interruption{Kind: skydivecore.InterruptHumanPreempt})
+	frames := w.interrupt(skydivecore.Interruption{Kind: skydivecore.InterruptHumanPreempt})
 	if len(frames) != 2 {
 		t.Fatalf("gemini human preempt frames = %v", frames)
 	}
@@ -231,17 +232,17 @@ func TestGeminiLiveAdapterHooks(t *testing.T) {
 
 func TestFakeWireSkydiveFrames(t *testing.T) {
 	w := fakeWire{}
-	if frame, err := w.videoFrame(screenFrame{Data: []byte{1, 2, 3}, Width: 10, Height: 10, Format: videoFormatJPEG, Seq: 4}); err != nil {
+	if frame, err := w.videoFrame(skydivecore.ScreenFrame{Data: []byte{1, 2, 3}, Width: 10, Height: 10, Format: skydivecore.VideoFormatJPEG, Seq: 4}); err != nil {
 		t.Fatal(err)
 	} else if raw, _ := json.Marshal(frame); !strings.Contains(string(raw), `"type":"fake.video"`) || !strings.Contains(string(raw), `"seq":4`) {
 		t.Fatalf("fake video frame = %s", raw)
 	}
-	if frames, err := w.toolResult(typedToolResult{CallID: "c1", Output: "ok", Final: true}); err != nil || len(frames) != 1 {
+	if frames, err := w.toolResult(skydivecore.ToolResult{CallID: "c1", Output: "ok", Final: true}); err != nil || len(frames) != 1 {
 		t.Fatalf("fake tool result = %v, %v", frames, err)
 	} else if raw, _ := json.Marshal(frames[0]); !strings.Contains(string(raw), `"type":"fake.tool_result"`) {
 		t.Fatalf("fake tool result frame = %s", raw)
 	}
-	if frames := w.interrupt(interruption{Kind: skydivecore.InterruptHumanPreempt}); len(frames) != 1 {
+	if frames := w.interrupt(skydivecore.Interruption{Kind: skydivecore.InterruptHumanPreempt}); len(frames) != 1 {
 		t.Fatalf("fake interruption = %v", frames)
 	} else if raw, _ := json.Marshal(frames[0]); !strings.Contains(string(raw), `"kind":"human_preempted"`) {
 		t.Fatalf("fake interruption frame = %s", raw)
@@ -262,7 +263,7 @@ func TestFakeWireSkydiveFrames(t *testing.T) {
 }
 
 func TestSkydiveTypedCallJSONRoundTrip(t *testing.T) {
-	call := typedFunctionCall{CallID: "call-1", Name: "skydive_control", Arguments: `{"mode":"copilot"}`}
+	call := skydivecore.FunctionCall{CallID: "call-1", Name: "skydive_control", Arguments: `{"mode":"copilot"}`}
 	raw, err := json.Marshal(call)
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +271,7 @@ func TestSkydiveTypedCallJSONRoundTrip(t *testing.T) {
 	if !strings.Contains(string(raw), `"call_id":"call-1"`) {
 		t.Fatalf("function call json missing call_id: %s", raw)
 	}
-	var decoded typedFunctionCall
+	var decoded skydivecore.FunctionCall
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +279,7 @@ func TestSkydiveTypedCallJSONRoundTrip(t *testing.T) {
 		t.Fatalf("function call round trip = %+v, want %+v", decoded, call)
 	}
 
-	result := typedToolResult{CallID: "call-1", Name: "skydive_control", Output: `{"ok":true}`, Final: true}
+	result := skydivecore.ToolResult{CallID: "call-1", Name: "skydive_control", Output: `{"ok":true}`, Final: true}
 	raw, err = json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)
@@ -286,7 +287,7 @@ func TestSkydiveTypedCallJSONRoundTrip(t *testing.T) {
 	if !strings.Contains(string(raw), `"call_id":"call-1"`) {
 		t.Fatalf("tool result json missing call_id: %s", raw)
 	}
-	var decodedResult typedToolResult
+	var decodedResult skydivecore.ToolResult
 	if err := json.Unmarshal(raw, &decodedResult); err != nil {
 		t.Fatal(err)
 	}
@@ -296,38 +297,38 @@ func TestSkydiveTypedCallJSONRoundTrip(t *testing.T) {
 }
 
 func TestVideoInputDropOldestLimitsAndAdaptiveRate(t *testing.T) {
-	v := newvideoInput(videoLimits{MaxWidth: 100, MaxHeight: 100, MaxBytes: 16, MaxFPS: 4, MinFPS: 1, Queue: 3})
+	v := skydivectl.NewVideoInput(skydivecore.VideoLimits{MaxWidth: 100, MaxHeight: 100, MaxBytes: 16, MaxFPS: 4, MinFPS: 1, Queue: 3})
 	base := time.Unix(1000, 0)
-	frame := func(seq uint64) screenFrame {
-		return screenFrame{Data: []byte{byte(seq)}, Width: 10, Height: 10, Format: videoFormatJPEG, Seq: seq}
+	frame := func(seq uint64) skydivecore.ScreenFrame {
+		return skydivecore.ScreenFrame{Data: []byte{byte(seq)}, Width: 10, Height: 10, Format: skydivecore.VideoFormatJPEG, Seq: seq}
 	}
 	// Size, dimension and format caps refuse without touching the queue.
-	if r := v.submitAt(screenFrame{Data: make([]byte, 17), Width: 10, Height: 10, Format: videoFormatJPEG}, base); r.Status != videoRefusedSize {
+	if r := v.SubmitAt(skydivecore.ScreenFrame{Data: make([]byte, 17), Width: 10, Height: 10, Format: skydivecore.VideoFormatJPEG}, base); r.Status != skydivecore.VideoRefusedSize {
 		t.Fatalf("oversize = %+v", r)
 	}
-	if r := v.submitAt(screenFrame{Data: []byte{1}, Width: 101, Height: 10, Format: videoFormatJPEG}, base); r.Status != videoRefusedSize {
+	if r := v.SubmitAt(skydivecore.ScreenFrame{Data: []byte{1}, Width: 101, Height: 10, Format: skydivecore.VideoFormatJPEG}, base); r.Status != skydivecore.VideoRefusedSize {
 		t.Fatalf("over-width = %+v", r)
 	}
-	if r := v.submitAt(screenFrame{Data: []byte{1}, Width: 10, Height: 10, Format: videoFormat("gif")}, base); r.Status != videoRefusedFormat {
+	if r := v.SubmitAt(skydivecore.ScreenFrame{Data: []byte{1}, Width: 10, Height: 10, Format: skydivecore.VideoFormat("gif")}, base); r.Status != skydivecore.VideoRefusedFormat {
 		t.Fatalf("bad format = %+v", r)
 	}
 	// Rate cap refuses two frames inside one interval.
-	if r := v.submitAt(frame(1), base); r.Status != videoAccepted {
+	if r := v.SubmitAt(frame(1), base); r.Status != skydivecore.VideoAccepted {
 		t.Fatalf("first = %+v", r)
 	}
-	if r := v.submitAt(frame(2), base.Add(10*time.Millisecond)); r.Status != videoRefusedRate {
+	if r := v.SubmitAt(frame(2), base.Add(10*time.Millisecond)); r.Status != skydivecore.VideoRefusedRate {
 		t.Fatalf("rate cap = %+v", r)
 	}
 	// Fill the queue with 250 ms gaps (4 fps), then the fourth drops the oldest and lowers the adaptive rate.
 	now := base.Add(250 * time.Millisecond)
 	for seq := uint64(2); seq <= 3; seq++ {
-		if r := v.submitAt(frame(seq), now); r.Status != videoAccepted {
+		if r := v.SubmitAt(frame(seq), now); r.Status != skydivecore.VideoAccepted {
 			t.Fatalf("fill %d = %+v", seq, r)
 		}
 		now = now.Add(250 * time.Millisecond)
 	}
-	r := v.submitAt(frame(4), now)
-	if r.Status != videoDroppedOldest || r.DroppedFrame == nil || r.DroppedFrame.Seq != 1 {
+	r := v.SubmitAt(frame(4), now)
+	if r.Status != skydivecore.VideoDroppedOldest || r.DroppedFrame == nil || r.DroppedFrame.Seq != 1 {
 		t.Fatalf("drop-oldest = %+v", r)
 	}
 	if r.CurrentFPS != 3 {
@@ -341,8 +342,8 @@ func TestVideoInputDropOldestLimitsAndAdaptiveRate(t *testing.T) {
 	if n := v.Clear(); n != 3 {
 		t.Fatalf("clear = %d, want 3 queued frames", n)
 	}
-	r = v.submitAt(frame(5), now.Add(time.Second))
-	if r.Status != videoAccepted || r.CurrentFPS != 4 {
+	r = v.SubmitAt(frame(5), now.Add(time.Second))
+	if r.Status != skydivecore.VideoAccepted || r.CurrentFPS != 4 {
 		t.Fatalf("adaptive recovery = %+v", r)
 	}
 	v.Clear()

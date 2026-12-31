@@ -252,7 +252,7 @@
 5. **Exit bar**: Every client replays rewind_points.json.
 6. **Evidence**:
    - Issues: [#40310](https://github.com/nwverse/persona/issues/40310), [#41719](https://github.com/nwverse/persona/issues/41719)
-   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Rewind/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant/rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Rewind/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 
@@ -854,12 +854,12 @@
    - **Server** (`n/a`): Server owns HTTP/WebSocket event streams and replay contracts; `native/app-core` is a shared client-side Rust core library for mobile platforms.
    - **Web** (`n/a`): Web runs TypeScript in the browser/Electron renderer and does not embed the native mobile `native/app-core` FFI library.
    - **iOS** (`gap`): `ProductionContinuityShadow.swift` links `PersonaCore` in `#if DEBUG && os(iOS)` shadow mode only; Release builds remain on Swift continuity code.
-   - **Android** (`gap`): `RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`.
-   - **Harmony** (`shipped`): `CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`.
+   - **Android** (`gap`): `RustContinuityAdapter.kt` and the opt-in `ShadowSyncDriverAdapter.kt` compare with Kotlin in DEBUG/tests. Release keeps `KotlinContinuityAdapter` and `OkHttpHubConnection` authoritative.
+   - **Harmony** (`shipped`): `CoreContinuityDriver.ts` drives chat continuity and snapshot recovery. `CoreSyncDriver.ts` supplies event socket retry and cursor decisions through the same `libpersona_core_ohos.so` registry with a TypeScript fallback. `CoreProjections.ts` and `AgentListAdapter.ts` handle projections.
 5. **Exit bar**: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
 6. **Evidence**:
-   - Issues: [#6793](https://github.com/nwverse/persona/issues/6793)
-   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
+   - Issues: [#6793](https://github.com/nwverse/persona/issues/6793), [#51872](https://github.com/nwverse/persona/issues/51872)
+   - Paths: `native/app-core/Cargo.toml`, `harmony/entry/src/main/ets/core/CoreSyncDriver.ts`, `harmony/entry/src/main/ets/models/ClientConnectionController.ets`, `android/core/data/src/debug/kotlin/persona/core/data/ShadowSyncDriverAdapter.kt`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
 
 ### extension-client-platforms
 

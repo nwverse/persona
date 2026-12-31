@@ -16,10 +16,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func (n *Node) claudeAssistantMCPAndTools(id, cwd string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(cwd), false)
 	return flags
 }
 
@@ -242,4 +243,15 @@ func TestHerdrResumeCommandUsesSingleMCPRegistration(t *testing.T) {
 			t.Errorf("resume command must not carry legacy namespace rules:\n%s", cmd)
 		}
 	}
+}
+
+func writeFakeMCPBin(t *testing.T, dir, name, helpOut string) string {
+	t.Helper()
+	return fakeexe.Write(t, filepath.Join(dir, name), "#!/bin/sh\necho "+shellQuote(helpOut)+"\n")
+}
+
+func exampleMCP() proto.AssistantMCPServer {
+	return proto.AssistantMCPServer{Plugin: "example", ID: "example", Command: "example-agent", Env: "PERSONA_EXAMPLE_AGENT",
+		Args: []string{"mcp-server", "--control"}, Requires: []string{"mcp-server", "--control"},
+		Allow: []string{"hub_agents", "agent_sessions"}, Deny: []string{"approval_decide", "herdr_prompt"}}
 }

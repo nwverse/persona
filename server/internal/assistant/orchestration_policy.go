@@ -503,7 +503,7 @@ func (s *Service) setReworkEscalation(ctx context.Context, raw json.RawMessage) 
 
 func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string, opening ...*proto.Item) bool {
 	return machine != "" && session != "" && ctx.Value(asideCallerKey{}) == nil && !isOutwardReader(ctx) &&
-		!s.handedOver(session) && !s.autopullReplenishTurnActive(machine, session) &&
+		!s.relays.HandedOver(session) && !s.autopullReplenishTurnActive(machine, session) &&
 		s.schedule().VerifiedOwnerTurn(ctx, machine, session, opening...)
 }
 

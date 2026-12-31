@@ -409,7 +409,7 @@ func TestAnExtensionsResumeFollowsTheControlRule(t *testing.T) {
 		return ok && s.HiddenByDirectory()
 	})
 	for _, id := range []string{"bdel", deletedUnlisted} {
-		if err := h.noteDeleted(t.Context(), "mb", id, time.Now().Add(-time.Minute)); err != nil {
+		if err := h.deletions().Note(t.Context(), "mb", id, time.Now().Add(-time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -172,12 +173,12 @@ func (s *Service) expireSupervisionHolds(ctx context.Context, now time.Time) boo
 	ctx, cancel := context.WithTimeout(ctx, relayCheckWait)
 	defer cancel()
 	for _, pair := range outstanding {
-		if present, known := s.supervisionHead(ctx, pair[0], pair[1], supervisionHold{}); known && !present {
+		if present, known := s.relays.RestoreAccepted(ctx, pair[0], pair[1], nil, time.Time{}); known && !present {
 			s.forgetSupervisionHead(pair[0], pair[1])
 		}
 	}
 	s.snapshotEnd(now).leases.Recover(func(base, id string, h supervisionHold) (bool, bool) {
-		return s.supervisionHead(ctx, base, id, h)
+		return s.relays.RestoreAccepted(ctx, base, id, h.receipt, h.At)
 	}, func(base, machine, receiver string, h supervisionHold) {
 		relay, _ := s.supervisionInput(ctx, machine, receiver, &proto.Session{}, now)
 		if relay != "" && relay == h.RelayID && s.bindSupervisionReceiver(ctx, base, supervisionHoldLease{h.At, h.RelayID}, receiver, true) {
@@ -198,21 +199,12 @@ func (s *Service) forgetSupervisionHead(base, id string) {
 	b.retirements.Unlock(&b.mu)
 }
 
-// The queue read owns only the relay lock. A failed read leaves recovery pending.
-func (s *Service) supervisionHead(ctx context.Context, base, id string, h supervisionHold) (present, known bool) {
-	return s.delivery().Amend(ctx, base, func(_ int, m relayMsg) (_ relayMsg, found, changed bool) {
-		found = relayMsgID(base, m) == id
-		changed = found && supervisequeue.RestoreAcceptance(h.receipt, h.At, (*relayMessage)(&m), s.relays.clock(), relayDeliveryQueuedMaxWait)
-		return m, found, changed
-	})
-}
-
 // stallRefsOf extracts the stalled and no_progress signal stretches carried by a supervision relay message.
-func stallRefsOf(msg relayMsg) []supervisionStallRef {
-	signals, _ := decodeDigestSignals(msg.Signals)
+func stallRefsOf(msg relay.Message) []supervisionStallRef {
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
 	var out []supervisionStallRef
 	for _, g := range signals {
-		if (g.Kind == sigStalled || g.Kind == sigNoProgress) && g.Todo != "" && g.Session != "" && g.Key != "" {
+		if (g.Kind == supervisequeue.SigStalled || g.Kind == supervisequeue.SigNoProgress) && g.Todo != "" && g.Session != "" && g.Key != "" {
 			out = append(out, supervisionStallRef{g.Todo, g.Kind, g.Key, g.Machine, g.Session})
 		}
 	}
@@ -444,7 +436,7 @@ func (s *Service) bindSupervisionReceiver(ctx context.Context, to string, lease 
 	var tracked bool
 	if confirmed {
 		var known bool
-		tracked, known = s.supervisionHead(ctx, to, lease.relayID, supervisionHold{})
+		tracked, known = s.relays.RestoreAccepted(ctx, to, lease.relayID, nil, time.Time{})
 		if !known {
 			return false
 		}
@@ -662,7 +654,7 @@ func (s *Service) endSupervisionTurn(ctx context.Context, id string, at time.Tim
 		s.takeSupervisionHold(ctx, supervisionEnd{key: base, hold: h}, obs.at)
 	}
 	reconnect := func(base string, h supervisionHold) {
-		present, known := s.supervisionHead(ctx, base, h.RelayID, h)
+		present, known := s.relays.RestoreAccepted(ctx, base, h.RelayID, h.receipt, h.At)
 		if s.bindSupervisionReceiver(ctx, base, supervisionHoldLease{h.At, h.RelayID}, id, known && !present) {
 			s.registerBackgroundRoundFork(ctx, h.Machine, id, base)
 			if !known {

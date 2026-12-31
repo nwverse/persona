@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"maps"
 	"net"
 	"os"
@@ -63,6 +64,7 @@ func TestMain(m *testing.M) {
 
 // testNode is a node in a home of its own, with the manager's side of its connection.
 type testNode struct {
+	logs      sessionLog
 	t         *testing.T
 	node      *node.Node // the in-process node the manager side talks to
 	ctx       context.Context
@@ -192,6 +194,23 @@ func (n *testNode) setOnRequest(fn func(context.Context, string, json.RawMessage
 	n.mu.Unlock()
 }
 
+// saveStatePut lets a manager read back the exact stop revision written by the node. The event holds n.mu.
+func (n *testNode) saveStatePut(name, params string) {
+	if name != "state.put" {
+		return
+	}
+	var put struct {
+		SessionID string          `json:"session_id"`
+		State     json.RawMessage `json:"state"`
+	}
+	if json.Unmarshal([]byte(params), &put) == nil && put.SessionID != "" {
+		if n.saved == nil {
+			n.saved = map[string]any{}
+		}
+		n.saved[put.SessionID] = put.State
+	}
+}
+
 // run starts the node and connects the manager to it.
 func (n *testNode) run() {
 	n.t.Helper()
@@ -271,7 +290,7 @@ func (n *testNode) serve(done *sync.WaitGroup, data string, conn net.Conn) {
 	config := node.LocalConfig{DataDir: data, AttachPath: filepath.Join(data, "attach.sock"),
 		HookPath: filepath.Join(data, "hook.sock"), RuntimePath: n.socket}
 	if n.drivers == nil {
-		standalone, err := node.New("test")
+		standalone, err := node.New("test", func(_ *node.Methods, _, _ string, logger *log.Logger) { logger.SetOutput(&n.logs) })
 		if err != nil {
 			n.t.Fatal(err)
 		}

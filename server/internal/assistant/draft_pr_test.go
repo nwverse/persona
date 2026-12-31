@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
@@ -65,10 +66,10 @@ func TestDraftPROwnershipReadsAuthenticatedAuthor(t *testing.T) {
 	}
 }
 
-func pendingDraftPR(s *Service, id, url string) (superviseSignal, bool) {
+func pendingDraftPR(s *Service, id, url string) (supervisequeue.Signal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	g, ok := s.supervise.pending[(superviseSignal{Todo: id, Kind: sigDraftPR, PRURL: url}).id()]
+	g, ok := s.supervise.pending[(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigDraftPR, PRURL: url}).ID()]
 	return g, ok
 }
 
@@ -152,9 +153,9 @@ func TestDraftPRLegacyQueuedSignalIsRetired(t *testing.T) {
 			if err := s.applyPRStatus(t.Context(), task, status); err != nil {
 				t.Fatal(err)
 			}
-			g := superviseSignal{Todo: task.ID, Kind: sigDraftPR, PRURL: task.PRURL, Key: task.PRURL + "@head-a", At: time.Now().Add(-time.Hour)}
+			g := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigDraftPR, PRURL: task.PRURL, Key: task.PRURL + "@head-a", At: time.Now().Add(-time.Hour)}
 			s.supervise.mu.Lock()
-			s.supervise.pending[g.id()] = g
+			s.supervise.pending[g.ID()] = g
 			s.supervise.mu.Unlock()
 
 			switch changed {

@@ -63,7 +63,7 @@ func (n *Node) readReason(id, missing string) string {
 	if id != missing || runtimeOwned || n.runtimeAssistant(session) || n.runtimes.TranscriptOf(id) != "" {
 		return ""
 	}
-	if n.knownSession(id) || n.startingSession(id) {
+	if n.knownSession(id) || n.StartingSession(id) {
 		return proto.NotFoundNoTranscript
 	}
 	if runtimeSessionID(session) || !n.recordsLoaded() {
@@ -102,7 +102,7 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 		if !n.stopInventoryClear(ctx, id, archived) {
 			return false
 		}
-		if n.refreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
+		if n.RefreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
 			return false
 		}
 		history = nodekit.StoppedHistory(id, path, st.StopCause(), st.IsSubagent())
@@ -168,7 +168,7 @@ func (n *Node) knownSession(id string) bool {
 
 // A missing transcript reads as empty during a live start, a first-message wait,
 // a recent failure's display window or the initial start window (#11388, #11450).
-func (n *Node) startingSession(id string) bool {
+func (n *Node) StartingSession(id string) bool {
 	return n.startingSessionHoldAfter(id, 0) || n.codexLoaded(id) || n.withinStartWindowAfter(id, 0)
 }
 
@@ -195,7 +195,7 @@ func (n *Node) withinStartWindowAfter(id string, stoppedAt int64) bool {
 
 // startsBegun is when the latest start of each session that startLog does not hold began: a synchronous start, and a
 // conversation started again once healClaudeRefusalTranscript removed its only, refused, turn with its file. Until its
-// process is listed it has no transcript, and the record's start time can be long past (startingSession).
+// process is listed it has no transcript, and the record's start time can be long past (StartingSession).
 type startsBegun struct{ sessionexec.RecentStarts }
 
 func (b *startsBegun) begin(id string, keep time.Duration) func() {

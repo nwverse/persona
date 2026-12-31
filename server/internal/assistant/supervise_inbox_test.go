@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -170,7 +171,7 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
-	if !ok || e.Kind != sigNeedsUserExternalInfo || e.ExternalInfo == nil {
+	if !ok || e.Kind != supervisequeue.SigNeedsUserExternalInfo || e.ExternalInfo == nil {
 		t.Fatalf("expected non-destructive needs_user_external_info entry while waiting for owner, got %+v ok=%v", e, ok)
 	}
 	// Recheck visibility while building the prompt: a read failure retains the signal; hiding drops it (#43790).
@@ -188,7 +189,7 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 	if !ok {
 		t.Fatal("task gone")
 	}
-	g2 := superviseSignal{Kind: sigNeedsUserExternalInfo,
+	g2 := supervisequeue.Signal{Kind: supervisequeue.SigNeedsUserExternalInfo,
 		Key:   "inbox:" + it.ID + "@12@round:" + s.needsUserRoundKey(fresh),
 		Inbox: &prompts.SuperviseInbox{Item: it.ID}}
 	in.configErr = errors.New("synthetic config outage")
@@ -384,7 +385,7 @@ func TestInboxSignalConfigErrorRetries(t *testing.T) {
 					} else {
 						h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 					}
-					s.inboxToAgent(ctx, superviseSignal{Todo: todo.ID, Kind: sigInbox, Key: "denied-agent",
+					s.inboxToAgent(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInbox, Key: "denied-agent",
 						Inbox: &prompts.SuperviseInbox{Item: it.ID, Preview: "SECRET-AGENT-COMMENT"}})
 					assertInboxSilent(t, s, f, todo.ID, fmt.Sprintf("denied Agent delivery persistent=%v", persistent))
 				}

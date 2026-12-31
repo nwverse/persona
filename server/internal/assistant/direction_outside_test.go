@@ -307,24 +307,24 @@ func TestAssignedOutsideDirectionReviewFallsBackToMain(t *testing.T) {
 				main.Status = proto.StatusWorking
 				e.f.setSessions("server", main)
 			case "already_queued":
-				g := superviseSignal{Todo: task.ID, To: direction, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: v.UpdatedAt}
+				g := supervisequeue.Signal{Todo: task.ID, To: direction, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: v.UpdatedAt}
 				// Old dispatch selected the direction. Queue admission also acknowledged this signal's fingerprint.
-				e.s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
+				keepPending(e.s, g)
 				e.s.supervise.dedupMu.Lock()
-				queued := e.s.deliverDigest(ctx, e.s.settings(ctx), direction, []superviseSignal{g}, "", time.Now(), time.Time{})
+				queued := e.s.deliverDigest(ctx, e.s.settings(ctx), direction, []supervisequeue.Signal{g}, "", time.Now(), time.Time{})
 				e.s.supervise.dedupMu.Unlock()
-				if !queued || e.s.queuedFor(direction) != 1 {
+				if !queued || e.s.relays.QueueCount(direction) != 1 {
 					t.Fatal("the legacy review did not reach the durable queue")
 				}
 				simulateSupervisionRestart(t, e.s)
 			}
 			e.s.superviseWatch(ctx, time.Now())
 			e.s.sendDigest(ctx)
-			if n := e.s.queuedFor(direction); n != 0 {
+			if n := e.s.relays.QueueCount(direction); n != 0 {
 				t.Fatalf("%d messages stranded on the outside direction", n)
 			}
 			if mode == "busy_main" {
-				if n := e.s.queuedFor("conv1"); n != 1 {
+				if n := e.s.relays.QueueCount("conv1"); n != 1 {
 					t.Fatalf("busy main has %d queued messages, want one review", n)
 				}
 				main.Status = proto.StatusIdle
@@ -332,7 +332,7 @@ func TestAssignedOutsideDirectionReviewFallsBackToMain(t *testing.T) {
 				e.s.drainRelays("server", []proto.Session{main})
 			}
 			if mode != "idle_main" {
-				waitFor(t, "main's review queue to drain", func() bool { return e.s.queuedFor("conv1") == 0 })
+				waitFor(t, "main's review queue to drain", func() bool { return e.s.relays.QueueCount("conv1") == 0 })
 			}
 			if got := e.f.noticesTo("conv1"); len(got) != 1 || !strings.Contains(got[0], task.ID) || !strings.Contains(got[0], "signal=review") {
 				t.Fatalf("main's review reminders: %q", got)
@@ -377,12 +377,12 @@ func TestOfflineAssignedSupervisorKeepsReview(t *testing.T) {
 	if got := e.s.queuedDigestSignals(lead.SessionID); len(got) != 1 || got[0].Kind != supervisequeue.SigReview || got[0].Todo != task.ID {
 		t.Fatalf("offline lead's queued review: %+v", got)
 	}
-	if got := e.f.noticesTo("conv1"); len(got) != 0 || e.s.queuedFor("conv1") != 0 {
+	if got := e.f.noticesTo("conv1"); len(got) != 0 || e.s.relays.QueueCount("conv1") != 0 {
 		t.Fatalf("main got the offline lead's review: %q", got)
 	}
 	e.f.setSessions("server", main, lead)
 	e.s.drainRelays("server", []proto.Session{lead})
-	waitFor(t, "the returning lead's queue to drain", func() bool { return e.s.queuedFor(lead.SessionID) == 0 })
+	waitFor(t, "the returning lead's queue to drain", func() bool { return e.s.relays.QueueCount(lead.SessionID) == 0 })
 	if got := e.f.noticesTo(lead.SessionID); len(got) != 1 || !strings.Contains(got[0], "signal=review") {
 		t.Fatalf("returning lead's review reminders: %q", got)
 	}

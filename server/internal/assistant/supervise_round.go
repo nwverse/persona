@@ -241,7 +241,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 	if why == "" {
 		return ""
 	}
-	if !s.reserveBackgroundRetirement(ctx, id) {
+	if !s.relays.ReserveIfIdle(ctx, id) {
 		return ""
 	}
 	if c, ok := s.session(ctx, cfg.MachineID, id); !ok || c.Status == proto.StatusWorking || c.Starting {
@@ -255,7 +255,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 
 // releaseBackground lets a legacy background supervisor whose move to main was deferred take messages again.
 func (s *Service) releaseBackground(ctx context.Context, machine, id string) {
-	s.clearBackgroundRetirement(id)
+	s.relays.ReleaseRung(id)
 	if c, ok := s.session(ctx, machine, id); ok {
 		s.drainRelays(machine, []proto.Session{c})
 	}

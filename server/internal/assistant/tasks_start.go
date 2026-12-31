@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -95,7 +96,7 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 
 func (s *Service) handleDuplicateQueuedStart(ctx context.Context, t *PlanTask, dup *errDuplicateQueuedStart) {
 	s.replaceTaskQueue(ctx, *t, nil, queueCAS)
-	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigCheck, Report: checkErrorReport,
+	s.signal(supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigCheck, Report: checkErrorReport,
 		Key: dup.key, Machine: t.Machine, Detail: dup.detail})
 }
 
@@ -948,8 +949,8 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, for
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
-	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func() bool {
-		return s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) == sessionPresenceMissing // asked only then
+	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func(name string) bool {
+		return s.probeUnlistedSession(ctx, a.MachineID, name, false) == sessionPresenceMissing // each of its names, only then
 	})
 	return row, stopped, listed, nil
 }
@@ -1135,7 +1136,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			return taskapp.ReadContinuedStopState(c, a.MachineID, a.SessionID, s.decoratedSession, s.session,
 				func(ctx context.Context) (proto.Session, bool, bool, error) {
 					return s.todoAgentStopPresenceRow(ctx, a, true)
-				}, s.queuedFor)
+				}, s.relays.QueueCount)
 		}
 		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
 			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.StateOf(todo) == reviewTimedOut, todo.Cancelled(),
@@ -1491,23 +1492,19 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	if err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !taskapp.StopLossDrained(err) {
 		s.humanSent.planGrants.Drop(t.planID, t.planIndex, t.TodoID)
 	}
-	if !t.reconnectReplay && !t.startWithoutReplay() && errors.As(err, &lost) && lost.back {
-		// The link took the start's answer and the machine, back, does not show the agent: start it once more, with
-		// a whole start's time of its own (the first may have spent its own on the dead link). Not counted against
-		// the launcher (#7511).
+	// A missing session after reconnect does not prove an unkeyed queued start was never delivered.
+	mayRetry := !t.reconnectReplay && !t.startWithoutReplay() && !t.unansweredAdmission(err)
+	if mayRetry && errors.As(err, &lost) && lost.back {
+		// Give a safe retry a fresh start budget after reconnect (#7511).
 		s.logf("task %s: start: %v; the link to %s dropped and came back without the agent; starting once more", t.TodoID, err, t.Machine)
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		defer rcancel()
 		ctx = rctx
 		ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
-	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
+	} else if mayRetry && t.startAttempt == nil && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
 		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !stoploss.IsBlocked(err) && !errors.Is(err, db.ErrTodoPutOff) {
-		// The machine's link dropped (a node restarting, a tunnel blinking): try once more after a moment. Any other
-		// launcher failure may move a flexible task, after verifying its directory on the destination.
-		// An unknown result (the wait ran out or the link dropped while the answer was out) already went through
-		// adoption inside startTaskAgent: neither a blind retry nor a reroute may run, since the node can still be
-		// creating that first session and either one would open a second agent (#6540).
+		// An unknown start already went through adoption. Rerouting it could duplicate the session (#6540).
 		unknown := startResultUnknown(err)
 		shouldRetry := taskapp.TransientStartErr(err) && !unknown
 		if !shouldRetry && t.MachinePolicy == machineFlexible && !unknown {
@@ -2069,7 +2066,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 				if pt.reconnectQueued() {
 					return s.retryReconnectStart(ctx, p, i)
 				}
-				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), superviseSignal{Kind: sigFailed, Todo: todoID, Remedying: true}) {
+				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Kind: supervisequeue.SigFailed, Todo: todoID, Remedying: true}) {
 					if m, ok := s.machineByName(ctx, pt.Machine); pt.Machine == "" || !ok || !s.sameMachine(pt.Start.Machine, m.ID) ||
 						s.taskStage(ctx, todoID).Readonly && !pt.Readonly && pt.Continues != todoID {
 						return nil, false, permconfirm.ErrExecutionPermissionChanged

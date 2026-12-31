@@ -136,11 +136,11 @@ func TestManagerMode(t *testing.T) {
 func TestBuiltinManagerJoin(t *testing.T) {
 	h, _, store := managersHub(t)
 	mux := h.routes()
-	code, _, err := h.newInstallCode(context.Background(), assistantwire.AssistantID, "助手")
+	code, _, err := h.installCodeService().New(context.Background(), assistantwire.AssistantID, "助手")
 	if err != nil {
 		t.Fatal(err)
 	}
-	other, _, err := h.newInstallCode(context.Background(), "m-0a0b0c", "工作")
+	other, _, err := h.installCodeService().New(context.Background(), "m-0a0b0c", "工作")
 	if err != nil {
 		t.Fatal(err)
 	}

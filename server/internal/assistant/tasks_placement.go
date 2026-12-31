@@ -556,36 +556,34 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := permconfirm.ValidateTaskPermissionStart(confirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permconfirm.PermissionWorkspace(t.WorkspaceResolved, t.Machine, t.Cwd, t.Workspace), t.backendHost(), resolved, fit); err != nil {
 		return "", "", err
 	}
-	sourceCwd, sourceRunDir := t.Cwd, taskRunDir(*t)
-	if err := s.admitTaskWorkspace(ctx, t); err != nil {
+	sourceCwd, sourceRunDir, launched := t.Cwd, taskRunDir(*t), false
+	if err = s.admitTaskWorkspace(ctx, t); err != nil {
 		return "", "", err
-	}
-	if t.ExecutionDecisionID != "" {
-		if err := s.checkExecutionStart(ctx, t, m, resolved, fit); err != nil {
-			return "", "", err
-		}
 	}
 	if t.usesPreparedWorkspace() || (t.Workspace != nil && t.Workspace.Mode == workspaceNew && t.WorkspaceResolved != nil && t.WorkspaceResolved.Created) {
 		defer func() {
-			if err == nil || startResultUnknown(err) {
+			if err == nil || launched || startResultUnknown(err) {
 				return
 			}
 			if t.usesPreparedWorkspace() {
 				s.releaseUnusedBackendStart(ctx, t)
-				return
-			}
-			var hold *standingLaunchHoldError
-			if errors.As(err, &hold) && t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
+			} else if t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
+				var hold *standingLaunchHoldError
 				rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				remErr := s.call(rctx, t.Machine, "worktree.remove", map[string]any{"path": t.WorkspaceResolved.Path}, nil)
 				rcancel()
-				if remErr == nil {
+				if remErr == nil && errors.As(err, &hold) {
 					hold.releasedWorktree = true
-				} else {
+				} else if remErr != nil {
 					s.logf("task %s: release unused worktree %s: %v", t.TodoID, t.WorkspaceResolved.Path, remErr)
 				}
 			}
 		}()
+	}
+	if t.ExecutionDecisionID != "" {
+		if err = s.checkExecutionStart(ctx, t, m, resolved, fit); err != nil {
+			return "", "", err
+		}
 	}
 	if t.rememberKind { // "start these directly": the machine and repository that run, now that admission fixed them
 		t.rememberKind = false
@@ -1064,7 +1062,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		break
 	}
+	launched = err == nil
 	finish := func(mid string, sess proto.Session, live bool) (string, string, error) {
+		launched = true
 		t.NativePermission = sess.PermissionMode
 		resolved.Workdir = t.Cwd
 		resolved.DelegatedReadScopes, resolved.BoundaryConstraints = t.DelegatedReadScopes, t.BoundaryConstraints.Clone()

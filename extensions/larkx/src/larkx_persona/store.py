@@ -820,6 +820,17 @@ class Store:
         row = self._one("SELECT name FROM names WHERE id = ?", key)
         return row["name"] if row else ""
 
+    def find_names(self, query):
+        """Exact case-insensitive match by id or name in the local names cache."""
+        q = str(query or "").strip()
+        if not q:
+            return []
+        rows = self._all(
+            "SELECT id, name FROM names WHERE lower(id) = lower(?) OR lower(name) = lower(?) LIMIT 5",
+            q, q,
+        )
+        return [(r["id"], r["name"]) for r in rows]
+
     def command_thread(self, group, chat, thread, now, ttl_seconds, reset):
         """Keep the active thread until its fixed lifetime ends, or replace it on reset."""
         with self._lock, self._db:

@@ -138,6 +138,7 @@ type Manager struct {
 	joiningSummaryChat map[string]string                        // lockKey -> pending summary_chat_id while join RPC is in flight
 	joiningCancels     map[string]map[string]context.CancelFunc // botID -> reservation key -> cancel for in-flight join RPC
 	botStopGeneration  map[string]uint64                        // botID -> increments on StopBot to fence in-flight joins
+	failedAttemptSeq   map[string]uint64                        // botID -> monotonic calendar join attempt sequence, assigned under mu
 	seenExternalEvts   map[string]time.Time                     // external event_key -> processed at
 	inFlightExtEvents  map[string]struct{}                      // external event_key currently being processed
 	botIdentities      map[string]botIdentity                   // botID -> Feishu open_id & app_name
@@ -518,6 +519,7 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		joiningCancels:       map[string]map[string]context.CancelFunc{},
 		autoJoinInFlight:     map[calendarOccurrence]struct{}{},
 		botStopGeneration:    map[string]uint64{},
+		failedAttemptSeq:     map[string]uint64{},
 		seenExternalEvts:     map[string]time.Time{},
 		inFlightExtEvents:    map[string]struct{}{},
 		botIdentities:        map[string]botIdentity{},
@@ -922,6 +924,14 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		return store.MeetingRecord{}, &feishu.RequestNotSent{Err: fmt.Errorf("bot %q is already joining meeting %s", bot.ID, botJoinKey)}
 	}
 	joinGeneration = m.botStopGeneration[bot.ID]
+	// Assign a monotonic attempt order while holding the reservation lock so
+	// results that finish out of order can be rejected by sequence, not wall
+	// clock. Only calendar-triggered attempts carry an identity.
+	var calendarAttemptSeq uint64
+	if hasCalendarIdentity(store.MeetingRecord{CalendarEventID: calendarEventID, CalendarStartAt: calendarStartAt}) {
+		m.failedAttemptSeq[bot.ID]++
+		calendarAttemptSeq = m.failedAttemptSeq[bot.ID]
+	}
 	m.addBotJoiningLocked(bot.ID, botJoinKey)
 	m.setBotJoiningCancelLocked(bot.ID, botJoinKey, cancelJoin)
 	if lockKey != "" {
@@ -947,15 +957,16 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 
 	meetingID, err := client.BotJoinMeeting(joinCtx, callID, meetingNo, password)
 	rec := store.MeetingRecord{
-		ID:              store.NewID("mt"),
-		BotID:           bot.ID,
-		MeetingID:       meetingID,
-		MeetingNo:       meetingNo,
-		CalendarEventID: calendarEventID,
-		CalendarStartAt: calendarStartAt,
-		Topic:           topic,
-		SummaryChatID:   summaryChatID,
-		JoinedAt:        m.now().UTC(),
+		ID:                 store.NewID("mt"),
+		BotID:              bot.ID,
+		MeetingID:          meetingID,
+		MeetingNo:          meetingNo,
+		CalendarEventID:    calendarEventID,
+		CalendarStartAt:    calendarStartAt,
+		CalendarAttemptSeq: calendarAttemptSeq,
+		Topic:              topic,
+		SummaryChatID:      summaryChatID,
+		JoinedAt:           m.now().UTC(),
 	}
 	if err != nil {
 		releaseReservation()
@@ -968,7 +979,23 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		rec.Status = "failed"
 		rec.Error = err.Error()
 		rec.EndedAt = m.now().UTC()
-		_ = m.store.SaveMeeting(rec)
+		if hasCalendarIdentity(rec) {
+			// Retries of a calendar instance before it starts (e.g. Feishu
+			// 121014) update one failed row instead of appending one per scan.
+			// A persistence failure must not fall back to SaveMeeting: the
+			// record keeps its fresh ID and that would append a second row for
+			// the same occurrence and could evict real history. Log a fixed
+			// diagnostic without meeting number or topic.
+			saved, saveErr := m.store.SaveFailedMeetingAttempt(rec)
+			if saveErr != nil {
+				m.logf("feishu-bots [%s]: persist failed calendar join attempt failed: %v", bot.ID, saveErr)
+			} else {
+				rec = saved
+			}
+		} else {
+			// Manual number joins and invites keep one row per attempt.
+			_ = m.store.SaveMeeting(rec)
+		}
 		return rec, err
 	}
 

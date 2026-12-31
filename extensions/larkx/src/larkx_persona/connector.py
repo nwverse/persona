@@ -32,6 +32,7 @@ from .guest_rules import GuestRules
 from .command_routes import CommandRoute
 from .hooks import CHATTER_ID, command_request, delivery_id
 from .mention_marks import with_accounts, without_marks
+from .people_lookup import PeopleLookup
 from .perspective import PerspectiveConfig, build_perspective_section
 from .reaction_triggers import (
     REACTION_REQUEST_PREFIX, ChatKindConflict, ReactionTriggers, _plain, refuse_other_kind,
@@ -883,6 +884,11 @@ class Connector:
             "login.step": self.login_step, "logout": self.logout,
         }
         self.channel_methods = {"send": self.channel_send, "typing": self.channel_typing, "edit": self.channel_edit}
+        self._people_lookup = PeopleLookup(self)
+        self.people_lookup_methods = {
+            "resolve": self._people_lookup.resolve,
+            "card": self._people_lookup.card,
+        }
 
     def forward_message(self, message_id, target_chat_id, *, thread_id=None, cid=None):
         """Forward one existing message through the backend's native single-message operation."""

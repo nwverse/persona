@@ -1049,7 +1049,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		}
 		if target, _ := params[ownerApprovalHandledParam].(string); target != "" {
 			s.directions().OwnerNotesRefused(ctx, carry) // an approval is not a model turn or a conversation message
-			s.forgetUnusedOwnerRelayLater(ctx, p.SessionID, msg)
+			s.forgetUnusedCarry(ctx, p.SessionID, msg)
 			return map[string]any{"params": params}, nil
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
@@ -1271,8 +1271,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				_ = json.Unmarshal(p.Params, &of)
 				if s.refused(pre, machine, of.Session) { // the owner's edited message goes in before what waited,
-					s.userSpoke(of.Session) // also when the node lists the rewound conversation before it answers
-					defer s.userSpoke(of.Session)
+					s.relays.OwnerSpoke(of.Session) // also when the node lists the rewound conversation before it answers
+					defer s.relays.OwnerSpoke(of.Session)
 				}
 				out, err := s.logicalHistory().Rewind(pre, machine, p)
 				return out, entryDeadline(pre, err)
@@ -1662,8 +1662,8 @@ func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
 	}
 	// A direction's notes block counts as given only once the node took the send (direction_notes.go).
 	s.directions().OwnerNotesOutcome(ctx, hubConnOf(ctx), r.SessionID, r.ClientMsgID, outcome != northstar.OutcomeFailed)
-	// Quiet messages kept for this conversation leave only once the node accepted the send (relay_later.go).
-	s.relayLaterOwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
+	// Quiet messages kept for this conversation leave only once the node accepted the send (quiet_messages.go).
+	s.relays.OwnerOutcome(ctx, r.SessionID, r.ClientMsgID, outcome == northstar.OutcomeOK)
 	// An exact decision choice typed in a supervisor conversation settles only once delivered (#13041).
 	s.supervisorSettleOutcome(ctx, r)
 	s.northStar().RecordSend(ctx, r, outcome)

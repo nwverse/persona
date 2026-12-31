@@ -915,7 +915,7 @@ func TestHeldMessageCardDeclineTellsTheSender(t *testing.T) {
 	if err := ft.s.resolve(ixs[0].ID, proto.Resolution{Option: ixs[0].Dialog.Held.Deny}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the sender told", func() bool { q, _ := ft.s.queuedRelays(); return len(q["agy-lead"]) == 1 })
+	waitFor(t, "the sender told", func() bool { q, _ := ft.s.relays.WaitingSenders(context.Background()); return len(q["agy-lead"]) == 1 })
 }
 
 // #5538: the node refuses an answer because it reads another dialog than the card's (prompt_changed). The card made

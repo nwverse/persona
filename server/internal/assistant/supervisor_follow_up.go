@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -13,7 +14,7 @@ const supervisorFollowUpAfter = 15 * time.Minute
 
 // supervisorFollowUpSignals uses the persisted assignment ledger, independently of report delivery and the judge.
 // A fresh assignment does not settle the owner's outstanding verification, but its stopped worker still needs supervision.
-func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []superviseSignal {
+func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []supervisequeue.Signal {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
 		return nil
@@ -21,7 +22,7 @@ func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []
 	if p := v.Parking(); p != nil && p.AgentWait != nil {
 		return nil // the Agent explicitly yielded until its condition or timeout; this is not an unexplained idle stop
 	}
-	var signals []superviseSignal
+	var signals []supervisequeue.Signal
 	for _, c := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
 		if c.Status != proto.StatusIdle && c.Status != proto.StatusDone && c.Status != proto.StatusBlocked && c.Status != proto.StatusInterrupted {
 			continue
@@ -65,14 +66,9 @@ func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []
 		if now.Sub(since) < supervisorFollowUpAfter {
 			continue
 		}
-		signals = append(signals, superviseSignal{Todo: t.ID, Machine: c.MachineID, Session: c.SessionID, Kind: sigIdle,
+		signals = append(signals, supervisequeue.Signal{Todo: t.ID, Machine: c.MachineID, Session: c.SessionID, Kind: supervisequeue.SigIdle,
 			Key:    "supervisor-follow-up:" + c.SessionID + "@" + assigned.UTC().Format(time.RFC3339Nano),
 			Detail: c.LastText, At: since.Add(supervisorFollowUpAfter)})
 	}
 	return signals
-}
-
-// supervisorFollowUp is a decision backstop, not routine noise or a turn judgment.
-func (g superviseSignal) supervisorFollowUp() bool {
-	return g.Kind == sigIdle && strings.HasPrefix(g.Key, "supervisor-follow-up:")
 }

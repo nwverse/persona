@@ -13,6 +13,7 @@ import persona.core.contracts.api.*
 import persona.core.data.ChatDataRepositories
 import persona.core.data.ScopedHubData
 import persona.core.data.PersistentChatRecoveryService
+import persona.core.data.askerCache
 import persona.core.data.todoCache
 import persona.core.hub.*
 import persona.feature.chat.ChatAppBindings
@@ -143,6 +144,7 @@ internal suspend fun createChatWiring(
             answerDeliveryTracker = repositories.todoSendReceipts.tracker,
             externalTodoSendSettlements = repositories.todoSendReceipts.settlements,
             sessions = repositories.sessions.sessions,
+            askerCache = repositories.snapshots.askerCache(),
         ),
         execution = persona.core.hub.HttpExecutionConfig(connection),
         review = persona.core.hub.HttpReviewApi(connection, ::current),

@@ -31,10 +31,7 @@ import (
 	"time"
 )
 
-// Universal codex helpers for every node compile shard. Mechanically split from the former
-// monolithic testkit_node_shard_test.go (Refs #33387); helpers only, no Test/Benchmark/Fuzz/Example.
-
-// ageTraexStatus makes every remembered a compatible CLI status older than its 2 s cache.
+// Universal codex helpers for every node compile shard (Refs #33387).
 func ageTraexStatus() {
 	traexCache.Lock()
 	for p, s := range traexCache.status {
@@ -44,14 +41,12 @@ func ageTraexStatus() {
 	traexCache.Unlock()
 }
 
-// seedTraexPane stands for HERDR_PANE_ID in a live process's environment (read with ps / /proc otherwise).
 func seedTraexPane(pid int, pane string) {
 	traexCache.Lock()
 	traexCache.panes[pid] = pane
 	traexCache.Unlock()
 }
 
-// writeTraexOwner writes the thread-writer lock naming the pid that writes thread.
 func writeTraexOwner(t *testing.T, home, thread string, pid int) {
 	t.Helper()
 	dir := filepath.Join(home, ".trae", "cli", "thread-writer-locks")
@@ -233,7 +228,6 @@ func redirectFrames(p *nodeassistant.Process, taken func(frame []byte) error) {
 	s.taken = taken
 }
 
-// pendingAsk has Codex wait for an answer that does not come until end.
 func pendingAsk(c *nodeassistant.CodexConn, id string) (end func()) {
 	ended := make(chan struct{})
 	c.Serve(context.Background(), func() {}, agentexec.CodexMessage{ID: agentexec.CodexRequestID(json.RawMessage(strconv.Quote(id)))}, nil, func(context.Context, string, json.RawMessage) (any, error) {
@@ -243,7 +237,6 @@ func pendingAsk(c *nodeassistant.CodexConn, id string) (end func()) {
 	return sync.OnceFunc(func() { close(ended) })
 }
 
-// editing has Codex say that item changes paths.
 func editing(n *Node, c *nodeassistant.CodexConn, item string, paths ...string) {
 	changes := make([]map[string]string, len(paths))
 	for i, path := range paths {
@@ -259,6 +252,12 @@ func captureCodexTaskRequests(p *nodeassistant.Process) <-chan agentexec.CodexMe
 		var message agentexec.CodexMessage
 		if err := json.Unmarshal(frame, &message); err != nil {
 			return err
+		}
+		if message.Method == "thread/queue/list" {
+			if c := p.Codex(); c != nil {
+				go c.Receive(agentexec.CodexMessage{ID: message.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
+			}
+			return nil
 		}
 		requests <- message
 		return nil

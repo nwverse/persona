@@ -108,10 +108,10 @@ func (t switchTerminals) StartAt(ctx context.Context, site switchflow.Site, shel
 func (t switchTerminals) MoveTab(ctx context.Context, site switchflow.Site, from, to string) {
 	n := t.n
 	n.mu.Lock()
-	mark := n.personaTabLocked(n.panes.View(), site.Agent())
+	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	if launch, ok := site.Host().(host.Launcher); ok && mark == from {
-		n.markPersonaTab(ctx, launch, site.Ref(), to)
+		n.reclaimer().MarkTab(ctx, launch, site.Ref(), to)
 	}
 }
 

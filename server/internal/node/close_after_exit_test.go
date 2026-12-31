@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,7 +83,7 @@ func TestExplicitCloseAfterExitRefusesUnsafeTarget(t *testing.T) {
 			case "missing token":
 				delete(p, "tokens")
 			case "changed token":
-				p["tokens"] = map[string]any{personaTabToken: sidB}
+				p["tokens"] = map[string]any{reclaim.TabToken: sidB}
 			case "detected agent":
 				p["agent"] = "claude"
 			case "agent inventory":

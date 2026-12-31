@@ -94,25 +94,25 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 			s.notifyTaskFailed(ctx, t, machine, text)
 			if s.settings(ctx).Main == "" {
 				// Without main, the dispatching conversation hears the failed start via the digest (#5732, #10126).
-				s.signal(superviseSignal{Todo: t.ID, Kind: sigFailed, Key: key, Detail: text, At: time.Now()})
+				s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigFailed, Key: key, Detail: text, At: time.Now()})
 			}
 		}
 		return
 	}
 	// A supervised task's failed start is its supervisor's business: the failed signal below carries it there, with
 	// its start remedies, and only the supervisor's needs_user brings it to the owner. No push to the phone.
-	g := superviseSignal{Todo: t.ID, Machine: cmp.Or(opt.where[0], machine), Session: opt.where[1], Detail: text, At: time.Now()}
+	g := supervisequeue.Signal{Todo: t.ID, Machine: cmp.Or(opt.where[0], machine), Session: opt.where[1], Detail: text, At: time.Now()}
 	switch state {
 	case "failed":
 		if t.FailedStart() && !s.noteFailedStartWake(ctx, t, g.At) {
 			return // the watch already told this failure
 		}
-		g.Kind, g.Key = sigFailed, key
+		g.Kind, g.Key = supervisequeue.SigFailed, key
 		g.Generation = g.At.UTC()
 		g.Launcher = s.failedStartLauncher(ctx, t)
 		g.Remedying = opt.start != nil && opt.start.State == remedying && t.StartError == ""
 	case "user_stopped", "interrupted":
-		g.Kind, g.Key, g.UserStopped = sigInterrupted, g.At.UTC().Format(time.RFC3339), state == "user_stopped"
+		g.Kind, g.Key, g.UserStopped = supervisequeue.SigInterrupted, g.At.UTC().Format(time.RFC3339), state == "user_stopped"
 		if !g.UserStopped && !opt.launcherRecovery {
 			s.signalOutageAware(ctx, t, g, nil, s.isOutageCausedInterrupted(ctx, t, g))
 			return
@@ -126,7 +126,7 @@ func (s *Service) taskNoticeOfStart(ctx context.Context, t Todo, machine, state,
 			b.mu.Unlock()
 			return // the user was pushed: the supervisor hears of it if it waits (watchSignals)
 		}
-		g.Kind, g.Key = sigNeedsYou, "ask@"+opt.cardID
+		g.Kind, g.Key = supervisequeue.SigNeedsYou, "ask@"+opt.cardID
 	default:
 		return // done: the judge's verdict says what follows (superviseJudged)
 	}
@@ -165,19 +165,19 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		if reviewedAt.IsZero() || !work.After(reviewedAt) {
 			return
 		}
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: "supervisor-follow-up:" + work.UTC().Format(time.RFC3339Nano), Detail: c.Reason})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: "supervisor-follow-up:" + work.UTC().Format(time.RFC3339Nano), Detail: c.Reason})
 		return
 	}
 	key := work.UTC().Format(time.RFC3339Nano)
 	if err == nil && c.Verdict == verdictDone {
 		if blocked, detail := s.rolePipelineBlocksReview(ctx, t); blocked {
 			s.logf("task %s: %s", t.ID, detail)
-			s.noteProgress(ctx, t.ID, TaskProgress{Kind: upReportProgress, Text: detail, At: time.Now().UTC()})
+			s.noteProgress(ctx, t.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: detail, At: time.Now().UTC()})
 			return detail != rolepipeline.ReviewHeldUnread
 		}
 	}
 	// #18675: a deterministic whole-reply "No response requested." sentinel owns its own bounded recovery episode.
-	// Intercept before any generic stop signal (supervisequeue.SigUnjudged/sigIdle); the watch planner sends the resume nudges and
+	// Intercept before any generic stop signal (supervisequeue.SigUnjudged/supervisequeue.SigIdle); the watch planner sends the resume nudges and
 	// the one-time interrupted escalation. The persisted check already records not_done/interrupted.
 	if err == nil && c.SentinelTurn && s.noteSentinelTurn(ctx, t, work) {
 		return
@@ -235,7 +235,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		}
 		bindDeliveryEvidence(ctx, s, t.ID, c.DeliveryVerification, reviewKey(&v))
 		s.logf("task %s: waits for review: %s", t.ID, detail)
-		s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: detail})
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: detail})
 		return
 	}
 	if st == todobook.ReviewNeedsUser && c.Verdict != turns.VerdictNeedsUser {
@@ -268,7 +268,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	if err != nil {
 		s.logf("task %s: judged %s (%s)", t.ID, "error", clip(oneLine(err.Error()), 200))
 		detail := taskapp.FormatJudgeErrorDetail(ai.IsNotConfigured(err), errors.Is(err, turns.ErrTaskDoneJudgeExhausted), turns.TaskDoneDeferredRetries)
-		g := superviseSignal{Todo: t.ID, Kind: supervisequeue.SigUnjudged, Key: key, Detail: detail, JudgeDown: true}
+		g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigUnjudged, Key: key, Detail: detail, JudgeDown: true}
 		g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
 		s.signalOutageAware(ctx, t, g, err, outageUnjudged)
 		return
@@ -276,7 +276,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	s.logf("task %s: judged %s (%s)", t.ID, cmp.Or(c.Verdict, "unknown"), clip(oneLine(c.Reason), 200))
 	if c.Verdict == verdictUnsure { // no word on it either way: not "stopped short" (#3111)
 		detail := taskapp.FormatJudgeStopDetail(verdictWords[c.Verdict], c.Reason, c.ReasonKey == checkReasonNoReply || len(c.Unlinked) != 0, false, "", "")
-		g := superviseSignal{Todo: t.ID, Kind: supervisequeue.SigUnjudged, Key: key, Detail: detail, Unlinked: c.Unlinked}
+		g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigUnjudged, Key: key, Detail: detail, Unlinked: c.Unlinked}
 		g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
 		s.signalOutageAware(ctx, t, g, nil, outageUnjudged)
 		return
@@ -287,7 +287,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 		label, gate = deliveryLabels[c.Delivery.State], c.Delivery.Gate
 	}
 	detail := taskapp.FormatJudgeStopDetail(verdictWords[c.Verdict], c.Reason, false, held, label, gate)
-	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.ReasonKey == ""}
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: key, Detail: detail, Unfinished: c.Verdict == verdictNotDone && c.ReasonKey == ""}
 	g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
 	s.signal(g)
 	return
@@ -348,7 +348,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 	if len(runs) > 0 {
 		run = runs[0]
 	}
-	g := superviseSignal{Todo: t.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: work.UTC().Format(time.RFC3339Nano), Detail: ownerWaitDetail(reason)}
 	g.Machine, g.Session, _ = s.noticeTurnSource(ctx, g)
 	if directiveAt := s.tasks.turns.DirectiveAt(ctx, turnSaid(g)); !directiveAt.IsZero() && !work.After(directiveAt) {
 		return true
@@ -482,9 +482,9 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	}
 	b := &s.supervise
 	b.mu.Lock()
-	keys := []string{t.ID + "|" + supervisequeue.SigReview, t.ID + "|" + sigReviewNudge, t.ID + "|" + sigTimedOut, t.ID + "|" + sigEstimateDue, t.ID + "|" + sigOutageRecovery}
+	keys := []string{t.ID + "|" + supervisequeue.SigReview, t.ID + "|" + supervisequeue.SigReviewNudge, t.ID + "|" + supervisequeue.SigTimedOut, t.ID + "|" + supervisequeue.SigEstimateDue, t.ID + "|" + supervisequeue.SigOutageRecovery}
 	if p := t.Supervision.Parking(); p == nil || p.AgentWait == nil || p.AgentWait.Outcome != agentWaitOutcomeTimeout || !p.DueAt.IsZero() || !p.DueDeliveredAt.IsZero() {
-		keys = append(keys, t.ID+"|"+sigParkedDue)
+		keys = append(keys, t.ID+"|"+supervisequeue.SigParkedDue)
 	}
 	forgetPendingLocked(s, keys...)
 	b.mu.Unlock()
@@ -532,7 +532,7 @@ func (s *Service) supervisedWorking(ctx context.Context, t Todo) {
 	} else {
 		// Retire queued cardless claims only after the wait/pending state write succeeds; otherwise a retry stays
 		// needed if the old Waits.CardlessToldAt stamp could not be cleared (#12648).
-		cardlessID := t.ID + "|" + sigCardlessWait
+		cardlessID := t.ID + "|" + supervisequeue.SigCardlessWait
 		b.mu.Lock()
 		if p, ok := b.pending[cardlessID]; ok {
 			matchesEnded := (endedOwnerWaitKey != "" && p.Key == endedOwnerWaitKey) ||

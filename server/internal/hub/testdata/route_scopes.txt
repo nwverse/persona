@@ -44,6 +44,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    /api/v1/messaging
 -                    /api/v1/messaging/
 -                    /api/v1/messaging/{source}/{rest...}
+-                    /api/v1/people-lookup/
 -                    /api/v1/plugins
 -                    /api/v1/plugins/
 -                    /api/v1/subscriptions
@@ -684,6 +685,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/navigation/placements/usage
 -                    GET /api/v1/ops/{id}
 -                    GET /api/v1/overview/attention-metrics
+-                    GET /api/v1/people-lookup/state
 -                    GET /api/v1/personas
 -                    GET /api/v1/personas/{id}/{file...}
 -                    GET /api/v1/phone/write-queue
@@ -1262,6 +1264,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/panes/split
 -                    POST /api/v1/machines/{mid}/ports/{port}/open
 -                    POST /api/v1/machines/{mid}/preview/grant
+-                    POST /api/v1/machines/{mid}/preview/rtc/signal
 -                    POST /api/v1/machines/{mid}/preview/start
 -                    POST /api/v1/machines/{mid}/processes/{pid}/kill
 -                    POST /api/v1/machines/{mid}/reconnect
@@ -1326,6 +1329,8 @@ todos.write          POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/task-workspace/triage/window
 -                    POST /api/v1/navigation/placements/usage
 notify               POST /api/v1/notify
+-                    POST /api/v1/people-lookup/card
+-                    POST /api/v1/people-lookup/resolve
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
 -                    POST /api/v1/project-todos-admin/scopes

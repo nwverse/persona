@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -54,8 +55,22 @@ func (g permissionGate) SharedMemory(in hookInput) string {
 	g.n.logf("assistant %s: %s to shared auto-memory denied in Inbox conversation", short(string(in.SessionID)), in.ToolName)
 	return inboxMemoryWriteRefusal
 }
-func (g permissionGate) OwnWorkspace(in hookInput) bool { return g.n.ownWorkspaceCall(in) }
-func (g permissionGate) OutsideRead(in hookInput) bool  { return g.n.readOutsideCall(in) }
+func (g permissionGate) OwnWorkspace(in hookInput) bool {
+	isGuest, _, _, _, _ := g.n.guests(nil).Resolve(string(in.SessionID), in.Cwd)
+	origin, cwd := g.n.assistantOriginCwd(string(in.SessionID))
+	if cwd == "" {
+		cwd = g.n.assistantHome(string(in.SessionID), "")
+	}
+	return nodeassistant.AllowOwnWorkspace(in.PermissionMode, in.ToolName, json.RawMessage(in.ToolInput), isGuest, origin, cwd)
+}
+func (g permissionGate) OutsideRead(in hookInput) bool {
+	isGuest, _, _, _, _ := g.n.guests(nil).Resolve(string(in.SessionID), in.Cwd)
+	origin, cwd := g.n.assistantOriginCwd(string(in.SessionID))
+	if cwd == "" {
+		cwd = g.n.assistantHome(string(in.SessionID), "")
+	}
+	return nodeassistant.AllowReadOutside(in.ToolName, json.RawMessage(in.ToolInput), isGuest, origin, cwd, g.n.home, g.n.workRoots.StateAndWorkDirs(g.n.home, g.n.dir))
+}
 func (g permissionGate) DocumentPreview(ctx context.Context, in hookInput) bool {
 	return larkgateport.IsReadOnlyPrepareMCPTool(in.ToolName, json.RawMessage(in.ToolInput)) && g.n.docPreparePermAllowed(ctx, string(in.SessionID), in.Cwd)
 }

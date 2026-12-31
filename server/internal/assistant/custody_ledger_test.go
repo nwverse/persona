@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/db"
@@ -104,8 +105,8 @@ func TestCustodyIsRecordedBesideEveryLaunchRecord(t *testing.T) {
 	ctx := context.Background()
 	s.recordSubagentLink("box", "by-research", "server", "research", proto.SubagentOriginDispatch)
 	s.recordSubagentLink("box", "helper", "box", "by-research", proto.SubagentOriginSpawned)
-	s.recordA2ASubagent(&a2aTask{A2ARow: db.A2ARow{ID: "task_1", TargetMachine: "box", TargetSession: "by-main",
-		SourceMachine: "server", SourceSession: "main"}, TaskBody: a2aBody{Launch: &a2aLaunch{}}})
+	s.recordA2ASubagent(&a2ahop.Task{A2ARow: db.A2ARow{ID: "task_1", TargetMachine: "box", TargetSession: "by-main",
+		SourceMachine: "server", SourceSession: "main"}, TaskBody: a2ahop.Body{Launch: &a2ahop.Launch{}}})
 	for _, tc := range []struct {
 		agent, kind, parentMachine, parent, origin, task string
 	}{

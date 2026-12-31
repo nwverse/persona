@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/memtrim"
@@ -119,7 +120,9 @@ var errBusOffline = errors.New("not connected to the bus")
 var errBusDropped = fmt.Errorf("dropped while the call was out: %w", errBusOffline)
 
 type busState struct {
-	audience               socketAudience // app-side recipients, guarded by Hub.mu
+	installCodesOnce       sync.Once
+	installCodes           federation.InstallCodes // manager install-code owner and its log throttle
+	audience               socketAudience          // app-side recipients, guarded by Hub.mu
 	mu                     sync.Mutex
 	live                   map[*busConn]struct{} // every open connection, handshake or not
 	current                map[string]*busConn   // the roster: identity id -> the connection whose handshake went through last
@@ -139,7 +142,6 @@ type busState struct {
 	// A failed lookup backs off new dials until storeDown (UnixNano).
 	storeErrLog     everyMinute
 	storeDown       atomic.Int64
-	voidErrLog      everyMinute
 	broadcastGapLog everyMinute
 	// onBroadcastDeliver is an optional test hook invoked in drainBroadcasts before each delivery.
 	onBroadcastDeliver func()
@@ -1344,7 +1346,7 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	h.clearModuleHold(id, true)
-	h.todoAnswers.forgetManager(id)
+	h.listReads.ForgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
 	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)
 	h.releaseComponentPrefixes(id)

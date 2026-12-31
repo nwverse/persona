@@ -460,6 +460,7 @@ export interface Contributes {
   repository_providers?: RepositoryProviderItem[];
   deployment_verifiers?: DeploymentVerifierItem[];
   text_lookup?: TextLookupItem[];
+  people_lookup?: PeopleLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
   web_shells?: WebShellItem[];
@@ -929,6 +930,30 @@ export interface TextLookupItem {
   name?: string;
   /** The languages it looks up. Only "en" is accepted for now; omitted means ["en"]. */
   languages?: string[];
+}
+
+/**
+ * Identifies one people_lookup provider within its extension.
+ */
+export type PeopleLookupContributionID = string & { readonly __brand: "PeopleLookupContributionID" };
+/** A PeopleLookupContributionID from its raw string. */
+export function peopleLookupContributionID(raw: string): PeopleLookupContributionID {
+  return raw as PeopleLookupContributionID;
+}
+
+/**
+ * A provider that resolves exact, unambiguous person identifiers in message text into inline person pills and profile
+ * cards (people_lookup.resolve, people_lookup.card; people_lookup.schema.json). Needs the program to speak the
+ * protocol.
+ */
+export interface PeopleLookupItem {
+  id: PeopleLookupContributionID;
+  /** Short display label for this people source, shown on profile cards. */
+  name?: string;
+  /**
+   * Optional explicit source prefixes (for example github, lark) matched by persona://person/<prefix>/<id> links.
+   */
+  prefixes?: string[];
 }
 
 /**
@@ -16495,6 +16520,140 @@ export interface CodeIntelError {
   revision?: string;
 }
 
+/**
+ * A provider-scoped stable person identifier returned by people_lookup.resolve and requested by people_lookup.card.
+ */
+export type PeopleLookupPersonID = string & { readonly __brand: "PeopleLookupPersonID" };
+/** A PeopleLookupPersonID from its raw string. */
+export function peopleLookupPersonID(raw: string): PeopleLookupPersonID {
+  return raw as PeopleLookupPersonID;
+}
+
+/**
+ * The target messaging user identifier carried by an open_chat card action.
+ */
+export type PeopleLookupUserID = string & { readonly __brand: "PeopleLookupUserID" };
+/** A PeopleLookupUserID from its raw string. */
+export function peopleLookupUserID(raw: string): PeopleLookupUserID {
+  return raw as PeopleLookupUserID;
+}
+
+/**
+ * One labeled attribute shown on a person's profile card (for example department, team, company, location, email,
+ * bio).
+ */
+export interface PeopleLookupField {
+  label: string;
+  value: string;
+}
+
+/**
+ * The safe action kind a profile card button represents: open_url opens an https external page, copy_id copies a
+ * value to the clipboard, and open_chat opens a direct conversation in a messaging source when supported.
+ */
+export type PeopleLookupActionKind = "open_url" | "copy_id" | "open_chat";
+export const PEOPLE_LOOKUP_ACTION_KINDS: readonly PeopleLookupActionKind[] = ["open_url", "copy_id", "open_chat"];
+
+/** A PeopleLookupActionKind this app does not know, kept as it came. */
+export interface UnknownPeopleLookupActionKind {
+  unknown: string;
+}
+
+/** A raw PeopleLookupActionKind: one this app knows, or UnknownPeopleLookupActionKind with the raw value. */
+export function parsePeopleLookupActionKind(raw: string): PeopleLookupActionKind | UnknownPeopleLookupActionKind {
+  const known = PEOPLE_LOOKUP_ACTION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownPeopleLookupActionKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One safe action offered on a person's profile card.
+ */
+export interface PeopleLookupAction {
+  kind: PeopleLookupActionKind;
+  label: string;
+  url?: string;
+  value?: string;
+  messaging_source?: string;
+  user_id?: PeopleLookupUserID;
+}
+
+/**
+ * One exact, unambiguous person match returned by people_lookup.resolve.
+ */
+export interface PeopleLookupMatch {
+  /** The exact candidate identifier from params.queries that matched. */
+  query: string;
+  id: PeopleLookupPersonID;
+  /** Human display name shown in the inline pill and card header. */
+  name: string;
+  /** Optional handle, login, or account prefix shown as secondary identity. */
+  handle?: string;
+  /** Optional short subtitle such as title, department, or company. */
+  subtitle?: string;
+  /**
+   * Optional https image URL, messaging media/... path, or connector media ref; the manager rewrites it to
+   * /api/v1/avatars/... before returning to clients.
+   */
+  avatar_ref?: string;
+  /** Optional messaging account id required to fetch a multi-account messaging media/... avatar_ref. */
+  avatar_account?: string;
+  /** Optional https profile link. */
+  url?: string;
+  /** Optional short source badge label; falls back to the contribution's manifest name. */
+  source_label?: string;
+  card_fields?: PeopleLookupField[];
+  actions?: PeopleLookupAction[];
+  /** True when people_lookup.card can fetch richer on-demand profile details. */
+  has_card?: boolean;
+}
+
+/**
+ * people_lookup.resolve's parameters: a bounded batch of deduplicated candidate identifiers. Providers must return
+ * only exact, unambiguous matches.
+ */
+export interface PeopleLookupResolveParams {
+  contribution: PeopleLookupContributionID;
+  queries: string[];
+  ui_lang?: string;
+}
+
+/**
+ * What people_lookup.resolve answers: only the exact unique matches among the requested queries.
+ */
+export interface PeopleLookupResolveResult {
+  matches: PeopleLookupMatch[];
+}
+
+/**
+ * people_lookup.card's parameters: fetch the full profile card for one resolved person id.
+ */
+export interface PeopleLookupCardParams {
+  contribution: PeopleLookupContributionID;
+  id: PeopleLookupPersonID;
+  ui_lang?: string;
+}
+
+/**
+ * What people_lookup.card answers: found false when the person no longer exists or cannot be read.
+ */
+export interface PeopleLookupCardResult {
+  found: boolean;
+  id?: PeopleLookupPersonID;
+  name?: string;
+  handle?: string;
+  subtitle?: string;
+  avatar_ref?: string;
+  avatar_account?: string;
+  url?: string;
+  source_label?: string;
+  card_fields?: PeopleLookupField[];
+  actions?: PeopleLookupAction[];
+}
+
 export interface RoutineFactsParams {
   contribution: RoutineContributionID;
   /** Calendar date in the routine's time zone. */
@@ -17869,6 +18028,8 @@ export const CALLS: Record<string, Call> = {
   "code_intel.references": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },
   "code_intel.hover": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelHoverResult" },
   "code_intel.symbols": { from: "hub", params: "CodeIntelFileParams", result: "CodeIntelSymbolsResult" },
+  "people_lookup.resolve": { from: "hub", params: "PeopleLookupResolveParams", result: "PeopleLookupResolveResult" },
+  "people_lookup.card": { from: "hub", params: "PeopleLookupCardParams", result: "PeopleLookupCardResult" },
   "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
   "schedule.run": { from: "hub", params: "ScheduleRunParams", result: "ScheduleRunResult" },
   "inbox_scope.list": { from: "hub", params: "InboxScopeListParams", result: "InboxScopeListResult" },

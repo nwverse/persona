@@ -504,7 +504,6 @@ type assistantPrepareState struct {
 	workGuideFeatures nodeproto.WorkGuideFeatures
 	settingsSkill     bool
 	clis              map[string]string // command name → connector id
-	mcpMounts         assistantwire.AssistantMCPMounts
 	// trackKind is the kind of the directory's track as the manager last said it (assistant.prepare track_kind):
 	// its processes' PERSONA_TRACK_KIND; "" from a manager that does not say it.
 	trackKind string
@@ -680,7 +679,7 @@ func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claim
 	if id, ok := n.assistantCaller(c); ok {
 		n.mu.Lock()
 		p := n.processes.Session(id)
-		round := p != nil && p.StartedWith().ToolSet == roundToolSet
+		round := p != nil && p.StartedWith().ToolSet == nodeassistant.W123RoundToolSet
 		n.mu.Unlock()
 		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false

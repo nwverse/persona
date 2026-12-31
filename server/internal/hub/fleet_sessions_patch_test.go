@@ -50,7 +50,7 @@ func TestFleetSessionsPatchMatchesWholeLists(t *testing.T) {
 	tombstone := proto.Session{MachineID: "box", SessionID: "hidden"}
 	tombstone.SetDeleted(true)
 	for _, x := range []*memoHub{patched, whole} {
-		x.m.deletedConversations = map[string]proto.Session{"hidden": tombstone}
+		x.m.conversations.Observe([]proto.Session{tombstone})
 	}
 	base := 0
 	for i, step := range steps {

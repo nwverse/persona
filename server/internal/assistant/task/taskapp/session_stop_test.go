@@ -414,7 +414,7 @@ func TestHandoffPresenceRowAsksTheNodeOnlyForCachedRuntimeRows(t *testing.T) {
 		{"no row", nil, true, false, true, false, false},
 	} {
 		asked := false
-		_, done, listed := HandoffPresenceRow(tc.rows, "chat", testSwitchStopped, tc.forHandoff, func() bool { asked = true; return tc.unlisted })
+		_, done, listed := HandoffPresenceRow(tc.rows, "chat", testSwitchStopped, tc.forHandoff, func(string) bool { asked = true; return tc.unlisted })
 		if asked != tc.asked || done != tc.wantDone || listed != tc.wantList {
 			t.Errorf("%s: asked=%v done=%v listed=%v, want %v %v %v", tc.name, asked, done, listed, tc.asked, tc.wantDone, tc.wantList)
 		}
