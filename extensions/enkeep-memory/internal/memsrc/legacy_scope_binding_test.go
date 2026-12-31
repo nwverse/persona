@@ -97,8 +97,8 @@ func TestWireProjectMarkersFollowFoldReview(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			wa := wirePoolAttached{where: &settle.WireWhere{Mode: tc.mode}, reviewLegacy: tc.review}
-			ws := &wirePoolState{palette: []wirePoolAttached{wa}, standingIdx: map[string]uint32{ent.ID: 1}}
 			ent := Entry{ID: "j-synthetic", Subjects: []string{"project-alpha", marker}}
+			ws := &wirePoolState{palette: []wirePoolAttached{wa}, standingIdx: map[string]uint32{ent.ID: 1}}
 			got, keep := applyWirePoolStateAt(ent, ws, 0, true)
 			if !keep {
 				t.Fatal("entry was dropped")
