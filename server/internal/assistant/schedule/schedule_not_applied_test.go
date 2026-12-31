@@ -59,7 +59,7 @@ type cardApplyHost struct {
 	*hostSK
 }
 
-func (h *cardApplyHost) ValidateScheduleTodo(context.Context, string, *string) error   { return nil }
+func (h *cardApplyHost) ValidateScheduleTodo(context.Context, string, string, *string) error   { return nil }
 func (h *cardApplyHost) SelfSpace(context.Context, string) (string, bool)              { return "", true }
 func (h *cardApplyHost) IsInternalScheduleCaller(context.Context, string, string) bool { return false }
 func (h *cardApplyHost) SettingCardWait() time.Duration                                { return time.Minute }

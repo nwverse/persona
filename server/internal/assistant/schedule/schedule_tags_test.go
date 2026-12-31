@@ -192,7 +192,7 @@ type tagsPauseHost struct {
 	*tagsTestHost
 }
 
-func (h *tagsPauseHost) ValidateScheduleTodo(context.Context, string, *string) error { return nil }
+func (h *tagsPauseHost) ValidateScheduleTodo(context.Context, string, string, *string) error { return nil }
 func (h *tagsPauseHost) SelfSpace(context.Context, string) (string, bool)            { return "", true }
 func (h *tagsPauseHost) SettingCardWait() time.Duration                              { return time.Minute }
 

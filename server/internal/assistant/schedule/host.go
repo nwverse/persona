@@ -177,7 +177,7 @@ type Host interface {
 	// UserOpened is Service.userOpened (1 uses).
 	UserOpened(ctx context.Context, id string) bool
 	// ValidateScheduleTodo is Service.validateScheduleTodo (2 uses).
-	ValidateScheduleTodo(ctx context.Context, self string, id *string) error
+	ValidateScheduleTodo(ctx context.Context, machine, self string, id *string) error
 	// ValidateTaskSelections is Service.validateTaskSelections (2 uses).
 	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
 	// WorkEntry is Service.workEntry (2 uses).

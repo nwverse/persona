@@ -164,6 +164,11 @@ type Task struct {
 	// The conversation it came from (on MachineID), runs go into it; empty = the task's own conversation.
 	MachineID string `json:"machine_id,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
+	// OriginMachineID/OriginSessionID are the immutable conversation that created the task. They survive clearing
+	// SessionID for fresh conversations, push, quiet runs, space moves and self-rescheduling. Old records fall back
+	// through run history and SessionID in TaskOriginForRun.
+	OriginMachineID string `json:"origin_machine_id,omitempty"`
+	OriginSessionID string `json:"origin_session_id,omitempty"`
 	// The task's own conversation, set by the hub (2026-11-01: each run used to start a new one, so "compare with yesterday" had
 	// nothing to compare with): the first run starts it on the assistant's machine with RunLauncher, later runs are
 	// sent into it. Empty = the next run starts one (the app's "New chat next time"); so does a conversation that is gone or
@@ -1150,7 +1155,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	} else if requestrole.Visitor(ctx) != "" && (wakeOn != nil || a.Inbox != nil || a.taskInboxDestination.present() || hasDelivery) {
 		return "", errors.New("a visitor's follow-up cannot wake on, fill or post to the owner's chats or Inbox (wake_on, inbox, delivery)")
 	}
-	if err := c.host.ValidateScheduleTodo(ctx, sessionID, a.TodoID); err != nil {
+	if err := c.host.ValidateScheduleTodo(ctx, machine, sessionID, a.TodoID); err != nil {
 		return "", err
 	}
 	link, err := todoLinkArg(a.TodoID, a.StallPolicy)
@@ -1233,7 +1238,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	space, _ := c.host.SelfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Tags: tags, Prompt: prompt, Repeat: RepeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
+		MachineID: machine, OriginMachineID: machine, OriginSessionID: sessionID, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
 		Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
 	var end time.Time
 	var hasUntil, clearUntil bool
@@ -1835,7 +1840,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if err != nil {
 		return "", err
 	}
-	if err := s.host.ValidateScheduleTodo(ctx, self, a.TodoID); err != nil {
+	if err := s.host.ValidateScheduleTodo(ctx, machine, self, a.TodoID); err != nil {
 		return "", err
 	}
 	runIf, err := ParseRoutineCheck(a.RunIf)
@@ -2092,7 +2097,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 	} else {
 		newID = "rt_" + randomHex(4)
-		base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC()}
+		base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC(),
+			OriginMachineID: machine, OriginSessionID: self}
 		if pageTarget != nil {
 			base.PageID = pageTarget.ID()
 		}
@@ -2185,7 +2191,8 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", applyErr
 			}
 		} else {
-			base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: applyNow.UTC()}
+			base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: applyNow.UTC(),
+				OriginMachineID: machine, OriginSessionID: self}
 			if pageTarget != nil {
 				base.PageID = pageTarget.ID()
 			}
@@ -4454,6 +4461,8 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 			continue
 		}
 		t.Tags = append([]string{}, t.Tags...)
+		// Creator provenance is internal authority data, not part of the client task wire.
+		t.OriginMachineID, t.OriginSessionID = "", ""
 		t.NextRun = t.Next(now, loc)
 		t.NextRun = schedulebackoff.ClampNext(t.Enabled, t.NextRun, t.FailureBackoffUntil, now)
 		t.NextRun = c.nextAfterEmptyHoldOf(ctx, t, t.NextRun, now)

@@ -353,8 +353,8 @@ func (h scheduleHost) TransientTriageOn(ctx context.Context) bool { return h.s.t
 
 func (h scheduleHost) UserOpened(ctx context.Context, id string) bool { return h.s.userOpened(ctx, id) }
 
-func (h scheduleHost) ValidateScheduleTodo(ctx context.Context, self string, id *string) error {
-	return h.s.validateScheduleTodo(ctx, self, id)
+func (h scheduleHost) ValidateScheduleTodo(ctx context.Context, machine, self string, id *string) error {
+	return h.s.validateScheduleTodo(ctx, machine, self, id)
 }
 
 func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error {

@@ -73,6 +73,9 @@ type Tasks interface {
 	Task(ctx context.Context, home, conversation, id string) (task Task, found bool, err error)
 	// TaskRestricted is OpenTaskRestricted's answer, for the main conversation too, of to-do id; false for none.
 	TaskRestricted(ctx context.Context, home, id string) (bool, error)
+	// TaskOriginForRun returns the immutable creator principal of the unique schedule task that runs as self,
+	// after server-side run and origin-ledger verification; ok is false on ambiguity or missing provenance.
+	TaskOriginForRun(ctx context.Context, machine, self string) (originMachine, originSession string, ok bool)
 }
 
 // Custody says whether a hand-off stays inside the custody of the conversation that makes it (custody/delegation).

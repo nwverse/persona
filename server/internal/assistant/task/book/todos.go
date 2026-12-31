@@ -332,6 +332,19 @@ type LineageStep struct {
 	Current      bool   `json:"current,omitempty"` // the to-do this lineage was asked for
 }
 
+// OpenForSchedule reports whether t is an open, supervised to-do that a schedule may attach progress or follow-ups to.
+func OpenForSchedule(t Todo) bool {
+	if t.DoneAt != nil || t.CancelledAt != nil || t.Supervision == nil {
+		return false
+	}
+	for _, step := range t.Lineage {
+		if step.TodoID == t.ID && step.SupersededBy != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // DayLayout is how a due day is written (the API's due_date, the tools' due).
 const DayLayout = "2006-01-02"
 

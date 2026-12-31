@@ -324,6 +324,9 @@ func (h outboundHost) Task(ctx context.Context, home, conversation, id string) (
 func (h outboundHost) TaskRestricted(ctx context.Context, home, id string) (bool, error) {
 	return h.s.taskRestricted(ctx, home, id)
 }
+func (h outboundHost) TaskOriginForRun(ctx context.Context, machine, self string) (string, string, bool) {
+	return h.s.schedule().TaskOriginForRun(ctx, machine, self)
+}
 
 func (h outboundHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
 func (h outboundHost) NewCardID() string                  { return "ix_" + randomHex(6) }

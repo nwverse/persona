@@ -110,6 +110,24 @@ func (g *Gate) taskCaller(ctx context.Context, machine, self, space string, know
 	return home, true
 }
 
+// ScheduleTaskOrigin verifies the actual run and returns its unique server-recorded schedule creator principal. The
+// creator is checked with the same live, non-guest, outward/private, manager and transferable-space rules as a
+// direct task-write caller; ambiguity or missing provenance returns false.
+func (g *Gate) ScheduleTaskOrigin(ctx context.Context, machine, self string) (originMachine, originSession string, ok bool) {
+	space, known := g.spaces.SelfSpace(ctx, self)
+	if _, valid := g.taskCaller(ctx, machine, self, space, known); !valid {
+		return "", "", false
+	}
+	originMachine, originSession, ok = g.tasks.TaskOriginForRun(ctx, g.sessions.Canonical(machine), self)
+	if !ok {
+		return "", "", false
+	}
+	if _, valid := g.taskCaller(ctx, originMachine, originSession, space, known); !valid {
+		return "", "", false
+	}
+	return originMachine, originSession, true
+}
+
 // ownTask says whether to-do id is self's to write without asking: self answers for it, and neither it nor anything it
 // names belongs to a space that keeps its work, to another manager or to a computer that is not the owner's.
 func (g *Gate) ownTask(ctx context.Context, home, self, id string) bool {

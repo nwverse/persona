@@ -253,7 +253,7 @@ func (h *hostST) SelfSpace(_ context.Context, self string) (string, bool) {
 
 // ValidateScheduleTodo is the root's validateScheduleTodo (schedule_todo_evidence.go) for a call that names no to-do,
 // which it accepts. None of these tests names one: that needs the to-do book (#19908), and panics here.
-func (h *hostST) ValidateScheduleTodo(_ context.Context, _ string, id *string) error {
+func (h *hostST) ValidateScheduleTodo(_ context.Context, _, _ string, id *string) error {
 	if id == nil || strings.TrimSpace(*id) == "" {
 		return nil
 	}

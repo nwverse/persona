@@ -22,7 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func (s *Service) validateScheduleTodo(ctx context.Context, self string, id *string) error {
+func (s *Service) validateScheduleTodo(ctx context.Context, machine, self string, id *string) error {
 	if id == nil || strings.TrimSpace(*id) == "" {
 		return nil
 	}
@@ -35,26 +35,21 @@ func (s *Service) validateScheduleTodo(ctx context.Context, self string, id *str
 	}
 	t, ok := s.todoNow(*id)
 	t = s.withBrief(t)
-	if !ok || !scheduledTodoOpen(t) {
+	if !ok || !todobook.OpenForSchedule(t) {
 		return errors.New("todo_id must name an open, supervised to-do")
 	}
-	if t.Origin != self && t.Supervision.Supervisor != self && !s.isMain(ctx, self) &&
-		!s.backgroundSupervises(ctx, self, t) && !s.mayReviewForLeader(ctx, self, t) {
+	supervises := func(who string) bool {
+		return t.Origin == who || t.Supervision.Supervisor == who || s.isMain(ctx, who) ||
+			s.backgroundSupervises(ctx, who, t) || s.mayReviewForLeader(ctx, who, t)
+	}
+	if supervises(self) {
+		return nil
+	}
+	_, originSession, verified := s.outboundGate().ScheduleTaskOrigin(ctx, machine, self)
+	if !verified || !supervises(originSession) {
 		return errors.New("this conversation does not supervise todo_id")
 	}
 	return nil
-}
-
-func scheduledTodoOpen(t Todo) bool {
-	if t.DoneAt != nil || t.CancelledAt != nil || t.Supervision == nil {
-		return false
-	}
-	for _, step := range t.Lineage {
-		if step.TodoID == t.ID && step.SupersededBy != "" {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task, run schedule.ScheduleRun) (schedule.ScheduleTodoSnapshot, bool) {
@@ -66,7 +61,7 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task,
 	}
 	t, ok := s.todoNow(task.TodoID)
 	t = s.withBrief(t)
-	if !ok || !scheduledTodoOpen(t) {
+	if !ok || !todobook.OpenForSchedule(t) {
 		return out, false
 	}
 	out.Waiting = t.WaitingKind // a keep_waiting schedule's hold needs an external wait (schedule package, stall_policy)
@@ -132,7 +127,7 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task,
 func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, run schedule.ScheduleRun, result schedule.ScheduleTodoAssessment) (schedule.ScheduleTodoProgress, bool) {
 	t, ok := s.todoNow(task.TodoID)
 	t = s.withBrief(t)
-	if !ok || !scheduledTodoOpen(t) {
+	if !ok || !todobook.OpenForSchedule(t) {
 		return schedule.ScheduleTodoProgress{}, false
 	}
 	progress := *task.TodoProgress
