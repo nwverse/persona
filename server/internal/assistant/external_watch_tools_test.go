@@ -416,7 +416,7 @@ func TestExternalWatchPushClassifiesAsOwnerSubscribedUnderDecisionGate(t *testin
 
 	// New-conversation watch wake (conversationhistory.OriginTask + a live wake for the watch ID) -> notify_user is subscribed.
 	f.Service.originSet(ctx, "server", "new_watch_chat", conversationhistory.OriginTask, string(newWake.ID), "")
-	f.Service.noteExternalWatchWake("server", "new_watch_chat", newWake.ID, now, now)
+	f.Service.inbox.sources.NoteWatchWake("server", "new_watch_chat", newWake.ID, now, now)
 	res = f.Service.mcpCall(ctx, "server", "new_watch_chat", "notify_user", json.RawMessage(`{"title":"Outage summary","body":"Investigated outage"}`), true)
 	if res.IsError {
 		t.Fatalf("notify_user in new-chat watch wake failed: %s", toolText(res))
@@ -482,7 +482,7 @@ func TestExternalWatchPushClassifiesAsOwnerSubscribedUnderDecisionGate(t *testin
 				t.Fatalf("CreateExternalWatch(%s): %v", tc.id, err)
 			}
 			f.Service.originSet(ctx, "server", tc.session, conversationhistory.OriginTask, string(tc.id), "")
-			f.Service.noteExternalWatchWake("server", tc.session, tc.id, now, now)
+			f.Service.inbox.sources.NoteWatchWake("server", tc.session, tc.id, now, now)
 			f.hub.mu.Lock()
 			before := len(f.hub.pushes)
 			f.hub.mu.Unlock()

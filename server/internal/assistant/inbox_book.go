@@ -75,7 +75,6 @@ type inboxBook struct {
 	handingOff            sync.Map        // item id -> *sync.Mutex: hand-offs of one item, one at a time (inbox_handoff.go)
 	botHandoff            sync.Mutex      // one pass forwarding explicit owner bot mentions to the main conversation
 	telling               sync.Map        // item id -> *sync.Mutex: deliveries to one item's conversation, one at a time (deliverNotes)
-	watchWakes            sync.Map        // session id -> externalWatchWakeMark: active same-chat or dedicated external watch wake (inbox_external_watch.go)
 	foldering             sync.Mutex      // one folder pass at a time
 	cardSends             cardLocks       // a message card's id → the lock its "Send" holds (sendFromCard)
 	// translation is the translation component (internal/assistant/inboxtranslate), with the translations made and the
@@ -128,7 +127,9 @@ func (b *inboxBook) assemble(host inboxHost) {
 	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
 	b.Book.SetThreadTargets(host)
 	b.externalWake = make(chan struct{}, 1)
-	b.sources = source.NewDesk(b.Book, sourceHost{Base: host.s, s: host.s, b: b}, source.ExtensionRules(func() any { return host.s.ext }))
+	sh := sourceHost{Base: host.s, s: host.s, b: b}
+	b.sources = source.NewDesk(b.Book, sh, source.ExtensionRules(func() any { return host.s.ext })).
+		WithFacts(sh.inboxConfig, sh.entityReconContext)
 	b.links = inboxlink.NewLinker(b.Book, b.sources.Rules)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
@@ -136,18 +137,19 @@ func (b *inboxBook) assemble(host inboxHost) {
 // inboxLinks is what the tasks know the Inbox's items by.
 func (s *Service) inboxLinks() *inboxlink.Linker { return s.inbox.links }
 
-// sourceHost is what the sources need of the flows here. The ledger's hold guards what it reads.
+// sourceHost is what the sources need of the flows here. The ledger's hold guards what it reads. Its two fact readers
+// are injected into the desk rather than declared on source.Host, so the host surface stays at OwnerActive and Claim.
 type sourceHost struct {
 	platform.Base
 	s *Service
 	b *inboxBook
 }
 
-func (h sourceHost) InboxConfig(ctx context.Context) assistantwire.InboxConfig {
+func (h sourceHost) inboxConfig(ctx context.Context) assistantwire.InboxConfig {
 	return h.s.inboxConfig(ctx)
 }
 
-func (h sourceHost) EntityReconContext(ctx context.Context) source.EntityStates {
+func (h sourceHost) entityReconContext(ctx context.Context) source.EntityStates {
 	cfg, err := h.s.inboxConfigFresh(ctx)
 	if err != nil {
 		return source.EntityStates{}

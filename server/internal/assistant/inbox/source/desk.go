@@ -36,11 +36,13 @@ type Host interface {
 	OwnerActive(chat string, at, now time.Time)
 	// Claim is the stable id of an event a source tells more than once.
 	Claim(event string) string
-	// InboxConfig is the hub's current Inbox configuration, read fresh.
-	InboxConfig(ctx context.Context) assistantwire.InboxConfig
-	// EntityReconContext gives the current visibility and agent-enabled facts for external entity reconciliation.
-	EntityReconContext(ctx context.Context) EntityStates
 }
+
+// ConfigFunc reads the hub's current Inbox configuration, fresh.
+type ConfigFunc func(context.Context) assistantwire.InboxConfig
+
+// EntityContextFunc reads the current visibility and agent-enabled facts for external entity reconciliation.
+type EntityContextFunc func(context.Context) EntityStates
 
 // What a desk and a pass can do includes the directory's and the step's, whose fields stay their own.
 type (
@@ -52,9 +54,11 @@ type (
 // ledger's.
 type Desk struct {
 	*directory
-	book  *ledger.Book
-	host  Host
-	rules SourceRulesFunc
+	book   *ledger.Book
+	host   Host
+	rules  SourceRulesFunc
+	config ConfigFunc
+	entity EntityContextFunc
 
 	mu       sync.Mutex
 	states   EntityStates // the running round's
@@ -73,11 +77,28 @@ type Desk struct {
 	dirty     bool
 
 	settling settling
+
+	// watchWakes: session id -> WatchWakeMark, active same-chat or dedicated external watch wake.
+	watchWakes sync.Map
 }
 
 func NewDesk(book *ledger.Book, host Host, rules SourceRulesFunc) *Desk {
 	return &Desk{directory: NewDirectory(), book: book, host: host, rules: rules, asked: map[string]time.Time{}, baselines: map[string]uint32{},
 		settling: settling{asked: map[string]time.Time{}, seen: map[string]string{}}}
+}
+
+// WithFacts supplies the hub facts the desk reads fresh: the Inbox configuration and the external entity
+// reconciliation context. Either nil leaves its zero value, which is what a desk without a hub (unit tests) gets.
+func (d *Desk) WithFacts(config ConfigFunc, entity EntityContextFunc) *Desk {
+	d.config, d.entity = config, entity
+	return d
+}
+
+func (d *Desk) inboxConfig(ctx context.Context) assistantwire.InboxConfig {
+	if d.config == nil {
+		return assistantwire.InboxConfig{}
+	}
+	return d.config(ctx)
 }
 
 // Pass is one step of a collection at the desk.

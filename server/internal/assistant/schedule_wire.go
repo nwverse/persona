@@ -62,8 +62,8 @@ var _ schedule.ConclusionRelayHost = scheduleHost{}
 var _ schedule.LauncherFallbackHost = scheduleHost{}
 
 func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool) {
-	mark, ok := h.s.activeExternalWatchWake(machine, session, now)
-	return mark.watchID, ok
+	mark, ok := h.s.inbox.sources.ActiveWatchWake(machine, session, now)
+	return mark.WatchID(), ok
 }
 func (h scheduleHost) ArchiveQuietScheduledConversation(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
 	return h.s.archive().CheckQuiet(ctx, h.s.store(), h.s.supervisors(ctx), h.s.Session, machine, sid, rev, updated)

@@ -46,10 +46,13 @@ func (s *Service) notifyGate() *notifygate.Component {
 			cfg := s.settings(ctx)
 			return cfg.Main, cfg.BackgroundSupervisor
 		},
-		OwnerSubscribedExternalWatch: s.ownerSubscribedExternalWatch,
-		Quotes:                       func() *notifygate.Quotes { return &s.notifs.quotes },
-		Schedule:                     s.schedule,
-		TaskOrigin:                   s.notifyTaskOrigin,
+		OwnerSubscribedExternalWatch: func(ctx context.Context, machine, session string, now time.Time) bool {
+			store, ok := s.store().(externalWatchStore)
+			return ok && s.inbox.sources.OwnerSubscribedWatch(ctx, store, machine, session, now)
+		},
+		Quotes:     func() *notifygate.Quotes { return &s.notifs.quotes },
+		Schedule:   s.schedule,
+		TaskOrigin: s.notifyTaskOrigin,
 		Tracks: func(ctx context.Context) []notifygate.Track {
 			list := s.tracks(ctx)
 			out := make([]notifygate.Track, len(list))

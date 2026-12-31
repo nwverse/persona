@@ -1041,7 +1041,7 @@ func TestUnclassifiedAskUnderASupervisorStaysInternal(t *testing.T) {
 			}
 			e := newRouteEnv(t, st, true)
 			e.s.originSet(t.Context(), "server", "inbox1", conversationhistory.OriginInbox, "item-1", "")
-			e.s.noteExternalWatchWake("server", "woken1", "watch-1", time.Now(), time.Now())
+			e.s.inbox.sources.NoteWatchWake("server", "woken1", "watch-1", time.Now(), time.Now())
 			withTurn(t, e, ownerInput())
 			if err := e.s.guestSet(t.Context(), "server", "guest1", []string{"ask_user"}); err != nil && asker == "guest1" {
 				t.Fatal(err)

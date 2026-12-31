@@ -11,9 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger/ledgertest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -56,8 +56,9 @@ func inboxRefMap(m map[*record.InboxItem]bool, b *inboxBook) map[ledger.Ref]bool
 func (b *inboxBook) bare() *source.Pass { return b.sources.At(b.look().Step()) }
 
 // forgetSources gives the inbox a source desk that knows nothing, and what works at that desk.
-func (b *inboxBook) forgetSources() {
-	b.sources = source.NewDesk(b.Book, sourceHost{Base: &platformtest.FakeBase{}, b: b}, nil)
+func (b *inboxBook) forgetSources(s *Service) {
+	sh := sourceHost{Base: &platformtest.FakeBase{}, s: s, b: b}
+	b.sources = source.NewDesk(b.Book, sh, nil).WithFacts(sh.inboxConfig, sh.entityReconContext)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
 

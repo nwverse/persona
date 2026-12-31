@@ -1,7 +1,6 @@
 package source
 
 import (
-	"context"
 	"encoding/json"
 	"strconv"
 	"testing"
@@ -10,11 +9,10 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger/ledgertest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -24,8 +22,8 @@ type orderCore struct{}
 
 func (orderCore) Store() platform.Store { return nil }
 func (orderCore) Now() time.Time        { return time.Now() }
-func (orderCore) Lang() i18n.Lang        { return i18n.En }
-func (orderCore) Logf(string, ...any)    {}
+func (orderCore) Lang() i18n.Lang       { return i18n.En }
+func (orderCore) Logf(string, ...any)   {}
 
 type orderHost struct {
 	*platformtest.FakeBase
@@ -33,8 +31,6 @@ type orderHost struct {
 
 func (orderHost) OwnerActive(string, time.Time, time.Time) {}
 func (orderHost) Claim(string) string                      { return "" }
-func (orderHost) InboxConfig(context.Context) assistantwire.InboxConfig { return assistantwire.InboxConfig{} }
-func (orderHost) EntityReconContext(context.Context) EntityStates { return EntityStates{} }
 
 func orderDesk() *Desk {
 	return NewDesk(ledger.New(orderCore{}, nil, nil, nil, nil, nil, nil),

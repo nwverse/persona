@@ -147,5 +147,5 @@ func (d *Desk) ApplyGroupStates(ctx context.Context, src assistantwire.InboxSour
 	if len(reports) == 0 {
 		return rest, nil
 	}
-	return rest, d.Reported(src.ID, reports, d.host.InboxConfig(ctx).Agent, d.host.Location(ctx))
+	return rest, d.Reported(src.ID, reports, d.inboxConfig(ctx).Agent, d.host.Location(ctx))
 }

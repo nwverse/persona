@@ -283,7 +283,7 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 		t.Fatalf("expected wake delivery into a new conversation, got sends: %+v", sends)
 	}
 	started, _ := f.Service.origins().Of(t.Context(), newWakeSession) // the conversation the wake started is the watch's
-	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" || started.Ref() != string(gotNew.ID) {
+	if mark, live := f.Service.inbox.sources.ActiveWatchWake("server", newWakeSession, now); !live || mark.WatchID() != gotNew.ID || mark.Machine() != "server" || started.Ref() != string(gotNew.ID) {
 		t.Fatalf("new conversation %s (origin %+v) wake = %+v/live=%v, want %q/live=true on server", newWakeSession, started, mark, live, gotNew.ID)
 	}
 

@@ -9,7 +9,10 @@ import (
 
 // EntityReconContext reads the current routing/visibility facts the external entity state rules need.
 func (d *Desk) EntityReconContext(ctx context.Context) EntityStates {
-	return d.host.EntityReconContext(ctx)
+	if d.entity == nil {
+		return EntityStates{}
+	}
+	return d.entity(ctx)
 }
 
 // ReconcileExternalEntityState ends the external entities of one item and saves the writes. It reports whether writes
@@ -18,7 +21,7 @@ func (d *Desk) ReconcileExternalEntityState(ctx context.Context, r ledger.Ref) b
 	if r.ID() == "" {
 		return false
 	}
-	writes := d.Ended(r, d.host.EntityReconContext(ctx), time.Now())
+	writes := d.Ended(r, d.EntityReconContext(ctx), time.Now())
 	if len(writes) == 0 {
 		return false
 	}
