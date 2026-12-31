@@ -54,17 +54,11 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 		return false // acceptReply refuses the option; a question must repeat the displayed label verbatim
 	}
 	if !question {
-		if passWords.MatchString(text) && (!ask.IsDecision() || ask.Recommend != "") {
+		if ask.IsDecision() && (decisionformat.MatchExplicitOption(text, ask.Options) >= 0 || ask.Check != "") {
 			return false
 		}
-		if ask.IsDecision() {
-			if option := exactDecisionOption(text, ask.Options); option != "" {
-				content.Text = option
-				return false
-			}
-			if ask.Check != "" {
-				return false
-			}
+		if passWords.MatchString(text) && (!ask.IsDecision() || ask.Recommend != "") {
+			return false
 		}
 	}
 	if !ok {
@@ -135,8 +129,14 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(errFindingDropOwnerRequired, l))
 		return true
 	}
+	explicitOpt := ""
+	if ask.IsDecision() {
+		explicitOpt = decisionformat.ExplicitOptionLabel(text, ask.Options)
+	}
 	// "OK" to a decision with nothing recommended takes nothing: it is their answer, and goes on as one.
-	if passWords.MatchString(text) && !(ask.IsDecision() && ask.Recommend == "") {
+	// An explicit option (letter, number, or exact label) takes precedence over passWords so a label like
+	// "Approve" on option B never gets misrouted to accept recommended option A.
+	if explicitOpt == "" && passWords.MatchString(text) && !(ask.IsDecision() && ask.Recommend == "") {
 		// Approval on a pre-reopen card is answered but neither accepts nor reopens; a gone todo keeps old behavior.
 		if ok {
 			if a, asks := s.accept.Ask(id); asks && a.Stale(taskFacts(t)) { // CardTask read the asks
@@ -164,28 +164,26 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		return true
 	}
-	if ask.IsDecision() && ask.Check != "" {
-		if option := exactDecisionOption(text, ask.Options); option != "" {
-			result, err := s.chooseOption(decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
-			switch {
-			case errors.Is(err, acceptance.ErrStore):
-				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
-			case errors.Is(err, decisionformat.ErrConfirmInApp):
-				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
-			case errors.Is(err, acceptance.ErrRoundOver):
-				s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
-			case err != nil:
-				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
-			case !result.taken:
-				s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
-			default:
-				if option != ask.Recommend {
-					ask.Chosen, ask.OptionTaken = option, true
-				}
-				s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, acceptedNote(l, &ask), media))
+	if ask.IsDecision() && ask.Check != "" && explicitOpt != "" {
+		result, err := s.chooseOption(decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ask.AskedAt.UTC().Format(timeKeyLayout), explicitOpt)
+		switch {
+		case errors.Is(err, acceptance.ErrStore):
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		case errors.Is(err, decisionformat.ErrConfirmInApp):
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+		case errors.Is(err, acceptance.ErrRoundOver):
+			s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+		case err != nil:
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
+		case !result.taken:
+			s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+		default:
+			if explicitOpt != ask.Recommend {
+				ask.Chosen, ask.OptionTaken = explicitOpt, true
 			}
-			return true
+			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, acceptedNote(l, &ask), media))
 		}
+		return true
 	}
 	// The shared text path locks the task and records replies that need no Agent relay.
 	if ask.IsDecision() && (ask.OutsideID != "" || ask.Check != "") {
@@ -247,6 +245,9 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			turn.End()
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.execution_confirm_in_app"))
 			return true
+		}
+		if matched := decisionformat.ExplicitOptionLabel(text, current.Options); matched != "" {
+			text = matched
 		}
 	}
 	if manualTerminalAnswer(&current, text, t.Agents) {

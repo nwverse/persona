@@ -453,6 +453,7 @@ type larkGrantHub struct {
 	posts       []string
 	postedCards []string
 	notes       []string
+	sends       []string
 	publicURL   string
 	starts      []larkGrantStart
 	nextCard    int
@@ -580,7 +581,10 @@ func (h *larkGrantHub) DeviceCall(_ context.Context, call w.DeviceCall) (json.Ra
 		h.sessions[call.Device] = append(h.sessions[call.Device], sess)
 		h.starts = append(h.starts, larkGrantStart{machine: call.Device, params: args})
 		return json.Marshal(map[string]any{"session": sess})
-	case w.DeviceSessionSend, w.DeviceSessionSendOnce, w.DeviceSessionRename, w.DeviceSessionRenameTabIfCurrent:
+	case w.DeviceSessionSend, w.DeviceSessionSendOnce:
+		h.sends = append(h.sends, string(call.Params))
+		return json.RawMessage(`{"ok":true}`), nil
+	case w.DeviceSessionRename, w.DeviceSessionRenameTabIfCurrent:
 		return json.RawMessage(`{"ok":true}`), nil
 	default:
 		return json.RawMessage(`{}`), nil
@@ -1296,20 +1300,53 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 			name     string
 			reply    string
 			nilOffer bool
+			check    string
+			options  []map[string]any
+			rec      string
 		}{
-			{"option letter B", "B", false},
-			{"full writable label", grantWritableChoice, false},
-			{"historical nil-offer letter B", "B", true},
+			{"option letter B", "B", false, "", nil, grantResearchChoice},
+			{"option number 2 on normal decision", "2", false, "", nil, grantResearchChoice},
+			{"full writable label", grantWritableChoice, false, "", nil, grantResearchChoice},
+			{"historical nil-offer letter B", "B", true, "", nil, grantResearchChoice},
+			{
+				name:  "letter B labeled Approve does not match PassPattern to accept Hold",
+				reply: "B",
+				rec:   "Hold",
+				options: []map[string]any{
+					{"label": "Hold", "leads_to": "Stay read-only"},
+					{"label": "Approve", "leads_to": "Apply writable fix on server", "grants_execute": true},
+				},
+			},
+			{
+				name:  "number 2 labeled Approve does not match PassPattern to accept Hold",
+				reply: "2",
+				rec:   "Hold",
+				options: []map[string]any{
+					{"label": "Hold", "leads_to": "Stay read-only"},
+					{"label": "Approve", "leads_to": "Apply writable fix on server", "grants_execute": true},
+				},
+			},
+			{
+				name:  "option number 2 on periodic check Ask.Check refuses writable option",
+				reply: "2",
+				check: "daily_check",
+				rec:   grantResearchChoice,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
-				if tc.nilOffer {
+				e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: tc.rec, options: tc.options})
+				if tc.nilOffer || tc.check != "" {
 					e.editStoredAsk(func(ask map[string]any) {
-						opts, _ := ask["options"].([]any)
-						for _, raw := range opts {
-							if m, ok := raw.(map[string]any); ok {
-								delete(m, "execution_permission")
+						if tc.nilOffer {
+							opts, _ := ask["options"].([]any)
+							for _, raw := range opts {
+								if m, ok := raw.(map[string]any); ok {
+									delete(m, "execution_permission")
+								}
 							}
+						}
+						if tc.check != "" {
+							ask["check"] = tc.check
 						}
 					})
 				}
@@ -1321,9 +1358,13 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 				})
 				e.hub.mu.Lock()
 				note := strings.Join(e.hub.notes, "\n")
+				sends := slices.Clone(e.hub.sends)
 				e.hub.mu.Unlock()
 				if !strings.Contains(note, confirmInAppText) {
 					t.Fatalf("reply %q note = %q, want %q", tc.reply, note, confirmInAppText)
+				}
+				if len(sends) != 0 {
+					t.Fatalf("writable reply %q unexpectedly forwarded to supervisor: %+v", tc.reply, sends)
 				}
 				e.assertAskStillOpen(askedAt, 0)
 				e.assertExecuteBlocked("")
@@ -1343,13 +1384,23 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 			}
 		})
 
-		// Free-text discussion on a conclusion card goes to supervisor without being blocked as confirm-in-app.
-		t.Run("free-text discussion is not blocked as confirm-in-app", func(t *testing.T) {
+		// Free-text discussion on a conclusion card reaches the supervisor asynchronously while keeping the ask open.
+		t.Run("free-text discussion reaches supervisor without confirm-in-app block", func(t *testing.T) {
 			e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
-			sendReply(e, cardID, "om_reply_free", "Wait until QA verifies staging tomorrow.")
+			const freeText = "Wait until QA verifies staging tomorrow."
+			sendReply(e, cardID, "om_reply_free", freeText)
+			waitUntil(t, "free-text discussion delivered to supervisor", func() bool {
+				e.hub.mu.Lock()
+				defer e.hub.mu.Unlock()
+				return len(e.hub.sends) > 0
+			})
 			e.hub.mu.Lock()
 			note := strings.Join(e.hub.notes, "\n")
+			delivered := strings.Join(e.hub.sends, "\n")
 			e.hub.mu.Unlock()
+			if !strings.Contains(delivered, freeText) {
+				t.Fatalf("supervisor sends = %q, want %q", delivered, freeText)
+			}
 			if strings.Contains(note, confirmInAppText) {
 				t.Fatalf("free-text discussion unexpectedly got confirm-in-app note: %q", note)
 			}
@@ -1380,11 +1431,16 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		if err := json.Unmarshal([]byte(cardJSON), &root); err != nil {
 			t.Fatal(err)
 		}
-		openCount := 0
+		openCount, mdLinks := 0, 0
 		var walk func(any)
 		walk = func(node any) {
 			switch v := node.(type) {
 			case map[string]any:
+				if v["tag"] == "markdown" {
+					if content, _ := v["content"].(string); strings.Contains(content, "]("+wantURL+")") {
+						mdLinks += strings.Count(content, "]("+wantURL+")")
+					}
+				}
 				if v["tag"] == "button" {
 					behaviors, _ := v["behaviors"].([]any)
 					for _, b := range behaviors {
@@ -1404,8 +1460,8 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 			}
 		}
 		walk(root)
-		if openCount != 1 {
-			t.Fatalf("posted card with publicURL emitted %d open_url buttons for %s, want exactly 1:\n%s", openCount, wantURL, cardJSON)
+		if openCount != 1 || mdLinks != 0 {
+			t.Fatalf("posted card with publicURL emitted openCount=%d mdLinks=%d for %s, want 1 and 0:\n%s", openCount, mdLinks, wantURL, cardJSON)
 		}
 		if strings.Contains(cardJSON, "Reply to this: “OK”") || strings.Contains(cardJSON, "Take the recommendation") {
 			t.Fatalf("posted writable card still offers OK/take recommendation: %s", cardJSON)
@@ -1665,8 +1721,8 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 			})
 		}
 
-		t.Run("multi-item all-writable batch returns exact in-app toast and result card rows", func(t *testing.T) {
-			e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+		t.Run("multi-item all-writable batch returns exact in-app toast and deduplicated todoURL links", func(t *testing.T) {
+			e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice, publicURL: "https://hub.example"})
 			secondID := "todo_exec_grant_2"
 			now := time.Now().UTC()
 			if err := e.store.CreateTodo(t.Context(), db.TodoRow{
@@ -1693,11 +1749,61 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 				t.Fatal("multi all-writable batch missing result card")
 			}
 			cardRaw, _ := json.Marshal(resp.Card.Data)
-			if count := strings.Count(string(cardRaw), confirmInAppText); count < 2 {
-				t.Fatalf("result card should cite %q for both items (got %d): %s", confirmInAppText, count, cardRaw)
+			cardStr := string(cardRaw)
+			if count := strings.Count(cardStr, confirmInAppText); count < 2 {
+				t.Fatalf("result card should cite %q for both items (got %d): %s", confirmInAppText, count, cardStr)
+			}
+			for _, id := range []string{e.todoID, secondID} {
+				wantURL := "https://hub.example/todos/" + id
+				if c := strings.Count(cardStr, "]("+wantURL+")"); c != 1 {
+					t.Fatalf("batch result card linked %s %d times in markdown, want strictly 1:\n%s", wantURL, c, cardStr)
+				}
 			}
 			e.assertAskStillOpen(askedAt, 0)
 			e2.assertAskStillOpen(askedAt2, 0)
+		})
+
+		t.Run("all-stale and persisted-conflict batch callbacks return already_handled", func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				conflict bool
+				multi    bool
+			}{
+				{"single stale item", false, false},
+				{"multi stale items", false, true},
+				{"persisted round conflict", true, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					e, _, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+					if tc.conflict {
+						e.store.mu.Lock()
+						e.store.checkAskErr = db.ErrTodoStateConflict
+						e.store.mu.Unlock()
+					} else {
+						e.editStoredAsk(func(ask map[string]any) {
+							ask["accepted_at"] = time.Now().UTC()
+						})
+					}
+					batchItems := []map[string]string{{
+						"todo_id": e.todoID, "option": grantWritableChoice,
+						"expected_ask_id": "todo:decision@" + askedAt, "expected_asked_at": askedAt,
+					}}
+					if tc.multi {
+						batchItems = append(batchItems, map[string]string{
+							"todo_id": "todo_missing_stale", "option": grantWritableChoice,
+							"expected_ask_id": "todo:decision@" + askedAt, "expected_asked_at": askedAt,
+						})
+					}
+					rawItems, _ := json.Marshal(batchItems)
+					resp, err := e.pressFeishuCard(map[string]any{"a": "batch_decide", "label": "Batch stale", "items": string(rawItems)}, "", "om_batch_stale", true)
+					if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "info" || !strings.Contains(strings.ToLower(resp.Toast.Content), "already") {
+						t.Fatalf("%s batch = (%+v, %v), want info already_handled", tc.name, resp, err)
+					}
+					if rows := e.decisions(); len(rows) != 0 {
+						t.Fatalf("%s recorded decisions: %+v", tc.name, rows)
+					}
+				})
+			}
 		})
 
 		t.Run("mixed batch confirms non-writable item and keeps writable item open with exact reason", func(t *testing.T) {

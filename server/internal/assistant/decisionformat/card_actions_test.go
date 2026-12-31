@@ -419,8 +419,9 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 		}
 	})
 
-	t.Run("BatchOutcomeToast returns exact in-app message when all items fail for writable confirmation", func(t *testing.T) {
+	t.Run("BatchOutcomeToast returns exact in-app message when all items fail for writable confirmation and already_handled when all stale", func(t *testing.T) {
 		confirmMsg := i18n.T(i18n.En, "assistant-reports.execution_confirm_in_app")
+		alreadyHandled := i18n.T(i18n.En, "assistant-feishu_cards.already_handled")
 		kind, text := BatchOutcomeToast(i18n.En, 0, 2, []int{500, 500}, []string{confirmMsg, confirmMsg})
 		if kind != "warning" || text != confirmMsg {
 			t.Fatalf("all-writable 2-item batch toast = (%q, %q), want (warning, %q)", kind, text, confirmMsg)
@@ -429,6 +430,63 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 		if kind != "warning" || !strings.Contains(text, "1") {
 			t.Fatalf("mixed batch toast = (%q, %q), want partial warning", kind, text)
 		}
+		for _, statuses := range [][]int{{409}, {409, 404}} {
+			kind, text = BatchOutcomeToast(i18n.En, 0, len(statuses), statuses, make([]string, len(statuses)))
+			if kind != "info" || text != alreadyHandled {
+				t.Fatalf("all-stale %v batch toast = (%q, %q), want (info, %q)", statuses, kind, text, alreadyHandled)
+			}
+		}
+	})
+
+	t.Run("rapid property test for reply option parsing and routing precedence", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			passLike := []string{"Approve", "OK", "Yes", "Proceed", "Hold", "Wait", "Apply fix"}
+			n := rapid.IntRange(2, 5).Draw(rt, "n")
+			used := map[string]bool{}
+			options := make([]assistantwire.TodoDecisionOption, 0, n)
+			for i := 0; len(options) < n; i++ {
+				base := rapid.SampledFrom(passLike).Draw(rt, "lbl_"+strconv.Itoa(i))
+				label := base
+				if used[strings.ToLower(label)] {
+					label = base + " " + strconv.Itoa(len(options)+1)
+				}
+				used[strings.ToLower(label)] = true
+				grants := rapid.Bool().Draw(rt, "g_"+strconv.Itoa(len(options)))
+				options = append(options, assistantwire.TodoDecisionOption{Label: label, GrantsExecute: grants})
+			}
+			pick := rapid.IntRange(0, n-1).Draw(rt, "pick")
+			padLeft := rapid.SampledFrom([]string{"", " ", "  "}).Draw(rt, "padL")
+			padRight := rapid.SampledFrom([]string{"", " ", ".", "。"}).Draw(rt, "padR")
+			form := rapid.IntRange(0, 2).Draw(rt, "form")
+			var reply string
+			switch form {
+			case 0:
+				ch := byte('A' + pick)
+				if rapid.Bool().Draw(rt, "lower") {
+					ch += 'a' - 'A'
+				}
+				reply = padLeft + string(ch) + padRight
+			case 1:
+				reply = padLeft + strconv.Itoa(pick+1) + padRight
+			default:
+				reply = padLeft + options[pick].Label + padRight
+			}
+			gotIdx := MatchExplicitOption(reply, options)
+			if gotIdx != pick {
+				rt.Fatalf("MatchExplicitOption(%q, %+v) = %d, want %d", reply, options, gotIdx, pick)
+			}
+			if gotLabel := ExplicitOptionLabel(reply, options); gotLabel != options[pick].Label {
+				rt.Fatalf("ExplicitOptionLabel(%q) = %q, want %q", reply, gotLabel, options[pick].Label)
+			}
+			if ReplyMatchesInAppOption(reply, options) != options[pick].GrantsExecute {
+				rt.Fatalf("ReplyMatchesInAppOption(%q) != GrantsExecute (%v)", reply, options[pick].GrantsExecute)
+			}
+			// True free-text sentence must never match an explicit option.
+			free := "Please check staging metrics before deciding tomorrow."
+			if MatchExplicitOption(free, options) != -1 || ReplyMatchesInAppOption(free, options) {
+				rt.Fatalf("free text %q unexpectedly matched an explicit option", free)
+			}
+		})
 	})
 
 	t.Run("rapid property test for batch reason priority and multi-item toast invariants", func(t *testing.T) {

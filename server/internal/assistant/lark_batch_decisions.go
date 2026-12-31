@@ -519,6 +519,9 @@ func buildIndividualReviewBlock(l i18n.Lang, items []batchDecisionEntry) rendere
 			"reason":   botcard.EscapeMarkdown(reason),
 		})
 		link := cmp.Or(item.evidenceLink, item.taskLink)
+		if item.reasonKey == "assistant-reports.execution_confirm_in_app" && item.taskLink != "" {
+			link = item.taskLink
+		}
 		if botcard.MarkdownLinkOK(link) {
 			line += " · [" + botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.accept_open")) + "](" + link + ")"
 		}
@@ -535,7 +538,14 @@ func buildIndividualReviewBlock(l i18n.Lang, items []batchDecisionEntry) rendere
 			fallbackText.Replace(shortTitle), fallbackText.Replace(shortHead), reason))
 
 		if i >= inlineCount || shortHead != item.headline || item.detail != "" || fullCostOfWaiting(&item.ask) != "" {
-			details = append(details, formatBatchItemDetail(l, item, false))
+			detailItem := item
+			if i < inlineCount && detailItem.taskLink == link {
+				detailItem.taskLink = ""
+			}
+			if i < inlineCount && detailItem.evidenceLink == link {
+				detailItem.evidenceLink = ""
+			}
+			details = append(details, formatBatchItemDetail(l, detailItem, false))
 		}
 	}
 

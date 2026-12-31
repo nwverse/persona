@@ -361,12 +361,17 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.decision_detail_context_heading")+"\n"+botcard.EscapeMarkdown(bg))
 	}
-	if u := validWebURL(a.Link); u != "" {
+	todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
+	var actions []botcard.Button
+	var inAppNote string
+	var usedAppURL bool
+	if a.AcceptedAt.IsZero() {
+		actions, inAppNote, usedAppURL = decisionformat.CardActionsWithAppLink(l, t.ID, a.Recommend, a.Options, ownerResponses, todoURL)
+	}
+	if u := validWebURL(a.Link); u != "" && (!usedAppURL || !outboundtext.SameWebURL(u, todoURL)) {
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(u, 80)) + "](" + u + ")"}))
 	}
-	todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
-	usedAppURL := false
 	appendLinksTo := func(dst *botcard.Card) {
 		cardreport.AppendDecisionLinks(dst, todoBtn, todoURL, usedAppURL, a.Link, a.Links, i18n.T(l, "assistant-reports.accept_open"), outboundtext.SameWebURL, safeLinkButton)
 	}
@@ -380,8 +385,6 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		appendTail(c)
 		return c
 	}
-	actions, inAppNote, used := decisionformat.CardActionsWithAppLink(l, t.ID, a.Recommend, a.Options, ownerResponses, todoURL)
-	usedAppURL = used
 	c.Buttons(actions...).Note(inAppNote).Note(a.Story.Text(l)).Note(followUpNotice)
 	if !deadlineShownInMeta {
 		c.Note(deadlineLine)

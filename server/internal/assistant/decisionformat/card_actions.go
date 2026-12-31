@@ -183,25 +183,41 @@ func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []ass
 	return buttons, note, usedAppURL
 }
 
-// ReplyMatchesInAppOption reports whether an owner's chat reply explicitly
-// picks a GrantsExecute option by letter ("B"), option number ("2"), or full
-// option label ("Apply fix"). Free-text feedback returns false.
-func ReplyMatchesInAppOption(text string, options []assistantwire.TodoDecisionOption) bool {
+// MatchExplicitOption matches an owner's chat reply against a decision's options
+// by letter ("A", "B", "B."), 1-based option number ("1", "2", "2."), or exact
+// option label (via MatchOption). Free-text feedback returns -1.
+func MatchExplicitOption(text string, options []assistantwire.TodoDecisionOption) int {
 	if len(options) == 0 {
-		return false
+		return -1
 	}
 	labels := make([]string, len(options))
 	for i, o := range options {
 		labels[i] = o.Label
 	}
 	if i := MatchOption(text, labels, true); i >= 0 {
-		return OptionNeedsInAppConfirm(options[i])
+		return i
 	}
 	trimmed := strings.TrimRight(strings.TrimSpace(text), ".)、。")
 	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 && n <= len(options) {
-		return OptionNeedsInAppConfirm(options[n-1])
+		return n - 1
 	}
-	return false
+	return -1
+}
+
+// ExplicitOptionLabel returns the matched option's label, or "" if none matched.
+func ExplicitOptionLabel(text string, options []assistantwire.TodoDecisionOption) string {
+	if i := MatchExplicitOption(text, options); i >= 0 {
+		return options[i].Label
+	}
+	return ""
+}
+
+// ReplyMatchesInAppOption reports whether an owner's chat reply explicitly
+// picks a GrantsExecute option by letter ("B"), option number ("2"), or full
+// option label ("Apply fix"). Free-text feedback returns false.
+func ReplyMatchesInAppOption(text string, options []assistantwire.TodoDecisionOption) bool {
+	i := MatchExplicitOption(text, options)
+	return i >= 0 && OptionNeedsInAppConfirm(options[i])
 }
 
 // BatchOutcomeToast chooses the toast kind and text for a Feishu batch confirm
@@ -222,7 +238,7 @@ func BatchOutcomeToast(l i18n.Lang, succeeded, failed int, statuses []int, errTe
 			}
 		}
 		if allStale {
-			return "info", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": failed})
+			return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
 		}
 		confirmMsg := i18n.T(l, "assistant-reports.execution_confirm_in_app")
 		allConfirmInApp := len(errTexts) > 0
