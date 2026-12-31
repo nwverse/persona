@@ -1,5 +1,15 @@
 # larkx changelog
 
+## 0.34.1 - 2026-12-31
+
+- Verify the `busy` status returned by `PRAGMA wal_checkpoint(TRUNCATE)` in `store.py`: when a concurrent SQLite reader blocks WAL truncation after pruning, mark the checkpoint pending, log the deferral, and automatically flush it on the next `_prune()` / `close()` once readers release their snapshots so deleted plaintext cannot linger silently in `-wal`.
+- Preserve live hook-first precedence during catch-up in `connector.py`: skip `_maybe_agent()` when a missed fresh message matches an enabled command hook prefix (without executing the hook during catch-up).
+- Tighten `WalConcurrencyTest` to verify all 1,000 burst catch-up messages persist with exact IDs and positions, and add regressions for busy WAL checkpoint recovery and hook-first catch-up precedence.
+
+## 0.34.0 - 2026-12-31
+
+- Keep post links, quotes, code blocks and visible card fields and actions in archived messages. Expand embedded merged forwards in time order, with limits of four levels, 200 messages and 20,000 characters. Skip removed and hidden children and omit anonymous sender names.
+
 ## 0.33.2 - 2026-12-31
 
 - Implement the process extension protocol `drain` method (`drain`, `status`, `resume`) so `extmgr` can gracefully drain in-flight `/agent` handovers during upgrades and shutdowns: new `/agent` triggers pause while draining, in-flight `_hand_over` tasks are waited on up to the drain deadline, and `resume` re-enables triggers and replays any deferred pending handovers.

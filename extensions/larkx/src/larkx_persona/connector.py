@@ -1743,7 +1743,7 @@ class Connector:
         at = float(m.get("at") or 0)
         eligible = eligible and signed_in_at > 0 and at >= signed_in_at
         eligible = eligible and time.time() - at <= AGENT_FRESH_SECONDS
-        if eligible:
+        if eligible and not self._matches_hook(m):
             self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=me)
         return True
 
@@ -2854,6 +2854,13 @@ class Connector:
         return images
 
     # command hooks (hooks.py): the user's own /commands, signed, to the user's own address
+
+    def _matches_hook(self, m):
+        """Whether m matches an enabled command hook prefix without executing or claiming it."""
+        hooks = self.hooks
+        if hooks is None or not hooks.enabled:
+            return False
+        return any(hooks.match(source) is not None for source in _command_texts(m))
 
     def _maybe_hook(self, m, generation=None, account=None):
         """Hands the user's own fresh message starting with a hook command to the hook, once per message id. True when
@@ -6684,6 +6691,11 @@ class Connector:
         is dropped before the hub archives it. When archiving is off or idle past ARCHIVE_IDLE_SECONDS, all messages
         older than retention_days are pruned regardless of cursor."""
         with self._prune_lock:
+            if getattr(self.store, "wal_checkpoint_pending", False):
+                try:
+                    self.store.flush_wal_checkpoint()
+                except Exception as e:
+                    self._log("flushing pending wal checkpoint failed: %s" % type(e).__name__)
             now = time.time()
             if archived is not None:
                 self._archived_seq = archived
@@ -6716,6 +6728,8 @@ class Connector:
                 return
             if gone:
                 self._log("pruned %d local messages older than %d days" % (gone, days))
+            if getattr(self.store, "wal_checkpoint_pending", False):
+                self._log("wal checkpoint busy after pruning; will retry")
 
     def _batch(self, chat, rows):
         row = self.store.chat(chat) or {}
@@ -6741,7 +6755,7 @@ class Connector:
             info["done"] = True
         return {
             "chat": info,
-            "messages": [_archive_message(m) for m in rows],
+            "messages": [_archive_message(m, post_markdown=True) for m in rows],
         }
 
     # history (docs/protocol/connector-protocol.md "History")
@@ -6888,7 +6902,7 @@ class Connector:
                 if not r.get("text") and not r.get("media"):
                     continue
                 seen_ids.add(r["id"])
-                messages.append(_archive_message(r))
+                messages.append(_archive_message(r, post_markdown=True))
 
             out = {"messages": messages}
             if local_only and messages:
@@ -7011,7 +7025,7 @@ class Connector:
                 "chat": m["chat"],
                 "position": str(m["position"]),
                 "at": rfc3339(m["at"]),
-                "message": _archive_message(m),
+                "message": _archive_message(m, post_markdown=True),
             }
             if phase == "mine":
                 anchor["mine"] = True
@@ -7884,9 +7898,17 @@ def _thread_media(msg_id, media):
     return out
 
 
-def _archive_message(m):
+def _archive_message(m, *, post_markdown=False):
+    """Only knowledge imports opt into Markdown. History and thread tools return plain text."""
+    text = m["text"]
+    if m["type"] in ("POST", "CARD", "MERGE_FORWARD"):
+        if m.get("deleted") or m.get("recalled"):
+            return {"id": m["id"], "position": str(m["position"]), "type": m["type"], "text": "",
+                    "at": rfc3339(m["at"])}
+        if post_markdown and m["type"] == "POST":
+            text = m.get("markdown") or text
     out = {"id": m["id"], "position": str(m["position"]), "sender_id": m["sender"], "sender_name": m["sender_name"],
-           "type": m["type"], "text": m["text"], "at": rfc3339(m["at"])}
+           "type": m["type"], "text": text, "at": rfc3339(m["at"])}
     if m.get("sender_type") in ("user", "bot", "agent"):
         out["sender_type"] = m["sender_type"]
     if m["mine"]:

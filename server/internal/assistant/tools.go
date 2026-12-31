@@ -1222,7 +1222,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", errors.New("invalid agent_start arguments; no agent was started")
 		}
-		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes)
+		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes.Raw())
 		if err != nil {
 			return "", err
 		}
@@ -2126,10 +2126,12 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}); err != nil {
 		return "", err
 	}
-	if a.DecisionScope == "internal" && s.meetingHooks().JustMeNow(machine, sessionID) {
+	private := s.meetingHooks().JustMeNow(machine, sessionID)
+	if a.DecisionScope == "internal" && private {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
-	if a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID) {
+	ownerTurn := a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID)
+	if ownerTurn {
 		a = askvalidation.ForOwner(a)
 	}
 	args, expires, err := askvalidation.StoredInput(args, a, deadline, now, askUserWait)
@@ -2147,6 +2149,11 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	sessionRow, hasSessionRow := s.session(ctx, machine, sessionID)
 	if hasSessionRow {
 		ix.Cwd = sessionRow.Cwd
+		if sessionRow.Assistant && !private && !ownerTurn && sessionID != s.settings(ctx).Main && cardpolicy.OwnersOwnCard(ix, "") {
+			if turn := s.permissionTurnInput(ctx, ix); turn.err == nil && !turn.owner {
+				ix.Delegate = cardpolicy.WithOwnerReason(ix.Delegate, i18n.T(s.lang(ctx), "assistant-supervisors.owner_decision"))
+			}
+		}
 	}
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	if decisionbrief.AskUserRequired(a.DecisionScope, a.OwnerAction) {
@@ -2171,7 +2178,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	asked := prompts.QuestionAskedLater{ID: ix.ID, Internal: cardpolicy.InternalQuestion(ix), Until: ix.ExpiresAt.In(s.location(ctx)).Format("01-02 15:04")}
 	asked.ScopeOmitted = asked.Internal && a.ScopeOmitted // the caller is told how it was read, and can say otherwise
-	if a.Wait != nil && !*a.Wait {
+	if a.Wait == proto.BoolFalse {
 		text, err := s.askLaterStart(ctx, ix)
 		if err == nil && asked.ScopeOmitted {
 			text = prompts.RenderQuestionAskedLater(asked)

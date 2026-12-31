@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -406,10 +406,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	nodekit.LinkPersonaSides(out, n.state.SideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
 	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
-	linkHostChildren(out, agents)               // herdr's sub-agent terminals under the pane that started them
-	orcahost.LinkBotRuns(out, n.orcaBotHomes()) // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
-	listing.Place(out, n.home, physicalRoot)    // and in their projects (#8521)
-	n.joinFolderSpaces(out, agents)             // one folder, one space, whichever app placed a session there (folderspace.go)
+	linkHostChildren(out, agents)                                           // herdr's sub-agent terminals under the pane that started them
+	orca.MarkBots(out, orcaBookPath, n.orcaBotHomes(), n.claudeDirsOwner()) // whose chats they are, an Orca bot's runs under its Home Chat (#16891)
+	listing.Place(out, n.home, physicalRoot)                                // and in their projects (#8521)
+	n.joinFolderSpaces(out, agents)                                         // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.checkpoints.NoteEnds(checkpointPort{n: n}, n.logf, out)
 	}
@@ -566,7 +566,7 @@ func (r *listedPane) readTranscript() {
 	}
 	// Background shells keep running after the turn ends; background subagents are listed as subagents.
 	n.setBackground(s, m)
-	n.setBackgroundWait(s) // bgwait.go (#6045, #13744)
+	n.backgroundWatch.Settle(s, n.backgroundClaudes) // background waiting and stall (#6045, #13744)
 	s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
 	s.Subagents = n.subagentsInPass(id, r.pass.files())
 	if m.agentIntroduced {
@@ -789,6 +789,7 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		return revs
 	}
 	if changed {
+		list = n.inventory.ForManager(list)
 		n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), checkGen, &n.outsideListGen, gen)
 	} else if len(revs) > 0 {
 		n.sent.SendRevs(n.peer, revs)
@@ -901,7 +902,7 @@ func (n *Node) startedByPersona(row *proto.Session) bool {
 	if row.StartedByPersona {
 		return true
 	}
-	transcript := n.runtimes.transcriptOf(row.SessionID)
+	transcript := n.runtimes.TranscriptOf(row.SessionID)
 	return transcript != "" && n.state.OwnsLaunch(transcript)
 }
 

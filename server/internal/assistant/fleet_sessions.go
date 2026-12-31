@@ -163,7 +163,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 				after(func() { s.scheduleTaskTurnSettle(context.Background(), machine, sess.SessionID) })
 			}
 		}
-		s.autonomyEngine().NoteExternalDataQueue(s.canonical(machine), sess.SessionID, sess.Status, len(sess.Queued)-int(sess.QueuedRelayed)) // autonomy/taint
+		s.autonomyEngine().NoteExternalDataQueue(s.canonical(machine), sess.SessionID, sess.Status, proto.OwnQueuedLen(sess)+sess.QueuedInternal()) // autonomy/taint
 		if !wasWorking && prev != "" && fleetstate.TurnEnded(&sess) && !wasLateRecovery && lateRecovery {
 			ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
 			after(func() { go s.workTurnEnded(context.Background(), ref.MachineID, ref.SessionID) })
@@ -788,7 +788,7 @@ func (s *Service) fleetSessionLookup(ctx context.Context, p assistantwire.FleetS
 		return miss, err
 	}
 	mark, cfg := s.archiveMark(), s.settings(ctx)
-	row, ok, err := fleetinventory.LookupRow(ctx, m.ID, sid, s.readNodeSession, s.archivedRow, s.historyLogicalConversation,
+	row, ok, err := fleetinventory.LookupRow(ctx, m.ID, sid, s.readNodeSession, s.archivedRow, s.HistoryLogicalConversation,
 		func() []proto.Session { return s.preserveOfflineConversations(ctx, cfg, m.ID, nil) },
 		func(row proto.Session) (proto.Session, bool, error) {
 			return s.listedRowLedger(ctx, m.ID, row, mark, true)

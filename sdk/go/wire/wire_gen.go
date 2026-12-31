@@ -7017,6 +7017,63 @@ type SyncSubject string
 // String returns the ID as it is on the wire.
 func (v SyncSubject) String() string { return string(v) }
 
+// SyncLivelock: whether the stage is making no net forward progress (livelock); absent when not reported.
+// It has three values: SyncLivelockDefault (absent from the JSON), SyncLivelockTrue and SyncLivelockFalse.
+type SyncLivelock uint8
+
+const (
+	// SyncLivelockDefault: absent.
+	SyncLivelockDefault SyncLivelock = iota
+	// SyncLivelockTrue: true.
+	SyncLivelockTrue
+	// SyncLivelockFalse: false.
+	SyncLivelockFalse
+)
+
+// IsZero reports SyncLivelockDefault, which omitzero leaves out of the JSON.
+func (v SyncLivelock) IsZero() bool { return v == SyncLivelockDefault }
+
+// Or is the boolean v says, or absent when v is the default.
+func (v SyncLivelock) Or(absent bool) bool {
+	switch v {
+	case SyncLivelockTrue:
+		return true
+	case SyncLivelockFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; SyncLivelockDefault is null (a field tagged omitzero leaves it out instead).
+func (v SyncLivelock) MarshalJSON() ([]byte, error) {
+	switch v {
+	case SyncLivelockDefault:
+		return []byte("null"), nil
+	case SyncLivelockTrue:
+		return []byte("true"), nil
+	case SyncLivelockFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("SyncLivelock: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *SyncLivelock) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = SyncLivelockDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = SyncLivelockFalse
+	if b {
+		*v = SyncLivelockTrue
+	}
+	return nil
+}
+
 // SyncHealth: latest synchronization outcome for one stage of a source or one of its accounts or bindings.
 type SyncHealth struct {
 	// Stable channel slug without account information.
@@ -7024,7 +7081,7 @@ type SyncHealth struct {
 	// Fraction covered over the last fourteen days.
 	Coverage14d   *float64     `json:"coverage_14d,omitempty"`
 	Pending       *int         `json:"pending,omitempty"`
-	Livelock      *bool        `json:"livelock,omitempty"`
+	Livelock      SyncLivelock `json:"livelock,omitzero"`
 	Subject       SyncSubject  `json:"subject,omitempty"`
 	Stage         SyncStage    `json:"stage"`
 	State         SyncState    `json:"state"`
@@ -11357,8 +11414,8 @@ type AssistantConversation struct {
 	// The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
 	// conversations, whose space is empty even when they plan work for a space.
 	Space string `json:"space,omitempty"`
-	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
-	// health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for the
+	// built-in health space, and work for other named spaces; omitted for the main conversation, for direction-leader
 	// conversations, or on older hubs.
 	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
@@ -11406,8 +11463,8 @@ type AssistantSessionPlace struct {
 	// The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
 	// empty.
 	Space string `json:"space,omitempty"`
-	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
-	// health space; omitted when space is empty, unset, not found, or on older hubs.
+	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for the
+	// built-in health space, and work for other named spaces; omitted when space is empty, not found, or on older hubs.
 	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation.
 	Project string `json:"project,omitempty"`

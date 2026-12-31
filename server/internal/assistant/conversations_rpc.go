@@ -203,7 +203,7 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 		if logicalErr != nil {
 			return nil, logicalErr
 		}
-		return s.physicalLogicalIndex(logicalIndex, machine, id)
+		return s.logicalHistory().PhysicalLogicalIndex(logicalIndex, machine, id)
 	}
 	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, s.extensionHidesConversation, s.archive().Has, func(ctx context.Context, machine, id string) bool {
 		_, ok, err := s.deletedConversation(ctx, machine, id)
@@ -225,7 +225,7 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 		return spaces, leaders
 	}).SpaceDomain(func(ctx context.Context, sp string) string {
 		e, _ := s.trackEntryOf(ctx, sp)
-		return conversationhistory.ExplicitSpaceDomain(sp, e.Config.Domain)
+		return conversationhistory.ResolvedSpaceDomain(sp, e.Config.Domain)
 	}).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 

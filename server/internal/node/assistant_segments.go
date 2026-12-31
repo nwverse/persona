@@ -134,7 +134,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 		}
 		ctx = context.WithValue(ctx, workspaceRuntimeKey{}, h)
 	}
-	return nodeassistant.SegmentRequest(ctx, method, p, n.state, n.handleMethod, n.assistantExec().Segments().Start, n.segmentInputAccepted, n.echoes.AcceptedRecord, n.isOwnerAssistantOrSpacePath)
+	return nodeassistant.SegmentRequest(ctx, method, p, n.state, n.handleMethod, n.assistantExec().Segments().Start, n.segmentInputAccepted, n.echoes.AcceptedRecord, n.guestPaths(nil).OwnerPath)
 }
 
 // preparesSegments is a CLI the node prepares and retires segments of in processes of its own.
@@ -156,7 +156,7 @@ func (n *Node) segmentShellAgent(ctx context.Context, launcher string) string {
 	if argv() {
 		return "codex"
 	}
-	if detail, _ := n.launcherProbeCached(ctx, launcher); detail.Agent != "" {
+	if detail, _ := n.launcherConfig().ProbeCached(ctx, launcher, n.keptProbe); detail.Agent != "" {
 		return detail.Agent
 	}
 	if !n.knownLauncher(ctx, launcher) {
@@ -165,7 +165,7 @@ func (n *Node) segmentShellAgent(ctx context.Context, launcher string) string {
 	if argv() {
 		return "codex"
 	}
-	return n.agentKindOf(launcher, "")
+	return n.launcherConfig().AgentKind(launcher, "")
 }
 
 // segmentRuntime is a CLI behind a runtime that knows more of a conversation than the row it lists.

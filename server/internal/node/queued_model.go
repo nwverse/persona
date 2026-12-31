@@ -167,7 +167,7 @@ func (p terminalEditPort) CurrentModel(id string) (string, string) {
 	return st.Launcher(), cmp.Or(n.shownModel(id, n.transcriptModel(id)), st.Model())
 }
 func (p terminalEditPort) ResolveModel(ctx context.Context, launcher, model string) (string, error) {
-	return p.n.resolveClaudeModelArg(ctx, launcher, model)
+	return p.n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, model)
 }
 func (p terminalEditPort) LiveProcess(ctx context.Context, id string) (int, string) {
 	proc := p.n.liveClaudeProcessInfo(ctx, id)
@@ -204,7 +204,7 @@ func (p terminalEditPort) ReportModeRestart(id, mode, outcome, reason string) {
 	p.n.reportModeRestart(id, mode, outcome, reason)
 }
 func (p terminalEditPort) IsGuest(id string) bool {
-	guest, _, _, _, _ := p.n.guestSessionInfo(id, "")
+	guest, _, _, _, _ := p.n.guests(nil).Resolve(id, "")
 	return guest
 }
 func (p terminalEditPort) IsDispatchReadonly(id string) bool { return p.n.isReadonlyProtected(nil, id) }

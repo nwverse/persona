@@ -835,17 +835,17 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 }
 
 // Forwarders for the files that still use logical history's old root names; they are the move's debt, listed in
-// logicalhistory.map's header. visibleSegments and physicalHistoryCall serve files of the to-do, task and supervise
+// logicalhistory.map's header. visibleSegments and PhysicalHistoryCall serve files of the to-do, task and supervise
 // lane (#19908: supervise_owner_result.go, todo_context_snapshot.go) until that lane can name the component, and
 // visibleSegments also conversations_switch_fresh_segment_test.go, whose import of the component would add a root
-// test line. physicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
+// test line. PhysicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
 // (kernel/assembly/topics.go), and logicalPageLimit, a one-line copy over histguard's, the root's topics test
 // (conversation_topics_test.go), until those files are next edited.
 func visibleSegments(c *db.LogicalConversation) []logwire.Segment {
 	return logicalhistory.VisibleSegments(c)
 }
 
-func (s *Service) physicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
+func (s *Service) PhysicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
 	return s.logicalHistory().PhysicalCall(ctx, machine, method, p, out)
 }
 
@@ -878,7 +878,7 @@ func (s *Service) segmentEngine(ctx context.Context, machine string) func(string
 // followsDefault is whether conversation session on machine follows its model purpose's default, and that purpose.
 func (s *Service) followsDefault(ctx context.Context, machine, session string) (follows bool, purpose string) {
 	cfg, purposeMachine := s.settings(ctx), machine
-	main := cfg.Main != "" && session == cfg.Main && s.sameConversationMachine(session, cfg.mainRouteMachine(), machine)
+	main := cfg.Main != "" && session == cfg.Main && s.logicalHistory().SameConversationMachine(session, cfg.mainRouteMachine(), machine)
 	if main {
 		purposeMachine = cfg.mainRouteMachine()
 	}
@@ -1235,7 +1235,7 @@ func (w historyWire) PhysicalSameMachine(a, b string) bool { return w.physicalSa
 func (w historyWire) PhysicalAliases(machine string) []string { return w.physicalAliases(machine) }
 
 func (w historyWire) PhysicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
-	return w.physicalLogicalIndex(index, machine, session)
+	return w.logicalHistory().PhysicalLogicalIndex(index, machine, session)
 }
 
 func (w historyWire) LogicalCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
@@ -1445,7 +1445,7 @@ func (w historyWire) RootMachine(machine, session string) string {
 	return w.rootMachine(machine, session)
 }
 func (w historyWire) SameConversationMachine(session, a, b string) bool {
-	return w.sameConversationMachine(session, a, b)
+	return w.logicalHistory().SameConversationMachine(session, a, b)
 }
 func (w historyWire) IsConfirmedVisitor(ctx context.Context, machine, id string) bool {
 	return w.isConfirmedVisitor(ctx, machine, id)

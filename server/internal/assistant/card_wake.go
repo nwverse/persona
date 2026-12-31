@@ -221,7 +221,7 @@ func (s *Service) cardWakeFollowupCopy(ctx context.Context, lang i18n.Lang, mach
 func (s *Service) recoverCardWakes(ctx context.Context, machine string, sess proto.Session) {
 	failed := sess.TurnError != "" && sess.TurnErrorKind != proto.TurnErrorNoOutput
 	if missingreply.Stopped(sess) || sess.Status == proto.StatusWorking || sess.Starting || todoruntime.BackgroundRunning(sess) ||
-		len(sess.Queued) > 0 || failed && (sess.TurnErrorResumes || sess.Status == proto.StatusBlocked) {
+		proto.HasQueuedInput(sess) || failed && (sess.TurnErrorResumes || sess.Status == proto.StatusBlocked) {
 		return
 	}
 	to := sess.SessionID
@@ -350,8 +350,7 @@ func (s *Service) escalateCardWakeWithContext(ctx context.Context, machine strin
 		s.askChanged(ctx)
 		return true
 	}
-	// An internal card falls back to the in-app controls. No approval is
-	end, m, onChain := s.fleet.cards.EndWakeUndecided(msg.wake(wake.To), askRemindMax, time.Now())
+	end, m, onChain := s.fleet.cards.EndWakeUndecided(msg.wake(wake.To), askRemindMax, time.Now(), s.lang(ctx))
 	ix := m.Ix
 	switch end {
 	case cardbook.WakeParked:

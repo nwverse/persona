@@ -99,7 +99,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 		return fmt.Errorf("guest sessions cannot switch models")
 	}
 	rawModel := strings.TrimSpace(model)
@@ -108,7 +108,7 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *recordwir
 			// A tier alias on a gateway provider is its model for that tier (#10365); one it names none for is left out as a
 			// start leaves out its --model: `/model default` puts the session back on the provider's default, and no alias
 			// reaches the gateway as a model's name.
-			model = cmp.Or(n.claudeModelArg(st.Launcher(), rawModel), "default")
+			model = cmp.Or(n.launcherConfig().ClaudeModelArg(st.Launcher(), rawModel), "default")
 		}
 	}
 	cmd, err := modelswitch.ModelCommand(model)
@@ -205,11 +205,11 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return false, false, "", err
 	}
-	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
+	isGuest, _, _, _, _ := n.guests(nil).Resolve(id, "")
 	if isGuest && strings.TrimSpace(model) != "" {
 		return false, false, "", fmt.Errorf("guest sessions cannot switch models")
 	}
-	if err := modelpool.ModeChangeRefusal(ctx, id, mode, isGuest, n.isVisitorSession, n.isRouterSession, n.isDispatchReadonly); err != nil {
+	if err := modelpool.ModeChangeRefusal(ctx, id, mode, isGuest, n.sessionFlags().Visitor, n.sessionFlags().Router, n.isDispatchReadonly); err != nil {
 		return false, false, "", err
 	}
 	if queued == nil && !n.isAssistantSession(id) && !isGuest {
@@ -251,7 +251,7 @@ func (n *Node) setModelAndModes(ctx context.Context, id, model, mode, effort str
 			if m != "" {
 				if n.state != nil {
 					if st, ok := n.state.Get(id); ok {
-						m = cmp.Or(n.claudeModelArg(st.Launcher(), m), "default")
+						m = cmp.Or(n.launcherConfig().ClaudeModelArg(st.Launcher(), m), "default")
 					}
 				}
 				if _, err := modelswitch.ModelCommand(m); err != nil {
@@ -317,12 +317,12 @@ func (n *Node) adoptClaudeTerminalModel(s *proto.Session, m quickMeta, pass *lis
 	if !ok || st.Launcher() == "" || m.claudeModelSetAt.IsZero() || s.Assistant || n.isAssistantSessionIn(id, pass) || n.runtimeAssistantIn(id, pass) {
 		return
 	}
-	if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest {
+	if guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); guest {
 		return
 	}
 	model := "" // "default": the launcher's
 	if !modelswitch.IsDefaultAlias(m.claudeModelSet) {
-		model = n.claudeModelArg(st.Launcher(), m.claudeModelSet)
+		model = n.launcherConfig().ClaudeModelArg(st.Launcher(), m.claudeModelSet)
 	}
 	pending, pendingAt := "", time.Time{}
 	n.mu.Lock()
