@@ -22,11 +22,36 @@ import (
 // ruledDevices are devices with one folder rule on the computer box, which know the chats known as the bot's from the lists before.
 type ruledDevices struct {
 	*lookupTestDevices
-	rule  atomic.Pointer[proto.HiddenAgentDir]
-	known []string
+	// homeless: the computer has not said where its home is, so what the rule is for is known only by blocks.
+	homeless bool
+	oneList  bool // the hub takes the archived rows in one list with the others, as an older one does
+	rule     atomic.Pointer[proto.HiddenAgentDir]
+	known    []string
+	// proven are sessions that the computer has said to be nobody's.
+	proven atomic.Pointer[[]string]
 	// asked is called whenever the rules are read, as the decoration of every row does.
 	asked atomic.Pointer[func()]
+	asks  atomic.Pointer[func() []string] // what LearnBotChats was given
 }
+
+func (d *ruledDevices) LearnBotChats(machine string, _ any, kept func() []string) {
+	if machine == "box" {
+		d.asks.Store(&kept)
+	}
+}
+
+func (d *ruledDevices) UnknownOwners(machine string) func(session, folder string) bool {
+	if !d.blocks(machine, "") {
+		return nil
+	}
+	return func(session, folder string) bool {
+		proven := d.proven.Load()
+		return d.blocks(machine, folder) && !slices.Contains(d.known, session) && (proven == nil || !slices.Contains(*proven, session))
+	}
+}
+
+// nobodys has the computer say that these sessions are nobody's.
+func (d *ruledDevices) nobodys(sessions ...string) { d.proven.Store(&sessions) }
 
 func (d *ruledDevices) blocks(machine, folder string) bool {
 	rule := d.rule.Load()
@@ -34,6 +59,9 @@ func (d *ruledDevices) blocks(machine, folder string) bool {
 }
 
 func (d *ruledDevices) HiddenAgentDirs(_ context.Context, machine string) ([]proto.HiddenAgentDir, string, error) {
+	if rule := d.rule.Load(); d.homeless && rule != nil && machine == "box" {
+		return []proto.HiddenAgentDir{{Pattern: "~/helper", Enabled: true, Action: rule.Action}}, "", nil
+	}
 	if asked := d.asked.Swap(nil); asked != nil {
 		defer (*asked)() // what is said of the row by this read is from before
 	}
@@ -47,8 +75,8 @@ func (d *ruledDevices) BlocksAgentFolder(machine, folder string) bool {
 	return d.blocks(machine, folder)
 }
 
-func (d *ruledDevices) BlockedBotChat(machine, _, folder string) (proto.BotRef, bool) {
-	return proto.BotRef{}, d.blocks(machine, cmp.Or(folder, "/nowhere"))
+func (d *ruledDevices) BlockedBotChat(machine, session, folder string) (proto.BotRef, bool) {
+	return proto.BotRef{}, d.blocks(machine, cmp.Or(folder, "/nowhere")) || d.blocks(machine, "") && slices.Contains(d.known, session)
 }
 
 func (d *ruledDevices) BlockedBotChats(machine string) []string {
@@ -66,10 +94,15 @@ func (d *ruledDevices) set(action string) {
 	d.rule.Store(&proto.HiddenAgentDir{Pattern: "/bots/helper", Enabled: true, Action: action})
 }
 
-func ruledLookup(t *testing.T) (*ruledDevices, fleetLookupBus) {
+func ruledLookup(t *testing.T, notKept ...string) (*ruledDevices, fleetLookupBus) {
+	t.Helper()
+	return ruledLookupOn(t, false, notKept...)
+}
+
+func ruledLookupOn(t *testing.T, oneList bool, notKept ...string) (*ruledDevices, fleetLookupBus) {
 	t.Helper()
 	row := func(machine, id, folder, bot string) proto.Session {
-		s := proto.Session{MachineID: machine, SessionID: id, Title: "SECRET " + id, Cwd: folder, Status: proto.StatusIdle, UpdatedAt: time.Now().Add(-time.Hour).UTC()}
+		s := proto.Session{MachineID: machine, SessionID: id, SourceKind: proto.SourceRuntime, SourceInstanceID: proto.EngineOrca, Title: "SECRET " + id, Cwd: folder, Status: proto.StatusIdle, UpdatedAt: time.Now().Add(-time.Hour).UTC()}
 		if bot != "" {
 			s.SetBot(&proto.BotRef{ID: proto.BotID(bot), Name: "Helper"})
 		}
@@ -81,11 +114,15 @@ func ruledLookup(t *testing.T) (*ruledDevices, fleetLookupBus) {
 		return s
 	}
 	store := newHandoffTestStore()
+	other := archived(row("box", "other-tool", "/bots/helper", ""), true)
+	other.SourceInstanceID = "another"
 	// What the archive keeps of chats that the computer lists no more: a bot's, one that was put back, one from before records said whose
-	// it is, and a session of nobody's in the same folder.
-	seedLookupArchives(t, store, archived(row("box", "old", "/bots/helper", "b1"), true), archived(row("box", "put-back", "/bots/helper", "b1"), false),
-		archived(row("box", "from-before", "/bots/helper", ""), true), archived(row("box", "old-plain", "/bots/helper", ""), true))
-	devs := &ruledDevices{known: []string{"from-before", "elsewhere"}, lookupTestDevices: &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{
+	// it is, two that nobody has said it of, one of them put back, one in another folder, and one of another tool's.
+	kept := []proto.Session{archived(row("box", "old", "/bots/helper", "b1"), true), archived(row("box", "put-back", "/bots/helper", "b1"), false),
+		archived(row("box", "from-before", "/bots/helper", ""), true), archived(row("box", "old-plain", "/bots/helper", ""), true), archived(row("box", "back-plain", "/bots/helper", ""), false),
+		archived(row("box", "old-site", "/work/site", ""), true), other, archived(row("remote", "elsewhere-old", "/bots/helper", ""), true)}
+	seedLookupArchives(t, store, slices.DeleteFunc(kept, func(s proto.Session) bool { return slices.Contains(notKept, s.SessionID) })...)
+	devs := &ruledDevices{oneList: oneList, known: []string{"from-before", "elsewhere"}, lookupTestDevices: &lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{
 		"box": {row("box", "home", "/bots/helper", "b1"), row("box", "plain", "/bots/helper", ""), working(row("box", "second", "/bots/second", "b2")),
 			working(row("box", "elsewhere", "/work/site", "b1"))},
 		"remote": {row("remote", "home", "/bots/helper", "b1")},
@@ -94,24 +131,27 @@ func ruledLookup(t *testing.T) (*ruledDevices, fleetLookupBus) {
 }
 
 // A chat of a blocked bot has no row by its id either, listed by a computer that is away or older, or made of what the archive keeps.
-// A session of nobody's in that folder, another bot's chat and the same chat on another computer are read as before, and so is this
-// one when the rule only hides and once it is lifted.
+// Nor has one that the archive has from Orca in that folder as long as nobody has said whose it is. It has one as soon as its computer says
+// that it is nobody's, while the rule stands. Another tool's session and one that the computer lists there, a record in another folder,
+// another bot's chat and the same chat on another computer are read as before, and so are all when the rule only hides and once it is lifted.
 func TestFleetSessionLookupOfABlockedBot(t *testing.T) {
 	devs, b := ruledLookup(t)
 	want := func(what string, hidden bool, gone ...string) {
 		t.Helper()
-		for _, id := range []string{"home", "old", "put-back", "from-before", "elsewhere", "plain", "old-plain", "second"} {
+		for _, id := range []string{"home", "old", "put-back", "from-before", "elsewhere", "plain", "old-plain", "back-plain", "old-site", "other-tool", "second"} {
 			got := b.lookup(t, "box", wireids.SessionID(id))
 			if (got == nil) != slices.Contains(gone, id) {
 				t.Errorf("%s: %s: %+v", what, id, got)
-			} else if got != nil && got.HiddenByDirectory() != (hidden && id != "second" && id != "elsewhere") {
+			} else if got != nil && got.HiddenByDirectory() != (hidden && !slices.Contains([]string{"second", "elsewhere", "old-site"}, id)) {
 				t.Errorf("%s: %s is hidden: %t", what, id, got.HiddenByDirectory())
 			}
 		}
-		if got := b.lookup(t, "remote", "home"); got == nil || got.HiddenByDirectory() {
-			t.Errorf("%s: the same chat on another computer: %+v", what, got)
+		for _, id := range []wireids.SessionID{"home", "elsewhere-old"} {
+			if got := b.lookup(t, "remote", id); got == nil || got.HiddenByDirectory() {
+				t.Errorf("%s: %s on another computer: %+v", what, id, got)
+			}
 		}
-		for path, ids := range map[string][]string{"/api/v1/sessions/archived": {"old", "from-before", "old-plain"}, "/api/v1/agents/highlights": {"elsewhere", "second"}} {
+		for path, ids := range map[string][]string{"/api/v1/sessions/archived": {"old", "from-before", "old-plain", "old-site", "other-tool"}, "/api/v1/agents/highlights": {"elsewhere", "second"}} {
 			reply, err := buswire.Call(b.ctx, b.peer, assistantwire.HTTPMethod, assistantwire.HTTPRequest{Method: http.MethodGet, Path: path, Query: "include_hidden=1"})
 			if err != nil || reply.Status != http.StatusOK {
 				t.Fatalf("%s: %s: %d, %v", what, path, reply.Status, err)
@@ -125,7 +165,12 @@ func TestFleetSessionLookupOfABlockedBot(t *testing.T) {
 	}
 	want("no rule", false)
 	devs.set(proto.AgentDirBlock)
-	want("blocked", true, "home", "old", "put-back", "from-before", "elsewhere")
+	want("blocked", true, "home", "old", "put-back", "from-before", "elsewhere", "old-plain", "back-plain")
+	devs.nobodys("old-plain")
+	want("one is seen to be nobody's", true, "home", "old", "put-back", "from-before", "elsewhere", "back-plain")
+	devs.nobodys("old-plain", "back-plain", "old", "from-before") // what is known of a bot's stands
+	want("both are", true, "home", "old", "put-back", "from-before", "elsewhere")
+	devs.nobodys()
 	devs.set(proto.AgentDirHide)
 	want("only hidden", true)
 	devs.set("")
@@ -135,7 +180,7 @@ func TestFleetSessionLookupOfABlockedBot(t *testing.T) {
 // The rule is looked at after the row: one set while a read is being answered holds for it.
 func TestFleetSessionLookupWhileItsBotIsBlocked(t *testing.T) {
 	devs, b := ruledLookup(t)
-	for _, id := range []wireids.SessionID{"home", "old", "put-back", "from-before"} {
+	for _, id := range []wireids.SessionID{"home", "old", "put-back", "from-before", "old-plain", "back-plain"} {
 		var set atomic.Bool
 		rule := func() { devs.set(proto.AgentDirBlock); set.Store(true) }
 		devs.asked.Store(&rule)
@@ -150,27 +195,33 @@ func TestFleetSessionLookupWhileItsBotIsBlocked(t *testing.T) {
 	}
 }
 
-// The lists of the computer, the archived one too, are told without the chats as soon as the rule is set.
-func TestFleetListsOfABlockedBot(t *testing.T) {
-	devs, b := ruledLookup(t)
-	told := func(what, listed, archived string) {
-		t.Helper()
-		for want := [2]string{listed, archived}; b.told.of("box") != want; {
-			if err := b.peer.Notify(assistantwire.EventFleetSessionsResync, assistantwire.FleetSessionsResync{MachineID: "box"}); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-b.told.changed:
-			case <-b.ctx.Done():
-				t.Fatalf("%s: told %q, want %q", what, b.told.of("box"), want)
-			}
+// wantTold waits until the ids of the rows and of the archived ones that the hub was told last of box are these.
+func (b fleetLookupBus) wantTold(t *testing.T, what, listed, archived string) {
+	t.Helper()
+	for want := [2]string{listed, archived}; b.told.of("box") != want; {
+		if err := b.peer.Notify(assistantwire.EventFleetSessionsResync, assistantwire.FleetSessionsResync{MachineID: "box"}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-b.told.changed:
+		case <-b.ctx.Done():
+			t.Fatalf("%s: told %q, want %q", what, b.told.of("box"), want)
 		}
 	}
-	told("no rule", "elsewhere home plain put-back second", "from-before old old-plain")
+}
+
+// The lists of the computer, the archived one too, are told without the chats as soon as the rule is set, and with those that turn out to be
+// nobody's as soon as the computer has said so.
+func TestFleetListsOfABlockedBot(t *testing.T) {
+	devs, b := ruledLookup(t)
+	b.wantTold(t, "no rule", "back-plain elsewhere home plain put-back second", "from-before old old-plain old-site other-tool")
 	devs.set(proto.AgentDirBlock)
-	told("blocked", "plain second", "old-plain")
+	b.wantTold(t, "blocked", "plain second", "old-site other-tool")
+	devs.nobodys("back-plain", "old-plain")
+	b.wantTold(t, "seen to be nobody's", "back-plain plain second", "old-plain old-site other-tool")
+	devs.nobodys()
 	devs.set("")
-	told("lifted", "elsewhere home plain put-back second", "from-before old old-plain")
+	b.wantTold(t, "lifted", "back-plain elsewhere home plain put-back second", "from-before old old-plain old-site other-tool")
 }
 
 var _ assistant.AgentDirs = (*ruledDevices)(nil)
@@ -213,4 +264,48 @@ func (f *fleetTold) of(machine string) [2]string {
 		return (*lists)[machine]
 	}
 	return [2]string{}
+}
+
+// The chats known as a bot's are left out also when no row is there to look at that says whose it is: the archive has the last of them, in a
+// record from before records did.
+func TestFleetArchiveOfABlockedBotAlone(t *testing.T) {
+	devs, b := ruledLookup(t, "old", "put-back", "back-plain", "old-site", "other-tool")
+	devs.nobodys("old-plain")
+	devs.mu.Lock()
+	devs.rows["box"] = nil
+	devs.mu.Unlock()
+	b.wantTold(t, "no rule", "", "from-before old-plain")
+	devs.set(proto.AgentDirBlock)
+	b.wantTold(t, "blocked", "", "old-plain")
+	if row := b.lookup(t, "box", "from-before"); row != nil {
+		t.Errorf("read by its id: %+v", row)
+	}
+	devs.set(proto.AgentDirHide)
+	b.wantTold(t, "only hidden", "", "from-before old-plain")
+}
+
+// While a folder is blocked the computer is asked whose chats the archive's sessions from its Orca are, and of no other session.
+func TestFleetAsksWhoseChatsTheArchiveHas(t *testing.T) {
+	devs, b := ruledLookup(t)
+	b.wantTold(t, "no rule", "back-plain elsewhere home plain put-back second", "from-before old old-plain old-site other-tool")
+	devs.set(proto.AgentDirBlock)
+	b.wantTold(t, "blocked", "plain second", "old-site other-tool")
+	want := []string{"back-plain", "from-before", "old", "old-plain", "old-site", "put-back"}
+	if kept := devs.asks.Load(); kept == nil || !slices.Equal(slices.Sorted(slices.Values((*kept)())), want) {
+		t.Errorf("asked about %v, want %v", kept, want)
+	}
+}
+
+// So it is for a hub that takes the archived rows in one list with the others.
+func TestFleetAsksForAnOlderHubToo(t *testing.T) {
+	devs, b := ruledLookupOn(t, true)
+	b.wantTold(t, "no rule", "back-plain elsewhere from-before home old old-plain old-site other-tool plain put-back second", "")
+	devs.set(proto.AgentDirBlock)
+	b.wantTold(t, "blocked", "old-site other-tool plain second", "")
+	want := []string{"back-plain", "from-before", "old", "old-plain", "old-site", "put-back"}
+	if kept := devs.asks.Load(); kept == nil || !slices.Equal(slices.Sorted(slices.Values((*kept)())), want) {
+		t.Errorf("asked about %v, want %v", kept, want)
+	}
+	devs.nobodys("old-plain", "back-plain")
+	b.wantTold(t, "seen to be nobody's", "back-plain old-plain old-site other-tool plain second", "")
 }

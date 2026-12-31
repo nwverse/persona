@@ -179,8 +179,8 @@ func TestInboxMailOffThePageLookupsAreBounded(t *testing.T) {
 		h.in.mail.box[uid] = false
 	}
 	ctx := context.Background()
-	h.Service.settleMailOffPage(ctx, a, now)
-	h.Service.settleMailOffPage(ctx, a, now.Add(time.Minute))
+	h.Service.inbox.sources.SettleMailOffPage(ctx, a, now)
+	h.Service.inbox.sources.SettleMailOffPage(ctx, a, now.Add(time.Minute))
 	asks := h.in.mail.flagAsks
 	if len(asks) != 2 || len(asks[0].UIDs) != assistantwire.InboxMailFlagsMost || len(asks[1].UIDs) != assistantwire.InboxMailFlagsMost {
 		t.Fatalf("lookups: %d, sizes %v", len(asks), func() (n []int) {
@@ -219,7 +219,7 @@ func TestInboxMailOpenItemsDoNotGrowWithTheMailbox(t *testing.T) {
 		}
 		h.in.mu.Unlock()
 		h.Service.inbox.sources.Mail(a, slices.Clone(box[max(len(box)-page, 0):]), now)
-		h.Service.settleMailOffPage(ctx, a, now)
+		h.Service.inbox.sources.SettleMailOffPage(ctx, a, now)
 		h.Service.inbox.Hold()
 		for _, it := range h.Service.inbox.look().Items() {
 			if it.Open() && it.Tier == "" {

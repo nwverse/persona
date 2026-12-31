@@ -218,7 +218,7 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 	e.f.setSessions("mac",
 		proto.Session{MachineID: "mac", SessionID: "s-ask", State: proto.StateNeedsYou},
 		proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking},
-		proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle},
+		proto.Session{MachineID: "mac", SessionID: "s-wait", State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true},
 		proto.Session{MachineID: "mac", SessionID: "s-p", State: proto.StateIdle,
 			Subagents: []proto.Subagent{{ID: "a1", SessionID: "s-p@a1", Description: "Search", Running: true}}})
 	on := func(lead string, sids ...string) func(*Todo) {
@@ -230,12 +230,12 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 			}
 		}
 	}
-	e.task("Stopped", on("conv_lead_a", "s-idle"))
+	e.task("Scheduled wait", on("conv_lead_a", "s-wait"))
 	e.task("Asks while another works", on("conv_lead_b", "s-ask", "s-run"))
 	tr := e.tree()
 	a, b, sec := tr.Directions[0], tr.Directions[1], tr.Directions[2]
-	if a.Counts.Working != 1 || a.Running {
-		t.Fatalf("A, a working task with nothing at work: counts %+v, running %v", a.Counts, a.Running)
+	if a.Counts.Working != 1 || !a.Running || a.Executing == nil || *a.Executing || !a.Tasks[0].Agents[0].BackgroundWaiting {
+		t.Fatalf("A, an open task with a scheduled wait: %+v", a)
 	}
 	if b.Counts.Working != 0 || b.Counts.NeedsYou != 1 || !b.Running {
 		t.Fatalf("B, a task that needs the user with an Agent at work: counts %+v, running %v", b.Counts, b.Running)
@@ -909,14 +909,9 @@ func TestDirectionTreeSupervisorHeldDirectAndFoldedSubagentCards(t *testing.T) {
 	)
 
 	// Fold s-alpha-sub under s-alpha-parent, through the task Agent s-alpha-mid, as fleet_fold does on the hub.
-	e.s.fleet.foldMu.Lock()
-	if e.s.fleet.folds == nil {
-		e.s.fleet.folds = map[string]fleetinventory.Fold{}
-	}
-	e.s.fleet.folds["mac"] = fleetinventory.FoldSessions([]proto.Session{
+	e.s.foldInventory("mac", []proto.Session{
 		{SessionID: "s-alpha-parent"}, {SessionID: "s-alpha-mid", ParentSessionID: "s-alpha-parent"}, {SessionID: "s-alpha-sub", ParentSessionID: "s-alpha-mid"},
-	}, nil)
-	e.s.fleet.foldMu.Unlock()
+	})
 
 	putIX := func(id, sid, tool string, delegating, claimed bool, at time.Time, rt cardbooktest.Route) {
 		pendCard(e.s, cardbooktest.Card{Claimed: claimed, Route: rt, Ix: proto.Interaction{ID: id, MachineID: "mac", SessionID: sid, Kind: proto.IxPermission, ToolName: tool, Delegating: delegating, CreatedAt: at, ExpiresAt: now.Add(time.Hour)}})
@@ -1035,18 +1030,19 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 	e.s.todos.activeBySession[[2]string{"mac", "s-parent"}] = id
 	e.s.todos.mu.Unlock()
 
-	e.s.fleet.foldMu.Lock()
-	if e.s.fleet.folds == nil {
-		e.s.fleet.folds = map[string]fleetinventory.Fold{}
-	}
-	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent"}
+	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent", MachineID: "worker-box"}
 	child.SetParentMachineID("mac")
-	e.s.fleet.folds["worker-box"] = fleetinventory.FoldFleet(map[string][]proto.Session{
-		"mac": {{SessionID: "s-parent"}}, "worker-box": {child},
-	}, nil)["worker-box"]
-	e.s.fleet.foldMu.Unlock()
-
-	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-parent", State: proto.StateNeedsYou, PendingInteractions: 1})
+	parent := proto.Session{MachineID: "mac", SessionID: "s-parent", State: proto.StateNeedsYou, PendingInteractions: 1}
+	e.f.setSessions("mac", parent)
+	// Seed the missing parent machine's entries exactly as foldSeedMachine does from its list, then fold the
+	// cross-machine child through the production book so its placement carries the mac parent.
+	seedMac := func(machine string) []fleetinventory.Entry {
+		if machine == "mac" {
+			return fleetinventory.Entries([]proto.Session{parent}, nil)
+		}
+		return nil
+	}
+	e.s.fleet.foldBook.FoldWithRetained("worker-box", []proto.Session{child}, nil, nil, seedMac, nil, foldEffects{s: e.s})
 	e.s.directionTreeSync(ctx)
 
 	var moves uint64

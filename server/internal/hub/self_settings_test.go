@@ -45,7 +45,6 @@ func TestSelfSettingsToolOnlyForAssistant(t *testing.T) {
 
 func TestSettingsV2HubCatalog(t *testing.T) {
 	h := newTestHub(t)
-	h.push.store = newGradingStore()
 	fakeExtOf(h).on(extwire.HubSettingsList, func(json.RawMessage) (any, error) {
 		return struct {
 			Settings []extwire.Setting `json:"settings"`

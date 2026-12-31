@@ -38,8 +38,8 @@ older version can still use.
 | `tls/` | [Hub](../../server/internal/hub/tlscert.go) | Yes | Yes | Hub TLS identity and trust material used by paired clients. |
 | `docker/db-password` | [Container installer](../../deploy/docker/personad.sh) | Yes | Yes | Password for the managed Postgres cluster, kept with its Hub configuration. |
 | `hub.machines_kept/` | [Hub and legacy restore tooling](../../server/internal/operations/backup/files.go) | Yes | Yes | Retained machine ownership files on older installs. Current ownership is in Postgres. |
-| `apns.json` | [Hub push delivery](../../server/internal/hub/push.go) | Yes | Yes | Hub configuration for direct Apple push delivery. |
-| `apns_key.p8` | [Hub push delivery](../../server/internal/hub/push.go) | Yes | Yes | Conventional signing key file for the Hub's direct Apple pushes. |
+| `apns.json` | [Hub push delivery](../../server/internal/hub/push/push.go) | Yes | Yes | Hub configuration for direct Apple push delivery. |
+| `apns_key.p8` | [Hub push delivery](../../server/internal/hub/push/push.go) | Yes | Yes | Conventional signing key file for the Hub's direct Apple pushes. |
 | `tailcat-hub.json` | [Manager migration](../../server/internal/managerconf/files.go) | Yes | Yes | Hub-side tunnel identity that older builds or the Manager file migration may still read. |
 | `handles.key` | [Manager migration](../../server/internal/managerconf/files.go) | Yes | Yes | Legacy knowledge-base identity key that can be copied into the built-in Manager. |
 | `devices.json` | [Hub migration](../../server/internal/hub/legacy.go) | Yes | Yes | Device registrations that a Hub may still import into Postgres. |
@@ -186,8 +186,8 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `model-settings.key` | [Node launchers](../../server/internal/node/launcher_settings.go) | No | No | Node-local signing key for generated launcher settings. |
 | `agent-plugin/` | [Node Agent integration](../../server/internal/node/agentplugin.go) | No | No | Generated Agent skill and hook package belongs to the Node: versioned plugin directories built from the built-in skills and the extension skills for Agents kept in `agent-plugin/extension-skills` (a round's files wait in `agent-plugin/extension-skills.incoming` until it finishes), which the manager sends again when the computer connects. |
 | `agent-rules.md` | [Node Agent dispatch](../../server/internal/node/agent_dispatch_guard.go) | No | No | Optional instructions for Agent dispatch are configured on the Node. |
-| `agent-mcp-policy.json` | [Node Agent MCP exposure](../../server/internal/node/agent_mcp_policy.go) | No | No | Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions. It is read on the Node and stays there during Hub upgrades and rollbacks. |
-| `mcp-allow-*.json` | [Node Agent MCP exposure](../../server/internal/node/agent_mcp_policy.go) | No | No | Generated `0600` configs with only the explicitly allowed third-party MCP definitions. They are content-addressed, may contain copied server environment values, and are rebuilt from the CLI registrations; they are never included in a backup payload. |
+| `agent-mcp-policy.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/agent_policy.go) | No | No | Optional node-local launcher and workspace rules for third-party MCP exposure on new Agent sessions. It is read on the Node and stays there during Hub upgrades and rollbacks. |
+| `mcp-allow-*.json` | [Node Agent MCP exposure](../../server/internal/node/mcpcatalog/claude_exposure.go) | No | No | Generated `0600` configs with only the explicitly allowed third-party MCP definitions. They are content-addressed, may contain copied server environment values, and are rebuilt from the CLI registrations; they are never included in a backup payload. |
 | `agent-sandbox.on` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Local Agent sandbox opt-in belongs to the computer. |
 | `agent-sandbox-status.json` | [Node Agent sandbox](../../server/internal/node/agentsandbox.go) | No | No | Node-local Agent sandbox status for running sessions. |
 | `agent-dirs-blocked.json` | [Node Agent visibility](../../server/internal/node/agentdirs.go) | No | No | Local policy for which Agent directories the Node exposes. |

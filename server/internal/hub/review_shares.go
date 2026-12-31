@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 )
@@ -145,8 +146,8 @@ func (host reviewHost) BeginDigest(ctx context.Context) (func(), bool) {
 }
 
 func (host reviewHost) Notify(request extwire.NotifyRequest) (string, bool, error) {
-	request.Body = fitBody(request, "")
-	result, err := host.hub.deliverNotify(request, "", "", "")
+	request.Body = push.FitNotifyBody(request, "")
+	result, err := host.hub.notices().DeliverRequest(request, "", "", "", nil)
 	return request.Body, result.Sent, err
 }
 

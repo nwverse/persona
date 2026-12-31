@@ -83,7 +83,7 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.
 	}
 	wg.Wait()
 
-	rc := s.entityReconContext(ctx)
+	rc := s.inbox.sources.EntityReconContext(ctx)
 	s.inbox.SyncRuleVisibility(ctx)
 	a := b.sorter.Admit(batch, todo, verdicts, rc)
 	for _, line := range a.News() {

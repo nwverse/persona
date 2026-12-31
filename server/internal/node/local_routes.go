@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"slices"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -146,7 +148,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			machine := n.machineID
 			n.mu.Unlock()
-			pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": pidPayload()}
+			pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": os.Getpid()}
 			if n.bin != "" {
 				pong["bin"] = n.bin
 			}
@@ -158,7 +160,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			var target nodeclient.UpdateInventoryTarget
 			if err := json.Unmarshal(req.Input, &target); err != nil {
 				resp = map[string]any{"error": "invalid explicit update inventory target"}
-			} else if inventory, err := n.updateInventory(ctx, target); err != nil {
+			} else if inventory, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, doctor.UpdateProcessCensus); err != nil {
 				resp = map[string]any{"error": err.Error()}
 			} else {
 				resp = inventory
@@ -168,7 +170,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
 			resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
 		case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
-			if check, ok := n.codexHooksCheckIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default)); ok {
+			if check, ok := doctor.CodexHooksCheck(ctx, i18n.Resolve(req.Locale).Or(i18n.Default), codexHookSource{n: n}); ok {
 				resp = check
 			} else {
 				resp = map[string]any{}
@@ -601,7 +603,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"ok": false, "error": asideScriptRefusal}
 				break
 			}
-			if bundleResp, bundlePostWrite, handled := handleBundleSockRequest(ctx, n.reload, req); handled {
+			if bundleResp, bundlePostWrite, handled := n.reload.bundleUpdate().HandleSock(ctx, req.Kind, req.Input); handled {
 				resp = bundleResp
 				postWrite = bundlePostWrite
 			} else {

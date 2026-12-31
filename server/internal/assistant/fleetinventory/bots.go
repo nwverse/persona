@@ -137,11 +137,12 @@ func BlockedChats(devices any) BlocksChat {
 	return nil
 }
 
-// BlockedBots are the keys of the chats of bots in a blocked folder on machine, which nobody is given a row of: not in a list, not
-// archived, and not by its id. Their computer leaves them out itself. This is for the moment before it does, for one that is away or
-// older, and for the rows that are made here of what is kept of a chat. The devices know the chats that were listed since they run, and a
-// row says itself whether it is a bot's.
-func BlockedBots(devices any, machine string, rows []proto.Session) map[[2]string]bool {
+// BlockedBots are the keys of the chats of machine that nobody is given a row of: not in a list, not archived, and not by its id. They are
+// those of bots in a blocked folder, and those that the archive has from Orca in a blocked folder of which nobody has said whether they are
+// a bot's (devices.UnknownOwners). Their computer leaves a bot's out itself. This is for the moment before it does, for one that is away or
+// older, and for the rows that are made here of what is kept of a chat. The devices know the chats that were ever listed, and a listed row
+// says itself whether it is a bot's.
+func BlockedBots(devices any, machine string, groups ...[]proto.Session) map[[2]string]bool {
 	var keys map[[2]string]bool
 	add := func(session string) {
 		if keys == nil {
@@ -154,16 +155,73 @@ func BlockedBots(devices any, machine string, rows []proto.Session) map[[2]strin
 			add(session)
 		}
 	}
-	if blocks := BlockedChats(devices); blocks != nil {
+	withheld := withholds(devices, machine)
+	for _, rows := range groups {
 		for i := range rows {
-			if rows[i].IsBot() {
-				if _, blocked := blocks(machine, rows[i].SessionID, rows[i].Cwd); blocked {
-					add(rows[i].SessionID)
-				}
+			if withheld(&rows[i]) {
+				add(rows[i].SessionID)
 			}
 		}
 	}
 	return keys
+}
+
+// withholds says of a row of machine's whether its chat is one of BlockedBots, by the row itself.
+func withholds(devices any, machine string) func(*proto.Session) bool {
+	blocks, unknown := BlockedChats(devices), unknownOwners(devices, machine)
+	return func(row *proto.Session) bool {
+		if row.IsBot() {
+			if blocks == nil {
+				return false
+			}
+			_, blocked := blocks(machine, row.SessionID, row.Cwd)
+			return blocked
+		}
+		return ofOrcasArchive(row) && unknown(row.SessionID, row.Cwd)
+	}
+}
+
+func unknownOwners(devices any, machine string) func(session, folder string) bool {
+	if d, ok := devices.(interface {
+		UnknownOwners(machine string) func(session, folder string) bool
+	}); ok {
+		if unknown := d.UnknownOwners(machine); unknown != nil {
+			return unknown
+		}
+	}
+	return func(string, string) bool { return false }
+}
+
+// ofOrcasArchive: the archive has a record of row, which ran in Orca.
+func ofOrcasArchive(row *proto.Session) bool {
+	return (row.Archived || row.ArchiveChangedAt != nil) && row.FromOrca() && !row.Assistant
+}
+
+// Withheld reports whether row, of machine's, is of one of BlockedBots.
+func Withheld(devices any, machine string, row *proto.Session) bool {
+	if !row.IsBot() && !ofOrcasArchive(row) {
+		return false
+	}
+	if withholds(devices, machine)(row) {
+		return true
+	}
+	blocks := BlockedChats(devices)
+	if blocks == nil {
+		return false
+	}
+	_, blocked := blocks(machine, row.SessionID, "") // a record from before records said whose chat it is
+	return blocked
+}
+
+// Unworded takes a row of machine's as it was read, and gives one of BlockedBots back without its words: for what goes on with the session
+// and must not lose it, as a task does. Its folder stays, since who may see it goes by the folder too.
+func Unworded(devices any, machine string) func(proto.Session, bool, error) (proto.Session, bool, error) {
+	return func(row proto.Session, ok bool, err error) (proto.Session, bool, error) {
+		if ok && err == nil && Withheld(devices, machine, &row) {
+			row.Title, row.LastText, row.AgentName, row.Branch = "", "", "", ""
+		}
+		return row, ok, err
+	}
 }
 
 // WithoutBlockedBots is list, machine's sessions, without those (BlockedBots). list is not changed.
@@ -171,20 +229,39 @@ func WithoutBlockedBots(machine string, list []proto.Session, devices any) []pro
 	return FilterVisibleSessions(machine, list, BlockedBots(devices, machine, list), nil)
 }
 
-// ArchivedBots are the bots' chats among the rows that machine's archive alone has, which are made only when they are told
-// (archiveread.Part.Keys). None while no folder is blocked there: BlockedBots looks at them, and nobody else.
+// ArchivedBots are the rows BlockedBots has to look at among those that machine's archive alone has, which are made only when they are told
+// (archiveread.Part.Keys): a bot's chats, and those from Orca that nobody knows the owner of. None while no folder is blocked there. A record from before records said
+// whose chat it is does not: devices ask machine about those that they do not know (devices.LearnBotChats).
 func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []proto.Session) {
+	if d, ok := devices.(interface {
+		LearnBotChats(machine string, of any, kept func() []string)
+	}); ok {
+		d.LearnBotChats(machine, part.Of, func() (sessions []string) {
+			defer part.Read()()
+			for _, rec := range part.Records {
+				if kept := &rec.Session; kept.MachineID == machine && ofOrca(kept) {
+					sessions = append(sessions, kept.SessionID)
+				}
+			}
+			return sessions
+		})
+	}
 	d, ok := devices.(interface{ BlocksAgentFolder(id, folder string) bool })
-	if len(part.Keys) == 0 || !ok || !d.BlocksAgentFolder(machine, "") {
+	if !ok || !d.BlocksAgentFolder(machine, "") {
 		return nil
 	}
+	unknown := unknownOwners(devices, machine)
 	defer part.Read()()
 	for _, key := range part.Keys {
-		if part.Records[key].OfBot() {
-			rows = append(rows, archiveread.Row(part.Records[key]))
+		if rec := part.Records[key]; rec.OfBot() || ofOrca(&rec.Session) && unknown(rec.Session.SessionID, rec.Session.Cwd) {
+			rows = append(rows, archiveread.Row(rec))
 		}
 	}
 	return rows
+}
+
+func ofOrca(kept *archiveread.StoredSession) bool {
+	return kept.SourceKind == proto.SourceRuntime && kept.SourceInstanceID == proto.EngineOrca
 }
 
 // ChatName is what a card calls the bot's chat it is in: the chat's own title, "" where the title policy gives the card none,

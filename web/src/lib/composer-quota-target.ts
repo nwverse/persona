@@ -3,12 +3,16 @@
 //
 // Whose quota it is comes from the hub's manager (`quota_route`, the binding dispatch uses), never from names or
 // addresses: another account's quota is worse than none. Which windows count for a model, and which seats can take
-// work, follow the manager's rules too (server/internal/assistant/models/headroom).
+// work, follow the manager's rules too (server/internal/assistant/models/headroom). The seats' rules are usage-pools.ts,
+// which the sidebar shares.
 import { matchesComposerQuotaWindow, pickComposerQuotaWindow, type ComposerQuotaWindow } from "./composer-quota-window";
 import { sameLauncherModel } from "./model-switch";
-import { antigravityPoolFamily, canonicalLocalProvider } from "./panel-quotas";
+import { canonicalLocalProvider } from "./panel-quotas";
 import type { LauncherQuotaRoute } from "./types";
-import { protectReserve, remainingPercent, SAMPLE_MAX_AGE_MS, type UnreadUsageSeat, type UsageAccount, type UsageSeat, type UsageWindow } from "./usage-windows";
+import { antigravityPoolFamily, gatewayName, gatewayWord, latest, poolTotals, quotaSeat, reading, seatOrder, windowApplies, type PoolTotals, type QuotaSeat } from "./usage-pools";
+import type { UnreadUsageSeat, UsageAccount, UsageSeat, UsageWindow } from "./usage-windows";
+
+export type { QuotaSeat };
 
 export interface ComposerQuotaSession {
   machineId: string;
@@ -24,56 +28,19 @@ export interface ComposerQuotaSession {
   model?: string;
 }
 
-/** When a resting seat can take work again. */
-export interface QuotaRecovery {
-  /** Absent when nothing says. */
-  at?: string;
-  /** Something else that holds the seat gave no time: `at` is the earliest it can be. */
-  atLeast?: boolean;
-}
-
-/** One account's share of what the session can use now. */
-export interface QuotaSeat {
-  key: string;
-  /** Absent for a seat the gateway lists without a reading. */
-  account?: UsageAccount;
-  /** The window that decides it: the exhausted one that resets last, else the chosen window. */
-  window?: UsageWindow;
-  /** What the provider reports as left in `window`. */
-  remaining?: number;
-  /** What can still be scheduled of it: `remaining` above the protection reserve. Absent while something other than its
-   *  quota keeps the seat out. */
-  headroom?: number;
-  /** "unread": nothing says whether it can take work. "off": taken out of the pool on purpose, so not counted. */
-  state: "available" | "cooling" | "paused" | "stale" | "unread" | "off";
-  /** Its reading is out of date, whatever the gateway says of the seat. */
-  stale?: boolean;
-  recovery?: QuotaRecovery;
-  /** The gateway itself says whether it can use the seat; else its windows are all that is known. */
-  reported: boolean;
-}
-
 /** How a fresh reading is asked for: from this computer's own Antigravity, from the computers' collectors, or from what
  *  the hub last read of the gateway, which it reads on a schedule of its own. */
 export type QuotaRefresh = "native" | "computers" | "gateway";
 
 export type ComposerQuotaTarget =
   | { kind: "account"; account: UsageAccount; window: UsageWindow; /** Present for a gateway's account. */ seat?: QuotaSeat }
-  | {
+  | (PoolTotals & {
       kind: "pool";
       /** The gateway's name; "" when the answer does not tell it apart. */
       gateway: string;
       /** Available seats first, then cooling ones by recovery, paused, out of date, unread and off. */
       seats: QuotaSeat[];
-      /** How many are in the pool: all but the ones that are off. */
-      total: number;
-      available: number;
-      /** Equal-weight mean over the available seats of what they can still schedule, or of what they have left when not
-       *  `reported`: 0 once every seat is known to rest, undefined while the readings do not say. */
-      average?: number;
-      /** The gateway says of every seat whether it can use it. */
-      reported: boolean;
-    }
+    })
   | { kind: "stale"; accounts: UsageAccount[]; /** Absent when no sample has a valid time. */ sampledAt?: string; refresh: QuotaRefresh };
 
 const PROVIDER_MODELS: Record<string, RegExp | undefined> = {
@@ -82,8 +49,6 @@ const PROVIDER_MODELS: Record<string, RegExp | undefined> = {
 };
 /** The agents' own names, which run on the computer's sign-in unless something says otherwise. */
 const OWN_SIGN_IN = new Set(["claude", "claude-desktop", "codex", "codex-app", "agy", "antigravity"]);
-/** Words of a window's name that tell no model apart (headroom.modelGroupFiller). */
-const FILLER = new Set(["and", "models", "model", "the", "all", "other", "others"]);
 const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max|ultra)$/i;
 
 /** The launcher's route as its manager resolved it. An older manager says nothing: then only an agent's own name without
@@ -91,36 +56,6 @@ const EFFORT_SUFFIX = /-(?:minimal|low|medium|high|xhigh|max|ultra)$/i;
 export function launcherQuotaRoute(name: string, launchers?: readonly { name: string; base_url?: string; quota_route?: LauncherQuotaRoute }[]): LauncherQuotaRoute | undefined {
   const listed = launchers?.find((l) => l.name === name);
   return listed?.quota_route ?? (launchers && !listed?.base_url && OWN_SIGN_IN.has(name) ? { local: true } : undefined);
-}
-
-const time = (at?: string) => {
-  const ms = at ? Date.parse(at) : NaN;
-  return Number.isFinite(ms) ? ms : undefined;
-};
-const least = <T>(items: readonly T[], rank: (item: T) => number) => items.reduce((best, item) => (rank(item) < rank(best) ? item : best));
-/** The latest of the valid times. */
-const latest = (times: readonly (string | undefined)[]) => {
-  const valid = times.filter((at): at is string => time(at) !== undefined);
-  return valid.length ? least(valid, (at) => -time(at)!) : undefined;
-};
-
-/** Whether use of `model` counts against a window named `named` (headroom.WindowForModel). */
-function namesModel(named: string, model: string): boolean {
-  const n = named.trim().toLowerCase();
-  const m = model.trim().toLowerCase();
-  if (!m) return false;
-  if (n.includes("-") && !/[ /]/.test(n)) return sameLauncherModel(n, m);
-  return m.includes(n) || n.includes(m) || n.split(/[^\p{L}\p{N}]+/u).some((word) => word.length > 2 && !FILLER.has(word) && m.includes(word));
-}
-
-/** headroom.AccountWindowForModel: only Antigravity counts models in groups. */
-function windowApplies(provider: string, w: UsageWindow, models: readonly string[]): boolean {
-  if (provider === "antigravity" && w.model_scope) {
-    const family = w.model_scope === "gemini" ? "gemini" : "claude_gpt";
-    return models.some((m) => antigravityPoolFamily(m) === family);
-  }
-  const named = w.model?.trim();
-  return !named || models.some((m) => (provider === "antigravity" ? sameLauncherModel(named, m) : namesModel(named, m)));
 }
 
 /** The windows a request for the model counts against. Its own exclusive window replaces the plan's of the same length. */
@@ -140,66 +75,6 @@ function localWindows(provider: string, account: UsageAccount, models: readonly 
   const family = models.map(antigravityPoolFamily).find(Boolean);
   return family ? windows.filter((w) => antigravityPoolFamily(w.model) === family) : [];
 }
-
-/** What the account's reading still says, once its windows are the model's: whether it is out of date, and the windows
- *  that have not started over. The manager can retire an old reading's windows, and then nothing derived from them counts. */
-function reading(a: UsageAccount, windows: readonly UsageWindow[], now: number): { stale: boolean; windows: UsageWindow[] } {
-  const tooOld = now - (time(a.sampled_at) ?? now) > SAMPLE_MAX_AGE_MS;
-  const stale = Boolean(a.stale) || tooOld || now >= (time(a.stale_at) ?? Infinity);
-  return { stale, windows: tooOld || (stale && a.hide_stale_windows) ? [] : windows.filter((w) => (time(w.resets_at) ?? Infinity) > now) };
-}
-
-const headroomOf = (w: UsageWindow) => remainingPercent(w.used_percent) - (protectReserve(w.protect_percent) ?? 0);
-
-/** What the gateway says of using the seat for the model; `until` holds the end of each hold it named. */
-function gatewayWord(seat: UsageSeat, modelIds: readonly string[]): { state?: UsageSeat["state"]; until: (string | undefined)[] } {
-  if (!seat.state || seat.state === "disabled") return { state: seat.state, until: [] };
-  const words: Pick<UsageSeat, "state" | "recovers_at">[] = [seat];
-  // A roster has the model under its ID or a public alias. One that has it under neither does not offer it.
-  if (seat.models?.length) {
-    words.push(seat.models.find((m) => m.names.some((name) => modelIds.some((id) => sameLauncherModel(name, id)))) ?? { state: "paused" });
-  }
-  const state = ["paused", "unknown", "cooling"].find((s) => words.some((w) => w.state === s));
-  return { state: state ?? (words.every((w) => w.state === "available") ? "available" : "unknown"), until: words.filter((w) => w.state === "cooling").map((w) => w.recovers_at) };
-}
-
-function quotaSeat(
-  key: string, seat: UsageSeat, account: UsageAccount | undefined, { stale, windows }: { stale: boolean; windows: UsageWindow[] },
-  modelIds: readonly string[], mode: ComposerQuotaWindow,
-): QuotaSeat {
-  const word = gatewayWord(seat, modelIds);
-  const out: QuotaSeat = { key, account, state: "available", reported: Boolean(seat.state) };
-  if (word.state === "disabled") return { ...out, state: "off" };
-  if (stale) out.stale = true;
-  // Any exhausted window keeps the seat out, whichever cycle the ring follows.
-  const exhausted = windows.filter((w) => headroomOf(w) <= 0);
-  const cycle = mode === "tightest" ? [] : windows.filter((w) => matchesComposerQuotaWindow(w, mode));
-  if (exhausted.length) out.window = least(exhausted, (w) => -(time(w.resets_at) ?? 0));
-  else if (windows.length) out.window = least(cycle.length ? cycle : windows, headroomOf);
-  if (out.window) out.remaining = remainingPercent(out.window.used_percent);
-
-  const resting = account?.use?.state === "cooling";
-  if (word.state === "paused") out.state = "paused";
-  else if (word.state === "cooling") out.state = "cooling";
-  else if (word.state === "unknown" || stale) out.state = "stale";
-  else if (exhausted.length || resting) out.state = "cooling";
-  else if (!windows.length && !word.state) out.state = "unread";
-  if (out.state === "cooling") {
-    // The seat is back when its last hold ends: one without a time leaves the known ones a lower bound. An Antigravity
-    // account's own time is the earliest over all its model groups, so it only stands in when nothing else holds the seat.
-    const ends = [...word.until, ...exhausted.map((w) => w.resets_at)];
-    const at = latest(ends.length ? ends : [account?.use?.cooling_until]);
-    out.recovery = { at, ...(at && (!ends.length || ends.some((end) => time(end) === undefined)) ? { atLeast: true } : {}) };
-  }
-  if (out.window && (out.state === "available" || exhausted.length)) out.headroom = Math.max(0, headroomOf(out.window));
-  return out;
-}
-
-const STATE_ORDER: QuotaSeat["state"][] = ["available", "cooling", "paused", "stale", "unread", "off"];
-const seatOrder = (a: QuotaSeat, b: QuotaSeat) =>
-  STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state)
-  || (b.headroom ?? -1) - (a.headroom ?? -1)
-  || (time(a.recovery?.at) ?? Number.MAX_VALUE) - (time(b.recovery?.at) ?? Number.MAX_VALUE);
 
 function staleTarget(accounts: UsageAccount[], refresh: QuotaRefresh): ComposerQuotaTarget {
   return { kind: "stale", accounts, sampledAt: latest(accounts.map((a) => a.sampled_at)), refresh };
@@ -227,31 +102,27 @@ function poolTarget(
   const offers = (seat?: UsageSeat) => seat?.models?.some((m) => m.names.some((name) => known.some((id) => sameLauncherModel(name, id))));
   if (known.length && !counted && !known.some((m) => PROVIDER_MODELS[provider]?.test(m) ?? true) && ![...rows.map(seatIn), ...listed].some(offers)) return undefined;
 
+  // A roster has the model under its ID or a public alias. One that has it under neither does not offer it.
+  const wordOn = (seat: UsageSeat) => gatewayWord(seat, seat.models?.length ? seat.models.find((m) => m.names.some((name) => s.modelIds.some((id) => sameLauncherModel(name, id)))) ?? { state: "paused" } : undefined);
   const seats = rows.flatMap((a): QuotaSeat[] => {
     // The model comes first: an account that only measures other models is no seat for this one, however old it is.
     const applicable = applicableWindows(provider, a.windows, models);
     const seat = seatIn(a)!;
     if (a.windows.length ? !applicable.length : !seat.state) return [];
-    return [quotaSeat(a.id, seat, a, reading(a, applicable, now), s.modelIds, mode)];
-  }).concat(listed.map((seat, i) => quotaSeat(`unread:${i}`, seat, undefined, { stale: false, windows: [] }, s.modelIds, mode))).sort(seatOrder);
+    const read = reading(a, applicable, now);
+    const cycle = mode === "tightest" ? [] : read.windows.filter((w) => matchesComposerQuotaWindow(w, mode));
+    return [quotaSeat(a.id, seat, a, read, wordOn(seat), cycle)];
+  }).concat(listed.map((seat, i) => quotaSeat(`unread:${i}`, seat, undefined, { stale: false, windows: [] }, wordOn(seat)))).sort(seatOrder);
 
   const pool = seats.filter((seat) => seat.state !== "off");
   if (pool.every((seat) => seat.state === "stale" || seat.state === "unread")) {
     const old = pool.flatMap((seat) => (seat.state === "stale" && seat.account ? [seat.account] : []));
     return old.length ? staleTarget(old, "gateway") : undefined;
   }
-  const available = pool.filter((seat) => seat.state === "available");
-  const reported = pool.every((seat) => seat.reported);
-  const read = available.flatMap((seat) => (reported ? seat.headroom : seat.remaining) ?? []);
+  const totals = poolTotals(seats);
   const [only] = pool;
-  if (pool.length === 1 && only.account && only.window && available.length) return { kind: "account", account: only.account, window: only.window, seat: only };
-  return {
-    kind: "pool",
-    gateway: rows.find((a) => a.sources?.length === 1 && a.seats?.length === 1)?.sources?.[0] ?? "",
-    seats, total: pool.length, available: available.length,
-    average: read.length ? read.reduce((sum, h) => sum + h, 0) / read.length : pool.every((seat) => seat.state === "cooling" || seat.state === "paused") ? 0 : undefined,
-    reported,
-  };
+  if (pool.length === 1 && only.account && only.window && totals.available) return { kind: "account", account: only.account, window: only.window, seat: only };
+  return { kind: "pool", gateway: gatewayName(rows), seats, ...totals };
 }
 
 /** The local accounts the launcher can run on, however old their readings are. One the hub bound to it leaves no room for

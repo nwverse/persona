@@ -7,72 +7,34 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/externalsources"
-	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type externalWatchWakeMark struct {
-	machine     string
-	watchID     w.ExternalWatchID
-	at          time.Time
-	triggeredAt time.Time
-}
-
-func (s *Service) noteExternalWatchWake(machine, session string, watchID w.ExternalWatchID, at, triggeredAt time.Time) {
-	if session == "" || watchID == "" {
-		return
-	}
-	at = cmp.Or(at, time.Now().UTC())
-	triggeredAt = cmp.Or(triggeredAt, at)
-	s.inbox.watchWakes.Store(session, externalWatchWakeMark{machine: machine, watchID: watchID, at: at.UTC(), triggeredAt: triggeredAt.UTC()})
+// Thin wiring from the conversations, scheduling and notification flows to the watch wake state owned by the source
+// desk. The state, liveness and subscription decisions live in inbox/source; these only keep the book out of those
+// files.
+func (s *Service) noteExternalWatchWake(machine, session string, watchID w.ExternalWatchID, at, triggeredAt time.Time) (undo func()) {
+	return s.inbox.sources.NoteWatchWake(machine, session, watchID, at, triggeredAt)
 }
 
 func (s *Service) clearExternalWatchWake(session string) {
-	if session != "" {
-		s.inbox.watchWakes.Delete(session)
-	}
+	s.inbox.sources.ClearWatchWake(session)
 }
 
-func (s *Service) activeExternalWatchWake(machine, session string, now time.Time) (externalWatchWakeMark, bool) {
-	if session == "" {
-		return externalWatchWakeMark{}, false
-	}
-	raw, ok := s.inbox.watchWakes.Load(session)
-	if !ok {
-		return externalWatchWakeMark{}, false
-	}
-	mark := raw.(externalWatchWakeMark)
-	if !inboxread.WakeLive(mark.machine, mark.watchID, mark.at, machine, now, donealert.ReportLead, schedule.RunWatchTimeout) {
-		return externalWatchWakeMark{}, false
-	}
-	return mark, true
+func (s *Service) activeExternalWatchWake(machine, session string, now time.Time) (w.ExternalWatchID, bool) {
+	mark, ok := s.inbox.sources.ActiveWatchWake(machine, session, now)
+	return mark.WatchID(), ok
 }
 
-// ownerSubscribedExternalWatch reports whether (machine, session) is currently executing an
-// owner-created external watch wake. An conversationhistory.OriginTask alone is only historical provenance: the watch
-// must be an active standing rule or the exact completed one-shot occurrence with a live wake.
 func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, session string, now time.Time) bool {
-	if session == "" {
-		return false
-	}
 	store, ok := s.store().(externalWatchStore)
-	if !ok {
-		return false
-	}
-	mark, ok := s.activeExternalWatchWake(machine, session, now)
-	if !ok {
-		return false
-	}
-	watch, exists, err := store.ExternalWatch(ctx, mark.watchID)
-	return err == nil && inboxread.OwnerSubscribed(watch, exists, mark.watchID, mark.triggeredAt)
+	return ok && s.inbox.sources.OwnerSubscribedWatch(ctx, store, machine, session, now)
 }
 
 func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
@@ -176,16 +138,16 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		sess, ok := s.session(ctx, machine, session)
 		coding := explicit && ok && !sess.Assistant
 		method, params := externalsources.WatchWakeSendParams(session, rendered, key, coding)
-		err = safetyrefusal.ErrWaits
+		undoWake, err := func() { s.clearExternalWatchWake(session) }, safetyrefusal.ErrWaits
 		if coding || !s.refusalStops(ctx, machine, session) {
 			if !coding {
-				s.noteExternalWatchWake(machine, session, watch.ID, now, watch.LastTriggeredAt)
+				undoWake = s.noteExternalWatchWake(machine, session, watch.ID, now, watch.LastTriggeredAt)
 			}
 			err = s.call(safetyrefusal.Automatic(ctx), machine, method, params, nil)
 		}
 		handled, queue, clear, logMsg, outErr := externalsources.ClassifyWatchWakeError(watch.ID, session, explicit, coding, sendUnknown(err), err)
 		if clear {
-			s.clearExternalWatchWake(session)
+			undoWake()
 		}
 		if logMsg != "" {
 			s.logf("%s", logMsg)

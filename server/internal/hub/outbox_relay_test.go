@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -33,11 +34,12 @@ func TestOutboxAndCallRingBusInvalidParams(t *testing.T) {
 func TestTheOutboxIsDeliveredOnce(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 16)}
 	h := newTestHub(t)
-	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	h.clients = map[*client]struct{}{c: {}}
+	testPush(h)
 	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
-	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}); err != nil {
+	if err := setPrefs(h.push, c.device, push.NotifyPrefs{Input: false, Done: push.DoneOff}); err != nil {
 		t.Fatal(err)
 	}
 	call := func(method string, p any) json.RawMessage {
@@ -126,10 +128,11 @@ func TestHandedOverIsBounded(t *testing.T) {
 func TestARefusedOutboxPushIsNotRecorded(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 16)}
 	h := newTestHub(t)
-	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	h.clients = map[*client]struct{}{c: {}}
+	testPush(h)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
-	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: true, Done: DoneOff}); err != nil {
+	if err := setPrefs(h.push, c.device, push.NotifyPrefs{Input: true, Done: push.DoneOff}); err != nil {
 		t.Fatal(err)
 	}
 	ix := proto.Interaction{ID: "ix-1", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "请选择"}
@@ -355,11 +358,12 @@ func TestPausedOutboxSkipsDeliveryAndPreservesDurableDeduplication(t *testing.T)
 	h := newTestHub(t)
 	st := &hookHandOver{seen: map[string]bool{"assistant/ntf_dup": true}}
 	h.store = st
-	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	h.clients = map[*client]struct{}{c: {}}
+	testPush(h)
 	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
-	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}); err != nil {
+	if err := setPrefs(h.push, c.device, push.NotifyPrefs{Input: false, Done: push.DoneOff}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -432,10 +436,11 @@ func TestPausedOutboxSkipsDeliveryAndPreservesDurableDeduplication(t *testing.T)
 func TestPauseBetweenHandOverClaimAndFailedDeliveryDoesNotStrandItem(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 16)}
 	h := newTestHub(t)
-	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
+	h.clients = map[*client]struct{}{c: {}}
+	testPush(h)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
-	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: true, Done: DoneOff}); err != nil {
+	if err := setPrefs(h.push, c.device, push.NotifyPrefs{Input: true, Done: push.DoneOff}); err != nil {
 		t.Fatal(err)
 	}
 

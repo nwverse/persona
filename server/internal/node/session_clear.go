@@ -280,8 +280,8 @@ func (n *Node) restartClearedSession(ctx context.Context, site terminalSite, own
 		n.state.ClearContext(p.before)
 		n.mu.Lock()
 		n.settings.Delete(p.id)
-		delete(n.ultracodes, p.id)
 		n.mu.Unlock()
+		n.ultracodeBook.Forget(p.id)
 		owner.finishSameID(site, p)
 	}
 	n.switches().setPending(p.id, nil)

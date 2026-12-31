@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"slices"
 	"time"
 
@@ -138,4 +139,13 @@ func SelfReplied(it *record.InboxItem, last string) bool {
 		func(e record.InboxChainEntry) bool {
 			return e.Kind == record.ChainSelfReplied && e.Link != nil && e.Link.Position == last
 		})
+}
+
+// ApplyGroupStates applies the source's state reports. Normal batches are returned untouched for relating.
+func (d *Desk) ApplyGroupStates(ctx context.Context, src assistantwire.InboxSource, things []connector.InboxThing) ([]connector.InboxThing, []ledger.Ref) {
+	rest, reports := Reports(things)
+	if len(reports) == 0 {
+		return rest, nil
+	}
+	return rest, d.Reported(src.ID, reports, d.inboxConfig(ctx).Agent, d.host.Location(ctx))
 }

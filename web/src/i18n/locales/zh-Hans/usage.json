@@ -123,6 +123,8 @@
   "composer_pool_with_quota": "有剩余额度的席位 {available}/{total}",
   "composer_pool_average": "平均可调度 {percent}",
   "composer_pool_average_left": "平均剩余 {percent}",
+  "pool_current_readings": "现有读数：{reading}",
+  "pool_name": "{name} 账号池",
   "composer_pool_note": "网关会为每个请求动态选择席位，无法预知下一个席位。百分比是各可用席位的等权平均值。",
   "composer_pool_unreported": "网关没有说明哪些席位可以调度，这里只是额度读数。",
   "composer_seat_count": "{label}：{count}",

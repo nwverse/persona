@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -154,20 +155,20 @@ func (a artifactHost) BroadcastResolvedInteraction(ix proto.Interaction, event p
 	a.h.broadcastInteractionResolved(ix, event)
 }
 func (a artifactHost) WithdrawInteractionPush(interactionID string, createdAt time.Time) {
-	a.h.push.withdraw(interactionID, createdAt)
-	a.h.push.resolvedPushOver(interactionID)
+	a.h.push.Withdraw(interactionID, createdAt)
+	a.h.push.ResolvedPushOver(interactionID)
 }
 func (a artifactHost) PushCredentialAlert(kind, level string, system bool, collapseID string, build artifactowner.LocalizedPayload, allowed map[string]bool) {
 	if a.h.push == nil {
 		return
 	}
-	policy := pushPolicy{kind: kind, level: level, system: system}
-	a.h.push.sendFromPolicy("", policy, localized(build), collapseID, nil, quietNone, func(d Device) bool {
+	policy := push.Policy{Kind: kind, Level: level, System: system}
+	a.h.push.SendFromPolicy("", policy, push.Localized(build), collapseID, nil, push.QuietNone, func(d push.Device) bool {
 		return d.CredentialID != "" && allowed[d.CredentialID]
 	}, nil)
 }
 func (a artifactHost) NotifyCredentials(kind string, build artifactowner.LocalizedPayload, allowed map[string]bool) {
-	a.h.notifyWSForCredentials(kind, localized(build), allowed)
+	a.h.notifyWSForCredentials(kind, push.Localized(build), allowed)
 }
 
 func (h *Hub) artifactOwner() *artifactowner.Service {

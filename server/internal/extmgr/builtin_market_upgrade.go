@@ -54,8 +54,7 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 		}
 	} else {
 		next := extension.Record{Origin: extension.MarketOrigin(rec.ID, m.ID), MarketKey: extension.Official.SigningKey, Version: m.Version}
-		if !old.Record.VerifiedBuiltinPredecessor() || old.Record.Remote != nil || old.Full.Version != old.Record.Version ||
-			!extension.NewerVersion(m.Version, old.Record.Version) || !next.AcceptsData(old.Record.DataProvider(), old.Record.Version) {
+		if old.Full.Version != old.Record.Version || !old.Record.CanUpgradeBuiltinSuccessor(next) {
 			return false
 		}
 	}

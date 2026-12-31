@@ -190,7 +190,8 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		}
 	}
 	if profile {
-		return n.agyRuns().CheckRun(ctx, name, model, prompt)
+		n.modelAdapterTable()
+		return n.adapters.agy.CheckRun(ctx, name, model, prompt)
 	}
 	if agent == cursorAgent && n.cursorACPEnabled() {
 		// Default Cursor health check: run `cursor-agent acp` initialize handshake and close immediately,
@@ -351,10 +352,9 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	return res
 }
 
-// agyRuntimeGOOS is the node-wide GOOS seam for Antigravity sign-in and pool
-// paths that still live across agy_profiles_rpc.go and modelrun_agy_pool.go.
-// It stays until those call sites read the leaf agy.RuntimeGOOS seam; the
-// native login precheck composition now uses agy.EffectiveSignInStamp directly.
+// agyRuntimeGOOS is the node-wide GOOS seam for the Antigravity profile views that still compose sign-in state in
+// agy_profiles_rpc.go. It stays until that call site reads the leaf agy.RuntimeGOOS seam; the native login precheck
+// and model.run key construction now use the leaf packages' explicit GOOS seams.
 var agyRuntimeGOOS = runtime.GOOS
 
 // nativeLoginPrecheck checks local sign-in state for native channels (claude, codex, agy) without sending any model

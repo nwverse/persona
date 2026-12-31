@@ -418,7 +418,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 		return
 	}
 	undo, won, err := s.inbox.forwards.Reserve(snap.ID, curTodo.ID, snap.Last, func(owner string) (func(context.Context) error, bool, error) {
-		return s.reserveLegacyExternalInbox(ctx, snap, owner)
+		return s.inbox.sources.ReserveLegacyExternalInbox(ctx, snap, owner)
 	})
 	if !won || err != nil {
 		if err != nil {

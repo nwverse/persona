@@ -142,7 +142,7 @@ own config decides unless a client explicitly selects a supported model override
   attachments: there is no add menu, and a photo or file picked before holds Start Chat back ("omp takes no attachments") until it
   is removed.
 - **Pushes.** An omp card's push is titled with omp's name: the extension names its cards `omp`, and the hub uses a runtime
-  card's own label (`server/internal/hub/push_payload.go`).
+  card's own label (`server/internal/hub/push/push_payload.go`).
 
 ## Differences from pi
 

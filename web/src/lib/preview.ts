@@ -246,6 +246,32 @@ export function previewSocketURL(loc: { protocol: string; host: string }, mid: s
   return `${scheme}://${loc.host}${BASE}/api/v1/machines/${enc(mid)}/preview/connect?${q}`;
 }
 
+/** The preview's tokenless WebSocket address for the remote URL browser (?url=&allow_private_network=). */
+export function remotePreviewSocketURL(
+  loc: { protocol: string; host: string },
+  mid: string,
+  url: string,
+  allowPrivateNetwork: boolean,
+  size: PreviewSize,
+): string {
+  const scheme = loc.protocol === "https:" ? "wss" : "ws";
+  const q = new URLSearchParams({ url, w: String(Math.round(size.w)), h: String(Math.round(size.h)), dpr: String(size.dpr) });
+  if (allowPrivateNetwork) q.set("allow_private_network", "1");
+  if (size.mobile) q.set("mobile", "1");
+  return `${scheme}://${loc.host}${BASE}/api/v1/machines/${enc(mid)}/preview/connect?${q}`;
+}
+
+/** The scheme and host of an http(s) URL, safe to show as its origin (no userinfo, path, query or fragment). */
+export function previewURLOrigin(url: string): string | null {
+  try {
+    const u = new URL(url.trim());
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
 /** A binary message from the node: a picture of the page, or a screenshot. */
 export type PreviewBinary = { kind: "frame"; seq: number; w: number; h: number; data: Uint8Array } | { kind: "shot"; id: number; data: Uint8Array };
 
@@ -435,6 +461,7 @@ export type PreviewMessage =
   | ({ t: "select_open" } & PreviewSelectState)
   | { t: "select_close"; id: number }
   | { t: "crashed" }
+  | { t: "blocked"; code: string; error: string; host?: string; url?: string }
   | { t: "closed"; code: string }
   | { t: "error"; code: string; error: string };
 

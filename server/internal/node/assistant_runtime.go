@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -179,7 +180,7 @@ func (n *Node) guestEnvForRuntime(h *runtimeConn) map[string]string {
 	if h == nil || !h.assistantEnvironment() {
 		return nil
 	}
-	return nodekit.GuestRuntimeEnv(n.dir, n.home, withOpGuardEnv)
+	return nodekit.GuestRuntimeEnv(n.dir, n.home, secgate.WithOpGuardEnv)
 }
 
 // assistantEnvForRuntimeLease builds the runtime assistant environment and returns lifecycle hooks when session is
@@ -373,6 +374,10 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 	}
 	useGuestPolicy := isGuest || visitorIsolated
 	noOwnerData := isGuest || visitor
+	// A split workspace start must stay on the verified companion through dispatch.
+	if expected, ok := ctx.Value(workspaceRuntimeKey{}).(*runtimeConn); ok && (expected != h || !n.workspaceRuntime(h, launcher) || noOwnerData || origin == originInbox || (id == "") == hasInput) {
+		return "", errors.New("invalid workspace runtime or input")
+	}
 	if isGuest {
 		if !n.runtimeSupportsGuest(h) {
 			return "", errGuestAgent
@@ -916,7 +921,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 		}
 	}
 	if len(selected) > 0 && !noOwnerData {
-		skillBlock := selectedSkillInstructions(selected)
+		skillBlock := localext.Instructions(selected)
 		if live != "" {
 			live = strings.TrimSpace(live + "\n" + skillBlock)
 		} else {

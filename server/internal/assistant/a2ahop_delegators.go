@@ -455,13 +455,9 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			dev, ok := s.machineByName(ctx, machine)
 			return ok && dev.ID == machine
 		},
-		LogicalExecutionMachine: func(ctx context.Context, machine, session string) string {
-			return s.logicalExecutionMachine(ctx, machine, session)
-		},
-		FleetOn: func() bool { return s.fleetOn() },
-		SessionNow: func(ctx context.Context, machine, session string) (proto.Session, bool, error) {
-			return s.sessionNow(ctx, machine, session)
-		},
+		LogicalExecutionMachine: s.logicalExecutionMachine,
+		FleetOn:                 func() bool { return s.fleetOn() },
+		SessionNow:              s.sessionNow,
 		LogicalPickConversation: func(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
 			return s.logicalPickConversation(ctx, machine, session)
 		},
@@ -503,6 +499,9 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		ProbeUnlistedSession: func(ctx context.Context, machine, id string, matchPrefix bool) a2ahop.SessionPresenceView {
 			p := s.probeUnlistedSession(ctx, machine, id, matchPrefix)
 			return a2ahop.SessionPresenceView{Listed: p.listed, Absent: p.absent}
+		},
+		ReceiptRoute: func(machine, session string) a2ahop.ReceiptRouteView {
+			return a2ahop.ResolveReceiptRoute(machine, session, s.logicalHistory().ReceiptRoute, s.nodeSession, s.sessionHiddenByHubDeletion)
 		},
 		PendingInteractionsForSession: func(machine, session string) []proto.Interaction {
 			return s.pendingInteractionsForSession(machine, session)

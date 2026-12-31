@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -24,11 +25,13 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -73,7 +76,10 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if req.ReportOnly && !n.takesReport(in) {
 		return nil, nil // before the counters: a session the plugin reports for would count each prompt twice
 	}
-	n.ultracodeHook(req, in)
+	if ultracode.StartsProcess(in, req.Resume) {
+		n.rememberTranscript(in)
+		n.ultraSwitches().Hooked(in)
+	}
 	if repair := n.assistantViewStop(ctx, req, in); repair != nil {
 		return repair, nil
 	}
@@ -508,7 +514,7 @@ var agentGone = procGone
 
 func bashNamesCua(input json.RawMessage) bool {
 	cmd, ok := nodekit.BashCommandFromInput(input)
-	return ok && shellWordsMention(cmd, "cua-driver")
+	return ok && shellcmd.MentionsWord(cmd, "cua-driver")
 }
 
 func bashNamesOp(input json.RawMessage) bool {
@@ -516,8 +522,7 @@ func bashNamesOp(input json.RawMessage) bool {
 	if !ok {
 		return false
 	}
-	calls, parsed := opCalls(cmd)
-	return len(calls) > 0 || !parsed
+	return secrets.RunsOp(cmd)
 }
 
 func (n *Node) watchAgent(ctx context.Context, req sockRequest) (context.Context, func()) {

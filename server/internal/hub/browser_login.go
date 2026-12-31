@@ -175,8 +175,10 @@ func (h *Hub) browserDeps() httpauth.BrowserDeps {
 		},
 		Auth: h.auth,
 
-		AutoEnroll:    h.autoEnrollBrowserLogin,
-		ReplaceToken:  h.replaceDeviceToken,
+		AutoEnroll: h.autoEnrollBrowserLogin,
+		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
+			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
+		},
 		NotifyPairing: h.notifyPairing,
 
 		IsWrite:       isWriteRequest,

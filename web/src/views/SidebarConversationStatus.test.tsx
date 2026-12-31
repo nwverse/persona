@@ -17,7 +17,9 @@ import { resetDirectionNames } from "../lib/direction-names";
 import { navigate, useRoute } from "../lib/router";
 import { refresh, reset, upsertSession, viewSession } from "../lib/store";
 import type { Interaction, Session } from "../lib/types";
+import SidebarDirectionContents from "./SidebarDirectionContents";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { PersonaRow } from "./shell/navigation/SidebarRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // the page is visible and focused, so an opened chat is seen at once (lib/store.ts viewSession)
@@ -100,6 +102,28 @@ async function show(active = false) {
 }
 
 describe("a working assistant conversation's sidebar mark", () => {
+  it.each([false, true])("shows the main chat's background wait in the sidebar (expanded: %s)", async (expanded) => {
+    const background = { running: false, needs_you: 0 };
+    const waiting: Session = { ...main, status: "done", state: "working", background_working: true, background_waiting: true };
+    await act(async () => root.render(<PersonaRow active={false} main={waiting} row={expanded} background={background} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"][data-shape="wait"]')).not.toBeNull();
+    expect(host.querySelector('[data-shape="arc"], [data-persona-orbit]')).toBeNull();
+    await act(async () => root.render(<PersonaRow active={false} main={waiting} row={expanded} background={{ ...background, running: true }} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"]')).toBeNull();
+    expect(host.querySelector('[data-shape="arc"]')).not.toBeNull();
+  });
+
+  it("uses the static wait mark and label on a direction's agent row", async () => {
+    const waiting: Session = { ...listed, status: "done", state: "working", background_working: true, background_waiting: true };
+    const node = {
+      id: "example", name: "Example", running: false, counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+      sessions: [{ machine_id: waiting.machine_id, session_id: waiting.session_id, title: "Scheduled follow-up", state: "working", source: "owner" }],
+    };
+    await act(async () => root.render(<SidebarDirectionContents node={node} mode="conversation" agentSessions={[waiting]} showDetailLink={false} reg={() => () => {}} hover={() => {}} go={() => () => {}} />));
+    expect(host.querySelector('[data-state="bg_waiting"][data-shape="wait"]')?.getAttribute("aria-label")).toBe(t("lib-state-labels.bg_waiting"));
+    expect(host.textContent).toContain(t("lib-state-labels.waiting"));
+  });
+
   it.each([
     { name: "a recent conversation", pinned: false, active: false, legacy: false },
     { name: "an open pinned /agent conversation", pinned: true, active: true, legacy: false },

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -205,12 +206,12 @@ func TestAgentSessionArchivesExtensionAndRoleBoundary(t *testing.T) {
 	for _, role := range []string{roleAnswer, roleLink} {
 		p := principal{Role: role}
 		for _, action := range []string{"archive", "unarchive"} {
-			if allowed(p, http.MethodPost, "/api/v1/sessions/mb/same/"+action) {
+			if httpauth.Allowed(p.Role, http.MethodPost, "/api/v1/sessions/mb/same/"+action) {
 				t.Fatalf("%s may mutate archives", role)
 			}
 		}
 	}
-	if !allowed(principal{Role: roleAnswer}, http.MethodGet, "/api/v1/sessions/archived") {
+	if !httpauth.Allowed(roleAnswer, http.MethodGet, "/api/v1/sessions/archived") {
 		t.Fatal("answer-only role cannot read archives")
 	}
 }

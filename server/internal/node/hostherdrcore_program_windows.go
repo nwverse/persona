@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
@@ -34,7 +35,7 @@ func herdrCoreClaudeVersion(ctx context.Context) string {
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		return ""
 	}
-	return parseClaudeVersion(string(out))
+	return nodekit.ParseClaudeVersion(string(out))
 }
 
 // command is Persona's generated launcher line, before any shell-only prefixes.

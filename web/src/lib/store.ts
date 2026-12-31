@@ -665,7 +665,7 @@ onRuntimeAgentChanges((upsert) => {
   keepTaskRows(upsert);
 });
 onRuntimeChanges((upsert, remove) => {
-  botNews({ chats: upsert });
+  botNews({ chats: upsert, change: true });
   for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
   // Older paged hubs return complete rows. Update only details already retained; never materialize the delta backlog.
   const summary = runtimeSessions.isSummary();
@@ -1095,14 +1095,23 @@ function lookUpCardSessions(force = false) {
   cardRetryTimer = nextRetry === Infinity ? undefined : setTimeout(() => { cardRetryTimer = undefined; lookUpCardSessions(true); }, nextRetry - now);
 }
 
-async function lookUpCardSession(id: string, mid: string, sid: string) {
+/** The row of a waiting card's chat, read now: what this page has of it, or has asked for, is from before (lib/bot-blocked.ts).
+ *  Undefined when the hub has none, when the read failed, and when a list said something newer meanwhile. */
+export function readCardRow(mid: string, sid: string): Promise<Session | undefined> {
+  const id = cardIdentity(mid, sid);
+  cardRowVersions.set(id, (cardRowVersions.get(id) ?? 0) + 1);
+  return lookUpCardSession(id, mid, sid);
+}
+
+async function lookUpCardSession(id: string, mid: string, sid: string): Promise<Session | undefined> {
   const generation = cardGeneration;
   const version = cardRowVersions.get(id) ?? 0;
   const current = () => generation === cardGeneration && version === (cardRowVersions.get(id) ?? 0);
   cardInFlight.add(id);
   const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
   try {
-    const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
+    // never the answer of an older lookup that is still out: that one is from before
+    const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`, { dedupe: false });
     if (!current()) return;
     const found = page?.sessions?.[0];
     const row = found && runtimeIdentity(found) === id ? found : undefined;
@@ -1111,6 +1120,7 @@ async function lookUpCardSession(id: string, mid: string, sid: string) {
     if (row) {
       rememberSessionRow(row);
     }
+    return row;
   } catch {
     if (!current()) return;
     const tries = (cardRetries.get(id)?.tries ?? 0) + 1;
@@ -2742,7 +2752,7 @@ function syncQueuedFields(dst: Session, src: Session) {
 // asked for before a change must not undo it when it lands. refresh() waits for /sessions too (seconds on a busy hub),
 // so without this a card answered meanwhile came back, clickable, and answering it again said "no longer pending".
 let ixRev = 0;
-const ixChanges = new Map<string, { rev: number; ix: Interaction | null }>();
+export const ixChanges = new Map<string, { rev: number; ix: Interaction | null }>();
 const IX_CHANGES_KEPT = 500;
 
 function refreshCountsForCard(prev: Interaction | undefined, next: Interaction | undefined) {
@@ -3467,7 +3477,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
     patch.sessions = by;
   }
   if (interactions.status === "fulfilled" && Array.isArray(interactions.value?.interactions)) {
-    botNews({ cards: interactions.value.interactions });
+    botNews({ cards: interactions.value.interactions, since: before });
     patch.interactions = mergeInteractions(interactions.value.interactions, before);
     reconcileMeta[0]++;
   }

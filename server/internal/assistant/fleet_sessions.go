@@ -458,6 +458,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		if err != nil {
 			s.logf("load agent archives: %v", err)
 		}
+		archived = s.agentArchives.snapshot.All() // a hub that takes one list: its rows are in it
 	}
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
@@ -767,11 +768,10 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 }
 
 func (s *Service) fleetVisibility(ctx context.Context, cfg Settings, machine string, groups ...[]proto.Session) (map[[2]string]bool, map[string]bool) {
-	hide := logicalrow.CloneHiddenKeys(s.reviewerSessions())
+	hide := logicalrow.MergeHiddenKeys(logicalrow.CloneHiddenKeys(s.reviewerSessions()), fleetinventory.BlockedBots(s.agentDirs, machine, groups...))
 	for _, rows := range groups {
 		if len(rows) > 0 {
-			hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(ctx, machine, rows), s.shadowedAssistantKeys(cfg, machine, rows),
-				fleetinventory.BlockedBots(s.agentDirs, machine, rows))
+			hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(ctx, machine, rows), s.shadowedAssistantKeys(cfg, machine, rows))
 		}
 	}
 	return hide, fleetinventory.CollectReviewWorktrees(machine, mustSessionReviews(s), func(e sessionReview) (string, string) { return e.MachineID, e.Worktree })
@@ -949,10 +949,7 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 
 // decorateConversationWork runs after folding, so Hierarchy.Children and Fold.TodoLinked are the single source for child sessions (cross-machine, multi-level and archive/hide filtered).
 func (s *Service) decorateConversationWork(mid string, list []proto.Session) {
-	s.fleet.foldMu.Lock()
-	fold := s.fleet.folds[mid]
-	s.fleet.foldMu.Unlock()
-	s.todos.decorateWork(list, time.Now(), s.briefingHolds, fold.TodoLinked())
+	s.todos.decorateWork(list, time.Now(), s.briefingHolds, s.tasks.starts.InFlight, s.fleet.foldBook.TodoLinked(mid))
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {

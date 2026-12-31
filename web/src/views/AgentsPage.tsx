@@ -42,7 +42,7 @@ export function AgentsPage({ route, onToggleSidebar, onNewAgent }: { route: Rout
   return (
     <div className="flex h-full min-w-0 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4">
-        <h1 className="hidden min-w-0 flex-1 truncate text-[14px] font-semibold text-ink lg:block">{t("agentspage.title")}</h1>
+        <h1 className="hidden min-w-0 flex-1 truncate text-card-title font-semibold text-ink lg:block">{t("agentspage.title")}</h1>
         <ShellHeaderSlots page="agents" onToggleSidebar={onToggleSidebar} endWide end={<>
           {/* host-protected navigation to personal agents */}
           <Button tone="quiet" icon="chat" onClick={() => navigate({ name: "agents" })}>{t("sidebar.personal_agents")}</Button>

@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -24,8 +25,8 @@ func compatibilityRequests(next http.Handler) http.Handler {
 
 // Push capabilities are persisted at device registration; a socket hello alone
 // cannot identify an offline device or its push-to-start token.
-func compatibleStartPayload(d Device, payload map[string]any) map[string]any {
-	if hasFeature(d, compat.Feature) {
+func compatibleStartPayload(d push.Device, payload map[string]any) map[string]any {
+	if push.HasFeature(d, compat.Feature) {
 		return payload
 	}
 	out := maps.Clone(payload)

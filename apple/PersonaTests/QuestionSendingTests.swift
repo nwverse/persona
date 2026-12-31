@@ -396,6 +396,29 @@ struct QuestionSendingTests {
         #expect(model.interactions[first.uid]?.createdAt == replacement.createdAt)
     }
 
+    /// The server took a title back from the card while its answer was on its way, and the answer failed: the card comes back
+    /// without it, whether it stayed on screen or not (#50596).
+    @Test func aCardThatComesBackKeepsNoTitleTakenFromItMeanwhile() async {
+        for (kind, error) in [(.permission, APIError(status: 400, message: "try again")), (.question, CancellationError())] as [(InteractionKind, any Error)] {
+            for listed in [true, false] {
+                let hub = FakeHub()
+                var first = card(kind: kind)
+                first.createdAt = Date(timeIntervalSince1970: 1_000)
+                first.sessionTitle = "Blank sign-in page"
+                first.bot = SessionBot(id: "b-1", name: "Helper")
+                var kept = first
+                kept.sessionTitle = nil
+                let model = model(hub, first), now = kept
+                hub.on("POST", path) { _ in
+                    if listed { model.replaceInteractions("", [now]) } else { model.handle(.interaction(now), group: "") }
+                    throw error
+                }
+                await model.resolve(first, kind == .question ? answer : Resolution(allow: true))
+                #expect(model.interactions[first.uid] == kept, "\(kind) \(listed)")
+            }
+        }
+    }
+
     @Test func catchUpInstallsANanosecondReplacementWithoutRevertingToAnOlderSnapshot() throws {
         let first = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000001Z"}"#.utf8))
         let replacement = try JSON.decoder.decode(Interaction.self, from: Data(#"{"id":"ix_1","machine_id":"m","session_id":"","kind":"permission","created_at":"2026-11-21T01:02:03.000000002Z","summary":"replacement"}"#.utf8))

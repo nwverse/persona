@@ -36,7 +36,7 @@ type outputRig struct {
 
 func newOutputRig(hub io.Writer) *outputRig {
 	d := newTestTerminals("")
-	return &outputRig{d, NewManager(&d.streams, NewLink(rpc.New("n", hub), nil, scrub.NewSecretScrubber(), "", Lease), d)}
+	return &outputRig{d, NewManager(&d.streams, NewLink(rpc.New("n", hub), nil, scrub.NewSecretScrubber().ReadOnly(), "", Lease), d)}
 }
 
 func (n *outputRig) watch(ctx context.Context, id devicewire.TerminalOutputWatchID) *Stream {

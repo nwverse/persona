@@ -374,7 +374,7 @@ export function TaskWorkspaceCanvas({
           {isDirectionScoped && (
             <nav
               aria-label={t("task-workspace.scope_breadcrumb_label")}
-              className="tw-canvas-breadcrumb flex min-w-0 shrink-0 items-center gap-1 text-base font-semibold tracking-[-0.01em] text-ink-3"
+              className="tw-canvas-breadcrumb flex min-w-0 shrink-0 items-center gap-1 text-body font-semibold tracking-[-0.01em] text-ink-3"
             >
               <button
                 type="button"
@@ -411,7 +411,7 @@ export function TaskWorkspaceCanvas({
                 className="tw-canvas-title-icon shrink-0 text-ink-2"
               />
             )}
-            <h2 className="min-w-0 truncate text-base font-semibold tracking-[-0.01em] text-ink" data-testid="tw-canvas-title">
+            <h2 className="min-w-0 truncate text-body font-semibold tracking-[-0.01em] text-ink" data-testid="tw-canvas-title">
               {scopeTitle}
             </h2>
           </div>

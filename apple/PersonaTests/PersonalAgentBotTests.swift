@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Persona
 import PersonaWire
@@ -23,6 +24,20 @@ import PersonaWire
 
     private func row(_ bot: String?, preview: String? = nil) throws -> PersonalAgentSession {
         try JSON.decoder.decode(PersonalAgentSession.self, from: Data(Self.json(bot, preview: preview).utf8))
+    }
+
+    // MARK: The entry
+
+    /// The count beside the Bots entry stands by itself, since two views show it (ChatsView's bar, AgentsList over the
+    /// sidebar's list), and stays whole on one line in a bar with no room.
+    @Test func theWaitingCountStandsByItselfOnOneLine() {
+        func size(_ count: Int, in width: CGFloat) -> CGSize {
+            UIHostingController(rootView: BotsWaitingCount(count: count)).sizeThatFits(in: CGSize(width: width, height: 1_000))
+        }
+        let one = size(1, in: 1_000), many = size(128, in: 1_000), tight = size(128, in: 8)
+        #expect(one.width > 0 && one.height > 0 && many.width > one.width)
+        #expect(abs(many.height - one.height) <= 1 && abs(tight.height - one.height) <= 1)
+        #expect(abs(tight.width - many.width) <= 1)
     }
 
     // MARK: Decoding
@@ -101,7 +116,10 @@ import PersonaWire
             #expect(bot.status.rawValue == state && bot.needsYou == sent["needsYou"] as? Int, "\(name)")
             #expect((s.botChat(group: "") != nil) == (sent["sessionId"] != nil), "\(name)")
             #expect(bot.kind?.brand != nil, "\(name)")
-            let said = state == "needs_you" ? sent["ask"] as? String ?? "需要你" : words[state] ?? row["previewText"] as? String ?? sent["purpose"] as? String
+            let listed = sent["waiting"] as? [[String: Any]] ?? [] // the questions stand under the row then (#50237)
+            #expect(bot.waiting.map(\.id.rawValue) == listed.compactMap { $0["id"] as? String }, "\(name)")
+            #expect(bot.chatsAvailable == (sent["chatsAvailable"] as? Bool ?? false) && bot.botId?.rawValue == sent["botId"] as? String, "\(name)")
+            let said = state == "needs_you" ? (listed.isEmpty ? sent["ask"] as? String : nil) ?? "需要你" : words[state] ?? row["previewText"] as? String ?? sent["purpose"] as? String
             #expect(bot.line(preview: s.previewText) == said, "\(name)")
         }
         #expect(states == ["needs_you", "working", "paused", "idle", "unavailable"])

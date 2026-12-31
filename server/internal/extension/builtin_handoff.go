@@ -70,6 +70,14 @@ func (row Record) VerifiedBuiltinPredecessor() bool {
 	return row.BuiltinPredecessor && row.hasOfficialMarketKey()
 }
 
+// CanUpgradeBuiltinSuccessor checks the identity and version of an in-place
+// update. The caller verifies the new catalog and checks the package contract.
+func (row Record) CanUpgradeBuiltinSuccessor(candidate Record) bool {
+	_, err := ParseVersion(row.Version)
+	return err == nil && row.VerifiedBuiltinPredecessor() && row.Remote == nil &&
+		NewerVersion(candidate.Version, row.Version) && candidate.DataProvider() == row.DataProvider()
+}
+
 // VerifiedLegacyDataOwner authorizes the predecessor's global, pre-isolation data. The persistent bit is set only
 // by guardHandoff after it found and pinned the authentic old row; NewInstallation is process state and can never
 // prove it. ID == StorageKey keeps this authority in the original installation slot.

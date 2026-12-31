@@ -27,7 +27,7 @@ final class SnapshotStore {
             var values = encoder.container(keyedBy: CodingKeys.self)
             try values.encode(machines, forKey: .machines)
             try values.encode(sessions, forKey: .sessions)
-            try values.encode(interactions, forKey: .interactions)
+            try values.encode(interactions.map { $0.strippingBotTitle() }, forKey: .interactions)
             try values.encodeIfPresent(assistant?.strippingLiveFields(), forKey: .assistant)
             try values.encodeIfPresent(managers, forKey: .managers)
             try values.encodeIfPresent(defaultManager, forKey: .defaultManager)
@@ -240,8 +240,10 @@ extension AppModel {
     /// A paired launch: last known machines, agents and pending interactions, so the lists are there offline and on a
     /// cold start, and what was on its way (`restoreOutbox`).
     func restoreSaved() {
+        botBlocks.restore() // first: nothing a blocked bot's chat said is shown again, and nothing for it goes out
         restoreSnapshot()
         restoreOutbox()
+        for key in chats.keys where botBlocks.shuts(chat: key) { stopOutbox(key) }
         restoreOwnSends()
     }
 
