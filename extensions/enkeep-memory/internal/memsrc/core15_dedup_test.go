@@ -1,11 +1,6 @@
 package memsrc
 
-import (
-	"testing"
-
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
-)
+import "testing"
 
 // The same rule carried verbatim by a curated state entry
 // and a ledger item must be deduplicated after priority sorting so it cannot
@@ -68,29 +63,5 @@ func TestCore15DedupByLedgerRef(t *testing.T) {
 	}
 	if out[0].ID != "lr-a" {
 		t.Fatalf("first-priority carrier should be kept, got %s", out[0].ID)
-	}
-}
-
-func core15ProjectReading(project string) *settle.ClaimsReading {
-	in := settle.ApplicabilityInput{
-		Scopes:        []entry.Scope{{Kind: entry.ScopeProject, Name: project}},
-		KnownProjects: []string{project},
-	}
-	return &settle.ClaimsReading{Groups: []settle.ClaimGroupReading{{Input: in, App: settle.ComputeApplicability(in)}}}
-}
-
-func TestCore15DedupKeepsDifferentProjectPlaces(t *testing.T) {
-	for _, ledgerRef := range []string{"", "lr-same"} {
-		cands := []Candidate{
-			{ID: "i-project-a", Text: "[界] Verify the result before reporting.", LedgerRef: ledgerRef, ApplicabilityReading: core15ProjectReading("project-alpha")},
-			{ID: "i-project-b", Text: "[界] Verify the result before reporting.", LedgerRef: ledgerRef, ApplicabilityReading: core15ProjectReading("project-beta")},
-		}
-		if out := core15DedupCarriers(cands); len(out) != 2 {
-			t.Fatalf("ledgerRef=%q: different projects collapsed to %d candidates", ledgerRef, len(out))
-		}
-		cands[1].ApplicabilityReading = core15ProjectReading("project-alpha")
-		if out := core15DedupCarriers(cands); len(out) != 1 {
-			t.Fatalf("ledgerRef=%q: same project did not collapse to one candidate", ledgerRef)
-		}
 	}
 }

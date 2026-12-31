@@ -315,24 +315,17 @@ func TestSameBodyMergeSuppressesTailWhenAnyActiveNeedsNoCite(t *testing.T) {
 		{ID: unE.ID, Body: unE.Choice, Situation: unE.Situation, Reading: &unR},
 	}
 
-	// At greenhouse: the limited and unstated readings stay as separate place buckets.
+	// At greenhouse: limited item is active and needs no cite -> merged line has NO tail, both conditions side-by-side.
 	atGH, _ := FormatLines(pair, Options{Session: &settle.SessionFacts{
 		Place: settle.Place{System: settle.SystemPersona, Space: "garden", Project: "greenhouse"},
 		Actor: settle.ActorWorker,
 		Now:   "2026-12-05",
 	}})
-	if len(atGH) != 2 {
-		t.Fatalf("at greenhouse: expected place-distinct lines, got %+v", atGH)
+	if len(atGH) != 1 || atGH[0].Dropped || atGH[0].Cite || strings.Contains(atGH[0].Text, "〔出自") {
+		t.Fatalf("at greenhouse: expected merged line without tail, got %+v", atGH)
 	}
-	joined := ""
-	for _, result := range atGH {
-		if result.Dropped {
-			t.Fatalf("at greenhouse: unexpected dropped line: %+v", result)
-		}
-		joined += result.Text
-	}
-	if !strings.Contains(joined, "播种育苗时") || !strings.Contains(joined, "整理工具架时") {
-		t.Fatalf("at greenhouse: expected both conditions across lines, got %q", joined)
+	if !strings.Contains(atGH[0].Text, "播种育苗时") || !strings.Contains(atGH[0].Text, "整理工具架时") {
+		t.Fatalf("at greenhouse: expected both active conditions side-by-side, got %q", atGH[0].Text)
 	}
 
 	// At patio (unrelated): limited item is hidden; only unstated(shed) is active -> carries shed citation tail!
@@ -341,20 +334,11 @@ func TestSameBodyMergeSuppressesTailWhenAnyActiveNeedsNoCite(t *testing.T) {
 		Actor: settle.ActorWorker,
 		Now:   "2026-12-05",
 	}})
-	if len(atPatio) != 2 {
-		t.Fatalf("at patio: expected active and dropped results, got %+v", atPatio)
-	}
-	var patio LineResult
-	for _, result := range atPatio {
-		if !result.Dropped {
-			patio = result
-		}
-	}
-	if patio.ID != "un-1" || !patio.Cite || !strings.Contains(patio.Text, "shed") {
+	if len(atPatio) != 1 || atPatio[0].Dropped || !atPatio[0].Cite || !strings.Contains(atPatio[0].Text, "shed") {
 		t.Fatalf("at patio: expected shed citation tail, got %+v", atPatio)
 	}
-	if strings.Contains(patio.Text, "播种育苗时") {
-		t.Fatalf("at patio: hidden greenhouse condition must not appear: %q", patio.Text)
+	if strings.Contains(atPatio[0].Text, "播种育苗时") {
+		t.Fatalf("at patio: hidden greenhouse condition must not appear: %q", atPatio[0].Text)
 	}
 
 	// At shed: limited item is hidden; unstated(shed) is evidenced here -> NO citation tail!
@@ -363,16 +347,7 @@ func TestSameBodyMergeSuppressesTailWhenAnyActiveNeedsNoCite(t *testing.T) {
 		Actor: settle.ActorWorker,
 		Now:   "2026-12-05",
 	}})
-	if len(atShed) != 2 {
-		t.Fatalf("at shed: expected active and dropped results, got %+v", atShed)
-	}
-	var shed LineResult
-	for _, result := range atShed {
-		if !result.Dropped {
-			shed = result
-		}
-	}
-	if shed.ID != "un-1" || shed.Cite || strings.Contains(shed.Text, "〔出自") {
+	if len(atShed) != 1 || atShed[0].Dropped || atShed[0].Cite || strings.Contains(atShed[0].Text, "〔出自") {
 		t.Fatalf("at shed: evidenced unstated item must suppress tail, got %+v", atShed)
 	}
 
@@ -395,7 +370,7 @@ func TestSameBodyMergeSuppressesTailWhenAnyActiveNeedsNoCite(t *testing.T) {
 
 func TestSameBodyMergeKeepsDifferingConditionsSideBySide(t *testing.T) {
 	e1 := synthProjectEntry("tea-1", "先测水温再冲泡茶叶", "tearoom", "冲泡绿茶时", "冷泡茶除外")
-	e2 := synthProjectEntry("tea-2", "先测水温再冲泡茶叶", "tearoom", "冲泡岩茶时", "煮老茶除外")
+	e2 := synthProjectEntry("tea-2", "先测水温再冲泡茶叶", "pavilion", "冲泡岩茶时", "煮老茶除外")
 	ctx := settle.ClaimsContext{KnownProjects: []string{"tearoom", "pavilion"}}
 	r1, r2 := ReadingFromEntry(e1, ctx), ReadingFromEntry(e2, ctx)
 
@@ -418,7 +393,7 @@ func TestSameBodyMergeKeepsDifferingConditionsSideBySide(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 	line := out[0].Text
-	for _, want := range []string{"先测水温再冲泡茶叶", "仅限tearoom", "冲泡绿茶时", "冷泡茶除外", "冲泡岩茶时", "煮老茶除外", " ｜ "} {
+	for _, want := range []string{"先测水温再冲泡茶叶", "仅限tearoom", "冲泡绿茶时", "冷泡茶除外", "仅限pavilion", "冲泡岩茶时", "煮老茶除外", " ｜ "} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("merged side-by-side line missing %q: %q", want, line)
 		}

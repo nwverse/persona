@@ -21,7 +21,6 @@ func recallWireFixture(id string, score float64) entry.ResidentLedgerItem {
 		Text:                 "Check the synthetic calibration log before continuing.",
 		Status:               entry.LedgerStatusProposed,
 		Origin:               "extracted",
-		UserEdited:           true,
 		PermissionPolarity:   entry.PermissionRestrictOrVerify,
 		StandingDisqualified: true,
 		RecallQualified:      true,

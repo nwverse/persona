@@ -348,7 +348,6 @@ func ClaimsContextForEntry(e *entry.Entry, base settle.ClaimsContext) settle.Cla
 	if ctx.Seed == nil {
 		ctx.Seed = e.Seed
 	}
-	ctx.ScopeEntry = e
 	return ctx
 }
 
@@ -2432,13 +2431,6 @@ func BodyKey(body string) string {
 	return norm.Q(StripLeadingTag(cleanText(body)))
 }
 
-func itemPlaceSignature(it Item) string {
-	if it.Reading == nil {
-		return ""
-	}
-	return settle.ReadingPlaceSignature(*it.Reading)
-}
-
 // FormatLine formats a single Item through the unified formatting pipeline
 // without allocating multi-item grouping maps or bucket slices.
 func FormatLine(item Item, opts Options) LineResult {
@@ -2494,7 +2486,7 @@ func FormatLines(items []Item, opts Options) ([]LineResult, AuditStats) {
 			buckets = append(buckets, bucket{lane: lane, key: key, items: []Item{it}})
 			continue
 		}
-		groupKey := lane + "\x1f" + itemPlaceSignature(it) + "\x1f" + key
+		groupKey := lane + "\x1f" + key
 		if idx, ok := byKey[groupKey]; ok {
 			buckets[idx].items = append(buckets[idx].items, it)
 		} else {

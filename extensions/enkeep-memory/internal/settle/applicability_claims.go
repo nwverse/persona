@@ -1,7 +1,6 @@
 package settle
 
 import (
-	"fmt"
 	"reflect"
 	"sort"
 	"strconv"
@@ -90,9 +89,6 @@ type ClaimsContext struct {
 	// EntryEvidenceCount, when non-nil, returns e's complete evidence row count in O(1)
 	// without reading the evidence sidecar on disk (used for cache keying).
 	EntryEvidenceCount func(*entry.Entry) int `json:"-"`
-	ScopeEntry         *entry.Entry           `json:"-"`
-	ScopeUserOwned     bool                   `json:"-"`
-	ScopeOriginVersion string                 `json:"-"`
 }
 
 func ctxEntryPersonFact(ctx ClaimsContext, e *entry.Entry) bool {
@@ -497,7 +493,6 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 			Era:          p.Era,
 		})
 	}
-	bindClaimsScopeProvenance(&in, ctx.ScopeEntry, ctx.ID, ctx.ScopeOriginVersion, ctx.ScopeUserOwned)
 	return in
 }
 
@@ -567,7 +562,6 @@ func readEntryClaims(e *entry.Entry, c *entry.Claims, born string, ctx ClaimsCon
 			ctx.ID = e.ID
 		}
 		ctx.PersonFact = ctxEntryPersonFact(ctx, e)
-		ctx.ScopeEntry = e
 		r.Groups = []ClaimGroupReading{syntheticUnstatedGroup(ctx)}
 		r.NoGroupReason = NoGroupUnstated
 	}
@@ -581,7 +575,6 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 		ev = e.Evidence
 		personFact = ctxEntryPersonFact(ctx, e)
 		ctx.PersonFact = personFact
-		ctx.ScopeEntry = e
 	}
 	useCache := ctx.MemberCache != nil &&
 		ctx.MemberCacheResident != nil &&
@@ -1141,8 +1134,6 @@ func collectMembers(
 }
 
 // readMember reads one member's groups (see ClaimsMember.Entry and ColdSummary).
-// Cold members inherit the top-level carrier classification; a full Entry owner
-// replaces it in readEntryClaimsRaw for multi-entry carriers.
 func readMember(m ClaimsMember, ctx ClaimsContext, supersede bool) []ClaimGroupReading {
 	if m.Entry != nil {
 		return readEntryClaimsRaw(m.Entry, m.Claims, m.Born, ctx, supersede).Groups
@@ -1194,7 +1185,6 @@ func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede
 			MainSpaceNameSet:    ctx.MainSpaceNameSet,
 			Corrections:         allEvents(ctx.Corrections),
 		}
-		bindClaimsScopeProvenance(&in, ctx.ScopeEntry, ctx.ID, ctx.ScopeOriginVersion, ctx.ScopeUserOwned)
 		out = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in)}}
 	} else if len(cm.Groups) > 0 {
 		ensureClaimsContextSets(&ctx)
@@ -2882,21 +2872,6 @@ func placeSetKey(ps []Place) string {
 	}
 	sort.Strings(ks)
 	return strings.Join(ks, "|")
-}
-
-// ReadingPlaceSignature identifies computed place constraints for exit dedup;
-// citation-only/unstated places do not distinguish identical requirements.
-func ReadingPlaceSignature(r ClaimsReading) string {
-	var b strings.Builder
-	for _, g := range r.Groups {
-		p := g.App.Place
-		if p.Value != TriLimited && len(p.NotApplicableAt) == 0 && len(p.WidenedTo) == 0 && !p.ExcludeAll {
-			continue
-		}
-		fmt.Fprintf(&b, "%s|%s|%s|%s|%t;", p.Value, placeSetKey(p.LimitedTo),
-			placeSetKey(p.NotApplicableAt), placeSetKey(p.WidenedTo), p.ExcludeAll)
-	}
-	return b.String()
 }
 
 func roleSetKey(rs []ActorRole) string {

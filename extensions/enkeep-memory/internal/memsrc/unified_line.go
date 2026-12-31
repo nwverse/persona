@@ -690,11 +690,6 @@ func ledgerItemIdentity(r entry.ResidentLedgerItem, bucket string) exitline.Iden
 	return id
 }
 
-func ledgerScopeUserOwned(r entry.ResidentLedgerItem) bool {
-	return r.UserEdited || r.ConfirmedBy == "user" || r.Origin == "user_authored" ||
-		r.Origin == "seed" || r.Origin == "seed_confirmed"
-}
-
 func ledgerItemToExitItem(st *store.State, id, lane, prefix string, r entry.ResidentLedgerItem, coveredIDs []string, ctx settle.ClaimsContext) exitline.Item {
 	return ledgerItemToExitItemWithSource(st, id, lane, prefix, r, coveredIDs, ctx, nil)
 }
@@ -704,8 +699,6 @@ func ledgerItemToExitItemWithSource(st *store.State, id, lane, prefix string, r 
 }
 
 func ledgerItemToExitItemWithResolvedSource(st *store.State, id, lane, prefix string, r entry.ResidentLedgerItem, coveredIDs []string, ctx settle.ClaimsContext, effSrc *exitline.ClaimsSource) exitline.Item {
-	ctx.ScopeUserOwned = ctx.ScopeUserOwned || ledgerScopeUserOwned(r)
-	ctx.ScopeOriginVersion = r.Origin
 	body := r.CanonicalText()
 	item := exitline.Item{
 		ID:                   id,

@@ -590,6 +590,9 @@ func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) 
 	if c.ApplicabilityReading == nil {
 		return universal, universal
 	}
+	if scopeField && !c.Pending {
+		return false, false
+	}
 	readingScoped := false
 	for _, g := range c.ApplicabilityReading.Groups {
 		if g.App.Place.Value == settle.TriLimited && len(g.App.Place.LimitedTo) > 0 {
@@ -599,9 +602,6 @@ func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) 
 	raw := memsrcFoldForWire(opts.ClaimsSource, c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, asOfDay, false)
 	if raw.Where.Mode == settle.WireModeLimited {
 		universal = false
-	}
-	if !c.Pending {
-		universal = raw.Where.Mode != settle.WireModeLimited
 	}
 	if !c.Pending || (universal && !readingScoped) {
 		return universal, true

@@ -636,6 +636,10 @@ func stripEntryColdFieldsInPlace(e *entry.Entry) (coldLazyMeta, bool) {
 		e.Default = ""
 		stripped = true
 	}
+	if e.OriginVersion != "" {
+		e.OriginVersion = ""
+		stripped = true
+	}
 	if e.IngestedAt != "" {
 		e.IngestedAt = ""
 		stripped = true

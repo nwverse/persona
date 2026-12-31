@@ -5,8 +5,8 @@ package schema
 
 import (
 	"encoding/json"
-
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"strconv"
+	"strings"
 )
 
 // Versions of the prompts. A change to a prompt's wording bumps its version; the ledger keys every call by it, so
@@ -653,5 +653,10 @@ type RewriteOutput struct {
 // DailyAtLeast says whether a daily prompt version ("daily/9") is n or later: answers of every version since n share
 // one answer shape.
 func DailyAtLeast(prompt string, n int) bool {
-	return entry.DailyPromptAtLeast(prompt, n)
+	v, ok := strings.CutPrefix(prompt, "daily/")
+	if !ok {
+		return false
+	}
+	i, err := strconv.Atoi(v)
+	return err == nil && i >= n
 }
