@@ -116,11 +116,12 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 		return acceptResult{}, "", err
 	}
 	s.todos.writing.Lock()
-	if latest, ok := s.todoNow(id); ok {
-		cur = latest
-	}
+	cur, ok = s.todos.resident(id)
 	priorAgents, at := acceptance.PriorAgentsOf(taskFacts(cur)), decisionNow()
 	s.todos.writing.Unlock()
+	if !ok {
+		return acceptResult{}, "", db.ErrTodoNotFound
+	}
 	successor, _ := ctx.Value(successorRuntimeKey{}).(string)
 	storedImgs, _, imgDigest := taskapp.DecisionReplyImagesFromContext(ctx)
 	imagesKey := taskapp.DecisionReplyAskKey(a.AskedAt)

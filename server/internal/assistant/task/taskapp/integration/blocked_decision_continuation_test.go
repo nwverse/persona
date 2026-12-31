@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,41 @@ type incompleteListHub struct {
 	*replyImageHub
 	incomplete bool
 	listErr    error
+}
+
+type deleteableTodoStore struct {
+	*replyImageTestStore
+	todoGroupCalls atomic.Int64
+}
+
+func (s *deleteableTodoStore) DeleteTodo(_ context.Context, id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.todos, id)
+	return nil
+}
+
+func (s *deleteableTodoStore) TodoGroup(ctx context.Context, id string) ([]db.TodoRow, error) {
+	s.todoGroupCalls.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if row, ok := s.todos[id]; ok {
+		return []db.TodoRow{row}, nil
+	}
+	return nil, nil
+}
+
+type deleteOnListHub struct {
+	*replyImageHub
+	armed  atomic.Bool
+	onList func()
+}
+
+func (h *deleteOnListHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == assistantwire.DeviceSessionsList && p.Device == "box" && h.onList != nil && h.armed.CompareAndSwap(true, false) {
+		h.onList()
+	}
+	return h.replyImageHub.DeviceCall(ctx, p)
 }
 
 func (h *incompleteListHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
@@ -526,6 +563,27 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 		if sends != 0 || starts != 0 {
 			t.Fatalf("ambiguous complete alias inventory allowed blind RPC: sends=%d starts=%d", sends, starts)
 		}
+		// Mixed-alias case: wrk_current aliases BOTH wrk00001 and wrk_helper while wrk_another also
+		// aliases wrk00001. Ambiguity on wrk00001 must still force targetUncertain (card kept, 502, 0 sends/starts).
+		mixed1 := proto.Session{SessionID: "wrk_current", MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true}}
+		mixed1.SetAliases([]string{env.session, "wrk_helper"})
+		mixed2 := proto.Session{SessionID: "wrk_another", MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true}}
+		mixed2.SetAliases([]string{env.session})
+		env.hub.setSessions("box", mixed1, mixed2)
+		if row := fetchBlockedTodoRow(t, reloaded2, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("mixed ambiguous alias inventory prematurely cleared blocked card: %+v", row)
+		}
+		if code, resp := resumeHTTPJSON(t, reloaded2, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusBadGateway {
+			t.Fatalf("resend under mixed ambiguous alias inventory = %d %s, want 502 accept_not_taken", code, resp)
+		}
+		env.hub.mu.Lock()
+		sends, starts = len(env.hub.sends), len(env.hub.starts)
+		env.hub.mu.Unlock()
+		if sends != 0 || starts != 0 {
+			t.Fatalf("mixed ambiguous alias inventory allowed blind RPC: sends=%d starts=%d", sends, starts)
+		}
 		// Restore unique session listing and verify Resend succeeds against the active aliased target.
 		env.hub.setSessions("box",
 			aliasedSess,
@@ -601,6 +659,46 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 		env.hub.mu.Unlock()
 		if sends != 0 || starts != 0 {
 			t.Fatalf("legacy resend targeted released A: sends=%d starts=%d", sends, starts)
+		}
+	})
+
+	t.Run("ConcurrentDeleteDuringAnswerSnapshotDoesNotFallbackToStaleOrDB", func(t *testing.T) {
+		env := setupDecisionReplyImageEnv(t)
+		delStore := &deleteableTodoStore{replyImageTestStore: env.store}
+		var svc *assistant.Service
+		hookHub := &deleteOnListHub{
+			replyImageHub: env.hub,
+			onList: func() {
+				// Delete the todo after the answer route's initial read and before the writing-lock resident snapshot.
+				rec := httptest.NewRecorder()
+				svc.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/todos/"+env.todoID, nil))
+			},
+		}
+		svc = newService(assistant.Options{Hub: hookHub, Store: func() assistant.Store { return delStore }, Logf: t.Logf})
+		t.Cleanup(svc.Close)
+		// Warm the todo into resident memory before triggering the answer + concurrent delete interleaving.
+		if code, body := resumeHTTPJSON(t, svc, http.MethodGet, "/api/v1/todos", nil); code != http.StatusOK {
+			t.Fatalf("warm todos: %d %s", code, body)
+		}
+		delStore.todoGroupCalls.Store(0)
+		hookHub.armed.Store(true)
+		code, body := resumeHTTPJSON(t, svc, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"})
+		if code != http.StatusNotFound {
+			t.Fatalf("answer after concurrent delete = %d %s, want 404", code, body)
+		}
+		if hookHub.armed.Load() {
+			t.Fatal("expected delete hook to fire during taskAgents before writing-lock snapshot")
+		}
+		if got := delStore.todoGroupCalls.Load(); got != 0 {
+			t.Fatalf("takeRecordedDecisionAnswer performed %d DB TodoGroup cold-reads under todos.writing lock, want 0", got)
+		}
+		env.hub.mu.Lock()
+		sends, starts := len(env.hub.sends), len(env.hub.starts)
+		env.hub.mu.Unlock()
+		if sends != 0 || starts != 0 {
+			t.Fatalf("answer after concurrent delete sent RPC: sends=%d starts=%d", sends, starts)
 		}
 	})
 

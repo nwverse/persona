@@ -175,9 +175,34 @@ func (a *Ask) NeedsAliasLookup() (string, bool) {
 	return a.Answer.ProbeMachine, true
 }
 
-// WithLiveAliases enriches t with unique machine-known session aliases only when a needs alias lookup.
+// CacheSessionAliases memoizes per-machine session inventory lookups within a single projection pass
+// (such as one GET /api/v1/todos list render) without caching across independent requests or resends.
+func CacheSessionAliases(list func(string) ([]proto.Session, bool)) func(string) ([]proto.Session, bool) {
+	type entry struct {
+		sessions []proto.Session
+		complete bool
+	}
+	var cache map[string]entry
+	return func(machine string) ([]proto.Session, bool) {
+		if e, ok := cache[machine]; ok {
+			return e.sessions, e.complete
+		}
+		sessions, complete := list(machine)
+		if cache == nil {
+			cache = map[string]entry{}
+		}
+		cache[machine] = entry{sessions: sessions, complete: complete}
+		return sessions, complete
+	}
+}
+
+// WithLiveAliases enriches t with unique machine-known session aliases only when a needs alias lookup
+// and t does not already carry a direct exact-ID match for the blocked target.
 func WithLiveAliases(t Task, a *Ask, list func(string) ([]proto.Session, bool)) Task {
 	if mid, ok := a.NeedsAliasLookup(); ok {
+		if a.hasDirectTargetMatch(t, mid, a.Answer.ProbeSession, cmp.Or(a.AcceptedAt, a.AskedAt)) {
+			return t
+		}
 		sessions, complete := list(mid)
 		return t.WithSessionAliases(mid, sessions, complete)
 	}
@@ -254,6 +279,22 @@ func (a *Ask) isPriorAgent(mid, sid string) bool {
 	return false
 }
 
+func (a *Ask) hasDirectTargetMatch(t Task, mid, sid string, answerAt time.Time) bool {
+	for _, ag := range t.agents {
+		if ag.MachineID != mid || ag.SessionID != sid {
+			continue
+		}
+		if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
+			return true
+		}
+		ended := ag.endedAt()
+		if ended.IsZero() || answerAt.IsZero() || ended.After(answerAt) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) (int, targetResolution) {
 	postExact, preExact := -1, -1
 	hasActiveOnMachine := false
@@ -281,6 +322,9 @@ func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) 
 	}
 	_, allowAlias := a.NeedsAliasLookup()
 	if allowAlias {
+		if t.aliasInventoryIncomplete && hasActiveOnMachine {
+			return -1, targetUncertain
+		}
 		activeAlias, activeCount := -1, 0
 		relAlias, relCount := -1, 0
 		for i, ag := range t.agents {
@@ -299,9 +343,6 @@ func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) 
 			return activeAlias, targetMatched
 		}
 		if activeCount > 1 {
-			return -1, targetUncertain
-		}
-		if t.aliasInventoryIncomplete && hasActiveOnMachine {
 			return -1, targetUncertain
 		}
 		if preExact >= 0 {

@@ -693,6 +693,53 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 		}
 	})
 
+	// Mixed-alias counterexample: current claims [old, helper] while another also claims [old].
+	// Even though helper uniquely matches current, old's inventory ambiguity must propagate to
+	// targetUncertain BEFORE accepting activeCount == 1, holding the card and blocking Resend.
+	t.Run("with_session_aliases_mixed_ambiguous_and_other_match_holds_card_and_blocks_resend", func(t *testing.T) {
+		sCur := proto.Session{MachineID: "box", SessionID: "current"}
+		sCur.SetAliases([]string{"old", "helper"})
+		sOther := proto.Session{MachineID: "box", SessionID: "another"}
+		sOther.SetAliases([]string{"old"})
+		ask := mkBlocked("box", "current", "", time.Time{}, time.Time{})
+		task := NewTask(nil, nil, "").WithAgents([]AgentLink{
+			{MachineID: "box", SessionID: "old", LinkedAt: base},
+			{MachineID: "box", SessionID: "helper", LinkedAt: base},
+		}).WithSessionAliases("box", []proto.Session{sCur, sOther}, true)
+		if !ask.BlockedWaits(task) || ask.BlockedTargetReleased(task) || ask.BlockedReplayErr(task, true, errStale, errReleased) != errReleased || ask.BlockedGuard(task) {
+			t.Fatalf("mixed ambiguous alias allowed resend or cleared card: waits=%v released=%v err=%v guard=%v",
+				ask.BlockedWaits(task), ask.BlockedTargetReleased(task), ask.BlockedReplayErr(task, true, errStale, errReleased), ask.BlockedGuard(task))
+		}
+	})
+
+	// Hot-path: WithLiveAliases skips inventory lookup when an exact active or post-answer-released
+	// member already exists, and CacheSessionAliases invokes list once per machine across multiple asks.
+	t.Run("with_live_aliases_skips_direct_match_and_caches_per_machine", func(t *testing.T) {
+		calls := 0
+		sCur := proto.Session{MachineID: "box", SessionID: "current"}
+		sCur.SetAliases([]string{"old"})
+		list := CacheSessionAliases(func(m string) ([]proto.Session, bool) {
+			calls++
+			return []proto.Session{sCur}, true
+		})
+		directTask := NewTask(nil, nil, "").WithAgents([]AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}})
+		_ = WithLiveAliases(directTask, &a, list)
+		if calls != 0 {
+			t.Fatalf("direct exact-ID match triggered %d alias list calls, want 0", calls)
+		}
+		aliasAsk := mkBlocked("box", "current", "", time.Time{}, time.Time{})
+		aliasTask := NewTask(nil, nil, "").WithAgents([]AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base}})
+		for range 10 {
+			got := WithLiveAliases(aliasTask, &aliasAsk, list)
+			if !aliasAsk.BlockedWaits(got) {
+				t.Fatal("expected aliased active target to wait")
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("CacheSessionAliases called list %d times for 10 same-machine alias asks, want 1", calls)
+		}
+	})
+
 	// Real legacy baseline JSON (no probe_link_session, no prior_agents, no prior_agents_known) must
 	// conservatively keep the blocked card open when A is released and historical helper H is refreshed.
 	t.Run("legacy_json_without_prior_agents_known_keeps_card_open", func(t *testing.T) {
