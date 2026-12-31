@@ -355,7 +355,7 @@ class Repository:
         ordered = sorted(query)
         for start in range(0, len(ordered), LS_TREE_CHUNK):
             chunk = ordered[start:start + LS_TREE_CHUNK]
-            out = self.run(["ls-tree", "-z", "--full-tree", rev, "--"] + chunk)
+            out = self.run(["ls-tree", "-t", "-z", "--full-tree", rev, "--"] + chunk)
             for record in out.decode("utf-8", "surrogateescape").split("\0"):
                 if not record:
                     continue
@@ -369,7 +369,7 @@ class Repository:
             blocker = next((found[parent] for parent in parents.get(path, ())
                             if parent in found and found[parent] != "040000"), None)
             if blocker is not None:
-                modes[path] = blocker
+                modes[path] = "occupied"
                 if blocker == "120000":
                     self.symlinks.add((rev, path))
             elif path in found:

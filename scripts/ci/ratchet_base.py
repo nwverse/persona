@@ -130,7 +130,7 @@ class MergeBase:
         found = {}
         ordered = sorted(query)
         for start in range(0, len(ordered), LS_TREE_CHUNK):
-            result = _git(self.root, ["ls-tree", "-z", "--full-tree", self.commit, "--"] + ordered[start:start + LS_TREE_CHUNK])
+            result = _git(self.root, ["ls-tree", "-t", "-z", "--full-tree", self.commit, "--"] + ordered[start:start + LS_TREE_CHUNK])
             if result.returncode != 0:
                 raise BaseError("git ls-tree {0} failed{1}".format(self.label, _detail(result)))
             for record in result.stdout.decode("utf-8", "surrogateescape").split("\0"):
@@ -145,7 +145,7 @@ class MergeBase:
             blocker = next((found[parent] for parent in parents.get(path, ())
                             if parent in found and found[parent] != "040000"), None)
             if blocker is not None:
-                modes[path] = blocker
+                modes[path] = "occupied"
             elif path in found:
                 modes[path] = found[path]
         return modes

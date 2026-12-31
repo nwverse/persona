@@ -212,39 +212,68 @@ class GuardTests(unittest.TestCase):
     def test_apple_conversation_tools_and_header_registrations_stay_intact(self):
         from ui_governance import native_host_guard
         catalog = slots.Catalog((ROOT / slots.PATH).read_bytes())
-        expected_host = {
-            "builders": {"moduleMenuItems", "extensionPrompts", "quickCommands", "phoneEffort"},
-            "bindings": {"voiceMenuItem", "mentionMenuItem", "composerNotes", "StarterPhoneEffort", "PhoneEffortMenu"},
-        }
         host_path = "apple/Persona/Views/Chat/ChatComposerHost.swift"
-        self.assertEqual(catalog.roles.get(host_path), expected_host)
-        self.assertEqual(sum(len(names) for names in expected_host.values()), 9)
-        # The 3 helper declarations split out in #49769 emit zero actions and zero display_edges,
-        # so registering them in slots.json would violate test_declared_native_hosts_supply_actions_without_page_discovery.
-        split_helpers = {
-            "apple/Persona/Views/Chat/ComposerSupportingViews.swift": {"PhoneEffortSource"},
-            "apple/Persona/Views/Chat/ComposerMenusAndPrompts.swift": {"phoneEffortSource", "applyPhoneEffort"},
+        expected_tool_entries = {
+            ("apple", "conversation-tools", "swiftui", host_path, "builders", "moduleMenuItems"),
+            ("apple", "conversation-tools", "swiftui", host_path, "builders", "extensionPrompts"),
+            ("apple", "conversation-tools", "swiftui", host_path, "builders", "quickCommands"),
+            ("apple", "conversation-tools", "swiftui", host_path, "builders", "phoneEffort"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "voiceMenuItem"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "mentionMenuItem"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "composerNotes"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "StarterPhoneEffort"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "PhoneEffortMenu"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "PhoneEffortSource"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "phoneEffortSource"),
+            ("apple", "conversation-tools", "swiftui", host_path, "bindings", "applyPhoneEffort"),
         }
-        for path, names in split_helpers.items():
-            self.assertNotIn(path, catalog.roles)
-            src = native_host_guard.Source((ROOT / path).read_text(encoding="utf-8"), "swift")
-            regs = list(native_host_guard.regions(path, src, names))
-            self.assertEqual({scope for _, _, scope in regs}, names)
-            found_actions = [a for start, end, scope in regs
-                             for a in native_host_guard.actions(path, src, start, end, scope, strict=True)]
-            self.assertEqual(found_actions, [])
-            self.assertEqual(list(native_host_guard.display_edges(src)), [])
-        header_roles = catalog.roles["apple/Persona/Views/Chat/ChatView.swift"]
-        self.assertEqual(sum(len(names) for names in header_roles.values()), 18)
-        self.assertEqual(header_roles, {
-            "containers": {"devChrome", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"},
-            "builders": {"hostedMenuActions", "legacyMoreMenuItems", "moreMenuItems", "sideButtons"},
-            "bindings": {
-                "headerBack", "headerBackButton", "hostedMenuItems", "infoTitleButton",
-                "moreMenu", "pinnedAgentShortcut", "sessionTitleControl", "sideBarItems",
-                "workspaceShortcuts",
-            },
-        })
+        actual_tool_entries = {e for e in catalog.entries if len(e) == 6 and e[3] == host_path}
+        self.assertEqual(actual_tool_entries, expected_tool_entries)
+        # Helper files hold 0 actions / 0 display_edges and stay unregistered as independent hosts.
+        for helper in (
+            "apple/Persona/Views/Chat/ComposerSupportingViews.swift",
+            "apple/Persona/Views/Chat/ComposerMenusAndPrompts.swift",
+        ):
+            self.assertNotIn(helper, catalog.roles)
+        # All 12 symbols are live in ChatComposerHost.swift and native action count stays 14.
+        host_bytes = (ROOT / host_path).read_bytes()
+        host_text = host_bytes.decode("utf-8")
+        src = native_host_guard.Source(host_text, "swift")
+        regs = list(native_host_guard.regions(host_path, src, catalog.builders[host_path]))
+        found_actions = [a for start, end, scope in regs
+                         for a in native_host_guard.actions(host_path, src, start, end, scope, strict=True)]
+        self.assertEqual(len(found_actions), 14)
+        # Dropping any of the 3 reference bindings while still live in ChatComposerHost.swift is caught.
+        raw_catalog = (ROOT / slots.PATH).read_text(encoding="utf-8")
+        for ref_symbol in ("PhoneEffortSource", "phoneEffortSource", "applyPhoneEffort"):
+            dropped = raw_catalog.replace(f', "{ref_symbol}"', "")
+            self.assertNotEqual(dropped, raw_catalog)
+            candidate = slots.Catalog(dropped.encode("utf-8"))
+            losses = catalog.losses(candidate, before={host_path: host_bytes}, after={host_path: host_bytes})
+            self.assertIn(f"{slots.PATH}: removed managed slot apple / conversation-tools / swiftui / {host_path} / bindings / {ref_symbol}", losses)
+        header_path = "apple/Persona/Views/Chat/ChatView.swift"
+        expected_header_entries = {
+            ("apple", "conversation-header", "swiftui", header_path, "containers", "devChrome"),
+            ("apple", "conversation-header", "swiftui", header_path, "containers", "headerRowOne"),
+            ("apple", "conversation-header", "swiftui", header_path, "containers", "sideHeader"),
+            ("apple", "conversation-header", "swiftui", header_path, "containers", "sideHeaderRows"),
+            ("apple", "conversation-header", "swiftui", header_path, "containers", "toolbar"),
+            ("apple", "conversation-header", "swiftui", header_path, "builders", "hostedMenuActions"),
+            ("apple", "conversation-header", "swiftui", header_path, "builders", "legacyMoreMenuItems"),
+            ("apple", "conversation-header", "swiftui", header_path, "builders", "moreMenuItems"),
+            ("apple", "conversation-header", "swiftui", header_path, "builders", "sideButtons"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "headerBack"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "headerBackButton"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "hostedMenuItems"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "infoTitleButton"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "moreMenu"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "pinnedAgentShortcut"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "sessionTitleControl"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "sideBarItems"),
+            ("apple", "conversation-header", "swiftui", header_path, "bindings", "workspaceShortcuts"),
+        }
+        actual_header_entries = {e for e in catalog.entries if len(e) == 6 and e[3] == header_path}
+        self.assertEqual(actual_header_entries, expected_header_entries)
 
     def test_base_symlink_is_rejected_as_stale_move_and_retirement_evidence(self):
         real = "apple/PersonaWatch/Target.swift"
@@ -402,22 +431,78 @@ class GuardTests(unittest.TestCase):
                 ratchet.check(self.root, base)
 
     def test_stale_name_cleanup_rejects_symlinked_parent_directory(self):
+        path = "apple/PersonaWatch/Dir/Tools.swift"
+        self.write(path, "struct Tools { func liveTool() {} }\n")
+        data, row = self._register_watch_slots(path, ["liveTool", "goneTool"])
+        self.git("init", "-qb", "main")
+        base = self.commit("Register host under ordinary directory")
+        self.git("switch", "-qc", "change")
+        # Replace ONLY the worktree parent directory with a symlink.
         real_dir = self.root / "apple/PersonaWatch/RealDir"
         real_dir.mkdir(parents=True)
         (real_dir / "Tools.swift").write_text("struct Tools { func liveTool() {} }\n", encoding="utf-8")
-        link_dir = self.root / "apple/PersonaWatch/LinkedDir"
+        link_dir = self.root / "apple/PersonaWatch/Dir"
+        (link_dir / "Tools.swift").unlink()
+        link_dir.rmdir()
         link_dir.symlink_to("RealDir")
-        path = "apple/PersonaWatch/LinkedDir/Tools.swift"
-        data, row = self._register_watch_slots(path, ["liveTool", "goneTool"])
-        self.git("init", "-qb", "main")
-        base = self.commit("Register host under symlinked directory")
-        self.git("switch", "-qc", "change")
         row["binding"][path]["builders"] = ["liveTool"]
         self.write(slots.PATH, json.dumps(data))
         status, output = self.run_guard("--base", base)
         self.assertEqual(status, 1, output)
-        self.assertIn("removed managed slot watchos / tools / swiftui / apple/PersonaWatch/LinkedDir/Tools.swift / builders / goneTool",
+        self.assertIn("removed managed slot watchos / tools / swiftui / apple/PersonaWatch/Dir/Tools.swift / builders / goneTool",
                       output)
+
+    def test_directory_with_managed_child_and_file_parent_blocker_are_occupied(self):
+        old = "apple/PersonaWatch/Host.swift"
+        new = "apple/PersonaWatch/Shell/Host.swift"
+        self.write(old, "struct Host {}\n")
+        # Pre-existing directory containing a .swift file at base migration destination.
+        self.write(f"{new}/Child.swift", "struct Child {}\n")
+        data, row = self._register_watch_slots(old, ["Host"])
+        # Also register a path beneath an ordinary file at base.
+        blocker = "apple/PersonaWatch/Blocker.swift"
+        self.write(blocker, "struct Blocker {}\n")
+        self.git("init", "-qb", "main")
+        base = self.commit("Register watch host, dir destination, and file blocker")
+        self.git("switch", "-qc", "change")
+
+        # Move to pre-existing directory containing a child .swift file must fail.
+        move_data = json.loads(json.dumps(data))
+        move_data["slots"][-1]["binding"] = {new: {"builders": ["Host"]}}
+        move_data["migrations"] = [{"from": old, "to": new}]
+        self.write(slots.PATH, json.dumps(move_data))
+        (self.root / old).unlink()
+        (self.root / f"{new}/Child.swift").unlink()
+        (self.root / new).rmdir()
+        self.write(new, "struct Host {}\n")
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("expected a source move to a new file", output)
+
+        # Move to a path blocked by an ordinary parent file at base must fail.
+        blocked_dest = f"{blocker}/Sub.swift"
+        move_data["slots"][-1]["binding"] = {blocked_dest: {"builders": ["Host"]}}
+        move_data["migrations"] = [{"from": old, "to": blocked_dest}]
+        self.write(slots.PATH, json.dumps(move_data))
+        (self.root / new).unlink()
+        (self.root / blocker).unlink()
+        self.write(blocked_dest, "struct Host {}\n")
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("expected a source move to a new file", output)
+
+        # Retirement blocked by a directory containing a .swift child must fail.
+        ret_data = json.loads(json.dumps(data))
+        ret_data["slots"] = [s for s in ret_data["slots"] if old not in s.get("binding", {})]
+        ret_data["retirements"] = [dict(
+            path=old, issue="#1", reason="Remove host.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui", role="builders", symbol="Host")])]
+        self.write(slots.PATH, json.dumps(ret_data))
+        (self.root / blocked_dest).unlink()
+        self.write(f"{old}/Child.swift", "struct Child {}\n")
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("source still exists in the merge", output)
 
     def test_page_controls_are_incremental_only(self):
         self.write("web/package-lock.json", (ROOT / "web/package-lock.json").read_text(encoding="utf-8"))

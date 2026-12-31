@@ -2493,6 +2493,71 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(code, 1, error)
         self.assertIn("goneTool", error)
 
+    def test_directory_with_managed_child_and_file_parent_blocker_are_occupied(self):
+        old = "apple/PersonaWatch/OccHost.swift"
+        new = "apple/PersonaWatch/Shell/OccHost.swift"
+        blocker = "apple/PersonaWatch/Blocker.swift"
+        blocked_dest = f"{blocker}/Sub.swift"
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={old: {"containers": ["OccHost"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(old, "struct OccHost {}\n"),
+            self.write(f"{new}/Child.swift", "struct Child {}\n"),
+            self.write(blocker, "struct Blocker {}\n"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+
+        # Move to pre-existing directory with a managed .swift child must fail (requires ls-tree -t).
+        move_dest = json.loads(json.dumps(base_catalog))
+        move_dest["slots"][-1]["binding"] = {new: {"containers": ["OccHost"]}}
+        move_dest["migrations"] = [{"from": old, "to": new}]
+        self.write(slots.PATH, json.dumps(move_dest))
+        (self.repo / old).unlink()
+        (self.repo / f"{new}/Child.swift").unlink()
+        (self.repo / new).rmdir()
+        self.write(new, "struct OccHost {}\n")
+        self.commit("Move host onto directory that held a .swift child")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("expected a source move to a new file", error)
+
+        # Move to a path whose parent is an ordinary file at base must fail as occupied.
+        move_blocked = json.loads(json.dumps(base_catalog))
+        move_blocked["slots"][-1]["binding"] = {blocked_dest: {"containers": ["OccHost"]}}
+        move_blocked["migrations"] = [{"from": old, "to": blocked_dest}]
+        self.write(slots.PATH, json.dumps(move_blocked))
+        (self.repo / new).unlink()
+        (self.repo / blocker).unlink()
+        self.write(blocked_dest, "struct OccHost {}\n")
+        self.commit("Move host beneath path blocked by ordinary file at base")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("expected a source move to a new file", error)
+
+        # Retirement where old is replaced with a directory containing a .swift child must fail.
+        retired = json.loads(json.dumps(base_catalog))
+        retired["slots"] = [s for s in retired["slots"] if old not in s.get("binding", {})]
+        retired["retirements"] = [dict(
+            path=old, issue="#1", reason="Remove watch host.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui",
+                        role="containers", symbol="OccHost")])]
+        self.write(slots.PATH, json.dumps(retired))
+        (self.repo / blocked_dest).unlink()
+        self.write(f"{old}/Child.swift", "struct Child {}\n")
+        self.commit("Replace retired host with directory containing .swift child")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
+
+        # Direct entry_modes check: ordinary parent file reports 'occupied', never '100644'.
+        repo = changed_ratchets.Repository(self.repo)
+        modes = repo.entry_modes("main", [new, blocked_dest])
+        self.assertEqual(modes.get(new), "040000")
+        self.assertEqual(modes.get(blocked_dest), "occupied")
+
     def test_native_parse_errors_and_host_conflicts_require_retry(self):
         self.write(native.INDEX, '@Builder phoneHeader() {')
         self.commit("Unbalanced native host")
