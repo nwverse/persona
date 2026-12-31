@@ -179,7 +179,7 @@ func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conver
 	}
 	return taskapp.AllowReadonlyContinuation(s.autonomousCaller(ctx, machine, conversation).Allowed() && !s.sessionSpacePolicyBlocked(ctx, machine, conversation),
 		pred.agent.MachineID == t.Machine, s.planSupervisorOrchestrates(ctx, machine, conversation, []PlanTask{*t}), todobook.TodoHasActiveAgent(todo),
-		func() (proto.Session, bool, bool, error) { return s.todoAgentStopPresenceRow(ctx, pred.agent) }, func() bool { return s.trustedInternalCaller(ctx, machine, conversation) })
+		func() (proto.Session, bool, bool, error) { return s.todoAgentStopPresenceRow(ctx, pred.agent, false) }, func() bool { return s.trustedInternalCaller(ctx, machine, conversation) })
 }
 
 // planBriefs gives each task of a plan from conversation (on machine) its brief as it will be kept, for the card to

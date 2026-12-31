@@ -304,9 +304,6 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 
 	s.todos.mu.Lock()
 	link := func(c proto.Session, target *Todo, source, via string, run *db.TodoRun) {
-		if s.todos.handoffAgentHeldLocked(machine, c.SessionID) {
-			return // a continuation is stopping it: the next session report links it, if it still runs
-		}
 		for _, a := range target.Agents {
 			if a.MachineID == machine && a.SessionID == c.SessionID {
 				return // it was on this todo before (active, released or dismissed): not again

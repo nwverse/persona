@@ -172,23 +172,23 @@ func TestStopContinuedTaskAgentsDoesNotForgiveCompanionUUIDLegacyText(t *testing
 	})
 }
 
-// When a stopped alias row sorts before the live exact row for one id, presence must still report the
-// agent as not stopped: any live matching row wins.
-func TestTodoAgentStopPresenceLiveRowWinsOverStoppedAlias(t *testing.T) {
-	const id = "agy-deadbeef"
+func TestStopContinuedTaskAgentsRechecksTheOwnerAndTheComputer(t *testing.T) { // #12475
 	e := newTodoEnv(t, nil)
-	stoppedAlias := proto.Session{SessionID: "agy-offline-fork", Status: proto.StatusOffline}
-	stoppedAlias.SetAliases([]string{id})
-	liveExact := proto.Session{SessionID: id, Status: proto.StatusWorking}
-	e.sessions("server", stoppedAlias, liveExact)
-	a := TodoAgent{MachineID: "server", SessionID: id}
-
-	stopped, listed := e.s.todoAgentStopPresence(context.Background(), a)
-	if !listed {
-		t.Fatal("listed = false, want true")
+	e.sessions("server", proto.Session{SessionID: "agent01", Status: proto.StatusWorking})
+	putTodo(e.s, Todo{ID: "todo_a", Agents: []TodoAgent{{MachineID: "server", SessionID: "agent01"}}})
+	putTodo(e.s, Todo{ID: "todo_b"}) // a link moves the Agent here once during the lookup; the recheck must catch it
+	e.f.beforeNodeCall(DeviceSessionsList, func(ctx context.Context, _ DeviceCall) error {
+		if e.s.ActiveTodoOf("server", "agent01") == "todo_a" {
+			return e.s.linkTodoAgent(ctx, "todo_b", "server", "agent01", "", "", "claude")
+		}
+		return nil
+	})
+	if _, err := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_a")); !strings.Contains(fmt.Sprint(err), "changed hands") || len(stopCallIDs(e)) != 0 || e.s.idleCloseFenceActive("server", "agent01") {
+		t.Fatalf("moved during the lookup: %v, stops %v", err, stopCallIDs(e))
 	}
-	if stopped {
-		t.Fatal("stopped = true with a live exact row, want false (any live match wins)")
+	e.f.setMachineDown(e.s, "server", true) // listed but unreachable: its rows are only cached, so nothing is stopped
+	if _, err := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_b")); !strings.Contains(fmt.Sprint(err), "its computer is unavailable") || len(stopCallIDs(e)) != 0 {
+		t.Fatalf("unreachable computer: %v, stops %v", err, stopCallIDs(e))
 	}
 }
 

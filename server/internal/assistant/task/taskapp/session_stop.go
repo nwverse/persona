@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
@@ -285,6 +286,32 @@ func StopConfirmsGone(err error, id string, legacyPane func(string) bool) bool {
 // Agents run on, so only the runtime's confirmed close proves such a session stopped (#12475).
 func RuntimeOwned(c proto.Session) bool {
 	return c.SourceKind == proto.SourceRuntime && !c.Assistant && c.PaneID == ""
+}
+
+// AgentRowDone is the row test a continuation's stop uses: stopped (switchStopped) or archived decides for a row a terminal
+// or the assistant owns, but a runtime-owned row is never done on its cached words; only its runtime's close can say.
+// A handoff that does not stop the Agent (forHandoff false) keeps the cached words for every row.
+func AgentRowDone(stopped func(proto.Session) bool, forHandoff bool) func(proto.Session) bool {
+	return func(c proto.Session) bool { return !(forHandoff && RuntimeOwned(c)) && (c.Archived || stopped(c)) }
+}
+
+// ErrAgentChangedHands refuses to stop a predecessor whose session another open to-do owns now, or whose link its own
+// to-do no longer has: the session list was read without the to-do locks, so a link may have moved it meanwhile.
+var ErrAgentChangedHands = errors.New("the Agent changed hands while it was being looked up; nothing was stopped")
+
+// StopHeld stops a continuation's predecessor under a hold on its links. With writing (the to-do book's write lock) held it
+// checks current, then takes fence (the session's close fence: links by hand wait for it and automatic ones skip it) and
+// lets writing go, so no link can rebind the session between the check and the node's answer to stop (#12475).
+func StopHeld(writing sync.Locker, current func() bool, fence func() (release func()), stop func() error) error {
+	writing.Lock()
+	if !current() {
+		writing.Unlock()
+		return ErrAgentChangedHands
+	}
+	release := fence()
+	writing.Unlock()
+	defer release()
+	return stop()
 }
 
 // ErrStopUnconfirmed is a node answer to session.close or session.stop without its receipt: no error, but no
