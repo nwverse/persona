@@ -54,7 +54,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 								if q == "octocat" || q == "@octocat" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:     q,
-										ID:        "octocat",
+										ID:        wire.PeopleLookupPersonID("octocat"),
 										Name:      "The Octocat",
 										Handle:    "@octocat",
 										Subtitle:  "GitHub",
@@ -73,7 +73,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 							if p.ID == "octocat" {
 								*res = wire.PeopleLookupCardResult{
 									Found:       true,
-									ID:          "octocat",
+									ID:          wire.PeopleLookupPersonID("octocat"),
 									Name:        "The Octocat",
 									Handle:      "@octocat",
 									Subtitle:    "GitHub · San Francisco",
@@ -99,7 +99,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 					"Lark",
 					[]string{"lark"},
 					"larkx",
-					"",
+					"larkx",
 					func(ctx context.Context, method string, params, out any) error {
 						if method == methodResolve {
 							n := alphaCalls.Add(1)
@@ -113,12 +113,29 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 								if q == "alice" {
 									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
 										Query:     q,
-										ID:        "u_alice",
+										ID:        wire.PeopleLookupPersonID("u_alice"),
 										Name:      "Alice Chen",
 										Handle:    "alice",
 										Subtitle:  "Product",
 										AvatarRef: "https://avatars.example.com/alice.png",
 										URL:       "http://insecure.example.com/alice",
+									})
+								}
+								if q == "bob" {
+									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+										Query:         q,
+										ID:            wire.PeopleLookupPersonID("u_bob"),
+										Name:          "Bob Li",
+										AvatarRef:     "media/avatars/u_bob.png?v=2",
+										AvatarAccount: "acct_1",
+									})
+								}
+								if q == "bad_media" {
+									res.Matches = append(res.Matches, wire.PeopleLookupMatch{
+										Query:     q,
+										ID:        wire.PeopleLookupPersonID("u_bad"),
+										Name:      "Bad Media",
+										AvatarRef: "media/../secret.png",
 									})
 								}
 							}
@@ -255,6 +272,26 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 	w = do("POST", "/api/v1/people-lookup/card", cardBody, "")
 	if w.Code != http.StatusOK || cardCalls.Load() != 2 {
 		t.Fatalf("expected card re-fetch after invalidate: code=%d calls=%d", w.Code, cardCalls.Load())
+	}
+
+	// Messaging media/... avatar refs route through ?messaging=1&account=... even when the extension also declares a connector.
+	w = do("POST", "/api/v1/people-lookup/resolve", `{"queries":["bob","bad_media"],"source":"lark"}`, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("messaging avatar resolve = %d %s", w.Code, w.Body.String())
+	}
+	var msgRes resolveResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &msgRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(msgRes.Matches) != 2 {
+		t.Fatalf("msgRes = %+v", msgRes)
+	}
+	if !strings.HasPrefix(msgRes.Matches[0].AvatarURL, "/api/v1/avatars/larkx/") ||
+		!strings.Contains(msgRes.Matches[0].AvatarURL, "?messaging=1&account=acct_1") {
+		t.Fatalf("bob avatar URL = %q, want messaging proxy with account", msgRes.Matches[0].AvatarURL)
+	}
+	if msgRes.Matches[1].AvatarURL != "" {
+		t.Fatalf("traversal media ref should be dropped, got %q", msgRes.Matches[1].AvatarURL)
 	}
 
 	tooMany := make([]string, 31)

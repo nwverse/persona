@@ -16202,6 +16202,24 @@ export interface CodeIntelError {
 }
 
 /**
+ * A provider-scoped stable person identifier returned by people_lookup.resolve and requested by people_lookup.card.
+ */
+export type PeopleLookupPersonID = string & { readonly __brand: "PeopleLookupPersonID" };
+/** A PeopleLookupPersonID from its raw string. */
+export function peopleLookupPersonID(raw: string): PeopleLookupPersonID {
+  return raw as PeopleLookupPersonID;
+}
+
+/**
+ * The target messaging user identifier carried by an open_chat card action.
+ */
+export type PeopleLookupUserID = string & { readonly __brand: "PeopleLookupUserID" };
+/** A PeopleLookupUserID from its raw string. */
+export function peopleLookupUserID(raw: string): PeopleLookupUserID {
+  return raw as PeopleLookupUserID;
+}
+
+/**
  * One labeled attribute shown on a person's profile card (for example department, team, company, location, email,
  * bio).
  */
@@ -16241,7 +16259,7 @@ export interface PeopleLookupAction {
   url?: string;
   value?: string;
   messaging_source?: string;
-  user_id?: string;
+  user_id?: PeopleLookupUserID;
 }
 
 /**
@@ -16250,8 +16268,7 @@ export interface PeopleLookupAction {
 export interface PeopleLookupMatch {
   /** The exact candidate identifier from params.queries that matched. */
   query: string;
-  /** The provider-scoped stable person identifier. */
-  id: string;
+  id: PeopleLookupPersonID;
   /** Human display name shown in the inline pill and card header. */
   name: string;
   /** Optional handle, login, or account prefix shown as secondary identity. */
@@ -16259,10 +16276,12 @@ export interface PeopleLookupMatch {
   /** Optional short subtitle such as title, department, or company. */
   subtitle?: string;
   /**
-   * Optional https image URL or connector/messaging media ref; the manager rewrites it to /api/v1/avatars/... before
-   * returning to clients.
+   * Optional https image URL, messaging media/... path, or connector media ref; the manager rewrites it to
+   * /api/v1/avatars/... before returning to clients.
    */
   avatar_ref?: string;
+  /** Optional messaging account id required to fetch a multi-account messaging media/... avatar_ref. */
+  avatar_account?: string;
   /** Optional https profile link. */
   url?: string;
   /** Optional short source badge label; falls back to the contribution's manifest name. */
@@ -16295,7 +16314,7 @@ export interface PeopleLookupResolveResult {
  */
 export interface PeopleLookupCardParams {
   contribution: PeopleLookupContributionID;
-  id: string;
+  id: PeopleLookupPersonID;
   ui_lang?: string;
 }
 
@@ -16304,11 +16323,12 @@ export interface PeopleLookupCardParams {
  */
 export interface PeopleLookupCardResult {
   found: boolean;
-  id?: string;
+  id?: PeopleLookupPersonID;
   name?: string;
   handle?: string;
   subtitle?: string;
   avatar_ref?: string;
+  avatar_account?: string;
   url?: string;
   source_label?: string;
   card_fields?: PeopleLookupField[];

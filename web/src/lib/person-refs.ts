@@ -146,7 +146,7 @@ export function splitTextPersonRefs(
   return parts.length ? parts : [text];
 }
 
-/** Quick text-level scan of Markdown source to collect unique candidate queries for batch prefetch.
+/** Quick raw-string scan of Markdown source to collect unique candidate queries for batch prefetch.
  *  Skips fenced code blocks so code examples never trigger lookups. */
 export function extractMarkdownPersonCandidates(source: string): string[] {
   if (!source) return [];

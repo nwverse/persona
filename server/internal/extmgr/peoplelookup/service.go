@@ -45,33 +45,34 @@ const (
 
 // Provider is one enabled, running people_lookup contribution.
 type Provider struct {
-	extension    string
-	contribution wire.PeopleLookupContributionID
-	name         string
-	prefixes     []string
-	avatarSource string
-	avatarQuery  string
-	call         func(ctx context.Context, method string, params, out any) error
+	extension       string
+	contribution    wire.PeopleLookupContributionID
+	name            string
+	prefixes        []string
+	connectorSource string
+	messagingSource string
+	call            func(ctx context.Context, method string, params, out any) error
 }
 
 // NewProvider builds an immutable Provider descriptor for one running people_lookup contribution.
+// connectorSource and messagingSource are optional /api/v1/avatars/{source}/... owners declared by the same extension.
 func NewProvider(
 	extensionID string,
 	contribution wire.PeopleLookupContributionID,
 	name string,
 	prefixes []string,
-	avatarSource string,
-	avatarQuery string,
+	connectorSource string,
+	messagingSource string,
 	call func(ctx context.Context, method string, params, out any) error,
 ) Provider {
 	return Provider{
-		extension:    extensionID,
-		contribution: contribution,
-		name:         name,
-		prefixes:     slices.Clone(prefixes),
-		avatarSource: avatarSource,
-		avatarQuery:  avatarQuery,
-		call:         call,
+		extension:       extensionID,
+		contribution:    contribution,
+		name:            name,
+		prefixes:        slices.Clone(prefixes),
+		connectorSource: connectorSource,
+		messagingSource: messagingSource,
+		call:            call,
 	}
 }
 
@@ -353,7 +354,7 @@ func (s *Service) postCard(w http.ResponseWriter, r *http.Request) {
 	var res wire.PeopleLookupCardResult
 	err := provider.call(ctx, methodCard, wire.PeopleLookupCardParams{
 		Contribution: provider.contribution,
-		ID:           req.ID,
+		ID:           wire.PeopleLookupPersonID(req.ID),
 		UILang:       lang,
 	}, &res)
 	if err != nil {
@@ -551,7 +552,7 @@ func cleanQueries(raw []string) ([]string, error) {
 }
 
 func sanitizeMatch(p Provider, m wire.PeopleLookupMatch) (resolvedPerson, bool) {
-	id := strings.TrimSpace(m.ID)
+	id := strings.TrimSpace(m.ID.String())
 	name := strings.TrimSpace(m.Name)
 	if id == "" || name == "" {
 		return resolvedPerson{}, false
@@ -564,7 +565,7 @@ func sanitizeMatch(p Provider, m wire.PeopleLookupMatch) (resolvedPerson, bool) 
 		Name:         trimRunes(name, 120),
 		Handle:       trimRunes(strings.TrimSpace(m.Handle), 120),
 		Subtitle:     trimRunes(strings.TrimSpace(m.Subtitle), 160),
-		AvatarURL:    proxyAvatarURL(p, m.AvatarRef),
+		AvatarURL:    proxyAvatarURL(p, m.AvatarRef, m.AvatarAccount),
 		URL:          safeHTTPSURL(m.URL),
 		SourceLabel:  trimRunes(cmp.Or(strings.TrimSpace(m.SourceLabel), strings.TrimSpace(p.name), p.extension), 40),
 		CardFields:   sanitizeFields(m.CardFields, maxFieldsResolve),
@@ -581,7 +582,7 @@ func sanitizeCard(p Provider, fallbackID string, c wire.PeopleLookupCardResult) 
 	if name == "" {
 		return cardResponse{Found: false}
 	}
-	id := cmp.Or(strings.TrimSpace(c.ID), fallbackID)
+	id := cmp.Or(strings.TrimSpace(c.ID.String()), fallbackID)
 	return cardResponse{
 		Found:        true,
 		Extension:    p.extension,
@@ -590,7 +591,7 @@ func sanitizeCard(p Provider, fallbackID string, c wire.PeopleLookupCardResult) 
 		Name:         trimRunes(name, 120),
 		Handle:       trimRunes(strings.TrimSpace(c.Handle), 120),
 		Subtitle:     trimRunes(strings.TrimSpace(c.Subtitle), 160),
-		AvatarURL:    proxyAvatarURL(p, c.AvatarRef),
+		AvatarURL:    proxyAvatarURL(p, c.AvatarRef, c.AvatarAccount),
 		URL:          safeHTTPSURL(c.URL),
 		SourceLabel:  trimRunes(cmp.Or(strings.TrimSpace(c.SourceLabel), strings.TrimSpace(p.name), p.extension), 40),
 		CardFields:   sanitizeFields(c.CardFields, maxFieldsCard),
@@ -598,28 +599,60 @@ func sanitizeCard(p Provider, fallbackID string, c wire.PeopleLookupCardResult) 
 	}
 }
 
-func proxyAvatarURL(p Provider, raw string) string {
+func proxyAvatarURL(p Provider, raw, account string) string {
 	ref := strings.TrimSpace(raw)
-	if ref == "" {
-		return ""
-	}
-	source := cmp.Or(strings.TrimSpace(p.avatarSource), p.extension)
-	if !extwire.AvatarUsable(ref) {
+	if ref == "" || !extwire.AvatarUsable(ref) {
 		return ""
 	}
 	if extwire.AvatarAddress(ref) {
 		if _, err := remoteimage.CheckURL(ref); err != nil {
 			return ""
 		}
+		if p.connectorSource != "" {
+			return extwire.AvatarURL(p.connectorSource, ref)
+		}
+		if p.messagingSource != "" {
+			if path := extwire.AvatarURL(p.messagingSource, ref); path != "" {
+				return path + "?messaging=1"
+			}
+			return ""
+		}
+		return extwire.AvatarURL(p.extension, ref)
 	}
-	path := extwire.AvatarURL(source, ref)
-	if path == "" {
+	if strings.HasPrefix(ref, "media/") {
+		if p.messagingSource == "" || !validMessagingMediaRef(ref) {
+			return ""
+		}
+		path := extwire.AvatarURL(p.messagingSource, ref)
+		if path == "" {
+			return ""
+		}
+		path += "?messaging=1"
+		if acct := strings.TrimSpace(account); acct != "" {
+			path += "&account=" + strings.ReplaceAll(url.QueryEscape(acct), "+", "%20")
+		}
+		return path
+	}
+	if p.connectorSource == "" {
 		return ""
 	}
-	if p.avatarQuery != "" {
-		path += "?" + p.avatarQuery
+	return extwire.AvatarURL(p.connectorSource, ref)
+}
+
+func validMessagingMediaRef(ref string) bool {
+	if !strings.HasPrefix(ref, "media/") {
+		return false
 	}
-	return path
+	u, err := url.Parse(ref)
+	if err != nil || u.Fragment != "" || strings.Contains(u.Path, "\\") {
+		return false
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func safeHTTPSURL(raw string) string {
@@ -683,7 +716,7 @@ func sanitizeActions(in []wire.PeopleLookupAction, limit int) []wire.PeopleLooku
 			}
 		case wire.PeopleLookupActionKindOpenChat:
 			clean.MessagingSource = trimRunes(strings.TrimSpace(a.MessagingSource), 64)
-			clean.UserID = trimRunes(strings.TrimSpace(a.UserID), 128)
+			clean.UserID = wire.PeopleLookupUserID(trimRunes(strings.TrimSpace(a.UserID.String()), 128))
 			if clean.MessagingSource == "" || clean.UserID == "" {
 				continue
 			}

@@ -117,7 +117,7 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 
 // PeopleCard implements the people_lookup.card RPC contract for one GitHub login.
 func (c *Connector) PeopleCard(ctx context.Context, params wire.PeopleLookupCardParams) (wire.PeopleLookupCardResult, error) {
-	login, ok := ParseGitHubPersonQuery(params.ID)
+	login, ok := ParseGitHubPersonQuery(params.ID.String())
 	if !ok {
 		return wire.PeopleLookupCardResult{Found: false}, nil
 	}
@@ -192,7 +192,7 @@ func (c *Connector) githubUserToMatch(query string, u *githubUserProfile) wire.P
 	subtitle := githubUserSubtitle(u)
 	return wire.PeopleLookupMatch{
 		Query:       query,
-		ID:          u.Login,
+		ID:          wire.PeopleLookupPersonID(u.Login),
 		Name:        displayName,
 		Handle:      "@" + u.Login,
 		Subtitle:    subtitle,
@@ -211,7 +211,7 @@ func (c *Connector) githubUserToCard(u *githubUserProfile) wire.PeopleLookupCard
 	avatar := c.avatarRef(u.Login, u.AvatarURL)
 	return wire.PeopleLookupCardResult{
 		Found:       true,
-		ID:          u.Login,
+		ID:          wire.PeopleLookupPersonID(u.Login),
 		Name:        displayName,
 		Handle:      "@" + u.Login,
 		Subtitle:    githubUserSubtitle(u),

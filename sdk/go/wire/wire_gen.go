@@ -15732,6 +15732,19 @@ type CodeIntelError struct {
 	Revision string                  `json:"revision,omitempty"`
 }
 
+// PeopleLookupPersonID: A provider-scoped stable person identifier returned by people_lookup.resolve and requested by
+// people_lookup.card.
+type PeopleLookupPersonID string
+
+// String returns the ID as it is on the wire.
+func (v PeopleLookupPersonID) String() string { return string(v) }
+
+// PeopleLookupUserID: the target messaging user identifier carried by an open_chat card action.
+type PeopleLookupUserID string
+
+// String returns the ID as it is on the wire.
+func (v PeopleLookupUserID) String() string { return string(v) }
+
 // PeopleLookupField: one labeled attribute shown on a person's profile card (for example department, team, company,
 // location, email, bio).
 type PeopleLookupField struct {
@@ -15770,24 +15783,25 @@ type PeopleLookupAction struct {
 	URL             string                 `json:"url,omitempty"`
 	Value           string                 `json:"value,omitempty"`
 	MessagingSource string                 `json:"messaging_source,omitempty"`
-	UserID          string                 `json:"user_id,omitempty"`
+	UserID          PeopleLookupUserID     `json:"user_id,omitempty"`
 }
 
 // PeopleLookupMatch: one exact, unambiguous person match returned by people_lookup.resolve.
 type PeopleLookupMatch struct {
 	// The exact candidate identifier from params.queries that matched.
-	Query string `json:"query"`
-	// The provider-scoped stable person identifier.
-	ID string `json:"id"`
+	Query string               `json:"query"`
+	ID    PeopleLookupPersonID `json:"id"`
 	// Human display name shown in the inline pill and card header.
 	Name string `json:"name"`
 	// Optional handle, login, or account prefix shown as secondary identity.
 	Handle string `json:"handle,omitempty"`
 	// Optional short subtitle such as title, department, or company.
 	Subtitle string `json:"subtitle,omitempty"`
-	// Optional https image URL or connector/messaging media ref; the manager rewrites it to /api/v1/avatars/... before
-	// returning to clients.
+	// Optional https image URL, messaging media/... path, or connector media ref; the manager rewrites it to
+	// /api/v1/avatars/... before returning to clients.
 	AvatarRef string `json:"avatar_ref,omitempty"`
+	// Optional messaging account id required to fetch a multi-account messaging media/... avatar_ref.
+	AvatarAccount string `json:"avatar_account,omitempty"`
 	// Optional https profile link.
 	URL string `json:"url,omitempty"`
 	// Optional short source badge label; falls back to the contribution's manifest name.
@@ -15815,23 +15829,24 @@ type PeopleLookupResolveResult struct {
 // PeopleLookupCardParams: people_lookup.card's parameters: fetch the full profile card for one resolved person id.
 type PeopleLookupCardParams struct {
 	Contribution PeopleLookupContributionID `json:"contribution"`
-	ID           string                     `json:"id"`
+	ID           PeopleLookupPersonID       `json:"id"`
 	UILang       string                     `json:"ui_lang,omitempty"`
 }
 
 // PeopleLookupCardResult: what people_lookup.card answers: found false when the person no longer exists or cannot be
 // read.
 type PeopleLookupCardResult struct {
-	Found       bool                 `json:"found"`
-	ID          string               `json:"id,omitempty"`
-	Name        string               `json:"name,omitempty"`
-	Handle      string               `json:"handle,omitempty"`
-	Subtitle    string               `json:"subtitle,omitempty"`
-	AvatarRef   string               `json:"avatar_ref,omitempty"`
-	URL         string               `json:"url,omitempty"`
-	SourceLabel string               `json:"source_label,omitempty"`
-	CardFields  []PeopleLookupField  `json:"card_fields,omitempty"`
-	Actions     []PeopleLookupAction `json:"actions,omitempty"`
+	Found         bool                 `json:"found"`
+	ID            PeopleLookupPersonID `json:"id,omitempty"`
+	Name          string               `json:"name,omitempty"`
+	Handle        string               `json:"handle,omitempty"`
+	Subtitle      string               `json:"subtitle,omitempty"`
+	AvatarRef     string               `json:"avatar_ref,omitempty"`
+	AvatarAccount string               `json:"avatar_account,omitempty"`
+	URL           string               `json:"url,omitempty"`
+	SourceLabel   string               `json:"source_label,omitempty"`
+	CardFields    []PeopleLookupField  `json:"card_fields,omitempty"`
+	Actions       []PeopleLookupAction `json:"actions,omitempty"`
 }
 
 type RoutineFactsParams struct {

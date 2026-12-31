@@ -73,6 +73,8 @@ import { SLOP } from "../lib/drawer";
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
 export const LONG_REPLY_BLOCK_VIRTUALIZE_CHARS = 64 * 1024;
+const EMPTY_PLUGINS: Pluggable[] = [];
+const EMPTY_STRINGS: string[] = [];
 // The oversized-reply block virtualizer (and @tanstack/react-virtual) loads on demand, only for a finished reply past
 // LONG_REPLY_BLOCK_VIRTUALIZE_CHARS.
 const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
@@ -1284,15 +1286,15 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
     : [], [mainThreadMarkdown, settled, mid, sharePreview]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
   const peopleCandidates = useMemo(
-    () => (mainThreadMarkdown && !sharePreview && !outward && !streaming ? extractMarkdownPersonCandidates(text) : []),
+    () => (mainThreadMarkdown && !sharePreview && !outward && !streaming ? extractMarkdownPersonCandidates(text) : EMPTY_STRINGS),
     [mainThreadMarkdown, sharePreview, outward, streaming, text],
   );
-  const { key: peopleKey, resolvedQueries: resolvedPeople } = usePeopleLookup(
+  const { resolvedQueries: resolvedPeople } = usePeopleLookup(
     mainThreadMarkdown && !sharePreview && !outward && !streaming,
     peopleCandidates,
   );
   const personPlugin = useMemo(
-    () => (resolvedPeople.length > 0 ? [rehypePersonPills((q) => resolvedPeople.includes(q))] : []),
+    () => (resolvedPeople.length > 0 ? [rehypePersonPills((q) => resolvedPeople.includes(q))] : EMPTY_PLUGINS),
     [resolvedPeople],
   );
   // Code is highlighted by its blocks (CodeBlock), or with the switch off by rehype-highlight over the whole reply.
@@ -1318,14 +1320,14 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
   // Keep file labels intact while the message is being written.
   const compactFileLinks = Boolean(key && !streaming);
   const hub = linkedHub();
-  // The plugin list around the path-link step. It does not depend on the path answers, so they leave sealed chunks alone.
+  // The plugin list around the path-link/person-pill step. It does not depend on lookup answers, so sealed chunks stay put.
   const pluginsWith = useMemo(
     () => (pathLinks: Pluggable[]): PluggableList =>
       sharePreview
         ? [...(highlight ? [highlight] : [])]
-        : [...(wantsAgentEmbed ? [rehypeAgentEmbeds] : []), ...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...pathLinks, ...personPlugin, rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
+        : [...(wantsAgentEmbed ? [rehypeAgentEmbeds] : []), ...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...pathLinks, rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [highlight, katex, images, wantsAgentEmbed, Boolean(mid), over, sharePreview, hub, peopleKey, personPlugin],
+    [highlight, katex, images, wantsAgentEmbed, Boolean(mid), over, sharePreview, hub],
   );
   // The answers as `key` has them, copied: sealed chunks are compared with what they were drawn from.
   const links = useMemo<ChunkPathLinks | null>(
@@ -1333,7 +1335,10 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key, compactFileLinks],
   );
-  const rehypePlugins = useMemo(() => pluginsWith(links ? [rehypePathLinks(links.linkable, (path) => links.files.has(path))] : []), [pluginsWith, links]);
+  const rehypePlugins = useMemo(
+    () => pluginsWith([...(links ? [rehypePathLinks(links.linkable, (path) => links.files.has(path))] : []), ...personPlugin]),
+    [pluginsWith, links, personPlugin],
+  );
   const urlTransform = sharePreview ? sharePreviewUrl : !outward && (mid || openFile) ? machineMarkdownUrl : markdownUrl;
   const chunks = prepared.chunks;
   const fallback = fadeFallback && cacheOn
@@ -1360,7 +1365,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
       >
         {chunks ? (
           chunks.map((c, index) => (
-            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
+            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
           ))
         ) : cacheOn ? (
           <FinishedMarkdown

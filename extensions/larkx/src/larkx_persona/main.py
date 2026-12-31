@@ -68,9 +68,9 @@ class Plugin:
         if method == "drain":
             return self.connector.drain(params)
         for namespace, methods in (
-            (NAMESPACE, self.connector.methods),
-            (CHANNEL_NAMESPACE, self.connector.channel_methods),
-            (PEOPLE_LOOKUP_NAMESPACE, self.connector.people_lookup_methods),
+            (NAMESPACE, getattr(self.connector, "methods", {})),
+            (CHANNEL_NAMESPACE, getattr(self.connector, "channel_methods", {})),
+            (PEOPLE_LOOKUP_NAMESPACE, getattr(self.connector, "people_lookup_methods", {})),
         ):
             if not method.startswith(namespace):
                 continue

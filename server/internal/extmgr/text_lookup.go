@@ -92,15 +92,16 @@ func (h *Manager) peopleLookupProviders() []peoplelookup.Provider {
 		if hp == nil || hp.proc == nil || !hp.proc.Ready() {
 			continue
 		}
-		avatarSource, avatarQuery := p.Record.ID, ""
+		connectorSource, messagingSource := "", ""
 		if conns := p.Manifest.Connectors(); len(conns) > 0 {
-			avatarSource = conns[0].ID
-		} else if msgs := p.Manifest.Messaging(); len(msgs) > 0 {
-			avatarSource, avatarQuery = msgs[0].ID, "messaging=1"
+			connectorSource = conns[0].ID
+		}
+		if msgs := p.Manifest.Messaging(); len(msgs) > 0 {
+			messagingSource = msgs[0].ID
 		}
 		for _, it := range p.Manifest.PeopleLookups() {
 			out = append(out, peoplelookup.NewProvider(
-				p.Record.ID, it.ID, it.Name, it.Prefixes, avatarSource, avatarQuery, hp.proc.Call,
+				p.Record.ID, it.ID, it.Name, it.Prefixes, connectorSource, messagingSource, hp.proc.Call,
 			))
 		}
 	}

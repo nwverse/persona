@@ -4,8 +4,5 @@
   "copy_id": "IDをコピー",
   "copy_handle": "ハンドルをコピー",
   "open_profile": "プロフィールを開く",
-  "message": "メッセージ",
-  "open_chat_failed": "チャットを開けませんでした。",
-  "source": "提供元：{name}",
-  "id_label": "ID"
+  "open_chat_failed": "チャットを開けませんでした。"
 }

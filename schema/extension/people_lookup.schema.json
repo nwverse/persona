@@ -5,6 +5,20 @@
   "description": "The people_lookup extension point's calls (version 1; docs/extensions/extensions.md \"Looking up people\"): the apps ask the manager to resolve exact, unambiguous person identifiers in message text into inline person pills and to load an on-demand profile card when clicked. The manager asks enabled, running providers in deterministic order (by extension id then contribution id) with positive/negative TTL caching and in-flight coalescing, and rewrites every avatar reference into the manager's /api/v1/avatars/{source}/{value} proxy path.",
   "x-side": "plugin",
   "$defs": {
+    "PeopleLookupPersonID": {
+      "description": "A provider-scoped stable person identifier returned by people_lookup.resolve and requested by people_lookup.card.",
+      "type": "string",
+      "x-id": "PeopleLookupPersonID",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "PeopleLookupUserID": {
+      "description": "The target messaging user identifier carried by an open_chat card action.",
+      "type": "string",
+      "x-id": "PeopleLookupUserID",
+      "minLength": 1,
+      "maxLength": 128
+    },
     "PeopleLookupField": {
       "description": "One labeled attribute shown on a person's profile card (for example department, team, company, location, email, bio).",
       "type": "object",
@@ -31,7 +45,7 @@
         "url": {"type": "string", "maxLength": 2048},
         "value": {"type": "string", "maxLength": 256},
         "messaging_source": {"type": "string", "maxLength": 64},
-        "user_id": {"type": "string", "maxLength": 128}
+        "user_id": {"$ref": "#/$defs/PeopleLookupUserID"}
       },
       "required": ["kind", "label"]
     },
@@ -41,11 +55,12 @@
       "additionalProperties": false,
       "properties": {
         "query": {"type": "string", "minLength": 1, "maxLength": 128, "description": "The exact candidate identifier from params.queries that matched."},
-        "id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "The provider-scoped stable person identifier."},
+        "id": {"$ref": "#/$defs/PeopleLookupPersonID"},
         "name": {"type": "string", "minLength": 1, "maxLength": 120, "description": "Human display name shown in the inline pill and card header."},
         "handle": {"type": "string", "maxLength": 120, "description": "Optional handle, login, or account prefix shown as secondary identity."},
         "subtitle": {"type": "string", "maxLength": 160, "description": "Optional short subtitle such as title, department, or company."},
-        "avatar_ref": {"type": "string", "maxLength": 2048, "description": "Optional https image URL or connector/messaging media ref; the manager rewrites it to /api/v1/avatars/... before returning to clients."},
+        "avatar_ref": {"type": "string", "maxLength": 2048, "description": "Optional https image URL, messaging media/... path, or connector media ref; the manager rewrites it to /api/v1/avatars/... before returning to clients."},
+        "avatar_account": {"type": "string", "maxLength": 128, "description": "Optional messaging account id required to fetch a multi-account messaging media/... avatar_ref."},
         "url": {"type": "string", "maxLength": 2048, "description": "Optional https profile link."},
         "source_label": {"type": "string", "maxLength": 40, "description": "Optional short source badge label; falls back to the contribution's manifest name."},
         "card_fields": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/PeopleLookupField"}},
@@ -89,7 +104,7 @@
       "additionalProperties": false,
       "properties": {
         "contribution": {"$ref": "manifest.schema.json#/$defs/PeopleLookupContributionID"},
-        "id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "id": {"$ref": "#/$defs/PeopleLookupPersonID"},
         "ui_lang": {"type": "string", "maxLength": 35}
       },
       "required": ["contribution", "id"]
@@ -100,11 +115,12 @@
       "additionalProperties": false,
       "properties": {
         "found": {"type": "boolean"},
-        "id": {"type": "string", "maxLength": 128},
+        "id": {"$ref": "#/$defs/PeopleLookupPersonID"},
         "name": {"type": "string", "maxLength": 120},
         "handle": {"type": "string", "maxLength": 120},
         "subtitle": {"type": "string", "maxLength": 160},
         "avatar_ref": {"type": "string", "maxLength": 2048},
+        "avatar_account": {"type": "string", "maxLength": 128},
         "url": {"type": "string", "maxLength": 2048},
         "source_label": {"type": "string", "maxLength": 40},
         "card_fields": {"type": "array", "maxItems": 12, "items": {"$ref": "#/$defs/PeopleLookupField"}},

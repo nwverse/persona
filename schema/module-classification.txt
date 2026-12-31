@@ -879,6 +879,7 @@ go server/internal/extmgr/outboundhooks core
 go server/internal/extmgr/outwardpreview core
 go server/internal/extmgr/outwardwrite core
 go server/internal/extmgr/owneraction core
+go server/internal/extmgr/peoplelookup core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
 go server/internal/extmgr/reviewowner core
@@ -890,6 +891,7 @@ go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/spacetools core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/syncsucc core
+go server/internal/extmgr/textlookup core
 go server/internal/extmgr/twinmigrate core
 go server/internal/extmgr/workspacetarget core
 go server/internal/extmgr/workspacetarget/workspacetargettest core

@@ -224,11 +224,14 @@ export async function fetchPersonCard(
   });
 }
 
+const EMPTY_QUERIES: string[] = [];
+
 /** React hook: triggers batched async resolution for `queries` when `enabled` is true and returns a stable key
- *  whenever any of `queries` resolves to a person. */
+ *  whenever any of `queries` resolves to a person. Returns the same empty array reference when nothing matched so
+ *  downstream memos (such as streaming Markdown chunks) never invalidate on settle when there are zero hits. */
 export function usePeopleLookup(enabled: boolean, queries: string[]) {
   const unique = useMemo(() => {
-    if (!enabled || !queries.length) return [];
+    if (!enabled || !queries.length) return EMPTY_QUERIES;
     return [...new Set(queries)];
   }, [enabled, queries]);
 
@@ -252,8 +255,9 @@ export function usePeopleLookup(enabled: boolean, queries: string[]) {
   }, [enabled, unique]);
 
   const resolvedQueries = useMemo(() => {
-    if (!signature) return [] as string[];
-    return unique.filter((q) => Boolean(known.get(q)?.person));
+    if (!signature) return EMPTY_QUERIES;
+    const matched = unique.filter((q) => Boolean(known.get(q)?.person));
+    return matched.length ? matched : EMPTY_QUERIES;
   }, [signature, unique]);
 
   return { key: signature, resolvedQueries };
