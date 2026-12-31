@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"net/http"
 	"time"
@@ -13,9 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -86,14 +88,24 @@ func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
 	return h.s.deviceWithErr(ctx, id)
 }
-func (h scheduleHost) RunWaits(ctx context.Context, machine string, id string, due bool) bool {
-	if !due {
-		return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
-	}
+func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine, id string) bool {
+	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
+}
+func (h scheduleHost) RefusalStops(ctx context.Context, machine, id string) bool {
 	return h.s.refusalStops(ctx, machine, id)
 }
-func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
-	return h.s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb)
+func (h scheduleHost) DispatchOverlapTodo(err error) (string, bool) {
+	var ov dispatchOverlap
+	if errors.As(err, &ov) && ov.todoID != "" {
+		return ov.todoID, true
+	}
+	return "", false
+}
+func (h scheduleHost) IsDirectionLeader(ctx context.Context, sessionID string) bool {
+	return h.s.isLeader(ctx, sessionID)
+}
+func (h scheduleHost) UnassignedDirectionTodos(ctx context.Context, lead string) string {
+	return h.s.directionUnassignedTodos(ctx, lead)
 }
 func (h scheduleHost) EnsureFanoutLoaded(ctx context.Context) { h.s.ensureFanoutLoaded(ctx) }
 func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
@@ -102,8 +114,6 @@ func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, s
 func (h scheduleHost) FanoutSenderWindow(sender string, now time.Time) map[string]time.Time {
 	return h.s.fanoutSenderWindow(sender, now)
 }
-
-func (h scheduleHost) GateRun(ctx context.Context, t schedule.Task) error { return h.s.gateRun(ctx, t) }
 
 func (h scheduleHost) HandedOver(id string) bool { return h.s.handedOver(id) }
 
@@ -163,8 +173,18 @@ func (h scheduleHost) PageRoutineRunStore() schedule.PageRoutineRunStore {
 
 func (h scheduleHost) LoadWork(ctx context.Context) bool { return h.s.loadWork(ctx) }
 
-func (h scheduleHost) MachineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string {
-	return h.s.machineFallbackScheduleMachine(ctx, defMachine, now)
+func (h scheduleHost) MachineFallbackConfig(ctx context.Context) ([]string, time.Duration) {
+	cfg := h.s.settings(ctx)
+	return cfg.Fallbacks.Machines(), machineFallbackThreshold(cfg)
+}
+func (h scheduleHost) MachinePhysicallyOffline(ctx context.Context, machine string) bool {
+	return h.s.machinePhysicallyOffline(ctx, machine)
+}
+func (h scheduleHost) MachinePhysicallyOnline(ctx context.Context, machine string) bool {
+	return h.s.machinePhysicallyOnline(ctx, machine)
+}
+func (h scheduleHost) MachineOfflineSince(machine string) (time.Time, bool) {
+	return h.s.nodeOfflineSince(machine)
 }
 
 func (h scheduleHost) ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool) {
@@ -215,16 +235,6 @@ func (h scheduleHost) PrepareWorkoutRun(ctx context.Context, t schedule.Task) (s
 }
 
 func (h scheduleHost) PublishSessions(machine string) { h.s.publishSessions(machine) }
-
-func (h scheduleHost) QuietRow(c proto.Session) func(proto.Session) bool { return h.s.quietRow(c) }
-
-func (h scheduleHost) QuietRowAt(rev int64, seen time.Time) func(proto.Session) bool {
-	return h.s.quietRowAt(rev, seen)
-}
-
-func (h scheduleHost) RaiseScheduledTodo(ctx context.Context, task schedule.Task, run schedule.ScheduleRun, result schedule.ScheduleTodoAssessment) (schedule.ScheduleTodoProgress, bool) {
-	return h.s.raiseScheduledTodo(ctx, task, run, result)
-}
 
 func (h scheduleHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
 	return h.s.redactedNotice(ctx, l, space)
@@ -280,10 +290,6 @@ func (h scheduleHost) ScheduleFailureTarget(ctx context.Context, t schedule.Task
 	return h.s.scheduleFailureTarget(ctx, t)
 }
 
-func (h scheduleHost) ScheduledTodoSnapshot(ctx context.Context, task schedule.Task, run schedule.ScheduleRun) (schedule.ScheduleTodoSnapshot, bool) {
-	return h.s.scheduledTodoSnapshot(ctx, task, run)
-}
-
 func (h scheduleHost) ScheduledWake(id string, now time.Time) { h.s.scheduledWake(id, now) }
 
 func (h scheduleHost) SelfSpace(ctx context.Context, self string) (string, bool) {
@@ -296,10 +302,6 @@ func (h scheduleHost) SendModel(ctx context.Context, machine string, sid string,
 
 func (h scheduleHost) SettingsMachineID(ctx context.Context) string {
 	return h.s.settingsMachineID(ctx)
-}
-
-func (h scheduleHost) SignalScheduledTodoSaveFailed(task schedule.Task, run schedule.ScheduleRun, detail string) {
-	h.s.signalScheduledTodoSaveFailed(task, run, detail)
 }
 
 func (h scheduleHost) SkillCatalogFor(ctx context.Context, machine string, sid string, params map[string]any) (assistantskills.Catalog, error) {
@@ -353,10 +355,6 @@ func (h scheduleHost) TransientTriageOn(ctx context.Context) bool { return h.s.t
 
 func (h scheduleHost) UserOpened(ctx context.Context, id string) bool { return h.s.userOpened(ctx, id) }
 
-func (h scheduleHost) ValidateScheduleTodo(ctx context.Context, self string, id *string) error {
-	return h.s.validateScheduleTodo(ctx, self, id)
-}
-
 func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error {
 	return h.s.validateTaskSelections(ctx, machine, sid, params, promptSelections)
 }
@@ -379,7 +377,179 @@ func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
 	return withTaskViewMemo(ctx)
 }
 func (scheduleHost) SettingCardWait() time.Duration { return settingCardWait }
-func (scheduleHost) ErrNotReady() error             { return errNotReady }
+
+func (h scheduleHost) ReadinessAssess(ctx context.Context, probe bool, wait time.Duration) readiness.Readiness {
+	return h.s.readiness().Assess(ctx, probe, wait)
+}
+
+// RoutinesWaiting implements the readiness owner's compare-and-set of the scheduled-routines-waiting mark. The
+// schedule decides when the mark is set/cleared and when the recovery notice is written; the record and its storage
+// stay with readiness (the stored JSON shape is unchanged).
+func (h scheduleHost) RoutinesWaiting(ctx context.Context, on bool) (changed bool) {
+	r := h.s.readiness()
+	cur := r.RecordNow(ctx).RoutinesWaiting
+	if on == (cur != nil) {
+		return false
+	}
+	took := false
+	if err := r.Update(ctx, func(rec *readiness.Record) {
+		switch {
+		case on && rec.RoutinesWaiting == nil:
+			now := time.Now().UTC()
+			rec.RoutinesWaiting = &now
+		case !on && rec.RoutinesWaiting != nil:
+			rec.RoutinesWaiting, took = nil, true
+		}
+	}); err != nil {
+		h.s.logf("assistant: readiness: %v", err)
+		return false
+	}
+	return took
+}
+
+func (h scheduleHost) MainConversationID(ctx context.Context) string { return h.s.settings(ctx).Main }
+
+func (h scheduleHost) SpaceRedacts(ctx context.Context, space string) bool {
+	return h.s.trackPolicy(ctx, space).Redacts()
+}
+
+func (h scheduleHost) AppendFeedNotice(ctx context.Context, conversation, text string) error {
+	_, err := h.s.appendFeedAt(ctx, conversation, feedNotice, "", noticeBody{Text: text}, time.Now())
+	return err
+}
+
+// Scheduled to-do seam: the root todo book is still the row/ledger owner. These are narrow named operations over it;
+// the schedule keeps the evidence, validation and escalation rules. Switch to book.Book when that owner lands.
+func (h scheduleHost) EnsureScheduledTodos(ctx context.Context) error {
+	return h.s.ensureTodosLoaded(ctx)
+}
+
+func (h scheduleHost) ScheduledTodo(id string) (schedule.ScheduledTodo, bool) {
+	t, ok := h.s.todoNow(id)
+	t = h.s.withBrief(t)
+	return scheduledTodoSnapshot(t), ok
+}
+
+// scheduledTodoSnapshot maps the root to-do row into the narrow snapshot the schedule's rules read.
+func scheduledTodoSnapshot(t Todo) schedule.ScheduledTodo {
+	out := schedule.ScheduledTodo{
+		ID:          t.ID,
+		Origin:      t.Origin,
+		Title:       t.Title,
+		WaitingKind: t.WaitingKind,
+		DoneAt:      t.DoneAt,
+		CancelledAt: t.CancelledAt,
+	}
+	for _, a := range t.Agents {
+		out.Agents = append(out.Agents, schedule.ScheduledTodoAgent{
+			MachineID: a.MachineID, SessionID: a.SessionID, ReleasedAt: a.ReleasedAt, DismissedAt: a.DismissedAt,
+		})
+	}
+	for _, l := range t.Lineage {
+		out.Lineage = append(out.Lineage, schedule.ScheduledTodoLineage{TodoID: l.TodoID, SupersededBy: l.SupersededBy})
+	}
+	if v := t.Supervision; v != nil {
+		sv := &schedule.ScheduledTodoSupervision{
+			Supervisor:    v.Supervisor,
+			State:         v.State,
+			ExpectMinutes: v.ExpectMinutes,
+		}
+		for _, c := range v.Criteria {
+			sv.Criteria = append(sv.Criteria, schedule.ScheduledCriterion{Criterion: c.Criterion, State: c.State})
+		}
+		if p := v.Progress; p != nil {
+			sv.Progress = &schedule.ScheduledProgressReport{
+				Kind: p.Kind, Text: p.Text, Detail: p.Detail, Step: p.Step, Steps: p.Steps,
+			}
+		}
+		for _, r := range v.Reviews {
+			sv.Reviews = append(sv.Reviews, schedule.ScheduledReview{At: r.At, Verdict: r.Verdict, By: r.By, Note: r.Note})
+		}
+		if p := v.Parking(); p != nil && p.Evidence != nil {
+			sv.Parking = &schedule.ScheduledParking{
+				Until: p.Until, NextActor: p.Evidence.NextActor, InteractionID: p.Evidence.InteractionID,
+			}
+		}
+		out.Supervision = sv
+	}
+	return out
+}
+
+func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, self, id string) bool {
+	t, ok := h.s.todoNow(id)
+	if !ok {
+		return false
+	}
+	return t.Origin == self || t.Supervision.Supervisor == self || h.s.isMain(ctx, self) ||
+		h.s.backgroundSupervises(ctx, self, t) || h.s.mayReviewForLeader(ctx, self, t)
+}
+
+func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {
+	t, ok := h.s.todoNow(id)
+	if !ok {
+		return "", ""
+	}
+	ag := scheduleAgent(t)
+	return ag.MachineID, ag.SessionID
+}
+
+func (h scheduleHost) SignalScheduledCheck(sig schedule.ScheduledCheckSignal) {
+	h.s.signal(superviseSignal{
+		Todo: sig.TodoID, Kind: sigCheck, Report: sig.Report, Key: sig.Key, At: sig.At,
+		Detail: sig.Detail, Minutes: int(sig.Minutes), Machine: sig.Machine, Session: sig.Session,
+	})
+}
+
+func (h scheduleHost) BackfillScheduledReview(ctx context.Context, todoID string, at time.Time, note, verdict string) error {
+	_, _, err := h.s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
+		n := len(v.Reviews)
+		if v.State == todobook.ReviewNeedsUser && n > 0 {
+			r := &v.Reviews[n-1]
+			if r.At.Equal(at) && r.Note == note && r.Verdict == verdict && r.By == "" {
+				r.By = roundbind.ReviewByScheduleCheck
+				return true
+			}
+		}
+		return false
+	})
+	return err
+}
+
+func (h scheduleHost) RaiseScheduledDecision(ctx context.Context, supervisor string, args json.RawMessage) error {
+	_, err := h.s.toolTaskReview(ctx, supervisor, args)
+	return err
+}
+
+func (h scheduleHost) SavedPermissionPolicy(ctx context.Context) string {
+	return h.s.settings(ctx).Permissions.SavedPolicy()
+}
+
+func (h scheduleHost) ResolveScheduledTodoSupervisor(ctx context.Context, id string) string {
+	t, ok := h.s.todoNow(id)
+	if !ok {
+		return ""
+	}
+	supervisor := t.Supervision.Supervisor
+	if h.s.agentSupervised(t) {
+		supervisor, _ = h.s.supervisorAboveTask(ctx, t)
+	} else if supervisor == "" {
+		supervisor = t.Origin
+	}
+	return supervisor
+}
+
+func (h scheduleHost) TaskOrigins(_ context.Context) (map[string]schedule.TaskOrigin, bool) {
+	all, read := h.s.origins().All(context.Background())
+	out := make(map[string]schedule.TaskOrigin, len(all))
+	for sid, o := range all {
+		out[sid] = schedule.TaskOrigin{
+			Machine: o.Machine(), IsTask: o.Is(conversationhistory.OriginTask), Ref: o.Ref(),
+		}
+	}
+	return out, read
+}
+
+func (h scheduleHost) ScheduledAskAfterOverride() time.Duration { return h.s.todoAskAfter }
 
 // quietTaskTurn: session is a quiet task's own conversation whose turn may go unpushed now
 // (assistantwire.QuietTaskFinish): the channels' mirror leaves it out, as the hub's finished push does.
@@ -603,14 +773,6 @@ func (s *Service) pushRoutine(ctx context.Context, src string, n Notification, t
 		})
 	}
 	return err
-}
-
-// quietRow is the turn row c is at, as a test that a later row of its conversation is still at it (rowAt.holds).
-func (s *Service) quietRow(c proto.Session) func(proto.Session) bool { return quiet.RowOf(c).Holds }
-
-// quietRowAt is the row a quiet run's revision and time name, its words not kept (quietRunBook.restore).
-func (s *Service) quietRowAt(rev int64, seen time.Time) func(proto.Session) bool {
-	return quiet.NewRowAt(rev, seen).Holds
 }
 
 type scheduleBriefing struct{ s *Service }
