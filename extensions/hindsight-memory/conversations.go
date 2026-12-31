@@ -48,12 +48,9 @@ type conversations struct {
 }
 
 func startConversations(ctx context.Context, c config, dir string, h conversationHub) *conversations {
-	u, err := url.Parse(c.Endpoint)
-	if !c.Enabled || !c.ConversationEnabled || !spacePattern.MatchString(c.ConversationBank) || err != nil || !localEndpoint(u.Hostname()) {
-		return nil
-	}
-	exe, err := os.Executable()
-	if err != nil {
+	u, parseErr := url.Parse(c.Endpoint)
+	exe, exeErr := os.Executable()
+	if !c.Enabled || !c.ConversationEnabled || !spacePattern.MatchString(c.ConversationBank) || parseErr != nil || !localEndpoint(u.Hostname()) || exeErr != nil {
 		return nil
 	}
 	script := filepath.Join(filepath.Dir(exe), "..", "assets", "conversations", "run.mjs")
@@ -63,13 +60,15 @@ func startConversations(ctx context.Context, c config, dir string, h conversatio
 		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
 	}}
 	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
 		for ctx.Err() == nil {
 			if err := bridge.sync(ctx, h); err != nil && ctx.Err() == nil {
 				println("Conversation sync failed; retrying in one minute")
 			}
 			select {
 			case <-ctx.Done():
-			case <-time.After(time.Minute):
+			case <-ticker.C:
 			}
 		}
 	}()
