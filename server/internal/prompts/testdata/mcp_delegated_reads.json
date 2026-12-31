@@ -1564,7 +1564,7 @@
   },
   "task_plan/en": {
     "Name": "task_plan",
-    "Description": "Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan.md\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. No answer question,accept task,resend/cancel. task_review still supervises. Older nodes timeout,no wrong reply\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -1585,7 +1585,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
-          "description": "English title≤19,why(dir/model),goal(readonly)",
+          "description": "en title≤19,why,goal(ro)",
           "items": {
             "type": "object",
             "required": [
@@ -1659,7 +1659,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no prompt project/direction memory"
               },
               "machine": {
                 "type": "string"
@@ -1737,7 +1737,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/ req unless scratch/backend/container/Space"
+                "description": "abs/~/(else scratch/backend/container/Space)"
               },
               "workspace": {
                 "type": [
@@ -1884,7 +1884,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "Omit to inherit; narrow: permission=acceptEdits"
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -1973,7 +1973,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "string[] Checkable English"
+                "description": "string[] en"
               },
               "goal": {
                 "type": "string"
@@ -1984,7 +1984,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "boundary_constraints"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -2090,7 +2090,8 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string"
+                "type": "string",
+                "description": "preset;speed overrides"
               },
               "speed": {
                 "type": "string",
@@ -2098,7 +2099,8 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ]
+                ],
+                "description": "standard/fast/ultrafast speed"
               },
               "effort": {
                 "type": "string"
@@ -2111,7 +2113,7 @@
   },
   "task_plan/ja": {
     "Name": "task_plan",
-    "Description": "Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan.md\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. No answer question,accept task,resend/cancel. task_review still supervises. Older nodes timeout,no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2206,7 +2208,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no prompt project/direction memory"
               },
               "machine": {
                 "type": "string"
@@ -2431,7 +2433,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "Omit to inherit; narrow: permission=acceptEdits"
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -2637,7 +2639,8 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string"
+                "type": "string",
+                "description": "preset;speed overrides"
               },
               "speed": {
                 "type": "string",
@@ -2645,7 +2648,8 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ]
+                ],
+                "description": "standard/fast/ultrafast speed"
               },
               "effort": {
                 "type": "string"
@@ -2658,7 +2662,7 @@
   },
   "task_plan/zh-Hans": {
     "Name": "task_plan",
-    "Description": "Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply",
+    "Description": "Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan.md\n\nwait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. No answer question,accept task,resend/cancel. task_review still supervises. Older nodes timeout,no wrong reply",
     "InputSchema": {
       "type": "object",
       "required": [
@@ -2679,7 +2683,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 8,
-          "description": "Chinese title≤19,why(dir/model),goal(readonly)",
+          "description": "zh title≤19,why,goal(ro)",
           "items": {
             "type": "object",
             "required": [
@@ -2753,7 +2757,7 @@
               },
               "skip_project_memory": {
                 "type": "boolean",
-                "description": "default false; no project/direction memory in prompt"
+                "description": "default false;no prompt project/direction memory"
               },
               "machine": {
                 "type": "string"
@@ -2831,7 +2835,7 @@
               },
               "cwd": {
                 "type": "string",
-                "description": "abs/~/ req unless scratch/backend/container/Space"
+                "description": "abs/~/(else scratch/backend/container/Space)"
               },
               "workspace": {
                 "type": [
@@ -2978,7 +2982,7 @@
                   "workspace",
                   "full"
                 ],
-                "description": "Omit to inherit; narrow: permission=acceptEdits"
+                "description": "Omit to inherit;permission=acceptEdits"
               },
               "launcher": {
                 "type": "string"
@@ -3067,7 +3071,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "string[] Checkable Chinese"
+                "description": "string[] zh"
               },
               "goal": {
                 "type": "string"
@@ -3078,7 +3082,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Advice. See boundary_constraints"
+                "description": "boundary_constraints"
               },
               "boundary_constraints": {
                 "type": "object",
@@ -3184,7 +3188,8 @@
                 "type": "string"
               },
               "tier": {
-                "type": "string"
+                "type": "string",
+                "description": "preset;speed overrides"
               },
               "speed": {
                 "type": "string",
@@ -3192,7 +3197,8 @@
                   "standard",
                   "fast",
                   "ultrafast"
-                ]
+                ],
+                "description": "standard/fast/ultrafast speed"
               },
               "effort": {
                 "type": "string"

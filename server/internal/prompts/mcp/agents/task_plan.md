@@ -1,6 +1,6 @@
-Auto:main/lead,readonly,user_requested,preapproved. Else/owner_step:开始. Queued!=started. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
+Auto:main/lead,readonly,user_requested,preapproved;else/owner_step:开始.Queued!=started.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan.md{{if .CollaborationRoles}} Use a worker role in `tier` or omit for default. Persona tries its ordered fallbacks on the chosen computer. Set `model`, `effort` or `speed` only on explicit request. For a review or verify stage that needs independent checks, set stages[].parallel_roles to 2-4 unique @roles; every seat checks the same commit read-only, and one merged rework returns to the writer.{{end}}
 
-wait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out,no wrong reply{{template "shared/mcp_language" .}}
+wait_seconds observes only one immediate task dispatch inline ≤50s:completed(this input's reply),question(pending interaction_id),timeout/cancelled/unavailable/interrupted/failed,known input/session IDs. 0/omit=only receipt. No answer question,accept task,resend/cancel. task_review still supervises. Older nodes timeout,no wrong reply{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -23,7 +23,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
       "type": "array",
       "minItems": 1,
       "maxItems": 8,
-      "description": "{{if eq .Lang "ja"}}日本語でタイトル（20文字未満）、ディレクトリとモデルの理由、読み取り専用なら目標も記入。{{else}}{{if eq .Lang "en"}}English{{else}}Chinese{{end}} title≤19,why(dir/model),goal(readonly){{end}}",
+      "description": "{{if eq .Lang "ja"}}日本語でタイトル（20文字未満）、ディレクトリとモデルの理由、読み取り専用なら目標も記入。{{else}}{{if eq .Lang "en"}}en{{else}}zh{{end}} title≤19,why,goal(ro){{end}}",
       "items": {
         "type": "object",
         "required": [
@@ -49,7 +49,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
           "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
             "type": "boolean",
-            "description": "default false; no project/direction memory in prompt"
+            "description": "default false;no prompt project/direction memory"
           },
 {{if .ExecutionPools}}          "pool": {
             "type": "string",
@@ -79,7 +79,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
           "tool_env": {"type": "object", "additionalProperties": {"type": "string"}},
           "cwd": {
             "type": "string",
-            "description": "{{if eq .Lang "ja"}}絶対パスか ~/ が必須（scratch/backend/container/Space を除く）{{else}}abs/~/ req unless scratch/backend/container/Space{{end}}"
+            "description": "{{if eq .Lang "ja"}}絶対パスか ~/ が必須（scratch/backend/container/Space を除く）{{else}}abs/~/(else scratch/backend/container/Space){{end}}"
           },
           "workspace": {
             "type": ["string", "object"],
@@ -95,7 +95,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
           },
           "runtime": {"type": "string"},
 {{if not .CollaborationRoles}}          "channel": {"type": "string"},
-{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit; narrow: permission=acceptEdits"},
+{{end}}          "capability": {"type": "string", "enum": ["readonly", "plan", "workspace", "full"], "description": "Omit to inherit;permission=acceptEdits"},
 {{if not .CollaborationRoles}}          "launcher": {
             "type": "string"
           },
@@ -150,7 +150,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
             "items": {
               "type": "string"
             },
-            "description": "string[] {{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable {{if eq .Lang "en"}}English{{else}}Chinese{{end}}{{end}}"
+            "description": "string[] {{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}{{if eq .Lang "en"}}en{{else}}zh{{end}}{{end}}"
           },
           "goal": {"type": "string"},
           "out_of_bounds": {
@@ -159,7 +159,7 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}Advice. See boundary_constraints{{end}}"
+            "description": "{{if eq .Lang "ja"}}プロンプト助言のみ（日本語・強制は boundary_constraints）。{{else}}boundary_constraints{{end}}"
           },
           "boundary_constraints": {
             "type": "object",
@@ -231,10 +231,10 @@ wait_seconds observes only one immediate task dispatch inline ≤50s: completed(
             "type": "string"
           },
           "tier": {
-            "type": "string"{{if .CollaborationRoles}},
-            "description": "Worker collaboration role handle. Omit to use the default role."{{end}}
+            "type": "string",
+            "description": "{{if .CollaborationRoles}}Worker collaboration role handle. Omit to use the default role.{{else}}preset;speed overrides{{end}}"
           },
-          "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"]},
+          "speed": {"type": "string", "enum": ["standard", "fast", "ultrafast"], "description": "standard/fast/ultrafast speed"},
           "effort": {
             "type": "string"
           }
