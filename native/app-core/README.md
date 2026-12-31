@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `session_search` / `recents`, `turns` / `task_index` / `viewed_images`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -91,6 +91,7 @@ emulator results never fill the physical-device column.
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
 | `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native / old-hub badge fallback only (#51762) | No domain-specific physical run; acceptance blocked |
 | `entries` | [52 Assistant snapshots and 10 tray-only cases](../../spec/fixtures/entries/README.md), plus ownership and time boundaries | Full 52 + 10, debug/test only | Full 52 + 10, independent C11 client | | Full 52 + 10 through the helper and registered hook | Export and declaration checked; no device NAPI run | No production switch; optional HarmonyOS hook only (#51873) | No device run |
+| `session_search` | [32 runtime session queries](../../spec/fixtures/session-search/README.md), malformed inputs, time boundaries and ordering properties | Full 32, debug/test only | Full 32, independent C11 client | | Full 32 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#51974) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -160,6 +161,38 @@ on failure. `release-android` excludes both exports. HarmonyOS registers `corePr
 a rejected call returns an empty string, not a zero tray. No production consumer switches to this projection.
 ArkTS host tests substitute the Rust helper for the native module; they do not load NAPI or exercise a device.
 
+## Runtime session search (#51974)
+
+`persona_core::session_search::project` ranks an already authorized set of runtime rows for local search. Supply
+`{query, now, machines, pins, interactions, sessions}`. The clock and any row timestamps are RFC 3339 instants,
+including numeric offsets. The result is an array of `{machine_id, session_id, score}`. Higher scores come first,
+then newer `updated_at` (nanoseconds), then the UTF-8 order of the hub's escaped JSON identity tuple. A missing
+update can use `state_since` for the window only. Missing or duplicate identities and invalid times reject the
+snapshot. The caller owns authorization and the inventory. This is not the server's paging, archive merge or
+transcript search, and does not change `sort` or any production search consumer.
+
+Only explicit operators filter. Alternatives within a dimension are OR, different dimensions are AND. Unknown
+operators stay literal. The last recognized time window wins; `48h` and `2d` still mean an inclusive 24 hours.
+A title prefix scores 100, a title substring 80, all words in the title or location 60, and a match that also
+needs metadata or visible answer text 40. Operators alone score 30 and a blank query 1. Non-offline rows get
+five more points, as in the local palette. `is:archived` narrows the caller's rows. It does not import the
+server-only `include_archived` merge (which suppresses the bonus and discounts a separate archive hit by one).
+`model:` checks the raw model and launcher as well as the display name. Free text searches the label, not
+the routing prefix or raw identifier. The case-folded labels follow
+[the shared model display cases](../../spec/fixtures/model-names/README.md); they never select a model.
+The locked CommonMark parser reads last answers and work summaries independently; the HarmonyOS rendering
+projection remains behind `markdown`.
+
+Rust, the C11 client, `SessionSearchBindingFixtureTest` and `harmony/tests/core-host/session-search.test.mjs`
+check the same [ordered manifest](tests/session_search_manifest.json) against [the original corpus](../../spec/fixtures/session-search/cases.json).
+Each reader passes just the context and one query. All 32 expected arrays are independent of the projection.
+`[]` is success. Invalid input returns an empty owned buffer from `persona_core_project_session_search`, an empty
+string from `NativeBridge.projectSessionSearch` and an error from `coreProjectSessionSearch`. The optional ArkTS
+hook returns an empty string on failure. The host helper substitutes for the NAPI module; no device code runs.
+Android `release-android` excludes both C and JNI search exports. The Android release build and notice task
+also disable default features, so the new `session-search` feature and its parser stay out of that variant.
+Host and debug builds enable the feature by default. Use a background thread for these synchronous calls.
+
 ## Single-group sync driver
 
 Mobile adapters can drive one group per runtime without changing the chat `Action` or `Effect` enums. Use
@@ -212,7 +245,8 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
 `persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 52 Assistant
-snapshots and 10 grouped trays, `persona_core_project_answer` and
+snapshots and 10 grouped trays, `persona_core_project_session_search` for the 32 ranked result arrays,
+`persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete
 `{done, tail}` objects, `persona_core_project_stream_repair` (#9241) for 22 fence + 19 marker/boundary + 39
@@ -236,7 +270,7 @@ consume the C ABI; it is not a Swift importer, Apple ABI, NAPI/HAP, physical-dev
 inputs and the executable stay under the ignored `native/app-core/target/` directory.
 
 Android's `:core:rustcore` tests build a host copy of
-the library and replay the same continuity, transport, sort, Needs You, entries, state and static-turn fixtures through the real JNI
+the library and replay the same continuity, transport, sort, Needs You, entries, session search, state and static-turn fixtures through the real JNI
 binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
 expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
 the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
@@ -510,10 +544,11 @@ Both surfaces reject malformed inputs and deliberately wrong `end`, wrong `repai
 The separate `plain_open_fence` host projection (#9563) replays #9515's five explicit Apple assertions and 31
 source-derived controls through complete `{text}` objects and wrong-expectation checks, including malformed input and
 non-drawn preservation.
-The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAnswer`, `coreDisplayAnswer`,
+The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAgentViews`, `coreProjectNeedsYou`,
+`coreProjectEntries`, `coreProjectSessionSearch`, `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
-generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the other nine take
+generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
 JSON documents.
 `harmony/tests/core-host/recents.test.mjs` (#9584) replays all 11 conversation and 10 setup fixture cases through the
 real `recents` host dispatcher, comparing complete expected objects and exact manifests. The fixture supplies the shown
@@ -534,8 +569,8 @@ turn fixture, overlay or turn-grouping semantics changes.
 mistake, so it is not a substitute. These host projections do not execute the NAPI functions or exercise a state codec,
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
-consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`; the other
-projections have no production consumer.
+consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
+The entries and session search hooks have no production consumers.
 
 ## Release hot paths on a Linux host
 

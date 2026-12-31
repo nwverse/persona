@@ -1885,6 +1885,77 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
         "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"invalid\",\"todos\":[],\"sessions\":[],\"interactions\":[],\"plans\":{},\"feed\":[]}");
 }
 
+/* ---------- session search: one shared inventory and clock, one query at a time ---------- */
+
+static void check_session_search(const char *fixtures, const char *manifest_path) {
+    const char *domain = "session-search";
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/session-search/cases.json", fixtures);
+    JValue *doc = load_json(path);
+    JValue *cases = jget(doc, "cases");
+    JValue *names = load_json(manifest_path);
+    JValue *input = jnew(J_OBJECT);
+    static const char *const fields[] = {"now", "machines", "pins", "interactions", "sessions"};
+    size_t matched = 0;
+    if (!cases || cases->kind != J_ARRAY || !names || names->kind != J_ARRAY ||
+        jcount(cases) != 32 || jcount(names) != 32) {
+        fail(domain, "manifest", "expected exactly 32 queries and names");
+        goto done;
+    }
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        if (!jset(input, fields[i], jclone(jget(doc, fields[i])))) {
+            fail(domain, fields[i], "missing snapshot field");
+            goto done;
+        }
+    }
+    for (size_t i = 0; i < 32; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        const JValue *query = jget(jget(c, "input"), "query");
+        if (!name || !*name || !jstr(jat(names, i)) || !jequal(jget(c, "name"), jat(names, i))) {
+            fail(domain, "manifest", "case name or order differs");
+            continue;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (jstr(jat(names, j)) && jequal(jat(names, i), jat(names, j))) fail(domain, name, "duplicate case");
+        }
+        if (!jstr(query) || !jstr(jget(c, "query")) || !jequal(query, jget(c, "query")) ||
+            !jset(input, "query", jclone(query))) {
+            fail(domain, name, "missing or inconsistent query");
+            continue;
+        }
+        JValue *actual = project_case(persona_core_project_session_search, input);
+        const JValue *expected = jget(c, "expected");
+        if (!actual || !expected || expected->kind != J_ARRAY || !jequal(actual, expected)) {
+            fail(domain, name, "complete ordered hits differ");
+        } else {
+            ++matched;
+            JValue *wrong = jclone(expected);
+            if (jcount(expected)) {
+                if (!jset(jat(wrong, 0), "score", jnumber(-1))) fail(domain, name, "cannot mutate score");
+            } else {
+                jpush(wrong, jnew(J_OBJECT));
+            }
+            if (!wrong || jequal(actual, wrong)) fail(domain, name, "wrong result not detected");
+            jfree(wrong);
+        }
+        jfree(actual);
+    }
+    expect_empty(persona_core_project_session_search, domain, "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_session_search, domain, "invalid_json", "not JSON");
+    expect_empty(persona_core_project_session_search, domain, "missing_fields", "{}");
+    expect_empty(persona_core_project_session_search, domain, "positional_array",
+        "[\"q\",\"2026-01-01T00:00:00Z\",[],{\"sessions\":[]},[],[]]");
+    expect_empty(persona_core_project_session_search, domain, "invalid_time",
+        "{\"now\":\"bad\",\"query\":\"q\",\"machines\":[],\"pins\":{\"sessions\":[]},\"interactions\":[],\"sessions\":[]}");
+done:
+    if (matched != 32) fail(domain, "cases.json", "incomplete replay");
+    printf("c-abi: session-search/cases.json %zu/32 complete ordered results\n", matched);
+    jfree(input);
+    jfree(names);
+    jfree(doc);
+}
+
 /* ---------- recents: the same original JSON documents as the ArkTS host replay ---------- */
 
 static void check_recents(const char *fixtures) {
@@ -2304,8 +2375,8 @@ static void check_storage(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest>\n");
+    if (argc != 4) {
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2314,7 +2385,7 @@ int main(int argc, char **argv) {
         "lines/ios/differences.json", "lines/folds.json", "lines/frozen.json", "lines/layout.json",
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
-        "entries/cases.json", "entries/tray/cases.json",
+        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2331,6 +2402,7 @@ int main(int argc, char **argv) {
     check_sort(argv[1]);
     check_needs_you(argv[1]);
     check_entries(argv[1], argv[2]);
+    check_session_search(argv[1], argv[3]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2349,6 +2421,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, session-search 32, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

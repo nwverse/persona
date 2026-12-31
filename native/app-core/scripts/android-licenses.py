@@ -17,6 +17,7 @@ def main():
     parser.add_argument('--crate', default='persona-core-ffi')
     parser.add_argument('--target', action='append')
     parser.add_argument('--features', default='')
+    parser.add_argument('--no-default-features', action='store_true')
     parser.add_argument('--exclude-crate', action='append', default=[])
     parser.add_argument('--label', default='Android')
     parser.add_argument('--check', action='store_true')
@@ -31,6 +32,8 @@ def main():
     for target in args.target or ('aarch64-linux-android', 'x86_64-linux-android'):
         command = ['cargo', '+1.98.0', 'tree', '--locked', '-p', args.crate, '--target', target,
                    '-e', 'normal,build', '--prefix', 'none']
+        if args.no_default_features:
+            command.append('--no-default-features')
         if args.features:
             command += ['--features', args.features]
         tree = subprocess.run(command, cwd=args.workspace, check=True, capture_output=True, text=True,
