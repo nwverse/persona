@@ -17,7 +17,6 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,9 +46,21 @@ func (s *Service) blockerWaitQueue(ctx context.Context, refs []string) *TaskQueu
 	return &TaskQueue{Key: blockerWaitQueueKey, Reason: reason, QueuedAt: now, NextAt: now, Blockers: append([]string(nil), refs...)}
 }
 
-type TaskQueue = startfailure.TaskQueue[taskWorkspaceWait]
-type taskGatewayWait = startfailure.GatewayWait
-type taskPlacementWait = startfailure.PlacementWait
+// TaskQueue persists an admission wait across hub restarts.
+type TaskQueue struct {
+	Reason           string             `json:"reason"`          // Localized refusal shown on the task card.
+	Key              string             `json:"key,omitempty"`   // Stable refusal key, when known.
+	Attempt          int                `json:"attempt"`         // Refusals in this queue episode.
+	QueuedAt         time.Time          `json:"queued_at"`       // First refusal in this episode.
+	NextAt           time.Time          `json:"next_at"`         // Retry deadline or ordinary claim acquisition time.
+	Retry            bool               `json:"retry,omitempty"` // A retry has already reported its first failure.
+	Claimed          bool               `json:"claimed,omitempty"`
+	Blockers         []string           `json:"blockers,omitempty"`
+	Gateway          *taskGatewayWait   `json:"gateway_wait,omitempty"`
+	Workspace        *taskWorkspaceWait `json:"workspace_wait,omitempty"`
+	Placement        *taskPlacementWait `json:"placement_wait,omitempty"`
+	ReconnectMachine string             `json:"reconnect_machine,omitempty"`
+}
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
 // is released in runPlanTaskStart's defer, so a queued task holds no machine or direction slot while it waits.
@@ -149,11 +160,8 @@ func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string)
 	}
 	labels = make([]string, 0, len(t.Queue.Blockers))
 	for _, id := range t.Queue.Blockers {
-		title := ""
-		if dep, ok := s.todoNow(id); ok {
-			title = dep.Title
-		}
-		labels = append(labels, dispatchguard.BlockerLabel(id, title))
+		dep, _ := s.todoNow(id)
+		labels = append(labels, dispatchguard.BlockerLabel(id, dep.Title))
 	}
 	return t.Queue.Reason, labels
 }
@@ -226,7 +234,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 					continue
 				}
 				pt.planID, pt.planIndex = p.ID, i
-				snapshot := q.ClaimSnapshot(pt.run, pt.StartOpID)
+				snapshot := startfailure.ClaimSnapshot(q, pt.run, pt.StartOpID)
 				visit(p.ID, i, pt.TodoID, snapshot, func() error {
 					todo, ok, _, err := s.todoNowResult(ctx, pt.TodoID)
 					if err != nil {
@@ -242,8 +250,10 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 					if pt.startAttempt == nil && (pt.reconnectQueued() || pt.StartOpID != "" || q.ReconnectMachine != "") {
 						return s.reconcileAdmissionStart(ctx, p, pt, false)
 					}
-					released := q.Released(time.Now().UTC(), admissionQueueInterval, pt.reconnectQueued(), q.Key == blockerWaitQueueKey)
-					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, released, queueCAS))
+					released := *q
+					released.Claimed = false
+					released.NextAt = startfailure.ReleasedDeadline(q.NextAt, time.Now().UTC(), admissionQueueInterval, pt.reconnectQueued(), q.Key == blockerWaitQueueKey)
+					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, &released, queueCAS))
 				})
 			}
 		}
@@ -274,7 +284,7 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 		}
 		for i := range p.Tasks {
 			if pt := p.Tasks[i]; pt.Queue == nil && pt.closedAdmission != nil && !s.tasks.starts.AdmissionBusy(pt.TodoID) &&
-				!s.tasks.admissionClaimsRecovered.Tracks(p.ID, i, pt.TodoID, pt.closedAdmission.ClaimSnapshot(pt.run, pt.StartOpID)) {
+				!s.tasks.admissionClaimsRecovered.Tracks(p.ID, i, pt.TodoID, startfailure.ClaimSnapshot(pt.closedAdmission, pt.run, pt.StartOpID)) {
 				pt.planID, pt.planIndex, pt.Queue = p.ID, i, pt.closedAdmission
 				if err := s.reconcileAdmissionStart(cctx, p, pt, true); err != nil && !errors.Is(err, startfailure.ErrStillPending) {
 					s.logf("task %s: reconcile closed start: %v", pt.TodoID, err)
@@ -592,49 +602,18 @@ func (s *Service) readQueueCandidatePlans(ctx context.Context) ([]*TaskPlan, err
 	return plansFromRows(s.tasks.planBook.Queued(ctx, s.store(), time.Now().Add(-admissionQueueLookback)))
 }
 
-// queuedTodoTasks uses the execution binding, including reused to-dos whose PlanID is empty
-// or historical. A to-do with ambiguous bindings has no unique queued assignment.
+// Only a dispatch queue contributes to the waiting projection. Closed receipts do not.
 func (s *Service) queuedTodoTasks(ctx context.Context) (map[string]*PlanTask, error) {
 	plans, err := s.readQueueCandidatePlans(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tasks := make(map[string]*PlanTask)
-	for _, plan := range plans {
-		if plan.State != planStarted {
-			continue
-		}
-		for i := range plan.Tasks {
-			task := &plan.Tasks[i]
-			if task.TodoID == "" || task.Queue == nil {
-				continue
-			}
-			if _, found := tasks[task.TodoID]; found {
-				tasks[task.TodoID] = nil
-			} else {
-				tasks[task.TodoID] = task
-			}
-		}
-	}
-	return tasks, nil
+	return taskapp.QueuedAssignments(plans, func(p *TaskPlan) ([]PlanTask, bool) { return p.Tasks, p.State == planStarted },
+		func(t *PlanTask) (string, bool) { return t.TodoID, t.Queue != nil }), nil
 }
 
-// queuedTodoTasksForIDs batch-reads bounded queue assignments. As in the single-id path, more than one matching plan
-// makes a to-do ambiguous (nil); repeated queue tasks in one plan keep the first in plan order.
 func (s *Service) queuedTodoTasksForIDs(ctx context.Context, ids []string) (map[string]*PlanTask, error) {
-	st, ok := s.store().(interface {
-		TaskPlansQueuedForTodos(context.Context, []string) ([]db.TaskPlanRow, error)
-	})
-	if !ok || len(ids) == 0 {
-		return map[string]*PlanTask{}, nil
-	}
-	rows, err := st.TaskPlansQueuedForTodos(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	return queuedplans.Unique(rows, ids,
-		func(row db.TaskPlanRow) json.RawMessage { return row.Tasks },
-		func(row db.TaskPlanRow) []PlanTask { return planFromRow(row).Tasks }), nil
+	return taskapp.QueuedAssignmentsForIDs(ctx, s.store(), ids, func(row db.TaskPlanRow) []PlanTask { return planFromRow(row).Tasks })
 }
 
 // A claim without a node receipt must change durably before the first send.

@@ -2,6 +2,7 @@ package taskapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/todo/queuedplans"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -152,4 +154,43 @@ func ClaimTarget(sent bool, machine string, since, queued, now time.Time) (strin
 		since = queued
 	}
 	return machine, since
+}
+
+// QueuedAssignments keeps ambiguous execution bindings nil, including two matching tasks in one plan.
+func QueuedAssignments[P, T any](plans []P, started func(P) ([]T, bool), binding func(*T) (string, bool)) map[string]*T {
+	out := make(map[string]*T)
+	for _, plan := range plans {
+		tasks, ok := started(plan)
+		if !ok {
+			continue
+		}
+		for i := range tasks {
+			id, queued := binding(&tasks[i])
+			if !queued || id == "" {
+				continue
+			}
+			if _, found := out[id]; found {
+				out[id] = nil
+			} else {
+				out[id] = &tasks[i]
+			}
+		}
+	}
+	return out
+}
+
+// QueuedAssignmentsForIDs matches the single-ID store query, which counts distinct
+// plans and keeps the first matching task within each plan.
+func QueuedAssignmentsForIDs[T any](ctx context.Context, store any, ids []string, decode func(db.TaskPlanRow) []T) (map[string]*T, error) {
+	st, ok := store.(interface {
+		TaskPlansQueuedForTodos(context.Context, []string) ([]db.TaskPlanRow, error)
+	})
+	if !ok || len(ids) == 0 {
+		return map[string]*T{}, nil
+	}
+	rows, err := st.TaskPlansQueuedForTodos(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	return queuedplans.Unique(rows, ids, func(row db.TaskPlanRow) json.RawMessage { return row.Tasks }, decode), nil
 }
