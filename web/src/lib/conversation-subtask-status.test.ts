@@ -2452,12 +2452,13 @@ describe("computeConversationSubtaskStatuses", () => {
       }
     });
 
-    it("preserves bare node.running when no local task or session details contradict it (#50532)", () => {
+    it.each([undefined, false, true])("reads executing=%s even when the tree omits task and session details", (executing) => {
       const tree: DirectionTree = {
         directions: [{
           id: "dir-bare-running",
           name: "Bare running direction",
           running: true,
+          executing,
           counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
           tasks: [],
         }],
@@ -2470,12 +2471,9 @@ describe("computeConversationSubtaskStatuses", () => {
         mainId: "main",
         now: Date.parse("2026-12-22T10:35:00Z"),
       });
-      expect(statuses.get("dir-bare-running")).toMatchObject({ phase: "running", running: 0, activeCount: 0 });
-      const merged = mergeLeaderCountsWithSubtasks(
-        new Map([["dir-bare-running", { needs_you: 0, running: true }]]),
-        statuses,
-      );
-      expect(merged.get("dir-bare-running")).toEqual({ needs_you: 0, running: true });
+      const status = statuses.get("dir-bare-running");
+      if (executing === false) expect(status).toBeUndefined();
+      else expect(status).toMatchObject({ phase: "running", running: 0, activeCount: 0 });
     });
 
     it("keeps pure background waits quiet across compat flags, tree-only bindings, idle companions, and empty tree agents (#50532)", () => {

@@ -8,7 +8,7 @@ import { t } from "../i18n";
 import { decisionLaterKey, directUserInteraction, entryStatus, isInternalPrerequisiteHandoff, taskAwaitsDecision, taskRequestRouting, unmetPrerequisiteIds, visibleWaitingParent } from "./assistant-entries";
 import type { ConversationTray } from "./conversation-tray-wire";
 import type { LeaderCounts } from "./direction-names";
-import { directionTreeReadState, hasConversationHomes, leaderDirections, secretaryDirection, taskAgents, type Direction, type DirectionAgent, type DirectionTask, type DirectionTree } from "./direction-tree";
+import { directionExecuting, directionTreeReadState, hasConversationHomes, leaderDirections, secretaryDirection, taskAgents, type Direction, type DirectionAgent, type DirectionTask, type DirectionTree } from "./direction-tree";
 import { hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
 import { taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
 import { foldedState, homeSessionKey, requestHome, sessionKey } from "./child-sessions";
@@ -936,9 +936,10 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       return live ? !live.starting && sessionWorks(live, foldedState(live) === "working") : treeAgentWorks(s);
     }));
     const hasLocalNodeDetails = hasTreeTasks || hasTreeSessions;
-    const treeMarkedRunning = Boolean(node?.running || node?.sessions?.some((s) => s.state === "working"));
+    const executing = directionExecuting(node);
+    const treeMarkedRunning = Boolean(executing || node?.sessions?.some((s) => s.state === "working"));
     const nodeRunning = Boolean(
-      node?.running && (!hasLocalNodeDetails || hasUnresolvedWorkingTreeTask || hasUnlistedWorkingCount),
+      executing && (!hasLocalNodeDetails || hasUnresolvedWorkingTreeTask || hasUnlistedWorkingCount),
     ) || hasLiveNodeSessionWorking;
 
     const classified: ClassifiedTask[] = [];
@@ -1183,7 +1184,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       } else {
         needsYou = Math.max(needsYou, treeNeeds + standaloneNeeds);
       }
-      if (!node.tasks?.length && node.running && running === 0 && node.counts.working > 0) {
+      if (!node.tasks?.length && executing && running === 0 && node.counts.working > 0) {
         running = node.counts.working;
       }
     }

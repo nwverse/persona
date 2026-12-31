@@ -1,6 +1,6 @@
 // Audience: people checking work across their directions and spaces in Overview.
 import { formatDate, t } from "../../i18n";
-import { directionStateName, directionTitle, leaderDirections, useDirectionTree, type Direction, type DirectionAgent, type DirectionCounts, type DirectionTree, type SpaceSupervisor } from "../../lib/direction-tree";
+import { directionExecuting, directionStateName, directionTitle, leaderDirections, useDirectionTree, type Direction, type DirectionAgent, type DirectionCounts, type DirectionTree, type SpaceSupervisor } from "../../lib/direction-tree";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { activatePendingLink, auxClickLink, clickLink, prefetchLink } from "../../lib/link-more";
 import { useResolvedLink } from "../../lib/use-link";
@@ -41,7 +41,7 @@ function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }
       <div className="flex flex-wrap items-center gap-2">
         {privateSpace ? <span className="min-w-0 truncate text-meta font-medium text-ink">{title}</span> : <a href={href(to)} onClick={(e) => onLinkClick(e, to)} className="min-w-0 truncate text-meta font-medium text-ink hover:text-accent-ink">{title}</a>}
         {space && !privateSpace && <span className="text-submeta text-ink-3">{space.space_slug}</span>}
-        <span className="text-label text-ink-3">{row.running ? stateName("working") : t("supervisor-progress.idle")}</span>
+        <span className="text-label text-ink-3">{directionExecuting(row) ? stateName("working") : t("supervisor-progress.idle")}</span>
       </div>
       <Counts counts={row.counts} />
       {!privateSpace && (row.tasks ?? []).length > 0 && <ul className="mt-2 flex flex-col gap-2 border-l border-line pl-3">{row.tasks?.map((task) => {

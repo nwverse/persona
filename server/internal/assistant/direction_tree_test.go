@@ -234,7 +234,7 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 	e.task("Asks while another works", on("conv_lead_b", "s-ask", "s-run"))
 	tr := e.tree()
 	a, b, sec := tr.Directions[0], tr.Directions[1], tr.Directions[2]
-	if a.Counts.Working != 1 || a.Running || !a.Tasks[0].Agents[0].BackgroundWaiting {
+	if a.Counts.Working != 1 || !a.Running || a.Executing == nil || *a.Executing || !a.Tasks[0].Agents[0].BackgroundWaiting {
 		t.Fatalf("A, an open task with a scheduled wait: %+v", a)
 	}
 	if b.Counts.Working != 0 || b.Counts.NeedsYou != 1 || !b.Running {

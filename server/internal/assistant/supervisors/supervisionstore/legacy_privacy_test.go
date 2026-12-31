@@ -65,10 +65,11 @@ func TestLegacyProjectionPrivacyKeepsBackgroundWaiting(t *testing.T) {
 		Agents []session `json:"agents"`
 	}
 	type group struct {
-		ID       string    `json:"id"`
-		Running  bool      `json:"running"`
-		Tasks    []task    `json:"tasks"`
-		Sessions []session `json:"sessions"`
+		ID        string    `json:"id"`
+		Running   bool      `json:"running"`
+		Executing *bool     `json:"executing,omitempty"`
+		Tasks     []task    `json:"tasks"`
+		Sessions  []session `json:"sessions"`
 	}
 	for _, tc := range []struct {
 		name                         string
@@ -94,9 +95,10 @@ func TestLegacyProjectionPrivacyKeepsBackgroundWaiting(t *testing.T) {
 			if tc.workingSession {
 				sessions = append(sessions, session{ID: "working-session", State: "working"})
 			}
-			wantRunning := tc.workingChild || tc.workingSession
+			wantExecuting := tc.workingChild || tc.workingSession
+			initialExecuting := !wantExecuting
 			in := []group{{
-				ID: "main", Running: !wantRunning,
+				ID: "main", Executing: &initialExecuting,
 				Tasks: []task{{ID: "task", State: "working", Agents: []session{wait}}}, Sessions: sessions,
 			}}
 			got, err := a.RedactLegacyGroups(in, nil, func(id string) bool { return strings.HasPrefix(id, "private-") }, func(string) bool { return false })
@@ -104,8 +106,8 @@ func TestLegacyProjectionPrivacyKeepsBackgroundWaiting(t *testing.T) {
 				t.Fatal(got, err)
 			}
 			raw, _ := json.Marshal(got)
-			if got[0].Running != wantRunning || strings.Contains(string(raw), "private-") {
-				t.Fatalf("running want %v with no private rows, got %s", wantRunning, raw)
+			if !got[0].Running || got[0].Executing == nil || *got[0].Executing != wantExecuting || strings.Contains(string(raw), "private-") {
+				t.Fatalf("want running and executing = %v with no private rows, got %s", wantExecuting, raw)
 			}
 			if len(got[0].Tasks) != 1 || len(got[0].Tasks[0].Agents) != 1 || len(got[0].Sessions) == 0 || !got[0].Sessions[0].BackgroundWaiting {
 				t.Fatalf("scheduled wait rows after redaction = %s", raw)

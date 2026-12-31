@@ -20,8 +20,9 @@ whether there's a pending interaction, and whether the user has looked at it in 
 After an Antigravity turn ends, a known future timer or cron wake from `schedule` can also give the session
 `background_waiting`. Every remaining non-daemon task must be a confirmed scheduled wait. An active command,
 other Monitor, subagent, workflow, or foreground turn takes precedence. Direction tree rows carry the same optional
-`background_waiting` flag for their Agents and filed sessions. A waiting Agent stays listed under its open task,
-and the direction's activity indicator reflects any Agents still executing.
+`background_waiting` flag for their Agents and filed sessions. A waiting Agent stays listed under its open task.
+Direction `running` keeps counting working rows, including waits, for older clients. The optional `executing` signal
+reports active work and can be explicitly false. Clients that use it fall back to `running` when it is absent.
 
 A session or summary row may also carry `unseen_result: true` while a card is pending.
 The manager sets it when this session's host finished a reply the owner has not opened,

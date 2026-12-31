@@ -129,15 +129,19 @@ export interface Direction {
   machine_id?: string;
   session_id?: string;
   counts: DirectionCounts;
-  /** Something under it is at work right now: an Agent of one of its tasks, or one under it, whose session is working,
-   *  whatever the task's state (the hub's one rule, #6626). Every direction row's activity mark spins on it, the
-   *  working count is not shown. A hub without it: whether it counts a working task, as the rows read it before. */
+  /** Working rows, including background waits, for older clients. Older hubs fall back to the working task count. */
   running: boolean;
+  /** Active execution under this direction. Older hubs omit it. */
+  executing?: boolean;
   tasks?: DirectionTask[];
   /** Owner decisions held for the briefing (Can wait), listed-not-counted; absent when none or from an older hub. */
   deferred_tasks?: DirectionDeferredTask[];
   /** Live sessions (`working` / `needs_you`) filed under this direction (#11391); omitted on older hubs. */
   sessions?: DirectionFiledSession[];
+}
+
+export function directionExecuting(direction?: Pick<Direction, "running" | "executing">): boolean {
+  return direction?.executing ?? direction?.running ?? false;
 }
 
 export type SpaceSupervisor = Omit<SpaceSupervisorProjection, "tasks" | "counts"> & { tasks: DirectionTask[]; counts: DirectionCounts };
@@ -224,6 +228,7 @@ function normalizeDirections(list: unknown): Direction[] {
       ...(d.secretary ? { secretary: true } : normalizeExternalDirection(d)),
       counts,
       running: typeof d.running === "boolean" ? d.running : counts.working > 0,
+      ...(typeof d.executing === "boolean" && { executing: d.executing }),
       tasks,
       ...(deferredTasks.length > 0 ? { deferred_tasks: deferredTasks } : {}),
       ...(sessions.length > 0 ? { sessions } : {}),

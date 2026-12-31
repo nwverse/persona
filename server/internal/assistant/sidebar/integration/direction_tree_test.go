@@ -172,6 +172,7 @@ func TestDirectionTreeScheduledWaitIncludesFoldedChildren(t *testing.T) {
 		{name: "folded child needs the user", kids: &proto.SessionChildren{Total: 1, NeedsYou: 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			wantExecuting := !tc.wantWaiting
 			store := newDirectionTreeStore(t, assistant.Settings{
 				MachineID: "box", MainMachineID: "box", Main: "main", Leaders: []string{"direction"},
 			})
@@ -205,16 +206,27 @@ func TestDirectionTreeScheduledWaitIncludesFoldedChildren(t *testing.T) {
 				t.Fatalf("want one filed parent and no independently placed child: %+v", d)
 			}
 			row := d.Sessions[0]
-			if row.SessionID != "filed" || row.BackgroundWaiting != tc.wantWaiting || d.Running != !tc.wantWaiting {
-				t.Fatalf("filed row %+v, running = %v, want waiting = %v", row, d.Running, tc.wantWaiting)
+			if row.SessionID != "filed" || row.BackgroundWaiting != tc.wantWaiting || !d.Running || d.Executing == nil || *d.Executing != wantExecuting {
+				t.Fatalf("filed row %+v in direction %+v, want running=true and executing=%v", row, d, wantExecuting)
 			}
 			if !sec.Secretary || len(sec.Tasks) != 1 || len(sec.Tasks[0].Agents) != 1 {
 				t.Fatalf("want one task agent in the secretary group: %+v", sec)
 			}
 			taskAgent := sec.Tasks[0].Agents[0]
 			if taskAgent.SessionID != "task-agent" || len(taskAgent.Children) != 0 ||
-				taskAgent.BackgroundWaiting != tc.wantWaiting || sec.Running != !tc.wantWaiting {
-				t.Fatalf("task agent %+v, running = %v, want waiting = %v", taskAgent, sec.Running, tc.wantWaiting)
+				taskAgent.BackgroundWaiting != tc.wantWaiting || !sec.Running || sec.Executing == nil || *sec.Executing != wantExecuting {
+				t.Fatalf("task agent %+v in group %+v, want running=true and executing=%v", taskAgent, sec, wantExecuting)
+			}
+			legacy := directionTreeGET[sidebar.DirectionTree](t, svc, directionTreePath)
+			if len(legacy.Directions) != 2 {
+				t.Fatalf("legacy directions = %+v", legacy.Directions)
+			}
+			legacyFiled, legacyTasks := legacy.Directions[0], legacy.Directions[1]
+			if legacyFiled.Running || legacyFiled.Executing == nil || *legacyFiled.Executing != wantExecuting {
+				t.Fatalf("legacy filed direction %+v, want executing = %v", legacyFiled, wantExecuting)
+			}
+			if !legacyTasks.Running || legacyTasks.Executing == nil || *legacyTasks.Executing != wantExecuting {
+				t.Fatalf("legacy task direction %+v, want running=true and executing=%v", legacyTasks, wantExecuting)
 			}
 		})
 	}

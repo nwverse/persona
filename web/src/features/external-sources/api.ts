@@ -698,6 +698,7 @@ function normalizeScopedDirectionTree(raw: unknown): DirectionTree | null {
         ...(d.secretary ? { secretary: true } : {}),
         counts,
         running,
+        ...(typeof d.executing === "boolean" && { executing: d.executing }),
         tasks,
         ...(sessions.length > 0 ? { sessions } : {}),
       };

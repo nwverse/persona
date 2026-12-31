@@ -17,7 +17,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import type { DirectionDetailRead } from "../../lib/direction-sessions";
 import { useDirectionSessionsOn } from "../../lib/direction-sessions-gate";
 import { useDirectionOutlineLab } from "../../lib/labs";
-import { directionTitle, type DirectionTree } from "../../lib/direction-tree";
+import { directionExecuting, directionTitle, type DirectionTree } from "../../lib/direction-tree";
 import { messageManager, sameManager, useChosenManager, useKnownDefault, useShownManager } from "../../lib/manager-choice";
 import { navigate, type Route } from "../../lib/router";
 import { onHubEvent, useStore } from "../../lib/store";
@@ -673,7 +673,7 @@ export function DirectionDetail({ id, manager: named, onToggleSidebar, backRoute
     return {
       runningStatus: "ready" as const,
       // Strictly follow the hub direction tree's `running` flag; task state `working` alone does not mean active execution.
-      runningActive: scopedTreeNode.running === true,
+      runningActive: directionExecuting(scopedTreeNode),
       runningItems: combined.slice(0, 2),
       runningTotalCount: combined.length,
     };
