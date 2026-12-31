@@ -415,6 +415,7 @@ func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	if first == "" || first == h.oldID {
 		t.Fatalf("first restatement=%q old=%q", first, h.oldID)
 	}
+	h.now = h.now.Add(time.Minute)
 	probe := &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate,
 		Evidence: []entry.Evidence{ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote+" another", entry.WhoSelf)}}
 	decision := h.c.wrongLineageDecision(probe, EntryID(probe.Facet, probe.Grain, probe.Text, ""), true)
