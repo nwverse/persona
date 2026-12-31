@@ -624,17 +624,29 @@ class HttpTasksApi internal constructor(
 
     private sealed interface CoreTaskFetch {
         data class Pages(
-            val rows: List<CoreTaskRowWire>,
+            val pages: List<CoreFetchedPage>,
             val revision: String?,
             val etag: String?,
             val singleActivePage: List<CoreTaskRowWire>?,
             val historyCursor: String? = null,
-            val activeNotModifiedCount: Int = 0,
         ) : CoreTaskFetch
 
         /** An N-1 manager ignored `include=owner_rows`, so the complete legacy ledger is required. */
         data object UseLegacy : CoreTaskFetch
     }
+
+    /** One HTTP task-list response; [reused] marks a 304-not-modified active page served from the cache. */
+    private data class CoreFetchedPage(
+        val rows: List<CoreTaskRowWire>,
+        val reused: Boolean = false,
+    )
+
+    /** One list row together with the response page whose evidence applies to it. */
+    private data class CoreRowEntry(
+        val row: CoreTaskRowWire,
+        val pageIndex: Int,
+        val reused: Boolean,
+    )
 
     private fun coreListQuery(
         cursor: String?,
@@ -651,11 +663,10 @@ class HttpTasksApi internal constructor(
         val previous = cached?.takeIf { it.core }
         var cursor: String? = null
         var first = true
-        val rows = ArrayList<CoreTaskRowWire>()
+        val pages = ArrayList<CoreFetchedPage>()
         var revision: String? = null
         var etag: String? = null
         var singleActivePage: List<CoreTaskRowWire>? = null
-        var activeNotModifiedCount = 0
         val visited = HashSet<String>()
         while (true) {
             val pageCursor = cursor
@@ -670,8 +681,7 @@ class HttpTasksApi internal constructor(
                 // This ETag covers only the active page. A closed task's seen_at can change on
                 // another device without changing any active row or count.
                 singleActivePage = requireNotNull(previous?.singleActivePage)
-                activeNotModifiedCount = singleActivePage.size
-                rows += singleActivePage
+                pages += CoreFetchedPage(singleActivePage, reused = true)
                 revision = result.revision
                 etag = result.etag ?: previous.etag
                 break
@@ -683,7 +693,7 @@ class HttpTasksApi internal constructor(
                 etag = ok.etag
                 if (next == null) singleActivePage = ok.value.tasks
             }
-            rows += ok.value.tasks
+            pages += CoreFetchedPage(ok.value.tasks)
             if (next == null) break
             if (!visited.add(next) || next == pageCursor) {
                 throw HubFailure(HubError.Protocol, message = "Repeated task page cursor")
@@ -701,14 +711,13 @@ class HttpTasksApi internal constructor(
         if (!closedResult.ownerRows) return CoreTaskFetch.UseLegacy
         val closed = closedResult as? StreamGetResult.Ok<CoreTaskPageWire>
             ?: return CoreTaskFetch.UseLegacy
-        rows += closed.value.tasks
+        pages += CoreFetchedPage(closed.value.tasks)
         return CoreTaskFetch.Pages(
-            rows = rows,
+            pages = pages,
             historyCursor = closed.value.nextCursor?.takeIf { it.isNotBlank() },
             revision = revision,
             etag = etag,
             singleActivePage = singleActivePage,
-            activeNotModifiedCount = activeNotModifiedCount,
         )
     }
 
@@ -1208,9 +1217,6 @@ class HttpTasksApi internal constructor(
 
     private fun managerKey(manager: String?): String = manager?.trim().orEmpty()
 
-    private fun CoreTaskRowWire.isPre38669NeedsYou(): Boolean =
-        phase == CoreTaskPhase.NeedsYou && needs == null && askPending == null
-
     /**
      * Reconciles [coreManagerPartOfObserved] with the current connection capabilities and manager roster so a
      * manager that rolls back loses its #39005 `part_of` detail authority instead of keeping it forever.
@@ -1273,12 +1279,12 @@ class HttpTasksApi internal constructor(
     )
 
     /**
-     * Observes one fresh Core list slice for #39005 evidence and rollback signals. A fresh Needs-you row omitting both
-     * additive ask fields proves a pre-#38669 manager, so its manager loses detail `part_of` authority. When the
-     * channel is not an older hub's federation merge (it passed #39005 fields through, was manager-scoped, or is a
-     * single-manager non-federated route), a manager whose fresh rows omit `seen_at` after the cache held one has
-     * rolled back too and loses that authority; [FreshListPartOfSignals.omittedSeenAtManagers] lets a bounded detail
-     * read confirm the same rollback when the detail still carries `seen_at`.
+     * Observes one fresh Core list slice for #39005 evidence and rollback signals. When the channel is not an older
+     * hub's federation merge (it passed #39005 fields through, was manager-scoped, or is a single-manager
+     * non-federated route), a manager whose fresh rows omit `seen_at` after the cache or an earlier fresh page of this
+     * fetch carried one has rolled back and loses detail `part_of` authority;
+     * [FreshListPartOfSignals.omittedSeenAtManagers] lets a bounded detail read confirm the same rollback when the
+     * detail still carries `seen_at`.
      */
     @Synchronized
     private fun observeFreshListPartOfSignals(
@@ -1286,11 +1292,9 @@ class HttpTasksApi internal constructor(
         ownerOf: (CoreTaskRowWire) -> String?,
         cachedOf: (String) -> Todo?,
         unmanagedPassThrough: Boolean,
+        earlierFreshSeenAt: Set<String> = emptySet(),
     ): FreshListPartOfSignals {
         if (freshRows.isEmpty()) return FreshListPartOfSignals(emptySet(), emptySet())
-        for (row in freshRows) {
-            if (row.isPre38669NeedsYou()) coreManagerPartOfObserved.remove(managerKey(ownerOf(row)))
-        }
         val evidence = listPartOfEvidenceManagers(freshRows, ownerOf)
         val keys = freshRows.mapTo(LinkedHashSet()) { managerKey(ownerOf(it)) }
         val nonFederated = evidence.isNotEmpty() || unmanagedPassThrough ||
@@ -1301,7 +1305,9 @@ class HttpTasksApi internal constructor(
             val key = managerKey(ownerOf(row))
             if (key in evidence || row.seenAt != null) continue
             omittedSeenAt += key
-            if (cachedOf(row.id)?.seenAt != null) coreManagerPartOfObserved.remove(key)
+            if (row.id in earlierFreshSeenAt || cachedOf(row.id)?.seenAt != null) {
+                coreManagerPartOfObserved.remove(key)
+            }
         }
         return FreshListPartOfSignals(evidence, omittedSeenAt)
     }
@@ -1309,42 +1315,43 @@ class HttpTasksApi internal constructor(
     /**
      * Collects the managers of one list response that carried #39005 fields on a row (a non-empty `part_of` or a Core
      * list `seen_at`). The returned set is response-local: only rows of the same response may authorize an omitted
-     * `part_of` on each other, and only within the same manager. The managers are also remembered as producers of the
-     * field set for their direct detail route.
+     * `part_of` on each other, and only within the same manager. Unless [recordDetailAuthority] is false (a 304-reused
+     * page must not write old cache evidence back), the managers are also remembered as producers of the field set
+     * for their direct detail route.
      */
     @Synchronized
     private fun listPartOfEvidenceManagers(
         rows: List<CoreTaskRowWire>,
         managerOf: (CoreTaskRowWire) -> String?,
+        recordDetailAuthority: Boolean = true,
     ): Set<String> {
         val managers = HashSet<String>()
         for (row in rows) {
             if (row.partOf.isNullOrBlank() && row.seenAt == null) continue
             val key = managerKey(managerOf(row))
-            coreManagerPartOfObserved.add(key)
+            if (recordDetailAuthority) coreManagerPartOfObserved.add(key)
             managers += key
         }
         return managers
     }
 
     /**
-     * Records a Core detail response for #39005. A non-empty `part_of` proves the manager emits the field set; detail
-     * `seen_at` predates #39005 and never proves it. A Needs-you detail omitting both `needs` and `ask_pending` is a
-     * pre-#38669 manager and immediately loses any earlier detail authority.
+     * Records a Core detail response for #39005. A non-empty `part_of` proves the manager emits the field set and is
+     * processed first. Only when `part_of` is absent or blank is an explicit `ask` object that omits both additive
+     * `ask_pending` and `needs` positive evidence of a pre-#38669 manager and revokes earlier detail authority; a
+     * Needs-you detail without those fields can be a modern no-ask interruption (`summary.go:257`), so omission alone
+     * never revokes authority. Detail `seen_at` predates #39005 and never proves it.
      */
     private fun observeCoreDetailPartOf(raw: JsonObject, manager: String?) {
         val key = managerKey(manager)
-        val summary = try {
-            JsonCodec.decodeFromJsonElement(CoreTaskRowWire.serializer(), raw)
-        } catch (_: Exception) {
-            null
-        }
-        if (summary != null && summary.isPre38669NeedsYou()) {
-            forgetManagerPartOf(key)
+        val partOf = (raw["part_of"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        if (partOf.isNotEmpty()) {
+            synchronized(this) { coreManagerPartOfObserved.add(key) }
             return
         }
-        val partOf = (raw["part_of"] as? JsonPrimitive)?.content?.trim().orEmpty()
-        if (partOf.isNotEmpty()) synchronized(this) { coreManagerPartOfObserved.add(key) }
+        if (raw["ask"] is JsonObject && !raw.containsKey("ask_pending") && !raw.containsKey("needs")) {
+            forgetManagerPartOf(key)
+        }
     }
 
     private fun listPartOfAuthoritative(
@@ -1512,9 +1519,8 @@ class HttpTasksApi internal constructor(
     }
 
     private suspend fun mergeCoreRows(
-        rows: List<CoreTaskRowWire>,
+        pages: List<CoreFetchedPage>,
         previous: CachedTodoList?,
-        activeNotModifiedCount: Int = 0,
     ): List<Todo> {
         val prevById = previous?.snapshot?.todos?.associateBy { it.id }.orEmpty()
         val prevVersions = previous?.snapshot?.cacheVersionsByTodoId.orEmpty()
@@ -1528,29 +1534,53 @@ class HttpTasksApi internal constructor(
         for (row in prevById.values + knownSnapshot) {
             for (ask in row.view?.asks.orEmpty()) ask.stepAskStepId()?.let { referencedStepIds.add(it) }
         }
-        // Evidence for an omitted `part_of` is judged per list response and per manager: a row carrying `part_of` or
-        // Core list `seen_at` proves only that row's manager emits #39005 in this response, so an omitted `part_of`
-        // on the same manager's rows is a promotion. An older hub's federation merged list drops both fields from
-        // every row, so evidence from an earlier single-manager pass-through list must not authorize a later merged
-        // list, and one manager's evidence must not authorize another manager. A 304-reused active page came from a
-        // separate response and keeps only the evidence of its own rows.
-        val reusedCount = activeNotModifiedCount.coerceIn(0, rows.size)
+        // Evidence for an omitted `part_of` is judged per HTTP response page and per manager: a row carrying `part_of`
+        // or Core list `seen_at` proves only that row's manager emits #39005 in that response, so an omitted `part_of`
+        // on the same manager's rows in the same page is a promotion. An older hub's federation merged list drops both
+        // fields from every row, so evidence from an earlier single-manager pass-through list must not authorize a
+        // later merged list, and one manager's evidence must not authorize another manager. A 304-reused active page
+        // came from a separate response and keeps only the evidence of its own rows. Earlier fresh pages' `seen_at`
+        // ids stay visible to later fresh pages so a rollback page still revokes the authority.
         fun ownerFor(row: CoreTaskRowWire): String? {
             val old = synchronized(todoCacheLock) { knownTodos[row.id] } ?: prevById[row.id]
             return row.manager ?: old?.manager
         }
-        val reusedEvidenceManagers = if (reusedCount > 0) {
-            listPartOfEvidenceManagers(rows.subList(0, reusedCount)) { row -> ownerFor(row) }
-        } else emptySet()
-        val freshSignals = observeFreshListPartOfSignals(
-            freshRows = rows.subList(reusedCount, rows.size),
-            ownerOf = { row -> ownerFor(row) },
-            cachedOf = { id -> synchronized(todoCacheLock) { knownTodos[id] } ?: prevById[id] },
-            unmanagedPassThrough = false,
-        )
-        val freshEvidenceManagers = freshSignals.evidenceManagers
-        for ((idx, row) in rows.withIndex()) {
-            val evidenceManagers = if (idx < reusedCount) reusedEvidenceManagers else freshEvidenceManagers
+        val pageEvidence = ArrayList<Set<String>>(pages.size)
+        val pageOmittedSeenAt = ArrayList<Set<String>>(pages.size)
+        val earlierFreshSeenAt = HashSet<String>()
+        for (page in pages) {
+            if (page.reused) {
+                pageEvidence.add(
+                    listPartOfEvidenceManagers(
+                        rows = page.rows,
+                        managerOf = { row -> ownerFor(row) },
+                        recordDetailAuthority = false,
+                    ),
+                )
+                pageOmittedSeenAt.add(emptySet())
+            } else {
+                val signals = observeFreshListPartOfSignals(
+                    freshRows = page.rows,
+                    ownerOf = { row -> ownerFor(row) },
+                    cachedOf = { id -> synchronized(todoCacheLock) { knownTodos[id] } ?: prevById[id] },
+                    unmanagedPassThrough = false,
+                    earlierFreshSeenAt = earlierFreshSeenAt,
+                )
+                pageEvidence.add(signals.evidenceManagers)
+                pageOmittedSeenAt.add(signals.omittedSeenAtManagers)
+                for (row in page.rows) {
+                    if (row.seenAt != null) earlierFreshSeenAt.add(row.id)
+                }
+            }
+        }
+        val entries = ArrayList<CoreRowEntry>()
+        for ((pageIndex, page) in pages.withIndex()) {
+            for (row in page.rows) entries.add(CoreRowEntry(row, pageIndex, page.reused))
+        }
+        val rows = entries.map { it.row }
+        for (entry in entries) {
+            val row = entry.row
+            val evidenceManagers = pageEvidence[entry.pageIndex]
             val prior = coreStepAuthorities[row.id]
             val (knownStep, curVersion) = synchronized(todoCacheLock) {
                 knownTodos[row.id] to (todoCacheVersions[row.id] ?: 0L)
@@ -1561,7 +1591,7 @@ class HttpTasksApi internal constructor(
                 continue
             }
             if (row.needs != null || row.askPending != null) coreAskFieldsObserved.add(row.id)
-            val fresh = idx >= reusedCount
+            val fresh = !entry.reused
             val priorVersion = coreStepAuthorityVersions[row.id] ?: -1L
             val movedSinceSnapshot = curVersion != (prevVersions[row.id] ?: 0L)
             val owner = row.manager ?: known?.manager
@@ -1615,7 +1645,8 @@ class HttpTasksApi internal constructor(
         val priorityCandidates = ArrayList<Int>()
         val regularCandidates = ArrayList<Int>()
         synchronized(todoCacheLock) {
-            for ((idx, row) in rows.withIndex()) {
+            for ((idx, entry) in entries.withIndex()) {
+                val row = entry.row
                 val known = knownTodos[row.id]
                 val hasDetailRev = detailRevisions.containsKey(row.id)
                 val old = known ?: prevById[row.id]
@@ -1633,13 +1664,14 @@ class HttpTasksApi internal constructor(
             enrichIndices += idx
         }
         val merged = ArrayList<Todo>(rows.size)
-        for ((idx, row) in rows.withIndex()) {
+        for ((idx, entry) in entries.withIndex()) {
+            val row = entry.row
             val (known, hasDetailRev, rowStartVersion) = synchronized(todoCacheLock) {
                 Triple(knownTodos[row.id], detailRevisions.containsKey(row.id), todoCacheVersions[row.id] ?: 0L)
             }
             val old = known ?: prevById[row.id]
             val owner = row.manager ?: old?.manager
-            val evidenceManagers = if (idx < reusedCount) reusedEvidenceManagers else freshEvidenceManagers
+            val evidenceManagers = pageEvidence[entry.pageIndex]
             var next = row.mergeInto(
                 old,
                 owner,
@@ -1649,7 +1681,7 @@ class HttpTasksApi internal constructor(
             if (old != null && isOlderTodoRevision(next.updatedAt, old.updatedAt)) {
                 next = old
             }
-            if (idx < activeNotModifiedCount &&
+            if (entry.reused &&
                 known != null &&
                 !isOlderTodoRevision(known.updatedAt, next.updatedAt) &&
                 !row.needsBoundedDetail(old, hasDetailRev)
@@ -1664,8 +1696,8 @@ class HttpTasksApi internal constructor(
                     old,
                     floorUpdatedAt = next.updatedAt,
                     stepStates = stepStates,
-                    listOmittedSeenAtManagers = if (idx >= reusedCount) {
-                        freshSignals.omittedSeenAtManagers
+                    listOmittedSeenAtManagers = if (!entry.reused) {
+                        pageOmittedSeenAt[entry.pageIndex]
                     } else {
                         emptySet()
                     },
@@ -1836,7 +1868,7 @@ class HttpTasksApi internal constructor(
                 }
                 is CoreTaskFetch.Pages -> {
                     val personal = fetchPersonalTodos(cached)
-                    val coreRows = mergeCoreRows(coreFetch.rows, cached, coreFetch.activeNotModifiedCount)
+                    val coreRows = mergeCoreRows(coreFetch.pages, cached)
                     val snapshot = coreSnapshot(
                         coreRows,
                         personal,
@@ -2078,7 +2110,10 @@ class HttpTasksApi internal constructor(
                     }
                 } catch (failure: HubFailure) {
                     when {
-                        failure.allowsLegacyTwinRetry() -> legacy = true
+                        failure.allowsLegacyTwinRetry() -> {
+                            invalidateManagerPartOf(owner)
+                            legacy = true
+                        }
                         failure.status == 404 -> Unit
                         failure.status == 503 && failure.code == "assistant_offline" -> {
                             offline = failure
@@ -2095,7 +2130,10 @@ class HttpTasksApi internal constructor(
                     if (row != null) return@withContext rememberTodo(row, TaskDomain.PERSONAL, owner ?: row.manager)
                 } catch (failure: HubFailure) {
                     when {
-                        knownDomain == TaskDomain.PERSONAL && failure.allowsLegacyTwinRetry() -> legacy = true
+                        knownDomain == TaskDomain.PERSONAL && failure.allowsLegacyTwinRetry() -> {
+                            invalidateManagerPartOf(owner)
+                            legacy = true
+                        }
                         failure.status == 404 || failure.status == 405 || failure.status == 501 -> Unit
                         failure.status == 503 && failure.code == "assistant_offline" -> offline = failure
                         else -> throw failure

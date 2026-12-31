@@ -1365,7 +1365,7 @@ class HttpTasksApiStepAuthorityTest {
                     """{"task":${stepRow(id = step, partOf = if (phase == "modern") parent else null, updatedAt = "2026-12-31T04:20:00Z", seenAt = modernSeenStep, manager = "m1")}}""",
                 )
                 route(request) == "/api/v1/tasks/todo_pre38669" -> json(
-                    """{"task":{"id":"todo_pre38669","title":"Old","phase":"needs_you","updated_at":"$updatedAt","manager":"m1"}}""",
+                    """{"task":{"id":"todo_pre38669","title":"Old","phase":"needs_you","updated_at":"$updatedAt","manager":"m1","ask":{"outcome":"decide","verdict":"Choose","asked_at":"$r1","question":"Continue?"}}}""",
                 )
                 route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
                 route(request) == "/api/v1/tasks" -> {
@@ -1407,7 +1407,8 @@ class HttpTasksApiStepAuthorityTest {
                 modern.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
             )
             assertEquals(parent, modern.todos.first { row -> row.id == step }.partOf)
-            // A mixed modern hub list whose m1 rows include a pre-#38669 Needs-you row revokes m1's detail authority.
+            // The mixed non-federated list drops m1's seen_at after the modern cache had it, revoking m1's detail
+            // authority; the askless Needs-you sibling is not itself rollback proof.
             phase = "mixed"
             val mixed = api.todoList()
             assertEquals(
@@ -1420,7 +1421,8 @@ class HttpTasksApiStepAuthorityTest {
                 listOf("step:$step/todo:decision@$r1"),
                 api.todo(parent)?.view?.asks?.map { ask -> ask.id },
             )
-            // Re-prove #39005 on m1's modern list, then a direct pre-#38669 detail from m1 revokes it again.
+            // Re-prove #39005 on m1's modern list, then a direct pre-#38669 detail from m1 (an ask object without
+            // ask_pending or needs) revokes it again.
             phase = "modern"
             assertEquals(parent, api.todoList().todos.first { row -> row.id == step }.partOf)
             api.todo("todo_pre38669")
@@ -1573,6 +1575,270 @@ class HttpTasksApiStepAuthorityTest {
             assertEquals(parent, api.todoList().todos.first { row -> row.id == step }.partOf)
             AssistantManagerChoice.noteRoster(ManagerRoster(managers = emptyList(), defaultId = "m1"))
             phase = "revoked"
+            assertEquals(parent, api.todo(step)?.partOf)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+        }
+    }
+
+    @Test fun asklessNeedsYouInterruptionsDoNotRevokePartOfAuthorityAndPromotionStillClearsParent() = runBlocking {
+        val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
+        var phase = "seed"
+        val asklessRow =
+            """{"id":"todo_askless","title":"Askless","phase":"needs_you","updated_at":"$updatedAt","origin":"conv_main","manager":"m1"}"""
+        val stepPartDetail =
+            """{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:10:00Z","part_of":"$parent"}"""
+        val promotedDetail =
+            """{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:20:00Z","ask_pending":false,"needs":{"kind":"decision","since":"$r1"}}"""
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/$parent" && request.method == "GET" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(stepAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$step" -> json(
+                    """{"task":${if (phase == "promoted") promotedDetail else stepPartDetail}}""",
+                )
+                route(request) == "/api/v1/tasks/todo_askless" -> json("""{"task":$asklessRow}""")
+                route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
+                route(request) == "/api/v1/tasks" -> {
+                    val rows = listOf(
+                        parentRow(manager = "m1"),
+                        stepRow(
+                            id = step,
+                            partOf = parent,
+                            needs = null,
+                            updatedAt = "2026-12-31T04:10:00Z",
+                            manager = "m1",
+                        ),
+                        asklessRow,
+                    )
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(1, api.todo(parent)?.view?.asks?.size)
+            // A modern no-ask Needs-you detail with a non-empty part_of proves m1's #39005 detail authority.
+            phase = "askless"
+            assertEquals(parent, api.todo(step)?.partOf)
+            // A modern no-ask Needs-you list row and detail row without ask fields or part_of must not revoke m1.
+            val listed = api.todoList()
+            assertEquals(parent, listed.todos.first { row -> row.id == step }.partOf)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                listed.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            assertEquals("todo_askless", api.todo("todo_askless")?.id)
+            // Because m1 retains authority, a promoted step omitting part_of still clears the stale parent and
+            // withdraws the former parent's live step ask.
+            phase = "promoted"
+            assertNull(api.todo(step)?.partOf)
+            assertNull(api.todo(parent)?.view?.asks)
+        }
+    }
+
+    @Test fun activeCursorPageRollbackEvidenceDoesNotLeakToLaterPage() = runBlocking {
+        val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
+        val modernSeenParent = "2026-12-31T04:05:00Z"
+        val modernSeenStep = "2026-12-31T04:06:00Z"
+        var phase = "seed"
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/$parent" && request.method == "GET" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(stepAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$step" -> json(
+                    """{"task":{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:30:00Z","ask_pending":false,"needs":{"kind":"decision","since":"$r1"}}}""",
+                )
+                route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
+                route(request) == "/api/v1/tasks" -> when (request.requestUrl?.queryParameter("cursor")) {
+                    null -> {
+                        val rows = listOf(
+                            parentRow(seenAt = modernSeenParent, manager = "m1"),
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeenStep,
+                                manager = "m1",
+                            ),
+                        )
+                        json(
+                            """{"tasks":[${rows.joinToString(",")}],"next_cursor":"page2"}""",
+                            ownerRows = true,
+                        )
+                    }
+                    "page2" -> {
+                        val rows = listOf(
+                            parentRow(manager = "m1"),
+                            stepRow(
+                                id = step,
+                                partOf = null,
+                                updatedAt = "2026-12-31T04:20:00Z",
+                                manager = "m1",
+                            ),
+                        )
+                        json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                    }
+                    else -> error(404, "unexpected_cursor", request.path.orEmpty())
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(1, api.todo(parent)?.view?.asks?.size)
+            phase = "rollback"
+            val rolledBack = api.todoList()
+            assertEquals(parent, rolledBack.todos.first { row -> row.id == step }.partOf)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                rolledBack.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            // Page 2 dropping seen_at after page 1's evidence revokes m1's detail authority, so a later detail
+            // omitting part_of keeps the known parent and the live step ask.
+            assertEquals(parent, api.todo(step)?.partOf)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                api.todo(parent)?.view?.asks?.map { ask -> ask.id },
+            )
+        }
+    }
+
+    @Test fun activePageEvidenceDoesNotLeakToClosedPageRollbackOmission() = runBlocking {
+        val modernSeen = "2026-12-31T04:05:00Z"
+        val closedChild = "todo_closed_child"
+        var poll = 0
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks" && isClosed(request) -> {
+                    val rows = if (poll == 1) {
+                        listOf(
+                            """{"id":"$closedChild","title":"Closed child","phase":"done","done_at":"2026-12-31T04:05:00Z","updated_at":"2026-12-31T04:10:00Z","manager":"m1","part_of":"$parent"}""",
+                        )
+                    } else {
+                        listOf(
+                            """{"id":"$closedChild","title":"Closed child","phase":"done","done_at":"2026-12-31T04:05:00Z","updated_at":"2026-12-31T04:30:00Z","manager":"m1"}""",
+                        )
+                    }
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/tasks" -> {
+                    poll++
+                    val rows = if (poll == 1) {
+                        listOf(
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                manager = "m1",
+                            ),
+                        )
+                    } else {
+                        listOf(
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                updatedAt = "2026-12-31T04:20:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                    }
+                    json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            val seeded = api.todoList()
+            assertEquals(parent, seeded.todos.first { row -> row.id == closedChild }.partOf)
+            // The active page carries m1 seen_at/part_of evidence while the closed page drops both fields and its
+            // child omits part_of. Active-page evidence must not authorize the closed page's omission.
+            val rolledBack = api.todoList()
+            assertEquals(parent, rolledBack.todos.first { row -> row.id == step }.partOf)
+            assertEquals(parent, rolledBack.todos.first { row -> row.id == closedChild }.partOf)
+        }
+    }
+
+    @Test fun reusedActivePageOn304DoesNotRestoreRolledBackManagerPartOfAuthority() = runBlocking {
+        val stepAsk = ownerAskJson("step:$step/todo:decision@$r1", "decision", r1)
+        val modernSeen = "2026-12-31T04:05:00Z"
+        var phase = "seed"
+        var listCalls = 0
+        val waitDetail =
+            """{"id":"$step","manager":"m1","title":"Step","phase":"needs_you","updated_at":"2026-12-31T04:20:00Z","ask_pending":false,"needs":{"kind":"decision","since":"$r1"}}"""
+        val (server, _) = testServer { request ->
+            when {
+                route(request) == "/api/v1/tasks/revision" -> json("""{"revision":"r2"}""")
+                route(request) == "/api/v1/tasks/$parent" && request.method == "GET" -> {
+                    if (phase == "seed") {
+                        json(parentViewDetail(listOf(stepAsk), manager = "m1"))
+                    } else {
+                        json(parentCoreDetail(manager = "m1"))
+                    }
+                }
+                route(request) == "/api/v1/tasks/$step" -> json("""{"task":$waitDetail}""")
+                route(request) == "/api/v1/tasks/todo_pre38669" -> json(
+                    """{"task":{"id":"todo_pre38669","title":"Old","phase":"needs_you","updated_at":"$updatedAt","manager":"m1","ask":{"outcome":"decide","verdict":"Choose","asked_at":"$r1","question":"Continue?"}}}""",
+                )
+                route(request) == "/api/v1/tasks" && isClosed(request) -> json("""{"tasks":[]}""", ownerRows = true)
+                route(request) == "/api/v1/tasks" -> {
+                    listCalls++
+                    if (listCalls == 1) {
+                        val rows = listOf(
+                            parentRow(seenAt = modernSeen, manager = "m1"),
+                            stepRow(
+                                id = step,
+                                partOf = parent,
+                                updatedAt = "2026-12-31T04:10:00Z",
+                                seenAt = modernSeen,
+                                manager = "m1",
+                            ),
+                        )
+                        json("""{"tasks":[${rows.joinToString(",")}]}""", ownerRows = true)
+                            .setHeader("ETag", "\"active\"")
+                            .setHeader(TASKS_REVISION_HEADER, "r1")
+                    } else {
+                        json("", 304, ownerRows = true).setHeader(TASKS_REVISION_HEADER, "r2")
+                    }
+                }
+                route(request) == "/api/v1/modules/personal-todos/items" -> json("""{"items":[]}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertEquals(1, api.todo(parent)?.view?.asks?.size)
+            phase = "modern"
+            val modern = api.todoList()
+            assertEquals(parent, modern.todos.first { row -> row.id == step }.partOf)
+            assertEquals(
+                listOf("step:$step/todo:decision@$r1"),
+                modern.todos.first { row -> row.id == parent }.view?.asks?.map { ask -> ask.id },
+            )
+            // An explicit pre-#38669 ask detail revokes m1's detail authority before the 304-reused page.
+            assertEquals("todo_pre38669", api.todo("todo_pre38669")?.id)
+            val reused = api.todoList()
+            assertEquals(parent, reused.todos.first { row -> row.id == step }.partOf)
+            // The 304-reused page still carries m1 evidence, but old cache rows must not re-grant detail authority;
+            // an omitted part_of on a later detail keeps the known parent and live step ask.
             assertEquals(parent, api.todo(step)?.partOf)
             assertEquals(
                 listOf("step:$step/todo:decision@$r1"),
