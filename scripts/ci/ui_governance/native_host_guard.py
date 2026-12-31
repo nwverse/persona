@@ -398,6 +398,119 @@ def _has_runnable_callback(source, start, end):
     return after != end
 
 
+def _strip_outer_parens_span(source, start, end):
+    """Strip balanced outer parentheses enclosing the entire [start, end) token span."""
+    words = source.words
+    while start + 1 < end and words[start] == '(' and source.ends[start] == end - 1:
+        start += 1
+        end -= 1
+    return start, end
+
+
+def _find_matching_else(source, then_pos, end):
+    """Find the `else` token paired with the `if` whose then-branch starts at `then_pos`."""
+    words = source.words
+    depth = 0
+    pos = then_pos
+    while pos < end:
+        word = words[pos]
+        if word == 'if':
+            depth += 1
+        elif word == 'else':
+            if depth == 0:
+                return pos
+            depth -= 1
+        pos = source.ends.get(pos, pos) + 1
+    return None
+
+
+def _when_branch_values(source, body, close):
+    """Yield (start, end) spans for branch value expressions in a Kotlin `when { ... }` body."""
+    words = source.words
+    cursor = body + 1
+    while cursor < close:
+        if words[cursor] == ';':
+            cursor += 1
+            continue
+        arrow = cursor
+        while arrow < close and words[arrow:arrow + 2] != ['-', '>']:
+            arrow = source.ends.get(arrow, arrow) + 1
+        if arrow + 2 > close:
+            yield cursor, close
+            return
+        val_start = arrow + 2
+        dead_end = _consume_dead_expr(source, val_start, close)
+        if dead_end is not None and (dead_end >= close or words[dead_end] == ';'):
+            cursor = dead_end
+            continue
+        if dead_end is not None:
+            peek = dead_end
+            while peek < close and words[peek:peek + 2] != ['-', '>'] and words[peek] != ';':
+                peek = source.ends.get(peek, peek) + 1
+            if peek < close and words[peek:peek + 2] == ['-', '>']:
+                cursor = dead_end
+                continue
+        if val_start < close and words[val_start] in ('(', '{'):
+            val_end = source.ends[val_start] + 1
+        else:
+            val_end = val_start
+            while val_end < close and words[val_end] != ';':
+                if words[val_end] == 'if' and val_end + 1 < close and words[val_end + 1] == '(':
+                    val_end = source.ends[val_end + 1] + 1
+                    continue
+                if words[val_end] == 'when':
+                    wbody = source.after(val_end + 1, '(')
+                    if wbody < close and words[wbody] == '{':
+                        val_end = source.ends[wbody] + 1
+                        continue
+                if val_end > val_start and words[val_end + 1:val_end + 3] == ['-', '>']:
+                    break
+                val_end = source.ends.get(val_end, val_end) + 1
+        yield val_start, val_end
+        cursor = val_end
+
+
+def _callback_branches(source, start, end):
+    """Yield live (start, end) branch return-value spans for a Kotlin click callback expression."""
+    words = source.words
+    while start < end and words[start] == ';':
+        start += 1
+    while end > start and words[end - 1] == ';':
+        end -= 1
+    start, end = _strip_outer_parens_span(source, start, end)
+    if start >= end:
+        return
+    dead_end = _consume_dead_expr(source, start, end)
+    if dead_end is not None and dead_end == end:
+        return
+    if words[start] == 'if' and start + 1 < end and words[start + 1] == '(':
+        then_pos = source.ends[start + 1] + 1
+        else_pos = _find_matching_else(source, then_pos, end)
+        if else_pos is not None:
+            yield from _callback_branches(source, then_pos, else_pos)
+            yield from _callback_branches(source, else_pos + 1, end)
+            return
+        yield from _callback_branches(source, then_pos, end)
+        return
+    if words[start] == 'when':
+        body = source.after(start + 1, '(')
+        if body < end and words[body] == '{':
+            for val_start, val_end in _when_branch_values(source, body, source.ends[body]):
+                yield from _callback_branches(source, val_start, val_end)
+            return
+    yield start, end
+
+
+def _callback_identity(source, start, end):
+    """Extract callback identity from runnable branch values, ignoring `if`/`when` conditions."""
+    names = []
+    for b_start, b_end in _callback_branches(source, start, end):
+        op = operation(source.words[b_start:b_end])
+        if op:
+            names.append(op)
+    return '+'.join(dict.fromkeys(names))
+
+
 def _kotlin_arg_span(source, start, name, position):
     """Return the (first, end) token span for a named or positional Kotlin call argument."""
     for number, (first, end) in enumerate(source.arguments(start)):
@@ -458,10 +571,13 @@ def control(source, index, strict=False):
         for arg_name, pos in specs:
             span = _kotlin_arg_span(source, start, arg_name, pos)
             if span is not None and _has_runnable_callback(source, *span):
-                runnable.append(words[span[0]:span[1]])
+                runnable.append(span)
         if not runnable:
             return after, None
-        target = runnable[0]
+        action = _callback_identity(source, *runnable[0])
+        if atomic(action or words[index]):
+            return after, None
+        return after, ' '.join(filter(None, (name, action)))
     # Coordinate picking is a canvas/chart/calendar gesture, not an optional page
     # control. Registered core shell hosts stay strict: never exempt them here.
     if (not strict and words[index] == 'onTapGesture'
