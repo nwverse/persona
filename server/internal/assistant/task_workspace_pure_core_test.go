@@ -13,11 +13,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,7 +46,7 @@ func pureCoreStore(t *testing.T, leaders ...string) *repositorystore.Store {
 	t.Helper()
 	st := repositorystore.New(taskRecoveryDatabase(t))
 	mustDo(t, st.PutSetting(t.Context(), settingsKey, Settings{
-		Main: "conv1", Timezone: "UTC", Leaders: leaders, TasksKernel: labsPreference{state: labsOn},
+		Main: "conv1", Zone: timezone.Named("UTC"), Leaders: leaders, Retired: savedtest.Retired("tasks_kernel", true),
 	}))
 	mustDo(t, st.PutSetting(t.Context(), modulesKey, ModuleSwitch{Disabled: []string{taskWorkspaceID}}))
 	return st
@@ -132,12 +137,12 @@ func testPureCoreBackgroundReads(t *testing.T) {
 		mustDo(t, st.CreateTodo(ctx, row))
 	}
 	reviews, err := json.Marshal([]TaskReview{{
-		At: before, Verdict: reviewParked, Until: now.Add(time.Hour), WaitingOn: "vendor", Reason: "Waiting for review", Parks: 1,
+		At: before, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: "vendor", Reason: "Waiting for review", Parks: 1,
 	}})
 	mustDo(t, err)
 	for _, id := range []string{parked, deferred} {
 		mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-			TodoID: id, Supervisor: lead, State: reviewParked, Reviews: reviews, UpdatedAt: before,
+			TodoID: id, Supervisor: lead, State: todobook.ReviewParked, Reviews: reviews, UpdatedAt: before,
 		}))
 	}
 	_, err = st.SetTodoSomeday(ctx, deferred, ptr(db.SomedayNoDate))
@@ -296,7 +301,7 @@ func testPureCoreLarkInbox(t *testing.T) {
 	}
 	ref := assistantwire.ExternalRef{Provider: "lark", Container: inboxview.ExternalNode("chat", chat), Item: inboxview.ExternalNode("thread", thread)}
 	f.bind(t, ref, target, externalRealtime())
-	source := assistantwire.InboxSource{ID: "larkcli", Things: []connector.InboxThing{{
+	source := assistantwire.InboxSource{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{{
 		Thread: "larkcli:chat:" + chat + ":thread:" + thread, Last: "om_release_update",
 		Title: "Release update", Preview: "The release needs a decision", At: time.Now(),
 		Tags: []connector.Tag{{Key: connector.TagSender, Value: "ou_reviewer"}},
@@ -330,7 +335,7 @@ func testPureCorePRFollowup(t *testing.T) {
 	mustDo(t, err)
 	e.s.superviseTodo(ctx, task.ID, "conv1", []string{"Release checks pass"}, 0)
 	setDeliveryGate(t, e.s, deliveryGateOff)
-	forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "release-head"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "release-head"}}
 	e.s.deploy.forge = forge
 	e.s.setTaskStage(ctx, task.ID, "review", fupPR)
 	_, err = runJSON(t, e.s, "conv1", "task_review", map[string]any{
@@ -345,7 +350,7 @@ func testPureCorePRFollowup(t *testing.T) {
 	e = pureCoreEnv(t, st, e.f)
 	e.s.deploy.forge = forge
 	now := time.Now().UTC().Add(time.Minute)
-	forge.status = TodoPRStatus{State: "merged", HeadOID: "release-head", terminalAt: now}
+	forge.status = stages.TodoPRStatus{State: "merged", HeadOID: "release-head", TerminalAt: now}
 	e.s.sweepPRFollowups(ctx, now)
 	if rows := followupRows(t, e.s); len(rows) != 0 {
 		t.Fatalf("merged PR still has a follow-up subscription: %+v", rows)
@@ -355,8 +360,8 @@ func testPureCorePRFollowup(t *testing.T) {
 	if closed.DoneAt == nil {
 		t.Fatal("post-close PR follow-up reopened the task")
 	}
-	if notices := laterFor(e.s, "conv1"); !slices.ContainsFunc(notices, func(msg relayMsg) bool {
-		return msg.Tool == prFollowupTool && strings.Contains(msg.Text, fupPR)
+	if notices := laterFor(e.s, "conv1"); !slices.ContainsFunc(notices, func(msg relay.Message) bool {
+		return msg.Tool == relay.PrFollowupTool && strings.Contains(msg.Text, fupPR)
 	}) {
 		t.Fatalf("post-close follow-up did not report the merged PR: %+v", notices)
 	}
@@ -373,11 +378,11 @@ func testPureCoreParentAsk(t *testing.T) {
 	mustDo(t, err)
 	options := []DecisionOption{{Label: "Staged"}, {Label: "All at once"}}
 	reviews, err := json.Marshal([]TaskReview{{
-		At: now, Verdict: reviewNeedsUser, Reason: "Which rollout?", Recommend: "Staged",
+		At: now, Verdict: todobook.ReviewNeedsUser, Reason: "Which rollout?", Recommend: "Staged",
 		Options: options,
 	}})
 	mustDo(t, err)
-	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: child, Supervisor: "conv1", State: reviewNeedsUser, Reviews: reviews, UpdatedAt: now}))
+	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: child, Supervisor: "conv1", State: todobook.ReviewNeedsUser, Reviews: reviews, UpdatedAt: now}))
 	mustDo(t, st.PutSetting(ctx, acceptancetest.Key, map[string]*acceptance.Ask{
 		child: {AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide, NoCard: true, Reason: "Which rollout?",
 			Recommend: "Staged", Options: options, MachineID: "box", SessionID: "rollout_agent"},

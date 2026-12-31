@@ -2,8 +2,6 @@ package assistant
 
 import (
 	"context"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -12,6 +10,7 @@ import (
 	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/spendcap"
+	"time"
 )
 
 // Run runs what the assistant does on its own until ctx ends: the scheduled tasks, closing finished tasks' agents, the
@@ -39,7 +38,6 @@ func (s *Service) Run(ctx context.Context) {
 	s.retireModelLedPolicy(ctx) // before any loop reads the tier (orchestration_policy.go)
 	recovered := make(chan struct{})
 	defer s.moduleRuntime.StartJobs(ctx, recovered, s.remindLoop)()
-	go s.a2aLoop(ctx)
 	go s.externalInboxLoop(ctx)
 	go s.resourceLoop(ctx)
 	go s.transcriptionReady.Loop(ctx, s.transcriptionSource())
@@ -87,7 +85,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.instructionsLoop(ctx)                                                     // the CLAUDE.md on the assistant's machine (start.go)
 	go assembly.RunHistoryLoop(ctx, s.durableHistory(), assembly.HistoryLoopPorts{ // durable assistant history, on by default
 		Store:                s.store,
-		LogicalSweep:         s.logicalSweep,
+		LogicalSweep:         s.logicalHistory().LogicalSweep,
 		ConvSwitchWake:       func() { s.convswitch().Wake() },
 		MachineFallbackSweep: s.machineFallbackSweep,
 		HasLogicalIndex: func(context.Context) bool {
@@ -123,8 +121,8 @@ func (s *Service) Close() {
 // what they would still write or ask a model fails (roundbind.Judging); the drain waits for them. Close calls it, and
 // BusHub.Run (the manager) as its Run ends: a Run's own end does not, as a test runs its service again.
 func stopTasks(s *Service) {
-	s.tasks.turns.judging.Stop()
-	s.tasks.turns.recover.Stop()
+	s.tasks.judging.Stop()
+	s.tasks.recover.Stop()
 	stopTaskTimers(s)
 }
 
@@ -144,7 +142,7 @@ func shutdown(s *Service, budget time.Duration) {
 // runSuperviseLoop executes one catch-up sweep immediately on startup so a newly promoted slot does not wait a full
 // superviseTick (30 s) before checking pending signals, parked watches, and held relays, then enters superviseLoop.
 func (s *Service) runSuperviseLoop(ctx context.Context) {
-	s.turnOf(ctx, "")
+	s.tasks.turns.Lookup(ctx, "")
 	if ctx.Err() == nil && !s.hello(ctx).Assistant.Standby {
 		now := time.Now()
 		s.tasks.replyWaits.Prune(now)

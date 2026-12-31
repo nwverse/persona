@@ -78,6 +78,7 @@ const FROM_SUMMARY: Record<Exclude<keyof TaskSummary, "id" | "manager">, boolean
   ask_pending: true, idle: true, working: true, needs: true, freshness: false, freshness_reason: false, freshness_checked_at: false,
   role_pipeline: true, failed_start_superseded: true,
   story_progress: false, // An omitted claim after reopening must clear the previous one too.
+  planning: false,
   seen_at: true, part_of: true, close_guard: true,
   // the summary's wait is the narrower Core wait (no waiting_on, no wake condition): handled in withLive
   wait: false,
@@ -350,7 +351,7 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-base font-semibold text-ink">{t("sidepanel.conversation_tasks")}</h1>
+          <h1 className="truncate text-card-title font-semibold text-ink">{t("sidepanel.conversation_tasks")}</h1>
           {/* where these tasks came from, and the way back to it */}
           {name && (
             <a href={href(chat)} onClick={(e) => onLinkClick(e, chat)} data-conversation-link

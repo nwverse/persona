@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
@@ -58,8 +57,6 @@ func settleMessages(result string) []settleMsg {
 	return out
 }
 
-func positionAfter(a, b string) bool { return inboxcontext.PositionAfter(a, b) }
-
 // settleInbox looks, in the background, at up to source.SettlePerPass open "Needs you" events not looked at for the recheck
 // interval, the longest unasked first, and files those handled elsewhere: a Lark event (grouped, or an ungrouped migrated
 // direct chat) by reading its conversation, an item whose connector reported the user's reply or reaction by judging
@@ -85,8 +82,8 @@ func (s *Service) settleInbox(ctx context.Context) {
 		defer b.settling.Unlock()
 		var filed []*ledger.Write
 		var tell []*ledger.Write
-		for _, it := range todo {
-			response, conversation := b.sources.SettleBy(it)
+		for _, r := range todo {
+			response, conversation := b.sources.SettleBy(r)
 			if !response && !conversation || s.models().PurposeDisabled(ctx, purposeTriageRecheck) { // switched off during the pass: the rest wait
 				continue
 			}
@@ -94,7 +91,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 			if response { // the connector reported the user's reply or reaction: judge that (inbox_owner_response.go)
 				judge = s.judgeOwnerResponse
 			}
-			if w, closeTell := judge(ctx, it); w != nil {
+			if w, closeTell := judge(ctx, r); w != nil {
 				filed = append(filed, w)
 				if closeTell {
 					tell = append(tell, w)
@@ -105,22 +102,22 @@ func (s *Service) settleInbox(ctx context.Context) {
 		failed := s.inbox.SaveWrites(ctx, filed, "its filing as handled elsewhere")
 		b.sources.SettleUndone(filed)
 		for _, w := range tell {
-			if !w.Undone() && !failed[w.Item().ID] {
-				s.tellSoon(ctx, w.Item())
+			if !w.Undone() && !failed[w.Ref().ID()] {
+				s.tellSoon(ctx, w.Ref())
 			}
 		}
 	}()
 }
 
 // settleOne looks at one item: the filing when it filed it (and whether CloseHandling queued a stop notice), else nil.
-func (s *Service) settleOne(ctx context.Context, it *record.InboxItem) (*ledger.Write, bool) {
+func (s *Service) settleOne(ctx context.Context, r ledger.Ref) (*ledger.Write, bool) {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
-	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
+	allowed, visibilityErr := s.inboxRefModelAllowed(ctx, r)
 	if visibilityErr != nil || !allowed {
 		return nil, false
 	}
-	snap, ok := s.inbox.sources.Conversation(it)
+	snap, ok := s.inbox.sources.Conversation(r)
 	if !ok {
 		return nil, false
 	}
@@ -135,7 +132,7 @@ func (s *Service) settleOne(ctx context.Context, it *record.InboxItem) (*ledger.
 		if inboxcontext.SettleToolUnsupported(err) {
 			s.inbox.sources.Ungrouped(snap.Connector())
 		} else {
-			s.logf("inbox: looking for %s handled elsewhere: %v", it.ID, err)
+			s.logf("inbox: looking for %s handled elsewhere: %v", r.ID(), err)
 		}
 		return nil, false
 	}
@@ -150,7 +147,7 @@ func (s *Service) settleOne(ctx context.Context, it *record.InboxItem) (*ledger.
 	if !snap.Concerns(s.inbox.pace.ModelRead(snap.Connector(), snap.Thread()), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
 		return nil, false // nothing after it concerns the owner (a group's own talk): it keeps its grade, no model asked
 	}
-	allowed, visibilityErr = s.inboxVisibilityModelAllowed(ctx, it)
+	allowed, visibilityErr = s.inboxRefModelAllowed(ctx, r)
 	if visibilityErr != nil || !allowed {
 		return nil, false
 	}
@@ -160,8 +157,6 @@ func (s *Service) settleOne(ctx context.Context, it *record.InboxItem) (*ledger.
 	}
 	return snap.Read(how, why, todo, at, newest, time.Now())
 }
-
-const recalledText = inboxcontext.RecalledMessageText
 
 // settleIn is msgs as inboxcontext reads them.
 func settleIn(msgs []settleMsg) []inboxcontext.SettleMessage {

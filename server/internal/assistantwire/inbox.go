@@ -438,6 +438,9 @@ type InboxSource struct {
 	// Extension: a plugin provides it (installed, or hub.json's; not a built-in one's): its new items are triaged
 	// before they enter, and without a model and a fallback they wait.
 	Extension bool `json:"extension,omitempty"`
+	// Trusted: the connector is an in-process built-in that declared the privileged inbox fields
+	// (connectorwire.TrustedInboxSource). Set by the manager only; internal bus state, never client data.
+	Trusted bool `json:"trusted,omitempty"`
 	// Migrated: it took one of the hub's own connectors over (connectorwire.MigratableConnectors): its things with extra
 	// keep the items' own blocks.
 	Migrated bool `json:"migrated,omitempty"`
@@ -877,19 +880,19 @@ type InboxMute struct {
 // InboxSinceHead carries the manager's delta metadata alongside the Inbox rows.
 // A partial response identifies the exact subset supplied for catch-up.
 type InboxSinceHead struct {
-	Cursor  string            `json:"cursor"`
-	Delta   bool              `json:"delta"`
-	Partial bool              `json:"partial"`
-	Removed []json.RawMessage `json:"removed"`
+	Cursor  string       `json:"cursor"`
+	Delta   bool         `json:"delta"`
+	Partial bool         `json:"partial"`
+	Removed []RawPayload `json:"removed"`
 }
 
 // InboxNeedsYou is EventInboxNeedsYou's params: how many open items are in "Needs you" (status action; the ones not
 // triaged yet count), the connectors' among them, read or not: this manager's inbox part of the switchers' badges. The
 // apps' Inbox badge is not this number: it counts only the unread ones.
 type InboxNeedsYou struct {
-	Count           int   `json:"count"`
-	Unread          *int  `json:"unread,omitempty"` // absent from older managers
-	HasOpenHandoffs *bool `json:"has_open_handoffs,omitempty"`
+	Count           int                `json:"count"`
+	Unread          *int               `json:"unread,omitempty"` // absent from older managers
+	HasOpenHandoffs proto.OptionalBool `json:"has_open_handoffs,omitzero"`
 }
 
 // InboxChainMessage is one message of a received batch.

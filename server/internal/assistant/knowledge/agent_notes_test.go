@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -168,7 +169,9 @@ func TestAgentKnowledgePublicationSearch(t *testing.T) {
 		if !read(t, project).IsError {
 			t.Error("oversized note was read")
 		}
-		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "scope": "projects"}), emptySearch)
+		if !find(t, map[string]string{"query": query, "scope": "projects"}).IsError {
+			t.Fatal("oversized publication returned as a complete miss")
+		}
 	})
 }
 
@@ -220,11 +223,14 @@ func TestAgentKnowledgeMemoryScopes(t *testing.T) {
 		return got.Content[0].Text
 	}
 	legacy := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, json.RawMessage(`{"query":"Example"}`), false, false, search)
-	platformtest.AssertToolText(t, legacy, `{"paths":["projects/demo/agent-notes.md"],"truncated":false,"memory_status":"unavailable"}`)
-	base := call("", nil)
-	degraded := call("", search)
-	if strings.Replace(degraded, `"memory_status":"unavailable",`, "", 1) != base || degraded == base {
-		t.Fatal(degraded)
+	typed := c.AgentKnowledgeCall(t.Context(), assistantwire.KBAgentSearch, json.RawMessage(`{"query":"Example"}`), true, true, search)
+	for _, got := range []proto.ToolResult{legacy, typed} {
+		if !got.IsError || !strings.Contains(got.Content[0].Text, "retry") || strings.Contains(got.Content[0].Text, "demo") {
+			t.Fatalf("failed memory leaked results: %+v", got)
+		}
+	}
+	if !strings.Contains(call("", nil), "demo") {
+		t.Fatal("disabled memory prevented local search")
 	}
 	available = true
 	mixed := call("", search)
@@ -256,4 +262,33 @@ func TestAgentKnowledgeMemoryScopes(t *testing.T) {
 		t.Fatal("long memory query rejected")
 	}
 
+}
+
+func TestWorkerLookupPublishedNotesAndSearchModes(t *testing.T) {
+	c := newKBService(t, newFakeHub())
+	write := platformtest.ArchiveWriter(c.Dir())
+	const path = "projects/example/agent-notes.md"
+	write(t, path, "Published rules")
+	write(t, "projects/other/summary.md", "Private summary")
+	write(t, "projects/broken/agent-notes.md", "bad\x00file")
+	for _, project := range []string{"example", "other", "broken", ""} {
+		for _, memory := range []bool{false, true} {
+			for _, background := range []bool{false, true} {
+				lookup := c.WorkerLookup(project, memory, background)
+				for _, got := range []string{
+					prompts.RenderTodoDirection(prompts.DirectionNotes{Notes: "Original", Lookup: lookup}),
+					prompts.RenderTodoProject(prompts.TodoProject{OneLine: "Original", Lookup: lookup}),
+					prompts.RenderTodoProjectMemory(prompts.TodoProjectMemory{Summary: "Original", Lookup: lookup}),
+				} {
+					published := project == "example"
+					if strings.Contains(got, "kb_agent_read") != published || strings.Contains(got, "agent-notes.md") != published ||
+						published && !strings.Contains(got, `kb_agent_read {"path":"`+path+`"}`) ||
+						strings.Contains(got, "by meaning") != memory || strings.Contains(got, "summary excerpts") != background ||
+						!strings.Contains(got, "kb_agent_search") || strings.Contains(got, "Published rules") || strings.Contains(got, "Private summary") {
+						t.Fatalf("project=%q memory=%v background=%v: %s", project, memory, background, got)
+					}
+				}
+			}
+		}
+	}
 }

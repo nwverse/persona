@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,10 +35,8 @@ import (
 // scopeHistory writes what to-do id's run sid was told in the main conversation.
 func scopeHistory(t *testing.T, e *todoEnv, id, sid string) {
 	t.Helper()
-	if _, err := e.s.appendFeedAt(context.Background(), "conv1", feedRouted, id, map[string]string{"text": scopeTold,
-		"machine_id": "server", "session_id": sid}, time.Now().UTC().Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "conv1", feedRouted, id, map[string]string{"text": scopeTold,
+		"machine_id": "server", "session_id": sid}, time.Now().UTC().Add(time.Minute))
 }
 
 // The probes of #10941 and of its review: an extension's list and items carry nothing of a to-do whose run works in
@@ -527,10 +526,10 @@ func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
 	untoldHealth := e.leaderTask("Check blood panel", "conv_lead_a")
 	e.linkUnlisted(untoldHealth, "server", "h9")
 
-	e.review(hiddenTask, reviewNeedsUser, scopeAsk)
-	e.review(plainTask, reviewAccepted, "All paperwork verified")
-	e.review(untoldPlain, reviewAccepted, "Invoices sorted")
-	e.review(untoldHealth, reviewNeedsUser, "Repeat the lab test?")
+	e.review(hiddenTask, todobook.ReviewNeedsUser, scopeAsk)
+	e.review(plainTask, todobook.ReviewAccepted, "All paperwork verified")
+	e.review(untoldPlain, todobook.ReviewAccepted, "Invoices sorted")
+	e.review(untoldHealth, todobook.ReviewNeedsUser, "Repeat the lab test?")
 
 	// Health-space leader progress report must also be dropped.
 	if _, err := e.s.leaderProgressReport(context.Background(), "h0", assistantwire.LeaderProgressSnapshot{Reached: scopeTold, At: time.Now().UTC()}); err != nil {

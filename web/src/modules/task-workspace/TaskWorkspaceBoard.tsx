@@ -1714,6 +1714,8 @@ export function TaskWorkspaceBoard({
         canWrite={canWrite}
         loading={isColdLoading}
         board={canvasBoard}
+        query={normalizedQuery}
+        includeOwnerAsks={!!requests && !activeDirectionId && !hasServerFilters}
         requests={activeDirectionId ? undefined : requests}
         directionHistory={directionDoneCount > 0 && (
           <section className="flex flex-col gap-2" data-testid="tw-direction-history">
@@ -1797,7 +1799,7 @@ export function TaskWorkspaceBoard({
             inert={isRailCollapsed || undefined}
             aria-label={t("task-workspace.title")}
           >
-            <header className="tw-header">
+            <header className="tw-header flex h-14 shrink-0 items-center justify-between gap-1.5 border-b border-line px-3 sm:px-4">
               <div className="flex min-w-0 items-center gap-1.5">
                 {onToggleSidebar && (
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />

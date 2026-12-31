@@ -18,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
@@ -40,7 +42,7 @@ import (
 
 // verdictText is an ask's verdict line: the same words on its Lark card, the briefing's card and `brief` item, the board
 // and the snapshot. A verification ask (!a.Conclusion) reflects the to-do's effective delivery state.
-func verdictText(l i18n.Lang, a *acceptance.Ask, delivery *TodoDelivery) string {
+func verdictText(l i18n.Lang, a *acceptance.Ask, delivery *stages.TodoDelivery) string {
 	label := i18n.T(l, "assistant-reports.verdict_"+cmp.Or(a.Outcome, acceptance.OutcomeDone))
 	reason := a.Reason
 	switch {
@@ -57,19 +59,19 @@ func verdictText(l i18n.Lang, a *acceptance.Ask, delivery *TodoDelivery) string 
 
 // verifyReason picks the verification ask's reason from the to-do's effective delivery state: only explicit live says
 // deployed; held states name their gate; none or missing live evidence stays neutral.
-func verifyReason(l i18n.Lang, delivery *TodoDelivery) string {
+func verifyReason(l i18n.Lang, delivery *stages.TodoDelivery) string {
 	state := ""
 	if delivery != nil {
 		state = delivery.State
 	}
 	switch state {
-	case deliveryLive:
+	case stages.DeliveryLive:
 		return i18n.T(l, "assistant-reports.verdict_deployed")
-	case deliveryPR:
+	case stages.DeliveryPR:
 		return i18n.T(l, "assistant-reports.verdict_verify_pr")
-	case deliveryMerged:
+	case stages.DeliveryMerged:
 		return i18n.T(l, "assistant-reports.verdict_verify_merged")
-	case deliveryOff:
+	case stages.DeliveryOff:
 		return i18n.T(l, "assistant-reports.verdict_verify_off")
 	default:
 		return i18n.T(l, "assistant-reports.verdict_verify")
@@ -164,8 +166,8 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptance.Ask) 
 	delivery := currentDelivery(t)
 	notice := acceptedDeliveryNotice(l, t)
 	var live, repairTitle, repairURL string
-	if notice == "" || delivery != nil && delivery.State == deliveryLive {
-		live = liveText(l, s.todoStages(ctx)[t.ID])
+	if notice == "" || delivery != nil && delivery.State == stages.DeliveryLive {
+		live = liveText(l, s.taskStage(ctx, t.ID))
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.FollowUpMode == taskapp.FollowUpModeDecide && r.FollowUpTodoID != "" {
 		if f, ok := s.todoNow(r.FollowUpTodoID); ok && f.DoneAt == nil {
@@ -250,9 +252,10 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 
 	var deadlineLine string
 	if a.AcceptedAt.IsZero() {
-		if d := askDeadlineText(&a, l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
+		waits := s.directionDecisionWaits(ctx, a.WhyOwner)
+		if d := askDeadlineText(&a, l, loc, time.Now(), t.Agents, waits); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if neverTaken(&a) {
+		} else if a.NeverTaken(waits, optionFollowUpMessage(&a, 0) != nil) {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -358,27 +361,22 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.decision_detail_context_heading")+"\n"+botcard.EscapeMarkdown(bg))
 	}
-	if u := validWebURL(a.Link); u != "" {
+	todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
+	var actions []botcard.Button
+	var inAppNote string
+	var usedAppURL bool
+	if a.AcceptedAt.IsZero() {
+		actions, inAppNote, usedAppURL = decisionformat.CardActionsWithAppLink(l, t.ID, a.Recommend, a.Options, ownerResponses, todoURL)
+	}
+	if u := validWebURL(a.Link); u != "" && (!usedAppURL || !outboundtext.SameWebURL(u, todoURL)) {
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(u, 80)) + "](" + u + ")"}))
 	}
 	appendLinksTo := func(dst *botcard.Card) {
-		todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
-		dst.AppendToLinks(todoBtn)
-		for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
-			if !outboundtext.SameWebURL(link.URL, todoURL) {
-				label := link.Label
-				if len(a.Links) == 0 {
-					label = i18n.T(l, "assistant-reports.accept_open")
-				}
-				dst.AppendToLinks(safeLinkButton(label, link.URL))
-			}
-		}
+		cardreport.AppendDecisionLinks(dst, todoBtn, todoURL, usedAppURL, a.Link, a.Links, i18n.T(l, "assistant-reports.accept_open"), outboundtext.SameWebURL, safeLinkButton)
 	}
-
 	if !a.AcceptedAt.IsZero() {
-		noteText := decisionformat.ResolvedNote(l, acceptedNote(l, &a), a.AcceptedAt.In(loc), !a.WithdrawnAt.IsZero(), a.ByDefault,
-			a.Superseded || a.BySupervisor, a.AgentReply != nil && a.AgentReply.Handled)
+		noteText := decisionformat.ResolvedNote(l, acceptedNote(l, &a), a.AcceptedAt.In(loc), !a.WithdrawnAt.IsZero(), a.ByDefault, a.Superseded || a.BySupervisor, a.AgentReply != nil && a.AgentReply.Handled)
 		appendTail := func(dst *botcard.Card) {
 			dst.Note(noteText)
 			appendLinksTo(dst)
@@ -387,22 +385,15 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		appendTail(c)
 		return c
 	}
-
-	hint := "assistant-reports.verdict_decide_hint_none"
-	if a.Recommend != "" {
-		hint = "assistant-reports.verdict_decide_hint"
-	}
-	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
-	c.Note(a.Story.Text(l))
-	if followUpNotice != "" {
-		c.Note(followUpNotice)
-	}
-	if deadlineLine != "" && !deadlineShownInMeta {
+	c.Buttons(actions...).Note(inAppNote).Note(a.Story.Text(l)).Note(followUpNotice)
+	if !deadlineShownInMeta {
 		c.Note(deadlineLine)
 	}
-	hintText := i18n.T(l, hint)
+	hintKey := decisionformat.DecisionHintKey(a.Recommend, a.Options)
 	appendTail := func(dst *botcard.Card) {
-		dst.Note(hintText)
+		if hintKey != "" {
+			dst.Note(i18n.T(l, hintKey))
+		}
 		appendLinksTo(dst)
 	}
 	appendBoundedDecisionPanel(c, l, detailsTitle, visual, detailSections, appendTail)
@@ -416,14 +407,14 @@ func fitDecisionOptions(l i18n.Lang, a *acceptance.Ask, budget int) (string, boo
 }
 
 // liveText says how far a task's work went out, from its delivery (delivery.go) or else its stage; "" when not known.
-func liveText(l i18n.Lang, st todoStage) string {
+func liveText(l i18n.Lang, st stages.TodoStage) string {
 	if d := st.Delivery; d != nil {
 		switch d.State {
-		case deliveryLive:
+		case stages.DeliveryLive:
 			return i18n.T(l, "assistant-reports.live_live")
-		case deliveryNone:
+		case stages.DeliveryNone:
 			return i18n.T(l, "assistant-reports.live_none")
-		case deliveryPR, deliveryMerged, deliveryOff:
+		case stages.DeliveryPR, stages.DeliveryMerged, stages.DeliveryOff:
 			return i18n.T(l, "assistant-reports.live_held_"+d.State)
 		}
 	}
@@ -472,10 +463,10 @@ type conclusionInput struct {
 }
 
 // ownerResultNotice uses the ordinary conversation feed, which keeps notices outside supervision folds.
-func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *FeedItem {
+func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *assistantwire.FeedItem {
 	title := i18n.T(s.lang(ctx), "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 80)})
 	body, _ := json.Marshal(noticeBody{Text: title + "\n" + clip(result, 2000)})
-	return new(feedwindow.Anchored(ctx, FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}))
+	return new(feedwindow.Anchored(ctx, assistantwire.FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}))
 }
 
 // askConclusion keeps supervised task t's conclusion as its ask and posts its card when the bot can; true when the card
@@ -556,6 +547,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		// Include the to-do's own attachments before the ask is saved: risk=open and batch
 		// exclusion apply even while the decision is held for a briefing or the bot is off.
 		s.prepareDecisionTodoImages(t, &a)
+		a.Depth = in.Decision.Depth
 		a.CostOfWaiting, a.CostOfWaitingFull = in.Decision.CostOfWaiting, in.Decision.CostOfWaitingFull
 		a.From, a.Stands = s.decisionBackground(ctx, t) // the hub's, not the model's: where it came from, where it stands
 		a.ForBriefing, a.Check = in.ForBriefing, in.Check
@@ -633,7 +625,7 @@ func (s *Service) conclusionLink(ctx context.Context, t Todo, in conclusionInput
 	if u := validWebURL(in.Link); u != "" {
 		return u
 	}
-	if pr := validWebURL(cmp.Or(s.todoStages(ctx)[t.ID].PR, t.PRURL)); pr != "" {
+	if pr := validWebURL(cmp.Or(s.taskStage(ctx, t.ID).PR, t.PRURL)); pr != "" {
 		return pr
 	}
 	if pr := s.todoRepositoryDeliveryPR(ctx, t.ID); pr != "" {
@@ -659,6 +651,7 @@ func (s *Service) conclusionLink(ctx context.Context, t Todo, in conclusionInput
 // supersession note (#13112).
 func (s *Service) supersedeDecision(ctx context.Context, id, reason string) {
 	ended, ok := s.accept.Supersede(ctx, id, clip(oneLine(strings.TrimSpace(reason)), 300))
+	releaseExecuteWakeTodo(s, id)
 	if !ok {
 		return
 	}
@@ -756,7 +749,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 // (superviseJudged), whether it finished or not, and the supervision messages are about it again.
 func (s *Service) userDecided(ctx context.Context, id string, askedAt time.Time) error {
 	_, _, err := s.updateSupervisionGuarded(ctx, id, nil, func(v *Supervision) bool {
-		if v.State != reviewNeedsUser {
+		if v.State != todobook.ReviewNeedsUser {
 			return false
 		}
 		if n := len(v.Reviews); n > 0 && v.Reviews[n-1].DecisionKey != "" {
@@ -764,7 +757,7 @@ func (s *Service) userDecided(ctx context.Context, id string, askedAt time.Time)
 		}
 		v.State = ""
 		if v.Round > 0 {
-			v.State = reviewRework
+			v.State = todobook.ReviewRework
 		}
 		return true
 	}, db.TodoSupervisionGuard{AnswerAskID: projection.DecisionAskID(askedAt)})

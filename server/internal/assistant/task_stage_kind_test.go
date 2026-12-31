@@ -7,10 +7,10 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -48,7 +48,7 @@ func TestTaskStageKindUsesRepositoryAndCurrentMode(t *testing.T) {
 	}, todo.ID); err != nil {
 		t.Fatal(err)
 	}
-	s.restage(ctx, todo.ID, nil)
+	s.restage(ctx, todo.ID, stages.Mark{})
 	if got := todoNow(s, todo.ID).StageKind; got != "code" {
 		t.Fatalf("execute with a repository = %q, want code", got)
 	}
@@ -78,8 +78,8 @@ func TestTaskStageKindKeepsReadonly(t *testing.T) {
 	if got := todoNow(s, todo.ID); got.StageKind != "general" {
 		t.Fatalf("read-only kind = %s", got.StageKind)
 	}
-	if !s.todoStages(ctx)[todo.ID].Readonly {
-		t.Fatalf("stage record = %+v, want readonly kept", s.todoStages(ctx)[todo.ID])
+	if !s.taskStage(ctx, todo.ID).Readonly {
+		t.Fatalf("stage record = %+v, want readonly kept", s.taskStage(ctx, todo.ID))
 	}
 	if brief, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || brief.WorkModeNow != assistantwire.WorkModeResearch {
 		t.Fatalf("read-only brief = %+v, want research", brief)
@@ -90,7 +90,7 @@ func TestTaskStageKindKeepsReadonly(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.restage(ctx, todo.ID, nil)
+	s.restage(ctx, todo.ID, stages.Mark{})
 	if got := todoNow(s, todo.ID).StageKind; got != "general" {
 		t.Fatalf("read-only task after new criteria = %s", got)
 	}
@@ -101,43 +101,9 @@ func TestTaskStageKindKeepsReadonly(t *testing.T) {
 		t.Fatalf("after a commit artifact = %s", got)
 	}
 	// It stays code when the criteria are read again.
-	s.restage(ctx, todo.ID, nil)
-	if got := s.todoStages(ctx)[todo.ID]; got.Kind != "code" || !got.Change {
+	s.restage(ctx, todo.ID, stages.Mark{})
+	if got := s.taskStage(ctx, todo.ID); got.Kind != "code" || !got.Change {
 		t.Fatalf("after restage = %+v", got)
-	}
-}
-
-// Closed with nothing left to deploy, the strip ends with Done; deployed, held, cancelled, failed or general work does not.
-func TestTaskStageDone(t *testing.T) {
-	done := time.Now()
-	pr := "https://github.com/o/r/pull/7"
-	for _, tc := range []struct {
-		name string
-		todo Todo
-		want bool
-	}{
-		{"accepted at develop", Todo{DoneAt: &done, DoneBy: "review", Stage: "develop", StageKind: "code"}, true},
-		{"closed by the judge at develop", Todo{DoneAt: &done, DoneBy: "auto", Stage: "develop", StageKind: "code"}, true},
-		{"kind from an older hub", Todo{DoneAt: &done, Stage: "develop"}, true},
-		{"nothing to ship after a merge", Todo{DoneAt: &done, Stage: "merge", StageKind: "code", PRURL: pr,
-			Delivery: &TodoDelivery{State: deliveryNone}}, true},
-		{"still open", Todo{Stage: "develop", StageKind: "code"}, false},
-		{"general", Todo{DoneAt: &done, Stage: "develop", StageKind: "general"}, false},
-		{"no stage", Todo{DoneAt: &done, StageKind: "code"}, false},
-		{"cancelled", Todo{DoneAt: &done, DoneBy: "cancelled", Stage: "develop", StageKind: "code"}, false},
-		{"cancelled, with its time", Todo{DoneAt: &done, CancelledAt: &done, Stage: "develop", StageKind: "code"}, false},
-		{"failed start", Todo{DoneAt: &done, StartError: "offline", Stage: "develop", StageKind: "code"}, false},
-		{"deployed", Todo{DoneAt: &done, Stage: "deploy", StageKind: "code", PRURL: pr}, false},
-		{"verified", Todo{DoneAt: &done, Stage: "verify", StageKind: "code", PRURL: pr}, false},
-		{"held at merge", Todo{DoneAt: &done, Stage: "merge", StageKind: "code", PRURL: pr,
-			Delivery: &TodoDelivery{State: deliveryMerged}}, false},
-		{"merged, delivery not said", Todo{DoneAt: &done, Stage: "merge", StageKind: "code", PRURL: pr}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := stageDone(tc.todo); got != tc.want {
-				t.Fatalf("stageDone = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
@@ -161,7 +127,7 @@ func TestTaskStageDoneOnTheWire(t *testing.T) {
 		t.Fatalf("closed to-do wire = %s", wire)
 	}
 	var stored map[string]json.RawMessage
-	if _, err := st.Setting(ctx, reportStagesKey, &stored); err != nil {
+	if _, err := st.Setting(ctx, stages.Key, &stored); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(stored[todo.ID]), "done") {

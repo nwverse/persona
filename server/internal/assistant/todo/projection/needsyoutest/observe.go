@@ -52,7 +52,10 @@ func Pipelines(facts []projection.Facts, summary func(i int) *assistantwire.Role
 type TreeGroup struct {
 	ID       string
 	NeedsYou int
+	// CanWait is the direction's open owner decisions held for the briefing (listed-not-counted, U8).
+	CanWait  int
 	Tasks    []TreeTask
+	Deferred []TreeTask
 }
 
 // TreeTask is one task of a direction and its state in the tree.
@@ -204,7 +207,7 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 			if kind == KindPipeline {
 				// Read the pipeline summary the real list projection hydrated and reconciled for this row.
 				pipelineSummary = r.Pipelines[taskID]
-				if pipelineSummary == nil || pipelineSummary.OwnerActionRequired == nil || !*pipelineSummary.OwnerActionRequired {
+				if pipelineSummary == nil || pipelineSummary.OwnerActionRequired != assistantwire.RolePipelineOwnerActionRequiredTrue {
 					t.Errorf("%s: request %s pipeline summary = %+v, want hydrated owner_action_required", c.Name, id, pipelineSummary)
 				}
 				taskview.ApplyPipelineAttention(&core, pipelineSummary)
@@ -266,7 +269,7 @@ func observe(t *testing.T, c Case, state *Replay, r Reading) observed {
 				switch kind {
 				case KindPipeline:
 					if req.Slot == "dock" {
-						if rp := pipelineSummary; rp != nil && rp.OwnerActionRequired != nil && *rp.OwnerActionRequired && rp.VisibleInDock != nil && *rp.VisibleInDock {
+						if rp := pipelineSummary; rp != nil && rp.OwnerActionRequired == assistantwire.RolePipelineOwnerActionRequiredTrue && rp.VisibleInDock == assistantwire.RolePipelineVisibleInDockTrue {
 							out.Counts["dock"] = 1
 						}
 					} else if _, ok := out.Counts[req.Slot]; ok {
@@ -418,4 +421,22 @@ func (r Reading) optionalCountsView(t *testing.T) assistantwire.CountsView {
 	}
 	tally := fleetcount.AgentsNeedsYou(fleetcount.SurfaceBadge(), fleet.Agents(), fleet.Cards())
 	return fleet.View(tally, opt.None[assistantwire.TodoCounts]())
+}
+
+// TreeTasks adapts a direction's task rows to the conservation oracle's TreeTask list.
+func TreeTasks[T any](rows []T, id, state func(T) string) []TreeTask {
+	out := make([]TreeTask, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TreeTask{ID: id(row), State: state(row)})
+	}
+	return out
+}
+
+// DeferredTasks adapts a direction's deferred rows to the conservation oracle's TreeTask list.
+func DeferredTasks[T any](rows []T, id func(T) string) []TreeTask {
+	out := make([]TreeTask, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, TreeTask{ID: id(row), State: "deferred"})
+	}
+	return out
 }

@@ -120,6 +120,11 @@ extension ChatView {
             }
         }
         #endif
+        .background {
+            if style == .dev, host == nil, !backgroundActivity {
+                BotChatWatcher(key: key, opened: opened, ui: botUI, open: openBotChat)
+            }
+        }
         #if os(iOS)
         .task(id: "\(key.path)|\(session != nil)") { takeAgentMenuDestination() }
         #endif
@@ -140,7 +145,7 @@ extension ChatView {
             if let id = UserDefaults.standard.string(forKey: "showTaskDetail") {
                 // On the Sidebar layout's path (#13156) after the launch's first assistant switch, which empties that path.
                 if taskDetailByValue { try? await Task.sleep(for: .seconds(2)) }
-                TasksStore.shared.detailTask = id
+                TaskNavigationRouter.shared.openTaskDetailDirectly(id)
             }
             if UserDefaults.standard.bool(forKey: "showTaskBoard") { TasksStore.shared.showBoard = true }
             #endif
@@ -904,13 +909,31 @@ extension ChatView {
         }
     }
 
+    /// Another chat of the bot's, shown in place: the page keeps its way back, and what was typed stays with the chat it
+    /// was typed in. One no list has yet (just started, or closed) is read by itself.
+    func openBotChat(_ next: SessionKey) {
+        // The page of a closed chat stands over the Home Chat's and only has to go; any other host has its own way there.
+        if let host { return host.openInAgents(next) }
+        // A closed chat is a side session of the Home Chat (#50238): shown over it, as from anywhere else.
+        if let parent = model.sideParent(of: next) {
+            switchTo(parent)
+            #if os(iOS)
+            model.chatSwitched[opened] = parent == opened ? nil : parent // said also when the page was on it already
+            #endif
+            sideUI.shown = next
+            return
+        }
+        switchTo(next)
+        if model.latest(next) == nil { Task { await model.refreshSessionDetail(next) } }
+    }
+
     var preferHerdrTabName: Bool {
         guard style == .dev else { return false }
         return session.map { model.prefersHerdrTabName(for: $0) } ?? model.prefersHerdrTabName(for: key.group)
     }
 
     var title: String {
-        if backgroundActivity { return String(localized: "Background activity") }
+        if backgroundActivity && !readOnlyTranscript { return String(localized: "Background activity") }
         if style == .dev, let t = host?.title, !t.isEmpty { return t }
         if style == .dev, let s = session, let tab = s.displayTabName(preferTab: preferHerdrTabName) { return tab }
         let t = session?.title ?? ""
@@ -1090,34 +1113,79 @@ final class ChatScratch {
     struct Transcript: Equatable {
         let session: SessionKey
         let revision: Int
+        let itemsRevision: Int
         let frozenCut: Int?
 
-        init(_ store: ChatStore, frozenCut: Int?) {
+        init(_ store: ChatStore, frozenCut: Int?, usesPublishedBlocks: Bool = true) {
             session = store.key
             revision = frozenCut == nil ? store.version : store.prefixRevision
+            // Published-blocks mode renders `store.blocks` and waits for `store.version` to advance after
+            // `scheduleRebuild()` finishes, avoiding a premature cache miss against stale blocks on `items.didSet`.
+            // Non-published-blocks paths (branch history / unfrozen rebuilds) keep tracking `itemsRevision`.
+            itemsRevision = (frozenCut == nil && !usesPublishedBlocks) ? store.itemsRevision : 0
             self.frozenCut = frozenCut
         }
+    }
+
+    struct SubagentStamp: Equatable {
+        let toolUseID: String
+        let running: Bool
+    }
+
+    struct ChildStamp: Equatable {
+        let key: SessionKey
+        let rev: Int64?
+        let state: AgentState
+        let updatedAt: Date?
+    }
+
+    struct ModeStamp: Equatable {
+        let kind: String
+        let at: Date
+    }
+
+    struct PendingInteractionStamp: Equatable {
+        let id: String
+        let toolUseID: String?
+    }
+
+    struct BranchStamp: Equatable {
+        let selectedBranchID: String?
+        let optimisticCutItemID: String?
+        let viewingHistory: Bool
+        let payloadRevision: Int
+        let overlayVersion: Int
+    }
+
+    struct FeedWindowFlags: Equatable {
+        let loadedOnce: Bool
+        let hasMore: Bool
+        let reloadingHistory: Bool
+        let anchored: Bool
+        let settledUnanchored: Bool
     }
 
     var revealingReply: (id: String, until: Date)?
     var liveReplyBefore: String?
     struct LinesKey: Equatable {
         var transcript: Transcript
-        var first: String?
         var live: String?
         var open: Set<String>
         var runs: Set<String>
         var frozen: ChatView.Frozen?
-        /// The assistant conversation's feed items (TasksStore): one more is a new line.
-        var feed: ChatLines.FeedKey = .cards([])
+        /// Lightweight per-conversation feed revision stamp (avoids reading/filtering `TasksStore.shared.feed` on cache hit).
+        var feedRevision: TasksStore.FeedRevision = .zero
+        var phoneProcess = false
+        var phoneActivity = false
+        var usesPublishedBlocks = true
         /// Earliest loaded transcript timestamp while `hasMore` is true (clips historical feed cards).
         var feedEarliest: Date? = nil
         /// Withholds unanchored historical feed cards during cold load or unanchored reloads.
         var holdUnanchoredFeed = false
-        /// U7 causal fields of the feed cards (anchor, turn, sequence, epoch and time).
-        var feedCausal: [String] = []
-        /// Inclusive U7 clear floor from the wire `clear_floor_seq + 1` (0 before clear or when absent).
-        var feedClearFloor: Int64? = nil
+        /// Feed-window inputs when rebuilding from a branch or frozen prefix instead of `store.blocksWindow`.
+        var unanchoredFeedFlags: FeedWindowFlags? = nil
+        /// Store-local clear floor sequence (TasksStore's clear floor is versioned by `feedRevision`).
+        var storeClearFloorSeq: Int? = nil
         /// U7 settled fallback/error reveal flags, older-history continuation and before-clear view state.
         var feedSettled = false
         var feedError = false
@@ -1128,10 +1196,13 @@ final class ChatScratch {
         /// The running turn's next words are streaming (`ChatLines.lines`).
         var streaming = false
         var minimalReplies = false
-        /// Subagent status affects the running summary even when all cards are folded.
-        var quietAgents: Set<String> = []
-        /// Listed Workflow calls keep their own cards outside chip runs, inside the work summary.
-        var workflowCalls: Set<String> = []
+        var plainMainChat = false
+        var chipRuns = false
+        /// Lightweight subagent and workflow stamps (avoids building `subagentsByCall` / `Set` on cache hit).
+        var sessionWorks = false
+        var parentTasksVersion: Int = 0
+        var subagents: [SubagentStamp] = []
+        var workflowToolUseIDs: [String] = []
         /// Today, in an assistant conversation: on a new day yesterday's task cards are lines and give back the hand-offs
         /// they took in (`SentToAgents.takenIn`, #1668).
         var day: Date?
@@ -1146,16 +1217,16 @@ final class ChatScratch {
         /// The header shows the session's closeout card: its raw block is left out of the last reply.
         var closeout = false
         /// Folded children placed in this chat. A change of row rebuilds the lines.
-        var children = ""
+        var children: [ChildStamp] = []
         /// The permission mode changes merged in (#10297): one more is a new line.
-        var modes: [String] = []
+        var modes: [ModeStamp] = []
         /// Whether completed Agent exchanges emit Changed Files cards (#12016), and the folder used for display paths.
         var turnChanges = false
         var cwd = ""
         var processLayout: MessageProcessLayout?
         var botmuxMode: BotmuxDisplayMode = .decoded
         var botmuxSession = false
-        var branchStamp = ""
+        var branchStamp: BranchStamp
         var collaborationRoles = false
         var engineHistoryKey = ""
         var engineHistoryVersion = 0
@@ -1163,8 +1234,10 @@ final class ChatScratch {
         var replyModelAgent: String? = nil
         var activeModelFallback: ModelRefusal? = nil
         var reportedModels: [String: String]? = nil
-        var backgroundFolds: String = ""
-        var activePending = BackgroundFoldPending.none
+        var backgroundFoldStatesVersion: Int = 0
+        /// Per-conversation plans revision and narrow interaction stamps (avoids scanning `TasksStore.shared.plans.values`).
+        var plansRevision: Int = 0
+        var pendingInteractions: [PendingInteractionStamp] = []
         var timelinePolicyFingerprint: String = ""
         var timelineEntriesVersion: Int = 0
         var feedTimelineEntriesVersion: Int = 0
@@ -1281,6 +1354,17 @@ final class ChatScratch {
     var lastActivity = Date.now
     var linesKey: LinesKey?
     var lines: [ChatLine] = []
+    /// This page has projected its lines once: only its first projection may build just the newest blocks.
+    var projectedOnce = false
+    /// While `lines` holds only the newest blocks (`ChatTailFirst`): their key is not kept, so the next pass builds all.
+    var tailWindow: ChatTailFirst.Window?
+    /// The list on screen was built from only the newest blocks; the rest is due (`ChatView.hydrateTail`).
+    var showsTail = false
+    #if DEBUG
+    var linesCacheHits = 0
+    var linesCacheMisses = 0
+    @MainActor static var debugLinesCacheObserver: ((SessionKey, Bool, Int) -> Void)?
+    #endif
     /// Card reply adjacency and jump targets computed once per `lines` rebuild (`CardReplyPlacement`, #24998).
     var cardReplyPlaces: [String: CardReplyPlace] = [:]
     /// Stable coalescing loader for `GET /items?user_inputs=1&meta_only=1` (lazily created on first use; P3).

@@ -2,10 +2,11 @@ package assistant
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,32 +15,28 @@ import (
 func (s *Service) resolveSendReplyWake(ctx context.Context, self, machine, session string, omitted, handoff bool, target proto.Session) (agentwait.ReplyWakePolicy, bool) {
 	cfg := s.settings(ctx)
 	facts := agentwait.NewDefaultReplyWakeFacts(
-		omitted, handoff, false, cfg.AgentReplyWakeDefault, s.supervisionMode(ctx), false, target.Loop != nil)
+		omitted, handoff, false, cfg.ReplyWake.Saved(), s.supervisionMode(ctx), false, target.Loop != nil)
 	if t, ok := s.taskOf(ctx, machine, session); ok {
-		facts = facts.WithSupervisedTask(s.effectiveSupervisor(ctx, cfg, t) == self, t.Supervision.parking() != nil)
+		facts = facts.WithSupervisedTask(s.effectiveSupervisor(ctx, cfg, t) == self, t.Supervision.Parking() != nil)
 	}
 	return agentwait.ResolveDefaultReplyWake(facts)
 }
 
-func (g superviseSignal) replyNotice() agentwait.ReplyNotice {
-	return agentwait.PendingReply(g.To, g.Todo, g.Key, g.AgentSendReplyWake, g.At, g.NotBefore, g.AgentSendReplyWakeInterval, g.AgentSendTargets)
-}
-
-func replyNotices(list []superviseSignal) []agentwait.ReplyNotice {
+func replyNotices(list []supervisequeue.Signal) []agentwait.ReplyNotice {
 	var out []agentwait.ReplyNotice
 	for _, g := range list {
-		if g.Kind == sigAgentSendReplies {
-			out = append(out, g.replyNotice())
+		if g.Kind == supervisequeue.SigAgentSendReplies {
+			out = append(out, g.ReplyNotice())
 		}
 	}
 	return out
 }
 
-func replySignal(n agentwait.ReplyNotice) superviseSignal {
-	g := superviseSignal{Kind: sigAgentSendReplies}
+func replySignal(n agentwait.ReplyNotice) supervisequeue.Signal {
+	g := supervisequeue.Signal{Kind: supervisequeue.SigAgentSendReplies}
 	g.To, g.Todo, g.Key, g.AgentSendReplyWake = n.Address()
 	g.At, g.NotBefore, g.AgentSendReplyWakeInterval = n.Timing()
-	g.Detail, g.AgentSendIncomplete, g.AgentSendTargets, g.agentSendTracked = n.Summary()
+	g.Detail, g.AgentSendIncomplete, g.AgentSendTargets, g.AgentSendTracked = n.Summary()
 	return g
 }
 
@@ -71,7 +68,7 @@ func (s *Service) trackAgentSendReplyWait(ctx context.Context, self, machine str
 		b.mu.Lock()
 		g, ok := b.pending[agentwait.ReplyWakeID(todoID, self)]
 		if ok {
-			pending := g.replyNotice()
+			pending := g.ReplyNotice()
 			restored = &pending
 		}
 		b.mu.Unlock()
@@ -79,17 +76,12 @@ func (s *Service) trackAgentSendReplyWait(ctx context.Context, self, machine str
 	s.applyReplyWakes(s.tasks.replyWaits.Track(self, todoID, machine, pre, sentAt, policy, inputID, agentLabel(pre), restored))
 }
 
-func (s *Service) mergeAgentSendReplyPoliciesLocked(cur, next superviseSignal) superviseSignal {
-	if cur.Kind != sigAgentSendReplies || next.Kind != sigAgentSendReplies {
-		return next
+// mergeReplyPolicies is next with the replies cur still had to tell of, whose batch is retired then.
+func (s *Service) mergeReplyPolicies(cur, next supervisequeue.Signal) supervisequeue.Signal {
+	merged, both := next.MergeReplyPolicy(cur)
+	if both {
+		s.tasks.replyWaits.RetireMerged(cur.ReplyNotice(), merged.ReplyNotice())
 	}
-	merged, other := next, cur
-	targets := agentwait.MergeReplyWakeTargets(cur.AgentSendTargets, next.AgentSendTargets)
-	merged.AgentSendTargets = targets
-	merged.Detail, merged.AgentSendIncomplete, merged.At, _ = agentwait.FormatReplyWakeTargets(targets)
-	merged.NotBefore, merged.AgentSendReplyWakeInterval = agentwait.MergeReplyWakeTiming(cur.NotBefore, cur.AgentSendReplyWakeInterval, next.NotBefore, next.AgentSendReplyWakeInterval)
-
-	s.tasks.replyWaits.RetireMerged(other.replyNotice(), merged.replyNotice())
 	return merged
 }
 
@@ -138,7 +130,7 @@ func (s *Service) dismissAgentSendReplyTarget(self string, ref SessionRef, at ti
 	s.consumePendingAgentSendReplyTarget(self, ref, at, false)
 }
 
-// dismissAgentSendReplyWaitsForTodo retires reply waits and pending sigAgentSendReplies wakes for
+// dismissAgentSendReplyWaitsForTodo retires reply waits and pending supervisequeue.SigAgentSendReplies wakes for
 // todoID. When self is empty (closed/deleted to-do), every supervisor's waits on todoID are retired.
 func (s *Service) dismissAgentSendReplyWaitsForTodo(self, todoID string, at time.Time, agents ...TodoAgent) {
 	if todoID == "" {
@@ -175,14 +167,14 @@ func clearEmptyBatchBucketLocked(b *superviseBook, to string) {
 		return
 	}
 	for _, other := range b.pending {
-		if other.batchTo == to {
+		if other.BatchTo == to {
 			return
 		}
 	}
 	delete(b.batch, to)
 }
 
-// consumePendingAgentSendReplyTarget narrows or retracts restored pending/durable sigAgentSendReplies
+// consumePendingAgentSendReplyTarget narrows or retracts restored pending/durable supervisequeue.SigAgentSendReplies
 // entries for self when ref is read or handled after a restart (when the target has no live batch).
 func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef, at time.Time, onlyNeedsYou bool) {
 	b := &s.supervise
@@ -191,10 +183,10 @@ func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef
 	defer b.mu.Unlock()
 	b.init()
 
-	narrow := func(cur superviseSignal) (superviseSignal, bool, bool) {
-		n, changed, drop := w.Narrow(cur.replyNotice(), cur.Detail, ref, at, onlyNeedsYou)
+	narrow := func(cur supervisequeue.Signal) (supervisequeue.Signal, bool, bool) {
+		n, changed, drop := w.Narrow(cur.ReplyNotice(), cur.Detail, ref, at, onlyNeedsYou)
 		if !changed || drop {
-			return superviseSignal{}, changed, drop
+			return supervisequeue.Signal{}, changed, drop
 		}
 		_, _, cur.Key, _ = n.Address()
 		cur.Detail, cur.AgentSendIncomplete, cur.AgentSendTargets, _ = n.Summary()
@@ -204,12 +196,12 @@ func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef
 	}
 	type narrowedEntry struct {
 		oldKey string
-		rep    superviseSignal
+		rep    supervisequeue.Signal
 	}
 	narrowedByID := map[string]narrowedEntry{}
-	deletedByID := map[string]superviseSignal{}
+	deletedByID := map[string]supervisequeue.Signal{}
 	for id, cur := range b.pending {
-		if cur.Kind != sigAgentSendReplies || cur.To != self || w.OwnsTarget(cur.replyNotice(), ref) {
+		if cur.Kind != supervisequeue.SigAgentSendReplies || cur.To != self || w.OwnsTarget(cur.ReplyNotice(), ref) {
 			continue
 		}
 		narrowed, changed, drop := narrow(cur)
@@ -219,7 +211,7 @@ func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef
 		b.forgetToldLocked(cur)
 		if drop {
 			delete(b.pending, id)
-			clearEmptyBatchBucketLocked(b, cur.batchTo)
+			clearEmptyBatchBucketLocked(b, cur.BatchTo)
 			deletedByID[id] = cur
 		} else {
 			b.pending[id] = narrowed
@@ -227,68 +219,70 @@ func (s *Service) consumePendingAgentSendReplyTarget(self string, ref SessionRef
 		}
 	}
 
-	if err := s.superviseOutbox().Register(context.Background(), func(pending map[string]superviseSignal) (dirty bool) {
-		for id, cur := range pending {
-			if cur.Kind != sigAgentSendReplies || cur.To != self || w.OwnsTarget(cur.replyNotice(), ref) {
+	ctx := context.Background()
+	const maxReplyUpdateAttempts = 3
+	for range maxReplyUpdateAttempts {
+		pendingReplies, ok := s.relays.ReadPendingReplies(ctx, self)
+		if !ok {
+			s.logf("supervise: could not update pending agent_send_replies after read: %v", relay.ErrUnreadable)
+			return
+		}
+		var updates []relay.ReplyUpdate
+		for id, cur := range pendingReplies {
+			if w.OwnsTarget(cur.ReplyNotice(), ref) {
 				continue
 			}
 			if entry, ok := narrowedByID[id]; ok && cur.Key == entry.oldKey {
-				pending[id], dirty = entry.rep, true
+				updates = append(updates, relay.ReplyUpdate{ID: id, ExpectedKey: cur.Key, Next: entry.rep})
 				continue
 			}
 			if del, ok := deletedByID[id]; ok && cur.Key == del.Key {
-				delete(pending, id)
-				dirty = true
+				updates = append(updates, relay.ReplyUpdate{ID: id, ExpectedKey: cur.Key, Drop: true})
 				continue
 			}
-			narrowed, changed, drop := narrow(cur)
-			if !changed {
-				continue
-			}
-			b.forgetToldLocked(cur)
-			if pending[id], dirty = narrowed, true; drop {
-				delete(pending, id)
+			if next, changed, drop := narrow(cur); changed {
+				updates = append(updates, relay.ReplyUpdate{ID: id, ExpectedKey: cur.Key, Next: next, Drop: drop})
 			}
 		}
-		return dirty
-	}); err != nil {
-		s.logf("supervise: could not update pending agent_send_replies after read: %v", err)
+		if len(updates) == 0 {
+			return
+		}
+		applied, conflict, err := s.relays.ApplyReplyUpdates(ctx, self, updates)
+		if err != nil {
+			s.logf("supervise: could not update pending agent_send_replies after read: %v", err)
+			return
+		}
+		for _, cur := range applied {
+			b.forgetToldLocked(cur)
+		}
+		if !conflict {
+			return
+		}
 	}
 }
 
 func (s *Service) retractPendingAgentSendRepliesForTodo(self, todoID string, at time.Time) {
-	prefix := todoID + "|" + sigAgentSendReplies + "@"
-	matches := func(id string, g superviseSignal) bool {
-		if g.Kind != sigAgentSendReplies || g.Todo != todoID || !strings.HasPrefix(id, prefix) {
-			return false
-		}
-		return self == "" || g.To == self
-	}
 	b := &s.supervise
 	w := &s.tasks.replyWaits
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.init()
-	var retracted []superviseSignal
+	var retracted []supervisequeue.Signal
 	for id, cur := range b.pending {
-		if !matches(id, cur) {
+		if !cur.MatchesReply(id, self, todoID) {
 			continue
 		}
 		delete(b.pending, id)
-		clearEmptyBatchBucketLocked(b, cur.batchTo)
+		clearEmptyBatchBucketLocked(b, cur.BatchTo)
 		b.forgetToldLocked(cur)
 		retracted = append(retracted, cur)
 	}
-	if err := s.superviseOutbox().Register(context.Background(), func(pending map[string]superviseSignal) (dirty bool) {
-		for id, cur := range pending {
-			if matches(id, cur) {
-				delete(pending, id)
-				b.forgetToldLocked(cur)
-				retracted, dirty = append(retracted, cur), true
-			}
-		}
-		return dirty
-	}); err != nil {
+	removed, err := s.relays.RetractReplies(context.Background(), self, todoID)
+	for _, cur := range removed {
+		b.forgetToldLocked(cur)
+	}
+	retracted = append(retracted, removed...)
+	if err != nil {
 		s.logf("supervise: could not retract pending agent_send_replies for %s: %v", todoID, err)
 	}
 	if len(retracted) > 0 {
@@ -296,17 +290,17 @@ func (s *Service) retractPendingAgentSendRepliesForTodo(self, todoID string, at 
 	}
 }
 
-// agentSendReplyStillValid revalidates a sigAgentSendReplies signal before rendering or retrying a
+// agentSendReplyStillValid revalidates a supervisequeue.SigAgentSendReplies signal before rendering or retrying a
 // tried queued relay. Untried restored wakes can narrow to only remaining unread targets; tried
 // queued relays keep their exact text while unread targets remain and drop once all are handled.
-func (s *Service) agentSendReplyStillValid(g superviseSignal, triedQueued bool) (superviseSignal, bool) {
-	if g.Kind != sigAgentSendReplies {
+func (s *Service) agentSendReplyStillValid(g supervisequeue.Signal, triedQueued bool) (supervisequeue.Signal, bool) {
+	if g.Kind != supervisequeue.SigAgentSendReplies {
 		return g, true
 	}
 
-	unread, ok := s.tasks.replyWaits.Validate(g.replyNotice(), g.Detail, g.agentSendTracked, !g.Rewound.IsZero(), triedQueued)
+	unread, ok := s.tasks.replyWaits.Validate(g.ReplyNotice(), g.Detail, g.AgentSendTracked, !g.Rewound.IsZero(), triedQueued)
 	if !ok {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	if len(unread) < len(g.AgentSendTargets) {
 		detail, incomplete, latest, targets := agentwait.FormatReplyWakeTargets(unread)

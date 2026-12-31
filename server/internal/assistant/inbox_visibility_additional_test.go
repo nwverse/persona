@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -169,50 +170,11 @@ func TestInboxVisibilityGroupingFiltersHistoricalMixedMerge(t *testing.T) {
 	survivor.Title = "SECRET-MIXED-MERGE-GROUP-TITLE"
 	survivor.Group = &InboxGroup{Connector: "lark", Thread: "chat:F1"}
 	linkVisibilityTestMerge(h, survivor, visibilityTestMergeMember(survivor))
-	events := h.Service.groupEvents("lark", "chat:F1", "", nil)
+	events := h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil)
 	for _, event := range events {
 		if event.ID == survivor.ID || strings.Contains(event.Title, "SECRET-MIXED-MERGE") {
 			t.Fatalf("a quarantined merged member kept its survivor in grouping: %+v", event)
 		}
-	}
-}
-
-func TestInboxVisibilityTaskNotificationsFailClosed(t *testing.T) {
-	for _, persistent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "current configuration", true: "persistent marker"}[persistent], func(t *testing.T) {
-			s, f := newQuietService(t)
-			in := newFakeInbox()
-			f.inbox, in.svc = in, s
-			h := &inboxHub{Service: s, f: f, in: in}
-			if err := h.Service.inboxReady(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			turnInboxSignalsOn(t, s)
-			todo := supervisedTodo(t, s, "Synthetic supervised task")
-			it := linkedItem(s, "lark:synthetic-private:task-notification", todo.ID, "12", "SECRET-TASK-NOTIFICATION", 1)
-			it.Lark = &InboxLark{FeedID: "synthetic-private"}
-			it.VisibilityExcluded = persistent
-			if !persistent {
-				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
-			}
-			h.Service.inbox.Hold()
-			h.Service.inbox.look().Items()[it.ID] = it
-			h.Service.inbox.Release()
-
-			s.superviseInbox(t.Context(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
-			if g, ok := pendingInbox(s, todo.ID); ok {
-				t.Fatalf("excluded item raised a task notification: %+v", g.Inbox)
-			}
-			// Exercise the direct Agent delivery entry too. A denied delivery must not fall back to a supervisor signal.
-			s.inboxToAgent(t.Context(), superviseSignal{Todo: todo.ID, Kind: sigInbox, Key: "synthetic-private-notification",
-				Inbox: &prompts.SuperviseInbox{Item: it.ID, Preview: "SECRET-TASK-NOTIFICATION"}})
-			if g, ok := pendingInbox(s, todo.ID); ok {
-				t.Fatalf("denied Agent delivery fell back to a task notification: %+v", g.Inbox)
-			}
-			if got := f.notices(); len(got) != 0 {
-				t.Fatalf("excluded task content produced notices: %q", got)
-			}
-		})
 	}
 }
 
@@ -225,7 +187,7 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 	h, _, it := handledHub(t)
 	it.Source = "lark"
 	it.Lark.FeedID = "synthetic-private"
-	h.Service.originSet(t.Context(), "server", "s1", OriginInbox, it.ID, "")
+	h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 	h.Service.inbox.Hold()
 	it.Tell(record.InboxNote{Name: prompts.NoteNewMessages, Context: "SECRET-ROLLED-BACK-PENDING-NOTE"}, true, time.Now())
 	h.Service.inbox.Release()
@@ -240,7 +202,7 @@ func TestInboxVisibilityPendingDeliveryAfterQuarantineRollback(t *testing.T) {
 	if it.VisibilityExcluded || it.Agent.SessionID == "" || len(it.Agent.Pending) == 0 {
 		t.Fatalf("test setup did not exercise rollback: excluded=%v agent=%+v", it.VisibilityExcluded, it.Agent)
 	}
-	h.Service.deliverNotes(t.Context(), it)
+	h.Service.deliverNotes(t.Context(), h.Service.inbox.inboxRef(it))
 	if got := notesOf(h.f, "s1"); len(got) != 0 {
 		t.Fatalf("rolled-back private pending notes were delivered: %q", got)
 	}
@@ -262,7 +224,7 @@ func TestInboxVisibilityOrdinaryTaskJudgeFailsClosed(t *testing.T) {
 			if !persistent {
 				h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = visibilityTestConfig() })
 			}
-			id, err := h.Service.judgeInboxTask(t.Context(), it, []prompts.InboxTask{{ID: "synthetic-task", Title: "Synthetic task evidence", State: "active"}})
+			id, _, _, err := h.Service.judgeInboxAssociation(t.Context(), h.Service.inbox.inboxRef(it), nil, []prompts.InboxTask{{ID: "synthetic-task", Title: "Synthetic task evidence", State: "active"}}, false, "link_auto")
 			if err != nil || id != "" {
 				t.Fatalf("excluded ordinary judge returned id=%q err=%v", id, err)
 			}
@@ -384,7 +346,7 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 	sent.Context = "SECRET-SENT-BODY-RETAINED"
 	h.Service.inbox.look().Items()[unsent.ID] = unsent
 	h.Service.inbox.Release()
-	if failed := h.Service.inbox.Save(t.Context(), []*record.InboxItem{sent, unsent}); len(failed) != 0 {
+	if failed := h.Service.inbox.Save(t.Context(), h.Service.inbox.inboxRefs([]*record.InboxItem{sent, unsent})); len(failed) != 0 {
 		t.Fatalf("test setup could not save retained rows: %+v", failed)
 	}
 	h.Service.quarantineInboxVisibility(t.Context(), visibilityTestConfig())

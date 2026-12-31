@@ -179,71 +179,6 @@ func TestPreviewOriginDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestPreviewOriginConfigValidation(t *testing.T) {
-	validBase := func() *Config {
-		return &Config{
-			Listen:    ":18660",
-			PublicURL: "https://hub.example.com",
-			Public:    PublicConfig{TLSListen: ":18662", Advertise: []string{"https://hub.example.com:18662"}},
-		}
-	}
-	if err := validBase().checkPreview(); err != nil {
-		t.Fatalf("empty preview config failed: %v", err)
-	}
-	okReverseProxy := validBase()
-	okReverseProxy.Public.TLSListen = ""
-	okReverseProxy.Preview = PreviewConfig{Domain: "preview.example.com", Port: 8443, AllowedAncestors: []string{"https://app.example.com"}}
-	if err := okReverseProxy.checkPreview(); err != nil {
-		t.Fatalf("valid reverse-proxy preview config failed: %v", err)
-	}
-	okHubTLS := validBase()
-	okHubTLS.Preview = PreviewConfig{Domain: "preview.example.com", CertFile: "/a.crt", KeyFile: "/a.key"}
-	if err := okHubTLS.checkPreview(); err != nil {
-		t.Fatalf("valid hub-TLS preview config failed: %v", err)
-	}
-
-	cases := []struct {
-		name   string
-		mutate func(*Config)
-	}{
-		{"wildcard prefix", func(c *Config) { c.Preview.Domain = "*.preview.example.com" }},
-		{"scheme in domain", func(c *Config) { c.Preview.Domain = "https://preview.example.com" }},
-		{"port in domain", func(c *Config) { c.Preview.Domain = "preview.example.com:443" }},
-		{"ip literal", func(c *Config) { c.Preview.Domain = "127.0.0.1" }},
-		{"single label", func(c *Config) { c.Preview.Domain = "localhost" }},
-		{"other fields without domain", func(c *Config) { c.Preview.Port = 8443 }},
-		{"cert without key", func(c *Config) { c.Preview = PreviewConfig{Domain: "preview.example.com", CertFile: "/a.crt"} }},
-		{"cert without tls_listen", func(c *Config) {
-			c.Public.TLSListen = ""
-			c.Preview = PreviewConfig{Domain: "preview.example.com", CertFile: "/a.crt", KeyFile: "/a.key"}
-		}},
-		{"bad port", func(c *Config) { c.Preview = PreviewConfig{Domain: "preview.example.com", Port: 70000} }},
-		{"overlaps public_url", func(c *Config) { c.Preview.Domain = "example.com" }},
-		{"equals public_url host", func(c *Config) { c.Preview.Domain = "hub.example.com" }},
-		{"overlaps advertise", func(c *Config) {
-			c.Public.Advertise = []string{"https://sub.preview.example.com:18662"}
-			c.Preview.Domain = "preview.example.com"
-		}},
-		{"overlaps sharing", func(c *Config) {
-			c.Sharing = &SharingConfig{PublicOrigin: "https://share.preview.example.com"}
-			c.Preview.Domain = "preview.example.com"
-		}},
-		{"invalid ancestor", func(c *Config) {
-			c.Preview = PreviewConfig{Domain: "preview.example.com", AllowedAncestors: []string{"https://hub.example.com/path"}}
-		}},
-		{"ancestor under preview domain", func(c *Config) {
-			c.Preview = PreviewConfig{Domain: "preview.example.com", AllowedAncestors: []string{"https://x.preview.example.com"}}
-		}},
-	}
-	for _, tc := range cases {
-		c := validBase()
-		tc.mutate(c)
-		if err := c.checkPreview(); err == nil {
-			t.Errorf("%s: expected error, got nil", tc.name)
-		}
-	}
-}
-
 func TestPreviewOriginLabelDeterminismAndIsolation(t *testing.T) {
 	dir := t.TempDir()
 	h1 := newPreviewOriginTestHub(t, dir, newPreviewTokenStore())
@@ -1481,7 +1416,6 @@ runProbes().catch((err) => {
 		version: "e2e",
 		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
-		calls:   map[string]chan proto.ToolResult{},
 	}
 	portNode(t, h, []proto.Session{{SessionID: "s1", Ports: []proto.Port{{Port: devPort, Title: "Dev"}, {Port: stoppedPort, Title: "Stopped"}}}})
 

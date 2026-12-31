@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,13 +25,13 @@ func TestDigestWaitsForTheMainConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
 	f.hello.Assistant.MachineID = "" // the hub is not reachable: no hello
 	f.mu.Unlock()
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "1", Detail: "做完了"})
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "1", Detail: "做完了"})
 	time.Sleep(10 * shortSuperviseTimings.gather) // the digest was due, and found nowhere to go
 	if n := f.notices(); len(n) != 0 {
 		t.Fatalf("sent with no main conversation: %q", n)
@@ -47,7 +50,7 @@ func TestDigestWaitsForTheMainConversation(t *testing.T) {
 // urgent is tried again in the urgent gap, not a full gap after the attempt that failed.
 func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 	st := &memStore{}
-	st.FailKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes.every = time.Hour // a review is not urgent: only the urgent gap brings it back within the test
 	ctx := context.Background()
@@ -56,16 +59,16 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
-	g := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "1", Detail: "做完了", At: time.Now().Add(-time.Minute)}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "1", Detail: "做完了", At: time.Now().Add(-time.Minute)}
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
-	b.pending[g.id()] = g
+	b.pending[g.ID()] = g
 	b.mu.Unlock()
 
 	s.sendDigest(ctx)
@@ -73,31 +76,31 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 	waitFor(t, "the signal kept", func() bool {
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		_, pending := b.pending[g.id()]
-		return pending && b.sent[g.id()] != g.Key
+		_, pending := b.pending[g.ID()]
+		return pending && b.sent[g.ID()] != g.Key
 	})
 	if n := f.notices(); len(n) != 0 {
 		t.Fatalf("sent into a busy conversation: %q", n)
 	}
 
-	st.FailKey(relayKey, nil)
-	waitFor(t, "the message queued once the queue reads", func() bool { return s.queuedFor("conv1") == 1 })
+	st.FailKey(relayStateKey, nil)
+	waitFor(t, "the message queued once the queue reads", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	idle := busy
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 && s.queuedFor("conv1") == 0 })
+	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 && s.relays.QueueCount("conv1") == 0 })
 	if n := f.notices()[0]; !strings.Contains(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}
 	// Nothing is left to send it again: the signal no longer waits, it is marked told (a later sweep skips it) and the
 	// queue is empty.
 	b.mu.Lock()
-	_, pending := b.pending[g.id()]
-	told := b.sent[g.id()] == g.Key
+	_, pending := b.pending[g.ID()]
+	told := b.sent[g.ID()] == g.Key
 	b.mu.Unlock()
-	if pending || !told || s.queuedFor("conv1") != 0 {
-		t.Fatalf("after it went out: pending %v, told %v, %d queued", pending, told, s.queuedFor("conv1"))
+	if pending || !told || s.relays.QueueCount("conv1") != 0 {
+		t.Fatalf("after it went out: pending %v, told %v, %d queued", pending, told, s.relays.QueueCount("conv1"))
 	}
 }
 
@@ -105,23 +108,23 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 // report joins them, so neither question is lost. A message that went out meanwhile stays the last one.
 func TestDigestUnqueuedKeepsNewerSignals(t *testing.T) {
 	st := &memStore{}
-	st.FailKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, _ := newQuietServiceOn(t, st)
 	s.superviseTimes.urgent = time.Hour // the retry stays off while the test looks
-	stalled := superviseSignal{Todo: "a", Kind: sigStalled, Key: "1", Minutes: 25}
-	newer := superviseSignal{Todo: "a", Kind: sigStalled, Key: "2", Minutes: 40}
-	asked := superviseSignal{Todo: "b", Kind: sigReport, Report: upReportQuestion, Key: "1", Detail: "用哪个分支？"}
-	again := superviseSignal{Todo: "b", Kind: sigReport, Report: upReportQuestion, Key: "2", Detail: "要不要补测试？"}
+	stalled := supervisequeue.Signal{Todo: "a", Kind: supervisequeue.SigStalled, Key: "1", Minutes: 25}
+	newer := supervisequeue.Signal{Todo: "a", Kind: supervisequeue.SigStalled, Key: "2", Minutes: 40}
+	asked := supervisequeue.Signal{Todo: "b", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "1", Detail: "用哪个分支？"}
+	again := supervisequeue.Signal{Todo: "b", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "2", Detail: "要不要补测试？"}
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
-	b.sent[stalled.id()], b.sent[asked.id()] = stalled.Key, asked.Key
-	b.pending[newer.id()], b.pending[again.id()] = newer, again
+	b.sent[stalled.ID()], b.sent[asked.ID()] = stalled.Key, asked.Key
+	b.pending[newer.ID()], b.pending[again.ID()] = newer, again
 	at := time.Now().Add(-time.Minute)
 	later := at.Add(30 * time.Second)
 	b.last = later
 	b.mu.Unlock()
-	if s.queueDigest("conv1", relayMsg{Tool: superviseTool}, []superviseSignal{stalled, asked}, at, time.Time{}) {
+	if s.queueDigest("conv1", relay.Message{Tool: relay.SuperviseTool}, []supervisequeue.Signal{stalled, asked}, at, time.Time{}) {
 		t.Fatal("queued with the relay queue unreadable")
 	}
 	b.mu.Lock()
@@ -129,10 +132,10 @@ func TestDigestUnqueuedKeepsNewerSignals(t *testing.T) {
 	if !b.last.Equal(later) {
 		t.Errorf("last = %v; want the message that went out meanwhile (%v)", b.last, later)
 	}
-	if g := b.pending[stalled.id()]; g.Key != "2" || g.Minutes != 40 {
+	if g := b.pending[stalled.ID()]; g.Key != "2" || g.Minutes != 40 {
 		t.Errorf("stalled = %+v; want the newer one", g)
 	}
-	if g := b.pending[asked.id()]; g.Key != "2" || !strings.Contains(g.Detail, asked.Detail) || !strings.Contains(g.Detail, again.Detail) {
+	if g := b.pending[asked.ID()]; g.Key != "2" || !strings.Contains(g.Detail, asked.Detail) || !strings.Contains(g.Detail, again.Detail) {
 		t.Errorf("report = %+v; want both questions", g)
 	}
 	if len(b.sent) != 0 {

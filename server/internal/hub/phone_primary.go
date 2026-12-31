@@ -37,9 +37,7 @@ func (h *Hub) phoneDeviceHints() (hints phoneDeviceHints) {
 	hints.appsOS = taskcaps.AppsOS(h.apps.byCred)
 	h.apps.mu.Unlock()
 	if h.push != nil {
-		h.push.mu.Lock()
-		hints.pushPad = taskcaps.PushIPads(h.push.devices)
-		h.push.mu.Unlock()
+		hints.pushPad = taskcaps.PushIPads(h.push.Snapshot())
 	}
 	return hints
 }
@@ -79,7 +77,7 @@ func (h *Hub) onlyIPadConnected() (string, bool) {
 			return "", false
 		}
 	}
-	if taskcaps.KnowsPhone(h.clientOS, h.isDeviceRevoked) || taskcaps.KnowsPhone(hints.appsOS, h.isDeviceRevoked) {
+	if taskcaps.KnowsPhone(h.clientOS, h.devtok.devices.Revoked) || taskcaps.KnowsPhone(hints.appsOS, h.devtok.devices.Revoked) {
 		return "", false
 	}
 	return ipad.name, true

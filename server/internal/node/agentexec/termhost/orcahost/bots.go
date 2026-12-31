@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -19,8 +20,9 @@ import (
 // Orca's bots in the bridge (docs/integrations/orca.md "Bots found on a computer", #16891). Every orcaBotsPoll
 // the bridge reads the computer's bots (bots.roster), each one's chats (bots.chats) and its items waiting on the owner
 // (bots.items.list), all on Orca's local socket. Two things come of it:
-//   - an item's open question becomes one question card on the session of the chat it was raised in (the bot's open
-//     Home Chat when that chat is not listed or listed closed), deduplicated by the item and the question, taken down
+//   - an item's open question becomes one question card on the session of the chat it was raised in, also while that
+//     one is listed closed (it folds under the bot's open Home Chat, whose chat shows the card too), or on the open Home
+//     Chat when no list has it (cardSession), deduplicated by the item and the question, taken down
 //     when the item no longer waits on that question, and answered back to the bot (bots_answer.go). An answer the bot
 //     did not get has the question offered again, saying why, as the prompts' are (ask);
 //   - the sessions a bot runs on its own in its home folder (Look around, Tidy-up, and its earlier Home Chats) fold under
@@ -104,23 +106,37 @@ func LinkBotRuns(list []proto.Session, homes *BotHomes) {
 	if len(allHomes) == 0 {
 		return // no bot home known (from the bridge or a listed Orca Home Chat): nothing to fold, so no index of the list
 	}
-	listed := make(map[string]bool, len(list))
+	// The rows know a new Home Chat before the bots' list does, read every orcaBotsPoll: it takes over at once. Else it
+	// would fold under the one it replaced, which folds under it now if it is closed.
+	replaced := map[string]bool{}
 	for i := range list {
-		listed[list[i].SessionID] = true
+		if s := &list[i]; !openHomeRow(s) {
+			continue
+		} else if at := slices.IndexFunc(allHomes, func(h orcaBotHome) bool { return h.session != "" && h.of(s) }); at >= 0 {
+			replaced[allHomes[at].session] = true
+			allHomes[at].session = s.SessionID
+		}
+	}
+	open := make(map[string]bool, len(list)) // the listed ones, closed ones as false
+	for i := range list {
+		open[list[i].SessionID] = list[i].Status != proto.StatusOffline
 	}
 	for i := range list {
 		s := &list[i]
 		if s.IsSubagent || s.Assistant {
 			continue
 		}
-		for _, home := range allHomes {
-			if home.session != "" && home.session == s.SessionID {
-				if s.Bot() == nil && (home.botID != "" || home.botName != "") {
-					s.SetBot(&proto.BotRef{ID: home.botID, Name: home.botName, Home: true})
-					s.Asks, s.AsksRead = "", true
-				}
-				continue
+		if at := slices.IndexFunc(allHomes, func(h orcaBotHome) bool { return h.session != "" && h.session == s.SessionID }); at >= 0 {
+			if home := allHomes[at]; s.Bot() == nil && (home.botID != "" || home.botName != "") {
+				s.SetBot(&proto.BotRef{ID: home.botID, Name: home.botName, Home: true})
+				s.Asks, s.AsksRead = "", true
 			}
+			continue // other chats fold under it, and it under none, so no two fold under each other
+		}
+		if openHomeRow(s) {
+			continue
+		}
+		for _, home := range allHomes {
 			if underFolder(s.Cwd, home.folder) || underFolder(s.WorkspaceCwd, home.folder) {
 				if cur := s.Bot(); cur == nil && (home.botID != "" || home.botName != "") {
 					s.SetBot(&proto.BotRef{ID: home.botID, Name: home.botName, Home: false})
@@ -130,13 +146,29 @@ func LinkBotRuns(list []proto.Session, homes *BotHomes) {
 					cp.ID = home.botID
 					s.SetBot(&cp)
 				}
-				if s.ParentAgentID() == "" && !keep[s.SessionID] && home.session != "" && listed[home.session] {
+				// Under a Home Chat that is closed no open chat folds: it may be the one that replaces it, not marked so yet.
+				homeOpen, listed := open[home.session]
+				apart := keep[s.SessionID] && (open[s.SessionID] || !replaced[s.SessionID])
+				if s.ParentAgentID() == "" && !apart && home.session != "" && listed && (homeOpen || !open[s.SessionID]) {
 					s.SetParentAgentID(home.session)
 				}
 				break
 			}
 		}
 	}
+}
+
+// openHomeRow: s is a bot's open Home Chat, as its row says.
+func openHomeRow(s *proto.Session) bool {
+	return s.IsBotHome() && s.Host == proto.EngineOrca && s.Status != proto.StatusOffline
+}
+
+// of: s is a chat of h's bot, by the bot's id, or by its folder where one of them does not know the id yet.
+func (h orcaBotHome) of(s *proto.Session) bool {
+	if b := s.Bot(); b != nil && b.ID != "" && h.botID != "" {
+		return b.ID == h.botID
+	}
+	return h.folder != "" && filepath.Clean(firstOf(s.Cwd, s.WorkspaceCwd)) == h.folder
 }
 
 // underFolder: dir is folder or under it.
@@ -151,6 +183,8 @@ func underFolder(dir, folder string) bool {
 // orcaItemAsk is one item question put on the phone.
 type orcaItemAsk struct {
 	bot     string             // the bot's Orca id: its cards are only taken down after its items were read
+	card    string             // the id of its card, up now or when the node stopped; "" when the next is a new one
+	session string             // the Persona session that card is on: the hub takes it for the same card nowhere else
 	cancel  context.CancelFunc // takes its card off the phone; nil while it has none there
 	retryAt time.Time          // the node could not take it, or the bot did not get its answer: go on with it then
 	attempt int                // how many times it was put on the phone before; each time under its own card id
@@ -170,6 +204,26 @@ type botChatMeta struct {
 	homes       map[string]bool
 	folderIDs   map[string]proto.OrcaRef
 	folderNames map[string]string
+	untitled    map[string]proto.OrcaRef // the chats, closed ones too, that Orca has no name for, by their bot's id
+	nobodys     map[string]bool          // the open chats that are no bot's (nobodysOf)
+}
+
+// nobodysOf are those of chats, open in Orca now, that are no bot's: Orca has just listed all chats of all its bots, ofBots, without
+// them, and has them in no workspace of a bot's. It takes a complete list, read after chats: that a chat is not in one that is not, or
+// that Orca does not have a chat open any more, says nothing.
+func nobodysOf(chats []orcaChat, ofBots map[string]proto.BotRef, homes []orcaBotHome) map[string]bool {
+	nobodys := map[string]bool{}
+	for _, c := range chats {
+		// A recorded false withdraws an earlier finding. An absent chat was not checked.
+		_, ofBot := ofBots[c.orca]
+		nobodys[c.orca] = c.tree.Path != "" && c.tree.Bot == "" && !c.tree.BotHome && !ofBot &&
+			!slices.ContainsFunc(homes, func(h orcaBotHome) bool { return UnderBot(c.tree.Path, h.folder) })
+	}
+	return nobodys
+}
+
+func (m *botChatMeta) isNobodys(orca string) bool {
+	return m != nil && m.nobodys[orca] && m.botIDs[orca] == ""
 }
 
 func (m *botChatMeta) botNameFor(orca string) (string, bool) {
@@ -205,12 +259,90 @@ func (m *botChatMeta) titleFor(orca string) string {
 
 func (m *botChatMeta) isHome(orca string) bool { return m != nil && m.homes[orca] }
 
+// unnamed: nobody has named the chat orca of agent's, by the bots' list, and title is what Orca shows for such a chat:
+// nothing, the word it has for a Home Chat, or "<Agent> Chat". Any other title is the chat's own.
+func (m *botChatMeta) unnamed(orca, agent, title string) bool {
+	if m == nil || m.untitled[orca] == "" {
+		return false
+	}
+	name, tab := strings.CutSuffix(title, " Chat")
+	plain := strings.NewReplacer(" ", "", "-", "")
+	return title == "" || title == homeTitle || tab && strings.Contains(strings.ToLower(plain.Replace(name)), plain.Replace(agent))
+}
+
+func newBotChatMeta() *botChatMeta {
+	return &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{},
+		homes: map[string]bool{}, folderIDs: map[string]proto.OrcaRef{}, folderNames: map[string]string{}, untitled: map[string]proto.OrcaRef{}}
+}
+
+// take puts in m what Orca just said of bot's chats (BotChatTitles); folder is the bot's home folder, "" when not known.
+func (m *botChatMeta) take(bot *proto.OrcaBot, folder string, open []proto.OrcaRef, titles map[proto.OrcaRef]string, untitled []proto.OrcaRef) {
+	name := strings.TrimSpace(bot.Name)
+	chat := func(id, title string) {
+		m.botIDs[id] = bot.BotID
+		if name != "" {
+			m.names[id] = name
+		}
+		if title = strings.TrimSpace(title); title != "" {
+			m.titles[id] = title
+		}
+	}
+	for _, o := range untitled {
+		m.untitled[string(o)] = bot.BotID
+	}
+	for _, o := range open {
+		chat(string(o), titles[o])
+	}
+	if home := string(bot.HomeSessionID); home != "" {
+		chat(home, bot.HomeTitle)
+		m.homes[home] = true
+	}
+	if folder != "" {
+		m.folderIDs[folder] = bot.BotID
+		if name != "" {
+			m.folderNames[folder] = name
+		}
+	}
+}
+
+// copyOf puts in m what o has of the bots of answers for.
+func (m *botChatMeta) copyOf(o *botChatMeta, of func(bot proto.OrcaRef) bool) {
+	for id, owner := range o.botIDs {
+		if !of(owner) {
+			continue
+		}
+		m.botIDs[id], m.homes[id] = owner, o.homes[id]
+		if name, ok := o.names[id]; ok {
+			m.names[id] = name
+		}
+		if title, ok := o.titles[id]; ok {
+			m.titles[id] = title
+		}
+	}
+	for id, owner := range o.untitled {
+		if of(owner) {
+			m.untitled[id] = owner
+		}
+	}
+	m.nobodys = o.nobodys
+	for folder, owner := range o.folderIDs {
+		if !of(owner) {
+			continue
+		}
+		m.folderIDs[folder] = owner
+		if name, ok := o.folderNames[folder]; ok {
+			m.folderNames[folder] = name
+		}
+	}
+}
+
 func (m *botChatMeta) same(o *botChatMeta) bool {
 	if m == nil || o == nil {
 		return m == o
 	}
 	return maps.Equal(m.names, o.names) && maps.Equal(m.titles, o.titles) && maps.Equal(m.botIDs, o.botIDs) &&
-		maps.Equal(m.homes, o.homes) && maps.Equal(m.folderIDs, o.folderIDs) && maps.Equal(m.folderNames, o.folderNames)
+		maps.Equal(m.homes, o.homes) && maps.Equal(m.folderIDs, o.folderIDs) && maps.Equal(m.folderNames, o.folderNames) &&
+		maps.Equal(m.untitled, o.untitled) && maps.Equal(m.nobodys, o.nobodys)
 }
 
 // orcaBotsState is the bridge's part for the bots.
@@ -223,9 +355,20 @@ type orcaBotsState struct {
 	known     sync.Once  // asks has what the bridge before this one kept (knownItems)
 	keeping   sync.Mutex // one keepItems at a time; taken before mu
 	homes     *BotHomes
+	own       map[string]time.Time // the chats opened or started from here for a bot (keepOwn), by Orca session, and when
+	seen      map[string]bool      // a bot's own chats that recheckBots found opened, until a read of all bots has them (keepOwn)
+	telling   sync.Mutex           // one publishBotHomes at a time; taken before mu
 	meta      *botChatMeta
+	edits     int    // how often what meta says was changed: who read it before then may know less (setMeta, amend)
 	logged    bool   // a failed read was logged (one line until a read works again)
 	noComment string // the Orca runtime (its id) that takes no owner's comment from this socket (takesNoComment)
+}
+
+// readSoon has the bots read again when this refresh ends.
+func (st *orcaBotsState) readSoon() {
+	st.mu.Lock()
+	st.at = time.Time{}
+	st.mu.Unlock()
 }
 
 func (st *orcaBotsState) botMeta() *botChatMeta {
@@ -234,12 +377,125 @@ func (st *orcaBotsState) botMeta() *botChatMeta {
 	return st.meta
 }
 
-func (st *orcaBotsState) setMeta(meta *botChatMeta) bool {
+// setMeta takes meta, which was read since botMetaSince answered edits. What was learned meanwhile stays: stale then.
+func (st *orcaBotsState) setMeta(meta *botChatMeta, edits int) (changed, stale bool) {
 	st.mu.Lock()
-	changed := !st.meta.same(meta)
+	defer st.mu.Unlock()
+	if st.edits != edits {
+		return false, true
+	}
+	if changed = !st.meta.same(meta); changed {
+		st.edits++
+	}
+	st.meta, st.seen = meta, nil
+	return changed, false
+}
+
+// botMetaSince is botMeta, with how often it was edited (setMeta).
+func (st *orcaBotsState) botMetaSince() (*botChatMeta, int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.meta, st.edits
+}
+
+// recheckBots reads now the chats of each bot of whose chats one was opened or closed since the last refresh, for the names
+// and the fold of this one (#50482): only Orca's list says whether somebody named a chat, which is the Home Chat, and which
+// the bot started by itself. The list of all bots is read after the refresh, so what it says comes with the next. It makes
+// up for a read that fails here.
+func (b *Bridge) recheckBots(ctx context.Context, chats []orcaChat) {
+	ctx, cancel := context.WithTimeout(ctx, botsRecheckWait)
+	defer cancel()
+	for range botsRecheckTries {
+		if b.recheckedBots(ctx, chats) {
+			return
+		}
+	}
+}
+
+// recheckedBots is one try of recheckBots; false when something else was learned of the bots while it read.
+func (b *Bridge) recheckedBots(ctx context.Context, chats []orcaChat) bool {
+	known, edits := b.bots.botMetaSince()
+	if known == nil {
+		return true
+	}
+	moved, open := map[proto.OrcaRef]bool{}, map[string]bool{}
+	var opened []string
+	b.told.mu.Lock()
+	for _, c := range chats {
+		if !known.botHome(c.tree) {
+			continue
+		}
+		if open[c.orca] = true; !b.told.open[c.orca] {
+			opened = append(opened, c.orca)
+			moved[known.folderIDs[filepath.Clean(c.tree.Path)]] = true
+		}
+	}
+	for orca := range b.told.open {
+		if !open[orca] {
+			moved[known.botIDs[orca]] = true
+		}
+	}
+	b.told.mu.Unlock()
+	delete(moved, "") // of a bot the list did not have yet, or a run
+	meta := newBotChatMeta()
+	for id := range moved {
+		bot, folder := known.bot(id)
+		if open, titles, untitled, _, err := b.c.BotChatTitles(ctx, &bot); err == nil {
+			meta.take(&bot, folder, open, titles, untitled)
+		} else {
+			delete(moved, id)
+		}
+	}
+	if len(moved) == 0 {
+		return true
+	}
+	meta.copyOf(known, func(owner proto.OrcaRef) bool { return !moved[owner] })
+	return b.bots.amend(meta, edits, opened)
+}
+
+// botsRecheckWait is how long a refresh waits for Orca's list of a bot's chats, which it answers in a few milliseconds.
+const botsRecheckWait = time.Second
+
+// botsRecheckTries is how often a refresh reads the bots' chats when something else was learned of the bots meanwhile: by a
+// read of all of them that ended, of which there is one at a time, or by a chat named or started from here.
+const botsRecheckTries = 3
+
+// amend is setMeta for some of the bots, the others as they were when botMetaSince answered edits; false, and nothing is
+// changed, when anything else was learned of any since (#50569). A read of all bots that is under way is from before it, and
+// comes to nothing. The chats opened that are the bot's own are kept apart from its runs at once, before a read of all bots
+// says so (keepOwn).
+func (st *orcaBotsState) amend(meta *botChatMeta, edits int, opened []string) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.edits != edits {
+		return false
+	}
 	st.meta = meta
-	st.mu.Unlock()
-	return changed
+	st.edits++
+	seen := map[string]bool{}
+	for _, orca := range append(slices.Collect(maps.Keys(st.seen)), opened...) {
+		if meta.botIDs[orca] != "" {
+			seen[orca] = true
+		}
+	}
+	st.seen = seen
+	return true
+}
+
+// bot is what m knows of the bot id: its name, and its home folder ("" while it does not know that).
+func (m *botChatMeta) bot(id proto.OrcaRef) (bot proto.OrcaBot, folder string) {
+	bot.BotID = id
+	for dir, owner := range m.folderIDs {
+		if owner == id {
+			return proto.OrcaBot{BotID: id, Name: m.folderNames[dir]}, dir
+		}
+	}
+	for chat, owner := range m.botIDs {
+		if owner == id {
+			bot.Name = firstOf(bot.Name, m.names[chat])
+		}
+	}
+	return bot, ""
 }
 
 func (st *orcaBotsState) noteRename(orca, title string) {
@@ -247,10 +503,11 @@ func (st *orcaBotsState) noteRename(orca, title string) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.at = time.Time{}
+	st.edits++
 	if st.meta == nil {
 		return
 	}
-	if _, ok := st.meta.names[orca]; !ok {
+	if _, ok := st.meta.names[orca]; !ok && st.meta.untitled[orca] == "" {
 		return
 	}
 	titles := maps.Clone(st.meta.titles)
@@ -262,8 +519,32 @@ func (st *orcaBotsState) noteRename(orca, title string) {
 	} else {
 		titles[orca] = trimmed
 	}
-	st.meta = &botChatMeta{names: st.meta.names, titles: titles, botIDs: st.meta.botIDs, homes: st.meta.homes,
-		folderIDs: st.meta.folderIDs, folderNames: st.meta.folderNames}
+	next := *st.meta
+	next.titles = titles
+	if trimmed != "" {
+		next.untitled = maps.Clone(next.untitled)
+		delete(next.untitled, orca)
+	}
+	st.meta = &next
+}
+
+// noteStarted has the chat orca, just started for bot, known as one of its chats without a name before the bots' list is
+// read again, which is due now: the first list that has it is right about both.
+func (st *orcaBotsState) noteStarted(bot proto.OrcaRef, orca string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.at = time.Time{}
+	st.edits++
+	if st.meta == nil || st.meta.botIDs[orca] == bot { // one that Orca reused is known
+		return
+	}
+	next := *st.meta
+	next.botIDs, next.untitled = maps.Clone(next.botIDs), maps.Clone(next.untitled)
+	if next.untitled == nil {
+		next.untitled = map[string]proto.OrcaRef{}
+	}
+	next.botIDs[orca], next.untitled[orca] = bot, bot
+	st.meta = &next
 }
 
 // botsTick starts a read of the bots when orcaBotsPoll has passed since the last one and none runs: off the refresh
@@ -293,10 +574,13 @@ func (b *Bridge) botsTick(ctx context.Context, chats []orcaChat, orcaOf map[stri
 // readBots reads the bots once and brings the cards and the fold in step with them.
 func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[string]string, closed map[string]bool) {
 	b.knownItems()
+	prev, edits := b.bots.botMetaSince()
 	bots, err := b.c.Bots(ctx)
 	switch {
 	case errors.Is(err, orcart.ErrNotRunning), orcart.IsCode(err, "method_not_found"), orcart.IsCode(err, "method_not_supported"):
-		b.bots.setMeta(nil)
+		if _, stale := b.bots.setMeta(nil, edits); stale {
+			b.bots.readSoon()
+		}
 		b.publishBotHomes(nil)
 		b.settleItemCards(nil, nil)
 		return
@@ -317,75 +601,34 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 			folderOf[c.orca] = filepath.Clean(c.tree.Path)
 		}
 	}
-	prev := b.bots.botMeta()
-	homes := &BotHomes{keep: map[string]bool{}}
-	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{},
-		homes: map[string]bool{}, folderIDs: map[string]proto.OrcaRef{}, folderNames: map[string]string{}}
+	homes, meta := &BotHomes{keep: map[string]bool{}}, newBotChatMeta()
 	live := map[string]bool{}    // the questions waiting now, and whether a chat Persona lists can hold their card
 	waiting := map[string]bool{} // the items waiting on the owner, by the question they ask
 	read := map[string]bool{}    // the bots whose items were read
+	ofBots, complete := map[string]proto.BotRef{}, true
 	for i := range bots {
 		bot := &bots[i]
 		botName := strings.TrimSpace(bot.Name)
-		if open, chatTitles, err := b.c.BotChatTitles(ctx, bot); err == nil {
+		if open, titles, untitled, all, err := b.c.BotChatTitles(ctx, bot); err == nil {
+			for _, o := range all {
+				ofBots[string(o)] = proto.BotRef{ID: proto.BotID(bot.BotID), Name: botName}
+			}
 			for _, o := range open {
-				id := string(o)
-				if p := personaOf[id]; p != "" {
+				if p := personaOf[string(o)]; p != "" {
 					homes.keep[p] = true
-				}
-				meta.botIDs[id] = bot.BotID
-				if botName != "" {
-					meta.names[id] = botName
-				}
-				if title := strings.TrimSpace(chatTitles[o]); title != "" {
-					meta.titles[id] = title
 				}
 			}
 			home := string(bot.HomeSessionID)
-			if home != "" {
-				meta.botIDs[home], meta.homes[home] = bot.BotID, true
-				if botName != "" {
-					meta.names[home] = botName
-				}
-				if title := strings.TrimSpace(bot.HomeTitle); title != "" {
-					meta.titles[home] = title
-				}
-			}
 			folder := folderOf[home]
 			if folder == "" && bot.Folder != "" {
 				folder = filepath.Clean(bot.Folder)
 			}
-			if folder != "" {
-				meta.folderIDs[folder] = bot.BotID
-				if botName != "" {
-					meta.folderNames[folder] = botName
-				}
-				if p := personaOf[home]; p != "" || bot.BotID != "" || botName != "" {
-					homes.homes = append(homes.homes, orcaBotHome{folder: folder, session: p, botID: proto.BotID(bot.BotID), botName: botName})
-				}
+			meta.take(bot, folder, open, titles, untitled)
+			if p := personaOf[home]; folder != "" && (p != "" || bot.BotID != "" || botName != "") {
+				homes.homes = append(homes.homes, orcaBotHome{folder: folder, session: p, botID: proto.BotID(bot.BotID), botName: botName})
 			}
-		} else if prev != nil {
-			for id, owner := range prev.botIDs {
-				if owner != bot.BotID {
-					continue
-				}
-				meta.botIDs[id], meta.homes[id] = owner, prev.homes[id]
-				if name, ok := prev.names[id]; ok {
-					meta.names[id] = name
-				}
-				if title, ok := prev.titles[id]; ok {
-					meta.titles[id] = title
-				}
-			}
-			for folder, owner := range prev.folderIDs {
-				if owner != bot.BotID {
-					continue
-				}
-				meta.folderIDs[folder] = owner
-				if name, ok := prev.folderNames[folder]; ok {
-					meta.folderNames[folder] = name
-				}
-			}
+		} else if complete = false; prev != nil {
+			meta.copyOf(prev, func(owner proto.OrcaRef) bool { return owner == bot.BotID })
 		}
 		items, err := b.c.BotItems(ctx, bot.BotID, proto.OrcaItemNeedsYou)
 		if err != nil {
@@ -400,16 +643,15 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 				continue
 			}
 			waiting[orcaItemKey(it)] = true
-			persona := personaOf[string(it.ChatSessionID)]
-			if home := personaOf[string(bot.HomeSessionID)]; home != "" && (persona == "" || closed[persona]) {
-				persona = home // raised in a chat Persona does not list, or lists closed: the bot's open Home Chat
-			}
+			home := string(bot.HomeSessionID)
+			persona := cardSession(personaOf, string(it.ChatSessionID), home)
 			key := orcaItemKey(it)
 			live[key] = persona != ""
 			if persona == "" {
 				continue // no home in Persona's list: Orca's own panel holds it
 			}
-			b.offerItem(ctx, key, string(bot.BotID), persona, it)
+			b.offerItem(ctx, key, itemPlace{session: persona, closed: closed[persona], listed: personaOf,
+				bot: proto.BotRef{ID: proto.BotID(bot.BotID), Name: botName, Home: persona == personaOf[home]}}, it)
 		}
 	}
 	b.bots.mu.Lock()
@@ -419,17 +661,26 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 		}
 	}
 	b.bots.mu.Unlock()
+	if complete {
+		meta.nobodys = nobodysOf(chats, ofBots, homes.homes)
+	}
 	slices.SortFunc(homes.homes, func(a, b orcaBotHome) int { return strings.Compare(a.folder, b.folder) })
 	if ctx.Err() != nil {
 		return
 	}
-	if b.bots.setMeta(meta) && b.wake != nil {
+	changed, stale := b.bots.setMeta(meta, edits)
+	if stale {
+		b.bots.readSoon()
+		return // what it read is from before a refresh or a call that knows better
+	}
+	if changed && b.wake != nil {
 		select {
 		case b.wake <- struct{}{}:
 		default:
 		}
 	}
 	b.publishBotHomes(homes)
+	b.local.BotsChanged(ofBots) // the manager may have been told that one is nobody's
 	b.settleItemCards(live, read)
 	b.tellItems(bots, waiting)
 }
@@ -444,18 +695,57 @@ func (b *Bridge) noteBotsFailure(err error) {
 	}
 }
 
-// publishBotHomes keeps homes for the session list and has the list pushed again when the fold changed.
+// publishBotHomes keeps homes for the session list and has the list pushed again when the fold changed. The chats opened
+// or started from here are kept apart whether or not the bots' list, read a moment before, has them.
 func (b *Bridge) publishBotHomes(homes *BotHomes) {
+	b.bots.telling.Lock()
+	defer b.bots.telling.Unlock()
+	b.tellBotHomes(homes)
+}
+
+// botOwnKeep is how long a chat opened or started from here is kept apart on this side's word: the bots' list has it by
+// then.
+const botOwnKeep = time.Minute
+
+// keepOwn has the chats just opened, here (own) or in Orca (seen), kept apart from the bot's runs in the first list they are
+// in, which is about to be pushed: a list that folds one shows it in its place only after the next.
+func (b *Bridge) keepOwn() {
+	b.bots.telling.Lock()
+	defer b.bots.telling.Unlock()
+	b.bots.mu.Lock()
+	homes, none := b.bots.homes, len(b.bots.own) == 0 && len(b.bots.seen) == 0
+	b.bots.mu.Unlock()
+	if !none && homes != nil {
+		b.tellBotHomes(homes)
+	}
+}
+
+// tellBotHomes is publishBotHomes for a caller that holds telling.
+func (b *Bridge) tellBotHomes(homes *BotHomes) {
 	if homes != nil && len(homes.homes) == 0 {
 		homes = nil
 	}
+	if homes != nil {
+		homes = &BotHomes{homes: homes.homes, keep: maps.Clone(homes.keep)}
+		sessions := b.sessions()
+		b.bots.mu.Lock()
+		maps.DeleteFunc(b.bots.own, func(_ string, at time.Time) bool { return b.now().Sub(at) > botOwnKeep })
+		for _, orca := range slices.AppendSeq(slices.Collect(maps.Keys(b.bots.own)), maps.Keys(b.bots.seen)) {
+			if session := sessions[orca]; session != "" {
+				homes.keep[session] = true
+			}
+		}
+		b.bots.mu.Unlock()
+	}
 	b.bots.mu.Lock()
 	changed := !b.bots.homes.Same(homes)
-	b.bots.homes = homes
 	b.bots.mu.Unlock()
 	if changed {
 		b.local.PublishBotHomes(homes)
 	}
+	b.bots.mu.Lock()
+	b.bots.homes = homes // once the node has them: whoever waits for a new chat to be the bot's own looks here
+	b.bots.mu.Unlock()
 }
 
 // orcaItemKey names one question of one item: a new question on the same item is another card.
@@ -476,7 +766,8 @@ func (b *Bridge) settleItemCards(live, read map[string]bool) {
 		}
 		if a.cancel != nil {
 			a.cancel() // its goroutine takes the card off the phone and hears how it ended (itemCardEnded)
-			a.cancel, a.attempt = nil, a.attempt+1
+			a.cancel = nil
+			a.over()
 		}
 		if read != nil && !waits {
 			delete(b.bots.asks, key)
@@ -486,13 +777,51 @@ func (b *Bridge) settleItemCards(live, read map[string]bool) {
 	b.keepItems()
 }
 
+// over ends a's card: the next one is another.
+func (a *orcaItemAsk) over() { a.attempt, a.card, a.session = a.attempt+1, "", "" }
+
+// itemPlace is where an item's card goes: the Persona session, whether that is of a chat Orca has closed, and whose it
+// is.
+type itemPlace struct {
+	session string
+	closed  bool
+	bot     proto.BotRef
+	listed  map[string]string // the sessions listed now: Orca session → Persona session
+}
+
+func (p itemPlace) lists(session string) bool {
+	for _, listed := range p.listed {
+		if listed == session {
+			return true
+		}
+	}
+	return false
+}
+
 // offerItem puts one item question on the phone unless it is there already, or was answered, handed back or expired.
 // An answer the bot did not get is never dropped: while the item still waits on the question, the next read puts it on
-// the phone again as a new card that says why (settleItem), or first sends an answer Orca may have taken once more.
-func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it proto.OrcaBotItem) {
+// the phone again as a new card that says why (settleItem), or first sends an answer Orca may have taken once more. One
+// whose place is another session by now is taken down and put up there by the read after its end is known: opening a chat
+// no list had brings its question along. One that was up when the node stopped is asked for as it was, wherever its place
+// is by now: the owner may have answered it meanwhile.
+func (b *Bridge) offerItem(ctx context.Context, key string, place itemPlace, it proto.OrcaBotItem) {
 	b.bots.mu.Lock()
-	mine := &orcaItemAsk{bot: bot}
+	mine := &orcaItemAsk{bot: string(place.bot.ID)}
 	if a := b.bots.asks[key]; a != nil {
+		if a.cancel != nil && a.session != place.session {
+			a.cancel()
+			a.cancel = nil
+			a.over()
+			b.bots.mu.Unlock()
+			return
+		}
+		if a.card != "" && !place.lists(a.session) {
+			// No list has the session its card was on when the node stopped, so nobody can be asked how that ended. The owner
+			// may have answered it: the next card says that this is not clear.
+			a.over()
+			a.failed = firstOf(a.failed, i18n.T(orcaItemLang(it, ""), "node-orca-items.unknown"))
+		}
+		mine.card, mine.session = a.card, a.session
 		if a.done || a.retryAt.IsZero() || b.now().Before(a.retryAt) {
 			b.bots.mu.Unlock()
 			return
@@ -502,15 +831,36 @@ func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it pro
 	b.bots.asks[key] = mine
 	if m := mine.answer; m != nil {
 		b.bots.mu.Unlock()
-		b.bots.wg.Go(func() { b.sendItemMessage(ctx, key, mine, *m) })
+		b.bots.wg.Go(func() {
+			switch refused, known := b.refusesBot(proto.OrcaRef(mine.bot)); {
+			case refused: // whether it arrived stays open, and the question is left to Orca
+				b.settleItem(key, mine, "")
+			case !known:
+				b.holdAnswer(key, mine, *m, b.now())
+			default:
+				b.sendItemMessage(ctx, key, mine, *m)
+			}
+		})
 		return
 	}
-	ix := orcaItemInteraction(persona, it)
-	ix.ID = orcaItemCardID(key, mine.attempt)
+	earlier := ""
+	if mine.card == "" {
+		mine.card, mine.session = orcaItemCardID(key, mine.attempt), place.session
+		if place.closed {
+			// An earlier Persona Link may have left the question's card with this id, on the open Home Chat or here, and
+			// kept no word of it. That one goes, answered by nobody, and this one has an id of its own.
+			earlier, mine.card = mine.card, orcaItemCardID(key+"/closed", mine.attempt)
+		}
+	}
+	ix := orcaItemInteraction(mine.session, it)
+	ix.ID, ix.Bot = mine.card, &place.bot
 	ix.Questions[0].Question = joinParagraphs(mine.failed, ix.Questions[0].Question)
 	up, cancel := context.WithCancel(ctx)
 	mine.cancel = cancel
 	b.bots.mu.Unlock()
+	if earlier != "" {
+		_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: earlier})
+	}
 	b.bots.wg.Go(func() {
 		defer cancel()
 		// Taken down, the card is withdrawn, and the ask goes on until the hub says how it ended: the owner may have
@@ -525,6 +875,9 @@ func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it pro
 		text := ""
 		if err == nil && !res.Dismiss { // else handed back, or nobody answered in time: Orca's own panel answers it
 			text = orcaItemAnswer(ix, it, res)
+		}
+		if refused, _ := b.refusesBot(proto.OrcaRef(place.bot.ID)); refused { // a folder blocked meanwhile: the same
+			text = ""
 		}
 		switch {
 		case ctx.Err() != nil || !b.itemCardEnded(key, mine, text != ""):
@@ -549,6 +902,7 @@ func (b *Bridge) itemCardEnded(key string, a *orcaItemAsk, answered bool) bool {
 	}
 	if a.cancel == nil && !answered {
 		a.retryAt = b.now()
+		b.bots.at = time.Time{} // it may only have moved to another session: put it up there at the next refresh
 		return false
 	}
 	a.cancel = nil

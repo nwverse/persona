@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -103,19 +105,19 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 		ID: "todo_trace_1", Title: "Ship causal audit trace", CreatedAt: t0, UpdatedAt: seenAt, ReopenedAt: &reopenedAt, DoneAt: &doneAt,
 		DoneBy: "review", DoneReason: "all criteria verified", SeenAt: &seenAt,
 		Supervision: &Supervision{
-			Supervisor: "conv1", State: reviewAccepted, UpdatedAt: acceptedAt,
+			Supervisor: "conv1", State: todobook.ReviewAccepted, UpdatedAt: acceptedAt,
 			Reviews: []TaskReview{
-				{At: reworkAt, Verdict: reviewRework, Round: 1, Note: "missing edge case test"},
-				{At: parkedAt, Verdict: reviewParked, WaitingOn: "external PR", Reason: "waiting for upstream merge"},
-				{At: needsUserAt, Verdict: reviewNeedsUser, Reason: "confirm rollout scope"},
-				{At: acceptedAt, Verdict: reviewAccepted, By: "supervisor", Note: "ready to ship", Link: "https://github.com/org/repo/pull/42"},
+				{At: reworkAt, Verdict: todobook.ReviewRework, Round: 1, Note: "missing edge case test"},
+				{At: parkedAt, Verdict: todobook.ReviewParked, WaitingOn: "external PR", Reason: "waiting for upstream merge"},
+				{At: needsUserAt, Verdict: todobook.ReviewNeedsUser, Reason: "confirm rollout scope"},
+				{At: acceptedAt, Verdict: todobook.ReviewAccepted, By: "supervisor", Note: "ready to ship", Link: "https://github.com/org/repo/pull/42"},
 			},
 		},
-		PRStatus: &TodoPRStatus{
+		PRStatus: &stages.TodoPRStatus{
 			URL:   "https://github.com/org/repo/pull/42",
 			Title: "feat: causal trace", HeadOID: "abc1234", State: "merged", CheckedAt: prMergedAt,
 		},
-		OtherPRs: []TodoPRStatus{
+		OtherPRs: []stages.TodoPRStatus{
 			{
 				URL:   "https://github.com/org/repo/pull/41",
 				Title: "wip: old attempt", HeadOID: "def5678", State: "open", Conflicts: true, CheckedAt: prConflictAt,

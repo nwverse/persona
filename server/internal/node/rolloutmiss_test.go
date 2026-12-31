@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +12,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // expireRollouts makes the next rollouts call list again as if 5 seconds (recent days) or a minute (older days too)
@@ -94,13 +94,13 @@ func TestRolloutPathHitCached(t *testing.T) {
 	if got := rolloutPath(codex, id); got != src {
 		t.Fatalf("first hit = %q, want %q", got, src)
 	}
-	if got := perID.Load(); got != 1 {
-		t.Fatalf("first hit used %d per-ID globs, want 1", got)
+	if got := perID.Load(); got != 0 {
+		t.Fatalf("first hit used %d per-ID globs, want 0 (served from full relist)", got)
 	}
 	if got := rolloutPath(codex, id); got != src {
 		t.Fatalf("cached hit = %q, want %q", got, src)
 	}
-	if got := perID.Load(); got != 1 {
+	if got := perID.Load(); got != 0 {
 		t.Fatalf("unchanged hit globbed again: %d per-ID globs", got)
 	}
 
@@ -108,7 +108,7 @@ func TestRolloutPathHitCached(t *testing.T) {
 	if got := rolloutPath(codex, id); got != src {
 		t.Fatalf("hit after another recent rollout = %q, want %q", got, src)
 	}
-	if got := perID.Load(); got != 1 {
+	if got := perID.Load(); got != 0 {
 		t.Fatalf("another thread's recent rollout invalidated the hit: %d per-ID globs", got)
 	}
 
@@ -123,13 +123,13 @@ func TestRolloutPathHitCached(t *testing.T) {
 	if got := rolloutPath(codex, id); got != dst {
 		t.Fatalf("archived hit = %q, want %q", got, dst)
 	}
-	if got := perID.Load(); got != 3 {
+	if got := perID.Load(); got != 2 {
 		t.Fatalf("archiving did not rescan sessions and archived_sessions: %d per-ID globs", got)
 	}
 	if got := rolloutPath(codex, id); got != dst {
 		t.Fatalf("cached archived hit = %q, want %q", got, dst)
 	}
-	if got := perID.Load(); got != 3 {
+	if got := perID.Load(); got != 2 {
 		t.Fatalf("unchanged archived hit globbed again: %d per-ID globs", got)
 	}
 	if err := os.Remove(dst); err != nil {
@@ -138,7 +138,7 @@ func TestRolloutPathHitCached(t *testing.T) {
 	if got := rolloutPath(codex, id); got != "" {
 		t.Fatalf("lookup after losing the cached path = %q, want missing", got)
 	}
-	if got := perID.Load(); got != 5 {
+	if got := perID.Load(); got != 4 {
 		t.Fatalf("a missing cached path did not force both fresh globs: %d per-ID globs", got)
 	}
 }
@@ -360,10 +360,10 @@ func TestRolloutPathMissesOutliveRelisting(t *testing.T) {
 		t.Helper()
 		perID.Store(0)
 		listings.Store(0)
-		pass := newCodexListPass()
+		pass := newListRound()
 		for _, id := range ids {
 			for range 2 { // the list asks twice for each: listedCodexSource, then the transcript lookup
-				if p := rolloutPathIn(codex, id, pass); p != want[id] {
+				if p := rolloutPathIn(codex, id, pass.rolloutFacts()); p != want[id] {
 					t.Fatalf("%s: %s got %q, want %q", when, id, p, want[id])
 				}
 			}
@@ -373,9 +373,8 @@ func TestRolloutPathMissesOutliveRelisting(t *testing.T) {
 				listings.Load(), wantPerID, wantListings)
 		}
 	}
-	dirs := int64(len(codexhistory.MissDirs(codex, now, codexWindow)))
-	none := len(ids) - len(want)
-	list("first look", int64(2*none+len(want)), 0) // no rollout: sessions/, then archived_sessions/; compressed: sessions/
+	dirs := int64(len(codexhistory.MissDirs(codex, now, usagemeterlocal.CodexWindow)))
+	list("first look", 0, 0) // answered directly from the settled full relist
 	list("second look", 0, 0)
 	expireRollouts(codex, true)
 	list("after the older days were listed again", 0, 0)
@@ -408,12 +407,7 @@ func TestRolloutPathMissesNotAskedAboutAreLetGo(t *testing.T) {
 	misses := func() []string {
 		cache.lock("test-list-rollout-misses")
 		defer cache.unlock()
-		var out []string
-		for id := range cache.misses {
-			out = append(out, id)
-		}
-		slices.Sort(out)
-		return out
+		return cache.lookups.MissIDs()
 	}
 	for range 2 {
 		expireRollouts(codex, true)
@@ -423,9 +417,7 @@ func TestRolloutPathMissesNotAskedAboutAreLetGo(t *testing.T) {
 		t.Fatalf("misses after two listings in a row = %v, want both", got)
 	}
 	cache.lock("test-age-rollout-miss")
-	m := cache.misses[forgotten]
-	m.asked = m.asked.Add(-missKeptFor - time.Minute)
-	cache.misses[forgotten] = m
+	cache.lookups.AgeMiss(forgotten, codexhistory.MissKeptFor+time.Minute)
 	cache.unlock()
 	expireRollouts(codex, true)
 	rollouts(codex)
@@ -451,6 +443,7 @@ func TestRolloutPathMovedDuringTheLook(t *testing.T) {
 	if err := os.Rename(src, dst); err != nil {
 		t.Fatal(err)
 	}
+	rollouts(codex) // unsettled archived_sessions keeps rolloutPath on its two per-ID globs
 	ageDirs(t, codex)
 	glob := rolloutGlob
 	t.Cleanup(func() { rolloutGlob = glob })
@@ -567,7 +560,7 @@ func TestRolloutPathStaleLookKeepsNoMiss(t *testing.T) {
 	if p := rolloutPath(codex, id); p != "" {
 		t.Fatalf("no rollout yet: %q", p)
 	}
-	look := newMissLook(codex) // a lookup under way, globbing before the rollout is there
+	look := newMissLookIn(codex, nil, false) // a lookup under way, globbing before the rollout is there
 	old := now.AddDate(0, 0, -40)
 	writeRollout(t, home, id, "/w", old, old)
 	expireRollouts(codex, true)
@@ -613,9 +606,9 @@ func TestRolloutPathNamesListedDuringAChangeAreNotKept(t *testing.T) {
 	}
 	cache := rolloutCacheFor(codex)
 	cache.lock("test-read-recent-stamp")
-	kept := cache.recentStamp
+	kept := cache.lookups.HasRecentStamp()
 	cache.unlock()
-	if kept != nil {
+	if kept {
 		t.Fatal("names listed while a directory changed were kept")
 	}
 }
@@ -629,13 +622,13 @@ func TestRolloutPathPassOvertakenByTheListing(t *testing.T) {
 	writeRollout(t, home, "11111111-1111-1111-1111-111111111111", "/w", now, now)
 	ageDirs(t, codex)
 	perID, _ := countRolloutGlobs(t, codex)
-	pass := newCodexListPass()
-	rolloutPathIn(codex, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", pass) // the pass takes its look
-	expireRollouts(codex, true)                                        // a minute on: the next lookup lists every directory
+	pass := newListRound()
+	rolloutPathIn(codex, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", pass.rolloutFacts()) // the pass takes its look
+	expireRollouts(codex, true)                                                       // a minute on: the next lookup lists every directory
 	const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	rolloutPathIn(codex, id, pass)
+	rolloutPathIn(codex, id, pass.rolloutFacts())
 	perID.Store(0)
-	rolloutPathIn(codex, id, pass) // the list's second ask for the same thread, in the same pass
+	rolloutPathIn(codex, id, pass.rolloutFacts()) // the list's second ask for the same thread, in the same pass
 	if got := perID.Load(); got != 0 {
 		t.Fatalf("globbed again in the same pass: %d", got)
 	}
@@ -654,9 +647,7 @@ func TestRolloutPathMissAskedAgainIsKept(t *testing.T) {
 	}
 	cache := rolloutCacheFor(codex)
 	cache.lock("test-seed-rollout-miss")
-	m := cache.misses[id]
-	m.asked = m.asked.Add(-missKeptFor - time.Minute)
-	cache.misses[id] = m
+	cache.lookups.AgeMiss(id, codexhistory.MissKeptFor+time.Minute)
 	cache.unlock()
 	if p := rolloutPath(codex, id); p != "" { // asked about again
 		t.Fatalf("no rollout: %q", p)
@@ -664,7 +655,7 @@ func TestRolloutPathMissAskedAgainIsKept(t *testing.T) {
 	expireRollouts(codex, true)
 	rollouts(codex)
 	cache.lock("test-check-rollout-miss")
-	_, kept := cache.misses[id]
+	kept := cache.lookups.HasMiss(id)
 	cache.unlock()
 	if !kept {
 		t.Fatal("a miss asked about again was let go")

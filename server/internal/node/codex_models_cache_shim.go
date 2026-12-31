@@ -6,9 +6,12 @@ import (
 	"os"
 	"os/exec"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,14 +38,14 @@ func validateCodexConfigModel(home string) error {
 }
 
 // readCodexHomeModelEfforts reads effort metadata (including hidden models) from <home>/models_cache.json.
-func readCodexHomeModelEfforts(home string) (map[string]codexModelEfforts, bool) {
+func readCodexHomeModelEfforts(home string) (map[string]agentexec.CodexModelEfforts, bool) {
 	leaf, ok := codexmodel.ReadHomeModelEfforts(home)
 	if !ok {
 		return nil, false
 	}
-	out := make(map[string]codexModelEfforts, len(leaf))
+	out := make(map[string]agentexec.CodexModelEfforts, len(leaf))
 	for k, v := range leaf {
-		out[k] = codexModelEfforts{levels: v.Levels, def: v.Def, tiers: v.Tiers}
+		out[k] = agentexec.CodexModelEfforts{Levels: v.Levels, Def: v.Def, Tiers: v.Tiers}
 	}
 	return out, len(out) > 0
 }
@@ -51,8 +54,8 @@ func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.
 	home := n.codexHome()
 	_, model, effort, stamp := modelswitch.CodexCatalogConfig(nil, []string{"CODEX_HOME=" + home}, n.home)
 	key := n.home + "\x00" + codexAppLauncher + "\x00codex\x00" + home + "\x00" + stamp
-	res, err := readLauncherModelsCache(key, refresh, nil, func() (proto.LauncherModels, error) {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launcherModelsTimeout)
+	res, err := launchers.ReadModels(key, refresh, nil, func() (proto.LauncherModels, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launchers.ModelsTimeout)
 		defer cancel()
 		var models []proto.AgentModel
 		if cli, err := codexAppCLI(); err == nil && cli != "" {
@@ -77,7 +80,7 @@ func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.
 		}
 		res.LocalDefault = codexmodel.LocalDefault(home, res.Models)
 	}
-	if !codexDesktopBusAvailable(home) {
+	if !codexdesktop.CodexDesktopBusAvailable(home) {
 		res.Locked = codexAppModelLocked
 	}
 	return res, nil

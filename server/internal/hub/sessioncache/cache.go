@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/url"
 	"slices"
 	"strconv"
@@ -162,7 +163,7 @@ func (p *Page) UnmarshalJSON(raw []byte) error {
 		return err
 	}
 	*p = Page{
-		items: w.Items, tailBranches: w.TailBranches, hasMore: w.HasMore, moreAfter: w.MoreAfter,
+		items: proto.WithoutMemoryInjections(w.Items), tailBranches: w.TailBranches, hasMore: w.HasMore, moreAfter: w.MoreAfter,
 		more: w.More, strictRead: w.StrictRead, partial: w.Partial, fallback: w.Fallback, stale: w.Stale, nextBeforeSeq: w.NextBeforeSeq,
 		committedToSeq:  w.CommittedToSeq,
 		timelineEntries: w.TimelineEntries,
@@ -429,6 +430,9 @@ type Cache struct {
 	total      int
 	clock      int64
 	reads      readFlights
+	images     imageCache
+	imageReads imageFlights
+	now        func() time.Time
 }
 
 // BeginRead mints the ticket a remote read must carry back to StoreRead / StaleRead.
@@ -471,6 +475,7 @@ func (c *Cache) bumpFenceLocked(key Key) {
 	f.epoch++
 	f.at = time.Now()
 	c.fences[key] = f
+	c.images.evictSessionLocked(key)
 	c.pruneFencesLocked()
 }
 
@@ -542,6 +547,37 @@ func (c *Cache) Invalidate(machineID, sessionID string) {
 	c.deleteLocked(k)
 }
 
+// OverlayDeleted is list, a computer's, with the rows deleted has of the conversations deleted there: in place of their own, and
+// after the others where it has none. list is not changed.
+func OverlayDeleted(list []proto.Session, deleted map[string]proto.Session) []proto.Session {
+	list = slices.Clone(list)
+	seen := map[string]bool{}
+	for i := range list {
+		if row, ok := deleted[list[i].SessionID]; ok {
+			list[i] = row
+			seen[row.SessionID] = true
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(deleted)) {
+		if !seen[id] {
+			list = append(list, deleted[id])
+		}
+	}
+	return list
+}
+
+// BotChatsGone are the chats of bots that before, a computer's list, had and now does not. One goes when its bot's folder is blocked:
+// what is kept of it here must not answer for its computer, which refuses to (proto.CodeBotBlocked).
+func BotChatsGone(before, now []proto.Session) (gone []string) {
+	for i := range before {
+		id := before[i].SessionID
+		if before[i].IsBot() && !slices.ContainsFunc(now, func(s proto.Session) bool { return s.SessionID == id }) {
+			gone = append(gone, id)
+		}
+	}
+	return gone
+}
+
 // InvalidateMachine forgets every conversation of one computer and invalidates their in-flight tickets,
 // including cold read tickets for keys without an existing entry or per-key fence.
 func (c *Cache) InvalidateMachine(machineID string) {
@@ -570,6 +606,7 @@ func (c *Cache) InvalidateMachine(machineID string) {
 			delete(c.fences, k)
 		}
 	}
+	c.images.evictMachineLocked(machineID)
 }
 
 // Clear forgets every conversation and invalidates every read ticket, including tickets for keys that currently have
@@ -585,6 +622,7 @@ func (c *Cache) Clear() {
 	c.fences = nil
 	c.machineGen = nil
 	c.total = 0
+	c.images.clearLocked()
 }
 
 // Len is how many conversations are cached.
@@ -948,7 +986,7 @@ func NodeUnavailable(err error) bool {
 	if errors.As(err, &re) {
 		switch re.Code {
 		case "conversation_deleted", "not_found", "bad_request", "invalid_params", "unsupported", "node_outdated",
-			"forbidden", "bad_password", "history_changed", "conflict", "clear_unsupported", "not_loaded":
+			"forbidden", "bad_password", "history_changed", "conflict", "clear_unsupported", "not_loaded", proto.CodeBotBlocked:
 			return false
 		}
 	}
@@ -971,7 +1009,7 @@ func (c *Cache) commit(key Key, session Session, q Query, p Page, ticket *Ticket
 	if c == nil || session.assistant || session.deleted || !q.cacheable() || p.strictRead || p.partial || p.fallback || p.stale || p.span.history == "" {
 		return false
 	}
-	items := cloneItems(p.items)
+	items := proto.WithoutMemoryInjections(cloneItems(p.items))
 	if p.span.toSeq == nil && len(items) == 0 {
 		return false
 	}
@@ -1338,7 +1376,7 @@ func (c *Cache) ApplyPushFrame(key Key, session Session, span Span, moreAfter, b
 	if c == nil || session.assistant || session.deleted || span.history == "" {
 		return
 	}
-	raw := sliceItems(items)
+	raw := proto.WithoutMemoryInjections(sliceItems(items))
 	to := intOf(span.toSeq)
 	if span.toSeq == nil {
 		if len(raw) == 0 {

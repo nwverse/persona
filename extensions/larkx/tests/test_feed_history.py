@@ -40,11 +40,29 @@ class FeedHelpersTest(unittest.TestCase):
         self.assertEqual(feed.classify_chat({"type": 2}), ("group", False, False))
         self.assertEqual(feed.classify_chat({"type": 3}), ("group", False, True))
         self.assertEqual(feed.classify_chat({"type": 2, "chatMode": 2}), ("group", False, True))
+        self.assertEqual(feed.classify_chat({"type": 2, "chatMode": 3}), ("group", False, True))
+        self.assertEqual(feed.classify_chat({"type": 2, "chatMode": "THREAD"}), ("group", False, True))
+        self.assertEqual(feed.classify_chat({"type": 2, "chatMode": "THREAD_V2"}), ("group", False, True))
         self.assertEqual(feed.classify_chat({"type": 1, "isP2pAi": True}), ("bot", True, False))
         self.assertEqual(feed.classify_chat({"type": 1}, {"type": 6}), ("bot", True, False))
         self.assertEqual(feed.classify_chat({"type": 1}, {"type": 10}), ("official", False, False))
         self.assertEqual(feed.classify_chat({"type": 1, "isCustomerService": True}), ("official", False, False))
         self.assertEqual(feed.classify_chat({}), ("group", False, False))
+
+    def test_mute_of_recognizes_large_chat_auto_mute_without_false_positives(self):
+        self.assertEqual(feed.mute_of({
+            "isRemind": True, "userSetting": {"isRemind": True},
+            "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 1}, "noticeType": 1},
+        }), "muted")
+        self.assertEqual(feed.mute_of({
+            "isRemind": True, "userSetting": {"isRemind": True},
+            "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": False}, "noticeType": 1},
+        }), "normal")
+        self.assertEqual(feed.mute_of({
+            "isRemind": True, "userSetting": {"isRemind": True},
+            "userAutoMuteSetting": {"noticeType": 2, "botAutoMutes": {"1001": {"isMute": True}}},
+        }), "normal")
+        self.assertEqual(feed.mute_of({"userSetting": {"isMuteAtAll": True}}), "unknown")
 
     def test_unread_count_reconciles_positions_and_badges(self):
         self.assertEqual(feed.unread_count({"lastMessagePosition": 10, "readPosition": 10, "newMessageCount": 5}), 0)
@@ -54,6 +72,30 @@ class FeedHelpersTest(unittest.TestCase):
         }), 3)
         self.assertEqual(feed.unread_count({"lastMessagePosition": 12, "readPosition": 8, "newMessageCount": 2}), 2)
         self.assertEqual(feed.unread_count({"lastMessagePosition": 12, "readPosition": 9}), 3)
+        # THREAD_V2 topic groups report thread positions/badges without main-stream message positions.
+        self.assertEqual(feed.unread_count({
+            "chatMode": 3, "lastThreadPosition": 500, "readThreadPosition": 440,
+            "lastThreadPositionBadgeCount": 320, "readThreadPositionBadgeCount": 295,
+            "newThreadCount": 60, "noBadgedNewThreadCount": 35,
+        }), 25)
+        self.assertEqual(feed.unread_count({
+            "chatMode": 3, "lastThreadPosition": 500, "readThreadPosition": 440,
+            "newThreadCount": 60, "noBadgedNewThreadCount": 35,
+        }), 25)
+        self.assertEqual(feed.unread_count({
+            "chatMode": 3, "lastThreadPosition": 500, "readThreadPosition": 500,
+            "lastThreadPositionBadgeCount": 320, "readThreadPositionBadgeCount": 300,
+        }), 0)
+        # Regular groups with a non-zero lastThreadPosition must not derive unread when main stream is caught up.
+        self.assertEqual(feed.unread_count({
+            "chatMode": 1, "lastMessagePosition": 200, "readPosition": 200, "lastThreadPosition": 45,
+        }), 0)
+        self.assertEqual(feed.unread_count({"chatMode": 1, "lastThreadPosition": 45}), 0)
+
+    def test_parse_feed_card_omits_unread_when_chat_info_is_missing(self):
+        parsed = feed.parse_feed_card({"id": "701", "type": 1, "feedType": 1, "status": 1}, None)
+        self.assertIsNotNone(parsed)
+        self.assertNotIn("unread", parsed)
 
     def test_parse_feed_cards_response_filters_non_chat_and_detects_box(self):
         resp = {
@@ -167,6 +209,93 @@ class FeedHelpersTest(unittest.TestCase):
         }, "t1")
         self.assertEqual((ts["thread_id"], ts["last_position"], ts["reply_count"]), ("t1", 5, 4))
         self.assertEqual({m["id"] for m in ts["raw_messages"]}, {"m1", "m5"})
+
+
+class LocalSearchTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Store(os.path.join(tmp.name, "larkx.db"))
+        self.addCleanup(self.store.close)
+        self.backend = FixtureBackend()
+        self.c = Connector(self.backend, self.store, _FakeHub())
+        self.addCleanup(self.c.close)
+        self.c._signed_in = True
+        self.c._account_id = ME
+
+    def test_literal_substrings_in_chat_names_and_message_text(self):
+        samples = [
+            ("percent", "进度 50%"),
+            ("underscore", "项目_A"),
+            ("combo", r"路径\!%_完成"),
+            ("plain", "项目xA Notes!xy完成"),
+        ]
+        for pos, (key, text) in enumerate(samples, 1):
+            self.store.upsert_feed_chat({"id": key, "name": text, "last_at": pos}, checked_at=0)
+            message = _message(key, key, "group", pos, "sender", text)
+            message["at"] = pos
+            self.store.add_message(message, "User", False)
+
+        for query, expected in [
+            ("%", ["combo", "percent"]),
+            ("_", ["combo", "underscore"]),
+            ("!", ["plain", "combo"]),
+            ("\\", ["combo"]),
+            ("!%_完成", ["combo"]),
+            ("项目", ["plain", "underscore"]),
+            ("notes", ["plain"]),
+            ("", ["plain", "combo", "underscore", "percent"]),
+        ]:
+            with self.subTest(query=query, field="name"):
+                self.assertEqual([r["id"] for r in self.store.chats(10, query)], expected)
+            with self.subTest(query=query, field="text"):
+                self.assertEqual([r["id"] for r in self.store.search_messages(query)], expected)
+
+    def test_chat_tool_filters_unread_literal_matches_before_limit(self):
+        self.store.upsert_feed_chats([
+            {"id": "old", "name": "A_1", "last_at": 1, "unread": 1},
+            {"id": "new", "name": "A_3", "last_at": 3, "unread": 1},
+            {"id": "middle", "name": "A_2", "last_at": 2, "unread": 2},
+            {"id": "read", "name": "A_4", "last_at": 4, "unread": 0},
+            {"id": "other", "name": "Ax5", "last_at": 5, "unread": 1},
+        ], checked_at=0)
+        result = self.c.tools_call({"name": "larkx_chats", "args": {"query": "_", "unread_only": True, "limit": 2}})
+        self.assertEqual([line.split()[0] for line in result["text"].splitlines()], ["new", "middle"])
+
+    def test_message_tool_pages_filtered_literal_matches_on_local_fallback(self):
+        def add(key, at, position=1, **overrides):
+            message = _message(key, "chat", "group", position, "sender", "进度 50%", at_me=True)
+            message.update(at=at, **overrides)
+            self.store.add_message(message, "User", False)
+
+        add("old", 1, position=10)
+        add("low", 2)
+        add("high", 2, position=2)
+        add("latest", 2, position=2)
+        add("wildcard", 3, text="进度 50")
+        add("other_chat", 4, chat="other")
+        add("other_sender", 5, sender="other")
+        add("no_mention", 6, at_me=False)
+        add("recalled", 7, recalled=True)
+        add("deleted", 8, deleted=True)
+        add("system", 9, type="SYSTEM")
+
+        self.backend.search_messages = mock.Mock(side_effect=RuntimeError("offline"))
+        args = {"query": "%", "chat": "chat", "sender": "sender", "at_me": True, "limit": 2}
+        first = json.loads(self.c.tools_call({"name": "larkx_search_messages", "args": args})["text"])
+        self.assertEqual(first["source"], "local")
+        self.assertEqual([hit["id"] for hit in first["hits"]], ["latest", "high"])
+        self.assertTrue(first["more"])
+        self.assertEqual(first["next"], "local:2")
+
+        args["cursor"] = first["next"]
+        second = json.loads(self.c.tools_call({"name": "larkx_search_messages", "args": args})["text"])
+        self.assertEqual(second["source"], "local")
+        self.assertEqual([hit["id"] for hit in second["hits"]], ["low", "old"])
+        self.assertFalse(second["more"])
+        self.assertNotIn("next", second)
+        self.backend.search_messages.assert_called_once()
+        self.assertEqual(self.backend.search_messages.call_args.args[0], "%")
 
 
 class ConnectorHistorySettleSnapshotRecallTest(unittest.TestCase):

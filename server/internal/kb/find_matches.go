@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -185,6 +186,15 @@ type DayMessage = kbwire.DayMessage
 // Day returns a chat's messages of one day ("2006-01-02") and the days before and after it that have any.
 func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, err error) {
 	if _, perr := time.Parse("2006-01-02", day); perr != nil {
+		return nil, "", "", ErrNotFound
+	}
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			msgs, prev, next, err = nil, "", "", memorypurge.ErrRevoked
+		}
+	}()
+	if e.ArchiveHidden(KindChat, chatID) {
 		return nil, "", "", ErrNotFound
 	}
 	s := e.Store

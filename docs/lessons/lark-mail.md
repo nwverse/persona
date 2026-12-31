@@ -2,6 +2,13 @@
 
 Pitfalls, odd behavior and the trade-offs made at the time (originally in `CLAUDE.md`; index in `docs/lessons/README.md`). Put new lessons in the matching section; if none fits, start a new one.
 
+## Feishu mentions across the account and bot APIs
+
+LarkAgentX reports numeric message ids. The bot replies to open-platform message ids, including messages
+sent before it joined. Correlate using the verified sender, group, structured mention, question and Unix
+milliseconds. Inspect the gateway packet status for invitation writes because a decoded protobuf payload
+alone can come from a refused request.
+
 ## Bot HTTP rejections with JSON bodies
 
 A gateway can reject a bot request with valid JSON that omits Feishu's `code`, or even contains `code: 0` (#12643).
@@ -171,7 +178,7 @@ When mainline hides the send button for an empty composer, attachment drafts sti
   rejects the command itself. Test by letting the fake server apply the command before replacing or dropping the
   reply (#16742).
 - A cursor kept by UID must also record UIDVALIDITY: after the server rebuilds / migrates a mailbox, UIDs are renumbered from the start (RFC 3501 2.3.1.1), new mail's UIDs are all smaller than the old cursor, and comparing UIDs alone archives nothing until the new UIDs pass the old maximum.
-  The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`server/extensions/mail/imap_archive.go`) now records `<account>#v`;
+  The cursor also can't jump straight to "the max UID of the newest page": if more than a page arrives between two runs, the ones in the middle are never read. The knowledge base's mail archiving (`extensions/mail/internal/mail/imap_archive.go`) now records `<account>#v`;
   when a page doesn't reach the old cursor it records the gap (`#f` < UID < `#h`) and fills it page by page; when UIDVALIDITY changes it starts again from the newest page and only takes mail later than the newest archived one (`#t`) (#2633).
 - Resetting the UID cursor alone does not change knowledge-base receipt identity: a reused UID from the same sender can be skipped as already archived. Keep old decimal IDs until a known validity change, then persist a per-inbox epoch and include both that epoch and validity in IDs. The validity distinguishes another change before the first checkpoint is published; the epoch distinguishes later changes after checkpoints. A missing or zero validity cannot prove a change, and an already advanced old cursor cannot recover a lost message. Older writers ignore the epoch and are not safe to mix with the new writer. The existing timestamp filter and newest-page restart remain separate limits.
 - @mentions of me and comments to me in Lark docs / sheets / Base don't go into the IM chat list (there's no "Docs Assistant" chat); they're only in the Lark gateway's document notification center
@@ -424,3 +431,9 @@ against the same subscription and folder keys. An empty account list must preser
 
 Keep one `ErrMaybeSent` identity from SMTP through the program. Two errors with the same text can take different
 branches in `errors.Is` and drop the Message-ID before the manager records the outcome.
+
+## Bot mentions before joining a group
+
+`PullChatsByIdsRequest` can omit the open chat ID on both sides of a successful invite. Test membership and ID
+availability independently. Keep the numeric IDs for the invitation and require a unique official event or owner
+history match before replying to the original message.

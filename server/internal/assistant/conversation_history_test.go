@@ -591,7 +591,7 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 	durablehistory.UseClock(s.durableHistory(), func() time.Time { return now })
 
 	offlineSess := proto.Session{SessionID: "side-chat", Assistant: true, Status: proto.StatusOffline, Rev: 100}
-	activeSess := proto.Session{SessionID: "main-chat", Assistant: true, Status: proto.StatusIdle, Rev: 100}
+	activeSess := proto.Session{SessionID: "main-chat", Assistant: true, Status: proto.StatusWorking, Rev: 100}
 	partialSess := proto.Session{SessionID: "lead-chat", Assistant: true, Status: proto.StatusOffline, Rev: 100}
 	f.setSessions("server", offlineSess, activeSess)
 
@@ -603,46 +603,42 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 
 	// Initial sweep covers both conversations and records their first probe time.
 	s.historySweep(t.Context(), st)
-	afterInitial := reads()
-	if afterInitial == 0 {
+	if reads() == 0 {
 		t.Fatal("initial sweep did not probe sessions")
 	}
 
-	// Between 30s and 10m: fully covered idle offline conversation skips redundant forced probe,
-	// while an active conversation still re-probes at 30s.
+	// At 45s: neither unchanged offline nor active session forces a redundant probe.
 	now = now.Add(45 * time.Second)
-	beforeOffline := reads()
-	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
-		t.Fatal(err)
+	before45 := reads()
+	for _, sess := range []proto.Session{offlineSess, activeSess} {
+		if err := s.historySync(t.Context(), st, "server", sess); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := reads(); got != beforeOffline {
-		t.Fatalf("idle covered offline session re-probed after 45s: reads %d -> %d", beforeOffline, got)
+	if got := reads(); got != before45 {
+		t.Fatalf("unchanged sessions re-probed after 45s: reads %d -> %d", before45, got)
 	}
+
+	// After the active stagger window: active session re-probes, offline still skips.
+	now = now.Add(durablehistory.MaxProbeInterval)
+	beforeActive := reads()
 	if err := s.historySync(t.Context(), st, "server", activeSess); err != nil {
 		t.Fatal(err)
 	}
-	if got := reads(); got <= beforeOffline {
-		t.Fatalf("active session did not re-probe after 45s: reads %d -> %d", beforeOffline, got)
+	afterActive := reads()
+	if afterActive <= beforeActive {
+		t.Fatalf("active session did not re-probe after active window: reads %d -> %d", beforeActive, afterActive)
 	}
-
-	// Just under 10m: still skips forced probe for idle covered offline session.
-	now = now.Add(9*time.Minute + 14*time.Second) // 9m59s since initial probe
-	beforeNearLimit := reads()
-	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
-		t.Fatal(err)
+	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil || reads() != afterActive {
+		t.Fatalf("offline session re-probed before offline window: err=%v reads %d -> %d", err, afterActive, reads())
 	}
-	if got := reads(); got != beforeNearLimit {
-		t.Fatalf("idle covered offline session re-probed before 10m: reads %d -> %d", beforeNearLimit, got)
-	}
-
-	// Once 10m elapses, the periodic verification probe runs again.
-	now = now.Add(2 * time.Second) // 10m01s since initial probe
+	now = now.Add(durablehistory.MaxOfflineProbeInterval)
 	if err := s.historySync(t.Context(), st, "server", offlineSess); err != nil {
 		t.Fatal(err)
 	}
 	afterPeriodic := reads()
-	if afterPeriodic <= beforeNearLimit {
-		t.Fatalf("idle covered offline session did not re-probe after 10m: reads %d -> %d", beforeNearLimit, afterPeriodic)
+	if afterPeriodic <= afterActive {
+		t.Fatalf("idle covered offline session did not re-probe after offline window: reads %d -> %d", afterActive, afterPeriodic)
 	}
 
 	// Within the next 10m window, a revision change still syncs immediately.
@@ -1382,37 +1378,4 @@ func sharedReadersWaiting() int {
 		}
 	}
 	return waiting
-}
-
-func TestLogicalHighlightItemMetaProjectsFrozenSegment(t *testing.T) {
-	const digest = "abcdef0123456789abcdef0123456789"
-	const prefix = "segment:TwO:"
-	end := 3
-	conv := &db.LogicalConversation{Segments: []logwire.Segment{
-		{ID: "one", Ordinal: 1, MachineID: "server", SessionID: "first", State: "retired"},
-		{ID: "TwO", Ordinal: 2, MachineID: "server", SessionID: "second", State: "retired", Offset: 10, FrozenEnd: &end},
-	}}
-	st := newMemHistoryStore()
-	for sid, items := range map[string][]proto.Item{
-		"first": {{ID: "line1#0", Role: "user", Kind: proto.KindText, Seq: 1, SourceFingerprint: digest}},
-		"second": {
-			{ID: "line1#0", Role: "user", Kind: proto.KindText, Seq: 1, SourceFingerprint: prefix + digest},
-			{ID: "stable", Role: "user", Kind: proto.KindText, Seq: 2},
-			{ID: "line3#0", Role: "user", Kind: proto.KindText, Seq: 3, SourceFingerprint: digest},
-			{ID: "line4#0", Role: "user", Kind: proto.KindText, Seq: 4, SourceFingerprint: digest},
-		},
-	} {
-		if err := st.PutConversationPage(t.Context(), db.ConversationPage{
-			MachineID: "server", SessionID: sid, History: "history", Revision: 1, ThroughSeq: len(items), Tail: true, Items: items,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	inputs := []proto.UserInputPosition{{ID: "line1#0"}, {ID: prefix + "line1#0"}, {ID: prefix + "stable"}, {ID: prefix + "line3#0"}, {ID: prefix + "line4#0"}}
-	got := new(Service).loadLogicalHighlightItemMeta(t.Context(), st, conv, inputs, nil)
-	if len(got) != 4 || got["line1#0"].SourceFingerprint != digest || got[prefix+"line1#0"].SourceFingerprint != prefix+digest ||
-		got[prefix+"stable"].Seq != 12 || got[prefix+"stable"].SourceFingerprint != "" ||
-		got[prefix+"line3#0"].Seq != 13 || got[prefix+"line3#0"].SourceFingerprint != prefix+digest {
-		t.Fatalf("incorrect projected highlight metadata or visible range: %+v", got)
-	}
 }

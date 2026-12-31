@@ -2,7 +2,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { contrast, pageToken } from "./extension-theme";
+import { contrast } from "./extension-theme";
+import { pageToken } from "./page-token";
 import {
   ACCENT_PRESETS, accentChoice, accentCSS, accentTokens, applyLook, DEFAULT_GLASS_TRANSLUCENCY, glassTranslucency, personaAccent,
   PRESET_COLORS, replyHighlight, REPLY_HIGHLIGHT_KEY, REPLY_HIGHLIGHTS, savedPersonaAccent, setAccentChoice, setExtensionThemeActive, setGlassTranslucency, setPersonaAccent,
@@ -225,7 +226,7 @@ describe("对话列宽", () => {
 
   it("keeps the orthogonal stream/composer rules and the call cover's 680px dock", () => {
     const css = readFileSync(resolve(import.meta.dirname, "../styles.css"), "utf8");
-    expect(css).toContain(":root { --chat-stream-max: 880px; --chat-composer-max: var(--chat-stream-max); }");
+    expect(css).toContain(":root { --chat-stream-max: 1040px; --chat-composer-max: var(--chat-stream-max); }");
     expect(css).toContain(':root[data-chat-width="focus"] { --chat-stream-max: 760px; }');
     expect(css).toContain(':root[data-chat-width="wide"] { --chat-stream-max: 1160px; }');
     expect(css).toContain(':root[data-chat-composer="wide"] { --chat-composer-max: calc(var(--chat-stream-max) + 64px); }');

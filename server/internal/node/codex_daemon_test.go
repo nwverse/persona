@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -21,7 +23,7 @@ import (
 
 func TestCodexDaemonPaneJoinsAndSendsThroughTheProtocol(t *testing.T) {
 	n, f, _, _ := daemonPane(t)
-	if route, note := n.codexRoute(remoteRaw); route != codexRouteTerminal || note == "" {
+	if route, note := n.codexRoute(remoteRaw); route != codexdaemon.RouteTerminal || note == "" {
 		t.Fatalf("before joining: %q %q", route, note)
 	}
 	n.joinCodexPanes(context.Background())
@@ -29,7 +31,7 @@ func TestCodexDaemonPaneJoinsAndSendsThroughTheProtocol(t *testing.T) {
 	// the route alone can say app_server before the app-server has the call (#19483).
 	waitFor(t, "joined, its thread/resume at the app-server", func() bool {
 		route, _ := n.codexRoute(remoteRaw)
-		return route == codexRouteAppServer && f.count("thread/resume") > 0
+		return route == codexdaemon.RouteAppServer && f.count("thread/resume") > 0
 	})
 	resume := f.sent("thread/resume")
 	if len(resume) != 1 || resume[0]["threadId"] != remoteRaw {
@@ -59,7 +61,7 @@ func TestCodexDaemonJoinsActiveThreadsOutsidePanes(t *testing.T) {
 	withFakeHub(t, n)
 	_, first := connectRemoteFixture(t, n, t.TempDir(), "first", remoteRaw)
 	f, second := connectRemoteFixture(t, n, t.TempDir(), "second", remoteRaw, remoteOther)
-	first.message(codexMessage{Method: "thread/status/changed", Params: json.RawMessage(`{"threadId":"` + remoteRaw + `","status":{"type":"active"}}`)})
+	first.message(agentexec.CodexMessage{Method: "thread/status/changed", Params: agentexec.CodexPayload(json.RawMessage(`{"threadId":"` + remoteRaw + `","status":{"type":"active"}}`))})
 	external := threadOf(first, remoteRaw).publicID
 	second.mu.Lock()
 	child := second.threads[remoteRaw]

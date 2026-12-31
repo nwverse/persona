@@ -26,7 +26,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode"
 )
 
 // Universal herdr helpers for every node compile shard. Mechanically split from the former
@@ -294,14 +293,6 @@ type fakeHC struct {
 	subbed    chan struct{}
 }
 
-// withOrcaInstalled makes Orca installed (found, at version, "" for none) for one test, or not (TestMain's default).
-func withOrcaInstalled(t *testing.T, found bool, version string) {
-	t.Helper()
-	old := orcaInstalled
-	orcaInstalled = func() (bool, string) { return found, version }
-	t.Cleanup(func() { orcaInstalled = old })
-}
-
 func orcaSessionWithPID(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakeProcs) {
 	t.Helper()
 	n, _, o, procs, home := orcaNode(t)
@@ -458,7 +449,6 @@ func hostProcListerFrom(p map[int]proc) hostproc.Lister {
 }
 
 // bindPane is what a hook event (or a start) tells the node: this pane runs this session.
-func bindPane(n *Node, pane, id string) { n.bindPane(pane, id) }
 
 // seedAgents makes herdr report agents (and nothing else) and lets the node see them, then forgets those calls.
 func seedAgents(t *testing.T, n *Node, f *fakeHerdr, agents ...any) {
@@ -487,8 +477,10 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	f := newFakeHerdr(t, concurrent...)
 	n, home := testNode(t)
 	n.hosts, n.dir, n.bin = herdrHosts(&herdr.Client{Socket: f.sock}), filepath.Join(home, ".persona"), "/tmp/persona-test/personad"
-	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	for _, d := range []string{n.dir, filepath.Join(home, ".claude", "projects")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -839,34 +831,6 @@ func zshWithShellPID(f *fakeHerdr, pid int) {
 
 func hcHost(hc *fakeHC) *herdrCoreHost {
 	return newHerdrCoreHost(&herdrcore.Client{Socket: hc.sock})
-}
-
-func herdrTakes(argv []string) bool {
-	size := 0
-	for _, a := range argv {
-		if strings.Contains(a, "'") || strings.IndexFunc(a, unicode.IsControl) >= 0 {
-			return false
-		}
-		size += len(a)
-	}
-	return len(argv) > 0 && len(argv) <= 64 && size <= maxResumeArgv && argv[0] != "" && argv[0][0] != '-' &&
-		strings.IndexFunc(argv[0], func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.')
-		}) < 0
-}
-
-func herdrTypes(argv []string) string {
-	words := make([]string, len(argv))
-	for i, a := range argv {
-		if a != "" && strings.IndexFunc(a, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_-./:@%+=", r))
-		}) < 0 {
-			words[i] = a
-		} else {
-			words[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
-		}
-	}
-	return strings.Join(words, " ")
 }
 
 // withPaneShell makes the shell herdr opens panes with shell for the test (TestMain: zsh).

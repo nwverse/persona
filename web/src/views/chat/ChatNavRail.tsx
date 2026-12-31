@@ -1,4 +1,5 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy } from "../LazyPart";
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { filterInternalReviewInputs, indexedNavTicks, navRailTicks, overlayPinnedTicks } from "../../lib/nav-rail";
 import { overlayLocalHighlights } from "../../lib/nav-rail-highlights";
 import { useMessagePins } from "../../lib/message-pins";
@@ -16,7 +17,7 @@ import { useInputPreviews } from "./useInputPreviews";
 import { useUserInputs } from "./useUserInputs";
 
 const QuestionMarksHost = lazy(() => import("./QuestionMarksHost"));
-const TimelineHighlightsDrawer = lazy(() => import("./TimelineHighlightsDrawer").then((m) => ({ default: m.TimelineHighlightsDrawer })));
+const TimelineHighlightsDrawer = lazy(() => import("./TimelineHighlightsDrawer").then((m) => m.TimelineHighlightsDrawer), true);
 
 
 /** The rail shows from the third message of your own: with one or two there is nothing to move between, and a lone mark
@@ -114,7 +115,7 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
     if (staleHistory) return index ? filterInternalReviewInputs(index, lines, live) : index;
     return inputIndex;
   }, [staleHistory, index, inputIndex, lines, live]);
-  const { loadPreview, loadPreviews, previewAt } = useInputPreviews(mid, sid, scope, previewIndex, ticks, historyChanged, highlightsOn);
+  const { loadPreview, loadPreviews, loadDrawerPreviews, resetDrawerPreviews, previewAt } = useInputPreviews(mid, sid, scope, previewIndex, ticks, historyChanged, highlightsOn);
   const [marks, setMarks] = useState<ReadonlyMap<string, QuestionMark>>();
   const questionOpened = useRef<((id: string) => void) | undefined>(undefined);
   const setOpened = useCallback((callback: ((id: string) => void) | undefined) => { questionOpened.current = callback; }, []);
@@ -142,7 +143,9 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>
           <TimelineHighlightsDrawer open={drawerOpen} onClose={onCloseDrawer} ticks={ticks} onJump={openQuestion}
-            onPreview={loadPreview} previewAt={previewAt} pending={Boolean(inputIndex?.highlights_pending)} turnStar={turnStar} />
+            onPreview={loadPreview} onPreviews={loadDrawerPreviews} previewAt={previewAt}
+            onResetPreviews={resetDrawerPreviews} reset={scope}
+            pending={Boolean(inputIndex?.highlights_pending)} turnStar={turnStar} />
         </Suspense>
       )}
     </>

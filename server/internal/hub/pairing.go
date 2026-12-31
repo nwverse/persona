@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -265,7 +266,7 @@ func (h *Hub) appPairCandidates(primary string) []string {
 }
 
 func appPairAlternateKey(raw string) string {
-	endpoint, ok := configuredEndpoint(raw, "", 0, time.Time{})
+	endpoint, ok := httpauth.ParseEndpoint(raw, "", 0, time.Time{})
 	if !ok {
 		return ""
 	}
@@ -300,7 +301,7 @@ func (h *Hub) appPairLANCandidate(seen map[string]bool) string {
 
 // macOS publishes LocalHostName over Bonjour. A bare OS hostname does not imply an mDNS record.
 func localPairMDNSHost(ctx context.Context) string {
-	return httpauth.LocalPairMDNSHost(ctx, isValidDNSLabel)
+	return httpauth.LocalPairMDNSHost(ctx, previeworigin.ValidDNSLabel)
 }
 
 // pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members
@@ -376,11 +377,11 @@ func (h *Hub) pairContext(parent context.Context, p principal) (context.Context,
 
 // notifyPairing tells the devices a new credential was made; credential is its id (what "Revoke" revokes).
 func (h *Hub) notifyPairing(name, credential string) {
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		h.logf("new device paired: %q (push unavailable)", name)
 		return
 	}
-	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
+	h.push.SendLocalized(func(l i18n.Lang) map[string]any {
 		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }

@@ -43,7 +43,7 @@ const (
 
 // Hub → manager, one way.
 const (
-	// EventFleetSessionsResync asks for a machine's whole list after a patch did not apply.
+	// EventFleetSessionsResync asks for a fresh whole list after a delivery gap.
 	EventFleetSessionsResync = "fleet.sessions_resync"
 	// EventFleetArchivedResync asks for a machine's whole archived list after an archived patch did not apply.
 	EventFleetArchivedResync = "fleet.archived_resync"
@@ -63,6 +63,12 @@ const (
 	EventSeen = "fleet.seen"
 	// EventInteractionSeen: an app displayed a pending interaction card to the user (FleetInteractionSeen).
 	EventInteractionSeen = "fleet.interaction_seen"
+	// EventPhoneToolsChanged notifies managers that the hub's phone tool catalog changed so their
+	// event-invalidated phonetools caches invalidate immediately.
+	EventPhoneToolsChanged = "fleet.phone_tools_changed"
+	// EventDevicesChanged notifies managers that the hub's device inventory (machines, phone_online,
+	// or client apps) changed so their event-invalidated devicelist caches invalidate immediately.
+	EventDevicesChanged = "fleet.devices_changed"
 )
 
 // The hub's apps the manager calls for what is still the hub's to run (app.call).
@@ -78,6 +84,23 @@ const (
 // → {}, kind the card's in the queue; an error: refused).
 // Answered in the manager's process (internal/extmgr channels_bus.go).
 const InteractionsOwnerAction = "interactions.owner_action"
+
+// MethodFleetSessionLookup reads one public session missing from the hub's index.
+const MethodFleetSessionLookup = "fleet.session_lookup"
+
+var FleetSessionLookupMethod = buswire.Method[FleetSessionLookupParams, FleetSessionLookupResult]{Name: MethodFleetSessionLookup}
+
+type FleetSessionLookupParams struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+}
+
+// Archived identifies an Agent row that requires include_archived.
+type FleetSessionLookupResult struct {
+	Session  *proto.Session `json:"session,omitempty"`
+	Found    bool           `json:"found"`
+	Archived bool           `json:"archived,omitempty"`
+}
 
 // MethodFleetAsk is a card one of the hub's own features asks the user (a mail send, Cua's apps, persona_settings):
 // {interaction} → proto.Resolution, when it is answered, expires or the call ends.
@@ -203,6 +226,29 @@ type FleetSessions struct {
 // a list that fits in the same bus budget as a whole event.
 const FleetSessionsEnvelopeBytes = len("{\"event\":\"" + EventFleetSessions + "\",\"params\":}\n")
 
+// FleetSessionsPage transfers the original FleetSessions JSON, including metadata. An empty data
+// field offers a revision (SHA-256 of the JSON). Attempt increases on each offer in a handshake.
+type FleetSessionsPage struct {
+	MachineID wireids.MachineID `json:"machine_id"`
+	Revision  string            `json:"revision"`
+	Attempt   uint64            `json:"attempt"`
+	Size      int               `json:"size"`
+	Offset    int               `json:"offset"`
+	Data      []byte            `json:"data"`
+}
+
+// FleetSessionsProgress acknowledges contiguous bytes. Next == Size means the list was applied.
+type FleetSessionsProgress struct {
+	Next int `json:"next"`
+}
+
+const MethodFleetSessionsPage = "fleet.sessions_page"
+
+// Bound the one unfinished revision per machine independently of the per-frame bus limit.
+const MaxFleetSessionsBytes = 256 << 20
+
+var FleetSessionsPageMethod = buswire.Method[FleetSessionsPage, FleetSessionsProgress]{Name: MethodFleetSessionsPage}
+
 // FleetSessionsPatch counts patches since the last whole list in Base (zero for the first patch). Rows contains
 // the original JSON of changed or new rows. Order, when present, replaces the whole order and drops unlisted ids.
 // Muted, Spaces and TodosTold replace their whole fields when present, with an empty array clearing the field.
@@ -246,6 +292,9 @@ type FleetArchived struct {
 	MachineID  wireids.MachineID `json:"machine_id"`
 	Sessions   []proto.Session   `json:"sessions"`
 	Incomplete bool              `json:"incomplete,omitempty"`
+	// Withheld are the sessions of the machine that nobody is given a row of, listed or archived, all of them: the hub lets go of what it
+	// has kept or frozen of one. Nil when they are those told before, or from a manager that does not say them.
+	Withheld *[]wireids.SessionID `json:"withheld,omitempty"`
 }
 
 // FleetArchivedPatch is EventFleetArchivedPatch's params: incremental upserts and removals applied against the
@@ -256,6 +305,8 @@ type FleetArchivedPatch struct {
 	Base      *int                `json:"base"`
 	Upsert    []proto.Session     `json:"upsert,omitempty"`
 	Remove    []wireids.SessionID `json:"remove,omitempty"`
+	// Withheld is FleetArchived's.
+	Withheld *[]wireids.SessionID `json:"withheld,omitempty"`
 }
 
 // FleetArchivedResync is EventFleetArchivedResync's params.

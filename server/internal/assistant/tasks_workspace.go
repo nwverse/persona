@@ -629,7 +629,7 @@ func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a TodoAgent) bool
 	if a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" {
 		return false
 	}
-	stopped, _ := s.todoAgentStopPresence(ctx, a)
+	_, stopped, _, _ := s.todoAgentStopPresenceRow(ctx, a, false)
 	return !stopped
 }
 
@@ -638,7 +638,7 @@ func (s *Service) taskDirScope(ctx context.Context, machine string) (key func(st
 	if effective := s.effectiveBoardMachine(machine); !ok && effective != machine {
 		m, _ = s.machineByName(ctx, effective)
 	}
-	return managedworkspace.DirScope(s.settings(ctx).WorkspaceRules, m.Home, m.HomeReal)
+	return managedworkspace.DirScope(s.settings(ctx).Workspaces.Rules(), m.Home, m.HomeReal)
 }
 
 func (s *Service) taskDirKey(ctx context.Context, machine string) func(string) string {

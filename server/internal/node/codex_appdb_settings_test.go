@@ -3,10 +3,12 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,7 +30,7 @@ func TestCodexAppChatModelAndEffortFromTheAppsDatabase(t *testing.T) {
 			writeCodexApp(t, home, project, c.schema+codexAppRow(appChat, "", project, "Alpha chat", time.Now(), 0)+c.set)
 			n := remoteTestNode(t)
 			n.configureCodex(proto.CodexConfig{Homes: []string{home}})
-			withCodexAppModels(t, canonicalCodexHome(home, n.home), map[string]codexModelEfforts{"gpt-x": {levels: []string{"low", "ultra"}}})
+			withCodexAppModels(t, canonicalCodexHome(home, n.home), map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low", "ultra"}}})
 			var chat proto.Session
 			for _, s := range n.codexSessions(map[string]bool{}) {
 				if s.SourceThreadID == appChat {
@@ -49,22 +51,15 @@ func TestCodexAppChatModelAndEffortFromTheAppsDatabase(t *testing.T) {
 func TestCodexAppChatEffortOrder(t *testing.T) {
 	n, id, _, _ := appEffortChat(t) // its last turn: gpt-x at high
 	src, _ := n.codexSource(id)
-	codexAppDBs.Lock()
-	db := &codexAppDB{at: time.Now(), byID: map[string]codexAppThread{appChat: {ID: appChat, Model: "gpt-db", Effort: "low"}}}
-	codexAppDBs.byHome[src.home] = db
-	codexAppDBs.Unlock()
-	t.Cleanup(func() {
-		codexAppDBs.Lock()
-		delete(codexAppDBs.byHome, src.home)
-		codexAppDBs.Unlock()
-	})
+	seedCodexAppRows(src.home, map[string]appdb.Thread{appChat: {ID: appChat, Model: "gpt-db", Effort: "low"}}, nil, nil)
+	t.Cleanup(func() { appdb.StateRows.Invalidate(src.home) })
 	s := proto.Session{SessionID: id, Model: "gpt-x", Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexDesktopEffortRow(&s, src, n.metaOf(id))
+	n.codexDesktopEffortRowIn(&s, src, n.metaOf(id), nil)
 	if s.Model != "gpt-x" || s.Effort != "high" {
 		t.Fatalf("rollout over database: %q %q", s.Model, s.Effort)
 	}
 	s = proto.Session{SessionID: id, Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexDesktopEffortRow(&s, src, quickMeta{})
+	n.codexDesktopEffortRowIn(&s, src, quickMeta{}, nil)
 	if s.Model != "gpt-db" || s.Effort != "low" {
 		t.Fatalf("nothing else said: %q %q", s.Model, s.Effort)
 	}

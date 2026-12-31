@@ -317,7 +317,7 @@ func StartSpan(ctx context.Context, ring *Ring, proc Process, instance, componen
 
 	spanID := newSpanID()
 	tc := TraceContext{trace: traceID, span: spanID, parent: parentSpanID, lineage: lin, flags: flags}
-	outCtx := WithContext(ctx, tc)
+	outCtx := context.WithValue(WithContext(ctx, tc), spanScopeKey{}, spanScope{ring: ring, proc: proc, instance: instance})
 	started := time.Now().UTC()
 	baseTags := append([]Tag(nil), tags...)
 	var ended atomic.Bool
@@ -363,7 +363,7 @@ func StartLinkedSpan(ctx context.Context, ring *Ring, proc Process, instance, co
 		}
 	}
 	tc := TraceContext{trace: traceID, span: spanID, lineage: lin, flags: 1}
-	outCtx := WithContext(ctx, tc)
+	outCtx := context.WithValue(WithContext(ctx, tc), spanScopeKey{}, spanScope{ring: ring, proc: proc, instance: instance})
 	started := time.Now().UTC()
 	baseTags := append([]Tag(nil), tags...)
 	var ended atomic.Bool
@@ -378,5 +378,75 @@ func StartLinkedSpan(ctx context.Context, ring *Ring, proc Process, instance, co
 		}
 		dur := max(0, time.Since(started).Milliseconds())
 		ring.Record(NewSpan(traceID, spanID, "", lin, cleanLinks, proc, instance, component, method, started, dur, statusFromErr(err), errCode, allTags))
+	}
+}
+
+// HasActiveSpan reports whether ctx carries an active StartSpan or StartLinkedSpan scope.
+func HasActiveSpan(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	scope, ok := ctx.Value(spanScopeKey{}).(spanScope)
+	return ok && scope.ring != nil
+}
+
+// StartChildSpan starts a child span under the active StartSpan or StartLinkedSpan on ctx,
+// writing to the same ring, process, and instance. When ctx carries no active span scope,
+// it returns (ctx, nil) with no allocation and no ring lock. The returned callback is idempotent.
+func StartChildSpan(ctx context.Context, component, method string, tags ...Tag) (context.Context, func(err error, errCode string, extraTags ...Tag)) {
+	return startChildSpan(ctx, component, method, true, tags...)
+}
+
+// StartChildLeafSpan starts a leaf child span under the active StartSpan or StartLinkedSpan on ctx
+// without allocating a child context. Use it for leaf timings such as lock waits that carry no nested spans.
+func StartChildLeafSpan(ctx context.Context, component, method string, tags ...Tag) func(err error, errCode string, extraTags ...Tag) {
+	_, end := startChildSpan(ctx, component, method, false, tags...)
+	return end
+}
+
+func startChildSpan(ctx context.Context, component, method string, withChildCtx bool, tags ...Tag) (context.Context, func(err error, errCode string, extraTags ...Tag)) {
+	if ctx == nil {
+		return nil, nil
+	}
+	scope, ok := ctx.Value(spanScopeKey{}).(spanScope)
+	if !ok || scope.ring == nil {
+		return ctx, nil
+	}
+	cur, ok := FromContext(ctx)
+	if !ok {
+		return ctx, nil
+	}
+	spanID := newSpanID()
+	outCtx := ctx
+	if withChildCtx {
+		tc := TraceContext{
+			trace:   cur.trace,
+			span:    spanID,
+			parent:  cur.span,
+			lineage: cur.lineage,
+			flags:   cur.flags | 1,
+		}
+		outCtx = context.WithValue(ctx, traceContextKey{}, tc)
+	}
+	started := time.Now().UTC()
+	var baseTags []Tag
+	if len(tags) > 0 {
+		baseTags = append([]Tag(nil), tags...)
+	}
+	var ended atomic.Bool
+	return outCtx, func(err error, errCode string, extraTags ...Tag) {
+		if !ended.CompareAndSwap(false, true) {
+			return
+		}
+		allTags := baseTags
+		if len(extraTags) > 0 {
+			if len(allTags) == 0 {
+				allTags = extraTags
+			} else {
+				allTags = append(allTags, extraTags...)
+			}
+		}
+		dur := max(0, time.Since(started).Milliseconds())
+		scope.ring.Record(NewSpan(cur.trace, spanID, cur.span, cur.lineage, nil, scope.proc, scope.instance, component, method, started, dur, statusFromErr(err), errCode, allTags))
 	}
 }

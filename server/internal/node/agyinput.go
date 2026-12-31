@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -67,7 +68,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 			}, true
 		},
 		Conversation:      n.agyConversation,
-		ValidConversation: uuidRe.MatchString,
+		ValidConversation: sessionassistant.UUIDPattern.MatchString,
 		RootFor:           n.agyRootFor,
 		Store:             &n.cx.input,
 		PaneProcesses:     n.paneProcesses,
@@ -86,7 +87,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 			}
 			return agy.BackgroundTasks{}
 		},
-		PaneTitle:        n.agyPaneTitle,
+		PaneTitle:        func(s *proto.Session, conversation string) { n.agyPaneTitleIn(s, conversation, nil) },
 		CompanionDriving: n.agyCompanionDriving,
 		Dismiss:          n.cx.dismiss,
 		Logf:             n.logf,

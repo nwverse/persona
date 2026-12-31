@@ -13,6 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
@@ -63,10 +66,8 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	}
 	card := func(id, sid, kind, title, question string, private bool, age time.Duration) {
 		t.Helper()
-		e.s.fleet.mu.Lock()
 		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: id, MachineID: "server", SessionID: sid, Kind: kind,
 			TaskTitle: title, Questions: []proto.Question{{Question: question}}, CreatedAt: now.Add(-age), Private: private}})
-		e.s.fleet.mu.Unlock()
 	}
 
 	undispatched := task("Never dispatched")
@@ -76,15 +77,15 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	needs := task("Owner chooses the rollout")
 	released(needs, now.Add(-3*time.Hour))
 	edit(needs, func(v *Todo) {
-		v.Supervision.State, v.Supervision.UpdatedAt = reviewNeedsUser, now.Add(-2*time.Hour)
-		v.Supervision.Reviews = []TaskReview{{At: now.Add(-2 * time.Hour), Verdict: reviewNeedsUser, Reason: "choose a rollout"}}
+		v.Supervision.State, v.Supervision.UpdatedAt = todobook.ReviewNeedsUser, now.Add(-2*time.Hour)
+		v.Supervision.Reviews = []TaskReview{{At: now.Add(-2 * time.Hour), Verdict: todobook.ReviewNeedsUser, Reason: "choose a rollout"}}
 	})
 
 	review := task("Supervisor reviews the patch")
 	released(review, now.Add(-3*time.Hour))
 	pendingSince := now.Add(-90 * time.Minute)
 	edit(review, func(v *Todo) {
-		v.Supervision.State, v.Supervision.UpdatedAt, v.Supervision.PendingSince = reviewPending, now.Add(-90*time.Minute), &pendingSince
+		v.Supervision.State, v.Supervision.UpdatedAt, v.Supervision.PendingSince = todobook.ReviewPending, now.Add(-90*time.Minute), &pendingSince
 	})
 
 	question := task("Question task actual title")
@@ -105,8 +106,8 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	released(parked, now.Add(-5*time.Hour))
 	parkedUntil := now.Add(24 * time.Hour)
 	edit(parked, func(v *Todo) {
-		v.Supervision.State = reviewParked
-		v.Supervision.Reviews = []TaskReview{{At: now.Add(-4 * time.Hour), Verdict: reviewParked, Until: parkedUntil,
+		v.Supervision.State = todobook.ReviewParked
+		v.Supervision.Reviews = []TaskReview{{At: now.Add(-4 * time.Hour), Verdict: todobook.ReviewParked, Until: parkedUntil,
 			WaitingOn: "vendor", Reason: "upstream API", Parks: 1}}
 	})
 
@@ -138,7 +139,7 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	released(mainWait, now.Add(-3*time.Hour))
 	edit(mainWait, func(v *Todo) {
 		v.Origin = main
-		v.Supervision.State, v.Supervision.UpdatedAt = reviewNeedsUser, now.Add(-time.Hour)
+		v.Supervision.State, v.Supervision.UpdatedAt = todobook.ReviewNeedsUser, now.Add(-time.Hour)
 	})
 
 	e.f.setSessions("server", sessions...)
@@ -248,7 +249,7 @@ func TestBriefDirectionsUseHubZoneNamesAndTaskLinks(t *testing.T) {
 	until := time.Date(2030, 1, 3, 1, 30, 0, 0, time.UTC)
 	e := newTodoEventEnv(t, nil)
 	const main, lead = "conv_main", "conv_lead_a"
-	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders, v.Timezone = main, []string{lead}, "Asia/Shanghai" })
+	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders, v.Zone = main, []string{lead}, timezone.Named("Asia/Shanghai") })
 	e.title(lead, "Platform")
 	parked := e.leaderTask("Parked until tomorrow", lead)
 	linkedAt, releasedAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
@@ -256,8 +257,8 @@ func TestBriefDirectionsUseHubZoneNamesAndTaskLinks(t *testing.T) {
 	todo := e.s.todos.todos[parked]
 	todo.Origin = lead
 	todo.Agents = []TodoAgent{{MachineID: "server", SessionID: "released-parked", LinkedAt: linkedAt, ReleasedAt: &releasedAt}}
-	todo.Supervision.State = reviewParked
-	todo.Supervision.Reviews = []TaskReview{{At: releasedAt, Verdict: reviewParked, Until: until, WaitingOn: "vendor"}}
+	todo.Supervision.State = todobook.ReviewParked
+	todo.Supervision.Reviews = []TaskReview{{At: releasedAt, Verdict: todobook.ReviewParked, Until: until, WaitingOn: "vendor"}}
 	e.s.todos.mu.Unlock()
 
 	dirs, _ := e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
@@ -427,8 +428,8 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 	if got := inForce(); got != custom {
 		t.Fatalf("applied = %+v, want %+v", got, custom)
 	}
-	if string(s.settings(ctx).BriefingWaits) != string(raw) {
-		t.Fatalf("stored %s, want %s", s.settings(ctx).BriefingWaits, raw)
+	if string(s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey)) != string(raw) {
+		t.Fatalf("stored %s, want %s", s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey), raw)
 	}
 	if again, err := registered.set(ctx, raw); err != nil || again.apply != nil {
 		t.Fatalf("unchanged value prepared another approval: %+v, %v", again, err)
@@ -440,8 +441,8 @@ func TestBriefingWaitsSettingUsesSupervisionDefaultsAndApprovalChange(t *testing
 	if _, err := reset.apply(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := inForce(); got != defaults || s.settings(ctx).BriefingWaits != nil {
-		t.Fatalf("null reset = %+v, saved %s", got, s.settings(ctx).BriefingWaits)
+	if got := inForce(); got != defaults || s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey) != nil {
+		t.Fatalf("null reset = %+v, saved %s", got, s.settings(ctx).Modules.Of(modulevalues.BriefingWaitsKey))
 	}
 }
 

@@ -222,7 +222,7 @@ export function ListPane({ kind, selected, detailOpen, reloadKey, onToggleSideba
   }, [hasNonDayRecording, reloadKey, retry, scope]);
 
   useEffect(() => subscribeRecordingDeleteCommitted((event) => {
-    if (event.scope !== scope) return;
+    if (event.cacheScope !== cacheScope) return;
     const lower = event.id.toLowerCase();
     setList((prev) => {
       if (!prev?.items) return prev;
@@ -250,16 +250,16 @@ export function ListPane({ kind, selected, detailOpen, reloadKey, onToggleSideba
       return next.length === prev.results.length ? prev : { ...prev, results: next };
     });
     if (kind === "meetings" && event.hadImported) setRetry((x) => x + 1);
-  }), [scope, kind]);
+  }), [cacheScope, kind]);
 
   const visibleItems = useMemo(
     () => (list?.items ? list.items.filter((e) => !(e.kind === "recordings" && isRecordingHidden(e.id, scope))) : undefined),
     // deleteVersion updates whenever a recording enters/leaves the local undo window or in-flight delete set.
-    [list, scope, deleteVersion],
+    [list, scope, cacheScope, deleteVersion],
   );
   const visibleFound = useMemo(
     () => (found ? { ...found, results: found.results.filter((r) => !(r.entry.kind === "recordings" && isRecordingHidden(r.entry.id, scope))) } : null),
-    [found, scope, deleteVersion],
+    [found, scope, cacheScope, deleteVersion],
   );
   const sections = useMemo(() => (visibleItems ? groupEntries(kind, visibleItems, tag) : []), [visibleItems, kind, tag]);
   const first = sections[0]?.items[0];
@@ -356,7 +356,7 @@ export function ListPane({ kind, selected, detailOpen, reloadKey, onToggleSideba
     if (viewCurrent()) {
       setConfirm((dialog) => dialog?.id === id ? null : dialog);
       const active = view.current;
-      if (active?.confirmationId === id && active.selected?.kind === e.kind && active.selected.id === e.id) {
+      if (active?.selected?.kind === e.kind && active.selected.id === e.id) {
         navigate({ name: "kb", kind: "projects" });
       }
     }
@@ -388,12 +388,17 @@ export function ListPane({ kind, selected, detailOpen, reloadKey, onToggleSideba
   };
   const deleteRecording = (e: KBEntry) => {
     setConfirm(null);
-    if (!scheduleRecordingDelete({ entry: e, scope })) return;
+    const token = getToken();
+    const headers = stampedHeaders(cacheScope || undefined);
+    const auth = token || headers
+      ? { ...(token ? { token, tokenOwner: owner } : {}), ...(headers ? { headers } : {}) }
+      : undefined;
+    if (!scheduleRecordingDelete({ entry: e, scope, cacheScope, auth })) return;
     if (isSel(e)) navigate({ name: "kb", kind: "meetings" }, true);
   };
   const onRowMenu = (e: KBEntry) => {
     if (e.kind === "projects") return (at: MenuAt) => setRowMenu({ e, at });
-    if (canDeleteRecordingEntry(e, activeRecordingIds, scope)) return (at: MenuAt) => setRowMenu({ e, at });
+    if (canDeleteRecordingEntry(e, activeRecordingIds, scope, cacheScope)) return (at: MenuAt) => setRowMenu({ e, at });
     return undefined;
   };
 
@@ -401,7 +406,7 @@ export function ListPane({ kind, selected, detailOpen, reloadKey, onToggleSideba
     <section className={cx("min-h-0 min-w-0 flex-col @3xl:w-[400px] @3xl:shrink-0 @3xl:border-r @3xl:border-line", detailOpen ? "hidden @3xl:flex" : "flex w-full")}>
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("knowledge-kblist.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
-        <h1 elementtiming="persona-kb-heading" className="flex-1 truncate text-[14px] font-semibold text-ink">{t("knowledge-kblist.title")}</h1>
+        <h1 elementtiming="persona-kb-heading" className="flex-1 truncate text-card-title font-semibold text-ink">{t("knowledge-kblist.title")}</h1>
         {pagePinPlacement.showPin && <PinPageButton pageKey="kb" data-ui-placement={NAVIGATION_PIN_TO_SIDEBAR} />}
         <Button tone="secondary" icon="branch" title={t("knowledge-kblist.map_title")} onClick={() => navigate({ name: "kb", kind: "map" })}>
           {t("knowledge-kblist.map")}

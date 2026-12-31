@@ -1,5 +1,5 @@
-// Package checkpointrewind lists and restores a session's turn checkpoints (Labs: workspace_checkpoint_rewind).
-// It owns the list/restore half of internal/node/checkpoint.go while the node keeps capture and pruning.
+// Package checkpointrewind captures, lists and restores a session's turn checkpoints (Labs: workspace_checkpoint_rewind).
+// It also captures them: Tracker follows the turns, and take writes, publishes and prunes one snapshot.
 //
 //persona:layer library
 package checkpointrewind
@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -50,14 +51,13 @@ type restore struct {
 	At         time.Time `json:"at"`
 }
 
-// Port is the node's primitives. Git runs with an optional environment; GitDir resolves a worktree's git directory;
-// SessionCwd is the node's last known folder for a session; Backup writes a named safety ref and returns its ref
-// and commit.
+// Port is the node's primitives. Git runs with an optional environment, and GitInput with a standard input too; GitDir
+// is the folder a session's cwd names on this machine; SessionCwd is the node's last known folder for a session.
 type Port interface {
 	Git(ctx context.Context, dir string, env []string, args ...string) (string, error)
+	GitInput(ctx context.Context, dir string, env []string, in io.Reader, args ...string) (string, error)
 	GitDir(cwd string) (string, error)
 	SessionCwd(session string) string
-	Backup(ctx context.Context, cwd, session, ref string) (string, string, error)
 	// WorktreeBase is the managed directory holding the checkpoint fork worktrees for the repository's main
 	// worktree root (the stable common-root identity across main and linked source worktrees).
 	WorktreeBase(root string) string
@@ -197,7 +197,7 @@ func PreviewTurn(ctx context.Context, p Port, session string, turn int64, cwd st
 
 // RestoreTurn puts the working tree back to one turn's snapshot without touching HEAD, branches, the index or history.
 // A pre-restore ref keeps what was there first; only files that differ are written or removed.
-func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd string) (map[string]any, error) {
+func RestoreTurn(ctx context.Context, p Port, logf func(string, ...any), session string, turn int64, cwd string) (map[string]any, error) {
 	if strings.TrimSpace(session) == "" || turn <= 0 {
 		return nil, errors.New("session and a positive turn are required")
 	}
@@ -220,17 +220,17 @@ func RestoreTurn(ctx context.Context, p Port, session string, turn int64, cwd st
 		return nil, err
 	}
 	backupRef := fmt.Sprintf("refs/persona/checkpoints/%s/pre-restore-%d", sessionComponent(session), time.Now().UTC().UnixNano())
-	backupRefOut, backupHash, err := p.Backup(ctx, cwd, session, backupRef)
+	backup, err := take(ctx, p, logf, snapshot{cwd: cwd, session: session, ref: backupRef, locked: true})
 	if err != nil {
 		return nil, fmt.Errorf("could not write the pre-restore backup: %w", err)
 	}
 	restored, removed, files, err := applyTree(ctx, p.Git, root, gitDir, hash)
 	if err != nil {
-		return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backupRefOut, "backup_hash": backupHash},
-			fmt.Errorf("restore stopped: %w (the pre-restore snapshot is %s)", err, backupRefOut)
+		return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backup.Ref, "backup_hash": backup.Hash},
+			fmt.Errorf("restore stopped: %w (the pre-restore snapshot is %s)", err, backup.Ref)
 	}
 	sort.Strings(files)
-	return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backupRefOut, "backup_hash": backupHash,
+	return map[string]any{"turn": turn, "ref": target.Ref, "hash": hash, "backup_ref": backup.Ref, "backup_hash": backup.Hash,
 		"restored": restored, "removed": removed, "files": files, "at": time.Now().UTC()}, nil
 }
 
@@ -333,7 +333,7 @@ func diffAgainstTree(ctx context.Context, git func(context.Context, string, []st
 	_ = os.Remove(indexPath.Name())
 	env := []string{"GIT_INDEX_FILE=" + indexPath.Name()}
 	defer func() { _ = os.Remove(indexPath.Name()); _ = os.Remove(indexPath.Name() + ".lock") }()
-	inTree, changed, err := changedAgainstTree(ctx, git, root, env, hash)
+	inTree, changed, err := changedAgainstTree(ctx, git, root, gitDir, env, hash)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -358,7 +358,7 @@ func diffAgainstTree(ctx context.Context, git func(context.Context, string, []st
 	return restoreList, removeList, nil
 }
 
-func changedAgainstTree(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root string, env []string, hash string) (map[string]bool, []string, error) {
+func changedAgainstTree(ctx context.Context, git func(context.Context, string, []string, ...string) (string, error), root, gitDir string, env []string, hash string) (map[string]bool, []string, error) {
 	if _, err := git(ctx, root, env, "read-tree", hash); err != nil {
 		return nil, nil, err
 	}
@@ -370,22 +370,37 @@ func changedAgainstTree(ctx context.Context, git func(context.Context, string, [
 	for _, p := range splitNul(treeOut) {
 		inTree[p] = true
 	}
+	excludeFiles, cleanupExclude := excludeFilesForTree(ctx, git, root, gitDir, hash, inTree, "")
+	defer cleanupExclude()
+	excludedInTree, err := excludedCachedPaths(ctx, git, root, env, excludeFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	excludedRealCached, err := excludedCachedPaths(ctx, git, root, nil, excludeFiles)
+	if err != nil {
+		return nil, nil, err
+	}
 	diffOut, err := git(ctx, root, env, "diff", "--no-renames", "--name-only", "-z", hash, "--")
 	if err != nil {
 		return nil, nil, err
 	}
-	changed := splitNul(diffOut)
-	othersOut, err := git(ctx, root, env, "ls-files", "-z", "--others", "--exclude-standard")
+	var changed []string
+	for _, p := range splitNul(diffOut) {
+		if !excludedInTree[p] && !excludedRealCached[p] {
+			changed = append(changed, p)
+		}
+	}
+	others, err := unexcludedOtherPaths(ctx, git, root, env, excludeFiles)
 	if err != nil {
 		return nil, nil, err
 	}
-	changed = append(changed, splitNul(othersOut)...)
+	changed = append(changed, others...)
 	cachedOut, err := git(ctx, root, nil, "ls-files", "-z", "--cached")
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, p := range splitNul(cachedOut) {
-		if !inTree[p] {
+		if !inTree[p] && !excludedRealCached[p] && !excludedInTree[p] {
 			changed = append(changed, p)
 		}
 	}
@@ -401,7 +416,7 @@ func applyTree(ctx context.Context, git func(context.Context, string, []string, 
 	_ = os.Remove(indexPath.Name())
 	env := []string{"GIT_INDEX_FILE=" + indexPath.Name()}
 	defer func() { _ = os.Remove(indexPath.Name()); _ = os.Remove(indexPath.Name() + ".lock") }()
-	inTree, changed, err := changedAgainstTree(ctx, git, root, env, hash)
+	inTree, changed, err := changedAgainstTree(ctx, git, root, gitDir, env, hash)
 	if err != nil {
 		return 0, 0, nil, err
 	}

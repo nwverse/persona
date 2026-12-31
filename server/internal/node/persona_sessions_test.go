@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,7 +33,7 @@ func TestPersonaStartedSessionsListAndHistory(t *testing.T) {
 		if method != "state.load" {
 			return nil, nil, false
 		}
-		return map[string]any{"sessions": map[string]sessionState{
+		return map[string]any{"sessions": map[string]recordtest.Row{
 			owned: {Launcher: "claude", Cwd: cwd, StartedAt: now.Add(-time.Hour)},
 		}}, nil, true
 	}
@@ -263,5 +265,79 @@ func TestPersonaStartedSessionsIncludesLocalForkFromDiscoveredSession(t *testing
 	rows := listedSessions(t, n)
 	if len(rows) != 1 || rows[0].SessionID != fork.SessionID || !rows[0].StartedByPersona {
 		t.Fatalf("Persona branch should be the only listed session: %v", rows)
+	}
+}
+
+// Records a node of #3782 wrote for the user's sessions (only an observation, no launcher, directory or start time)
+// are dropped when loaded: the session is not Persona's, and nothing of the old observation comes back with each
+// restart (a resume notice could never be dismissed for good: nothing writes it again). A branch of Persona's own (no
+// start time, a launcher and a directory) stays Persona's, with its observation.
+func TestStoredObservationOnlyRecordsAreNotPersonas(t *testing.T) {
+	n, _ := testNode(t)
+	at := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
+	rec := recordwire.Ultracode{Since: at, Value: new(recordwire.UltracodeSwitch(true)), At: at, LostAt: &recordwire.UltracodeLoss{Time: at}}
+	const branch = "22222222-2222-3333-4444-555555555555"
+	recordtest.Load(n.state, map[string]recordtest.Row{
+		reportSession: {Pane: "p_9", Ultracode: &rec},
+		branch:        {Launcher: "claude", Cwd: "/work/project", Ultracode: &rec},
+	})
+	if _, ours := recordtest.Get(n.state, reportSession); ours {
+		t.Fatal("an observation-only record read as Persona's session")
+	}
+	if !n.takesReport(hookInput{SessionID: reportSession, HookEventName: "Stop"}) {
+		t.Fatal("its global hooks' reports are dropped")
+	}
+	row := proto.Session{SessionID: reportSession, Agent: "claude", Status: proto.StatusOffline}
+	n.ultraSwitches().Row(&row, ultracodePort{n: n})
+	if row.Ultracode != nil || row.UltracodeLostAt != nil {
+		t.Fatalf("the old observation came back: %+v", row)
+	}
+	if _, ours := recordtest.Get(n.state, branch); !ours {
+		t.Fatal("a branch without a start time is still Persona's")
+	}
+	row = proto.Session{SessionID: branch, Agent: "claude", Status: proto.StatusOffline}
+	n.ultraSwitches().Row(&row, ultracodePort{n: n})
+	if !n.ultraSwitches().Since(branch).Equal(at) || row.Ultracode == nil || !*row.Ultracode {
+		t.Fatalf("Persona's own observation was lost: %+v", row)
+	}
+}
+
+// A branch Persona made (fork.go, no start time) is Persona's. A session the user started keeps its own attribution
+// when Persona resumes it under the same ID: StartedByPersona follows the original launch, not the process Persona
+// runs now. #29071 left that choice open, #29959 made it, and the owner kept it on 2026-12-12 at 19:54 (UTC+8):
+// #30316. Either way the resume records its start.
+func TestResumedBranchIsStartedByPersona(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(n *Node, cwd string)
+		ours  bool // StartedByPersona after the resume: the original launch's attribution
+	}{
+		{"branch", func(n *Node, cwd string) {
+			recordtest.Put(n.state, startID, recordtest.Row{Launcher: "claude", Cwd: cwd})
+		}, true},
+		{"observed before", func(n *Node, _ string) {
+			n.ultraSwitches().Hooked(hookInput{SessionID: startID, HookEventName: "SessionStart", Source: "startup"})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, f, home := herdrNode(t)
+			cwd := mkdir(t, filepath.Join(home, "fresh"))
+			tc.setup(n, cwd)
+			f.reply("workspace.list", map[string]any{"workspaces": []any{}})
+			f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w7"},
+				"tab": map[string]any{"tab_id": "w7:t1"}, "root_pane": map[string]any{"pane_id": "w7:p1"}})
+			startHerdr(f, "w7:p1", proto.StatusDone)
+			f.setScreen("w7:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"))
+			res, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "claude", "resume_session_id": startID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := decodeSessions(t, []any{res["session"]})[0]; s.StartedByPersona != tc.ours {
+				t.Fatalf("StartedByPersona %v after Persona's same-ID resume, want %v (the original launch's): %+v", s.StartedByPersona, tc.ours, s)
+			}
+			if st, ok := recordtest.Get(n.state, startID); !ok || st.StartedAt.IsZero() {
+				t.Fatalf("record: %+v", st)
+			}
+		})
 	}
 }

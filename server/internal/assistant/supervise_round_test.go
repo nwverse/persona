@@ -15,9 +15,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
+	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -32,8 +35,8 @@ import (
 // instructions (supervision_instructions.go).
 const (
 	roundHeader = "这一轮通常从干净的上下文开始"
-	roundIdle   = "signal=" + sigIdle
-	roundReview = "signal=" + sigReview
+	roundIdle   = "signal=" + supervisequeue.SigIdle
+	roundReview = "signal=" + supervisequeue.SigReview
 )
 
 // newRoundService adds an in-memory store for archiving retired supervisors.
@@ -71,7 +74,7 @@ func TestBackgroundRoundStartsFresh(t *testing.T) {
 	failSupervisionIf(t, backgroundKeepsContext(s.settings(ctx)), "the background supervisor keeps its context by default")
 	completeBackgroundWork(s, f, "做完了，PR https://github.com/o/r/pull/7 已合并")
 	bg := withBackgroundBG1(t, s, f)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-review"})
 	waitFor(t, "the background supervisor's round", func() bool { return len(f.noticesTo(bg)) == 1 })
 	send := assistantSendsTo(f, bg)[0]
 	text, _ := send["text"].(string)
@@ -87,18 +90,18 @@ func TestBackgroundRoundStartsFresh(t *testing.T) {
 	f.mu.Unlock()
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 	for _, to := range []string{"conv1", "lead1"} {
-		requireSupervisionOK(t, s.deliverRelay(ctx, "server", to, relayMsg{From: superviseTool, Tool: superviseTool, Text: text, At: time.Now().UTC()}))
+		requireSupervisionOK(t, s.deliverRelay(ctx, "server", to, relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: text, At: time.Now().UTC()}))
 		a := lastSendTo(f, to)
 		failSupervisionIf(t, a == nil || a[superviseRoundParam] != nil, "a marked message to %s: %v", to, a)
 	}
-	requireSupervisionOK(t, s.deliverRelay(ctx, "server", bg, relayMsg{From: "conv1", Tool: "conversation_send", Text: text, At: time.Now().UTC()}))
+	requireSupervisionOK(t, s.deliverRelay(ctx, "server", bg, relay.Message{From: "conv1", Tool: "conversation_send", Text: text, At: time.Now().UTC()}))
 	a := lastSendTo(f, bg)
 	failSupervisionIf(t, a[superviseRoundParam] != nil, "another conversation's message is a round: %v", a)
 
 	// Sent back for rework: the next round says so, though it does not see the round that did it.
 	_, err := runJSON(t, s, bg, "task_review", map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "补深色截图"})
 	requireSupervisionOK(t, err)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "after-rework", Detail: "改到一半"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "after-rework", Detail: "改到一半"})
 	waitFor(t, "the next round", func() bool { return len(f.noticesTo(bg)) == 3 })
 	next := f.noticesTo(bg)[2]
 	at := time.Now().In(s.location(ctx)).Format("01-02")
@@ -116,7 +119,7 @@ func omitRoundItems(f *fakeHub, omit bool) {
 	f.mu.Unlock()
 }
 
-func roundMessage(signals ...superviseSignal) relayMsg {
+func roundMessage(signals ...supervisequeue.Signal) relay.Message {
 	msg := digestRelayMsg(signals, time.Now())
 	var entries []prompts.SuperviseEntry
 	for _, g := range signals {
@@ -200,7 +203,7 @@ func TestBackgroundRoundSettlement(t *testing.T) {
 			hold := b.holds[bg]
 			b.mu.Unlock()
 			failSupervisionIf(t, hold.RelayID != next || !s.supervising(bg), "second lease: %+v", hold)
-			s.rememberLegacyBackground(bg, []superviseSignal{{Todo: todo.ID, Kind: sigReview, To: bg}})
+			s.rememberLegacyBackground(bg, []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigReview, To: bg}})
 			args := reviewRaw(t, todo.ID, map[string]any{"change": "Check progress", "why": "Review evidence"})
 			res := s.Tool(ctx, ToolCall{MachineID: "server", SessionID: tc.owner, Name: "task_scope", Arguments: args})
 			failSupervisionIf(t, res.IsError, "task_scope: %v", res)
@@ -230,12 +233,12 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 				checkLeases(t, s, bg, 1, 1)
 				if mode == "interrupted" {
 					row := proto.Session{MachineID: "server", SessionID: ref.SessionID, Status: proto.StatusWorking, Assistant: true}
-					s.setSessions("server", []proto.Session{row})
+					listRows(s, "server", []proto.Session{row})
 					f.mu.Lock()
 					f.sentItems[ref.SessionID] = append(f.sentItems[ref.SessionID], proto.Item{Kind: proto.KindNotice, ID: "stop", TS: time.Now(), Text: transcript.InterruptedNotice})
 					f.mu.Unlock()
 					row.Status = proto.StatusInterrupted
-					s.setSessions("server", []proto.Session{row})
+					listRows(s, "server", []proto.Session{row})
 					checkLeases(t, restartRound(t, s, f), bg, 0, 1)
 					checkBackgroundRound(t, s, todo.ID, 2, false, 0)
 				} else {
@@ -278,7 +281,7 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 				if inQueue {
 					_, err := s.queueRelayDurable(bg, msg)
 					requireSupervisionOK(t, err)
-					head := savedRelay(t, s.store().(planUpdateStore).memStore, bg)
+					head := storedMessage(t, s.store().(planUpdateStore).memStore, bg)
 					_, _, err = s.tryQueuedRelay(ctx, "server", bg, &head)
 					requireSupervisionOK(t, err)
 				} else {
@@ -289,17 +292,17 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 					recovered := newServiceOn(t, f, snapshot)
 					checkLeases(t, recovered, bg, 1, 0)
 					if inQueue {
-						failSupervisionIf(t, disk == nil || recovered.queuedFor(bg) != 1, "lost durable head")
-						recovered.noteStopped("server", ref.SessionID, msg.At)
+						failSupervisionIf(t, disk == nil || recovered.relays.QueueCount(bg) != 1, "lost durable head")
+						recovered.tasks.quiet.NoteStop("server", ref.SessionID, msg.At)
 						recovered.TurnEnded(ctx, SessionRef{MachineID: "other", SessionID: ref.SessionID})
 						checkLeases(t, recovered, bg, 1, 0)
 					}
 					recovered.TurnEnded(ctx, ref)
 					if inQueue {
 						drainRelayTest(t, recovered, row)
-						_, ended := recovered.stopFor("server", ref.SessionID, msg.At)
+						_, ended := recovered.tasks.quiet.StopFor("server", ref.SessionID, msg.At)
 						failSupervisionIf(t, !ended, "recovered end still waiting")
-						failSupervisionIf(t, recovered.queuedFor(bg) != 0 || len(assistantSendsTo(f, bg)) != 1, "recovery queued=%d sends=%d", recovered.queuedFor(bg), len(assistantSendsTo(f, bg)))
+						failSupervisionIf(t, recovered.relays.QueueCount(bg) != 0 || len(assistantSendsTo(f, bg)) != 1, "recovery queued=%d sends=%d", recovered.relays.QueueCount(bg), len(assistantSendsTo(f, bg)))
 					}
 					checkLeases(t, recovered, bg, 0, 0)
 					checkLeases(t, restartRound(t, recovered, f), bg, 0, 0)
@@ -307,7 +310,10 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 						cut := snapshot.cut.Load()
 						failSupervisionIf(t, cut == nil, "missing pre-retirement snapshot")
 						again := newServiceOn(t, f, cut)
-						checkSupervisionQueue(t, again, bg, 1)
+						cut.FailPuts(errors.New("removal write failed"))
+						drainRelayTest(t, again, row)
+						failSupervisionIf(t, again.relays.QueueCount(bg) != 1 || !again.relays.Stuck(bg, storedMessage(t, cut, bg)), "delivered, removal not saved: queued=%d, want it kept as delivered", again.relays.QueueCount(bg))
+						cut.FailPuts(nil)
 						drainRelayTest(t, again, row)
 						checkSupervisionQueue(t, again, bg, 0)
 						checkLeases(t, again, bg, 0, 0)
@@ -322,18 +328,18 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 				checkBackgroundRound(t, s, todo.ID, 0, false, 1)
 				return
 			}
-			msg.OnceID, msg.TriedAt = relayMsgID(bg, msg), time.Now()
+			msg.OnceID, msg.TriedAt = relay.MessageID(bg, msg), time.Now()
 			res, fresh, err := s.sendRelay(ctx, "server", bg, msg)
 			requireSupervisionOK(t, err)
 			if mode == "orphan-read-retry" {
-				st := &roundFault{planUpdateStore: s.store().(planUpdateStore), readKey: relayKey}
+				st := &roundFault{planUpdateStore: s.store().(planUpdateStore), readKey: relayStateKey}
 				s = newServiceOn(t, f, st)
 				failSupervisionIf(t, !st.failed.Load(), "missing first read failure")
-				s.noteStopped("server", ref.SessionID, msg.At)
+				s.tasks.quiet.NoteStop("server", ref.SessionID, msg.At)
 				closeRound(f, ref.SessionID, time.Now())
 				s.TurnEnded(ctx, ref)
 				s.expireSupervisionHolds(ctx, time.Now())
-				_, ended := s.stopFor("server", ref.SessionID, msg.At)
+				_, ended := s.tasks.quiet.StopFor("server", ref.SessionID, msg.At)
 				failSupervisionIf(t, !ended, "orphan waiter still pending")
 				checkLeases(t, s, bg, 0, 0)
 				checkLeases(t, restartRound(t, s, f), bg, 0, 0)
@@ -365,11 +371,11 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 				putRoundInput(f, ref.SessionID, "Show the result.")
 				closeRound(f, ref.SessionID, time.Now())
 			}
-			s.noteStopped("server", ref.SessionID, msg.At)
+			s.tasks.quiet.NoteStop("server", ref.SessionID, msg.At)
 			s.TurnEnded(ctx, ref)
 			checkLeases(t, s, bg, 1, 0)
 			if mode != "ordinary" {
-				_, ended := s.stopFor("server", ref.SessionID, msg.At)
+				_, ended := s.tasks.quiet.StopFor("server", ref.SessionID, msg.At)
 				failSupervisionIf(t, ended, "missing evidence bypassed receipt")
 				b := &s.supervise
 				b.mu.Lock()
@@ -385,7 +391,7 @@ func TestBackgroundRoundDelivery(t *testing.T) {
 					requireSupervisionOK(t, s.tryDirectRelay(ctx, "server", bg, &next))
 				}
 			}
-			_, ended := s.stopFor("server", ref.SessionID, msg.At)
+			_, ended := s.tasks.quiet.StopFor("server", ref.SessionID, msg.At)
 			failSupervisionIf(t, !ended, "turn end still waiting after %s", mode)
 		})
 	}
@@ -438,8 +444,8 @@ func (st *roundFault) Setting(ctx context.Context, key string, out any) (bool, e
 }
 
 func (st *roundFault) PutSetting(ctx context.Context, key string, value any) error {
-	if key == relayKey {
-		var state relayState
+	if key == relayStateKey {
+		var state savedRelay
 		if json.Unmarshal(mustJSON(value), &state) == nil {
 			q := state.Queue["bg1"]
 			if st.mode == "fork-retire-gap" && len(q) == 0 {
@@ -476,8 +482,8 @@ func (st *roundFault) PutSetting(ctx context.Context, key string, value any) err
 		return st.planUpdateStore.PutSetting(ctx, key, value)
 	}
 	if key == supervisionHoldsKey && strings.Contains(string(mustJSON(value)), `"queued":`) && st.failed.CompareAndSwap(false, true) {
-		data, _ := st.Raw(relayKey)
-		var state relayState
+		data, _ := st.Raw(relayStateKey)
+		var state savedRelay
 		if json.Unmarshal(data, &state) == nil && len(state.Queue["bg1"]) == 1 {
 			st.queued.Store(state.Queue["bg1"][0].DeliveryQueued)
 		}
@@ -492,7 +498,7 @@ func TestBackgroundRoundRecovery(t *testing.T) {
 			s, f, _, bg, next := setupAllStoppedBackground(t)
 			ctx, msg := t.Context(), roundMessage(next(1))
 			store := &roundFault{planUpdateStore: s.store().(planUpdateStore), mode: mode}
-			readKey := map[string]string{"queued-read-retry": relayKey, "queued-hold-read-retry": supervisionHoldsKey}[mode]
+			readKey := map[string]string{"queued-read-retry": relayStateKey, "queued-hold-read-retry": supervisionHoldsKey}[mode]
 			if readKey != "" {
 				store.mode = "queued-accept-restart"
 			}
@@ -532,7 +538,7 @@ func TestBackgroundRoundRecovery(t *testing.T) {
 						s.registerBackgroundRoundFork(ctx, "server", "fork", bg)
 						text := "Show the result."
 						if mode == "startup-wake-relay" {
-							text = prompts.RelayMessageText(msg.Text, msg.source(), "another-delivery")
+							text = prompts.RelayMessageText(msg.Text, msg.Source(), "another-delivery")
 						}
 						putRoundInput(f, "fork", text)
 						closeRound(f, "fork", time.Now())
@@ -577,10 +583,10 @@ func TestBackgroundRoundRecovery(t *testing.T) {
 			}
 			_, err := s.queueRelayDurable(bg, msg)
 			requireSupervisionOK(t, err)
-			head := savedRelay(t, store.memStore, bg)
+			head := storedMessage(t, store.memStore, bg)
 			result, wait, err := s.tryQueuedRelay(ctx, "server", bg, &head)
 			failSupervisionIf(t, err != nil || wait <= 0 || result.ConfirmFails != msg.ConfirmFails, "reads=%d fails=%d wait=%v err=%v", reads.Load(), result.ConfirmFails, wait, err)
-			saved := savedRelay(t, store.memStore, bg)
+			saved := storedMessage(t, store.memStore, bg)
 			if store.mode == "queued-accept-restart" {
 				failSupervisionIf(t, !store.failed.Load() || saved.DeliveryQueued, "missed initial queue write failure")
 				raw, _ := store.Raw(supervisionHoldsKey)
@@ -601,12 +607,12 @@ func TestBackgroundRoundRecovery(t *testing.T) {
 			if store.mode == "queued-accept-restart" {
 				drainRelayTest(t, s, row)
 				stopRelayTimer(s, bg)
-				got := savedRelay(t, store.cut.Load(), bg)
+				got := storedMessage(t, store.cut.Load(), bg)
 				failSupervisionIf(t, !got.TriedAt.Equal(saved.TriedAt), "attempt changed from %v to %v", saved.TriedAt, got.TriedAt)
 				failSupervisionIf(t, !got.DeliveryQueued || got.Looks != 0, "after first miss queued=%v looks=%d", got.DeliveryQueued, got.Looks)
 			}
 			if queued {
-				for range relayLookLimit + 1 {
+				for range relay.LookLimit + 1 {
 					recheckSupervisionRelay(t, s, row, 0)
 					checkSupervisionQueue(t, s, bg, 1)
 				}
@@ -646,7 +652,7 @@ func TestBackgroundRoundLease(t *testing.T) {
 			receiver := SessionRef{MachineID: "server", SessionID: cmp.Or(owner, bg)}
 			withdrawnScan := mode == "withdrawn-partial-scan"
 			if withdrawnScan {
-				msg = roundMessage(next(1), superviseSignal{Kind: sigIdle, Todo: "rest", Key: "keep"})
+				msg = roundMessage(next(1), supervisequeue.Signal{Kind: supervisequeue.SigIdle, Todo: "rest", Key: "keep"})
 			}
 			paged := withdrawnScan || mode == "restart-scan"
 			later := mode == "recovered" || paged || mode == "unrelated" || mode == "expired" || mode == "withdrawn"
@@ -667,7 +673,7 @@ func TestBackgroundRoundLease(t *testing.T) {
 				err := s.tryDirectRelay(ctx, "", bg, &msg)
 				failSupervisionIf(t, err != errSupervisionRelayUnconfirmed || msg.DoubtedAt.IsZero(), "missing pending attempt: %v", err)
 			} else {
-				msg.OnceID, msg.TriedAt = relayMsgID(bg, msg), time.Now()
+				msg.OnceID, msg.TriedAt = relay.MessageID(bg, msg), time.Now()
 				var err error
 				res, fresh, err = s.sendRelay(ctx, "", bg, msg)
 				requireSupervisionOK(t, err)
@@ -692,7 +698,7 @@ func TestBackgroundRoundLease(t *testing.T) {
 						_, err := s.queueRelayDurable(bg, msg)
 						requireSupervisionOK(t, err)
 						drainRelayTest(t, s, proto.Session{MachineID: "server", SessionID: bg, Assistant: true, Status: proto.StatusIdle})
-						failSupervisionIf(t, s.queuedFor(bg) != 0, "withdrawn head still queued")
+						failSupervisionIf(t, s.relays.QueueCount(bg) != 0, "withdrawn head still queued")
 						checkLeases(t, s, bg, 0, 0)
 					}
 					if mode == "expired" {
@@ -710,8 +716,8 @@ func TestBackgroundRoundLease(t *testing.T) {
 					return
 				}
 				if withdrawnScan {
-					members, _ := decodeDigestSignals(msg.Signals)
-					msg = superviseMail{}.Strike(msg, members[1:])
+					members, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
+					msg.Withdrawn, msg.Signals = true, supervisequeue.EncodeSignals(members[1:])
 				}
 				msg.LookAfter = time.Time{}
 				_, err := s.queueRelayDurable(bg, msg)
@@ -726,7 +732,7 @@ func TestBackgroundRoundLease(t *testing.T) {
 				if paged {
 					drainRelayTest(t, s, row)
 					stopRelayTimer(s, bg)
-					saved := savedRelay(t, s.store().(planUpdateStore).memStore, bg)
+					saved := storedMessage(t, s.store().(planUpdateStore).memStore, bg)
 					if withdrawnScan {
 						checkLeases(t, s, bg, 0, 1)
 						failSupervisionIf(t, !saved.Withdrawn || saved.Signals != msg.Signals, "lost withdrawn members")
@@ -736,14 +742,12 @@ func TestBackgroundRoundLease(t *testing.T) {
 					advanceRelayLook(t, s, bg, saved.Looks)
 				}
 				drainRelayTest(t, s, row)
-				failSupervisionIf(t, s.queuedFor(bg) != 0 || reads.Load() == 0 || len(assistantSendsTo(f, bg)) != 1, "recovery reads=%d queued=%d", reads.Load(), s.queuedFor(bg))
+				failSupervisionIf(t, s.relays.QueueCount(bg) != 0 || reads.Load() == 0 || len(assistantSendsTo(f, bg)) != 1, "recovery reads=%d queued=%d", reads.Load(), s.relays.QueueCount(bg))
 				if withdrawnScan {
 					failSupervisionIf(t, reads.Load() != 12, "fork pages=%d", reads.Load())
-					s.superviseOutbox().Read(ctx, func(_ map[string][]relayMsg, pending map[string]superviseSignal) {
-						for _, g := range pending {
-							checkSupervisionIf(t, g.Todo == "rest", "replayed the surviving member")
-						}
-					})
+					for _, g := range relayNow(t, s).SupervisePending {
+						checkSupervisionIf(t, g.Todo == "rest", "replayed the surviving member")
+					}
 				}
 				f.answerNode(DeviceSessionItems, nil)
 				putRoundInput(f, owner, text)
@@ -826,7 +830,7 @@ func TestBackgroundRoundIdleProof(t *testing.T) {
 			s, f := newQuietServiceWithOpts(t, &memStore{}, shortSuperviseTimings, Options{Devices: d})
 			ctx, bg := t.Context(), withBackgroundBG1(t, s, f)
 			const fork = "fork"
-			signal := superviseSignal{Kind: sigIdle, Todo: "example"}
+			signal := supervisequeue.Signal{Kind: supervisequeue.SigIdle, Todo: "example"}
 			msg := roundMessage(signal)
 			roundAnswers(f, map[string]any{"session_id": fork, "queued": true, "queued_durable": true})
 			omitRoundItems(f, true)
@@ -890,10 +894,10 @@ func wakeRoundPage(f *fakeHub, bg string) {
 
 func sendRemedyRound(t *testing.T, s *Service, machine, bg, id string) func() {
 	t.Helper()
-	signal := superviseSignal{Kind: sigFailed, Todo: id}
-	s.remedyGoesTo(bg, []superviseSignal{signal})
+	signal := supervisequeue.Signal{Kind: supervisequeue.SigFailed, Todo: id}
+	s.remedyGoesTo(bg, []supervisequeue.Signal{signal})
 	msg := roundMessage(signal)
-	msg.OnceID, msg.TriedAt = relayMsgID(bg, msg), time.Now()
+	msg.OnceID, msg.TriedAt = relay.MessageID(bg, msg), time.Now()
 	res, fresh, err := s.sendRelay(t.Context(), machine, bg, msg)
 	requireSupervisionOK(t, err)
 	return func() {
@@ -986,7 +990,7 @@ func TestBackgroundRoundCompletion(t *testing.T) {
 			}
 			if mode == "stale" {
 				ft.sessions("mac", work)
-				msg2 := roundMessage(superviseSignal{Kind: sigIdle, Todo: "next"})
+				msg2 := roundMessage(supervisequeue.Signal{Kind: supervisequeue.SigIdle, Todo: "next"})
 				requireSupervisionOK(t, s.tryDirectRelay(ctx, "mac", bg, &msg2))
 				checkLeases(t, s, bg, 2, 0)
 				synctest.Wait()
@@ -1148,10 +1152,10 @@ func TestBackgroundRoundObservation(t *testing.T) {
 				ctx, bg := t.Context(), withBackgroundBG1(t, s, f)
 				ref := SessionRef{MachineID: "server", SessionID: bg}
 				deliver := func(label string) {
-					signal := superviseSignal{Kind: sigIdle, Todo: label}
+					signal := supervisequeue.Signal{Kind: supervisequeue.SigIdle, Todo: label}
 					if entry == "owner" {
 						putTodo(s, Todo{ID: label, Supervision: &Supervision{}})
-						signal.Kind = sigAllStopped
+						signal.Kind = supervisequeue.SigAllStopped
 					}
 					msg := roundMessage(signal)
 					requireSupervisionOK(t, s.tryDirectRelay(ctx, "server", bg, &msg))
@@ -1189,7 +1193,7 @@ func TestBackgroundRoundObservation(t *testing.T) {
 				}
 				if entry == "reconnect" {
 					row := proto.Session{SessionID: bg, Status: proto.StatusWorking, Assistant: true}
-					s.setSessions("server", []proto.Session{row})
+					listRows(s, "server", []proto.Session{row})
 					synctest.Wait()
 					d.mu.Lock()
 					d.machines["server"].connected = time.Now().Add(time.Second)
@@ -1200,7 +1204,7 @@ func TestBackgroundRoundObservation(t *testing.T) {
 						return nil
 					})
 					row.Status = proto.StatusDone
-					s.setSessions("server", []proto.Session{row})
+					listRows(s, "server", []proto.Session{row})
 				} else {
 					st.onReady = barrier
 					if entry == "bus" {
@@ -1266,10 +1270,10 @@ func TestBackgroundRoundObservation(t *testing.T) {
 				if entry == "owner" {
 					checkLeases(t, s, bg, 0, 0)
 					checkBackgroundRound(t, s, "first", 0, false, 1)
-					s.noteStopped("server", bg, time.Now())
+					s.tasks.quiet.NoteStop("server", bg, time.Now())
 					closeRound(f, bg, time.Now())
 					s.TurnEnded(ctx, ref)
-					_, ended := s.stopFor("server", bg, time.Now())
+					_, ended := s.tasks.quiet.StopFor("server", bg, time.Now())
 					failSupervisionIf(t, !ended, "owner turn still waiting")
 					checkBackgroundRound(t, s, "first", 0, false, 1)
 					return
@@ -1295,11 +1299,11 @@ func TestBackgroundWakeWhileARoundRuns(t *testing.T) {
 	s, f, todo := newBackgroundService(t)
 	bg := withBackgroundBG1(t, s, f)
 	listRound(f, bg, proto.StatusWorking, false)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "k2", Detail: "停在提问上"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 50})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "k2", Detail: "停在提问上"})
 	listRound(f, bg, proto.StatusIdle, true) // restarting for a round: Starting
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "k3"})
-	n := s.queuedFor(bg)
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Key: "k3"})
+	n := s.relays.QueueCount(bg)
 	failSupervisionIf(t, n != 1 || len(assistantSendsTo(f, bg)) != 0, "while a round runs: %d queued, %d sent", n, len(assistantSendsTo(f, bg)))
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the round", func() bool { return len(assistantSendsTo(f, bg)) == 1 })
@@ -1307,7 +1311,7 @@ func TestBackgroundWakeWhileARoundRuns(t *testing.T) {
 	sends := assistantSendsTo(f, bg)
 	text, _ := sends[0]["text"].(string)
 	failSupervisionIf(t, len(sends) != 1 || sends[0][superviseRoundParam] != true || !prompts.IsSuperviseRound(text), "sent %d: %v", len(sends), sends)
-	for _, want := range []string{"50 分钟没有进展", "停在提问上", "被模型服务出错打断了", "signal=" + sigStalled, roundIdle, "signal=" + sigInterrupted} {
+	for _, want := range []string{"50 分钟没有进展", "停在提问上", "被模型服务出错打断了", "signal=" + supervisequeue.SigStalled, roundIdle, "signal=" + supervisequeue.SigInterrupted} {
 		checkSupervisionIf(t, !strings.Contains(text, want), "the merged round lacks %q:\n%s", want, text)
 	}
 }
@@ -1319,9 +1323,9 @@ func TestBackgroundReviewFromThePreviousRound(t *testing.T) {
 	ctx := context.Background()
 	completeBackgroundWork(s, f, "做完了")
 	bg := withBackgroundBG1(t, s, f)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-review"})
 	waitFor(t, "round 1", func() bool { return len(f.noticesTo(bg)) == 1 })
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "k2"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Key: "k2"})
 	waitFor(t, "round 2", func() bool { return len(f.noticesTo(bg)) == 2 })
 	for i, a := range assistantSendsTo(f, bg) {
 		failSupervisionIf(t, a[superviseRoundParam] != true, "message %d is no round", i+1)
@@ -1347,10 +1351,10 @@ func TestBackgroundSwitchOnAfterARoundAsksForEveryTool(t *testing.T) {
 func checkRoundSwitch(t *testing.T, queued bool) {
 	s, f, todo := newBackgroundService(t)
 	bg := withBackgroundBG1(t, s, f)
-	signals := []superviseSignal{
-		{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 30},
-		{Todo: todo.ID, Kind: sigIdle, Key: "k2"},
-		{Todo: todo.ID, Kind: sigInterrupted, Key: "k3"},
+	signals := []supervisequeue.Signal{
+		{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 30},
+		{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "k2"},
+		{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Key: "k3"},
 	}
 	for i, g := range signals {
 		drain := queued && i < 2
@@ -1390,12 +1394,10 @@ func TestBackgroundQueuedWakeAfterManagerRestart(t *testing.T) {
 	s, f, todo := newBackgroundServiceOn(t, st)
 	bg := withBackgroundBG1(t, s, f)
 	listRound(f, bg, proto.StatusWorking, false)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 45})
-	failSupervisionIf(t, s.queuedFor(bg) != 1, "not queued")
-	r := &s.relays
-	r.mu.Lock()
-	queued := r.st.Queue[bg][0].Text
-	r.mu.Unlock()
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 45})
+	failSupervisionIf(t, s.relays.QueueCount(bg) != 1, "not queued")
+	rs := relayNow(t, s)
+	queued := rs.Queue[bg][0].Text
 	settleService(t, s)
 
 	f.mu.Lock()
@@ -1404,7 +1406,7 @@ func TestBackgroundQueuedWakeAfterManagerRestart(t *testing.T) {
 	again := newServiceOn(t, f, st)
 	again.noBackground = false
 	stopHolds(t, again)
-	failSupervisionIf(t, again.queuedFor(bg) != 1, "the queue did not outlive the restart")
+	failSupervisionIf(t, again.relays.QueueCount(bg) != 1, "the queue did not outlive the restart")
 	before := len(assistantSendsTo(f, bg))
 	again.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the round after the restart", func() bool { return len(assistantSendsTo(f, bg)) == before+1 })
@@ -1422,21 +1424,21 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 	roundAnswers(f, map[string]any{"context": "kept", "why": "no_anchor", "transcript_bytes": 4096})
 	completeBackgroundWork(s, f, "做完了")
 	old := withBackgroundBG1(t, s, f)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-review"})
 	waitFor(t, "the answer noted", func() bool { return outgrownOf(s, old) == "no_anchor" })
 
 	// Working: it stays, and the explicitly legacy wake queues for it.
 	listRound(f, old, proto.StatusWorking, false)
 	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = ""; return true })
 	requireSupervisionOK(t, err)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 50})
 	during := s.settings(ctx).BackgroundSupervisor
-	failSupervisionIf(t, during != old || len(conversationStarts(f)) != 0 || s.queuedFor(old) != 1, "retired while it works: %q, %d starts, %d queued", during, len(conversationStarts(f)), s.queuedFor(old))
-	failSupervisionIf(t, s.queueRelay(old, relayMsg{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "顺便看看", At: time.Now().UTC()}) == 0, "could not queue")
+	failSupervisionIf(t, during != old || len(conversationStarts(f)) != 0 || s.relays.QueueCount(old) != 1, "retired while it works: %q, %d starts, %d queued", during, len(conversationStarts(f)), s.relays.QueueCount(old))
+	failSupervisionIf(t, s.queueRelay(old, relay.Message{From: "conv1", FromTitle: "Main", Tool: "conversation_send", Text: "顺便看看", At: time.Now().UTC()}) == 0, "could not queue")
 
 	// Idle again: both the known signals and the message with no in-memory signals move to main.
 	listRound(f, old, proto.StatusIdle, false)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "k2"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Key: "k2"})
 	// The moved conversation message may go in first, leaving this digest queued behind its turn. Let that turn finish,
 	// as the node's next idle session list does on a hub, before requiring both parts of the moved work.
 	waitFor(t, "the moved conversation message in main", func() bool { return strings.Contains(strings.Join(f.noticesTo("conv1"), "\n"), "顺便看看") })
@@ -1447,7 +1449,7 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 	})
 	after := s.settings(ctx).BackgroundSupervisor
 	failSupervisionIf(t, after != old || len(conversationStarts(f)) != 0 || s.archive().Has(old), "retirement replaced or archived the old conversation: %q, %d starts, archived %v", after, len(conversationStarts(f)), s.archive().Has(old))
-	failSupervisionIf(t, s.queuedFor(old) != 0 || outgrownOf(s, old) != "no_anchor", "after the move: old queue %d, outgrown %q", s.queuedFor(old), outgrownOf(s, old))
+	failSupervisionIf(t, s.relays.QueueCount(old) != 0 || outgrownOf(s, old) != "no_anchor", "after the move: old queue %d, outgrown %q", s.relays.QueueCount(old), outgrownOf(s, old))
 	got := f.noticesTo(old)
 	failSupervisionIf(t, len(got) != 1, "the old conversation got another message after retirement: %q", got)
 }
@@ -1462,7 +1464,7 @@ func TestBackgroundOversizedTranscriptMovesLegacyWorkToMain(t *testing.T) {
 	why := outgrownOf(s, bg)
 	failSupervisionIf(t, why != "", "at the limit: %q", why)
 	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": background.TranscriptLimit + 1})
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 50})
 	waitFor(t, "the answer noted", func() bool { return outgrownOf(s, bg) == "oversized" })
 
 	on := true
@@ -1472,9 +1474,9 @@ func TestBackgroundOversizedTranscriptMovesLegacyWorkToMain(t *testing.T) {
 	off := false
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &off })
 	listRound(f, bg, proto.StatusIdle, false)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "k2"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "k2"})
 	waitFor(t, "the oversized legacy work in main", func() bool {
-		return strings.Contains(strings.Join(f.noticesTo("conv1"), "\n"), "signal="+sigIdle)
+		return strings.Contains(strings.Join(f.noticesTo("conv1"), "\n"), "signal="+supervisequeue.SigIdle)
 	})
 	failSupervisionIf(t, len(conversationStarts(f)) != 0 || s.archive().Has(bg) || outgrownOf(s, bg) != "oversized", "after the move: %d starts, archived %v, outgrown %q", len(conversationStarts(f)), s.archive().Has(bg), outgrownOf(s, bg))
 }
@@ -1487,7 +1489,7 @@ func TestRoundToolSet(t *testing.T) {
 	t.Cleanup(func() { phoneToolRetry = retry })
 	devices := newFleetDevs()
 	devices.add("server", "server")
-	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: devices})
+	s, _ := newQuietServiceWithOpts(t, &memStore{}, shortSuperviseTimings, Options{Devices: devices})
 	s.noBackground = false
 	names := func(set string) []string {
 		t.Helper()
@@ -1502,11 +1504,13 @@ func TestRoundToolSet(t *testing.T) {
 		return got
 	}
 	failSupervisionIf(t, slices.Contains(names(toolSetSupervise), channelroute.ReplyTool), "a supervision round without a channel request lists channel_reply")
-	s.chans.mu.Lock()
-	s.chans.st.ChannelAnchor = s.chans.st.ChannelAnchor.With("server", "conv1", assistantwire.ChannelAnchor{
+	anchors := channelroute.Anchors(nil).With("server", "conv1", assistantwire.ChannelAnchor{
 		Contribution: "examplechat", ChatID: "chat", ReplyTo: "request", Sequence: 1,
 	})
-	s.chans.mu.Unlock()
+	if err := s.store().PutSetting(t.Context(), channelbook.StateKey, storedChannels{ChannelAnchor: anchors}); err != nil {
+		t.Fatal(err)
+	}
+	s.channelBook.Store(nil)
 	all := names("")
 	var want []string
 	for _, n := range all {
@@ -1571,7 +1575,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 		setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &on })
 		completeBackgroundWork(s, f, "做完了")
 		bg := withBackgroundBG1(t, s, f)
-		wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
+		wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-review"})
 		waitFor(t, "the message", func() bool { return len(f.noticesTo(bg)) == 1 })
 		a := assistantSendsTo(f, bg)[0]
 		text, _ := a["text"].(string)
@@ -1591,10 +1595,10 @@ func TestBackgroundOutgrownKeepsExistingModelPick(t *testing.T) {
 	pick := models.ModelPick{MachineID: machine, Launcher: "claude", Model: "example-model", At: time.Now().UTC()}
 	requireSupervisionOK(t, s.models().SetModelPick(ctx, bg, &pick))
 	roundAnswers(f, map[string]any{"context": "fresh", "transcript_bytes": background.TranscriptLimit + 1})
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 50})
 	waitFor(t, "the answer noted", func() bool { return outgrownOf(s, bg) == "oversized" })
 	listRound(f, bg, proto.StatusIdle, false)
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "k2"})
+	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "k2"})
 	waitFor(t, "the legacy work in main", func() bool { return len(f.noticesTo("conv1")) > 0 })
 	got, ok := s.models().ModelPickOf(ctx, machine, bg)
 	failSupervisionIf(t, !ok || got.Launcher != pick.Launcher || got.Model != pick.Model, "the existing conversation's pick: %+v %v, want %+v", got, ok, pick)

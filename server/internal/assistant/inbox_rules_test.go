@@ -37,7 +37,7 @@ func TestInboxTriageRulesPerSource(t *testing.T) {
 	things := []connector.InboxThing{own, plain}
 	vetThings(things)
 	h.Service.inbox.Hold()
-	items := h.Service.inbox.bare().ApplyConnector("example", "Example", things, now)
+	items := h.Service.inbox.bare().ApplyConnector("example", "Example", things, now, false)
 	h.Service.inbox.Release()
 	for _, it := range items {
 		if !h.Service.triageOne(ctx, it) || it.Tier != record.TierFYI {
@@ -95,7 +95,7 @@ func TestExtensionKindDescriptions(t *testing.T) {
 	h := newInboxHub(t)
 	h.Service.inbox.sources.Read(assistantwire.InboxRound{Replay: true, Sources: []assistantwire.InboxSource{{ID: "examplenotes", Extension: true, Kinds: map[string]string{"shared": "Example Notes 里有人共享了一篇笔记给用户"}}}})
 	it := &record.InboxItem{Source: "examplenotes", Kind: "shared", Context: "（正文）", Connector: &InboxConnector{}}
-	if got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, "")); !strings.HasPrefix(got, "类型：Example Notes 里有人共享了一篇笔记给用户\n") {
+	if got := prompts.RenderInboxItem(h.Service.inbox.sorter.TriagePromptItem(it, "")); !strings.HasPrefix(got, "类型：Example Notes 里有人共享了一篇笔记给用户\n") {
 		t.Fatalf("%q", got)
 	}
 	// From a round: the source's kinds are kept for its items.

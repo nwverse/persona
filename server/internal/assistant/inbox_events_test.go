@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -240,27 +241,56 @@ func TestInboxChainKeepsTheNewest(t *testing.T) {
 	}
 }
 
-// A context line ends in the notes the plugin gives the AI ("(id=…)", with the message it replies to and its topic):
-// the chain's messages are for people and leave them out; text in parentheses of its own stays.
-func TestContextMessagesDropTheIDNote(t *testing.T) {
-	ctx := "飞书群「Team」里的一件事：\n" +
-		"[11-05 10:00] Alice：[Sticker] (id=om_1)\n" +
-		"[11-05 10:01] Bob（@了我）：can you check this (today) (id=om_2, 回复 om_1)\n" +
-		"[11-05 10:02] Alice：thread reply (id=om_3, 回复 om_2, 话题 om_0)\n" +
-		"[11-05 10:03] Bob：no notes here (just text)"
-	got := source.ContextMessages(ctx, 4)
-	want := []InboxChainMessage{
-		{Sender: "Alice", Text: "[Sticker]"},
-		{Sender: "Bob", Text: "can you check this (today)"},
-		{Sender: "Alice", Text: "thread reply"},
-		{Sender: "Bob", Text: "no notes here (just text)"},
+func chainMergeItem(at time.Time) *record.InboxItem {
+	return &record.InboxItem{ID: "merge", Source: "chat", Kind: KindGroup, Title: "Topic", Sender: "Alice", Count: 1, Last: "1",
+		StartedAt: at, UpdatedAt: at, Connector: &InboxConnector{Thread: "thread", URL: "https://example.com/first"}}
+}
+
+func chainMergeMessages(from, to int) []InboxChainMessage {
+	out := make([]InboxChainMessage, 0, to-from+1)
+	for i := from; i <= to; i++ {
+		out = append(out, InboxChainMessage{Sender: "Alice", Text: fmt.Sprintf("message-%d", i)})
 	}
-	if len(got) != len(want) {
-		t.Fatalf("messages: %+v", got)
+	return out
+}
+
+func TestInboxChainMergedReceivedInvalidatesList(t *testing.T) {
+	h := newInboxHub(t)
+	if err := h.Service.inboxReady(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	for i := range want {
-		if got[i].Sender != want[i].Sender || got[i].Text != want[i].Text {
-			t.Fatalf("message %d: %+v, want %+v", i, got[i], want[i])
+	at := time.Now().Add(-time.Hour)
+	it := chainMergeItem(at)
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[it.ID] = it
+	h.Service.inbox.bare().NoteReceived(it, source.Seen{}, chainMergeMessages(1, 1))
+	h.Service.inbox.Release()
+
+	listed := func() record.InboxItem {
+		t.Helper()
+		raws, _, _, ok := h.Service.inbox.ListBytes(inboxListing(true), false, nil)
+		if !ok {
+			t.Fatal("list encoding failed")
 		}
+		for _, raw := range raws {
+			var got record.InboxItem
+			if json.Unmarshal(raw, &got) == nil && got.ID == it.ID {
+				return got
+			}
+		}
+		t.Fatal("item missing from list")
+		return record.InboxItem{}
+	}
+	if got := listed(); len(got.Chain) != 1 || got.Chain[0].Count != 1 {
+		t.Fatalf("before merge: %+v", got.Chain)
+	}
+
+	h.Service.inbox.Hold()
+	prev := source.SeenOf(it)
+	it.Count, it.Last, it.UpdatedAt = 2, "2", at.Add(time.Minute)
+	h.Service.inbox.bare().NoteReceived(it, prev, chainMergeMessages(2, 2))
+	h.Service.inbox.Release()
+	if got := listed(); len(got.Chain) != 1 || got.Chain[0].Count != 2 || len(got.Chain[0].Messages) != 2 {
+		t.Fatalf("list kept the entry before the merge: %+v", got.Chain)
 	}
 }

@@ -21,7 +21,7 @@ func interjectSecond(t *testing.T, version string, on bool, images ...proto.Imag
 	fakeClaudeHome(t, testkit.BusyClaude(version))
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,11 +30,9 @@ func interjectSecond(t *testing.T, version string, on bool, images ...proto.Imag
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	cliWait(t, "its init", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.claudeVersion == version
+		return nowOf(p).ClaudeVersion == version
 	})
-	if _, err := n.assistantSend(context.Background(), id, "", "claude", "second", images, "", "", modelExecution{Interject: on}); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "second", images: images}, modelExecution{Interject: on}); err != nil {
 		t.Fatal(err)
 	}
 	cliWait(t, "the second message", func() bool { return strings.Contains(interjectLog(t), "second") })
@@ -75,7 +73,7 @@ func TestAssistantFirstMessageHasNoInterjectNote(t *testing.T) {
 	fakeClaudeHome(t, testkit.BusyClaude("2.1.322"))
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +88,7 @@ func TestAssistantFirstMessageHasNoInterjectNote(t *testing.T) {
 // a Lark turn that ends meanwhile is held for the turn that work starts, instead of closing on the first answer.
 func TestAssistantSessionsListBackgroundWork(t *testing.T) {
 	n := codexTestNode(t)
-	n.paths = map[string]string{}
+	n.localTranscripts.Paths().Replace(map[string]string{}, nil)
 	id := "0e000000-0000-4000-8000-0000000000c1"
 	fakeAssistant(n, id, "")
 	path := filepath.Join(t.TempDir(), id+".jsonl")
@@ -103,9 +101,9 @@ func TestAssistantSessionsListBackgroundWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	n.mu.Unlock()
-	for _, s := range n.assistantSessions() {
+	for _, s := range n.assistantSessionsIn(nil) {
 		if s.SessionID == id {
 			if len(s.Background) != 1 || s.Background[0].ID != "beg3p1s7d" {
 				t.Fatalf("background: %+v", s.Background)

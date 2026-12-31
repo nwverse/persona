@@ -385,16 +385,20 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		}
 		if stoppedShell {
 			back = snapshotExtension(back)
+			back.Record.LegacyDataOwner = old.Record.VerifiedLegacyDataOwner()
+			back.Record.PredatesOwnerProof = false
 			back.Record.Enabled, back.Record.Config = false, json.RawMessage(`{}`)
 			back.Record.DisabledContributions, back.Record.PackOff = back.Full.StartsOff(nil, nil), nil
 			back.Record.InstalledAt, back.Record.UpdatedAt = r.revisionAfter(old.Record.InstalledAt), time.Time{}
 			back.Manifest = back.Full.Without(back.Record.DisabledContributions)
 		}
+		durableShell := false
 		if replacement, ok := r.store.(interface {
 			ReplaceExtensionWithBuiltin(context.Context, Record, bool, Record) error
 		}); ok && stoppedShell && back.builtinDefaultEnabled {
 			back.Record.UpdatedAt = back.Record.InstalledAt
 			err = replacement.ReplaceExtensionWithBuiltin(ctx, retired, keepData, back.Record)
+			durableShell = err == nil
 		} else if supportsRetention {
 			err = store.DeleteExtensionRecordRetainingData(ctx, retired, keepData)
 		} else if store, ok := r.store.(IdentityDeleteStore); ok {
@@ -429,6 +433,13 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		delete(r.refSchemes, id)
 		if back != nil {
 			delete(r.yielded, id)
+			back.Record.clearBaseline()
+			back.Record.NewInstallation = false
+			if durableShell {
+				back.Record.memoryOnlyBuiltin = false
+			} else if back.Record.standardBuiltin {
+				back.Record.memoryOnlyBuiltin = true
+			}
 			r.extensions[id] = back
 		}
 		return nil

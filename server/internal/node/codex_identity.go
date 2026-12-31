@@ -12,13 +12,13 @@ import (
 func (n *Node) ownedAssistantSource(id string) bool {
 	n.mu.Lock()
 	own := n.processes.Has(id)
-	path := n.paths[id]
+	path := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	if own || compat.IsAssistantTranscript(path) {
 		return true
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && identity.IsAssistantDir(st.Cwd) {
+		if st, ok := n.state.Get(id); ok && identity.IsAssistantDir(st.Cwd()) {
 			return true
 		}
 	}
@@ -27,7 +27,7 @@ func (n *Node) ownedAssistantSource(id string) bool {
 
 // assistantCodexParent reports whether parent is a live or owned headless assistant thread. Codex origin records the
 // raw parent thread id in the child's home; non-legacy homes expose the hashed source id instead, so check both.
-func (n *Node) assistantCodexParent(home, parent string, pass *codexListPass) bool {
+func (n *Node) assistantCodexParent(home, parent string, pass *listRound) bool {
 	if parent == "" {
 		return false
 	}
@@ -53,7 +53,7 @@ func (n *Node) codexBlocked(id string) bool {
 	return n.codexBlockedIn(id, nil)
 }
 
-func (n *Node) codexBlockedIn(id string, pass *codexListPass) bool {
+func (n *Node) codexBlockedIn(id string, pass *codexRound) bool {
 	if pass != nil {
 		if b, ok := pass.codexBlocked[id]; ok {
 			return b
@@ -102,7 +102,7 @@ func (n *Node) otherProduct(id string) bool {
 	n.codices.mu.Unlock()
 	n.mu.Lock()
 	a, live := n.panes.View().AgentOK(id)
-	path := n.paths[id]
+	path := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	return codexdaemon.OtherProduct(file, live && a.Agent != "codex", strings.Contains(path, "/projects/"), n.ownedAssistantSource(id))
 }

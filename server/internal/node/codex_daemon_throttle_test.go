@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,7 +64,7 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 			if err != nil {
 				return
 			}
-			var m codexMessage
+			var m agentexec.CodexMessage
 			if json.Unmarshal(b, &m) != nil || len(m.ID) == 0 {
 				continue
 			}
@@ -72,7 +72,7 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 			_ = json.Unmarshal(m.Params, &p)
 			switch m.Method {
 			case "initialize":
-				sendReply(m.ID, map[string]any{"codexHome": home})
+				sendReply(json.RawMessage(m.ID), map[string]any{"codexHome": home})
 			case "thread/loaded/list":
 				if counting.Load() {
 					listCallsDuringJoin.Add(1)
@@ -87,15 +87,15 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 				if end < len(ids) {
 					res["nextCursor"] = fmt.Sprintf("p%d", end)
 				}
-				sendReply(m.ID, res)
+				sendReply(json.RawMessage(m.ID), res)
 			case "thread/read":
 				tid, _ := p["threadId"].(string)
-				sendReply(m.ID, map[string]any{"thread": map[string]any{
+				sendReply(json.RawMessage(m.ID), map[string]any{"thread": map[string]any{
 					"id": tid, "name": "review", "cwd": home,
 					"status": map[string]any{"type": "idle", "activeFlags": []string{}},
 				}})
 			case "model/list":
-				sendReply(m.ID, map[string]any{"data": []any{}})
+				sendReply(json.RawMessage(m.ID), map[string]any{"data": []any{}})
 			case "thread/resume":
 				// Handle asynchronously so concurrent client RPCs truly overlap in flight.
 				msgID := append(json.RawMessage(nil), m.ID...)
@@ -120,7 +120,7 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 					}})
 				}()
 			default:
-				sendReply(m.ID, map[string]any{})
+				sendReply(json.RawMessage(m.ID), map[string]any{})
 			}
 		}
 	}))
@@ -170,40 +170,29 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 // exponential-backoff arithmetic and deterministic jitter are covered black
 // box by codexdaemon.TestBackoffCapsAndJitters.
 func TestCodexDaemonJoinBackoffStateResetsOnSuccess(t *testing.T) {
-	oldRetry, oldMax, oldJitter := codexJoinRetry, codexJoinRetryMax, codexJoinJitter
-	codexJoinRetry = 10 * time.Second
-	codexJoinRetryMax = 40 * time.Second
-	codexJoinJitter = func(base time.Duration) time.Duration { return base / 5 } // +20% deterministic
-	t.Cleanup(func() {
-		codexJoinRetry, codexJoinRetryMax, codexJoinJitter = oldRetry, oldMax, oldJitter
-	})
-
 	var cx codexCards
-	if !cx.startJoin("t1") {
-		t.Fatal("initial startJoin returned false")
+	now := time.Now()
+	if !cx.joins.Start("t1", now, codexJoinRetry) {
+		t.Fatal("initial Start returned false")
 	}
-	cx.endJoin("t1", context.DeadlineExceeded)
-	if cx.startJoin("t1") {
-		t.Fatal("startJoin succeeded immediately during backoff")
+	cx.joins.End("t1", context.DeadlineExceeded, now, codexJoinRetry, codexJoinRetryMax)
+	if cx.joins.Start("t1", now, codexJoinRetry) {
+		t.Fatal("Start succeeded immediately during backoff")
 	}
-	cx.mu.Lock()
-	s := cx.joins["t1"]
-	if s.fails != 1 || time.Until(s.nextAt) <= 10*time.Second {
-		cx.mu.Unlock()
-		t.Fatalf("unexpected join state after first failure: %+v", s)
+	fails, busy, nextAt := cx.joins.State("t1")
+	if fails != 1 || busy || nextAt.Sub(now) <= 10*time.Second {
+		t.Fatalf("unexpected join state after first failure: fails=%d busy=%v wait=%v", fails, busy, nextAt.Sub(now))
 	}
-	s.nextAt = time.Now().Add(-time.Second)
-	cx.joins["t1"] = s
-	cx.mu.Unlock()
-
-	if !cx.startJoin("t1") {
-		t.Fatal("startJoin did not retry after backoff elapsed")
+	retryAt := nextAt.Add(time.Second)
+	if !cx.joins.Start("t1", retryAt, codexJoinRetry) {
+		t.Fatal("Start did not retry after backoff elapsed")
 	}
-	cx.endJoin("t1", nil)
-	cx.mu.Lock()
-	after := cx.joins["t1"]
-	cx.mu.Unlock()
-	if after.fails != 0 || after.busy || !after.nextAt.IsZero() {
-		t.Fatalf("successful join did not reset backoff state: %+v", after)
+	cx.joins.End("t1", nil, retryAt, codexJoinRetry, codexJoinRetryMax)
+	afterFails, afterBusy, afterNext := cx.joins.State("t1")
+	if afterFails != 0 || afterBusy || !afterNext.IsZero() || cx.joins.Note("t1") != "" {
+		t.Fatalf("successful join did not reset backoff state: fails=%d busy=%v nextAt=%v note=%q", afterFails, afterBusy, afterNext, cx.joins.Note("t1"))
+	}
+	if !cx.joins.Start("t1", retryAt, codexJoinRetry) {
+		t.Fatal("immediate re-Start after reset failed")
 	}
 }

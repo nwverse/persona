@@ -2,12 +2,12 @@ package node
 
 import (
 	"encoding/json"
-	"io"
-	"log"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -109,17 +109,9 @@ func TestTurnTTFTTrackerRawRuntimeAnnotation(t *testing.T) {
 
 func TestLiveReplyHooksMeasureTTFT(t *testing.T) {
 	const sid = "11111111-0000-4000-8000-000000000011"
-	n := &Node{state: &stateFile{Sessions: map[string]sessionState{}}}
+	n := &Node{state: newRecords()}
 	n.liveTurnHook(hookInput{HookEventName: "UserPromptSubmit", SessionID: sid, PromptID: "prompt-1"})
-	displayRaw, _ := json.Marshal(displayInput{
-		HookEventName: "MessageDisplay",
-		SessionID:     sid,
-		PromptID:      "prompt-1",
-		TurnID:        "turn-1",
-		MessageID:     "msg-1",
-		Index:         0,
-		Delta:         "First chunk",
-	})
+	displayRaw, _ := json.Marshal(map[string]any{"hook_event_name": "MessageDisplay", "session_id": sid, "prompt_id": "prompt-1", "message_id": "m1", "index": 0, "final": true, "delta": "x"})
 	n.displayHook(displayRaw)
 
 	items := []proto.Item{{ID: "a1#0", Seq: 1, TS: time.Now(), Role: "assistant", Kind: proto.KindText, Text: "First chunk"}}
@@ -130,11 +122,12 @@ func TestLiveReplyHooksMeasureTTFT(t *testing.T) {
 
 func TestCodexNotificationStreamingMeasuresTTFT(t *testing.T) {
 	n := &Node{}
-	p := &assistantProc{id: "cx-1", agent: "codex"}
-	cx := &codexConn{n: n, p: p, threadID: "cx-1", files: map[string][]string{}}
+	p := testProc(agentexec.ProcessStart{ID: "cx-1", Agent: "codex"})
+	n.seat().Connects(p)
+	cx := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Thread: "cx-1"}, nil)
 
 	n.ttft.arm("cx-1", time.Now().Add(-85*time.Millisecond), "turn-1")
-	cx.notification("item/agentMessage/delta", json.RawMessage(`{"threadId":"cx-1","turnId":"turn-1","delta":"Hello"}`))
+	n.codexNotified(cx, "item/agentMessage/delta", json.RawMessage(`{"threadId":"cx-1","turnId":"turn-1","delta":"Hello"}`))
 
 	items := []proto.Item{{ID: "m1#0", Seq: 1, TS: time.Now(), Role: "assistant", Kind: proto.KindText, Text: "Hello"}}
 	if !n.ttft.annotate("cx-1", items, true) || items[0].TTFTMS == nil || *items[0].TTFTMS < 80 {
@@ -144,8 +137,9 @@ func TestCodexNotificationStreamingMeasuresTTFT(t *testing.T) {
 
 func TestClaudeReadAssistantStreamEventMeasuresTTFT(t *testing.T) {
 	const sid = "11111111-0000-4000-8000-000000000012"
-	n := &Node{logger: log.New(io.Discard, "", 0)}
-	p := &assistantProc{id: sid, agent: "claude", ready: make(chan struct{}), exited: make(chan struct{})}
+	n := assistantNode(t)
+	p := testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"})
+	p.WatchedOn(nil, nil, false)
 	n.ttft.arm(sid, time.Now().Add(-60*time.Millisecond), "")
 
 	stream := strings.Join([]string{

@@ -43,20 +43,19 @@ export const unsupported = (why: string) => new ExtError(why, "unsupported");
 /** Answers the calls of one namespace: method is without the namespace ("status" for connector.status). */
 export type Handler = (method: string, params: any) => unknown | Promise<unknown>;
 
-/** Original request params, before Number rounding. Missing params and JSON null stay distinct.
- * This view covers opted-in namespace and initialization RPC requests, not replies, events or serialization. */
+/** Original request or notification params, before Number rounding. Missing params and JSON null stay distinct.
+ * This view covers opted-in namespace requests and notifications plus initialization RPC requests, not replies, outbound events or serialization. */
 export interface ExactCall {
   readonly rawParams: string | undefined;
   readonly params: ExactJSON | undefined;
 }
 
-/** Events still use legacy params and have no call metadata. */
+/** Branded namespace handlers receive call metadata for inbound requests and notifications; direct calls have none. */
 export type ExactHandler = (method: string, params: any, call: ExactCall | undefined) => unknown | Promise<unknown>;
 const EXACT_PARAMS = Symbol.for("@persona/extension.exactParams");
-type OptInHandler = Handler & { [EXACT_PARAMS]?: true };
 
-/** Explicitly opt one namespace into original JSON request params. The second argument
- * remains legacy JSON.parse data. Lexical int64 errors become public invalid_params errors. */
+/** Explicitly opt one namespace into original JSON request and notification params. The second argument
+ * remains legacy JSON.parse data. For requests, lexical int64 errors become public invalid_params errors. */
 export function withExactParams(handler: ExactHandler): Handler {
   const wrapped = (method: string, params: any, call?: ExactCall) => handler(method, params, call);
   Object.defineProperty(wrapped, EXACT_PARAMS, { value: true });
@@ -426,6 +425,7 @@ export function connect(prog: Program, write: Write) {
   const inflight = new Set<Promise<unknown>>();
   // Only negotiated page lifecycle calls are cancelable; services retain legacy semantics.
   const pageCalls = new Map<string, AbortController>();
+  const activePageControllers = new Set<AbortController>();
   const cancelablePage = (method: string) => ["ui.page.mount", "ui.page.event", "ui.page.resume"].includes(method);
   let initializing: Promise<void> | undefined;
   let accepting = true;
@@ -457,6 +457,15 @@ export function connect(prog: Program, write: Write) {
       }
     }
     return entries;
+  };
+
+  const invokeNamespace = (h: Handler, rest: string, params: unknown, rawFrame: string) => {
+    // Only the wrapper's own inert data marker opts in; inherited/getter markers do not.
+    if (Object.getOwnPropertyDescriptor(h, EXACT_PARAMS)?.value === true) {
+      const exact = ExactJSON.parse(rawFrame).field("params");
+      return (h as ExactHandler)(rest, params ?? {}, Object.freeze({ rawParams: exact?.raw, params: exact }));
+    }
+    return h(rest, params ?? {});
   };
 
   async function request(method: string, params: any, rawFrame: string, signal?: AbortSignal): Promise<unknown> {
@@ -500,13 +509,7 @@ export function connect(prog: Program, write: Write) {
     const ns = method.slice(0, dot);
     const rest = method.slice(dot + 1);
     const h = own(prog.namespaces, ns);
-    if (h) {
-      if ((h as OptInHandler)[EXACT_PARAMS] === true) {
-        const exact = ExactJSON.parse(rawFrame).field("params");
-        return (h as ExactHandler)(rest, params ?? {}, Object.freeze({ rawParams: exact?.raw, params: exact }));
-      }
-      return h(rest, params ?? {});
-    }
+    if (h) return invokeNamespace(h, rest, params, rawFrame);
     if (ns === "ui" && prog.ui) {
       if (rest === "query") return query(params);
       return ui(rest, params ?? {});
@@ -648,10 +651,18 @@ export function connect(prog: Program, write: Write) {
     if (f.method) {
       const id = f.id;
       if (id && pageCalls.has(id)) { write(answer(id, { error: { message: "duplicate active page request ID" } })); return; }
-      const controller = id && cancelablePage(f.method) ? new AbortController() : undefined;
-      if (controller && pageCalls.size >= 256) { write(answer(id, { error: { message: "page request quota" } })); return; }
-      if (id && controller) pageCalls.set(id, controller);
-      const retirePageCall = () => { if (id && controller && pageCalls.get(id) === controller) pageCalls.delete(id); };
+      const controller = cancelablePage(f.method) ? new AbortController() : undefined;
+      if (controller && activePageControllers.size >= 256) { write(answer(id, { error: { message: "page request quota" } })); return; }
+      if (controller) {
+        activePageControllers.add(controller);
+        if (id) pageCalls.set(id, controller);
+      }
+      const retirePageCall = () => {
+        if (controller) {
+          activePageControllers.delete(controller);
+          if (id && pageCalls.get(id) === controller) pageCalls.delete(id);
+        }
+      };
       const done = Promise.resolve()
         .then(() => request(f.method!, f.params, text, controller?.signal))
         .then(
@@ -667,14 +678,15 @@ export function connect(prog: Program, write: Write) {
     } else if (f.event) {
       const dot = f.event.indexOf(".");
       const h = initialized && dot > 0 ? own(prog.namespaces, f.event.slice(0, dot)) : undefined;
-      if (h) Promise.resolve().then(() => h(f.event!.slice(dot + 1), f.params ?? {})).catch(() => {});
+      if (h) Promise.resolve().then(() => invokeNamespace(h, f.event!.slice(dot + 1), f.params, text)).catch(() => {});
     } else if (f.id && (f.error != null || Object.prototype.hasOwnProperty.call(f, "result"))) {
       hub.answer(f);
     }
   }
 
   const abortPageCalls = () => {
-    for (const controller of pageCalls.values()) controller.abort();
+    for (const controller of activePageControllers) controller.abort();
+    activePageControllers.clear();
     pageCalls.clear();
   };
 

@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,7 +61,7 @@ func TestExternalInventoryCapabilityIsDynamicAndReadOnly(t *testing.T) {
 	if slices.Contains(nodeproto.Announced, nodeproto.ExternalLauncherInventory) || slices.Contains(nodeproto.Required, nodeproto.ExternalLauncherInventory) {
 		t.Fatal("an optional local registration became a default or required capability")
 	}
-	for _, node := range []*Node{{}, {keeperState: newAssistantKeeper()}} {
+	for _, node := range []*Node{{}, {handsOn: newResidentShare().kept}} {
 		if slices.Contains(node.capabilities(), nodeproto.ExternalLauncherInventory) {
 			t.Fatal("a node without a trusted registration advertised external inventory")
 		}
@@ -68,7 +70,7 @@ func TestExternalInventoryCapabilityIsDynamicAndReadOnly(t *testing.T) {
 	if !slices.Contains(f.n.capabilities(), nodeproto.ExternalLauncherInventory) {
 		t.Fatal("a valid local registration did not advertise its independent inventory source")
 	}
-	if _, ok := f.n.external.lookup(proto.ExternalLauncherName("example", "claude-code_"+strings.Repeat("a", 32))); ok {
+	if _, ok := f.n.external.Lookup(proto.ExternalLauncherName("example", "claude-code_"+strings.Repeat("a", 32))); ok {
 		t.Fatal("reading capabilities loaded an external inventory")
 	}
 	externalInventoryNoNative(t, f)
@@ -226,9 +228,7 @@ func TestExternalInventoryListNeverMutatesOrdinaryCache(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), "ordinary-provider") || strings.Contains(string(raw), "persona_ext_") {
 		t.Fatalf("ordinary discovery was replaced or mixed with another source: %s, %v", raw, err)
 	}
-	launcherCache.Lock()
-	unchanged := len(launcherCache.list) == 1 && slices.Equal(backing, before)
-	launcherCache.Unlock()
+	unchanged := len(mprobe.DefaultDiscovery.List()) == 1 && slices.Equal(backing, before)
 	if !unchanged {
 		t.Fatal("external discovery mutated the shared ordinary cache or its spare capacity")
 	}
@@ -258,19 +258,22 @@ func TestExternalInventoryModelIDUsesSharedRuleAndExactArg(t *testing.T) {
 		t.Fatalf("a shared-valid alias masked another valid model: %+v, %v", models, err)
 	}
 	for _, value := range []string{"a+b", "~", "~+model", "--model"} {
-		if proto.ValidModelID(value) || externalAdapterModelID(value) {
+		if proto.ValidModelID(value) || localext.ExternalAdapterModelID(value) {
 			t.Fatalf("a noncanonical model id was accepted: %q", value)
 		}
 	}
-	invalid := externalAdapterTestInventory()
+	var invalid proto.ExternalInventory
+	if err := json.Unmarshal([]byte(f.file("external-inventory.json")), &invalid); err != nil {
+		t.Fatal(err)
+	}
 	invalid.Targets[0].Models = append(invalid.Targets[0].Models, proto.AgentModel{ID: "a+b", Name: "Invalid model"})
-	if externalAdapterValidateInventory(&invalid) == nil {
+	if localext.ValidateExternalInventory(&invalid) == nil {
 		t.Fatal("an inventory accepted a model that the manager and node would reject")
 	}
 	execution.Model = model
 	p := externalMergeStart(t, f, launcher, t.TempDir(), execution)
-	for i, arg := range p.cmd.Args {
-		if arg == "--model" && (i+1 >= len(p.cmd.Args) || p.cmd.Args[i+1] != model) {
+	for i, arg := range nowOf(p).Cmd.Args {
+		if arg == "--model" && (i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != model) {
 			t.Fatal("an external model identity changed between the inventory and raw native arguments")
 		}
 	}
@@ -311,14 +314,10 @@ func TestExternalInventorySwitchKeepsCompactionAndAcceptedQueue(t *testing.T) {
 						t.Fatal(err)
 					}
 					cliWait(t, "the native accepted queue", func() bool {
-						p.mu.Lock()
-						defer p.mu.Unlock()
-						return !p.busy && slices.Contains(nodeassistant.W122QueueTexts(p.queuedLocked()), "accepted queued input")
+						return !p.Turning() && slices.Contains(nodeassistant.QueueTexts(p.Queued()), "accepted queued input")
 					})
 				}
-				p.mu.Lock()
-				workingWithoutTurn := !p.busy && p.workingLocked()
-				p.mu.Unlock()
+				workingWithoutTurn := !p.Turning() && p.Working()
 				if !workingWithoutTurn {
 					t.Fatal("the fixture did not isolate work outside busy/tasks")
 				}
@@ -331,7 +330,7 @@ func TestExternalInventorySwitchKeepsCompactionAndAcceptedQueue(t *testing.T) {
 				}
 				_, err := nodeCall(t, f.n, "session.send", params)
 				requireExternalCode(t, err, "adapter_busy")
-				if f.proc(id) != p || !p.alive() || f.file("external-stdin") != before || f.file("cli-argv") != "" {
+				if f.proc(id) != p || !p.Alive() || f.file("external-stdin") != before || f.file("cli-argv") != "" {
 					t.Fatal("a switch stopped active native work, delivered input, or started another source")
 				}
 			})

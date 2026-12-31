@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
@@ -18,7 +20,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 		t.Run(map[bool]string{false: "history", true: "native_archive"}[archived], func(t *testing.T) {
 			n := remoteTestNode(t) // Empty registry models a restarted node.
 			base := t.TempDir()
-			old := time.Now().Add(-2 * codexWindow)
+			old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 			writeRollout(t, base, remoteRaw, "/wanted", old, old,
 				`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"retained old transcript"}]}}}`)
 			home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
@@ -76,7 +78,7 @@ func TestOldCodexOpaqueTranscriptReadableWithoutInventory(t *testing.T) {
 func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing.T) {
 	n := remoteTestNode(t)
 	base := t.TempDir()
-	old := time.Now().Add(-2 * codexWindow)
+	old := time.Now().Add(-2 * usagemeterlocal.CodexWindow)
 	writeRollout(t, base, remoteRaw, "/private", old, old)
 	home := canonicalCodexHome(filepath.Join(base, ".codex"), n.home)
 	id := codexSourceID(home, remoteRaw, n.codexInventory().LegacyHome)
@@ -98,11 +100,16 @@ func TestOldCodexOpaqueTranscriptRejectsOtherHomesAndEscapingSymlinks(t *testing
 	}
 }
 
-// TestOldCodexLookupConcurrentInitSharesMap guards the locked first-use oldCache init against a race and split maps.
-func TestOldCodexLookupConcurrentInitSharesMap(t *testing.T) {
+// TestOldCodexLookupConcurrentInitSharesLedger guards locked first-use lookup init against a race and separate ledgers.
+func TestOldCodexLookupConcurrentInitSharesLedger(t *testing.T) {
 	n := remoteTestNode(t)
 	start, done := make(chan struct{}), make(chan struct{}, 32)
-	write := func(i int) { n.opaqueTranscriptLookup().Resolve(string(rune('a'+i)), "", nil, nil, true) }
+	lookups := make(chan *codexhistory.OpaqueLookup, 32)
+	write := func(i int) {
+		lookup := n.opaqueTranscriptLookup()
+		lookups <- lookup
+		lookup.Resolve(string(rune('a'+i)), "", nil, nil, true)
+	}
 	for i := range 32 {
 		go func(i int) { <-start; write(i); done <- struct{}{} }(i)
 	}
@@ -110,9 +117,17 @@ func TestOldCodexLookupConcurrentInitSharesMap(t *testing.T) {
 	for range 32 {
 		<-done
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if len(n.oldCache) != 32 {
-		t.Fatalf("concurrent first-use lookups split oldCache: len=%d, want 32", len(n.oldCache))
+	first := <-lookups
+	for range 31 {
+		if got := <-lookups; got != first {
+			t.Fatal("concurrent first-use lookups built separate ledgers")
+		}
+	}
+	key := codexhistory.OpaqueHomeKey("", nil)
+	for i := range 32 {
+		id := string(rune('a' + i))
+		if _, ok := first.Cached(id, key, nil, ""); !ok {
+			t.Fatalf("concurrent first-use lookups lost cached miss %q", id)
+		}
 	}
 }

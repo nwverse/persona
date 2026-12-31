@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -138,14 +140,10 @@ func TestSentinelRecoverySendsBoundedNudge(t *testing.T) {
 	// (done, not working) agent; sendToTask resolves agents through the hub.
 	f.setSessions("box", sentinelTestAgents()[0])
 
-	if !s.noteSentinelTurn(ctx, todo, time.Now()) {
-		t.Fatal("noteSentinelTurn should own the sentinel turn for an open supervised task")
-	}
+	failSupervisionIf(t, !s.noteSentinelTurn(ctx, todo, time.Now()), "noteSentinelTurn should own the sentinel turn for an open supervised task")
 	doc := sentinelBudget(t, s)
 	ep := doc[todo.ID]
-	if !ep.Pending || ep.Attempts != 0 {
-		t.Fatalf("episode after classify = %+v, want pending attempts 0", ep)
-	}
+	failSupervisionIf(t, !ep.Pending || ep.Attempts != 0, "episode after classify = %+v, want pending attempts 0", ep)
 
 	s.maybeSentinelRecovery(ctx, todo, sentinelTestAgents(), machineSessions{}, time.Now())
 
@@ -162,13 +160,9 @@ func TestSentinelRecoverySendsBoundedNudge(t *testing.T) {
 		return sentinelBudget(t, s)[todo.ID].Attempts == 1 && !sentinelBudget(t, s)[todo.ID].Pending
 	})
 	ep = sentinelBudget(t, s)[todo.ID]
-	if ep.Attempts != 1 || ep.Pending {
-		t.Fatalf("episode after nudge = %+v, want attempts 1 pending false", ep)
-	}
+	failSupervisionIf(t, ep.Attempts != 1 || ep.Pending, "episode after nudge = %+v, want attempts 1 pending false", ep)
 	for _, n := range f.notices() {
-		if strings.Contains(n, "signal=interrupted") {
-			t.Fatalf("escalation before budget exhausted: %s", n)
-		}
+		failSupervisionIf(t, strings.Contains(n, "signal=interrupted"), "escalation before budget exhausted: %s", n)
 	}
 }
 
@@ -190,9 +184,7 @@ func TestSentinelRecoveryEscalatesOnceAtCap(t *testing.T) {
 		t.Fatalf("at cap the planner must not send another nudge, got %d", len(sent))
 	}
 	esc := waitSentinelEscalation(t, f, "the interrupted escalation notice", "")
-	if !strings.Contains(esc, "No response requested.") {
-		t.Fatalf("escalation detail lacks the sanitized sentinel cause: %s", esc)
-	}
+	failSupervisionIf(t, !strings.Contains(esc, "No response requested."), "escalation detail lacks the sanitized sentinel cause: %s", esc)
 	// A repeated sweep with the escalated flag must not re-emit: the doc was persisted with Escalated by the cap
 	// branch above and the repeat entry returns before queueing a signal, so the already-rendered notice count is
 	// observed directly (no fixed sleep; the sleep ratchet counts new time.Sleep calls in test files).
@@ -200,9 +192,7 @@ func TestSentinelRecoveryEscalatesOnceAtCap(t *testing.T) {
 	if escCount := countSentinelEscalationNotices(f); escCount != 1 {
 		t.Fatalf("escalation emitted %d times across repeated sweeps, want 1; notices=%v", escCount, f.notices())
 	}
-	if !sentinelBudget(t, s)[todo.ID].Escalated {
-		t.Fatal("episode should be marked escalated durably")
-	}
+	failSupervisionIf(t, !sentinelBudget(t, s)[todo.ID].Escalated, "episode should be marked escalated durably")
 }
 
 // Eligibility negatives: a task already waiting for review clears the episode; a working agent is not nudged.
@@ -212,7 +202,7 @@ func TestSentinelRecoveryEligibility(t *testing.T) {
 	ctx := context.Background()
 
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewPending
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -243,12 +233,8 @@ func TestSentinelRecoveryDisabled(t *testing.T) {
 	ctx := context.Background()
 	off := false
 	setSettings(t, s, func(v *Settings) { v.SentinelRecovery = &off })
-	if s.sentinelRecoveryEnabled(ctx) {
-		t.Fatal("sentinel recovery should be disabled by the setting")
-	}
-	if s.noteSentinelTurn(ctx, todo, time.Now()) {
-		t.Fatal("noteSentinelTurn must decline when the feature is off")
-	}
+	failSupervisionIf(t, s.sentinelRecoveryEnabled(ctx), "sentinel recovery should be disabled by the setting")
+	failSupervisionIf(t, s.noteSentinelTurn(ctx, todo, time.Now()), "noteSentinelTurn must decline when the feature is off")
 	s.saveSentinelRecovery(ctx, sentinelRecoveryDoc{todo.ID: sentinelEpisode{EpisodeKey: "w", Pending: true}})
 	s.maybeSentinelRecovery(ctx, todo, sentinelTestAgents(), machineSessions{}, time.Now())
 	if sent := sentToAgent(f); len(sent) != 0 {
@@ -264,20 +250,17 @@ func TestSentinelRecoveryDropsStaleArmedNudge(t *testing.T) {
 	ctx := context.Background()
 	oldWork := time.Now().Add(-time.Hour).UTC()
 	newWork := time.Now().UTC()
-	// Seed the turn ledger with a newer turn that was judged as a normal (non-sentinel) outcome. Mark the ledger
-	// loaded so turnOf reads this in-memory seed instead of reloading the (empty) store document.
-	b := &s.tasks.turns
-	b.mu.Lock()
-	b.loaded = true
-	if b.doc.Turns == nil {
-		b.doc.Turns = map[string]taskTurn{}
-	}
-	b.doc.Turns[todo.ID] = taskTurn{
-		State:  turnDone,
-		Work:   newWork,
-		Judged: &turnJudged{Check: taskDoneCheck{Verdict: verdictNotDone}},
-	}
-	b.mu.Unlock()
+	// Seed the stored ledger with a newer turn judged as a normal (non-sentinel) outcome; the next lookup loads it.
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		if doc.Turns == nil {
+			doc.Turns = map[string]turns.TaskTurn{}
+		}
+		doc.Turns[todo.ID] = turns.TaskTurn{
+			State:  turns.Done,
+			Work:   newWork,
+			Judged: &turns.TurnJudged{Check: turns.TaskDoneCheck{Verdict: verdictNotDone}},
+		}
+	})
 	doc := sentinelRecoveryDoc{todo.ID: sentinelEpisode{
 		EpisodeKey: oldWork.Format(time.RFC3339Nano), WorkKey: oldWork.Format(time.RFC3339Nano), Pending: true,
 	}}
@@ -365,12 +348,8 @@ func TestSentinelRecoveryResumesStoppedTarget(t *testing.T) {
 		return sentinelBudget(t, s)[todo.ID].Attempts == 1
 	})
 	ep := sentinelBudget(t, s)[todo.ID]
-	if ep.Attempts != 1 {
-		t.Fatalf("episode after stopped resume refusal = %+v, want attempts 1", ep)
-	}
-	if !ep.Pending || ep.Escalated {
-		t.Fatalf("a refused resume below the cap must keep the episode armed (Pending=true, Escalated=false), got %+v", ep)
-	}
+	failSupervisionIf(t, ep.Attempts != 1, "episode after stopped resume refusal = %+v, want attempts 1", ep)
+	failSupervisionIf(t, !ep.Pending || ep.Escalated, "a refused resume below the cap must keep the episode armed (Pending=true, Escalated=false), got %+v", ep)
 	if sent := sentToAgent(f); len(sent) != 0 {
 		t.Fatalf("a stopped target must not receive a bare DeviceSessionSend, got %v", sent)
 	}
@@ -400,9 +379,7 @@ func TestSentinelRecoveryRefusedResumeConvergesToEscalation(t *testing.T) {
 		return sentinelBudget(t, s)[todo.ID].Attempts == 1
 	})
 	ep := sentinelBudget(t, s)[todo.ID]
-	if ep.Attempts != 1 || !ep.Pending || ep.Escalated {
-		t.Fatalf("after refused attempt = %+v, want attempts 1 pending true escalated false", ep)
-	}
+	failSupervisionIf(t, ep.Attempts != 1 || !ep.Pending || ep.Escalated, "after refused attempt = %+v, want attempts 1 pending true escalated false", ep)
 
 	// Sweep 2 with a freshly loaded document, exactly as production superviseWatch does each tick: the cap branch
 	// must now fire the escalation instead of the entry guard parking the episode. The escalation is queued as a
@@ -411,13 +388,9 @@ func TestSentinelRecoveryRefusedResumeConvergesToEscalation(t *testing.T) {
 	doc2 := s.loadSentinelRecovery(ctx)
 	s.maybeSentinelRecoveryDoc(ctx, todo, agents, machineSessions{}, time.Now(), doc2)
 	escNotice := waitSentinelEscalation(t, f, "the exhausted escalation notice", "No response requested.")
-	if !strings.Contains(escNotice, strconv.Itoa(capOne)) {
-		t.Fatalf("escalation notice should carry the attempt count %d: %q", capOne, escNotice)
-	}
+	failSupervisionIf(t, !strings.Contains(escNotice, strconv.Itoa(capOne)), "escalation notice should carry the attempt count %d: %q", capOne, escNotice)
 	ep = sentinelBudget(t, s)[todo.ID]
-	if !ep.Escalated || ep.Pending {
-		t.Fatalf("after cap sweep = %+v, want escalated true pending false", ep)
-	}
+	failSupervisionIf(t, !ep.Escalated || ep.Pending, "after cap sweep = %+v, want escalated true pending false", ep)
 
 	// Sweep 3: the durable Escalated flag suppresses a duplicate emission; the repeat entry returns before queueing
 	// another signal, so the rendered interrupted-notice count stays exactly one. Poll with the shared helper (the
@@ -457,9 +430,7 @@ func TestSentinelRecoveryDirectSendFailureConvergesToEscalation(t *testing.T) {
 		return sentinelBudget(t, s)[todo.ID].Attempts == 1
 	})
 	ep := sentinelBudget(t, s)[todo.ID]
-	if ep.Attempts != 1 || !ep.Pending || ep.Escalated {
-		t.Fatalf("after failed direct send = %+v, want attempts 1 pending true escalated false", ep)
-	}
+	failSupervisionIf(t, ep.Attempts != 1 || !ep.Pending || ep.Escalated, "after failed direct send = %+v, want attempts 1 pending true escalated false", ep)
 	if sent := sentToAgent(f); len(sent) != 0 {
 		t.Fatalf("a failed send must not record a delivered nudge, got %d", len(sent))
 	}
@@ -469,13 +440,9 @@ func TestSentinelRecoveryDirectSendFailureConvergesToEscalation(t *testing.T) {
 	doc2 := s.loadSentinelRecovery(ctx)
 	s.maybeSentinelRecoveryDoc(ctx, todo, agents, machineSessions{}, time.Now(), doc2)
 	escNotice := waitSentinelEscalation(t, f, "the exhausted escalation notice after direct-send failures", "No response requested.")
-	if !strings.Contains(escNotice, strconv.Itoa(capOne)) {
-		t.Fatalf("escalation notice should carry the attempt count %d: %q", capOne, escNotice)
-	}
+	failSupervisionIf(t, !strings.Contains(escNotice, strconv.Itoa(capOne)), "escalation notice should carry the attempt count %d: %q", capOne, escNotice)
 	ep = sentinelBudget(t, s)[todo.ID]
-	if !ep.Escalated || ep.Pending {
-		t.Fatalf("after cap sweep = %+v, want escalated true pending false", ep)
-	}
+	failSupervisionIf(t, !ep.Escalated || ep.Pending, "after cap sweep = %+v, want escalated true pending false", ep)
 }
 
 // Round-6 P2 (ARK inline 4812289758, confidence 0.62): the nudge RPC — a stopped-agent resume that can block for
@@ -532,27 +499,19 @@ func TestSentinelRecoveryNudgeDeliveryOffLoopAndDedupedInFlight(t *testing.T) {
 	s.supervise.sentinelInflightMu.Lock()
 	_, busy := s.supervise.sentinelInflight[todo.ID]
 	s.supervise.sentinelInflightMu.Unlock()
-	if !busy {
-		t.Fatal("the in-flight set should track the task's running nudge delivery")
-	}
-	if got := acceptedSends.Load(); got != 0 {
-		t.Fatalf("accepted sends while the first delivery is blocked = %d, want 0 (a duplicate dispatch reached the hub)", got)
-	}
+	failSupervisionIf(t, !busy, "the in-flight set should track the task's running nudge delivery")
+	requireSupervisionEqual(t, acceptedSends.Load(), 0, "accepted sends while the first delivery is blocked = %d, want 0 (a duplicate dispatch reached the hub)")
 
 	close(release)
 	s.supervise.sentinelWg.Wait() // the worker saves its accounting before it releases the marker
 	if ep := sentinelBudget(t, s)[todo.ID]; ep.Attempts != 1 || ep.Pending {
 		t.Fatalf("after the off-loop nudge = %+v, want attempts 1 pending false", ep)
 	}
-	if got := acceptedSends.Load(); got != 1 {
-		t.Fatalf("accepted sends after settlement = %d, want exactly 1", got)
-	}
+	requireSupervisionEqual(t, acceptedSends.Load(), 1, "accepted sends after settlement = %d, want exactly 1")
 	s.supervise.sentinelInflightMu.Lock()
 	_, busy = s.supervise.sentinelInflight[todo.ID]
 	s.supervise.sentinelInflightMu.Unlock()
-	if busy {
-		t.Fatal("the in-flight marker was not released after the delivery settled")
-	}
+	failSupervisionIf(t, busy, "the in-flight marker was not released after the delivery settled")
 }
 
 // Round-6 offload race: while a worker's nudge RPC is out (a stopped resume can take minutes), a later sweep can
@@ -699,13 +658,9 @@ func TestSentinelRecoveryUnreadableWorkerEscalatesAtNotReadyBound(t *testing.T) 
 		t.Fatalf("an unreadable worker must never receive a nudge, got %v", sent)
 	}
 	esc := waitSentinelEscalation(t, f, "the unreadable-worker escalation notice", "could not be read or reached")
-	if !strings.Contains(esc, "3 consecutive supervision sweeps") {
-		t.Fatalf("escalation detail should carry the bound count: %q", esc)
-	}
+	failSupervisionIf(t, !strings.Contains(esc, "3 consecutive supervision sweeps"), "escalation detail should carry the bound count: %q", esc)
 	ep := sentinelBudget(t, s)[todo.ID]
-	if !ep.Escalated || ep.Pending {
-		t.Fatalf("episode after the not-ready bound = %+v, want escalated true pending false", ep)
-	}
+	failSupervisionIf(t, !ep.Escalated || ep.Pending, "episode after the not-ready bound = %+v, want escalated true pending false", ep)
 	if ep.NotReady != sentinelNotReadyMost {
 		t.Fatalf("NotReady = %d, want %d (count retained on the escalated episode)", ep.NotReady, sentinelNotReadyMost)
 	}
@@ -737,9 +692,7 @@ func TestSentinelRecoveryBusyReachableWorkerDoesNotCountNotReady(t *testing.T) {
 		t.Fatalf("busy reachable worker must not escalate the outage bound, got %d notices: %v", count, f.notices())
 	}
 	ep := sentinelBudget(t, s)[todo.ID]
-	if ep.Escalated || ep.NotReady != 0 {
-		t.Fatalf("busy reachable sweeps must leave the episode unarmed by the outage bound: %+v", ep)
-	}
+	failSupervisionIf(t, ep.Escalated || ep.NotReady != 0, "busy reachable sweeps must leave the episode unarmed by the outage bound: %+v", ep)
 }
 
 // Once the worker becomes readable and settled again after unreadable sweeps, the consecutive count resets; the
@@ -803,9 +756,7 @@ func TestSentinelRecoveryStoppedResumeThreadsStableClientMsgID(t *testing.T) {
 		}
 		return false
 	})
-	if startParams["resume_session_id"] != "s1" {
-		t.Fatalf("resume start params = %+v, want resume_session_id s1", startParams)
-	}
+	failSupervisionIf(t, startParams["resume_session_id"] != "s1", "resume start params = %+v, want resume_session_id s1", startParams)
 	waitFor(t, "the stopped-resume successful accounting", func() bool {
 		ep := sentinelBudget(t, s)[todo.ID]
 		return ep.Attempts == 1 && !ep.Pending && ep.LastMsgID == wantMsgID
@@ -848,9 +799,7 @@ func TestSentinelRecoveryNotReadyCountHeldWhileNudgeInFlight(t *testing.T) {
 		t.Fatalf("in-flight delivery must hold the outage bound, got %d escalations: %v", count, f.notices())
 	}
 	ep := sentinelBudget(t, s)[todo.ID]
-	if ep.NotReady != 0 || ep.Escalated {
-		t.Fatalf("NotReady must not advance while a delivery is in flight: %+v", ep)
-	}
+	failSupervisionIf(t, ep.NotReady != 0 || ep.Escalated, "NotReady must not advance while a delivery is in flight: %+v", ep)
 }
 
 // R9 P2 (inline 4813780357): on a storeless hub (Service with no Store), the sentinel budget must keep an
@@ -865,13 +814,9 @@ func TestSentinelRecoveryStorelessKeepsInMemoryBudgetAndEscalates(t *testing.T) 
 	s.setStore(func() Store { return nil })
 
 	work := time.Now().Add(-2 * time.Second) // the last sweep below is now: its escalation's digest is due at once
-	if !s.noteSentinelTurn(ctx, todo, work) {
-		t.Fatal("noteSentinelTurn should own the sentinel turn even on a storeless hub")
-	}
+	failSupervisionIf(t, !s.noteSentinelTurn(ctx, todo, work), "noteSentinelTurn should own the sentinel turn even on a storeless hub")
 	ep := sentinelBudget(t, s)[todo.ID]
-	if ep.EpisodeKey == "" || !ep.Pending {
-		t.Fatalf("storeless budget did not retain the armed episode in memory: %+v", ep)
-	}
+	failSupervisionIf(t, ep.EpisodeKey == "" || !ep.Pending, "storeless budget did not retain the armed episode in memory: %+v", ep)
 
 	listsOffline := machineSessions{"box": {err: errors.New("node offline")}}
 	s.maybeSentinelRecovery(ctx, todo, sentinelTestAgents(), listsOffline, work.Add(time.Second))
@@ -879,12 +824,8 @@ func TestSentinelRecoveryStorelessKeepsInMemoryBudgetAndEscalates(t *testing.T) 
 
 	waitSentinelEscalation(t, f, "the storeless unreadable-worker escalation", "could not be read or reached")
 	got := sentinelBudget(t, s)[todo.ID]
-	if !got.Escalated || got.Pending {
-		t.Fatalf("storeless episode should converge to escalation in memory: %+v", got)
-	}
-	if count := countSentinelEscalationNotices(f); count != 1 {
-		t.Fatalf("storeless escalation count = %d, want 1", count)
-	}
+	failSupervisionIf(t, !got.Escalated || got.Pending, "storeless episode should converge to escalation in memory: %+v", got)
+	requireSupervisionEqual(t, countSentinelEscalationNotices(f), 1, "storeless escalation count = %d, want 1")
 }
 
 // R10 P2 (inline 4813936924): on a storeless hub the in-memory budget read in loadSentinelRecovery used to touch
@@ -1012,9 +953,7 @@ func TestSentinelRecoveryStopTimeoutTargetIsNotResumed(t *testing.T) {
 		t.Fatalf("no raw send is expected for a stopped target: %v", sent)
 	}
 	ep := sentinelBudget(t, s)[todo.ID]
-	if !ep.Pending || ep.Escalated {
-		t.Fatalf("a refused StopTimeout attempt should keep the episode armed for cap convergence: %+v", ep)
-	}
+	failSupervisionIf(t, !ep.Pending || ep.Escalated, "a refused StopTimeout attempt should keep the episode armed for cap convergence: %+v", ep)
 }
 
 // R11 P3 (inline 4814060761): once shutdown drain has set stopping, a late sweep must not dispatch a nudge or
@@ -1039,7 +978,5 @@ func TestSentinelRecoveryNoDispatchAfterShutdownStopping(t *testing.T) {
 	b.sentinelInflightMu.Lock()
 	_, busy := b.sentinelInflight[todo.ID]
 	b.sentinelInflightMu.Unlock()
-	if busy {
-		t.Fatal("a stopping sweep must not mark the task in flight or Add to sentinelWg")
-	}
+	failSupervisionIf(t, busy, "a stopping sweep must not mark the task in flight or Add to sentinelWg")
 }

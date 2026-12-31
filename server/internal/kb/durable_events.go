@@ -31,9 +31,9 @@ type sourceEventJournal struct {
 	files  []string
 	byID   map[kbwire.SourceEventID]kbwire.EventPosition
 	stream kbwire.EventStreamID
-	// The latest receipt per private summary, rebuilt lazily after restart.
-	privateThrough kbwire.EventPosition
-	privateLatest  map[kbwire.SourceID]kbwire.DurableSourceRef
+	// The latest receipt per private or project summary, rebuilt lazily after restart.
+	summaryThrough kbwire.EventPosition
+	summaryLatest  map[kbwire.SourceID]kbwire.DurableSourceRef
 }
 
 func sourceDigest(raw []byte) string {
@@ -60,7 +60,7 @@ func chatSourceBytes(c *Chat) []byte {
 
 func sourceEventID(ref kbwire.DurableSourceRef) kbwire.SourceEventID {
 	if ref.Kind == kbwire.SourceRemember {
-		raw, _ := json.Marshal([]string{ref.Kind, string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision), ref.ObservedAt.UTC().Format(time.RFC3339Nano)})
+		raw, _ := json.Marshal([]string{string(ref.Kind), string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision), ref.ObservedAt.UTC().Format(time.RFC3339Nano)})
 		return kbwire.SourceEventID(sourceDigest(raw))
 	}
 	// Keep the original chat identity byte-for-byte: existing receipts and source epochs survive an upgrade.
@@ -265,7 +265,7 @@ func (s *Store) publishSourceEvent(event kbwire.DurableEvent) error {
 		// Either the old directory or the newly installed file may be visible.
 		// Rebuild the index on retry before assigning another position.
 		j.byID, j.files, j.stream = nil, nil, ""
-		j.privateThrough, j.privateLatest = 0, nil
+		j.summaryThrough, j.summaryLatest = 0, nil
 		return err
 	}
 	if len(j.files) == 0 {
@@ -346,7 +346,7 @@ func (s *Store) matchSourceRef(ref kbwire.DurableSourceRef, logLine bool) (bool,
 	position, ok := j.byID[sourceEventID(ref)]
 	if !ok && ref.Kind == kbwire.SourceRemember {
 		// Older writers keyed a remember event by revision alone. Still verify the full reference below.
-		raw, _ := json.Marshal([]string{ref.Kind, string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision)})
+		raw, _ := json.Marshal([]string{string(ref.Kind), string(ref.DocID), string(ref.SourceEpoch), string(ref.SourceRevision)})
 		position, ok = j.byID[kbwire.SourceEventID(sourceDigest(raw))]
 	}
 	if !ok {

@@ -1,5 +1,126 @@
 # larkx changelog
 
+## 0.34.1 - 2026-12-31
+
+- Verify the `busy` status returned by `PRAGMA wal_checkpoint(TRUNCATE)` in `store.py`: when a concurrent SQLite reader blocks WAL truncation after pruning, mark the checkpoint pending, log the deferral, and automatically flush it on the next `_prune()` / `close()` once readers release their snapshots so deleted plaintext cannot linger silently in `-wal`.
+- Preserve live hook-first precedence during catch-up in `connector.py`: skip `_maybe_agent()` when a missed fresh message matches an enabled command hook prefix (without executing the hook during catch-up).
+- Tighten `WalConcurrencyTest` to verify all 1,000 burst catch-up messages persist with exact IDs and positions, and add regressions for busy WAL checkpoint recovery and hook-first catch-up precedence.
+
+## 0.34.0 - 2026-12-31
+
+- Keep post links, quotes, code blocks and visible card fields and actions in archived messages. Expand embedded merged forwards in time order, with limits of four levels, 200 messages and 20,000 characters. Skip removed and hidden children and omit anonymous sender names.
+
+## 0.33.2 - 2026-12-31
+
+- Implement the process extension protocol `drain` method (`drain`, `status`, `resume`) so `extmgr` can gracefully drain in-flight `/agent` handovers during upgrades and shutdowns: new `/agent` triggers pause while draining, in-flight `_hand_over` tasks are waited on up to the drain deadline, and `resume` re-enables triggers and replays any deferred pending handovers.
+- Persist pending `/agent` handovers in `larkx.db` (`pending_agent_handovers`) until `channel.receive` succeeds or exhausts retries, and automatically recover still-fresh pending handovers (within the 10-minute freshness window) after restart/sign-in restoration while pruning expired entries and relying on hub-side per-message-ID admission deduplication to avoid duplicate execution.
+
+## 0.33.1 - 2026-12-31
+
+- Switch the local SQLite cache to WAL mode with `busy_timeout=5000` and `synchronous=NORMAL`, so long-connection reads, history/feed catch-up writes and concurrent inbox queries no longer fail with `database is locked`. `secure_delete=ON` stays enabled; pruning runs `VACUUM` followed by `wal_checkpoint(TRUNCATE)`, and closing checkpoints the WAL, so deleted message plaintext is removed from both the main database and the `-wal` sidecar.
+- Decouple WebSocket frame reading and immediate ACKs from packet processing: a bounded queue (256) feeds a single ordered consumer that performs Feishu pulls and SQLite writes, so a slow request no longer blocks later frames or their acknowledgements and avoids heartbeat-driven reconnect storms. The connection now reports `up` only after the WebSocket handshake succeeds; failed handshakes emit no link event, and every receive/heartbeat/process task is cancelled and awaited on shutdown with no leaked tasks.
+- Re-trigger the owner's own fresh `/agent` command when it was missed by the long connection and first arrives through feed sync, gap backfill, or unpushed-message recovery. Catch-up only accepts own messages sent after the current sign-in, within the 10-minute freshness window, with a timestamp and not recalled/deleted/history-only; visitor, trusted-sender, guest-DM, hook, auto-reaction and bot-mention paths are never replayed. Feed/gap/unpushed recovery carries the current account generation, and a persistent `agent:<message id>` claim makes live versus catch-up races and repeated pulls hand the command to the hub exactly once.
+
+## 0.33.0 - 2026-12-31
+
+- Tell an external sender where an answer goes and whom it mentions by Feishu's numeric ids, which the id exchange of the official API converts exactly, so it needs no permission to read chats or messages. An offer now has `chat_kind`, `mention_targets` (`id` and `name`, `[]` when the answer mentions nobody) and, for an answer that goes into a topic, `reply_to_id`. That covers groups, topic groups and direct chats, quoted requests and long tasks. `open_chat_id` is looked up instead of only read from the cache, for direct chats too, also in the assistant's context. Senders written for an earlier version keep working.
+- Confirm an answer only by its own read-back: in the topic it goes to, or in the main stream without a quote or with one of the request. The same words written by the user elsewhere used to end the wait, and the answer was lost. When a read-back fits several answers with the same words, none counts as delivered until a report, a failure or another read-back decides. Messages stored before the offer and messages without a time from Feishu no longer count. Read-backs that catch-up reads after a restart do.
+- Compare mentions in a read-back by account and place instead of by label. Feishu often labels a mention with another name or without its `@`, so such an answer could be sent a second time. An `@name` or `<at>` tag that is only typed is no mention.
+- Send an answer without offering it when its place or its mentions are not certain: the kind of the chat is contradictory or unknown, the message to answer under is recalled, deleted, missing or in another chat, or the members cannot be looked up. An answer that mentions the user is never offered, nor is one that mentions a bot while `bot_mention_wake` or `mention_hook_targets` is set, because a copy larkx does not recognize would start a new request.
+- Always answer inside the topic of the request in a topic group. The offer, its read-back and larkx's own message share one place, also after a restart.
+- Give an answer up, so that it can be asked for again, when the session it was asked for with ends before anyone sends it, also when the same account signs in again. Nothing looked up for an ended session is kept.
+- Send an answer after a restart when its failure was reported before the hub asked for it again. It used to count as possibly sent and was lost.
+- Keep the other mentions of an answer when an `@name` in it stands in code, a link or an address.
+
+## 0.32.1 - 2026-12-30
+
+- Update existing cached Feishu messages in place when bots or users edit them (including `POST` rich text, `markdown`, `parts`, `media`, `mentions`, and `type`) across live pushes and history sync, marking `_dirty` so Persona refreshes views without re-triggering new-message hooks, `/agent`, unread increments, or archive duplicates.
+
+## 0.32.0 - 2026-12-30
+
+- Add opt-in group wake for structured mentions of the paired Feishu bot. `bot_mention_wake` defaults to `false`. When enabled, the connector can invite the bot or request approval under the group's rules.
+- Recover the original mention even when Feishu does not return an open chat ID. The hub correlates official events and authorized group history, then uses the existing direct reply path.
+- Add signed external mention hooks through `mention_hook_targets`, independently of paired-bot wake.
+
+## 0.31.1 - 2026-12-30
+
+- Restore Feishu's standard `Typing` emoji key across reaction counts, owner reactions, `my_reactions`, `guest_pace` owner-reaction checks, and `reaction_triggers` instead of dropping it as a pseudo-reaction. Bot or other-user `Typing` reactions remain excluded from owner-scoped paths (`user == me`), pull-path membership checks now reuse strict wire ID/user validation (`_wire_id` / `_wire_users`), and `guest_pace` excludes auto-react/progress markers case-insensitively while preserving original reaction keys.
+- Isolate the local SQLite `reactions` cache by `(account, id)` with an automatic migration that drops unowned legacy rows, clear cached owner reactions on logout, and fence in-flight reaction refreshes by session generation and account so account switches never leak another account's reactions.
+- Degrade gracefully at startup when `reaction_triggers` contains invalid rule entries (including falsy non-string `scope`/`reply_target` values), exceeds 20 rules, is not a list, or is explicitly `null`: skip invalid/excess items while keeping remaining valid rules active, log only rule indices and fixed error categories (never echoing raw input), and surface a localized (`zh-Hans`, `en`, `ja`) connector status guide that distinguishes invalid and excess counts instead of failing `initialize` with `invalid_params`.
+
+## 0.31.0 - 2026-12-30
+
+- Unify Feishu reaction triggers (`reaction_triggers`) with the `/agent` trigger, chat filters (`routes.json` `group_chat_filters.agent` / `dm_chat_filters.agent`), `agent_defaults.suffix`, and reply pipeline on the main `larkx` channel once a rule explicitly sets `reply_target` to `source_chat`: putting on a configured reaction replaces typing a command prefix, sends the rule's `prompt` (or a default context-based instruction when left blank), re-verifies target liveness, chat-kind consistency, exclusions, and chat filters under the session lock before claiming and adding `OnIt` (rolling back `OnIt` on hand-over failure, including ordinary `/agent` hand-over failures), and reuses `_channel_routing`, thread routing, `chat_members`, target/parent/topic-root images, Owner Perspective guidance, and `/agent`-aligned chat context (`open_chat_id`, `topic_id`, cached group members and bots for real `@` mentions). Top-level group reply overrides (`--direct`) remain disabled for reaction triggers.
+- Remove the separate `larkx_reaction` channel while keeping `reply_target` in the rule schema with `source_chat` (active) plus legacy `private` and `self_chat` choices so Hub `CheckSaved` upgrades succeed for every saved `0.28.0–0.30.0` config. Legacy rules (omitted `reply_target`, `private`, or `self_chat`) are automatically paused on startup with a log and localized (`zh-Hans`, `en`, `ja`) connector status guide rather than silently replying into original chats.
+- Persist the verified `chat_id` on `reaction_triggers` (with an idempotent SQLite `ALTER TABLE` migration) and share chat-kind consistency validation between hand-over and pre-send checks; re-verify signed-in account, bound `chat_id`, recall/delete state, chat-kind consistency, exclusions, and `/agent` chat filters before `channel.send`, right before registering an `outbound_sender` offer (after `_external_body_blocked()`), and right before uploading media in `larkx_send` (releasing the claim and returning the confirmation card with zero upload on failure). Legacy rows without a bound `chat_id` fail closed.
+- Persist active progress reactions (`active_reactions`) alongside per-request `pending_reactions` (`target` column migration) so progress survives restarts, intermediate `note`/`ask` messages keep `OnIt`, hub-folded same-thread reactions settle cleanly on the final anchor without clearing independent `work_receipt` rows, and `OnIt` swaps to `DONE` only once every active and deferred request on that message has finished. All existing safety guards remain intact.
+
+## 0.30.2 - 2026-12-30
+
+- Keep explicit top-level delivery instructions effective when the following task text contains explanatory words or a question, while still treating questions about the delivery setting itself as informational.
+- Preserve `agent_command_threads` session-reset behavior when a command rule configures `reset_flag: "--direct"`; the token is consumed by that command route instead of also changing the reply placement.
+- Require interrogative context before treating post-separator configuration or rule text as a delivery-setting question, preserve terminal question marks when no task separator follows the instruction, and recognize postposed enablement questions.
+
+## 0.30.1 - 2026-12-30
+
+- Never take an older message with the same words for the echo of an externally delivered reply. Reading history while an extension was still sending could confirm the delivery with a message from before the request, so the reply was neither sent by larkx nor accepted as reported. A message now counts only when Feishu dates it no earlier than the request, and it confirms at most one delivery.
+
+## 0.30.0 - 2026-12-30
+
+- Open the `outbound_sender` extension point: an installed, enabled extension that registers at it can claim `/agent` answers through the extension HTTP API and deliver them externally without the AI-answer suffix. With zero or more than one registrant, no live claim, an `outbound_hook` route, or a body that would trigger `/agent`, a route, a command hook or a self-mention, larkx sends the reply itself with the existing suffix.
+- Persist an echo fingerprint before handing a reply over, recognize the unsuffixed text or rich-text read-back at every outgoing-message entry (cards are confirmed only by the sender's report), and remember the received message id durably. Each reply is handed over at most once, across retries and restarts; an explicit failure or a missed deadline falls back to one regular suffix send, and a second call for a reply still in flight sends nothing.
+
+## 0.29.1 - 2026-12-30
+
+- Accept a draft-less `connector.outbound.prepare` lookup (empty text, no mentions) for any verified numeric chat destination, so the owner sender is offered again in the Messages page and Inbox Feishu thread composers. `connector.outbound.send` still requires non-empty text; mentions, invalid text and unverified destinations still return a disabled option.
+
+## 0.29.0 - 2026-12-30
+
+- Add opt-in progress reactions for accepted visitor DM commands. A hold notice does not mark a reply as done.
+
+## 0.28.1 - 2026-12-30
+
+- Treat Feishu large-group auto-mute (`Chat.userAutoMuteSetting.largeChatAutoMute.isMute`, also `chatAutoMuteSetting`) as whole-chat `"muted"` in `feed.mute_of` and `real.mute_state` even when legacy `isRemind` stays `True`, while continuing to ignore `isMuteAtAll`, `botAutoMutes`, and `noticeType`.
+- Fix `feed.classify_chat` to recognize `Chat.ChatMode.THREAD_V2` (`3`) alongside `THREAD` (`2`), reconcile `THREAD_V2` unread counters (`lastThreadPositionBadgeCount`/`readThreadPositionBadgeCount`, `newThreadCount`/`noBadgedNewThreadCount`, and thread positions) in `feed.unread_count`, expose live remote `unread` in `real._chat_info` / `larkx_chat_info` when counters are present, and avoid overwriting cached `unread` when a feed card carries no `Chat` entity.
+
+## 0.28.0 - 2026-12-30
+
+- Hand a message to the assistant privately by putting a chosen reaction on it (`reaction_triggers`, empty and off by default). Rules set the reaction, prompt, chat scope, answer target and number of surrounding messages. Only the signed-in account's own reactions after sign-in and at most 10 minutes old count, at most once per message and reaction, and never in excluded chats, ones Feishu does not confirm, or ones whose stored, quoted or surrounding messages contradict the kind of chat. A failed hand-over is only tried again with the answer target it had.
+- Add the `larkx_reaction` channel for these requests. Its answers stay in the chosen Persona conversation or also go to your own Feishu chat with yourself, and are never posted in the original chat. The upgrade asks you to confirm the added channel, and **Settings › Channels** lists it even without a rule.
+- Read reaction pushes (commands 27 and 137, also compacted into 6000) from the long connection while a rule is set, with a bounded background lookup of recent messages as the fallback.
+- Send pushes and other answers for your own chat only when Feishu's proof names the very chat id they go to. A missing or different id is refused and not remembered.
+- Keep with each stored message which kind of chat it said it is in, and whether Feishu gave its time.
+
+## 0.27.2 - 2026-12-30
+
+- Carry callback session generation and original account identity through `_on_live`, trusted lookup, `_hand_over`, `_hand_over_guest`, and `GuestPace` handover retries so mid-flight logouts or account switches abort handover and registration immediately.
+- Enforce fail-closed account ownership checks on `guest_requests` and `trusted_requests` (rejecting blank ownership for all accounts), backfill legacy migrated rows only when per-row durable state proves one unambiguous owner, and prevent conflict upserts from reassigning an owned row.
+- Add bounded seeded state-machine model verification (`test_session_guest_pace_model.py`) covering session generation fencing, catch-up coalescing, handover switches, and multi-visitor guest-pace readiness interleavings.
+
+## 0.27.1 - 2026-12-30
+
+- Fence long-connection listener (`_on_link` / `_on_live`) and catch-up workers by session generation so stale callbacks from a signed-out or superseded account cannot overwrite a new session's link state, mark it expired, deliver messages across accounts, or drop the new session's catch-up.
+- Bind `guest_requests` and `trusted_requests` to the owning account so delayed `channel.send` answers cannot reply under a different signed-in account; serialize `larkx_send`, `larkx_send_dm`, `inbox.reply` and `recall.do` under `_session_lock`; release the send claim and return the confirmation card if `larkx_send_dm` fails in `create_chat`.
+- Scope confirmation quote previews, `_send` topic-root resolution, hook quote payloads and thread-page replies to same-chat messages only, and verify pin chat/message ownership in `pin_remove` before deleting a pin.
+- Fail closed for `agent_trusted_rules` `scope="all"` when conversation type is unknown or conflicting, and probe multi-visitor group conversations per ready sender in `guest_pace` so newly arrived visitors wait for their own owner-activity check.
+- Guard `wire.Peer.serve()` against non-object JSON frames, wake pending RPC callers immediately on hub stream EOF, map invalid reaction targets in `messaging.py` to HTTP 400 `invalid_params`, and cap in-memory member and chat metadata caches.
+
+## 0.27.0 - 2026-12-30
+
+- Add `guest_reply_delay_seconds` (advanced, 0–7200, default `0` = off, nothing changes) to give the owner time before a visitor gets a first AI answer. Messages a visitor sends while waiting become one request. If the owner writes, reacts, edits or recalls an AI answer, or reads the waiting message, that answer is not given and the conversation stays quiet for `guest_owner_takeover_cooldown_seconds` (default 1800).
+- Once an AI answer was really sent, follow-ups in the same direct chat, group main stream or topic skip the delay and only wait out `guest_followup_debounce_seconds` (default 0), until the owner steps in or the conversation is idle for `guest_dm_conversation_idle_hours`. An answer still being written when the owner steps in is not sent; a draft the owner approves still is.
+- Waiting requests, hosted conversations and cooldowns survive a restart. Before a request goes out Feishu is asked for messages of the owner that were never pushed. While that or the chat's read position cannot be read the request is held, and once long overdue it is left to the owner.
+- Reading is recognized in the main stream of direct chats and groups through the chat's read position. A topic has its own read position in Feishu's protocol, so there it counts only when that position is seen moving past the waiting message; the README lists what is and is not observable.
+
+## 0.26.1 - 2026-12-30
+
+- Keep the in-progress reaction on an `/agent` request while its conversation supervises open tasks. A compatible manager can finish the reaction after the last task closes without sending another message.
+
+## 0.26.0 - 2026-12-29
+
+- Render Feishu rich-text `POST` messages in Persona Messages with structured parts: headings, paragraphs, lists, quotes, code blocks with language, dividers, inline marks, links, @mentions, emojis and inline images in their original order. The plain `text` field for copy and notifications is unchanged.
+- Persist parsed parts in a new additive `messages.parts` column (`'[]'` for existing rows) and fall back to the previous plain-text parts for unknown, malformed, too-deep or over-limit rich text.
+
 ## 0.25.0 - 2026-12-29
 
 - Add the read-only `larkx_calendar_events` tool to list the account's busy calendar events overlapping a window (`start` / `end` as `YYYY-MM-DD` or RFC3339, `days` 1–90 default 7, `limit` 1–500 default 100), oldest first, with id, title, start/end, calendar and link.

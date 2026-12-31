@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,11 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -101,14 +104,14 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
 			case cardanswer.IsReadOnly(err):
-				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
+				cardanswer.WriteReadOnly(w, err)
 			case errors.Is(err, errNativeQuestionUnavailable):
 				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
 			case errors.Is(err, errCodexAnswerUnconfirmed):
 				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
 			case errors.Is(err, errInvalidCodexQuestionAnswer):
 				apierr.Write(w, http.StatusBadRequest, err)
-			case errors.Is(err, errOutboundSettingsChanged):
+			case errors.Is(err, standing.ErrSettingsChanged):
 				apierr.WriteCode(w, http.StatusConflict, "outbound_settings_changed", err)
 			case errors.Is(err, outboundvoice.ErrApprovedTextMismatch):
 				apierr.WriteCode(w, http.StatusConflict, "approved_text_mismatch", err)
@@ -182,7 +185,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	})
 	mux.HandleFunc("GET /api/v1/interactions/history", s.serveInteractionHistory) // interaction_history.go
 	mux.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/seen", func(w http.ResponseWriter, r *http.Request) {
-		m, ok := s.fleetMachine(r.PathValue("mid"))
+		m, ok := s.fleetMachineByID(r.PathValue("mid"), false)
 		if !ok {
 			apierr.Write(w, http.StatusNotFound, errors.New("unknown machine"))
 			return
@@ -251,15 +254,15 @@ func (s *Service) writeEnded(ctx context.Context, w http.ResponseWriter, id stri
 // The rows share their slices and pointers with the devices' list, as every decorated row does: read, never written
 // in place (proto.Session). false when the fleet is not this process's (the hub answers then).
 func (s *Service) localSessions(machine string) (list []proto.Session, muted map[string]bool, ok bool, err error) {
-	list, muted, _, ok, err = s.localSessionsComplete(machine)
+	list, muted, _, ok, err = s.localSessionsComplete(context.Background(), machine)
 	return list, muted, ok, err
 }
 
-func (s *Service) localSessionsComplete(machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
+func (s *Service) localSessionsComplete(ctx context.Context, machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
 	if !s.fleetOn() || machine == DeviceAll {
 		return nil, nil, false, false, nil
 	}
-	m, found := s.fleetMachine(machine)
+	m, found := s.fleetMachineByID(machine, false)
 	if !found {
 		return nil, map[string]bool{}, false, true, ErrNoDevice
 	}
@@ -267,7 +270,9 @@ func (s *Service) localSessionsComplete(machine string) (list []proto.Session, m
 	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
 	if known {
 		var aerr error
-		if list, _, aerr = s.archiveInventory(context.Background(), m.ID, raw, mark); aerr != nil {
+		if list, _, aerr = s.archiveInventory(ctx, m.ID, raw, mark); aerr != nil && ctx.Err() != nil {
+			return nil, nil, false, true, ctx.Err()
+		} else if aerr != nil {
 			s.logf("load agent archives: %v", aerr)
 		}
 		list = s.filterHubDeletedInPlace(m.ID, list)
@@ -293,7 +298,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 			out, err := json.Marshal(map[string]any{"interactions": s.visiblePendingInteractions()})
 			return out, true, err
 		}
-		m, ok := s.fleetMachine(p.Device)
+		m, ok := s.fleetMachineByID(p.Device, false)
 		if !ok {
 			return nil, true, ErrNoDevice
 		}
@@ -305,7 +310,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 	case p.Device == DeviceAll:
 		return nil, false, nil
 	case p.Method == DeviceSessionFollow || p.Method == DeviceSessionUnfollow:
-		m, ok := s.fleetMachine(p.Device)
+		m, ok := s.fleetMachineByID(p.Device, false)
 		if !ok {
 			return nil, true, ErrNoDevice
 		}
@@ -318,14 +323,14 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		list, muted, complete, _, err := s.localSessionsComplete(ctx, p.Device)
 		if err != nil {
 			return nil, true, err
 		}
 		out, err := fleetinventory.MarshalSessionsListReply(list, muted, complete)
 		return out, true, err
 	case p.Method == DeviceSessionGet:
-		m, ok := s.fleetMachine(p.Device)
+		m, ok := s.fleetMachineByID(p.Device, false)
 		if !ok {
 			return nil, true, ErrNoDevice
 		}
@@ -349,7 +354,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 				sess, ok = proto.Session{}, false
 			}
 			if ok {
-				clearStoppedAgentFromAssistant(&sess)
+				fleetstate.ClearStoppedAgentFromAssistant(&sess)
 				s.logicalHistory().ApplyRewindSwitch(ctx, &sess)
 			}
 		}
@@ -587,7 +592,7 @@ func (s *Service) channelClarifyAt(ctx context.Context, ch, id, text, clientMsgI
 func (s *Service) reactionGate() toolscope.ReactionEligibility {
 	return toolscope.ReactionEligibility{
 		Visitor: s.visitor, Aside: s.asideAuthority, InboxModel: s.isInboxModelCall,
-		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: isMeetingRoomCwd,
+		Guest: s.guestOf, IsRoom: s.isRoom, Session: s.session, MeetingRoomCwd: sessionauth.IsMeetingRoomCwd,
 		VisibilityRole: s.toolVisibilityRole, FoldingScene: s.toolFoldingScene,
 	}
 }
@@ -598,7 +603,7 @@ func (s *Service) reactions() agentdelivery.Reactions {
 		Store: func() any { return s.currentStore() }, Session: s.session, Call: s.call, Log: s.logf, NotSent: sendNotTaken,
 		Eligible: func(ctx context.Context, m, id string) bool { _, _, ok := gate.Allowed(ctx, m, id, ""); return ok },
 		Broadcast: func(ctx context.Context, m, id, h string, rev int64) {
-			s.conversationEvent(ctx, id, map[string]any{"type": "assistant_message_reactions", "machine_id": m, "session_id": id, "history": h, "revision": rev})
+			s.conversationEvent(ctx, id, assistantwire.MessageReactionsEvent{Type: assistantwire.MessageReactionsChanged, MachineID: assistantwire.ReactionMachineID(m), SessionID: assistantwire.ReactionSessionID(id), History: h, Revision: rev})
 		},
 		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
 		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {

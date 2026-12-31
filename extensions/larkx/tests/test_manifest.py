@@ -1,4 +1,5 @@
 import json
+import sys
 import unittest
 from pathlib import Path
 
@@ -6,8 +7,15 @@ from pathlib import Path
 class ManifestTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        path = Path(__file__).resolve().parents[1] / "persona-extension.json"
+        root = Path(__file__).resolve().parents[1]
+        src = str(root / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        path = root / "persona-extension.json"
         cls.manifest = json.loads(path.read_text(encoding="utf-8"))
+
+    def test_release_version(self):
+        self.assertEqual(self.manifest["version"], "0.34.1")
 
     def test_persona_floor_supports_configuration_sections(self):
         requirement = self.manifest["engines"].get("persona", "")
@@ -62,7 +70,9 @@ class ManifestTest(unittest.TestCase):
             "auto_react_emoji": "inbox",
             "agent_reply_suffix": "channel",
             "agent_mention": "channel",
+            "bot_mention_wake": "channel",
             "agent_trusted_rules": "channel",
+            "reaction_triggers": "channel",
             "guest_dm_plain": "advanced",
             "guest_group_scope": "advanced",
             "guest_groups": "advanced",
@@ -76,6 +86,7 @@ class ManifestTest(unittest.TestCase):
             "guest_dm_allowed_senders": "channel",
             "guest_dm_allowed_chats": "channel",
             "guest_dm_reply_suffix": "channel",
+            "guest_dm_progress": "advanced",
             "guest_dm_mode": "advanced",
             "guest_dm_project_summaries": "advanced",
             "guest_dm_topic_summaries": "advanced",
@@ -95,12 +106,16 @@ class ManifestTest(unittest.TestCase):
             "guest_dm_question_max_chars": "advanced",
             "guest_dm_max_answer_chars": "advanced",
             "guest_dm_conversation_idle_hours": "advanced",
+            "guest_reply_delay_seconds": "advanced",
+            "guest_owner_takeover_cooldown_seconds": "advanced",
+            "guest_followup_debounce_seconds": "advanced",
             "agent_group_topics": "channel",
             "agent_reply_in_thread": "channel",
             "agent_quoted_reply_target": "channel",
             "command_hooks": "advanced",
             "command_hook_url": "advanced",
             "command_hook_targets": "advanced",
+            "mention_hook_targets": "advanced",
             "command_hook_context": "advanced",
             "command_hook_quote": "advanced",
             "message_retention_days": "advanced",
@@ -112,6 +127,31 @@ class ManifestTest(unittest.TestCase):
             "perspective_use_memory_hints": "advanced",
         }
         self.assertEqual(actual, expected)
+
+    def test_guest_dm_progress_is_off_by_default_and_localized(self):
+        field = self.manifest["configuration"]["properties"]["guest_dm_progress"]
+        self.assertEqual(field["type"], "boolean")
+        self.assertIs(field["default"], False)
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["guest_dm_progress"]
+                self.assertTrue(labels["title"])
+                self.assertTrue(labels["description"])
+
+    def test_bot_mention_settings_are_localized(self):
+        properties = self.manifest["configuration"]["properties"]
+        self.assertIs(properties["bot_mention_wake"]["default"], False)
+        targets = properties["mention_hook_targets"]
+        self.assertEqual(targets["default"], [])
+        self.assertEqual(targets["items"], properties["command_hook_targets"]["items"])
+        for language in ("en", "zh-Hans", "ja"):
+            path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+            settings = json.loads(path.read_text(encoding="utf-8"))["configuration"]
+            for name in ("bot_mention_wake", "mention_hook_targets"):
+                with self.subTest(language=language, name=name):
+                    self.assertTrue(settings[name]["title"])
+                    self.assertTrue(settings[name]["description"])
 
     def test_guest_reply_suffix_is_optional_and_localized(self):
         properties = self.manifest["configuration"]["properties"]
@@ -254,6 +294,91 @@ class ManifestTest(unittest.TestCase):
         import config_form
         config_form.check(self.manifest)
 
+    def test_reaction_triggers_are_off_by_default_and_localized(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        from larkx_persona import reaction_triggers as rt
+        rules = self.manifest["configuration"]["properties"]["reaction_triggers"]
+        self.assertEqual((rules["type"], rules["default"], rules["maxItems"]), ("array", [], rt.RULES_MOST))
+        self.assertEqual(rules["items"]["required"], ["emoji"])
+        props = rules["items"]["properties"]
+        self.assertEqual(set(props), rt.RULE_FIELDS)
+        self.assertEqual([c["const"] for c in props["scope"]["oneOf"]], list(rt.SCOPES))
+        self.assertEqual([c["const"] for c in props["reply_target"]["oneOf"]], list(rt.REPLY_TARGETS))
+        self.assertEqual((props["context_messages"]["minimum"], props["context_messages"]["maximum"]), (0, rt.CONTEXT_MOST))
+        self.assertEqual(props["prompt"]["maxLength"], rt.PROMPT_MOST)
+        for language in ("en", "zh-Hans", "ja"):
+            with self.subTest(language=language):
+                path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                labels = data["configuration"]["reaction_triggers"]
+                self.assertTrue(labels["title"] and labels["description"])
+                self.assertEqual(set(labels["properties"]), set(props))
+                for name in ("scope", "reply_target"):
+                    self.assertEqual(set(labels["properties"][name]["choices"]),
+                                     {c["const"] for c in props[name]["oneOf"]})
+                self.assertNotIn("larkx_reaction", data.get("channel") or {})
+
+    def test_legacy_reaction_trigger_configs_pass_base_and_head_schema_validation(self):
+        import subprocess
+        import sys
+        scripts_dir = Path(__file__).resolve().parents[3] / "scripts" / "extensions"
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        import config_form
+
+        repo_root = Path(__file__).resolve().parents[3]
+        base_manifest = None
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "show", "21ccba7d2:extensions/larkx/persona-extension.json"],
+            capture_output=True, text=True, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            base_manifest = json.loads(proc.stdout)
+
+        head_fields = {f["name"]: f for f in config_form.parse(self.manifest["configuration"])}
+        head_field = head_fields["reaction_triggers"]
+        base_field = (
+            {f["name"]: f for f in config_form.parse(base_manifest["configuration"])}["reaction_triggers"]
+            if base_manifest is not None else None
+        )
+        legacy_configs = (
+            [],
+            [{"emoji": "Pin"}],
+            [{"emoji": "Pin", "prompt": "check", "scope": "group", "context_messages": 6}],
+            [{"emoji": "Pin", "reply_target": "private"}],
+            [{"emoji": "VRHeadset", "reply_target": "self_chat", "prompt": "follow up"}],
+            [{"emoji": "Pin"}, {"emoji": "LGTM", "reply_target": "private"}, {"emoji": "OK", "reply_target": "self_chat"}],
+        )
+        for cfg in legacy_configs:
+            with self.subTest(cfg=cfg):
+                if base_field is not None:
+                    self.assertEqual(config_form.value_error(base_field, cfg), "")
+                self.assertEqual(config_form.value_error(head_field, cfg), "")
+        for active_cfg in (
+            [{"emoji": "Pin", "reply_target": "source_chat"}],
+            [{"emoji": "Typing", "reply_target": "source_chat", "prompt": "follow up"}],
+        ):
+            self.assertEqual(config_form.value_error(head_field, active_cfg), "")
+
+    def test_reaction_triggers_share_the_main_larkx_channel(self):
+        channels = {c["id"]: c for c in self.manifest["contributes"]["channel"]}
+        self.assertEqual(set(channels), {"larkx"})
+        channel = channels["larkx"]
+        self.assertEqual((channel["kind"], channel["connector"]), ("im", "larkx"))
+        self.assertTrue(channel["capabilities"].get("threads"))
+        self.assertTrue(channel["capabilities"].get("push"))
+        folder = Path(__file__).resolve().parents[1] / "l10n"
+        descriptions = set()
+        for language in ("en", "ja", "zh-Hans"):
+            data = json.loads((folder / (language + ".json")).read_text(encoding="utf-8"))
+            self.assertNotIn("larkx_reaction", data.get("channel") or {})
+            entry = data["channel"]["larkx"]
+            self.assertTrue(entry["name"] and entry["description"])
+            self.assertLessEqual(len(entry["name"]), 40)
+            descriptions.add(entry["description"])
+        self.assertEqual(len(descriptions), 3)
+
     def test_guest_rules_are_optional_localized_scalar_rows(self):
         for key, identity in (("guest_sender_rules", "sender_id"), ("guest_group_rules", "chat_id")):
             field = self.manifest["configuration"]["properties"][key]
@@ -267,6 +392,24 @@ class ManifestTest(unittest.TestCase):
                 self.assertTrue(labels["description"])
                 self.assertEqual(set(labels["properties"]), set(props))
                 self.assertTrue(all(item["title"] for item in labels["properties"].values()))
+
+    def test_guest_pacing_is_off_by_default_bounded_and_localized(self):
+        from larkx_persona import guest_pace
+        properties = self.manifest["configuration"]["properties"]
+        for name, default, maximum in (
+                ("guest_reply_delay_seconds", 0, guest_pace.DELAY_MOST),
+                ("guest_owner_takeover_cooldown_seconds", guest_pace.COOLDOWN_SECONDS, guest_pace.COOLDOWN_MOST),
+                ("guest_followup_debounce_seconds", 0, guest_pace.DEBOUNCE_MOST)):
+            with self.subTest(name=name):
+                field = properties[name]
+                self.assertEqual((field["type"], field["minimum"], field["default"], field["maximum"]),
+                                 ("integer", 0, default, maximum))
+                for language in ("en", "zh-Hans", "ja"):
+                    path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+                    labels = json.loads(path.read_text(encoding="utf-8"))["configuration"][name]
+                    self.assertTrue(labels["title"] and labels["description"])
+                    if language == "zh-Hans":
+                        self.assertEqual(labels, {key: field[key] for key in ("title", "description")})
 
     def test_keep_recalled_messages_is_default_off_advanced_and_localized(self):
         field = self.manifest["configuration"]["properties"]["keep_recalled_messages"]

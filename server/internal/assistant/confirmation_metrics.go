@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/selfcheck"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,7 +43,7 @@ type briefConfirmations struct {
 
 func (s *Service) briefConfirmationsAt(ctx context.Context, now time.Time, loc *time.Location) briefConfirmations {
 	local := now.In(loc)
-	c := briefConfirmations{Since: dayStart(local), Sources: []db.ConfirmationCount{}}
+	c := briefConfirmations{Since: feedwindow.DayStart(local), Sources: []db.ConfirmationCount{}}
 	st, ok := s.store().(confirmationStore)
 	if !ok {
 		c.Unknown = true
@@ -78,15 +80,7 @@ func (s *Service) confirmationLines(l i18n.Lang, c briefConfirmations) []string 
 		if source == "" {
 			source = i18n.T(l, "assistant-confirmations.unnamed_agent")
 		}
-		out = append(out, i18n.T(l, "assistant-confirmations.source", i18n.Args{"source": clip(oneLine(source), 60), "kind": confirmationKind(l, row.Kind), "user": row.UserNotified, "auto": row.AutoAuthorized}))
+		out = append(out, i18n.T(l, "assistant-confirmations.source", i18n.Args{"source": clip(oneLine(source), 60), "kind": selfcheck.ConfirmationKind(l, row.Kind), "user": row.UserNotified, "auto": row.AutoAuthorized}))
 	}
 	return out
-}
-
-func confirmationKind(l i18n.Lang, kind string) string {
-	key := "assistant-confirmations.kind_" + kind
-	if !i18n.Has(key) {
-		key = "assistant-confirmations.kind_unknown"
-	}
-	return i18n.T(l, key)
 }

@@ -13,31 +13,19 @@ import (
 // same directory and ownership rules on the row at the point of publication.
 func (n *Node) nativeQuestionVisible(row proto.Session, own func() ownPersona) bool {
 	if n.state != nil && (row.Cwd == "" || row.PaneID == "") {
-		if st, ok := n.state.personaStart(row.SessionID); ok {
+		if st, ok := n.state.PersonaStart(row.SessionID); ok {
 			n.restoreSessionCwd(&row, st)
 		}
 	}
-	return row.SessionID != "" && n.sessionSourceVisible(&row, own) && !n.listBlocked(row.SessionID, row.Cwd)
-}
-
-func (p *assistantProc) mainCodexQuestions() *codexConn {
-	if p == nil || p.agent != "codex" || p.cx == nil || p.guest || p.visitor || p.origin == originInbox || !p.attributable() || p.retiring.Load() {
-		return nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.model.IsMain {
-		return nil
-	}
-	return p.cx
+	return row.SessionID != "" && n.sessionSourceVisible(&row, own) && !n.listBlockedIn(row.SessionID, row.Cwd, nil)
 }
 
 func (n *Node) nativeQuestionRow(ctx context.Context, id string) (proto.Session, bool) {
 	n.mu.Lock()
-	c := n.processes.Session(id).mainCodexQuestions()
+	c := n.processes.Session(id).MainCodexQuestions()
 	n.mu.Unlock()
 	if c != nil {
-		return proto.Session{SessionID: id, Cwd: c.p.cwd}, true
+		return proto.Session{SessionID: id, Cwd: c.Process().StartedWith().Cwd}, true
 	}
 	a, ok := n.panes.View().AgentOK(id)
 	if ok && a.Agent == "codex" && a.PaneID != "" {
@@ -90,7 +78,7 @@ func (n *Node) nativeQuestionFacts(ctx context.Context) []proto.CodexQuestionFac
 		}
 		t.mu.Lock()
 		for _, f := range t.asks.Facts() {
-			if f.CreatedAt.IsZero() || time.Since(f.CreatedAt) > codexAskMaxAge {
+			if f.CreatedAt.IsZero() || time.Since(f.CreatedAt) > codexask.AskMaxAge {
 				continue
 			}
 			f.SessionID = proto.CodexSessionID(id)

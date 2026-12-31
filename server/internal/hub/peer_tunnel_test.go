@@ -129,11 +129,10 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 		logger:  logger,
 		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
-		calls:   map[string]chan proto.ToolResult{},
-		push:    newPusher(dir, nil, func(string, ...any) {}),
 		store:   opts.store,
 	})
-	h.push.hubID, h.public.id, h.bus.idents = h.hubID, opts.id, opts.busIdents
+	testPush(h)
+	h.public.id, h.bus.idents = opts.id, opts.busIdents
 	h.public.testPlaintext = plainLn
 	h.public.addresses = func() ([]localAddress, error) { return nil, nil }
 	h.linkPing = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}

@@ -188,6 +188,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
     {
       ...items(
+        "core/conversation.queue-wait",
+        "core/conversation.queue-view-output",
+      ),
+      // The button is authored in the lazy QueueBackgroundWait child rendered by the registered QueuePanel host.
+      migratedHosts: ["web/src/views/chat/QueueBackgroundWait.tsx"],
+    },
+    {
+      ...items(
         "core/conversation.task-tray",
         "core/conversation.task-tray-bar",
         "core/conversation.task-tray-needs",
@@ -315,7 +323,9 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.background-activity",
         "core/conversation.direction-handoff",
         "core/conversation.rewind-list",
+        "core/conversation.extension-panels",
         "core/conversation.chat-width",
+        "core/conversation.bot-chats",
       ),
       migratedHosts: ["web/src/views/shell/chat/ChatHeaderActions.tsx"],
     },
@@ -369,6 +379,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
   ],
+  "conversation.link-routing": [
+    {
+      ...items("core/link-routing", "core/link-routing.choose-machine", "core/link-routing.remember-rule"),
+      migratedHosts: [
+        "web/src/views/shell/chat/ChatView.tsx",
+        "web/src/views/session/TerminalPanel.tsx",
+        "web/src/views/link/LinkRoutingPickerOverlay.tsx",
+      ],
+    },
+  ],
   "conversation.overlay-and-side-chat": [
     surface("core/conversation.overlay"),
     surface("core/conversation.side-chat"),
@@ -416,11 +436,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/devices.actions", "core/devices.view-mode", "core/devices.load-definition", "core/devices.add-computer",
         "core/devices.copy-setup", "core/devices.share-setup", "core/devices.connection-details",
-        managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" })),
+        managed("core/devices.paired-devices", "settings-v2.cat_devices", { category: "devices" }),
+        "core/devices.work-dir"),
       migratedHosts: [
         "web/src/views/Machines.tsx",
         "web/src/views/machines/AddComputer.tsx",
         "web/src/views/machines/AddComputerEntry.tsx",
+        "web/src/views/machines/MachineDetail.tsx",
         "web/src/views/settings/Devices.tsx",
         "web/src/views/ConnectionPill.tsx",
       ],
@@ -448,7 +470,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "extensions.content-surfaces": [
-    surface("core/extensions.native-content"),
+    { ...surface("core/extensions.native-content"), entries: ["core/navigation.extension-conversation"] },
     surface("core/extensions.readable-web-surfaces"),
   ],
   "extensions.dashboards-and-published-pages": [
@@ -606,11 +628,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.conversation-row-secondary-hints",
         "core/navigation.conversation-row-direction-badge",
         "core/navigation.conversation-create-direction",
+        "core/navigation.conversation-direction-todo-tree",
       ],
       migratedHosts: [
         "web/src/views/shell/navigation/Sidebar.tsx",
         "web/src/views/shell/navigation/SidebarDerived.tsx",
         "web/src/views/SidebarDirections.tsx",
+        "web/src/views/SidebarDirectionContents.tsx",
+        "web/src/views/SidebarDirectionTodoTree.tsx",
         "web/src/views/SidebarDisplayControls.tsx",
         "web/src/views/shell/navigation/SidebarRail.tsx",
         "web/src/views/shell/navigation/SidebarRows.tsx",
@@ -641,11 +666,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.sidebar-agents-archives",
         "core/navigation.sidebar-agents-mark-all-seen",
         "core/navigation.sidebar-agents-snoozed",
+        "core/navigation.sidebar-agents-hidden",
       ),
       migratedHosts: [
         "web/src/views/shell/navigation/Sidebar.tsx",
         "web/src/views/agents/LocalAgentsTab.tsx",
         "web/src/views/agents/SnoozedAgentsSection.tsx",
+        "web/src/views/agents/ShowHiddenSessionsNotice.tsx",
       ],
     },
     items(
@@ -864,7 +891,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail",
         managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
-          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager")),
+          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
+        "module/task-workspace/panorama"),
       pendingEntries: [
         "module/task-workspace/select-workspace",
         "module/task-workspace/select-branch",
@@ -880,8 +908,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     {
-      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr",
-        "module/task-workspace/direction-okr-collection"),
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
       migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),
@@ -898,7 +925,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/tasks.story-reported-claim", "core/tasks.story-summary-change", "core/tasks.story-scene-change",
         "core/tasks.story-event-evidence", "core/tasks.story-history-events",
         "core/tasks.story-origin-event", "core/tasks.story-prior-decisions", "core/tasks.story-journey-body",
-        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey"),
+        "core/tasks.story-scene-journey", "core/tasks.story-shared-journey", "core/tasks.agent-steps"),
       migratedHosts: [
         "web/src/views/tasks/TaskDetailView.tsx",
         "web/src/views/tasks/TaskStoryDiagram.tsx",

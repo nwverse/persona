@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -51,15 +52,15 @@ type taskDetailRow struct {
 	Ask            *todoAsk                         `json:"ask,omitempty"`
 	DecisionReview *projection.DecisionReview       `json:"decision_review,omitempty"`
 	DecisionLater  *assistantwire.TodoDecisionLater `json:"decision_later,omitempty"`
-	Delivery       *TodoDelivery                    `json:"delivery,omitempty"`
+	Delivery       *stages.TodoDelivery             `json:"delivery,omitempty"`
 	Check          *TodoCheck                       `json:"check,omitempty"`
-	ResultReport   *taskResultReport                `json:"result_report,omitempty"`
+	ResultReport   *assistantwire.TaskResultReport  `json:"result_report,omitempty"`
 	Stage          string                           `json:"stage,omitempty"`
 	StageKind      string                           `json:"stage_kind,omitempty"`
 	// Keep the pull request facts and ending flag available to existing clients.
 	PRURL        string                         `json:"pr_url,omitempty"`
-	PRStatus     *TodoPRStatus                  `json:"pr_status,omitempty"`
-	OtherPRs     []TodoPRStatus                 `json:"other_prs,omitempty"`
+	PRStatus     *stages.TodoPRStatus           `json:"pr_status,omitempty"`
+	OtherPRs     []stages.TodoPRStatus          `json:"other_prs,omitempty"`
 	StageDone    bool                           `json:"stage_done,omitempty"`
 	RuntimePhase assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
 	WaitState    *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
@@ -91,7 +92,7 @@ func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure
 	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil && p != nil && i >= 0 && i < len(p.Tasks) {
 		pt = p.Tasks[i]
 	}
-	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.failedStart(), t.Origin != "")
+	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.FailedStart(), t.Origin != "")
 	return f.SignedInAgain(ctx, s.models(), pt.Machine, t.DoneAt), with // Retry once signed in there again (#24471)
 }
 

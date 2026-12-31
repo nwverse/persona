@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -76,7 +77,7 @@ func TestReadOnlyStartRefusalOffersRetryToSupervisor(t *testing.T) {
 		t.Fatalf("task_get = %s, %v", result, err)
 	}
 	items, _, err := s.feed(ctx, "conv1", time.Time{})
-	if err != nil || !slices.ContainsFunc(items, func(item FeedItem) bool {
+	if err != nil || !slices.ContainsFunc(items, func(item assistantwire.FeedItem) bool {
 		var receipt receiptBody
 		return item.Ref == todo.ID && item.Kind == feedReceipt && json.Unmarshal(item.Body, &receipt) == nil &&
 			slices.Equal(receipt.RetryWith, []string{"codex"})
@@ -84,7 +85,7 @@ func TestReadOnlyStartRefusalOffersRetryToSupervisor(t *testing.T) {
 		t.Fatalf("failed-start receipt lacks retry alternatives: %v", err)
 	}
 	waitFor(t, "supervision to offer the compatible launcher", func() bool {
-		got := supervisionTo(f, "conv1", sigFailed)
+		got := supervisionTo(f, "conv1", supervisequeue.SigFailed)
 		return len(got) == 1 && strings.Contains(got[0], "可换启动器：codex")
 	})
 	retry, _ := json.Marshal(map[string]string{
@@ -136,7 +137,7 @@ func TestTaskRetryWithLauncherOverride(t *testing.T) {
 		t.Fatalf("plan task %+v", pt)
 	}
 	items, _, _ := s.feed(context.Background(), "conv1", time.Time{})
-	moved := slices.ContainsFunc(items, func(it FeedItem) bool {
+	moved := slices.ContainsFunc(items, func(it assistantwire.FeedItem) bool {
 		var b startRemedyBody
 		_ = json.Unmarshal(it.Body, &b)
 		return it.Kind == feedStartRemedy && b.By == "user" && b.LauncherFrom == "work" && b.LauncherTo == "claude"

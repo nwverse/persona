@@ -41,7 +41,7 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 				h.Service.inbox.Hold()
 				h.Service.inbox.bare().ApplyConnector("larkcli", "Lark", []connector.InboxThing{
 					thing("om_old", "Thanks, I can see it.", history, now.Add(-time.Hour)),
-				}, now)
+				}, now, true)
 				it := openItems(h)[0]
 				h.Service.inbox.Release()
 				h.in.model, _ = captureModel(t, `{"tier":"fyi","summary":"The report was received","reason":"Earlier exchange resolved"}`)
@@ -52,7 +52,7 @@ func TestLarkCLIDMTriageSeparatesLatestMessageFromResolvedHistory(t *testing.T) 
 				h.Service.inbox.Hold()
 				h.Service.inbox.bare().ApplyConnector("larkcli", "Lark", []connector.InboxThing{
 					thing("om_new", tc.latest, history+"\nExample peer: "+tc.latest, now),
-				}, now)
+				}, now, true)
 				items := openItems(h)
 				h.Service.inbox.Release()
 				if len(items) != 1 || items[0] != it || it.Last != "om_new" || it.TriagedAt == it.Last {
@@ -129,7 +129,7 @@ func TestOnlyLarkDMTriageNamesLatestPreview(t *testing.T) {
 			if tc.connector {
 				it.Connector = &InboxConnector{}
 			}
-			got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, ""))
+			got := prompts.RenderInboxItem(h.Service.inbox.sorter.TriagePromptItem(it, ""))
 			if strings.Contains(got, "本次新消息："+it.Preview) != tc.want || !strings.HasSuffix(strings.TrimSpace(got), it.Context) {
 				t.Fatalf("triage input names the newest preview incorrectly:\n%s", got)
 			}
@@ -167,7 +167,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 			model, calls = captureModel(t, `{"task_id":"","evidence":""}`)
 			h.in.setModel(model)
 			tasks := []prompts.InboxTask{{ID: "todo_example", Title: "Investigate the screenshot"}}
-			if _, err := h.Service.judgeInboxTask(ctx, it, tasks); err != nil {
+			if _, _, _, err := h.Service.judgeInboxAssociation(ctx, h.Service.inbox.inboxRef(it), nil, tasks, false, "link_auto"); err != nil {
 				t.Fatal(err)
 			}
 			want = prompts.RenderInboxJudgeInput(prompts.InboxJudgeInput{Language: plain.Language, Summary: it.Summary, Item: plain, Tasks: tasks})
@@ -175,7 +175,7 @@ func TestLarkDMLatestPreviewDoesNotChangeNonTriageInputs(t *testing.T) {
 				t.Errorf("the judge input gained triage-only content:\n%s", got)
 			}
 
-			agent := h.Service.inbox.inboxAgentFor(it, "Example owner", nil, 1, time.UTC)
+			agent := h.Service.inbox.sorter.AgentFor(it, "Example owner", nil, 1, time.UTC, answerLanguage(string(h.Service.inbox.UserLang())))
 			agent.Item = plain
 			want = prompts.RenderInboxAgent(agent)
 			if got := h.Service.inbox.inboxAgentPrompt(it, "Example owner", nil); got != want {

@@ -52,7 +52,7 @@ func (b *BusHub) agentRequest(ctx context.Context, s *Service, method string, de
 		})
 	default: // MethodAgentTabName
 		return handleBusRequest(ctx, assistantwire.AgentTabNameMethod, decode, func(ctx context.Context, p assistantwire.AgentTabNameParams) (assistantwire.AgentTabNameResult, error) {
-			return assistantwire.AgentTabNameResult{Name: s.tabName(ctx, p.Prompt)}, nil
+			return assistantwire.AgentTabNameResult{Name: s.agentNaming().TabNameSynchronously(ctx, p.Prompt)}, nil
 		})
 	}
 }

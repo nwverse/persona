@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"maps"
 	"net/http"
 	"slices"
@@ -346,11 +348,11 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 	cfg := s.settings(ctx)
 	seat, _ := s.activeSupervisor(ctx, id)
 	isLead := seat.IsDirection() || s.isLeader(ctx, id)
-	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.ConversationGroups, cfg.ConversationTagFilters, id, s.archive().Has(id))
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.Groups.SavedGroups(), cfg.Groups.Filters(), id, s.archive().Has(id))
 	if err != nil {
 		return false, err
 	}
-	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped, endDirection); key != "" {
+	if key := convpins.DeleteProtectionKeyForWithGroup(cfg.Main == id || s.isBackground(ctx, id), isLead, cfg.Lists.Has(id), isGrouped, endDirection); key != "" {
 		return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	var d directionowner.Direction
@@ -371,22 +373,20 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 			c = row
 		}
 	}
-	waiting, readable := s.relayWaitingFor(id)
+	waiting, readable := s.relays.WaitingFor(id)
 	if !readable {
 		return false, i18n.Err("assistant-conversation_delete.queue_unavailable")
 	}
-	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || backgroundRunning(c) ||
-		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || waiting {
+	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || todoruntime.BackgroundRunning(c) ||
+		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || proto.HasQueuedInput(c) || waiting {
 		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
 	visitOpenTodos := func(yield func(origin, supervisor string) bool) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, task := range s.todos.todos {
-			if task.DoneAt == nil && !task.Cancelled() && !yield(task.Origin, supervisorOf(*task)) {
+		for _, p := range s.todos.parties() {
+			if p.open && !p.cancelled && !yield(p.origin, p.supervisor) {
 				return
 			}
 		}
@@ -468,7 +468,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "deleted"); err != nil {
 		return err
 	}
-	if pins, placed := slices.Clone(s.settings(ctx).PinnedConversations), slices.Clone(s.settings(ctx).AgentConversations); convpins.DropPin(&pins, id) || convpins.DropPlacement(&placed, id) { // no pin/placement: profile and cache stay as they are
+	if lists := s.settings(ctx).Lists; lists.Drop(id) || lists.DropPlacement(id) { // no pin/placement: profile and cache stay as they are
 		if _, err := s.editPin(ctx, convpins.Cleanup(id)); errors.Is(err, settings.ErrProfileConflict) {
 			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
 		} else if err != nil {
@@ -503,11 +503,11 @@ func (s *Service) commitConversationDeletion(ctx context.Context, row deletedCon
 	machine, id := row.Machine, row.ID
 	cfg := s.settings(ctx)
 	isLead := s.isLeader(ctx, id)
-	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.ConversationGroups, cfg.ConversationTagFilters, id, s.archive().Has(id))
+	isGrouped, err := s.tags.GroupedForDelete(ctx, s, cfg.Groups.SavedGroups(), cfg.Groups.Filters(), id, s.archive().Has(id))
 	if err != nil {
 		return err
 	}
-	if key := convpins.DeleteProtectionKeyWithGroup(false, isLead, convpins.HasPin(cfg.PinnedConversations, id), isGrouped); key != "" {
+	if key := convpins.DeleteProtectionKeyWithGroup(false, isLead, cfg.Lists.Has(id), isGrouped); key != "" {
 		return &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
 	st := s.store()
@@ -640,7 +640,7 @@ func (s *Service) writeConversationJSON(ctx context.Context, w http.ResponseWrit
 }
 
 func conversationWrite(method string) bool {
-	if a2aDeliveryMethod(method) {
+	if a2ahop.DeliveryMethod(method) {
 		return true
 	}
 	switch method {

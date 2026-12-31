@@ -16,7 +16,7 @@ func voiceCallerOf(p principal) voice.Caller {
 // paired user device and returns a cleanup function called when the proxied socket ends. The registration
 // state and voice rules live in hub/federation/voice; the extension-kind decision uses that manager's report.
 func (h *Hub) trackLiveVoiceCall(origCtx context.Context, r *http.Request, managerID string) func() {
-	return h.ext.voiceCalls.Track(r, managerID, voiceCallerOf(principalOf(origCtx)), h.extReportOf(managerID), h.isDeviceRevoked)
+	return h.ext.voiceCalls.Track(r, managerID, voiceCallerOf(principalOf(origCtx)), h.extReportOf(managerID), h.devtok.devices.Revoked)
 }
 
 // verifyVoiceOriginDevice validates the X-Persona-Voice-Origin-Device header against active calls and the
@@ -26,7 +26,7 @@ func (h *Hub) verifyVoiceOriginDevice(r *http.Request) string {
 		forwardedLocal(r),
 		originDeviceID(r.Context()),
 		voiceCallerOf(principalOf(r.Context())),
-		h.isDeviceRevoked,
+		h.devtok.devices.Revoked,
 	))
 }
 
@@ -37,4 +37,9 @@ func (h *Hub) withVerifiedVoiceOrigin(r *http.Request) *http.Request {
 		return r.WithContext(voice.WithDevice(r.Context(), dev))
 	}
 	return r
+}
+
+// spoken reports whether voice made p's request: it is marked so, or a voice extension sent it.
+func (h *Hub) spoken(p principal, r *http.Request, body []byte) bool {
+	return p.Role == roleExtension && voice.IsExtension(h.extReportOf(p.Manager), p.Extension) || voice.Spoken(r, body)
 }

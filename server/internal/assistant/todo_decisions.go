@@ -15,6 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -95,7 +98,7 @@ func (s *Service) todoDecisionRoutes() {
 			return s.saveTodoDecision(ctx, store.(todoStore), row)
 		},
 		func(ctx context.Context, row db.TodoDecisionRow) {
-			s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
+			s.dbridge.Decision(ctx, decisionbridge.Created, row)
 			s.todoDecisionEvent(row)
 			s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
 		},
@@ -124,15 +127,15 @@ func (s *Service) todoDecisionRoutes() {
 			return
 		}
 		at := decisionNow()
-		row, err := st.SetTodoDecisionSupersedes(r.Context(), id, r.PathValue("did"), strings.TrimSpace(*in.SupersedesID), at)
+		row, updatedAt, err := st.SetTodoDecisionSupersedes(r.Context(), id, r.PathValue("did"), strings.TrimSpace(*in.SupersedesID), at)
 		if err != nil {
 			decisionErr(w, err)
 			return
 		}
-		s.decisionsChanged(r.Context(), id, at)
+		s.decisionsChanged(r.Context(), id, updatedAt)
 		// PATCH updates an existing row via SetTodoDecisionSupersedes, so decisionInserted does not run.
 		if row != nil {
-			s.bridgeTodoDecision(r.Context(), bridgeEventTodoDecisionUpdated, *row)
+			s.dbridge.Decision(r.Context(), decisionbridge.Updated, *row)
 		}
 		apierr.WriteJSON(w, map[string]any{"decision": row})
 	})
@@ -164,7 +167,7 @@ func (s *Service) reportConcernRoute(w http.ResponseWriter, r *http.Request, id,
 	case err != nil:
 		apierr.Write(w, http.StatusInternalServerError, err)
 	default:
-		apierr.WriteJSON(w, map[string]any{"todo": t, "closed": closed})
+		apierr.WriteJSON(w, map[string]any{"todo": t.Told(r.Context(), s.taskRunLinks), "closed": closed})
 	}
 }
 
@@ -219,7 +222,7 @@ func (s *Service) bindInteractionTodo(ctx context.Context, ix proto.Interaction)
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		return wireids.TodoID(s.activeTodoOf(ix.MachineID, ix.SessionID)), nil
+		return wireids.TodoID(s.ActiveTodoOf(ix.MachineID, ix.SessionID)), nil
 	}, s.logf)
 }
 
@@ -240,7 +243,7 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 	// End the bound owner wait and wake the supervisor first: this must not depend on the decision-row eligibility
 	// or on a configured decision store.
 	if todoID := string(ix.TodoID); todoID != "" && s.clearAskUserOwnerWait(ctx, ix, r) {
-		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
+		s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
 			Detail: "The owner answered the task's ask_user card."})
 	}
 	var last time.Time
@@ -304,7 +307,7 @@ func (s *Service) agentDecisionTool(ctx context.Context, machine, session, name 
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", errTodosUnavailable
 	}
-	t, ok := s.openTodoOfAgent(machine, session)
+	t, ok := s.todos.activeTodo([2]string{machine, session})
 	if name == "todo_visual" {
 		return visual.AgentTool(ctx, st, t, ok, machine, session, args, now)
 	}
@@ -426,7 +429,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 	for _, id := range ids {
 		if t, ok := s.todoNow(id); ok {
 			todos[id] = t
-			for _, a := range t.Agents {
+			for _, a := range s.taskRunLinks(ctx, t.Agents) {
 				agents[[2]string{a.MachineID, a.SessionID}] = a.Title
 			}
 		}
@@ -489,7 +492,7 @@ func (s *Service) withTodoDecisionsForAgent(ctx context.Context, todoID, agent, 
 func (s *Service) observeRecoveryCard(ctx context.Context, ix proto.Interaction, status string, r proto.Resolution, last time.Time) {
 	if ix.TodoID == "" && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan || ix.Kind == proto.IxElicitation) {
 		if t, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
-			if at := taskRepositoryAgentLinkedAt(t, ix.MachineID, ix.SessionID); !at.IsZero() && !at.After(ix.CreatedAt) {
+			if at := todobook.TaskRepositoryAgentLinkedAt(t, ix.MachineID, ix.SessionID); !at.IsZero() && !at.After(ix.CreatedAt) {
 				ix.TodoID = wireids.TodoID(t.ID)
 			}
 		}

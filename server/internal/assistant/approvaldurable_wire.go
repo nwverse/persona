@@ -23,19 +23,19 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
-	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
-	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -141,57 +141,67 @@ func (s *Service) applyPreparedMessageSend(
 	return (approvaldurable.MessageSendFlow{}).Apply(messageSendPortFor(s), applyCtx, machine, session, cardID, in, meta, prepared, res, liveCard, recordFailure)
 }
 
-// messageSendPort is the root side of the approved send execution. It is a local
-// seam, not the capped approvaldurable.Host interface.
+// messageSendPort is the root side of the approved send execution. It carries the standing sender, policy and
+// narrow decision/tone/error adapters without exposing the standing lock or the root Service.
 type messageSendPort struct {
 	platform.Base
-	s *Service
+	standing.Sender
+	standing.Policy
+	decisionRecorder
+	approvaldurable.TransportErrors
+	messageStyle
+}
+
+type decisionRecorder interface {
+	OwnerMessageSendDecided(ctx context.Context, machine, session, channel, target, scenario, identity string, approved bool, interactionID string)
+}
+
+type messageStyle struct{ s *Service }
+
+func (p messageStyle) ToneCardFor(text string, card proto.ToneCardRef) proto.ToneCardRef {
+	return p.s.ownerstyle().ToneCardFor(text, card)
+}
+
+type messagePolicy struct {
+	outboundBlocked interface {
+		OutboundSendBlocked(ctx context.Context, machine, session string) bool
+	}
+	inboxFresh interface {
+		InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error)
+	}
+}
+
+func (p messagePolicy) OutboundSendBlocked(ctx context.Context, machine, session string) bool {
+	return p.outboundBlocked.OutboundSendBlocked(ctx, machine, session)
+}
+
+func (p messagePolicy) InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error) {
+	return p.inboxFresh.InboxConfigFresh(ctx)
 }
 
 var _ approvaldurable.MessageSendPort = messageSendPort{}
 
-func messageSendPortFor(s *Service) approvaldurable.MessageSendPort {
-	return messageSendPort{Base: s, s: s}
+func messageSendPortFor(s *Service) messageSendPort {
+	policy := messagePolicy{
+		outboundBlocked: s,
+		inboxFresh:      inboxVisibilityHost{s: s},
+	}
+	sender := standing.NewSender(&s.standing, s, s, policy, s, errOutboundSendRefused, errOutboundSendUnavailable)
+	return messageSendPort{
+		Base:             s,
+		Sender:           sender,
+		Policy:           policy,
+		decisionRecorder: s,
+		TransportErrors: approvaldurable.NewTransportErrors(
+			errOutboundAlreadyAttempted,
+			errOutboundUpgradeTransport,
+			errOutboundAuditUnrecorded,
+			errOutboundSendRefused,
+			errOutboundSendUnavailable,
+		),
+		messageStyle: messageStyle{s: s},
+	}
 }
-
-func (p messageSendPort) OutboundSendBlocked(ctx context.Context, machine, session string) bool {
-	return p.s.outboundSendBlocked(ctx, machine, session)
-}
-
-func (p messageSendPort) InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error) {
-	return p.s.inboxConfigFresh(ctx)
-}
-
-func (p messageSendPort) OutboundIdentity(ctx context.Context) (string, error) {
-	return p.s.outboundIdentity(ctx)
-}
-
-func (p messageSendPort) OutboundPreTransportError(err error) bool {
-	return isOutboundPreTransportError(err)
-}
-
-func (p messageSendPort) ToneCardFor(text string, card proto.ToneCardRef) proto.ToneCardRef {
-	return p.s.ownerstyle().ToneCardFor(text, card)
-}
-
-func (p messageSendPort) OwnerMessageSendDecided(ctx context.Context, machine, session, channel, target, scenario, identity string, approved bool, interactionID string) {
-	p.s.ownerMessageSendDecided(ctx, machine, session, channel, target, scenario, identity, approved, interactionID)
-}
-
-func (p messageSendPort) StandingLock()   { p.s.standingMu.Lock() }
-func (p messageSendPort) StandingUnlock() { p.s.standingMu.Unlock() }
-
-func (p messageSendPort) ConnectorReply(ctx context.Context, source string, reply connector.InboxReply, sendID string) (bool, error) {
-	return p.s.connectorReply(ctx, source, reply, sendID)
-}
-
-func (p messageSendPort) SendPreparedOutbound(ctx context.Context, chosen *assistantwire.InboxOutboundOption, channel, dispatchTarget, sendText, auditText, sendID string, mentions []connectorwire.OutboundMention, replyTo string, replyInThread bool, approval approvaldurable.OutboundApproval) (bool, error) {
-	return p.s.sendPreparedOutbound(ctx, chosen, channel, dispatchTarget, sendText, auditText, sendID, mentions, replyTo, replyInThread, approval)
-}
-
-// outboundApproval is the audit identity carried to the root's transport boundary.
-type outboundApproval = approvaldurable.OutboundApproval
-type outboundApprovalKey = approvaldurable.OutboundApprovalKey
 
 // approvaldurableHost is the durable approvals' Host: the Service it forwards to, held in a field (platform_host.go
 // says why).
@@ -218,7 +228,7 @@ func (h approvaldurableHost) ApplyHubSetting(ctx context.Context, interactionID 
 
 func (h approvaldurableHost) ApplyOwnSetting(ctx context.Context, call ToolCall, action, key string, value json.RawMessage, lang, proposal, expectedDigest string) (string, error) {
 	s := h.s
-	if err := s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: value}); err != nil {
+	if err := s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: assistantwire.RawPayload(value)}); err != nil {
 		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 	}
 	o, found, err := s.lookupManagedOwnSetting(ctx, key)
@@ -325,7 +335,7 @@ func (h approvaldurableHost) RecordEndBy(ix proto.Interaction, status, by string
 }
 
 func (h approvaldurableHost) RestoresItself(ix proto.Interaction) bool {
-	return outboundSettingsCard(ix) || ownerActionProposal(ix)
+	return approvaldurable.OwnerCard(ix) || ownerActionProposal(ix)
 }
 
 func (h approvaldurableHost) TellResolved(done assistantwire.FleetResolved) { h.s.tellResolved(done) }
@@ -402,7 +412,7 @@ func resolvePortFor(s *Service) resolvePort { return resolvePort{Base: s, s: s} 
 
 func (p resolvePort) Cards() *cardbook.Book { return &p.s.fleet.cards }
 
-func (p resolvePort) SessionList() cardbook.Sessions { return cardSessions{p.s} }
+func (p resolvePort) SessionList() cardbook.Sessions { return &p.s.fleet.list }
 
 func (p resolvePort) Windows() cardbook.Windows { return p.s.approvalWindows() }
 
@@ -426,7 +436,7 @@ func (p resolvePort) WaitingWindow() time.Duration { return approvalWaitingWindo
 func (p resolvePort) PauseBudget() time.Duration { return clarificationPauseBudget }
 
 func (p resolvePort) DispatchConversationScheduled(ctx context.Context, machine, session string) bool {
-	return p.s.dispatchConversationClass(ctx, machine, session) == dispatchClassScheduled
+	return p.s.dispatchConversationClass(ctx, machine, session) == dc.ClassScheduled
 }
 
 func (p resolvePort) StartApprovalJournal(ctx context.Context, ix proto.Interaction, waitingUntil time.Time) error {
@@ -465,7 +475,7 @@ func (p resolvePort) SameMachine(a, b string) bool { return p.s.sameMachine(a, b
 
 func (p resolvePort) RandomHex(n int) string { return randomHex(n) }
 
-func (p resolvePort) RelayInDoubt(err error) bool { return relayInDoubt(err) }
+func (p resolvePort) RelayInDoubt(err error) bool { return supervisequeue.RelayInDoubt(err) }
 
 func (p resolvePort) Durable() *approvaldurable.Component { return p.s.approvalDurable() }
 
@@ -648,38 +658,33 @@ func (s *Service) issueCompositeOneShot(ctx context.Context, t Todo, a *acceptan
 	return true
 }
 
-// Check the task and session on a single snapshot, including after consumption.
-// A probe never writes approval details or spends the grant.
-func (s *Service) matchCompositeOneShot(machine, session, channel, identity, target, payloadHash string, send *outboundApproval) bool {
-	if session == "" {
-		return false
+type compositeFacts struct {
+	s      *Service
+	active interface {
+		ActiveTodoOf(machine, session string) string
 	}
-	activeTodo := s.activeTodoOf(machine, session)
-	scope := func(todoID, hubMachine, origin, supervisor string) (active, inScope bool) {
-		cur, ok := s.todoNow(todoID)
-		if !ok || cur.Cancelled() || cur.Supervision.state(cur) == reviewCancelled {
-			return false, false
-		}
-		if activeTodo == "" {
-			owner := session == supervisor || session == origin
-			return true, owner && (hubMachine == "" || machine != "" && s.sameMachine(machine, hubMachine))
-		}
-		if activeTodo != todoID {
-			return true, false
-		}
-		for _, ag := range cur.Agents {
-			if ag.SessionID == session && (ag.MachineID == machine || s.sameMachine(machine, ag.MachineID)) {
-				return true, ag.active()
-			}
-		}
-		return true, true
+	sameMachine interface{ SameMachine(a, b string) bool }
+}
+
+func (f compositeFacts) ActiveTodoOf(machine, session string) string {
+	return f.active.ActiveTodoOf(machine, session)
+}
+
+func (f compositeFacts) SameMachine(a, b string) bool {
+	return f.sameMachine.SameMachine(a, b)
+}
+
+func (f compositeFacts) CompositeTask(todoID, machine, session string) (found, cancelled, reviewCancelledTask, bound, active bool) {
+	cur, ok := f.s.todoNow(todoID)
+	if !ok || cur.Cancelled() || cur.Supervision.StateOf(cur) == todobook.ReviewCancelled {
+		return false, false, false, false, false
 	}
-	g, ok := s.oneShot.MatchScoped(s.oneShot.Now(), channel, identity, target, payloadHash, scope, send != nil)
-	if ok && send != nil {
-		send.ID, send.Decision, send.Todo = g.ID, g.DecisionID, g.TodoID
-		send.Kind = outboundvoice.KindCompositeOneShot
+	for _, ag := range cur.Agents {
+		if ag.SessionID == session && (ag.MachineID == machine || f.sameMachine.SameMachine(machine, ag.MachineID)) {
+			return true, false, false, true, ag.Active()
+		}
 	}
-	return ok
+	return true, false, false, false, true
 }
 
 // Prepared-card registration, staleness and the clarify send handle.
@@ -708,8 +713,8 @@ var (
 // caller returns either its final tool result or, on the first accepted
 // question, a non-final Clarifying outcome while the card stays pending.
 func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
-	if reservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
-		return approvalops.Outcome{}, cardbook.ErrCannotAsk
+	if approvaldurable.ReservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
+		return approvalops.Outcome{}, fmt.Errorf("%w: %w", approvalops.ErrNotApplied, cardbook.ErrCannotAsk)
 	}
 	if out, planned, err := ownercard.ApplyPlanCard(ctx, ix, op); planned {
 		return out, err
@@ -721,22 +726,12 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if out, ok, err := s.tryAutonomousPreparedCard(ctx, &ix, &op); ok {
 		return out, err
 	}
-	state := cardbook.NewPrepared(ctx, op, !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID))
-	_, err := s.waitInteractionPrepared(ctx, s.ownCard(ctx, ix), state)
+	var registered atomic.Bool
+	waitCtx := approvaldurable.WithOnRegistered(ctx, func() { registered.Store(true) })
+	state := cardbook.NewPrepared(waitCtx, op, !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID))
+	_, err := s.waitInteractionPrepared(waitCtx, s.OwnCard(ctx, ix), state)
 	outcome, _, waiting, resultErr := state.Result(&s.fleet.cards)
-	if errors.Is(err, errApprovalClarifying) {
-		if waiting {
-			return approvalops.Outcome{Clarifying: true, Text: approvalops.WaitingText}, nil
-		}
-		return approvalops.Outcome{Clarifying: true, Text: approvalops.ClarifyingText}, nil
-	}
-	if err == nil {
-		err = resultErr
-	}
-	if err != nil {
-		return approvalops.Outcome{}, err
-	}
-	return outcome, nil
+	return approvaldurable.FinalizeWaitOutcome(outcome, err, resultErr, waiting, registered.Load(), ctx.Err())
 }
 
 func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, session string) bool {
@@ -744,11 +739,7 @@ func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, sessio
 		return false
 	}
 	if err := s.conversationAvailable(ctx, machine, session); err == nil {
-		var listed bool
-		s.fleet.mu.Lock()
-		_, listed = s.fleet.prev[machine][session]
-		s.fleet.mu.Unlock()
-		if !listed {
+		if !s.fleet.list.Previous(machine).Listed(session) {
 			if _, ok := s.session(ctx, machine, session); !ok {
 				return false
 			}
@@ -762,7 +753,7 @@ func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, sessio
 // 24h approvalWaitingWindow). The caller must have pre-written the approval journal entry with
 // fixedCreatedAt before returning to the tool caller so crash/restart recovery remains lossless.
 func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation, fixedCreatedAt time.Time) error {
-	if reservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
+	if approvaldurable.ReservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
 		return cardbook.ErrCannotAsk
 	}
 	if s.fleetOn() {
@@ -777,7 +768,7 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 		}
 	}
 	defer releaseAdmission()
-	ix = screencard.CleanTitle(s.ownCard(ctx, ix))
+	ix = screencard.CleanTitle(s.OwnCard(ctx, ix))
 	ix.CanClarify, ix.NoHandBack = true, true
 	ix.Private = ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID)
 	ix.CreatedAt = fixedCreatedAt
@@ -882,7 +873,7 @@ func (h *clarifySendHandle) Send(ctx context.Context) error {
 
 func (h *clarifySendHandle) StartRun() {
 	if h.run != nil {
-		h.s.startChannelRun(h.run)
+		h.s.channels().Start(h.run, nil)
 	}
 }
 
@@ -1111,14 +1102,14 @@ func (s *Service) deliverApprovalResult(ctx context.Context, a approvaldurable.J
 	if a.Kind == proto.IxQuestion {
 		title = "Question result"
 	}
-	msg := relayMsg{From: approvalResultFrom + a.ID, FromTitle: title, Tool: askAnswerTool,
+	msg := relay.Message{From: relay.ApprovalResultFrom + a.ID, FromTitle: title, Tool: relay.AskAnswerTool,
 		Text: a.Result, ApprovalResultMarker: a.ResultMarker(), At: a.UpdatedAt, Private: a.Private,
 		Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
 	if msg.At.IsZero() {
 		msg.At = time.Now().UTC()
 	}
 	if msg.Continuation && msg.OnceID == "" {
-		msg.OnceID = relayMsgID(a.SessionID, msg)
+		msg.OnceID = relay.MessageID(a.SessionID, msg)
 	}
 	if lost := context.Cause(ctx); errors.Is(lost, db.ErrWriterLeaseLost) {
 		return lost // the journal keeps it for the next pass or manager, nothing is queued
@@ -1135,8 +1126,8 @@ func (s *Service) deliverApprovalResult(ctx context.Context, a approvaldurable.J
 // tryQueuedApprovalRelay words an approval result at the last possible boundary: a repeat of a send in doubt carries
 // no retry instruction, and there is only one (approvaldurable/result_repeat.go). Grant consumption stays excluded
 // through the actual send, including when an Always rule would let the requested retry execute without a prompt.
-func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string, original *relayMsg) (relayMsg, time.Duration, error) {
-	id, approval := strings.CutPrefix(original.From, approvalResultFrom)
+func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string, original *relay.Message) (relay.Message, time.Duration, error) {
+	id, approval := strings.CutPrefix(original.From, relay.ApprovalResultFrom)
 	if !approval {
 		return s.tryQueuedRelay(ctx, machine, to, original)
 	}
@@ -1145,7 +1136,7 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 	}
 	msg := *original
 	if !msg.TriedAt.IsZero() {
-		msg.OnceID = relayMsgID(to, msg) // the text no longer identifies it
+		msg.OnceID = relay.MessageID(to, msg) // the text no longer identifies it
 		msg.Text = approvaldurable.RepeatedResultText(id, msg.Text, msg.Continuation)
 	}
 	if msg.Continuation {
@@ -1164,7 +1155,7 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 }
 
 // approvalUnconfirmed tells the owner that nobody knows whether an approval result arrived. waits: it is still looked for.
-func (s *Service) approvalUnconfirmed(ctx context.Context, machine, to string, msg relayMsg, waits bool) {
+func (s *Service) approvalUnconfirmed(ctx context.Context, machine, to string, msg relay.Message, waits bool) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	notice, lang := approvaldurable.UnconfirmedNotice, s.lang(ctx)
@@ -1173,12 +1164,12 @@ func (s *Service) approvalUnconfirmed(ctx context.Context, machine, to string, m
 	}
 	c, listed := s.session(ctx, machine, to)
 	name := supervisequeue.OwnerConversationName(lang, to, s.settings(ctx).Main, short(to), c, listed)
-	s.push(withCard(ctx, cardRelayRefusal), notice(lang, machine, to, name, strings.TrimPrefix(msg.From, approvalResultFrom)))
+	s.push(withCard(ctx, cardRelayRefusal), notice(lang, machine, to, name, strings.TrimPrefix(msg.From, relay.ApprovalResultFrom)))
 }
 
 // retireInlineApprovalResult holds the detached grant book lock through both removals. The
 // journal and relay locks are acquired separately. A drain that already read
-// the queued head checks that head again under relays.mu before sending it.
+// the queued head checks that head again before sending it.
 // matchesContinuation tests a queued relay message against the consumed grant.
 func (s *Service) retireInlineApprovalResult(ctx context.Context, to, id string, matchesContinuation func(digest string, cutoff time.Time) bool, a approvaldurable.JournalEntry) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), historyTimeout)
@@ -1186,8 +1177,8 @@ func (s *Service) retireInlineApprovalResult(ctx context.Context, to, id string,
 	if a.ID != "" {
 		s.approvals.RetireResult(journalPort(s), ctx, a)
 	}
-	relay.Drop(ctx, &s.relays.mu, relayQueues{s}, to, func(m relayMsg) bool {
-		return approvaldurable.IsConsumedInline(approvalResultFrom, id, m.From, m.Continuation, m.ContinuationDigest, m.At, matchesContinuation)
+	s.relays.DropInlineApproval(ctx, to, func(from string, continuation bool, digest string, at time.Time) bool {
+		return approvaldurable.IsConsumedInline(relay.ApprovalResultFrom, id, from, continuation, digest, at, matchesContinuation)
 	})
 }
 

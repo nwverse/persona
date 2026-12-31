@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,6 +52,13 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 
 	type tierView struct {
 		PermissionTier                string `json:"permission_tier"`
+		PermissionTierExplicit        bool   `json:"permission_tier_explicit"`
+		EffectiveTier                 string `json:"effective_tier"`
+		LegacyMixed                   bool   `json:"legacy_mixed"`
+		ReconciliationRequired        bool   `json:"reconciliation_required"`
+		LegacyAgentMode               string `json:"legacy_agent_mode"`
+		AssistantPolicy               string `json:"assistant_policy"`
+		PermissionTierMigrationHint   string `json:"permission_tier_migration_hint"`
 		DefaultPermissionMode         string `json:"default_permission_mode"`
 		OrchestrationPolicy           string `json:"orchestration_policy"`
 		AutoApproveReversibleSettings bool   `json:"auto_approve_reversible_settings"`
@@ -70,8 +79,11 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 
 	// 1. Fresh install defaults to "default" (fail-closed) with guided orchestration and no auto-approvals.
 	initial := readView(s)
-	if initial.PermissionTier != proto.ModeDefault || initial.OrchestrationPolicy != settings.OrchestrationGuided ||
-		initial.AutoApproveReversibleSettings || initial.ParkWatchAutoApprove {
+	if initial.PermissionTier != proto.ModeDefault || initial.OrchestrationPolicy != permissions.OrchestrationGuided ||
+		initial.AutoApproveReversibleSettings || initial.ParkWatchAutoApprove ||
+		initial.PermissionTierExplicit || initial.EffectiveTier != proto.ModeDefault || initial.LegacyMixed ||
+		initial.ReconciliationRequired || initial.LegacyAgentMode != "" || initial.AssistantPolicy != permissions.OrchestrationGuided ||
+		initial.PermissionTierMigrationHint != "" {
 		t.Fatalf("fresh install view = %+v", initial)
 	}
 
@@ -88,8 +100,8 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 		var errBody struct {
 			Code string `json:"code"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil || errBody.Code != settings.CodeFullAccessConfirmRequired {
-			t.Fatalf("body=%s: error=%s want code=%s", body, w.Body.String(), settings.CodeFullAccessConfirmRequired)
+		if err := json.Unmarshal(w.Body.Bytes(), &errBody); err != nil || errBody.Code != permissions.CodeFullAccessConfirmRequired {
+			t.Fatalf("body=%s: error=%s want code=%s", body, w.Body.String(), permissions.CodeFullAccessConfirmRequired)
 		}
 	}
 
@@ -100,8 +112,10 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 	}
 	autoView := readView(s)
 	if autoView.PermissionTier != "auto" || autoView.DefaultPermissionMode != "auto" ||
-		autoView.OrchestrationPolicy != settings.OrchestrationGuided ||
-		!autoView.AutoApproveReversibleSettings || autoView.ParkWatchAutoApprove {
+		autoView.OrchestrationPolicy != permissions.OrchestrationGuided ||
+		!autoView.AutoApproveReversibleSettings || autoView.ParkWatchAutoApprove ||
+		!autoView.PermissionTierExplicit || autoView.EffectiveTier != "auto" || autoView.LegacyMixed ||
+		autoView.ReconciliationRequired || autoView.LegacyAgentMode != "auto" || autoView.AssistantPolicy != permissions.OrchestrationGuided {
 		t.Fatalf("auto view = %+v", autoView)
 	}
 
@@ -113,8 +127,10 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 	}
 	fullView := readView(s)
 	if fullView.PermissionTier != proto.ModeBypass || fullView.DefaultPermissionMode != proto.ModeBypass ||
-		fullView.OrchestrationPolicy != settings.OrchestrationAutonomous ||
-		!fullView.AutoApproveReversibleSettings || !fullView.ParkWatchAutoApprove {
+		fullView.OrchestrationPolicy != permissions.OrchestrationAutonomous ||
+		!fullView.AutoApproveReversibleSettings || !fullView.ParkWatchAutoApprove ||
+		!fullView.PermissionTierExplicit || fullView.EffectiveTier != proto.ModeBypass || fullView.LegacyMixed ||
+		fullView.ReconciliationRequired || fullView.LegacyAgentMode != proto.ModeBypass || fullView.AssistantPolicy != permissions.OrchestrationAutonomous {
 		t.Fatalf("full-access view = %+v", fullView)
 	}
 
@@ -131,7 +147,7 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 	}
 	downgraded := readView(reloaded)
 	if downgraded.PermissionTier != proto.ModeDefault || downgraded.DefaultPermissionMode != proto.ModeDefault ||
-		downgraded.OrchestrationPolicy != settings.OrchestrationGuided ||
+		downgraded.OrchestrationPolicy != permissions.OrchestrationGuided ||
 		downgraded.AutoApproveReversibleSettings || downgraded.ParkWatchAutoApprove {
 		t.Fatalf("legacy guided downgrade view = %+v", downgraded)
 	}
@@ -139,9 +155,9 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 	if found, err := st.Setting(t.Context(), settings.ProfileKey, &rawStored); err != nil || !found {
 		t.Fatalf("read stored profile: found=%v err=%v", found, err)
 	}
-	if rawStored.PermissionTier != proto.ModeDefault || rawStored.DefaultPermissionMode != proto.ModeDefault ||
-		rawStored.OrchestrationPolicy != settings.OrchestrationGuided ||
-		rawStored.AutoApproveReversibleSettings == nil || *rawStored.AutoApproveReversibleSettings ||
+	if rawStored.Permissions.SavedTier() != proto.ModeDefault || rawStored.Permissions.DefaultMode() != proto.ModeDefault ||
+		rawStored.Permissions.SavedPolicy() != permissions.OrchestrationGuided ||
+		rawStored.Permissions.SavedReversible() == nil || *rawStored.Permissions.SavedReversible() ||
 		rawStored.ParkWatchAutoApprove == nil || *rawStored.ParkWatchAutoApprove {
 		t.Fatalf("stored profile after legacy guided downgrade has mixed rollback state: %+v", rawStored)
 	}
@@ -154,10 +170,10 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 	var legErr struct {
 		Code string `json:"code"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &legErr); err != nil || legErr.Code != settings.CodeFullAccessConfirmRequired {
-		t.Fatalf("legacy escalation error = %s, want code=%s", w.Body.String(), settings.CodeFullAccessConfirmRequired)
+	if err := json.Unmarshal(w.Body.Bytes(), &legErr); err != nil || legErr.Code != permissions.CodeFullAccessConfirmRequired {
+		t.Fatalf("legacy escalation error = %s, want code=%s", w.Body.String(), permissions.CodeFullAccessConfirmRequired)
 	}
-	if got := readView(reloaded); got.PermissionTier != proto.ModeDefault || got.OrchestrationPolicy != settings.OrchestrationGuided {
+	if got := readView(reloaded); got.PermissionTier != proto.ModeDefault || got.OrchestrationPolicy != permissions.OrchestrationGuided {
 		t.Fatalf("state changed after refused legacy default_permission_mode escalation: %+v", got)
 	}
 
@@ -168,7 +184,7 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 	}
 	editsView := readView(reloaded)
 	if editsView.PermissionTier != "acceptEdits" || editsView.DefaultPermissionMode != "acceptEdits" ||
-		editsView.OrchestrationPolicy != settings.OrchestrationGuided ||
+		editsView.OrchestrationPolicy != permissions.OrchestrationGuided ||
 		editsView.AutoApproveReversibleSettings || editsView.ParkWatchAutoApprove {
 		t.Fatalf("acceptEdits view = %+v", editsView)
 	}
@@ -181,7 +197,7 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 			t.Fatalf("PUT legacy %q = %d %s", legacy, w.Code, w.Body.String())
 		}
 		v := readView(reloaded)
-		if v.PermissionTier != proto.ModeDefault || v.DefaultPermissionMode != proto.ModeDefault || v.OrchestrationPolicy != settings.OrchestrationGuided {
+		if v.PermissionTier != proto.ModeDefault || v.DefaultPermissionMode != proto.ModeDefault || v.OrchestrationPolicy != permissions.OrchestrationGuided {
 			t.Fatalf("legacy %q view = %+v", legacy, v)
 		}
 	}
@@ -266,7 +282,7 @@ func TestPermissionTierSyncsOrchestrationToolAndCursorOnLegacyAndBatchWrites(t *
 	if err := json.Unmarshal(w.Body.Bytes(), &after); err != nil {
 		t.Fatal(err)
 	}
-	if after.PermissionTier != proto.ModeDefault || after.DefaultPermissionMode != proto.ModeDefault || after.OrchestrationPolicy != settings.OrchestrationGuided {
+	if after.PermissionTier != proto.ModeDefault || after.DefaultPermissionMode != proto.ModeDefault || after.OrchestrationPolicy != permissions.OrchestrationGuided {
 		t.Fatalf("after orchestration_policy=guided tool write: %+v, want all downgraded to default/guided", after)
 	}
 
@@ -331,7 +347,7 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 	t.Run("set_permission_tier_bypassPermissions_persists_and_enables_autonomous", func(t *testing.T) {
 		st := &platformtest.MemStore{}
 		if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
-			DefaultPermissionMode: proto.ModeBypass,
+			Permissions: savedtest.Mode(permissions.Settings{}, proto.ModeBypass),
 			// PermissionTier == "" and OrchestrationPolicy == "" (pre-unification legacy state)
 		}); err != nil {
 			t.Fatal(err)
@@ -354,7 +370,7 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &before); err != nil {
 			t.Fatal(err)
 		}
-		if before.PermissionTier != proto.ModeDefault || before.PermissionTierExplicit || before.OrchestrationPolicy != settings.OrchestrationGuided {
+		if before.PermissionTier != proto.ModeDefault || before.PermissionTierExplicit || before.OrchestrationPolicy != permissions.OrchestrationGuided {
 			t.Fatalf("legacy pre-reconcile view = %+v, want default/explicit=false/guided", before)
 		}
 
@@ -366,9 +382,9 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 		if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
 			t.Fatalf("read stored settings: found=%v err=%v", found, err)
 		}
-		if saved.PermissionTier != proto.ModeBypass || saved.DefaultPermissionMode != proto.ModeBypass ||
-			saved.OrchestrationPolicy != settings.OrchestrationAutonomous ||
-			saved.AutoApproveReversibleSettings == nil || !*saved.AutoApproveReversibleSettings ||
+		if saved.Permissions.SavedTier() != proto.ModeBypass || saved.Permissions.DefaultMode() != proto.ModeBypass ||
+			saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+			saved.Permissions.SavedReversible() == nil || !*saved.Permissions.SavedReversible() ||
 			saved.ParkWatchAutoApprove == nil || !*saved.ParkWatchAutoApprove {
 			t.Fatalf("stored settings after permission_tier=bypassPermissions = %+v", saved)
 		}
@@ -377,7 +393,7 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 	t.Run("set_orchestration_policy_autonomous_with_empty_tier_populates_tier_and_effects", func(t *testing.T) {
 		st := &platformtest.MemStore{}
 		if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
-			DefaultPermissionMode: proto.ModeBypass,
+			Permissions: savedtest.Mode(permissions.Settings{}, proto.ModeBypass),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -390,9 +406,9 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 		if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
 			t.Fatalf("read stored settings: found=%v err=%v", found, err)
 		}
-		if saved.PermissionTier != proto.ModeBypass || saved.DefaultPermissionMode != proto.ModeBypass ||
-			saved.OrchestrationPolicy != settings.OrchestrationAutonomous ||
-			saved.AutoApproveReversibleSettings == nil || !*saved.AutoApproveReversibleSettings ||
+		if saved.Permissions.SavedTier() != proto.ModeBypass || saved.Permissions.DefaultMode() != proto.ModeBypass ||
+			saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+			saved.Permissions.SavedReversible() == nil || !*saved.Permissions.SavedReversible() ||
 			saved.ParkWatchAutoApprove == nil || !*saved.ParkWatchAutoApprove {
 			t.Fatalf("stored settings after orchestration_policy=autonomous = %+v", saved)
 		}
@@ -401,7 +417,7 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 	t.Run("legacy_autonomous_without_explicit_tier_re_saving_bypassPermissions_persists_not_unchanged", func(t *testing.T) {
 		st := &platformtest.MemStore{}
 		if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
-			OrchestrationPolicy: settings.OrchestrationAutonomous,
+			Permissions: savedtest.Autonomous(permissions.Settings{}),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -417,9 +433,9 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 		if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
 			t.Fatalf("read stored settings: found=%v err=%v", found, err)
 		}
-		if saved.PermissionTier != proto.ModeBypass || saved.DefaultPermissionMode != proto.ModeBypass ||
-			saved.OrchestrationPolicy != settings.OrchestrationAutonomous ||
-			saved.AutoApproveReversibleSettings == nil || !*saved.AutoApproveReversibleSettings ||
+		if saved.Permissions.SavedTier() != proto.ModeBypass || saved.Permissions.DefaultMode() != proto.ModeBypass ||
+			saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+			saved.Permissions.SavedReversible() == nil || !*saved.Permissions.SavedReversible() ||
 			saved.ParkWatchAutoApprove == nil || !*saved.ParkWatchAutoApprove {
 			t.Fatalf("stored settings after re-saving bypassPermissions = %+v", saved)
 		}
@@ -433,11 +449,9 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 		// Service.settings(ctx) projects DefaultPermissionMode and OrchestrationPolicy from PermissionTier,
 		// so setPermissionTier must check unprojected stored settings rather than falsely reporting unchanged.
 		if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
-			PermissionTier:                proto.ModeBypass,
-			DefaultPermissionMode:         proto.ModeDefault,
-			OrchestrationPolicy:           settings.OrchestrationGuided,
-			AutoApproveReversibleSettings: &yes,
-			ParkWatchAutoApprove:          &yes,
+			Permissions: savedtest.With(permissions.Settings{}, "permission_tier", proto.ModeBypass, "default_permission_mode", proto.ModeDefault, "orchestration_policy", permissions.OrchestrationGuided, "auto_approve_reversible_settings", &yes),
+
+			ParkWatchAutoApprove: &yes,
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -450,9 +464,9 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 		if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
 			t.Fatalf("read stored settings: found=%v err=%v", found, err)
 		}
-		if saved.PermissionTier != proto.ModeBypass || saved.DefaultPermissionMode != proto.ModeBypass ||
-			saved.OrchestrationPolicy != settings.OrchestrationAutonomous ||
-			saved.AutoApproveReversibleSettings == nil || !*saved.AutoApproveReversibleSettings ||
+		if saved.Permissions.SavedTier() != proto.ModeBypass || saved.Permissions.DefaultMode() != proto.ModeBypass ||
+			saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+			saved.Permissions.SavedReversible() == nil || !*saved.Permissions.SavedReversible() ||
 			saved.ParkWatchAutoApprove == nil || !*saved.ParkWatchAutoApprove {
 			t.Fatalf("stored settings after reconciling drifted raw tier fields = %+v", saved)
 		}
@@ -468,4 +482,162 @@ func TestLegacyBypassModeUpgradeReconciliation(t *testing.T) {
 			t.Fatalf("expected unchanged after sync, got isError=%v %q", res.IsError, toolText(res))
 		}
 	})
+}
+
+func TestPermissionTierStateProjectionAndExplicitAlignment(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	type stateView struct {
+		PermissionTier              string `json:"permission_tier"`
+		PermissionTierExplicit      bool   `json:"permission_tier_explicit"`
+		EffectiveTier               string `json:"effective_tier"`
+		LegacyMixed                 bool   `json:"legacy_mixed"`
+		ReconciliationRequired      bool   `json:"reconciliation_required"`
+		LegacyAgentMode             string `json:"legacy_agent_mode"`
+		AssistantPolicy             string `json:"assistant_policy"`
+		PermissionTierMigrationHint string `json:"permission_tier_migration_hint"`
+		DefaultPermissionMode       string `json:"default_permission_mode"`
+		OrchestrationPolicy         string `json:"orchestration_policy"`
+	}
+	driftStore := func() *platformtest.MemStore {
+		st := &platformtest.MemStore{}
+		if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
+			Permissions: savedtest.With(permissions.Settings{}, "default_permission_mode", proto.ModeBypass, "orchestration_policy", permissions.OrchestrationGuided),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	readAssistant := func(s *assistant.Service) stateView {
+		t.Helper()
+		w := assistantHTTPRequest(t, s, http.MethodGet, "/api/v1/assistant", "assistant", "full", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /assistant = %d %s", w.Code, w.Body.String())
+		}
+		var v stateView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	readModelConfig := func(s *assistant.Service) stateView {
+		t.Helper()
+		w := assistantHTTPRequest(t, s, http.MethodGet, "/api/v1/model-config", "assistant", "full", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /model-config = %d %s", w.Code, w.Body.String())
+		}
+		var v stateView
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	checkSameState := func(a, b stateView) {
+		t.Helper()
+		if a.PermissionTierExplicit != b.PermissionTierExplicit || a.EffectiveTier != b.EffectiveTier || a.LegacyMixed != b.LegacyMixed ||
+			a.ReconciliationRequired != b.ReconciliationRequired || a.LegacyAgentMode != b.LegacyAgentMode || a.AssistantPolicy != b.AssistantPolicy {
+			t.Fatalf("assistant and model-config state differ: assistant=%+v model-config=%+v", a, b)
+		}
+	}
+
+	st := driftStore()
+	hub := newPermissionSettingsHub()
+	s := newPermissionManager(t, hub, st, "assistant")
+	drift := readAssistant(s)
+	if drift.PermissionTierExplicit || drift.EffectiveTier != proto.ModeDefault || !drift.LegacyMixed || !drift.ReconciliationRequired ||
+		drift.LegacyAgentMode != proto.ModeBypass || drift.AssistantPolicy != permissions.OrchestrationGuided || drift.PermissionTierMigrationHint == "" {
+		t.Fatalf("legacy drift assistant view = %+v", drift)
+	}
+	for _, word := range []string{"default", "acceptEdits", "auto", "bypassPermissions", "guided", "autonomous"} {
+		if strings.Contains(strings.ToLower(drift.PermissionTierMigrationHint), strings.ToLower(word)) {
+			t.Fatalf("migration hint leaked enum word %q: %q", word, drift.PermissionTierMigrationHint)
+		}
+	}
+	checkSameState(drift, readModelConfig(s))
+
+	// Explicit full-access alignment through HTTP still requires owner confirmation and writes every derived field.
+	w := assistantHTTPRequest(t, s, http.MethodPut, "/api/v1/assistant", "assistant", "full", `{"permission_tier":"bypassPermissions"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed HTTP bypass = %d %s", w.Code, w.Body.String())
+	}
+	w = assistantHTTPRequest(t, s, http.MethodPut, "/api/v1/assistant", "assistant", "full", `{"permission_tier":"bypassPermissions","confirm_autonomous":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("confirmed HTTP bypass = %d %s", w.Code, w.Body.String())
+	}
+	var saved assistant.Settings
+	if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
+		t.Fatalf("read stored: %v %v", found, err)
+	}
+	if saved.Permissions.SavedTier() != proto.ModeBypass || saved.Permissions.DefaultMode() != proto.ModeBypass ||
+		saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+		saved.Permissions.SavedReversible() == nil || !*saved.Permissions.SavedReversible() ||
+		saved.ParkWatchAutoApprove == nil || !*saved.ParkWatchAutoApprove {
+		t.Fatalf("HTTP bypass did not persist all derived fields: %+v", saved)
+	}
+	aligned := readAssistant(s)
+	if !aligned.PermissionTierExplicit || aligned.EffectiveTier != proto.ModeBypass || aligned.LegacyMixed || aligned.ReconciliationRequired ||
+		aligned.LegacyAgentMode != proto.ModeBypass || aligned.AssistantPolicy != permissions.OrchestrationAutonomous || aligned.PermissionTierMigrationHint != "" {
+		t.Fatalf("aligned full view = %+v", aligned)
+	}
+	checkSameState(aligned, readModelConfig(s))
+
+	// Explicit downgrade to default through HTTP writes every derived field and clears drift.
+	st = driftStore()
+	s = newPermissionManager(t, hub, st, "assistant")
+	w = assistantHTTPRequest(t, s, http.MethodPut, "/api/v1/assistant", "assistant", "full", `{"permission_tier":"default"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("HTTP default = %d %s", w.Code, w.Body.String())
+	}
+	saved = assistant.Settings{}
+	if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
+		t.Fatalf("read stored: %v %v", found, err)
+	}
+	if saved.Permissions.SavedTier() != proto.ModeDefault || saved.Permissions.DefaultMode() != proto.ModeDefault ||
+		saved.Permissions.SavedPolicy() != permissions.OrchestrationGuided ||
+		saved.Permissions.SavedReversible() == nil || *saved.Permissions.SavedReversible() ||
+		saved.ParkWatchAutoApprove == nil || *saved.ParkWatchAutoApprove {
+		t.Fatalf("HTTP default did not persist all derived fields: %+v", saved)
+	}
+	clean := readAssistant(s)
+	if !clean.PermissionTierExplicit || clean.EffectiveTier != proto.ModeDefault || clean.LegacyMixed || clean.ReconciliationRequired ||
+		clean.LegacyAgentMode != proto.ModeDefault || clean.AssistantPolicy != permissions.OrchestrationGuided {
+		t.Fatalf("explicit default view = %+v", clean)
+	}
+	checkSameState(clean, readModelConfig(s))
+
+	// persona_settings explicit downgrade to default also writes every derived field from the drifted state.
+	st = driftStore()
+	s = newPermissionManager(t, hub, st, "assistant")
+	done := make(chan proto.ToolResult, 1)
+	go func() {
+		done <- s.Tool(ctx, assistant.ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main-1",
+			Arguments: json.RawMessage(`{"action":"set","key":"assistant.permission_tier","value":"default"}`)})
+	}()
+	select {
+	case card := <-hub.cards:
+		yes := true
+		raw, _ := json.Marshal(proto.Resolution{Allow: &yes})
+		if _, err := s.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+			t.Fatalf("approve card: %v", err)
+		}
+	case res := <-done:
+		t.Fatalf("expected owner confirmation card for default alignment, got err=%v %q", res.IsError, toolText(res))
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for default alignment card")
+	}
+	res := <-done
+	if res.IsError {
+		t.Fatalf("persona_settings default failed: %s", toolText(res))
+	}
+	saved = assistant.Settings{}
+	if found, err := st.Setting(ctx, settings.ProfileKey, &saved); err != nil || !found {
+		t.Fatalf("read stored: %v %v", found, err)
+	}
+	if saved.Permissions.SavedTier() != proto.ModeDefault || saved.Permissions.DefaultMode() != proto.ModeDefault ||
+		saved.Permissions.SavedPolicy() != permissions.OrchestrationGuided ||
+		saved.Permissions.SavedReversible() == nil || *saved.Permissions.SavedReversible() ||
+		saved.ParkWatchAutoApprove == nil || *saved.ParkWatchAutoApprove {
+		t.Fatalf("persona_settings default did not persist all derived fields: %+v", saved)
+	}
+	checkSameState(readAssistant(s), readModelConfig(s))
 }

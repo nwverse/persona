@@ -1,308 +1,51 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
+	"net/http"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
+	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/saved"
+	"github.com/nwverse/persona/server/internal/assistant/modruntime"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-// ---- the timeline's importance: its eligibility and what it reads of a conversation's history ----
-
-const (
-	timelineImportanceReadPages = 10
-	timelineImportanceReadLimit = 200
-)
-
-func (s *Service) isTimelineImportanceEligible(ctx context.Context, machine, sid string) bool {
-	if machine == "" || sid == "" {
-		return false
-	}
-	if sess, ok := s.decoratedSession(machine, sid); ok {
-		return sess.Assistant && !sess.Starting
-	}
-	if sess, ok := s.session(ctx, machine, sid); ok {
-		return sess.Assistant && !sess.Starting
-	}
-	if lst, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted {
-			return true
-		}
-	}
-	return false
-}
-
-type timelineLiveItemsParams struct {
-	Session    wireids.SessionID `json:"session_id"`
-	Turns      int               `json:"turns"`
-	LazyImages bool              `json:"lazy_images"`
-}
-
-type timelineLiveItemsReply struct {
-	History string       `json:"history"`
-	Items   []proto.Item `json:"items"`
-}
-
-func (s *Service) readTimelineImportanceItems(ctx context.Context, machine, sid, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool) {
-	if lst, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted && len(logicalhistory.VisibleSegments(c)) > 0 {
-			if wantHistory != "" && c.History != wantHistory {
-				return "", nil, false
-			}
-			items, ok := s.readLogicalTailItems(ctx, lst, c, wantTurns)
-			if ok && len(items) > 0 {
-				return c.History, items, true
-			}
-		}
-	}
-	if st := s.historyDB(ctx); st != nil {
-		if h, err := st.ConversationHistory(ctx, machine, sid); err == nil && h != nil && h.History != "" && h.TailSeq != nil && *h.TailSeq > 0 {
-			if wantHistory != "" && h.History != wantHistory {
-				return "", nil, false
-			}
-			items, ok := readPhysicalTailItems(ctx, st, h.MachineID, h.SessionID, h.History, *h.TailSeq, wantTurns)
-			if ok && len(items) > 0 {
-				return h.History, items, true
-			}
-		}
-	}
-	if !allowLiveFallback {
-		return "", nil, false
-	}
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	var res timelineLiveItemsReply
-	if err := s.call(cctx, machine, DeviceSessionItems, timelineLiveItemsParams{
-		Session:    wireids.SessionID(sid),
-		Turns:      max(wantTurns, 3),
-		LazyImages: true,
-	}, &res); err != nil {
-		return "", nil, false
-	}
-	if res.History == "" || (wantHistory != "" && res.History != wantHistory) {
-		return "", nil, false
-	}
-	return res.History, res.Items, len(res.Items) > 0
-}
-
-func (s *Service) readLogicalTailItems(ctx context.Context, st logicalhistory.LogicalConversationStore, c *db.LogicalConversation, wantTurns int) ([]proto.Item, bool) {
-	var chunks [][]proto.Item
-	var before *int
-	turnsSeen := 0
-	for pageIdx := 0; pageIdx < timelineImportanceReadPages; pageIdx++ {
-		page, err := s.logicalHistory().Page(ctx, st, c, historyParams{
-			SessionID:  c.SessionID,
-			Before:     before,
-			Limit:      timelineImportanceReadLimit,
-			LazyImages: true,
-		})
-		if err != nil || len(page.Items) == 0 {
-			break
-		}
-		chunks = append(chunks, page.Items)
-		turnsSeen += countGenuineUserTurns(page.Items)
-		if page.HasMore == nil || !*page.HasMore || turnsSeen >= wantTurns {
-			break
-		}
-		firstSeq := page.Items[0].Seq
-		if firstSeq <= 1 || (before != nil && firstSeq >= *before) {
-			break
-		}
-		next := firstSeq
-		before = &next
-	}
-	if len(chunks) == 0 {
-		return nil, false
-	}
-	slices.Reverse(chunks)
-	total := 0
-	for _, ch := range chunks {
-		total += len(ch)
-	}
-	all := make([]proto.Item, 0, total)
-	for _, ch := range chunks {
-		all = append(all, ch...)
-	}
-	return all, true
-}
-
-func readPhysicalTailItems(ctx context.Context, st conversationHistoryStore, machine, sid, history string, tailSeq, wantTurns int) ([]proto.Item, bool) {
-	var chunks [][]proto.Item
-	through := tailSeq
-	turnsSeen := 0
-	for pageIdx := 0; pageIdx < timelineImportanceReadPages && through > 0; pageIdx++ {
-		rows, err := st.ConversationItems(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceTailItems()), machine, sid, history, 0, through, timelineImportanceReadLimit, true)
-		if err != nil || len(rows) == 0 {
-			break
-		}
-		chunk := make([]proto.Item, 0, len(rows))
-		for _, row := range rows {
-			chunk = append(chunk, row.Item)
-		}
-		chunks = append(chunks, chunk)
-		turnsSeen += countGenuineUserTurns(chunk)
-		firstSeq := chunk[0].Seq
-		if len(rows) < timelineImportanceReadLimit || firstSeq <= 1 || turnsSeen >= wantTurns {
-			break
-		}
-		through = firstSeq - 1
-	}
-	if len(chunks) == 0 {
-		return nil, false
-	}
-	slices.Reverse(chunks)
-	total := 0
-	for _, ch := range chunks {
-		total += len(ch)
-	}
-	all := make([]proto.Item, 0, total)
-	for _, ch := range chunks {
-		all = append(all, ch...)
-	}
-	return all, true
-}
-
-func countGenuineUserTurns(items []proto.Item) int {
-	positions := transcript.UserInputPositionsWithHighlights(items, true, nil, nil)
-	n := 0
-	for _, p := range positions {
-		if p.Origin == "" {
-			n++
-		}
-	}
-	return n
-}
-
-type highlightItemMetaStore interface {
-	ConversationItemMeta(ctx context.Context, machine, session, history string, ids []string) (map[string]db.ConversationItemSummary, error)
-}
-
-func (s *Service) loadHighlightItemMeta(ctx context.Context, machine, session, history string, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary {
-	st := s.historyDB(ctx)
-	if st == nil {
-		return nil
-	}
-	// Resolve logical conversations across their visible segments if present.
-	if lst, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, session); err == nil && c != nil && len(logicalhistory.VisibleSegments(c)) > 0 {
-			return s.loadLogicalHighlightItemMeta(ctx, st, c, inputs, stars)
-		}
-	}
-	return loadPhysicalHighlightItemMeta(ctx, st, machine, session, history, collectMetaIDs(inputs, stars))
-}
-
-func (s *Service) loadLogicalHighlightItemMeta(ctx context.Context, st conversationHistoryStore, c *db.LogicalConversation, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary {
-	ids := collectMetaIDs(inputs, stars)
-	if len(ids) == 0 {
-		return nil
-	}
-	out := map[string]db.ConversationItemSummary{}
-	for _, seg := range logicalhistory.HistorySegments(c, false) {
-		var segIDs []string
-		rawToPublic := map[string]string{}
-		for _, id := range ids {
-			if itemID, ok := seg.SourceItemID(id); ok {
-				segIDs = append(segIDs, itemID)
-				rawToPublic[itemID] = id
-			}
-		}
-		if len(segIDs) == 0 {
-			continue
-		}
-		found := loadPhysicalHighlightItemMeta(ctx, st, seg.MachineID, seg.SessionID, "", segIDs)
-		for rawID, summary := range found {
-			if seg.FrozenEnd != nil && summary.Seq > *seg.FrozenEnd {
-				continue
-			}
-			pubSeq, err := logread.Seq(seg, summary.Seq)
-			if err != nil {
-				continue
-			}
-			summary.Seq = pubSeq
-			if seg.Ordinal > 1 && summary.SourceFingerprint != "" && !strings.HasPrefix(summary.SourceFingerprint, "segment:") {
-				summary.SourceFingerprint = seg.ItemID(summary.SourceFingerprint)
-			}
-			out[rawToPublic[rawID]] = summary
-		}
-	}
-	return out
-}
-
-func loadPhysicalHighlightItemMeta(ctx context.Context, st conversationHistoryStore, machine, session, history string, ids []string) map[string]db.ConversationItemSummary {
-	if len(ids) == 0 {
-		return nil
-	}
-	if history == "" {
-		h, err := st.ConversationHistory(ctx, machine, session)
-		if err != nil || h == nil || h.History == "" {
-			return nil
-		}
-		history = h.History
-	}
-	if ms, ok := st.(highlightItemMetaStore); ok {
-		if m, err := ms.ConversationItemMeta(ctx, machine, session, history, ids); err == nil {
-			return m
-		}
-	}
-	// Fallback for lightweight in-memory stores in unit tests.
-	out := make(map[string]db.ConversationItemSummary, len(ids))
-	for _, id := range ids {
-		row, err := st.ConversationItem(ctx, machine, session, history, id)
-		if err == nil && row != nil {
-			out[id] = db.ConversationItemSummary{
-				Seq:               row.Item.Seq,
-				TS:                row.Item.TS,
-				SourceFingerprint: row.Item.SourceFingerprint,
-			}
-		}
-	}
-	return out
-}
-
-func collectMetaIDs(inputs []proto.UserInputPosition, stars []saved.Star) []string {
-	seen := make(map[string]bool, len(inputs)+len(stars))
-	out := make([]string, 0, len(inputs)+len(stars))
-	add := func(id string) {
-		if id != "" && !seen[id] {
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	for _, pos := range inputs {
-		add(pos.ID)
-	}
-	for _, star := range stars {
-		add(star.Item)
-	}
-	return out
-}
 
 type logicalRefusalError struct {
 	code string
@@ -369,7 +112,7 @@ var logicalSwitchRefusalNow = time.Now
 // logicalSwitchingRefusal delegates the exact busy-refusal body to convswitch. The root supplies its production
 // clock, preparation bound, and direction-clear envelope decoder without making convswitch import logicalhistory.
 func logicalSwitchingRefusal(ctx context.Context, c *db.LogicalConversation) error {
-	opts := convswitch.NewSwitchingRefusalOptions(logicalSwitchRefusalNow(), logicalSwitchPrepareLimit,
+	opts := convswitch.NewSwitchingRefusalOptions(logicalSwitchRefusalNow(), logicalhistory.SwitchPrepareLimit,
 		func(raw json.RawMessage) (*convswitch.LogicalSwitchRequest, error) {
 			var clear logicalhistory.DirectionClearOperation
 			if err := json.Unmarshal(raw, &clear); err != nil || clear.Clear == nil {
@@ -399,6 +142,7 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 		return nil, err
 	}
 	params = pc.fenceParams(method, params)
+	ctx, params = memoryapp.DeferDispatchOrResolve(ctx, params, devicewire.DefersNodeParams(s.logicalHistory().PhysicalDevices(), s.hub))
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
@@ -545,7 +289,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			client, _ = p["once_id"].(string)
 		}
 		if _, external := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); !external || client != "" {
-			recovered, err := s.beginZeroTurnRecoverySwitch(ctx, st, c, active, &sideEffect)
+			recovered, err := s.logicalHistory().BeginZeroTurnRecoverySwitch(ctx, st, c, active, &sideEffect)
 			if err != nil {
 				return nil, true, managerhost.FinishLogicalError(err, dispatched, sideEffect)
 			}
@@ -567,9 +311,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		kind = db.LeaseSend
 	}
 	var a2aMachine string
-	if a2aDeliveryMethod(method) {
+	if a2ahop.DeliveryMethod(method) {
 		a2aMachine = active.MachineID
-		if !s.a2aMachineAllowed(ctx, s.a2aConfig(ctx), a2aMachine) {
+		if !s.a2aHop.A2AMachineAllowed(ctx, s.a2aHop.A2AConfig(ctx), a2aMachine) {
 			return nil, true, logicalRefusal(ctx, "unavailable")
 		}
 		// Bound concurrent background deliveries per manager. This no longer guards the pool (a lease holds no
@@ -609,7 +353,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			return logicalSwitchingRefusal(ctx, current)
 		}
 		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
-			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, logicalhistory.RewindOverQueue(p), s.convswitch(), s.conversationSwitchBusy); err != nil {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, logicalhistory.RewindOverQueue(p), s.convswitch(), s.logicalHistory().ConversationSwitchBusy); err != nil {
 				return err
 			}
 		}
@@ -700,7 +444,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				}
 			}
 		}
-		if logicalSendMethod(method) && logicalSourceMayBeRetired(current) {
+		if logicalSendMethod(method) && logicalhistory.LogicalSourceMayBeRetired(current) {
 			if _, err := s.logicalPhysical(leasedPhysical(lease).trackDispatch(&sideEffect), active.MachineID, "assistant.segment.restore", map[string]any{"session_id": active.SessionID}); err != nil {
 				return err
 			}
@@ -715,10 +459,10 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				return logicalRefusal(ctx, "explicit_switch_required")
 			}
 		}
-		physical := cloneLogicalParams(p, active)
+		physical := logicalhistory.CloneLogicalParams(p, active)
 		if withDiagnostic && active.MachineID == machine && active.SessionID == id {
 			// This delivery neither queues nor changes the verified recipient, under the same execution lease.
-			physical["text"] = diagnostic.block + diagnostic.plain
+			physical["text"] = diagnostic.block + p["text"].(string)
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
@@ -765,7 +509,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 			if !ok {
 				return logicalRefusal(ctx, "unavailable")
 			}
-			s.putSegmentProcessPolicies(ctx, current, physical, false)
+			s.logicalHistory().PutSegmentProcessPolicies(ctx, current, physical, false)
 			// A node send without a message ID bypasses the queue. Its first dispatch still uses the prepared policy.
 			client, _ := physical["client_msg_id"].(string)
 			if switches, ok := st.(logicalhistory.LogicalSwitchStore); ok && client == "" && logicalSendMethod(method) && s.supervisionRoleOf(ctx, id).IsLeader() {
@@ -833,7 +577,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 	}
 	if !sideEffect && (errors.Is(err, db.ErrConversationEpoch) || errors.Is(err, db.ErrConversationSwitchBusy)) {
-		if logicalSendMethod(method) || a2aDeliveryMethod(method) {
+		if logicalSendMethod(method) || a2ahop.DeliveryMethod(method) {
 			if c := s.logicalSwitchInFlight(ctx, machine, id); c != nil {
 				return nil, true, logicalSwitchingRefusal(ctx, c)
 			}
@@ -870,11 +614,7 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 	if err != nil || len(raw) == 0 {
 		return false, err
 	}
-	var h segmentHandoff
-	if err := json.Unmarshal(raw, &h); err != nil {
-		return false, err
-	}
-	return h.applyPreparedLeadPolicy(params, s.supervisionRoleOf(ctx, c.SessionID).IsLeader()), nil
+	return logicalhistory.ApplyPreparedLeadPolicy(raw, params, s.supervisionRoleOf(ctx, c.SessionID).IsLeader())
 }
 
 // Automatic role context is resolved again at delivery and must not change a
@@ -884,21 +624,12 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 }
 
 func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
-	queued := logicalInput{Method: method, Params: params}
+	params, mem := memoryapp.PrepareQueuedDispatch(ctx, params, forReceipt)
+	queued := logicalInput{Method: method, Params: params, Memory: mem, Transport: logicalhistory.InputTransport(ctx, forReceipt)}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
-	queued.Transport = logicalhistory.InputTransport(ctx, forReceipt)
 	return json.Marshal(queued)
-}
-
-func cloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any {
-	out := make(map[string]any, len(p))
-	for k, v := range p {
-		out[k] = v
-	}
-	out["session_id"] = active.SessionID
-	return out
 }
 
 func publicLogicalReply(raw json.RawMessage, c *db.LogicalConversation) json.RawMessage {
@@ -920,6 +651,14 @@ func publicLogicalReply(raw json.RawMessage, c *db.LogicalConversation) json.Raw
 		return raw
 	}
 	return out
+}
+
+type logicalInput struct {
+	Method    string                    `json:"method"`
+	Params    map[string]any            `json:"params"`
+	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
+	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
+	Wake      *routedWake               `json:"card_wake,omitempty"`
 }
 
 // Called only after the node/hub authenticated the actual physical caller.
@@ -954,14 +693,14 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 		s.logf("load logical conversation model (%s/%s): %v", machine, short(session), err)
 		return true, i18n.Err("assistant-model_pick.err_unreadable")
 	}
-	if c == nil || c.Epoch == 1 {
+	if c == nil {
 		return false, nil
 	}
 	a, ok := c.Active()
 	if !ok || c.Deleted {
 		return true, logicalRefusal(ctx, "unavailable")
 	}
-	if a.Ordinal == 1 {
+	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
 		return false, nil
 	}
 	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
@@ -1050,7 +789,7 @@ func (s *Service) finishLogicalSendModel(ctx context.Context, p map[string]any, 
 	if model, _ := p["model"].(string); launcher == a.Launcher && strings.TrimSpace(model) == a.Model && !proto.IsExternalLauncher(launcher) {
 		// The segment's own spec, projected as its preparation and queue project it (logical_switch.go).
 		effort, _ := p["effort"].(string)
-		s.withSwitchExec(ctx, p, logicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: effort})
+		s.logicalHistory().WithSwitchExec(ctx, p, convswitch.LogicalSwitchRequest{Runtime: route.Runtime, Channel: route.Channel, Model: a.Model, Effort: effort})
 	}
 	return s.fingerprintSegmentTurn(ctx, p)
 }
@@ -1077,7 +816,7 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 }
 
 // Tool is the assistant's assistant.tool entry point: the component first establishes logical authority, then runs
-// the inner executor through WritePort.Tool.
+// the inner executor through Services.Tool.
 func (s *Service) Tool(ctx context.Context, call ToolCall) proto.ToolResult {
 	return s.logicalHistory().Tool(ctx, call)
 }
@@ -1097,17 +836,17 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 }
 
 // Forwarders for the files that still use logical history's old root names; they are the move's debt, listed in
-// logicalhistory.map's header. visibleSegments and physicalHistoryCall serve files of the to-do, task and supervise
+// logicalhistory.map's header. visibleSegments and PhysicalHistoryCall serve files of the to-do, task and supervise
 // lane (#19908: supervise_owner_result.go, todo_context_snapshot.go) until that lane can name the component, and
 // visibleSegments also conversations_switch_fresh_segment_test.go, whose import of the component would add a root
-// test line. physicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
+// test line. PhysicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
 // (kernel/assembly/topics.go), and logicalPageLimit, a one-line copy over histguard's, the root's topics test
 // (conversation_topics_test.go), until those files are next edited.
 func visibleSegments(c *db.LogicalConversation) []logwire.Segment {
 	return logicalhistory.VisibleSegments(c)
 }
 
-func (s *Service) physicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
+func (s *Service) PhysicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
 	return s.logicalHistory().PhysicalCall(ctx, machine, method, p, out)
 }
 
@@ -1121,4 +860,700 @@ func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation
 
 func logicalPageLimit(p historyParams) int {
 	return histguard.LogicalPageLimit(p.Through != nil, p.After != nil, p.Turns, p.Limit)
+}
+
+// The node resolves a registered native/runtime execution path. An empty or
+// unrecognized path cannot be made valid by guessing from a launcher name.
+func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (devicewire.SegmentTarget, error) {
+	return s.checkLogicalTarget(ctx, machine, launcher, "")
+}
+
+// segmentEngine says which engine a launcher runs on machine.
+func (s *Service) segmentEngine(ctx context.Context, machine string) func(string) (string, error) {
+	return func(launcher string) (string, error) {
+		target, err := s.logicalTarget(ctx, machine, launcher)
+		return target.Engine, models.Asked(ctx, err)
+	}
+}
+
+// followsDefault is whether conversation session on machine follows its model purpose's default, and that purpose.
+func (s *Service) followsDefault(ctx context.Context, machine, session string) (follows bool, purpose string) {
+	cfg, purposeMachine := s.settings(ctx), machine
+	main := cfg.Main != "" && session == cfg.Main && s.logicalHistory().SameConversationMachine(session, cfg.mainRouteMachine(), machine)
+	if main {
+		purposeMachine = cfg.mainRouteMachine()
+	}
+	return main || s.supervisionRoleOf(ctx, session).IsLeader() || s.isBackground(ctx, session) || s.isTaskConversation(ctx, machine, session) || s.startedByTask(session) || s.models().FollowsDefaults(ctx, machine, session), s.conversationModelPurpose(ctx, purposeMachine, session)
+}
+
+// logicalEngine is the execution identity the node resolves for launcher and whether it prepares a segment.
+func (s *Service) logicalEngine(ctx context.Context, machine, launcher string) (string, bool, error) {
+	target, err := s.logicalTarget(ctx, machine, launcher)
+	if err != nil {
+		return "", false, err
+	}
+	return target.Engine, target.Registered && target.Prepare, nil
+}
+
+func (s *Service) checkLogicalTarget(ctx context.Context, machine, launcher, resume string) (devicewire.SegmentTarget, error) {
+	var target devicewire.SegmentTarget
+	if err := s.models().LauncherScopeErr(ctx, machine, launcher); err != nil {
+		return target, err
+	}
+	params := map[string]any{"launcher": launcher}
+	if resume != "" {
+		params["resume_session"] = resume
+	}
+	raw, err := s.logicalPhysical(switchProtocolPhysical(ctx, 0), machine, "assistant.segment.check", params)
+	if err != nil {
+		return target, err
+	}
+	if json.Unmarshal(raw, &target) != nil || !logicalhistory.KnownSegmentTarget(target) {
+		return target, logicalRefusal(ctx, "unknown_engine")
+	}
+	return target, nil
+}
+
+// sessionEngineAgent is the agent a session row runs; the row-default rule
+// lives in proto so the models base and turnresume share one interpretation.
+func (s *Service) segmentsEnabled(ctx context.Context) bool {
+	return s.convswitch().SegmentsEnabled(ctx)
+}
+
+// larkAgentModel is the existing Lark /agent conversation's model follower. It holds no state, so each use makes it,
+// also for a Service a test builds as a literal.
+func (s *Service) larkAgentModel() *larkagentmodel.Component {
+	return assembly.NewLarkAgentModel(s, assembly.LarkAgentModelPorts{
+		ConversationSwitchResolver: s.conversationSwitchResolver,
+		Convswitch:                 s.convswitch,
+		HistoryWake:                s.historyWake,
+		LarkAgentConversation:      s.larkAgentConversation,
+		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
+		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
+		LogicalEngine:              s.logicalEngine,
+		LogicalSendModel: func(ctx context.Context, machine, session string, p map[string]any) (bool, error) {
+			return s.resolveLogicalSendModel(ctx, machine, session, p, i18n.From(ctx), false, false)
+		},
+		Models:             s.models,
+		SegmentsEnabled:    s.segmentsEnabled,
+		SessionEngineAgent: proto.SessionEngineAgent,
+	})
+}
+
+// convswitch gets the conversation switch book on first use, including for a Service a test builds as a literal.
+func (s *Service) convswitch() *convswitch.Component {
+	if c := s.convswitchComponent.Load(); c != nil {
+		return c
+	}
+	s.convswitchComponent.CompareAndSwap(nil, assembly.NewConvSwitch(s, s, s.physicalSameMachine, assembly.ConvSwitchPorts{
+		AccessibleConversationOnMachine: func(ctx context.Context, machine, self, id string) (proto.Session, error) {
+			return s.accessibleConversationOnMachine(ctx, machine, self, id)
+		},
+		AutoFresh: func() convswitch.RotationPolicy {
+			return s.autoFresh()
+		},
+		ConversationSwitch: func() convswitch.ConversationSwitch {
+			if _, ok := s.store().(logicalhistory.LogicalSwitchStore); !ok {
+				return nil
+			}
+			return s.logicalHistory()
+		},
+		ConfirmOutbound:           s.outboundGate().Confirm,
+		ConversationSwitchBlocked: s.conversationSwitchBlocked,
+		DirectionMachine:          s.directionMachineNow,
+		HistoryWake:               s.historyWake,
+		KnownSpace:                s.knownSpace,
+		LimitFallbackStatus: func(ctx context.Context, item convswitch.ConversationSwitchItem, row proto.Session,
+			fb convswitch.ConversationSwitchFallback) (valid, held bool) {
+			machine, id := item.Machine, item.ConversationID
+			valid = s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
+				s.models().CheckLimitFallbackTarget(ctx, item.Target, time.Now()) == nil
+			return valid, fb.FailedTurnAt.IsZero() &&
+				(s.logicalHistory().ConversationSwitchBusy(machine, id, row) || s.meetingHooks().TurnNow(machine, id))
+		},
+		LimitRestoreNodeOffline: s.limitRestoreNodeOffline,
+		LinkDown: func(err error) bool {
+			linkErr := busError(err)
+			return errors.Is(linkErr, apierr.ErrOffline) || errors.Is(linkErr, rpc.ErrClosed)
+		},
+		LogicalChanged: func() { s.logicalHistory().LogicalChanged() },
+		MachineID: func(ctx context.Context) string {
+			return s.settings(ctx).MachineID
+		},
+		Models:              func() convswitch.SwitchModels { return s.models() },
+		PendingBatchCleared: func(ctx context.Context, id string) { s.resumeSetupRelays(ctx, "", id) },
+		Refusal:             logicalRefusal,
+	}, s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle))
+	return s.convswitchComponent.Load()
+}
+
+func (s *Service) conversationSwitchBlocked(machine, id string, row proto.Session, fresh bool) (blocked, needsYou bool) {
+	v := s.logicalHistory().ConversationExecutionView(machine, id, row, fresh)
+	return v.SwitchBlocked(), v.NeedsYou()
+}
+
+func (s *Service) logicalSwitchRoutes() {
+	s.logicalHistory().LogicalDeliveryRoutes()
+	s.logicalHistory().DirectionClearRoutes()
+	s.handle("GET /api/v1/assistant/conversations/{id}/segments", func(w http.ResponseWriter, r *http.Request) {
+		if !fullRole(r) {
+			apierr.Write(w, 403, i18n.Err("assistant-model_pick.err_role"))
+			return
+		}
+		ctx := r.Context()
+		machine, id := r.URL.Query().Get("machine_id"), r.PathValue("id")
+		st, ok := s.store().(logicalhistory.LogicalSwitchStore)
+		if machine == "" || !ok {
+			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
+			return
+		}
+		c, err := s.physicalLogicalConversation(ctx, st, machine, id)
+		if err != nil {
+			apierr.Call(w, err)
+			return
+		}
+		machine = s.logicalHistory().RootMachine(c, machine, id)
+		if !s.models().KeepsPickOn(ctx, id, machine) {
+			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
+			return
+		}
+		epoch := int64(1)
+		var operation any
+		if c != nil {
+			if c.Deleted || c.MachineID != machine || c.SessionID != id {
+				apierr.Call(w, logicalRefusal(ctx, "private_segment"))
+				return
+			}
+			epoch = c.Epoch
+			if c.Switch != nil {
+				operation = convswitch.ActiveOperationView(c.Switch, s.logicalHistory().IdleSwitchTarget(ctx, c, s.convswitch()))
+			}
+		}
+		role, err := s.logicalHistory().LogicalRoleRequired(ctx, machine, id)
+		if err != nil {
+			apierr.Call(w, err)
+			return
+		}
+		physicalMachine := machine
+		if c != nil {
+			if active, ok := c.Active(); ok {
+				physicalMachine = active.MachineID
+			}
+		}
+		enabled := s.segmentsEnabled(ctx)
+		view := map[string]any{"enabled": enabled, "reference_carry": enabled, "epoch": epoch, "switch": operation,
+			"supervision_required": role, "blocked_input": s.logicalHistory().LogicalBlockedInput(ctx, st, c),
+			"direction_clear": enabled && s.logicalHistory().DirectionClearEligible(ctx, id) && s.logicalHistory().SupportsDirectionClear(physicalMachine)}
+		if row, known := s.session(ctx, machine, id); known {
+			ev := s.logicalHistory().ConversationExecutionViewWith(ctx, machine, id, row, false, s.pendingInteractions(), c != nil && c.Switch != nil)
+			view["execution_state"] = ev.State().String()
+			if reason := ev.Reason(); reason != "" {
+				view["execution_reason"] = reason
+			}
+		}
+		if enabled && c != nil {
+			if r.URL.Query().Get("agy_fallback_status") == "1" && s.convswitch().AgyFallbackHandoffPending(ctx, machine, id, epoch) {
+				view["agy_fallback_handoff_pending"] = true
+			}
+			if err := s.autoFresh().AddSessionBoundariesNegotiated(ctx, c, view, r.URL.Query().Get("timeline_meta") == "1"); err != nil {
+				apierr.Call(w, err)
+				return
+			}
+		}
+		apierr.WriteJSON(w, view)
+	})
+}
+
+func (s *Service) relayExecutionSnapshot(ctx context.Context, machine, id string, fresh bool) (queued int, known, draining, held, recovering bool, blocker string, compactPending bool) {
+	compactPending = fresh && s.autoCompact().HasPendingInteraction(machine, id)
+	v := s.relays.ExecutionView(ctx, id, !fresh && s.convswitch().HasPendingBatch(id))
+	return v.Waiting, v.Known, v.Sending, v.Held, v.Recovering, v.Blocker, compactPending
+}
+
+func (s *Service) logicalExecutionMachine(ctx context.Context, machine, session string) string {
+	return convswitch.ExecutionMachine(ctx, s.store(), s.rootMachine(machine, session), session)
+}
+
+// The loop is independent of the switch-enable setting: disabling new switches
+// must not strand existing routing, queued messages or deferred closures.
+
+func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string) string {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	lang := string(s.lang(ctx))
+	receipts := ""
+	if s.promiseCheckEligible(ctx, machine, sid) {
+		receipts = promisecheck.Recovery(ctx, s.store(), machine, sid, lang)
+	}
+	if sid == "" || s.ensureTodosLoaded(ctx) != nil {
+		return receipts
+	}
+	hidden := s.privateSeats(ctx, sid)
+	if hidden == nil {
+		return receipts
+	}
+	todos := s.todos.segmentTasks(sid, hidden)
+	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden, nil})
+	waits.AuditSummary(summary, s.logf)
+	var ptrs []segmentrotate.OpenTodoPointer
+	for _, t := range todos {
+		if t.DoneAt != nil || t.CancelledAt != nil {
+			continue
+		}
+		phase := string(t.Phase)
+		if phase == "" && t.Supervision != nil {
+			phase = t.Supervision.State
+		}
+		item := truth.NewHandoff(t.ID, t.Title, phase, t.Stage, t.UpdatedAt, t.CreatedAt)
+		item.Wait(cmp.Or(t.WaitingOn, t.WaitingKind), "")
+		if v := t.Supervision; v != nil && v.Parked != nil {
+			item.Wait(v.Parked.WaitingOn, v.Parked.Reason)
+		}
+		item.Runtime(t.WaitState)
+		ptrs = append(ptrs, truth.Pointer(waits, item, segmentrotate.NewOpenTodoPointer))
+	}
+	return segmentrotate.FormatRecoveryPointers(lang, ptrs, receipts)
+}
+
+type historyWire struct{ *Service }
+
+func (w historyWire) CachedFeed(conversation string, ids []proto.FeedID) []assistantwire.FeedItem {
+
+	return w.tasks.memory.History(conversation, ids)
+
+}
+
+func (w historyWire) Canonical(machine string) string { return w.canonical(machine) }
+
+func (w historyWire) ConversationAvailable(ctx context.Context, machine string, id string) error {
+	return w.conversationAvailable(ctx, machine, id)
+}
+
+func (w historyWire) Handoff(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
+	return logicalhistory.MarshalBoundedHandoff(summary, recent, partial)
+}
+
+func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
+	return w.feedHiddenFromExtension(ctx, id)
+}
+
+func (w historyWire) HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
+	return w.historyCall(ctx, machine, method, raw)
+}
+
+func (w historyWire) HistoryRewound(machine, sid string) {
+
+	w.historyChanged(machine, sid)
+	w.historyWake()
+
+}
+
+func (w historyWire) Hub() ports.Hub {
+	return w.hub
+}
+
+func (w historyWire) IsMain(ctx context.Context, machine string, sid string) bool {
+
+	cfg := w.settings(ctx)
+	return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
+
+}
+
+func (w historyWire) ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool) {
+	return w.historySession(ctx, machine, sid)
+}
+
+func (w historyWire) LogicalChanged() {
+	w.logicalHistory().LogicalChanged()
+}
+
+func (w historyWire) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine string, session string) (*db.LogicalConversation, error) {
+	return w.physicalLogicalConversation(ctx, st, machine, session)
+}
+
+func (w historyWire) LogicalRewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
+
+	return w.logicalCall(context.WithValue(ctx, logicalTransportKey{}, call), machine, call.Method, call.Params)
+
+}
+
+func (w historyWire) PhysicalDevices() ports.Devices {
+
+	return w.logicalHistory().PhysicalDevices()
+
+}
+
+func (w historyWire) PresentFeed(ctx context.Context, items []assistantwire.FeedItem) {
+
+	for i, item := range items {
+		items[i] = w.presentFeedItem(ctx, item, nil)
+	}
+	w.settleCards(ctx, items)
+	w.fileCards(ctx, items)
+
+}
+
+func (w historyWire) RawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
+	return w.rawFeedAll(ctx, conversation, since)
+}
+
+func (w historyWire) ReadPhysical(ctx context.Context, machine string, method string, params any) (json.RawMessage, error) {
+
+	return w.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
+
+}
+
+func (w historyWire) SupersedeQuotes(ctx context.Context, conversation string, truncatedIDs []string) {
+	w.supersedeQuotes(ctx, conversation, truncatedIDs)
+}
+
+func (w historyWire) Supervises(ctx context.Context, id string) bool { return w.supervises(ctx, id) }
+
+func (w historyWire) UnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
+
+	return w.logicalHistory().IsUnwrittenSegmentReadable(ctx, c, seg)
+
+}
+
+func (w historyWire) DeviceLayer() ports.Devices {
+	return w.devs
+}
+
+func (w historyWire) Epoch() string {
+	return w.epoch
+}
+
+func (w historyWire) PhysicalSameMachine(a, b string) bool { return w.physicalSameMachine(a, b) }
+
+func (w historyWire) PhysicalAliases(machine string) []string { return w.physicalAliases(machine) }
+
+func (w historyWire) PhysicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
+	return w.logicalHistory().PhysicalLogicalIndex(index, machine, session)
+}
+
+func (w historyWire) LogicalCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
+	return w.logicalCall(ctx, machine, method, raw)
+}
+
+func (w historyWire) LogicalCaller(ctx context.Context, machine, session string) (string, string, *db.LogicalConversation, error) {
+	return w.logicalCaller(ctx, machine, session)
+}
+
+func (w historyWire) NodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
+	return w.nodeRequest(ctx, machine, method, params)
+}
+
+func (w historyWire) NodeAnswer(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
+	return w.nodeAnswer(ctx, machine, method, params)
+}
+
+func (w historyWire) NodeEvent(machine, event string, params json.RawMessage) bool {
+	return w.nodeEvent(machine, event, params)
+}
+
+func (w historyWire) Tool(ctx context.Context, call assistantwire.ToolCall) proto.ToolResult {
+	return w.tool(ctx, call)
+}
+
+func (w historyWire) ModuleRuntime() *modruntime.Runtime {
+	return &w.moduleRuntime
+}
+
+func (w historyWire) Models() *models.Component { return w.models() }
+
+func (w historyWire) WakeSchedule() {
+	w.schedule().WakeSchedule()
+}
+
+func (w historyWire) ActiveSupervisor(ctx context.Context, id string) (supervisionstore.Record, bool) {
+	return w.activeSupervisor(ctx, id)
+}
+
+func (w historyWire) SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
+	return w.supervisionRoleOf(ctx, id)
+}
+
+func (w historyWire) SupervisionRuntimeRefusal(ctx context.Context, machine string) error {
+	return w.supervisionRuntimeRefusal(ctx, machine)
+}
+
+func (w historyWire) ElicitationReachable(ix proto.Interaction) bool {
+	return w.elicitationReachable(ix)
+}
+
+func (w historyWire) SegmentsEnabled(ctx context.Context) bool { return w.segmentsEnabled(ctx) }
+
+func (w historyWire) GuestOf(ctx context.Context, machine, session string) ([]string, bool, error) {
+	return w.guestOf(ctx, machine, session)
+}
+
+func (w historyWire) Followed(machine, session string) bool { return w.followed(machine, session) }
+
+func (w historyWire) MachinePhysicallyOffline(ctx context.Context, machine string) bool {
+	return w.machinePhysicallyOffline(ctx, machine)
+}
+
+func (w historyWire) ReadNotedSpaces(ctx context.Context, ids []string) (map[string]string, error) {
+	return w.readNotedSpaces(ctx, ids)
+}
+
+func (w historyWire) TrackStrictness(ctx context.Context, space string) int {
+
+	return w.trackPolicy(ctx, space).Strictness()
+
+}
+
+func (w historyWire) DirectionClearFacts(ctx context.Context, id string) (bool, bool, bool) {
+
+	seat, active := w.activeSupervisor(ctx, id)
+	d, hasDir, loaded := w.directions().Snapshot(ctx, id)
+	return convpins.DirectionClearFacts(active, seat.IsSpace(), !active && w.ordinarySideEligible(ctx, id), hasDir, loaded, d.Outside != nil, d.EndedAt != nil)
+
+}
+
+func (w historyWire) PendingInteractions() []proto.Interaction {
+	return w.pendingInteractions()
+}
+
+func (w historyWire) IsAssistantRow(row proto.Session) bool {
+	return w.isAssistantRow(row)
+}
+
+func (w historyWire) SupervisionInstructions(ctx context.Context, machine, id string) (string, error) {
+	return w.supervisionInstructions(ctx, machine, id)
+}
+
+func (w historyWire) UnlistedSessionMissing(ctx context.Context, machine, session string, matchPrefix bool) bool {
+
+	return w.probeUnlistedSession(ctx, machine, session, matchPrefix) == sessionPresenceMissing
+
+}
+
+func (w historyWire) FleetInteraction(id string) (live proto.Interaction, local bool, graceEnded bool, exists bool) {
+
+	v, ok := w.fleet.cards.View(id)
+	return v.Ix(), v.Local(), v.GraceEnded(), ok
+
+}
+
+func (w historyWire) FleetInteractionLive(id string) bool { return w.fleet.cards.Has(id) }
+
+func (w historyWire) ReservedCardError(ix proto.Interaction) error {
+
+	if approvaldurable.ReservedCard(ix) {
+		return errReservedCard
+	}
+	return nil
+
+}
+
+func (w historyWire) RelayReleaseUnstartedTurn(id, clientMsgID string) {
+	w.relays.ReleaseUnstartedTurn(id, clientMsgID)
+}
+
+func (w historyWire) QueuedFor(id string) int { return w.relays.QueueCount(id) }
+
+func (w historyWire) DrainIfIdle(ctx context.Context, machine, id string) {
+	w.drainIfIdle(ctx, machine, id)
+}
+
+func (w historyWire) WakeRelaysFor(machine, sid string) { w.wakeRelaysFor(machine, sid) }
+
+func (w historyWire) HistoryWake() { w.historyWake() }
+
+func (w historyWire) HistorySignal(machine, event string, raw json.RawMessage) {
+	w.historySignal(machine, event, raw)
+}
+
+func (w historyWire) PublishSoon() { w.publishSoon() }
+
+func (w historyWire) AppendFeedItem(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, bool, error) {
+	return w.appendFeedItem(ctx, id, once, conversation, kind, ref, body, at)
+}
+
+func (w historyWire) SetSessionsFromNode(m string, rows []proto.Session, p logicalhistory.Projection) {
+	w.setSessionsFromNode(m, rows, p)
+}
+
+func (w historyWire) InOrder(fn func()) {
+	w.logicalHistory().InOrder(fn)
+}
+
+func (w historyWire) ForgetSearchRefusals() {
+
+	if search := w.search.Load(); search != nil {
+		search.ForgetRefusals()
+	}
+
+}
+
+func (w historyWire) PhysicalCall(ctx context.Context, basis logicalhistory.PhysicalBasis, epoch int64, lease *logicalhistory.HeldLease, machine, method string, params any) (json.RawMessage, error) {
+	return w.logicalHistoryPhysicalCall(ctx, basis, epoch, lease, machine, method, params)
+}
+
+func (w historyWire) Now() time.Time {
+
+	if w.logicalInputClock != nil {
+		return w.logicalInputClock()
+	}
+	return time.Now()
+
+}
+
+var (
+	_ logicalhistory.Host                   = historyWire{}
+	_ logicalhistory.DeviceServices         = historyWire{}
+	_ logicalhistory.DeliveryServices       = historyWire{}
+	_ logicalhistory.HistoryFeedServices    = historyWire{}
+	_ logicalhistory.ModelServices          = historyWire{}
+	_ logicalhistory.SupervisionServices    = historyWire{}
+	_ logicalhistory.SpaceDirectionServices = historyWire{}
+	_ logicalhistory.ScheduleServices       = historyWire{}
+	_ logicalhistory.SwitchPlatformServices = historyWire{}
+)
+
+func (w historyWire) MissingTranscript(err error) bool {
+	return logicalhistory.IsMissingTranscriptErr(err)
+}
+
+func (w historyWire) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
+	return w.appendFeedOnce(ctx, id, conversation, kind, ref, body)
+}
+
+func (w historyWire) Refusal(ctx context.Context, code string) error {
+	return logicalRefusal(ctx, code)
+}
+func (w historyWire) PersistentOwnerProposal(ix proto.Interaction) bool {
+	return persistentOwnerProposal(ix)
+}
+func (w historyWire) BusError(err error) error { return busError(err) }
+func (w historyWire) RootMachine(machine, session string) string {
+	return w.rootMachine(machine, session)
+}
+func (w historyWire) SameConversationMachine(session, a, b string) bool {
+	return w.logicalHistory().SameConversationMachine(session, a, b)
+}
+func (w historyWire) IsConfirmedVisitor(ctx context.Context, machine, id string) bool {
+	return w.isConfirmedVisitor(ctx, machine, id)
+}
+func (w historyWire) RelayExecutionSnapshot(ctx context.Context, machine, id string, fresh bool) (int, bool, bool, bool, bool, string, bool) {
+	return w.relayExecutionSnapshot(ctx, machine, id, fresh)
+}
+func (w historyWire) LogicalTarget(ctx context.Context, machine, launcher, resume string) (devicewire.SegmentTarget, error) {
+	return w.checkLogicalTarget(ctx, machine, launcher, resume)
+}
+func (w historyWire) SegmentEngine(ctx context.Context, machine string) func(string) (string, error) {
+	return w.segmentEngine(ctx, machine)
+}
+func (w historyWire) FollowsDefault(ctx context.Context, machine, session string) (bool, string) {
+	return w.followsDefault(ctx, machine, session)
+}
+func (w historyWire) IsBackground(ctx context.Context, id string) bool {
+	return w.isBackground(ctx, id)
+}
+func (w historyWire) LookupConversationMachine(ctx context.Context, session string) (string, bool, error) {
+	return w.lookupConversationMachine(ctx, w.settings(ctx), session, 0)
+}
+func (w historyWire) DirectionNames(ctx context.Context) (map[string]string, map[string]string) {
+	titles, _ := w.titles.Snapshot()
+	names := w.directionNames(ctx, w.settings(ctx), titles, true)
+	titleNames := make(map[string]string, len(titles))
+	for id, title := range titles {
+		titleNames[id] = title.Title()
+	}
+	return names, titleNames
+}
+func (w historyWire) Directions() logicalhistory.DirectionNotes { return w.directions() }
+func (w historyWire) Schedule() logicalhistory.ScheduleFollowup { return w.schedule() }
+func (w historyWire) Convswitch() *convswitch.Component         { return w.convswitch() }
+func (w historyWire) SegmentTodos(ctx context.Context, sid, machine, summary string) string {
+	return w.segmentTodos(ctx, sid, machine, summary)
+}
+func (w historyWire) CancelMachineFallback(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation) error {
+	return w.cancelMachineFallback(ctx, st, c)
+}
+func (w historyWire) MachineFallbackReady(ctx context.Context, c *db.LogicalConversation, p convswitch.LogicalSwitchRequest) bool {
+	return w.machineFallbackReady(ctx, c, p)
+}
+func (w historyWire) MachineFallbackValid(ctx context.Context, machine, id string, c *db.LogicalConversation, p convswitch.LogicalSwitchRequest) bool {
+	return w.machineFallbackValid(ctx, machine, id, c, p)
+}
+func (w historyWire) CheckRoutedWake(ctx context.Context, method string) error {
+	return w.checkRoutedWake(ctx, method)
+}
+func (w historyWire) ApplyQueuedRoutedWake(ctx context.Context, to string, params map[string]any) (context.Context, error) {
+	wake, err := w.queuedRoutedWake(ctx, to, params)
+	if err != nil || wake == nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, routedWakeKey{}, *wake), nil
+}
+func (w historyWire) ApplyStoredRoutedWake(ctx context.Context, raw json.RawMessage) (context.Context, error) {
+	var wake routedWake
+	if err := json.Unmarshal(raw, &wake); err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, routedWakeKey{}, wake), nil
+}
+func (w historyWire) FingerprintSegmentTurn(ctx context.Context, params map[string]any) error {
+	return w.fingerprintSegmentTurn(ctx, params)
+}
+func (w historyWire) FollowHandoffEnded(c *db.LogicalConversation, op *db.ConversationSwitch, reason string) {
+	w.followHandoffEnded(c, op, reason)
+}
+func (w historyWire) ManagerOriginDecision(ctx context.Context, machine, session, startOrigin string, newConversation bool) (string, bool) {
+	return w.managerOriginDecision(ctx, machine, session, startOrigin, newConversation)
+}
+func (w historyWire) NoteConversationSpaces(ctx context.Context, rows []db.ConversationSpace) {
+	w.noteConversationSpaces(ctx, rows)
+}
+func (w historyWire) PrepareSpaceOnce(ctx context.Context, machine, space string, onlyChanged, requireSkills bool) (string, bool, error) {
+	return w.prepareSpaceOnce(ctx, machine, space, onlyChanged, requireSkills)
+}
+func (w historyWire) PutSessionProcess(ctx context.Context, leader bool, params map[string]any) {
+	w.settings(ctx).Process.PutSession(leader, params)
+}
+func (w historyWire) PutCompactWindow(ctx context.Context, machine, sid string, params map[string]any, tracked bool) {
+	putMainCompactWindow(ctx, w.Service, w.settings(ctx), machine, sid, params, tracked)
+}
+func (w historyWire) CompactRole(ctx context.Context, machine, sid string) string {
+	return w.compactRole(ctx, w.settings(ctx), machine, sid)
+}
+func (w historyWire) PutCacheKeepalive(ctx context.Context, machine, id string, main bool, params map[string]any) {
+	w.putCacheKeepalive(ctx, machine, id, main, params)
+}
+func (w historyWire) PutSupervisionInstructions(ctx context.Context, machine, id string, params map[string]any) error {
+	return w.putSupervisionInstructions(ctx, machine, id, params)
+}
+func (w historyWire) ResumeSetupRelays(ctx context.Context, machine, sid string) {
+	w.resumeSetupRelays(ctx, machine, sid)
+}
+func (w historyWire) RetireOpenPlans(ctx context.Context, rotation string) {
+	w.retireOpenPlans(ctx, rotation)
+}
+func (w historyWire) StartPermissionModeSupported(ctx context.Context, machine, used, mode string) bool {
+	return w.startPermissionModeSupported(ctx, machine, used, mode)
+}
+func (w historyWire) SyncAgyIdleCompactionToNodes(ctx context.Context) {
+	w.syncAgyIdleCompactionToNodes(ctx)
+}
+func (w historyWire) ConversationModelSource(ctx context.Context, machine, id string) modelhttp.Source {
+	return w.conversationModelSource(ctx, machine, id)
+}
+func (w historyWire) ResetStanding(machine, sid string)     { w.live.standing.Reset(machine, sid) }
+func (w historyWire) SegmentSkillsMissingError() error      { return errSegmentSkillsMissing }
+func (w historyWire) StandalonePermissionStaleError() error { return errStandalonePermissionStale }
+
+func (w historyWire) Settings(ctx context.Context) devicewire.SwitchSettings {
+	cfg := w.settings(ctx)
+	return devicewire.SwitchSettings{
+		MachineID:              wireids.MachineID(cfg.MachineID),
+		Main:                   cfg.Main,
+		BackgroundSupervisor:   cfg.BackgroundSupervisor,
+		Launcher:               cfg.Launcher,
+		MainRouteMachine:       cfg.mainRouteMachine(),
+		CarryByReference:       cfg.Carry.ByReference(),
+		PromptWorkGuide:        cfg.Prompt.WorkGuide(),
+		MainSupervisesOwnTasks: cfg.MainSupervisesOwnTasks != nil && *cfg.MainSupervisesOwnTasks,
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -369,7 +370,7 @@ func TestSideSupervisorRemediesItsOwnStart(t *testing.T) {
 
 	task := startSideTask(t, s)
 	waitFor(t, "the failed start told to its supervising conversation", func() bool {
-		return len(supervisionTo(f, "side1", sigFailed)) == 1
+		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
 	})
 	for _, name := range []string{"task_start_screen", "task_start_keys", "task_retry"} {
 		checkRemedyRefused(t, s, "side2", name, task.ID, "task's current supervising conversation")
@@ -391,7 +392,7 @@ func TestSideSupervisorRetriesItsFailedStart(t *testing.T) {
 	// The manager's own device layer answers for these sessions and reads "assistant conversation" from the working
 	// directory, as it does for real ones: without it side1 is a listed session that is not an assistant conversation,
 	// and its digests wait for a handover (sideDigestWaits).
-	server, ok := s.fleetMachine("server")
+	server, ok := s.fleetMachineByID("server", false)
 	if !ok {
 		t.Fatal("the hub machine is not in the device layer")
 	}
@@ -403,15 +404,15 @@ func TestSideSupervisorRetriesItsFailedStart(t *testing.T) {
 	}
 	f.setSessions("server", conversations...)
 	d.setSessions("server", conversations)
-	busyOverloaded(d)
+	busyStale(d)
 	plan, task := queuedStartFor(t, s, "busy", "side1", "plan")
 	failSupervisionIf(t, plan.Tasks[0].Queue == nil || supervisorOf(task) != "side1", "expected admission to queue a task supervised by side1")
 	timeOutQueue(t, s, plan.ID)
 	waitFor(t, "the timed-out start told to its supervising conversation", func() bool {
-		return len(supervisionTo(f, "side1", sigFailed)) == 1
+		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
 	})
 	cur := todoNow(s, task.ID)
-	failSupervisionIf(t, !cur.failedStart() || len(cur.Agents) != 0, "expected a failed start with no Agent, got %+v", cur)
+	failSupervisionIf(t, !cur.FailedStart() || len(cur.Agents) != 0, "expected a failed start with no Agent, got %+v", cur)
 
 	checkRemedyRefused(t, s, "side2", "task_retry", task.ID, "task's current supervising conversation")
 	busyHealthy(d)
@@ -428,7 +429,7 @@ func TestMainRetriesAnotherConversationsTask(t *testing.T) {
 			s, f := sideRemedyService(t)
 			f.setFailStart(errors.New("the Agent could not start"))
 			task := startSideTask(t, s)
-			waitFor(t, "a failed start", func() bool { return todoNow(s, task.ID).failedStart() })
+			waitFor(t, "a failed start", func() bool { return todoNow(s, task.ID).FailedStart() })
 			if archive {
 				if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 					t.Fatal(err)
@@ -448,7 +449,7 @@ func TestFormerSideSupervisorCannotRemedy(t *testing.T) {
 	f.setFailStart(keptRefusal(proto.CodeShellWaiting))
 	task := startSideTask(t, s)
 	waitFor(t, "the kept start told to its supervising conversation", func() bool {
-		return len(supervisionTo(f, "side1", sigFailed)) == 1
+		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
 	})
 	if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 		t.Fatal(err)

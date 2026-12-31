@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -381,11 +382,11 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 
 	t.Run("edited allow preserves edited_text when outboundIdentity read fails", func(t *testing.T) {
 		defer func() {
-			_ = st.PutSetting(context.Background(), outboundIdentityKey, "bot")
+			_ = st.PutSetting(context.Background(), standing.IdentityKey, "bot")
 		}()
 		card, done := startMessageSendCard(t, h.Service, "server", "s1",
 			`{"channel":"larkcli","target":"oc_example_group","text":"Draft before identity corruption.","idempotency_key":"plug-edit-iderr-1"}`)
-		if err := st.PutSetting(context.Background(), outboundIdentityKey, "corrupt"); err != nil {
+		if err := st.PutSetting(context.Background(), standing.IdentityKey, "corrupt"); err != nil {
 			t.Fatal(err)
 		}
 		yes := true
@@ -642,7 +643,7 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 			t.Fatalf("legacy grant sends = %d, want 1", len(legacyConn.got))
 		}
 		// Revoke grant and attach an OutboundSender plugin; retrying same key on card must hit ClaimSend dedup.
-		if err := st.PutSetting(context.Background(), standingAuthorizationsKey, StandingAuthorizations{Revision: 2}); err != nil {
+		if err := st.PutSetting(context.Background(), standing.Key, standing.StandingAuthorizations{Revision: 2}); err != nil {
 			t.Fatal(err)
 		}
 		plugConn := &stubSenderConnector{
@@ -1335,7 +1336,7 @@ func TestMessageSendAndInboxSendersRealLarkCLIConnectorHintParity(t *testing.T) 
 set -eu
 [ "${1:-}" = "--profile" ] && shift 2
 case "${1:-}:${2:-}:${3:-}" in
-  auth:status:*) printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}' ;;
+  auth:status:*) printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}' ;;
   im:chats:get) printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_synthetic_group","name":"Synthetic Team","chat_mode":"group","chat_type":"group"}}' ;;
   im:+chat-members-list:*) printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_synthetic_group","users":[{"member_id":"ou_synthetic_alice","name":"Alice Chen"},{"member_id":"ou_synthetic_carol1","name":"Carol"},{"member_id":"ou_synthetic_carol2","name":"Carol"}],"bots":[{"member_id":"ou_synthetic_helper_bot","app_id":"cli_syn_helper","name":"Helper Bot"}],"user_total":3,"bot_total":1,"has_more":false}}' ;;
   im:+messages-send:*|im:+messages-reply:*)
@@ -1457,9 +1458,20 @@ esac
 			"idempotency_key": "real-cli-all-resolved",
 		})
 		card, done := startOutboundSendForTest(t, h, raw)
+		wantUserAppHint := i18n.T(i18n.En, "assistant-outbound.sender_user_app_badge_hint")
 		for _, opt := range card.SenderOptions {
-			if opt.Connector == "larkcli" && !opt.Disabled && opt.Hint != "" {
-				t.Fatalf("all-resolved larkcli option %s got false hint %q", opt.Key, opt.Hint)
+			if opt.Connector != "larkcli" || opt.Disabled {
+				continue
+			}
+			wantHint := ""
+			if opt.Identity == proto.OutboundIdentityUser {
+				wantHint = wantUserAppHint
+				if opt.Label != "Me (Synthetic Owner · via app)" {
+					t.Fatalf("larkcli user label = %q, want distinct via-app label", opt.Label)
+				}
+			}
+			if opt.Hint != wantHint {
+				t.Fatalf("all-resolved larkcli option %s hint = %q, want %q", opt.Key, opt.Hint, wantHint)
 			}
 		}
 		if !strings.Contains(card.Summary, "Mentions: @Alice Chen, @Bob") || strings.Contains(card.Summary, "Plain-text @") {

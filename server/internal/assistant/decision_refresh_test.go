@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -202,7 +204,7 @@ func TestDecisionRefreshRecheckCannotBeAnswered(t *testing.T) {
 			if r := v.Reviews[len(v.Reviews)-1]; r.OwnerResponse != "" || !r.OwnerResponseAt.IsZero() {
 				t.Errorf("the stale fixed response changed the review: %+v", r)
 			}
-			if got := pendingKinds(s, todo.ID); slices.Contains(got, sigOwnerCannot) {
+			if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigOwnerCannot) {
 				t.Errorf("the stale fixed response signalled the supervisor: %v", got)
 			}
 		})
@@ -225,7 +227,7 @@ func TestDecisionRefreshRecheckCannotTakeDefault(t *testing.T) {
 	if a == nil || !a.AskedAt.Equal(old.AskedAt) || !a.AcceptedAt.IsZero() || a.ByDefault || !a.DueAt.IsZero() {
 		t.Errorf("the stale deadline handled the round: %+v", a)
 	}
-	if got := todoNow(s, todo.ID).Supervision.State; got != reviewNeedsUser {
+	if got := todoNow(s, todo.ID).Supervision.State; got != todobook.ReviewNeedsUser {
 		t.Errorf("the stale default ended needs_user: %q", got)
 	}
 }
@@ -236,7 +238,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	old, recheckedAt := recheckPendingDecision(t, s, f, todo, dropTableDecision())
 	forgetSignals(t, s) // as after a restart: only the durable round and review markers remain
 	s.sweepDecisionAges(recheckedAt.Add(time.Minute))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigRecheck) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigRecheck) {
 		t.Fatalf("the old recheck was handed back twice: %v", got)
 	}
 	pushes := len(decidePushes(t, f))
@@ -264,7 +266,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	putOff(&later)
 	s.sweepDecisionDeadlines(reminded)
 	putOff(nil)
-	if got := len(decidePushes(t, f)); got != pushes+1 || slices.Contains(pendingKinds(s, todo.ID), sigRecheck) {
+	if got := len(decidePushes(t, f)); got != pushes+1 || slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigRecheck) {
 		t.Errorf("%d pushes, want %d, and no second recheck: %v", got, pushes+1, pendingKinds(s, todo.ID))
 	}
 
@@ -279,7 +281,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	}
 	requireRefreshOwnerFacing(t, s, todo.ID)
 	s.sweepDecisionAges(time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigRecheck) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigRecheck) {
 		t.Fatalf("the fresh round inherited the old recheck: %v", got)
 	}
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "删掉旧表"}); rec.Code != http.StatusOK {
@@ -291,7 +293,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	recheckPendingDecision(t, s, f, todo, dropTableDecision())
-	ageDecision(s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
+	ageDecision(t, s, todo.ID, 2*decisionRecheckAfter+time.Hour) // it went back a day ago
 	back := func(when string, want bool) {
 		t.Helper()
 		s.sweepDecisionDeadlines(time.Now())
@@ -302,9 +304,12 @@ func TestDecisionRefreshWaitsForTheAgentsTurn(t *testing.T) {
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	back("while its Agent works", false)
 	agentTurn(s, f, proto.StatusDone, "The export is ready.", 0)
-	waitFor(t, "the turn's end", func() bool { e, _ := s.turnOf(t.Context(), todo.ID); return time.Since(e.At) < time.Hour })
+	waitFor(t, "the turn's end", func() bool {
+		e, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		return time.Since(e.At) < time.Hour
+	})
 	back("as its turn ended", false)
-	ageDecision(s, todo.ID, decisionRecheckAfter)
+	ageDecision(t, s, todo.ID, decisionRecheckAfter)
 	back("a day after its turn", true)
 }
 
@@ -439,7 +444,7 @@ func TestDecisionRefreshLetLieIsAnsweredOnPostgres(t *testing.T) {
 	if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
 		t.Fatalf("not answerable: %d %s", rec.Code, rec.Body.String())
 	}
-	if state := todoNow(s, todo.ID).Supervision.State; state == reviewNeedsUser {
+	if state := todoNow(s, todo.ID).Supervision.State; state == todobook.ReviewNeedsUser {
 		t.Fatal("still waits for the owner after the answer")
 	}
 }
@@ -457,8 +462,8 @@ func TestDecisionRefreshUndecidableLeavesOwnerQueues(t *testing.T) {
 			waitsForReview(t, s, f, todo.ID, "The work is ready, but there is no owner-only decision.")
 			old := time.Now().Add(-92 * time.Hour).UTC()
 			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				v.State = reviewNeedsUser
-				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: reviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
+				v.State = todobook.ReviewNeedsUser
+				v.Reviews = append(v.Reviews, TaskReview{At: old, Verdict: todobook.ReviewNeedsUser, Note: "A prepared draft waits with no decision to take"})
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -477,7 +482,7 @@ func TestDecisionRefreshUndecidableLeavesOwnerQueues(t *testing.T) {
 
 			forgetSignals(t, s)
 			s.superviseWatch(ctx, time.Now().Add(time.Hour))
-			if got := pendingKinds(s, todo.ID); slices.Contains(got, sigUndecidable) {
+			if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigUndecidable) {
 				t.Fatalf("the undecidable review was handed back twice after a restart: %v", got)
 			}
 			if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
@@ -619,7 +624,7 @@ func TestDecisionRecheckUnderStopWaitsForTheUser(t *testing.T) {
 	if a := askOf(s, todo.ID); a == nil || a.RecheckAt.IsZero() {
 		t.Fatal("the decision was not handed back once /stop was lifted")
 	}
-	if !slices.Contains(pendingKinds(s, todo.ID), sigRecheck) {
+	if !slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigRecheck) {
 		t.Fatalf("no recheck signal once /stop was lifted: %v", pendingKinds(s, todo.ID))
 	}
 }

@@ -113,6 +113,9 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if strings.TrimSpace(c.cfg.APIKey) == "" && c.cfg.APIKeyFile == "" && !aiwire.KeylessLoopback(req.URL.String()) {
+		return http.ErrUseLastResponse
+	}
 	return checkRedirectHeaders(req, via, c.cfg.Headers)
 }
 
@@ -177,17 +180,20 @@ func NewRun(cfg Config, run func(context.Context, Request) (Reply, error)) *Clie
 	if cfg.RunLauncher != "" && run != nil {
 		g := gateForRun(cfg)
 		return &Client{cfg: cfg, run: func(ctx context.Context, r Request) (Reply, error) {
-			return g.run(ctx, r, run)
+			return g.run(ctx, cfg, r, run)
 		}}
 	}
 	return &Client{cfg: cfg, run: run}
 }
 
 func (c *Client) key() (string, error) {
-	if c.cfg.APIKey != "" {
-		return c.cfg.APIKey, nil
+	if key := strings.TrimSpace(c.cfg.APIKey); key != "" {
+		return key, nil
 	}
 	path := c.cfg.APIKeyFile
+	if path == "" && aiwire.KeylessLoopback(c.cfg.BaseURL) {
+		return "", nil
+	}
 	if strings.HasPrefix(path, "~/") {
 		home, _ := os.UserHomeDir()
 		path = filepath.Join(home, path[2:])
@@ -196,7 +202,11 @@ func (c *Client) key() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("ai: read api key: %w", err)
 	}
-	return strings.TrimSpace(string(b)), nil
+	key := strings.TrimSpace(string(b))
+	if key == "" {
+		return "", errNotConfigured
+	}
+	return key, nil
 }
 
 // Complete sends one user message with a system prompt and returns the text reply. A reply the upstream cut off at
@@ -570,6 +580,13 @@ func (c *Client) chat(ctx context.Context, r Request) (Reply, error) {
 			_ = g.done(t, finding(), false, errUnwound)
 		}
 	}()
+	if a := admissionFor(c.cfg); a != nil {
+		defer a.release()
+		copied := *hc
+		a.next = hc.Transport
+		copied.Transport = a
+		hc = &copied
+	}
 	var reply Reply
 	var breakdown outputBreakdown
 	var answered bool
@@ -669,6 +686,19 @@ func apiEndpoint(base, path string) string {
 	return base + "/" + path
 }
 
+// setAPIKey leaves authentication to the local gateway when no key was supplied.
+// An empty header name selects Bearer authentication unconditionally for keyed requests.
+func (c *Client) setAPIKey(req *http.Request, key, header string) {
+	if key == "" {
+		return
+	}
+	if header == "" || c.cfg.Bearer {
+		req.Header.Set("authorization", "Bearer "+key)
+	} else {
+		req.Header.Set(header, key)
+	}
+}
+
 // setCustomHeaders applies provider fields before the protocol's own credentials and metadata, which always win.
 func (c *Client) setCustomHeaders(req *http.Request) {
 	for name, value := range c.cfg.Headers {
@@ -735,11 +765,7 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 		c.setCustomHeaders(req)
 		req.Header.Set("content-type", "application/json")
 		req.Header.Set("accept", "text/event-stream")
-		if c.cfg.Bearer {
-			req.Header.Set("authorization", "Bearer "+key)
-		} else {
-			req.Header.Set("x-api-key", key)
-		}
+		c.setAPIKey(req, key, "x-api-key")
 		req.Header.Set("anthropic-version", "2023-06-01")
 		c.setGatewayHeaders(ctx, req, r)
 		r.reportEffort(effective)
@@ -1352,7 +1378,7 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 	c.setCustomHeaders(hreq)
 	hreq.Header.Set("content-type", "application/json")
 	hreq.Header.Set("accept", "text/event-stream")
-	hreq.Header.Set("authorization", "Bearer "+key)
+	c.setAPIKey(hreq, key, "")
 	c.setGatewayHeaders(ctx, hreq, r)
 	r.reportEffort(*effort)
 	resp, err := hc.Do(hreq)

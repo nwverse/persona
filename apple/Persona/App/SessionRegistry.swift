@@ -37,7 +37,9 @@ final class SessionRegistry {
     private var codexThreadCells: [CodexWaitingKey: CodexThreadCell] = [:]
     private var codexThreadCellUse: [CodexWaitingKey: UInt64] = [:]
     private var liveRetryCells: [SessionKey: SessionLiveRetryCell] = [:]
+    private var liveRetryCellUse: [SessionKey: UInt64] = [:]
     private var liveCompactionCells: [SessionKey: SessionLiveCompactionCell] = [:]
+    private var liveCompactionCellUse: [SessionKey: UInt64] = [:]
 
     func latest(_ key: SessionKey) -> Session? { index[key] }
 
@@ -121,34 +123,60 @@ final class SessionRegistry {
         return cell.value
     }
 
-    func liveRetry(_ key: SessionKey) -> SessionLiveRetryPresentation? {
+    func liveRetry(_ key: SessionKey, protected: () -> Set<SessionKey> = { [] }) -> SessionLiveRetryPresentation? {
+        touchCell(key, in: &liveRetryCellUse)
         if let cell = liveRetryCells[key] { return cell.value }
         let cell = SessionLiveRetryCell()
         liveRetryCells[key] = cell
+        trimSessionKeyedCellsIfNeeded(&liveRetryCells, uses: &liveRetryCellUse, keeping: key, protected: protected)
         return cell.value
     }
 
-    func liveCompaction(_ key: SessionKey) -> SessionLiveCompactionPresentation? {
+    func liveCompaction(_ key: SessionKey, protected: () -> Set<SessionKey> = { [] }) -> SessionLiveCompactionPresentation? {
+        touchCell(key, in: &liveCompactionCellUse)
         if let cell = liveCompactionCells[key] { return cell.value }
         let cell = SessionLiveCompactionCell()
         liveCompactionCells[key] = cell
+        trimSessionKeyedCellsIfNeeded(&liveCompactionCells, uses: &liveCompactionCellUse, keeping: key, protected: protected)
         return cell.value
     }
 
-    func updateLiveStatus(_ key: SessionKey, _ live: SessionLive?, working: Bool, subscribed: Bool) {
+    func updateLiveStatus(
+        _ key: SessionKey,
+        _ live: SessionLive?,
+        working: Bool,
+        subscribed: Bool,
+        protected: () -> Set<SessionKey> = { [] }
+    ) {
         let next = SessionLiveRetryPresentation.of(live, working: working, subscribed: subscribed)
-        let cell = liveRetryCells[key] ?? SessionLiveRetryCell()
-        liveRetryCells[key] = cell
-        if cell.value != next { cell.value = next }
+        if let cell = liveRetryCells[key] {
+            touchCell(key, in: &liveRetryCellUse)
+            if cell.value != next { cell.value = next }
+        } else if let next {
+            touchCell(key, in: &liveRetryCellUse)
+            let cell = SessionLiveRetryCell()
+            cell.value = next
+            liveRetryCells[key] = cell
+            trimSessionKeyedCellsIfNeeded(&liveRetryCells, uses: &liveRetryCellUse, keeping: key, protected: protected)
+        }
         let compaction = SessionLiveCompactionPresentation.of(live, subscribed: subscribed)
-        let compactionCell = liveCompactionCells[key] ?? SessionLiveCompactionCell()
-        liveCompactionCells[key] = compactionCell
-        if compactionCell.value != compaction { compactionCell.value = compaction }
+        if let compactionCell = liveCompactionCells[key] {
+            touchCell(key, in: &liveCompactionCellUse)
+            if compactionCell.value != compaction { compactionCell.value = compaction }
+        } else if let compaction {
+            touchCell(key, in: &liveCompactionCellUse)
+            let compactionCell = SessionLiveCompactionCell()
+            compactionCell.value = compaction
+            liveCompactionCells[key] = compactionCell
+            trimSessionKeyedCellsIfNeeded(&liveCompactionCells, uses: &liveCompactionCellUse, keeping: key, protected: protected)
+        }
     }
 
     func clearLiveStatus(_ key: SessionKey) {
         liveRetryCells[key] = nil
+        liveRetryCellUse[key] = nil
         liveCompactionCells[key] = nil
+        liveCompactionCellUse[key] = nil
     }
 
     func hasLiveCompaction(_ key: SessionKey) -> Bool {
@@ -192,16 +220,25 @@ final class SessionRegistry {
                 if cell.value != next { cell.value = next }
             }
         }
-        if !spaceCells.isEmpty {
-            let watched = allSessions.filter { $0.spaceKey.map { spaceCells[$0] != nil } ?? false }
-            let spaces = liveBySpace(watched)
-            for (space, cell) in spaceCells where !sameForTheirPages(cell.value, spaces[space] ?? []) {
-                cell.value = spaces[space] ?? []
-            }
+        syncSpaceCells(allSessions: allSessions, touching: nil, liveBySpace: liveBySpace, sameForTheirPages: sameForTheirPages)
+    }
+
+    /// The watched spaces, only those in `touching` where it is given.
+    func syncSpaceCells(
+        allSessions: [Session],
+        touching: Set<String>?,
+        liveBySpace: ([Session]) -> [String: [Session]],
+        sameForTheirPages: ([Session], [Session]) -> Bool
+    ) {
+        let cells = touching.map { touching in spaceCells.filter { touching.contains($0.key) } } ?? spaceCells
+        guard !cells.isEmpty else { return }
+        let spaces = liveBySpace(allSessions.filter { $0.spaceKey.map { cells[$0] != nil } ?? false })
+        for (space, cell) in cells where !sameForTheirPages(cell.value, spaces[space] ?? []) {
+            cell.value = spaces[space] ?? []
         }
     }
 
-    /// Updates `sessionLineCells` for the O(1) single-session fast path.
+    /// Updates `sessionLineCells` for the incremental path (`AppModel.trySessionsChangedFastPath`).
     func syncFastPathLineCell(_ new: Session) {
         if let cell = sessionLineCells[new.key], !Session.sameApartFromTicks(cell.value, new) {
             cell.value = new
@@ -230,8 +267,8 @@ final class SessionRegistry {
         trimCellDictionary(&spaceCells, uses: &spaceCellUse, limit: 0, protected: { activeSpaces.contains($0) }, isLive: { _ in false })
         trimCellDictionary(&childFoldCells, uses: &childFoldCellUse, limit: 0, protected: { active.contains($0) }, isLive: { index[$0] != nil })
         trimCellDictionary(&codexThreadCells, uses: &codexThreadCellUse, limit: 0, protected: { active.contains($0.waitingSession) }, isLive: { index[$0.waitingSession] != nil })
-        liveRetryCells = liveRetryCells.filter { active.contains($0.key) }
-        liveCompactionCells = liveCompactionCells.filter { active.contains($0.key) }
+        trimCellDictionary(&liveRetryCells, uses: &liveRetryCellUse, limit: 0, protected: { active.contains($0) }, isLive: { index[$0] != nil })
+        trimCellDictionary(&liveCompactionCells, uses: &liveCompactionCellUse, limit: 0, protected: { active.contains($0) }, isLive: { index[$0] != nil })
     }
 
     func forget(groups gone: Set<String>) {
@@ -248,7 +285,9 @@ final class SessionRegistry {
         codexThreadCells = codexThreadCells.filter { !gone.contains($0.key.waitingSession.group) }
         codexThreadCellUse = codexThreadCellUse.filter { !gone.contains($0.key.waitingSession.group) }
         liveRetryCells = liveRetryCells.filter { !gone.contains($0.key.group) }
+        liveRetryCellUse = liveRetryCellUse.filter { !gone.contains($0.key.group) }
         liveCompactionCells = liveCompactionCells.filter { !gone.contains($0.key.group) }
+        liveCompactionCellUse = liveCompactionCellUse.filter { !gone.contains($0.key.group) }
         let liveSpaces = Set(index.values.compactMap(\.spaceKey))
         spaceCells = spaceCells.filter { liveSpaces.contains($0.key) }
         spaceCellUse = spaceCellUse.filter { liveSpaces.contains($0.key) }
@@ -270,16 +309,31 @@ final class SessionRegistry {
         codexThreadCells.removeAll()
         codexThreadCellUse.removeAll()
         liveRetryCells.removeAll()
+        liveRetryCellUse.removeAll()
         liveCompactionCells.removeAll()
+        liveCompactionCellUse.removeAll()
     }
 
     #if DEBUG
     var cellCountsForTests: (session: Int, sessionLine: Int, side: Int, workflow: Int, space: Int, childFold: Int) {
         (sessionCells.count, sessionLineCells.count, sideCells.count, workflowCells.count, spaceCells.count, childFoldCells.count)
     }
+
+    var liveCellCountsForTests: (liveRetry: Int, liveCompaction: Int) {
+        (liveRetryCells.count, liveCompactionCells.count)
+    }
+
+    private(set) var trimRunsForTests = 0
+    private(set) var trimSortRunsForTests = 0
     #endif
 
     // MARK: Bounded LRU trimming
+
+    /// Low-water target after a high-water breach so burst inserts evict in batches instead of sorting on every miss.
+    static func trimTargetLimit(for highWater: Int) -> Int {
+        guard highWater > 0 else { return 0 }
+        return highWater - (highWater / 4)
+    }
 
     private func touchCell<Key: Hashable>(_ key: Key, in uses: inout [Key: UInt64]) {
         cellTouchTick &+= 1
@@ -294,17 +348,69 @@ final class SessionRegistry {
         isLive: (Key) -> Bool
     ) {
         guard cells.count > limit else { return }
-        let removable = cells.keys.filter { !protected($0) }
-        let excess = cells.count - limit
-        guard excess > 0, !removable.isEmpty else { return }
-        let dropCount = min(excess, removable.count)
-        let ordered = removable.sorted { a, b in
-            let aLive = isLive(a)
-            let bLive = isLive(b)
-            if aLive != bLive { return !aLive }
-            return uses[a, default: 0] < uses[b, default: 0]
+        #if DEBUG
+        trimRunsForTests += 1
+        #endif
+        let targetLimit = Self.trimTargetLimit(for: limit)
+        let excess = cells.count - targetLimit
+        guard excess > 0 else { return }
+
+        var dead: [Key] = []
+        var live: [Key] = []
+        var removableCount = 0
+        for key in cells.keys where !protected(key) {
+            removableCount += 1
+            if isLive(key) {
+                live.append(key)
+            } else {
+                dead.append(key)
+            }
         }
-        for key in ordered.prefix(dropCount) {
+        guard removableCount > 0 else { return }
+
+        let dropCount = min(excess, removableCount)
+        if dropCount >= removableCount {
+            for key in dead {
+                cells[key] = nil
+                uses[key] = nil
+            }
+            for key in live {
+                cells[key] = nil
+                uses[key] = nil
+            }
+            return
+        }
+
+        if dead.count >= dropCount {
+            if dead.count == dropCount {
+                for key in dead {
+                    cells[key] = nil
+                    uses[key] = nil
+                }
+            } else {
+                #if DEBUG
+                trimSortRunsForTests += 1
+                #endif
+                let ordered = dead.sorted { uses[$0, default: 0] < uses[$1, default: 0] }
+                for key in ordered.prefix(dropCount) {
+                    cells[key] = nil
+                    uses[key] = nil
+                }
+            }
+            return
+        }
+
+        for key in dead {
+            cells[key] = nil
+            uses[key] = nil
+        }
+        let remaining = dropCount - dead.count
+        guard remaining > 0 else { return }
+        #if DEBUG
+        trimSortRunsForTests += 1
+        #endif
+        let orderedLive = live.sorted { uses[$0, default: 0] < uses[$1, default: 0] }
+        for key in orderedLive.prefix(remaining) {
             cells[key] = nil
             uses[key] = nil
         }
@@ -382,16 +488,16 @@ extension AppModel {
 
     /// The current model retry in one chat, derived when its live event arrives rather than in the composer's body.
     func liveRetry(_ key: SessionKey) -> SessionLiveRetryPresentation? {
-        sessionRegistry.liveRetry(key)
+        sessionRegistry.liveRetry(key, protected: protectedSessionKeys)
     }
 
     /// How a main-loop compaction shows in one chat's running work line.
     func liveCompaction(_ key: SessionKey) -> SessionLiveCompactionPresentation? {
-        sessionRegistry.liveCompaction(key)
+        sessionRegistry.liveCompaction(key, protected: protectedSessionKeys)
     }
 
     func updateLiveStatus(_ key: SessionKey, _ live: SessionLive?, working: Bool, subscribed: Bool) {
-        sessionRegistry.updateLiveStatus(key, live, working: working, subscribed: subscribed)
+        sessionRegistry.updateLiveStatus(key, live, working: working, subscribed: subscribed, protected: protectedSessionKeys)
     }
 
     /// One session for a view that shows what it says or does now (a task card): like `session(_:)`, and also drawn again
@@ -601,47 +707,42 @@ struct ChildReveal: Equatable {
     }
 }
 
-/// Pure classification for `AppModel.sessionsChanged(from:)` O(1) incremental fast path.
+/// Pure classification for the incremental path of `AppModel.sessionsChanged(from:)`.
 nonisolated enum SessionIncrementalUpdate {
     case unchanged
-    case singleUpdate(old: Session, new: Session)
+    /// The rows replaced in place, all of them safe (`canFastPath`).
+    case updates([(old: Session, new: Session)])
     case fullRebuild
 
     static func classify(from previous: [MachineRef: [Session]],
                          to current: [MachineRef: [Session]],
                          foldsSidesGroups: Set<String>) -> Self {
         guard previous.count == current.count else { return .fullRebuild }
-        var changed: (old: Session, new: Session)?
+        var changed: [(old: Session, new: Session)] = []
         for (machine, newList) in current {
             guard let oldList = previous[machine] else { return .fullRebuild }
-            if oldList == newList { continue }
             guard oldList.count == newList.count else { return .fullRebuild }
-            for i in newList.indices where oldList[i] != newList[i] {
-                guard changed == nil else { return .fullRebuild }
-                changed = (oldList[i], newList[i])
+            // A computer the push says nothing of keeps its very array: no row of it is compared.
+            if oldList.withUnsafeBufferPointer({ $0.baseAddress }) == newList.withUnsafeBufferPointer({ $0.baseAddress }) { continue }
+            let folds = foldsSidesGroups.contains(machine.group)
+            for (old, new) in zip(oldList, newList) where old != new {
+                guard canFastPath(old: old, new: new, foldsSides: folds) else { return .fullRebuild }
+                changed.append((old, new))
             }
         }
-        guard let (old, new) = changed else { return .unchanged }
-        let folds = foldsSidesGroups.contains(new.group)
-        return canFastPath(old: old, new: new, foldsSides: folds) ? .singleUpdate(old: old, new: new) : .fullRebuild
+        return changed.isEmpty ? .unchanged : .updates(changed)
     }
 
     static func canFastPath(old: Session, new: Session, foldsSides: Bool) -> Bool {
-        guard old.key == new.key, !old.assistant, !new.assistant else { return false }
+        guard old.key == new.key, old.assistant == new.assistant else { return false }
         if foldsSides,
            SideFold.isSideRow(old) || SideFold.isSideRow(new)
             || (old.children?.sides ?? 0) > 0 || (new.children?.sides ?? 0) > 0 {
             return false
         }
-        // Tick-only (`rev`, `updatedAt`) is always safe; preview/activityAt-only changes are safe when fields read
-        // by `SideFold`, `DockAgent.going`, `countBadges`, `sessionCells`, `workflowCells`, and `spaceCells` are equal.
-        if Session.sameApartFromTicks(old, new) { return true }
-        guard Session.sameForItsPage(old, new) else { return false }
-        return old.activity == new.activity
-            && old.activitySummary == new.activitySummary
-            && old.activityOriginal == new.activityOriginal
-            && old.checklist == new.checklist
-            && old.subagents == new.subagents
+        // The ticks, the last line, the step a working agent is on and its checklist: only the rows show them, and
+        // `SideFold`, `DockAgent.going`, `countBadges`, `sessionCells`, `workflowCells` and `spaceCells` read none of them.
+        return Session.sameForItsPage(old, new)
     }
 }
 

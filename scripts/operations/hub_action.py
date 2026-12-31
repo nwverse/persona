@@ -87,6 +87,31 @@ def tree_digest(root):
     return digest.hexdigest()
 
 
+def _valid_assets_keep(path, retained_assets):
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except UnicodeDecodeError:
+        return False
+    if not lines:
+        return False
+    seen_header = False
+    listed = []
+    for line in lines:
+        if line.startswith("@ "):
+            ts = line[2:]
+            if not re.fullmatch(r"[0-9]+", ts):
+                return False
+            seen_header = True
+            continue
+        if not seen_header or not line.startswith("assets/"):
+            return False
+        parts = line.split("/")
+        if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+            return False
+        listed.append(line)
+    return len(listed) == len(retained_assets) and set(listed) == retained_assets
+
+
 def installed_web_matches(built, installed):
     built_files = tree_files(built)
     installed_files = tree_files(installed)
@@ -98,12 +123,25 @@ def installed_web_matches(built, installed):
         own_lines = (installed / ".assets-own").read_text(encoding="utf-8").splitlines()
     except UnicodeDecodeError:
         return False
-    expected_assets = sorted(rel for rel in built_files if rel.startswith("assets/"))
+    expected_assets = sorted(
+        rel for rel in built_files
+        if rel.startswith("assets/") and not any(part.startswith(".") for part in rel.split("/"))
+    )
     if len(own_lines) != len(expected_assets) or sorted(own_lines) != expected_assets:
         return False
-    # web-swap.sh keeps the previous build's assets/* files alongside the new build for open tabs (#20716, #20751).
+    # web-swap.sh keeps recent prior builds' assets/* files alongside the new build for open tabs (#20716, #20751, #51255),
+    # with an optional hidden assets/.assets-keep retention ledger recording those retained assets.
     extra = set(installed_files) - set(built_files) - {".assets-own"}
-    return all(rel.startswith("assets/") for rel in extra)
+    if not all(rel.startswith("assets/") for rel in extra):
+        return False
+    if "assets/.assets-keep" in extra:
+        if "assets/.assets-keep" in built_files:
+            return False
+        retained = extra - {"assets/.assets-keep"}
+        if any(any(part.startswith(".") for part in rel.split("/")) for rel in retained):
+            return False
+        return _valid_assets_keep(installed / "assets/.assets-keep", retained)
+    return not any(any(part.startswith(".") for part in rel.split("/")) for rel in extra)
 
 
 def bundled_web_matches(receipt, commit, built, installed):
@@ -181,6 +219,7 @@ def main():
     parser.add_argument("--worktree", type=Path)
     parser.add_argument("--evidence", type=Path)
     parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--prebuilt-dir", type=Path)
     args = parser.parse_args()
     if args.action == "notify":
         if not args.title:
@@ -209,6 +248,12 @@ def main():
     if os.environ.get("PERSONA_OPERATION_DEPLOY_LOCKED") != "1":
         return subprocess.call([sys.executable, str(ROOT / "scripts/operations/operation_lock.py"), "deploy", "--",
                                 sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+    prebuilt_dir = args.prebuilt_dir
+    if prebuilt_dir is None:
+        env_prebuilt = os.environ.get("PERSONA_DEPLOY_PREBUILT_DIR", "").strip()
+        if env_prebuilt:
+            prebuilt_dir = Path(env_prebuilt)
+    prebuilt_args = ["--prebuilt-dir", str(prebuilt_dir)] if prebuilt_dir is not None else []
     built_web = args.worktree / "web/dist"
     installed_web = state_root() / "web"
     if args.action == "web":
@@ -216,14 +261,14 @@ def main():
         if bundled_web_matches(receipt, args.commit, built_web, installed_web):
             print("web deployment SUCCESS commit=" + args.commit + " matching bundled artifact", flush=True)
             return 0
-        result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", "web"], cwd=args.worktree)
+        result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", *prebuilt_args, "web"], cwd=args.worktree)
         if result:
             return result
         if not installed_web_matches(built_web, installed_web):
             raise RuntimeError("installed web artifact does not match the built tree")
         print("web deployment SUCCESS commit=" + args.commit, flush=True)
         return 0
-    result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", args.machine], cwd=args.worktree)
+    result = subprocess.call([host_bash.bash(), "scripts/deploy/deploy.sh", *prebuilt_args, args.machine], cwd=args.worktree)
     if result:
         return result
     evidence = verify(args.commit, args.worktree)

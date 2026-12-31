@@ -31,7 +31,7 @@ func (s *Service) urgentcall() *urgentcall.Component {
 	s.urgentcallComponent.CompareAndSwap(nil, assembly.NewUrgentCall(s, s, assembly.UrgentCallPorts{
 		Presence: s.urgentCallPresence,
 		ChannelsCopied: func(machine, session, title, body string) {
-			s.channelsCopied(machine, session, title, body)
+			s.channelsCopiedFor("", machine, session, title, body)
 		},
 		ChannelsPushed: s.channelsPushed,
 		ExitRedacts:    s.exitRedacts,
@@ -73,15 +73,10 @@ func (s *Service) urgentcall() *urgentcall.Component {
 }
 
 func (s *Service) urgentCallPresence(ctx context.Context, now time.Time, itemKey string) assistantwire.UrgentCallPresence {
-	s.fleet.mu.Lock()
-	desktop := s.fleet.clients.DesktopActive
-	s.fleet.mu.Unlock()
-	activeRec := false
-	if m := s.settings(ctx).MachineID; m != "" {
-		activeRec, _ = s.meetingHooks().TurnAgentRunning(ctx, m)
-	}
-	return urgentcall.PresenceOf(desktop, snapshotCalendar(s.connectorSnapshots(ctx), now), activeRec,
-		s.inboxItemHandled(itemKey), now)
+	desktop := s.fleet.list.DesktopActive()
+	activeRec, _ := s.meetingHooks().TurnAgentRunning(ctx, s.settings(ctx).MachineID)
+	handled, inboxReady := s.inboxItemHandled(ctx, itemKey)
+	return urgentcall.PresenceOf(desktop, snapshotCalendar(s.connectorSnapshots(ctx), now), activeRec, handled, inboxReady, now)
 }
 
 func wrapUrgentChange(key, action, unchanged, before, after string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error)) *ownChange {

@@ -80,7 +80,7 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 	}
 
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, _, err := s.readTaskListProjection(ctx, cfg)
+	rows, _, err := s.readTaskListProjection(ctx, cfg, false)
 	if err != nil {
 		return "", err
 	}
@@ -132,7 +132,7 @@ func (s *Service) toolTaskGet(ctx context.Context, self string, args json.RawMes
 // taskReviewState is task_get's review hint for open supervised task t, asked from conversation self (#36515).
 func (s *Service) taskReviewState(ctx context.Context, self string, t Todo, outward bool) json.RawMessage {
 	if v := t.Supervision; v != nil && t.DoneAt == nil && !outward {
-		_, pending := unconfirmedStart(ctx, s, t.ID, "", false, false)
+		_, pending := s.tasks.turns.Unconfirmed(ctx, t.ID)
 		_, blocked := s.resumedReview(ctx, t)
 		return taskview.ReviewStateOf(v.Supervisor, s.canReviewLedger(ctx, self, t, v), pending || blocked)
 	}

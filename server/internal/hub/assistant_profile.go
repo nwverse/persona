@@ -398,17 +398,17 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 		out = h.forwardSettingsCopyTarget(ctx, from, req)
 	case assistantwire.AppSettings + " " + assistantwire.SettingsListFiltered:
 		// Return the hub's own settings unfiltered; the manager applies filtering (settingscatalog, #23437).
-		out = assistantwire.SettingsCatalog{Settings: h.selfCatalog()}
+		out = assistantwire.SettingsCatalog{Settings: h.selfSettings().Catalog()}
 	case assistantwire.AppSettings + " " + assistantwire.SettingsList:
-		list := h.selfCatalog()
-		for _, s := range h.managerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
+		list := h.selfSettings().Catalog()
+		for _, s := range (settingsHost{h}).ManagerSettings(ctx, from) { // the mail accounts, the sources' own rules (the caller's)
 			list = append(list, assistantwire.Setting{Key: s.Key, Title: s.Title, About: s.About, Value: s.Value, Actions: s.Actions})
 		}
 		out = assistantwire.SettingsCatalog{Settings: list}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyQuietGet:
-		out = map[string]bool{"quiet": h.push.quietNow()}
+		out = map[string]bool{"quiet": h.push.QuietNow()}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyPushReady:
-		out = assistantwire.NotifyPushReadyResult{Enabled: h.pushReady()}
+		out = assistantwire.NotifyPushReadyResult{Enabled: h.push.PushReady()}
 	case assistantwire.AppDevices + " " + assistantwire.DevicesDescribeMethod:
 		var req assistantwire.DevicesDescribe
 		if err := json.Unmarshal(p.Params, &req); err != nil || len(req.Ids) > devicesDescribeMost {
@@ -444,9 +444,9 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 		}
 		out, err = h.assistantReviewsGet(ctx, from, req)
 	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePrefTargets:
-		out = h.devicePrefTargets()
+		out = h.deviceRelay.Targets()
 	case assistantwire.AppSettings + " " + assistantwire.SettingsDevicePref:
-		out, err = h.relayDevicePref(ctx, p.Params)
+		out, err = h.deviceRelay.Relay(ctx, p.Params)
 	default:
 		return nil, false, nil
 	}

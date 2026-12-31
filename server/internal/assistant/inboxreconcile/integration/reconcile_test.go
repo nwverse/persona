@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
@@ -69,10 +70,8 @@ func TestParseAndValidateRequest(t *testing.T) {
 		{"missing version", `{"item_id":"a","reason":"ok","evidence_ref":"PR#1","resolved_at":"2026-12-06T11:00:00Z"}`, "version"},
 		{"missing reason", `{"item_id":"a","version":"v1","evidence_ref":"PR#1","resolved_at":"2026-12-06T11:00:00Z"}`, "reason"},
 		{"multiline reason", `{"item_id":"a","version":"v1","reason":"line1\nline2","evidence_ref":"PR#1","resolved_at":"2026-12-06T11:00:00Z"}`, "reason"},
-		{"missing evidence", `{"item_id":"a","version":"v1","reason":"merged","resolved_at":"2026-12-06T11:00:00Z"}`, "auditable evidence"},
 		{"bad evidence scheme", `{"item_id":"a","version":"v1","reason":"merged","evidence_url":"javascript:alert(1)","resolved_at":"2026-12-06T11:00:00Z"}`, "evidence_url"},
 		{"userinfo evidence url", `{"item_id":"a","version":"v1","reason":"merged","evidence_url":"https://user:pass@example.com/pr/1","resolved_at":"2026-12-06T11:00:00Z"}`, "evidence_url"},
-		{"missing resolved_at", `{"item_id":"a","version":"v1","reason":"merged","evidence_ref":"PR#1"}`, "resolved_at"},
 		{"bad resolved_at", `{"item_id":"a","version":"v1","reason":"merged","evidence_ref":"PR#1","resolved_at":"not-a-time"}`, "RFC 3339"},
 		{"future resolved_at", `{"item_id":"a","version":"v1","reason":"merged","evidence_ref":"PR#1","resolved_at":"2026-12-06T13:00:00Z"}`, "future"},
 		{"bad undo reconcile_id", `{"action":"undo","item_id":"a","reconcile_id":"c1\nbad"}`, "reconcile_id"},
@@ -83,6 +82,19 @@ func TestParseAndValidateRequest(t *testing.T) {
 				t.Fatalf("got err=%v, want containing %q", err, tc.want)
 			}
 		})
+	}
+
+	// Evidence and resolution time are optional: omission defaults the resolution time to now.
+	optional := `{"item_id":"a","version":"v1","reason":"merged without evidence"}`
+	req, err = inboxreconcile.ParseAndValidateRequest(json.RawMessage(optional), now)
+	if err != nil {
+		t.Fatalf("evidence and resolved_at should be optional: %v", err)
+	}
+	if req.PrimaryEvidence() != "" {
+		t.Fatalf("evidence = %q, want empty", req.PrimaryEvidence())
+	}
+	if !req.ResolvedAt().Equal(now) {
+		t.Fatalf("resolved_at = %v, want default now %v", req.ResolvedAt(), now)
 	}
 }
 
@@ -132,27 +144,45 @@ func TestEvaluateDoneGuardMatrix(t *testing.T) {
 		t.Fatalf("version mismatch got %v, want version mismatch error", err)
 	}
 
-	// Owed-reply guard matrix: human DM / @me group / Follow.Next must fail closed unless reply obligation is satisfied.
+	// Owed-reply no longer blocks closure: human DM / @me group / Follow.Next are allowed, but
+	// OwesExternalReply reports the obligation for the result warning and audit reminder.
 	owedCases := []struct {
 		name string
 		snap inboxreconcile.ItemSnapshot
-		want string
 	}{
 		{
 			name: "human DM without reply",
 			snap: baseSnap().WithReply(true, "dm", "lark", "action", false, false, false, false, ""),
-			want: "owed-reply",
 		},
 		{
 			name: "at-me group without reply",
 			snap: baseSnap().WithReply(true, "group", "lark", "action", true, false, false, false, ""),
-			want: "owed-reply",
 		},
 		{
 			name: "explicit follow next promise",
 			snap: baseSnap().WithReply(false, "bot", "github", "fyi", false, true, false, true, "Send summary"),
-			want: "owed-reply",
 		},
+	}
+	for _, tc := range owedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := inboxreconcile.EvaluateDoneGuard(baseReq, tc.snap); err != nil {
+				t.Fatalf("owed-reply item must be closable with a reminder, got %v", err)
+			}
+			if !inboxreconcile.OwesExternalReply(tc.snap) {
+				t.Fatal("OwesExternalReply = false, want true")
+			}
+			if detail := tc.snap.DoneDetail("resolved"); !strings.Contains(detail, "reply_owed=true") {
+				t.Fatalf("audit detail %q missing reply_owed reminder", detail)
+			}
+		})
+	}
+
+	// Blocking guards that must remain: active turn, pending suggestion, unjudged response.
+	blockingCases := []struct {
+		name string
+		snap inboxreconcile.ItemSnapshot
+		want string
+	}{
 		{
 			name: "in-flight handling turn",
 			snap: baseSnap().WithWorkflow(true, false, false),
@@ -184,7 +214,7 @@ func TestEvaluateDoneGuardMatrix(t *testing.T) {
 			want: "externally routed",
 		},
 	}
-	for _, tc := range owedCases {
+	for _, tc := range blockingCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := inboxreconcile.EvaluateDoneGuard(baseReq, tc.snap); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got err=%v, want containing %q", err, tc.want)
@@ -315,17 +345,39 @@ func TestServiceInboxReconcileEndToEndAndConcurrentRace(t *testing.T) {
 		})
 	}
 
-	// 1. Owed-reply item MUST be refused fail-closed.
+	// 1. An owed-reply item closes without evidence or resolved_at, with a reminder in the result.
 	dmRes := callTool("main", w.InboxReconcileRequest{
-		Action:      w.InboxReconcileDone,
-		ItemID:      w.ExternalInboxItemID(dmItem.ID),
-		Version:     dmItem.Version,
-		Reason:      "Resolved externally",
-		EvidenceURL: "https://github.com/org/repo/pull/102",
-		ResolvedAt:  now.Format(time.RFC3339),
+		Action:  w.InboxReconcileDone,
+		ItemID:  w.ExternalInboxItemID(dmItem.ID),
+		Version: dmItem.Version,
+		Reason:  "Resolved externally",
 	})
-	if !dmRes.IsError || !strings.Contains(dmRes.Content[0].Text, "owed-reply") {
-		t.Fatalf("owed-reply DM was not refused: %+v", dmRes)
+	if dmRes.IsError {
+		t.Fatalf("owed-reply DM should close with a reminder, got error: %s", dmRes.Content[0].Text)
+	}
+	var dmOut w.InboxReconcileResult
+	if err := json.Unmarshal([]byte(dmRes.Content[0].Text), &dmOut); err != nil {
+		t.Fatalf("decode DM reconcile result: %v (%s)", err, dmRes.Content[0].Text)
+	}
+	if !dmOut.Changed || !dmOut.Done || !strings.Contains(dmOut.Warning, "owe an external reply") {
+		t.Fatalf("expected changed done result with owed-reply warning, got %+v", dmOut)
+	}
+	var dmDetail struct {
+		DoneAt *time.Time `json:"done_at"`
+		Chain  []struct {
+			Detail string `json:"detail"`
+		} `json:"chain"`
+	}
+	dmRec := httptest.NewRecorder()
+	dmGetReq := httptest.NewRequest(http.MethodGet, "/api/v1/inbox/"+dmItem.ID, nil)
+	dmGetReq.Header.Set(assistant.RoleHeader, "full")
+	svc.ServeHTTP(dmRec, dmGetReq)
+	if err := json.Unmarshal(dmRec.Body.Bytes(), &dmDetail); err != nil {
+		t.Fatalf("decode DM item: %v", err)
+	}
+	if dmDetail.DoneAt == nil || len(dmDetail.Chain) == 0 ||
+		!strings.Contains(dmDetail.Chain[len(dmDetail.Chain)-1].Detail, "reply_owed=true") {
+		t.Fatalf("owed-reply reminder missing from audit detail: %+v", dmDetail)
 	}
 
 	// 2. Stale watermark MUST be refused fail-closed.
@@ -942,7 +994,7 @@ func TestInboxReconcileMCPCallDispatchAndAuthorizationRace(t *testing.T) {
 		{
 			name: "inbox model call",
 			payload: map[string]any{
-				"session_id": "inbox-model-1", "assistant": true, "origin": assistant.OriginInbox,
+				"session_id": "inbox-model-1", "assistant": true, "origin": conversationhistory.OriginInbox,
 				"name": inboxreconcile.ToolName, "args": json.RawMessage(doneArgs),
 			},
 		},

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -34,6 +35,14 @@ var OwnerRecurringEditActionRe = lazyre.New(`(?i)` + strings.Join([]string{
 // handover, inbox, page routine, guest conversation, or non-interactive/unknown turn).
 func (c *Component) IsUnattended(ctx context.Context, machine, session string) bool {
 	return c.recurringCallUnattended(ctx, machine, session) || c.TurnProvenance(ctx, machine, session) != TurnInteractive
+}
+
+// LiveUnattended reports whether (machine, session) has live unattended activity
+// under way right now (scheduled round, clean round, external watch wake, handover,
+// inbox, page routine, or guest conversation) without reading the transcript.
+// Callers that read the transcript themselves call this before and after their read.
+func (c *Component) LiveUnattended(ctx context.Context, machine, session string) bool {
+	return c.recurringCallUnattended(ctx, machine, session)
 }
 
 // recurringCallUnattended checks live activity only. verifiedOwnerTurn calls
@@ -76,8 +85,8 @@ func (c *Component) VerifiedOwnerTurnTexts(ctx context.Context, machine, session
 // alone; never a new conversation's first message with a picture): the same walk
 // as VerifiedOwnerTurnTexts, for a caller that asks who sent the turn, not what
 // it says (home_terminal_read's OwnerSentTurn).
-func (c *Component) VerifiedOwnerTurn(ctx context.Context, machine, session string) bool {
-	_, ok := c.verifiedOwnerTurn(ctx, machine, session)
+func (c *Component) VerifiedOwnerTurn(ctx context.Context, machine, session string, opening ...*proto.Item) bool {
+	_, ok := c.verifiedOwnerTurn(ctx, machine, session, opening...)
 	return ok
 }
 
@@ -95,7 +104,7 @@ func (c *Component) VerifiedOwnerTurn(ctx context.Context, machine, session stri
 // exception: the node gives its line no client_msg_id, so only its words are
 // vouched (HumanSentFirst, Start's record of them) and a picture on that line,
 // with words or alone, is vouched by nothing: the turn is refused.
-func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session string) ([]string, bool) {
+func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session string, opening ...*proto.Item) ([]string, bool) {
 	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
 	}
@@ -117,10 +126,16 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 			return nil, false
 		}
 		turnItems = res.TurnOrigin.UserItems
+		// The opening item must be the same input the hub will verify below.
+		opening, first := res.TurnOrigin.Opening, turnItems[0]
+		if opening.ID != first.ID || opening.ClientMsgID != first.ClientMsgID ||
+			opening.Kind != first.Kind || opening.Text != first.Text {
+			return nil, false
+		}
 	} else if len(res.Items) >= sharedelegation.HandoffTurnMost {
 		return nil, false
 	}
-	if scheduledTurn(turnItems) {
+	if prov, _ := turnPageProvenance(res); prov != TurnInteractive || scheduledTurn(turnItems) {
 		return nil, false
 	}
 	if first := turnItems[0]; first.Role != "user" || (first.Kind != proto.KindText && first.Kind != proto.KindImage) || first.Queued {
@@ -131,10 +146,13 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 		if it.Wake {
 			return nil, false
 		}
-		if it.Role != "user" || it.Kind == proto.KindToolResult || it.ToolUseID != "" {
+		if it.Role != "user" || it.Kind == proto.KindToolResult {
 			continue
 		}
 		if it.Source != nil || it.Injected != nil || it.From != "" || it.Task != nil || it.Wake || prompts.ItemSource(it) != nil {
+			return nil, false
+		}
+		if it.ToolUseID != "" || cardpolicy.IsHubDispatchedClientMsgID(it.ClientMsgID) || strings.HasPrefix(it.ClientMsgID, "ci-") {
 			return nil, false
 		}
 		line := sharedelegation.HandoffLine(it.ID)
@@ -162,6 +180,9 @@ func (c *Component) verifiedOwnerTurn(ctx context.Context, machine, session stri
 	// or handover began while the transcript still showed an earlier owner turn.
 	if c.recurringCallUnattended(ctx, machine, session) {
 		return nil, false
+	}
+	if len(opening) > 0 {
+		*opening[0] = turnItems[0]
 	}
 	return texts, true
 }

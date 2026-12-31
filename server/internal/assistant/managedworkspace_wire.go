@@ -52,16 +52,9 @@ func (h managedWorkspaceHost) OwnedWorktreeBlocked(ctx context.Context, machine,
 	if !h.s.todosLoaded() {
 		return "occupancy_unverified"
 	}
-	h.s.todos.mu.RLock()
-	for _, td := range h.s.todos.todos {
-		for _, a := range td.Agents {
-			if td.DoneAt == nil && a.ReleasedAt == nil && a.DismissedAt == nil && a.MachineID == machine && managedworkspace.PathInsideOrEqual(a.Cwd, path) {
-				h.s.todos.mu.RUnlock()
-				return "task_open"
-			}
-		}
+	if h.s.todos.worktreeOccupied(machine, path) {
+		return "task_open"
 	}
-	h.s.todos.mu.RUnlock()
 	sessions, complete, err := h.CompleteSessions(ctx, machine)
 	return managedworkspace.CheckSessionOccupancy(sessions, complete, err, path, ignoreSession)
 }
@@ -86,7 +79,7 @@ func (h managedWorkspaceHost) PrepareWithMirrors(ctx context.Context, req taskwo
 }
 func (h managedWorkspaceHost) NamingSettings(ctx context.Context) (workspacenaming.Rules, string, bool) {
 	cfg, ok := h.s.savedSettings(ctx)
-	return cfg.WorkspaceRules, cfg.Timezone, ok
+	return cfg.Workspaces.Rules(), cfg.Zone.Name(), ok
 }
 func (h managedWorkspaceHost) TaskTitle(ctx context.Context, id string) (string, error) {
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {

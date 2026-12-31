@@ -29,7 +29,7 @@ import { useRoster } from "../lib/managers";
 import { useChosenManager, useShownManager } from "../lib/manager-choice";
 import { useOverviewActions as useScopedCounts } from "./overview/use-overview-actions";
 import { useOwnerNeeds, useTodoRead } from "../lib/todo-owner-needs";
-import { PERSONAL_TODOS_PAGE, useTodosSplit } from "../lib/todos-split";
+import { PERSONAL_TODOS_PAGE, useTodosSplit, useTodosSplitReadOnly } from "../lib/todos-split";
 import { runtimeIdentity } from "../lib/runtime-list";
 import { mountAgentRowSource, useStore, type State } from "../lib/store";
 import { connPhase } from "../lib/connection";
@@ -58,7 +58,8 @@ function tabRows(s: Pick<State, "sessions" | "sessionSummaries">, mid: string): 
   const complete = s.sessions[mid] ?? [];
   const seen = new Set(complete.map((row) => row.session_id));
   const combined = [...complete, ...s.sessionSummaries.filter((row) => row.machine_id === mid && !seen.has(row.session_id))];
-  const visible = combined.some((row) => row.hidden_by_directory) ? combined.filter((row) => !row.hidden_by_directory) : combined;
+  const dirVisible = combined.some((row) => row.hidden_by_directory) ? combined.filter((row) => !row.hidden_by_directory) : combined;
+  const visible = dirVisible.some((row) => row.session_hidden) ? dirVisible.filter((row) => !row.session_hidden) : dirVisible;
   return foldRows(visible).filter((row) => !row.assistant);
 }
 
@@ -68,9 +69,10 @@ function tabRows(s: Pick<State, "sessions" | "sessionSummaries">, mid: string): 
 export function useActiveKey(route: Route): string {
   const work = inWorkView(route);
   const shown = work ? route : sidebarRoute(route, sidebarPageOf(handoffFrom()));
+  const todosSplit = useTodosSplitReadOnly();
   return useStore((s) => {
     if (work) return "terminal";
-    if (shown.name !== "tab") return sidebarActiveKey(shown, s.assistant?.main);
+    if (shown.name !== "tab") return sidebarActiveKey(shown, s.assistant?.main, undefined, todosSplit);
     const pane = resolveTab(tabRows(s, shown.mid), shown);
     if (pane) return rowKey(pane);
     return shown.sid ? rowKey({ machine_id: shown.mid, session_id: shown.sid }) : "";
@@ -280,7 +282,7 @@ export function useNavPages(readInboxBadge = true) {
   const enabledBuiltInPages = projectLegacyHealthEnabled(pageKeys, rawEnabledPages) ?? rawEnabledPages;
   const { sections, more, keys: order } = arrangeSections(all, prefs, hiddenNavPages, enabledBuiltInPages, legacySidebar);
   const pages = sections.flatMap((s) => s.pages);
-  // the start page this load opened on, if it is not there after all, gives way to the main chat (lib/start-page.ts);
+  // the start page this load opened on, if it is not there after all, gives way to New chat (lib/start-page.ts);
   // To-dos split opens Tasks (lib/todos-split.ts)
   const starredKnown = stars !== undefined;
   useStartPageCheck((k) => all.some((p) => p.k === k) || (k === "health" && all.some((p) => p.k === "p:health/home")) || (split && k === "todos"), board !== null, starredKnown, slotManager, artifactsEnabled !== null);
@@ -602,7 +604,7 @@ export function useSidebarGlide(
         shownKey.current = openRowKey(rows.current, activeKey, lastKey.current);
         lastKey.current = activeKey;
         clearPendingScroll();
-        // a move from the pinned chip leaves the list's scroll alone (lib/sidebar-api.ts holdSidebarScroll)
+        // a move from the pinned chip, a bot row, Labs keep-place, or a sidebar todo/task entry leaves the list's scroll alone (lib/sidebar-api.ts)
         following.current = !sidebarScrollHeld(activeKey);
       }
     }

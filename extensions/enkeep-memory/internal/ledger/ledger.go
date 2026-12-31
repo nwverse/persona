@@ -99,9 +99,11 @@ const (
 
 // Hard promotion reason constants.
 const (
-	HardUserConfirmed     = "user_confirmed"
-	HardViolationPromoted = "violation_promoted"
-	HardSeedHard          = "seed_hard"
+	HardUserConfirmed       = "user_confirmed"
+	HardViolationPromoted   = "violation_promoted"
+	HardSeedHard            = "seed_hard"
+	HardSupervisorConfirmed = entry.HardReasonSupervisor
+	ConfirmedBySupervisor   = entry.ConfirmedBySupervisor
 )
 
 // PermissionPolarity constants classify whether a rule grants/relaxes or restricts/verifies permissions.
@@ -206,6 +208,7 @@ type LedgerRule struct {
 	ID          string   `json:"id"`                     // stable ID: lr-<hash10> / lg-<hash10> / lp-<hash10>
 	Kind        RuleKind `json:"kind"`                   // rule | guardrail | cognitive_pattern
 	Scope       string   `json:"scope"`                  // "global" | "project:<name>" | "runtime:<name>"
+	Executors   []string `json:"executors,omitempty"`    // optional supervisor allowlist: main | leader | worker | background
 	Polarity    string   `json:"polarity,omitempty"`     // act | check | communicate | route
 	Text        string   `json:"text"`                   // canonical full wording
 	CompactText string   `json:"compact_text,omitempty"` // curated compact wording for resident compilation
@@ -213,13 +216,14 @@ type LedgerRule struct {
 	Poles       []Pole   `json:"poles,omitempty"`
 
 	// Authority and confirmation state.
-	Status          RuleStatus `json:"status"`
-	Origin          string     `json:"origin"`                     // extracted | seed_confirmed | seed_hypothesis | user_authored | corroborated_clue
-	ConfirmedBy     string     `json:"confirmed_by,omitempty"`     // user | seed | evidence_auto
-	ConfirmedAt     string     `json:"confirmed_at,omitempty"`     // YYYY-MM-DD or RFC 3339
-	HardReason      string     `json:"hard_reason,omitempty"`      // user_confirmed | violation_promoted | seed_hard
-	GuardrailExempt bool       `json:"guardrail_exempt,omitempty"` // true only for pure interaction guardrails
-	MergedInto      string     `json:"merged_into,omitempty"`
+	Status              RuleStatus `json:"status"`
+	Origin              string     `json:"origin"`                 // extracted | seed_confirmed | seed_hypothesis | user_authored | corroborated_clue
+	ConfirmedBy         string     `json:"confirmed_by,omitempty"` // user | seed | evidence_auto
+	ConfirmedAt         string     `json:"confirmed_at,omitempty"` // YYYY-MM-DD or RFC 3339
+	SupervisorDecidedAt string     `json:"supervisor_decided_at,omitempty"`
+	HardReason          string     `json:"hard_reason,omitempty"`      // user_confirmed | violation_promoted | seed_hard
+	GuardrailExempt     bool       `json:"guardrail_exempt,omitempty"` // true only for pure interaction guardrails
+	MergedInto          string     `json:"merged_into,omitempty"`
 
 	// Deterministic stateful accumulators (always maintained by Go code).
 	EvidenceIDs     []string        `json:"evidence_ids,omitempty"`
@@ -239,6 +243,9 @@ type LedgerRule struct {
 	LastEvidenceAt  string          `json:"last_evidence_at"`
 	LastViolationAt string          `json:"last_violation_at,omitempty"`
 	UserEdited      bool            `json:"user_edited,omitempty"` // T0 user wording lock; curation never overwrites
+	// UserConfirmedText preserves the last user-confirmed wording when a
+	// supervisor later revises it. It is history, not a user-edit lock.
+	UserConfirmedText string `json:"user_confirmed_text,omitempty"`
 
 	// Optional scene-gating, retrieval subjects, and provenance metadata.
 	Categories  []string `json:"categories,omitempty"`
@@ -290,7 +297,7 @@ func ComputeRulePrivacyTier(r *LedgerRule, lookup entry.PrivacyLookup, relabelVe
 	exempt := r.GuardrailExempt && entry.CanExemptGuardrailTexts(r.Text, r.CompactText, r.Exception, r.Situation)
 	own, ownReason := entry.ClassifyOwnMeta("", "", r.OriginSpace, r.Categories, explicit, exempt, relabelVer, r.Text, r.CompactText, r.Exception, r.Situation)
 	mode := entry.DerivedRuleAuto
-	if r.UserEdited || r.Origin == "user_authored" || r.Origin == "seed_confirmed" || r.ConfirmedBy == "user" {
+	if r.UserEdited || entry.HasPrivacyOwnership(r.Origin, r.ConfirmedBy) {
 		mode = entry.DerivedRuleUserOwned
 	}
 	t, reason, _ := entry.ResolveDerivedTier(own, ownReason, mode, append(slices.Clone(r.EvidenceIDs), r.BoundClasses...), "", "", lookup, nil)

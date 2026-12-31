@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,14 +28,14 @@ func TestMainConversationAcceptsWithAnIdleViewer(t *testing.T) {
 	clock.advance(taskUserIdle + time.Minute)
 	setTaskViewer(t, s, agent.MachineID, agent.SessionID, true)
 
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": reviewAccepted})
+	reviewTask(t, s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted})
 	s.superviseWatch(ctx, time.Now().Add(cardlessSettle+time.Minute))
 
 	after := todoNow(s, todo.ID)
-	if after.DoneAt == nil || after.DoneBy != db.DoneByReview || after.Supervision.State != reviewAccepted {
+	if after.DoneAt == nil || after.DoneBy != db.DoneByReview || after.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("acceptance did not close the task: %+v", after)
 	}
-	if after.Supervision.CardlessToldAt != nil || slices.Contains(pendingKinds(s, todo.ID), sigCardlessWait) {
+	if after.Supervision.CardlessToldAt != nil || slices.Contains(pendingKinds(s, todo.ID), supervisequeue.SigCardlessWait) {
 		t.Fatal("acceptance left a cardless_wait signal")
 	}
 	if a := askOf(s, todo.ID); a != nil && (!a.Conclusion || a.AcceptedAt.IsZero()) {
@@ -61,7 +63,7 @@ func workedTask(t *testing.T) (*Service, *fakeHub, Todo) {
 func TestMainConversationCancelIgnoresAnOpenPage(t *testing.T) {
 	s, f, todo := workedTask(t)
 	setTaskViewer(t, s, "box", "s1", true)
-	got, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": reviewCancelled})
+	got, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewCancelled})
 	if err != nil || !strings.Contains(got, "cancelled and closed") {
 		t.Fatalf("cancellation with an open page: %q, %v", got, err)
 	}
@@ -92,7 +94,7 @@ func TestMainConversationCancelOfALedgerlessTodoIgnoresAnOpenPage(t *testing.T) 
 		proto.Item{ID: "answer", Role: "assistant", Kind: proto.KindText, Text: "Here is what I found."})
 	agent := todo.Agents[0]
 	setTaskViewer(t, s, agent.MachineID, agent.SessionID, true)
-	got, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": reviewCancelled})
+	got, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewCancelled})
 	if err != nil || !strings.Contains(got, "cancelled and closed") {
 		t.Fatalf("cancellation with an open page: %q, %v", got, err)
 	}
@@ -117,7 +119,7 @@ func TestMainConversationCancelOnlyHoldsForRecentOwnerInput(t *testing.T) {
 			} else {
 				s.markSeen(ctx, "box", "s1")
 			}
-			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": reviewCancelled})
+			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewCancelled})
 			if activity == "message" {
 				if err == nil || !strings.Contains(err.Error(), "cannot be closed") || todoNow(s, todo.ID).DoneAt != nil {
 					t.Fatalf("owner input did not hold the cancellation: %v", err)
@@ -171,11 +173,11 @@ func TestBackgroundAcceptWithViewerProtectsOwnerActivity(t *testing.T) {
 				}
 			}
 			_, err := runJSON(t, s, bg, "task_review", map[string]any{
-				"todo_id": todo.ID, "verdict": reviewAccepted, "checks": completeReviewChecks(todo),
+				"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "checks": completeReviewChecks(todo),
 			})
 			after := todoNow(s, todo.ID)
 			if tc.hold == "" {
-				if err != nil || after.DoneAt == nil || after.DoneBy != db.DoneByReview || after.Supervision.State != reviewAccepted {
+				if err != nil || after.DoneAt == nil || after.DoneBy != db.DoneByReview || after.Supervision.State != todobook.ReviewAccepted {
 					t.Fatalf("background acceptance did not close the task: %v, %+v", err, after.Supervision)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.hold) || after.DoneAt != nil {

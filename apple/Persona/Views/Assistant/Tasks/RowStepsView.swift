@@ -4,8 +4,13 @@ import SwiftUI
 /// opens its task), else its Agent's checklist, then the Agent's own words marked as the original, then Open Task.
 struct RowStepsView: View {
     var steps: RowSteps
+    /// Leading mark column width of the parent row (`Theme.Size.markM` by default; `Theme.Size.wellXS` for 28pt
+    /// `CodingAgentAvatar` rows in the In Progress tray).
+    var markWidth: CGFloat = Theme.Size.markM
     var onOpenTask: () -> Void
     var onOpenSubtask: (String) -> Void
+
+    private var textLead: CGFloat { TrayOpenTaskButton.lead(for: markWidth) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -18,12 +23,12 @@ struct RowStepsView: View {
                 }
                 .font(Theme.Font.caption)
                 .padding(.vertical, Theme.Space.xxs)
-                .padding(.leading, TrayOpenTaskButton.lead)
+                .padding(.leading, textLead)
                 .padding(.trailing, Theme.Space.m)
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("action-tray.original")
             }
-            TrayOpenTaskButton(action: onOpenTask)
+            TrayOpenTaskButton(markWidth: markWidth, action: onOpenTask)
         }
     }
 
@@ -45,7 +50,7 @@ struct RowStepsView: View {
                 Spacer(minLength: Theme.Space.s)
                 Text(s.state.label).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-            .padding(.leading, TrayOpenTaskButton.lead - Theme.Size.markM - Theme.Space.s)
+            .padding(.leading, textLead - Theme.Size.markM - Theme.Space.s)
             .padding(.trailing, Theme.Space.m)
             .tapTargetHeight()
             .contentShape(.rect)
@@ -75,7 +80,7 @@ struct RowStepsView: View {
                 Text(item.status.word).font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }
-        .padding(.leading, TrayOpenTaskButton.lead - Theme.Size.markM - Theme.Space.s)
+        .padding(.leading, textLead - Theme.Size.markM - Theme.Space.s)
         .padding(.trailing, Theme.Space.m)
         .padding(.vertical, Theme.Space.xxs)
         .accessibilityElement(children: .combine)
@@ -86,14 +91,19 @@ struct RowStepsView: View {
 
 /// Open Task under a row opened in place (Needs You's and In Progress'): a quiet word and its ›, under the row's words.
 struct TrayOpenTaskButton: View {
+    var markWidth: CGFloat = Theme.Size.markM
     var action: () -> Void
 
     /// Where a row's words start: its inset, its mark's column and the gap after it.
-    static let lead = Theme.Space.m + Theme.Size.markM + Theme.Space.s
+    static let lead = lead(for: Theme.Size.markM)
+
+    nonisolated static func lead(for markWidth: CGFloat) -> CGFloat {
+        Theme.Space.m + markWidth + Theme.Space.s
+    }
 
     var body: some View {
         HStack(spacing: Theme.Space.s) {
-            Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
+            Color.clear.scaledFrame(width: markWidth, height: 0).accessibilityHidden(true)
             Button(action: action) {
                 HStack(spacing: Theme.Space.xxs) {
                     Text("Open Task").lineLimit(1)

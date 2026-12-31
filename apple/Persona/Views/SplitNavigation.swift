@@ -59,10 +59,6 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     @State private var overlays: Bool?
     /// The list column as UIKit has it (`SplitColumnControl`): a finger moving it, the split's size as a turn lays it out.
     @State private var columnState = SplitColumnState()
-    /// User-adjusted sidebar width persisted per `listKey` (nil = default `Theme.Size.sidebarPhone` / `Theme.Size.sidebar`).
-    @State private var customSidebarWidth: CGFloat? = nil
-    /// The system's bars down the side (the open iPhone Duo on its side) beside the Sidebar layout's column: nothing is
-    /// above the columns there (`topPad`, #4853).
     @Environment(\.splitSideBars) private var sideBars
     /// Which horizontal edge carries the system's vertical side column on unfolded iPhone Duo landscape; nil elsewhere.
     @Environment(\.splitSideBarEdge) private var sideBarEdge
@@ -71,8 +67,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// Each column's settled top safe-area padding under side bars, computed from `SplitColumnState.topPad` (quantized,
     /// echo-guarded, and latched across interactive navigation transitions so `_UINavigationParallaxTransition` never
     /// triggers a safe-area feedback loop, #12777).
-    @State private var listPad: CGFloat = Theme.Space.l
-    @State private var pagePad: CGFloat = Theme.Space.l
+    @State private var listPad: CGFloat = SplitTopPadState.minimum
+    @State private var pagePad: CGFloat = SplitTopPadState.minimum
     /// Window bottom safe-area inset measured under side bars on unfolded iPhone Duo landscape, shared across both
     /// split columns so the left sidebar footer and right chat composer align on one crisp bottom baseline.
     @State private var windowSafeBottom: CGFloat = 0
@@ -100,7 +96,6 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             ? false
             : SplitListMemory.startsClosed(listKey)
         _columns = State(initialValue: startsClosed ? .detailOnly : SplitColumns.shown)
-        _customSidebarWidth = State(initialValue: SplitListMemory.savedWidth(listKey))
         #endif
     }
 
@@ -114,6 +109,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             .environment(\.splitDrawer, nil)
             .environment(\.splitSideBars, false)
             .environment(\.splitSideBarEdge, nil)
+            .environment(\.duoSideBarEdge, nil)
             .environment(\.duoTrailingActionRailShown, false)
             // Set again on this split's own list column (`layout`); a split inside keeps its own.
             .environment(\.splitOpen, nil)
@@ -129,10 +125,6 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     }
 
     #if os(iOS)
-    private var showsLeadingRail: Bool {
-        rootsSwap && columns == .detailOnly && unified != nil && unified?.part == .whole
-    }
-
     private var trailingActionRailEdge: HorizontalEdge? {
         DuoTrailingActionRailLayout.edge(
             isEnabled: duoTrailingActionRailEnabled,
@@ -197,10 +189,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
                 }
                 #endif
             }
-            .modifier(SidebarWidth(customWidth: customSidebarWidth))
-            #else
-            .modifier(SidebarWidth())
             #endif
+            .modifier(SidebarWidth())
     }
 
     private var regularDetailColumn: some View {
@@ -226,25 +216,20 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     }
 
     private var regularSplitContent: some View {
-        HStack(spacing: Theme.Space.flush) {
-            #if os(iOS)
-            // Place `DuoLeadingIconRail` outside `NavigationSplitView` so UIKit's navigation bars, `.searchable`,
-            // and segmented controls stay strictly inside `x >= 56 pt` and the rail icons have 0 pt Y-jitter
-            // across all pages (P0-4).
-            if showsLeadingRail, let unified {
-                DuoLeadingIconRail(state: unified) {
-                    setSidebarVisible(true)
-                }
-            }
-            #endif
-            NavigationSplitView(columnVisibility: $columns) {
-                regularSidebarColumn
-            } detail: {
-                regularDetailColumn
-            }
-            .navigationSplitViewStyle(.balanced)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        NavigationSplitView(columnVisibility: $columns) {
+            regularSidebarColumn
+        } detail: {
+            regularDetailColumn
         }
+        .navigationSplitViewStyle(.balanced)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #if os(iOS)
+        .background {
+            if listKey != nil {
+                SplitOpenContainerAnchor(state: columnState)
+            }
+        }
+        #endif
     }
 
     private var regularLayoutBase: some View {
@@ -256,13 +241,12 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
                 guard listKey == "sidebar.list" else { return }
                 let binding = $columns
                 let state = columnState
-                let hasRail = rootsSwap && unified != nil && unified?.part == .whole
                 FrameProbe.sidebarToggle = {
                     Self.applySidebarVisibility(
                         show: binding.wrappedValue == .detailOnly,
                         columns: binding,
                         columnState: state,
-                        hasLeadingRail: hasRail
+                        hasLeadingRail: false
                     )
                 }
             }
@@ -285,11 +269,18 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
 
     @ViewBuilder private var regularLayout: some View {
         #if os(iOS)
-        let leadingRail = showsLeadingRail
         let trailingEdge = trailingActionRailEdge
+        let expandedSideEdge = DuoExpandedReadingAreaLayout.sideBarEdge(
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            isRegularWidth: true,
+            sideBarEdge: sideBarEdge,
+            rootsSwap: rootsSwap,
+            sidebarPart: unified?.part
+        )
         regularLayoutBase
             .environment(\.duoRegularWindow, true)
-            .environment(\.leadingIconRailShown, leadingRail)
+            .environment(\.leadingIconRailShown, false)
+            .environment(\.duoSideBarEdge, expandedSideEdge)
             .environment(\.duoTrailingActionRailShown, trailingEdge != nil)
             .environment(\.duoExpandedSafeBottom, DuoExpandedBottomLayout.isActive(
                 isPhone: UIDevice.current.userInterfaceIdiom == .phone,
@@ -331,8 +322,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
             .onChange(of: sideBars) { _, on in
                 if !on {
                     columnState.topPad.reset()
-                    if listPad != Theme.Space.l { listPad = Theme.Space.l }
-                    if pagePad != Theme.Space.l { pagePad = Theme.Space.l }
+                    if listPad != SplitTopPadState.minimum { listPad = SplitTopPadState.minimum }
+                    if pagePad != SplitTopPadState.minimum { pagePad = SplitTopPadState.minimum }
                 }
             }
         #else
@@ -356,16 +347,14 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
         #endif
     }
 
-    /// Unified sidebar visibility toggle: uses `SplitColumnState.animateToggle` when paired with `DuoLeadingIconRail`
-    /// so `NavigationSplitView` and the rail commit in a single layout pass under one smooth GPU spring.
+    /// Unified sidebar visibility toggle.
     private func setSidebarVisible(_ show: Bool) {
         #if os(iOS)
-        let hasLeadingRail = rootsSwap && unified != nil && unified?.part == .whole
         Self.applySidebarVisibility(
             show: show,
             columns: $columns,
             columnState: columnState,
-            hasLeadingRail: hasLeadingRail
+            hasLeadingRail: false
         )
         #else
         let target: NavigationSplitViewVisibility = show ? SplitColumns.shown : .detailOnly
@@ -442,8 +431,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     }
 
     private func publishTopPads() {
-        let nextList = columnState.topPad.listPad(sideBars: sideBars, minimum: Theme.Space.l)
-        let nextPage = columnState.topPad.pagePad(sideBars: sideBars, minimum: Theme.Space.l)
+        let nextList = columnState.topPad.listPad(sideBars: sideBars, minimum: SplitTopPadState.minimum)
+        let nextPage = columnState.topPad.pagePad(sideBars: sideBars, minimum: SplitTopPadState.minimum)
         if abs(listPad - nextList) >= LayoutEchoGuard.tolerance { listPad = nextList }
         if abs(pagePad - nextPage) >= LayoutEchoGuard.tolerance { pagePad = nextPage }
     }
@@ -467,18 +456,11 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// The list column's control from UIKit (`SplitColumnControl`): slid by a finger where the list's shown state is kept
     /// (`listKey`). In the detail column, which is there while the list is away.
     private var columnControl: some View {
-        let hasRail = rootsSwap && unified != nil && unified?.part == .whole
-        return SplitColumnControl(
+        SplitColumnControl(
             drags: listKey != nil,
-            hasLeadingRail: hasRail,
-            railWidth: Theme.Shell.tabBarItemWidth,
-            state: columnState,
-            onWidthChange: { width in
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) { customSidebarWidth = width }
-                SplitListMemory.keepWidth(listKey, width: width)
-            }
+            hasLeadingRail: false,
+            railWidth: 0,
+            state: columnState
         ) { shown in
             var t = Transaction()
             t.disablesAnimations = true
@@ -494,7 +476,8 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
     /// color (the Agents list's own page color without one): its head and foot and the list are one surface, in dark mode too.
     private func drawerLayout(_ drawer: AssistantDrawer) -> some View {
         // With roots (#8359) the drawer's drag works at the root, and a pushed page's back swipe has the first page too.
-        AssistantDrawerLayout(drawer: drawer, enabled: firstPage, backdrop: columnColor ?? Theme.groupedPage, firstPages: !rootsSwap, sidebar: { sidebar }, page:
+        AssistantDrawerLayout(drawer: drawer, enabled: firstPage, backdrop: columnColor ?? Theme.groupedPage,
+                              firstPages: !rootsSwap, sideBars: sideBars, sidebar: { sidebar }, page:
             NavigationStack(path: $path) { empty.modifier(destinations) })
             .environment(\.splitDetail, SplitDetail(isFirstPage: firstPage, listHidden: true, drawer: true))
             .environment(\.splitShowList, showList.set(show: { drawer.open() }))
@@ -514,6 +497,7 @@ struct SplitNavigation<Sidebar: View, Empty: View, Destinations: ViewModifier>: 
 /// 3. Echo guard: any rapid `A -> B -> A` bounce within `LayoutEchoGuard.window` (0.5 s) is refused so layout cannot
 ///    loop even outside a tracked UIKit transition.
 nonisolated struct SplitTopPadState: Sendable {
+    static let minimum = Theme.Space.xl
     private(set) var listSafeTop: CGFloat = 0
     private(set) var pageSafeTop: CGFloat = 0
     private var listGuard: LayoutEchoGuard
@@ -628,39 +612,28 @@ enum SplitColumns {
     #endif
 }
 
-/// The list column's width: uses the user's divider-dragged width when set, falling back to `Theme.Size.sidebarPhone`
-/// on unfolded iPhone Duo and `Theme.Size.sidebar` on iPad.
 struct SidebarWidth: ViewModifier {
-    var customWidth: CGFloat? = nil
-
     func body(content: Content) -> some View {
         switch UIDevice.current.userInterfaceIdiom {
         case .mac:
             content.navigationSplitViewColumnWidth(min: Theme.Size.sidebarMin, ideal: Theme.Size.sidebar, max: Theme.Size.sidebarMax)
-                .background(edge)
         case .pad:
-            let w = customWidth ?? Theme.Size.sidebar
-            content.navigationSplitViewColumnWidth(w).background(edge)
+            content.navigationSplitViewColumnWidth(Theme.Size.sidebar).background(edge)
         case .phone:
-            #if DEBUG
-            let previewNarrow = UserDefaults.standard.pref(.debugShowSidebarCollapseOverlay)
-            let w = previewNarrow ? (Theme.Split.phoneCollapseThreshold - Theme.Space.l) : (customWidth ?? Theme.Size.sidebarPhone)
-            #else
-            let w = customWidth ?? Theme.Size.sidebarPhone
-            #endif
-            content.navigationSplitViewColumnWidth(w)
+            content.navigationSplitViewColumnWidth(Theme.Size.sidebarPhone)
         default: content
         }
     }
 
-    /// Where the column ends (`SidebarEdge`).
+    /// Where the column ends (`SidebarEdge`), measured in the split container's coordinate space.
     private var edge: some View {
-        GeometryReader { g in Color.clear.preference(key: SidebarEdge.self, value: g.frame(in: .global).maxX) }
+        GeometryReader { g in Color.clear.preference(key: SidebarEdge.self, value: g.frame(in: .named(SidebarEdge.space)).maxX) }
     }
 }
 
 /// Where the list column ends, for `SidebarTopFill`.
 struct SidebarEdge: PreferenceKey {
+    static let space = "persona.sidebar.split"
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
@@ -678,6 +651,7 @@ struct SidebarTopFill: ViewModifier {
     func body(content: Content) -> some View {
         if UIDevice.current.userInterfaceIdiom == .pad {
             content
+                .coordinateSpace(.named(SidebarEdge.space))
                 .onPreferenceChange(SidebarEdge.self) { edge = $0 }
                 .background(alignment: .topLeading) {
                     (color ?? Theme.sidebarBackdrop)
@@ -729,6 +703,10 @@ extension EnvironmentValues {
     @Entry var splitSideBars = false
     /// The specific horizontal edge where iOS draws vertical side bars on unfolded iPhone Duo landscape; nil elsewhere.
     @Entry var splitSideBarEdge: HorizontalEdge? = nil
+    /// Active horizontal side-bar edge propagated to detail pages inside unfolded iPhone Duo landscape Merged
+    /// (`SidebarRoot`) splits (`DuoExpandedReadingAreaLayout.sideBarEdge`); `nil` on Separate (`RootTabs`), portrait,
+    /// folded outer Duo, compact iPhones, and iPad.
+    @Entry var duoSideBarEdge: HorizontalEdge? = nil
     /// True when unfolded iPhone Duo landscape hosts New Chat, Search, and Settings in `DuoTrailingActionRail` inside
     /// the trailing system edge column, suppressing the left sidebar's bottom action footer.
     @Entry var duoTrailingActionRailShown = false
@@ -804,6 +782,113 @@ nonisolated enum DuoExpandedBottomLayout {
         ignoresContainerBottomSafeArea ? footerHeight : footerHeight + paneSafeBottom
     }
 }
+
+#if os(iOS)
+/// Expanded horizontal reading-area contract for unfolded iPhone Duo in landscape (`duoSideBarEdge != nil`, regular
+/// width, phone idiom, Merged `SidebarRoot` layout).
+///
+/// On unfolded iPhone Duo in landscape, iOS reserves an ~84 pt vertical system column along `duoSideBarEdge`
+/// (`.trailing` or rotated `.leading`) with the clock and signal/battery ring in its top corner. When the opt-in
+/// `DuoTrailingActionRail` is off (default), keeping only the top floating header (`AssistantTopBar` / `ChatView.sideHeader`)
+/// inside the horizontal safe area avoids the status-bar corner while letting the transcript, footer/composer, and
+/// new-conversation home below it ignore the container's `duoSideBarEdge` safe area and expand edge-to-edge with
+/// standard horizontal padding.
+///
+/// When `DuoTrailingActionRail` is active (`trailingActionRailShown == true`), or on Separate (`RootTabs`) layout,
+/// unfolded Duo portrait, folded outer Duo, compact iPhones, and iPad, expansion stays inactive (`nil`) so those
+/// postures remain unchanged.
+nonisolated enum DuoExpandedReadingAreaLayout {
+    /// Resolves the `duoSideBarEdge` environment value exposed by `SplitNavigation.regularLayout`.
+    static func sideBarEdge(
+        isPhone: Bool,
+        isRegularWidth: Bool,
+        sideBarEdge: HorizontalEdge?,
+        rootsSwap: Bool,
+        sidebarPart: UnifiedSidebar.Part?
+    ) -> HorizontalEdge? {
+        guard isPhone, isRegularWidth, rootsSwap, sidebarPart == .whole, let sideBarEdge else { return nil }
+        return sideBarEdge
+    }
+
+    /// Horizontal container safe-area edge that the chat reading area and composer expand into; `nil` when inactive
+    /// (not unfolded Duo landscape, inside a compact drawer or hosted sheet, or when `DuoTrailingActionRail` is shown).
+    static func expandedHorizontalEdge(
+        duoSideBarEdge: HorizontalEdge?,
+        trailingActionRailShown: Bool,
+        inDrawer: Bool = false,
+        isHosted: Bool = false
+    ) -> HorizontalEdge? {
+        guard let duoSideBarEdge, !trailingActionRailShown, !inDrawer, !isHosted else { return nil }
+        return duoSideBarEdge
+    }
+
+    /// Combined container safe-area edges to ignore on `ChatView.chatPane` and `NewConversationHome`.
+    static func ignoredContainerEdges(
+        ignoresBottom: Bool,
+        expandedEdge: HorizontalEdge?
+    ) -> Edge.Set {
+        var edges: Edge.Set = []
+        if ignoresBottom { edges.insert(.bottom) }
+        if let expandedEdge {
+            edges.insert(expandedEdge == .trailing ? .trailing : .leading)
+        }
+        return edges
+    }
+
+    /// Whether an Agent chat (`style == .dev`) hides the vertical system toolbar (`sideBarItems`) and hosts its actions
+    /// in the top `ConversationCapsuleTopBar` (`sideHeaderCapsule`) so system pills never float over expanded messages.
+    static func usesHeaderCapsuleOnly(
+        isDevStyle: Bool,
+        expandedEdge: HorizontalEdge?,
+        backgroundActivity: Bool,
+        isHosted: Bool
+    ) -> Bool {
+        isDevStyle && expandedEdge != nil && !backgroundActivity && !isHosted
+    }
+
+    /// Effective chat width reported to `MessageMenu.areaWidth` when `chatPane` expands into `expandedEdge`.
+    static func effectiveAreaWidth(
+        safeWidth: CGFloat,
+        safeAreaInsets: EdgeInsets,
+        expandedEdge: HorizontalEdge?
+    ) -> CGFloat {
+        guard let expandedEdge else { return safeWidth }
+        let extra = expandedEdge == .trailing ? safeAreaInsets.trailing : safeAreaInsets.leading
+        return safeWidth + max(0, extra)
+    }
+
+    /// Readable max-width for chat transcript rows and footer controls (`ChatView.readingMeasure`).
+    /// Uses `.infinity` on active Duo landscape expanded reading area so expanded content fills the pane cleanly
+    /// without an artificial centered cap; preserves `duoReadableWidth` (880 pt) on Duo portrait / with trailing rail
+    /// and `readableWidth` (760 pt) / `wideReadableWidth` (1024 pt) on iPad.
+    static func chatReadingMeasure(
+        isPhone: Bool,
+        isDevWorkspaceSplit: Bool,
+        expandedEdge: HorizontalEdge?,
+        wideWidth: Bool
+    ) -> CGFloat {
+        if isDevWorkspaceSplit || expandedEdge != nil { return .infinity }
+        if wideWidth { return ChatView.wideReadableWidth }
+        return isPhone ? ChatView.duoReadableWidth : ChatView.readableWidth
+    }
+
+    /// Whether Markdown prose blocks lift the 680 pt `MarkdownProse.measure` cap to fill expanded assistant bubbles
+    /// on unfolded iPhone Duo landscape (`isPhone` with `readingMeasure >= duoReadableWidth`), while keeping the
+    /// comfortable 680 pt reading measure intact on iPad and macOS (#41211).
+    static func usesUnboundedProse(isPhone: Bool, readingMeasure: CGFloat) -> Bool {
+        isPhone && readingMeasure >= ChatView.duoReadableWidth
+    }
+
+    /// Readable max-width for `NewConversationHome` (`ShellHome` welcome scroll and `StarterComposer` footer).
+    static func homeReadingMeasure(
+        isShell: Bool,
+        expandedEdge: HorizontalEdge?
+    ) -> CGFloat {
+        if isShell && expandedEdge != nil { return .infinity }
+        return ChatView.readableWidth
+    }
+}
+#endif
 
 /// Brings a `SplitNavigation`'s list column back, or (the Sidebar layout's Persona page, its sidebar button, #6332)
 /// folds it away.
@@ -980,30 +1065,6 @@ struct SplitListMemory: ViewModifier {
 
     /// Each list's closed as last kept, by key (`startsClosed`).
     private static var keptClosed: [String: Bool] = [:]
-    /// Cached user-resized sidebar width by key (read once per key, written only when a drag settles — P2).
-    private static var keptWidth: [String: CGFloat] = [:]
-
-    static func savedWidth(_ key: String?) -> CGFloat? {
-        guard let key, UIDevice.current.userInterfaceIdiom == .pad || UIDevice.current.userInterfaceIdiom == .phone else { return nil }
-        if let cached = keptWidth[key] { return cached > 0 ? cached : nil }
-        let stored = CGFloat(UserDefaults.standard.pref(.splitListWidth(listKey: key)))
-        let model = SidebarDragResizeModel.current(containerWidth: 0)
-        if stored >= model.minWidth, stored <= model.maxWidth {
-            keptWidth[key] = stored
-            return stored
-        }
-        keptWidth[key] = 0
-        return nil
-    }
-
-    static func keepWidth(_ key: String?, width: CGFloat) {
-        guard let key, width.isFinite, width > 0 else { return }
-        let rounded = width.rounded()
-        guard keptWidth[key] != rounded else { return }
-        keptWidth[key] = rounded
-        UserDefaults.standard.setPref(Double(rounded), for: .splitListWidth(listKey: key))
-    }
-
     private var shown: Bool { columns != .detailOnly }
 
     func body(content: Content) -> some View {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,8 +25,8 @@ func gateReadDefaultNode(t *testing.T) (*Node, *fakeHub, proto.AssistantLark) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.setPolicy(cfg, time.Now().Add(time.Hour))
-	n.processes.Register(testThread, "", &assistantProc{id: testThread, agent: "claude", exited: make(chan struct{})})
-	n.persistModes(testThread, proto.ModeDefault, "")
+	n.processes.Register(testThread, "", testProc(agentexec.ProcessStart{ID: testThread, Agent: "claude"}))
+	n.writeModes(testThread, "", proto.ModeDefault, "", false, false)
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
 	return n, fh, cfg
 }
@@ -71,7 +72,7 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 				t.Run(mode+"/"+method+"/"+rules.name, func(t *testing.T) {
 					n, fh, _ := gateReadDefaultNode(t)
 					n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Rules = rules.rules })
-					n.persistModes(testThread, mode, "")
+					n.writeModes(testThread, "", mode, "", false, false)
 					fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(true)} }
 					decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex "+method+" /messages/om_1/recall",
 						proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
@@ -98,11 +99,11 @@ func TestCommandGateDeletionGETAndHEADStillConfirm(t *testing.T) {
 
 func TestCommandGateConfirmedReadIsNotLabelledAWrite(t *testing.T) {
 	n, fh, cfg := gateReadDefaultNode(t)
-	call := larkCall{Gate: 0, Method: "GET", Path: "/links/open"}
+	call := larkgate.LarkCall{Gate: 0, Method: "GET", Path: "/links/open"}
 	if got := larkgate.LarkDecision(cfg, call); got != "confirm" {
 		t.Fatalf("explicit read rule = %q, want confirm", got)
 	}
-	if summary := larkgate.LarkSummary(cfg.Gates, []larkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
+	if summary := larkgate.LarkSummary(cfg.Gates, []larkgate.LarkCall{call}); !strings.Contains(summary, "读操作") || strings.Contains(summary, "写操作") {
 		t.Fatalf("read card summary = %q, want a read, not a write", summary)
 	}
 	decision, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), "ex GET /links/open",

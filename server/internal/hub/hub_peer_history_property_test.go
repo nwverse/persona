@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,13 +19,16 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"math/rand/v2"
 )
 
 // Use the member's real reverse proxy and the primary's peer ingress without
@@ -35,7 +38,7 @@ func historyMember(primary *Hub) *Hub {
 	id := primary.hubID()
 	member.peerComponent().SetGroupState(federation.Group{Center: id})
 	l := historyLink(member, id, "member", "current")
-	member.setupPeerHTTP(l)
+	member.peerComponent().SetupPeerHTTP(l)
 	l.Proxy.Transport = registrationTransport(func(r *http.Request) (*http.Response, error) {
 		w := httptest.NewRecorder()
 		primary.servePeerHTTP(w, r)
@@ -239,7 +242,7 @@ func TestPeerHistory(t *testing.T) {
 		keys := make([]string, 12)
 		for i := range keys {
 			keys[i] = fmt.Sprintf("jd_example_%d", i)
-			if _, ok, err := h.lookupToken(t.Context(), keys[i]); ok || err != nil {
+			if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), keys[i], h.credentialLookupDeps()); ok || err != nil {
 				t.Fatal("unexpected initial credential")
 			}
 		}
@@ -255,7 +258,7 @@ func TestPeerHistory(t *testing.T) {
 			}
 			known[k] = true
 			for _, key := range keys {
-				_, ok, err := h.lookupToken(t.Context(), key)
+				_, ok, err := h.devtok.devices.Resolve[principal](t.Context(), key, h.credentialLookupDeps())
 				if err != nil || ok != known[key] {
 					t.Fatalf("cached import decision for %s: %v, %v", key, ok, err)
 				}
@@ -314,7 +317,7 @@ func TestPeerHistory(t *testing.T) {
 						t.Fatal(err)
 					}
 				case 1:
-					if _, ok, err := h.lookupToken(t.Context(), "jd_example_absent"); ok || err != nil {
+					if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), "jd_example_absent", h.credentialLookupDeps()); ok || err != nil {
 						t.Fatal("unexpected identity")
 					}
 				case 2:
@@ -341,7 +344,7 @@ func TestPeerHistory(t *testing.T) {
 			case 1:
 				h.peerComponent().SetPeer(db.Peer{HubID: "other", CredentialID: "new"})
 			case 2:
-				h.devtok.revokedIDs = map[string]time.Time{"current": time.Now()}
+				h.devtok.devices.Revoke("current")
 			}
 			err := h.peerComponent().RegisterLink(l)
 			if (err == nil) != (transition == 3) || (h.peerComponent().PeerLinkTo("other") == l) != (transition == 3) {

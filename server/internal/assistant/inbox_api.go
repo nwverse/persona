@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"strconv"
 	"strings"
@@ -205,7 +206,7 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		if in.ExpectedSender != "" {
-			if !validMessageIdentity(in.ExpectedSender) {
+			if !standing.ValidIdentity(in.ExpectedSender) {
 				apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-outbound.scope_changed"))
 				return
 			}
@@ -425,7 +426,7 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 	if done {
 		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
-	return b.SnapshotListedOf(w.Item()), nil
+	return b.ListedFor(w.Ref()), nil
 }
 
 // ---- what the hub asks of the inbox ----

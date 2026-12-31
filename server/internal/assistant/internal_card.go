@@ -87,22 +87,15 @@ type turnInput struct {
 func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction) turnInput {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	// Always read live turn items from the runtime: an active first turn (for example an Antigravity session whose
 	items, read := s.lastTurnItems(withLiveHistoryRead(ctx), s.canonical(ix.MachineID), ix.SessionID)
 	if !read || len(items) == 0 {
 		return turnInput{err: errors.New("unattended permission turn unavailable")}
 	}
 	owner, background, err := cardpolicy.ScanPermissionTurnItems(items)
-	if err != nil {
-		return turnInput{err: err}
+	if err == nil && !owner && !background {
+		err = errors.New("unattended permission has no current input")
 	}
-	if owner {
-		return turnInput{owner: true}
-	}
-	if !background {
-		return turnInput{err: errors.New("unattended permission has no current input")}
-	}
-	return turnInput{}
+	return turnInput{owner: owner, err: err}
 }
 
 // ownerStartedSupervisorPermission: a supervising conversation (main, background supervisor, leader) asks for a tool
@@ -159,17 +152,8 @@ func (s *Service) unattendedAssistantConversation(ctx context.Context, machine, 
 			return true
 		}
 	}
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	o := b.m[sid]
-	if o == nil || o.MachineID != "" && s.canonical(o.MachineID) != machine {
-		return false
-	}
-	return cardpolicy.UnattendedOriginKind(o.Origin)
+	o, _ := s.origins().Of(ctx, sid)
+	return o.OnMachine(machine, func(machine, noted string) bool { return s.canonical(noted) == machine }) && cardpolicy.UnattendedOriginKind(o.Kind())
 }
 
 // internalReviewer never sends an approval back to the conversation that raised
@@ -201,7 +185,7 @@ func (s *Service) internalReviewerFor(ctx context.Context, ix proto.Interaction,
 		// Main's own cards fail closed without an independent reviewer: returning Main would self-approve.
 		return "", machine
 	}
-	// A standalone unattended OriginInbox card offloads to the independent background reviewer; unknown ownership or
+	// A standalone unattended conversationhistory.OriginInbox card offloads to the independent background reviewer; unknown ownership or
 	if cardpolicy.OffloadInboxToBackground(s.inboxRouteFacts(ctx, ix, d.ownership)) {
 		if id, machine, ok := s.resolveBackgroundReviewer(ctx, ix.SessionID); ok {
 			return id, machine
@@ -215,7 +199,7 @@ func (s *Service) internalReviewerFor(ctx context.Context, ix proto.Interaction,
 
 // inboxRouteFacts gathers the live origin and turn proofs for the pure offload decision.
 func (s *Service) inboxRouteFacts(ctx context.Context, ix proto.Interaction, ownership cardpolicy.InboxOwnership) cardpolicy.InboxRouteFacts {
-	inbox, known := s.inboxOrigin(ctx, ix.MachineID, ix.SessionID)
+	inbox, known := s.origins().Inbox(ctx, ix.MachineID, ix.SessionID)
 	permission, turnKnown, unattended := false, false, false
 	if ix.Kind == proto.IxPermission {
 		permission = true
@@ -292,8 +276,8 @@ func (s *Service) reconcileStaleBackgroundRungs(ctx context.Context, cfg Setting
 	for _, id := range s.background.OutgrownIDs() {
 		add(id)
 	}
-	// The outgrown retirement reservation (relayBook.replacing[id] > 0) is concrete evidence too.
-	for _, id := range s.relays.replacingRefs().Keys() {
+	// The outgrown retirement reservation is concrete evidence too.
+	for _, id := range s.relays.RetiringKeys() {
 		add(id)
 	}
 	for old := range stale {

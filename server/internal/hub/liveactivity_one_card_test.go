@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // #12982: one Fleet card per phone, and no Allow / Deny the Lock Screen cannot explain.
@@ -15,14 +16,14 @@ import (
 func TestFleetForDeviceDropsButtonsWithoutDetails(t *testing.T) {
 	st := FleetState{Phase: "needsYou", NeedsYou: 1, Items: []FleetItem{{ID: "m/s", Title: "Infra lead", Kind: "permission",
 		Detail: "Mark the to-do done", Interaction: "ix_1"}}}
-	hidden := forDevice(st, NotifyPrefs{LiveActivity: true}, FleetStats{})
+	hidden := forDevice(st, push.NotifyPrefs{LiveActivity: true}, FleetStats{})
 	if hidden.Items[0].Interaction != "" {
 		t.Fatalf("details off keeps the buttons: %+v", hidden.Items[0])
 	}
 	if st.Items[0].Interaction != "ix_1" {
 		t.Fatal("forDevice changed the shared fleet")
 	}
-	shown := forDevice(st, NotifyPrefs{LiveActivity: true, LockDetails: true}, FleetStats{})
+	shown := forDevice(st, push.NotifyPrefs{LiveActivity: true, LockDetails: true}, FleetStats{})
 	if shown.Items[0].Interaction != "ix_1" || hidden.NeedsYou != 1 || hidden.Items[0].Title != "Infra lead" {
 		t.Fatalf("details on: %+v / %+v", shown.Items[0], hidden)
 	}

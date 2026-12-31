@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
@@ -612,7 +613,7 @@ func TestDecisionStoryFirstPostSaveFailureRetriesWithoutRestart(t *testing.T) {
 	})
 	relinkStoryBrief(t, s, todo.ID, "Retry after story write failure", "Transient storage")
 	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.State = reviewNeedsUser
+	s.todos.todos[todo.ID].Supervision.State = todobook.ReviewNeedsUser
 	s.todos.mu.Unlock()
 	cur := todoNow(s, todo.ID)
 	ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve", CostOfWaiting: "One window",
@@ -649,11 +650,11 @@ func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, f, todo, _, _ := conclusionServiceOn(t, st, true)
 			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Supervision.State = reviewNeedsUser
+			s.todos.todos[todo.ID].Supervision.State = todobook.ReviewNeedsUser
 			s.todos.mu.Unlock()
 			cur := todoNow(s, todo.ID)
 			if strings.HasSuffix(kind, "old park") {
-				cur.Supervision = &Supervision{State: reviewNeedsUser, Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}}
+				cur.Supervision = &Supervision{State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority}}}
 			}
 			ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
 			acceptancetest.Claim(s.accept, todo.ID)
@@ -693,7 +694,7 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 	cur := s.todos.todos[todo.ID]
 	cur.Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "Keep the rollout safe", Reason: "The release window is open"}}
 	cur.StateRevision = 42
-	cur.Supervision.State = reviewNeedsUser
+	cur.Supervision.State = todobook.ReviewNeedsUser
 	s.todos.todos[todo.ID] = cur
 	s.todos.mu.Unlock()
 	ask := acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: at, Headline: "Hold the release?",
@@ -710,7 +711,7 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 		current, _ := s.todoNow(todo.ID)
 		t.Fatalf("persisted decision missing from owner projection: decide=%t open=%t stale=%t waits=%t state=%+v ask=%+v",
 			ask.IsDecision(), ask.Open(taskFacts(current)), ask.Stale(taskFacts(current)),
-			ask.Waits(taskFacts(current), s.settings(ctx).OrchestrationPolicy, false), current.Supervision, ask)
+			ask.Waits(taskFacts(current), s.settings(ctx).Permissions.SavedPolicy(), false), current.Supervision, ask)
 	}
 	shared, err := taskWorkspaceOf(s).TodoStory(ctx, todo.ID)
 	if err != nil {
@@ -1104,7 +1105,7 @@ func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
 			if _, err := confirmTestFindings(s, todo.ID, r.Version, disposition); err != nil {
 				t.Fatalf("confirmTestFindings failed while decision open: %v", err)
 			}
-			if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": reviewAccepted, "user_check": true}); err != nil {
+			if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true}); err != nil {
 				t.Fatalf("accepting parent investigation with open 150-rune finding decision failed: %v", err)
 			}
 		})
@@ -1356,7 +1357,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 	if err := json.Unmarshal([]byte(js), &card); err != nil {
 		t.Fatal(err)
 	}
-	wantDeadline := askDeadlineText(&ask, i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
+	wantDeadline := askDeadlineText(&ask, i18n.En, s.location(context.Background()), time.Now(), todo.Agents, false)
 	if wantDeadline == "" {
 		t.Fatal("expected non-empty auto-take deadline text")
 	}
@@ -1414,7 +1415,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 			},
 			CostOfWaiting: "Delays tomorrow's 13:17 slot.", AskedAt: time.Now().UTC(),
 		}
-		wantLongDeadline := askDeadlineText(&longAsk, i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
+		wantLongDeadline := askDeadlineText(&longAsk, i18n.En, s.location(context.Background()), time.Now(), todo.Agents, false)
 		if n := utf8.RuneCountInString(wantLongDeadline); n <= decisionCardMetaMaxRunes {
 			t.Fatalf("expected deadline len > %d to exercise Meta overflow fallback, got %d (%q)", decisionCardMetaMaxRunes, n, wantLongDeadline)
 		}
@@ -1472,7 +1473,7 @@ func TestDecisionM2ConsumerConsistency(t *testing.T) {
 			ID: "todo_restated",
 			Supervision: &Supervision{
 				Reviews: []TaskReview{{
-					Verdict: reviewNeedsUser, WhyOwner: whyPriority,
+					Verdict: todobook.ReviewNeedsUser, WhyOwner: whyPriority,
 					Reason:        longQ, // pre-M2 persisted record without Headline
 					OwnerResponse: respondDecideYourself,
 				}},
@@ -1485,7 +1486,7 @@ func TestDecisionM2ConsumerConsistency(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := restated(todo, reviewNeedsUser, d); err == nil {
+		if err := restated(todo, todobook.ReviewNeedsUser, d); err == nil {
 			t.Fatal("restated failed to reject repeated >120-rune decision against legacy prev.Reason")
 		}
 	})
@@ -1870,7 +1871,7 @@ func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T
 			})
 
 			waitsForReview(t, s, f, todo.ID, "Ready for decision.")
-			s.sendReports() // the turn's own progress report is not one of the decision's cards
+			waitReportQueue(t, s) // the turn's own progress report is not one of the decision's cards
 			before := len(posts())
 			reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict": "needs_user", "why_owner": whyVisible, "headline": tc.headline, "evidence_detail": metricsDetail,

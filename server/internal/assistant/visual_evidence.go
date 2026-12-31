@@ -13,14 +13,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/localimage"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Visual HITP Acceptance Evidence Gate: structured visual verification artifacts
@@ -47,9 +46,6 @@ var (
 	// visualEvidenceTotalTimeout bounds total visual-evidence preparation time before card send.
 	visualEvidenceTotalTimeout = 10 * time.Second
 )
-
-// visualLink is one preview, recording, dashboard, diff, or report direct link (http/https only).
-type visualLink = proto.TodoCardLink
 
 // todoVisualEvidence is the sanitized client-facing visual evidence payload exposed on todoAsk.
 // It deliberately omits raw local filesystem paths, machine IDs, and internal upload error markers.
@@ -602,18 +598,10 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 		img, err = st.TodoImageContent(ctx, t.ID, imageID)
 	} else {
 		// The storeless book keeps the bytes privately; copyTodoLocked deliberately does not carry them.
-		s.todos.mu.RLock()
-		cur := s.todos.todos[t.ID]
-		if cur != nil {
-			img.Data = cur.imageData[imageID]
-			for _, meta := range cur.Images {
-				if meta.ID == imageID {
-					img.Mime, img.Name = meta.Mime, meta.Name
-					break
-				}
-			}
+		name, mime, data, found := s.todos.imageData(t.ID, imageID)
+		if found {
+			img.Name, img.Mime, img.Data = name, mime, data
 		}
-		s.todos.mu.RUnlock()
 		if len(img.Data) == 0 {
 			err = db.ErrTodoImageNotFound
 		}
@@ -632,6 +620,12 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 		name = "todo-image"
 	}
 	return name, img.Data, nil
+}
+
+func (b *todoBook) imageData(todoID, imageID string) (string, string, []byte, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.ImageData(b.todos, todoID, imageID)
 }
 
 func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss acceptance.VisualScreenshot) (name string, data []byte, errCode string, err error) {
@@ -675,7 +669,7 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss acce
 	// evidence path. It must not silently skip the scratch allow-list (#28964).
 	targetsHub := reqMachine == "" || hubMachine != "" && s.sameMachine(reqMachine, hubMachine)
 	// Owner-gated arbitrary host path (#33507): off by default; content/size/symlink/credential checks apply.
-	if targetsHub && settings.BoolOn(s.settings(ctx).VisualEvidenceAnyPath) {
+	if targetsHub && s.settings(ctx).Evidence.AnyPath() {
 		return localimage.ReadArbitraryHub(cleanPath, s.decisionScratchRoot, s.visualEvidenceRoot)
 	}
 	// When a hub-local artifact root is configured and the request targets the local hub (either
@@ -702,8 +696,8 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss acce
 	// Never read uncontained arbitrary paths from the assistant host's filesystem or personal home
 	// directories. Remote agent artifacts require an absolute canonical path strictly inside a
 	// task-bound agent's working directory (TodoAgent.Cwd) and are fetched via node file.chunk RPC
-	// (which also enforces node/pathguard.go secret protections; note PERSONA_HOME/task-workspaces
-	// and repos are node-internal control directories kept off-limits by pathguard.go).
+	// (which also enforces node/pathguard.go secret protections; note task-workspaces and repos
+	// under PERSONA_HOME or PERSONA_WORK_DIR are node-internal control directories kept off-limits).
 	if !strings.HasPrefix(cleanPath, "/") {
 		return "", nil, "invalid_path", errors.New("remote image path must be an absolute path inside the task workspace")
 	}

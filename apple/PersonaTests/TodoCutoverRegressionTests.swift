@@ -672,6 +672,40 @@ struct TodoCutoverRegressionTests {
         #expect(store.countsSource.counts.sections[.needsYou] == 0)
     }
 
+    /// A list read is prepared off the main actor (#51159): a run card answered while it is prepared must not come back
+    /// from the snapshot taken before the wait. The cards are read again when it lands, and again after the detail reads.
+    @Test func aCardAnsweredWhileTheListIsPreparedStaysAnswered() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        hub.on("GET", "/api/v1/tasks") { _ in
+            Data(self.taskList([self.taskSummary("t1", phase: "idle")]).utf8)
+        }
+        hub.on("GET", "/api/v1/tasks/t1", json: #"""
+            {"task":{"id":"t1","manager":"work","title":"Ship","phase":"idle",
+             "updated_at":"2026-12-21T08:00:00Z","created_at":"2026-12-20T08:00:00Z",
+             "agents":[{"machine_id":"m1","session_id":"s1","title":"Agent"}]}}
+            """#)
+        var question = Interaction(id: "ix-q", machineID: "m1", sessionID: "s1", kind: .question)
+        question.questions = [Question(question: "Which option?", header: nil, multiSelect: false, options: [])]
+        // The first look at the cards is the one taken before the list is prepared; the owner answers right after it.
+        var asked = 0, reading = false
+        let store = store(hub, interactions: {
+            guard reading else { return [] }
+            asked += 1
+            return asked == 1 ? [question] : []
+        })
+        defer { store.forget() }
+
+        reading = true
+        await store.refresh(api: hub.client)
+        #expect(asked >= 2, "the cards were looked at again after the wait")
+        #expect(store.views["t1"]?.asks == nil, "the answered card is not built back into the view")
+        #expect(store.views["t1"]?.section != .needsYou)
+        #expect(store.runtimeInteractions.isEmpty, "the cards held are the current ones, not the snapshot")
+        #expect(store.countsSource.counts.sections[.needsYou] ?? 0 == 0)
+    }
+
     @Test func failedCoreDetailVersionIsRetriedAndMissingRowIsCached() async throws {
         let hub = FakeHub()
         hub.taskRouteFeatures = features
@@ -781,7 +815,7 @@ struct TodoCutoverRegressionTests {
         #expect(hub.sent("PUT", "/api/v1/modules/personal-todos/items/t1/someday").isEmpty)
     }
 
-    @Test func deferredCoreTaskStaysInSomedayAndCanClearThroughLegacyRoute() async throws {
+    @Test func deferredCoreTaskStaysInSomedayAndClearsThroughTaskRoute() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var task = TodoItem(id: "t1", title: "Ship",
                             somedayUntil: now.addingTimeInterval(86_400))
@@ -793,13 +827,159 @@ struct TodoCutoverRegressionTests {
         let view = CoreTaskViewBuilder.view(for: task, now: now)
         #expect(view.phase == .someday && view.section == .someday && view.reason == .deferred)
 
+        let taskReply = #"{"task":{"id":"t1","manager":"assistant","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z","quiet":false}}"#
+        let legacyReply = #"{"todo":{"id":"t1","title":"Ship"}}"#
+        let op = UUID()
+
+        // The task route is tried first and its Task receipt clears the deferral without the legacy route.
         let hub = FakeHub()
         hub.taskRouteFeatures = features
-        hub.on("DELETE", "/api/v1/todos/t1/someday", json: #"{"todo":{"id":"t1","title":"Ship"}}"#)
-        let cleared = try await hub.client.clearSomeday(id: "t1", domain: .task)
-        #expect(cleared.somedayUntil == nil)
-        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").count == 1)
+        hub.on("DELETE", "/api/v1/tasks/t1/someday", json: taskReply)
+        let cleared = try await hub.client.clearSomeday(id: "t1", opID: op, domain: .task)
+        #expect(cleared.id == "t1" && cleared.somedayUntil == nil)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
         #expect(hub.sent("DELETE", "/api/v1/modules/personal-todos/items/t1/someday").isEmpty)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").first?.headers[OpRetry.header] == op.uuidString.lowercased())
+
+        // A provably absent route on an older hub falls back to the legacy twin with the same operation id.
+        let older = FakeHub()
+        older.taskRouteFeatures = features
+        older.on("DELETE", "/api/v1/todos/t1/someday", json: legacyReply)
+        let legacy = try await older.client.clearSomeday(id: "t1", opID: op, domain: .task)
+        #expect(legacy.id == "t1")
+        #expect(older.sent("DELETE", "/api/v1/todos/t1/someday").count == 1)
+        #expect(older.sent("DELETE", "/api/v1/tasks/t1/someday").count == 1)
+        #expect(older.sent("DELETE", "/api/v1/todos/t1/someday").first?.headers[OpRetry.header] == op.uuidString.lowercased())
+
+        // A handler business refusal is real: it must not replay the same write under the legacy route.
+        let refused = FakeHub()
+        refused.taskRouteFeatures = features
+        refused.on("DELETE", "/api/v1/tasks/t1/someday") { _ in
+            throw APIError(status: 404, message: "The task was not found.",
+                           fields: ["code": "task_not_found"])
+        }
+        await #expect(throws: APIError.self) {
+            _ = try await refused.client.clearSomeday(id: "t1", domain: .task)
+        }
+        #expect(refused.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
+    }
+
+    // MARK: TodoStore folding of the cleared legacy Someday mark (#34278)
+
+    private let somedayUntil = Date(timeIntervalSince1970: 1_800_086_400)
+
+    private func deferredTaskRow() -> TodoItem {
+        var task = TodoItem(id: "t1", title: "Ship", somedayUntil: somedayUntil)
+        task.itemType = .task
+        task.corePhase = "idle"
+        task.manager = "work"
+        return task
+    }
+
+    private func taskListWithoutSomeday() -> String {
+        taskList([taskSummary("t1", phase: "idle")])
+    }
+
+    private func taskDetailWithoutSomeday() -> String {
+        #"""
+        {"task":{"id":"t1","manager":"work","title":"Ship","notes":"",
+         "created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-21T08:00:00Z",
+         "quiet":false,"phase":"idle"}}
+        """#
+    }
+
+    private func coreWriteReply(priority: String? = nil) -> String {
+        var task: [String: Any] = [
+            "id": "t1", "manager": "work", "title": "Ship", "notes": "",
+            "created_at": "2026-12-20T08:00:00Z",
+            "updated_at": "2026-12-22T08:00:00Z", "quiet": false,
+        ]
+        if let priority { task["priority"] = priority }
+        return try! String(data: JSONSerialization.data(withJSONObject: ["task": task]), encoding: .utf8)!
+    }
+
+    /// The narrow Task receipt never carries `someday_until`, and Core list/detail reads omit it, so the store must
+    /// fold the successful clear locally; the mark must stay gone on the confirming list read.
+    @Test func taskSomedayClearFoldsLocalMarkAndStaysClearOnRelist() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("GET", "/api/v1/tasks") { _ in Data(self.taskListWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/tasks/t1") { _ in Data(self.taskDetailWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        hub.on("DELETE", "/api/v1/tasks/t1/someday", json: coreWriteReply())
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+
+        await store.refresh(api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == somedayUntil, "the cached legacy deferral is still shown")
+
+        try await store.clearSomeday(id: "t1", api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == nil)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
+
+        // The confirming read's list and detail omit the field; the folded clear must not be resurrected.
+        await store.refresh(api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == nil)
+    }
+
+    /// A handler refusal is a real error: the local deferral stays and no legacy replay happens.
+    @Test func taskSomedayClearBusinessErrorKeepsLocalMark() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("GET", "/api/v1/tasks") { _ in Data(self.taskListWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/tasks/t1") { _ in Data(self.taskDetailWithoutSomeday().utf8) }
+        hub.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        hub.on("DELETE", "/api/v1/tasks/t1/someday") { _ in
+            throw APIError(status: 404, message: "The task was not found.",
+                           fields: ["code": "task_not_found"])
+        }
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+        await store.refresh(api: hub.client)
+
+        await #expect(throws: APIError.self) {
+            try await store.clearSomeday(id: "t1", api: hub.client)
+        }
+        #expect(store.todo(id: "t1")?.somedayUntil == somedayUntil)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").isEmpty)
+    }
+
+    /// An unrelated narrow write (priority-only) must not clear the local Someday mark: only the explicit clear folds.
+    @Test func taskPriorityWriteKeepsLocalSomedayMark() async throws {
+        let hub = FakeHub()
+        hub.taskRouteFeatures = features
+        hub.on("PATCH", "/api/v1/tasks/t1", json: coreWriteReply(priority: "high"))
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+
+        _ = try await store.updatePlan(id: "t1", APIClient.TodoPlanChange(priority: "high"), api: hub.client)
+        #expect(store.todo(id: "t1")?.priority == "high")
+        #expect(store.todo(id: "t1")?.somedayUntil == somedayUntil)
+    }
+
+    /// An older hub without the task route keeps the legacy full-reply path; its row already drops the deferral.
+    @Test func legacyHubTaskSomedayClearKeepsFullReplyBehavior() async throws {
+        let hub = FakeHub()
+        var deferred = true
+        hub.on("GET", "/api/v1/todos") { _ in
+            let mark = deferred ? #","someday_until":"2026-12-29T00:00:00Z""# : ""
+            return Data(#"{"todos":[{"id":"t1","title":"Ship","manager":"work","item_type":"task"\#(mark)}]}"#.utf8)
+        }
+        hub.on("DELETE", "/api/v1/todos/t1/someday") { _ in
+            deferred = false
+            return Data(#"{"todo":{"id":"t1","title":"Ship","manager":"work","item_type":"task"}}"#.utf8)
+        }
+        let store = store(hub, cached: [deferredTaskRow()])
+        defer { store.forget() }
+        await store.refresh(api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil != nil)
+
+        try await store.clearSomeday(id: "t1", api: hub.client)
+        #expect(store.todo(id: "t1")?.somedayUntil == nil)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/someday").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/tasks/t1/someday").isEmpty)
     }
 
     @Test func coreSomedayReconcilesFromIdleEvidenceAndReopenTransitions() throws {

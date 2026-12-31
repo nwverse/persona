@@ -133,7 +133,7 @@ func (h *Hub) isSignedDeviceActive(ctx context.Context, id string) (bool, error)
 	if id == "" {
 		return true, nil
 	}
-	if h.isDeviceRevoked(id) {
+	if h.devtok.devices.Revoked(id) {
 		return false, nil
 	}
 	if h.store == nil {
@@ -159,7 +159,7 @@ func (h *Hub) isSignedDeviceActive(ctx context.Context, id string) (bool, error)
 			break
 		}
 	}
-	if active && h.isDeviceRevoked(id) {
+	if active && h.devtok.devices.Revoked(id) {
 		active = false
 	}
 	h.urlSign.mu.Lock()
@@ -276,7 +276,7 @@ func (h *Hub) canSignTarget(p principal, target *url.URL) bool {
 		scope := h.scopedDeviceRoute(syn)
 		return deviceAgentScope(scope) && slices.Contains(p.Scopes, scope)
 	case roleAnswer:
-		return allowed(p, http.MethodGet, target.Path)
+		return httpauth.Allowed(p.Role, http.MethodGet, target.Path)
 	default:
 		return false
 	}
@@ -371,7 +371,7 @@ func (h *Hub) verifySignedURL(r *http.Request) (principal, bool, error) {
 	if claims.R == roleReadOnly && claims.CE == 0 {
 		return principal{}, false, nil
 	}
-	if claims.K == tokenKindViewLink && !h.hasViewLinkID(claims.ID) {
+	if claims.K == httpauth.ViewLinkKind && !h.hasViewLinkID(claims.ID) {
 		return principal{}, false, nil
 	}
 	if claims.Reg && claims.ID != "" {

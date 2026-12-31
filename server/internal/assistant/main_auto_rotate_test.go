@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
-	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -128,13 +127,10 @@ func TestMainAutoRotateGates(t *testing.T) {
 		}},
 		{name: "folded approval before node update", turns: 100, setup: func(_ *testing.T, s *Service, row *proto.Session, _ time.Time) {
 			// Pending cards take their folded target from the last complete inventory, not the raw card.
-			s.fleet.foldMu.Lock()
 			child := proto.Session{SessionID: "side", ParentSessionID: row.SessionID}
 			child.SetParentMachineID(row.MachineID)
-			s.fleet.folds = fleetinventory.FoldFleet(map[string][]proto.Session{
-				row.MachineID: {{SessionID: row.SessionID}}, "side-machine": {child},
-			}, nil)
-			s.fleet.foldMu.Unlock()
+			s.foldInventory(row.MachineID, []proto.Session{*row, child})
+			s.foldInventory("side-machine", []proto.Session{child})
 			pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side"}})
 		}},
 	} {
@@ -171,16 +167,16 @@ func TestMainAutoRotateCarriesSummaryTasksAndGrants(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 	now := time.Now().UTC().Truncate(time.Second)
 	row := idleRotationFixture(t, s, f, now)
-	setSettings(t, s, func(v *Settings) { v.ConversationTagFilters = []string{"planning"} })
+	setSettings(t, s, func(v *Settings) { v.Groups.Set(nil, []string{"planning"}) })
 	checkProjection := func(step string) {
 		t.Helper()
 		var saved Settings
 		if ok, err := st.Setting(ctx, settingsKey, &saved); err != nil || !ok {
 			t.Fatalf("%s: read saved profile: present=%v err=%v", step, ok, err)
 		}
-		shown := s.settings(ctx).ConversationGroups
-		if saved.ConversationGroups != nil || len(shown) != 1 || shown[0].Tag != "planning" {
-			t.Fatalf("%s: filter-derived groups should be visible but not saved: saved=%#v shown=%v", step, saved.ConversationGroups, shown)
+		shown := s.settings(ctx).Groups.SavedGroups()
+		if saved.Groups.SavedGroups() != nil || len(shown) != 1 || shown[0].Tag != "planning" {
+			t.Fatalf("%s: filter-derived groups should be visible but not saved: saved=%#v shown=%v", step, saved.Groups.SavedGroups(), shown)
 		}
 	}
 	row.SetStartedAt(now.Add(-8 * 24 * time.Hour))

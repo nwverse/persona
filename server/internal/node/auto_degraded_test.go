@@ -3,9 +3,14 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +24,7 @@ func TestCursorPartialSelection(t *testing.T) {
 	hello["caps"].(map[string]any)["model"] = true
 	host := dialRuntime(t, n, hello)
 	id := "cursor-rt-partial"
-	n.state.put(id, sessionState{Launcher: cursorAgent, Cwd: "/tmp/proj", AppMode: proto.ModeDefault, Model: "m1", ModelEffort: "high"})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: cursorAgent, Cwd: "/tmp/proj", AppMode: proto.ModeDefault, Model: "m1", ModelEffort: "high"})
 	host.answer = func(method string, _ json.RawMessage) (any, error) {
 		if method == "session.modes" {
 			return map[string]any{"model": "m2"}, nil
@@ -34,7 +39,7 @@ func TestCursorPartialSelection(t *testing.T) {
 		}
 	}
 	call(map[string]any{"session_id": id, "model": "m2"})
-	if st, ok := n.state.get(id); !ok || st.Model != "m2" || st.ModelEffort != "" {
+	if st, ok := recordtest.Get(n.state, id); !ok || st.Model != "m2" || st.ModelEffort != "" {
 		t.Fatalf("model-only readback = %+v ok=%v", st, ok)
 	}
 	host.answer = func(method string, _ json.RawMessage) (any, error) {
@@ -44,8 +49,87 @@ func TestCursorPartialSelection(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 	call(map[string]any{"session_id": id, "effort": "low"})
-	if st, ok := n.state.get(id); !ok || st.Model != "m2" || st.ModelEffort != "low" {
+	if st, ok := recordtest.Get(n.state, id); !ok || st.Model != "m2" || st.ModelEffort != "low" {
 		t.Fatalf("effort-only readback = %+v ok=%v", st, ok)
+	}
+}
+
+// saidHello is a hand-made connection as it is once the node accepted its hello.
+func saidHello(h *runtimeConn) *runtimeConn {
+	h.acceptHello(h.hello)
+	return h
+}
+
+// readyAs is saidHello for a connection registered as runtime, running agent.
+func readyAs(h *runtimeConn, runtime, agent string) {
+	h.hello.Runtime, h.hello.Agent, h.ready = runtime, agent, true
+	saidHello(h)
+}
+
+// The agent a hello names decides, not the runtime id it is hosted under: a Cursor in Antigravity Desktop has its model
+// kept and said again, and its stops are marked as that host's are, until a message of its own.
+func TestNamedAgentOutranksItsHostsRuntimeID(t *testing.T) {
+	n, _ := runtimeNode(t)
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["name"], hello["launcher"], hello["agent"] = agyDesktopRuntimeID, "Antigravity", "cursor", cursorAgent
+	caps := hello["caps"].(map[string]any)
+	caps["model"], caps["modes"], caps["queue_send_now"] = true, true, true
+	host := dialRuntime(t, n, hello)
+	const id = "cursor-rt-hosted"
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: cursorAgent, Cwd: "/tmp/proj", Model: "m1"})
+	setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
+		return map[string]any{"ok": true, "model": "m2"}, nil
+	})
+	conn := n.runtimes.ready()[0]
+	if !conn.traits().stopMarks {
+		t.Error("the host's stops are no longer marked")
+	}
+	if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.modes", json.RawMessage(`{"session_id":"`+id+`","model":"m2"}`)); !handled || err != nil {
+		t.Fatalf("session.modes = handled=%v err=%v", handled, err)
+	}
+	if st, _ := recordtest.Get(n.state, id); st.Model != "m2" {
+		t.Errorf("model kept = %q, want m2", st.Model)
+	}
+	if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.send", json.RawMessage(`{"session_id":"`+id+`","text":"hi","origin_known":true}`)); !handled || err != nil {
+		t.Fatalf("session.send = handled=%v err=%v", handled, err)
+	}
+	if sent := host.got("session.send"); len(sent) != 1 || !strings.Contains(string(sent[0]), `"m2"`) {
+		t.Errorf("the message does not say the kept model: %s", sent)
+	}
+	n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, time.Now())}
+	if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.queue.send_now", json.RawMessage(`{"session_id":"agy-`+agyTestID+`"}`)); !handled || err != nil {
+		t.Fatalf("session.queue.send_now = handled=%v err=%v", handled, err)
+	}
+	if len(n.agyStopped) != 1 {
+		t.Error("Send now ended a stop mark, which only Antigravity's own does")
+	}
+}
+
+// A connection replaced while it answers a model change must not write over what its replacement kept since.
+func TestReplacedConnectionsLateModelIsNotKept(t *testing.T) {
+	n, _ := runtimeNode(t)
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["name"], hello["launcher"], hello["agent"] = "cursor-cli", "Cursor CLI", "cursor", cursorAgent
+	hello["caps"].(map[string]any)["model"], hello["caps"].(map[string]any)["modes"] = true, true
+	host := dialRuntime(t, n, hello)
+	const id = "cursor-rt-late"
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: cursorAgent, Cwd: "/tmp/proj", Model: "m1"})
+	conn := n.runtimes.ready()[0]
+	setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.modes" {
+			n.runtimes.mu.Lock()
+			conn.superseded = true
+			n.runtimes.mu.Unlock()
+			n.state.RecordRuntimeModelEffort(id, modelswitch.RuntimeModelChange(cursorAgent, "newer", "", "newer", ""))
+		}
+		return map[string]any{"ok": true, "model": "late"}, nil
+	})
+	_, _, _ = n.runtimeHandle(t.Context(), conn, "session.modes", json.RawMessage(`{"session_id":"`+id+`","model":"late"}`))
+	if got := len(host.got("session.modes")); got != 1 {
+		t.Fatalf("the old connection was asked %d times, want once", got)
+	}
+	if st, _ := recordtest.Get(n.state, id); st.Model != "newer" {
+		t.Fatalf("model kept = %q, want the replacement's", st.Model)
 	}
 }
 
@@ -94,7 +178,7 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 		if !n.autoDegradedOf("agy-degraded-1") {
 			t.Fatalf("expected autoDegradedOf=true after auto start degraded to bypass")
 		}
-		if st, _ := n.state.get("agy-degraded-1"); !st.AutoDegraded {
+		if st, _ := recordtest.Get(n.state, "agy-degraded-1"); !st.AutoDegraded {
 			t.Fatalf("expected persisted st.AutoDegraded=true, got %+v", st)
 		}
 
@@ -109,7 +193,7 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 		if n.autoDegradedOf("agy-native-bypass-1") {
 			t.Fatalf("native bypass start unexpectedly set auto_degraded=true")
 		}
-		if st, _ := n.state.get("agy-native-bypass-1"); st.AutoDegraded {
+		if st, _ := recordtest.Get(n.state, "agy-native-bypass-1"); st.AutoDegraded {
 			t.Fatalf("native bypass start persisted AutoDegraded=true: %+v", st)
 		}
 
@@ -149,7 +233,7 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 		if !n.autoDegradedOf("agy-external-1") {
 			t.Fatalf("in-memory auto_degraded not recorded")
 		}
-		if _, ok := n.state.personaStart("agy-external-1"); ok {
+		if _, ok := n.state.PersonaStart("agy-external-1"); ok {
 			t.Fatalf("setAutoDegraded fabricated personaStart for external session")
 		}
 	})
@@ -160,7 +244,7 @@ func TestAutoDegradedEndToEnd(t *testing.T) {
 		hello["runtime"], hello["name"], hello["launcher"], hello["agent"] = agyRuntimeID, "Antigravity", "agy", agyAgent
 		hello["caps"].(map[string]any)["modes"] = true
 		host := dialRuntime(t, n, hello)
-		n.state.put("agy-rt-mode-1", sessionState{Launcher: agyAgent, Cwd: "/tmp/proj", AppMode: proto.ModeDefault})
+		recordtest.Put(n.state, "agy-rt-mode-1", recordtest.Row{Launcher: agyAgent, Cwd: "/tmp/proj", AppMode: proto.ModeDefault})
 		host.answer = func(method string, params json.RawMessage) (any, error) {
 			if method != "session.modes" {
 				return map[string]any{"ok": true}, nil

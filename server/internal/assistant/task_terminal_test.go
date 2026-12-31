@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -123,7 +125,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 			if scenario.userCheck {
 				review()
 				got := todoNow(s, task.ID)
-				if got.DoneAt != nil || got.Supervision.state(got) != reviewUserCheck || askOf(s, task.ID) == nil {
+				if got.DoneAt != nil || got.Supervision.StateOf(got) != todobook.ReviewUserCheck || askOf(s, task.ID) == nil {
 					t.Fatalf("personal verification closed or cleaned up a waiting task: %+v", got)
 				}
 			}
@@ -206,7 +208,7 @@ func TestTaskTerminalDisappearanceBeforeAcceptanceStillOrphans(t *testing.T) {
 	f.setSessions("box")
 	s.orphanWatch(t.Context(), time.Now())
 	sig, ok := s.orphanSignal(todoNow(s, task.ID))
-	if !ok || sig.Kind != sigOrphaned || sig.Orphan != orphanClosed {
+	if !ok || sig.Kind != supervisequeue.SigOrphaned || sig.Orphan != orphanClosed {
 		t.Fatalf("original worker gone before acceptance: %+v, %t", sig, ok)
 	}
 }

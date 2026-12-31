@@ -41,18 +41,21 @@ type Record struct {
 	Aliases           []string `json:"aliases,omitempty"`
 	// Transaction-only compare-and-swap guards. ExpectedOrigin is a pointer so an expected empty origin is checked
 	// too; nil means the caller does not pin it.
-	ExpectedSource    string          `json:"-"`
-	ExpectedOrigin    *string         `json:"-"`
-	ExpectedUpdatedAt time.Time       `json:"-"`
-	ExpectedRetention time.Time       `json:"-"`
-	ExpectedID        string          `json:"-"`
-	ExpectedVersion   string          `json:"-"`
-	ExpectedConfig    json.RawMessage `json:"-"`
+	ExpectedSource    string           `json:"-"`
+	ExpectedOrigin    *string          `json:"-"`
+	ExpectedUpdatedAt time.Time        `json:"-"`
+	Reconnect         *storageDecision `json:"-"`
+	ExpectedRetention time.Time        `json:"-"`
+	ExpectedID        string           `json:"-"`
+	ExpectedVersion   string           `json:"-"`
+	ExpectedConfig    json.RawMessage  `json:"-"`
 	// BuiltinPredecessor marks state handed to a same-ID official package by the host.
 	BuiltinPredecessor bool `json:"builtin_predecessor,omitempty"`
 	// LegacyDataOwner is durable proof that this installed row continues a real persisted built-in installation.
 	// Unlike BuiltinPredecessor it is never set for a handoff from an in-memory shell without a stored predecessor.
 	LegacyDataOwner bool `json:"-"`
+	// PredatesOwnerProof preserves a pre-migration default for this installation only.
+	PredatesOwnerProof bool `json:"-"`
 	// DeleteSecrets removes these sealed rows in the same transaction as the record write.
 	DeleteSecrets []string `json:"-"`
 	// PutSecrets seals and saves these names in the same transaction as a first installation insert.
@@ -158,6 +161,8 @@ type Extension struct {
 	problemErr error
 	// Legacy is a hub.json plugin's entry, as written (its command is a path on the machine, not in a package).
 	Legacy any
+	// DevelopedSince is when a SourceDev one was first loaded. A reload is an installation of its own and keeps this.
+	DevelopedSince time.Time
 }
 
 // WebBundleSnapshot returns a verified page from the installed package, when present.
@@ -205,6 +210,7 @@ type Change struct {
 
 // Registry is every plugin the hub knows: built-in, from hub.json and installed.
 type Registry struct {
+	storage    reconnectPolicy
 	Bootstraps map[string]BuiltinBootstrap
 	dir        string // <data dir>/plugins
 	store      Store  // nil: nothing is kept (no database), nothing installs
@@ -684,6 +690,8 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 // Keep the compiled program and its grants separate from the owner's choices.
 func (r *Registry) loadBuiltinSettings(p *Extension, row Record) {
 	p.Record.Enabled, p.Record.Config = row.Enabled, row.Config
+	p.Record.LegacyDataOwner = row.LegacyDataOwner
+	p.Record.PredatesOwnerProof = row.PredatesOwnerProof
 	if held := r.keptOff[row.ID]; held != nil {
 		held.row, p.Record.Enabled = row.Enabled, false
 	}
@@ -710,20 +718,28 @@ func (r *Registry) loadInstalledRow(ctx context.Context, row Record) *Extension 
 func (r *Registry) fromRow(row Record) *Extension {
 	row.clearBaseline()
 	row.NewInstallation = false
+	row.Reconnect = nil
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
 	p := &Extension{Record: row}
 	// An attached program is not the signed package (Attach refuses one that holds a reserved host).
 	official := row.Remote == nil && row.hasOfficialMarketKey()
+	source, _ := ProvenanceOf(p)
 	m, err := ParseStored(row.Manifest)
+	if err == nil && m.ID != row.ID && len(m.MCPTools()) != 0 {
+		// Admission uses the manifest id, while dispatch uses the installed id.
+		err = ErrIdentity
+	}
 	if err == nil {
-		err = checkReservedRepositoryHosts(m, official)
+		err = errors.Join(checkReservedRepositoryHosts(m, official), r.checkReservedChannels(m, source, official),
+			errors.Join(r.mcpToolFamilyClashes(m, source, official)...))
 	}
 	if err != nil {
 		var loose Manifest
 		_ = json.Unmarshal(row.Manifest, &loose)
 		loose.ID = row.ID
 		dropReservedRepositoryItems(&loose, official)
+		r.dropReservedChannels(&loose, source, official)
 		p.Manifest, p.Full = &loose, &loose
 		p.problemErr = i18n.Err("extension-status.manifest_unreadable", i18n.Args{"err": err.Error()})
 		p.Problem = p.problemErr.Error()
@@ -1009,6 +1025,8 @@ func (row Record) freshBuiltinShell() bool {
 // pinBaseline makes the store write conditional on the slot still holding the row this plan was validated against.
 // Origin is pinned even when empty, so a concurrent provenance change cannot be overwritten by a stale preview.
 func (r *Record) pinBaseline(saved Record) {
+	// Updates leave the migration-only column untouched, including a rollback to the compiled program.
+	r.PredatesOwnerProof = saved.PredatesOwnerProof
 	r.ExpectedID, r.ExpectedVersion = saved.ID, saved.Version
 	r.ExpectedSource = saved.Source
 	r.ExpectedUpdatedAt = saved.UpdatedAt
@@ -1045,12 +1063,17 @@ func (r *Registry) write(ctx context.Context, row Record) (time.Time, error) {
 	}
 	row = row.settingsRow()
 	prepareFirstInsert(&row)
+	firstInsert := row.InstalledAt.IsZero()
 	if row.InstalledAt.IsZero() {
-		row.InstalledAt = r.now()
+		row.InstalledAt = r.now().UTC().Truncate(time.Microsecond)
 	} else if row.freshBuiltinShell() {
 		row.NewInstallation, row.ExpectedID, row.ExpectedVersion = true, "", ""
 	}
-	row.UpdatedAt = r.revisionAfter(row.UpdatedAt)
+	revision := row.UpdatedAt
+	if firstInsert || row.freshBuiltinShell() {
+		revision = row.InstalledAt
+	}
+	row.UpdatedAt = r.revisionAfter(revision)
 	if row.Source == SourceInstalled {
 		row.ExpectedID, row.ExpectedVersion = row.ID, row.Version
 	}

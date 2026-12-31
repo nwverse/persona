@@ -37,6 +37,10 @@ type Capabilities struct {
 }
 
 func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, modules []ModuleState, off []string, lang i18n.Lang) *Capabilities {
+	rejectedModules := make(map[assistantwire.CapabilityModuleID]bool, len(modules))
+	for _, m := range modules {
+		rejectedModules[assistantwire.CapabilityModuleID(m.manifest.ID)] = m.rejected
+	}
 	// Feishu and Mail reserve their old settings addresses even in a build that omits their modules.
 	// Only a compiled module (or an independently registered service such as the Lark gateway) belongs here.
 	moduleFeatures := make(map[string]bool, len(modules))
@@ -99,11 +103,14 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		if len(item.Categories) == 0 {
 			item.Categories = resourceCategories(node)
 		}
-		blocker := primaryBlocker(item, node)
+		rejected := item.ModuleLifecycle != nil && rejectedModules[item.ModuleLifecycle.ModuleID]
+		providerMissing := missingExtensionProvider(item, node)
+		blocker := primaryBlocker(item, node, rejected)
 		if owner, ok := c.programOf[key]; ok && !c.items[owner].ModuleLifecycle.Loaded {
-			blocker = primaryBlocker(c.items[owner], book.nodes[owner])
+			blocker = primaryBlocker(c.items[owner], book.nodes[owner], rejected)
+			providerMissing = missingExtensionProvider(c.items[owner], book.nodes[owner])
 		}
-		item.Effective = effectiveState(lang, blocker)
+		item.Effective = effectiveState(lang, blocker, providerMissing)
 		c.items[key] = item
 	}
 	return c
@@ -372,7 +379,7 @@ func mergeContributions(extension []assistantwire.CapabilityContribution, module
 		"hub_routes": module.HubRoutes, "mcp_tools": module.MCPTools, "prompt_sections": module.PromptSections,
 		"settings": module.Settings, "shell_places": module.ShellPlaces, "chat_card_kinds": module.ChatCardKinds,
 		"composer_actions": module.ComposerActions, "chat_accessories": module.ChatAccessories, "background_jobs": module.BackgroundJobs,
-		"schedules": module.Schedules, "db_migrations": module.DBMigrations, "i18n_namespaces": module.I18nNamespaces,
+		"db_migrations": module.DBMigrations, "i18n_namespaces": module.I18nNamespaces,
 		"node_programs": module.NodePrograms, "channel_kinds": module.ChannelKinds, "frame_handlers": module.FrameHandlers,
 		"push_categories": module.PushCategories,
 	}

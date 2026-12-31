@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // applyAttention fills the authoritative display and attention fields of a projected summary: whether the task dock
@@ -22,11 +23,17 @@ func applyAttention(sum *assistantwire.RolePipelineSummary, p *assistantwire.Rol
 	effective := sum.EffectiveState
 	attention, handler := attentionOf(p, facts, effective)
 	sum.AttentionState = attention
-	required := attention == assistantwire.RolePipelineAttentionStateOwnerActionRequired
-	sum.OwnerActionRequired = &required
+	if attention == assistantwire.RolePipelineAttentionStateOwnerActionRequired {
+		sum.OwnerActionRequired = assistantwire.RolePipelineOwnerActionRequiredTrue
+	} else {
+		sum.OwnerActionRequired = assistantwire.RolePipelineOwnerActionRequiredFalse
+	}
 	sum.Handler = handler
-	visible := visibleInDock(p, effective)
-	sum.VisibleInDock = &visible
+	if visibleInDock(p, effective) {
+		sum.VisibleInDock = assistantwire.RolePipelineVisibleInDockTrue
+	} else {
+		sum.VisibleInDock = assistantwire.RolePipelineVisibleInDockFalse
+	}
 	sum.SuggestedActions = suggestedActions(p, facts, effective)
 	sum.HumanReason = humanReason(p, facts, effective)
 	// Only controlled strings belong on compact rows, even for plain text with no path or flag.
@@ -113,7 +120,7 @@ func ownerHandler() *assistantwire.RolePipelineHandler {
 
 func supervisorHandler(p *assistantwire.RolePipeline, facts TaskFacts) *assistantwire.RolePipelineHandler {
 	return &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindSupervisor,
-		SessionID: cmpOr(p.Supervisor, facts.SupervisorSession)}
+		SessionID: wireids.SessionID(cmpOr(p.Supervisor, facts.SupervisorSession))}
 }
 
 func stageHandler(p *assistantwire.RolePipeline) *assistantwire.RolePipelineHandler {
@@ -122,7 +129,7 @@ func stageHandler(p *assistantwire.RolePipeline) *assistantwire.RolePipelineHand
 		h.Role = p.Stages[p.Current].Role
 	}
 	if ss, ok := StageSessionFor(p, p.Current); ok {
-		h.MachineID, h.SessionID = string(ss.MachineID), string(ss.SessionID)
+		h.MachineID, h.SessionID = wireids.MachineID(ss.MachineID), wireids.SessionID(ss.SessionID)
 	}
 	if n := currentNudge(p); n != nil && !n.Escalated {
 		h.RetryCount, h.MaxRetries = n.Count, n.Max
@@ -237,6 +244,13 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_handoff_supervisor")
 	}
+	if effective == assistantwire.RolePipelineEffectiveStateReceiptMissing || effective == assistantwire.RolePipelineEffectiveStateBlocked {
+		if n := currentNudge(p); n != nil && n.Escalated {
+			a := args()
+			a["count"] = n.Count
+			return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", a)
+		}
+	}
 	switch effective {
 	case assistantwire.RolePipelineEffectiveStateReady:
 		return i18n.T(lang, "assistant-role_pipeline.reason_ready")
@@ -255,17 +269,11 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		count, maxN := 0, ReceiptNudgeMax
 		if n != nil {
 			count, maxN = n.Count, n.Max
-			if n.Escalated {
-				return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", args("max", fmt.Sprintf("%d", maxN)))
-			}
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing", args("count", fmt.Sprintf("%d", count), "max", fmt.Sprintf("%d", maxN)))
 	case assistantwire.RolePipelineEffectiveStateNeedsUser:
 		return i18n.T(lang, "assistant-role_pipeline.reason_needs_user")
 	case assistantwire.RolePipelineEffectiveStateBlocked:
-		if n := currentNudge(p); n != nil && n.Escalated {
-			return i18n.T(lang, "assistant-role_pipeline.reason_receipt_missing_escalated", args("max", fmt.Sprintf("%d", n.Max)))
-		}
 		// Only while that attempt is what blocked it: a later start may be the one that is waited for.
 		if n := len(p.Attempts); n > 0 && p.Attempts[n-1].At.Equal(p.BlockedAt) {
 			if key := notStartedReason(p.Attempts[n-1].NotStarted, p.Attempts[n-1].StartRefusal); key != "" {

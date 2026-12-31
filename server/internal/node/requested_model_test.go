@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,16 +17,16 @@ func TestRequestedModelSurvivesStateReloadAndGatewayEcho(t *testing.T) {
 	for _, model := range []string{"auto/large", ""} {
 		t.Run(model, func(t *testing.T) {
 			// The hub persists this state, not the gateway's reply name.
-			saved, err := json.Marshal(map[string]sessionState{"chat": {Launcher: "gw", Model: model}})
+			saved, err := json.Marshal(map[string]recordtest.Row{"chat": {Launcher: "gw", Model: model}})
 			if err != nil {
 				t.Fatal(err)
 			}
-			var restored map[string]sessionState
+			var restored map[string]recordtest.Row
 			if err = json.Unmarshal(saved, &restored); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{state: newState()}
-			n.state.merge(restored)
+			n := &Node{state: newRecords()}
+			recordtest.Load(n.state, restored)
 			row := proto.Session{SessionID: "chat", Model: "group/auto-large"}
 			n.decorateState(&row, true)
 			wire, err := json.Marshal(row)
@@ -39,13 +40,13 @@ func TestRequestedModelSurvivesStateReloadAndGatewayEcho(t *testing.T) {
 			if got.RequestedModel == nil || *got.RequestedModel != model || got.Model != "group/auto-large" {
 				t.Fatalf("model identities lost: %+v", got)
 			}
-			n.state.put("chat", sessionState{Launcher: "gw", Model: "new/model"})
+			recordtest.Put(n.state, "chat", recordtest.Row{Launcher: "gw", Model: "new/model"})
 			if *row.RequestedModel != model {
 				t.Fatal("earlier snapshot changed with session state")
 			}
 		})
 	}
-	n := &Node{state: newState()}
+	n := &Node{state: newRecords()}
 	row := proto.Session{SessionID: "observed", Model: "reported/model"}
 	n.decorateState(&row, true)
 	if row.RequestedModel != nil {
@@ -56,8 +57,8 @@ func TestRequestedModelSurvivesStateReloadAndGatewayEcho(t *testing.T) {
 // A model picked in the app after the start (a switch typed into its Claude Code, a launcher switch's model) is the one
 // the session was last asked to run: the apps' model pill names it, not the start's and not a gateway's echo (#26534).
 func TestRequestedModelIsTheLatestPickInTheApp(t *testing.T) {
-	n := &Node{state: newState(), modes: map[string]sessionModes{}}
-	n.state.put("agent", sessionState{Launcher: "gw", Model: "seed-ultrafast"})
+	n := &Node{state: newRecords()}
+	recordtest.Put(n.state, "agent", recordtest.Row{Launcher: "gw", Model: "seed-ultrafast"})
 	row := proto.Session{SessionID: "agent", Model: "model_api/seed-serving-dev-test-20261128"}
 	n.decorateState(&row, true)
 	if row.RequestedModel == nil || *row.RequestedModel != "seed-ultrafast" {
@@ -70,8 +71,8 @@ func TestRequestedModelIsTheLatestPickInTheApp(t *testing.T) {
 		t.Fatalf("after a pick: requested %v, model %q", row.RequestedModel, row.Model)
 	}
 	// a launcher switch to its default drops the pick: the start record (the new launcher's) says it again
-	n.noteSwitchedModel("agent", proto.PendingSwitch{Launcher: "other"})
-	n.state.put("agent", sessionState{Launcher: "other"})
+	switchConnection{n}.NoteSwitchedModel("agent", proto.PendingSwitch{Launcher: "other"})
+	recordtest.Put(n.state, "agent", recordtest.Row{Launcher: "other"})
 	row = proto.Session{SessionID: "agent"}
 	n.decorateState(&row, true)
 	if row.RequestedModel == nil || *row.RequestedModel != "" {
@@ -120,12 +121,12 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 		ProcFingerprint: "proc-gw",
 		Origin:          "lark_agent",
 	}
-	id, err := f.n.assistantSend(context.Background(), "", cwd, "gw", "turn 1", nil, proto.ModeBypass, "", execLarge)
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "gw", text: "turn 1", mode: proto.ModeBypass}, execLarge)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Immediately after start (before the first reply completes), state and session listing report requested_model.
-	st, ok := f.n.state.get(id)
+	st, ok := recordtest.Get(f.n.state, id)
 	if !ok || st.Model != "large-1m" {
 		t.Fatalf("pre-reply session state lost requested model: ok=%v st=%+v", ok, st)
 	}
@@ -144,7 +145,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 	firstProc := f.proc(id)
 
 	// Follow-up message carrying the persisted model/fingerprint stays in the running process with zero restarts.
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "gw", "turn 2", nil, "", "", modelExecution{
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "gw", text: "turn 2"}, modelExecution{
 		Model:           "large-1m",
 		Effort:          "high",
 		UseEffort:       true,
@@ -158,7 +159,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 	if f.proc(id) != firstProc || f.starts() != 1 {
 		t.Fatalf("follow-up restarted process: starts=%d sameProc=%v log=%s", f.starts(), f.proc(id) == firstProc, f.log.String())
 	}
-	st, _ = f.n.state.get(id)
+	st, _ = recordtest.Get(f.n.state, id)
 	if st.Model != "large-1m" || st.ModelEffort != "high" {
 		t.Fatalf("post-follow-up state overwritten: %+v", st)
 	}
@@ -171,8 +172,8 @@ func TestRequestedModelFollowsAConfirmedTerminalSwitch(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"model":"launch-model","content":[{"type":"text","text":"Done"}]}}`)
-	n.paths[sidA] = path
-	n.state.put(sidA, sessionState{Launcher: "claude", Model: "launch-model", ModelFingerprint: "fp-config", Cwd: cwd})
+	n.localTranscripts.Paths().SetNow(sidA, path)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Model: "launch-model", ModelFingerprint: "fp-config", Cwd: cwd})
 	n.hooks = newHookTurns()
 	n.hooks.Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now()) // this test process is the running claude
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, cxPane, "w1:t1", "w1", cwd, ""))
@@ -190,6 +191,20 @@ func TestRequestedModelFollowsAConfirmedTerminalSwitch(t *testing.T) {
 		row, r := paneRow(t, n, sidA), n.resumeWith(sidA, sendOpts{})
 		if row.RequestedModel == nil || *row.RequestedModel != want || r.execution.Model != want {
 			t.Fatalf("want %q: requested_model %v, resume on %q", want, row.RequestedModel, r.execution.Model)
+		}
+	}
+}
+
+// A read-only session switched to Codex shows plan mode in the list, as Claude's does: the binding outlives the switch.
+// A CLI that says its own mode keeps it.
+func TestDispatchReadonlyCodexRowProjectsPlanMode(t *testing.T) {
+	for agent, want := range map[string]string{"": proto.ModePlan, "claude": proto.ModePlan, "codex": proto.ModePlan,
+		"agy": proto.ModeDefault, "cursor": proto.ModeDefault, traexAgent: proto.ModeDefault} {
+		n := &Node{state: newRecords()}
+		recordtest.Put(n.state, "ro", recordtest.Row{DispatchReadonly: true})
+		row := proto.Session{SessionID: "ro", Agent: agent, Status: proto.StatusIdle, PermissionMode: proto.ModeDefault}
+		if n.decorateState(&row, true); row.PermissionMode != want {
+			t.Errorf("agent %q: PermissionMode = %q, want %q", agent, row.PermissionMode, want)
 		}
 	}
 }

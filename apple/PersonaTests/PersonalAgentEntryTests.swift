@@ -297,10 +297,38 @@ import Testing
         source: String,
         machineID: String = "studio",
         sessionID: String? = "s-home",
-        rank: Int64 = 1_800_000_000_000
+        rank: Int64 = 1_800_000_000_000, status: String = "idle", unread: Int = 0
     ) -> String {
         let sessionField = sessionID.map { #","sessionId":"\#($0)""# } ?? ""
-        return #"{"id":"\#(id)","source":"\#(source)","sessionKey":"endpoint","provider":"bot","title":"Research bot","canSend":true,"unreadCount":0,"rankTimeMs":\#(rank),"bot":{"machineId":"\#(machineID)"\#(sessionField),"status":"idle","needsYou":0}}"#
+        return #"{"id":"\#(id)","source":"\#(source)","sessionKey":"endpoint","provider":"bot","title":"Research bot","canSend":true,"unreadCount":\#(unread),"rankTimeMs":\#(rank),"bot":{"machineId":"\#(machineID)"\#(sessionField),"status":"\#(status)","needsYou":0}}"#
+    }
+
+    /// The entry counts the bots that wait for the user, once each, on the first page or beyond it, and follows them; an
+    /// unread bot and a source that is off are none of them (#50237).
+    @Test func theEntryCountsTheBotsThatWait() async throws {
+        let hub = FakeHub(), sync = PersonalAgentSync(), entry = PersonalAgentEntryModel(sync: sync)
+        func bot(_ n: Int, _ status: String, unread: Int = 0) -> String {
+            botRow("bot_orca-\(n):endpoint", source: "bot_orca-\(n)", machineID: "studio", sessionID: "home-\(n)", status: status, unread: unread)
+        }
+        hub.on("GET", "/api/v1/agents", json: #"{"sources":["#
+            + (1 ... 4).map { #"{"source":"bot_orca-\#($0)","enabled":\#($0 != 4),"providers":[{"provider":"bot"}],"accounts":[{"accountId":"a","provider":"bot"}]}"# }.joined(separator: ",") + "]}")
+        func answer(first: [String], bots: [String], more: Bool) {
+            hub.on("GET", "/api/v1/agents/sessions") { req in
+                let all = req.query["provider"] == "bot"
+                return Data(#"{"sessions":[\#((all ? bots : first).joined(separator: ","))],"remove":[],"has_more":\#(more && !all),"next_cursor":"c","revision":"r","total":60}"#.utf8)
+            }
+        }
+        #expect(entry.waiting(for: hub.client) == 0)
+        let first = [bot(1, "needs_you"), bot(2, "working", unread: 3), bot(4, "needs_you")]
+        answer(first: first, bots: first + [bot(3, "needs_you")], more: true)
+        await entry.refresh(hub.client)
+        #expect(entry.waiting(for: hub.client) == 2 && entry.waiting(for: nil) == 0)
+        answer(first: [bot(1, "idle"), bot(3, "needs_you")], bots: [], more: false)
+        await entry.apply(.from(["bot_orca-1:endpoint"]), api: hub.client)
+        #expect(entry.waiting(for: hub.client) == 1)
+        hub.on("GET", "/api/v1/agents/sessions") { _ in throw APIError(status: 502, message: "Unavailable") }
+        await entry.refresh(hub.client)
+        #expect(entry.waiting(for: hub.client) == 0, "hidden, it counts nothing")
     }
 
     @Test func botChatsStayEmptyUntilLoadedAndTrackDeltaAdditionsRemovalsAndHomeChanges() async throws {

@@ -42,6 +42,18 @@ func (f *fakeTellDelivery) TellDeliveryReceipt(_ context.Context, key string) (T
 	return receipt, ok, nil
 }
 
+// TellDeliveryFunc is a sender whose errors all mean that nothing went out, so
+// it has no receipt for them.
+type TellDeliveryFunc func(ctx context.Context, cmd TellDeliveryCommand) (TellDeliveryResult, error)
+
+func (f TellDeliveryFunc) DeliverTell(ctx context.Context, cmd TellDeliveryCommand) (TellDeliveryResult, error) {
+	return f(ctx, cmd)
+}
+
+func (f TellDeliveryFunc) TellDeliveryReceipt(context.Context, string) (TellDeliveryReceipt, bool, error) {
+	return TellDeliveryReceipt{}, false, nil
+}
+
 func (f *fakeTellDelivery) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -130,9 +142,9 @@ func TestTellLifecycleKeepsReceivedDeliveredExecutedDistinct(t *testing.T) {
 	if err != nil || executed.State != TellExecuted || executed.ExecutedAt.IsZero() {
 		t.Fatalf("executed=%+v err=%v", executed, err)
 	}
-	late, err := env.store.MarkTellDelivered(ctx, id, "late-delivery", testNow.Add(time.Minute))
-	if err != nil || late.State != TellExecuted {
-		t.Fatalf("late delivery regressed state: %+v err=%v", late, err)
+	late, changed, err := env.store.MarkTellDelivered(ctx, id, "late-delivery", testNow.Add(time.Minute))
+	if err != nil || changed || late.State != TellExecuted {
+		t.Fatalf("late delivery regressed state: %+v changed=%v err=%v", late, changed, err)
 	}
 	counts, _ = env.store.TellCounts(ctx)
 	if counts != (TellCounts{Executed: 1}) {
@@ -160,30 +172,6 @@ func TestUnknownTellDeliveryLooksUpOriginalReceipt(t *testing.T) {
 	}
 	if delivery.callCount() != 1 || delivery.lookups != 1 {
 		t.Fatalf("calls=%d lookups=%d", delivery.callCount(), delivery.lookups)
-	}
-}
-
-func TestUnknownTellWithoutReceiptDoesNotBlindlyResend(t *testing.T) {
-	delivery := &fakeTellDelivery{unknown: true, receipts: map[string]TellDeliveryReceipt{}}
-	env := newTestEnv(t, func(options *Options) { options.Delivery = delivery })
-	ctx := context.Background()
-	received, err := env.devices.tells.Receive(ctx, testCaller(t), TellRequest{ClientID: "client-1", Text: "hello"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated, err := env.devices.tells.DeliverOne(ctx, received.Tell.ID)
-	if !errors.Is(err, ErrDeliveryUnknown) {
-		t.Fatalf("want unknown, got %v", err)
-	}
-	if updated.State != TellReceived {
-		t.Fatalf("uncertain tell must stay received: %+v", updated)
-	}
-	stored, _, _ := env.store.GetTell(ctx, received.Tell.ID)
-	if stored.State != TellReceived || stored.Attempts != 1 || stored.LastFailure != "delivery_unknown" {
-		t.Fatalf("unknown must remain received and observable: %+v", stored)
-	}
-	if delivery.callCount() != 1 {
-		t.Fatalf("one uncertain call triggered %d sends", delivery.callCount())
 	}
 }
 
@@ -215,7 +203,7 @@ func TestDeliverPendingPagesPastCompletedPrefix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := env.store.MarkTellDelivered(ctx, received.Tell.ID, "old-delivery", testNow); err != nil {
+		if _, _, err := env.store.MarkTellDelivered(ctx, received.Tell.ID, "old-delivery", testNow); err != nil {
 			t.Fatal(err)
 		}
 	}

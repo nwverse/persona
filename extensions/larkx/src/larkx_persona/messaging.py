@@ -6,21 +6,22 @@ import os
 import re
 import socketserver
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import docs, outbound
 from .connector import ARCHIVE_MEDIA_MOST, _title, media_mime, rfc3339
+from .emoji import EMOJI
+from .real import _safe_http_url
+from .wire import RpcError
 
 PREFIX = "/api/v1/messaging/larkx/"
 LARK_PREFIX = "/api/v1/lark/"
-EMOJI = {
-    "THUMBSUP": "👍", "OK": "👌", "DONE": "✅", "HEART": "❤️", "SMILE": "😊", "LAUGH": "😄",
-    "CLAP": "👏", "PARTY": "🎉", "SALUTE": "🫡", "FISTBUMP": "🤜🤛", "FACEPALM": "🤦", "SOB": "😭",
-    "THINKING": "🤔", "GLANCE": "👀", "MUSCLE": "💪", "JIAYI": "➕1", "COFFEE": "☕", "ROSE": "🌹",
-    "CAKE": "🎂", "FIRE": "🔥", "HUG": "🤗", "THANKS": "🙏", "WAVE": "👋", "SURPRISED": "😮",
-}
+# Extension-to-extension calls arrive with the /api/v1/extensions/larkx prefix already stripped, so their paths
+# start here. The hub's messaging write gate does not cover this prefix; the extension role is checked per call.
+SENDER_PREFIX = "/outbound-sender/v1/"
 MARKER = re.compile(r"\[表情:([a-zA-Z0-9_+-]{1,64})\]")
 EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
 # Human-facing recalled notice in the hub language (hub.locale at startup), shown when retained text is hidden.
@@ -105,6 +106,136 @@ def emoji_text(key):
     return EMOJI.get(key, "[%s]" % key)
 
 
+MARKS = ("bold", "italic", "underline", "strike", "code")
+BLOCKS = ("paragraph", "heading1", "heading2", "heading3", "quote", "code", "list_item")
+
+
+def _part_context(raw):
+    out = {}
+    block = raw.get("block")
+    if block in BLOCKS:
+        out["block"] = block
+    block_id = raw.get("block_id")
+    if isinstance(block_id, str) and 0 < len(block_id) <= 200:
+        out["block_id"] = block_id
+    listing = raw.get("list")
+    if isinstance(listing, dict) and isinstance(listing.get("ordered"), bool):
+        level = listing.get("level", 0)
+        if isinstance(level, int) and not isinstance(level, bool) and 0 <= level <= 8:
+            item = {"ordered": listing["ordered"], "level": level}
+            start = listing.get("start")
+            if isinstance(start, int) and not isinstance(start, bool) and start >= 0:
+                item["start"] = start
+            out["list"] = item
+    return out
+
+
+def _stored_parts(row, stored):
+    """Stored POST parts as protocol Parts, mapping internal image placeholders to the message's media route."""
+    if not isinstance(stored, list):
+        return []
+    media = row["media"]
+    out, used, translated = [], set(), False
+    for raw in stored:
+        if len(out) >= 400:
+            break
+        if not isinstance(raw, dict):
+            continue
+        kind = raw.get("kind")
+        before = len(out)
+        if kind == "text":
+            value = raw.get("text")
+            if not isinstance(value, str):
+                continue
+            part = {"kind": "text", "text": value[:20000]}
+            marks = raw.get("marks")
+            if isinstance(marks, list):
+                filtered = []
+                for mark in marks:
+                    if mark in MARKS and mark not in filtered:
+                        filtered.append(mark)
+                if filtered:
+                    part["marks"] = filtered[:5]
+            url = raw.get("url")
+            if isinstance(url, str) and 0 < len(url) <= 2000 and _safe_http_url(url):
+                part["url"] = url
+            part.update(_part_context(raw))
+            out.append(part)
+        elif kind == "mention":
+            value = raw.get("text")
+            if not isinstance(value, str):
+                continue
+            part = {"kind": "mention", "text": value[:200]}
+            user_id = raw.get("user_id")
+            if isinstance(user_id, str) and 0 < len(user_id) <= 200:
+                part["user_id"] = user_id
+            if raw.get("all") is True:
+                part["all"] = True
+            part.update(_part_context(raw))
+            out.append(part)
+        elif kind == "link":
+            value, url = raw.get("text"), raw.get("url")
+            if (isinstance(value, str) and isinstance(url, str) and 0 < len(url) <= 2000
+                    and _safe_http_url(url)):
+                part = {"kind": "link", "text": value[:2000], "url": url}
+                part.update(_part_context(raw))
+                out.append(part)
+            elif isinstance(value, str) and value:
+                part = {"kind": "text", "text": value[:20000]}
+                part.update(_part_context(raw))
+                out.append(part)
+        elif kind == "emoji":
+            key = raw.get("key")
+            if not isinstance(key, str) or not (1 <= len(key) <= 100):
+                continue
+            label = raw.get("text")
+            if not isinstance(label, str) or not label:
+                label = emoji_text(key)
+            part = {"kind": "emoji", "key": key, "text": label[:100]}
+            part.update(_part_context(raw))
+            out.append(part)
+        elif kind == "code":
+            value = raw.get("text")
+            if not isinstance(value, str):
+                continue
+            part = {"kind": "code", "text": value[:20000]}
+            language = raw.get("language")
+            if isinstance(language, str) and 0 < len(language) <= 40:
+                part["language"] = language
+            out.append(part)
+        elif kind == "divider":
+            out.append({"kind": "divider"})
+        elif kind == "image":
+            index = raw.get("media_index")
+            if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < len(media)):
+                continue
+            entry = media[index]
+            if not isinstance(entry, dict) or not entry.get("key") or entry.get("kind") not in ("image", "sticker"):
+                continue
+            part = {"kind": "image", "media": "messages/%s/media/%d" % (quote(row["id"], safe=""), index)}
+            width, height = raw.get("width"), raw.get("height")
+            if (isinstance(width, int) and not isinstance(width, bool) and width >= 0
+                    and isinstance(height, int) and not isinstance(height, bool) and height >= 0):
+                part["width"], part["height"] = width, height
+            out.append(part)
+            used.add(index)
+        elif isinstance(raw.get("text"), str) and raw["text"]:
+            out.append({"kind": "text", "text": raw["text"][:20000]})
+        if len(out) > before:
+            translated = True
+    if not translated:
+        return []
+    for index, entry in enumerate(media[:90]):
+        if len(out) >= 400:
+            break
+        if index in used or not isinstance(entry, dict) or not entry.get("key"):
+            continue
+        if entry.get("kind") in ("image", "sticker"):
+            out.append({"kind": entry["kind"],
+                        "media": "messages/%s/media/%d" % (quote(row["id"], safe=""), index)})
+    return out[:400]
+
+
 def quick_reactions(c):
     """The account's most-used reaction keys, falling back to the static list."""
     lookup = getattr(c.backend, "quick_reactions", None)
@@ -171,21 +302,27 @@ def message(c, row, extra):
             keys = iter(extra["inline"])
             text = re.sub(r"\[表情\]", lambda _: "[表情:%s]" % next(keys), text)
         plain = MARKER.sub(lambda m: emoji_text(m[1]), text)
-        offset = 0
-        for match in MARKER.finditer(text):
-            if len(parts) >= 400:
-                break
-            if offset < match.start():
-                parts.append({"kind": "text", "text": text[offset:match.start()]})
-            parts.append({"kind": "emoji", "key": match[1], "text": emoji_text(match[1])})
-            offset = match.end()
-        if offset < len(text):
-            parts.append({"kind": "text", "text": text[offset:]})
-        for i, media in enumerate(row["media"][:90]):
-            if media.get("key"):
-                part = _media_part(row, i, media)
-                if part:
-                    parts.append(part)
+        try:
+            stored = row["parts"]
+        except (KeyError, IndexError):
+            stored = []
+        parts = _stored_parts(row, stored) if row["type"] == "POST" and stored else []
+        if not parts:
+            offset = 0
+            for match in MARKER.finditer(text):
+                if len(parts) >= 400:
+                    break
+                if offset < match.start():
+                    parts.append({"kind": "text", "text": text[offset:match.start()]})
+                parts.append({"kind": "emoji", "key": match[1], "text": emoji_text(match[1])})
+                offset = match.end()
+            if offset < len(text):
+                parts.append({"kind": "text", "text": text[offset:]})
+            for i, media in enumerate(row["media"][:90]):
+                if media.get("key"):
+                    part = _media_part(row, i, media)
+                    if part:
+                        parts.append(part)
     system = row["type"] == "SYSTEM"
     result = {"id": row["id"], "position": str(max(0, row["position"])), "created_at": rfc3339(row["at"]),
               "sender": {"name": row["sender_name"][:200], "id": row["sender"], "kind": "system" if system else "user"},
@@ -398,14 +535,47 @@ def dispatch(c, method, path, q, body):
                 raise Problem()
             verify_destination(c, row["chat"])
             args = {"chat": row["chat"], "message_id": mid, "key": change["key"], "active": not change.get("remove")}
-            c._reaction_target(args)
+            try:
+                c._reaction_target(args)
+            except RpcError:
+                raise Problem() from None
             try:
                 c.actions_do({"name": "larkx_react", "args": args, "request_id": "messaging-" + uuid.uuid4().hex})
             except Exception:
                 raise Problem(502, "result_unknown") from None
             c._dirty.set()
             return {}
+    match = re.fullmatch(r"users/([^/]+)/chat", path)
+    if match and method == "POST":
+        return open_direct_chat(c, match.group(1), body)
     raise Problem(501, "unsupported")
+
+
+def open_direct_chat(c, user_id, body):
+    """Open or find the 1:1 Feishu direct chat with user_id (POST users/{id}/chat)."""
+    if body:
+        payload(body)
+    uid = (user_id or "").strip()
+    if not uid or len(uid) > 128 or not re.fullmatch(r"[A-Za-z0-9._-]+", uid):
+        raise Problem(400, "invalid_params")
+    try:
+        chat_id = str(c.backend.create_chat(uid) or "").strip()
+    except Exception:
+        raise Problem(502, "unavailable") from None
+    if not chat_id or len(chat_id) > 200:
+        raise Problem(502, "unavailable")
+    if not c.store.chat(chat_id):
+        c.store.touch_chat(chat_id, "dm", time.time())
+        name = c.store.name(uid)
+        if not name and hasattr(c.backend, "user_name"):
+            try:
+                name = str(c.backend.user_name(uid, chat_id) or "").strip()
+            except Exception:
+                name = ""
+        if name:
+            c.store.name_chat(chat_id, name)
+    c._dirty.set()
+    return {"conversation_id": chat_id}
 
 
 def verify_destination(c, chat):
@@ -476,6 +646,27 @@ def _messaging_doc_problem(err):
     return Problem(err.status, mapping.get(err.code, "unavailable"))
 
 
+def sender_dispatch(c, method, path, query, raw_body, headers):
+    """The exported outbound_sender point's claim and report routes, open only to the registered extension."""
+    role = headers.get("X-Persona-Role", "")
+    device = headers.get("X-Persona-Device", "")
+    if role != "extension" or not device.startswith("extension:"):
+        raise Problem(403, "permission_denied")
+    extension_id = device[len("extension:"):]
+    if extension_id not in c.outbound_sender_ids():
+        raise Problem(403, "permission_denied")
+    if method == "GET" and path == "claim":
+        try:
+            wait = int(query.get("wait", "25"))
+        except ValueError:
+            raise Problem(400, "invalid_params") from None
+        offer = c.outbound_claim(extension_id, wait)
+        return {"offer": offer}
+    if method == "POST" and path == "report":
+        return c.outbound_report(extension_id, payload(raw_body))
+    raise Problem(404, "not_found")
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # Request paths contain message ids and file names.
@@ -486,6 +677,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/health" and self.command == "GET":
                 return self.respond(200, "text/plain", b"ok")
             url = urlsplit(self.path)
+            if url.path.startswith(SENDER_PREFIX):
+                return self.handle_sender(url)
             if url.path.startswith(PREFIX):
                 path = unquote(url.path[len(PREFIX):])
             elif url.path.startswith(LARK_PREFIX):
@@ -536,6 +729,28 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(status, "application/json", json.dumps(data).encode())
 
     do_POST = do_GET
+
+    def handle_sender(self, url):
+        try:
+            c = self.server.plugin.connector
+            if not c:
+                raise Problem(503, "not_signed_in")
+            path = unquote(url.path[len(SENDER_PREFIX):])
+            query = {k: v[-1] for k, v in parse_qs(url.query, max_num_fields=16).items()}
+            body = b""
+            if self.command == "POST":
+                size = number(self.headers.get("Content-Length", "0"))
+                if self.headers.get("Transfer-Encoding") or size > 65536:
+                    raise Problem(413, "invalid_params")
+                body = self.rfile.read(size)
+            result = sender_dispatch(c, self.command, path, query, body, self.headers)
+            self.respond(200, "application/json", json.dumps(result).encode())
+        except RpcError as error:
+            status = {"forbidden": 403, "not_found": 404, "conflict": 409}.get(error.code, 400)
+            self.respond(status, "application/json", json.dumps({"code": error.code or "error"}).encode())
+        except Problem as error:
+            self.respond(error.status, "application/json",
+                         json.dumps({"code": error.code}).encode())
 
     def respond(self, status, mime, data):
         self.send_response(status)

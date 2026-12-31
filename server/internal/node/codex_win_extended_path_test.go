@@ -5,25 +5,26 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
-	"time"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 func TestCodexResolveRolloutPathStripsWinExtended(t *testing.T) {
 	const plain = `C:\Users\dev\.codex\sessions\rollout-01961234-5678-7000-8000-000000000002.jsonl`
 	for _, want := range []string{plain, plain + ".zst"} {
-		pass := newCodexListPass()
-		pass.statPath = func(p string) (os.FileInfo, error) {
+		pass := newListRound()
+		pass.fs.statPath = func(p string) (os.FileInfo, error) {
 			if p == want {
 				return os.Stat(".")
 			}
 			return nil, os.ErrNotExist
 		}
-		if got, err := resolveCodexRolloutPath(`\\?\`+plain, pass); err != nil || got != want {
+		if got, err := resolveCodexRolloutPath(`\\?\`+plain, pass.files()); err != nil || got != want {
 			t.Fatalf("got %q, %v, want %q", got, err, want)
 		}
 	}
@@ -61,8 +62,8 @@ func TestCodexSessionScopeAndRealPathStripWinExtended(t *testing.T) {
 		verbatim = `\\?\` + plain
 	)
 
-	pass := newCodexListPass()
-	pass.evalPath = func(p string) (string, error) {
+	pass := newListRound()
+	pass.fs.evalPath = func(p string) (string, error) {
 		if p == plain || p == verbatim {
 			// Simulate Windows EvalSymlinks preserving or returning a \\?\ prefix.
 			return verbatim, nil
@@ -70,36 +71,11 @@ func TestCodexSessionScopeAndRealPathStripWinExtended(t *testing.T) {
 		return "", os.ErrNotExist
 	}
 
-	if got := sessionScopePathIn(verbatim, pass); got != plain {
-		t.Fatalf("sessionScopePathIn(%q) = %q, want %q", verbatim, got, plain)
+	if got := nodeassistant.ScopePathIn(verbatim, pass.files().evalSymlinks); got != plain {
+		t.Fatalf("ScopePathIn(%q) = %q, want %q", verbatim, got, plain)
 	}
-	if got := realPathIn(verbatim, pass); got != plain {
+	if got := realPathIn(verbatim, pass.files()); got != plain {
 		t.Fatalf("realPathIn(%q) = %q, want %q", verbatim, got, plain)
-	}
-}
-
-func TestCodexReadRolloutMetaAndScopeCwdStripWinExtended(t *testing.T) {
-	const (
-		thread   = "01961234-5678-7000-8000-000000000005"
-		plainCwd = `C:\Users\dev\.persona\assistant`
-		verbCwd  = `\\?\` + plainCwd
-	)
-
-	rollout := filepath.Join(t.TempDir(), "rollout-2026-12-14T10-00-00-"+thread+".jsonl")
-	line := fmt.Sprintf(`{"timestamp":"2026-12-14T10:00:00Z","type":"session_meta","payload":{"id":%q,"cwd":%q,"originator":"persona","source":"vscode"}}`+"\n", thread, verbCwd)
-	if err := os.WriteFile(rollout, []byte(line), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	meta, whole := readRolloutMeta(rollout)
-	if !whole || !meta.valid {
-		t.Fatalf("readRolloutMeta failed: meta=%+v whole=%v", meta, whole)
-	}
-	if meta.cwd != plainCwd {
-		t.Fatalf("readRolloutMeta cwd = %q, want %q", meta.cwd, plainCwd)
-	}
-	if got := scopeTranscriptCwd(strings.NewReader(line)); got != plainCwd {
-		t.Fatalf("scopeTranscriptCwd = %q, want %q", got, plainCwd)
 	}
 }
 
@@ -124,18 +100,7 @@ func TestCodexReadThreadsStripsWinExtendedPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevLookPath := codexSQLiteLookPath
-	codexSQLiteLookPath = func(file string) (string, error) {
-		if file == "sqlite3" {
-			return fakeSQLite, nil
-		}
-		return prevLookPath(file)
-	}
-	codexSQLiteResolver.Reset()
-	t.Cleanup(func() {
-		codexSQLiteLookPath = prevLookPath
-		codexSQLiteResolver.Reset()
-	})
+	t.Setenv("PATH", binDir)
 
 	dbPath := filepath.Join(t.TempDir(), "state_5.sqlite")
 	if err := os.WriteFile(dbPath, nil, 0o600); err != nil {
@@ -175,26 +140,8 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 	n.codices.threads[id] = codexSource{home: home, thread: thread, path: verbatim}
 	n.codices.mu.Unlock()
 
-	codexAppDBs.Lock()
-	prev := codexAppDBs.byHome[home]
-	codexAppDBs.byHome[home] = &codexAppDB{
-		at:       time.Now(),
-		realHome: home,
-		gen:      1,
-		byID: map[string]codexAppThread{
-			thread: {ID: thread, RolloutPath: verbatim, Originator: "persona", Source: "vscode"},
-		},
-	}
-	codexAppDBs.Unlock()
-	t.Cleanup(func() {
-		codexAppDBs.Lock()
-		if prev == nil {
-			delete(codexAppDBs.byHome, home)
-		} else {
-			codexAppDBs.byHome[home] = prev
-		}
-		codexAppDBs.Unlock()
-	})
+	seedCodexAppRows(home, map[string]appdb.Thread{thread: {ID: thread, RolloutPath: verbatim, Originator: "persona", Source: "vscode"}}, nil, nil)
+	t.Cleanup(func() { appdb.StateRows.Invalidate(home) })
 
 	tmp := filepath.Join(t.TempDir(), "rollout.jsonl")
 	if err := os.WriteFile(tmp, []byte("{}\n"), 0o600); err != nil {
@@ -204,15 +151,15 @@ func TestCodexRegisterAppThreadsHealsWinExtendedRegistryEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pass := newCodexListPass()
-	pass.statPath = func(p string) (os.FileInfo, error) {
+	pass := newListRound()
+	pass.fs.statPath = func(p string) (os.FileInfo, error) {
 		if p == plain {
 			return info, nil
 		}
 		return nil, os.ErrNotExist
 	}
 
-	n.registerCodexAppThreads(home, pass)
+	n.registerCodexAppThreads(home, pass.files())
 
 	if src, ok := n.codexSource(id); !ok || src.path != plain {
 		t.Fatalf("after registerCodexAppThreads, path = %q (ok=%v), want %q", src.path, ok, plain)

@@ -101,8 +101,8 @@ func inboxStepUses(f *ast.File) (uses []ast.Node) {
 // operation it needs.
 func TestInboxStepsAreTheSources(t *testing.T) {
 	t.Parallel()
-	fset := token.NewFileSet()
-	for name, f := range assistantFiles(t, fset) {
+	fset, files := assistantFiles(t)
+	for name, f := range files {
 		for _, n := range inboxStepUses(f) {
 			t.Errorf("%s opens a step of the ledger (%s): give %s the operation it needs instead", pos(fset, n), name, strings.Join(inboxStepPackages, ", "))
 		}
@@ -129,7 +129,7 @@ func takesInboxItem(fn *ast.FuncType) bool {
 }
 
 // inboxItemCallbacks are the exported functions of f that run a function they are given on items, and the methods of its
-// ports that are given one. Deliver is asked for after a save, without the lock.
+// ports that are given one.
 func inboxItemCallbacks(f *ast.File) (callbacks, ports []string) {
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
@@ -142,7 +142,7 @@ func inboxItemCallbacks(f *ast.File) (callbacks, ports []string) {
 			}
 		case *ast.InterfaceType:
 			for _, m := range x.Methods.List {
-				if fn, ok := m.Type.(*ast.FuncType); ok && len(m.Names) == 1 && m.Names[0].Name != "Deliver" && takesInboxItem(fn) {
+				if fn, ok := m.Type.(*ast.FuncType); ok && takesInboxItem(fn) {
 					ports = append(ports, m.Names[0].Name)
 				}
 			}
@@ -196,8 +196,7 @@ func TestInboxItemsStayOutOfTheRootsFunctions(t *testing.T) {
 	if !slices.Contains(callbacks, "AnyRelated") || !slices.Contains(callbacks, "Kept") {
 		t.Fatalf("the ledger's own callbacks are not found: %q", callbacks)
 	}
-	fset := token.NewFileSet()
-	files := assistantFiles(t, fset)
+	fset, files := assistantFiles(t)
 	for _, f := range files {
 		for _, d := range f.Decls {
 			if fn, ok := d.(*ast.FuncDecl); ok && takesInboxItem(fn.Type) {
@@ -304,9 +303,8 @@ func inboxLedgerImportAllowed(rel string) bool {
 	return false
 }
 
-// inboxLedgerAllowedPackages are the packages beyond the root and the ledger that may import the ledger. They may only
-// call self-locking named operations and value-snapshot queries (see inboxLedgerHoldEntry); the transitional lock
-// entries are reserved for the root shell and the ledger itself.
+// inboxLedgerAllowedPackages are the packages beyond the root and the ledger that may import the ledger. They call the
+// ledger's named operations and value-snapshot queries; the root opens no step and no lock entry is exported.
 var inboxLedgerAllowedPackages = []string{
 	"internal/assistant/inbox/bulkretry",
 	"internal/assistant/inbox/ledger",
@@ -314,17 +312,6 @@ var inboxLedgerAllowedPackages = []string{
 	"internal/assistant/inbox/assist",
 	"internal/assistant/inbox/source",
 	"internal/assistant/task/inboxlink",
-}
-
-// inboxLedgerHoldEntry reports a method name that takes the items' lock, hands out the held book, or requires the
-// caller to already hold it. The root and the ledger itself use these until their flows move; allowed importers must
-// not. It matches the transitional names and the Lock*/ *Locked convention the ledger exposes.
-func inboxLedgerHoldEntry(name string) bool {
-	switch name {
-	case "Hold", "TryHold", "Held", "Release", "Lock", "Unlock":
-		return true
-	}
-	return strings.HasPrefix(name, "Lock") || strings.HasSuffix(name, "Locked")
 }
 
 // inboxLedgerSubpackageImports reports whether f imports the ledger from a package the boundary does not allow.
@@ -338,141 +325,6 @@ func inboxLedgerSubpackageImports(rel string, f *ast.File) bool {
 		}
 	}
 	return false
-}
-
-// inboxLedgerImportAlias returns the alias the file binds the ledger package to ("ledger" when imported unaliased).
-func inboxLedgerImportAlias(f *ast.File) (string, bool) {
-	for _, imp := range f.Imports {
-		if path, _ := strconv.Unquote(imp.Path.Value); path == inboxLedgerPath {
-			name := "ledger"
-			if imp.Name != nil && imp.Name.Name != "" && imp.Name.Name != "_" {
-				name = imp.Name.Name
-			}
-			return name, imp.Name == nil || imp.Name.Name != "_"
-		}
-	}
-	return "", false
-}
-
-// inboxLedgerBookVar reports whether e is a variable the file binds to the ledger's Book type or to a holder's Book
-// field. It only follows declarations in this file: aliases, parameter passing and reflection are intentionally not
-// tracked; the transitional entries disappear with the last root flow.
-func inboxLedgerBookVar(f *ast.File, alias string) map[string]bool {
-	books := map[string]bool{}
-	mark := func(name string) { books[name] = true }
-	typeOf := func(e ast.Expr) bool {
-		if star, ok := ast.Unparen(e).(*ast.StarExpr); ok {
-			e = star.X
-		}
-		sel, ok := e.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Book" {
-			return false
-		}
-		id, ok := sel.X.(*ast.Ident)
-		return ok && id.Name == alias
-	}
-	for _, d := range f.Decls {
-		fn, ok := d.(*ast.FuncDecl)
-		if !ok {
-			continue
-		}
-		// Parameters and receivers typed as the ledger Book.
-		for _, fl := range []*ast.FieldList{fn.Recv, fn.Type.Params} {
-			if fl == nil {
-				continue
-			}
-			for _, p := range fl.List {
-				if typeOf(p.Type) {
-					for _, id := range p.Names {
-						mark(id.Name)
-					}
-				}
-			}
-		}
-		if fn.Body == nil {
-			continue
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			switch x := n.(type) {
-			case *ast.ValueSpec:
-				if typeOf(x.Type) {
-					for _, id := range x.Names {
-						mark(id.Name)
-					}
-				}
-			case *ast.AssignStmt:
-				// x := ledger.New(...)
-				for i, rhs := range x.Rhs {
-					call, ok := ast.Unparen(rhs).(*ast.CallExpr)
-					if !ok || i >= len(x.Lhs) {
-						continue
-					}
-					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok || sel.Sel.Name != "New" {
-						continue
-					}
-					if id, ok := sel.X.(*ast.Ident); ok && id.Name == alias {
-						if lhs, ok := x.Lhs[i].(*ast.Ident); ok {
-							mark(lhs.Name)
-						}
-					}
-				}
-			}
-			return true
-		})
-	}
-	return books
-}
-
-// inboxLedgerHoldCalls reports the hold entries an allowed importing package calls on the ledger's book. The root
-// package and the ledger itself are exempt: they own the transitional locks.
-func inboxLedgerHoldCalls(rel string, f *ast.File) []string {
-	if !inboxLedgerAllowedToUse(rel) {
-		return nil
-	}
-	alias, ok := inboxLedgerImportAlias(f)
-	if !ok {
-		return nil
-	}
-	books := inboxLedgerBookVar(f, alias)
-	var out []string
-	ast.Inspect(f, func(n ast.Node) bool {
-		sel, ok := n.(*ast.SelectorExpr)
-		if !ok || !inboxLedgerHoldEntry(sel.Sel.Name) {
-			return true
-		}
-		x := ast.Unparen(sel.X)
-		if u, ok := x.(*ast.UnaryExpr); ok && u.Op == token.AND {
-			x = u.X
-		}
-		held := false
-		switch x := x.(type) {
-		case *ast.Ident:
-			held = books[x.Name]
-		case *ast.SelectorExpr:
-			// a holder's Book field, e.g. h.Book.Hold()
-			held = x.Sel.Name == "Book"
-		}
-		if held {
-			out = append(out, sel.Sel.Name)
-		}
-		return true
-	})
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-// inboxLedgerAllowedToUse says whether rel is an importer allowed to call named operations but not the lock entries:
-// every allowed package except the root and the ledger package itself with its subpackages.
-func inboxLedgerAllowedToUse(rel string) bool {
-	rel = filepath.ToSlash(rel)
-	if rel == "internal/assistant/inbox/ledger" || strings.HasPrefix(rel, "internal/assistant/inbox/ledger/") {
-		return false
-	}
-	if strings.HasPrefix(rel, "internal/assistant/") && !strings.Contains(strings.TrimPrefix(rel, "internal/assistant/"), "/") {
-		return false
-	}
-	return inboxLedgerImportAllowed(rel)
 }
 
 // TestInboxLedgerStaysOutOfSubpackages keeps packages outside the allowlist from importing the ledger, and keeps
@@ -509,9 +361,6 @@ func TestInboxLedgerStaysOutOfSubpackages(t *testing.T) {
 		rel = filepath.ToSlash(rel)
 		if inboxLedgerSubpackageImports(rel, f) {
 			t.Errorf("%s imports %s: only the root shell and %s's named operations may be reached; add the package to the allowlist only after its flow uses operations, not holds", rel, inboxLedgerPath, strings.Join(inboxLedgerAllowedPackages, ", "))
-		}
-		for _, entry := range inboxLedgerHoldCalls(rel, f) {
-			t.Errorf("%s calls ledger entry %s: call a named operation that locks, checks and saves itself, or a value-snapshot query; the transitional hold entries stay in the root and the ledger", rel, entry)
 		}
 		return nil
 	})
@@ -565,7 +414,7 @@ func TestInboxLedgerComingBackIsFound(t *testing.T) {
 		}
 	}
 	callbacks, ports := inboxItemCallbacks(parse("ports.go", "func (d *Desk) Pick(f func(*record.InboxItem) bool) {}\nfunc (d *Desk) Ask(f func(string) bool) {}\n"+
-		"type Flows interface { Adopt(it *record.InboxItem); Account() int; Deliver(ctx context.Context, it *record.InboxItem) }"))
+		"type Flows interface { Adopt(it *record.InboxItem); Account() int; Deliver(ctx context.Context, r ledger.Ref) }"))
 	if !slices.Equal(callbacks, []string{"Pick"}) || !slices.Equal(ports, []string{"Adopt"}) {
 		t.Errorf("callbacks %q and ports %q, want Pick and Adopt", callbacks, ports)
 	}
@@ -605,47 +454,5 @@ func TestInboxLedgerComingBackIsFound(t *testing.T) {
 		if got := inboxLedgerSubpackageImports(rel, importFile); got != want {
 			t.Errorf("import boundary for %s: reported %v, want %v", rel, got, want)
 		}
-	}
-	// An allowlisted importer calling Hold/Held/Lock*/ *Locked is reported; a named operation is not.
-	for _, tc := range []struct {
-		rel  string
-		src  string
-		want []string
-	}{
-		{
-			rel: "internal/assistant/inbox/sending/x.go",
-			src: `import ledger "` + inboxLedgerPath + `"
-func f(b *ledger.Book) { b.Hold(); b.Held().Items() }`,
-			want: []string{"Held", "Hold"},
-		},
-		{
-			rel: "internal/assistant/task/inboxlink/x.go",
-			src: `import "` + inboxLedgerPath + `"
-func f(b *ledger.Book) { b.Lock(); defer b.Unlock() }`,
-			want: []string{"Lock", "Unlock"},
-		},
-		{
-			rel: "internal/assistant/inbox/assist/x.go",
-			src: `import "` + inboxLedgerPath + `"
-func f(b *ledger.Book) { b.DoLocked() }`,
-			want: []string{"DoLocked"},
-		},
-		{
-			rel: "internal/assistant/inbox/source/x.go",
-			src: `import "` + inboxLedgerPath + `"
-func f(b *ledger.Book) { _ = b.SavedItems() }`,
-			want: nil,
-		},
-	} {
-		file := parse("x.go", tc.src)
-		if got := inboxLedgerHoldCalls(tc.rel, file); !slices.Equal(got, tc.want) {
-			t.Errorf("hold entries for %s: %v, want %v", tc.rel, got, tc.want)
-		}
-	}
-	// The root and the ledger itself stay exempt even when they call the entries.
-	rootSrc := `import "` + inboxLedgerPath + `"
-func f(s *Service) { s.inbox.Hold() }`
-	if got := inboxLedgerHoldCalls("internal/assistant/inbox_book.go", parse("inbox_book.go", rootSrc)); len(got) != 0 {
-		t.Errorf("root must keep the transitional holds: %v", got)
 	}
 }

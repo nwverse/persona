@@ -22,6 +22,7 @@ import (
 // the generic Manager applies the declared audience/source/approval policy before this code runs.
 const (
 	quickWaterToday     = "water_today"
+	quickProteinToday   = "protein_today"
 	quickWaterDrink     = "water_drink"
 	quickWaterAmount    = "water_amount"
 	quickTell           = "health_tell"
@@ -33,6 +34,7 @@ const (
 func (svc *service) quickShortcuts() map[string]ext.Shortcut {
 	actions := map[string]ext.Shortcut{
 		quickWaterToday:     svc.quickWaterToday,
+		quickProteinToday:   svc.quickProteinToday,
 		quickWaterDrink:     svc.quickWaterWrite(quickWaterDrink),
 		quickWaterAmount:    svc.quickWaterWrite(quickWaterAmount),
 		quickTell:           svc.quickTellHealth,
@@ -91,7 +93,7 @@ func quickInputHash(action string, input *wire.QuickInput) string {
 
 func quickReceipt(operation string, id, status string, at time.Time, duplicate bool) *wire.QuickReceipt {
 	return &wire.QuickReceipt{
-		OperationID: wire.QuickOperationID(operation), ReceiptID: id, Status: status,
+		OperationID: wire.QuickOperationID(operation), ReceiptID: wire.QuickReceiptID(id), Status: wire.QuickReceiptStatus(status),
 		Duplicate: duplicate, ConfirmedAt: at.UTC(),
 	}
 }
@@ -140,6 +142,42 @@ func (svc *service) quickWaterToday(ctx context.Context, r *ext.ShortcutRequest)
 	return &wire.ShortcutResult{Quick: &wire.QuickResult{Snapshot: snapshot}}, nil
 }
 
+func (svc *service) quickProteinToday(ctx context.Context, r *ext.ShortcutRequest) (*wire.ShortcutResult, error) {
+	caller, err := quickCaller(r)
+	if err != nil {
+		return nil, err
+	}
+	current := svc.currentIntake()
+	if r.Quick.Mode != wire.QuickModeSnapshot || current == nil {
+		return nil, &ext.Error{Code: "invalid", Message: "protein_today answers snapshots only"}
+	}
+	if err := current.BindQuickInstallation(ctx, caller.Installation); err != nil {
+		return nil, healthQuickError(err)
+	}
+	dashboard, err := current.Dashboard(ctx, 1)
+	if err != nil {
+		return nil, healthQuickError(err)
+	}
+	items, err := current.Items(ctx)
+	if err != nil {
+		return nil, healthQuickError(err)
+	}
+	now := svc.clock.Now().UTC()
+	snapshot := &wire.QuickSnapshot{
+		ObservedAt: now, ValidUntil: now.Add(5 * time.Minute), DayEnd: dashboard.Until.UTC(),
+		Timezone: dashboard.Zone,
+		Metrics:  []wire.QuickMetric{},
+		Options:  []wire.QuickOption{},
+	}
+	if slices.Contains(items.Items, intake.ItemProtein) {
+		goal := int64(dashboard.Protein.Goal) * 10
+		snapshot.Metrics = append(snapshot.Metrics, wire.QuickMetric{
+			ID: quickProteinToday, Value: dashboard.Protein.Today.Tenths(), Scale: 1, Goal: &goal, Unit: "g",
+		})
+	}
+	return &wire.ShortcutResult{Quick: &wire.QuickResult{Snapshot: snapshot}}, nil
+}
+
 func (svc *service) quickWaterWrite(action string) ext.Shortcut {
 	return func(ctx context.Context, r *ext.ShortcutRequest) (*wire.ShortcutResult, error) {
 		caller, err := quickCaller(r)
@@ -169,7 +207,7 @@ func (svc *service) quickWaterWrite(action string) ext.Shortcut {
 			}
 		}
 		command := intake.QuickWaterCommand{
-			Operation: operation, DeviceID: caller.DeviceID, Installation: caller.Installation,
+			Operation: operation, DeviceID: string(caller.DeviceID), Installation: caller.Installation,
 			InputHash: hash, Action: action, AmountML: amountML,
 		}
 		switch r.Quick.Mode {
@@ -187,7 +225,7 @@ func (svc *service) quickWaterWrite(action string) ext.Shortcut {
 			return &wire.ShortcutResult{Quick: &wire.QuickResult{Receipt: quickReceipt(
 				rec.Operation, rec.ReceiptID, "committed", rec.ConfirmedAt, duplicate)}}, nil
 		case wire.QuickModeReceipt:
-			rec, err := current.QuickReceipt(ctx, operation, caller.DeviceID, caller.Installation)
+			rec, err := current.QuickReceipt(ctx, operation, string(caller.DeviceID), caller.Installation)
 			if err != nil {
 				return nil, healthQuickError(err)
 			}
@@ -215,7 +253,7 @@ func (svc *service) quickTellHealth(ctx context.Context, r *ext.ShortcutRequest)
 	}
 	operation := string(r.Quick.OperationID)
 	if r.Quick.Mode == wire.QuickModeReceipt {
-		tell, err := inbox.QuickReceipt(ctx, verified, caller.DeviceID, operation)
+		tell, err := inbox.QuickReceipt(ctx, verified, string(caller.DeviceID), operation)
 		if err != nil {
 			return nil, healthQuickError(err)
 		}
@@ -237,12 +275,11 @@ func (svc *service) quickTellHealth(ctx context.Context, r *ext.ShortcutRequest)
 	if r.Quick.Mode != wire.QuickModeExecute {
 		return nil, &ext.Error{Code: "invalid", Message: "unsupported tell mode"}
 	}
-	received, err := inbox.ReceiveQuick(ctx, verified, caller.DeviceID, req)
+	received, err := inbox.ReceiveQuick(ctx, verified, string(caller.DeviceID), req)
 	if err != nil {
 		return nil, healthQuickError(err)
 	}
 	svc.wakeTellLoop()
-	svc.invalidateHome()
 	return &wire.ShortcutResult{Quick: &wire.QuickResult{Receipt: tellQuickReceipt(operation, received.Tell, received.Duplicate)}}, nil
 }
 
@@ -275,7 +312,7 @@ func (svc *service) quickReminder(action string, reminderAction intake.ReminderA
 			return &wire.ShortcutResult{Quick: &wire.QuickResult{}}, nil
 		}
 		if r.Quick.Mode == wire.QuickModeReceipt {
-			rec, err := current.QuickReceipt(ctx, operation, caller.DeviceID, caller.Installation)
+			rec, err := current.QuickReceipt(ctx, operation, string(caller.DeviceID), caller.Installation)
 			if err != nil {
 				return nil, healthQuickError(err)
 			}
@@ -293,7 +330,7 @@ func (svc *service) quickReminder(action string, reminderAction intake.ReminderA
 			amountML = int(*r.Quick.Input.Integer)
 		}
 		rec, duplicate, err := current.ConsumeReminderQuick(ctx, intake.ReminderQuickCommand{
-			Ref: r.Quick.OccurrenceRef, Installation: caller.Installation, DeviceID: caller.DeviceID,
+			Ref: r.Quick.OccurrenceRef, Installation: caller.Installation, DeviceID: string(caller.DeviceID),
 			Operation: operation, InputHash: quickInputHash(action, r.Quick.Input),
 			Action: reminderAction, AmountML: amountML,
 		})

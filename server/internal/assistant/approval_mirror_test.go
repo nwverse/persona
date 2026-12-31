@@ -93,6 +93,7 @@ func TestDetachableWriteApprovalKeepsMainMirrorAndDirectButtons(t *testing.T) {
 	ix := detachedTestCard("ix_detached_direct")
 	ix.SessionID = "side"
 	ix.WriteOperation = true
+	ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkcli", Operation: "send", Body: "printf approved"}
 	ft.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(raw json.RawMessage) (any, error) {
 		var p map[string]any
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -813,12 +814,9 @@ func TestFeishuAssistantApprovalWithTopicRunUsesDirectChat(t *testing.T) {
 	ft.f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) {
 		return map[string]any{"message_id": "om_handoff"}, nil
 	})
-	c := &ft.s.chans
-	c.mu.Lock()
-	c.st.Runs = append(c.st.Runs, &channel.Run{ID: "run_topic", Channel: channel.Feishu,
+	keepRuns(ft.s, time.Now, &channel.Run{ID: "run_topic", Channel: channel.Feishu,
 		MachineID: "mac", SessionID: "side", Started: time.Now(), ReplyTo: "om_topic",
 		Ext: map[string]string{"chat": "oc_topic", "thread": "omt_topic"}})
-	c.mu.Unlock()
 	ft.s.feishuInteraction(mirrorTestCard("ix_direct_topic"))
 	posts := ft.f.appParams(AppFeishu, FeishuPost)
 	if len(posts) != 1 {
@@ -918,7 +916,6 @@ func TestFeishuDirectWriteApprovalPassesNonOwnerRouting(t *testing.T) {
 		t.Fatalf("approval was redirected away from the owner's direct chat: %+v", posts[0])
 	}
 }
-
 func TestFeishuAssistantApprovalUsesDirectChatWithoutAllCards(t *testing.T) {
 	needsLarkLayer(t)
 	ft := newMirrorFleetTest(t)

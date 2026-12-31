@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,17 +31,9 @@ func TestQuietHoursPrefsAPI(t *testing.T) {
 		t.Fatalf("a good window: %d", code)
 	}
 	// Only quiet was sent: the rest stays as it was.
-	if p := h.push.prefs("phone-q"); p.Quiet != (QuietHours{Enabled: true, Start: "22:30", End: "06:45", TZ: "UTC"}) || !p.Input || p.Done != DoneLong {
+	if p := h.push.Prefs("phone-q"); p.Quiet != (push.QuietHours{Enabled: true, Start: "22:30", End: "06:45", TZ: "UTC"}) || !p.Input || p.Done != push.DoneLong {
 		t.Fatalf("stored prefs = %+v", p)
 	}
-}
-
-// A window stored before it was checked comes back off.
-func TestQuietHoursStoredBadWindowIsOff(t *testing.T) {
-	p := devicePrefs(json.RawMessage(`{"quiet":{"enabled":true,"start":"late","end":"07:00"}}`))
-	requireThat(t, p.Quiet == (QuietHours{}), "quiet = %+v", p.Quiet)
-	off := QuietHours{Start: "00:00", End: "23:59"}
-	requireThat(t, !off.activeAt(time.Now(), time.UTC) && off.validate() == nil && (QuietHours{}).validate() == nil && (QuietHours{Enabled: true}).validate() != nil, "a window that is off, unset or without times")
 }
 
 // Inside the phone's window: no "Agent finished", "Needs you" without sound, an assistant's reminder as usual.
@@ -52,12 +45,12 @@ func TestQuietHoursPushes(t *testing.T) {
 	// The clock moves under the pusher, never swapped: a push still going out reads it (Pusher.pushed).
 	var clock atomic.Int64
 	clock.Store(night.UnixNano())
-	h.push.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways,
-		Quiet: QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
+	setPushClock(h, func() time.Time { return time.Unix(0, clock.Load()).UTC() })
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways,
+		Quiet: push.QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
 		t.Fatal(err)
 	}
-	done := pushWants{Kind: "done", Took: time.Hour, Long: time.Minute}
+	done := push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute}
 	ix := proto.Interaction{ID: "ix1", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "pick one"}
 	aps := func(c apnsCall) map[string]any {
 		t.Helper()
@@ -84,7 +77,7 @@ func TestQuietHoursPushes(t *testing.T) {
 		t.Fatalf("the card inside the window: %v", a)
 	}
 
-	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "reminder", "leave now", pushWants{})
+	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "reminder", "leave now", push.Wants{})
 	if a := aps(f.calls(t, 2)[1]); a["sound"] != "default" {
 		t.Fatalf("an assistant reminder inside the window: %v", a)
 	}
@@ -102,13 +95,13 @@ func TestQuietHoursPushes(t *testing.T) {
 // On the WebSocket: the finished one is not sent inside the window, the card is marked quiet.
 func TestQuietHoursWS(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 8)}
-	h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	h := testPush(&Hub{clients: map[*client]struct{}{c: {}}})
 	disablePushGradingForTest(t, h.push)
-	h.push.now = func() time.Time { return time.Date(2026, 11, 6, 23, 30, 0, 0, time.UTC) }
+	setPushClock(h, func() time.Time { return time.Date(2026, 11, 6, 23, 30, 0, 0, time.UTC) })
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out // client_hello_ack
-	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: true, Done: DoneAlways,
-		Quiet: QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
+	if err := setPrefs(h.push, c.device, push.NotifyPrefs{Input: true, Done: push.DoneAlways,
+		Quiet: push.QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
 		t.Fatal(err)
 	}
 	next := func() map[string]any {
@@ -122,7 +115,7 @@ func TestQuietHoursWS(t *testing.T) {
 			return nil
 		}
 	}
-	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "finished", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "finished", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 	if m := next(); m != nil {
 		t.Fatalf("finished inside the window: %v", m)
 	}
@@ -130,7 +123,7 @@ func TestQuietHoursWS(t *testing.T) {
 	if m := next(); m["kind"] != "interaction" || m["quiet"] != true {
 		t.Fatalf("card inside the window: %v", m)
 	}
-	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "reminder", "now", pushWants{})
+	h.notifyDone(assistantwire.AssistantID, "assistant", "", "Persona", "s", "reminder", "now", push.Wants{})
 	if m := next(); m["kind"] != "assistant" || m["quiet"] != nil {
 		t.Fatalf("reminder inside the window: %v", m)
 	}
@@ -139,9 +132,9 @@ func TestQuietHoursWS(t *testing.T) {
 // Inside the window a Live Activity still starts, but without the alert that lights the screen.
 func TestQuietHoursLiveActivityStartHasNoAlert(t *testing.T) {
 	h, f := testLive(t)
-	h.push.now = func() time.Time { return time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC) }
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true,
-		Quiet: QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
+	setPushClock(h, func() time.Time { return time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC) })
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true,
+		Quiet: push.QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
 		t.Fatal(err)
 	}
 	h.live.update("phone", func(v *db.LiveActivity) { v.PushToStartToken = "p2s" })

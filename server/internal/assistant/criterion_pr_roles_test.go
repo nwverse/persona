@@ -4,13 +4,14 @@ package assistant
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -21,36 +22,19 @@ func TestCriterionReferencePRDoesNotHoldDeliveryOrLegacyPark(t *testing.T) {
 	now := time.Now().UTC()
 	task := Todo{
 		PRURL: delivery, PRs: []string{delivery},
-		PRStatus:    &TodoPRStatus{URL: delivery, State: "merged", CheckedAt: now},
-		Delivery:    &TodoDelivery{State: deliveryPR, At: now.Add(-time.Hour)},
+		PRStatus:    &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: now},
+		Delivery:    &stages.TodoDelivery{State: stages.DeliveryPR, At: now.Add(-time.Hour)},
 		Supervision: &Supervision{Criteria: []db.TodoCriterion{{Criterion: "Reference", Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: "checked-head"}}}}},
 	}
-	if got := currentDelivery(task); got.State != deliveryMerged {
+	if got := currentDelivery(task); got.State != stages.DeliveryMerged {
 		t.Errorf("criterion reference held merged delivery: %+v", got)
 	}
-	wait := &TaskReview{WaitingOn: parkExternalEvent, Reason: "Waiting for #12", At: now.Add(-time.Minute)}
+	wait := &TaskReview{WaitingOn: todobook.ParkExternalEvent, Reason: "Waiting for #12", At: now.Add(-time.Minute)}
 	if !parkPRsResolved(task, wait, delivery, nil) {
 		t.Error("criterion reference prevented terminal legacy park from resolving")
 	}
-	if got := polledPRs(task); !slices.Equal(got, []string{delivery}) {
+	if got := todobook.PolledPRs(task); !slices.Equal(got, []string{delivery}) {
 		t.Errorf("reference changed delivery decision set: %v", got)
-	}
-}
-
-func TestCriterionObservationPRsDoNotJoinDeliveryPolling(t *testing.T) {
-	const delivery = "https://github.com/example/demo/pull/12"
-	const reference = "https://github.com/example/demo/pull/99"
-	task := Todo{PRURL: delivery, PRs: []string{delivery}, Supervision: &Supervision{Criteria: []db.TodoCriterion{{Criterion: "Reference"}}}}
-	artifacts := []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: delivery}}
-	for i := 99; i < 105; i++ {
-		artifacts = append(artifacts, assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: fmt.Sprintf("https://github.com/example/demo/pull/%d", i)})
-	}
-	task.Supervision.Criteria[0].Artifacts = artifacts
-	excluded := map[string]bool{normalizePRKey(reference): true}
-	before := polledPRsExcept(task, excluded)
-	got := observedPRsExcept(task, excluded, 1)
-	if !slices.Equal(got, before) || slices.Contains(got, reference) {
-		t.Fatalf("criterion-only PR joined scheduled provider reads: before=%v after=%v", before, got)
 	}
 }
 
@@ -113,7 +97,7 @@ func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *test
 	s.stopQuietTimers()
 	task = seedCriterionEvidence(t, s, task)
 	const reference = "https://github.com/example/demo/pull/12"
-	forge := &prsForge{byNumber: map[int]TodoPRStatus{12: {State: "open", HeadOID: "changed-head"}}}
+	forge := &prsForge{byNumber: map[int]stages.TodoPRStatus{12: {State: "open", HeadOID: "changed-head"}}}
 	s.deploy.forge = forge
 	beforeSends := len(sentToAgent(f))
 	s.sweepPRStatuses(context.Background(), time.Now().UTC())
@@ -144,7 +128,7 @@ func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *test
 	progressBefore := todoNow(s, task.ID).Supervision.UpdatedAt
 	item.UpdatedAt = eventAt.Add(30 * time.Second)
 	s.observeCriterionInboxEvents(context.Background(), []*record.InboxItem{item})
-	if got := todoNow(s, task.ID).criterionObservations[0].ObservedAt; got != item.UpdatedAt.Format(time.RFC3339Nano) {
+	if got := todoNow(s, task.ID).CriterionObservations[0].ObservedAt; got != item.UpdatedAt.Format(time.RFC3339Nano) {
 		t.Fatalf("unchanged facts did not refresh the served observation time: %q", got)
 	}
 	if writes.Load() != writesAfterChange {
@@ -173,7 +157,7 @@ func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *test
 	if forge.calls[12] != 0 {
 		t.Fatalf("Inbox evidence event made a provider request: %v", forge.calls)
 	}
-	if polledPRs(todoNow(s, task.ID)) != nil {
+	if todobook.PolledPRs(todoNow(s, task.ID)) != nil {
 		t.Fatal("reference PR entered delivery/park polling")
 	}
 

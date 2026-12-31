@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -201,8 +203,8 @@ func TestFoldGrantRevokedForGuest(t *testing.T) {
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: new(false)} }
 	fh.mu.Unlock()
 	n.foldGrants.Grant(foldHookAgentSession, "todo_list")
-	n.state.put(foldHookAgentSession, sessionState{GuestKind: "guest", Guest: []string{"todo_list"}})
-	if guest, _, _, _, _ := n.guestSessionInfo(foldHookAgentSession, ""); !guest || n.isAssistantSession(foldHookAgentSession) {
+	recordtest.Put(n.state, foldHookAgentSession, recordtest.Row{GuestKind: "guest", Guest: []string{"todo_list"}})
+	if guest, _, _, _, _ := n.guests(nil).Resolve(foldHookAgentSession, ""); !guest || n.isAssistantSession(foldHookAgentSession) {
 		t.Fatal("expected a restricted Agent session")
 	}
 	req := foldHookInput(t, foldHookAgentSession, "mcp__persona__"+compat.FoldCallTool,
@@ -277,7 +279,7 @@ func TestFoldHookAssistantSessionUnchanged(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
 	n.mu.Lock()
-	n.processes.Register(foldHookAssistantSession, "", &assistantProc{id: foldHookAssistantSession, agent: "claude", exited: make(chan struct{})})
+	n.processes.Register(foldHookAssistantSession, "", testProc(agentexec.ProcessStart{ID: foldHookAssistantSession, Agent: "claude"}))
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.answer = func(proto.Interaction) proto.Resolution {

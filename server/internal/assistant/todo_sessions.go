@@ -3,16 +3,17 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/tokens"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -44,7 +45,7 @@ func (s *Service) todosSessionsChanged(ctx context.Context, d DeviceSessions) {
 	}
 	s.updateTodoAgentSnapshots(ctx, d.MachineID, d.Sessions)
 	s.drainStoppedWorkspaceHolders(ctx, d.MachineID, d.Sessions)
-	s.syncTodoTokens(d.MachineID, d.Connected, tokenRows(d.Sessions))
+	s.todos.tokens.Reconcile(d.MachineID, d.Connected, tokens.Rows(d.Sessions))
 }
 
 // moveSwitchedLinks moves a to-do's link to the session its conversation runs in after a switch to the other engine
@@ -228,24 +229,18 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 	if err != nil || !inserted {
 		return false, err
 	}
+	syncIDs := append(slices.Clone(released), todoID)
+	committedRevs := records.LinkRevisions(ctx, s.store(), syncIDs)
+	recoveredFailed := false
 	s.todos.mu.Lock()
-	defer s.todos.unlockMutated(append(released, todoID)...)
 	for _, oid := range released {
-		other := s.todos.todos[oid]
-		if other == nil {
-			continue
-		}
-		for i := range other.Agents {
-			a := &other.Agents[i]
-			if a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
-				a.ReleasedAt = &linkedAt
-				other.UpdatedAt = linkedAt
-			}
+		if other := s.todos.todos[oid]; other != nil {
+			other.ReleaseSession(machine, c.SessionID, linkedAt, linkedAt, false)
 		}
 	}
-	target := s.todos.todos[todoID]
-	if target != nil {
-		if startError == "" && target.failedStart() {
+	if target := s.todos.todos[todoID]; target != nil {
+		if startError == "" && target.FailedStart() {
+			recoveredFailed = true
 			s.todos.applyStartFailureLocked(target, nil, "", linkedAt, target.StateRevision+1)
 			s.todos.activeBySession[[2]string{machine, c.SessionID}] = todoID
 		}
@@ -259,6 +254,11 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 				Cwd: c.Cwd, Agent: c.Agent, StartError: startError, Source: "assistant_start", Via: todoID})
 			target.UpdatedAt = linkedAt
 		}
+	}
+	todobook.ApplyLinkRevisions(s.todos.todos, committedRevs)
+	s.todos.unlockMutated(syncIDs...)
+	if recoveredFailed {
+		s.resolveCard(taskFailedCardID(todoID))
 	}
 	return true, nil
 }
@@ -286,7 +286,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 		}
 		if creationID := c.CreationID(); creationID != "" {
 			key := [2]string{machine, c.SessionID}
-			run, loaded := s.creationLinkRun(creationID)
+			run, loaded := s.stages().CreationRun(creationID)
 			if !loaded {
 				doneCreations[key] = true // retry this identity once its saved proof can be read
 				continue
@@ -297,6 +297,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 		}
 	}
 
+	store := s.todoDB()
 	s.todos.writing.Lock()
 	now := time.Now().UTC()
 	var pending []pendingAutoLink
@@ -312,21 +313,21 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 		// hand and the store have it (#2904).
 		var released []string
 		for oid, other := range s.todos.todos {
-			for i := range other.Agents {
-				if a := &other.Agents[i]; a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
-					a.ReleasedAt = &now
-					other.UpdatedAt = now
-					released = append(released, oid)
-				}
+			if other.ReleaseSession(machine, c.SessionID, now, now, store == nil) {
+				released = append(released, oid)
 			}
 		}
+		hadActiveAgentBefore := target.HasRunningAgent()
 		startError := startErrors.of(c)
 		target.Agents = append(target.Agents, TodoAgent{MachineID: machine, SessionID: c.SessionID, LinkedAt: now, Title: c.Title,
 			Cwd: c.Cwd, Agent: c.Agent, StartError: startError, Source: source, Via: via})
 		s.todos.activeBySession[[2]string{machine, c.SessionID}] = target.ID
 		target.UpdatedAt = now
-		s.tasks.turns.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
-		s.todos.touched(append(released, target.ID)...)
+		if store == nil && target.DoneAt == nil && startError == "" && !hadActiveAgentBefore {
+			target.StateRevision++
+		}
+		s.tasks.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
+		s.todos.touched(append(slices.Clone(released), target.ID)...)
 		pending = append(pending, pendingAutoLink{todoID: target.ID, machineID: machine, sessionID: c.SessionID, title: c.Title,
 			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, run: run, released: released})
 	}
@@ -422,9 +423,15 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 							continue // the move/unlink removed this pending link before it reached the store
 						}
 					}
-					inserted, _, err := st.AutoLinkUnlinkedTodoAgent(ctx, item.todoID, item.machineID, item.sessionID, item.title, item.cwd,
+					inserted, released, err := st.AutoLinkUnlinkedTodoAgent(ctx, item.todoID, item.machineID, item.sessionID, item.title, item.cwd,
 						item.agent, item.startError, item.source, item.via, item.linkedAt, item.run)
 					if err == nil && inserted {
+						syncIDs := append(slices.Concat(item.released, released), item.todoID)
+						if revs := records.LinkRevisions(ctx, s.store(), syncIDs); len(revs) > 0 {
+							s.todos.mu.Lock()
+							todobook.ApplyLinkRevisions(s.todos.todos, revs)
+							s.todos.unlockMutated(syncIDs...)
+						}
 						s.todos.writing.Unlock()
 						s.markRound(ctx, item.todoID, time.Time{})
 						if item.source == "assistant_start" {
@@ -520,20 +527,6 @@ func isLeadWordByte(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
 }
 
-func (s *Service) creationLinkRun(id string) (*db.TodoRun, bool) {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.loaded {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if !s.loadStagesLocked(ctx) {
-			return nil, false
-		}
-	}
-	return b.stages[id].CreationRun, true
-}
-
 // updateTodoAgentSnapshots keeps the title and start error of the agents that work for todos as their sessions now
 // say (written in the background, once per agent at a time).
 func (s *Service) updateTodoAgentSnapshots(ctx context.Context, machine string, list []proto.Session) {
@@ -610,115 +603,6 @@ func (s *Service) updateTodoAgentSnapshots(ctx context.Context, machine string, 
 
 // ---- the herdr marks ----
 
-// tokenSync is one machine's marks: its latest session list, what its node was last told, one send at a time.
-type tokenSync struct {
-	mu           sync.Mutex
-	sessions     []tokenRow // nil: no list from the current connection
-	dirty        bool
-	sending      bool
-	last         map[string]map[string]string
-	told         bool      // last was acknowledged on this connection
-	mayHaveMarks bool      // a nonempty write can apply even if its reply is lost
-	connected    time.Time // when the node's current connection began
-}
-
-func (s *Service) tokenSyncOf(machine string) *tokenSync {
-	b := &s.todos
-	b.tokensMu.Lock()
-	defer b.tokensMu.Unlock()
-	if b.tokens == nil {
-		b.tokens = map[string]*tokenSync{}
-	}
-	ts := b.tokens[machine]
-	if ts == nil {
-		ts = &tokenSync{}
-		b.tokens[machine] = ts
-	}
-	return ts
-}
-
-// syncTodoTokens reconciles the latest desired marks, one write at a time per machine. A new connection forgets
-// its predecessor's list and acknowledgement. A nil list asks to reuse or read the current list.
-func (s *Service) syncTodoTokens(machine string, at time.Time, sessions []tokenRow) {
-	ts := s.tokenSyncOf(machine)
-	ts.mu.Lock()
-	if !at.IsZero() {
-		if at.Before(ts.connected) {
-			ts.mu.Unlock()
-			return
-		}
-		if !at.Equal(ts.connected) {
-			ts.connected, ts.sessions, ts.told = at, nil, false
-		}
-	}
-	if sessions != nil {
-		ts.sessions = sessions
-	}
-	ts.dirty = true
-	if ts.sending {
-		ts.mu.Unlock()
-		return
-	}
-	ts.sending = true
-	ts.mu.Unlock()
-
-	go func() {
-		for {
-			ts.mu.Lock()
-			if !ts.dirty {
-				ts.sending = false
-				ts.mu.Unlock()
-				return
-			}
-			ts.dirty = false
-			list, connected := ts.sessions, ts.connected
-			ts.mu.Unlock()
-			if list == nil {
-				ctx, cancel := context.WithTimeout(s.runCtx(), 10*time.Second)
-				got, err := s.todoTokenSessions(ctx, machine, connected)
-				cancel()
-				if err != nil {
-					s.logf("todos: list sessions on %s for token sync: %v", machine, err)
-					continue
-				}
-				list = tokenRows(got)
-			}
-
-			expected := s.expectedTodoTokens(machine, list)
-
-			ts.mu.Lock()
-			if !connected.Equal(ts.connected) {
-				ts.mu.Unlock()
-				continue // a newer connection already queued its own snapshot
-			}
-			if ts.sessions == nil && !connected.IsZero() {
-				ts.sessions = list
-			}
-			same := ts.told && sameTokens(ts.last, expected)
-			if same || (len(expected) == 0 && !ts.mayHaveMarks) {
-				ts.mu.Unlock()
-				continue
-			}
-			ts.mayHaveMarks = ts.mayHaveMarks || len(expected) > 0
-			ts.mu.Unlock()
-
-			ctx, cancel := context.WithTimeout(s.runCtx(), 10*time.Second)
-			err := s.call(ctx, machine, deviceTodoTokens, map[string]any{"tokens": expected}, nil)
-			cancel()
-			if err != nil {
-				s.logf("todos: sync tokens to %s failed: %v", machine, err)
-			}
-			ts.mu.Lock()
-			if err == nil && connected.Equal(ts.connected) {
-				ts.last, ts.told, ts.mayHaveMarks = expected, true, len(expected) > 0
-			} else {
-				ts.told = false
-			}
-			ts.mu.Unlock()
-		}
-	}()
-}
-
 // todoTokenSessions reads a live list when reconnect did not supply one. Display rows may still be from the
 // previous connection and cannot establish that the returning node has no panes to mark.
 func (s *Service) todoTokenSessions(ctx context.Context, machine string, connected time.Time) ([]proto.Session, error) {
@@ -745,48 +629,30 @@ func (s *Service) syncLinkedTodoTokens() {
 		}
 	}
 	s.todos.mu.RUnlock()
-	b := &s.todos
-	b.tokensMu.Lock()
-	machines := map[string]bool{}
-	for key, v := range now {
-		if b.linked[key] != v {
-			machines[key[0]] = true
-		}
-	}
-	for key := range b.linked {
-		if _, ok := now[key]; !ok {
-			machines[key[0]] = true
-		}
-	}
-	b.linked = now
-	b.tokensMu.Unlock()
-	for id := range machines {
-		s.syncTodoTokens(id, time.Time{}, nil)
-	}
+	s.todos.tokens.LinksChanged(now)
 }
 
-// tokenRow is what of a session its marks are worked out from (expectedTodoTokens): a list of these is kept for each
-// machine while the todos are loaded, not a copy of its whole sessions.
-type tokenRow struct {
-	SessionID, Status, PaneID, SpaceKind string
-}
-
-// tokenRows are list's token rows; non-nil for a non-nil list, even an empty one.
-func tokenRows(list []proto.Session) []tokenRow {
-	out := make([]tokenRow, 0, len(list))
-	for i := range list { // by index: a range value copies every (large) session it passes
-		out = append(out, tokenRow{SessionID: list[i].SessionID, Status: list[i].Status, PaneID: list[i].PaneID,
-			SpaceKind: list[i].SpaceKind})
-	}
-	return out
+// wireTokenSync binds the token-sync owner to the service's context, session list, expected-tokens and node send.
+// start launches each reconcile loop; production uses a plain goroutine, test fixtures count loops with a WaitGroup.
+func (s *Service) wireTokenSync(start func(func())) {
+	s.todos.tokens = tokens.New(
+		func() context.Context { return s.runCtx() },
+		s.todoTokenSessions,
+		s.expectedTodoTokens,
+		func(ctx context.Context, machine string, expected map[string]map[string]string) error {
+			return s.call(ctx, machine, deviceTodoTokens, map[string]any{"tokens": expected}, nil)
+		},
+		s.logf,
+		start,
+	)
 }
 
 // expectedTodoTokens are the marks of machine's online herdr panes whose agents work for open todos, by session id
 // (#873).
-func (s *Service) expectedTodoTokens(machine string, list []tokenRow) map[string]map[string]string {
-	byID := make(map[string]tokenRow, len(list))
+func (s *Service) expectedTodoTokens(machine string, list []tokens.Row) map[string]map[string]string {
+	byID := make(map[string]tokens.Row, len(list))
 	for _, c := range list {
-		byID[c.SessionID] = c
+		byID[c.SessionID()] = c
 	}
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
@@ -800,11 +666,11 @@ func (s *Service) expectedTodoTokens(machine string, list []tokenRow) map[string
 			continue
 		}
 		c, ok := byID[key[1]]
-		if !ok || c.Status == proto.StatusOffline || c.PaneID == "" {
+		if !ok || c.Status() == proto.StatusOffline || c.PaneID() == "" {
 			continue
 		}
 		// only herdr host panes receive metadata tokens
-		if c.SpaceKind != "" && c.SpaceKind != host.Herdr || host.ParsePane(c.PaneID).Kind != host.Herdr {
+		if c.SpaceKind() != "" && c.SpaceKind() != host.Herdr || host.ParsePane(c.PaneID()).Kind != host.Herdr {
 			continue
 		}
 		expected[key[1]] = map[string]string{
@@ -813,10 +679,6 @@ func (s *Service) expectedTodoTokens(machine string, list []tokenRow) map[string
 		}
 	}
 	return expected
-}
-
-func sameTokens(a, b map[string]map[string]string) bool {
-	return maps.EqualFunc(a, b, maps.Equal[map[string]string])
 }
 
 // ---- what the hub shows ----
@@ -837,7 +699,7 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 // load's hooks would take again).
 func (s *Service) loadedTodoReport() *TodoReport {
 	now := time.Now()
-	origins := s.todos.workCache.TodoWorkCached(now, s.todos.gen.Load(), s.withTodoWorkSource) // before s.todos.mu (#39237)
+	origins := s.todos.originWork(now, s.briefingHolds, s.tasks.starts.InFlight) // before s.todos.mu (#39237)
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	if !s.todos.loaded {
@@ -889,7 +751,7 @@ func todoLinkOf(t *Todo, key [2]string, recent bool) TodoLink {
 
 // originWorkChanged reports whether the current todo-only conversation work differs from the last published report.
 func (s *Service) originWorkChanged() bool {
-	next := s.todos.workCache.TodoWorkCached(time.Now(), s.todos.gen.Load(), s.withTodoWorkSource)
+	next := s.todos.originWork(time.Now(), s.briefingHolds, s.tasks.starts.InFlight)
 	r := &s.fleet.rep
 	r.mu.RLock()
 	old := r.originWork

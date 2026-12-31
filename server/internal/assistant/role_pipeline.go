@@ -11,10 +11,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -37,7 +42,7 @@ func (s *Service) collaborationRoles(ctx context.Context) []assistantwire.Collab
 	return rolepipeline.Catalog(profile.Tiers, models.SuperviseRole)
 }
 func (s *Service) rolePipelineOn(ctx context.Context) bool {
-	return s.settings(ctx).collaborationRolesOn()
+	return s.settings(ctx).Features.On(featurechannel.FeatureCollaborationRoles())
 }
 func (s *Service) checkRolePipelineMachine(ctx context.Context, t PlanTask, machine string, checkPresence, allowOffline bool) error {
 	if !s.rolePipelineOn(ctx) || t.RolePipeline == nil || !t.RolePipeline.Enabled || machine == "" {
@@ -83,31 +88,37 @@ func (s *Service) projectionPipelines(ctx context.Context, list []listedTodo) (m
 	}
 	gen := s.todos.gen.Load()
 	host := rolePipelineStoreHost{s}
-	loaded, missing := s.rolePipelines.CachedMany(todoQueuedPlanIDs(list))
+	loaded, missing, pipeGen := s.rolePipelines.CachedManyWithGen(todoQueuedPlanIDs(list))
+	if len(missing) == 0 {
+		return loaded, ctx.Err()
+	}
 	fresh, err := todolist.ReadPipelines(ctx, host.Store(), missing)
 	if err != nil {
 		return nil, err
 	}
-	for id, p := range fresh {
-		// A late read may describe the previous owner of a deleted and reused ID.
-		s.todos.mu.RLock()
-		if gen == s.todos.gen.Load() && s.todos.todos[id] != nil {
-			host.SetCached(id, p)
-		}
-		s.todos.mu.RUnlock()
-		loaded[id] = p
-		if current := host.Cached(id); current != nil {
-			host.ScheduleTimeout(ctx, id, current)
-			// Expired seats can settle synchronously.
-			loaded[id] = host.Cached(id)
-		}
-	}
+	s.rolePipelines.MergeFetched(pipeGen, missing, fresh, loaded,
+		func(id string, p *assistantwire.RolePipeline) bool {
+			s.todos.mu.RLock()
+			resident := gen == s.todos.gen.Load() && s.todos.todos[id] != nil
+			if resident {
+				host.SetCached(id, p)
+			}
+			s.todos.mu.RUnlock()
+			return resident
+		},
+		func(id string, _ *assistantwire.RolePipeline) *assistantwire.RolePipeline {
+			if current := host.Cached(id); current != nil {
+				host.ScheduleTimeout(ctx, id, current)
+				return host.Cached(id)
+			}
+			return nil
+		})
 	return loaded, ctx.Err()
 }
 
 type taskFactsOnly struct{}
 
-func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, facts []projection.Facts, runs todoRunInputs, now time.Time) error {
+func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, facts []projection.Facts, runs todoRunInputs, superseded map[string][2]string, now time.Time) error {
 	if ctx.Value(taskFactsOnly{}) == true {
 		return nil
 	}
@@ -115,7 +126,15 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 	if err != nil {
 		return err
 	}
-	superseded := s.todoSupersededFor(list, now)
+	if len(loaded) == 0 {
+		for i := range list {
+			list[i].RolePipeline = nil
+		}
+		return ctx.Err()
+	}
+	if superseded == nil {
+		superseded = s.todoSupersededFor(list, now)
+	}
 	for i := range list {
 		id := list[i].ID
 		p := loaded[id]
@@ -123,13 +142,13 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 			list[i].RolePipeline = nil
 			continue
 		}
-		_, superseded := superseded[id]
-		if superseded && p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
+		_, isSuperseded := superseded[id]
+		if isSuperseded && p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
 			s.syncRolePipelineLifecycle(ctx, list[i].Todo, rolepipeline.TaskReviewSuperseded, now)
 			p = cmp.Or(s.rolePipelines.Cached(id), p)
 		}
 		tf := s.rolePipelineRowFacts(ctx, list[i], &facts[i])
-		tf.Superseded = superseded
+		tf.Superseded = isSuperseded
 		list[i].RolePipeline = todolist.PipelineSummary(p, tf, facts[i].Agents, runs.sessions, now)
 	}
 	return ctx.Err()
@@ -177,17 +196,18 @@ func (s *Service) rearmRolePipelineTimeouts(ctx context.Context) {
 	if !s.rolePipelineOn(ctx) {
 		return
 	}
-	s.todos.mu.RLock()
-	ids := make([]string, 0, len(s.todos.todos))
-	for id := range s.todos.todos {
-		ids = append(ids, id)
-	}
-	s.todos.mu.RUnlock()
+	ids := s.todos.pipelineScanIDs()
 	for id := range rolepipeline.LoadMissing(ctx, rolePipelineStoreHost{s}, ids) {
 		if p := s.rolePipelines.Cached(id); p != nil {
 			rolepipeline.ScheduleReceiptNudge(ctx, s.roleLinks(id), p)
 		}
 	}
+}
+
+func (b *todoBook) pipelineScanIDs() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PipelineScanIDs(b.todos)
 }
 
 // saveRolePipeline writes with compare-and-set on expected revision and returns the new revision.
@@ -311,25 +331,24 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 			guardErr = fmt.Errorf("check the final pipeline receipt: %w", err)
 			return false
 		}
-		if live == nil || !live.CreatedAt.Equal(p.CreatedAt) || live.Revision != p.Revision || live.ReworkRounds != p.ReworkRounds ||
-			live.State != assistantwire.RolePipelinePendingReview || !rolepipeline.FinalPassed(live) {
+		if !rolepipeline.LiveMatchesPendingReview(live, p) {
 			guardErr = rolepipeline.ErrConflict
 			return false
 		}
 		return true
 	}
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, guard, func(v *Supervision) bool {
-		if v.State == reviewAccepted || v.State == reviewCancelled || taskapp.OwnerDecisionHeld(v.State) ||
+		if v.State == todobook.ReviewAccepted || v.State == todobook.ReviewCancelled || taskapp.OwnerDecisionHeld(v.State) ||
 			v.Waits != nil && (v.Waits.InteractionID != "" || taskapp.PendingOwnerQuestion(t.ID, s.pendingQuestions())) {
 			return false
 		}
-		if park := v.parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
+		if park := v.Parking(); park != nil && park.Evidence != nil && park.Evidence.Kind == "watch" {
 			return false
 		}
-		if v.State == reviewPending && v.Waits == nil {
+		if v.State == todobook.ReviewPending && v.Waits == nil {
 			return false
 		}
-		v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
+		v.State, v.Waits, v.ResumedAt = todobook.ReviewPending, nil, nil
 		return true
 	}, db.TodoSupervisionGuard{Pipeline: &db.TodoRolePipelineWrite{ExpectedRevision: p.Revision}})
 	if errors.Is(err, db.ErrTodoRolePipelineConflict) {
@@ -342,12 +361,12 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 	if guardErr != nil {
 		return guardErr
 	}
-	if v.State != reviewPending || v.Waits != nil {
+	if v.State != todobook.ReviewPending || v.Waits != nil {
 		return rolepipeline.ErrConflict
 	}
 	if changed {
 		s.todosChanged(ctx)
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: fmt.Sprintf("role-pipeline:%s:%d", t.ID, p.Revision),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: fmt.Sprintf("role-pipeline:%s:%d", t.ID, p.Revision),
 			Detail: "Collaboration pipeline: the final stage passed; review the result with task_review.", At: now})
 	}
 	return nil
@@ -355,11 +374,11 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 
 // recordRoleStageProgress keeps the task card working after an intermediate stage or rework dispatch.
 func (s *Service) recordRoleStageProgress(ctx context.Context, t Todo, machine, session, note string, now time.Time) error {
-	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, upReportProgress, assistantwire.TaskPhaseWorking, nil, "", nil, now); err != nil {
+	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, supervisequeue.UpReportProgress, assistantwire.TaskPhaseWorking, nil, "", nil, now); err != nil {
 		return err
 	}
-	s.noteProgress(ctx, t.ID, TaskProgress{Kind: upReportProgress, Text: clip(oneLine(note), 200), At: now.UTC(),
-		machine: s.canonical(machine), session: session})
+	s.noteProgress(ctx, t.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: clip(oneLine(note), 200), At: now.UTC(),
+		Machine: s.canonical(machine), Session: session})
 	return nil
 }
 func (s *Service) bindRoleStageSession(ctx context.Context, todoID string, session assistantwire.RolePipelineStageSession, now time.Time) {
@@ -491,7 +510,7 @@ func (h personalHost) StartSeat(ctx context.Context, p *assistantwire.RolePipeli
 // again during fan-out belongs to its new assignment.
 func (h personalHost) ReleaseProducers(ctx context.Context) error {
 	return rolepipeline.ReleaseMatching(h.t.Agents, func(a TodoAgent) bool {
-		return a.Source != "role-seat" && a.SessionID != "" && a.active()
+		return a.Source != "role-seat" && a.SessionID != "" && a.Active()
 	}, func(a TodoAgent) error { return h.s.releaseRoleStageAgent(ctx, h.t.ID, a) })
 }
 func (h personalHost) NextStage(ctx context.Context, p *assistantwire.RolePipeline, decision assistantwire.RolePipelineDecision, now time.Time) {
@@ -540,7 +559,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
-	list, err := s.collectTodoReadRows(ctx, false, false, ids, zoneOf(cfg.Timezone))
+	list, err := s.collectTodoReadRows(ctx, false, false, ids, cfg.Zone.Location())
 	if err != nil {
 		return unavailable, nil
 	}
@@ -620,7 +639,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h.NotifySupervisorFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
 		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), h.SupervisorFn, func(_, k, detail string, at time.Time) error {
 			machine := s.conversationMachine(ctx, p.Supervisor, "")
-			msg := relayMsg{Tool: superviseTool, From: superviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relayMsgIDText(p.Supervisor, relayMsg{Tool: superviseTool}, k)}
+			msg := relay.Message{Tool: relay.SuperviseTool, From: relay.SuperviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relay.MessageIDText(p.Supervisor, relay.Message{Tool: relay.SuperviseTool}, k)}
 			return rolepipeline.SendOnce(func() (bool, error) { return s.relayArrived(machine, p.Supervisor, msg) },
 				func() (bool, error) { return s.tryDirectRelayWithHold(ctx, machine, p.Supervisor, &msg) })
 		})
@@ -634,10 +653,10 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 			return nil
 		}
 		_, _, err := s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
-			if v.State != reviewPending {
+			if v.State != todobook.ReviewPending {
 				return false
 			}
-			v.State = reviewAccepted
+			v.State = todobook.ReviewAccepted
 			v.PendingSince, v.Waits, v.ResumedAt, v.CardlessToldAt = nil, nil, nil, nil
 			return true
 		}, db.TodoSupervisionGuard{Pipeline: &db.TodoRolePipelineWrite{ExpectedRevision: p.Revision}})
@@ -798,8 +817,8 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo, sta
 			fn(a.MachineID, a.SessionID)
 		}
 	}, err == nil && clear && (p == nil || planInForce(t, p)), pt.Readonly, pt.PermissionDeferred, pt.Permission, pt.Capability,
-		permissionTierOf(s.settings(ctx)), ceiling,
-		t.InboxItem != "" || t.Origin == "" || t.Origin == OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin) != (callerRestrictions{}), role, tiers)
+		s.settings(ctx).Permissions.Tier(), ceiling,
+		t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox || s.callerRestrictions(ctx, s.canonical(originMachine), t.Origin) != (callerRestrictions{}), role, tiers)
 }
 
 func (s *Service) roleLinks(todoID string) *roleLinkHost {
@@ -863,11 +882,11 @@ func (h personalHost) TargetSessionLink(_ context.Context, m assistantwire.RoleP
 	if !found {
 		return time.Time{}, false, false
 	}
-	if cur, ok := h.s.openTodoOfAgent(string(m), string(s)); !ok || cur.ID != t.ID {
+	if cur, ok := h.s.todos.activeTodo([2]string{string(m), string(s)}); !ok || cur.ID != t.ID {
 		return time.Time{}, false, true
 	}
 	at, active := rolepipeline.ActiveLinkTime(t.Agents, func(a TodoAgent) (time.Time, bool) {
-		return a.LinkedAt, a.MachineID == string(m) && a.SessionID == string(s) && a.active()
+		return a.LinkedAt, a.MachineID == string(m) && a.SessionID == string(s) && a.Active()
 	})
 	return at, active, true
 }
@@ -996,6 +1015,11 @@ func (s *Service) pollRoleDeliveries(ctx context.Context) {
 			return rolepipeline.ReconcileDelivery(ctx, &roleLinkHost{personalHost: personalHost{s, t}}, p, now, s.rolePipelineManagerHost())
 		},
 		func(ctx context.Context, id string, now time.Time) error {
+			if t, ok := s.todoNow(id); ok {
+				if verdict, closed := rolepipeline.ClosedTodoVerdict(t.DoneAt != nil, t.Cancelled()); closed {
+					s.syncRolePipelineLifecycle(ctx, t, verdict, now)
+				}
+			}
 			err := rolepipeline.ReconcileRecovery(ctx, s.rolePipelineRouteHost(), id, now)
 			t, _ := s.todoNow(id)
 			if p := s.rolePipelines.Cached(id); p != nil && p.ReopenPending && t.DoneAt == nil && t.ReopenedAt != nil && t.ReopenedAt.After(p.ClosedAt) {
@@ -1012,7 +1036,7 @@ func (s *Service) rolePipelineTaskFacts(ctx context.Context, t Todo, now time.Ti
 
 func (s *Service) rolePipelineRowFacts(ctx context.Context, row listedTodo, facts *projection.Facts) rolepipeline.TaskFacts {
 	t := row.Todo
-	state := assistantwire.ReconcileReviewState(t.Supervision.state(t))
-	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.closedForGood(), OwnerHeld: ownerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
+	state := assistantwire.ReconcileReviewState(t.Supervision.StateOf(t))
+	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: todobook.OwnerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
 	return task
 }

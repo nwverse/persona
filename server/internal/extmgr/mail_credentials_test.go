@@ -80,7 +80,7 @@ func TestMailAccountsAcrossKeyRotationAndRestart(t *testing.T) {
 	if _, err := secretkey.New(key).Open(rows[0].PasswordEnc); err == nil {
 		t.Fatal("fixture did not require a fallback key")
 	}
-	open := func() programFixture {
+	open := func() *programFixture {
 		return openTestMail(t, dir, db)
 	}
 	s := open()

@@ -40,11 +40,11 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 	var picked TodoAgent
 	found := false
 	for _, a := range todo.Agents {
-		if a.active() {
-			if !found || !picked.active() || a.LinkedAt.After(picked.LinkedAt) {
+		if a.Active() {
+			if !found || !picked.Active() || a.LinkedAt.After(picked.LinkedAt) {
 				picked, found = a, true
 			}
-		} else if !found || (!picked.active() && a.LinkedAt.After(picked.LinkedAt)) {
+		} else if !found || (!picked.Active() && a.LinkedAt.After(picked.LinkedAt)) {
 			picked, found = a, true
 		}
 	}
@@ -63,7 +63,7 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 		// enforces the read-only boundary. The exact assignment still matters.
 		info.boundReadonly = r.Todo == todo.ID && r.Capability == "readonly"
 	}
-	info.planReadonly = s.todoStages(ctx)[todo.ID].Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
+	info.planReadonly = s.taskStage(ctx, todo.ID).Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
 	if info.tier == "" || info.model() == "" || strings.TrimSpace(info.session.PermissionMode) == "" || strings.TrimSpace(info.session.Launcher) == "" || !info.planReadonly {
 		if p, idx, err := s.currentPlanAssignment(ctx, todo); err == nil && p != nil && idx >= 0 && idx < len(p.Tasks) {
 			pt := p.Tasks[idx]
@@ -177,12 +177,10 @@ func (e handoffBlockerError) Text(l i18n.Lang) string {
 // and non-escalation invariants before a continuation or provider switch may proceed.
 func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targetMachine, targetPermission string, targetReadonly, isProviderSwitch, ownerWritableApproval bool) error {
 	for _, a := range todo.Agents {
-		if !a.active() {
+		if !a.Active() {
 			continue
 		}
-		s.todos.mu.RLock()
-		other := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]
-		s.todos.mu.RUnlock()
+		other, _, _ := s.todos.sessionWork(a.MachineID, a.SessionID)
 		if other != "" && other != todo.ID {
 			continue
 		}
@@ -196,7 +194,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		} else if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
 			sess, has = c, true
 		}
-		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a, false)
 		if listErr != nil {
 			return continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, listErr)
 		}

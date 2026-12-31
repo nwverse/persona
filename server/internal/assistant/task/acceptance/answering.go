@@ -8,12 +8,22 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // ErrRoundOver says that the round named is not the one that waits: it was answered, ended or asked anew.
 var ErrRoundOver = i18n.ErrEnglish("assistant-tasks.ask_stale")
+
+type roundOverMessage struct{ msg error }
+
+func (e roundOverMessage) Error() string     { return e.msg.Error() }
+func (e roundOverMessage) Unwrap() error     { return e.msg }
+func (e roundOverMessage) Is(err error) bool { return err == ErrRoundOver }
+
+// RoundOverAs wraps msg so it preserves msg's localized text while still matching ErrRoundOver.
+func RoundOverAs(msg error) error { return roundOverMessage{msg: msg} }
 
 var errFeedbackRoundChanged = errors.New("the verification round changed; the feedback was not sent")
 
@@ -200,19 +210,27 @@ func (b *Book) Explain(ctx context.Context, task string, asked time.Time, respon
 	b.note(ctx, task, asked, func(a *Ask) bool { a.Response = response; return true })
 }
 
-// Supersede ends task's open decision because its supervision moved on, for reason; never as the owner's choice (#13112).
+// Supersede ends task's open or delivery-blocked decision because its supervision moved on, for reason; never as the
+// owner's choice (#13112).
 func (b *Book) Supersede(ctx context.Context, task, reason string) (_ Ask, ok bool) {
 	defer b.mu.Unlock()
 	if !b.lock(ctx) {
 		return Ask{}, false
 	}
 	a := b.asks[task]
-	if a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() {
+	if a == nil || !a.IsDecision() || !a.AcceptedAt.IsZero() && !a.Blocked() {
 		return Ask{}, false
 	}
-	a.AcceptedAt = time.Now().UTC()
+	if a.AcceptedAt.IsZero() {
+		a.AcceptedAt = time.Now().UTC()
+	}
 	if !a.Deadline.IsZero() && a.DueAt.IsZero() {
 		a.DueAt = a.AcceptedAt
+	}
+	if a.Blocked() {
+		cp := *a.Answer
+		cp.Delivery = "none"
+		a.Answer = &cp
 	}
 	a.Superseded, a.SupersededReason = true, reason
 	b.saveOrLog(ctx)
@@ -394,13 +412,72 @@ func (b *Book) ReplyTold(ctx context.Context, task, key string) error {
 
 // ---- a recorded answer and its delivery ----
 
+// StoredDecisionAnswer reads task's recorded decision answer for the round asked at (formatted with layout)
+// and normalizes its receipt for replay.
+func (b *Book) StoredDecisionAnswer(id, asked, layout string, recordedErr func(*Ask) error) (*Ask, error) {
+	at, err := time.Parse(layout, asked)
+	if err != nil {
+		return nil, nil
+	}
+	a, readable, ok := b.Read(id)
+	if !readable {
+		return nil, ErrStore
+	}
+	if !ok || a.Answer == nil || !a.AskedAt.Equal(at) {
+		return nil, nil
+	}
+	a.Answer, err = agentdelivery.PrepareStoredReceipt(a.Answer, at, a.Chosen, a.Recommend, a.TextDelivery == TextAgent, ErrRoundOver, recordedErr(&a))
+	return &a, err
+}
+
+// BlockedDecisionAnswer returns task's blocked decision round if it still waits under the latest task facts.
+func (b *Book) BlockedDecisionAnswer(id, asked, layout string, recordedErr func(*Ask) error, load func(*Ask) (Task, bool, error)) (*Ask, error) {
+	a, err := b.StoredDecisionAnswer(id, asked, layout, recordedErr)
+	if err != nil || a == nil || !a.Blocked() {
+		return nil, err
+	}
+	t, ok, err := load(a)
+	if err != nil {
+		return nil, ErrStore
+	}
+	if !ok || !a.BlockedWaits(t) {
+		return nil, nil
+	}
+	return a, nil
+}
+
+// BlockedDecisionReceipt returns the receipt of task's blocked decision round if it still waits.
+func (b *Book) BlockedDecisionReceipt(id, asked, layout string, recordedErr func(*Ask) error, load func(*Ask) (Task, bool, error)) (*agentdelivery.DecisionAnswerReceipt, error) {
+	a, err := b.BlockedDecisionAnswer(id, asked, layout, recordedErr, load)
+	if err != nil || a == nil {
+		return nil, err
+	}
+	return a.Answer, nil
+}
+
+// ReplayDecisionAsk loads task's stored decision answer and rejects blocked rounds that no longer wait.
+func (b *Book) ReplayDecisionAsk(id, asked, layout string, recordedErr func(*Ask) error, load func(*Ask) (Task, bool, error)) (*Ask, bool, error) {
+	a, err := b.StoredDecisionAnswer(id, asked, layout, recordedErr)
+	if err != nil || a == nil {
+		return nil, a != nil, err
+	}
+	t, ok, err := load(a)
+	if err != nil {
+		return nil, true, err
+	}
+	if a.Blocked() && (!ok || !a.BlockedWaits(t)) {
+		return nil, true, ErrRoundOver
+	}
+	return a, true, nil
+}
+
 // RecordAnswer ends the decision asked at with row's answer, its delivery pending in receipt, in one transaction with
 // row in decisions: nobody can replay or receive an answer before it is stored. It returns the round, row as stored and
 // whether it is new there. saveImages stores the images that came with the answer when row's transaction did not take
 // them: the round shows as answered once it has them. ErrRoundOver: another round waits, or this one is answered.
 func (b *Book) RecordAnswer(ctx context.Context, decisions interface {
 	InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error)
-}, asked time.Time, row db.TodoDecisionRow, receipt *agentdelivery.DecisionAnswerReceipt, saveImages func() error) (_ Ask, _ db.TodoDecisionRow, first bool, _ error) {
+}, asked time.Time, row db.TodoDecisionRow, receipt *agentdelivery.DecisionAnswerReceipt, saveImages func() error, priorAgents ...assistantwire.SessionRef) (_ Ask, _ db.TodoDecisionRow, first bool, _ error) {
 	defer b.mu.Unlock()
 	if !b.lock(ctx) {
 		return Ask{}, row, false, ErrStore
@@ -412,7 +489,7 @@ func (b *Book) RecordAnswer(ctx context.Context, decisions interface {
 	}
 	next := *cur
 	next.AcceptedAt, next.Chosen, next.OptionTaken = row.CreatedAt, row.Choice, receipt.Answer != ""
-	next.Response, next.TextDelivery, next.Answer, next.prepared = "", "", new(*receipt), nil
+	next.Response, next.TextDelivery, next.Answer, next.PriorAgents, next.PriorAgentsKnown, next.prepared = "", "", new(*receipt), slices.Clone(priorAgents), true, nil
 	next.Unsettled = b.replaced.Saving(task, asked, next.AcceptedAt, receipt)
 	stored, first, err := agentdelivery.CommitAnswer(ctx, decisions, row, &next, func() error {
 		b.asks[task] = &next

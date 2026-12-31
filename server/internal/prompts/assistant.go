@@ -779,6 +779,9 @@ func RenderTaskNotice(n TaskNotice) string { return render("assistant/task_notic
 // then where it stayed, on the Agent's computer.
 type TaskFile struct {
 	Name, Path, Error string
+	// OriginalPath binds an excerpt to a successful handover after a cross-computer copy.
+	// Only Path is displayed to the receiving conversation.
+	OriginalPath string `json:"-"`
 }
 
 // SpawnNotice tells the conversation that opened another with conversation_new that the other failed, or ended a turn
@@ -977,6 +980,8 @@ type SuperviseEntry struct {
 	Machine         string              // where its agent runs (a name)
 	Session         string              // its agent's session id (short)
 	AgentID         string              // full id for durable deduplication; not rendered
+	TurnMachine     string              // canonical identity for joining turn entries; not rendered
+	TurnWork        time.Time           // verified onset of the same agent's ended work; not rendered
 	Last            string              // what its agent said last
 	LastAt          time.Time           // when the session supplying Last or Closeout was last updated
 	LastFromTurn    bool                // Last or Closeout came from the full turn answer rather than the session preview
@@ -1047,6 +1052,8 @@ type SuperviseEntry struct {
 	DriftCheck string
 	// DeliveryEvidence carries the automatic PR/gate/commit verification summary for review and done-report signals.
 	DeliveryEvidence string
+	// EvidencePreviewNote describes the sections shortened for this digest and their source references.
+	EvidencePreviewNote string `json:"-"`
 }
 
 // SuperviseTodoReady describes an open to-do whose prerequisites are settled.
@@ -1149,14 +1156,8 @@ func RenderSupervise(s Supervise) string {
 	return render("assistant/supervise", struct {
 		Supervise
 		Tasks [][]SuperviseEntry
-	}{s, superviseTasks(s.Entries, s.PromptContextDedup)})
+	}{s, SuperviseTasks(s.Entries, s.PromptContextDedup)})
 }
-
-type DraftPR struct {
-	Language, URL, Head string
-}
-
-func RenderDraftPR(p DraftPR) string { return render("assistant/draft_pr", p) }
 
 // EstimateDue is the localized fact attached to an automatic estimate_due supervision entry.
 type EstimateDue struct {
@@ -1479,7 +1480,8 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 // and the goal of the knowledge-base project it is filed under. Lang is the owner's language (i18n code; "" or
 // zh-Hans: Chinese).
 type DirectionNotes struct {
-	Lang, Name, Notes, ProjectName, ProjectGoal string
+	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
+	Lookup                                                   WorkerLookup
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.
@@ -1516,6 +1518,10 @@ type SegmentHandoff struct {
 	WorkflowProtocols string
 	Text              string
 	Partial           bool
+	// HistoryMissing says the source history could not be fully read (offline source, coverage gap, incomplete
+	// stored items). Partial only means the inline excerpt was bounded by the compact budget while the full history
+	// stays reachable via conversation_read and the listed transcripts.
+	HistoryMissing bool
 }
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }

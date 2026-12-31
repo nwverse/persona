@@ -44,6 +44,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    /api/v1/messaging
 -                    /api/v1/messaging/
 -                    /api/v1/messaging/{source}/{rest...}
+-                    /api/v1/people-lookup/
 -                    /api/v1/plugins
 -                    /api/v1/plugins/
 -                    /api/v1/subscriptions
@@ -175,6 +176,7 @@ todos.write          DELETE /api/v1/tasks/{id}/external-run
 -                    DELETE /api/v1/tasks/{id}/inbox-items/{inbox_id}
 -                    DELETE /api/v1/tasks/{id}/links
 -                    DELETE /api/v1/tasks/{id}/seen
+-                    DELETE /api/v1/tasks/{id}/someday
 todos.write          DELETE /api/v1/tasks/{id}/spaces/{mid}/{space...}
 -                    DELETE /api/v1/tasks/{id}/terminal-cleanup
 -                    DELETE /api/v1/tasks/{id}/thread
@@ -236,6 +238,7 @@ agents.read          GET /api/v1/agents/accounts/{source}/{accountId}/avatar
 agents.read          GET /api/v1/agents/sessions
 agents.read          GET /api/v1/agents/sessions/{id}
 agents.read          GET /api/v1/agents/sessions/{id}/avatar
+-                    GET /api/v1/agents/sessions/{id}/chats
 agents.read          GET /api/v1/agents/sessions/{id}/messages
 agents.read          GET /api/v1/agents/triage
 -                    GET /api/v1/agents/turn-changes/settings
@@ -510,6 +513,7 @@ agents.read          GET /api/v1/interactions/history
 -                    GET /api/v1/kb-organizing
 kb.read              GET /api/v1/kb-search
 -                    GET /api/v1/kb-trash
+-                    GET /api/v1/kb/archive-maintenance
 kb.read              GET /api/v1/kb/chats/{id}/context
 kb.read              GET /api/v1/kb/chats/{id}/days/{day}
 kb.read              GET /api/v1/kb/moments/{id}
@@ -533,6 +537,7 @@ launchers.read       GET /api/v1/launchers
 -                    GET /api/v1/launchers/{name}
 -                    GET /api/v1/launchers/{name}/quota
 -                    GET /api/v1/launchers/{name}/uses
+-                    GET /api/v1/link-routing/config
 -                    GET /api/v1/looks
 machines.read        GET /api/v1/machines
 -                    GET /api/v1/machines/live-rate
@@ -546,6 +551,7 @@ machines.read        GET /api/v1/machines/{id}/usage
 -                    GET /api/v1/machines/{mid}/botmux
 -                    GET /api/v1/machines/{mid}/browser
 -                    GET /api/v1/machines/{mid}/browser/cookies
+-                    GET /api/v1/machines/{mid}/browsers
 -                    GET /api/v1/machines/{mid}/claude-dirs
 -                    GET /api/v1/machines/{mid}/claude-live-replies
 -                    GET /api/v1/machines/{mid}/claude-settings
@@ -622,6 +628,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/machines/{mid}/storage/hotspots
 -                    GET /api/v1/machines/{mid}/storage/usage
 -                    GET /api/v1/machines/{mid}/toolchain
+-                    GET /api/v1/machines/{mid}/work-dir
 -                    GET /api/v1/managers
 -                    GET /api/v1/managers/{id}/navigation/placements
 -                    GET /api/v1/managers/{id}/navigation/placements/usage
@@ -663,8 +670,6 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/modules/task-workspace/history
 -                    GET /api/v1/modules/task-workspace/mergetrain
 -                    GET /api/v1/modules/task-workspace/okr/directions/{id}
--                    GET /api/v1/modules/task-workspace/okr/directions/{id}/guidance
--                    GET /api/v1/modules/task-workspace/okr/directions/{id}/history
 -                    GET /api/v1/modules/task-workspace/places
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/repositories
 -                    GET /api/v1/modules/task-workspace/tasks/{id}/trace
@@ -680,6 +685,7 @@ todos.read           GET /api/v1/modules/personal-todos/items
 -                    GET /api/v1/navigation/placements/usage
 -                    GET /api/v1/ops/{id}
 -                    GET /api/v1/overview/attention-metrics
+-                    GET /api/v1/people-lookup/state
 -                    GET /api/v1/personas
 -                    GET /api/v1/personas/{id}/{file...}
 -                    GET /api/v1/phone/write-queue
@@ -724,6 +730,7 @@ agents.read          GET /api/v1/sessions
 agents.archive_idle  GET /api/v1/sessions/archive-idle/audit
 agents.read          GET /api/v1/sessions/archived
 -                    GET /api/v1/sessions/content-search
+agents.read          GET /api/v1/sessions/hidden
 -                    GET /api/v1/sessions/{mid}/{sid}/agent-messages
 -                    GET /api/v1/sessions/{mid}/{sid}/checkpoints
 -                    GET /api/v1/sessions/{mid}/{sid}/checkpoints/fork
@@ -755,6 +762,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/swarm
 -                    GET /api/v1/settings/workflow-budget
 -                    GET /api/v1/sharing/site
 -                    GET /api/v1/skills
+agents.read          GET /api/v1/skydive/state
 style.read           GET /api/v1/style/resolve
 -                    GET /api/v1/subscriptions
 -                    GET /api/v1/subscriptions/-/graph
@@ -804,6 +812,7 @@ todos.read           GET /api/v1/todos/{id}/timeline
 todos.read           GET /api/v1/todos/{id}/workspace-naming/plans/{operation_id}
 todos.read           GET /api/v1/todos/{id}/workspace-rules
 -                    GET /api/v1/usage
+-                    GET /api/v1/usage/annual-review
 -                    GET /api/v1/usage/coverage-gaps
 -                    GET /api/v1/usage/day
 -                    GET /api/v1/usage/days
@@ -882,6 +891,7 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/extensions/install
 -                    POST /api/v1/admin/extensions/preview
 -                    POST /api/v1/admin/extensions/{id}/egress/allow
+-                    POST /api/v1/admin/extensions/{id}/reconnect
 -                    POST /api/v1/admin/extensions/{id}/restart
 -                    POST /api/v1/admin/extensions/{id}/rollback
 -                    POST /api/v1/admin/extensions/{id}/upgrade
@@ -918,6 +928,8 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/webauthn/register/finish
 -                    POST /api/v1/agent-shares
 -                    POST /api/v1/agent-shares/{share_id}/link
+-                    POST /api/v1/agents/sessions/{id}/chats
+-                    POST /api/v1/agents/sessions/{id}/chats/open
 -                    POST /api/v1/agents/sessions/{id}/hide
 agents.control       POST /api/v1/agents/sessions/{id}/messages
 agents.control       POST /api/v1/agents/sessions/{id}/read
@@ -1177,6 +1189,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/interactions/{id}/seen
 -                    POST /api/v1/iphone/try
 -                    POST /api/v1/kb-trash/{id}/restore
+-                    POST /api/v1/kb/archive-maintenance
 -                    POST /api/v1/later/{id}/handled
 -                    POST /api/v1/launchers
 -                    POST /api/v1/launchers/api-risk
@@ -1242,6 +1255,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/iphone/{action}
 -                    POST /api/v1/machines/{mid}/link-switch
 -                    POST /api/v1/machines/{mid}/node-update/{action}
+-                    POST /api/v1/machines/{mid}/open-url
 -                    POST /api/v1/machines/{mid}/panes
 -                    POST /api/v1/machines/{mid}/panes/agent
 -                    POST /api/v1/machines/{mid}/panes/close
@@ -1255,6 +1269,7 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/machines/{mid}/reconnect
 -                    POST /api/v1/machines/{mid}/services/action
 -                    POST /api/v1/machines/{mid}/sessions/{sid}/send
+agents.control       POST /api/v1/machines/{mid}/skydive/batch
 -                    POST /api/v1/machines/{mid}/spaces/close
 -                    POST /api/v1/machines/{mid}/spaces/{wid}/rename
 -                    POST /api/v1/machines/{mid}/storage/cleanup
@@ -1302,16 +1317,6 @@ todos.write          POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/task-workspace/decisions/batch
 -                    POST /api/v1/modules/task-workspace/directions
 -                    POST /api/v1/modules/task-workspace/directions/{id}/end
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/artifacts
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/collection/authorize
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/collection/run
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/cycles
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/cycles/{cycle_id}/rollover
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/guidance
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/guidance/unmute
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/observations
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/proposals
--                    POST /api/v1/modules/task-workspace/okr/directions/{id}/proposals/{proposal_id}/decide
 -                    POST /api/v1/modules/task-workspace/progress
 -                    POST /api/v1/modules/task-workspace/reorganize
 -                    POST /api/v1/modules/task-workspace/retitle
@@ -1323,6 +1328,8 @@ todos.write          POST /api/v1/modules/personal-todos/items
 -                    POST /api/v1/modules/task-workspace/triage/window
 -                    POST /api/v1/navigation/placements/usage
 notify               POST /api/v1/notify
+-                    POST /api/v1/people-lookup/card
+-                    POST /api/v1/people-lookup/resolve
 -                    POST /api/v1/phone/runtime-cli
 -                    POST /api/v1/phone/write-queue/{id}/cancel
 -                    POST /api/v1/project-todos-admin/scopes
@@ -1385,6 +1392,7 @@ agents.archive_idle  POST /api/v1/sessions/{mid}/{sid}/archive-idle
 -                    POST /api/v1/sessions/{mid}/{sid}/focus
 -                    POST /api/v1/sessions/{mid}/{sid}/fork
 -                    POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry
+agents.control       POST /api/v1/sessions/{mid}/{sid}/hide
 agents.control       POST /api/v1/sessions/{mid}/{sid}/interrupt
 -                    POST /api/v1/sessions/{mid}/{sid}/keys
 agents.control       POST /api/v1/sessions/{mid}/{sid}/messages
@@ -1404,11 +1412,15 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/seen
 -                    POST /api/v1/sessions/{mid}/{sid}/snooze
 -                    POST /api/v1/sessions/{mid}/{sid}/start/continue
 -                    POST /api/v1/sessions/{mid}/{sid}/unarchive
+agents.control       POST /api/v1/sessions/{mid}/{sid}/unhide
 -                    POST /api/v1/sessions/{mid}/{sid}/unread-delivery
 agents.control       POST /api/v1/sessions/{mid}/{sid}/unread-promote
 -                    POST /api/v1/settings/device-prefs
 -                    POST /api/v1/settings/spending-cap/reset
 -                    POST /api/v1/skills/import
+agents.control       POST /api/v1/skydive/emergency-stop
+agents.control       POST /api/v1/skydive/mode
+-                    POST /api/v1/skydive/reset
 -                    POST /api/v1/subscriptions
 -                    POST /api/v1/subscriptions/-/dry-run
 -                    POST /api/v1/subscriptions/-/push
@@ -1519,6 +1531,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST {base}/markets/{mid}/keys
 -                    POST {base}/markets/{mid}/refresh
 -                    POST {base}/oauth
+-                    POST {base}/reconnect
 -                    POST {base}/resume
 -                    POST {bus.JoinPath}
 -                    POST {federation.PeerPairPath}
@@ -1632,6 +1645,7 @@ kb.write             PUT /api/v1/kb/docs/{id}/content
 -                    PUT /api/v1/kb/topics/{id}/organizing
 kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/launchers/{name}
+-                    PUT /api/v1/link-routing/config
 -                    PUT /api/v1/looks/current
 -                    PUT /api/v1/machines/persona-session-filter
 -                    PUT /api/v1/machines/{id}/name
@@ -1660,6 +1674,7 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/machines/{mid}/op-guard
 -                    PUT /api/v1/machines/{mid}/orca-chat-starts
 -                    PUT /api/v1/machines/{mid}/persona-session-filter
+-                    PUT /api/v1/machines/{mid}/work-dir
 -                    PUT /api/v1/meetings/rules
 -                    PUT /api/v1/model-config/direction-pins/{direction}
 -                    PUT /api/v1/model-config/purpose-fallbacks
@@ -1674,7 +1689,6 @@ kb.write             PUT /api/v1/kb/{kind}/{id}
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/name
 -                    PUT /api/v1/modules/task-workspace/directions/{id}/notes
 -                    PUT /api/v1/modules/task-workspace/hierarchy/{task_id}
--                    PUT /api/v1/modules/task-workspace/okr/directions/{id}/controls
 -                    PUT /api/v1/modules/task-workspace/tasks/{id}/repositories
 -                    PUT /api/v1/modules/task-workspace/tasks/{id}/repositories/{repo_id}/links
 -                    PUT /api/v1/modules/task-workspace/tasks/{id}/workspace-rules
@@ -1733,6 +1747,7 @@ todos.write          PUT /api/v1/todos/{id}/repositories/{repo_id}/links
 todos.write          PUT /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    PUT /api/v1/todos/{id}/thread
 todos.write          PUT /api/v1/todos/{id}/workspace-rules
+-                    PUT /api/v1/usage/annual-review/seen
 -                    PUT /api/v1/weekly-review/settings
 -                    PUT /api/v1/workspace-board/settings
 -                    PUT {base}

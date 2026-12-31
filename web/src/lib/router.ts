@@ -5,10 +5,11 @@ import { useSyncExternalStore } from "react";
 import { navigateOverlay } from "./back-close";
 import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
-import { moduleExtensionAt, moduleKBKindAt, moduleOn, modulePath, moduleRouteAt } from "../core/module-host";
-import { healthReadOnlyRoute } from "./health-archive";
+import { moduleExtensionAt, moduleKBKindAt, moduleOn, modulePath, moduleRouteAt, subscribeHubState } from "../core/module-host";
+import { HEALTH_TRACK, healthReadOnlyRoute, healthTrackRoute } from "./health-archive";
 import { resetSeenVisitOnNavigation } from "./seen-rows";
 import { preserveSafeUi } from "./settings/safe-ui";
+import { navOnPopstate, navStateWithExistingMeta, navUpdateCurrentPath, prepareNavPush, prepareNavReplace } from "./nav-stack";
 
 // Persona's main conversation is the front door (like the app, which opens on the assistant): `/` and `/persona` open it, `/persona/<id>` is
 // one conversation, `/persona/new` starts a one-off one, and "Overview" lives at `/overview`. `/extension/<id>/<ui>` is an extension's page
@@ -79,6 +80,8 @@ export type Route =
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
   | { name: "agent-list" }
+  // standalone Persona Annual Review editorial spread (/annual-review?year=YYYY)
+  | { name: "annual-review"; year?: number }
   // the staged new-agent conversation page (/agents/new)
   | { name: "agent-new" }
   // the agents archived from the Agents list (lib/agent-archives.ts), to find and restore
@@ -189,6 +192,10 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (assistantPath(p[0])) return p[1] === "new" && !p[2] ? { name: "persona-new" } : p[1] ? { name: "persona", sid: p[1], ...conversationQuery(search) } : { name: "persona" };
   if (p[0] === "workspace-board") return { name: "workspace-board" };
   if (p[0] === "requests" && p[1]) return { name: "request", id: p[1] };
+  if (p[0] === "annual-review" && !p[1]) {
+    const y = Number(new URLSearchParams(search).get("year"));
+    return Number.isInteger(y) && y >= 2000 && y <= 2100 ? { name: "annual-review", year: y } : { name: "annual-review" };
+  }
   if (p[0] === "overview") return { name: "home" };
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "authorize-browser" && !p[1]) return authorizeBrowserRoute(search);
@@ -209,14 +216,18 @@ export function parse(path: string, search = "", hash = ""): Route {
   const moduleQuery = new URLSearchParams(search);
   const trackAt = moduleQuery.get("at") ?? undefined;
   const module = moduleRouteAt(p, moduleQuery.get("manager") ?? undefined);
+  // An enabled module owns its routes before the Health archive alias; an absent module falls through to the archive.
+  if (module && module !== "absent") return module;
   // Existing Health data has a default-panel read-only route both when its module is switched off and when a
   // core-only build has no descriptor for it. Other absent modules keep their not-found behavior.
   const healthArchive = healthReadOnlyRoute(p, trackAt);
   if (healthArchive) return healthArchive;
   if (module === "absent") return notFound(path, search);
-  if (module) return module;
+  if (p[0] === HEALTH_TRACK) return healthTrackRoute(p.slice(1), trackAt);
   if (p[0] === "tracks" && p[1] === "new" && !p[2]) return { name: "track-new" };
   if (p[0] === "tracks" && p[1]) {
+    // The Health alias shares the same route builder as /health, including the message anchor.
+    if (p[1] === HEALTH_TRACK) return healthTrackRoute(p.slice(2), trackAt);
     const fresh = p[2] === "new" && !p[3];
     return fresh ? { name: "track", slug: p[1], fresh: true } : { name: "track", slug: p[1], sid: p[2] || undefined };
   }
@@ -428,6 +439,8 @@ export function routePath(r: Route): string {
       return r.id ? `/a/${encodeURIComponent(r.id)}` : "/a";
     case "agent-list":
       return "/agents";
+    case "annual-review":
+      return r.year ? `/annual-review?year=${r.year}` : "/annual-review";
     case "agent-new":
       return "/agents/new";
     case "agent-archives":
@@ -518,12 +531,17 @@ function routeChanged() {
   listeners.forEach((l) => l());
 }
 
+// A hub flag change can switch how a Health address resolves (the read-only archive vs the writable space) without a
+// navigation: re-parse so useRoute readers and the shell follow the new hello immediately (lib/health-archive.ts).
+subscribeHubState(routeChanged);
+
 // The address Back / Forward last landed on, until a page takes it (takeReturn) or the app navigates on: a page that
 // remembers where it was scrolled puts it back only on a return, and a fresh visit starts at the top (#5133).
 let returnedTo = "";
 if (typeof addEventListener !== "undefined") {
   addEventListener("popstate", () => {
     returnedTo = location.pathname + location.search;
+    navOnPopstate();
     routeChanged();
   });
   addEventListener("hashchange", routeChanged);
@@ -531,12 +549,15 @@ if (typeof addEventListener !== "undefined") {
 
 /** Redirect the entry just reached by Back or Forward, keeping scroll restoration on its final URL. */
 export function replaceReturnedEntry(url: string, state: unknown) {
-  history.replaceState(state, "", preserveSafeUi(url, location));
+  const finalUrl = preserveSafeUi(url, location);
+  history.replaceState(navStateWithExistingMeta(state), "", finalUrl);
   returnedTo = location.pathname + location.search;
+  navUpdateCurrentPath(finalUrl);
 }
 
 /** Notifies route subscribers after an out-of-band `history.replaceState` (such as consuming `?at=`). */
 export function syncRouteAfterReplace() {
+  if (typeof location !== "undefined") navUpdateCurrentPath((location.pathname || "") + (location.search || ""));
   routeChanged();
 }
 
@@ -570,10 +591,13 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
     state = { ...state, extensionBack: location.pathname + location.search };
   }
   returnedTo = "";
+  // Keep the bounded page-history stack in step with the browser's entries: a push adds a record and its cursor, a
+  // replace updates the current record in place (filters and ?at= consumption never add entries).
+  const nextState = replace ? prepareNavReplace(to, state) : prepareNavPush(to, state);
   // From inside an open overlay stack: unwind the overlay entries and navigate, or carry a replace down to the base (#1996, #11643).
-  if (navigateOverlay(to, state, replace, routeChanged)) return;
-  if (replace) history.replaceState(state ?? history.state, "", to);
-  else history.pushState(state, "", to);
+  if (navigateOverlay(to, nextState, replace, routeChanged)) return;
+  if (replace) history.replaceState(nextState, "", to);
+  else history.pushState(nextState, "", to);
   routeChanged();
 }
 

@@ -84,5 +84,13 @@
   "direct_fallback": "Couldn't show the page directly, so it's shown through the computer.",
   "direct_connecting": "Opening the page…",
   "switched_for_pick": "Switched to viewing through the computer to pick an element.",
-  "switched_for_shot": "Switched to viewing through the computer to take a screenshot."
+  "switched_for_shot": "Switched to viewing through the computer to take a screenshot.",
+  "remote_title": "Remote browser",
+  "remote_blocked_detail": "{origin} is blocked by the link safety policy.",
+  "private_confirm_title": "Private or local-network address",
+  "private_confirm_detail": "{host} is a private or local-network address. Opening it in the browser on {machine} needs your explicit permission.",
+  "allow_private": "Allow private network",
+  "blocked_metadata": "Cloud metadata addresses are blocked.",
+  "blocked_private": "This private or local-network address needs explicit permission.",
+  "blocked_invalid": "This address can't be opened in the remote browser."
 }

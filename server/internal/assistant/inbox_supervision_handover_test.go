@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -21,7 +23,7 @@ func TestInboxConfirmedAgentIsSupervisedByMainAndKeepsRecap(t *testing.T) {
 	t.Cleanup(h.Service.inbox.handing.Unlock)
 	ctx := context.Background()
 	setSettings(t, h.Service, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
-	h.Service.originSet(ctx, "server", "s1", OriginInbox, it.ID, "")
+	h.Service.originSet(ctx, "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 	h.f.startReply = func(_ map[string]any, sess *proto.Session) *proto.StartInstead {
 		sess.SessionID = "agent1000001"
 		return nil
@@ -79,20 +81,18 @@ func TestPlanTaskSupervisorUsesSideEligibility(t *testing.T) {
 	}{
 		{name: "live side", want: "side1"},
 		{name: "Inbox", want: "conv1", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
-			s.originSet(ctx, "server", "side1", OriginInbox, "item-1", "")
+			s.originSet(ctx, "server", "side1", conversationhistory.OriginInbox, "item-1", "")
 		}},
 		{name: "Inbox origin on another machine", want: "side1", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
-			s.originSet(ctx, "other", "side1", OriginInbox, "item-1", "")
+			s.originSet(ctx, "other", "side1", conversationhistory.OriginInbox, "item-1", "")
 		}},
 		{name: "legacy Inbox origin without machine", want: "conv1", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
-			s.originSet(ctx, "", "side1", OriginInbox, "item-1", "")
+			s.originSet(ctx, "", "side1", conversationhistory.OriginInbox, "item-1", "")
 		}},
 		{name: "origin store unknown", want: "conv1", prepare: func(_ *testing.T, _ context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
 			st := s.store()
 			s.setStore(func() Store { return originErrorStore{st} })
-			s.origins.mu.Lock()
-			s.origins.loaded, s.origins.m = false, nil
-			s.origins.mu.Unlock()
+			s.originsBook.Store(nil)
 		}},
 		{name: "archive ledger", want: "conv1", prepare: func(t *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
 			if _, err := s.archive().Set(ctx, "server", "side1", true, titleByUser); err != nil {
@@ -117,10 +117,10 @@ func TestPlanTaskSupervisorUsesSideEligibility(t *testing.T) {
 			c.Space = "health"
 		}},
 		{name: "Lark Agent origin", want: "side1", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
-			s.originSet(ctx, "server", "side1", OriginLarkAgent, "", "extension")
+			s.originSet(ctx, "server", "side1", conversationhistory.OriginLarkAgent, "", "extension")
 		}},
 		{name: "extension origin", want: "side1", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
-			s.originSet(ctx, "server", "side1", OriginExtension, "", "extension")
+			s.originSet(ctx, "server", "side1", conversationhistory.OriginExtension, "", "extension")
 		}},
 		{name: "current leader", want: "side1", prepare: func(_ *testing.T, _ context.Context, s *Service, _ *fakeHub, _ *proto.Session) {
 			setSettings(t, s, func(v *Settings) { v.Leaders = []string{"side1"} })
@@ -158,16 +158,14 @@ func TestSupervisionDigestWaitsForIneligibleSideConversation(t *testing.T) {
 		{name: "live side", source: "plan", wantTarget: "side1"},
 		{name: "live legacy side", wantTarget: "side1"},
 		{name: "Inbox", source: "plan", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *sideFeedStore, _ *proto.Session) {
-			s.originSet(ctx, "server", "side1", OriginInbox, "item-1", "")
+			s.originSet(ctx, "server", "side1", conversationhistory.OriginInbox, "item-1", "")
 		}},
 		{name: "legacy Inbox", prepare: func(_ *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *sideFeedStore, _ *proto.Session) {
-			s.originSet(ctx, "server", "side1", OriginInbox, "item-1", "")
+			s.originSet(ctx, "server", "side1", conversationhistory.OriginInbox, "item-1", "")
 		}},
 		{name: "origin store unknown", source: "plan", prepare: func(_ *testing.T, _ context.Context, s *Service, _ *fakeHub, st *sideFeedStore, _ *proto.Session) {
 			s.setStore(func() Store { return originErrorStore{st} })
-			s.origins.mu.Lock()
-			s.origins.loaded, s.origins.m = false, nil
-			s.origins.mu.Unlock()
+			s.originsBook.Store(nil)
 		}},
 		{name: "archive ledger", source: "plan", prepare: func(t *testing.T, ctx context.Context, s *Service, _ *fakeHub, _ *sideFeedStore, _ *proto.Session) {
 			if _, err := s.archive().Set(ctx, "server", "side1", true, titleByUser); err != nil {
@@ -189,9 +187,7 @@ func TestSupervisionDigestWaitsForIneligibleSideConversation(t *testing.T) {
 		{name: "leader with origin store unknown", source: "plan", wantTarget: "side1", prepare: func(t *testing.T, _ context.Context, s *Service, _ *fakeHub, st *sideFeedStore, _ *proto.Session) {
 			setSettings(t, s, func(v *Settings) { v.Leaders = []string{"side1"} })
 			s.setStore(func() Store { return originErrorStore{st} })
-			s.origins.mu.Lock()
-			s.origins.loaded, s.origins.m = false, nil
-			s.origins.mu.Unlock()
+			s.originsBook.Store(nil)
 		}},
 	}
 	for _, tc := range tests {
@@ -208,8 +204,8 @@ func TestSupervisionDigestWaitsForIneligibleSideConversation(t *testing.T) {
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
-			for _, kind := range []string{sigAllStopped, sigOverdue, sigOwnerPresent} {
-				g := superviseSignal{Todo: "todo_side", Kind: kind, Key: "legacy-" + kind}
+			for _, kind := range []string{supervisequeue.SigAllStopped, supervisequeue.SigOverdue, supervisequeue.SigOwnerPresent} {
+				g := supervisequeue.Signal{Todo: "todo_side", Kind: kind, Key: "legacy-" + kind}
 				if got := s.digestTarget(ctx, cfg, g); got != tc.wantTarget {
 					t.Errorf("digestTarget(%s) = %q, want %q", kind, got, tc.wantTarget)
 				}
@@ -231,12 +227,12 @@ func TestMainRoutedDigestWaitsForUnknownSideOrigin(t *testing.T) {
 		kind          string
 		wantRecovered string
 	}{
-		{name: "assigned failed start", source: "plan", kind: sigFailed, wantRecovered: "side1"},
-		{name: "assigned started", source: "plan", kind: sigStarted, wantRecovered: "side1"},
-		{name: "legacy failed start", kind: sigFailed, wantRecovered: "conv1"},
-		{name: "legacy started", kind: sigStarted, wantRecovered: "conv1"},
-		{name: "legacy escalated", kind: sigEscalated, wantRecovered: "conv1"},
-		{name: "legacy leader stuck", kind: sigLeaderStuck, wantRecovered: "conv1"},
+		{name: "assigned failed start", source: "plan", kind: supervisequeue.SigFailed, wantRecovered: "side1"},
+		{name: "assigned started", source: "plan", kind: supervisequeue.SigStarted, wantRecovered: "side1"},
+		{name: "legacy failed start", kind: supervisequeue.SigFailed, wantRecovered: "conv1"},
+		{name: "legacy started", kind: supervisequeue.SigStarted, wantRecovered: "conv1"},
+		{name: "legacy escalated", kind: supervisequeue.SigEscalated, wantRecovered: "conv1"},
+		{name: "legacy leader stuck", kind: supervisequeue.SigLeaderStuck, wantRecovered: "conv1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &sideFeedStore{}
@@ -248,7 +244,7 @@ func TestMainRoutedDigestWaitsForUnknownSideOrigin(t *testing.T) {
 					SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}})
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
-			g := superviseSignal{Todo: "todo_side", Kind: tc.kind, Key: "main-routed"}
+			g := supervisequeue.Signal{Todo: "todo_side", Kind: tc.kind, Key: "main-routed"}
 			checks := []struct {
 				name  string
 				route func() string
@@ -259,9 +255,7 @@ func TestMainRoutedDigestWaitsForUnknownSideOrigin(t *testing.T) {
 			}
 
 			s.setStore(func() Store { return originErrorStore{st} })
-			s.origins.mu.Lock()
-			s.origins.loaded, s.origins.m = false, nil
-			s.origins.mu.Unlock()
+			s.originsBook.Store(nil)
 			for _, check := range checks {
 				if got := check.route(); got != "" {
 					t.Errorf("%s with unknown origin = %q, want waiting", check.name, got)

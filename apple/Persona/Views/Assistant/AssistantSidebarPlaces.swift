@@ -4,6 +4,7 @@ import PersonaModuleAPI
 import SwiftUI
 import UIKit
 import PersonaWire
+import PersonaExtensionWire
 #if os(iOS) && canImport(PersonaNavigationSchedules)
 import PersonaNavigationSchedules
 #endif
@@ -187,7 +188,7 @@ extension AssistantSidebar {
         let nav = SidebarNavigationController.shared
         return SidebarNavigationCatalog.showsEntry(
             key,
-            omitting: nav.snapshot.sidebarOmitted,
+            omitting: nav.effectiveSidebarOmitted(features: envModel.hubFeatures),
             enabling: nav.effectiveSidebarEnabled(features: envModel.hubFeatures),
             healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: sidebarExtensionPlaces),
             arrangement: nav.confirmedArrangement,
@@ -297,14 +298,7 @@ extension AssistantSidebar {
         if let shell = envShell {
             let places = ShellTabBar.Item.places(messages: ShellTabBar.showsMessages(on: envModel))
             ForEach(places.filter { $0 != .more && showsEntry(ShellTabBar.id($0)) }, id: \.self) { item in
-                if item == .assistant, let tree = envModel.sidebarConversationTree,
-                   let node = tree.secretary(envModel.assistantMain?.sessionID) {
-                    mainItem(all, tree: tree, node: node, selected: inFront(item, shell: shell)) {
-                        pickAssistantPlace(shell)
-                    }
-                } else {
-                    placeRow(item, shell: shell)
-                }
+                placeRow(item, shell: shell)
             }
             ForEach(TabPins.shown(model: envModel).filter { showsEntry($0.id) }) { pin in
                 tabPlaceRow(symbol: pin.symbol, title: pin.title, selected: shell.pinShown == pin.id,
@@ -344,7 +338,7 @@ extension AssistantSidebar {
         if shell.moreShown { return item == .more }
         switch item {
         case .agents: return shell.page == 1
-        case .assistant: return shell.page == 0
+        case .assistant: return shell.page == 0 && (current == nil || current == envModel.assistantMain)
         case .messages: return shell.page == 2
         case .more: return false
         }
@@ -360,32 +354,7 @@ extension AssistantSidebar {
     @ViewBuilder func mainItem(_ all: [Session]) -> some View {
         let key = envModel.assistantMain
         let selected = key != nil && key == current
-        if let tree = envModel.sidebarConversationTree, let node = tree.secretary(key?.sessionID) {
-            mainItem(all, tree: tree, node: node, selected: selected)
-        } else {
-            mainButton(all.first { $0.key == key }, key: key, selected: selected)
-        }
-    }
-
-    func mainItem(_ all: [Session], tree: DirectionTree, node: DirectionTree.Direction, selected: Bool,
-                          pick: (() -> Void)? = nil) -> some View {
-        let key = envModel.assistantMain
-        let main = all.first { $0.key == key }
-        let name = String(localized: "Main Chat")
-        let shown = SidebarConversationTaskPresentation.hasChildren(node) ? node : nil
-        let counts = SidebarConversationTaskPresentation.mainCounts(node, conversations: tree.conversations,
-            requests: key.map { envModel.interactions(for: $0) } ?? [], pending: main?.pendingInteractions ?? 0)
-        return AssistantSidebarDirection(direction: shown, id: node.id, name: name, isShell: isShellLayout,
-                                         openAgent: openDirectionAgent, selected: selected, selectedFill: Self.selectedFill,
-                                         home: .main, openChat: open, fixedHeader: part == .main,
-                                         regularTreeStyle: isDuoRegular,
-                                         activeTodoID: isDuoRegular ? shownTodoID : nil,
-                                         activeAgentKey: isDuoRegular ? shownAgentKey : nil,
-                                         openTodo: isDuoRegular ? openDirectionTodo : nil,
-                                         openTaskAgent: isDuoRegular ? openDirectionTaskAgent : nil) { shades in
-            mainButton(main, key: key, selected: selected, drawsShade: shades, treeCounts: counts, treeRunning: node.running,
-                       pick: pick)
-        }
+        mainButton(all.first { $0.key == key }, key: key, selected: selected)
     }
 
     /// Morning Overview (#23301): pinned right below Main Chat in the sidebar.

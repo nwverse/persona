@@ -144,15 +144,15 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		return n.close(ctx, id)
 	}
 	n.mu.Lock()
-	mark := n.personaTabLocked(n.panes.View(), p)
+	mark := n.terminals.Owner(n.state, n.panes.View(), p)
 	n.mu.Unlock()
 	if validID(mark) {
 		release := n.execution().Recovery().Take(mark)
 		defer release()
-		if err := n.saveStopCause(ctx, mark, proto.StopUser); err != nil {
+		if err := n.SaveStopCause(ctx, mark, proto.StopUser); err != nil {
 			return err
 		}
-		defer n.state.stopped(mark, proto.StopUser)
+		defer n.state.Stopped(mark, proto.StopUser)
 	}
 	org, ref, err := paneCap[host.Organizer](n, pane)
 	if err != nil {
@@ -409,7 +409,7 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, gitOpTimeout+15*time.Second)
 	defer cancel()
-	st, err := n.gitStatus(ctx, dir)
+	st, err := gitopsService(n).GitStatus(ctx, dir)
 	if err != nil {
 		return res, err
 	}
@@ -424,7 +424,7 @@ func (n *Node) gitOp(ctx context.Context, dir, op string) (proto.PaneGitResult, 
 		}
 		res.Outcome, res.Message, res.Output = proto.GitOutcomeFetched, "Fetched", clip(out)
 	case "pull":
-		r, err := n.gitPull(ctx, st.Root)
+		r, err := gitopsService(n).GitPull(ctx, st.Root)
 		if err != nil {
 			return res, err
 		}

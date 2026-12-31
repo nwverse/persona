@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -233,7 +234,7 @@ func TestAManagerKeepsItsOwnList(t *testing.T) {
 	if ids := ownListIDs(t, file); len(ids) != 1 || h.keptBy("lap") != "" || h.machineByID("lap") != nil {
 		t.Fatalf("after the removal: own list %v", ids)
 	}
-	if _, ok := h.authenticate(ctx, lapToken); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, lapToken, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the removal")
 	}
 

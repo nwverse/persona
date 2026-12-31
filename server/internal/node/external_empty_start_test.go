@@ -7,6 +7,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 func TestExternalEmptyStartKeepsItsProcessForFirstMessage(t *testing.T) {
@@ -25,7 +29,7 @@ func TestExternalEmptyStartKeepsItsProcessForFirstMessage(t *testing.T) {
 			f.fh.mu.Unlock()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			got, err := f.n.assistantSend(withNewID(ctx, id), "", cwd, launcher, " \t\n", nil, "default", "", execution)
+			got, err := f.n.admitAssistant(sessionassistant.WithNewID(ctx, id), assistantMessage{cwd: cwd, launcher: launcher, text: " \t\n", mode: "default"}, execution)
 			if err != nil || got != id {
 				t.Fatalf("empty start: id=%q, error=%v", got, err)
 			}
@@ -43,16 +47,16 @@ func TestExternalEmptyStartKeepsItsProcessForFirstMessage(t *testing.T) {
 			if snapshots.Load() != 0 || f.fh.ackCount() != 0 {
 				t.Fatal("empty start consumed or acknowledged context")
 			}
-			if st, ok := f.n.state.get(id); !ok || !st.AwaitingFirstMessage {
+			if st, ok := recordtest.Get(f.n.state, id); !ok || !st.AwaitingFirstMessage {
 				t.Fatal("empty start lost its pending first message")
 			}
 			const message = "First message after external allocation"
-			got, err = f.n.assistantSend(t.Context(), id, cwd, launcher, message, nil, "plan", "", execution)
+			got, err = f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: message, mode: "plan"}, execution)
 			if err != nil || got != id {
 				t.Fatalf("first message: id=%q, error=%v", got, err)
 			}
 			f.idle(t, id)
-			if f.proc(id) != p || p.model.External == nil || *p.model.External != *execution.External {
+			if f.proc(id) != p || nowOf(p).Model.External == nil || *nowOf(p).Model.External != *execution.External {
 				t.Fatal("first message replaced the allocated process or its pinned binding")
 			}
 			inputs := emptyStartUserInputs(t, f.file("external-stdin"))
@@ -65,7 +69,7 @@ func TestExternalEmptyStartKeepsItsProcessForFirstMessage(t *testing.T) {
 			if snapshots.Load() != 1 {
 				t.Fatalf("read %d snapshots for one message", snapshots.Load())
 			}
-			if st, _ := f.n.state.get(id); st.AwaitingFirstMessage {
+			if st, _ := recordtest.Get(f.n.state, id); st.AwaitingFirstMessage {
 				t.Fatal("delivered message still awaits its first input")
 			}
 		})

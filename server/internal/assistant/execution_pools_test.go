@@ -368,8 +368,8 @@ func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 	}
 
 	// 3. Pool concurrency cap integrates with admission limits + claimIfAllowed.
-	lim := s.withPoolLimit(ctx, admissionLimits{DirectionCap: 8}, "coding", "gw-codex")
-	if len(lim.Groups) != 1 || lim.Groups[0].Name() != "pool:coding" || lim.Groups[0].Cap() != 1 {
+	lim := s.withPoolLimit(ctx, admissionLimits{}.WithDirectionCap(8), "coding", "gw-codex")
+	if len(lim.Groups()) != 1 || lim.Groups()[0].Name() != "pool:coding" || lim.Groups()[0].Cap() != 1 {
 		t.Fatalf("withPoolLimit = %+v", lim)
 	}
 	release1, why1 := s.claimIfAllowed(ctx, "m1", "", lim)
@@ -637,7 +637,7 @@ func TestExecutionPoolResolveMixedHeadroom(t *testing.T) {
 		f.devices = append(f.devices, Device{ID: machine, Online: true})
 		f.sessions[machine] = nil
 		seen[machine] = []proto.Launcher{{Name: "codex", Agent: "codex"}}
-		channel := proto.ChannelConfig{Name: machine, BaseURL: "https://gateway.example.com", Share: "selected", ScopeMachines: []string{machine},
+		channel := proto.ChannelConfig{Name: machine, BaseURL: "https://gateway.example.com", APIKey: fakeKey, Share: "selected", ScopeMachines: []string{machine},
 			Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}}, Models: []proto.ChannelModel{{Canonical: "m1"}},
 			Quota: &proto.ChannelQuota{Source: machine, Provider: "codex"}}
 		if err := s.models().SaveChannel(t.Context(), channel, nil); err != nil {

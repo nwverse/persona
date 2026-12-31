@@ -4,6 +4,8 @@ package assistant
 
 import (
 	"context"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"runtime"
 	"strings"
 	"sync"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -160,12 +163,12 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 	first := newServiceOn(t, f, st)
 	startedTask(t, first, f)
 	ctx := context.Background()
-	first.taskWorking(ctx, "box", "s1", startRow{})
+	first.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.setItems(turnPage("turn-1", "Delivery verified", true)...)
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone,
 		State: proto.StateIdle, LastText: "Delivery verified", UpdatedAt: time.Now(), Rev: 1})
@@ -209,7 +212,7 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 	second.superviseWatch(ctx, time.Now())
 	waitFor(t, "the restored completion review", func() bool {
 		current := onlyTodo(second)
-		return current.Supervision != nil && current.Supervision.Supervisor == "conv1" && current.Supervision.State == reviewPending && current.DoneAt == nil
+		return current.Supervision != nil && current.Supervision.Supervisor == "conv1" && current.Supervision.State == todobook.ReviewPending && current.DoneAt == nil
 	})
 	// Replaying the same closed turn after restoration is synchronous and must not add a second receipt or close the task.
 	second.taskTurnEnded(ctx, "box", "s1")
@@ -217,7 +220,7 @@ func testTaskReceiptRecheckRestoredAfterRestart(t *testing.T, st Store) {
 		t.Fatalf("same-turn replay produced %d receipts, want 1", got)
 	}
 	if current := onlyTodo(second); current.DoneAt != nil || current.Check == nil || current.Check.Verdict != verdictDone ||
-		current.Supervision == nil || current.Supervision.State != reviewPending {
+		current.Supervision == nil || current.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("same-turn replay changed completion or review: %+v", current)
 	}
 }

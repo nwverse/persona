@@ -6,6 +6,8 @@
 // The switch stays within its header slots; History is a destination under Agents (#10240).
 import type { MouseEvent, ReactNode } from "react";
 import { href, onLinkClick, type Route } from "../lib/router";
+import { botSourcesReady } from "../lib/agent-bot";
+import { botWaits, useAgentRows } from "../lib/agents";
 import { useScopedCounts } from "../lib/current-assistant";
 import { heldOnlyNeeds } from "../lib/attention-reads";
 import { othersWaiting } from "../lib/sessions";
@@ -13,6 +15,7 @@ import { supervisorHeldOnly } from "../lib/supervisor-held";
 import { useStore } from "../lib/store";
 import { useMessagesHome } from "../lib/messages-home";
 import { usePhoneNavMode } from "../lib/phone-nav";
+import { useAlwaysShowSidebarAgents } from "../lib/sidebar-agents-visibility";
 import type { Interaction, Session } from "../lib/types";
 import { cx, IconButton } from "../ui/atoms";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./chat/header";
@@ -79,14 +82,17 @@ export function ShellSwitch({ page, deps }: { page: ShellPage; deps?: ShellSwitc
   // With the phone's tab bar (lib/phone-nav.ts) the bottom carries the places, so the top bar names the page instead.
   const phoneNav = usePhoneNavMode();
   const showMessages = useMessagesHome();
+  const showAgents = useAlwaysShowSidebarAgents() || page === "agents";
   if (phoneNav === "tabs" && !deps) return <ShellPageTitle page={page} />;
-  if (deps?.waiting !== undefined) return <ShellSwitchView page={page} waiting={deps.waiting} showMessages={showMessages} deps={deps} />;
+  if (!deps && !showAgents && !showMessages && page !== "messages") return <ShellPageTitle page={page} />;
+  const effectiveShowAgents = deps ? true : showAgents;
+  if (deps?.waiting !== undefined) return <ShellSwitchView page={page} waiting={deps.waiting} showAgents={effectiveShowAgents} showMessages={showMessages} deps={deps} />;
   if (deps?.counts !== undefined) {
     const counts = typeof deps.counts === "function" ? deps.counts() : deps.counts;
-    return <ShellSwitchView page={page} waiting={counts.badge} showMessages={showMessages} deps={deps} />;
+    return <ShellSwitchView page={page} waiting={counts.badge} showAgents={effectiveShowAgents} showMessages={showMessages} deps={deps} />;
   }
-  if (deps?.useScopedCounts) return <CustomScopedShellSwitch page={page} showMessages={showMessages} deps={deps} readCounts={deps.useScopedCounts} />;
-  return <DefaultShellSwitch page={page} showMessages={showMessages} deps={deps} />;
+  if (deps?.useScopedCounts) return <CustomScopedShellSwitch page={page} showAgents={effectiveShowAgents} showMessages={showMessages} deps={deps} readCounts={deps.useScopedCounts} />;
+  return <DefaultShellSwitch page={page} showAgents={effectiveShowAgents} showMessages={showMessages} deps={deps} />;
 }
 
 /** The page's name where the switch would be, under the phone's tab bar. */
@@ -95,12 +101,12 @@ export function ShellPageTitle({ page }: { page: ShellPage }) {
   return <h1 data-shell-title className="min-w-0 truncate text-card-title font-semibold text-ink">{label}</h1>;
 }
 
-function DefaultShellSwitch({ page, showMessages, deps }: { page: ShellPage; showMessages: boolean; deps?: ShellSwitchDeps }) {
-  return <ShellSwitchView page={page} waiting={useScopedCounts().badge} showMessages={showMessages} deps={deps} />;
+function DefaultShellSwitch({ page, showAgents, showMessages, deps }: { page: ShellPage; showAgents: boolean; showMessages: boolean; deps?: ShellSwitchDeps }) {
+  return <ShellSwitchView page={page} waiting={useScopedCounts().badge} showAgents={showAgents} showMessages={showMessages} deps={deps} />;
 }
 
-function CustomScopedShellSwitch({ page, showMessages, deps, readCounts }: { page: ShellPage; showMessages: boolean; deps: ShellSwitchDeps; readCounts: () => ShellCounts }) {
-  return <ShellSwitchView page={page} waiting={readCounts().badge} showMessages={showMessages} deps={deps} />;
+function CustomScopedShellSwitch({ page, showAgents, showMessages, deps, readCounts }: { page: ShellPage; showAgents: boolean; showMessages: boolean; deps: ShellSwitchDeps; readCounts: () => ShellCounts }) {
+  return <ShellSwitchView page={page} waiting={readCounts().badge} showAgents={showAgents} showMessages={showMessages} deps={deps} />;
 }
 
 export function WaitingBadge({ count, className }: { count: number; className?: string }) {
@@ -120,7 +126,8 @@ export function ChatSidebarButtonView({ waiting, onClick }: { waiting: number; o
 }
 
 /** A chat header's way to the sidebar on a narrow screen, carrying how many other agents are waiting for you. `counted` is
- *  off where the header's switch already shows that number. */
+ *  off where the header's switch shows that number; with Agents out of that switch, it says how many bots wait, as they
+ *  are in the sidebar either way (#50239). */
 export function ChatSidebarButton({ session, counted, onClick, deps }: { session?: Session; counted: boolean; onClick: () => void; deps?: ChatSidebarButtonDeps }) {
   if (deps?.waiting !== undefined) return <ChatSidebarButtonView waiting={counted ? deps.waiting : 0} onClick={onClick} />;
   if (deps?.counts !== undefined) {
@@ -158,7 +165,9 @@ function ChatSidebarButtonHeld({ session, counted, onClick, counts, deps }: { se
 function DefaultHeldSidebarButton({ session, counted, onClick, counts }: { session?: Session; counted: boolean; onClick: () => void; counts: ShellCounts }) {
   // left out of the badge already: graded to wait, or waiting only on cards its task's supervisor holds
   const held = useStore((s) => isSessionHeld(session, s.interactions, Boolean(s.pushGrading)));
-  const waiting = counted ? othersWaiting(counts.badge, session, counts.quietCounted ?? false, held) : 0;
+  const bots = useAgentRows((rows, sources) => (botSourcesReady(sources) ? rows.filter(botWaits).length : 0));
+  const switched = useAlwaysShowSidebarAgents();
+  const waiting = counted ? othersWaiting(counts.badge, session, counts.quietCounted ?? false, held) : switched ? 0 : bots;
   return <ChatSidebarButtonView waiting={waiting} onClick={onClick} />;
 }
 
@@ -196,10 +205,11 @@ export function ShellHeaderSlots({ page, onToggleSidebar, end, endWide, deps }: 
 }
 
 /** The switch itself, with the number of agents waiting for you on its Agents side (0: no badge). */
-export function ShellSwitchView({ page, waiting, showMessages = false, deps }: { page: ShellPage; waiting: number; showMessages?: boolean; deps?: ShellSwitchNavDeps }) {
+export function ShellSwitchView({ page, waiting, showAgents = true, showMessages = false, deps }: { page: ShellPage; waiting: number; showAgents?: boolean; showMessages?: boolean; deps?: ShellSwitchNavDeps }) {
   const resolveHref = deps?.routeHref ?? href;
   const handleClick = deps?.onRouteClick;
-  const pages = showMessages || page === "messages" ? [...SHELL_PAGES, MESSAGES_SHELL_PAGE] : SHELL_PAGES;
+  const basePages = showAgents || page === "agents" ? SHELL_PAGES : SHELL_PAGES.filter((p) => p.page !== "agents");
+  const pages = showMessages || page === "messages" ? [...basePages, MESSAGES_SHELL_PAGE] : basePages;
   return (
     <nav aria-label={t("shellswitch.switch_page")} className="flex h-8 max-w-full min-w-0 items-center gap-0.5 rounded-full bg-inset p-0.5 shadow-hairline">
       {pages.map((p) => {

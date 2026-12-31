@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -368,7 +370,7 @@ func TestTaskPlanKeepsTheExplicitBypassWhateverTheDefaultsSay(t *testing.T) {
 			s, f := newTaskService(t)
 			ctx := context.Background()
 			if _, err := s.updateSettings(ctx, func(v *Settings) error {
-				v.DefaultPermissionMode = tc.configured
+				v.Permissions = savedtest.Mode(v.Permissions, tc.configured)
 				return nil
 			}); err != nil {
 				t.Fatal(err)
@@ -476,7 +478,7 @@ func TestRetryOfFlexibleDefaultTaskOnUsageLimitedLauncher(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := newFakeHub()
 			f.sessions["box"] = nil
-			f.settings = &Settings{Timezone: "Asia/Shanghai"}
+			f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 			f.hello.Agents.LauncherHealth.Enabled = new(true)
 			s := newServiceOnOpts(t, f, nil, Options{})
 			ctx := t.Context()

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -135,7 +136,7 @@ func workerReportText(it proto.Item) string {
 		Kind string `json:"kind"`
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != supervisequeue.UpReportDone {
 		return ""
 	}
 	return strings.TrimSpace(report.Text)
@@ -167,7 +168,7 @@ func workerOutcomeCandidate(items []proto.Item, index int) bool {
 	var report struct {
 		Kind string `json:"kind"`
 	}
-	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != supervisequeue.UpReportDone {
 		return false
 	}
 	for _, result := range items[index+1:] {
@@ -650,30 +651,13 @@ func (s *Service) retryWorkerOutcomes() {
 // workerTodoOf is the open todo a worker belongs to, or its most recently completed one after triage closed it. Project
 // ownership comes from that todo, never from its title. Released and dismissed agents no longer confer ownership.
 func (s *Service) workerTodoOf(ctx context.Context, machine, session string) (Todo, bool) {
-	if t, ok := s.openTodoOfAgent(machine, session); ok {
+	if t, ok := s.todos.activeTodo([2]string{machine, session}); ok {
 		return t, true
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return Todo{}, false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	var found *Todo
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil || found != nil && !t.DoneAt.After(*found.DoneAt) {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID == machine && a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil {
-				found = t
-				break
-			}
-		}
-	}
-	if found == nil {
-		return Todo{}, false
-	}
-	return copyTodoLocked(found), true
+	return s.todos.lastFinishedWork([2]string{machine, session})
 }
 
 // workerPinnedCwd uses the directory already recorded on the todo's agent. It avoids a synchronous node read on the
@@ -776,7 +760,7 @@ func workerReportIndex(items []proto.Item, text string, at time.Time, evidence .
 			Text     string   `json:"text"`
 			Evidence []string `json:"evidence"`
 		}
-		if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
+		if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != supervisequeue.UpReportDone {
 			continue
 		}
 		if text != "" && clip(strings.TrimSpace(report.Text), 2000) != text {

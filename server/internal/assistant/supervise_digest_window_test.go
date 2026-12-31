@@ -5,6 +5,8 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"sync"
 	"testing"
@@ -50,40 +52,37 @@ func withMainConversation(t *testing.T, s *Service, f *fakeHub) {
 }
 
 // failingStartTodo is a to-do the main conversation (conv1) supervises, with its failed start signal.
-func failingStartTodo(t *testing.T, s *Service) (Todo, superviseSignal) {
+func failingStartTodo(t *testing.T, s *Service) (Todo, supervisequeue.Signal) {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "甲", "做甲", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0); err != nil {
-		t.Fatal(err)
-	}
-	return todo, superviseSignal{Todo: todo.ID, Kind: sigFailed, Key: "x", Detail: "box 离线"}
+	requireSupervisionOK(t, err)
+	requireSupervisionOK(t, s.superviseTodo(ctx, todo.ID, "conv1", []string{"PR 合并"}, 0))
+	return todo, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, Key: "x", Detail: "box 离线"}
 }
 
 // reviewWaitingTodo is a to-do the main conversation (conv1) supervises that waits for its review, with its review
 // signal. Reviews have no handling of their own between gathering and delivery (failed starts do: start_remedy.go).
-func reviewWaitingTodo(t *testing.T, s *Service) (Todo, superviseSignal) {
+func reviewWaitingTodo(t *testing.T, s *Service) (Todo, supervisequeue.Signal) {
 	t.Helper()
 	todo, _ := failingStartTodo(t, s)
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
-		t.Fatal(err)
-	}
-	return todo, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "r1", Detail: "做完了"}
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
+	return todo, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "r1", Detail: "做完了"}
 }
 
 // A signal its digest has taken is told once, even when the same signal is raised again before that digest marked it
 // sent (#17838): what a later digest would find again must not reach the conversation a second time.
 func TestDigestTellsATakenSignalOnce(t *testing.T) {
-	retold := func(g superviseSignal) superviseSignal { g.Detail = "做完了，PR 也更新了"; return g }
+	retold := func(g supervisequeue.Signal) supervisequeue.Signal {
+		g.Detail = "做完了，PR 也更新了"
+		return g
+	}
 	for _, c := range []struct {
 		name   string
-		again  func(g superviseSignal) superviseSignal
+		again  func(g supervisequeue.Signal) supervisequeue.Signal
 		inside bool // raised again while the digest is held between taking and marking it sent
 	}{
-		{"same signal while taken", func(g superviseSignal) superviseSignal { return g }, true},
+		{"same signal while taken", func(g supervisequeue.Signal) supervisequeue.Signal { return g }, true},
 		{"same key, new text while taken", retold, true},
 		{"same key, new text once sent", retold, false},
 	} {
@@ -93,12 +92,10 @@ func TestDigestTellsATakenSignalOnce(t *testing.T) {
 			let := heldDigest(t, s, func() { s.signal(g) })
 			b := &s.supervise
 			b.mu.Lock()
-			_, waiting := b.pending[g.id()]
-			key := b.taken[g.id()]
+			_, waiting := b.pending[g.ID()]
+			key := b.taken[g.ID()]
 			b.mu.Unlock()
-			if waiting || key != g.Key {
-				t.Fatalf("while held: pending %v, taken %q; want it taken under %q", waiting, key, g.Key)
-			}
+			failSupervisionIf(t, waiting || key != g.Key, "while held: pending %v, taken %q; want it taken under %q", waiting, key, g.Key)
 			if c.inside {
 				s.signal(c.again(g))
 			}
@@ -133,12 +130,10 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		next.signal(g)
 		nb := &next.supervise
 		nb.mu.Lock()
-		cur, waiting := nb.pending[g.id()]
+		cur, waiting := nb.pending[g.ID()]
 		taken := len(nb.taken)
 		nb.mu.Unlock()
-		if !waiting || cur.Detail != g.Detail || taken != 0 {
-			t.Fatalf("after the restart the key was not taken up again: %+v (waiting %v, %d taken)", cur, waiting, taken)
-		}
+		failSupervisionIf(t, !waiting || cur.Detail != g.Detail || taken != 0, "after the restart the key was not taken up again: %+v (waiting %v, %d taken)", cur, waiting, taken)
 		flushSuperviseDigest(t, context.Background(), next)
 		settledDigests(t, next)
 		if n := f.notices(); len(n) != 1 || !strings.Contains(n[0], "PR 也更新了") {
@@ -156,8 +151,8 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		waitFor(t, "the signal put back", func() bool {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			_, back := b.pending[g.id()]
-			return back && b.taken[g.id()] == "" && b.sent[g.id()] == ""
+			_, back := b.pending[g.ID()]
+			return back && b.taken[g.ID()] == "" && b.sent[g.ID()] == ""
 		})
 		// The same key, raised again once it was put back, replaces what waits. digestMu is held so that no retrying
 		// digest has it taken just then.
@@ -179,20 +174,21 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		setSuperviseTimingsForTest(s, heldSuperviseTimings())
 		_, g := failingStartTodo(t, s)
 		b := &s.supervise
+		// Model the digest that owns the key through the put-back and observation.
+		b.digestMu.Lock()
+		defer b.digestMu.Unlock()
 		b.mu.Lock()
 		b.init()
-		b.taken[g.id()] = g.Key
+		b.taken[g.ID()] = g.Key
 		b.mu.Unlock()
-		s.restoreDigest([]superviseSignal{g}, time.Now(), time.Time{})
+		s.restoreDigest([]supervisequeue.Signal{g}, time.Now(), time.Time{})
 		g.Detail = "box 还是离线"
 		s.signal(g)
 		b.mu.Lock()
-		cur, waiting := b.pending[g.id()]
-		taken := b.taken[g.id()]
+		cur, waiting := b.pending[g.ID()]
+		taken := b.taken[g.ID()]
 		b.mu.Unlock()
-		if !waiting || cur.Detail != g.Detail || taken != "" {
-			t.Fatalf("put back but still taken: %+v (waiting %v, taken %q)", cur, waiting, taken)
-		}
+		failSupervisionIf(t, !waiting || cur.Detail != g.Detail || taken != "", "put back but still taken: %+v (waiting %v, taken %q)", cur, waiting, taken)
 	})
 	t.Run("handover while taken", func(t *testing.T) {
 		s, _ := newQuietServiceOn(t, &memStore{})
@@ -202,11 +198,9 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		s.signalHandedOverReview(todo.ID, "conv2", review.Key, "主对话换了")
 		b := &s.supervise
 		b.mu.Lock()
-		cur, waiting := b.pending[review.id()]
+		cur, waiting := b.pending[review.ID()]
 		b.mu.Unlock()
-		if !waiting || cur.Recipient != "conv2" {
-			t.Fatalf("the handed-over review was refused while its old copy was taken: %+v (waiting %v)", cur, waiting)
-		}
+		failSupervisionIf(t, !waiting || cur.Recipient != "conv2", "the handed-over review was refused while its old copy was taken: %+v (waiting %v)", cur, waiting)
 	})
 	t.Run("withheld for its wake while taken", func(t *testing.T) {
 		// A digest that puts its only signal back (an idle whose Agent wakes itself later) returns before it marks
@@ -217,30 +211,24 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		c.Status, c.State = proto.StatusWorking, proto.StateWorking
 		c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: time.Now().Add(time.Hour)}
 		f.setSessions("box", c)
-		idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
+		idle := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
 		took := 0
 		s.digestTakenHook = func() { took++ } // the flush below runs the digest on this goroutine
 		s.signal(idle)
 		flushSuperviseDigest(t, context.Background(), s)
-		if took != 1 {
-			t.Fatalf("the digest took its batch %d times, want once", took)
-		}
+		failSupervisionIf(t, took != 1, "the digest took its batch %d times, want once", took)
 		b := &s.supervise
 		b.mu.Lock()
-		_, waiting := b.pending[idle.id()]
-		taken, sent := len(b.taken), b.sent[idle.id()]
+		_, waiting := b.pending[idle.ID()]
+		taken, sent := len(b.taken), b.sent[idle.ID()]
 		b.mu.Unlock()
-		if !waiting || taken != 0 || sent != "" {
-			t.Fatalf("after the digest withheld it: waiting %v, %d taken, sent %q", waiting, taken, sent)
-		}
+		failSupervisionIf(t, !waiting || taken != 0 || sent != "", "after the digest withheld it: waiting %v, %d taken, sent %q", waiting, taken, sent)
 		idle.Detail = "还在等它自己醒"
 		s.signal(idle)
 		b.mu.Lock()
-		cur := b.pending[idle.id()]
+		cur := b.pending[idle.ID()]
 		b.mu.Unlock()
-		if cur.Detail != idle.Detail {
-			t.Fatalf("the same key raised again was refused: %+v", cur)
-		}
+		failSupervisionIf(t, cur.Detail != idle.Detail, "the same key raised again was refused: %+v", cur)
 		if n := f.notices(); len(n) != 0 {
 			t.Fatalf("a withheld idle was told: %q", n)
 		}
@@ -254,22 +242,18 @@ func TestDigestTakenKeyIsToldAfterARestartOrAPutBack(t *testing.T) {
 		s.supervise.mu.Lock()
 		s.supervise.last = time.Time{} // automaticFixture's holdDigest put the last message an hour ahead
 		s.supervise.mu.Unlock()
-		idle := superviseSignal{Todo: task.ID, Kind: sigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
+		idle := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigIdle, Key: "turn-1", Machine: c.MachineID, Session: c.SessionID}
 		took := 0
 		s.digestTakenHook = func() { took++ } // the flush below runs the digest on this goroutine
 		s.signal(idle)
 		flushSuperviseDigest(t, context.Background(), s)
-		if took != 1 {
-			t.Fatalf("the digest took its batch %d times, want once", took)
-		}
+		failSupervisionIf(t, took != 1, "the digest took its batch %d times, want once", took)
 		b := &s.supervise
 		b.mu.Lock()
-		_, waiting := b.pending[idle.id()]
-		taken, sent := len(b.taken), b.sent[idle.id()]
+		_, waiting := b.pending[idle.ID()]
+		taken, sent := len(b.taken), b.sent[idle.ID()]
 		b.mu.Unlock()
-		if waiting || taken != 0 || sent != "" {
-			t.Fatalf("after the digest settled it: waiting %v, %d taken, sent %q", waiting, taken, sent)
-		}
+		failSupervisionIf(t, waiting || taken != 0 || sent != "", "after the digest settled it: waiting %v, %d taken, sent %q", waiting, taken, sent)
 		if a := automaticMetadata(t, todoNow(s, task.ID).Supervision); a["count"] != float64(1) {
 			t.Fatalf("the fixture did not park the task without a model: %+v", a)
 		}

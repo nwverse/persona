@@ -1,3 +1,4 @@
+import { ephemeralChat } from "./ephemeral-chat";
 import { conversationDeleted, conversationKeyDeleted, onConversationDeleted } from "./conversation-deleted";
 // Messages other pages send for a conversation ("Ask Persona" from "Knowledge", "Hand to AI" from the inbox, a new Persona conversation):
 // the page moves to the conversation at once and the message shows there as a sending bubble until the transcript has
@@ -252,6 +253,17 @@ export const CLOCK_SLACK_MS = 120_000;
 /** The one-day future skew `isMeaningfulTime` allows for another computer's fast clock. */
 const MEANINGFUL_FUTURE_SKEW_MS = 86_400_000;
 
+/** Validates a numeric `historyFrom` boundary with the same bounds as `isMeaningfulTime`: a far-future sentinel or a
+ *  clock more than a day ahead is unknown, so it applies no cutoff instead of dropping every real failure (#43886).
+ *  The comparisons also reject NaN and Infinity without an extra finite check. */
+function historyCutoff(historyFrom?: number): number | undefined {
+  return typeof historyFrom === "number" &&
+    historyFrom >= MEANINGFUL_SINCE_MS &&
+    historyFrom <= Date.now() + MEANINGFUL_FUTURE_SKEW_MS
+    ? historyFrom - CLOCK_SLACK_MS
+    : undefined;
+}
+
 /** When this tab sent a message, by its client_msg_id, still known after a reload (lib/own-sends.ts). */
 type SentAt = (id: string) => number | undefined;
 
@@ -277,11 +289,12 @@ function lineAt(line: ChatLine, sentAt?: SentAt, meaningful?: boolean): number |
  *  `historyFrom`: when older history is still to load, the time of the oldest loaded item. Failed messages older than
  *  that window (with the same two minutes' clock slack) are omitted so they never jump ahead of the newest page; they
  *  return in place once the pages covering their time load (or `historyFrom` is undefined because no older history
- *  remains). Sends on their way are always placed.
+ *  remains). An invalid `historyFrom` (a far-future sentinel or a clock more than a day ahead, per `isMeaningfulTime`)
+ *  applies no cutoff, so real failures stay visible. Sends on their way are always placed.
  *  A message sent from this tab goes by its own time (`sentAt`), and one the hub took after the failed one (outbox-receipts.ts)
  *  comes after it, so two sent seconds apart keep their order after a reload. */
 export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?: number, sentAt?: SentAt): { before: Map<string, OutboxEntry[]>; rest: OutboxEntry[] } {
-  const cutoff = Number.isFinite(historyFrom) ? historyFrom! - CLOCK_SLACK_MS : undefined;
+  const cutoff = historyCutoff(historyFrom);
   const scoped = cutoff === undefined ? list : list.filter((e) => e.state !== "failed" || e.at >= cutoff);
   const ordered = [...scoped].sort((a, b) => a.at - b.at);
   const before = new Map<string, OutboxEntry[]>();
@@ -326,15 +339,7 @@ export function placeUndelivered(
   sentAt?: SentAt,
 ): UndeliveredPlacement {
   const before = new Map<string, UndeliveredMessage[]>();
-  // Validate the numeric boundary with the same bounds as isMeaningfulTime: a far-future sentinel or a clock more than
-  // a day ahead is unknown, so it applies no cutoff instead of dropping every real failure (#43886). The comparisons
-  // also reject NaN and Infinity without an extra finite check.
-  const cutoff =
-    typeof historyFrom === "number" &&
-    historyFrom >= MEANINGFUL_SINCE_MS &&
-    historyFrom <= Date.now() + MEANINGFUL_FUTURE_SKEW_MS
-      ? historyFrom - CLOCK_SLACK_MS
-      : undefined;
+  const cutoff = historyCutoff(historyFrom);
   const rows = list.map((m) => ({ m, at: m.state === "failed" && isMeaningfulTime(m.at) ? Date.parse(m.at) : undefined, out: false }));
   const terminal = rows.filter((r): r is { m: UndeliveredMessage; at: number; out: boolean } => r.at !== undefined).sort((a, b) => a.at - b.at);
   if (terminal.length) {
@@ -438,6 +443,7 @@ export function list(key: string): OutboxEntry[] {
 
 /** Keep messages until their transcript copy arrives, they expire, or the user deletes them. */
 export function write(key: string, next: OutboxEntry[]) {
+  if (ephemeralChat(key)) return;
   if (conversationKeyDeleted(key)) return;
   const before = list(key);
   setOutbox(key, next);
@@ -715,6 +721,7 @@ const lastRestore = new Map<string, { revision: number; entries: OutboxEntry[] |
  *  memory for same-tab navigation and is also written to IndexedDB, so an in-flight image survives a full reload when
  *  storage is available; it never fills the localStorage quota. */
 export function keepOutgoing(key: string, e: Outgoing) {
+  if (ephemeralChat(key)) return;
   if (conversationKeyDeleted(key)) return;
   keptRevision++;
   const hasText = Boolean(e.text.trim());
@@ -1140,6 +1147,8 @@ export async function deliver(mid: string, sid: string, e: OutboxEntry, clearDra
       return false;
     }
     flight.finish("failed");
+    // The try before had no answer, and this refusal is no word on it (docs/web/web.md "Bots kept to Orca").
+    if (previous && !previous.newId && !previous.code && err instanceof ApiError && err.code === "bot_blocked") err.body.delivered = "unknown";
     update(key, e.id, failedWith(err));
     // The chat has its words: whoever sent it hears that it failed, and may send it again, only when the hub says so.
     if (!flight.echoed() || outboxEntry(mid, sid, e.id)?.newId) return false;

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -13,9 +15,9 @@ import (
 func recencyEnv(t *testing.T) *todoEventEnv {
 	t.Helper()
 	e := directionEnv(t, &memStore{})
-	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Timezone = "UTC" })
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Zone = timezone.Named("UTC") })
 	e.leaders("conv_lead_a")
-	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Timezone = "UTC" })
+	setSettings(t, e.s, func(v *Settings) { v.Main = "conv_main"; v.Zone = timezone.Named("UTC") })
 	e.syncLeaders()
 	return e
 }
@@ -108,8 +110,8 @@ func TestBriefLeadersLongParkedAndStuckWait(t *testing.T) {
 	e.s.todos.mu.Lock()
 	for id, at := range map[string]time.Time{parkOld: parkedAt, parkRecent: recentAt} {
 		t := e.s.todos.todos[id]
-		t.Supervision.State = reviewParked
-		t.Supervision.Reviews = []TaskReview{{At: at, Verdict: reviewParked, WaitingOn: "vendor"}}
+		t.Supervision.State = todobook.ReviewParked
+		t.Supervision.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewParked, WaitingOn: "vendor"}}
 	}
 	st := e.s.todos.todos[stuckID]
 	st.CreatedAt = stuckMove

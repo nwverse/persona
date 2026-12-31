@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -154,7 +155,7 @@ func TestReadsBusReply(t *testing.T) {
 		{http.MethodPost, assistantwire.AiSearchPath, w, true},
 		{http.MethodDelete, "/api/v1/assistant/conversations/c1", w, true},
 		{http.MethodPost, "/api/v1/machines/m1/deploy", w, true},
-		{http.MethodGet, "/api/v1/tasks", newBufferedWriter(), true},
+		{http.MethodGet, "/api/v1/tasks", lists.NewBuffer(), true},
 		{http.MethodPost, "/api/v1/interactions/c1/resolve", routeLanguageWriter{ResponseWriter: &clientOpWriter{}}, true},
 		{http.MethodPost, "/api/v1/todos", &keptRecorder{ResponseWriter: w}, true},
 		{http.MethodPost, "/api/v1/assistant/conversations/c1/messages", &bufferedResponse{}, true},

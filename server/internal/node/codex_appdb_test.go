@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,9 +51,9 @@ func TestCodexHistoryAsksAfterUserReply(test *testing.T) {
 					test.Fatalf("append rollout: write %v, close %v", writeErr, err)
 				}
 				node.mu.Lock()
-				if meta, ok := node.metas[path]; ok {
+				if meta, ok := node.transcriptMetaCache.Metas().Get(path); ok {
 					meta.readAt = time.Time{}
-					node.metas[path] = meta
+					node.transcriptMetaCache.Metas().Put(path, meta)
 				}
 				node.mu.Unlock()
 			}
@@ -105,8 +106,8 @@ func TestCodexHistoryAsksUnknownWithoutReadableMetadata(test *testing.T) {
 		}
 	}
 	check("unparseable rollout", cachedSessions(node))
-	pass := newCodexListPass()
-	pass.stats[path] = codexStat{err: os.ErrPermission}
+	pass := newListRound()
+	pass.fs.stats[path] = codexStat{err: os.ErrPermission}
 	check("failed stat", node.sessionListIn(context.Background(), false, pass))
 }
 
@@ -218,9 +219,7 @@ func TestCodexAppStateReadOncePerList(t *testing.T) {
 	if out, err := exec.Command(sqlite, filepath.Join(home, "state_5.sqlite"), sql).CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v: %s", err, out)
 	}
-	codexAppDBs.Lock()
-	clear(codexAppDBs.byHome)
-	codexAppDBs.Unlock()
+	appdb.StateRows.Reset()
 	n := remoteTestNode(t)
 	n.configureCodex(proto.CodexConfig{Homes: []string{home}})
 	if rows := rowsByThread(n.codexSessions(map[string]bool{})); len(rows) != len(ids) {
@@ -298,7 +297,7 @@ func TestCodexAppDatabaseItCannotReadListsNothingMore(t *testing.T) {
 }
 
 // A chat the App keeps in no project, in the folder the App made for it, is under "Codex chats" as in the App's sidebar
-// (placeCodexDesktop, docs/integrations/codex.md), and so are its subagents; a chat in a project stays in it.
+// (placeCodexDesktopIn, docs/integrations/codex.md), and so are its subagents; a chat in a project stays in it.
 func TestCodexAppChatsInNoProjectAreUnderCodexChats(t *testing.T) {
 	n := remoteTestNode(t)
 	home := n.codexHome()

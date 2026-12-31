@@ -2,6 +2,8 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"os/exec"
 	"runtime"
@@ -38,10 +40,10 @@ func (n *Node) traexHome() string {
 func (n *Node) traexPath(id string) string { return n.traexPathIn(id, nil) }
 
 // traexPathIn is traexPath sharing the list pass's paginated snapshot, existence cache, and missLook.
-func (n *Node) traexPathIn(id string, pass *codexListPass) string {
+func (n *Node) traexPathIn(id string, pass *rolloutRound) string {
 	if _, ok := n.traexThreadIn(id, pass); ok {
 		p := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: id})
-		if transcriptFileExistsIn(p, pass) {
+		if transcriptFileExistsIn(p, pass.files()) {
 			return p
 		}
 	}
@@ -66,7 +68,7 @@ type traexState struct {
 	at     time.Time
 }
 
-func traexThreadMap(threads map[string]codexAppThread) map[string]traex.Thread {
+func traexThreadMap(threads map[string]appdb.Thread) map[string]traex.Thread {
 	out := make(map[string]traex.Thread, len(threads))
 	for id, t := range threads {
 		out[id] = traex.Thread{ID: t.ID, Source: t.Source, Cwd: t.Cwd}
@@ -85,7 +87,7 @@ func (n *Node) traexOwnerDeps() traex.OwnerDeps {
 			m := metaOf(h, p)
 			return traex.Meta{Root: m.root, Cwd: m.cwd, Sub: m.sub}
 		},
-		Paginated: codexHistoryDBPath(home) != "",
+		Paginated: codexhistory.HistoryDBPath(home, codexNumberedDBGlob) != "",
 	}
 }
 
@@ -151,7 +153,7 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 		paneProcs,
 		func(name string) bool {
 			return traex.IsLauncher(name, func(base string) bool {
-				l, ok := n.managedLauncher(base)
+				l, ok := n.managed.Launcher(base)
 				return ok && l.AgentType() == traexAgent
 			})
 		},

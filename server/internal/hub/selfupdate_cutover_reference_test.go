@@ -22,9 +22,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram/upgradetest"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -189,7 +191,9 @@ func runReferenceManager(ctx context.Context, stop context.CancelFunc, build upd
 	if err := installupgrade.InstallStateAt(cfg.dir).AdmitBuiltin(build.Number); err != nil {
 		return err
 	}
-	target, err := controlledDatabaseTarget(cfg, "manager")
+	target, err := updateprogram.SelectDatabaseTarget(updateprogram.DatabaseTargetConfig{
+		DatabaseURL: cfg.DatabaseURL, ConfigDir: cfg.dir, Topology: updateConfig(cfg).Topology(),
+	}, "manager")
 	if err != nil {
 		return err
 	}
@@ -477,8 +481,13 @@ func assertDrillShutdownEvent(t *testing.T, hubURL string) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	var eventLog savedEventLog
-	ok, err := d.Setting(t.Context(), eventLogKey, &eventLog)
+	// The handover JSON keeps the old tags; only the frame bodies are needed here.
+	var eventLog struct {
+		Events []struct {
+			Body []byte `json:"body"`
+		} `json:"events"`
+	}
+	ok, err := d.Setting(t.Context(), "hub.event_log", &eventLog)
 	if !ok || err != nil {
 		t.Fatalf("old Hub shutdown event log missing from restored snapshot: %t %v", ok, err)
 	}

@@ -2,12 +2,16 @@
 // Shown whenever no specific task is selected (default, "All workspace", or any direction scope).
 // Houses the 5 governance tabs (Overview | Decisions | Conflicts | Merge train | Organize) in a
 // breathable top tab bar and automatically scopes every tab to the selected direction.
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { TasksPageSlotProps } from "../../core/module-host";
 import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { ONE_PANE, useMedia } from "../../lib/viewport";
+import { projectTasksBoardToolbar, TASKS_PANORAMA } from "../../views/tasks/tasks-board-toolbar-placements";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
 import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
+import { CountBadge } from "../../ui/CountBadge";
 import { Empty } from "../../ui/Empty";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
@@ -44,13 +48,16 @@ import type { HydratedTaskMeta } from "./useTaskTitleHydration";
 import type { WorkspaceSidebarTask } from "./workspace-tree";
 
 export type WorkspaceCanvasTab = "overview" | "decisions" | "conflicts" | "mergetrain" | "maintenance";
-export type WorkspaceOverviewMode = "summary" | "board";
+const WorkPanorama = lazy(() => import("./WorkPanorama"));
+
+export type WorkspaceOverviewMode = "summary" | "board" | "panorama";
 
 const OVERVIEW_MODE_STORAGE_KEY = "persona.task-workspace.overview-mode";
 
 function readOverviewModePref(): WorkspaceOverviewMode {
   try {
-    return localStorage.getItem(OVERVIEW_MODE_STORAGE_KEY) === "board" ? "board" : "summary";
+    const value = localStorage.getItem(OVERVIEW_MODE_STORAGE_KEY);
+    return value === "board" || value === "panorama" ? value : "summary";
   } catch {
     return "summary";
   }
@@ -108,6 +115,8 @@ export interface TaskWorkspaceCanvasProps {
   activeTab: WorkspaceCanvasTab;
   onSelectTab: (tab: WorkspaceCanvasTab) => void;
   directionFilter: string;
+  query?: string;
+  includeOwnerAsks?: boolean;
   directionLabel?: string;
   onSelectDirection: (directionId: string) => void;
   scopedTaskIds: ReadonlySet<string> | null;
@@ -147,6 +156,8 @@ export function TaskWorkspaceCanvas({
   directionHistory,
   onShowDirectionHistory,
   focused,
+  query = "",
+  includeOwnerAsks = false,
   activeTab: selectedTab,
   onSelectTab,
   directionFilter,
@@ -179,10 +190,19 @@ export function TaskWorkspaceCanvas({
   onToggleRail,
 }: TaskWorkspaceCanvasProps) {
   const isDirectionScoped = Boolean(directionFilter);
-  const [overviewMode, setOverviewMode] = useState<WorkspaceOverviewMode>(readOverviewModePref);
+  const [preference, setOverviewMode] = useState<WorkspaceOverviewMode>(readOverviewModePref);
+  const placements = usePublicUIPlacements();
+  const compact = useMedia(ONE_PANE);
+  const canShowPanorama = projectTasksBoardToolbar(placements, compact ? "compact" : "regular")
+    .visible.includes(TASKS_PANORAMA);
+  const overviewMode = (preference === "panorama" && !canShowPanorama) || (preference === "board" && isDirectionScoped)
+    ? "summary" : preference;
   const [kanbanNestingMode, setKanbanNestingMode] = useState<DirectionKanbanNestingMode>(readKanbanNestingModePref);
   const [showEmptyDirections, setShowEmptyDirections] = useState(false);
   const [emptyDirectionCount, setEmptyDirectionCount] = useState(0);
+  const [displayOptionsOpen, setDisplayOptionsOpen] = useState(false);
+  const displayOptionsWrapRef = useRef<HTMLDivElement>(null);
+  const displayOptionsPopoverRef = useRef<HTMLDivElement>(null);
   const chooseOverviewMode = useCallback((next: WorkspaceOverviewMode) => {
     setOverviewMode(next);
     writeOverviewModePref(next);
@@ -194,6 +214,12 @@ export function TaskWorkspaceCanvas({
       return next;
     });
   }, []);
+  const resetDisplayOptions = useCallback(() => {
+    chooseOverviewMode("summary");
+    setKanbanNestingMode("auto");
+    writeKanbanNestingModePref("auto");
+    setShowEmptyDirections(false);
+  }, [chooseOverviewMode]);
   const tabs: TabItem<WorkspaceCanvasTab>[] = [
     { id: "overview", label: t("task-workspace.tab_overview"), icon: "grid", testId: "tw-tab-overview" },
     { id: "decisions", label: t("task-workspace.tab_decisions"), icon: "checklist", count: pendingDecisionCount, countTone: "needs", testId: "tw-tab-decisions" },
@@ -210,6 +236,39 @@ export function TaskWorkspaceCanvas({
   }, [activeTab, selectedTab, onSelectTab]);
 
   const showDirectionKanban = !isDirectionScoped && activeTab === "overview" && overviewMode === "board";
+  const hasDisplayOptions = (!isDirectionScoped || canShowPanorama) && activeTab === "overview";
+  const activeDisplayOptionCount =
+    (overviewMode !== "summary" ? 1 : 0) +
+    (showDirectionKanban && kanbanNestingMode === "grouped" ? 1 : 0) +
+    (showDirectionKanban && emptyDirectionCount > 0 && showEmptyDirections ? 1 : 0);
+  const displayOptionsAriaLabel = activeDisplayOptionCount > 0
+    ? t("task-workspace.display_options_active", { count: activeDisplayOptionCount })
+    : t("task-workspace.display_options");
+
+  useEffect(() => {
+    if (!hasDisplayOptions && displayOptionsOpen) setDisplayOptionsOpen(false);
+  }, [hasDisplayOptions, displayOptionsOpen]);
+
+  useEffect(() => {
+    if (!displayOptionsOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (displayOptionsWrapRef.current?.contains(target) || displayOptionsPopoverRef.current?.contains(target)) return;
+      setDisplayOptionsOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setDisplayOptionsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [displayOptionsOpen]);
   // the tab bar names the panel it shows and the panel its tab (ui/Tabs.tsx)
   const tabBase = useId();
   const showRailToggle = Boolean(!onBack && onToggleRail);
@@ -289,136 +348,216 @@ export function TaskWorkspaceCanvas({
       data-rail-collapsed={railCollapsed ? "true" : "false"}
       aria-label={scopeTitle}
     >
-      <header className="tw-canvas-header">
-        <div className="tw-canvas-title-row">
-          <div className="flex min-w-0 items-center gap-2">
-            {onBack && (
-              <Button tone="quiet" size="sm" icon="arrowLeft" testId="tw-canvas-back" onClick={onBack}>
-                {t("task-workspace.back_to_board")}
-              </Button>
-            )}
-            {showRailToggle && onToggleRail && (
-              <TasksRailToggle
-                collapsed={railCollapsed}
-                onToggle={onToggleRail}
-                testId="tw-toggle-rail"
+      <header className="tw-canvas-header flex h-14 shrink-0 items-center justify-between gap-2.5 border-b border-line px-3 sm:px-4">
+        <div className="tw-canvas-title-group flex min-w-0 shrink items-center gap-2">
+          {onBack && (
+            <Button
+              tone="quiet"
+              size="sm"
+              icon="arrowLeft"
+              testId="tw-canvas-back"
+              aria-label={t("task-workspace.back_to_board")}
+              title={t("task-workspace.back_to_board")}
+              className="tw-canvas-compact-btn"
+              onClick={onBack}
+            >
+              <span className="tw-canvas-action-label">{t("task-workspace.back_to_board")}</span>
+            </Button>
+          )}
+          {showRailToggle && onToggleRail && (
+            <TasksRailToggle
+              collapsed={railCollapsed}
+              onToggle={onToggleRail}
+              testId="tw-toggle-rail"
+            />
+          )}
+          {isDirectionScoped && (
+            <nav
+              aria-label={t("task-workspace.scope_breadcrumb_label")}
+              className="tw-canvas-breadcrumb flex min-w-0 shrink-0 items-center gap-1 text-body font-semibold tracking-[-0.01em] text-ink-3"
+            >
+              <button
+                type="button"
+                data-testid="tw-canvas-breadcrumb-all"
+                aria-label={t("task-workspace.scope_all")}
+                title={t("task-workspace.scope_all")}
+                onClick={() => onSelectDirection("")}
+                className="touch-hit inline-flex shrink-0 items-center gap-1 text-ink-2 transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                <Icon name="layers" size={16} className="shrink-0" />
+                <span className="tw-canvas-breadcrumb-label">{t("task-workspace.scope_all")}</span>
+              </button>
+              <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
+            </nav>
+          )}
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {isDirectionScoped && directionGroupById?.get(directionFilter) ? (() => {
+              const scopedGroup = directionGroupById.get(directionFilter)!;
+              return (
+                <span
+                  className="tw-group-dot tw-group-dot-lg"
+                  data-testid="tw-canvas-direction-group-dot"
+                  data-group-color={scopedGroup.color}
+                  data-group-tag={scopedGroup.tag}
+                  title={scopedGroup.tag}
+                  aria-hidden="true"
+                  style={directionGroupDotStyle(scopedGroup.color)}
+                />
+              );
+            })() : (
+              <Icon
+                name={isDirectionScoped ? "target" : "layers"}
+                size={16}
+                className="tw-canvas-title-icon shrink-0 text-ink-2"
               />
             )}
-            {isDirectionScoped && (
-              <nav aria-label={t("task-workspace.scope_breadcrumb_label")} className="flex min-w-0 items-center gap-1.5 text-base font-semibold tracking-[-0.01em] text-ink-3">
+            <h2 className="min-w-0 truncate text-body font-semibold tracking-[-0.01em] text-ink" data-testid="tw-canvas-title">
+              {scopeTitle}
+            </h2>
+          </div>
+        </div>
+
+        <Tabs
+          idBase={tabBase}
+          label={t("task-workspace.cockpit_nav_label")}
+          data-testid="tw-cockpit-bar"
+          value={activeTab}
+          onChange={onSelectTab}
+          items={visibleTabs}
+          className="tw-canvas-tabs"
+        />
+
+        {(hasDisplayOptions || onBack) && (
+          <div className="tw-canvas-actions flex shrink-0 items-center gap-1.5">
+            {hasDisplayOptions && (
+              <div ref={displayOptionsWrapRef} className="inline-flex shrink-0">
                 <button
                   type="button"
-                  data-testid="tw-canvas-breadcrumb-all"
-                  onClick={() => onSelectDirection("")}
-                  className="touch-hit inline-flex shrink-0 items-center gap-1 text-ink-2 transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
+                  data-testid="tw-display-options-trigger"
+                  data-active={activeDisplayOptionCount > 0 ? "true" : "false"}
+                  aria-haspopup="dialog"
+                  aria-expanded={displayOptionsOpen}
+                  aria-label={displayOptionsAriaLabel}
+                  title={displayOptionsAriaLabel}
+                  onClick={() => setDisplayOptionsOpen((v) => !v)}
+                  className="tw-display-options-trigger touch-hit"
                 >
-                  <Icon name="layers" size={16} className="shrink-0" />
-                  <span>{t("task-workspace.scope_all")}</span>
-                </button>
-                <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
-              </nav>
-            )}
-            <div className="flex min-w-0 items-center gap-2">
-              {isDirectionScoped && directionGroupById?.get(directionFilter) ? (() => {
-                const scopedGroup = directionGroupById.get(directionFilter)!;
-                return (
-                  <span
-                    className="tw-group-dot tw-group-dot-lg"
-                    data-testid="tw-canvas-direction-group-dot"
-                    data-group-color={scopedGroup.color}
-                    data-group-tag={scopedGroup.tag}
-                    title={scopedGroup.tag}
-                    aria-hidden="true"
-                    style={directionGroupDotStyle(scopedGroup.color)}
-                  />
-                );
-              })() : (
-                <Icon
-                  name={isDirectionScoped ? "target" : "layers"}
-                  size={16}
-                  className="shrink-0 text-ink-2"
-                />
-              )}
-              <h2 className="truncate text-base font-semibold tracking-[-0.01em] text-ink" data-testid="tw-canvas-title">
-                {scopeTitle}
-              </h2>
-            </div>
-          </div>
-
-          {onBack && (
-            <div className="flex shrink-0 items-center gap-1.5" data-testid="tw-canvas-narrow-actions">
-              <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={onRefresh} />
-              {canWrite && onNewTask && (
-                <Button tone="secondary" size="sm" icon="plus" onClick={onNewTask}>
-                  {t("task-workspace.new_task")}
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
-
-        <div className="tw-canvas-nav-row">
-          <Tabs
-            idBase={tabBase}
-            label={t("task-workspace.cockpit_nav_label")}
-            data-testid="tw-cockpit-bar"
-            value={activeTab}
-            onChange={onSelectTab}
-            items={visibleTabs}
-            end={
-              // the Overview's view switch and the board's controls: only under the whole workspace's Overview
-              !isDirectionScoped && activeTab === "overview" ? (
-                <>
-              {showDirectionKanban && (
-                <Button
-                  tone="quiet"
-                  size="sm"
-                  icon="layers"
-                  testId="tw-kanban-nesting-toggle"
-                  data-nesting-mode={kanbanNestingMode}
-                  aria-pressed={kanbanNestingMode === "grouped"}
-                  title={t(
-                    kanbanNestingMode === "grouped"
-                      ? "task-workspace.kanban_nesting_switch_to_auto"
-                      : "task-workspace.kanban_nesting_switch_to_grouped",
+                  <Icon name="sliders" size={14} className="shrink-0" />
+                  <span className="tw-display-options-label">{t("task-workspace.display_options")}</span>
+                  {activeDisplayOptionCount > 0 && (
+                    <CountBadge
+                      count={activeDisplayOptionCount}
+                      tone="accent"
+                      dense
+                      label={false}
+                      data-testid="tw-display-options-badge"
+                    />
                   )}
-                  onClick={toggleKanbanNestingMode}
-                  className={cx("touch-hit", kanbanNestingMode === "grouped" && "bg-hover text-ink")}
-                >
-                  {t("task-workspace.kanban_group_by_parent")}
-                </Button>
-              )}
-              {showDirectionKanban && emptyDirectionCount > 0 && (
-                <Button
-                  tone="quiet"
-                  size="sm"
-                  icon={showEmptyDirections ? "eye" : "eyeOff"}
-                  testId="tw-kanban-toggle-empty"
-                  aria-pressed={showEmptyDirections}
-                  onClick={() => setShowEmptyDirections((v) => !v)}
-                  className={cx("touch-hit", showEmptyDirections && "bg-hover text-ink")}
-                >
-                  {showEmptyDirections
-                    ? t("task-workspace.kanban_hide_empty_directions", { count: emptyDirectionCount })
-                    : t("task-workspace.kanban_show_empty_directions", { count: emptyDirectionCount })}
-                </Button>
-              )}
-              <Segmented
-                compact
-                testId="tw-overview-mode-switch"
-                label={t("task-workspace.overview_mode_label")}
-                value={overviewMode}
-                onChange={chooseOverviewMode}
-                options={[
-                  { v: "summary", label: t("task-workspace.overview_mode_summary"), testId: "tw-overview-mode-summary" },
-                  { v: "board", label: t("task-workspace.overview_mode_board"), testId: "tw-overview-mode-board" },
-                ]}
-              />
-                </>
-              ) : undefined
-            }
-          />
-        </div>
+                </button>
+                {displayOptionsOpen && (
+                  <div
+                    ref={displayOptionsPopoverRef}
+                    role="dialog"
+                    aria-label={t("task-workspace.display_options")}
+                    data-testid="tw-display-options-popover"
+                    className="tw-display-options-popover"
+                  >
+                    <div className="tw-filter-section-head">
+                      <span className="tw-filter-section-title">
+                        {t("task-workspace.overview_mode_label")}
+                      </span>
+                      {activeDisplayOptionCount > 0 && (
+                        <Button
+                          tone="quiet"
+                          size="sm"
+                          testId="tw-display-options-reset"
+                          onClick={resetDisplayOptions}
+                        >
+                          {t("task-workspace.filter_reset")}
+                        </Button>
+                      )}
+                    </div>
+                    <Segmented<WorkspaceOverviewMode>
+                      compact
+                      testId="tw-overview-mode-switch"
+                      label={t("task-workspace.overview_mode_label")}
+                      value={overviewMode}
+                      onChange={chooseOverviewMode}
+                      options={[
+                        { v: "summary", label: t("task-workspace.overview_mode_summary"), testId: "tw-overview-mode-summary" },
+                        ...(!isDirectionScoped ? [{ v: "board" as const, label: t("task-workspace.overview_mode_board"), testId: "tw-overview-mode-board" }] : []),
+                        ...(canShowPanorama ? [{ v: "panorama" as const, label: t("task-workspace.panorama"), testId: "tw-overview-mode-panorama" }] : []),
+                      ]}
+                    />
+                    {showDirectionKanban && (
+                      <div className="tw-display-options-section">
+                        <span className="tw-filter-section-title">
+                          {t("task-workspace.display_options_board")}
+                        </span>
+                        <div className="flex flex-col gap-1">
+                          <button
+                            type="button"
+                            data-testid="tw-kanban-nesting-toggle"
+                            data-nesting-mode={kanbanNestingMode}
+                            aria-pressed={kanbanNestingMode === "grouped"}
+                            title={t(
+                              kanbanNestingMode === "grouped"
+                                ? "task-workspace.kanban_nesting_switch_to_auto"
+                                : "task-workspace.kanban_nesting_switch_to_grouped",
+                            )}
+                            onClick={toggleKanbanNestingMode}
+                            className="tw-display-option-row"
+                          >
+                            <Icon name="layers" size={14} className="shrink-0" />
+                            <span className="min-w-0 flex-1 truncate">{t("task-workspace.kanban_group_by_parent")}</span>
+                            {kanbanNestingMode === "grouped" && <Icon name="check" size={14} className="shrink-0 text-accent-ink" />}
+                          </button>
+                          {emptyDirectionCount > 0 && (
+                            <button
+                              type="button"
+                              data-testid="tw-kanban-toggle-empty"
+                              aria-pressed={showEmptyDirections}
+                              onClick={() => setShowEmptyDirections((v) => !v)}
+                              className="tw-display-option-row"
+                            >
+                              <Icon name={showEmptyDirections ? "eye" : "eyeOff"} size={14} className="shrink-0" />
+                              <span className="min-w-0 flex-1 truncate">
+                                {showEmptyDirections
+                                  ? t("task-workspace.kanban_hide_empty_directions", { count: emptyDirectionCount })
+                                  : t("task-workspace.kanban_show_empty_directions", { count: emptyDirectionCount })}
+                              </span>
+                              {showEmptyDirections && <Icon name="check" size={14} className="shrink-0 text-accent-ink" />}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {onBack && (
+              <div className="tw-canvas-narrow-actions flex shrink-0 items-center gap-1.5" data-testid="tw-canvas-narrow-actions">
+                <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={onRefresh} />
+                {canWrite && onNewTask && (
+                  <Button
+                    tone="secondary"
+                    size="sm"
+                    icon="plus"
+                    testId="tw-canvas-new-task"
+                    aria-label={t("task-workspace.new_task")}
+                    title={t("task-workspace.new_task")}
+                    className="tw-canvas-compact-btn"
+                    onClick={onNewTask}
+                  >
+                    <span className="tw-canvas-action-label">{t("task-workspace.new_task")}</span>
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </header>
 
       <div className="tw-canvas-scroll" data-wide={showDirectionKanban ? "true" : "false"}>
@@ -468,6 +607,21 @@ export function TaskWorkspaceCanvas({
             />
           ) : loading && !board ? (
             <PageLoading className="h-48" />
+          ) : overviewMode === "panorama" ? (
+            <Suspense fallback={<PageLoading className="h-48" />}>
+              <WorkPanorama
+                key={JSON.stringify([owner, manager, directionFilter])}
+                tasks={openTaskById}
+                summaries={taskById}
+                manager={manager}
+                query={query}
+                includeOwnerAsks={includeOwnerAsks}
+                scope={scopedTaskIds}
+                refreshTick={refreshTick}
+                onSelectTask={onSelectTask}
+                bucketLabel={bucketLabel}
+              />
+            </Suspense>
           ) : showDirectionKanban ? (
             <TaskWorkspaceDirectionKanban
               manager={manager}

@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"io"
 	"os"
@@ -32,15 +34,15 @@ func TestConnectionEndStopsConversationsWithoutResidentKeeper(t *testing.T) {
 	if sig := exitSignal(t, polite); sig == syscall.SIGKILL {
 		t.Error("the conversation that ends on SIGTERM was killed")
 	}
-	held := time.AfterFunc(300*time.Millisecond, n.execution().Held().Take(polite.id)) // a message held for a rewind is on its way
+	held := time.AfterFunc(300*time.Millisecond, n.execution().Held().Take(polite.ID())) // a message held for a rewind is on its way
 	n.reapAssistants(ctx)
 	if held.Stop() {
 		t.Error("it returned while a held message was being sent: the next connection would send it again")
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.processes.Count() != 0 || n.spare != nil {
-		t.Fatalf("still listed: %d conversations, spare %v", n.processes.Count(), n.spare != nil)
+	if n.processes.Count() != 0 || n.processes.Spare() != nil {
+		t.Fatalf("still listed: %d conversations, spare %v", n.processes.Count(), n.processes.Spare() != nil)
 	}
 }
 
@@ -59,7 +61,7 @@ func TestServeWithoutResidentKeeperReturnsAfterItsConversations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.cdirs.scan = func() map[int]procEnv { return nil }
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	n.codices.scan = func() []codexProcess { return nil }
 	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
 	stubborn, polite, spare := connectionEndProcs(t, n)

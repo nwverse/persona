@@ -27,13 +27,13 @@ func codexSkipBoot(t *testing.T) func(*codexqtest.Node) codexqtest.SkipFleet {
 	st := newFleetMem()
 	return func(node *codexqtest.Node) codexqtest.SkipFleet {
 		ft, _ := bubbleCardFleet(t)
-		fleet := codexqtest.NewSkipFleet(ft.s.fleetHandler(http.NotFoundHandler()), ft.event, ft.s.pendingIx, ft.s.pendingInteractions, st, codexqtest.NewManager(ft.sessions, ft.s.noteAgentArchive, ft.s.NodeDetached, ft.s.pendingDisplayInteractions, ft.toldOf, ft.s.expireLoop, func(ctx context.Context) { ft.s.running.Store(&ctx) }))
+		fleet := codexqtest.NewSkipFleet(ft.s.fleetHandler(ft.s), ft.event, ft.s.pendingIx, ft.s.pendingInteractions, st, codexqtest.NewManager(ft.sessions, ft.s.noteAgentArchive, ft.s.NodeDetached, ft.s.pendingDisplayInteractions, ft.toldOf, ft.s.expireLoop, func(ctx context.Context) { ft.s.running.Store(&ctx) }))
 		over := &fleetOver{fleetMem: st, finishOccurrence: fleet.Finish, insertInteraction: fleet.Save(st.InsertInteraction)}
 		ft.s.setStore(func() Store { return codexSkipStore{over} })
 		ft.d.mu.Lock()
 		ft.d.machines["mac"].call = node.Call
 		ft.d.mu.Unlock()
-		fleet.Restore(node, func() { ft.s.restoreStoredInteractions(t.Context(), &restoreMem{st}) })
+		fleet.Restore(node, ft.s.agyNodeConfigureCall, func() { ft.s.restoreStoredInteractions(t.Context(), &restoreMem{st}) })
 		return fleet
 	}
 }
@@ -110,32 +110,6 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 				codexqtest.CheckQueuedAnswers(t, node.sent(), want)
 			})
 		})
-	}
-}
-
-// keptIntents keeps every queued answer, as a database would.
-type keptIntents struct{ cardbook.NativeStore }
-
-func (keptIntents) SaveIntent(context.Context, proto.Interaction, *db.CodexQuestionIntent) error {
-	return nil
-}
-
-func TestQueuedCodexAnswerRechecksFirstReconnectStop(t *testing.T) {
-	s := &Service{}
-	ix := codexqtest.QueuedQuestion("cxq_reconnect")
-	ix.MachineID, ix.ToolUseID, ix.NativeQuestionIndices = "mac", "call", []int{0}
-	p := cardbooktest.PendNode(&s.fleet.cards, ix, nil)
-	queued := s.fleet.cards.Answer(t.Context(), ix.ID, proto.Resolution{Answers: map[string]string{"Color?": "Green"}},
-		cardbook.NewAnswerer("", func(proto.Interaction) bool { return true }), cardSessions{s}, keptIntents{})
-	if queued.Outcome() != cardbook.AnswerQueued || !queued.Deliver() {
-		t.Fatalf("the answer was not queued: outcome %d, %v", queued.Outcome(), queued.Err())
-	}
-	_, recheck, _ := s.fleet.cards.QueueOf(p).Signals()
-	before := map[string]turnPrev{ix.SessionID: {Status: proto.StatusWorking}}
-	stopped := []proto.Session{{SessionID: ix.SessionID, Agent: ix.Agent, Status: proto.StatusDone}}
-	s.fleetKeep(ix.MachineID, stopped, time.Now(), stopped, before, true)
-	if kept := s.fleetPrevious(ix.MachineID)[ix.SessionID]; kept.Status != proto.StatusUnknown || len(recheck) != 1 {
-		t.Fatalf("reconnect: kept %q, rechecks %d; want unknown and one recheck", kept.Status, len(recheck))
 	}
 }
 

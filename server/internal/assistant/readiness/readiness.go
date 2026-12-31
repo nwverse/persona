@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -343,8 +344,11 @@ func (c *Component) RoutesOn(r platform.Routes) {
 		q := r.URL.Query().Get("probe")
 		// A probe spends tokens: only a full device starts one (the hub relays this route for full devices alone).
 		probe := (q == "1" || q == "true") && requestrole.Full(r)
-		// The hub can apply a connection report before the local callback clears the cache.
-		apierr.WriteJSON(w, c.Assess(r.Context(), probe, WaitGet))
+		ctx := r.Context()
+		if probe {
+			ctx, _ = devicelist.LiveContext(ctx)
+		}
+		apierr.WriteJSON(w, c.Assess(ctx, probe, WaitGet))
 	})
 	r.Handle("POST /api/v1/assistant/readiness/dismiss", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -514,6 +518,7 @@ func Blocks(st ReadinessStep) bool {
 			st.Code != proto.TurnErrorContextStalled &&
 			st.Code != proto.TurnErrorForegroundUnconfirmed && // unconfirmed result, not a model-setup issue (#39600)
 			st.Code != proto.TurnErrorMediaBudgetExceeded && // conversation inline media exceeded the runtime limit, not a model-setup issue
+			st.Code != proto.TurnErrorAccountRestricted && // explicit account restriction needs owner action without locking setup
 			st.Code != proto.TurnErrorContextTooLong && // the conversation is over the context limit; compact in the chat, not setup
 			st.Code != proto.TurnErrorUpstreamUnavailable && // temporary upstream outage: never lock the composer (#13372)
 			st.Code != proto.TurnErrorCapacityUnavailable && // temporary capacity shortage: never lock the composer (#26409)
@@ -670,6 +675,8 @@ func (c *Component) readinessModel(ctx, rpcCtx context.Context, lang i18n.Lang, 
 				alt = "login_claude"
 			case proto.TurnErrorAuthFailed:
 				action, alt = "edit_provider", "test_assistant"
+			case proto.TurnErrorAccountRestricted:
+				action = "" // explicit provider account suspension/disablement; requires owner action outside auto-retry
 			case proto.TurnErrorModelRoute:
 				alt = "test_assistant"
 			case proto.TurnErrorModelFallbackUnavailable:
@@ -849,6 +856,7 @@ func (c *Component) readinessFirst(ctx context.Context, lang i18n.Lang, d assist
 		action := "test_assistant"
 		if main.TurnErrorCode == proto.TurnErrorModelFallbackUnavailable || main.TurnErrorCode == proto.TurnErrorImagesTooLarge ||
 			main.TurnErrorCode == proto.TurnErrorMediaBudgetExceeded || main.TurnErrorCode == proto.TurnErrorContextStalled ||
+			main.TurnErrorCode == proto.TurnErrorAccountRestricted ||
 			main.TurnErrorCode == proto.TurnErrorContextTooLong || main.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed {
 			action = ""
 		}

@@ -42,9 +42,17 @@ func usageDimensions() []string {
 	return []string{"model", "machine", "launcher", "day"}
 }
 
-func usageRangeProp() map[string]any {
-	return enumProp("Use the reporting time zone. Yesterday is the previous calendar day. week_to_date runs from Monday through today and last_week covers the previous Monday through Sunday. month_to_date runs from the first of this month through today and last_month covers the previous month. 7d and 30d are rolling windows.",
-		[]string{"today", yesterday, "7d", "30d", monthToDate, lastMonth, weekToDate, lastWeek})
+func usageReportSchema(fields map[string]any, required ...string) map[string]any {
+	date := func(desc string) map[string]any {
+		return map[string]any{"type": "string", "format": "date", "description": desc + " Use YYYY-MM-DD in the reporting time zone, today or earlier."}
+	}
+	fields["range"] = enumProp("Use the reporting time zone. For a specific day use range=date and supply date. For 1 to 31 consecutive dates use range=custom with start_date and end_date, both inclusive. Yesterday is the previous calendar day. week_to_date runs from Monday through today and last_week covers the previous Monday through Sunday. month_to_date runs from the first of this month through today and last_month covers the previous month. 7d and 30d are rolling windows.",
+		[]string{"today", yesterday, "7d", "30d", monthToDate, lastMonth, weekToDate, lastWeek, onDate, customRange})
+	fields["date"] = date("Required for range=date only.")
+	fields["start_date"] = date("First date, required for range=custom only.")
+	fields["end_date"] = date("Last date, required for range=custom only.")
+	fields["filter"] = usageFilterProp()
+	return object(fields, required...)
 }
 
 func usageFilterProp() map[string]any {
@@ -58,18 +66,14 @@ func usageFilterProp() map[string]any {
 func Tools() []Tool {
 	return []Tool{
 		{Name: "usage_summary", Read: true, About: "Summarize recorded token usage, trends and rankings. Use group_by=model for totals and model leaders in one snapshot. Only rolling ranges and today include a previous period.",
-			Schema: object(map[string]any{
-				"range":    usageRangeProp(),
-				"filter":   usageFilterProp(),
+			Schema: usageReportSchema(map[string]any{
 				"group_by": enumProp("Return just this breakdown", usageDimensions()),
 			}, "range")},
 		{Name: "usage_top", Read: true, About: "Rank models, machines, launchers or days by recorded counts in the selected period. Day rankings include only dates with matching records in the reporting time zone. Use usage_summary for the full trend and usage_changes for differences between periods.",
-			Schema: object(map[string]any{
-				"range":  usageRangeProp(),
-				"filter": usageFilterProp(),
+			Schema: usageReportSchema(map[string]any{
 				"metric": enumProp("Rank by total tokens (default), input, output, cache writes, cache reads or request count. Equal counts sort by name.", usage.ChangeMetrics()),
 				"dim":    enumProp("Rank by this dimension", usageDimensions()),
-				"n":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum entries to return (default 8)"},
+				"n":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum entries to return (default 8). If the limit splits a tie, omitted_ties counts additional entries tied with the last result."},
 			}, "range", "dim")},
 		changeTool(),
 		{Name: "budget_status", Read: true, About: "Report each local token budget, recorded usage, tokens remaining or over the limit, its next reset date, and a pace forecast for the elapsed calendar period in the reporting time zone. pace_status is on_track, at_risk, exceeded or insufficient_data. period_elapsed_ratio is reported for every valid budget, tokens_per_hour and projected_total when the period is far enough along to forecast, and projected_exhaustion_at when at risk; fields that do not apply are omitted. These are user-defined budgets, not provider quotas.",

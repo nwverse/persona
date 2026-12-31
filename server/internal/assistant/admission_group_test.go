@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -30,8 +31,8 @@ func TestAdmissionLauncherGroupCountsAcrossComputers(t *testing.T) {
 	runningTask(t, s, "p", "dir-1", "busy", "parked") // parked task
 	s.todos.mu.Lock()
 	s.todos.todos["e"].Agents = append(s.todos.todos["e"].Agents, TodoAgent{MachineID: "busy", SessionID: "se-2"})
-	s.todos.todos["p"].Supervision.State = reviewParked
-	s.todos.todos["p"].Supervision.Reviews = []TaskReview{{Verdict: reviewParked, Until: time.Now().Add(time.Hour)}}
+	s.todos.todos["p"].Supervision.State = todobook.ReviewParked
+	s.todos.todos["p"].Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour)}}
 	s.todos.mu.Unlock()
 	admissionFleet(s, "busy", fleetRow{"sa", "work", true}, fleetRow{"sc", "free", true},
 		fleetRow{"se-1", "work", true}, fleetRow{"se-2", "work-2", true}, fleetRow{"parked", "work", true})
@@ -184,28 +185,28 @@ func TestAdmissionQueueWaitsOnFullLauncherGroupPastTheBounds(t *testing.T) {
 	waitFor(t, "the queued task to start once the group has room", func() bool { return len(taskStartMachines(f)) == 1 })
 }
 
-// Another line keeps its bounds while a group is configured, counted from when that line took over: a task that waited
-// hours on the group and is then held by machine load is queued, not failed, and fails only past the bounds.
+// Another line keeps its bounds while a group is configured, counted from when that line took over: a task that
+// waited hours on the group and is then held by stale metrics is queued, not failed, and fails only past the bounds.
 func TestAdmissionQueueOtherLinesKeepTheirBoundsWithGroups(t *testing.T) {
 	s, _, d := admissionHub(t)
 	p := fullPoolQueued(t, s, d)
 	pastBounds(t, s, p.ID, 5*time.Hour)
 	admissionFleet(s, "idle", fleetRow{"sh", "work-2", false}) // the group has room now
-	busyOverloaded(d)                                          // but the task's computer is overloaded
+	busyStale(d)                                               // but the task's metrics are unreadable
 	s.sweepAdmissionQueue(context.Background())
-	waitFor(t, "the load refusal to start a new queue stretch", func() bool {
+	waitFor(t, "the stale-metrics refusal to start a new queue stretch", func() bool {
 		loaded, err := s.loadPlan(context.Background(), p.ID)
 		if err != nil || loaded.Tasks[0].Queue == nil {
 			return false
 		}
 		q := loaded.Tasks[0].Queue
-		return q.Key == "assistant-tasks.admission_load" && q.Attempt == 1 && time.Since(q.QueuedAt) < time.Minute
+		return q.Key == "assistant-tasks.admission_stale" && q.Attempt == 1 && time.Since(q.QueuedAt) < time.Minute
 	})
 	if todo := todoNow(s, p.Tasks[0].TodoID); todo.DoneAt != nil {
-		t.Fatalf("hours on the group must not count against the load line's bounds: %+v", todo)
+		t.Fatalf("hours on the group must not count against the stale-metrics line's bounds: %+v", todo)
 	}
 	timeOutQueue(t, s, p.ID)
-	waitFor(t, "the load wait to fail at its bounds", func() bool {
+	waitFor(t, "the stale-metrics wait to fail at its bounds", func() bool {
 		return todoNow(s, p.Tasks[0].TodoID).StartError != ""
 	})
 	if !strings.Contains(feedKinds(s, "conv1"), "receipt") {

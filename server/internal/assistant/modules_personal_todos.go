@@ -42,7 +42,7 @@ func (p personalTodoPort) ListRevision(ctx context.Context) (string, bool) {
 	}
 	rev := p.s.revision.ListRevision()
 	cfg, _ := p.s.settingsLastGood(ctx)
-	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.todos.gen.Load(), p.s.viewBook.Gen(), cfg.Timezone, todoReadMetadataOf(cfg).SettingsRevision), true
+	return taskapp.PersonalTodoListRevision(p.s.revision.Instance(), rev.Rows(), rev.Categories(), p.s.todos.gen.Load(), p.s.viewBook.Gen(), cfg.Zone.Name(), todoReadMetadataOf(cfg).SettingsRevision), true
 }
 
 func (p personalTodoPort) List(ctx context.Context) ([]modapi.PersonalTodo, error) {
@@ -157,7 +157,7 @@ func (p personalTodoPort) project(ctx context.Context, rows []Todo, snapshot map
 		if !class.HasPersonal() {
 			continue
 		}
-		item, err := class.Project(personalTodoItem(t), fields)
+		item, err := class.Project(personalTodoItem(formatOwnedTodo(t)), fields)
 		if err != nil {
 			return nil, err
 		}
@@ -183,7 +183,7 @@ func (p personalTodoPort) addLinkedTasks(ctx context.Context, items []modapi.Per
 	}
 	taskIDs := modapi.PersonalTodoLinkedTaskIDSet(links)
 	cfg, _ := p.s.settingsLastGood(ctx)
-	rows, err := p.s.collectTodoReadRows(ctx, false, false, taskIDs, zoneOf(cfg.Timezone))
+	rows, err := p.s.collectTodoReadRows(ctx, false, false, taskIDs, cfg.Zone.Location())
 	if err != nil {
 		return err
 	}
@@ -218,7 +218,7 @@ func (p personalTodoPort) projectOne(ctx context.Context, t Todo, snapshot map[s
 }
 
 func personalTodoItem(t Todo) modapi.PersonalTodo {
-	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
+	return modapi.PersonalTodo{ID: modapi.PersonalTodoID(t.ID), StateRevision: t.StateRevision, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, DoneAt: modapi.PersonalTodoTimeOf(t.DoneAt), DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: modapi.PersonalTodoTimeOf(t.CancelledAt), CancelledReason: t.CancelledReason, ReopenedAt: modapi.PersonalTodoTimeOf(t.ReopenedAt), Project: t.Project, DueAt: modapi.PersonalTodoTimeOf(t.DueAt), DueDate: t.DueDate, RemindAt: modapi.PersonalTodoTimeOf(t.RemindAt),
 		RemindedAt: modapi.PersonalTodoTimeOf(t.RemindedAt), Priority: t.Priority, SomedayUntil: modapi.PersonalTodoTimeOf(t.SomedayUntil), RestoredAt: modapi.PersonalTodoTimeOf(t.RestoredAt)}
 }
 
@@ -419,15 +419,15 @@ func (p personalTodoPort) ImportReminders(ctx context.Context, items []modapi.Im
 	if err := p.load(ctx); err != nil {
 		return modapi.ReminderImportResult{}, err
 	}
-	imports := make([]importedReminder, len(items))
+	imports := make([]lifecycle.Reminder, len(items))
 	for i, item := range items {
-		imports[i] = importedReminder{ExternalID: string(item.ExternalID), Title: item.Title, Notes: item.Notes, DueAt: item.DueAt.RawJSON(), DueDate: item.DueDate.RawJSON()}
+		imports[i] = lifecycle.NewReminder(string(item.ExternalID), item.Title, item.Notes, item.DueAt.RawJSON(), item.DueDate.RawJSON())
 	}
-	out, err := p.s.importReminders(ctx, imports)
-	if _, ok := errors.AsType[*badImport](err); ok {
+	out, err := p.s.todos.imports.ImportReminders(ctx, imports, p.s.reminderActions())
+	if _, ok := errors.AsType[*lifecycle.BadImport](err); ok {
 		err = fmt.Errorf("%w: %w", modapi.ErrPersonalTodoInvalid, err)
 	}
-	return modapi.ReminderImportResult(out), err
+	return out, err
 }
 
 func (p personalTodoPort) Location(ctx context.Context) *time.Location { return p.s.location(ctx) }

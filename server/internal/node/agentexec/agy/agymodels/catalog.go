@@ -1,5 +1,6 @@
-// Package agymodels is the Antigravity CLI's model list on this computer: what `agy models` prints for a terminal
-// pane, and what the local companion lists when the CLI cannot say and both are signed in to the same account.
+// Package agymodels owns the Antigravity CLI's models and isolated one-off runs on this computer: the model list for
+// a terminal pane, the local companion fallback when the CLI cannot say and both are signed in to the same account,
+// and the warm/cold model.run execution with its strict zero-side-effect isolation.
 //
 //persona:layer library
 package agymodels

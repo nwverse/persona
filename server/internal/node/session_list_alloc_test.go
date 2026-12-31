@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -100,7 +101,7 @@ func TestSessionListAllocatesOneList(t *testing.T) {
 func keepFixture(t *testing.T, scoped bool) *Node {
 	t.Helper()
 	n, h := listNode(t)
-	n.cdirs.blocked = []string{"/work/blocked"}
+	testSetBlocked(n, []string{"/work/blocked"})
 	if scoped {
 		n.sessionScope = &nodeSessionScope{dir: "/work", claude: filepath.Join(n.home, ".claude"), codex: filepath.Join(n.home, ".codex")}
 	}
@@ -127,7 +128,7 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 	n.runtimes.setSessions(other, []proto.Session{
 		{SessionID: listID(19), Agent: "pi", Status: proto.StatusWorking, Title: "listed twice, running here", Cwd: "/work/app", UpdatedAt: at(6)},
 	})
-	n.processes.Register(listID(20), "", &assistantProc{id: listID(20), cwd: "/work/blocked/assistant", lastActive: at(8)})
+	n.processes.Register(listID(20), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(listID(20)), Cwd: "/work/blocked/assistant", LastActive: at(8)}))
 	writeTranscript(t, n.home, "/work/app", listID(30), at(5), `{"type":"custom-title","customTitle":"transcript, tied"}`)
 	n.setKept([]string{listID(13), listID(30)})
 	return n

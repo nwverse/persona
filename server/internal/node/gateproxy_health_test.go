@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -160,17 +162,16 @@ func TestGateProxyHealthTakesOnlyItsOwnConversationsCard(t *testing.T) {
 				code, _ := send(t, "POST", base+"/api/v1"+route.path, route.body)
 				return code
 			}
-			call := larkCall{Method: "POST", Path: route.path, Body: route.body}
+			call := larkgate.LarkCall{Method: "POST", Path: route.path, Body: route.body}
 			card := proto.LarkLetThrough{Kind: proto.LarkThroughCard}
-			p := r.n.gates()
-			p.grant("ex", "h2", call, card) // another conversation's
-			p.grant("ex", "", call, card)   // made for none
+			grantGate(r.n, "ex", "h2", call, card) // another conversation's
+			grantGate(r.n, "ex", "", call, card)   // made for none
 			for name, base := range map[string]string{"its own conversation's": own, "no conversation's": nameless} {
 				if code := write(base); code != http.StatusForbidden {
 					t.Fatalf("a process with %s address, with only grants made for others: %d", name, code)
 				}
 			}
-			p.grant("ex", "h1", call, card)
+			grantGate(r.n, "ex", "h1", call, card)
 			if code := write(nameless); code != http.StatusForbidden {
 				t.Fatalf("a process with no conversation, with h1's grant there: %d", code)
 			}
@@ -187,22 +188,20 @@ func TestGateProxyHealthTakesOnlyItsOwnConversationsCard(t *testing.T) {
 	}
 }
 
-// A resident node keeps a conversation's address from one connection to the next (assistantKeeper): the next
+// A resident node keeps a conversation's address from one connection to the next (residentShare): the next
 // connection's Node still holds a health conversation's writes to the phone, and lets through the one a card confirmed.
 func TestKeptHealthConversationStillNeedsTheCardThroughTheNextConnection(t *testing.T) {
 	r := newSpaceRig(t, sendAllowed)
-	keeper := newAssistantKeeper()
-	r.n.keeperState = keeper // before the first use of the proxy, which is the keeper's then
+	keeper := residentOf(r.n)
 	base := r.processIn(filepath.Join(r.state, identity.SpaceHealth), "h1")
-	next := &Node{dir: t.TempDir(), keeperState: keeper, logger: log.New(io.Discard, "", 0)}
+	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, sharedGates: &keeper.gates, logger: log.New(io.Discard, "", 0)}
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(r.api.URL, sendAllowed)}}, time.Now())
 	next.gates() // the proxy goes by the next connection's config from now on
 	url := base + "/api/v1/conversations/7123/messages"
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusForbidden {
 		t.Fatalf("a write no card confirmed, after the connection changed: %d", code)
 	}
-	next.grantGateCalls(next.policy.Snapshot(), next.policyConfig(), "h1", []larkCall{{Gate: 0, Method: "POST", Path: "/conversations/7123/messages", Body: `{"text":"hi"}`}},
-		proto.LarkLetThrough{Kind: proto.LarkThroughCard})
+	next.gates().Issue(next.policy.Snapshot(), "h1", []larkgate.LarkCall{{Gate: 0, Method: "POST", Path: "/conversations/7123/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now())
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusOK {
 		t.Fatalf("the write the next connection's phone confirmed: %d", code)
 	}
@@ -257,7 +256,7 @@ func TestGateProxyHealthHoldsEveryKindOfWrite(t *testing.T) {
 	}
 }
 
-// A new Codex conversation's process starts before its conversation has an id: its thread gives it (codexConn.start),
+// A new Codex conversation's process starts before its conversation has an id: its thread gives it (nodeassistant.CodexConn.start),
 // and larkCheck keeps the card's grant under that id. The process's addresses stand for the thread from then on, so what
 // the phone confirmed goes once; until then they take nothing.
 func TestGateProxyHealthAddressesStandForTheThreadOnceItStarts(t *testing.T) {
@@ -269,15 +268,15 @@ func TestGateProxyHealthAddressesStandForTheThreadOnceItStarts(t *testing.T) {
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusForbidden {
 		t.Fatalf("a write before the thread exists: %d", code)
 	}
-	r.n.modes, r.n.metas, r.n.bgScans = map[string]sessionModes{}, map[string]quickMeta{}, map[string]*bgScan{}
-	p, c, f := newFakeCodex(t, r.n, cwd)
-	c.nameGates = name
+	resetSettingsBook(r.n)
+	r.n.transcriptMetaCache.ClearMetaAndScans()
+	p, c, f := newFakeCodexNaming(t, r.n, cwd, agentexec.CodexLink{}, name)
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread, "path": ""}}
-	if err := c.start(context.Background(), "", cwd, false); err != nil {
+	if err := r.n.openAssistantCodex(context.Background(), c, "", cwd, false); err != nil {
 		t.Fatal(err)
 	}
 	r.n.mu.Lock()
-	thread := p.id
+	thread := p.ID()
 	r.n.mu.Unlock()
 	if thread != testThread {
 		t.Fatalf("the process's id is %q, want the thread's", thread)
@@ -383,23 +382,24 @@ func TestGateProxyHealthNewCodexConversationGoesOnceAfterTheCard(t *testing.T) {
 			cwd := filepath.Join(r.state, identity.SpaceHealth)
 			r.skillIn(cwd)
 			r.n.mu.Lock()
-			r.n.modes, r.n.metas, r.n.bgScans = map[string]sessionModes{}, map[string]quickMeta{}, map[string]*bgScan{}
+			resetSettingsBook(r.n)
+			r.n.transcriptMetaCache.ClearMetaAndScans()
 			r.n.mu.Unlock()
-			p, err := r.n.spawnCodex("", cwd, "codex", false, tc.spare)
+			p, err := r.n.spawnCodex(cwd, "codex", tc.spare, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { p.stop(); p.waitExitDone() })
+			t.Cleanup(func() { p.Stop(); p.WaitExitDone() })
 			if tc.spare {
 				r.n.mu.Lock()
-				r.n.spare = p
+				r.n.processes.KeepSpare(p)
 				r.n.mu.Unlock()
-				if p = r.n.adoptSpare(cwd, "codex"); p == nil {
+				if p = r.n.adoptSpareFor(cwd, "codex", ""); p == nil {
 					t.Fatal("the spare was not handed out")
 				}
 			}
 			r.n.mu.Lock()
-			id := p.id
+			id := p.ID()
 			r.n.mu.Unlock()
 			if id != thread {
 				t.Fatalf("the conversation's id is %q, want the thread's", id)

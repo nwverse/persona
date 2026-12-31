@@ -50,7 +50,7 @@ func TestKBItemsPutGatesAndOwnership(t *testing.T) {
 	t.Run("forwards counts and binds the connector", func(t *testing.T) {
 		_, a, c := itemsManager(t)
 		a.on(assistantwire.MethodKBItemsPut, func(json.RawMessage) (any, error) {
-			return map[string]any{"written": 2, "updated": 1, "skipped": 1}, nil
+			return map[string]any{"written": 2, "updated": 1, "skipped": 1, "conflicts": []map[string]any{{"index": 3, "key": "e2", "code": "source_conflict", "reason": "cross_source_denied", "permanent": true}}, "rejected": []map[string]any{{"index": 3, "key": "e2", "code": "source_conflict", "reason": "cross_source_denied", "permanent": true}}}, nil
 		})
 		// The program's items carry a forged source; the bus-level connector is what the hub binds and the
 		// ingestion core replaces each item's source with it.
@@ -64,7 +64,7 @@ func TestKBItemsPutGatesAndOwnership(t *testing.T) {
 		if err != nil {
 			t.Fatalf("items.put: %v", err)
 		}
-		if res != (serve.ItemsPutResult{Written: 2, Updated: 1, Skipped: 1}) {
+		if res.Written != 2 || res.Updated != 1 || res.Skipped != 1 || len(res.Conflicts) != 1 || len(res.Rejected) != 1 || res.Rejected[0] != res.Conflicts[0] || res.Conflicts[0].Index != 3 || res.Conflicts[0].Key != "e2" || res.Conflicts[0].Code != "source_conflict" || res.Conflicts[0].Reason != "cross_source_denied" || !res.Conflicts[0].Permanent {
 			t.Fatalf("ack = %+v", res)
 		}
 		got := a.got(assistantwire.MethodKBItemsPut)

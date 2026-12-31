@@ -1,8 +1,11 @@
 package source
 
 import (
+	"context"
+	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -26,9 +29,10 @@ func Reports(things []connector.InboxThing) (rest, reports []connector.InboxThin
 // arrive. A read caused by Persona's own reply, or following a reply already recorded at that position, only sets Read.
 // With the AI twin off, these changes are still recorded, but an existing conversation gets no note or wake and is not
 // moved to Looking. loc is the user's zone.
-func (d *Desk) Reported(id string, reports []connector.InboxThing, twin assistantwire.InboxAgentConfig, loc *time.Location) (changed []*record.InboxItem) {
+func (d *Desk) Reported(id string, reports []connector.InboxThing, twin assistantwire.InboxAgentConfig, loc *time.Location) (changed []ledger.Ref) {
 	now := time.Now()
 	d.collect(func(b *Pass) {
+		var items []*record.InboxItem
 		fresh := map[*record.InboxItem]bool{}
 		for _, t := range reports {
 			it := b.Item(t.ID)
@@ -41,11 +45,12 @@ func (d *Desk) Reported(id string, reports []connector.InboxThing, twin assistan
 			} else if !t.Read {
 				continue
 			}
-			if took(it, t, twin.Enabled, loc, now, fresh) && !Contains(changed, it) {
-				changed = append(changed, it)
+			if took(it, t, twin.Enabled, loc, now, fresh) && !slices.Contains(items, it) {
+				items = append(items, it)
 			}
 		}
 		b.AdmitFreshWakes(twin, now, fresh)
+		changed = refsOf(b, items)
 	})
 	return changed
 }
@@ -134,4 +139,13 @@ func SelfReplied(it *record.InboxItem, last string) bool {
 		func(e record.InboxChainEntry) bool {
 			return e.Kind == record.ChainSelfReplied && e.Link != nil && e.Link.Position == last
 		})
+}
+
+// ApplyGroupStates applies the source's state reports. Normal batches are returned untouched for relating.
+func (d *Desk) ApplyGroupStates(ctx context.Context, src assistantwire.InboxSource, things []connector.InboxThing) ([]connector.InboxThing, []ledger.Ref) {
+	rest, reports := Reports(things)
+	if len(reports) == 0 {
+		return rest, nil
+	}
+	return rest, d.Reported(src.ID, reports, d.inboxConfig(ctx).Agent, d.host.Location(ctx))
 }

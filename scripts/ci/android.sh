@@ -5,13 +5,11 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 usage() {
   printf '%s\n' \
-    'Usage: scripts/ci/android.sh [--lane full|lint-build-test-0|test-1|compile-release] [--profile]' \
+    'Usage: scripts/ci/android.sh [--lane full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings|test-feature-assistant|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug|test-app-release|test-platform-spacepro|core-alone-test|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release] [--profile]' \
     '       scripts/ci/android.sh --help' \
     'Requires Bash, Python 3, timeout (or gtimeout), JAVA_HOME pointing to JDK 21,' \
     'and ANDROID_HOME (or ANDROID_SDK_ROOT) pointing to an installed Android SDK.' \
-    'Lane 0 also needs Go and Docker for the disposable real-hub client check.' \
-    'Swift builds the source-pinned Refract CLI for the explicit About Version regeneration check in lane 0.' \
-    'The check fetches that exact public commit, verifies its deterministic source archive and never skips.' \
+    'hub-edition-core-only and hub-edition-full also need Go and Docker for the disposable real-hub client checks.' \
     'Also requires rustup and NDK 29.0.14206865: core:rustcore tests build the host JNI library;' \
     'core:rustcore-android packages arm64-v8a and x86_64 for the debug APK.' \
     'Terminal VT tests also build a host JNI library (Clang on Linux, Xcode tools on macOS).' \
@@ -19,20 +17,28 @@ usage() {
     'Install the Android Rust targets: rustup target add --toolchain 1.98.0 aarch64-linux-android x86_64-linux-android' \
     'Accept SDK licenses using sdkmanager --licenses if required by your SDK tools.' \
     'Toolchain versions are read from android/gradle/libs.versions.toml.' \
-    'No arguments runs the original complete verification. lint-build-test-0 owns checker tests,' \
-    'translation/token checks, all-module lint, the debug APK, the module guard (:app:moduleGuard),' \
-    'feature test shard 0, the :module:* tests and the app with an empty module list' \
-    '(-Ppersona.modules=: app unit tests and lint); test-1' \
-    'runs core, feature shard 1, platform and app tests. Together the two lanes run every' \
-    'included module once using its all-variant test lifecycle task (release unit tests included).' \
-    'Lane 0 also runs the production Android hub client against disposable core-only and full hubs.' \
+    'No arguments runs the original complete verification. Twenty-five CI lanes partition every check cleanly:' \
+    'seven disjoint lint lanes (lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro);' \
+    'build-apk (debug APK and :app:moduleGuard) and build-guards (parallel checker tests and guards, build-logic :convention:test);' \
+    'twelve disjoint unit-test lanes (test-feature-chat-shots, test-feature-chat-core, test-feature-settings,' \
+    'test-feature-assistant, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules,' \
+    'test-app-debug, test-app-release, test-platform-spacepro);' \
+    'split empty-module-list lanes (core-alone-test and core-alone-lint); and split disposable real-hub client lanes' \
+    '(hub-edition-core-only and hub-edition-full).' \
+    'Together the twenty-five lanes run every included module test once (release unit tests included) and every Android module lint once.' \
     'compile-release compiles only the Kotlin the release APK compiles (:app:compileReleaseKotlin and the' \
     'modules it depends on), as the PR-time check does (#27133): no NDK, Rust, lint, tests or signing.' \
     '--profile writes Gradle timing reports to android/build/reports/profile/.' \
     'No instrumentation/device tests or release signing.' \
     'ANDROID_CI_TIMEOUT_SECONDS: timeout per check (default 3600; kill grace 30s).' \
     'ANDROID_CI_MAX_WORKERS: Gradle worker limit (default 2).' \
-    'PERSONA_TERMINAL_VT_JOBS: jobs per Terminal VT native build (1 or 2, default 2).' \
+    'ANDROID_CI_TEST_FORKS: optional intra-module Test maxParallelForks override (default 1).' \
+    'ANDROID_CI_TEST_FORK_EVERY: optional Robolectric Test forkEvery override for tasks with forkEvery > 1 (default from module).' \
+    'ANDROID_CI_TEST_MAX_HEAP: optional Test maxHeapSize override such as 2048m or 2g (default from module).' \
+    'ANDROID_CI_LINT_HEAP_SIZE: optional android.experimental.lint.heapSize override such as 4g (default AGP).' \
+    'ANDROID_CI_GRADLE_JVMARGS: optional override for -Dorg.gradle.jvmargs (default from android/gradle.properties).' \
+    'ANDROID_CI_KOTLIN_JVMARGS: optional override for -Pkotlin.daemon.jvmargs (default from android/gradle.properties).' \
+    'PERSONA_TERMINAL_VT_JOBS: jobs per Terminal VT native build (1..16, default 2).' \
     'Cache GRADLE_USER_HOME/caches and GRADLE_USER_HOME/wrapper (default ~/.gradle),' \
     'plus ~/.m2/repository for Robolectric runtime downloads; keep the SDK installed.' \
     'Reports: android/**/build/reports/{lint-results*,tests/**}; test XML under' \
@@ -40,8 +46,13 @@ usage() {
 }
 LANE=full
 PROFILE=()
-# The lane that also runs the app with an empty module list (the one with room, by measured lane times).
-CORE_ALONE_LANE=lint-build-test-0
+# Dedicated lanes for empty-module-list app checks, disposable real-hub checks, APK assembly, and Python/build-logic guards.
+CORE_ALONE_TEST_LANE=core-alone-test
+CORE_ALONE_LINT_LANE=core-alone-lint
+HUB_CORE_ONLY_LANE=hub-edition-core-only
+HUB_FULL_LANE=hub-edition-full
+APK_LANE=build-apk
+GUARDS_LANE=build-guards
 while [[ $# -gt 0 ]]; do
   case $1 in
     --help|-h) usage; exit 0 ;;
@@ -55,7 +66,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 case $LANE in
-  full|lint-build-test-0|test-1|compile-release) ;;
+  full|lint-core-module|lint-feature-chat|lint-feature-settings|lint-feature-other|lint-app|lint-platform|lint-spacepro|build-apk|build-guards|test-feature-chat-shots|test-feature-chat-core|test-feature-settings|test-feature-assistant|test-feature-agents|test-feature-other|test-core-hub|test-core-other|test-modules|test-app-debug|test-app-release|test-platform-spacepro|core-alone-test|core-alone-lint|hub-edition-core-only|hub-edition-full|compile-release) ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -73,7 +84,33 @@ WORKERS=${ANDROID_CI_MAX_WORKERS:-2}
 export PERSONA_TERMINAL_VT_JOBS=${PERSONA_TERMINAL_VT_JOBS:-2}
 [[ $TIME_LIMIT =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_TIMEOUT_SECONDS must be a positive integer'
 [[ $WORKERS =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_MAX_WORKERS must be a positive integer'
-[[ $PERSONA_TERMINAL_VT_JOBS == 1 || $PERSONA_TERMINAL_VT_JOBS == 2 ]] || fail 'PERSONA_TERMINAL_VT_JOBS must be 1 or 2'
+[[ $PERSONA_TERMINAL_VT_JOBS =~ ^[1-9][0-9]*$ && $PERSONA_TERMINAL_VT_JOBS -le 16 ]] || fail 'PERSONA_TERMINAL_VT_JOBS must be an integer between 1 and 16'
+
+# Optional JVM heap and intra-module test-fork overrides for high-memory CI runners; local runs inherit android/gradle.properties (16 GB friendly).
+GRADLE_JVM_OVERRIDES=()
+if [[ -n ${ANDROID_CI_GRADLE_JVMARGS:-} ]]; then
+  GRADLE_JVM_OVERRIDES+=("-Dorg.gradle.jvmargs=${ANDROID_CI_GRADLE_JVMARGS}")
+fi
+if [[ -n ${ANDROID_CI_KOTLIN_JVMARGS:-} ]]; then
+  # Kotlin Gradle Plugin resolves kotlin.daemon.jvmargs via Gradle project properties (-P), not -D system properties.
+  GRADLE_JVM_OVERRIDES+=("-Pkotlin.daemon.jvmargs=${ANDROID_CI_KOTLIN_JVMARGS}")
+fi
+if [[ -n ${ANDROID_CI_TEST_FORKS:-} ]]; then
+  [[ ${ANDROID_CI_TEST_FORKS} =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_TEST_FORKS must be a positive integer'
+  GRADLE_JVM_OVERRIDES+=("-Ppersona.testMaxParallelForks=${ANDROID_CI_TEST_FORKS}")
+fi
+if [[ -n ${ANDROID_CI_TEST_FORK_EVERY:-} ]]; then
+  [[ ${ANDROID_CI_TEST_FORK_EVERY} =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_TEST_FORK_EVERY must be a positive integer'
+  GRADLE_JVM_OVERRIDES+=("-Ppersona.testForkEvery=${ANDROID_CI_TEST_FORK_EVERY}")
+fi
+if [[ -n ${ANDROID_CI_TEST_MAX_HEAP:-} ]]; then
+  [[ ${ANDROID_CI_TEST_MAX_HEAP} =~ ^[1-9][0-9]*[mMgG]$ ]] || fail 'ANDROID_CI_TEST_MAX_HEAP must look like 2048m or 2g'
+  GRADLE_JVM_OVERRIDES+=("-Ppersona.testMaxHeapSize=${ANDROID_CI_TEST_MAX_HEAP}")
+fi
+if [[ -n ${ANDROID_CI_LINT_HEAP_SIZE:-} ]]; then
+  [[ ${ANDROID_CI_LINT_HEAP_SIZE} =~ ^[1-9][0-9]*[mMgG]$ ]] || fail 'ANDROID_CI_LINT_HEAP_SIZE must look like 4096m or 4g'
+  GRADLE_JVM_OVERRIDES+=("-Pandroid.experimental.lint.heapSize=${ANDROID_CI_LINT_HEAP_SIZE}")
+fi
 
 # Avoid a Python TOML dependency so the entry point works with Python 3.9 too.
 VERSIONS=$(python3 -B - "$ROOT/android/gradle/libs.versions.toml" <<'PY'
@@ -161,44 +198,90 @@ run_check() {
   fi
 }
 
-# The checker tests and resource checks run in the lane that runs lint.
-if [[ $LANE == full || $LANE == lint-build-test-0 ]]; then
-  cd "$ROOT"
-  run_check 'Refract About Version regeneration' python3 -I scripts/app/refract_about_version.py check --download
-  run_check 'Refract About Build regeneration' python3 -I scripts/app/refract_about_build.py check --download
-  cd "$ROOT/scripts/ci"
-  run_check 'Android shard coverage tests' python3 -B test_android_shards.py
-  cd "$ROOT/scripts/app"
-  run_check 'Refract About Version checker tests' python3 -B test_refract_about_version.py
-  run_check 'Refract About Build checker tests' python3 -B test_refract_about_build.py
-  run_check 'translation checker tests' python3 -B test_android_i18n_check.py
-  run_check 'token checker tests' python3 -B test_android_token_baseline.py
-  run_check 'motion checker tests' python3 -B test_android_motion_baseline.py
-  run_check 'slot order checker tests' python3 -B test_android_slot_order.py
-  run_check 'Compose budget checker tests' python3 -B test_android_compose_budget.py
-  run_check 'nested Throwable name checker tests' python3 -B test_android_nested_throwables.py
-  run_check 'translation resources and literal baseline' python3 -B android_i18n_check.py
-  run_check 'design token baseline' python3 -B android_token_baseline.py
-  run_check 'motion literal baseline' python3 -B android_motion_baseline.py
-  run_check 'design-system slot order' python3 -B android_slot_order.py
-  # Source-side guards for the release shrink check (#17580): Compose functions that grow toward the ART limit, and
-  # nested exceptions whose outer class has no -keepnames rule.
-  run_check 'Compose size budget' python3 -B android_compose_budget.py
-  run_check 'nested Throwable name rules' python3 -B android_nested_throwables.py
-  run_check 'generated design tokens' python3 -B "$ROOT/scripts/assets/gen_tokens.py" --check \
-    --kotlin "$ROOT/android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"
-  run_check 'icon meanings' python3 -B "$ROOT/scripts/assets/gen_icon_meanings.py" --check
-  # Domain modules (docs/server/architecture.md "Domain model", 'Client modules'): every android/core/<ctx>/domain
-  # module, the kit and the adapt packages, found by name.
-  run_check 'client domain modules (Android)' python3 -B ../test/test_client_domain_modules.py AndroidDomain
-  # The module guard's rules (build-logic ModuleGuard); the guard itself, :app:moduleGuard, runs with the lane's tasks.
+# Run independent read-only Python checks in parallel and print their logs deterministically.
+run_parallel_checks() {
+  local tmpdir idx=0 pid status name log
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/android-ci-checks.XXXXXX")
+  local -a pids=() names=() logs=()
+  while [[ $# -gt 0 ]]; do
+    name=$1
+    local workdir=$2
+    shift 2
+    local -a cmd=()
+    while [[ $# -gt 0 && $1 != "--" ]]; do
+      cmd+=("$1")
+      shift
+    done
+    [[ ${1:-} == "--" ]] && shift
+    log="$tmpdir/$idx.log"
+    idx=$((idx + 1))
+    names+=("$name")
+    logs+=("$log")
+    (
+      cd "$workdir"
+      "$TIMEOUT" --kill-after=30s "${TIME_LIMIT}s" "${cmd[@]}"
+    ) >"$log" 2>&1 &
+    pids+=("$!")
+  done
+  for idx in "${!pids[@]}"; do
+    name=${names[$idx]}
+    log=${logs[$idx]}
+    printf '\nAndroid CI: running %s\n' "$name"
+    if wait "${pids[$idx]}"; then
+      cat "$log"
+      printf 'Android CI: PASSED (%s)\n' "$name"
+    else
+      status=$?
+      cat "$log"
+      FAILED+=("$name")
+      if [[ $status == 124 ]]; then
+        printf 'Android CI: TIMEOUT (%s; exit %s)\n' "$name" "$status" >&2
+      elif [[ $status == 137 ]]; then
+        printf 'Android CI: KILLED (%s; timeout kill grace or external SIGKILL; exit %s)\n' "$name" "$status" >&2
+      else
+        printf 'Android CI: FAILED (%s; exit %s)\n' "$name" "$status" >&2
+      fi
+    fi
+  done
+  rm -rf "$tmpdir"
+}
+
+# The checker tests and resource checks run in the build-guards lane alongside build-logic :convention:test.
+if [[ $LANE == full || $LANE == "$GUARDS_LANE" ]]; then
+  run_parallel_checks \
+    'Android shard coverage tests' "$ROOT/scripts/ci" python3 -B test_android_shards.py -- \
+    'translation checker tests' "$ROOT/scripts/app" python3 -B test_android_i18n_check.py -- \
+    'token checker tests' "$ROOT/scripts/app" python3 -B test_android_token_baseline.py -- \
+    'motion checker tests' "$ROOT/scripts/app" python3 -B test_android_motion_baseline.py -- \
+    'slot order checker tests' "$ROOT/scripts/app" python3 -B test_android_slot_order.py -- \
+    'Compose budget checker tests' "$ROOT/scripts/app" python3 -B test_android_compose_budget.py -- \
+    'nested Throwable name checker tests' "$ROOT/scripts/app" python3 -B test_android_nested_throwables.py -- \
+    'translation resources and literal baseline' "$ROOT/scripts/app" python3 -B android_i18n_check.py -- \
+    'design token baseline' "$ROOT/scripts/app" python3 -B android_token_baseline.py -- \
+    'motion literal baseline' "$ROOT/scripts/app" python3 -B android_motion_baseline.py -- \
+    'design-system slot order' "$ROOT/scripts/app" python3 -B android_slot_order.py -- \
+    'Compose size budget' "$ROOT/scripts/app" python3 -B android_compose_budget.py -- \
+    'nested Throwable name rules' "$ROOT/scripts/app" python3 -B android_nested_throwables.py -- \
+    'generated design tokens' "$ROOT/scripts/app" python3 -B "$ROOT/scripts/assets/gen_tokens.py" --check \
+      --kotlin "$ROOT/android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt" -- \
+    'icon meanings' "$ROOT/scripts/app" python3 -B "$ROOT/scripts/assets/gen_icon_meanings.py" --check -- \
+    'client domain modules (Android)' "$ROOT/scripts/app" python3 -B ../test/test_client_domain_modules.py AndroidDomain
+  # The module guard's rules (build-logic ModuleGuard); the guard itself, :app:moduleGuard, runs with build-apk.
   cd "$ROOT/android"
   run_check 'module guard tests' bash ./gradlew --no-daemon --no-watch-fs --console=plain --max-workers="$WORKERS" \
+    ${GRADLE_JVM_OVERRIDES[@]+"${GRADLE_JVM_OVERRIDES[@]}"} \
+    ${PROFILE[@]+"${PROFILE[@]}"} \
     -p build-logic :convention:test
 fi
 
 # The commit About shows: an explicit value, else the runner's public GITHUB_SHA, else unknown. Never read from git here.
 BUILD_COMMIT=${PERSONA_BUILD_COMMIT:-${GITHUB_SHA:-unknown}}
+# Only APK-producing lanes (full, build-apk) embed the per-commit GITHUB_SHA into persona_build_commit unless
+# PERSONA_BUILD_COMMIT was passed explicitly; non-APK lint/test lanes keep the commit key stable ("unknown") so
+# :app remote Gradle Build Cache entries survive across non-Android commits (#51244).
+if [[ -z ${PERSONA_BUILD_COMMIT:-} && $LANE != full && $LANE != "$APK_LANE" ]]; then
+  BUILD_COMMIT=unknown
+fi
 
 cd "$ROOT/android"
 # Unqualified lint still covers every module; full preserves the original selectors.
@@ -211,6 +294,7 @@ if [[ ${#TASKS[@]} -gt 0 ]]; then
   run_check "Gradle $LANE" bash ./gradlew \
     --no-daemon --no-watch-fs --console=plain --stacktrace --continue \
     --max-workers="$WORKERS" \
+    ${GRADLE_JVM_OVERRIDES[@]+"${GRADLE_JVM_OVERRIDES[@]}"} \
     -PpersonaApplicationId=com.example.persona \
     -PpersonaGoogleOAuthScheme=persona.oauth.unset \
     -PpersonaRepoRoot="$ROOT" \
@@ -223,21 +307,38 @@ fi
 
 # Persona Core alone (docs/android/android.md "Modules"): the app with an empty module list must still pass its unit
 # tests and lint. Its own Gradle run, since -Ppersona.modules changes the app's dependencies and BuildConfig.
-if [[ $LANE == full || $LANE == "$CORE_ALONE_LANE" ]]; then
+CORE_ALONE_TASKS=()
+if [[ $LANE == full ]]; then
+  CORE_ALONE_TASKS=(:app:testDebugUnitTest :app:lintDebug)
+elif [[ $LANE == "$CORE_ALONE_TEST_LANE" ]]; then
+  CORE_ALONE_TASKS=(:app:testDebugUnitTest)
+elif [[ $LANE == "$CORE_ALONE_LINT_LANE" ]]; then
+  CORE_ALONE_TASKS=(:app:lintDebug)
+fi
+if [[ ${#CORE_ALONE_TASKS[@]} -gt 0 ]]; then
   run_check 'Persona Core alone (empty module list)' bash ./gradlew \
     --no-daemon --no-watch-fs --console=plain --stacktrace --continue \
     --max-workers="$WORKERS" \
+    ${GRADLE_JVM_OVERRIDES[@]+"${GRADLE_JVM_OVERRIDES[@]}"} \
     -PpersonaApplicationId=com.example.persona \
     -PpersonaGoogleOAuthScheme=persona.oauth.unset \
     -PpersonaRepoRoot="$ROOT" \
     -PpersonaBuildCommit="$BUILD_COMMIT" \
     -Ppersona.modules= \
-    ${PROFILE[@]+"${PROFILE[@]}"} :app:testDebugUnitTest :app:lintDebug
+    ${PROFILE[@]+"${PROFILE[@]}"} "${CORE_ALONE_TASKS[@]}"
+fi
 
-  # Real hub integration (#16786): the default app build pairs and reads the live hello on both editions. Its own
-  # temporary homes, loopback ports and uniquely named disposable Postgres containers; no existing hub is read.
+# Real hub integration (#16786): the default app build pairs and reads the live hello on both editions. Its own
+# temporary homes, loopback ports and uniquely named disposable Postgres containers; no existing hub is read.
+if [[ $LANE == full ]]; then
   run_check 'Android client on core-only and full hubs' python3 -B "$ROOT/scripts/ci/android-core-only-hub.py" \
-    --android-dir "$ROOT/android" --evidence "$ROOT/android/build/reports/core-only-hub/evidence.json"
+    --android-dir "$ROOT/android" --edition both --evidence "$ROOT/android/build/reports/core-only-hub/evidence.json"
+elif [[ $LANE == "$HUB_CORE_ONLY_LANE" ]]; then
+  run_check 'Android client on core-only hub' python3 -B "$ROOT/scripts/ci/android-core-only-hub.py" \
+    --android-dir "$ROOT/android" --edition core-only --evidence "$ROOT/android/build/reports/core-only-hub/evidence-core-only.json"
+elif [[ $LANE == "$HUB_FULL_LANE" ]]; then
+  run_check 'Android client on full hub' python3 -B "$ROOT/scripts/ci/android-core-only-hub.py" \
+    --android-dir "$ROOT/android" --edition full --evidence "$ROOT/android/build/reports/core-only-hub/evidence-full.json"
 fi
 
 if [[ ${#FAILED[@]} -ne 0 ]]; then

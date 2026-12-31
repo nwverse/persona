@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // relayingExt is the manager's extensions faked (fakeExt) that also serves what the hub relays to it, as the manager
@@ -218,6 +219,23 @@ func relayTestHubVia(t *testing.T, serve http.Handler, via func(hubURL string) s
 	srv := httptest.NewServer(h.routes())
 	t.Cleanup(srv.Close)
 	return h, x, srv
+}
+
+// invokeRealManager connects a real extmgr.Manager as the hub's assistant bus peer for an end-to-end invoke test.
+// start builds the manager against the bus URL/token and returns its request handler; the owner token comes back for
+// the HTTP calls.
+func invokeRealManager(t *testing.T, h *Hub, srv *httptest.Server, id string,
+	start func(busURL, token string) func(context.Context, string, json.RawMessage) (any, error)) string {
+	t.Helper()
+	if h.bus.idents == nil {
+		h.bus.idents = &memIdents{}
+	}
+	token := busToken(t, h, id, id)
+	peer := dialRawBusWith(t, srv, token, start(srv.URL, token))
+	if err := peer.call("manager.hello", map[string]string{"id": id}, nil); err != nil {
+		t.Fatal(err)
+	}
+	return h.cfg.Token
 }
 
 // relayDevice makes a device token of kind ("phone": full, "watch": answer-only) with by's credential.
@@ -501,7 +519,7 @@ func TestRelayedCallOfADroppedTokenBeforeTracked(t *testing.T) {
 		t.Fatalf("dropped %d, err %v", n, r.Context().Err())
 	}
 	done()
-	r, done = h.trackRelayed(asAt("hash-old", time.Now().Add(-tokenRevokedFor)))
+	r, done = h.trackRelayed(asAt("hash-old", time.Now().Add(-httpauth.TokenRevokedFor)))
 	if r.Context().Err() == nil {
 		t.Fatal("a call let in longer ago than a drop is remembered goes on")
 	}
@@ -578,8 +596,8 @@ func TestManagerLeavingTheBusEndsItsTokensRelayedCalls(t *testing.T) {
 }
 
 // What the hub remembers of dropped tokens stays bounded however many notices a manager sends: its newest
-// relayDroppedMost at most, without forgetting another manager's, none past tokenRevokedFor, and none once it left the
-// bus (that fences them all). Of managers that left, none past tokenRevokedFor.
+// relayDroppedMost at most, without forgetting another manager's, none past httpauth.TokenRevokedFor, and none once it left the
+// bus (that fences them all). Of managers that left, none past httpauth.TokenRevokedFor.
 func TestRelayDroppedStaysBounded(t *testing.T) {
 	h := newTestHub(t)
 	calls := &h.ext.calls
@@ -619,13 +637,13 @@ func TestRelayDroppedStaysBounded(t *testing.T) {
 	calls.mu.Lock()
 	for _, d := range calls.dropped {
 		for k := range d.at {
-			d.at[k] = time.Now().Add(-tokenRevokedFor)
+			d.at[k] = time.Now().Add(-httpauth.TokenRevokedFor)
 		}
 	}
 	calls.mu.Unlock()
 	h.dropRevokedToken("m2", hash(1))
 	if n, ok := kept("m2", hash(1)); n != 1 || !ok {
-		t.Fatalf("kept %d past tokenRevokedFor, want only the newest", n)
+		t.Fatalf("kept %d past httpauth.TokenRevokedFor, want only the newest", n)
 	}
 	h.dropLeftManager("m1")
 	if n, _ := kept("m1", ""); n != 0 {
@@ -633,7 +651,7 @@ func TestRelayDroppedStaysBounded(t *testing.T) {
 	}
 
 	calls.mu.Lock()
-	calls.left["m1"] = time.Now().Add(-tokenRevokedFor)
+	calls.left["m1"] = time.Now().Add(-httpauth.TokenRevokedFor)
 	calls.mu.Unlock()
 	h.dropLeftManager("m3")
 	calls.mu.Lock()
@@ -641,7 +659,7 @@ func TestRelayDroppedStaysBounded(t *testing.T) {
 	n := len(calls.left)
 	calls.mu.Unlock()
 	if m1 || n != 1 {
-		t.Fatalf("kept %d managers that left (the one past tokenRevokedFor: %v), want only the one that just did", n, m1)
+		t.Fatalf("kept %d managers that left (the one past httpauth.TokenRevokedFor: %v), want only the one that just did", n, m1)
 	}
 }
 
@@ -727,7 +745,7 @@ func TestRelayedCallRevokedBeforeTracked(t *testing.T) {
 		r := httptest.NewRequest("GET", "/api/v1/extensions/x/ws", nil)
 		return r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{ID: id, Role: roleFull}))
 	}
-	h.revoked("dev_gone")
+	h.devtok.devices.RevokeCredential("dev_gone", h.revocationDeps())
 	r, done := h.trackRelayed(as("dev_gone"))
 	if r.Context().Err() == nil {
 		t.Fatal("a revoked device's call goes on")

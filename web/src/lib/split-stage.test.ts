@@ -27,7 +27,14 @@ import {
   swapSplitPanes,
   toggleMaximizeSplitPane,
 } from "./split-stage";
-import { endSplitDrag, getActiveSplitDrag, parseSplitDragPayload, readSplitDragPayload, startSplitDrag } from "./split-drag";
+import {
+  endSplitDrag,
+  getActiveSplitDrag,
+  getSplitDragPointer,
+  setSplitDragPointer,
+  startSplitDrag,
+} from "./split-drag";
+import { parseSplitDragPayload, readSplitDragPayload } from "./split-drop";
 import type { Session } from "./types";
 
 function fakeSession(id: string, machine = "node-a"): Session {
@@ -206,6 +213,21 @@ describe("split-stage layout model", () => {
     expect(countPanes(getSplitStageState().layout)).toBe(MAX_SPLIT_PANES);
   });
 
+  it("can read a text-only drop after capture clears the active drag", () => {
+    const session = { kind: "session", mid: "demo", sid: "draft", assistant: true, title: "Trip" } as const;
+    const carried = new Map<string, string>();
+    const transfer = {
+      setData: (key: string, data: string) => carried.set(key, data),
+      getData: (key: string) => key === "text/plain" ? carried.get(key) : "",
+    } as unknown as DataTransfer;
+    startSplitDrag(session, transfer);
+    window.dispatchEvent(new Event("drop"));
+    expect(getActiveSplitDrag()).toBeNull();
+    expect(readSplitDragPayload(transfer)).toEqual(session);
+    carried.set("text/plain", JSON.stringify(session));
+    expect(readSplitDragPayload(transfer)).toBeNull();
+  });
+
   it("handles sidebar clicks inside Split Stage, drag-to-split from single chat, and split-drag bus payloads", () => {
     autoFillSplitPanes([fakeSession("a"), fakeSession("b")]);
     const [p1, p2] = collectPanes(getSplitStageState().layout);
@@ -246,7 +268,31 @@ describe("split-stage layout model", () => {
       sid: "s2",
       title: undefined,
     });
+    expect(
+      parseSplitDragPayload(
+        JSON.stringify({ kind: "session", mid: "hub", sid: "chat-1", assistant: true, title: "Planning" }),
+      ),
+    ).toEqual({
+      kind: "session",
+      mid: "hub",
+      sid: "chat-1",
+      assistant: true,
+      title: "Planning",
+    });
+    expect(
+      parseSplitDragPayload(
+        `persona-split:${JSON.stringify({ kind: "session", mid: "hub", sid: "chat-2", assistant: false, title: "Nope" })}`,
+      ),
+    ).toEqual({
+      kind: "session",
+      mid: "hub",
+      sid: "chat-2",
+      title: "Nope",
+    });
+    setSplitDragPointer({ kind: "pane", paneId: p1!.id, clientX: 20, clientY: 30 });
+    expect(getSplitDragPointer()).toEqual({ kind: "pane", paneId: p1!.id, clientX: 20, clientY: 30 });
     endSplitDrag();
     expect(getActiveSplitDrag()).toBeNull();
+    expect(getSplitDragPointer()).toBeNull();
   });
 });

@@ -197,6 +197,7 @@ internal fun mergedInteractions(stacks: GroupStacks): InteractionCenter = object
         list.map { it.repositories.interactions.lostAnswers }.merge()
     }
     override suspend fun refresh() = stacks.forEach { it.repositories.interactions.refresh() }
+    override fun isInOrcaOnly(session: SessionKey) = stacks.of(session.machineId)?.let { it.repositories.interactions.isInOrcaOnly(it.names.raw(session)) } == true
     // Only the request's own group: another group answering says nothing about this one (#5697).
     override suspend fun refresh(id: String) = stacks.use(GroupKeys.namespaceOf(id)) { it.repositories.interactions.refresh() }
     override suspend fun resolve(id: String, resolution: Resolution) {
@@ -251,6 +252,10 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
                     ?: flowOf(ChatSnapshot(loading = false, verified = false))
             }
         override suspend fun loadOlder(session: SessionKey) = stacks.use(session) { it.repositories.chats.loadOlder(it.names.raw(session)) }
+        override suspend fun loadBeforeClearHistory(session: SessionKey) =
+            stacks.use(session) { it.repositories.chats.loadBeforeClearHistory(it.names.raw(session)) }
+        override suspend fun applyDirectionClear(session: SessionKey, history: String, clearFloorSeq: Int) =
+            stacks.use(session) { it.repositories.chats.applyDirectionClear(it.names.raw(session), history, clearFloorSeq) }
         override suspend fun retryLatest(session: SessionKey) = stacks.use(session) { it.repositories.chats.retryLatest(it.names.raw(session)) }
         override suspend fun confirmLatest(session: SessionKey) = stacks.use(session) { it.repositories.chats.confirmLatest(it.names.raw(session)) }
         override suspend fun earlierEnginePage(session: SessionKey, beforeSeq: Int?) =

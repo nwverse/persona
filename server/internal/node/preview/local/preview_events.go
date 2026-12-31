@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"math"
 
 	"github.com/nwverse/persona/server/internal/preview"
 )
@@ -37,15 +36,23 @@ func (t *previewTab) event(method string, params json.RawMessage) bool {
 			t.cdp("Page.screencastFrameAck", map[string]any{"sessionId": f.SessionID})
 			return false
 		}
-		w := uint16(math.Round(f.Metadata.DeviceWidth))
-		h := uint16(math.Round(f.Metadata.DeviceHeight))
-		if w == 0 || h == 0 {
-			w, h = uint16(t.vp.w), uint16(t.vp.h)
+		// The logical CSS viewport (t.vp) is the single source of truth for frame dimensions. Metadata only says
+		// whether the frame belongs to the current viewport generation: zero (uninitialized), logical CSS and
+		// physical-pixel metadata of the current viewport are accepted; anything else is a frame left over from a
+		// previous viewport and is acknowledged without being sent.
+		if !t.frameMatchesViewport(f.Metadata.DeviceWidth, f.Metadata.DeviceHeight) {
+			t.cdp("Page.screencastFrameAck", map[string]any{"sessionId": f.SessionID})
+			return false
 		}
-		// Headless Chromium's Page.captureScreenshot forces a compositor frame that causes
-		// Page.startScreencast to re-emit the exact same JPEG bytes while the capture is in flight.
-		// Ack an identical consecutive frame directly so it neither cancels our still capture nor
-		// overwrites a sharper still frame.
+		// Page.captureScreenshot forces a compositor frame that makes Page.startScreencast re-emit the same
+		// picture, possibly re-encoded. Suppress that echo while the capture is in flight or just after it
+		// finishes, so it neither cancels the still frame nor schedules another capture forever.
+		if t.suppressStillEcho() {
+			t.cdp("Page.screencastFrameAck", map[string]any{"sessionId": f.SessionID})
+			return false
+		}
+		w, h := uint16(t.vp.w), uint16(t.vp.h)
+		// A byte-identical consecutive frame duplicates what the web already has; ack it without forwarding.
 		sum := sha256.Sum256(jpeg)
 		if t.hasLastScreencast && sum == t.lastScreencastHash && w == t.lastScreencastW && h == t.lastScreencastH {
 			t.cdp("Page.screencastFrameAck", map[string]any{"sessionId": f.SessionID})
@@ -76,13 +83,36 @@ func (t *previewTab) event(method string, params json.RawMessage) bool {
 		if json.Unmarshal(params, &r) != nil {
 			return false
 		}
-		if r.ResourceType == "Document" && (r.FrameID == t.frame || r.FrameID == "") && !allowedTop(r.Request.URL) {
-			// A 204 answer leaves the page where it was (an error page would replace it); the web opens the link.
-			t.cdp("Fetch.fulfillRequest", map[string]any{"requestId": r.RequestID, "responseCode": 204, "responseHeaders": []any{}})
-			t.send(map[string]any{"t": "external", "url": r.Request.URL})
-			return false
+		if r.ResourceType == "Document" && (r.FrameID == t.frame || r.FrameID == "") {
+			if t.remote {
+				if err := remoteTopError(r.Request.URL, t.allowPrivate); err != nil {
+					// Stop the navigation before any connection; the web gets the policy code and may ask the owner
+					// for explicit private-network permission.
+					t.cdp("Fetch.fulfillRequest", map[string]any{"requestId": r.RequestID, "responseCode": 403, "responseHeaders": []any{}})
+					t.sendBlocked(r.Request.URL, err)
+					return false
+				}
+			} else if !allowedTop(r.Request.URL) {
+				// A 204 answer leaves the page where it was (an error page would replace it); the web opens the link.
+				t.cdp("Fetch.fulfillRequest", map[string]any{"requestId": r.RequestID, "responseCode": 204, "responseHeaders": []any{}})
+				t.send(map[string]any{"t": "external", "url": r.Request.URL})
+				return false
+			}
 		}
 		t.cdp("Fetch.continueRequest", map[string]any{"requestId": r.RequestID})
+	case "Fetch.authRequired":
+		var a struct {
+			RequestID     string `json:"requestId"`
+			AuthChallenge struct {
+				Source string `json:"source"`
+			} `json:"authChallenge"`
+		}
+		if json.Unmarshal(params, &a) != nil {
+			return false
+		}
+		if resp, ok := t.authRequiredResponse(a.RequestID, a.AuthChallenge.Source); ok {
+			t.cdp("Fetch.continueWithAuth", resp)
+		}
 	case "Page.frameNavigated":
 		var f struct {
 			Frame struct {

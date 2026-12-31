@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -25,6 +27,8 @@ const (
 
 	recordScanPage  = 256
 	maxScanAttempts = 3
+
+	historyCursorMost = 256
 
 	// Leave headroom inside the 96 KiB record value limit so classification, filing,
 	// and notice metadata can always be committed onto an inserted capture.
@@ -93,7 +97,6 @@ func (s *hubRecordStore) Insert(ctx context.Context, scope Scope, capture Captur
 		return existing, false, nil
 	}
 
-	createdSort := captureSortKey(capture.CreatedAt)
 	encoded, err := marshalRecordJSON(capture)
 	if err != nil {
 		return Capture{}, false, err
@@ -105,34 +108,17 @@ func (s *hubRecordStore) Insert(ctx context.Context, scope Scope, capture Captur
 	if err != nil {
 		return Capture{}, false, err
 	}
-	ops := make([]wire.RecordOperation, 0, 4)
-	put := func(collection string, key string, sortKey, data []byte) error {
-		op, err := ext.RecordPut(collection, key, 0, sortKey, data)
-		if err == nil {
-			ops = append(ops, op)
+	ops := make([]wire.RecordOperation, 0, 5)
+	for _, entry := range captureIndexEntries(capture) {
+		data := encoded
+		if entry.Link {
+			data = link
 		}
-		return err
-	}
-	if err := put(recordCollectionCaptures, string(capture.ID), createdSort, encoded); err != nil {
-		return Capture{}, false, err
-	}
-	if err := put(recordCollectionOperations, string(capture.ClientOperationID), createdSort, link); err != nil {
-		return Capture{}, false, err
-	}
-	if activeStatus(capture.Status) {
-		if err := put(recordCollectionActive, string(capture.ID), createdSort, encoded); err != nil {
-			return Capture{}, false, err
+		op, putErr := ext.RecordPut(entry.Collection, entry.Key, 0, entry.SortKey, data)
+		if putErr != nil {
+			return Capture{}, false, putErr
 		}
-	}
-	if needsSorting(capture) || needsNotice(capture) {
-		if err := put(recordCollectionPending, string(capture.ID), createdSort, encoded); err != nil {
-			return Capture{}, false, err
-		}
-	}
-	if capture.Status == StatusFiled {
-		if err := put(recordCollectionFiled, string(capture.ID), captureSortKey(capture.UpdatedAt), encoded); err != nil {
-			return Capture{}, false, err
-		}
+		ops = append(ops, op)
 	}
 	if err := s.commit(ctx, nil, ops); err != nil {
 		if isRecordConflict(err) {
@@ -176,12 +162,21 @@ func (s *hubRecordStore) GetByOperation(ctx context.Context, scope Scope, operat
 		return Capture{}, false, errors.New("capture operation points at a missing record")
 	}
 	capture, err := decodeCapture(captureRecord)
-	return capture, err == nil, err
+	if err != nil {
+		return Capture{}, false, err
+	}
+	if capture.ClientOperationID != operation {
+		return Capture{}, false, errors.New("capture operation index is corrupt: operation mismatch")
+	}
+	return capture, true, nil
 }
 
 func (s *hubRecordStore) List(ctx context.Context, scope Scope, filter Filter) ([]Capture, error) {
 	if err := s.checkScope(scope); err != nil {
 		return nil, err
+	}
+	if filter.Limit < 0 {
+		return nil, nil
 	}
 	activeOnly := len(filter.Statuses) > 0
 	for _, status := range filter.Statuses {
@@ -229,6 +224,92 @@ func (s *hubRecordStore) List(ctx context.Context, scope Scope, filter Filter) (
 	return rows, nil
 }
 
+const historyPageMost = 100
+
+// HistoryPage reads the main captures collection in its creation-time order and keysets after the cursor. The main
+// collection holds every status, including filed and dismissed rows, so the owner history is complete without a
+// second index.
+func (s *hubRecordStore) HistoryPage(ctx context.Context, scope Scope, cursor HistoryCursor, limit int) (HistoryPage, error) {
+	if err := s.checkScope(scope); err != nil {
+		return HistoryPage{}, err
+	}
+	if limit <= 0 {
+		limit = HistoryPageSize
+	}
+	if limit > historyPageMost {
+		limit = historyPageMost
+	}
+	var position *PagePosition
+	if cursor != "" {
+		parsed, err := parseHistoryCursor(cursor)
+		if err != nil {
+			return HistoryPage{}, err
+		}
+		position = &parsed
+	}
+	rows, err := s.scan(ctx, recordCollectionCaptures, "sort_desc", nil, func(capture Capture) bool {
+		return position == nil || isOlderCapture(capture, *position)
+	}, limit+1)
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	page := HistoryPage{Rows: rows}
+	if len(rows) > limit {
+		page.Rows = rows[:limit]
+		page.Next = encodeHistoryCursor(page.Rows[len(page.Rows)-1])
+	}
+	return page, nil
+}
+
+func (s *hubRecordStore) Get(ctx context.Context, scope Scope, id CaptureID) (Capture, bool, error) {
+	if err := s.checkScope(scope); err != nil {
+		return Capture{}, false, err
+	}
+	key := string(id)
+	if key == "" || len(key) > ext.RecordKeyBytes || strings.ContainsRune(key, 0) {
+		return Capture{}, false, invalidCapture("id")
+	}
+	record, found, err := s.get(ctx, recordCollectionCaptures, key)
+	if err != nil || !found {
+		return Capture{}, false, err
+	}
+	capture, err := decodeCapture(record)
+	if err != nil {
+		return Capture{}, false, err
+	}
+	return capture, true, nil
+}
+
+func encodeHistoryCursor(capture Capture) HistoryCursor {
+	return HistoryCursor(strconv.FormatInt(capture.CreatedAt.UnixNano(), 10) + "." + string(capture.ID))
+}
+
+func parseHistoryCursor(raw HistoryCursor) (PagePosition, error) {
+	text := string(raw)
+	if text == "" || len(text) > historyCursorMost {
+		return PagePosition{}, errors.New("invalid capture history cursor")
+	}
+	nanosText, id, found := strings.Cut(text, ".")
+	if !found || id == "" || len(id) > ext.RecordKeyBytes || strings.ContainsRune(id, 0) {
+		return PagePosition{}, errors.New("invalid capture history cursor")
+	}
+	nanos, err := strconv.ParseInt(nanosText, 10, 64)
+	if err != nil {
+		return PagePosition{}, errors.New("invalid capture history cursor")
+	}
+	return PagePosition{CreatedAt: time.Unix(0, nanos).UTC(), ID: CaptureID(id)}, nil
+}
+
+func isOlderCapture(capture Capture, position PagePosition) bool {
+	if capture.CreatedAt.Before(position.CreatedAt) {
+		return true
+	}
+	if capture.CreatedAt.After(position.CreatedAt) {
+		return false
+	}
+	return capture.ID < position.ID
+}
+
 func (s *hubRecordStore) Pending(ctx context.Context, scope Scope, limit int) ([]Capture, error) {
 	return s.work(ctx, scope, recordCollectionPending, limit, needsSorting)
 }
@@ -246,7 +327,12 @@ func (s *hubRecordStore) PendingNotices(ctx context.Context, scope Scope, limit 
 // notices need no further record permission.
 func needsSorting(c Capture) bool { return c.Status == StatusNew && c.Attempts < maxSortAttempts }
 func needsNotice(c Capture) bool  { return c.Notice != nil }
-func needsFiling(c Capture) bool  { return c.Status == StatusSorted && c.FileAttempts < maxFileAttempts }
+
+// needsFiling honors the optional auto_file intent. Rows written by the released market plugin carry no value and
+// keep that release's rule (every sorted row files); imported built-in manual rows carry an explicit false.
+func needsFiling(c Capture) bool {
+	return c.Status == StatusSorted && c.FileAttempts < maxFileAttempts && autoFileEnabled(c.Classification)
+}
 
 func (s *hubRecordStore) work(ctx context.Context, scope Scope, collection string, limit int, match func(Capture) bool) ([]Capture, error) {
 	if err := s.checkScope(scope); err != nil {
@@ -266,8 +352,8 @@ func (s *hubRecordStore) SaveClassification(ctx context.Context, scope Scope, id
 		if notify && capture.Status == StatusNew {
 			capture.Notice = &Notice{}
 		}
-		result.Categories = mergeCategories(capture.Classification.Categories, result.Categories)
-		capture.Classification, capture.Status, capture.UpdatedAt = result, StatusSorted, at
+		capture.mergeClassification(result)
+		capture.Status, capture.UpdatedAt = StatusSorted, at
 		return true
 	})
 }
@@ -364,22 +450,26 @@ func (s *hubRecordStore) updateOnce(ctx context.Context, id CaptureID, change fu
 	}
 	ops := make([]wire.RecordOperation, 0, 4)
 	ops = append(ops, mainOp)
-	for _, index := range []struct {
-		collection string
-		keep       bool
-		sortKey    []byte
-	}{
-		{recordCollectionActive, activeStatus(capture.Status), createdSort},
-		{recordCollectionPending, needsSorting(capture) || needsNotice(capture), createdSort},
-		{recordCollectionFiled, capture.Status == StatusFiled, captureSortKey(capture.UpdatedAt)},
+	// Derive the index set from the same plan the offline converter uses, so a state transition cannot diverge
+	// from a freshly imported row's indexes.
+	planned := make(map[string]captureIndexEntry, 3)
+	for _, entry := range captureIndexEntries(capture) {
+		if entry.Collection == recordCollectionCaptures || entry.Collection == recordCollectionOperations {
+			continue
+		}
+		planned[entry.Collection] = entry
+	}
+	for _, collection := range []string{
+		recordCollectionActive, recordCollectionPending, recordCollectionFiled,
 	} {
-		current, found, err := s.get(ctx, index.collection, string(id))
+		current, found, err := s.get(ctx, collection, string(id))
 		if err != nil {
 			return false, err
 		}
+		entry, keep := planned[collection]
 		switch {
-		case index.keep: // a missing index row is repaired: its expected revision is then zero
-			op, err := recordPut(index.collection, id, current, found, index.sortKey, encoded)
+		case keep: // a missing index row is repaired: its expected revision is then zero
+			op, err := recordPut(collection, id, current, found, entry.SortKey, encoded)
 			if err != nil {
 				return false, err
 			}
@@ -389,7 +479,7 @@ func (s *hubRecordStore) updateOnce(ctx context.Context, id CaptureID, change fu
 			if err != nil {
 				return false, err
 			}
-			ops = append(ops, ext.RecordRemove(index.collection, string(id), rev))
+			ops = append(ops, ext.RecordRemove(collection, string(id), rev))
 		}
 	}
 	if err := s.commit(ctx, nil, ops); err != nil {
@@ -532,8 +622,11 @@ func parseRecordRevision(record wire.StorageRecord) (int64, error) {
 
 func decodeRecordData(record wire.StorageRecord) ([]byte, error) {
 	data, err := base64.StdEncoding.Strict().DecodeString(record.DataB64)
-	if err != nil {
-		return nil, fmt.Errorf("capture record is not canonical base64: %w", err)
+	if err != nil || base64.StdEncoding.EncodeToString(data) != record.DataB64 {
+		if err != nil {
+			return nil, fmt.Errorf("capture record is not canonical base64: %w", err)
+		}
+		return nil, errors.New("capture record is not canonical base64")
 	}
 	return data, nil
 }
@@ -543,12 +636,18 @@ func decodeCapture(record wire.StorageRecord) (Capture, error) {
 	if err != nil {
 		return Capture{}, err
 	}
+	if !utf8.Valid(data) {
+		return Capture{}, errors.New("capture record is corrupt: invalid UTF-8")
+	}
 	var capture Capture
 	if err := json.Unmarshal(data, &capture); err != nil {
 		return Capture{}, fmt.Errorf("capture record is corrupt: %w", err)
 	}
 	if capture.ID == "" {
 		return Capture{}, errors.New("capture record is corrupt: missing id")
+	}
+	if record.Key != "" && string(capture.ID) != record.Key {
+		return Capture{}, errors.New("capture record is corrupt: id does not match storage key")
 	}
 	return capture, nil
 }

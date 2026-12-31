@@ -86,7 +86,7 @@ func (s *Service) saveBackgroundForks(ctx context.Context, forks map[string]back
 	if forks == nil {
 		forks = map[string]background.Fork{}
 	}
-	s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, s.store(), background.ForksKey, forks), s.logf, "supervise: save background round forks: %v")
+	s.tasks.judging.LogErr(s.tasks.judging.DetachPut(ctx, 5*time.Second, s.store(), background.ForksKey, forks), s.logf, "supervise: save background round forks: %v")
 }
 
 // cachedBackgroundSettings reads the current background and main routing settings.
@@ -148,13 +148,7 @@ func (s *Service) backgroundMachineMatches(ctx context.Context, base, machine, r
 	if s.sameMachine(machine, route) {
 		return true
 	}
-	s.origins.mu.Lock()
-	defer s.origins.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	o := s.origins.m[base]
-	return o != nil && o.By == originByStart && s.sameMachine(machine, o.MachineID)
+	return s.origins().StartedOn(ctx, machine, base)
 }
 
 // supervisionHoldKey maps a receiving fork to the base that owns the leases.
@@ -247,7 +241,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 	if why == "" {
 		return ""
 	}
-	if !s.reserveBackgroundRetirement(ctx, id) {
+	if !s.relays.ReserveIfIdle(ctx, id) {
 		return ""
 	}
 	if c, ok := s.session(ctx, cfg.MachineID, id); !ok || c.Status == proto.StatusWorking || c.Starting {
@@ -261,7 +255,7 @@ func (s *Service) backgroundOutgrown(ctx context.Context, cfg Settings, id strin
 
 // releaseBackground lets a legacy background supervisor whose move to main was deferred take messages again.
 func (s *Service) releaseBackground(ctx context.Context, machine, id string) {
-	s.clearBackgroundRetirement(id)
+	s.relays.ReleaseRung(id)
 	if c, ok := s.session(ctx, machine, id); ok {
 		s.drainRelays(machine, []proto.Session{c})
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -27,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -787,7 +791,7 @@ func (s *inboxMemStore) DoneInboxItems(_ context.Context, q db.InboxDoneQuery) (
 	if s.fail != nil {
 		return nil, s.fail
 	}
-	b := newHeldInbox()
+	b := newInbox()
 	for id, raw := range s.rows {
 		var it record.InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
@@ -796,7 +800,7 @@ func (s *inboxMemStore) DoneInboxItems(_ context.Context, q db.InboxDoneQuery) (
 		}
 	}
 	var out []db.InboxRow
-	for _, it := range b.DoneItemsLocked(q, false, nil, nil) {
+	for _, it := range b.DoneItems(q, false, nil, nil) {
 		out = append(out, db.InboxRow{ID: it.ID, Data: s.rows[it.ID], UpdatedAt: it.UpdatedAt, DoneAt: it.DoneAt})
 	}
 	return out, nil
@@ -814,7 +818,7 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 	if err != nil {
 		return nil, err
 	}
-	b := newHeldInbox()
+	b := newInbox()
 	for id, raw := range s.rows {
 		var it record.InboxItem
 		if json.Unmarshal(raw, &it) == nil && s.done[id] != nil {
@@ -822,7 +826,7 @@ func (s *inboxMemStore) DoneInboxDays(_ context.Context, zone string, connectors
 			b.look().Items()[id] = &it
 		}
 	}
-	return b.DoneDaysLocked(loc, connectors, false, nil, nil), nil
+	return b.DoneDays(loc, connectors, false, nil, nil), nil
 }
 
 // inboxWriteFails makes every row write fail (on) or succeed again.
@@ -917,7 +921,7 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	in := newFakeInbox()
 	f.inbox = in
 	st := newInboxMemStore()
-	s := New(Options{Hub: f, PrepareOutbound: f.prepareOutbound, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo})
+	s := installTokenSyncWaiter(t, newRuled(Options{Hub: f, PrepareOutbound: f.prepareOutbound, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo}))
 	if kbo != nil {
 		t.Cleanup(s.knowledge.End)
 	}
@@ -945,7 +949,7 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	if on {
 		h.Service.inbox.sources.Extends([]string{id})
 	} else {
-		h.Service.inbox.forgetSources() // the next round says the others again
+		h.Service.inbox.forgetSources(h.Service) // the next round says the others again
 	}
 }
 
@@ -1127,18 +1131,18 @@ const relatedMemoryFooter = "\n<oai-mem-citation>\n<citation_entries>\n" +
 func deliveryOn(t *testing.T, s *Service) {
 	t.Helper()
 	on := true
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.DoneNeedsDelivery = &on; return nil }); err != nil {
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Delivery.SetDoneNeedsDelivery(on); return nil }); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func pageItems(t *testing.T, out map[string]any) []FeedItem {
+func pageItems(t *testing.T, out map[string]any) []assistantwire.FeedItem {
 	t.Helper()
 	raw, err := json.Marshal(out["items"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	var items []FeedItem
+	var items []assistantwire.FeedItem
 	if err := json.Unmarshal(raw, &items); err != nil {
 		t.Fatal(err)
 	}
@@ -1349,7 +1353,7 @@ func cardHub(t *testing.T) (*inboxHub, *replierConnector, *record.InboxItem) {
 }
 
 // cards are the message cards of conv1's feed after since, as the app reads it (not its task's plan and card).
-func cards(t *testing.T, h *inboxHub, since time.Time) []FeedItem {
+func cards(t *testing.T, h *inboxHub, since time.Time) []assistantwire.FeedItem {
 	t.Helper()
 	path := "/api/v1/assistant/conversations/conv1/feed"
 	if !since.IsZero() {
@@ -1360,9 +1364,9 @@ func cards(t *testing.T, h *inboxHub, since time.Time) []FeedItem {
 		t.Fatalf("feed: %d", code)
 	}
 	raw, _ := json.Marshal(out["items"])
-	var items []FeedItem
+	var items []assistantwire.FeedItem
 	_ = json.Unmarshal(raw, &items)
-	var cards []FeedItem
+	var cards []assistantwire.FeedItem
 	for _, it := range items {
 		if it.Kind == feedMessage {
 			cards = append(cards, it)
@@ -1371,7 +1375,7 @@ func cards(t *testing.T, h *inboxHub, since time.Time) []FeedItem {
 	return cards
 }
 
-func cardBody(t *testing.T, it FeedItem) MessageCard {
+func cardBody(t *testing.T, it assistantwire.FeedItem) MessageCard {
 	t.Helper()
 	var b MessageCard
 	if err := json.Unmarshal(it.Body, &b); err != nil {
@@ -2170,7 +2174,7 @@ func (l *logBuffer) String() string {
 type originErrorStore struct{ Store }
 
 func (s originErrorStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == originsKey {
+	if key == origins.Key {
 		return false, fmt.Errorf("origin store unavailable")
 	}
 	return s.Store.Setting(ctx, key, out)
@@ -2368,7 +2372,7 @@ func newQuietServiceWithOpts(t testing.TB, st Store, times superviseTimings, opt
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newQuietServiceOnHub(t, f, st, times, opts), f
 }
 
@@ -2458,7 +2462,7 @@ func agentTurn(s *Service, f *fakeHub, status, text string, pending int) {
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: st,
 		LastText: text, PendingInteractions: pending, UpdatedAt: time.Now()})
 	if status == proto.StatusWorking {
-		s.taskWorking(ctx, "box", "s1", startRow{})
+		s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	} else {
 		s.taskTurnEnded(ctx, "box", "s1")
 	}
@@ -2730,10 +2734,8 @@ func (ct *callTest) report(id, body string) {
 	}
 }
 
-func keptFor(s *Service, to string) []relayMsg {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return slices.Clone(s.relays.st.Later[to])
+func keptFor(s *Service, to string) []relay.Message {
+	return laterFor(s, to)
 }
 
 type fakeToneModel struct {

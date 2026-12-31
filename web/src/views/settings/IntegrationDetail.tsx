@@ -95,6 +95,8 @@ export interface IntegrationDetailProps {
   onPage?: (extensionId: string, uiId: string, manager?: string) => void;
   /** Open the marketplace upgrade confirmation flow for an extension. */
   onUpgrade?: (market: string, id: string, manager?: string) => void;
+  /** Open the extension marketplace to find a split-out provider that is not installed. */
+  onOpenMarket?: () => void;
   /** Navigate to a legacy settings URL when linked by a channel override hint. */
   onSettings?: (url: string, manager?: string) => void;
   /** Open a related connector integration (for example larkcli from Feishu Bot). */
@@ -221,7 +223,8 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
 
   // Capabilities catalog v1 built-in modules and dormant (`module_off`) built-in hosts open directly
   // in the unified BuiltinModuleDetail so users can re-enable them in place without dead domain fetches.
-  if (resource.kind === "builtin_module" || (model.moduleOff && model.moduleLifecycle)) {
+  if (resource.kind === "builtin_module" ||
+    ((model.moduleOff || model.extensionProviderMissing) && model.moduleLifecycle)) {
     return withClose(
       <BuiltinModuleDetail
         key={resourceKey}
@@ -232,6 +235,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
         onSettings={props.onSettings}
+        onOpenMarket={props.onOpenMarket}
       />,
     );
   }
@@ -2083,6 +2087,7 @@ function ExtensionCapabilityResource({
           version={p.version}
           pack={p.extension_pack}
           turnOffWarnings={p.turn_off_warnings}
+          keepDataReason={p.keep_data_reason}
           client={binding.client}
           onClose={() => setRemoving(false)}
           onDone={exit}

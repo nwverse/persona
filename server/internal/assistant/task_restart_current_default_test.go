@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -224,7 +226,9 @@ func TestContinuationRetryFollowsTheCurrentDefault(t *testing.T) {
 // the task's own launch in the plan, not that default.
 func TestAnEarlierTrysSwapIsNotALaterTrysDefault(t *testing.T) {
 	s, f := defaultsHub(t) // Model configuration › Agents runs gateway (gw-model, high), which box has and l4 lacks
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Effort: "max"}, true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Effort: "max"}, true
+	})
 	ctx := context.Background()
 	task := defaultsTask()
 	task.Machine, task.Cwd = "l4", "/home/me/code/app"
@@ -478,7 +482,7 @@ func TestTaskRetrySameAgentKeepsGeneratedPermission(t *testing.T) {
 			if first["permission_mode"] != "plan" {
 				t.Fatalf("first permission_mode %v, want the binding's plan", first["permission_mode"])
 			}
-			setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, "acceptEdits") })
 			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex-a", Model: "model-zero", PermissionMode: "acceptEdits"})
 			s.taskRetry = time.Millisecond
 			calls := 0
@@ -534,7 +538,7 @@ func TestTaskRetrySameAgentPermissionSurvivesQueueReadBack(t *testing.T) {
 	if err := json.Unmarshal(mustMarshal(pt), &queued); err != nil {
 		t.Fatal(err)
 	}
-	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, "acceptEdits") })
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex-a", Model: "model-zero", PermissionMode: "acceptEdits"})
 	before := len(startsOf(f))
 	if _, _, err := s.startTaskAgent(context.Background(), &queued, true); err != nil {
@@ -621,7 +625,9 @@ func TestTaskRetryDoesNotResolveOldLauncherOnDestination(t *testing.T) {
 func TestTaskRetryReadonlyModeChangeWinsOverSettledPermission(t *testing.T) {
 	s, f := restartHub(t)
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.other", Model: "model-two"})
-	setSettings(t, s, func(v *Settings) { v.ReadonlyMode = readonlyPrompt })
+	setSettings(t, s, func(v *Settings) {
+		v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlyPrompt)
+	})
 	empty := ""
 	pt := PlanTask{Title: "Fix", Prompt: "Fix", Machine: "box", Cwd: "/Users/me/code/app", Launcher: "other", Readonly: true,
 		Permission: "default", CallerPermission: &empty, ErrorArgs: map[string]string{"launcher": "other"}}
@@ -632,7 +638,9 @@ func TestTaskRetryReadonlyModeChangeWinsOverSettledPermission(t *testing.T) {
 	if err := s.retryOn(context.Background(), &pt, m, retryWith{launcher: "other"}); err != nil {
 		t.Fatal(err)
 	}
-	setSettings(t, s, func(v *Settings) { v.ReadonlyMode = readonlySandbox }) // changed while the retry waited
+	setSettings(t, s, func(v *Settings) {
+		v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlySandbox)
+	}) // changed while the retry waited
 	before := len(startsOf(f))
 	if _, _, err := s.startTaskAgent(context.Background(), &pt, true); err != nil {
 		t.Fatal(err)
@@ -894,10 +902,10 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := restartHub(t)
-			setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = "acceptEdits" })
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, "acceptEdits") })
 			saveTier(t, s, "deep", models.ModelTier{Launcher: c.presetLauncher})
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Presets: []PresetChoice{{Name: "deep"}}, By: "Example"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Presets: []models.PresetChoice{{Name: "deep"}}, By: "Example"}, true
 			})
 			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.other", Model: "model-zero"})
 			var extra map[string]any
@@ -906,7 +914,7 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 			}
 			id := planRestartTask(t, s, extra)
 			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.first", Model: "model-one", Effort: "high", PermissionMode: c.bindingPermission})
-			setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = c.beforeStart })
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, c.beforeStart) })
 			todo, first := startRestartPlan(t, s, f, id, nil)
 			parent := todoNow(s, todo).Agents[0]
 			cwd, _ := first["cwd"].(string)

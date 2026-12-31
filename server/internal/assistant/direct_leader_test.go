@@ -7,24 +7,25 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // The direct prompt profile for direction leaders (docs/assistant/assistant.md "Prompt profiles"). A leader's system prompt is its complete role policy followed by its direction's notes in every case,
-// never a pointer or a file. Under the direct profile its per-turn context is the direct one and keeps its role line, the
-// direction's name and project status and the owner's rulebooks and decisions; with prompt_direct stored false it is
+// never a pointer or a file. When assistant.prompt_direct is stored true, its per-turn context is the direct one and keeps its role line, the
+// direction's name and project status and the owner's rulebooks and decisions; when unset or stored false it is
 // the standard leader context (TestStandardPromptProfileParity pins those bytes, and guided's).
 func TestDirectLeaderProfile(t *testing.T) {
 	for _, direct := range []bool{true, false} {
 		s, _ := notesEnv(t)
 		ctx := context.Background()
 		setSettings(t, s, func(v *Settings) {
-			v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
-			if !direct {
-				standardUnderAutonomous(v)
-			}
+			v.Main, v.MachineID, v.Permissions = "conv1", "server", savedtest.Autonomous(v.Permissions)
+			v.Prompt.Turn(promptprofile.DirectKey, direct)
 		})
 		if _, _, err := s.setDirectionNotes(ctx, "conv_lead", "Readings: the store build number.\n- Never deploy on Fridays.", nil); err != nil {
 			t.Fatal(err)
@@ -84,14 +85,15 @@ func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
 			sc.Mu.Unlock()
 		}, false},
 		{"inbox leader", func(_ *testing.T, s *Service, _ *Settings) {
-			s.originSet(context.Background(), "server", "conv_lead", OriginInbox, "item-1", "")
+			s.originSet(context.Background(), "server", "conv_lead", conversationhistory.OriginInbox, "item-1", "")
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := notesEnv(t)
 			ctx := context.Background()
 			setSettings(t, s, func(v *Settings) {
-				v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+				v.Main, v.MachineID, v.Permissions = "conv1", "server", savedtest.Autonomous(v.Permissions)
+				v.Prompt.Turn(promptprofile.DirectKey, true)
 				if tc.setup != nil {
 					tc.setup(t, s, v)
 				}
@@ -123,7 +125,8 @@ func TestDirectLeaderProfileCoversOnlyOrdinaryLeaders(t *testing.T) {
 	// The main conversation never carries the mark: it takes the direct launch as the main conversation (is_main).
 	s, _ := notesEnv(t)
 	setSettings(t, s, func(v *Settings) {
-		v.Main, v.MachineID, v.OrchestrationPolicy = "conv1", "server", orchestrationAutonomous
+		v.Main, v.MachineID, v.Permissions = "conv1", "server", savedtest.Autonomous(v.Permissions)
+		v.Prompt.Turn(promptprofile.DirectKey, true)
 	})
 	p := map[string]any{"direct_leader": true}
 	if err := s.putSupervisionInstructions(context.Background(), "server", "conv1", p); err != nil || p["direct_leader"] != nil {

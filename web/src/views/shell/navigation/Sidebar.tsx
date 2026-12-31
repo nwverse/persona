@@ -42,7 +42,7 @@ import { useWorkspaceCatalog } from "../../../lib/workspace-catalog";
 import { buildMachineTree, machineSessionOrder, machineSessionPresentation, type HerdrMachine } from "../../../lib/herdr-tree";
 import { selectSidebarMachines } from "../../../lib/sidebar-machines";
 import { machineWithHub } from "../../../lib/mesh";
-import { backgroundWaiting, baseName, sessionTitle, stateOf, tabLabel } from "../../../lib/format";
+import { backgroundWaiting, baseName, cardChatName, sessionTitle, stateOf, tabLabel } from "../../../lib/format";
 import { cardState } from "../../../lib/card-focus";
 import { agentKey, isSpacePinned, pinnedSessions } from "../../../lib/pins";
 import { firstAndCurrent } from "../../../lib/persona-nav";
@@ -58,13 +58,16 @@ import { countsLabel, conversationDirectionCounts, directionHint, directionLabel
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
-import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
+import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../../../lib/router";
 import { useScrollMemory } from "../../../lib/scroll-memory";
+import { credentialOwner } from "../../../lib/api";
 import { boundedCounts, retryFullAgentSessions, useAgentSessions, useFullAgentSessions } from "../../../lib/sessions";
+import { isSessionHidden, setShowHiddenAgents, supportsAgentSessionVisibility, toggleShowHiddenAgents, useShowHiddenAgents } from "../../../lib/hidden-sessions";
+import { ShowHiddenSessionsNotice } from "../../agents/ShowHiddenSessionsNotice";
 import type { FoldedCounts } from "../../../lib/folded-counts";
 import { heldAsWorking, rowCards } from "../../../lib/supervisor-held";
 import { isInFlightLaunch } from "../../../lib/launch-handoff";
@@ -84,7 +87,6 @@ import { Icon, type IconName } from "../../../ui/icons";
 import { HubNoticeLine as HubNoticeLineContent } from "../../agents/HubNoticeRow";
 import { DeleteSessionDialog, RenameDialog, RenameSpaceDialog, SnoozeSessionDialog } from "../../chat/SessionDialogs";
 import { collectSnoozedSessions, isSessionSnoozed } from "../../../lib/session-snooze";
-import { SnoozedAgentsSection } from "../../agents/SnoozedAgentsSection";
 import { AGENT_ARCHIVES_FEATURE } from "../../../lib/agent-archive-state";
 import { AgentSelectionScope } from "../../agents/AgentSelectionScope";
 import { AgentRowMenu, MarkSeenDialog as MarkSeenDialogContent, NodeMenu, SpaceMenu } from "../../AgentMenus";
@@ -130,6 +132,7 @@ import { SnapshotMenu, SnapshotNote } from "../../SidebarSnapshot";
 import { GROUP_FILL, groupFill } from "../../SidebarTree";
 import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView } from "../../SidebarTree";
 import { CollapseButton, PagesTally } from "./SidebarRail";
+import { NavHistoryArrows } from "./NavHistoryArrows";
 import type { PageSection } from "../../../lib/sidebar-pages";
 import { WindowedRows } from "../../WindowedRows";
 import { scoped, useScope, useScoped, useScopedInteractions, useScopedMachines, useScopedTodos } from "../../../lib/current-assistant";
@@ -163,6 +166,7 @@ import {
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
   NAV_SIDEBAR_AGENTS_ADD,
+  NAV_SIDEBAR_AGENTS_HIDDEN,
   NAV_SIDEBAR_AGENTS_MARK_ALL_SEEN,
   NAV_SIDEBAR_AGENTS_SNOOZED,
   NAV_SIDEBAR_AGENTS_COUNTS,
@@ -235,6 +239,7 @@ const SidebarTagGroups = lazy(() => import("../../SidebarTagGroups"));
 const ConversationGroupEditor = lazy(() => import("../../ConversationGroupEditor"));
 
 const ClearSeenButton = lazy(() => import("../../agents/ClearSeenButton"));
+const SnoozedAgentsSection = lazyPage(() => import("../../agents/SnoozedAgentsSection").then((m) => m.SnoozedAgentsSection));
 const MarkSeenDialog = memo(MarkSeenDialogContent);
 
 /** Releases held seen rows when the computer filter or assistant scope changes (#12585). */
@@ -332,12 +337,12 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const conversationTrees = useMemo(() => new Map(conversationNodes.map((node) => [node.id, node])), [conversationNodes]);
   const orthogonal = conversationPinsOrthogonal(assistant);
   const { treeRunningIds, treeNeedsYouIds } = useMemo(() => {
-    const running = new Set(conversationNodes.filter((node) => node.running).map((node) => node.id));
+    const running = new Set(conversationNodes.filter(directionExecuting).map((node) => node.id));
     const needsYou = new Set<string>();
     if (orthogonal) {
       for (const node of directionTree?.directions ?? []) {
         if (node.secretary) continue;
-        if (node.running) running.add(node.id);
+        if (directionExecuting(node)) running.add(node.id);
         if ((node.counts?.needs_you ?? 0) > 0) needsYou.add(node.id);
       }
     }
@@ -705,7 +710,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     } : dragHeaderProps;
     const draw = (leading?: React.ReactNode) => {
       const row = (
-        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={arrangeId} groupRowId={groupRowId} directionId={node?.id} workingMark={node?.running} subtask={subtask} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
+        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={arrangeId} groupRowId={groupRowId} directionId={node?.id} workingMark={directionExecuting(node)} subtask={subtask} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
       );
       return wrappedDragHeader ? <div data-direction-drag-handle={id} {...wrappedDragHeader}>{row}</div> : row;
     };
@@ -782,6 +787,8 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       locate.contextValue.report(req.id, "missing");
     }
   }, [agentsBlockMounted, showPending, codeProjectsLabs, agentsPageInDrawer, agentsSectionShown, locate.request, locate.contextValue, botmuxHiddenForLocate]);
+  const wideHeader = !narrow && !hideCollapse;
+  const headerLabeled = headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label");
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
@@ -789,66 +796,78 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     <InSidebarRoot.Provider value>
     <aside ref={sidebarRoot} data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
-        {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
-            Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
-        <div className={cx("flex items-center gap-0.5", headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label") && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
-          <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
-          {!hideCollapse && headerPlacement.barOrder.map((id) => {
-            if (id === NAV_SEARCH_CHATS) {
-              const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
-              return (
-                // projected sidebar search
-                <button
-                  key={id}
-                  type="button"
-                  data-ui-placement={id}
-                  data-ui-variant={labeled ? "icon-label" : undefined}
-                  onClick={onSearch}
-                  aria-label={t("sidebar.search_sessions")}
-                  title={`${t("sidebar.search_sessions")} ${searchHint}`}
-                  className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
-                >
-                  <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
-                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
-                </button>
-              );
-            }
-            if (id === NAV_OPEN_SPLIT) {
-              const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
-              return (
-                // projected split-view action
-                <button
-                  key={id}
-                  type="button"
-                  data-sidebar-split-btn
-                  data-ui-placement={id}
-                  data-ui-variant={labeled ? "icon-label" : undefined}
-                  aria-label={t("sidebar.open_split")}
-                  aria-current={route.name === "split" ? "page" : undefined}
-                  title={t("sidebar.open_split")}
-                  onClick={() => {
-                    if (id) countUse(NAV_OPEN_SPLIT);
-                    navigate({ name: "split" });
-                    onNavigate?.();
-                  }}
-                  className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
-                >
-                  <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
-                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
-                </button>
-              );
-            }
-            if (id === NAV_THEME) {
-              return <SidebarThemeButton key={id} placementId={id} />;
-            }
-            if (id === NAV_FULLSCREEN) {
-              return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
-            }
-            return null;
-          })}
-          {(narrow || !chats) && <PersonaRow {...mainChat} />}
-          {/* folds the column to the rail of icons (a wide screen; macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
-          {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
+        {/* the head: on a wide screen the history arrows and tools share the top row and the assistant gets the full
+            brand row below, so its name and status never truncate; the macOS desktop bay hosts the arrows and fold
+            instead, and a phone's drawer keeps the assistant, tools and main-chat icon in one row */}
+        <div className={cx(wideHeader ? "mb-2 flex flex-wrap items-center justify-between gap-x-1 gap-y-1.5" : cx("flex items-center gap-0.5", headerLabeled && "flex-wrap", hideCollapse ? "mb-1" : "mb-2"))}>
+          {wideHeader && <NavHistoryArrows />}
+          {!hideCollapse && (
+            <div className={cx("flex items-center gap-0.5", !wideHeader && "order-2", wideHeader && headerLabeled && "flex-wrap justify-end")}>
+              {headerPlacement.barOrder.map((id) => {
+                if (id === NAV_SEARCH_CHATS) {
+                  const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
+                  return (
+                    // projected sidebar search
+                    <button
+                      key={id}
+                      type="button"
+                      data-ui-placement={id}
+                      data-ui-variant={labeled ? "icon-label" : undefined}
+                      onClick={onSearch}
+                      aria-label={t("sidebar.search_sessions")}
+                      title={`${t("sidebar.search_sessions")} ${searchHint}`}
+                      className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
+                    >
+                      <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
+                      {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
+                    </button>
+                  );
+                }
+                if (id === NAV_OPEN_SPLIT) {
+                  const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
+                  return (
+                    // projected split-view action
+                    <button
+                      key={id}
+                      type="button"
+                      data-sidebar-split-btn
+                      data-ui-placement={id}
+                      data-ui-variant={labeled ? "icon-label" : undefined}
+                      aria-label={t("sidebar.open_split")}
+                      aria-current={route.name === "split" ? "page" : undefined}
+                      title={t("sidebar.open_split")}
+                      onClick={() => {
+                        if (id) countUse(NAV_OPEN_SPLIT);
+                        navigate({ name: "split" });
+                        onNavigate?.();
+                      }}
+                      className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
+                    >
+                      <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
+                      {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
+                    </button>
+                  );
+                }
+                if (id === NAV_THEME) {
+                  return <SidebarThemeButton key={id} placementId={id} />;
+                }
+                if (id === NAV_FULLSCREEN) {
+                  return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
+                }
+                return null;
+              })}
+              {/* folds the column to the rail of icons (macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
+              {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
+            </div>
+          )}
+          <div className={wideHeader ? "flex w-full basis-full items-center gap-0.5" : "contents"}>
+            <div className={cx("min-w-0 flex-1", !wideHeader && "order-1")} data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
+            {(narrow || !chats) && (
+              <span className={wideHeader ? "contents" : "order-3 flex items-center"}>
+                <PersonaRow {...mainChat} />
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1232,7 +1251,7 @@ function PendingAgents({ route, reg, hover, go, onNewAgent, onNavigate, onShowAg
       {loaded && !rows.length && <p className="px-2 py-1.5 text-[12px] text-ink-3">{t("work-entry.pending_empty")}</p>}
       {rows.map((row) => {
         const card = row.cards[0];
-        const label = card?.session_title || (row.session && sessionTitle(row.session)) || baseName(card?.cwd) || t("work-entry.pending_request");
+        const label = (card && cardChatName(card, row.session)) || (row.session && sessionTitle(row.session)) || baseName(card?.cwd) || t("work-entry.pending_request");
         const active = row.to.name === "request" ? route.name === "request" && route.id === row.to.id
           : row.to.name === "session" && showsSession(route, row.to.mid, row.to.sid);
         return <NavRow key={row.key} k={row.key} reg={reg} hover={hover} active={active} to={row.to}
@@ -1531,6 +1550,13 @@ function HighlightsAgentsBlock({
   }, [locateReq, hiddenByFilter, hiddenByDir, locateCtx]);
   const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" || (Boolean(locateReq?.session) && !hiddenByFilter && !hiddenByDir) });
   const folded = foldable && blockFolded;
+  const [wasFolded, setWasFolded] = useState(folded);
+  const [closing, setClosing] = useState(false);
+  if (wasFolded !== folded) {
+    setWasFolded(folded);
+    setClosing(folded);
+  }
+  const settleClose = useCallback((open: boolean) => { if (!open) setClosing(false); }, []);
   const ordinaryGroupings = useGroupings();
   const groupings = availableGroupings ?? ordinaryGroupings;
   const groupsRef = useRef<HTMLDivElement>(null);
@@ -1540,7 +1566,7 @@ function HighlightsAgentsBlock({
   const rowStyle = useAgentRowStyle();
   const foldItem = useGroupFoldItem({ groups: groupsRef, onAction: () => hover(null), block: foldable ? { folded, toggle: toggleBlock } : undefined });
   const listItems = [...(foldItem ? [foldItem] : []), ...agentListItems({ archives, hover, onNavigate, display: { value: displayValue, sort, rowStyle }, grouping: { groupings, selection: "highlights", onChoose: chooseGrouping } })];
-  const { mod, error, retry } = useHighlightsModule(!folded);
+  const { mod, error, retry } = useHighlightsModule(!folded || closing);
   const onViewAll = useCallback(() => { leaveHighlights(); hover(null); }, [hover]);
   const onUnsupported = useCallback(() => {
     markHighlightsUnsupported();
@@ -1574,7 +1600,7 @@ function HighlightsAgentsBlock({
           // menu for the separate Agents list
           <Menu anchor={listMenu.anchor} onClose={listMenu.close} align="right" items={listItems} />}
         <FoldScope.Provider value={AGENTS_FOLD}>
-          <Collapse open={!folded} sidebarFold unclipped>
+          <Collapse open={!folded} sidebarFold unclipped onSettled={settleClose}>
             <div inert={folded || undefined}>
               {selectionBar}
               {error ? (
@@ -1625,15 +1651,16 @@ const TITLE_ROW_TOUCH = "[@media(pointer:coarse)]:pr-0";
 /** The Agents title row's ⋯ (Agent list options): Filter, Collapse all / Expand all, the order, the row style and the
  *  archived Agents. Lit, with the filters' count after it, while something shapes the list (`filter`), as the Filter
  *  button it took in was (2026-12-02). Ordering is stable, not an activity choice (#11801). */
-function ListMenuButton({ open, onClick, buttonRef, filter, placementId }: {
+function ListMenuButton({ open, onClick, buttonRef, filter, showHidden = false, placementId }: {
   open: boolean;
   onClick: React.MouseEventHandler<HTMLButtonElement>;
   buttonRef?: React.Ref<HTMLButtonElement>;
   filter?: { filters: AgentDimensionFilters; chatList: boolean };
+  showHidden?: boolean;
   placementId?: string;
 }) {
   const count = filter ? activeFilterCount(filter.filters) : 0;
-  const lit = filter ? agentFilterLit(filter.filters, filter.chatList) : false;
+  const lit = (filter ? agentFilterLit(filter.filters, filter.chatList) : false) || showHidden;
   const label = count > 0 ? `${t("sidebar.list_menu")}, ${t("lib-agent-filter.filter")} (${count})` : t("sidebar.list_menu");
   return (
     // opens the separate Agents list menu
@@ -1835,13 +1862,17 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const hiddenSidebarPlacement = projectSidebarAgents(usePublicUIPlacements(), useMedia(NARROW) ? "compact" : "regular");
+  const rawShowHidden = useShowHiddenAgents();
+  const showHidden = hiddenSidebarPlacement.showHiddenSessions && rawShowHidden;
+  const canShowHidden = useStore((s) => supportsAgentSessionVisibility(s.features) || s.features.includes(SESSIONS_LIST_FEATURE));
   const botHomeKeys = useSidebarBotHomes(true);
   const excludeBotHome = useCallback((s: Session) => isOmittedBotHome(s, botHomeKeys), [botHomeKeys]);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
-      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
+      || (locateTarget && ((!showHidden && isSessionHidden(locateTarget)) || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -1856,7 +1887,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const rootAgents = useSyncExternalStore(runtimeAgents.subscribe, runtimeAgents.getSnapshot, runtimeAgents.getSnapshot);
   const rootRows = rootAgents.rows;
   // the rows read so far, kept for the next reload (lib/agents-snapshot.ts)
-  useEffect(() => { if (rootAgents.loaded) keepAgentsSnapshot(machines, rootRows); }, [rootAgents.loaded, machines, rootRows]);
+  useEffect(() => { if (rootAgents.loaded && rootAgents.supported !== false && !rootAgents.error) keepAgentsSnapshot(machines, rootRows); }, [rootAgents.loaded, rootAgents.supported, rootAgents.error, machines, rootRows]);
   useEffect(() => {
     if (!folded && rootRows.length) noteShownUnseen(needsSeenOf(rootRows, mutes), rootRows);
   }, [folded, rootRows, mutes]);
@@ -1941,7 +1972,10 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   // the Filter's choices (and ⌘K's words) that the hub's paged read can express: the words as `q`, one computer as
   // `machine_id`; AgentsBlock draws the complete list for any other
   const listQuery = dimFilters.query;
-  const narrowed = useMemo(() => pagedFilterOf(dimFilters) ?? {}, [dimFilters]);
+  const narrowed = useMemo((): ListFilters => {
+    const base = pagedFilterOf(dimFilters) ?? {};
+    return showHidden ? { ...base, include_hidden: "1" } : base;
+  }, [dimFilters, showHidden]);
   // The activity order (Settings › Agents), held still while the pointer or the keyboard is in the sidebar; off, the
   // hub pages newest first for its cursors but the sidebar presents the same stable herdr order as the complete list.
   const sort = useAgentSort();
@@ -1968,11 +2002,28 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const filterMenu = useAgentFilterMenu();
   const listButton = useRef<HTMLButtonElement>(null);
   const foldItem = useGroupFoldItem({ groups: groupsRef, onAction: () => hover(null), block: foldable ? { folded, toggle: toggleBlock } : undefined, flat: chatList });
-  const listItems = [
+  const listItems: MenuItem[] = [
     agentFilterItem(dimFilters, () => filterMenu.openAt(listButton.current)),
     ...(foldItem ? [foldItem] : []),
-    ...agentListItems({ archives, hover, onNavigate, display: { value: displayValue, sort, rowStyle }, grouping: { groupings, selection: grouping, onChoose: chooseGrouping } }),
+    ...agentListItems({
+      archives, hover, onNavigate,
+      display: { value: displayValue, sort, rowStyle },
+      grouping: { groupings, selection: grouping, onChoose: chooseGrouping },
+    }),
   ];
+  if (hiddenSidebarPlacement.showHiddenSessions && canShowHidden) {
+    // projected core/navigation.sidebar-agents-hidden menu row
+    listItems.push({
+      key: "show-hidden-sessions",
+      placementId: NAV_SIDEBAR_AGENTS_HIDDEN,
+      label: t("sidebar.show_hidden_sessions"),
+      icon: "eye",
+      checked: showHidden,
+      keepOpen: true,
+      divider: true,
+      onSelect: withUse(NAV_SIDEBAR_AGENTS_HIDDEN, () => { toggleShowHiddenAgents(); hover(null); }),
+    });
+  }
   const pagedHeldRows = useMemo(() => {
     if (listQuery.trim()) return [];
     return Object.values(visit.snapshots).filter((s) =>
@@ -2017,9 +2068,9 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     bar: null,
     query: listQuery,
     // the to-dos' failure under the chips, lined up with the list's own errors below (the chips' row is padded)
-    chips: <><PagedFilterChips filters={dimFilters} machines={machines} />{filter === "unread" && agentIntroducedUnread > 0 && <Suspense fallback={null}><AgentIntroducedUnreadControl count={agentIntroducedUnread} showing={showHiddenAgentIntroduced} onToggleShowing={() => setShowHiddenAgentIntroduced((v) => !v)} /></Suspense>}{todosUnread && <div className="-mx-1"><TodosUnread /></div>}</>,
+    chips: <><PagedFilterChips filters={dimFilters} machines={machines} />{hiddenSidebarPlacement.showHiddenSessions && showHidden && <ShowHiddenSessionsNotice data-ui-placement={NAV_SIDEBAR_AGENTS_HIDDEN} onHide={() => setShowHiddenAgents(false)} />}{filter === "unread" && agentIntroducedUnread > 0 && <Suspense fallback={null}><AgentIntroducedUnreadControl count={agentIntroducedUnread} showing={showHiddenAgentIntroduced} onToggleShowing={() => setShowHiddenAgentIntroduced((v) => !v)} /></Suspense>}{todosUnread && <div className="-mx-1"><TodosUnread /></div>}</>,
     heldSeen: pagedHeld,
-  }), [grouping, todoNames, groupings, chooseGrouping, quick, rowOrder, byUpdate, engaged, activitySorted, narrowed, listQuery, dimFilters, machines, filter, agentIntroducedUnread, showHiddenAgentIntroduced, todosUnread, pagedHeld]);
+  }), [grouping, todoNames, groupings, chooseGrouping, quick, rowOrder, byUpdate, engaged, activitySorted, narrowed, listQuery, dimFilters, machines, hiddenSidebarPlacement.showHiddenSessions, showHidden, filter, agentIntroducedUnread, showHiddenAgentIntroduced, todosUnread, pagedHeld]);
   const trimmedQuery = listQuery.trim();
   const quickSelect = quick?.select ?? SHOW_ALL;
   const quickExclude = quick?.exclude ?? SHOW_ALL;
@@ -2086,7 +2137,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     locateReq?.session
     && locateSession
     && !launches.some((l) => l.machineId === locateReq.session!.machineId && l.id === locateReq.session!.sessionId)
-    && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived || isOmittedBotHome(locateSession, botHomeKeys)),
+    && ((!showHidden && isSessionHidden(locateSession)) || locateSession.hidden_in_agents || locateSession.archived || isOmittedBotHome(locateSession, botHomeKeys)),
   );
   useEffect(() => {
     if (!locateReq?.session) return;
@@ -2105,7 +2156,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     const parsed = parseSessionRowKey(activeKey);
     return parsed ? getSession(parsed[0], parsed[1]) : undefined;
   }, [locateReq, locateSession, activeKey]);
-  const selectionScopeKey = `${scope.id}|${grouping}|${filter}|${botmuxHidden}|${JSON.stringify(dimFilters)}`;
+  const selectionScopeKey = `${scope.id}|${grouping}|${filter}|${botmuxHidden}|${showHidden}|${JSON.stringify(dimFilters)}`;
   return <div data-sidebar-agents data-ui-placement={NAV_SIDEBAR_AGENTS_SECTION} ref={groupsRef}>
     <AgentSelectionScope disabled={folded} scopeKey={selectionScopeKey} containerRef={groupsRef} compact>
     {(sel, selectionBar) => (<>
@@ -2123,7 +2174,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
       {folded && agentsPlacement.showCounts && <span data-ui-placement={NAV_SIDEBAR_AGENTS_COUNTS}><StateTally counts={tallyCounts} /></span>}
       {!folded && agentsPlacement.showPinnedChip && <PinnedAgentsButton onNavigate={onNavigate} placementId={NAV_SIDEBAR_AGENTS_PINNED_CHIP} />}
       {!folded && <QuickSortButton sort={sort} hover={hover} />}
-      {agentsPlacement.showDisplay && <ListMenuButton buttonRef={listButton} open={Boolean(listMenu.anchor || filterMenu.anchor)} onClick={listMenuClick(listMenu, filterMenu)} filter={{ filters: dimFilters, chatList }} placementId={NAV_SIDEBAR_AGENTS_DISPLAY} />}
+      {agentsPlacement.showDisplay && <ListMenuButton buttonRef={listButton} open={Boolean(listMenu.anchor || filterMenu.anchor)} onClick={listMenuClick(listMenu, filterMenu)} filter={{ filters: dimFilters, chatList }} showHidden={showHidden} placementId={NAV_SIDEBAR_AGENTS_DISPLAY} />}
       {add && agentsPlacement.showAdd && <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} className={TITLE_ICON_TOUCH} placementId={NAV_SIDEBAR_AGENTS_ADD} />}
     </div>
     {listMenu.anchor &&
@@ -2272,12 +2323,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
   const botmuxHidden = useBotmuxHidden();
+  const hiddenSidebarPlacement = projectSidebarAgents(usePublicUIPlacements(), useMedia(NARROW) ? "compact" : "regular");
+  const rawShowHidden = useShowHiddenAgents();
+  const showHidden = hiddenSidebarPlacement.showHiddenSessions && rawShowHidden;
+  const canShowHidden = useStore((s) => supportsAgentSessionVisibility(s.features) || s.features.includes(SESSIONS_LIST_FEATURE));
   const botHomeKeys = useSidebarBotHomes(true);
   const locateTarget = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
-      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
+      || (locateTarget && ((!showHidden && isSessionHidden(locateTarget)) || locateTarget.hidden_in_agents || locateTarget.archived || isOmittedBotHome(locateTarget, botHomeKeys)))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -2287,15 +2342,41 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const locatingThisAgent = Boolean(locateReq?.session) && !quickHidden;
   const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" || holdsConversation || locatingThisAgent });
   const folded = foldable && blockFolded;
+  // Keep the complete session list alive while the fold-close animation plays so Collapse does not
+  // swap the grouped tree for "Loading..." and the flat preview list mid-collapse.
+  const [wasFolded, setWasFolded] = useState(folded);
+  const [closingMask, setClosingMask] = useState(0);
+  if (wasFolded !== folded) {
+    setWasFolded(folded);
+    setClosingMask(folded ? 3 : 0);
+  }
+  const closing = closingMask !== 0;
+  const settleHeaderClose = useCallback((open: boolean) => { if (!open) setClosingMask((mask) => mask & ~1); }, []);
+  const settleBodyClose = useCallback((open: boolean) => { if (!open) setClosingMask((mask) => mask & ~2); }, []);
   const [opened, setOpened] = useState(false);
   const [savedFilter, setFilter] = useState(() => agentFilter(storedValue("persona.agentFilter")));
   const dimActive = hasActiveDimensionFilters(dimFilters);
   const filterMenu = useAgentFilterMenu();
   const filterOpen = Boolean(filterMenu.anchor);
   const defer = foldable && !opened && !catalogNow && !chatList && !dimActive && savedFilter === "all" && !filterOpen && !locatingThisAgent;
-  const full = useFullAgentSessions(!folded || !pagedTransport || filterOpen, defer);
+  const storeLoaded = useStore((s) => s.loaded);
+  const owner = credentialOwner();
+  const full = useFullAgentSessions(!folded || closing || !pagedTransport || filterOpen, defer && !showHidden, showHidden);
   const { loaded, error: listError } = full;
-  const every = snapshot?.sessions ?? full.sessions;
+  // Retain the last loaded complete roster for the active session across fold/unfold so reopening
+  // after the full-list grace window draws the grouped tree immediately while the fresh read runs.
+  const lastLoadedRef = useRef<{ owner: string; showHidden: boolean; sessions: Session[] } | null>(null);
+  if (!storeLoaded || hubUnreachable || listError || (lastLoadedRef.current && (lastLoadedRef.current.owner !== owner || lastLoadedRef.current.showHidden !== showHidden))) {
+    lastLoadedRef.current = null;
+  }
+  if (loaded && !snapshot && storeLoaded && !hubUnreachable && !listError) {
+    lastLoadedRef.current = { owner, showHidden, sessions: full.sessions };
+  }
+  const warmFull = !snapshot && !loaded && !listError && !hubUnreachable && storeLoaded && (!folded || closing) && lastLoadedRef.current?.owner === owner && lastLoadedRef.current.showHidden === showHidden
+    ? lastLoadedRef.current.sessions
+    : null;
+  const hasFull = loaded || warmFull !== null;
+  const every = snapshot?.sessions ?? (loaded ? full.sessions : warmFull ?? full.sessions);
   const summaryAgents = useAgentSessions();
   const allLaunches = useStore((s) => s.launches);
   const launches = useMemo(() => Object.values(allLaunches).filter((launch) => launch.phase !== "ready"), [allLaunches]);
@@ -2323,8 +2404,8 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     for (const s of allBeforeBots) if (isOmittedBotHome(s, botHomeKeys)) ids.add(s.machine_id);
     return ids;
   }, [allBeforeBots, all.length, botHomeKeys]);
-  // the list as the hub has it now, kept for the next reload (lib/agents-snapshot.ts)
-  useEffect(() => { if (!snapshot && loaded && !hubUnreachable) keepAgentsSnapshot(currentMachines, agents); }, [snapshot, loaded, hubUnreachable, currentMachines, agents]);
+  // the list as the hub has it now, kept for the next reload (lib/agents-snapshot.ts); never persist while hidden sessions are revealed
+  useEffect(() => { if (!snapshot && loaded && !hubUnreachable && !showHidden) keepAgentsSnapshot(currentMachines, agents); }, [snapshot, loaded, hubUnreachable, showHidden, currentMachines, agents]);
   const mutes = useStore((s) => s.mutes);
   const pins = useStore((s) => s.pins);
   const interactions = useStore((s) => s.interactions);
@@ -2519,7 +2600,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const pinnedChipSessions = useMemo(() => {
     const nowMs = Date.now();
     let base: Session[];
-    if (loaded || snapshot || !pagedTransport) {
+    if (hasFull || snapshot || !pagedTransport) {
       base = activeOnly ? live : sessions;
     } else {
       const preview = parts && dimActive ? parts.applyDimensionFilters(previewBase, dimFilters, evalCtx).sessions : previewBase;
@@ -2527,7 +2608,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     }
     return base.filter((s) => !snoozedKeySet.has(agentKey(s)) && !isSessionSnoozed(s, nowMs));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- snoozeClock refreshes expiry boundaries
-  }, [loaded, snapshot, pagedTransport, activeOnly, live, sessions, parts, dimActive, previewBase, dimFilters, evalCtx, currentMachines, snoozedKeySet, snoozeClock]);
+  }, [hasFull, snapshot, pagedTransport, activeOnly, live, sessions, parts, dimActive, previewBase, dimFilters, evalCtx, currentMachines, snoozedKeySet, snoozeClock]);
   // a pinned agent shows once, under "Pinned" (an offline one too, unless a filter or active-only look is on); the groups below are the rest
   const pinnedAgents = useMemo(
     () => pinnedSessions(filter !== "all" ? shown : activeOnly ? live : sessions, pins)
@@ -2559,7 +2640,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const todosPending = !chatList && shownGrouping === "todo" && !todosLoaded;
   // The first summary page can orient the owner while the complete baseline is read. By to-do still waits for its
   // grouping input; neutral rows never invent provisional groups or counts, and the complete tree replaces them at once.
-  const loadingPreview = !loaded && !todosPending && !chatList && !filtered && !hubUnreachable && !listError && previewListed.length > 0;
+  const loadingPreview = !hasFull && !todosPending && !chatList && !filtered && !hubUnreachable && !listError && previewListed.length > 0;
   // Keep showing progress until the grouping inputs and session list are ready. On an older hub the socket's rows
   // can already be shown while the first GET /sessions is still in flight (#2812).
   const listNote = snapshot ? null : hubUnreachable ? <p className="px-2 py-1 text-xs leading-normal text-ink-3">{t("sidebar.agents_offline")}</p>
@@ -2569,7 +2650,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         ? <ListError text={t("pageboundary.chunk_title")} action={t("pageboundary.reload")} onRetry={reloadPage} />
         : <ListError text={t("sidebar.agents_read_failed")} original={agentRepos.error.message} onRetry={agentRepos.retry} />
     )
-    : todosPending || todoTreePending || (shownGrouping === "repo" && !chatList && !agentRepos.mod) || chatRowsPending || (!loaded && every.length === 0) ? <ListLoading />
+    : todosPending || todoTreePending || (shownGrouping === "repo" && !chatList && !agentRepos.mod) || chatRowsPending || (!hasFull && every.length === 0) ? <ListLoading />
     : null;
   // Only inputs the tree reads rebuild it; unchanged nodes keep their objects so their rows' memo holds.
   const lastTodoTree = useRef<TodoTree | undefined>(undefined);
@@ -2738,6 +2819,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     }
     const status = resolveAgentsLocateMiss({
       target,
+      includeHidden: showHidden,
       botmuxExcluded: Boolean(botmuxHidden && target && isBotmux(target)),
       machineExcluded: dimFilters.machines.length > 0 && !dimFilters.machines.includes(machineId) && !inLaunches,
       anyFilter: botmuxHidden || dimActive || filter !== "all" || (shownGrouping === "machine" && Boolean(machineTab)),
@@ -2748,7 +2830,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       listPending: Boolean(listNote),
     });
     if (status) locateCtx.report(locateReq.id, status);
-  }, [locateReq, locateCtx, shownGrouping, machineTab, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, listError, hubUnreachable, chatList, agentRepos.error, dimActive, dimFilters.machines, filter]);
+  }, [locateReq, locateCtx, shownGrouping, machineTab, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, showHidden, loaded, snapshot, listNote, listError, hubUnreachable, chatList, agentRepos.error, dimActive, dimFilters.machines, filter]);
   // the computers whose My terminals the list draws as a group of Agents (By space, By machine): their shells go there
   const drawnMachines = shownGrouping === "machine" ? (tabMachine ? [tabMachine] : machineTree) : [];
   const homeHeld = new Set(
@@ -2762,7 +2844,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   // the list menu, the paged list's too (agentListItems): the Filter and Collapse all / Expand all first
   const listButton = useRef<HTMLButtonElement>(null);
   const foldItem = useGroupFoldItem({ groups: groupsRef, onAction: () => hover(null), block: foldable ? { folded, toggle: toggleBlock } : undefined, flat: chatList });
-  const listItems = [
+  const listItems: MenuItem[] = [
     agentFilterItem(dimFilters, () => filterMenu.openAt(listButton.current)),
     ...(foldItem ? [foldItem] : []),
     ...agentListItems({
@@ -2772,6 +2854,19 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       grouping: activeOnly ? undefined : { groupings: availableGroupings ?? ordinaryGroupings, selection: codeProjectsActive ? CODE_PROJECTS_GROUPING : shownGrouping, onChoose: chooseGroupingOutOfChatList },
     }),
   ];
+  if (hiddenSidebarPlacement.showHiddenSessions && canShowHidden && !snapshot) {
+    // projected core/navigation.sidebar-agents-hidden menu row
+    listItems.push({
+      key: "show-hidden-sessions",
+      placementId: NAV_SIDEBAR_AGENTS_HIDDEN,
+      label: t("sidebar.show_hidden_sessions"),
+      icon: "eye",
+      checked: showHidden,
+      keepOpen: true,
+      divider: true,
+      onSelect: withUse(NAV_SIDEBAR_AGENTS_HIDDEN, () => { toggleShowHiddenAgents(); hover(null); }),
+    });
+  }
 
   const visibleSelectableSessions = useMemo(() => {
     if (folded || snapshot) return [];
@@ -2785,7 +2880,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       ...(recentFolded ? [] : recent),
     ];
   }, [folded, snapshot, loadingPreview, previewListed, pinnedFolded, pinnedAgents, chatList, chatListUnpinned, shownGrouping, tabMachine, active, idleFolded, idle, loose, unpinned, recentFolded, recent]);
-  const selectionScopeKey = `${scope.id}|${shownGrouping}|${chatList}|${filter}|${machineTab}|${botmuxHidden}|${JSON.stringify(dimFilters)}`;
+  const selectionScopeKey = `${scope.id}|${shownGrouping}|${chatList}|${filter}|${machineTab}|${botmuxHidden}|${showHidden}|${JSON.stringify(dimFilters)}`;
 
   return (
     <div data-sidebar-agents data-ui-placement={NAV_SIDEBAR_AGENTS_SECTION} ref={groupsRef}>
@@ -2808,11 +2903,11 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         {!folded && agentsPlacement.showPinnedChip && <PinnedAgentsButton onNavigate={onNavigate} sessions={pinnedChipSessions} placementId={NAV_SIDEBAR_AGENTS_PINNED_CHIP} />}
         {!folded && <QuickSortButton sort={sort} hover={hover} />}
         {/* Filter and fold all are rows of the ⋯ (2026-12-02), which carries the filters' count (#6589) */}
-        {agentsPlacement.showDisplay && <ListMenuButton buttonRef={listButton} open={Boolean(listMenu.anchor || filterMenu.anchor)} onClick={listMenuClick(listMenu, filterMenu)} filter={{ filters: dimFilters, chatList }} placementId={NAV_SIDEBAR_AGENTS_DISPLAY} />}
+        {agentsPlacement.showDisplay && <ListMenuButton buttonRef={listButton} open={Boolean(listMenu.anchor || filterMenu.anchor)} onClick={listMenuClick(listMenu, filterMenu)} filter={{ filters: dimFilters, chatList }} showHidden={showHidden} placementId={NAV_SIDEBAR_AGENTS_DISPLAY} />}
         {add && !snapshot && agentsPlacement.showAdd && <AgentsAdd onNewAgent={onNewAgent} onNavigate={onNavigate} className={TITLE_ICON_TOUCH} placementId={NAV_SIDEBAR_AGENTS_ADD} />}
       </div>
-      <Collapse open={!folded} sidebarFold>
-        <FilterBar selection={filter} counts={filterTotals} pending={pagedTransport && !loaded && !snapshot} onChoose={choose} />
+      <Collapse open={!folded} sidebarFold onSettled={settleHeaderClose}>
+        <FilterBar selection={filter} counts={filterTotals} pending={pagedTransport && !hasFull && !snapshot} onChoose={choose} />
         {tabbed && <MachineTabs machines={machineTree} all={machines} selection={tabMachine ? machineTab : ""} onChoose={chooseMachineTab} />}
       </Collapse>
       </div>
@@ -2822,16 +2917,17 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
         <Menu anchor={listMenu.anchor} onClose={listMenu.close} align="right" items={listItems} />}
       <AgentFilterMenuHost menu={filterMenu} filters={dimFilters} onChange={setDimFilters} facets={facets} chatList={chatList} onToggleChatList={toggleChatList} />
       <FoldScope.Provider value={AGENTS_FOLD}>
-      <Collapse open={!folded} sidebarFold unclipped>
+      <Collapse open={!folded} sidebarFold unclipped onSettled={settleBodyClose}>
       <div inert={folded || undefined} className={snapshot && !loadingPreview ? "opacity-80" : undefined}>
       {selectionBar}
       {snapshot && !loadingPreview && <SnapshotNote at={snapshot.at} offline={hubUnreachable} />}
       {/* what filters the list, only while something does: the chips and Reset, Search as Code's plan bar */}
       {parts && facets && filterChipsShown(dimFilters) && <parts.AgentFilterChips filters={dimFilters} onChange={setDimFilters} facets={facets} plan={searchPlan} />}
+      {hiddenSidebarPlacement.showHiddenSessions && showHidden && !snapshot && <div className="px-1"><ShowHiddenSessionsNotice data-ui-placement={NAV_SIDEBAR_AGENTS_HIDDEN} onHide={() => setShowHiddenAgents(false)} /></div>}
       {filter === "unread" && legacyAgentIntroducedUnread > 0 && <Suspense fallback={null}><AgentIntroducedUnreadControl count={legacyAgentIntroducedUnread} showing={showHiddenAgentIntroduced} onToggleShowing={() => setShowHiddenAgentIntroduced((v) => !v)} /></Suspense>}
       {/* "herdr is not running on <computer>" with "Start" (#1916): before a message to an agent there fails */}
       {/* a GitHub star, once this browser started enough Agents and nothing waits (#5761) */}
-      {!folded && <HerdrNotices />}
+      <HerdrNotices />
 
       {agentsPlacement.showMarkAllSeen && unreadShown.length > 0 && !snapshot && (
         <MarkAllSeenButton count={unreadShown.length} onClick={() => setConfirmSeen({ list: unreadShown, release: shown })} />
@@ -2984,17 +3080,19 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
       )}
       {snoozeSidebarPlacement.showSnoozed && snoozedAgents.length > 0 && <SidebarOrderMark title={t("sidebar.snoozed_section")} sessions={snoozedAgents} />}
       {snoozeSidebarPlacement.showSnoozed && snoozedAgents.length > 0 && (
-        <SnoozedAgentsSection
-          data-ui-placement={NAV_SIDEBAR_AGENTS_SNOOZED}
-          sessions={snoozedAgents}
-          folded={snoozedFolded}
-          onToggle={toggleSnoozed}
-          activeKey={activeKey}
-          reg={reg}
-          hover={hover}
-          go={go}
-          onRowMenu={onRowMenu}
-        />
+        <Suspense fallback={null}>
+          <SnoozedAgentsSection
+            data-ui-placement={NAV_SIDEBAR_AGENTS_SNOOZED}
+            sessions={snoozedAgents}
+            folded={snoozedFolded}
+            onToggle={toggleSnoozed}
+            activeKey={activeKey}
+            reg={reg}
+            hover={hover}
+            go={go}
+            onRowMenu={onRowMenu}
+          />
+        </Suspense>
       )}
       </div>
       </Collapse>
@@ -3063,7 +3161,10 @@ function PinnedRows({ sessions, movable, render }: { sessions: Session[]; movabl
         data-pin-row={key}
         draggable
         onDragStart={(e) => {
-          startSplitDrag({ kind: "session", mid: s.machine_id, sid: s.session_id, title: s.title }, e.dataTransfer);
+          startSplitDrag(
+            { kind: "session", mid: s.machine_id, sid: s.session_id, ...(s.assistant ? { assistant: true } : {}), title: s.title },
+            e.dataTransfer,
+          );
           e.dataTransfer.setData("text/plain", key);
           setDrop({ key, over: key, after: false });
         }}

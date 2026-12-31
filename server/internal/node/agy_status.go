@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -12,7 +13,8 @@ import (
 // Tests in agyoutside_test.go replace this read; production queries conversation_summaries.db.
 var agySummaryStatusFn = readAgySummaryStatus
 
-func (n *Node) agyStatus(id string, a host.Agent, now time.Time) string {
+func (c agyCLI) status(id string, a host.Agent, now time.Time, _ *listRound) string {
+	n := c.n
 	return agy.ResolveLiveStatus(
 		a.AgentStatus,
 		n.workSent.recent(a.PaneID, now),
@@ -51,5 +53,5 @@ func agySummaryIdle(ctx context.Context, root, conversation string) bool {
 }
 
 func readAgySummaryStatus(ctx context.Context, root, conversation string) (string, bool, error) {
-	return agy.ReadSummaryStatus(ctx, codexSQLiteProgram, root, conversation)
+	return agy.ReadSummaryStatus(ctx, codexhistory.SQLiteProgram, root, conversation)
 }

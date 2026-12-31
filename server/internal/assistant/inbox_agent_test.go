@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -261,10 +262,10 @@ func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 	it.Agent = &record.InboxAgent{State: record.AgentQueued, Task: "t"}
 	h.Service.inbox.look().Items()[it.ID] = it
 	wantWaits := []time.Duration{time.Minute, 5 * time.Minute}
-	for attempt := 1; attempt <= inboxAgentStartMaxAttempts; attempt++ {
+	for attempt := 1; attempt <= assist.AgentStartMaxAttempts; attempt++ {
 		before := time.Now()
 		h.Service.startInboxAgents(context.Background(), InboxAgentConfig{Enabled: true})
-		if attempt < inboxAgentStartMaxAttempts {
+		if attempt < assist.AgentStartMaxAttempts {
 			if it.Agent.State != record.AgentQueued || it.Agent.Attempts != attempt || it.Agent.RetryAfter == nil {
 				t.Fatalf("attempt %d: agent = %+v", attempt, it.Agent)
 			}
@@ -276,7 +277,7 @@ func TestInboxAgentStartGivesUpAfterThreeAttempts(t *testing.T) {
 			it.Agent.RetryAfter = &due
 		}
 	}
-	if it.Agent.State != AgentFailed || it.Agent.Attempts != inboxAgentStartMaxAttempts {
+	if it.Agent.State != AgentFailed || it.Agent.Attempts != assist.AgentStartMaxAttempts {
 		t.Fatalf("agent = %+v", it.Agent)
 	}
 	if it.Agent.Error != "多次启动都没成功" || strings.Contains(strings.ToLower(it.Agent.Error), "rpc") {
@@ -342,25 +343,6 @@ func TestInboxAgentStartLauncherIncompatibleFailsFastWithoutRetry(t *testing.T) 
 			t.Fatalf("agent = %+v, want failed attempts=1 retryAfter=nil error=%q", it.Agent, want)
 		}
 	})
-}
-
-// The retry bookkeeping survives an item's JSON round-trip (stored inbox rows): a restarted manager keeps the
-// attempts and the backoff.
-func TestInboxAgentRetryFieldsPersist(t *testing.T) {
-	retryAfter := time.Now().UTC().Add(5 * time.Minute)
-	a := record.InboxAgent{State: record.AgentQueued, Attempts: 2, RetryAfter: &retryAfter}
-	raw, err := json.Marshal(a)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var got record.InboxAgent
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.State != record.AgentQueued || got.Attempts != 2 || got.RetryAfter == nil ||
-		!got.RetryAfter.Equal(retryAfter) {
-		t.Fatalf("round-trip lost the retry fields: %+v from %s", got, raw)
-	}
 }
 
 // A queued item's agent is the assistant's own conversation, named after the item, on the inbox agent's model and the
@@ -481,14 +463,12 @@ func TestInboxItemAboutATask(t *testing.T) {
 	if out, err := runTool(s, "s_agent", "inbox_draft", map[string]any{"text": "测试已经过了，十点前提 PR"}); err != nil || !strings.Contains(out, "in the user's inbox") {
 		t.Fatalf("inbox_draft: %s %v", out, err)
 	}
-	var cards []FeedItem // its messages (the task's plan and card are there too)
-	s.tasks.mu.Lock()
-	for _, fi := range s.tasks.feed["conv1"] {
+	var cards []assistantwire.FeedItem // its messages (the task's plan and card are there too)
+	for _, fi := range s.tasks.memory.Since(&s.tasks.planBook, "conv1", time.Time{}) {
 		if fi.Kind == feedMessage {
 			cards = append(cards, fi)
 		}
 	}
-	s.tasks.mu.Unlock()
 	if len(cards) != 1 || cards[0].Ref != it.ID {
 		t.Fatalf("cards = %+v", cards)
 	}

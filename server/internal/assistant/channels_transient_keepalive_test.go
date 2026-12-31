@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -38,9 +39,10 @@ func transientFailedItems(errText string) []proto.Item {
 // post-send handoff before Working, then delivers the recovered answer once auto-continue finishes.
 func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 	s, h, sent, r, clock := endedRunHub(t)
+	s.work.switches = &TriageSwitches{TransientRetry: new(true)}
 	f := h.Hub.(*fakeHub)
 	ctx := context.Background()
-	t0 := s.chans.clock()
+	t0 := s.channels().Now()
 
 	const failure = "API Error: 502 Bad Gateway"
 	h.items = transientFailedItems(failure)
@@ -54,7 +56,7 @@ func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 	s.checkChannelRun(r.ID)
 	clock(14 * time.Second)
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run == nil || len(*sent) != 0 {
+	if run, waits := s.channels().Run(r.ID); !waits || len(*sent) != 0 {
 		t.Fatalf("pre-triage window dropped run: run=%v sent=%v", run, *sent)
 	}
 
@@ -86,7 +88,7 @@ func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 		t.Fatalf("expected transientRetryPending=true while WakeAt is scheduled")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run == nil || len(*sent) != 0 {
+	if run, waits := s.channels().Run(r.ID); !waits || len(*sent) != 0 {
 		t.Fatalf("scheduled wake dropped run: run=%v sent=%v", run, *sent)
 	}
 
@@ -115,7 +117,7 @@ func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 		t.Fatalf("expected transientRetryPending=true during post-send handoff window")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run == nil || len(*sent) != 0 {
+	if run, waits := s.channels().Run(r.ID); !waits || len(*sent) != 0 {
 		t.Fatalf("post-send window dropped run: run=%v sent=%v", run, *sent)
 	}
 
@@ -123,7 +125,7 @@ func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "s1", MachineID: "server", Assistant: true, Status: proto.StatusWorking, UpdatedAt: t0.Add(66 * time.Second)})
 	clock(2 * time.Second)
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run == nil || len(*sent) != 0 {
+	if run, waits := s.channels().Run(r.ID); !waits || len(*sent) != 0 {
 		t.Fatalf("working retry dropped run: run=%v sent=%v", run, *sent)
 	}
 
@@ -139,7 +141,7 @@ func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 		t.Fatalf("expected transientRetryPending=false after recovery")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run != nil {
+	if runWaits(s, r.ID) {
 		t.Fatalf("run stayed alive after recovered answer")
 	}
 	if got := sentText(*sent); !strings.Contains(got, "Recovered answer") {
@@ -150,20 +152,21 @@ func TestChannelRunKeepaliveAcrossTransientRetryLifecycle(t *testing.T) {
 // If workTurnEnded never persists a WaitTransient row, the pre-triage window ends at the 45s hard cap.
 func TestChannelRunTransientPreTriageHardCapReleases(t *testing.T) {
 	s, h, sent, r, clock := endedRunHub(t)
+	s.work.switches = &TriageSwitches{TransientRetry: new(true)}
 	f := h.Hub.(*fakeHub)
 	ctx := context.Background()
-	t0 := s.chans.clock()
+	t0 := s.channels().Now()
 	const failure = "API Error: 502 Bad Gateway"
 	h.items = transientFailedItems(failure)
 	sess := transientChannelSession(t0, failure, proto.TurnErrorTransient)
 	f.setSessions("server", sess)
 
-	clock(transientPreTriageCap - time.Second)
+	clock(channelpace.TransientPreTriageCap - time.Second)
 	if !s.transientRetryPending(ctx, "server", sess) {
 		t.Fatalf("expected transientRetryPending=true before pre-triage cap")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run == nil || len(*sent) != 0 {
+	if run, waits := s.channels().Run(r.ID); !waits || len(*sent) != 0 {
 		t.Fatalf("released before pre-triage cap: run=%v sent=%v", run, *sent)
 	}
 
@@ -172,7 +175,7 @@ func TestChannelRunTransientPreTriageHardCapReleases(t *testing.T) {
 		t.Fatalf("expected transientRetryPending=false at pre-triage cap")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run != nil || len(*sent) != 1 || !strings.Contains(sentText(*sent), failure) {
+	if run, waits := s.channels().Run(r.ID); waits || len(*sent) != 1 || !strings.Contains(sentText(*sent), failure) {
 		t.Fatalf("did not release at pre-triage cap: run=%v sent=%v", run, *sent)
 	}
 }
@@ -180,9 +183,10 @@ func TestChannelRunTransientPreTriageHardCapReleases(t *testing.T) {
 // If a delivered continuation never turns the session Working, the post-send window ends at the 30s hard cap.
 func TestChannelRunTransientPostSendHardCapReleases(t *testing.T) {
 	s, h, sent, r, clock := endedRunHub(t)
+	s.work.switches = &TriageSwitches{TransientRetry: new(true)}
 	f := h.Hub.(*fakeHub)
 	ctx := context.Background()
-	t0 := s.chans.clock()
+	t0 := s.channels().Now()
 	const failure = "API Error: 502 Bad Gateway"
 	h.items = transientFailedItems(failure)
 	sess := transientChannelSession(t0, failure, proto.TurnErrorTransient)
@@ -209,12 +213,12 @@ func TestChannelRunTransientPostSendHardCapReleases(t *testing.T) {
 	s.work.sent[k] = sentAt
 	s.work.mu.Unlock()
 
-	clock(20*time.Second + transientPostSendCap - time.Second)
+	clock(20*time.Second + channelpace.TransientPostSendCap - time.Second)
 	if !s.transientRetryPending(ctx, "server", sess) {
 		t.Fatalf("expected transientRetryPending=true before post-send cap")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run == nil || len(*sent) != 0 {
+	if run, waits := s.channels().Run(r.ID); !waits || len(*sent) != 0 {
 		t.Fatalf("released before post-send cap: run=%v sent=%v", run, *sent)
 	}
 
@@ -223,7 +227,7 @@ func TestChannelRunTransientPostSendHardCapReleases(t *testing.T) {
 		t.Fatalf("expected transientRetryPending=false at post-send cap")
 	}
 	s.checkChannelRun(r.ID)
-	if run, _ := s.channelRunByID(r.ID); run != nil || len(*sent) != 1 || !strings.Contains(sentText(*sent), failure) {
+	if run, waits := s.channels().Run(r.ID); waits || len(*sent) != 1 || !strings.Contains(sentText(*sent), failure) {
 		t.Fatalf("did not release at post-send cap: run=%v sent=%v", run, *sent)
 	}
 }
@@ -328,7 +332,8 @@ func TestChannelRunTransientStopPolicyReleasesImmediately(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, h, sent, r, _ := endedRunHub(t)
-			t0 := s.chans.clock()
+			s.work.switches = &TriageSwitches{TransientRetry: new(true)}
+			t0 := s.channels().Now()
 			h.items = transientFailedItems(tc.errText)
 			sess := transientChannelSession(t0, tc.errText, proto.TurnErrorTransient)
 			if tc.setup != nil {
@@ -340,7 +345,7 @@ func TestChannelRunTransientStopPolicyReleasesImmediately(t *testing.T) {
 				t.Fatalf("%s: expected transientRetryPending=false on second 1", tc.name)
 			}
 			s.checkChannelRun(r.ID)
-			if run, _ := s.channelRunByID(r.ID); run != nil || len(*sent) != 1 || !strings.Contains(sentText(*sent), tc.errText) {
+			if run, waits := s.channels().Run(r.ID); waits || len(*sent) != 1 || !strings.Contains(sentText(*sent), tc.errText) {
 				t.Fatalf("%s: did not release immediately: run=%v sent=%v", tc.name, run, *sent)
 			}
 		})

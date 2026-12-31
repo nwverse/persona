@@ -1,5 +1,6 @@
 import Foundation
 import PersonaWire
+import PersonaExtensionWire
 
 // Interaction, question, resolution, and terminal screen-dialog wire models split from Models.swift.
 
@@ -158,6 +159,64 @@ nonisolated enum AnswerApp: Hashable, Sendable {
     }
 }
 
+/// The additive `message_preview` of a single outward send/reply (server `proto.ApprovalMessagePreview`). Only the
+/// fields the approval card reads are decoded; the rest of the wire object is ignored.
+nonisolated struct ApprovalMessagePreview: Codable, Hashable, Sendable {
+    var channel: String?
+    var targetName: String?
+    var targetID: String?
+    var mentions: [String]?
+    var subject: String?
+    /// Quoted reply context as the hub formats it (sender and text).
+    var replyPreview: String?
+    /// Message body preserving newlines; empty when the send has no text (for example attachment-only mail).
+    var body: String?
+    var attachments: [String]?
+    /// True only when the body exceeded the server's extraction/transport cap.
+    var truncated: Bool?
+    var truncationReason: String?
+    /// Original rune count when known; absent when extraction was incomplete, so the UI must not invent a number.
+    var originalRunes: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case channel, subject, body, attachments, truncated, mentions
+        case targetName = "target_name"
+        case targetID = "target_id"
+        case replyPreview = "reply_preview"
+        case truncationReason = "truncation_reason"
+        case originalRunes = "original_runes"
+    }
+
+    /// Recipient name, falling back to the id when the hub sent no resolved name.
+    var targetDisplay: String? {
+        let name = targetName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !name.isEmpty { return name }
+        let id = targetID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return id.isEmpty ? nil : id
+    }
+
+    var visibleMentions: [String] {
+        (mentions ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            // The hub may send labels already prefixed with "@" (for example "@all"); the card adds its own "@".
+            .map { $0.replacingOccurrences(of: "^@+", with: "", options: .regularExpression) }
+            .filter { !$0.isEmpty }
+    }
+
+    var replyDisplay: String? {
+        let reply = replyPreview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reply.isEmpty ? nil : reply
+    }
+
+    /// Whether the preview carries canonical context rows (recipient, mentions, reply, subject, attachments, body).
+    var hasVisibleContent: Bool {
+        targetDisplay != nil || !visibleMentions.isEmpty || replyDisplay != nil
+            || subject?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            || !(attachments ?? []).allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            || (body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
+}
+
 nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var machineID: String
@@ -190,7 +249,15 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
     var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
+    /// The bot whose chat asks, as on that chat's session (`Session.bot`, #50237). Absent on other cards and from older hubs.
+    var bot: SessionBot? = nil
     var answerDelivery: String?
+    /// RFC 3339 timestamp when the hub queued this interaction's answer (#19397).
+    var answerQueuedAt: Date? = nil
+    /// Stable preflight reason code explaining why a queued answer is waiting (#19397).
+    var answerWaitReason: String? = nil
+    /// Whether the manager can interrupt the current turn to deliver the queued answer now (#19397).
+    var canInterruptAnswer: Bool? = nil
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
     var planThen: String?
@@ -216,6 +283,11 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var lintReport: VoiceLintReport? = nil
     /// Canonical LF-normalized SHA-256 digest of the server-frozen outbound draft.
     var draftSHA256: String? = nil
+    /// Canonical preview of a single outward message (body, attachments and truncation). Server-owned; nil on older
+    /// hubs and on calls the gate cannot parse unambiguously. The card's `summary` never substitutes for this body.
+    var messagePreview: ApprovalMessagePreview? = nil
+    /// Trusted server flag for an outward write; runtimes and nodes cannot declare it. Absent on older hubs.
+    var outwardWrite: Bool? = nil
     /// The card's class and its secondary actions as the hub declares them (#24198, `CardActions`); absent from a hub
     /// before it, and from one in a shape this build cannot read: the app's own rules then.
     var card: PendingCard? = nil
@@ -252,7 +324,10 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
     /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards, and
     /// cards marked `requires_review`.
-    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval || requiresFullCardReview }
+    var requiresInput: Bool {
+        requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval
+            || requiresFullCardReview || outboundMessageReview?.isBlocked == true
+    }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -416,10 +491,11 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var screenDialog: ScreenParser.Dialog? { dialog?.parsed ?? screen.flatMap(ScreenParser.dialog) }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
+        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager, bot
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
+        case answerQueuedAt = "answer_queued_at", answerWaitReason = "answer_wait_reason", canInterruptAnswer = "can_interrupt_answer"
         case terminalOnly = "terminal_only", answerIn = "answer_in", questionSourceUnavailable = "question_source_unavailable"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
@@ -434,6 +510,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
              ownerProposal = "owner_proposal", noExpiry = "no_expiry", ownerApprovalPhrases = "owner_approval_phrases",
              noHandBack = "no_hand_back", requiresReview = "requires_review", senderOptions = "sender_options", defaultSender = "default_sender",
              editableText = "editable_text", lintReport = "lint_report", draftSHA256 = "draft_sha256",
+             messagePreview = "message_preview", outwardWrite = "outward_write",
              card, contextView = "context_view",
              reviewReport = "review_report", reviewCount = "review_count", reviewBlockingCount = "blocking_count",
              reviewerSessionID = "reviewer_session_id", reviewerLauncher = "reviewer_launcher",
@@ -469,7 +546,11 @@ nonisolated extension Interaction {
             answerIn = nil
         }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
+        bot = c.decodeLossyIfPresent(SessionBot.self, forKey: .bot)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
+        answerQueuedAt = Self.decodeAnswerQueuedAt(in: c)
+        answerWaitReason = c.decodeLossyIfPresent(String.self, forKey: .answerWaitReason)
+        canInterruptAnswer = c.decodeLossyIfPresent(Bool.self, forKey: .canInterruptAnswer)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
         toolInput = try c.decodeIfPresent(JSONValue.self, forKey: .toolInput)
@@ -521,6 +602,8 @@ nonisolated extension Interaction {
         // Lenient voice-lint decode: an unrecognized or malformed payload never drops the card.
         lintReport = c.decodeLossyIfPresent(VoiceLintReport.self, forKey: .lintReport)
         draftSHA256 = c.decodeLossyIfPresent(String.self, forKey: .draftSHA256)
+        messagePreview = c.decodeLossyIfPresent(ApprovalMessagePreview.self, forKey: .messagePreview)
+        outwardWrite = c.decodeLossyIfPresent(Bool.self, forKey: .outwardWrite)
         // One in a shape this build does not know never takes the card with it.
         card = c.decodeLossyIfPresent(PendingCard.self, forKey: .card)
         reviewReport = try c.decodeIfPresent(String.self, forKey: .reviewReport)
@@ -535,6 +618,7 @@ nonisolated extension Interaction {
             reviewKind = nil
         }
         reviewContentHash = try c.decodeIfPresent(String.self, forKey: .reviewContentHash)
+        if isWithheld { self = withheld() }
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -557,7 +641,11 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
         try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
+        try c.encodeIfPresent(bot, forKey: .bot)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
+        try c.encodeIfPresent(answerQueuedAt, forKey: .answerQueuedAt)
+        try c.encodeIfPresent(answerWaitReason, forKey: .answerWaitReason)
+        try c.encodeIfPresent(canInterruptAnswer, forKey: .canInterruptAnswer)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)
         try c.encodeIfPresent(toolInput, forKey: .toolInput)
@@ -604,6 +692,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(editableText, forKey: .editableText)
         try c.encodeIfPresent(lintReport, forKey: .lintReport)
         try c.encodeIfPresent(draftSHA256, forKey: .draftSHA256)
+        try c.encodeIfPresent(messagePreview, forKey: .messagePreview)
+        try c.encodeIfPresent(outwardWrite, forKey: .outwardWrite)
         try c.encodeIfPresent(card, forKey: .card)
         try c.encodeIfPresent(reviewReport, forKey: .reviewReport)
         try c.encodeIfPresent(reviewCount, forKey: .reviewCount)
@@ -613,6 +703,21 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(reviewerModel, forKey: .reviewerModel)
         try c.encodeIfPresent(reviewKind, forKey: .reviewKind)
         try c.encodeIfPresent(reviewContentHash, forKey: .reviewContentHash)
+    }
+
+    /// Empty, unparseable, or placeholder (e.g. Go zero-time) timestamps decode as nil rather than failing the
+    /// interaction or falling back to the 1970 epoch, so older or malformed records never invent an elapsed duration.
+    private static func decodeAnswerQueuedAt(in c: KeyedDecodingContainer<CodingKeys>) -> Date? {
+        guard c.contains(.answerQueuedAt), (try? c.decodeNil(forKey: .answerQueuedAt)) != true else { return nil }
+        if let raw = try? c.decode(String.self, forKey: .answerQueuedAt) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let date = JSON.parseDate(trimmed), date.isMeaningful else { return nil }
+            return date
+        }
+        if let date = try? c.decode(Date.self, forKey: .answerQueuedAt), date.isMeaningful {
+            return date
+        }
+        return nil
     }
 }
 
@@ -795,6 +900,7 @@ nonisolated struct Resolution: Codable, Sendable, Equatable {
 
     static let dismissed = Resolution(dismiss: true)
     static let cancelled = Resolution(cancel: true)
+    static let interruptAndDeliver = Resolution(action: AnswerDelivery.interruptAndDeliverAction)
 
     static func permissionAllow(
         always: Bool = false,

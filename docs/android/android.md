@@ -185,15 +185,23 @@ Overview serves people checking their day. Computers uses the live machine roste
 for CPU (weighted by cores) and memory (used bytes over capacity). Tokens uses the last of the server's seven daily
 buckets for today's total, including cache reads and writes. Knowledge uses the selected assistant's completed entry
 counts, with a separate counting state. It appears only when the knowledge page is available. Its document and project
-figures are subsets of the total. The calendar prioritizes a meeting in progress, then the next meeting or scheduled item.
+figures are subsets of the total.
 
-Today lists the selected main chat's cached Today meetings, dated open tasks, the optional personal calendar and enabled
-routines. A personal item present in both sources has one row. The schedule uses the server's occurrence times, omits
-the pending skip and labels the latest run with its reported phase. Personal To-dos opens in Day from the calendar tile.
-Without that module the tile opens Tasks, or Scheduled tasks when Tasks is unavailable. The sidebar keeps its usual
-list default. Pull to refresh retries independent reads. Failed reads retain the last good values within the same day
-and assistant. Switching assistants clears them. The existing arrangement and folds still govern Needs you, Unread,
-In progress and extensions.
+Calendar (#49807) shows an ongoing or upcoming calendar event. With the Events pages available, Overview reads
+the selected assistant's synced `GET /api/v1/kb/events` list on entry, resume, reconnect and pull to refresh.
+The list covers multiple days, so it stays out of the metrics poll. The phone uses the event span in its local day,
+including an overnight event. A synced list can lag the provider. Its empty state describes synced events only.
+The latest successful list sets the status even when a cached Today card reports a different state (#49846).
+If some events lack dates, Calendar keeps the dated entries and explains that the day may be incomplete.
+A failed read says the calendar is unavailable. A transient failure can keep a dated result with a warning.
+
+Today combines those events with the main conversation's already delivered Today meetings, dated open tasks,
+personal deadlines and enabled routines. A matching event opens the assistant's Events detail from either place.
+A meeting known only to Today shows its title and times. With no upcoming event the tile opens Events, or the main
+conversation when Events is absent. Reading Overview never creates a Today card. Personal items keep their own
+detail and appear once. Routines use the server's occurrence times, omit the pending skip and show the latest run's
+reported phase. The sidebar, arrangement and folds keep their existing defaults. Changing day, time zone or
+assistant resets the morning reads.
 
 People using Agents can enable Highlights in Settings › Labs and select it from the grouping menu. That selection is
 local to this phone, pairing and assistant. It never overwrites the shared grouping. The visible page reads
@@ -542,14 +550,20 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   its own). Restore goes back to the default.
 - **Rows** (`AgentsBots.kt`, drawn by `AgentBotRow`): the bot's letter on its own hue with its agent's mark, its name, and
   one line of what matters now: the question it asks (else Needs you), Working, Paused, Offline when its computer is out of
-  reach, or its newest words (else what it is for). At the end how many of its items need the user, else when it was last
-  active. The state, words and counts are the hub's, the app works out none (`AgentBot.line` in `core:domain`); a state it
+  reach, or its newest words (else what it is for). At the end how many of its items need the user, only while it waits, else
+  when it was last active. Bots of one name say which computer each is on, after the name (`likeNamedBots`). The state, words and counts are the hub's, the app works out none (`AgentBot.line` in `core:domain`); a state it
   does not know reads as idle, a row it cannot read is left out alone. TalkBack reads a row as one sentence: the name, the
   state, the count, the words. A row is as high in every language and state, so an answer never moves the list under it.
-- **A tap** opens the computer's ordinary Agent chat (`ChatRoute` of `machineId` and `sessionId`), also when the list's own
+- **Questions (#50240)**: each question a bot waits on (`bot.waiting`) is a row of its own under the bot
+  (`AgentBotQuestionRow`): what it asks and the chat that asked, with "Closed" and "Answer it in Orca" where they hold; the
+  bot's line then says only Needs you. A tap opens that very chat, whose cards stand above its composer (`questionRoute`); the
+  question's own id is the hub's and names no card. A closed chat is folded under the main one on the hub, so it opens with
+  `ChatRoute.side`, as a page of its own. A question without a session is read here and says to answer
+  in Orca; it never opens the main chat instead. A hub that sends no `waiting` keeps the question on the bot's own line.
+- **A tap** on the bot opens its main chat, the computer's ordinary Agent chat (`ChatRoute` of `machineId` and `sessionId`), also when the list's own
   settings leave that session out; while no list has the bot's chat, a notice says that it is not open on that computer.
-  Beside an open chat (in the merged sidebar and in the separate tablet/wide list) one row is lit: the bot's row when it
-  was opened from there or when the list left its Home Chat out, else the chat's own row.
+  Beside an open chat (in the merged sidebar and in the separate tablet/wide list) one row is lit: the bot's row, or the
+  question's, when it was opened from there or when the list left its Home Chat out, else the chat's own row.
 - **Home Chats and the Bot mark (#42034)**: the hub stamps bot sessions with `Session.bot` (`{"id", "name", "home"}` in
   `core:contracts`; an absent, empty or malformed object decodes to none, so older servers behave as before). While the Bots
   section is shown, any session with `bot.home == true` whose bot has a row in the section (`coveredBotHomesForList` in
@@ -566,9 +580,14 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   search results, and in the Forward sheet), its row draws a neutral **Bot** tag (`JTag` with decorative
   `PersonaIcons.personalAgents`, localized in `en`, `zh-Hans`, `ja`, spoken by TalkBack). Search matches `Session.bot.name`
   as well as the session's title so a bot's chat is found either way.
-- **Order and filters**: the hub's order. The computer filter, the hub group and the current assistant apply; the search
+- **Order and filters**: `agentBotOrder` in `core:domain`, the order every client keeps: those that wait first, then pinned
+  (the pins the web and the iPhone set, `GET /api/v1/agents/prefs`), then the newest activity, then the row's id and its
+  computer. It holds across restarts, paired hubs and a hub that lists them in no order; a pin that cannot be read keeps the
+  last known ones. The computer filter, the hub group and the current assistant apply; the search
   matches a bot's name and reads its conditions (`state:`, `machine:`, `since:`) as for a session; Needs you keeps the bots
-  that wait for the user, and any other quick filter leaves the section out (while keeping All's covered Home Chats out of
+  that wait for the user and its number is the tab badge's: a side chat has its own row under Needs you, and to these are
+  added the rows the badge counts and the list leaves to the section (`waitingBotsBeside`). A folded side chat waits in the row it is
+  folded into, and a chat the badge leaves out (muted, quiet, held, archived) is not added, though its line under the bot stays. Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
   those filtered lists and counts), as History and the Agent console's Running do.
   The heading (`AgentTreeHeader`) counts the bots and those that need the user or work, and folds them; the fold is kept on
   this phone for every grouping (`agents-bots-folded`), Collapse All and Expand All take it along, and a search opens it as
@@ -581,12 +600,129 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   without bots has no section. `AgentBotsState` combines atomically inside `AgentsViewModel.projectedPage`, reusing cached
   list projections (`ListBuildCacheKey`) when only a bot's display fields or fold change so display updates build no list
   and the list never waits for a slow bot flow; while the list is scrolled it holds still with it, except for what starts
-  or stops needing the user (`landCritical`). Several paired hubs list their bots hub after hub (`mergedAgentBots`), the
+  or stops needing the user (`landCritical`). Several paired hubs' bots are one list (`mergedAgentBots`), the
   computers' ids carrying the group's suffix and the bot's own id, which its hue goes by, left as it is.
 - Tests: `ModelsTest`, `AgentBotsContractTest`, `HttpAgentBotsTest`, `AgentBotsRepositoryTest`, `AgentBotsTest` (`core:domain`),
   `AgentsBotsTest`, `AgentsBotsUiTest`, `GroupAgentBotsTest`; screenshots `AgentsBotsShotsTest` (every style, light and dark,
-  phone and wide window, folded, one bot and twelve, one without an open chat, zh-Hans and ja, Chinese bot Home Chats shown
-  and hidden, large text, in `build/bots-shots/`).
+  phone and wide window, folded, one bot and twelve, questions, one without an open chat, zh-Hans and ja, Chinese bot Home
+  Chats shown and hidden, large text, in `build/bots-shots/`).
+
+### A bot's chats (#50240)
+
+Who it serves: the same people, once a bot talks to them in more than one chat.
+
+- **Whose chat it is**: the header of a bot's chat is titled by the bot, and the line under it names the chat: Main chat, or the
+  chat's own title, then the computer (`Session.botName`, `SessionBot.chatLabel`). Its cards say the same in Needs you, the
+  Inbox and notifications: "Helper asks you a question", then the chat. The listed session says whose chat it is and whether it is
+  the main one; only for a chat outside the listed page does the card's own `Interaction.bot` say it.
+- **What a card calls the chat**: the title on the hub's present card and nothing else. The hub decides what a card may say, so a
+  chat the lists name can have a card without a title, or with a general word for one ("Persona", "Claude Code"), which is dropped
+  where the card is read. The card then says the bot's name alone: no screen takes the session's title, the picker's or an earlier card's in
+  its place. `Interaction.named` and `botCardName` in `core:domain` are that rule for Needs you, the Inbox, the blank page, the request
+  form, the assistant's trays, the capsule and the headset's overview. The line of a question under its bot has the name
+  the bot's present row gives the chat (`waiting[].chatTitle`), or says "Asked in another chat": the hub takes that name back by the
+  same policy, and no session, picker, card or earlier row stands in for it. A card without a title takes it away too, for a hub that does
+  not do so in the row yet. Notifications and shortcuts show the hub's card as it is.
+  Other agents' cards are named as before.
+- **A card that comes again**: the hub sends a waiting card again when what it is called changes. It is replaced where it stands (the
+  same id and `created_at`), alerts nobody, and what is being written in it stays, also on a page that keeps no drafts. An open sheet
+  and the kept list follow it, and a notification on the shade is drawn again silently (`Notifier.retitle`), also after a
+  reconnect that missed the change. One the user has dismissed stays gone. A request is drawn by the notification settings of the
+  hub group it is from, never by the selected group's (`NotificationPreferencesSource.knownPreferences`): where those are not at hand, its
+  old title goes at once and the lock screen shows no details until that group, asked then, allows them.
+- **A new main chat**: when the bot starts another main chat, the page of the old one stays where it is, with its draft, and a
+  notice under the header says so with **Open new main chat** (`rememberChatBot`, `replacedHome`). Nothing is retargeted. The page
+  remembers that it showed the main chat over a rotation and a restart. The hub then folds the old chat under the new one,
+  which would make an ordinary route show the parent: `rememberStaysOnBotChat` keeps a bot's chat that was open here as the page
+  it is. The new main chat is itself listed under the old one for a moment, so the notice and the picker open every chat as a page
+  of its own (`ChatRoute.side`), and one Back returns to the draft.
+- **Who gets an answer**: the bot's computer decides that as the answer reaches it. The chat that asked gets it while it is open,
+  else the bot's open main chat does; messages, files and drafts always stay with the chat they were written in. The app only says
+  so, and only from the chat's own row in the live list, by its machine and session: `offline` is closed, anything else is open
+  (`mainChatAnsweredFor`). The question's own mark (`waiting[].closed`) and the fold follow that row and are not asked. Said are the
+  page's notice, the card on the Agents page and its sheet. Nothing is said without that row, without one open main chat of that bot
+  in the list, when the bot's row names another one, for a card that is no question and for one only the bot's app answers. A
+  message sent from here opens the chat again before the list knows: from the tap on Send until its row is open, nothing is said
+  either, on any page (`AgentBots.reopening`).
+- **A chat nobody has named** (`bot.untitled`): its title is only the word its app shows, "Home" or "Grok Chat". It is dropped where
+  a session or a card is read, so no list, search, rename or export takes it for a name, and `Session.displayTitle` says New chat, or
+  Earlier chat once it is closed. The app never compares a session's title: a chat its owner called Home keeps that name, and an older hub's
+  titles are shown as they are. The picker shows the last words asked in such a chat, which the hub lists for it.
+- **Bot chats** (`core/conversation.bot-chats`, `ConversationHeaderAction.BotChats`): the picker of one bot's chats, **off by
+  default**. **Settings › Appearance › Interface layout › Conversation header › Bot chats** puts it in the header or in ⋯. It is
+  offered only in a chat whose bot the hub lists with `chatsAvailable`, by the same id on the same computer. Questions and the
+  notice above need no such choice.
+- **The picker** (`BotChatsSheet.kt`): the main chat, then the others in the hub's order; automatic runs and closed chats are
+  folded with their counts, a closed run among the closed. A tap opens that chat's own session. A closed chat without a session
+  is opened on its computer first when the hub says it can be (`canOpen`), else it says to open it in Orca. The sheet reads the list when
+  it opens, after a reconnect and when the bot's chats change; offline it stays to look at and starts nothing.
+- **New chat** starts a chat with the bot itself, never an ordinary Agent in its folder. It shows only when a list read on this
+  connection says `canCreate`, as a row under the main chat like the iPhone's; otherwise the sheet says to start chats in Orca. One start is one id
+  (`BotChatsRepository`): claimed on disk before it is asked for (`OneShotOperationJournal`, its own `bot-chats` file), shared
+  by every tap while it runs, kept through a timeout, a dropped connection, a rotation and a restart, and let go only once the
+  page has the chat. After a start without an answer the row reads **Try the new chat again** and finishes that same one. A refusal
+  (400, 403, 404) ends a start only at its first attempt. After an attempt without an answer it says what holds now (the computer
+  is away, a permission changed) and not that no chat was made: the id stays, for that bot on that computer and this pairing
+  alone, the list is read again, and only a tap on the same row asks once more. When
+  the hub cannot tell what became of it (409) that start is over (`BotChatUnresolved`, kept over a restart): its id is never
+  sent again, the list is read again, and the user picks the chat or chooses **Start another**, which alone makes a new id.
+- **Data**: `GET` / `POST /api/v1/agents/sessions/{id}/chats` and `POST …/chats/open` (`HttpBotChats`). An answer that names
+  another computer, bot or chat is a failure and opens nothing. With several hubs each asks its own (`BotChats.inGroup`).
+- Tests: `HttpBotChatsTest`, `BotChatsRepositoryTest`, `BotChatsTest` (`core:domain`), `BotChatsSheetTest`, `ChatBotsTest`,
+  `GroupAgentBotsTest`; screenshots `BotChatsShotsTest` in `build/bot-chats-shots/`.
+
+### A bot handled in Orca only (#51008)
+
+Who it serves: people who blocked the folder of one of their bots on its computer. The owner's decision is that such a bot is handled
+in Orca only. The hub decides it and refuses the rest (docs/protocol/protocol.md "Agent directory visibility"); the app says so and
+offers nothing that would be refused.
+
+- **What says it**: `bot.blocked` on the bot's row, on a session or on a card, HTTP 403 with the code `bot_blocked`, and the `error`
+  frame that a new subscription to its chat gets, with that code. Nothing else: not a missing field, an empty list, a computer that is away,
+  a Hide rule, another 403, a chat that fails to load or falls silent, or an older hub. A subscription that was open gets no word of its
+  own, so an open page follows the bots' rows. An `agents` event names the rows that changed; one that the list leaves out, since the
+  user took the bot off it, is read by itself (`AgentBotsApi.row`). It holds for one bot id on one computer of one hub group, never for a name (`BotRef`, `OrcaOnly` in `core:contracts`).
+- **What each word is about**: the bot's own row, for the bot with all of its chats. A card, a refusal and the `error` frame, for the one
+  chat they name: it can work in a blocked folder while its bot's is free. Such a chat is held at once and alone, and the bots' rows are
+  asked for, also while no page follows them, since the whole bot may be blocked (`OrcaOnlyBook.doubt`).
+- **One state per hub group** (`OrcaOnlyBook`, kept by `AgentBotsRepository` on the phone as `bots-in-orca`). Rows, pushes and refusals
+  overtake each other, so a row frees a bot only when it was asked for after the last word that held it, and so does a chat that was gone
+  from the list and is back. A failed read, an empty list and a restart change nothing. A chat opens again only once the hub offers it: in
+  the list, in the bot's own list of chats or by the chat's own row, both asked for when the bot is free again or the list of sessions has
+  changed, and by its bot's row (`sessionId`) unless a word was about the chat itself. Its own row also says whose a chat is that was
+  refused while no list here had it, and offers nothing before the bot was said to be free: it can be older than the block. A bot entered
+  by hand has a row without any `bot` while it is free, so the row that said it is blocked is remembered and says the lift too.
+- **The bots' rows** keep their name, state, counts and place, without their words. A tap says to handle the bot in Orca.
+- **An open chat** (`rememberBotInOrca`, `BotInOrcaPage`, in `ShellChat` and `ChatDestination`): the page stays where it is, with a neutral
+  notice in place of the conversation, the composer, the cards, the pickers and the files and terminal over it. There is no button to
+  Orca. The draft and the messages that did not go can be read and copied. `HubChatRepository` stops following the chat at once and
+  gives out none of what it has; what is on the disk stays. The page follows the bots, so it opens again by itself, with its draft.
+- **Cards** stay with their id, place and count, to read only and without what they ask (`Interaction.inOrcaOnly`, made from the few fields
+  that say which card it is, so a new field stays out by itself). The owner decided that only the hint that the bot waits and the count
+  remain, so a hub may send such a card without its content: it is the same card here as one with it. The mark says it, never what is missing. `HubInteractionCenter` refuses every answer before it is sent, however
+  old the screen it was given on. A refused answer is no answer. The hub's next word on a card opens it again, not the bot's row.
+  A hub or a computer that starts again meanwhile does not put the card up any more, also not after the block: it goes with the next list and
+  is never brought back from what the phone kept, and nothing calls it answered. The bot's row still counts it.
+- **Notifications**: a request on the shade is drawn again without its words and buttons, silently and as old as it was; none is
+  posted for one that is not there yet. A direct reply sends nothing and brings the request back to read only. If the hub is the first to
+  refuse, the claim is given back, since nothing was answered. A button of a request that is no longer listed says where it is
+  answered, not that it was handled. A finished turn's notification of such a chat is taken away.
+- **Messages** (`OutboxMessageSender.connectBots`): what waits to be sent is taken off the queue as the block comes, also while offline, and
+  never goes by itself afterwards; it stands as not sent, for the user to send. `bot_blocked` is about one try: after one whose outcome is
+  not known, also one the user sent again, the message stays "needs review" under its id and is not sent again. Its receipt on the hub may
+  still settle it (`MessageRequest.receiptOnly`); the chat is not read for that. A share still in the queue uploads nothing.
+- **New chats** keep to the rules above for a refusal: a first try is over, one after an unknown outcome keeps its id.
+- **Lists that still have such a session** (often for a moment: a refusal, a card or the bot's row can come before the list) show it by
+  the bot's name, with its state, place and counts, without words and actions (`Session.inOrcaOnly`). `OrcaOnlyContractTest` fills every
+  field a session has, every kind of `AgentReason` in its view included, and names the few texts that may stay, so a new field fails there
+  until somebody decides. A start has no row and no chat before the phone has read what is blocked (`AgentBotsRepository.known`). Search answers stay on the page while the query does, so both searches
+  (`AgentsViewModel.archivedSearchHits`, `AssistantFullSearch`) take the words away when a bot is blocked later.
+- Tests: `OrcaOnlyContractTest`, `OrcaOnlyRulesTest`, `OrcaOnlyBookTest` (with a hub whose words overtake each other at random),
+  `BotInOrcaTest`, `AgentBotsRepositoryTest`, `BotChatsRepositoryTest`, `BotRefusalsTest`, `BotInOrcaPageTest`, `AgentsBotsTest`,
+  `HttpAgentBotsTest`, `ArchivedAgentsParityTest`, `UnifiedAgentSearchArchivedTest`,
+  `InteractionNotificationPostingTest`, `NotificationExecutionTest`, `PendingRequestCatchUpTest`, `GroupAgentBotsTest`, `PlatformEntryTest`,
+  and `BotInOrcaHubTest`, the app's own runtime and network stack against two made-up hubs that use the same ids;
+  screenshots in `build/bot-in-orca-shots/` and `build/bots-shots/`.
 
 ## Orca worktrees: create, rename and delete (#17054)
 
@@ -680,24 +816,6 @@ Verification: `SettingsSearchTest` pins alias matching and stable destinations; 
 order, assistant switching, real-page phone home/search/empty states in every style and light/dark; model tests check
 Advanced folding and owner-aware selection. Captures produced by these tests are **Native JVM Compose renders**,
 not emulator/handset screenshots, and do not prove system dialogs, background survival or live hub transport.
-
-### One read-only About Version generation experiment (#9694)
-
-The production About group remains the unchanged handwritten `AboutSettingsPage`, including native Version/Build
-reads and `BuildCommit.parse`, short-hash presentation and full-value copy. There is no setting, experiment switch,
-new style, app route, generator initialization or runtime. `android/refract/about/README.md` owns the bounded
-Android-only consumer experiment: one shared Swift Version row, an immutable typed model, direct mapping to the
-existing `JRow` and resources, a source-pinned CLI and a deterministic regenerate-and-diff command. Its generated
-Kotlin and its model adapter live only in `:feature:settings`'s test source set; ordinary debug/release source sets
-exclude them. `AboutVersionRefractTest` calls the generated row for comparison, never as the production fallback.
-Removing the experiment leaves the original screen and behavior intact.
-
-The comparison test requires pixel-identical native/generated rows in Glass, Brief and Board, light/dark,
-en/zh-Hans/ja and standard/2x text, plus a localized missing-version fallback. Existing `AboutBuildCommitTest` and
-`AboutBuildCommitShotsTest` retain native Commit coverage. These are **Native JVM Compose component captures**, not
-emulator/handset, accessibility-service, navigation or performance evidence. The pilot makes no three-platform
-readiness, performance-parity or complete-migration claim. The CLI's second-backend schema-validation output stays
-in temporary storage; no iOS/HarmonyOS destination is created.
 
 ### Large-window Settings presentation and hardware keys
 
@@ -1262,13 +1380,11 @@ metadata; the app never guesses it.
 - **Input**: the Gradle property `-PpersonaBuildCommit`, then the environment variable `PERSONA_BUILD_COMMIT`, then `unknown`. An empty value is
   the same as not set. Any other value must be 7 to 64 hex digits (stored lowercase) or `unknown`; otherwise the build fails, so a branch
   name, a path or a stray space never reaches the APK. Gradle does not run git and reads no private configuration for this.
-- **Who passes it**: `scripts/ci/android.sh` (`PERSONA_BUILD_COMMIT`, else the runner's public `GITHUB_SHA`, else `unknown`);
+- **Who passes it**: `scripts/ci/android.sh` (`PERSONA_BUILD_COMMIT`, else the runner's public `GITHUB_SHA` on APK-producing lanes `full` and `build-apk`, else `unknown` so non-APK lint/test lanes keep `:app` remote Gradle Build Cache keys commit-invariant, #51244, #51345);
   `scripts/release/android_release_worker.py` (the full sha of the checkout it builds, for main and version-tag builds alike);
   `scripts/app/android.sh release` (this repository's `HEAD`, `unknown` when it cannot be read). Debug, test, lint and shots builds
   pass nothing and show Unknown, unless the caller sets the property or variable. A working tree with uncommitted changes still shows
-  its `HEAD`; the local release does not add a dirty mark. CI passes it on its one Gradle invocation, which runs lint, tests and
-  `:app:assembleDebug` together, so it is not injected only where the APK is produced; doing that would take a second invocation per
-  lane. Whether the changing value costs build or configuration cache hits is not measured.
+  its `HEAD`; the local release does not add a dirty mark.
 - **About**: the row's title is Commit. With a commit it shows the first 12 characters in the code font on one line (no chevron);
   tapping the row copies the whole commit through `rememberCopy()`, with a "Build commit copied" notice. Without one it shows the
   localized Unknown and does nothing on tap. Strings: `strings_about.xml` in `values`, `values-zh`, `values-ja`.
@@ -1311,14 +1427,56 @@ and it waits while an older page or a fold's range is on its way. The continuity
 transcript changes; duration metadata and realtime display rows also reuse unchanged inputs instead of rebuilding per
 session-list event. Item aliases and live overlays invalidate the display projection whenever they change.
 
-Assistant conversation feeds (`TasksStore`): an open conversation keeps every card it loaded. When its page closes, the feed is
-cut to its newest 2,000 cards and 4,000,000 characters at once, not with its next card, which may never come. Feeds nobody
-reads share those 4,000,000 characters and number at most 24; the least recently used are forgotten first. The main chat
+Assistant conversation feeds (`TasksStore`): one read of a conversation's feed is on its way at a time, for new cards, for the
+whole feed or for older cards alike. The page, the tray, the assist overlay and a reconnect all ask within a start; whoever asks
+meanwhile shares one more read after it. Asking only takes the request down, so it costs the drawing thread nothing however long
+the feed is. A first read takes the latest 200 timeline cards, all open plans, drafts and running tasks with their evidence
+(`tail`, `docs/protocol/protocol.md` "Opening the latest feed window") and then every card of that range, one day at least. The
+range is the later answer, so of a card or plan in both its copy counts. Only a manager whose roster entry says `feed_tail` is
+asked for a tail; a start that has no roster yet reads it first. Any other manager sends its whole feed, oldest first. Older cards
+come as the page loads the messages around them, or as a task from before is opened (`loadEarlierFeed`).
+
+One read takes at most 64 pages of a range, whatever the manager, and at most 64 more of a tail's open cards. A read that needs
+more fails and shows nothing of what it brought: a whole feed of more pages than that from a manager without tail reads, but also
+a latest range that long, such as 32,000 small cards made within one day. The cards held before stay.
+
+Later reads go on from the hub's `watermark`, taken as it is once every page of its range is in, and kept for the manager and
+the connection it came from: after a reconnect the conversation gets a first read again, as the hub's times may have changed. An
+older manager gives none: there the newest card a read brought stands in, never one an event brought, also after a reconnect. An
+answer that was asked for before the connection was lost, or for another manager, is thrown away whole and asked for again. What
+an event or an action on this phone changed while a read was on its way stays as it is. `filed_at` comes with no change to a card
+(#5693), so every read covers the unsent drafts held: through the tail, or from the oldest of them on.
+
+A conversation that moves to another manager is read again, and that manager's first answer takes the place of everything the one
+before had brought, cards and plans alike. Until it arrives the old cards are still shown.
+
+Plans are shared by all conversations, whose reads overtake each other. Of two copies the one asked for later counts, and a plan
+known to be started or dismissed is not opened by an answer that was on its way by then. Open plans that the hub no longer has go:
+those missing from a later `pending_plan_ids` of the same manager when that index covers them (Main's own plans and non-Health
+plans its index has named, dropping stale Main ownership once a conversation or plan is observed in Health via feed/plan updates or
+session rows so Health plans are left to their own reads; an empty list means none; a page without the field says nothing), and
+those of a conversation missing from its tail. A manager that sends neither takes no plan away.
+
+The text budget is 4,000,000 characters. It holds for what a conversation has and, separately, for each read while its pages go
+by (`FeedPages`), a tail's pages of open cards included, so up to twice that is in memory until the read is taken in, plus the
+page being decoded. The oldest cards go first. Unsent drafts, open plans and what belongs to running tasks go only when they fill
+the budget alone, again the oldest first. On purpose the newest card always stays, even one larger than the budget: a feed is
+never empty because its latest card is large, so one such card is what a conversation can hold beyond the budget. A newer copy
+that does not fit takes the older copy held with it. A task's card may be let go of before the to-dos are read. If a list of
+to-dos asked for after that has the task running, the feed is read again and the card stays.
+
+Older cards are fetched as far as there is room; those beyond it are not shown, however far the page scrolls back. When a card
+gets smaller or goes, the room is counted again and older cards that now fit are fetched, if the page still wants them.
+
+When its page closes, the feed is also cut to its newest 2,000 cards at once, not with its next card, which may never come. Feeds
+nobody reads share those 4,000,000 characters and number at most 24; the least recently used are forgotten first. The main chat
 widget (what it reads of the main conversation also serves the Overview) and the assist overlay read a feed with no page open:
-they collect `feedsFor`, and the feed is cut like a closed one's but not forgotten until they stop. A cut or forgotten feed is
-read whole again when its conversation is opened; until the hub answers, or offline, a forgotten one shows no cards. A
-reconnect reads the feeds still held, except those that were cut and that nobody reads. Tests: `FeedRetentionTest`,
-`StoreMainChatTrayTest`.
+they collect `feedsFor`, and the feed is cut like a closed one's but not forgotten until they stop. A cut or forgotten feed gets a
+first read again when its conversation is opened; until the hub answers, or offline, a forgotten one shows no cards. A reconnect
+reads the feeds still held, except those that were cut and that nobody reads. Tests: `FeedRetentionTest`, `FeedTailTest`,
+`FeedModelTest` (fixed random sequences against a model of the hub), `StoreMainChatTrayTest`.
+
+The app does not ask for `largeHeap`. It would move the limit without bounding what is held, and make each full collection longer.
 
 An inbox with a hub connection refreshes on inbox invalidations and reconnect, plus explicit page reads. Snapshot subscribers
 include the shell and capsule, so their count only starts a slow five-minute poll that backs up missed events. Transports
@@ -1723,9 +1881,8 @@ graph: only `:app` may depend on a `:module:*` project, and in `:app` only `Modu
 `:core:*` project depends on no `:feature:*`, `:platform:*` or `:app` project. Today's violations
 are in `android/module-guard-baseline.txt`, which only shrinks: a new violation fails, and so does a line that no longer
 happens. It is empty: the Inbox's shared types moved into `:core:inbox` (#13847), so `:core:data` no longer depends
-on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the lint lane's tasks and its tests on their own, and the lint lane also runs
-the app's unit tests and lint with an empty module list (`-Ppersona.modules=`);
-`scripts/ci/android-shards.py` puts the `:module:*` tests in the lint lane.
+on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `build-apk` lane's tasks and its tests in the parallel `build-guards` lane, the `test-modules` lane runs
+the `:module:*` tests, the `core-alone-test` and `core-alone-lint` lanes run the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-edition-core-only` and `hub-edition-full` lanes run the real-hub client checks in parallel.
 
 **Adding a module:**
 
@@ -2127,7 +2284,7 @@ Regression coverage: `AppUpdateStateTest`, `AppUpdateNoticeShotsTest` (including
 - Storage (Settings › This device › Storage, `StorageScreen.kt`, aligned with iOS `StorageView`): measures `cacheDir` and the App's directories as **Pictures in conversations / Lark pictures and files / Web pages / Other caches / App data**, with per-category or clear-all actions. The active `items.db`, unsent attachments (`chat-uploads`, `chat-captures`) and files open elsewhere (update APK being installed, `persona-update-*.apk`; open PDFs, `files-pdf`; shared files, `shared` / `files-share`) count as App data and are not deleted. Files are removed through data-layer `CacheClearing`, holding the cache lock, skipping active readers (`readPinned`) and in-progress `.part` / `.tmp` downloads, so deletion does not race `BudgetFileCache` writes. Web cache is cleared only through `WebView.clearCache`, not direct file deletion.
 - Signed-in Macs and muting the phone (aligned with iOS `DesktopPresenceRow` / `DesktopPresenceSheet`): the hub's `desktops` event (`DesktopsEvent`) is stored separately per hub group (`GroupDesktops`; the event itself carries no group); Settings shows only the current group's, clears it when that group disconnects, and sends sign-out to the current group's hub (`GroupDesktopsTest`). When a desktop is online, the Settings home's **This device** group gains **Persona is signed in on a Mac** (iOS places it above the Agents list; Android's Agents page is unchanged here). Notifications gains **When a computer is online › Mute phone** (`NotifyPrefs.mute_while_desktop`, hidden if an old hub lacks the field). **Signed-in Macs** lists login time and sign-out per Mac (revoking that device's credentials).
 - Quiet hours (#1863, aligned with iOS `NotificationSettingsView`): Settings › Notifications has **Quiet hours** after **When an agent finishes** (a switch, then **From** / **Until** on a 24-hour time picker), only when the prefs answer has `quiet`. Each change sends `quiet` alone with this phone's time zone (`DeviceSettings.saveQuietHours`, optimistic, put back if the hub says no); hours set in another zone: the footer names that zone until they are changed here. Inside the window the hub sends no "agent finished" and marks cards and reply reminders `quiet: true`; the phone posts those without a sound (`NotifyEvent.quiet`, `setSilent`).
-- Push grading (#8157, aligned with iOS `NotificationSettingsView`): the last row of Settings › Notifications, after this phone's own rows, is the hub's push grading switch (`DeviceSettings.lowDistraction` / `saveLowDistraction`, `GET` / `PUT /api/v1/push/grading`; `/api/v1/push/ln-mode` remains a legacy alias), with a caption that it holds for every device and says what still notifies and what waits for the briefing. It is read after the prefs; a hub without the route shows no row. A change shows at once and goes back with a message when the hub refuses it (`DeviceSettingsState.saveLowDistraction`). `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
+- Push grading (#8157, aligned with iOS `NotificationSettingsView`): the last row of Settings › Notifications, after this phone's own rows, is the hub's push grading switch (`DeviceSettings.lowDistraction` / `saveLowDistraction`, `GET` / `PUT /api/v1/push/grading`; `/api/v1/push/ln-mode` remains a legacy alias), with a caption that it holds for every device and says what still notifies and what waits for the briefing. It is read after the prefs; a hub without the route shows no row. A change shows at once and goes back with a message when the hub refuses it (`DeviceSettingsState.saveLowDistraction`). `docs/server/server.md` "Push grading (push urgency filtering, `hub/push/push_grading.go`)".
 - Notification page details (aligned with iOS `NotificationSettingsView`): if the system disables notifications, the page starts with **Notifications are off** and **System notification settings**; **When you are needed** has a subtitle and explains that notifications allow direct allow / deny; the footer says "Change sound, lock-screen display and Do Not Disturb in system settings".
 - Claude Code settings › Blocked config directories (`ClaudeDirs.kt`, aligned with iOS `ClaudeDirsSection`): `GET /api/v1/machines/{id}/claude-dirs` lists the current computer's configuration directories, block / unblock (unblocking removes the rule that blocks it); rules matching no directory are listed separately and can be deleted; manual paths or wildcards use iOS's validation; `PUT …/claude-dirs/blocked` sends the complete rules.
 - Assistant settings › Task notifications › Notify only in the main chat (`main_tasks_quiet`, hidden if the old hub lacks it).
@@ -3523,7 +3680,7 @@ Agent chat ⋯ Files / Git · N opens session-directory files/Git (`feature/file
 - Jupyter (#1755, iOS#1296/web lib/notebook.ts): ipynb cells by default (`Notebook.kt`/`NotebookView.kt`), Source/Notebook. nbformat 4/3 worksheets/heading→# and old png/html/text/stream fields. Truncated >2 MB incomplete JSON explains Source menu. Kernel/language,cell count,version. Markdown same `MarkdownText` nonlazy, attachment images from cell; code In[n], keyword-highlighted. Outputs stdout/stderr consecutive same-name merge, stderr danger fill; PNG/JPEG/GIF/WebP, SVG text; HTML text/table-aligned CJK2; Markdown/LaTeX as $$; indentedJSON/plain text, numeric HTML entities decoded. Error name:value/full traceback ANSI stripped. Max2000 lines/output, N more hidden. Monospace/horizontal/selectable. `NotebooksTest`, `NotebookShotsTest`, styles × light / dark build/files-shots/.
 - Audio (#1756, web ui/Media.tsx): audio/* and mp3/m4a/aac/wav/ogg/opus/flac/amr… `AudioFile.kt` card filename/seek/time/play-pause. Preview base64 max 2 MB; whole file/download via `SessionFiles.download`, HubSessionFiles unbuffered writes `cache/files-audio/` unique .part then rename, interrupted partial not retained, page departure stops between chunks. MediaPlayer afterward; cannot pass URL for streaming because its HTTP stack cannot pin/select hub routes. Cache path/size/revision, same-size overwrite refresh, latest1. Release on leave/pause background. Unsupported codec explained; unsupported download/old409 uses complete base64 only, otherwise update node; other filesLoadError. `AudioFileTest` ShadowMediaPlayer download/duration/play/styles-lightdark, `HubSessionFilesTest.downloadStreamsTheWholeFileIntoPlace`.
 - HTML (#1757, iOS#1297/web lib/html-preview.ts): html/htm/xhtml isolated HtmlPreview.kt WebView, Source/Preview. No URL `loadDataWithBaseURL(null,…)`, no App/local/hub access; file/content/DOM/multiple windows/location disabled. Default scripts/network off, prefixed CSP default-src none, only data/blob images/media/fonts and inline styles; blockNetworkLoads/interception data/blob/about, http/https only with network. Allow scripts/network per file/visit, rebuild on change even script-only while networking. Status above and N neighboring files won't load. No own navigation; user http/https/mailto via App link card, others ignored. `HtmlPreviewTest` CSP after doctype/rules/refcount/copy, `HtmlFileTest` settings/noURL/rebuild. Emulator default no remote images/scripts, scripts-enabled executes, link opens card.
-- Math/diagrams (#1758, iOS/web Markdown/Mermaid): file Markdown including notebook, chat and Knowledge person pages KaTeX/Mermaid, same bundled scripts as iOS with MIT licenses in `core/designsystem/src/main/assets/render/`, offline. MathMarkdown.kt port of Swift: math/latex/tex/katex and mermaid fences; standalone $$ or \[\], inline $/\( converted `![…](persona-math:…)`. Pandoc dollar rules, Chinese inside excludes math, so "$5 到 $10" ("$5 to $10") stays text; code untouched. `MarkdownRenderer.kt` hidden transparent WebView at window bottom, no touch/accessibility (off-window cannot render), render.html CSP bundled assets only/intercept empty outside; the page loads KaTeX, and Mermaid only on the first diagram (`render.js` `loadMermaid`, so formulas never parse its 5.5 MB; a failed load fails that diagram as before; the iOS copy still loads it with the page); serial render, postVisualStateCallback then draw Canvas bitmap. JSON-escaped renderMath/renderMermaid, JavascriptInterface result. Cache type/source/theme/font/density in 48 MB memory+disk. A fence still open in a streaming reply shows as code until it closes (as on iOS; `ChatMarkdownBlockContent.Fenced.open`), so a diagram is drawn once, not at every pause; a drawing cancelled while the page loads leaves the page loading for the next one. Math black recolored as text, shared light / dark; Mermaid separate themes. Inline `MathImages` ImageTransformer own size/vertical center; display math centered/horizontal if wide; diagrams shrink to width min 0.7 then horizontal, full-screen ImageViewer tap. Failed block falls back code+raw KaTeX/Mermaid reason, inline monospace. Syntax errors cached, load/time/window failures retried; timeout replaces page to isolate late responses. Max8 million pixels, downsample larger. Activity decorView serves dialogs/sheets too; all 3 codeFence MarkdownFence, inline rememberMathImages. Known library tall inline images become blocks, so large fractions/sums occupy own line. `MathMarkdownTest` iOS cases plus fence language/cache keys/placeholders, `StreamingDiagramTest` one drawing a diagram, `MarkdownRendererPageTest` cancelled drawing, `RenderedMarkdownTest` preloaded cache native shots light / dark build/render-shots/ recolor/error fallback/plain code unchanged. Robolectric WebView doesn't render, real appearance emulator 2026-11-05 API 36 MOCK_RENDER=1 MOCK_MERMAID=1, chat and fixture "算法.md" ("Algorithms.md") light / dark/full-screen/error fallback. APK +about 6 MB, Mermaid5.5.
+- Math/diagrams (#1758, iOS/web Markdown/Mermaid): file Markdown including notebook, chat and Knowledge person pages KaTeX/Mermaid, same bundled KaTeX scripts as iOS with MIT licenses in `core/designsystem/src/main/assets/render/`, and `mermaid.min.js` decompressed at build time from the shared `spec/render/mermaid.min.js.gz` (`extractSharedMermaidAsset` in `android/core/designsystem/build.gradle.kts`), offline. MathMarkdown.kt port of Swift: math/latex/tex/katex and mermaid fences; standalone $$ or \[\], inline $/\( converted `![…](persona-math:…)`. Pandoc dollar rules, Chinese inside excludes math, so "$5 到 $10" ("$5 to $10") stays text; code untouched. `MarkdownRenderer.kt` hidden transparent WebView at window bottom, no touch/accessibility (off-window cannot render), render.html CSP bundled assets only/intercept empty outside; the page loads KaTeX, and Mermaid only on the first diagram (`render.js` `loadMermaid`, so formulas never parse its 5.5 MB; a failed load fails that diagram as before; the iOS copy still loads it with the page); serial render, postVisualStateCallback then draw Canvas bitmap. JSON-escaped renderMath/renderMermaid, JavascriptInterface result. Cache type/source/theme/font/density in 48 MB memory+disk. A fence still open in a streaming reply shows as code until it closes (as on iOS; `ChatMarkdownBlockContent.Fenced.open`), so a diagram is drawn once, not at every pause; a drawing cancelled while the page loads leaves the page loading for the next one. Math black recolored as text, shared light / dark; Mermaid separate themes. Inline `MathImages` ImageTransformer own size/vertical center; display math centered/horizontal if wide; diagrams shrink to width min 0.7 then horizontal, full-screen ImageViewer tap. Failed block falls back code+raw KaTeX/Mermaid reason, inline monospace. Syntax errors cached, load/time/window failures retried; timeout replaces page to isolate late responses. Max8 million pixels, downsample larger. Activity decorView serves dialogs/sheets too; all 3 codeFence MarkdownFence, inline rememberMathImages. Known library tall inline images become blocks, so large fractions/sums occupy own line. `MathMarkdownTest` iOS cases plus fence language/cache keys/placeholders, `StreamingDiagramTest` one drawing a diagram, `MarkdownRendererPageTest` cancelled drawing, `RenderedMarkdownTest` preloaded cache native shots light / dark build/render-shots/ recolor/error fallback/plain code unchanged. Robolectric WebView doesn't render, real appearance emulator 2026-11-05 API 36 MOCK_RENDER=1 MOCK_MERMAID=1, chat and fixture "算法.md" ("Algorithms.md") light / dark/full-screen/error fallback. APK +about 6 MB, Mermaid5.5.
 - Download and Save As (`FileDownload.kt`, aligned with Web/iOS file saving): `FilePreview` adds a top-right download icon button (`PersonaIcons.down`, 48 dp touch target) across PDF, Office, code/text, image, video, audio, and unpreviewable binary empty-state pages (whose empty state also shows a secondary **Download** button), and `FilesScreen` adds single-file **Download**, **Save as…**, and **Share** actions in each file row's ⋯ / long-press menu. A single tap saves raster images to `MediaStore.Images.Media` (`Pictures/Persona`), videos to `MediaStore.Video.Media` (`Movies/Persona`), and PDF, Office, SVG, code/text, audio, and arbitrary binaries to `MediaStore.Downloads` (`Download`) atomically (`IS_PENDING = 1` → 64 KiB stream → `IS_PENDING = 0`, deleting the pending row on cancellation or failure); long-pressing the preview download button or opening ⋯ offers **Save as…** (`ACTION_CREATE_DOCUMENT`) and **Share** on the same 64 KiB streaming path without loading whole files into a `ByteArray`. `HubSessionFiles` raises `file/download` read timeout to `DOWNLOAD_TIMEOUT_SECONDS = 120` s and reports `(downloaded, total)` byte progress with coroutine cancellation closing the response stream. Local whole-file caches (`files-pdf-whole`, `files-image`, `files-video`, `files-audio`, `files-sheet`) are copied directly when their length matches `file.size`, while `files-office` (converted PDF) and truncated text (`truncated == true`) always stream the original file from `file/download`. Filenames strip path segments, control characters, unpaired surrogates, leading dots, and `/:*?"<>|\`, capped at 180 UTF-8 bytes while preserving extensions. While transferring, a bottom `FileDownloadBar` shows downloaded/total bytes and **Cancel**; on completion, a success toast ("Saved to Downloads" / "Saved to Photos") offers **Open** (`Intent.ACTION_VIEW` + `FLAG_GRANT_READ_URI_PERMISSION` directly on the saved `content://` URI, with a polite notice when no app handles it).
 - ⋯ Copy path/content, Save to Downloads / Photos, Save as…, Share, Refresh. Text shares inline up to 100k non-truncated chars, while truncated text and binaries stream whole into `cache/files-share` via `FilesShareProvider` (authority `applicationId.files.share`, reusing verified raw caches). Copy App feedback.
 - Git branch card upstream/synced/arrows/stashes/root; Changes total+N−N, rows name/folder/rename←old/letter/staged/±orBinary, diff Unstaged/Staged if both. History two-line title/hash/author/time/HEAD and branch-tag chips, local highlighted remote/tag neutral, remote inferred upstream, slash local feat/x recognized;30 then Older commits.

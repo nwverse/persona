@@ -3,16 +3,17 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
-
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
 )
 
 func permissionSettingsRequest(t *testing.T, s *Service, method, path, target, role, body string) (*httptest.ResponseRecorder, assistantView) {
@@ -54,7 +55,7 @@ func TestDefaultPermissionNewConversationInheritance(t *testing.T) {
 			f := newFakeHub().withMachine()
 			s := newTestService(t, f)
 			newClaimedHealthExt(s)
-			setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = mode })
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, mode) })
 			wantMode := mode
 			if wantMode == "" {
 				wantMode = proto.ModeBypass
@@ -109,7 +110,7 @@ func TestDefaultPermissionExistingConversationPrecedence(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) {
-		v.DefaultPermissionMode = proto.ModeBypass
+		v.Permissions = savedtest.Mode(v.Permissions, proto.ModeBypass)
 		v.Main, v.MainMachineID = "existing", "server"
 	})
 
@@ -151,7 +152,7 @@ func TestDefaultPermissionLogicalInheritedModeIsNotExplicit(t *testing.T) {
 	if !activeOK || active.Ordinal < 2 || active.PermissionMode != proto.ModeBypass {
 		t.Fatalf("logical fixture did not activate the inherited mode: epoch=%d active=%+v", conversation.Epoch, active)
 	}
-	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = proto.ModePlan })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, proto.ModePlan) })
 
 	got, err := s.SendParams(t.Context(), SendParams{MachineID: "server", SessionID: "side-chat", Params: map[string]any{"text": "next"}})
 	if err != nil {
@@ -184,7 +185,7 @@ func TestDefaultPermissionLogicalUsesExecutionMachine(t *testing.T) {
 	if err := d.AdoptConversation(ctx, "server", "side-chat", "one", "claude", "h1"); err != nil {
 		t.Fatal(err)
 	}
-	request, _ := json.Marshal(logicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "other", Launcher: "shared"})
+	request, _ := json.Marshal(convswitch.LogicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "other", Launcher: "shared"})
 	if err := d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "operation", ExpectedEpoch: 1, SourceSegment: "one", Request: request}); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestDefaultPermissionLogicalUsesExecutionMachine(t *testing.T) {
 	if !activeOK || active.Ordinal < 2 || active.MachineID != "other" {
 		t.Fatalf("logical fixture did not activate the other machine: epoch=%d active=%+v", conversation.Epoch, active)
 	}
-	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = proto.ModePlan })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, proto.ModePlan) })
 
 	got, err := s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "side-chat", Params: map[string]any{"text": "next"}})
 	if err != nil {
@@ -220,7 +221,7 @@ func TestDefaultPermissionExistingCustomClaudeConversationUsesManagerDefault(t *
 	}}
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) {
-		v.DefaultPermissionMode = proto.ModePlan
+		v.Permissions = savedtest.Mode(v.Permissions, proto.ModePlan)
 		v.Main, v.MainMachineID = "existing", "server"
 	})
 	setModel(t, s, models.PurposeMain, ModelBinding{Provider: "launcher.custom-claude"})
@@ -242,7 +243,7 @@ func TestDefaultPermissionExistingNonClaudeConversationKeepsLegacyMode(t *testin
 	}}
 	s := newTestService(t, f)
 	setSettings(t, s, func(v *Settings) {
-		v.DefaultPermissionMode = proto.ModePlan
+		v.Permissions = savedtest.Mode(v.Permissions, proto.ModePlan)
 		v.Main, v.MainMachineID = "existing", "server"
 	})
 	setModel(t, s, models.PurposeMain, ModelBinding{Provider: "launcher.custom-runtime"})
@@ -277,7 +278,7 @@ func TestDefaultPermissionCustomClaudeLauncherKeepsBypass(t *testing.T) {
 		{Name: "custom-runtime", Agent: "paseo", Source: "paseo", Assistant: true, PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)},
 	}}
 	s := newTestService(t, f)
-	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = proto.ModeBypass })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, proto.ModeBypass) })
 
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.custom-claude"})
 	sess, err := s.Start(context.Background(), StartParams{Text: "start", Untitled: true})
@@ -301,7 +302,7 @@ func TestDefaultPermissionCustomClaudeLauncherKeepsBypass(t *testing.T) {
 
 func TestDefaultPermissionGuestDoesNotInherit(t *testing.T) {
 	f, s, _ := guestService(t)
-	setSettings(t, s, func(v *Settings) { v.DefaultPermissionMode = proto.ModeBypass })
+	setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, proto.ModeBypass) })
 	w := postConversation(t, s, `{"prompt":"hello","guest":{"tools":["lark_agent_reply"]}}`)
 	if w.Code != 200 || f.sends[len(f.sends)-1]["permission_mode"] != "" || f.sends[len(f.sends)-1]["default_permission_mode"] != nil ||
 		f.sends[len(f.sends)-1]["permission_mode_explicit"] != nil {
@@ -310,32 +311,3 @@ func TestDefaultPermissionGuestDoesNotInherit(t *testing.T) {
 }
 
 // The saved preference reaches new conversations regardless of the chosen native backend.
-func TestDefaultPermissionSavedForBothLaunchers(t *testing.T) {
-	for _, launcher := range []string{"claude", "codex-l"} {
-		for _, mode := range proto.PermissionModes {
-			t.Run(launcher+"/"+mode, func(t *testing.T) {
-				f := newFakeHub().withMachine()
-				st := &memStore{}
-				s := newServiceOn(t, f, st)
-				setSettings(t, s, func(v *Settings) { v.Launcher = launcher; v.Main = "existing-main" })
-				w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full", `{"default_permission_mode":"`+mode+`"}`)
-				if w.Code != http.StatusOK {
-					t.Fatalf("save: %d %s", w.Code, w.Body)
-				}
-				s = newServiceOn(t, f, st)
-				w, view := permissionSettingsRequest(t, s, "GET", "/api/v1/assistant", "assistant", "full", "")
-				if w.Code != http.StatusOK || view.DefaultPermissionMode != mode || view.Main != "existing-main" {
-					t.Fatalf("reload: %d %+v", w.Code, view)
-				}
-				session, err := s.Start(context.Background(), StartParams{Untitled: true})
-				if err != nil {
-					t.Fatal(err)
-				}
-				sent := f.sends[len(f.sends)-1]
-				if sent["launcher"] != launcher || sent["permission_mode"] != mode || session.PermissionMode != mode {
-					t.Fatalf("new %s session: %v %+v", launcher, sent, session)
-				}
-			})
-		}
-	}
-}

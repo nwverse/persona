@@ -4,23 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"iter"
-	"net/http"
-	"sync/atomic"
-	"time"
-
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
-	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/repository/catalogtools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
@@ -31,14 +24,16 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"iter"
+	"net/http"
+	"sync/atomic"
+	"time"
 )
 
 // *Service is every component's platform.Base: each method forwards to the Service method of the same name, so a
@@ -108,10 +103,10 @@ func (h settingsHost) CopyManager() assistantwire.ManagerID {
 }
 func (v *Settings) copyPreferences(resolvedFold bool) settings.CopyPreferences {
 	return settings.CopyPreferences{
-		assistantwire.CopyMainTasksQuiet:             settings.BindCopyPreference(&v.MainTasksQuiet, quietOn(v.MainTasksQuiet)),
+		assistantwire.CopyMainTasksQuiet:             settings.OwnedCopyPreference(v.TaskQuiet.Saved(), v.TaskQuiet.Main(), v.TaskQuiet.Turn),
 		assistantwire.CopySupervisedTasksQuietUnread: settings.BindCopyPreference(&v.SupervisedTasksQuietUnread, v.supervisedTasksQuietUnreadOn()),
-		assistantwire.CopyMainBackgroundFolded:       settings.BindCopyPreference(&v.MainBackgroundFolded, resolvedFold),
-		assistantwire.CopyRecentTaskChats:            settings.BindCopyPreference(&v.RecentTaskChats, v.RecentTaskChats != nil && *v.RecentTaskChats),
+		assistantwire.CopyMainBackgroundFolded:       settings.OwnedCopyPreference(v.MainBackground.SavedFold() != nil, resolvedFold, func(on bool) { v.MainBackground.SaveFold(&on) }),
+		assistantwire.CopyRecentTaskChats:            settings.OwnedCopyPreference(v.Lists.SavedRecentTasks() != nil, v.Lists.RecentTasks(), func(on bool) { v.Lists.ListRecentTasks(&on) }),
 		assistantwire.CopyIdleAutoCompact:            settings.OwnedCopyPreference(v.IdleCompact.Saved(idlecompact.OnKey), v.IdleCompact.On(idlecompact.OnKey), func(on bool) { v.IdleCompact.Turn(idlecompact.OnKey, on) }),
 	}
 }
@@ -120,13 +115,13 @@ func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPre
 	if !ok {
 		return nil, errAssistantSettingsUnread
 	}
-	return v.copyPreferences(h.s.resolvedMainBackgroundFolded(ctx, quietOn(v.MainBackgroundFolded))), nil
+	return v.copyPreferences(h.s.resolvedMainBackgroundFolded(ctx, v.MainBackground.Folded())), nil
 }
 func (h settingsHost) UpdateCopyPreferences(ctx context.Context, fn func(settings.CopyPreferences) error) error {
 	return settings.ApplyCopyWithFold(ctx, func(ctx context.Context, edit func(*Settings, settings.ProfileEdit) error) error {
 		_, err := h.s.updateProfile(ctx, edit, profileEditOptions{})
 		return err
-	}, func(v *Settings) **bool { return &v.MainBackgroundFolded }, func(ctx context.Context, p *bool) bool { return h.s.resolvedMainBackgroundFolded(ctx, quietOn(p)) }, func(v *Settings, folded bool) settings.CopyPreferences { return v.copyPreferences(folded) }, h.s.applyLegacyBackgroundFold, fn)
+	}, func(v *Settings) settings.BackgroundFold { return &v.MainBackground }, func(ctx context.Context, p *bool) bool { return h.s.resolvedMainBackgroundFolded(ctx, quietOn(p)) }, func(v *Settings, folded bool) settings.CopyPreferences { return v.copyPreferences(folded) }, h.s.applyLegacyBackgroundFold, fn)
 }
 func (h settingsHost) CopySettingsChanged(ctx context.Context) {
 	h.s.broadcastEvent(context.WithoutCancel(ctx), assistantwire.SettingsChangedEvent{Type: assistantwire.SettingsChangedEventType, Manager: h.CopyManager()})
@@ -196,13 +191,12 @@ func (h settingsHost) EnsureSettingsReadable(ctx context.Context) error {
 	return h.s.ensureSettingsReadable(ctx)
 }
 
-func (h settingsHost) UpdateLabsSeen(ctx context.Context, update func([]string) ([]string, error)) ([]string, error) {
-	saved, err := h.s.updateSettings(ctx, func(v *Settings) error {
-		var err error
-		v.LabsSeen, err = update(v.LabsSeen)
+func (h settingsHost) AcknowledgeLabs(ctx context.Context, receipts []string) (seen []string, added bool, err error) {
+	saved, err := h.s.updateSettings(ctx, func(v *Settings) (err error) {
+		added, err = v.Features.Acknowledge(receipts)
 		return err
 	})
-	return saved.LabsSeen, err
+	return saved.Features.LabsSeen(), added, err
 }
 
 func (h settingsHost) BroadcastLabsSeen(ctx context.Context, event assistantwire.LabsSeenEvent) {
@@ -281,7 +275,7 @@ func (s *Service) turnResumeHost() turnresume.Host {
 		turnresume.WithPhysicalLogicalConversation(s.physicalLogicalConversation),
 		turnresume.WithHistorySession(s.historySession),
 		turnresume.WithIsAssistantRow(s.isAssistantRow),
-		turnresume.WithAdoptOrdinary(s.adoptLogicalSwitchSource),
+		turnresume.WithAdoptOrdinary(s.logicalHistory().AdoptLogicalSwitchSource),
 		turnresume.WithLogicalChanged(s.logicalHistory().LogicalChanged),
 		turnresume.WithMainRoute(s.mainRouteForResume),
 		turnresume.WithDefaultLauncher(s.assistantDefaultLauncher),
@@ -295,7 +289,7 @@ func (s *Service) mainRouteForResume(ctx context.Context) (string, string) {
 }
 
 func (s *Service) turnResumeComponent() *turnresume.Component {
-	return turnresume.New(s.turnResumeHost(),
+	return turnresume.New(s.turnResumeHost(), turnresume.WithSystemTurnDone(s.schedule().ReconcileAnswer),
 		turnresume.WithConversationDisabled(s.healthWriteDisabled),
 		turnresume.WithFinishRestart(missingreply.RestartNotice(s, s.broadcastFeedItem)),
 		turnresume.WithReplyAttempted(missingreply.ReplyAttempted(s)),
@@ -303,7 +297,7 @@ func (s *Service) turnResumeComponent() *turnresume.Component {
 }
 
 func missingReplyOf(s *Service) *missingreply.Component {
-	return missingreply.NewWired(s, s, missingreply.WithManagerStart(s.born), missingreply.WithProcessLive(turnresume.ProcessRunning(s.turnResumeHost())), missingreply.WithNoticePublisher(s.broadcastFeedItem), missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply))
+	return missingreply.NewWired(s, s, missingreply.WithManagerStart(s.born), missingreply.WithProcessLive(turnresume.ProcessRunning(s.turnResumeHost())), missingreply.WithNoticePublisher(s.broadcastFeedItem), missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.relays.QueueCount), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply))
 }
 
 // wireCoreComponents eagerly wires core non-frozen assembly components during Service.New
@@ -387,16 +381,17 @@ func (s *Service) viewsComp() *views.Component {
 		DetachPendingApprovalsOnOwnerMessage: func(machine, session string) {
 			clarifyFlow.OwnerSpoke(resolvePortFor(s), machine, session)
 		},
-		ExitRedacts:                  s.exitRedacts,
-		GuestOf:                      s.guestOf,
-		HealthCardAction:             s.healthTell().CardAction,
-		InfoTagFailure:               infotag.Failure,
-		IsBackground:                 s.isBackground,
-		IsTimelineImportanceEligible: s.isTimelineImportanceEligible,
+		ExitRedacts:      s.exitRedacts,
+		GuestOf:          s.guestOf,
+		HealthCardAction: s.healthTell().CardAction,
+		InfoTagFailure:   infotag.Failure,
+		IsBackground:     s.isBackground,
+		TimelineHistory: func(ctx context.Context) views.TimelineHistoryStore {
+			return s.historyDB(ctx)
+		},
 		LastTurnAPIError: func(ctx context.Context, machine, sid string) string {
 			return s.schedule().LastTurnAPIError(ctx, machine, sid)
 		},
-		LoadHighlightItemMeta:         s.loadHighlightItemMeta,
 		MainChat:                      s.mainChat,
 		ModelPaused:                   modelPaused,
 		OpenTaskPlansForSession:       s.openTaskPlansForSession,
@@ -406,8 +401,23 @@ func (s *Service) viewsComp() *views.Component {
 		PageRoutines:                  func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
 		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PushPageAlert:                 s.pushPageAlert,
-		ReadTimelineImportanceItems:   s.readTimelineImportanceItems,
-		RedactedNotice:                s.redactedNotice,
+		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
+			st, ok := s.store().(logicalhistory.LogicalConversationStore)
+			if !ok {
+				return nil, false, nil
+			}
+			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{
+				SessionID:  conv.SessionID,
+				Before:     before,
+				Limit:      limit,
+				LazyImages: true,
+			})
+			if err != nil {
+				return nil, false, err
+			}
+			return page.Items, page.HasMore != nil && *page.HasMore, nil
+		},
+		RedactedNotice: s.redactedNotice,
 		RunTaskNow: func(ctx context.Context, id string, now time.Time) (proto.Session, error) {
 			return s.schedule().RunTaskNow(ctx, id, now)
 		},
@@ -417,11 +427,13 @@ func (s *Service) viewsComp() *views.Component {
 		ShowInSidebar: s.showInSidebar,
 		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
 			start, known, _ := s.startingToolCatalog(ctx, machine, session)
-			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
+			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == conversationhistory.OriginTask && known, known
 		},
-		SupervisionHoldKey:             s.supervisionHoldKey,
-		TimelineHighlightsEnabled:      s.timelineHighlightsEnabled,
-		TimelineImportanceFingerprint:  s.timelineImportanceFingerprint,
+		SupervisionHoldKey:        s.supervisionHoldKey,
+		TimelineHighlightsEnabled: s.timelineHighlightsEnabled,
+		PurposeModelFingerprint: func(ctx context.Context, purpose string) (string, error) {
+			return s.models().ModelFingerprint(ctx, purpose)
+		},
 		TimelineImportancePurposeModel: s.timelineImportancePurposeModel,
 		UserSpoke:                      s.UserSpoke,
 		ViewActionRetryable:            viewActionRetryable,
@@ -453,21 +465,21 @@ func (s *Service) models() *models.Component {
 		Canonical:               s.canonical,
 		ConversationMachine:     s.conversationMachine,
 		RootMachine:             func(sid, machine string) string { return s.rootMachine(machine, sid) },
-		SameConversationMachine: s.sameConversationMachine,
+		SameConversationMachine: s.logicalHistory().SameConversationMachine,
 		DeviceLayer:             func() models.DeviceLayer { return s.devs },
 		ExternalScope:           s.externalScope,
 		ExternalStartScope:      s.externalStartScope,
 		FleetOn:                 s.fleetOn,
 		GatewayPool:             s.gatewayPool,
 		LauncherNow:             s.launcherNow,
-		LogicalAdapterPick:      s.logicalAdapterPick,
+		LogicalAdapterPick:      s.logicalHistory().LogicalAdapterPick,
 		LogicalExecutionMachine: s.logicalExecutionMachine,
 		LogicalIndex: func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 			return s.logicalHistory().LogicalIndex()
 		},
 		LogicalLiveTarget:       func(machine string) (string, string, bool) { return s.logicalHistory().LogicalLiveTarget(machine) },
-		LogicalPickConversation: s.logicalPickConversation,
-		LogicalUpdatePick:       s.logicalUpdatePick,
+		LogicalPickConversation: s.logicalHistory().LogicalPickConversation,
+		LogicalUpdatePick:       s.logicalHistory().LogicalUpdatePick,
 		MachineByName:           s.machineByName,
 		MachinePending:          s.machinePending,
 		MainMachine:             s.mainMachine,
@@ -497,11 +509,10 @@ func (s *Service) models() *models.Component {
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		Standalone:                 s.standalone,
-		StartEventWrite:            s.startEventWrite,
-		StartResolvedFrom:          s.startResolvedFrom,
-		StoreInstalled:             s.storeInstalled,
-		SupervisionPickerLaunchers: s.supervisionPickerLaunchers,
+		Standalone:        s.standalone,
+		StartEventWrite:   s.startEventWrite,
+		StartResolvedFrom: s.startResolvedFrom,
+		StoreInstalled:    s.storeInstalled,
 		TaskModelOn: func(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
 			return s.schedule().TaskModelOn(ctx, machine, inherited)
 		},
@@ -510,7 +521,7 @@ func (s *Service) models() *models.Component {
 		},
 		TaskViews:             func(ctx context.Context) []TaskView { return s.schedule().TaskViews(ctx) },
 		LimitOfTurn:           limitOfTurn,
-		LatestTurnError:       latestTurnError,
+		LatestTurnError:       models.LatestTurnError,
 		LogicalRefusal:        logicalRefusal,
 		IsVisitorConversation: s.isConfirmedVisitor,
 		SwitchAllConversation: func(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
@@ -541,7 +552,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		Ask:         s.ask,
 		FindAgent:   s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {
-			m, ok := s.fleetMachine(id)
+			m, ok := s.fleetMachineByID(id, false)
 			if !ok {
 				return "", nil, false
 			}
@@ -559,7 +570,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		Models: s.models,
 		NamingPrefs: func(ctx context.Context) (agentnaming.Prefs, bool) {
 			v, ok := s.savedSettings(ctx)
-			return namingPrefs(v), ok
+			return v.Naming.Prefs(), ok
 		},
 		PublishSessions: s.publishSessions,
 		UseHerdrTabName: s.useHerdrTabName,
@@ -575,170 +586,23 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 	if c := s.branches.Load(); c != nil {
 		return c
 	}
-	c := assembly.NewLogicalHistory(s, s, assembly.LogicalHistoryPorts{
-		CachedFeed: func(conversation string, ids []proto.FeedID) []FeedItem {
-			want := make(map[string]bool, len(ids))
-			for _, id := range ids {
-				want[string(id)] = true
-			}
-			var items []FeedItem
-			s.tasks.mu.Lock()
-			for _, it := range s.tasks.feed[conversation] {
-				if want[it.ID] {
-					items = append(items, it)
-				}
-			}
-			s.tasks.mu.Unlock()
-			return items
-		},
-		Canonical:             s.canonical,
-		ConversationAvailable: s.conversationAvailable,
-		Handoff: func(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
-			m := mainHandoff{Summary: summary, Partial: partial}
-			for _, t := range recent {
-				m.Recent = append(m.Recent, struct {
-					Role string `json:"role"`
-					Text string `json:"text"`
-				}{t.Role, t.Text})
-			}
-			return json.Marshal(boundLogicalHandoff(m))
-		},
-		HiddenFromExtension: s.feedHiddenFromExtension,
-		HistoryAnswer:       s.historyCall,
-		HistoryRewound: func(machine, sid string) {
-			s.historyChanged(machine, sid)
-			s.historyWake()
-		},
-		Hub: func() ports.Hub { return s.hub },
-		IsMain: func(ctx context.Context, machine string, sid string) bool {
-			cfg := s.settings(ctx)
-			return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
-		},
-		ListedSession:       s.historySession,
-		LogicalChanged:      func() { s.logicalHistory().LogicalChanged() },
-		LogicalConversation: s.physicalLogicalConversation,
-		LogicalRewind: func(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
-			return s.logicalCall(context.WithValue(ctx, logicalTransportKey{}, call), machine, call.Method, call.Params)
-		},
-		MissingTranscript: logicalhistory.IsMissingTranscriptErr,
-		PhysicalDevices: func() ports.Devices {
-			return s.logicalHistory().PhysicalDevices()
-		},
-		PresentFeed: func(ctx context.Context, items []FeedItem) {
-			for i, item := range items {
-				items[i] = s.presentFeedItem(ctx, item, nil)
-			}
-			s.settleCards(ctx, items)
-			s.fileCards(ctx, items)
-		},
-		RawFeed: s.rawFeedAll,
-		ReadPhysical: func(ctx context.Context, machine string, method string, params any) (json.RawMessage, error) {
-			return s.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
-		},
-		Refusal:         logicalRefusal,
-		SupersedeQuotes: s.supersedeQuotes,
-		Supervises:      s.supervises,
-		UnwrittenSegmentReadable: func(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
-			return s.logicalHistory().IsUnwrittenSegmentReadable(ctx, c, seg)
-		},
-		DeviceLayer:               func() ports.Devices { return s.devs },
-		Epoch:                     func() string { return s.epoch },
-		PhysicalSameMachine:       s.physicalSameMachine,
-		PhysicalAliases:           s.physicalAliases,
-		PhysicalLogicalIndex:      s.physicalLogicalIndex,
-		LogicalCall:               s.logicalCall,
-		LogicalCaller:             s.logicalCaller,
-		NodeRequest:               s.nodeRequest,
-		NodeAnswer:                s.nodeAnswer,
-		NodeEvent:                 s.nodeEvent,
-		Tool:                      s.tool,
-		ModuleRuntime:             func() *modruntime.Runtime { return &s.moduleRuntime },
-		Models:                    s.models,
-		WakeSchedule:              func() { s.schedule().WakeSchedule() },
-		ActiveSupervisor:          s.activeSupervisor,
-		SupervisionRoleOf:         s.supervisionRoleOf,
-		SupervisionRuntimeRefusal: s.supervisionRuntimeRefusal,
-		ElicitationReachable:      s.elicitationReachable,
-		PendingInteractions:       s.pendingInteractions,
-		SettingsMachineID:         s.settingsMachineID,
-		SegmentsEnabled:           s.segmentsEnabled,
-		GuestOf:                   s.guestOf,
-		Followed:                  s.followed,
-		MachinePhysicallyOffline:  s.machinePhysicallyOffline,
-		ReadNotedSpaces:           s.readNotedSpaces,
-		TrackStrictness: func(ctx context.Context, space string) int {
-			return s.trackPolicy(ctx, space).Strictness()
-		},
-		DirectionClearFacts: func(ctx context.Context, id string) (outside, ended, loaded bool) {
-			d, _, loaded := s.directions().Snapshot(ctx, id)
-			return d.Outside != nil, d.EndedAt != nil, loaded
-		},
-		LogicalTargetCheck: func(ctx context.Context, machine, launcher string) (supervisionPolicy bool, engine string, err error) {
-			target, err := s.logicalTarget(ctx, machine, launcher)
-			if err != nil {
-				return false, "", err
-			}
-			return target.SupervisionPolicy, target.Engine, nil
-		},
-		UnlistedSessionMissing: func(ctx context.Context, machine, session string, matchPrefix bool) bool {
-			return s.probeUnlistedSession(ctx, machine, session, matchPrefix) == sessionPresenceMissing
-		},
-		FleetInteraction: func(id string) (live proto.Interaction, local bool, graceEnded bool, exists bool) {
-			v, ok := s.fleet.cards.View(id)
-			return v.Ix(), v.Local(), v.GraceEnded(), ok
-		},
-		FleetInteractionLive:    s.fleet.cards.Has,
-		PersistentOwnerProposal: persistentOwnerProposal,
-		ReservedCardError: func(ix proto.Interaction) error {
-			if reservedCard(ix) {
-				return errReservedCard
-			}
-			return nil
-		},
-		BusError:                 busError,
-		ConversationInputHandoff: convswitch.InputHandoff,
-		RelayReleaseUnstartedTurn: func(id, clientMsgID string) {
-			b := &s.relays
-			b.mu.Lock()
-			if turn, ok := b.ownerTurns[id]; ok && clientMsgID != "" && turn.clientMsgID == clientMsgID && !turn.working {
-				delete(b.ownerTurns, id)
-			}
-			b.mu.Unlock()
-		},
-		QueuedFor:                   s.queuedFor,
-		DrainIfIdle:                 s.drainIfIdle,
-		DrainLogicalInput:           s.drainLogicalInput,
-		WakeRelaysFor:               s.wakeRelaysFor,
-		AdoptLogicalSwitchSource:    s.adoptLogicalSwitchSource,
-		AdvanceLogicalSwitch:        s.advanceLogicalSwitch,
-		AfterLogicalSwitchCancel:    s.afterLogicalSwitchCancel,
-		ExpireLogicalSwitch:         s.expireLogicalSwitch,
-		LogicalSwitchTail:           s.logicalSwitchTail,
-		LogicalSwitchRejectedNotice: s.logicalSwitchRejectedNotice,
-		HistoryWake:                 s.historyWake,
-		HistorySignal:               s.historySignal,
-		PublishSoon:                 s.publishSoon,
-		AppendFeedItem:              s.appendFeedItem,
-		SetSessions:                 s.setSessions,
-		SetSessionsFromNode:         s.setSessionsFromNode,
-		InOrder:                     s.inOrder,
-		ForgetSearchRefusals: func() {
-			if search := s.search.Load(); search != nil {
-				search.ForgetRefusals()
-			}
-		},
-		PhysicalCall: s.logicalHistoryPhysicalCall,
-		Now: func() time.Time {
-			if s.logicalInputClock != nil {
-				return s.logicalInputClock()
-			}
-			return time.Now()
-		},
-	}, logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
+	w := historyWire{s}
+	c := logicalhistory.New(w,
+		logicalhistory.WithDeviceServices(w),
+		logicalhistory.WithDeliveryServices(w),
+		logicalhistory.WithHistoryFeedServices(w),
+		logicalhistory.WithModelServices(w),
+		logicalhistory.WithSupervisionServices(w),
+		logicalhistory.WithSpaceDirectionServices(w),
+		logicalhistory.WithScheduleServices(w),
+		logicalhistory.WithSwitchPlatformServices(w),
+		logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
 		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
 		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {
-			return s.settings(ctx).mainBackgroundToNotifications()
-		}), logicalhistory.WithRewound(&s.supervise.digestMu, s.raiseRewound, s.tellRewound))
+			return s.settings(ctx).MainBackground.ToNotifications()
+		}),
+		logicalhistory.WithRewound(&s.supervise.digestMu, s.raiseRewound, s.tellRewound),
+	)
 	s.branches.CompareAndSwap(nil, c)
 	return s.branches.Load()
 }

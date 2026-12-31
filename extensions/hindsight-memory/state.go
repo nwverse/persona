@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -61,11 +62,12 @@ func canonicalVisibility(v string) string {
 }
 
 type access struct {
-	projects   []string
-	separate   bool
-	globalOnly bool
-	topic      string
-	allTopics  bool
+	projects          []string
+	separate          bool
+	globalOnly        bool
+	allSharedProjects bool
+	topic             string
+	allTopics         bool
 	partition
 	Scopes     []scope  `json:"scope"`
 	Visibility []string `json:"visibility"`
@@ -89,7 +91,9 @@ func (a access) validate() error {
 }
 
 func (a access) permits(s scope, visibility string) bool {
-	return (slices.Contains(a.Scopes, s) || a.allTopics && (s.Kind == "project" || s.Kind == "direction")) && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
+	allowed := slices.Contains(a.Scopes, s) || a.allSharedProjects && s.Kind == "project" && s.valid() ||
+		a.allTopics && (s.Kind == "project" || s.Kind == "direction")
+	return allowed && (slices.Contains(a.Visibility, visibility) || slices.Contains(a.Visibility, canonicalVisibility(visibility)))
 }
 
 type sourceRef struct {
@@ -224,11 +228,14 @@ type bankState struct {
 }
 
 type engine struct {
+	conversations *conversations
+
 	mu      *sync.RWMutex
 	cfg     config
 	client  *hindsightClient
 	dir     string
 	changed func(string)
+	recalls *heldRecalls
 }
 
 func (e *engine) snapshot() (config, *hindsightClient, string, func(string)) {
@@ -263,11 +270,6 @@ func bankIDFor(cfg config, client *hindsightClient, p partition) (string, error)
 		return "", errDenied
 	}
 	return cfg.BankPrefix + "-" + digest(p)[:32], nil
-}
-
-func (e *engine) bankID(p partition) (string, error) {
-	cfg, client, _, _ := e.snapshot()
-	return bankIDFor(cfg, client, p)
 }
 
 func (e *engine) openBank(ctx context.Context, p partition, write bool) (*bank, error) {
@@ -362,7 +364,10 @@ func readLedgerFile(path string, maxBytes int64) ([]byte, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
 		return nil, errNotRegular
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	var buf bytes.Buffer
+	buf.Grow(int(info.Size()) + bytes.MinRead)
+	_, err = buf.ReadFrom(io.LimitReader(f, maxBytes+1))
+	raw := buf.Bytes()
 	if err != nil || int64(len(raw)) > maxBytes {
 		return nil, errNotRegular
 	}
@@ -370,6 +375,17 @@ func readLedgerFile(path string, maxBytes int64) ([]byte, error) {
 }
 
 func (b *bank) loadState() (bankState, error) {
+	return b.readState(nil)
+}
+
+// Only recall can reuse an immutable decode. Writers always get fresh maps.
+// Read the file on both sides of the RPC, even when its size is unchanged.
+type recallLedger struct {
+	raw   []byte
+	state bankState
+}
+
+func (b *bank) readState(cache *heldRecalls) (bankState, error) {
 	state := bankState{Documents: map[string]documentRecord{}, Models: map[string]modelRecord{}, Receipts: map[string]savedReceipt{}}
 	if err := checkBankDir(filepath.Dir(b.file)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -381,11 +397,22 @@ func (b *bank) loadState() (bankState, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return state, nil
 	}
-	if err != nil || json.Unmarshal(raw, &state) != nil || state.Documents == nil || state.Models == nil || state.Receipts == nil {
+	if err != nil {
+		return bankState{}, stateError()
+	}
+	if cache != nil {
+		if prior := cache.ledger.Load(); prior != nil && bytes.Equal(prior.raw, raw) {
+			return prior.state, nil
+		}
+	}
+	if json.Unmarshal(raw, &state) != nil || state.Documents == nil || state.Models == nil || state.Receipts == nil {
 		return bankState{}, stateError()
 	}
 	state.retirePrivateSummaries()
 	state.retireEpochs()
+	if cache != nil {
+		cache.ledger.Store(&recallLedger{raw, state})
+	}
 	return state, nil
 }
 

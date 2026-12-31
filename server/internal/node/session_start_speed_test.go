@@ -204,15 +204,9 @@ func startSpeedFunction(t *testing.T, name, invocation string) {
 		t.Skip("no login shell")
 	}
 	shellLaunchers(t, name)
-	launcherCache.Lock()
-	oldSettings, oldScripts := launcherCache.settings, launcherCache.scripts
-	launcherCache.settings, launcherCache.scripts = map[string]string{}, map[string]string{}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.scripts = oldSettings, oldScripts
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoverySettings(map[string]string{})
+	tkSetDiscoveryScripts(map[string]string{})
 	home := os.Getenv("HOME")
 	zdotdir := os.Getenv("ZDOTDIR")
 	if zdotdir == "" {
@@ -364,4 +358,22 @@ func TestSessionStartSpeedRefusesCursorACPBeforeDispatch(t *testing.T) {
 	if list, _ := res["sessions"].([]any); len(list) != 0 {
 		t.Errorf("refused cursor starts created %d sessions", len(list))
 	}
+}
+
+func setupCursorACPQueueTest(t *testing.T, uuid string) (*Node, string) {
+	t.Helper()
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	if err := os.MkdirAll(cursorHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	workDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	traceFile := filepath.Join(t.TempDir(), "trace.jsonl")
+	useFakeCursorACP(t, cursorHome, "normal", uuid, traceFile)
+	n, _, _, _ := setupCursorACPTestNode(t, home, nil)
+	return n, workDir
 }

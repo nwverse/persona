@@ -81,6 +81,9 @@ type host struct {
 	firstControl chan struct{}
 	attachOnce   sync.Once
 	childExited  bool
+	launchAcked  bool
+	childWaited  bool
+	holdReplay   bool
 	inputGrace   time.Duration
 }
 
@@ -239,7 +242,20 @@ func Run(ctx context.Context, o Options) error {
 	go readPipe("stderr", stderr)
 	exited := make(chan error, 1)
 	// The exit evidence is written before anything learns of the exit, and outlives this runner (recordEnded).
-	go func() { readers.Wait(); err := h.child.Wait(); j.finish(err); h.recordEnded(endedPath); exited <- err }()
+	// Only record exit evidence once the launch has been acknowledged so an aborted Launch never leaves orphaned <conv>.ended.
+	go func() {
+		readers.Wait()
+		err := h.child.Wait()
+		j.finish(err)
+		h.mu.Lock()
+		h.childWaited = true
+		acked := h.launchAcked
+		h.mu.Unlock()
+		if acked {
+			h.recordEnded(endedPath)
+		}
+		exited <- err
+	}()
 	defer func() {
 		// A retained cache can outlive its CLI by an hour. Never signal a reused pid.
 		if (osproc.ProcIdentity{Start: h.meta.ChildStartTime}).StillIs(h.child.Process.Pid) {
@@ -273,6 +289,13 @@ func Run(ctx context.Context, o Options) error {
 			<-exited
 			return err
 		}
+	}
+	h.mu.Lock()
+	h.launchAcked = true
+	waited := h.childWaited
+	h.mu.Unlock()
+	if waited {
+		h.recordEnded(endedPath)
 	}
 	var clients sync.WaitGroup
 	acceptDone := make(chan struct{})
@@ -319,13 +342,21 @@ func Run(ctx context.Context, o Options) error {
 				}
 				timer.Stop()
 			}
+			h.mu.Lock()
+			hold := h.holdReplay
+			h.mu.Unlock()
+			if hold {
+				// Exit evidence is not delivery. Keep accepting a successor until
+				// its adapter owns the stream, bounded even if no node returns.
+				time.AfterFunc(min(o.orphanTimeout, 15*time.Minute), h.retireReplay)
+			}
 			if h.cache == nil {
-				running = false
+				running = hold
 			} else {
 				// The proxy belongs to the conversation. An idle CLI release must not
 				// discard its confirmed request before the 55-minute cache refresh.
 				h.cache.CloseListener()
-				if h.cache.Discarded() {
+				if !hold && h.cache.Discarded() {
 					h.requestStop()
 				}
 			}
@@ -458,6 +489,16 @@ func (h *host) serve(c net.Conn) {
 		_ = send(runnerproto.Event{Type: runnerproto.EventError, Message: "another controller took this one's place"})
 		return
 	}
+	if hello.NoReplay {
+		// The shutdown controller deliberately abandons the replay cursor.
+		h.mu.Lock()
+		h.holdReplay = false
+		exited := h.childExited
+		h.mu.Unlock()
+		if exited {
+			h.retireReplay()
+		}
+	}
 	defer func() {
 		h.mu.Lock()
 		if h.control == c {
@@ -540,6 +581,18 @@ func (h *host) serve(c net.Conn) {
 					err = nil
 				}
 			case runnerproto.RequestHeartbeat:
+				if hold, ok := r.HoldReplay.Value(); ok {
+					h.mu.Lock()
+					if h.control == c {
+						h.holdReplay = hold
+					}
+					// The journal can announce exit before Run consumes childWait.
+					retire := h.control == c && !h.holdReplay
+					h.mu.Unlock()
+					if retire && h.childComplete() {
+						h.retireReplay()
+					}
+				}
 				err = send(runnerproto.Event{Type: runnerproto.EventHeartbeat})
 			case runnerproto.RequestIdle:
 				h.mu.Lock()
@@ -639,6 +692,15 @@ func (h *host) serve(c net.Conn) {
 				return
 			}
 			_ = send(runnerproto.Event{Type: runnerproto.EventExit, Message: h.journal.exitStatus(), ExitCode: h.child.ProcessState.ExitCode()})
+			h.mu.Lock()
+			hold := h.holdReplay
+			h.mu.Unlock()
+			if h.cache == nil && hold {
+				select {
+				case <-done:
+				case <-h.stop:
+				}
+			}
 			if h.cache != nil {
 				for {
 					select {
@@ -711,9 +773,18 @@ func (h *host) recordEnded(path string) {
 	_ = writePrivate(path, data)
 }
 
+func (h *host) retireReplay() {
+	h.mu.Lock()
+	h.holdReplay = false
+	h.mu.Unlock()
+	if h.cache == nil || h.cache.Discarded() {
+		h.requestStop()
+	}
+}
+
 func (h *host) retireEmptyCache() {
 	h.mu.Lock()
-	exited := h.childExited
+	exited := h.childExited && !h.holdReplay
 	h.mu.Unlock()
 	if exited && h.cache != nil && h.cache.Discarded() {
 		h.requestStop()

@@ -152,18 +152,26 @@ final class WatchAllDay {
     /// once per halt.
     private static let reportedGapKey = "recording.allDay.reportedGap"
     private static let reportedGapCacheName = "recording-allday-reported-gap"
+    private static var reportedGapLoaded = false
+    private static var reportedGapCache: AllDayAlertPolicy.Gap?
 
     private static var reportedGap: AllDayAlertPolicy.Gap? {
         get {
-            LocalStateStore.loadOrMigrate(
-                name: reportedGapCacheName,
-                as: AllDayAlertPolicy.Gap.self,
-                legacyKeys: [reportedGapKey],
-                legacyDecoder: JSON.plainDecoder
-            )
+            if !reportedGapLoaded {
+                reportedGapCache = LocalStateStore.loadOrMigrate(
+                    name: reportedGapCacheName,
+                    as: AllDayAlertPolicy.Gap.self,
+                    legacyKeys: [reportedGapKey],
+                    legacyDecoder: JSON.plainDecoder
+                )
+                reportedGapLoaded = true
+            }
+            return reportedGapCache
         }
         set {
             guard newValue != reportedGap else { return }
+            reportedGapCache = newValue
+            reportedGapLoaded = true
             if let newValue {
                 LocalStateStore.save(
                     newValue,
@@ -227,7 +235,10 @@ final class WatchAllDay {
         #endif
         // The face says what a tap may do now, whatever an earlier build or the phone's last word left there.
         refreshOffer(force: true)
-        if let halt = capture.takeHaltedOnLaunch() { reportLaunchHalt(halt) }
+        RecordingLibrary.shared.whenLoaded { [weak self] in
+            guard let self else { return }
+            if let halt = self.capture.takeHaltedOnLaunch() { self.reportLaunchHalt(halt) }
+        }
         // Next turn: this runs while the app is still being set up (`WatchModel.init`).
         Task { scheduleMidnightClose() }
     }
@@ -332,7 +343,7 @@ final class WatchAllDay {
         case .recording, .paused, .interrupted:
             stopping = true
             defer { stopping = false }
-            capture.stop(reason: .system)
+            capture.stop(reason: .system, halt: .moduleOff)
             refreshWish()
             handle(.halted(.moduleOff, now: state))
             let library = RecordingLibrary.shared

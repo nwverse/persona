@@ -307,6 +307,33 @@ func (t *previewTab) runPendingStill() {
 	}
 }
 
+// suppressStillEcho reports whether a screencast frame is the compositor echo Page.captureScreenshot caused.
+// While the still capture is in flight the next frame is that echo; after the capture finishes one late echo is
+// still suppressed for previewStillEchoWindow. A genuine input clears this state (noteUserInput), so its frame
+// streams immediately. The budget also lets a running page animation through after at most one suppressed frame.
+func (t *previewTab) suppressStillEcho() bool {
+	if t.stillEchoBudget <= 0 {
+		return false
+	}
+	if t.stillInFlight {
+		t.stillEchoBudget--
+		return true
+	}
+	if !t.stillEchoUntil.IsZero() && time.Now().Before(t.stillEchoUntil) {
+		t.stillEchoBudget--
+		return true
+	}
+	t.stillEchoBudget = 0
+	t.stillEchoUntil = time.Time{}
+	return false
+}
+
+// noteUserInput clears pending capture-echo suppression: a real input's next frame is genuine and must stream.
+func (t *previewTab) noteUserInput() {
+	t.stillEchoBudget = 0
+	t.stillEchoUntil = time.Time{}
+}
+
 func (t *previewTab) stopStill() {
 	if t.stillTimer != nil {
 		t.stillTimer.Stop()
@@ -318,26 +345,43 @@ func (t *previewTab) resetStill() {
 	t.stopStill()
 	t.frameGen++
 	t.stillPendingGen = 0
+	t.stillDoneGen = 0
 	t.stillSentPNG = false
+	t.stillEchoBudget = 0
+	t.stillEchoUntil = time.Time{}
 	t.hasLastScreencast = false
 }
 
 func (t *previewTab) scheduleStill() {
 	t.stopStill()
 	gen := t.frameGen
+	if gen == 0 || t.stillDoneGen == gen {
+		return
+	}
 	t.stillTimer = time.AfterFunc(previewStillDelay, func() {
 		t.post(tabItem{fn: func() { t.captureStill(gen) }})
 	})
+}
+
+func (t *previewTab) finishStillCapture() {
+	t.stillInFlight = false
+	if t.stillEchoBudget > 0 {
+		t.stillEchoUntil = time.Now().Add(previewStillEchoWindow)
+	}
 }
 
 func (t *previewTab) captureStill(gen uint64) {
 	if gen == 0 || gen != t.frameGen || t.picking {
 		return
 	}
+	if t.stillDoneGen == gen {
+		return
+	}
 	if t.stillInFlight || len(t.inFlight) >= previewInFlight {
 		t.stillPendingGen = gen
 		return
 	}
+	t.stillDoneGen = gen
 	vp := t.vp
 	asPNG := t.featPNG
 	params := map[string]any{"format": "jpeg", "quality": previewStillQuality}
@@ -345,8 +389,10 @@ func (t *previewTab) captureStill(gen uint64) {
 		params = map[string]any{"format": "png"}
 	}
 	t.stillInFlight = true
+	t.stillEchoBudget = 1
+	t.stillEchoUntil = time.Time{}
 	t.async("Page.captureScreenshot", params, func(raw json.RawMessage, err error) {
-		t.stillInFlight = false
+		t.finishStillCapture()
 		if err != nil || gen != t.frameGen || vp != t.vp || (!asPNG && t.featPNG) {
 			t.runPendingStill()
 			return
@@ -376,6 +422,9 @@ func (t *previewTab) applyFeatures(sel, png bool) {
 		wasPNG := t.featPNG
 		t.featPNG = true
 		if !wasPNG && t.hasLastScreencast && !t.stillSentPNG {
+			if t.stillDoneGen == t.frameGen {
+				t.stillDoneGen = 0
+			}
 			if t.stillInFlight {
 				t.stillPendingGen = t.frameGen
 			} else {

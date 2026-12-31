@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -97,10 +99,7 @@ func TestDispatchReuseAllowsSeparateWorkAndKeepsReason(t *testing.T) {
 func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 	s, _, _ := briefService(t, "")
 	old := mustCreateTodo(t, t.Context(), s, "Read-only investigation", "")
-	s.reports.mu.Lock()
-	s.reports.loaded = true
-	s.reports.stages = map[string]todoStage{old.ID: {Readonly: true}}
-	s.reports.mu.Unlock()
+	setStage(s, old.ID, stages.TodoStage{Readonly: true})
 
 	cur, ok := s.todoNow(old.ID)
 	if !ok {
@@ -123,7 +122,7 @@ func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 
 	// A parked historical investigation may be separated with a normal reason even though it remains open.
 	s.todos.mu.Lock()
-	s.todos.todos[old.ID].Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked}}}
+	s.todos.todos[old.ID].Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked}}}
 	s.todos.mu.Unlock()
 	parked, ok := s.todoNow(old.ID)
 	if !ok {

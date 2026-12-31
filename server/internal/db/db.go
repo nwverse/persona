@@ -723,8 +723,11 @@ func migrateSet(ctx context.Context, conn migrationConn, layout migrationLayout,
 }
 
 // applyMigration records a migration in the same transaction as its changes and assertions.
+// SET CONSTRAINTS ALL IMMEDIATE fires any deferred constraint triggers (such as todo_list_seq_*
+// installed on existing tables at startup) at statement end so a later ALTER TABLE in the same
+// migration cannot fail with SQLSTATE 55006 (pending trigger events).
 func applyMigration(ctx context.Context, tx pgx.Tx, relation, part string, f migrationFile, change func() error) error {
-	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'`); err != nil {
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '0'; SET LOCAL lock_timeout = '0'; SET LOCAL idle_in_transaction_session_timeout = '0'; SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
 		return err
 	}
 	if err := change(); err != nil {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -173,7 +174,7 @@ func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvancesLegac
 	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-round", Kind: KindDM, Last: "survivor-1", At: base.Add(2 * time.Minute), Context: "Ordinary survivor update at the later timestamp"},
 		{Thread: "member-round", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker},
-	}, time.Now())
+	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
 	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
@@ -203,7 +204,7 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidenceLegacySchema
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-refresh", Kind: KindDM, Last: "survivor-1", At: base.Add(time.Minute), Context: "New ordinary survivor-only connector context"},
-	}, time.Now())
+	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
 	h.Service.classifyInboxReplyPolicies(t.Context(), cfg)
@@ -242,8 +243,8 @@ func replyPolicyReview9PolicyMergedInstructionLegacy(t *testing.T, memberChain f
 	h.Service.inbox.look().Items()[member.ID] = member
 	survivor, _ := h.Service.inbox.Merge([]*record.InboxItem{it, member}, time.Now())
 	h.Service.inbox.Release()
-	if survivor != it {
-		t.Fatalf("merge survivor = %p, want handled row %p", survivor, it)
+	if survivor != h.Service.inboxRef(it) {
+		t.Fatalf("merge survivor = %q, want handled row %q", survivor.ID(), it.ID)
 	}
 	return h, it, instruction
 }
@@ -327,12 +328,12 @@ func TestInboxReplyPolicyIncompleteMailFailsClosedLegacySchema(t *testing.T) {
 			if len(items) != 1 {
 				t.Fatalf("mail fixture produced %d items, want one", len(items))
 			}
-			it := items[0]
+			it := h.Service.inbox.liveItem(items[0])
 			h.Service.inbox.Hold()
 			it.Tier, it.TriagedAt = record.TierAction, it.Last
 			h.Service.inbox.Release()
 			if tc.clippedBody {
-				if !h.Service.readMailBody(t.Context(), account, mailBodyOf(it)) {
+				if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
 					t.Fatal("clipped-body fixture could not read its mail body")
 				}
 				if it.BodyOf != it.Last || strings.Contains(it.Context, restrictedSuffix) {
@@ -366,7 +367,7 @@ func TestInboxReplyPolicyDeliverNotesGatesWorkButAllowsClosedNoticeLegacySchema(
 		oldTurn := it.Agent.ProcessingTurn
 		h.Service.inbox.Release()
 		before := len(h.f.sentToAgents())
-		h.Service.deliverNotes(t.Context(), it)
+		h.Service.deliverNotes(t.Context(), h.Service.inbox.inboxRef(it))
 		after := h.f.sentToAgents()
 		if len(after) != before || strings.Contains(strings.Join(after[before:], "\n"), restrictedWork) || it.Agent.ProcessingTurn != oldTurn {
 			t.Fatalf("owner-only work reached the existing processing session: new_messages=%q processing_turn %q -> %q", strings.Join(after[before:], "\n"), oldTurn, it.Agent.ProcessingTurn)
@@ -388,7 +389,7 @@ func TestInboxReplyPolicyDeliverNotesGatesWorkButAllowsClosedNoticeLegacySchema(
 		hello := h.Service.hello(t.Context())
 		want := renderNoteIn(record.InboxNote{Name: prompts.NoteClosed, Text: "user"}, inboxPromptOwner(hello), answerLanguage(hello.Locale))
 		before := len(h.f.sentToAgents())
-		h.Service.deliverNotes(t.Context(), it)
+		h.Service.deliverNotes(t.Context(), h.Service.inbox.inboxRef(it))
 		after := h.f.sentToAgents()
 		if len(after) != before+1 || !strings.Contains(after[len(after)-1], want) {
 			t.Fatalf("owner-only policy blocked the terminal closed notice: new_messages=%q want=%q", strings.Join(after[before:], "\n"), want)
@@ -467,7 +468,7 @@ func TestInboxReplyPolicyEditedAgentInstructionRequiresTextReviewLegacySchema(t 
 	g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the original request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 	record.SnapshotReplyPolicy(g, it, legacyReplyPolicyTestConfig())
 	it.Suggestion = g
-	h.Service.originSet(t.Context(), "server", "parent-session", OriginInbox, it.ID, "")
+	h.Service.originSet(t.Context(), "server", "parent-session", conversationhistory.OriginInbox, it.ID, "")
 	model, calls := captureModel(t, `{"category":"approval_permission"}`)
 	h.in.model = model
 	edited := "I approve the synthetic restricted Agent instruction"
@@ -595,7 +596,7 @@ func TestInboxReplyPolicyFollowMergedIncludesMemberWhenSurvivorAlsoAdvances(t *t
 	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-round", Kind: KindDM, Last: "survivor-1", At: base.Add(2 * time.Minute), Context: "Ordinary survivor update at the later timestamp"},
 		{Thread: "member-round", Kind: KindDM, Last: "member-1", At: base.Add(time.Minute), Context: memberMarker},
-	}, time.Now())
+	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
 	if !strings.Contains(survivor.Context, memberMarker) {
@@ -622,7 +623,7 @@ func TestInboxReplyPolicyConnectorRefreshRetainsMergedMemberEvidence(t *testing.
 	h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "survivor-refresh", Kind: KindDM, Last: "survivor-1", At: base.Add(time.Minute), Context: "New ordinary survivor-only connector context"},
-	}, time.Now())
+	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
 	if !strings.Contains(survivor.Context, memberMarker) {
@@ -660,12 +661,12 @@ func TestInboxReplyPolicyIncompleteMailFailsClosed(t *testing.T) {
 			if len(items) != 1 {
 				t.Fatalf("mail fixture produced %d items, want one", len(items))
 			}
-			it := items[0]
+			it := h.Service.inbox.liveItem(items[0])
 			h.Service.inbox.Hold()
 			it.Tier, it.TriagedAt = record.TierAction, it.Last
 			h.Service.inbox.Release()
 			if tc.clippedBody {
-				if !h.Service.readMailBody(t.Context(), account, mailBodyOf(it)) {
+				if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
 					t.Fatal("clipped-body fixture could not read its mail body")
 				}
 				if it.BodyOf != it.Last || strings.Contains(it.Context, restrictedSuffix) {
@@ -705,7 +706,7 @@ func TestInboxReplyPolicyDeliverNotesGatesWorkButAllowsClosedNotice(t *testing.T
 		oldTurn := it.Agent.ProcessingTurn
 		h.Service.inbox.Release()
 		before := len(h.f.sentToAgents())
-		h.Service.deliverNotes(t.Context(), it)
+		h.Service.deliverNotes(t.Context(), h.Service.inbox.inboxRef(it))
 		after := h.f.sentToAgents()
 		if len(after) != before || strings.Contains(strings.Join(after[before:], "\n"), restrictedWork) || it.Agent.ProcessingTurn != oldTurn {
 			t.Fatalf("owner-only work reached the existing processing session: new_messages=%q processing_turn %q -> %q", strings.Join(after[before:], "\n"), oldTurn, it.Agent.ProcessingTurn)
@@ -733,7 +734,7 @@ func TestInboxReplyPolicyDeliverNotesGatesWorkButAllowsClosedNotice(t *testing.T
 		hello := h.Service.hello(t.Context())
 		want := renderNoteIn(record.InboxNote{Name: prompts.NoteClosed, Text: "user"}, inboxPromptOwner(hello), answerLanguage(hello.Locale))
 		before := len(h.f.sentToAgents())
-		h.Service.deliverNotes(t.Context(), it)
+		h.Service.deliverNotes(t.Context(), h.Service.inbox.inboxRef(it))
 		after := h.f.sentToAgents()
 		if len(after) != before+1 || !strings.Contains(after[len(after)-1], want) {
 			t.Fatalf("owner-only policy blocked the terminal closed notice: new_messages=%q want=%q", strings.Join(after[before:], "\n"), want)
@@ -829,7 +830,7 @@ func TestInboxReplyPolicyEditedAgentInstructionRequiresTextReview(t *testing.T) 
 	g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the original request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 	record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 	it.Suggestion = g
-	h.Service.originSet(t.Context(), "server", "parent-session", OriginInbox, it.ID, "")
+	h.Service.originSet(t.Context(), "server", "parent-session", conversationhistory.OriginInbox, it.ID, "")
 	model, calls := captureModel(t, `{"category":"approval_permission"}`)
 	h.in.model = model
 	edited := "I approve the synthetic restricted Agent instruction"

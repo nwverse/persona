@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -86,11 +87,11 @@ func (s *Service) delegatePolicyBlocked(ctx context.Context, ix proto.Interactio
 		return true
 	}
 	machine := s.canonical(ix.MachineID)
-	if t, open := s.openTodoOfAgent(machine, ix.SessionID); open && s.todoPolicyBlocked(ctx, machine, t) {
+	if t, open := s.todos.activeTodo([2]string{machine, ix.SessionID}); open && s.todoPolicyBlocked(ctx, machine, t) {
 		return true
 	}
 	if ix.MachineID != "" && ix.MachineID != machine {
-		if t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
+		if t, open := s.todos.activeTodo([2]string{ix.MachineID, ix.SessionID}); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
 			return true
 		}
 	}
@@ -239,11 +240,12 @@ func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (Todo,
 	if s.ensureTodosLoaded(ctx) != nil {
 		return Todo{}, false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[[2]string{machine, sid}]]
-	if t == nil || t.DoneAt != nil {
-		return Todo{}, false
-	}
-	return copyTodoLocked(t), true
+	return s.todos.openSessionTask(machine, sid)
+}
+
+// openSessionTask returns the open row bound to the session, copied for callers.
+func (b *todoBook) openSessionTask(machine, sid string) (Todo, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenSessionTask(b.todos, b.activeBySession, machine, sid)
 }

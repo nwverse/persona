@@ -75,9 +75,9 @@ func (s *Service) StartRegistration(ctx context.Context, opts RegisterStartOpts)
 	if !ok {
 		return store.PendingRegistration{}, fmt.Errorf("bot %q not found", botID)
 	}
-	if err := s.ensureKeyRing(ctx); err != nil {
-		return store.PendingRegistration{}, fmt.Errorf("load sealing key: %w", err)
-	}
+	// The key is provisioned only after the Feishu device-code Begin succeeds
+	// and immediately before the registration record is persisted, so a failed
+	// network request never leaves a replacement key that blocks restore.
 
 	region := strings.TrimSpace(opts.Region)
 	if region == "" {
@@ -126,6 +126,9 @@ func (s *Service) StartRegistration(ctx context.Context, opts RegisterStartOpts)
 		LifecycleID:       store.NewID("rg"),
 		CreatedAt:         now,
 		UpdatedAt:         now,
+	}
+	if err := s.ensureKeyRing(ctx, true); err != nil {
+		return store.PendingRegistration{}, fmt.Errorf("load sealing key: %w", err)
 	}
 	saved, err := st.SaveRegistrationForBot(reg, cfg.UpdatedAt)
 	if err != nil {
@@ -184,20 +187,16 @@ func (s *Service) PollRegistrationOnce(ctx context.Context, botID string) (store
 		return store.PendingRegistration{}, false, nil
 	}
 
-	if err := s.ensureKeyRing(ctx); err != nil {
+	if err := s.ensureKeyRing(ctx, false); err != nil {
 		s.logf("feishu-bots: registration keyring warning (%s): %v", botID, err)
 	}
 	if secErr := st.RegistrationSecretError(botID); secErr != "" {
-		reg.Status = store.RegStatusFailed
-		reg.LastError = "注册凭据解密失败：" + secErr
-		reg.DeviceCode = ""
-		reg.AppSecret = ""
-		saved, keep := saveCurrentRedacted(reg)
+		// The stored ciphertext cannot be opened with the current key. Never
+		// clear or rewrite it: stop polling and report the lock; the owner must
+		// reconnect retained data or restart registration explicitly.
+		reg.LastError = "注册凭据仍被锁定，密文已保留：" + secErr
 		s.stopRegistrationPoller(botID)
-		if !keep {
-			return store.PendingRegistration{}, false, nil
-		}
-		return saved, true, nil
+		return reg.Redacted(), true, nil
 	}
 	if store.IsSealed(reg.DeviceCode) || store.IsSealed(reg.AppSecret) {
 		reg.LastError = "加密密钥尚未就绪，暂无法轮询"
@@ -504,6 +503,11 @@ func (s *Service) resumePendingRegistrations() {
 		if reg.Status != store.RegStatusPending {
 			continue
 		}
+		// A still-sealed record belongs to a bot whose key is unavailable; skip
+		// it entirely (no expiry rewrite, no poller) without affecting others.
+		if store.RegistrationCredentialsLocked(reg) || st.RegistrationSecretError(reg.BotID) != "" {
+			continue
+		}
 		if reg.AppID == "" && !reg.ExpiresAt.IsZero() && !now.Before(reg.ExpiresAt) {
 			reg.Status = store.RegStatusExpired
 			reg.LastError = "飞书授权已过期，请重新发起一键创建。"
@@ -512,8 +516,32 @@ func (s *Service) resumePendingRegistrations() {
 			_, _ = st.SaveRegistrationIfCurrent(reg)
 			continue
 		}
-		s.startRegistrationPoller(reg.BotID)
+		// A poller may already be running from the explicit Begin or a prior
+		// resume; never cancel it from recovery, or an in-flight one-time
+		// ticket would be lost.
+		s.resumeRegistrationPoller(reg.BotID)
 	}
+}
+
+// resumeRegistrationPoller starts a poller only when none is registered for
+// the bot. The existence check and handle insertion happen in one s.mu
+// critical section, so concurrent recovery passes cannot replace each other.
+func (s *Service) resumeRegistrationPoller(botID string) {
+	s.mu.Lock()
+	if _, running := s.regPollers[botID]; running {
+		s.mu.Unlock()
+		return
+	}
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		s.mu.Unlock()
+		return
+	}
+	pctx, cancel := context.WithCancel(baseCtx)
+	handle := &pollerHandle{cancel: cancel}
+	s.regPollers[botID] = handle
+	s.mu.Unlock()
+	go s.runRegistrationPoller(pctx, botID, handle)
 }
 
 func (s *Service) startRegistrationPoller(botID string) {

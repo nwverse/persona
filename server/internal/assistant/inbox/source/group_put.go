@@ -25,20 +25,27 @@ import (
 // An open event's fallback append can still need a fresh summary. Its count is the hub's (extra.count is not read
 // for an event) and its start is set when it is made. An answer at the version the item has already is a repeat:
 // nothing is stored or announced again (nil).
-func (g *Grouping) Put(e Planned, a connector.GroupAppend, thing connector.InboxThing) (it *record.InboxItem) {
+func (g *Grouping) Put(e Planned, a connector.GroupAppend, thing connector.InboxThing) ledger.Ref {
+	var r ledger.Ref
 	e.continues = a.Continues // a done event's follow-up continues it (Append)
-	g.d.aside(func(b *Pass) { it = b.putEvent(g, e, thing) })
-	if it != nil && !Contains(g.saved, it) {
-		g.saved = append(g.saved, it)
-	}
-	return it
+	g.d.aside(func(b *Pass) {
+		if it := b.putEvent(g, e, thing); it != nil {
+			r = b.Ref(it)
+			if !slices.Contains(g.saved, r) {
+				g.saved = append(g.saved, r)
+			}
+		}
+	})
+	return r
 }
 
 func (b *Pass) putEvent(g *Grouping, e Planned, thing connector.InboxThing) *record.InboxItem {
 	c, byModel, clip, oneLine := g.c, g.plan.model, textfmt.Clip, textfmt.OneLine
 	it := b.Item(thing.ID)
 	if it == nil {
-		it = g.waiting[thing.ID]
+		if r, ok := g.waiting[thing.ID]; ok {
+			it = b.Of(r)
+		}
 	}
 	if it != nil && it.HoldsLast(thing.Last) {
 		return nil
@@ -50,6 +57,8 @@ func (b *Pass) putEvent(g *Grouping, e Planned, thing connector.InboxThing) *rec
 	}
 	if it == nil {
 		it = &record.InboxItem{ID: thing.ID, Source: c.ID, Account: c.ID, AccountName: c.Name, StartedAt: thing.At}
+		trust := c.Trusted
+		it.SourceTrusted = &trust
 		if x := thing.Extra; x != nil {
 			if x.Source != "" {
 				it.Source = x.Source
@@ -59,6 +68,12 @@ func (b *Pass) putEvent(g *Grouping, e Planned, thing connector.InboxThing) *rec
 				it.StartedAt = x.StartedAt
 			}
 		}
+	}
+	// An event write can only lower trust: a privileged marker survives only when the item was trusted and this
+	// writing source is trusted. A trusted source writing into an untrusted item never upgrades it.
+	if it != nil {
+		trust := it.FromTrustedSource() && c.Trusted
+		it.SourceTrusted = &trust
 	}
 	count, started, title := it.Count, it.StartedAt, it.Title
 	triagedAt, triageRev := it.TriagedAt, it.TriageRev
@@ -172,7 +187,7 @@ func (b *Pass) putEvent(g *Grouping, e Planned, thing connector.InboxThing) *rec
 	if reopened && it.Agent != nil {
 		// A close note belongs to the filing that just ended, not to the conversation's new turn.
 		it.Agent.Pending = slices.DeleteFunc(it.Agent.Pending, func(n record.InboxNote) bool { return n.Name == prompts.NoteClosed })
-		if inboxreconcile.ShouldReopenIntoLooking(g.twinOff, b.PolicyTwin(it) == ledger.TwinNever, it.Source, it.Kind,
+		if inboxreconcile.ShouldReopenIntoLooking(g.twinOff, b.PolicyTwin(it) == ledger.TwinNever, it.FromTrustedSource(), it.Kind,
 			it.Agent.SessionID, it.Context, it.ExternallyRouted(), it.VisibilityExcluded, it.Agent.Of, it.Last) {
 			it.Agent.StartedAt, it.Agent.Back = nil, ""
 			it.SetHandling(record.HandlingLooking, "", now)
@@ -189,7 +204,7 @@ func (b *Pass) putEvent(g *Grouping, e Planned, thing connector.InboxThing) *rec
 		it.TriagedAt, it.TriageRev, it.RuleOf = triagedAt, triageRev, it.Last
 	}
 	if it.CheckingRoute() && !it.Urgent && b.Item(it.ID) == nil {
-		g.waiting[it.ID] = it
+		g.waiting[it.ID] = b.Ref(it)
 	} else {
 		b.Publish(it)
 	}

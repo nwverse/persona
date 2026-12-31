@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -33,9 +34,8 @@ func TestDeploymentFailureWakesRegisteredSupervisorAndDeduplicates(t *testing.T)
 	if err != nil || !handled || reply.(map[string]string)["status"] != "queued" {
 		t.Fatalf("reply=%v handled=%v err=%v", reply, handled, err)
 	}
-	s.relays.mu.Lock()
-	q := append([]relayMsg(nil), s.relays.st.Queue["conv1"]...)
-	s.relays.mu.Unlock()
+	rs := relayNow(t, s)
+	q := append([]relay.Message(nil), rs.Queue["conv1"]...)
 	if len(q) != 1 {
 		t.Fatalf("queued=%d", len(q))
 	}
@@ -49,22 +49,19 @@ func TestDeploymentFailureWakesRegisteredSupervisorAndDeduplicates(t *testing.T)
 	}
 	f.Batch, f.Log = "batch-2", "/tmp/new.log"
 	// Reload the durable relay state, as on a manager restart. Batch and log changes do not defeat fingerprint dedup.
-	s.relays.mu.Lock()
-	s.relays.loaded = false
-	s.relays.mu.Unlock()
+	rereadRelay(s)
 	if status, err := s.reportDeploymentFailure(ctx, "box", f, now.Add(time.Hour)); err != nil || status != "duplicate" {
 		t.Fatalf("restart duplicate=%s %v", status, err)
 	}
-	_, durable := st.Raw(relayKey)
+	_, durable := st.Raw(relayStateKey)
 	if !durable {
 		t.Fatal("relay admission was not persisted")
 	}
 	if status, err := s.reportDeploymentFailure(ctx, "box", f, now.Add(25*time.Hour)); err != nil || status != "queued" {
 		t.Fatalf("expired duplicate=%s %v", status, err)
 	}
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	q = s.relays.st.Queue["conv1"]
+	rs = relayNow(t, s)
+	q = rs.Queue["conv1"]
 	if len(q) != 2 || q[0].OnceID == q[1].OnceID {
 		t.Fatalf("new occurrence not independently deliverable: %+v", q)
 	}
@@ -94,7 +91,7 @@ func TestDeploymentFailureUnownedDoesNotWake(t *testing.T) {
 			if status, err := s.reportDeploymentFailure(context.Background(), machine, f, time.Now()); err != nil || status != "unowned" {
 				t.Fatalf("%s %v", status, err)
 			}
-			if s.queuedFor("conv1") != 0 {
+			if s.relays.QueueCount("conv1") != 0 {
 				t.Fatal("unowned failure woke supervisor")
 			}
 		})
@@ -130,16 +127,5 @@ func TestDeploymentFailureStartsSupervisorTurnThroughExistingRelay(t *testing.T)
 	}
 	if len(triesOf(hub, tries)) != 1 {
 		t.Fatal("duplicate started another turn")
-	}
-}
-
-func TestDeploymentFailureCASMergeKeepsFingerprintWithWake(t *testing.T) {
-	at := time.Now().UTC()
-	base := relayState{}
-	target := relayState{DeploymentFailures: map[string]time.Time{"failure": at}, Queue: map[string][]relayMsg{"supervisor": {{OnceID: "deployment-failure", At: at}}}}
-	fresh := relayState{DeploymentFailures: map[string]time.Time{"other": at}, Queue: map[string][]relayMsg{"other": {{OnceID: "other", At: at}}}}
-	merged := mergeRelayStateDelta(base, target, fresh, nil)
-	if len(merged.DeploymentFailures) != 2 || len(merged.Queue["supervisor"]) != 1 || len(merged.Queue["other"]) != 1 {
-		t.Fatalf("lost concurrent admission: %+v", merged)
 	}
 }

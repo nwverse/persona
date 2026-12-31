@@ -89,6 +89,7 @@
   "tray_summary": "汇总",
   "tray_tip_needs": "等待你回复的问题和审批，点击展开",
   "tray_tip_running": "正在进行中的任务和 Agent，点击查看进度",
+  "tray_can_wait": "简报暂缓",
   "tray_tip_verify": "已完成、等待你验收的工作，点击查看",
   "tray_tip_parked": "正在等待后续进展的任务，点击查看",
   "tray_tip_review": "等待复核的工作，点击展开",
@@ -245,10 +246,14 @@
   "handoff_gone": "此任务已不存在",
   "handoff_closed": "在 Agent 启动前已关闭",
   "handoff_covered_by": "已由「{title}」覆盖",
+  "handoff_covered_retry": "已由重试启动的新任务覆盖",
+  "handoff_covered_status": "已覆盖",
   "handoff_covered": "已由其他任务覆盖",
   "handoff_skipped": "已跳过",
   "handoff_device_offline": "离线",
+  "handoff_device_rerouted": "原 {from} 改派",
   "card_preview_device": "运行环境",
+  "card_preview_rerouted_from": "原派发至 {from}",
   "card_preview_model": "当前模型",
   "card_preview_workspace": "工作目录",
   "card_preview_activity": "实时动态",
@@ -362,5 +367,6 @@
   "plan_machine_pinned_local": "已固定在当前电脑执行（{reason}）。",
   "placement_headroom_memory": "可用内存 {free}",
   "placement_headroom_active": "运行中 {count} 个",
-  "placement_headroom_load": "负载 {load}/{cores} 核"
+  "placement_headroom_load": "负载 {load}/{cores} 核",
+  "codex_effort_terminal": "为使用指定的推理强度，Codex 将通过终端启动。审批和提问将通过终端画面处理。"
 }

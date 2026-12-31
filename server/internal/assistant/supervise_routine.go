@@ -4,15 +4,18 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Use the same two-minute window as the conversation relay. OwnerWork records verified direct input.
-func (limits relayTimings) recentOwnerInput(t Todo, now time.Time) bool {
+func recentOwnerInput(limits relay.Timing, t Todo, now time.Time) bool {
 	for _, a := range t.Agents {
 		if t.Supervision != nil && a.ReleasedAt == nil && a.DismissedAt == nil {
-			if w := t.Supervision.ownerSessionWork(a.MachineID, a.SessionID); w != nil && w.Instruction != nil {
-				if age := now.Sub(w.Instruction.At); age >= 0 && age < limits.present {
+			if w := t.Supervision.OwnerSessionWork(a.MachineID, a.SessionID); w != nil && w.Instruction != nil {
+				if age := now.Sub(w.Instruction.At); age >= 0 && age < limits.Present {
 					return true
 				}
 			}
@@ -22,45 +25,45 @@ func (limits relayTimings) recentOwnerInput(t Todo, now time.Time) bool {
 }
 
 // An owner wait is an idle-shaped stop whose work identity is stored with the wait (including older outbox entries).
-func ownerWaitSignal(t Todo, g superviseSignal) bool {
-	return g.Kind == sigIdle && t.Supervision != nil && t.Supervision.Waits != nil &&
+func ownerWaitSignal(t Todo, g supervisequeue.Signal) bool {
+	return g.Kind == supervisequeue.SigIdle && t.Supervision != nil && t.Supervision.Waits != nil &&
 		g.Key == t.Supervision.Waits.Work.UTC().Format(time.RFC3339Nano)
 }
 
-func (limits relayTimings) routineSupervisionSuppressed(t Todo, g superviseSignal, now time.Time) bool {
-	return limits.routineSupervisionSuppressedAt(t, g, now, true)
+func routineSupervisionSuppressed(limits relay.Timing, t Todo, g supervisequeue.Signal, now time.Time) bool {
+	return routineSupervisionSuppressedAt(limits, t, g, now, true)
 }
 
-func (limits relayTimings) routineSupervisionSuppressedAt(t Todo, g superviseSignal, now time.Time, includeOwnerInput bool) bool {
+func routineSupervisionSuppressedAt(limits relay.Timing, t Todo, g supervisequeue.Signal, now time.Time, includeOwnerInput bool) bool {
 	switch g.Kind {
-	case sigOwnerPresent:
+	case supervisequeue.SigOwnerPresent:
 		// Only the generic reminder is redundant; expired cards still need the supervisor's direct path.
 		key, _, waiting := ownerPresentTodoWait(t)
-		return includeOwnerInput && waiting && g.Key == key && limits.recentOwnerInput(t, now)
-	case sigIdle:
-		if g.Handoff || ownerWaitSignal(t, g) || t.DoneAt == nil && g.supervisorFollowUp() {
+		return includeOwnerInput && waiting && g.Key == key && recentOwnerInput(limits, t, now)
+	case supervisequeue.SigIdle:
+		if g.Handoff || ownerWaitSignal(t, g) || t.DoneAt == nil && g.SupervisorFollowUp() {
 			return false // deliver the decision or handoff itself
 		}
-	case sigOrphaned, sigEstimateDue, sigOverdue, sigStalled, sigForegroundStalled, sigNoProgress, sigUnjudged, sigInterrupted, sigOutageRecovery:
+	case supervisequeue.SigOrphaned, supervisequeue.SigEstimateDue, supervisequeue.SigOverdue, supervisequeue.SigStalled, supervisequeue.SigForegroundStalled, supervisequeue.SigNoProgress, supervisequeue.SigUnjudged, supervisequeue.SigInterrupted, supervisequeue.SigOutageRecovery:
 	default:
 		return false
 	}
-	return t.DoneAt != nil || ownerwait.SuppressesRoutineSignal(triageReviewState(t), g.Kind == sigStalled) ||
-		t.Supervision != nil && t.Supervision.Waits != nil || includeOwnerInput && limits.recentOwnerInput(t, now)
+	return t.DoneAt != nil || ownerwait.SuppressesRoutineSignal(triageReviewState(t), g.Kind == supervisequeue.SigStalled) ||
+		t.Supervision != nil && t.Supervision.Waits != nil || includeOwnerInput && recentOwnerInput(limits, t, now)
 }
 
 // signalAgain raises g, which the watch works out anew at each pass. Suppressed signals are not written;
 // only one held back solely for recent owner input keeps its task attended in sweepMatters when queueable.
-func (s *Service) signalAgain(ctx context.Context, g superviseSignal, now time.Time) {
-	if g.Kind == sigStalled || g.Kind == sigNoProgress {
+func (s *Service) signalAgain(ctx context.Context, g supervisequeue.Signal, now time.Time) {
+	if g.Kind == supervisequeue.SigStalled || g.Kind == supervisequeue.SigNoProgress {
 		if handled, known := s.stalledHandled(ctx, g.Todo, g.Kind, g.Session, g.Key); known && handled {
 			return
 		}
 	}
 	if t, ok := s.todoNow(g.Todo); ok {
-		byWait := relayTimings{}.routineSupervisionSuppressedAt(t, g, time.Time{}, false) || s.ownerCardSuppressesIdle(t, g)
-		if byWait || s.relays.timings().routineSupervisionSuppressedAt(t, g, now, true) {
-			if g.askOnly = true; !byWait && s.signalReplacing(nil, g) {
+		byWait := routineSupervisionSuppressedAt(relay.Timing{}, t, g, time.Time{}, false) || s.ownerCardSuppressesIdle(t, g)
+		if byWait || routineSupervisionSuppressedAt(s.relays.Timings(), t, g, now, true) {
+			if g.AskOnly = true; !byWait && s.signalReplacing(nil, g) {
 				s.supervise.heldBack.Add(g.Todo)
 			}
 			return
@@ -69,18 +72,18 @@ func (s *Service) signalAgain(ctx context.Context, g superviseSignal, now time.T
 	s.signal(g)
 }
 
-func (s *Service) routineSignalSuppressed(g superviseSignal, now time.Time) bool {
+func (s *Service) routineSignalSuppressed(g supervisequeue.Signal, now time.Time) bool {
 	t, ok := s.todoNow(g.Todo)
-	return ok && (s.relays.timings().routineSupervisionSuppressedAt(t, g, now, true) || s.ownerCardSuppressesIdle(t, g))
+	return ok && (routineSupervisionSuppressedAt(s.relays.Timings(), t, g, now, true) || s.ownerCardSuppressesIdle(t, g))
 }
 
-func (s *Service) routineSignalSuppressedByWait(g superviseSignal) bool {
+func (s *Service) routineSignalSuppressedByWait(g supervisequeue.Signal) bool {
 	t, ok := s.todoNow(g.Todo)
-	return ok && (relayTimings{}.routineSupervisionSuppressedAt(t, g, time.Time{}, false) || s.ownerCardSuppressesIdle(t, g))
+	return ok && (routineSupervisionSuppressedAt(relay.Timing{}, t, g, time.Time{}, false) || s.ownerCardSuppressesIdle(t, g))
 }
 
-func (s *Service) ownerCardSuppressesIdle(t Todo, g superviseSignal) bool {
-	return g.Kind == sigIdle && !g.Handoff && !g.supervisorFollowUp() &&
-		t.Supervision != nil && (ownerWaitSignal(t, g) || t.Supervision.state(t) == reviewNeedsUser) &&
+func (s *Service) ownerCardSuppressesIdle(t Todo, g supervisequeue.Signal) bool {
+	return g.Kind == supervisequeue.SigIdle && !g.Handoff && !g.SupervisorFollowUp() &&
+		t.Supervision != nil && (ownerWaitSignal(t, g) || t.Supervision.StateOf(t) == todobook.ReviewNeedsUser) &&
 		s.ownerCardAlreadyPending(t)
 }

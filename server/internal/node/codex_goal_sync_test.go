@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -44,7 +46,7 @@ func (f *goalRPCFixture) respond(method string, p map[string]any) (any, bool) {
 		}
 		f.sets = append(f.sets, params)
 		if f.failSet {
-			return &codexError{Code: -32600, Message: "no goal exists"}, true
+			return &nodekit.CodexError{Code: -32600, Message: "no goal exists"}, true
 		}
 		if status, _ := p["status"].(string); status != "" {
 			f.status = status
@@ -121,9 +123,9 @@ func TestCodexGoalSyncPausesResumesAndDoesNotRetryFailure(t *testing.T) {
 func TestGoalReleaseSurvivesReload(t *testing.T) {
 	n, rpc, id := newGoalSyncNode(t, proto.GoalActive, false)
 	var raw []byte
-	n.state.persist = func(_ string, state sessionState) {
+	recordtest.OnSave(n.state, func(_ string, state recordtest.Row) {
 		raw, _ = json.Marshal(state)
-	}
+	})
 	ctx := context.Background()
 	pause := assistantwire.GoalSyncParams{SessionID: wireids.SessionID(id), Waiting: true, Generation: "park-1"}
 	if reply, err := n.codexGoalSync(ctx, pause); err != nil || reply.Action != assistantwire.GoalSyncPaused {
@@ -137,13 +139,13 @@ func TestGoalReleaseSurvivesReload(t *testing.T) {
 	if !bytes.Contains(raw, []byte(`"codex_goal_pause":{"released":true}`)) {
 		t.Fatalf("release was not persisted as the released proof: %s", raw)
 	}
-	var saved sessionState
+	var saved recordtest.Row
 	if err := json.Unmarshal(raw, &saved); err != nil {
 		t.Fatal(err)
 	}
-	reloaded := newState()
-	reloaded.merge(map[string]sessionState{id: saved})
-	got, ok := reloaded.get(id)
+	reloaded := newRecords()
+	recordtest.Load(reloaded, map[string]recordtest.Row{id: saved})
+	got, ok := recordtest.Get(reloaded, id)
 	proof := got.CodexGoalPause
 	if !ok || proof == nil || !proof.Released || proof.Generation != "" || proof.Digest != "" {
 		t.Fatalf("released proof did not survive reload: ok=%v proof=%+v", ok, proof)
@@ -230,7 +232,7 @@ func TestCodexGoalLiveWakeResumesUnrecordedPauseNotTheOwners(t *testing.T) {
 			t.Fatalf("live wake of the owner's pause = %+v after %d sets, want it left paused", reply, rpc.setCount())
 		}
 	}
-	if saved, _ := n.state.get(id); saved.CodexGoalPause == nil || !saved.CodexGoalPause.Released || saved.CodexGoalPause.Generation != "" {
+	if saved, _ := recordtest.Get(n.state, id); saved.CodexGoalPause == nil || !saved.CodexGoalPause.Released || saved.CodexGoalPause.Generation != "" {
 		t.Fatalf("the durable ledger does not record the pause as the owner's: %+v", saved.CodexGoalPause)
 	}
 	owner(proto.GoalActive) // the owner resumes; the guard's own pause for the next wait is the wake's to resume
@@ -251,8 +253,8 @@ func TestCodexGoalErrorCodeClassifiesTerminalFailures(t *testing.T) {
 	}{
 		{"sentinel", errTerminalFinished, assistantwire.GoalSyncErrorTerminalFinished},
 		{"rpc refusal data", terminalRefusal, assistantwire.GoalSyncErrorTerminalFinished},
-		{"codex thread missing", &codexError{Code: -32600, Message: "thread 01a24183 not found"}, assistantwire.GoalSyncErrorThreadMissing},
-		{"codex no goal", &codexError{Code: -32600, Message: "cannot update goal: no goal exists"}, assistantwire.GoalSyncErrorNoGoal},
+		{"codex thread missing", &nodekit.CodexError{Code: -32600, Message: "thread 01a24183 not found"}, assistantwire.GoalSyncErrorThreadMissing},
+		{"codex no goal", &nodekit.CodexError{Code: -32600, Message: "cannot update goal: no goal exists"}, assistantwire.GoalSyncErrorNoGoal},
 		{"busy writer stays transient", errors.New("another message is being typed"), ""},
 		{"deadline stays transient", context.DeadlineExceeded, ""},
 		{"nil", nil, ""},

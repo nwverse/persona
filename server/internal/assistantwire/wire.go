@@ -89,6 +89,8 @@ type Hello struct {
 	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
 	// omits it, and the manager tells whole lists as before.
 	SessionsPatch bool `json:"sessions_patch,omitempty"`
+	// SessionsPageBytes is the hub's RPC line limit for resumable whole session lists. Zero means legacy events only.
+	SessionsPageBytes int `json:"sessions_page_bytes,omitempty"`
 	// IncompleteSessions: the hub merges incomplete machine lists (FleetSessions.Incomplete and
 	// FleetArchived.Incomplete) without evicting previously known sessions or dropping muted and space
 	// metadata for retained rows. An older hub omits it, and the manager rejects partial replacement
@@ -135,6 +137,10 @@ type Hello struct {
 	// PushGrading carries the effective and owner-only base rules a manager needs for local notifications to reach
 	// the same verdict as notify_user. Nil from an older hub or while push grading is off for the manager.
 	PushGrading *PushGradingSnapshot `json:"push_grading,omitempty"`
+	// CacheInvalidationEvents means this hub emits EventPhoneToolsChanged and EventDevicesChanged on
+	// every mutation that can affect phone.tools or devices.list. Older hubs omit it; managers then fall
+	// back to the legacy bounded cache windows.
+	CacheInvalidationEvents bool `json:"cache_invalidation_events,omitempty"`
 }
 
 // PushGradingSnapshot is the per-manager push grading configuration for local notification decisions. Base excludes
@@ -241,7 +247,9 @@ type Placement struct {
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
 	// InfoTagExitTimeoutSeconds bounds the synchronous info.tag classification of text on its way out (a push, a
-	// send, a card), in seconds. Nil keeps the built-in default (3). The short-budget threshold is 10s of remaining
+	// send, a card), in seconds. Nil keeps the built-in default (3). KB writes (kb_update/kb_relations) use a
+	// separate 15s floor; an explicit value above it raises the KB budget, while a smaller one does not shrink it.
+	// The short-budget threshold is 10s of remaining
 	// deadline: the default stays under it, so a deadline is a best-effort timeout_fallback exempt from failure and
 	// circuit accounting; raising the budget to around or above 10s moves timeouts onto the normal failure ledger.
 	InfoTagExitTimeoutSeconds *int `json:"info_tag_exit_timeout_seconds,omitempty"`
@@ -345,6 +353,9 @@ type Device struct {
 	// herdr, orca, paseo…); "" while it has not said. The manager holds a new Agent to what that host can run
 	// (launcher_fit.go, #8140).
 	Engine string `json:"engine,omitempty"`
+	// BrowserDesktop is the macOS console desktop state reported for this machine's browser (active, locked, away),
+	// falling back to computer control's desktop state on older nodes. Empty off macOS, on Linux CDP, or when unreported.
+	BrowserDesktop string `json:"browser_desktop,omitempty"`
 }
 
 // ClientApp is one Persona app as it last described itself in client_hello (docs/protocol/protocol.md "Client

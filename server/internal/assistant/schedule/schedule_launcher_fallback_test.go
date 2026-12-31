@@ -55,19 +55,9 @@ func (h *fallbackHost) WorkEntry(k [2]string) (db.SessionWork, bool) {
 
 type keptFallback struct{ to, src, title, text string }
 
-func (h *fallbackHost) ScheduleLauncherFallback(context.Context) (string, *bool) {
-	if h.on {
-		return "", new(true)
-	}
-	return "", nil
-}
+func (h *fallbackHost) ScheduleLauncherFallback(context.Context) bool { return h.on }
 
-func (h *fallbackHost) ScheduleConclusionRelay(context.Context) (string, *bool) {
-	if h.relay {
-		return "", new(true)
-	}
-	return "", nil
-}
+func (h *fallbackHost) ScheduleConclusionRelay(context.Context) bool { return h.relay }
 
 func (h *fallbackHost) ConversationLink(_ context.Context, machine, sid string) (string, string) {
 	return machine + "/" + sid, ""
@@ -146,7 +136,7 @@ func newFallbackHarness(t *testing.T, on bool, runCtx context.Context) (*Compone
 	th.models = models.New(fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base})
 	h := &fallbackHost{transientTestHost: th, on: on, starts: map[string]error{},
 		launchers: []assistantwire.ModelBinding{{Provider: "launcher.claude"}, {Provider: "launcher.codex"}}}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine)
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 	c.SetTransientRetryPolicy(0, 0, time.Second, time.Second, time.Second, time.Second)
@@ -231,6 +221,54 @@ func fallbackRerunsOnceThenEscalates(t *testing.T, relay bool) {
 		cancel()
 		synctest.Wait()
 	})
+}
+
+func TestLauncherFallbackSkipsPreDispatchAccountRestrictedError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "429_account_suspended",
+			err:  rpc.NotSent(errors.New(`API Error: 429 {"error":{"type":"account_suspended"}}`)),
+		},
+		{
+			name: "503_account_disabled",
+			err:  rpc.NotSent(errors.New(`API Error: 503 {"error":{"code":"account_disabled"}}`)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				runCtx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				c, h := newFallbackHarness(t, true, runCtx)
+				h.starts["claude"] = tc.err
+				h.sendUnknown = func(error) bool { return false }
+				now := time.Now().UTC()
+				task := fallbackTask(now)
+				task.RunSessionID, task.RunLauncher = "", ""
+				c.sched.Tasks = []Task{task}
+				if _, err := c.RunTask(task, now, now, false, false); err == nil {
+					t.Fatal("the run should fail")
+				}
+				started, asked, kept, inboxed := h.snapshot()
+				if strings.Join(started, ",") != "claude" {
+					t.Fatalf("started %v, want only claude (no fallbackRerun on account restriction)", started)
+				}
+				if len(asked) != 0 {
+					t.Fatalf("FallbackLaunchers asked %v, want none", asked)
+				}
+				if len(kept) != 0 || len(inboxed) != 0 {
+					t.Fatalf("unexpected escalation kept=%+v inboxed=%+v", kept, inboxed)
+				}
+				if len(c.sched.Runs) != 1 || c.sched.Runs[0].Status != RunFailed || c.sched.Runs[0].fallbackFrom != "" {
+					t.Fatalf("runs = %+v, want one failed run without fallback", c.sched.Runs)
+				}
+				cancel()
+				synctest.Wait()
+			})
+		})
+	}
 }
 
 // A failure the fallback neither reruns nor escalates (the role has no other launcher, first failure) is relayed once.
@@ -1020,7 +1058,7 @@ func TestSourceTaskExecutionResolvesMissingLauncher(t *testing.T) {
 			},
 		}
 		h := &sourceExecTestHost{fallbackHost: fh, store: lstore}
-		c := NewWithFeatures(h, nil, nil, fh.PushRoutine)
+		c := NewWithFeatures(h, nil, nil, fh.PushRoutine, WithTestPorts())
 		ex := c.sourceTaskExecution(ctx, task, map[string]any{})
 		if ex.Launcher != "agy" || ex.Agent != "agy" {
 			t.Fatalf("logical placeholder sourceTaskExecution = %+v, want launcher=agy agent=agy", ex)
@@ -1044,7 +1082,7 @@ func TestSourceTaskExecutionResolvesMissingLauncher(t *testing.T) {
 			},
 		}
 		h := &sourceExecTestHost{fallbackHost: fh, store: lstore}
-		c := NewWithFeatures(h, nil, nil, fh.PushRoutine)
+		c := NewWithFeatures(h, nil, nil, fh.PushRoutine, WithTestPorts())
 		ex := c.sourceTaskExecution(ctx, task, map[string]any{})
 		if ex.Launcher != "codex" || ex.Agent != "codex" {
 			t.Fatalf("logical engine fallback = %+v, want launcher=codex agent=codex", ex)
@@ -1332,7 +1370,7 @@ func TestTaskModelKeepsAnOutdatedComputersLocalLauncher(t *testing.T) {
 		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Agent: "claude", Local: true}, Share: models.ShareAll}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithFeatures(th, nil, nil, th.PushRoutine)
+	c := NewWithFeatures(th, nil, nil, th.PushRoutine, WithTestPorts())
 	want := assistantwire.ModelBinding{Provider: "launcher.mycc", Model: "opus", Effort: "high"}
 	got, err := c.TaskModelOn(t.Context(), "mac", want)
 	if err != nil || got != want {

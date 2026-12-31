@@ -205,7 +205,7 @@ func TestOwnerReplyReportedAgainChangesNothing(t *testing.T) {
 	if it.OwnerResponse == nil {
 		t.Fatal("the reply was not held")
 	}
-	if changed := h.Service.inbox.bare().ApplyConnector("example", "", []connector.InboxThing{again}, time.Now()); len(changed) != 0 {
+	if changed := h.Service.inbox.bare().ApplyConnector("example", "", []connector.InboxThing{again}, time.Now(), false); len(changed) != 0 {
 		t.Fatalf("the same reply changed %d items", len(changed))
 	}
 	if !it.Open() {
@@ -417,7 +417,7 @@ func TestOwnerReplyWithReplyDraftJudgesAndClearsDraft(t *testing.T) {
 			}
 
 			h.settleAndWait()
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 
 			h.Service.inbox.Hold()
 			open, doneBy, settledOf := it.Open(), it.DoneBy, it.SettledOf
@@ -472,7 +472,7 @@ func TestOwnerReplyWithReplyDraftJudgesAndClearsDraft(t *testing.T) {
 		lark.things = []connector.InboxThing{replied(at, "不用了", "2")}
 		collectAndAdmit(h)
 		h.settleAndWait()
-		h.Service.deliverNotes(context.Background(), it)
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 		h.Service.inbox.Hold()
 		open, doneBy, sug, draft := it.Open(), it.DoneBy, record.CurrentSuggestion(it), it.Agent.Draft
 		h.Service.inbox.Release()
@@ -603,7 +603,7 @@ func TestOwnerReactionWithReplyDraftIsJudged(t *testing.T) {
 			lark.things = []connector.InboxThing{reacted(at, "OK")}
 			collectAndAdmit(h)
 			h.settleAndWait()
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 
 			h.Service.inbox.Hold()
 			open, by, of := it.Open(), it.DoneBy, it.SettledOf
@@ -1211,7 +1211,7 @@ func TestMigratedLarkOwnerResponseAndSettleThingDraftCleanup(t *testing.T) {
 		lark.things = []connector.InboxThing{reactThing}
 		collectAndAdmit(h)
 		h.settleAndWait()
-		h.Service.deliverNotes(context.Background(), it)
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 
 		h.Service.inbox.Hold()
 		open, by, of, sug, draft := it.Open(), it.DoneBy, it.SettledOf, record.CurrentSuggestion(it), it.Agent.Draft

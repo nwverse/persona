@@ -76,8 +76,15 @@ a blanket `consumers` waiver.
 
 Once all conditions hold and no consumers remain, remove only the named providers in a reviewed change.
 Set `state` to `removed`, record the release in `removed_in` and keep the selectors to block reintroduction.
-The guard compares with the merge base and follows Git file renames under the same ID. Keep runtime
-preflight rules separate from this source audit.
+The guard compares with the merge base and follows Git file renames under the same ID. When a file
+stays and a target moves out, update that target in `keep` or in the same item's `providers`. Put the
+complete old target in `moved_from` on the new entry. Each move must pair one distinct merge-base
+target with one distinct destination. The old file must still exist with zero matches. The new site
+must have the same exact count (one by default). Moves of `route`, `config-key` and `json-key` targets
+preserve both `match` and `value`, and a `json-key` also keeps its Go field name even if the enclosing
+type changes. For rewritten code, identify each replacement with its own precise selector.
+Once merged, the destination is the protected target for subsequent comparisons. Keep runtime preflight
+rules separate from this source audit.
 
 ### Node shim classes and the N-1 exit condition (#33387)
 
@@ -164,6 +171,22 @@ read wins over that older response. Keep this compatibility path while older man
 | runtime package names | `jarvis-{dsh,pi,paseo}-runtime` | `persona-…` | Accept the old ID for the same package contents | Use the old ID when querying an old node |
 
 The baseline `/api/v1/…` entry points, ordinary WebSocket `type` values and node/manager RPC methods are not renamed wholesale because of the product-name switch; new business capabilities still follow their own negotiation rules. The protocol version was not raised by this compatibility layer. Native identities such as registered Bundle IDs and system controls/Intents are recorded by the previous tracker's #6152 and the previous tracker's #6192; this checklist does not substitute server tests for their system-upgrade evidence.
+
+### First-party native control kernel (`persona_native`, PR1 + PR2)
+
+The first-party `Persona Input` control protocol is additive. The node protocol stays `Version = 2`, `MinVersion = 1`; the control contract is negotiated only through optional capabilities and optional status fields. The legacy pixel-scroll records (type 200) and the Phone Screen AX socket keep their existing bytes and Bundle ID/TCC identity; the new kernel uses a separate `--control` connection on the same private 0600 socket plus one-time token model.
+
+| Identifier | Old node | New node / hub behavior |
+| --- | --- | --- |
+| `persona_control_v1` | absent | Build-level capability announced by nodes that include the control kernel (same static negotiation style as `computer_inspect_v1`). The hub does not select `persona_native` from the cap alone: it additionally requires the latest `computer.status` to report `persona_control.available = true`. On macOS `available` reflects static node composition/assembly plus the presence of the Persona Input helper bundle (PR2); actual helper readiness is enforced per call (response correlation, `ok` refusal, transport failure and epoch reconnect). A missing assembly leaves `available` false; `auto` keeps `cua`/`lcu`, while an explicitly pinned `persona_native` fails closed. |
+| `persona_control_tree_v1` | absent | Available helper serves the trimmed AX semantic tree with stable refs, content `tree_revision` and added/removed/changed diffs. The hub routes `computer_state` to this tree; under `auto` it falls back to `computer.inspect` / legacy multi-hop reads on `unknown method` or a missing cap, while explicit `persona_native` fails closed. |
+| `persona_hid_arbiter_v1` | absent | Node enforces the single-writer lease, human-input preemption and safe key/button release when the helper is ready. Without the cap (or availability), the hub keeps external-driver backends and does not assume the 50 ms guarantee. |
+| `persona_batch_v1` | absent | PR2: the node validates and executes the typed bounded `proto.ControlBatch` DSL (`find`/`act`/`wait`/`assert`/`recover`, step/timeout caps, bound `approval_revision`/`lease_epoch`/`tree_revision`) and returns a deterministic per-step `ControlBatchReceipt`. Old nodes omit the cap and answer `unknown method`; `auto` keeps legacy paths and explicit `persona_native` fails closed. |
+| `computer.persona_control` status (`proto.Computer.persona_control`) | field omitted | Carries arbiter epochs/revision, `available`, cached hello-reported `accessibility` (`granted`/`missing`) and `diff_supported` (false in PR1 because Persona Input returns no frames). PR2 attaches it to `computer.status` results so `auto` can prefer the native kernel when available and status stays consistent across backends. Old clients ignore the optional field. |
+| `computer.call` backend `persona_native` | `unknown method` / old tool set | `persona_native` serves `tree` and `batch`; legacy `run_steps`/`run_script` stay on `cua`/`lcu`. Explicit `persona_native` is fail-closed: an unavailable helper, missing capability or unsupported tool returns an actionable error and never silently retries `cua`. `auto` prefers `persona_native` only for served tools when capable/available and falls back gracefully to `lcu`/`cua`; an announcing node that still answers `unknown method` under `auto` falls through to legacy reads. `open_lease` also carries optional `min_epoch`, ignored by older helpers, so a restarted helper realigns its epoch counter to the node's monotonic epoch. |
+| `computer.call` `batch` (`proto.PersonaControlRequest.batch` / `PersonaControlResult.batch`) | field ignored | PR2 additive typed DSL request/receipt fields. Both Go and Swift (`ControlProtocol.swift`) declare explicit snake_case `CodingKeys`; unknown fields stay ignored by older peers. |
+
+The control request/result fields (`proto.PersonaControlRequest`, `PersonaControlResult`) are all optional additions inside the existing `computer.call` JSON envelope; no existing field is renamed or removed. The helper result echoes the envelope `id` and `type=result`, so a node correlates every reply. Protected-app checks and the per-App approval gate remain hub-authoritative and are re-enforced on the node; approved secrets continue through the existing one-time fill ticket (with app/ref/count validation) and are never placed in model JSON or trace state.
 
 ### Local launchers (#4406)
 
@@ -334,6 +357,18 @@ A working supervisor started with the legacy complete policy keeps that exact po
 
 A manager downgrade while a role-filtered supervisor is working is a deliberate compatibility limit, not a seamless policy switch. The older manager presents the legacy complete fingerprint, so the node keeps the running process and its policy unchanged and refuses that send as busy; existing supervision delivery retry waits for idle, while a direct follow-up can receive the busy response. Once idle, the older manager's complete policy can be accepted normally. The node's supervision-policy fingerprint and busy guard are not relaxed for this downgrade case.
 
+### Extension data kept on computers (#50017)
+
+`plugin.node.sync` gains the optional `retained`, and the `plugin.node.identity` reply the optional `owned_slots`. Neither announces a capability or raises a protocol floor. The manager binds every installation on nodes with `plugin.node.identity` (v0.10.1 on), where it bound only renamed ones before.
+
+| Pair | What happens |
+| --- | --- |
+| New manager and new node | Slots uninstalled with their data kept are in `installed` and in `retained`: packages go, `data` stays. |
+| New manager, older node | `data` stays because the slot is in `installed`. The node keeps the packages of a bound slot until it is updated. It does not say which slots have files, so an unbound slot is used by name, as before: if the computer missed both a removal and a new installation, that installation can read the removed files. |
+| Older manager, new node | An older manager lists only installed extensions, so its sync still deletes the data of an uninstalled one. Upgrade the manager to keep it. |
+| Installation made by an older manager | It has no `node_data_since`. Unbound files are taken as its own. Files bound to another installation stay, and the program is not started on them. |
+| Reinstall made by an older manager while the computer was away, then another by the new one | The data is counted from the older manager's reinstall, so files bound to an installation before that are emptied. |
+
 ### Assistant command-gate rules and invalidation (#18457)
 
 `assistant.gate_rules` is an optional manager-to-extension call. It adds no manifest or gate-file field and does not raise the node protocol floor. An older extension's `unknown_method` or `no_contribution` answer leaves its static gate unchanged. A new manager still sends the merged static and dynamic rules through the existing `assistant.lark` response, so an older node can consume them on its normal lazy refresh.
@@ -388,7 +423,7 @@ pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card fr
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
 sites named in the design — tool-view correlation (`node/tool_views.go`), runtime permission interactions
-(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools_shim.go`) — with safe fallback for
+(`node/runtimes_events.go`) and the Codex live-tool reader (`node/agentexec/codex/codexlivetools`) — with safe fallback for
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
@@ -636,8 +671,8 @@ public client API or the Inbox/guest policy.
 
 | Pair or state | What happens |
 | --- | --- |
-| New manager, new Web | Settings → Permissions renders the single four-tier permission selector (with owner confirmation modal for Full access) and hides duplicate purpose/role/reversible switches; unconfigured fresh installs allow explicitly saving any tier (including `default`) so Agent and Cursor defaults immediately align; Settings → Automation links legacy `#orchestration-policy` and `#park-watch-auto-approve` rows to Permissions; Cursor launcher detail reflects the global tier (`acceptEdits` supported natively, `auto` falls back safely to `default`). |
-| New manager, older client (Web, iOS, Android, HarmonyOS) | Older clients ignore `permission_tier` and keep reading/writing `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, and `cursor_default_permission_mode`. Legacy values (`plan`, `guided`, `model_led`) normalize safely to `default` without silent escalation; `acceptEdits` maps 1:1 to `acceptEdits`; a legacy downgrade to `guided` keeps `permission_tier` and persisted fields in sync; once an explicit `permission_tier` is saved, escalating to `bypassPermissions` requires `confirm_autonomous: true`. |
+| New manager, new Web | Settings → Permissions renders the single four-tier permission selector (with owner confirmation modal for Full access) and hides duplicate purpose/role/reversible switches; unconfigured fresh installs allow explicitly saving any tier (including `default`) so Agent and Cursor defaults immediately align; the Assistant page's legacy default-permissions row also opens the confirmation step before a new Full access default; Settings → Automation links legacy `#orchestration-policy` and `#park-watch-auto-approve` rows to Permissions; Cursor launcher detail reflects the global tier (`acceptEdits` supported natively, `auto` falls back safely to `default`). |
+| New manager, older client (Web, iOS, Android, HarmonyOS) | Older clients ignore `permission_tier` and keep reading/writing `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, and `cursor_default_permission_mode`. Legacy values (`plan`, `guided`, `model_led`) normalize safely to `default` without silent escalation; `acceptEdits` maps 1:1 to `acceptEdits`; a legacy downgrade to `guided` keeps `permission_tier` and persisted fields in sync; once an explicit `permission_tier` is saved, escalating to `bypassPermissions` requires `confirm_autonomous: true`. With no explicit tier and non-autonomous orchestration, a legacy write that newly changes `default_permission_mode` to `bypassPermissions` likewise requires `confirm_autonomous: true`; an already stored bypass value (including legacy archives) and re-saving the same value stay accepted without confirmation, and this mode-only write leaves `orchestration_policy` and the auto-approval switches untouched. |
 | Older manager, new Web | `permission_tier` is absent on responses, so the new Web falls back cleanly to its existing legacy controls without breaking older managers. |
 | New manager, older node | Nodes still receive standard `permission_mode`, `default_permission_mode`, `inbox_permission_mode`, and `node.configure` (`cursor_default_permission_mode`), mapped deterministically via `dispatchcap.MapTierForAgent`. No node protocol floor change is required. |
 | Manager rollback | Writing `permission_tier` (or transitioning an active explicit tier through a legacy write) keeps `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, and `park_watch_auto_approve` persisted in sync, so rolling back to an older manager preserves the owner's chosen posture. |
@@ -1180,7 +1215,7 @@ The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the neste
 - **The two write paths fail differently on an old hub/manager, and a writer must know which it is talking to.** On the dedicated `PUT /api/v1/assistant/start-defaults` route, `DisallowUnknownFields` makes an old hub answer 400 to `applies_when` / `candidates`. On the older nested `start_defaults` of `PUT /api/v1/assistant`, the handler decoded with a plain `json.Decoder`, so an old manager **silently ignores** the new fields instead of failing: it can return 200 while storing an empty match and no candidates, which turns a worker-scoped rule into an all-task rule. There is no capability bit to read, so the safe order is to `GET /api/v1/assistant/start-defaults` first and check whether the answer carries `applies_when` / `candidates` (present means a new peer), then write only the field names that peer understands. Never "try both names" within one write as a fallback.
 - Reads answer both field names, so an old reader that GETs and then PUTs back does not wipe the policy to empty rules. An old reader does not know `priority`: it drops the field when re-encoding, so a prioritized policy does **not** round-trip through an old reader unchanged — every priority comes back as 0 and equal-weight selection order applies.
 - Semantics are not loosened: `assistant.start_defaults` is still granted by name only, an extension's policy still must expire within an hour, unknown fields are still a 400 on the strict route, and the preview writes no state. Aliases are never silently merged; a genuine value conflict must be resolved by the writer.
-- Candidate selection reads one `startCandidateSource` interface (`start_candidates.go`); a future dynamic candidates source implements it and changes none of the fields or compatibility rules in this section.
+- Candidate selection reads one `models.CandidateSource` interface (`assistant/models/start_candidates.go`); a future dynamic candidates source implements it and changes none of the fields or compatibility rules in this section.
 
 ## Configuration, directories, services and upgrade channels
 
@@ -1190,7 +1225,7 @@ The rule fields of `GET`/`PUT /api/v1/assistant/start-defaults` and of the neste
 | Runtime directory | `~/.jarvis` | `~/.persona` | Keep the existing real directory and symlinks; do not split state | A new install with no old directory creates a compatibility entry point and does not move user data |
 | Build configuration | `~/.config/jarvis/config.json` | `~/.config/persona/config.json` | Explicit configuration takes precedence; the old file is the fallback | Do not re-pair or create new credentials |
 | Executables | `jarvisd`, `jarvis-link`, `jarvisd-wechat` | `personad`, `persona-link`, `personad-wechat` | Aliases for the old entry points | Old paths still launch the new binary |
-| systemd / launchd | `jarvisd{,-node}`, `jarvis-link`, `com.jarvis.{hub,node,manager.*}` | `personad{,-node}`, `persona-link`, `com.persona.…` | Prefer the installed service to avoid a double start | Reinstalling with the old installer after a fresh install is outside the rolling-upgrade authorization and is recorded as a separate boundary |
+| systemd / launchd | `jarvisd`, `jarvisd-node` / `personad-node`, `jarvis-link`, `com.jarvis.{hub,node,link,manager.*}` | `personad`, `persona-node`, `persona-link`, `com.persona.…` | Automatically and idempotently migrate standalone legacy units/plists to canonical names on upgrade/install (`hub-systemd.sh`, `node-launchd.sh`, `personad hub setup`, `persona-link install`), preserving custom drop-ins (`*.service.d/*.conf`), `90-persona-compat.conf`, and `EnvironmentVariables`, removing migrated legacy unit files cleanly (no legacy symlinks left behind to trip older `lexists`-based scripts), updating dependency directives (`After=`/`Wants=`/etc.) in sibling user units, rolling back on activation failure, and refusing conflicting independent duplicates. `personad node doctor` warns on any remaining standalone legacy service definitions (`legacy-service-names`) to track fleet completion before removing compatibility adapters after the 1-month observation window. Stateful `~/.jarvis` symlink aliases and `jarvis-postgres` / `jarvis-pgdata` containers stay intact during hot upgrades. | Reinstalling with the old installer after a fresh install is outside the rolling-upgrade authorization and is recorded as a separate boundary |
 | Postgres container / volume / role / database | `jarvis-postgres`, `jarvis-pgdata`, `jarvis` | `persona-postgres`, `persona-pgdata`, `persona` | Keep using the configured URL and the existing container/volume; do not initialize a second set of state | Do not rewrite existing URLs; old roles still connect to the same database |
 | Binary download artifacts | `jarvisd-<os>-<arch>.gz`, `jarvis-link-…`, `jarvisd-wechat-…` | `personad-…`, `persona-link-…`, `personad-wechat-…` | Accept the manifest's old artifact names and keep digest verification | A name fallback is allowed only on a GET 404; a digest failure must not downgrade |
 | APK | `jarvis.apk` | `persona.apk` | Download path/file-name aliases | The registered Android package does not change with the display name |
@@ -1379,6 +1414,11 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 On the independent manager-to-hub hop (#24003), the hub's `manager.hello` answer advertises `sessions_patch: true`. A capable manager sends a whole `fleet.sessions` for each machine after the handshake, then uses `fleet.sessions_patch` for changes against that list. `fleet.sessions_resync` restarts that machine's stream with a whole list. An older hub omits the flag, and an older manager ignores it. Either pair uses whole `fleet.sessions`. `todos_told: true` in the same answer says that the hub reads which to-dos extensions may be told of: to a hub without it the manager sends the lists and patches it sent before, and with an older manager no to-do is named to an extension. The hub takes the rebuilt list through its whole-list path for every client and keeps `fleet.archived` separate.
 
+A positive `sessions_page_bytes` in the hub's answer enables resumable `fleet.sessions_page` calls for oversized
+whole lists (#13466). Older managers ignore it. With an older hub the manager keeps the original event and its
+sender size guard. Reconnecting managers offer the revision again before sending any bytes, so a restart with
+no staged prefix starts at zero. Page support changes neither patch limits nor the separate archived list.
+
 ### The owner's close while an Agent still runs (#25811)
 
 Done or Pass pressed in an app closes the task at once; the manager no longer asks through a permission card in the
@@ -1407,22 +1447,23 @@ main chat. The success reply carries an optional `still_running` (`TodoStillRunn
 
 ## External quiet bookkeeping messages (`quiet_external_messages`, #22439)
 
-`POST /api/v1/assistant/conversations/{id}/quiet-messages`, the `conversations.quiet_write` scope, `personad quiet-send` (`conversation.quiet_send` over `node.sock`), and `RelayLaterItem.External` are strictly additive. Entries reuse the existing `relayState.Later` queue (`Tool = "external_quiet_note"`) and require no schema migration or client change.
+`POST /api/v1/assistant/conversations/{id}/quiet-messages`, the `conversations.quiet_write` scope, `personad quiet-send` (`conversation.quiet_send` over `node.sock`), and `RelayLaterItem.External` are strictly additive. Entries reuse the existing `relay.state.Later` queue (`Tool = "external_quiet_note"`) and require no schema migration or client change.
 
 | Pair | Behavior |
 | --- | --- |
 | New hub and older manager | The hub omits `quiet_external_messages` from its hello features until the default manager announces it. Calls to `POST /api/v1/assistant/conversations/{id}/quiet-messages` answer 404; `personad quiet-send` receives an unknown-method / unavailable reply (exit 4) and never falls back to a waking send. |
 | New CLI and older node | An older node does not recognize `conversation.quiet_send` and replies `{"error":"unknown kind"}`; `personad quiet-send` maps it to `unavailable` (exit 4). |
-| Older manager reading `relayState.Later` saved by a new manager | Existing `relayMsg` fields (`from`, `from_title`, `tool`, `text`, `once_id`, `queued_at`, `at`) decode cleanly; the older manager still drains queued notes on the next turn without losing them, and older web/iOS/Android clients display them in the existing composer queue strip unchanged. |
+| Older manager reading `relay.state.Later` saved by a new manager | Existing `relay.Message` fields (`from`, `from_title`, `tool`, `text`, `once_id`, `queued_at`, `at`) decode cleanly; the older manager still drains queued notes on the next turn without losing them, and older web/iOS/Android clients display them in the existing composer queue strip unchanged. |
 
 ## Dedicated relay-later tables (`assistant_relay_later`, `assistant_relay_later_sends`, #22979)
 
-Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of the monolithic `settings` row (`assistant.relay`) into two additive manager tables (`assistant_relay_later` and `assistant_relay_later_sends`). The migration is expand-only and requires no client or wire change.
+Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of the monolithic `settings` row (`assistant.relay`) into two additive manager tables (`assistant_relay_later` and `assistant_relay_later_sends`). It required no client or wire change.
 
 | Pair | Behavior |
 | --- | --- |
-| New manager upgrading an existing database | On first relay state load, any unconsumed `later` and `later_sends` entries still present in `settings['assistant.relay']` are imported idempotently (`ON CONFLICT DO NOTHING`) into the new tables before those legacy keys are cleared from `settings['assistant.relay']`. Empty or already-migrated databases perform no migration writes. |
-| Older manager reading a database after upgrade | `settings['assistant.relay']` remains a valid JSON object without `later` or `later_sends`; if an older manager briefly runs and writes new legacy entries back into `settings['assistant.relay']`, the next start of a newer manager re-imports them without loss. |
+| New manager, database last used by v0.10.1 or newer | Quiet messages are read from the two tables. What the setting itself still has under `later` or `later_sends` is not read, and is gone after the next save of the setting. |
+| New manager, database last used by a build from before the tables | The import of quiet messages from the setting is gone. No numbered release from before v0.10.1 had quiet messages; a development or preview build could have them only in the setting, for 7 days at most. Start any release from v0.10.1 on once before this one to keep them. |
+| Older manager from v0.10.1 on, reading a database after upgrade | It uses the same two tables. Their columns are unchanged. `legacy_key`, by which the import knew what it had written, is only not filled any more. |
 
 ## Conversation tray (`assistant_tray`, #25810)
 
@@ -1559,3 +1600,17 @@ For the detailed commands, synthetic screenshots, initial failures and fixes, fi
 The historical rename acceptance covered eight combinations of real hubs/managers with fixture or real nodes; against a real old hub with old and new managers, the new web and Android clients each completed a real send, a same-ID retry that executed only once, and the `done` receipt; the server had 91 packages and 9,179 passing test events (including subtests), zero failures, and 53 optional/platform/helper skips; the web had 5,025 passes and one optional live skip, and its build passed; Android had 2,501 passes across 10 modules, zero failures and eight optional live skips (one is this compatibility probe and seven are native-extension showcase scenarios newly added on main), and APK repackaging passed. The optional live probes were then run separately in an explicit private environment; default skips are not counted as executed tests.
 
 The final light and dark web screenshots were inspected and contain only synthetic fixture data. The SDK, runtime integration, configuration/install/release artifacts and the exact-identifier/privacy/doc-path guards passed; details of the initial failures and their fixes remain in the acceptance record. CI is disabled and was not run, so it must not be written as passed. There was no production verification or deployment; there was no Android real-device/emulator in-place upgrade or visual acceptance, and native system identity, Watch in-flight transfers and Xcode 26.0 verification are not claimed as complete here.
+
+## Remote URL browser (`preview_url_v1`)
+
+The in-app remote browser (cross-machine link routing PR2) is additive: node protocol stays `Version = 2`, `MinVersion = 1`, and the required capability set is unchanged. A node built from this code announces the optional `preview_url_v1` capability in `node.info`; older hubs ignore it, and the hub exposes it to clients as the optional `preview_url` field on a machine in the machine list.
+
+| Combination | Behaviour |
+| --- | --- |
+| New hub + old node | The machine's `preview_url` is absent/false. Link routing shows the update hint and degrades to the native `node.open_url` path; `GET …/preview/connect?url=…` answers 409 `node_outdated` before calling the node; the port/path preview path is unchanged. |
+| Old hub + new node | The hub never sends `url` or `allow_private_network` on `preview.open`, and the node keeps serving port/path previews exactly as before. |
+| `preview.open` url mode | Only sent after the hub sees `preview_url_v1`. Fields `url` and `allow_private_network` are mutually exclusive with `port`/`path`; a node that does not support them is never called. An unaware client sending only `port`/`path` sees no change. |
+| Link routing rule `open_mode` | `LinkRoutingRuleKind` stays the closed enum `open_machine`, `open_local`, `ask`. The in-app browser is the additive optional closed enum `open_mode` (`browser`, `in_app`, omitted means `browser`) on an `open_machine` rule with a `target_machine_id`; the new hub rejects it on any other action or without a target. Older hubs decode rules without rejecting unknown fields: they accept the PUT and store the rule as `open_machine` without `open_mode`, so older hubs and older clients open the link in the target computer's browser instead of degrading to a local open. Stored rules without `open_mode` behave as `browser` on new clients. |
+| URL preview credential and refusals | URL previews require the own registered full-device credential; older hubs only checked `roleFull` and may accept pairing or master credentials. Policy and `node_outdated` refusals to a WebSocket upgrade arrive as one structured error frame; older hubs returned an unreadable HTTP status before upgrade. Older nodes without `preview_url_v1` are never called and get `node_outdated`. |
+| Hub preview URL audit | Audit rows carry only the scheme, host and optional port of the URL; no query, fragment or userinfo. Older hubs do not write these rows. |
+| Desktop port tunnel (link routing PR3) | No hub/node wire or schema change: the Desktop bridge adds the optional `portTunnel` capability and reuses the existing `GET …/ports/{port}/connect` WebSocket, `port.dial` stream and short-lived signed URL (`POST /api/v1/auth/url-sign`). Additive optional `reused` on an opened result and optional `closeIfUnused` keep older shells compatible: an older shell omits them, and the web leaves a failed-launch listener to idle reclamation instead of risking another tab's shared connection. Reusing an existing listener refreshes the port-open grant and ownership; deterministic invalidations (ownership, credential, Hub address or pin changes, HTTP 401/403/404) close it and fall back to the remote preview, while transient timeout, network, 429 or 5xx refresh errors preserve the live listener and return the failure to that open call. A Desktop shell without `portTunnel` (or pure Web) simply falls back to the PR2 in-app remote browser preview for `open_mode: in_app` rules; only plain HTTP loopback URLs with an explicit port are tunneled, while non-loopback explicit-port URLs and HTTPS loopback targets fall back to the in-app remote preview. On a window with a configured Hub TLS pin, the tunnel fails closed with `unavailable` before any request or credential (Node's network stack bypasses Electron's pin) and falls back to the Electron-pinned remote preview. The Hub's existing port allowance, full-device ownership checks, stream cap and signed-URL revocation still govern every tunneled connection; an older Hub that cannot sign the connect URL causes the Desktop shell to fall back to the remote preview instead of exposing a listener. |

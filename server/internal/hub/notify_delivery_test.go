@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,17 +28,17 @@ func TestDeliverNotifyNoDevice(t *testing.T) {
 		{"no pusher", func(h *Hub) { h.push = nil }},
 		{"no registration", func(*Hub) {}},
 		{"token without transport", func(h *Hub) {
-			h.push.register(Device{DeviceID: "phone", APNSToken: "test-token"})
+			register(h.push, push.Device{DeviceID: "phone", APNSToken: "test-token"})
 		}},
 		{"direct without token", func(h *Hub) {
-			h.push.direct = &apns.Client{}
-			h.push.register(Device{DeviceID: "phone"})
+			testPush(h, withAPNs(&apns.Client{}))
+			register(h.push, push.Device{DeviceID: "phone"})
 		}},
 		{"relay without key", func(h *Hub) {
-			h.push.register(Device{DeviceID: "phone", RelayURL: "https://relay.example.com", RelayGrant: "test-grant"})
+			register(h.push, push.Device{DeviceID: "phone", RelayURL: "https://relay.example.com", RelayGrant: "test-grant"})
 		}},
 		{"preferences without transport", func(h *Hub) {
-			requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: false}))
+			requireNoError(t, setPrefs(h.push, "phone", push.NotifyPrefs{Input: false}))
 		}},
 		{"client without notify capability", func(h *Hub) {
 			addTestClient(h, &client{out: make(chan []byte, 1)})
@@ -44,9 +46,11 @@ func TestDeliverNotifyNoDevice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
-			disablePushGradingForTest(t, h.push)
 			tc.setup(h)
-			got, err := h.deliverNotify(notifyRequest{Title: "Build finished", Level: levelActive}, "", "", "")
+			if h.push != nil {
+				disablePushGradingForTest(t, h.push)
+			}
+			got, err := h.deliverNotify(extwire.NotifyRequest{Title: "Build finished", Level: extwire.LevelActive}, "", "", "")
 			if err != nil || got.Sent || got.Reason != "no_device" {
 				t.Fatalf("notify = %v, %v; want not sent with no_device", got, err)
 			}
@@ -58,19 +62,19 @@ func TestDeliverNotifyFiltered(t *testing.T) {
 	for _, transport := range []string{"apns", "websocket", "both"} {
 		for _, tc := range []struct {
 			name    string
-			prefs   NotifyPrefs
+			prefs   push.NotifyPrefs
 			desktop bool
 		}{
-			{name: "needs you off", prefs: NotifyPrefs{Input: false}},
-			{name: "manager muted", prefs: NotifyPrefs{Input: true, MutedManagers: []string{"manager-example"}}},
-			{name: "phone muted", prefs: NotifyPrefs{Input: true, MuteWhileDesktop: true}, desktop: true},
+			{name: "needs you off", prefs: push.NotifyPrefs{Input: false}},
+			{name: "manager muted", prefs: push.NotifyPrefs{Input: true, MutedManagers: []string{"manager-example"}}},
+			{name: "phone muted", prefs: push.NotifyPrefs{Input: true, MuteWhileDesktop: true}, desktop: true},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
 				h, f := testLive(t)
-				disablePushGradingForTest(t, h.push)
 				if transport == "websocket" {
-					h.push.direct = nil
+					testPush(h)
 				}
+				disablePushGradingForTest(t, h.push)
 				if transport != "apns" {
 					c := &client{device: "phone", out: make(chan []byte, 1), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 					addTestClient(h, c)
@@ -78,9 +82,8 @@ func TestDeliverNotifyFiltered(t *testing.T) {
 				if tc.desktop {
 					addTestClient(h, &client{desktop: true})
 				}
-				h.push.desktopOnline = h.desktopOnline
-				requireNoError(t, h.push.setPrefs("phone", tc.prefs))
-				got, err := h.deliverNotify(notifyRequest{Title: "Build finished", Level: levelActive}, "", "", "manager-example")
+				requireNoError(t, setPrefs(h.push, "phone", tc.prefs))
+				got, err := h.deliverNotify(extwire.NotifyRequest{Title: "Build finished", Level: extwire.LevelActive}, "", "", "manager-example")
 				if err != nil || got.Sent || got.Reason != "filtered" {
 					t.Fatalf("notify = %v, %v; want not sent with filtered", got, err)
 				}
@@ -113,9 +116,9 @@ func TestDeliverNotifyEitherChannel(t *testing.T) {
 			c := &client{device: "android", out: make(chan []byte, 1), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 			addTestClient(h, c)
 			for id, input := range map[string]bool{"phone": tc.push, "android": tc.ws} {
-				requireNoError(t, h.push.setPrefs(id, NotifyPrefs{Input: input}))
+				requireNoError(t, setPrefs(h.push, id, push.NotifyPrefs{Input: input}))
 			}
-			got, err := h.deliverNotify(notifyRequest{Title: "Build finished", Level: levelActive}, "", "", "")
+			got, err := h.deliverNotify(extwire.NotifyRequest{Title: "Build finished", Level: extwire.LevelActive}, "", "", "")
 			if err != nil || !got.Sent || got.Reason != "" {
 				t.Fatalf("notify = %v, %v; want sent", got, err)
 			}
@@ -132,54 +135,15 @@ func TestDeliverNotifyEitherChannel(t *testing.T) {
 func TestDeliverNotifyOpenDesktopFiltered(t *testing.T) {
 	h, f := testLive(t)
 	disablePushGradingForTest(t, h.push)
-	h.push.register(Device{DeviceID: "phone", Kind: kindMac, APNSToken: "devtok", Topic: "app.example"})
+	register(h.push, push.Device{DeviceID: "phone", Kind: "mac", APNSToken: "devtok", Topic: "app.example"})
 	addTestClient(h, &client{desktop: true, pushDevice: "phone"})
-	h.push.desktopOpen = h.desktopOpen
-	requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: true}))
-	got, err := h.deliverNotify(notifyRequest{Title: "Build finished", Level: levelActive}, "", "", "")
+	requireNoError(t, setPrefs(h.push, "phone", push.NotifyPrefs{Input: true}))
+	got, err := h.deliverNotify(extwire.NotifyRequest{Title: "Build finished", Level: extwire.LevelActive}, "", "", "")
 	if err != nil || got.Sent || got.Reason != "filtered" {
 		t.Fatalf("open desktop = %v, %v; want not sent with filtered", got, err)
 	}
 	if calls := f.calls(t, 0); len(calls) != 0 {
 		t.Fatalf("open desktop received an APNs alert: %v", calls)
-	}
-}
-
-func TestNotifyPushRecipientCounts(t *testing.T) {
-	build := func(i18n.Lang) map[string]any {
-		return notifyPayload(notifyRequest{Title: "Build finished", Level: levelActive}, "", "")
-	}
-	var absent *Pusher
-	if selected, reachable := absent.sendFrom("", build, "", nil, quietNone, nil); selected != 0 || reachable != 0 {
-		t.Fatalf("nil pusher counts = %d, %d", selected, reachable)
-	}
-	for _, transport := range []string{"apns", "relay"} {
-		t.Run(transport, func(t *testing.T) {
-			var h *Hub
-			var wait func()
-			if transport == "apns" {
-				var f *fakeAPNs
-				h, f = testLive(t)
-				wait = func() { f.calls(t, 1) }
-			} else {
-				var f *relayAPNs
-				h, f, _ = relayHub(t)
-				wait = func() { f.wait(t, 1) }
-			}
-			disablePushGradingForTest(t, h.push)
-			// Preferences alone do not make a device reachable on either push transport.
-			requireNoError(t, h.push.setPrefs("unregistered", NotifyPrefs{Input: true}))
-			selected, reachable := h.push.sendFrom("", build, "", pushWants{Kind: "input"}.fn(), quietNone, nil)
-			if selected != 1 || reachable != 1 {
-				t.Fatalf("push counts = %d, %d; want 1, 1", selected, reachable)
-			}
-			wait()
-			requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: false}))
-			selected, reachable = h.push.sendFrom("", build, "", pushWants{Kind: "input"}.fn(), quietNone, nil)
-			if selected != 0 || reachable != 1 {
-				t.Fatalf("filtered push counts = %d, %d; want 0, 1", selected, reachable)
-			}
-		})
 	}
 }
 
@@ -194,9 +158,9 @@ func TestPushForACardFollowsItsSettings(t *testing.T) {
 		card           string
 		devices        int
 	}{{true, true, "plan", 1}, {false, true, "plan", 0}, {true, true, "over", -1}, {false, false, "own", 1}} {
-		requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: tc.cards}))
+		requireNoError(t, setPrefs(h.push, "phone", push.NotifyPrefs{Input: tc.cards}))
 		out, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{Kind: assistantwire.NotifyPush, ID: string(rune('a' + i)), CardID: tc.card, ForCard: tc.forCard, Title: "Plan"})
-		if (err != nil) != (tc.devices < 0) || err == nil && out.devices != tc.devices {
+		if (err != nil) != (tc.devices < 0) || err == nil && out.Devices != tc.devices {
 			t.Errorf("%+v: %+v, %v", tc, out, err)
 		}
 	}
@@ -207,20 +171,20 @@ func TestNotifyWSRecipientCounts(t *testing.T) {
 	for _, id := range []string{"selected", "filtered", "legacy"} {
 		c := &client{device: id, out: make(chan []byte, 1), meta: clientMeta{features: map[string]bool{"ws_notify": id != "legacy"}}}
 		addTestClient(h, c)
-		requireNoError(t, h.push.setPrefs(id, NotifyPrefs{Input: id != "filtered"}))
+		requireNoError(t, setPrefs(h.push, id, push.NotifyPrefs{Input: id != "filtered"}))
 	}
 	build := func(i18n.Lang) map[string]any {
-		return notifyPayload(notifyRequest{Title: "Build finished", Level: levelActive}, "", "")
+		return pushburst.NotifyPayload(extwire.NotifyRequest{Title: "Build finished", Level: extwire.LevelActive}, "", "")
 	}
-	reach := h.notifyWSFrom("", kindAlert, build, pushWants{Kind: "input"}.fn(), quietNone)
-	if reach.selected != 1 || reach.reachable != 2 {
-		t.Fatalf("WebSocket counts = %d, %d; want 1, 2", reach.selected, reach.reachable)
+	reach := h.notifyWSFrom("", push.KindAlert, build, push.Wants{Kind: "input"}.Takes(), push.QuietNone)
+	if reach.Selected != 1 || reach.Reachable != 2 {
+		t.Fatalf("WebSocket counts = %d, %d; want 1, 2", reach.Selected, reach.Reachable)
 	}
 	for c := range h.clients {
 		select {
 		case raw := <-c.out:
 			var msg map[string]any
-			if err := json.Unmarshal(raw, &msg); err != nil || c.device != "selected" || msg["kind"] != kindAlert {
+			if err := json.Unmarshal(raw, &msg); err != nil || c.device != "selected" || msg["kind"] != push.KindAlert {
 				t.Fatalf("WebSocket recipient %s got %s (%v)", c.device, raw, err)
 			}
 		default:
@@ -240,12 +204,12 @@ func TestDeliverNotifyExtensionIDIsTheExtensions(t *testing.T) {
 	c := &client{device: "android", out: make(chan []byte, 1), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	addTestClient(h, c)
 	for _, id := range []string{"phone", "android"} {
-		requireNoError(t, h.push.setPrefs(id, NotifyPrefs{Input: true}))
+		requireNoError(t, setPrefs(h.push, id, push.NotifyPrefs{Input: true}))
 	}
 	sent := 0
 	send := func(extID, manager, id string) (push, ws string) {
 		t.Helper()
-		got, err := h.deliverNotify(notifyRequest{Title: "Build finished", Level: levelActive, ID: extwire.NotifyCollapseID(id)}, "", extID, manager)
+		got, err := h.deliverNotify(extwire.NotifyRequest{Title: "Build finished", Level: extwire.LevelActive, ID: extwire.NotifyCollapseID(id)}, "", extID, manager)
 		if err != nil || !got.Sent {
 			t.Fatalf("notify from %q of %q: %v, %v", extID, manager, got, err)
 		}
@@ -256,7 +220,7 @@ func TestDeliverNotifyExtensionIDIsTheExtensions(t *testing.T) {
 		return f.calls(t, sent)[sent-1].Collapse, ws
 	}
 	push, ws := send("gateway", "manager-a", "progress")
-	if !strings.HasPrefix(ws, "ext:") || len(ws) <= notifyIDMost || push != extensionCollapse+ws[len("ext:"):len("ext:")+32] {
+	if !strings.HasPrefix(ws, "ext:") || len(ws) <= extwire.NotifyIDMost || push != "notify-ext:"+ws[len("ext:"):len("ext:")+32] {
 		t.Fatalf("an extension's id: push %q, WebSocket %q", push, ws)
 	}
 	if againPush, againWS := send("gateway", "manager-a", "progress"); againPush != push || againWS != ws {
@@ -267,18 +231,11 @@ func TestDeliverNotifyExtensionIDIsTheExtensions(t *testing.T) {
 			t.Fatalf("%s of %s: push %q, WebSocket %q, the same as gateway of manager-a's", other[0], other[1], otherPush, otherWS)
 		}
 	}
-	if userPush, userWS := send("", "manager-a", "progress"); userPush != notifyCollapse+"progress" || userWS != "progress" {
+	if userPush, userWS := send("", "manager-a", "progress"); userPush != "notify:progress" || userWS != "progress" {
 		t.Fatalf("a user's id: push %q, WebSocket %q, want it as it came", userPush, userWS)
 	}
 	if nonePush, noneWS := send("gateway", "manager-a", ""); !strings.HasPrefix(nonePush, "p_") || noneWS != "" {
 		t.Fatalf("an extension's alert without an id: push %q, WebSocket %q", nonePush, noneWS)
-	}
-	idOf := func(manager, extension, id string) string {
-		ws, _ := extensionNotifyIDs(manager, extension, id)
-		return ws
-	}
-	if idOf("ab", "c", "d") == idOf("a", "bc", "d") || idOf("a", "b", "cd") == idOf("a", "bc", "d") {
-		t.Fatal("the manager, the extension and the id are not kept apart")
 	}
 }
 
@@ -312,7 +269,7 @@ func TestNotifyUserSaysWhetherADeviceGotItOverTheBus(t *testing.T) {
 		return []proto.Session{{SessionID: "main-1", Cwd: convDir, Title: "Main", UpdatedAt: time.Now().UTC()}}
 	})
 	n.known["main-1"] = true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Timezone: "UTC"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: "main-1", Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	dialAssistant(t, h, srv.URL, false)

@@ -89,8 +89,8 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/inbox.filters=pinned core/inbox.search=pinned core/inbox.folders=pinned core/inbox.source-scopes=pinned
 			core/inbox.history=pinned core/inbox.history-refresh=pinned core/inbox.selection-actions=pinned`, ""},
 		{"core/overview.header", "core/overview.follow-all=pinned", ""},
-		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned module/task-workspace/board-mode=hidden", ""},
-		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned module/task-workspace/direction-okr-collection=hidden", ""},
+		{"core/tasks.board-toolbar", "core/tasks.board-find=pinned core/tasks.open-detail=pinned module/task-workspace/board-mode=hidden module/task-workspace/panorama=hidden", ""},
+		{"core/tasks.direction-okr", "module/task-workspace/direction-okr=pinned", ""},
 		{"core/tasks.detail-toolbar", `
 			core/tasks.split=hidden core/tasks.merge=hidden core/tasks.parent=hidden
 			core/tasks.subtask=hidden core/tasks.trace=hidden core/tasks.add-gate=hidden
@@ -101,7 +101,7 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 				core/tasks.story-recorded-claim=hidden core/tasks.story-reported-claim=hidden core/tasks.story-summary-change=hidden
 				core/tasks.story-scene-change=hidden core/tasks.story-event-evidence=hidden
 				core/tasks.story-history-events=hidden core/tasks.story-origin-event=hidden core/tasks.story-prior-decisions=hidden
-				core/tasks.story-journey-body=hidden core/tasks.story-scene-journey=hidden core/tasks.story-shared-journey=hidden`, ""},
+				core/tasks.story-journey-body=hidden core/tasks.story-scene-journey=hidden core/tasks.story-shared-journey=hidden core/tasks.agent-steps=hidden`, ""},
 		{"core/schedules.automation-toolbar", `
 			core/schedules.new-routine=pinned core/schedules.run-routine=more core/schedules.skip-next=more
 			core/schedules.edit-routine=more core/schedules.delete-routine=more core/schedules.remove-watch=pinned
@@ -110,10 +110,10 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/devices.actions", `
 			core/devices.view-mode=pinned core/devices.load-definition=pinned core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
-			core/devices.paired-devices=pinned`, `
+			core/devices.paired-devices=pinned core/devices.work-dir=hidden`, `
 			core/devices.view-mode=pinned core/devices.load-definition=hidden core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
-			core/devices.paired-devices=pinned`},
+			core/devices.paired-devices=pinned core/devices.work-dir=hidden`},
 		{"core/projects.spaces-actions", `
 			core/projects.space-history=pinned core/projects.space-new-chat=pinned core/projects.space-refresh=pinned
 			core/projects.space-pin=more core/projects.space-mute=more core/projects.space-edit-readme=more

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -61,8 +62,8 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 // cannot be read is returned in unread (AcceptedGapCheck.UnreadError refuses for it unless its session is gone or keeps no transcript).
 func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) ([]acceptgap.Gap, []acceptgap.UnreadReport, error) {
 	gaps, unread := []acceptgap.Gap(nil), []acceptgap.UnreadReport(nil)
-	for _, agent := range t.Agents {
-		if agent.ReleasedAt != nil || agent.DismissedAt != nil || agent.Source == sourceReview || agent.SessionID == "" {
+	for _, agent := range s.taskRunLinks(ctx, t.Agents) {
+		if agent.ReleasedAt != nil || agent.DismissedAt != nil || agent.Source == todobook.SourceReview || agent.SessionID == "" {
 			continue
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -72,7 +73,7 @@ func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) ([]acceptg
 			row, listed := s.session(ctx, agent.MachineID, agent.SessionID)
 			missing := func() bool { return s.probeUnlistedSession(ctx, agent.MachineID, agent.SessionID, false).absent }
 			kind := acceptgap.ClassifyUnread(s.machineFresh(agent.MachineID), listed, errCode(readErr), row.Capabilities != nil && !row.Capabilities.Read, missing)
-			unread = append(unread, acceptgap.NewUnreadReport(cmp.Or(agent.Title, row.Title, agent.Agent), s.machineName(agent.MachineID), kind))
+			unread = append(unread, acceptgap.NewUnreadReport(cmp.Or(agent.Title, cond(row.HiddenByDirectory(), "", row.Title), agent.Agent), s.machineName(agent.MachineID), kind))
 			continue
 		}
 		if !attributed {

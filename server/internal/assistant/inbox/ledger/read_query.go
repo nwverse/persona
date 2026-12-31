@@ -2,12 +2,12 @@ package ledger
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"sort"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -25,14 +25,32 @@ func (b *Book) ItemCopy(id string) (record.InboxItem, bool) {
 	if it == nil {
 		return record.InboxItem{}, false
 	}
-	return inboxread.Clone(*it), true
+	return it.SourceCopy(), true
 }
 
-// CopyOf is a copy of it as it is now, also of one that is not let in yet.
-func (b *Book) CopyOf(it *record.InboxItem) record.InboxItem {
+// CopyOf is a detached copy of the object r names as it is now, also of one that is not let in yet; an object that left
+// the table is still copied by identity.
+func (b *Book) CopyOf(r Ref) record.InboxItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return inboxread.Clone(*it)
+	it := b.original(r)
+	if it == nil {
+		return record.InboxItem{}
+	}
+	return it.SourceCopy()
+}
+
+// ListedFor lists the current object under r's id when one exists, otherwise the original object r names.
+func (b *Book) ListedFor(r Ref) record.InboxItem {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cur := b.items[r.ID()]; cur != nil {
+		return cur.Listed()
+	}
+	if it := b.original(r); it != nil {
+		return it.Listed()
+	}
+	return record.InboxItem{}
 }
 
 // ReadItem projects one item for the read tools. The caller holds mu.
@@ -66,52 +84,72 @@ func (b *Book) readItemLocked(it *record.InboxItem) inboxreconcile.ReadItem {
 // ReconcileStage is the guarded change one inbox_reconcile request stages: the guard decision and, when it passes,
 // the settled write plus the fields the root needs to save and answer.
 type ReconcileStage struct {
-	write    *Write
-	item     *record.InboxItem
-	version  string
-	recID    string
-	tell     bool
-	doneBy   string
-	guardErr error
+	write     *Write
+	ref       Ref
+	version   string
+	recID     string
+	tell      bool
+	doneBy    string
+	replyOwed bool
+	guardErr  error
 }
 
 // Write is the settled write to save.
 func (s ReconcileStage) Write() *Write { return s.write }
 
-// Item is the changed item (or the guard-rejected item).
-func (s ReconcileStage) Item() *record.InboxItem { return s.item }
-
-// Version is the item version after the change.
-func (s ReconcileStage) Version() string { return s.version }
-
-// RecID is the new done chain entry id.
-func (s ReconcileStage) RecID() string { return s.recID }
+// Ref names the changed item (or the guard-rejected item).
+func (s ReconcileStage) Ref() Ref { return s.ref }
 
 // Tell reports whether the handling conversation should be told.
 func (s ReconcileStage) Tell() bool { return s.tell }
 
-// DoneBy is the done_by value used.
-func (s ReconcileStage) DoneBy() string { return s.doneBy }
-
-// GuardErr is the guard rejection, if any.
-func (s ReconcileStage) GuardErr() error { return s.guardErr }
+// Result reports the locked snapshot after persistence, or an idempotent no-op on an already settled item.
+func (s ReconcileStage) Result(req inboxreconcile.ParsedRequest) (assistantwire.InboxReconcileResult, error) {
+	switch {
+	case errors.Is(s.guardErr, inboxreconcile.ErrAlreadyDone):
+		res := inboxreconcile.DoneResult(req, false, s.doneBy, s.version, "")
+		if s.replyOwed {
+			res.Warning = inboxreconcile.OwedReplyWarning
+		}
+		return res, nil
+	case errors.Is(s.guardErr, inboxreconcile.ErrAlreadyOpen):
+		return inboxreconcile.UndoResult(req, false, s.version), nil
+	case s.guardErr != nil:
+		return assistantwire.InboxReconcileResult{}, s.guardErr
+	case req.Action() == assistantwire.InboxReconcileUndo:
+		return inboxreconcile.UndoResult(req, true, s.version), nil
+	default:
+		res := inboxreconcile.DoneResult(req, true, s.doneBy, s.version, s.recID)
+		if s.replyOwed {
+			res.Warning = inboxreconcile.OwedReplyWarning
+		}
+		return res, nil
+	}
+}
 
 // ReconcileStage checks the guard under the lock and, when the request is valid, applies the done/reopen transition and
 // settles the write. The save itself stays with the root flow.
-func (b *Book) ReconcileStage(req inboxreconcile.ParsedRequest, vis *assistantwire.InboxVisibilityConfig, detail string, now time.Time) ReconcileStage {
+func (b *Book) ReconcileStage(req inboxreconcile.ParsedRequest, vis *assistantwire.InboxVisibilityConfig, allowOverride bool, detail string, now time.Time) ReconcileStage {
 	id := string(req.ItemID())
 	undo := req.Action() == assistantwire.InboxReconcileUndo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it := b.items[id]
-	if err := inboxreconcile.EvaluateGuard(req, b.reconcileSnapshotLocked(it, vis)); err != nil {
+	snap := b.reconcileSnapshotLocked(it, vis).WithOwnerOverride(allowOverride)
+	if err := inboxreconcile.EvaluateGuard(req, snap); err != nil {
 		// Read the fields the error result needs while the lock is still held.
 		doneBy, version := "", ""
 		if it != nil {
 			doneBy = it.DoneBy
 			version = record.VersionOf(it)
 		}
-		return ReconcileStage{item: it, version: version, doneBy: doneBy, guardErr: err}
+		stage := ReconcileStage{ref: b.ref(it), version: version, doneBy: doneBy, guardErr: err}
+		// An idempotent replay of an already persisted closure must still report the reminder from
+		// the locked snapshot; after undo the item is open and takes the normal close path instead.
+		if errors.Is(err, inboxreconcile.ErrAlreadyDone) {
+			stage.replyOwed = inboxreconcile.OwesExternalReply(snap)
+		}
+		return stage
 	}
 	w := BeginWrite(it)
 	recID, tell := "", false
@@ -120,17 +158,25 @@ func (b *Book) ReconcileStage(req inboxreconcile.ParsedRequest, vis *assistantwi
 	} else {
 		it.Done(now, record.DoneByManager)
 		tell = b.CloseHandling(it, record.DoneByManager, now)
+		if allowOverride {
+			if g := it.Suggestion; g != nil && g.OnDemand {
+				it.RememberRejectedDraft(g.Text)
+			}
+			it.ClearDraft()
+			it.OwnerResponse = nil
+		}
 		it.Suggestion = nil
 		if it.Follow != nil {
 			it.Follow.CheckAt, it.Follow.Due = nil, false
 		}
 		b.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainDone, At: now.UTC(), By: record.DoneByManager,
-			Text: i18n.T(b.UserLang(), "assistant-inbox_chain.done_manager"), Detail: detail})
+			Text: i18n.T(b.UserLang(), "assistant-inbox_chain.done_manager"), Detail: snap.DoneDetail(detail)})
 		recID = it.Chain[len(it.Chain)-1].ID
 	}
 	ver := record.VersionOf(it)
 	b.Settle(w)
-	return ReconcileStage{write: w, item: it, version: ver, recID: recID, tell: tell, doneBy: record.DoneByManager}
+	return ReconcileStage{write: w, ref: w.ref, version: ver, recID: recID, tell: tell,
+		doneBy: record.DoneByManager, replyOwed: !undo && inboxreconcile.OwesExternalReply(snap)}
 }
 
 // ReconcileSnapshot builds the guard snapshot the inbox_reconcile tool evaluates for one item. The caller holds mu.
@@ -144,7 +190,7 @@ func (b *Book) reconcileSnapshotLocked(it *record.InboxItem, vis *assistantwire.
 	if it.Follow != nil {
 		followNext, explicitTask = it.Follow.Next, it.Follow.TargetKind == assistantwire.FollowTargetTask
 	}
-	snap := inboxreconcile.NewItemSnapshot(it.Open(), b.VisibilityWithMembersExcludedLocked(it, vis), it.MergedInto != "",
+	snap := inboxreconcile.NewItemSnapshot(it.Open(), b.visibilityWithMembersExcludedLocked(it, vis), it.MergedInto != "",
 		it.ExternallyRouted(), b.filingHoldsIDLocked(it.ID), record.VersionOf(it), it.UpdatedAt, it.DoneBy).
 		WithWorkflow(inFlight, record.CurrentSuggestion(it) != nil, it.OwnerResponse != nil && it.OwnerResponse.Position != "").
 		WithReply(record.ItemOffers(it).CanReply == assistantwire.InboxOfferedTrue, it.Kind, it.Source, it.Tier,
@@ -212,15 +258,16 @@ func (b *Book) VisibleCopy(it *record.InboxItem, cfg *assistantwire.InboxVisibil
 }
 
 // SavedItems copies what was just saved for those who look at it after the lock is gone: the user may file the same item
-// at that moment. It leaves out what failed, what is still held for model admission (not in the book yet) and what has no
-// connector details to look at. The input pointers are the flow's candidates.
-func (b *Book) SavedItems(items []*record.InboxItem, failed map[string]bool) []*record.InboxItem {
+// at that moment. It leaves out what failed, what is no longer the named object and what has no connector details to
+// look at. The Refs name the saved objects; the filter runs again at call time.
+func (b *Book) SavedItems(items []Ref, failed map[string]bool) []*record.InboxItem {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := make([]*record.InboxItem, 0, len(items))
-	for _, it := range items {
-		if !failed[it.ID] && b.items[it.ID] == it && it.Connector != nil {
-			c := inboxread.Clone(*it)
+	for _, r := range items {
+		it := b.original(r)
+		if it != nil && !failed[r.ID()] && b.current(r) && it.Connector != nil {
+			c := it.SourceCopy()
 			out = append(out, &c)
 		}
 	}
@@ -274,7 +321,7 @@ func (b *Book) visibleReadItemsLocked(cfg *assistantwire.InboxVisibilityConfig, 
 	cutoff := b.core.Now().Add(-KeepDone)
 	items := make([]inboxreconcile.ReadItem, 0, len(b.items))
 	for _, it := range b.items {
-		if it != nil && (!skipMerged || it.MergedInto == "") && !b.VisibilityWithMembersExcludedLocked(it, cfg) &&
+		if it != nil && (!skipMerged || it.MergedInto == "") && !b.visibilityWithMembersExcludedLocked(it, cfg) &&
 			(it.DoneAt == nil || !it.DoneAt.Before(cutoff)) {
 			items = append(items, b.readItemLocked(it))
 		}
@@ -286,7 +333,7 @@ func (b *Book) visibleReadItemsLocked(cfg *assistantwire.InboxVisibilityConfig, 
 func (b *Book) ReadStoredItem(it *record.InboxItem, cfg *assistantwire.InboxVisibilityConfig) (inboxreconcile.ReadItem, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.VisibilityWithMembersExcludedLocked(it, cfg) {
+	if b.visibilityWithMembersExcludedLocked(it, cfg) {
 		return inboxreconcile.ReadItem{}, false
 	}
 	return b.readItemLocked(it), true
@@ -297,7 +344,7 @@ func (b *Book) ReadItemForID(id string, cfg *assistantwire.InboxVisibilityConfig
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	it := b.items[id]
-	if it == nil || b.VisibilityWithMembersExcludedLocked(it, cfg) {
+	if it == nil || b.visibilityWithMembersExcludedLocked(it, cfg) {
 		return inboxreconcile.ReadItem{}, false
 	}
 	return b.readItemLocked(it), true
@@ -405,7 +452,7 @@ func (b *Book) OriginAgentCopies() map[string]*record.InboxItem {
 	defer b.mu.Unlock()
 	for _, it := range b.items {
 		if it.Agent != nil && it.Agent.SessionID != "" {
-			cp := inboxread.Clone(*it)
+			cp := it.SourceCopy()
 			out[it.Agent.SessionID] = &cp
 		}
 	}

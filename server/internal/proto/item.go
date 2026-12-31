@@ -291,6 +291,25 @@ func WithoutImageData(items []Item) []Item {
 	return out
 }
 
+// WithoutMemoryInjections returns items with any pre-attached turn memory
+// capsules removed, copying the slice only when at least one item carries them.
+func WithoutMemoryInjections(items []Item) []Item {
+	var out []Item
+	for i, it := range items {
+		if len(it.MemoryInjections) == 0 {
+			continue
+		}
+		if out == nil {
+			out = append([]Item(nil), items...)
+		}
+		out[i].MemoryInjections = nil
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}
+
 // PositionalItemID identifies the fallback IDs assigned to JSONL records that lack a runtime ID.
 func PositionalItemID(id string) bool {
 	if _, source, ok := ParseSegmentItemID(id); ok {
@@ -894,4 +913,8 @@ type TaskNote struct {
 	OutputFile string `json:"output_file,omitempty"`
 	// Detail: a Monitor's event, a subagent's result, or a command's whole text when the title is only its first line.
 	Detail string `json:"detail,omitempty"`
+	// SyncResult marks a direct synchronous tool_result completion emitted by the transcript parser for a
+	// foreground subagent tool call (never set on async launch receipts, queued background-agent peer/notification
+	// deliveries, or older-node items). Callers checking owner-turn provenance fail closed when this is false.
+	SyncResult bool `json:"sync_result,omitempty"`
 }

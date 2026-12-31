@@ -42,6 +42,7 @@ import (
 // the recommendation is taken at the deadline, "never" when it never is; responses, the fixed answers the accept route
 // takes besides an option. A decision from before #3804 has none of them.
 type todoAsk struct {
+	Depth string `json:"depth,omitempty"`
 	assistantwire.TodoDecisionAsk
 	SourceCheck assistantwire.DecisionCheck `json:"-"`
 	// Questions retains an expired ask_user card's original form, including multiple questions/selections.
@@ -70,6 +71,7 @@ type listedTodo struct {
 	stateSection           string
 	taskSummary            *assistantwire.TaskSummary
 	hasChildren            bool
+	planningAfter          []string // Editable prerequisites before After is narrowed to active waits.
 	blockerReadFailed      bool
 	cachedPlan             *TaskPlan
 	cachedPlanKnown        bool
@@ -83,6 +85,7 @@ type listedTodo struct {
 	Ask                    *todoAsk                             `json:"ask,omitempty"`
 	DecisionReview         *projection.DecisionReview           `json:"decision_review,omitempty"`
 	DecisionLater          *assistantwire.TodoDecisionLater     `json:"decision_later,omitempty"`
+	StoryProgress          *assistantwire.TaskStoryProgress     `json:"story_progress,omitempty"`
 	Orphaned               *orphans.Observation                 `json:"orphaned,omitempty"`
 	View                   *assistantwire.TodoSummary           `json:"view,omitempty"`
 	Wait                   *assistantwire.TodoWait              `json:"wait,omitempty"`
@@ -133,7 +136,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 // from diverging on responses, defaults, risk, evidence detail, or unclipped option/cost text.
 func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awaitingAccept) todoAsk {
 	l, web := s.botLang(ctx), s.webBase(ctx)
-	a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
+	a := todoAsk{Depth: w.ask.Depth, TodoDecisionAsk: assistantwire.TodoDecisionAsk{
 		Outcome: w.ask.Outcome,
 		Verdict: clip(oneLine(verdictText(l, &w.ask, w.delivery)), decisionSummaryMaxRunes),
 		AskedAt: w.ask.AskedAt,
@@ -210,7 +213,7 @@ func (s *Service) projectTodoAsk(ctx context.Context, loc *time.Location, w awai
 		if suggestion := s.askSuggestion(ctx, w.todo, &w.ask, l); suggestion != nil {
 			a.Suggestion = boardview.DecisionSuggestion(*suggestion)
 		}
-		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents)
+		takes := !w.ask.IsFindingDrop() && !grantsByPress(w.ask.Options, w.ask.Recommend) && w.ask.Reversible && a.Recommend != "" && !manualTerminalRecommendation(&w.ask, agents) && !s.directionDecisionWaits(ctx, w.ask.WhyOwner)
 		a.Deadline, a.Default = askround.DecisionDeadline(w.ask.Deadline, w.ask.DueAt, takes, w.ask.WhyOwner != "", w.ask.Blocked())
 	}
 	a.Risk = askRisk(&w.ask, agents)
@@ -303,11 +306,12 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 			n.Body += "\n" + cardreport.FormatDecisionPushLink(l, lk)
 		}
 	}
-	if d := askDeadlineText(&a, l, s.location(ctx), time.Now(), t.Agents); d != "" && a.AgentReply == nil {
+	waits := s.directionDecisionWaits(ctx, a.WhyOwner)
+	if d := askDeadlineText(&a, l, s.location(ctx), time.Now(), t.Agents, waits); d != "" && a.AgentReply == nil {
 		n.Body += "\n" + d
 	}
 	// Self-contained (#3804): where it came from and stands, what each option leads to, what waiting costs.
-	if lines := decisionLines(l, s.location(ctx), &a); len(lines) > 0 {
+	if lines := decisionLines(l, s.location(ctx), &a, waits); len(lines) > 0 {
 		n.Body += "\n" + strings.Join(lines, "\n")
 	}
 	// A decision whose words say something sensitive is still pushed (it is due), but the lock screen hears only that

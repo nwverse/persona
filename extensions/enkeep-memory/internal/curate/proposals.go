@@ -42,7 +42,7 @@ var ProposalKinds = map[string]struct {
 	"remove_alias":      {"low", "删掉不像名字的别名", true},
 	"remove_members":    {"medium", "项目成员瘦身", true},
 	"project_pause":     {"high", "项目长期没动静，改成暂停", true},
-	"not_a_person":      {"high", "这不是一个人", true},
+	"not_a_person":      {"high", "Exclude from Focus Roster", false},
 	"owner_as_person":   {"high", "这个人其实是你", true},
 	"item_conflict":     {"medium", "两条说法矛盾", false},
 	"graph_conflict":    {"medium", "关系矛盾", false},
@@ -71,11 +71,12 @@ func IsHighLeverageKind(kind string) bool {
 
 // Change is what a proposal does when accepted.
 type Change struct {
-	Update  *wire.KBUpdateParams `json:"update,omitempty"`
-	PinLine string               `json:"pin_line,omitempty"` // pin_*: the line appended to the entity's confirmed facts
-	From    string               `json:"from,omitempty"`     // graph_merge
-	Into    string               `json:"into,omitempty"`
-	IDs     []string             `json:"ids,omitempty"` // conflicts: the items or assertions to choose among
+	Update      *wire.KBUpdateParams `json:"update,omitempty"`
+	PinLine     string               `json:"pin_line,omitempty"`     // pin_*: the line appended to the entity's confirmed facts
+	ContactName string               `json:"contact_name,omitempty"` // display name for a local roster exclusion
+	From        string               `json:"from,omitempty"`         // graph_merge
+	Into        string               `json:"into,omitempty"`
+	IDs         []string             `json:"ids,omitempty"` // conflicts: the items or assertions to choose among
 	// Profile is person_card's: the person's profile written with Update's kind and id (profiles.go).
 	Profile *kbsrc.PersonProfile `json:"profile,omitempty"`
 	// v0.5 Tier 2 high-leverage confirmation fields (portrait_fact, guardrail_new, rule_promote_hard, rule_reconcile).
@@ -92,6 +93,9 @@ func (c *Curator) propose(kind, title, detail, target string, ch Change, items [
 	key := hash(kind, target, string(raw))[:16]
 	day := store.EvidenceDay(ev)
 	for i, p := range c.St.S.Proposals {
+		if kind == "not_a_person" && p.Kind == kind && p.Target == target {
+			return p
+		}
 		if p.Key == key {
 			if p.Status == "pending" && day > max(p.LastEvidenceAt, store.EvidenceDay(p.Evidence)) {
 				p = c.St.MutateProposals()[i]
@@ -612,6 +616,7 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 		return "", fmt.Errorf("要等 hub 支持 %s", p.Needs)
 	}
 	status := "accepted"
+	resultMsg := ""
 	if auto {
 		status = "auto"
 	}
@@ -655,9 +660,23 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 			Kind: "graph_merge", Entity: "graph/" + ch.From}
 		c.St.S.Applied = append(c.St.S.Applied, a)
 		p.ApplyLog = a.ID
+	case "not_a_person":
+		if auto || action != "accept" {
+			return "", errors.New("A Focus Roster exclusion requires individual approval.")
+		}
+		if err := c.applyPersonExclusion(p, ch, run); err != nil {
+			return "", err
+		}
 	case "person_card":
 		if ch.Profile == nil {
 			return "", errors.New("提议里没有画像（旧的摘要写法，hub 不收）")
+		}
+		if pid, ok := exclusionPersonID(p.Target); ok && !ch.Profile.Empty() {
+			ct := c.St.S.Contacts[speaker.PersonRef(pid)]
+			if entry.IsAutomatedPerson(pid, c.personName(pid)) || ct != nil && !entry.IsRankableContact(ct) {
+				p.Status, p.Decided = "expired", c.today()
+				return "This contact is excluded from the Focus Roster.", nil
+			}
 		}
 		msg, err := c.applyProfile(ctx, p, ch, auto, run, durable)
 		if err != nil {
@@ -671,7 +690,7 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 		if err := c.St.EnsureColdFor(); err != nil {
 			return "", err
 		}
-		if err := c.applyHighLeverage(p, ch, run, durable); err != nil {
+		if err := c.applyHighLeverage(p, ch, run, durable, &resultMsg); err != nil {
 			return "", err
 		}
 	default:
@@ -698,6 +717,9 @@ func (c *Curator) apply(ctx context.Context, p *store.Proposal, action string, a
 		}
 	}
 	p.Status, p.Decided = status, c.today()
+	if resultMsg != "" {
+		return resultMsg, nil
+	}
 	return "已合入", nil
 }
 
@@ -947,6 +969,13 @@ func (c *Curator) undo(ctx context.Context, a *store.Applied) error {
 		if err := b.Unmerge(ch.From); err != nil {
 			return err
 		}
+	} else if a.Kind == "not_a_person" {
+		pid, _ := exclusionPersonID(a.Entity)
+		who := speaker.PersonRef(pid)
+		if ct := c.St.S.Contacts[who]; ct == nil || ct.FocusExclusion != a.ID {
+			return ErrChanged
+		}
+		c.St.MutateContacts()[who].FocusExclusion = ""
 	} else if a.Kind == "person_card" {
 		if err := c.checkUndoWAL(a.Entity, []string{"profile"}); err != nil {
 			return err
@@ -2412,8 +2441,8 @@ func CommitmentsDue(s *store.State, today string) (due, overdue []*entry.Entry) 
 	return due, overdue
 }
 
-// markCommitments flags past-due commitments with no sign of being done as possibly overdue, and takes the flag off
-// one that has since been done or moved; the status is left as it is. It returns how many are due soon and overdue.
+// markCommitments flags open, past-due commitments and makes them dormant
+// after the grace period. The weekly report still lists those past due.
 func (c *Curator) markCommitments(today string, run *store.Run) (due, overdue int) {
 	if c.St != nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		coldCommitIDs := map[string]bool{}
@@ -2457,6 +2486,10 @@ func (c *Curator) markCommitments(today string, run *store.Run) (due, overdue in
 	}
 	for _, id := range sortedKeys(c.St.S.Entries) {
 		e := c.St.S.Entries[id]
+		if e.Live() && entry.PastCommitmentGrace(e, today) {
+			c.setStatus(e, entry.Dormant, "commitment deadline grace period ended", run.ID)
+			e = c.St.S.Entries[id]
+		}
 		if !late[e.ID] && slices.Contains(e.Flags, PossiblyOverdue) {
 			e = c.mutateEntry(id)
 			e.Flags = deleteFuncNil(e.Flags, func(f string) bool { return f == PossiblyOverdue })
@@ -2828,7 +2861,7 @@ func (c *Curator) BatchAcceptHighLeverage(ctx context.Context, ids []string) (ap
 	return applied, errs
 }
 
-func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, durable bool) error {
+func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, durable bool, result *string) error {
 	today := c.today()
 	now := c.stamp()
 	switch p.Kind {
@@ -2972,8 +3005,11 @@ func (c *Curator) applyHighLeverage(p *store.Proposal, ch Change, run string, du
 			ls := c.loadLedger()
 			changed := false
 			switch {
-			case ch.Action == "merge" && len(ch.MergeRules) > 0:
-				if err := ls.MergeRules(ch.RuleID, ch.MergeRules, ch.TargetText, "", "", nil, today); err != nil {
+			case ch.Action == "merge" && len(ch.MergeRules) == 0:
+				return errors.New("合并提议没有待合并的规矩")
+			case ch.Action == "merge":
+				if err := ls.MergeRules(ch.RuleID, ch.MergeRules, ch.TargetText, "", "", nil, today,
+					ledger.MergeOptions{Actor: "user", Report: result}); err != nil {
 					return err
 				}
 				changed = true

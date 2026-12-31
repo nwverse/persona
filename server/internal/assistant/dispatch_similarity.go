@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 )
@@ -28,7 +29,7 @@ func dispatchSimilarityBudget(background bool, runLauncher string) time.Duration
 }
 
 func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *briefs.BriefRequest, todos []Todo, background bool) (Todo, bool) {
-	proposed := clip(task.Title, 160) + "\n" + clip(task.Goal, 400) + "\n" + clip(stripContext(task.Prompt), 1200)
+	proposed := clip(task.Title, 160) + "\n" + clip(task.Goal, 400) + "\n" + clip(channelpace.ClipContext(task.Prompt), 1200)
 	if request != nil {
 		proposed += "\n" + clip(request.Text, 400)
 	}
@@ -37,7 +38,7 @@ func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *b
 	var raw []dispatchmatch.SimilarityCandidate
 	for _, todo := range todos {
 		if todo.Cancelled() || todo.DoneAt != nil && now.Sub(*todo.DoneAt) > dispatchRecentClose || !slices.ContainsFunc(todo.Agents, func(agent TodoAgent) bool {
-			return agent.DismissedAt == nil && (agent.active() || todo.DoneAt != nil) && agent.SessionID != ""
+			return agent.DismissedAt == nil && (agent.Active() || todo.DoneAt != nil) && agent.SessionID != ""
 		}) {
 			continue
 		}
@@ -46,7 +47,7 @@ func (s *Service) similarDispatch(ctx context.Context, task PlanTask, request *b
 		raw = append(raw, dispatchmatch.NewSimilarityCandidate(
 			todo.ID,
 			clip(todo.Title, 160)+"\n"+clip(brief.Goal, 400),
-			clip(stripContext(todo.Notes), 900),
+			clip(channelpace.ClipContext(todo.Notes), 900),
 		))
 	}
 	candidates := dispatchmatch.RankSimilarityCandidates(proposed, raw)

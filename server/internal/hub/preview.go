@@ -15,12 +15,14 @@ func (h *Hub) previewDeps() previeworigin.Deps {
 				next(w, r, previewMachine(h, m))
 			})
 		},
-		Grant:        h.withMachine(h.previewGrant),
-		Full:         func(r *http.Request) bool { return principalOf(r.Context()).Role == roleFull },
-		TrackRelayed: h.trackRelayed,
-		CallErr:      callErr,
-		StreamID:     func() string { return hubStreamIDs.next("v") },
-		MaxStreams:   maxPortStreams,
+		Grant:           h.withMachine(h.previewGrant),
+		Full:            func(r *http.Request) bool { return principalOf(r.Context()).Role == roleFull },
+		UserDeviceWrite: func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) },
+		TrackRelayed:    h.trackRelayed,
+		CallErr:         callErr,
+		StreamID:        func() string { return hubStreamIDs.next("v") },
+		MaxStreams:      maxPortStreams,
+		Audit:           h.auditRequest,
 	}
 }
 

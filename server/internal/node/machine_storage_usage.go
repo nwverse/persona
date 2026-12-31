@@ -4,6 +4,7 @@ import (
 	"context"
 
 	machineops "github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -12,11 +13,21 @@ import (
 // The service is built once and cached on the Node.
 
 func init() {
-	nodeRPC(proto.MethodMachineStorageUsage, (*Node).storageUsage)
-	nodeRPC(proto.MethodMachineStorageTrash, (*Node).storageTrash)
-	nodeRPC(proto.MethodMachineStorageUntrash, (*Node).storageUntrash)
-	nodeRPC(proto.MethodMachineStoragePurge, (*Node).storagePurge)
-	nodeRPC(proto.MethodMachineStorageCheck, (*Node).storageCheck)
+	nodeRPC(proto.MethodMachineStorageUsage, usageRPC((*machineops.UsageService).Usage))
+	nodeRPC(proto.MethodMachineStorageTrash, usageRPC((*machineops.UsageService).Trash))
+	nodeRPC(proto.MethodMachineStorageUntrash, usageRPC((*machineops.UsageService).Untrash))
+	nodeRPC(proto.MethodMachineStoragePurge, usageRPC((*machineops.UsageService).Purge))
+	nodeRPC(proto.MethodMachineStorageCheck, usageRPC((*machineops.UsageService).Check))
+	nodeRPC(proto.MethodMachineWorkDirGet, func(n *Node, _ context.Context, _ struct{}) (proto.MachineWorkDirState, error) {
+		return n.workRoots.GetWorkDir(n.home, n.dir), nil
+	})
+	nodeRPC(proto.MethodMachineWorkDirSet, func(n *Node, _ context.Context, p proto.MachineWorkDirSetParams) (proto.MachineWorkDirState, error) {
+		return n.workRoots.SetWorkDir(n.home, n.dir, p.Path, n.offLimitsResolved)
+	})
+}
+
+func usageRPC[P, R any](call func(*machineops.UsageService, context.Context, P) (R, error)) func(*Node, context.Context, P) (R, error) {
+	return func(n *Node, ctx context.Context, p P) (R, error) { return call(n.usageService(), ctx, p) }
 }
 
 // usageMapHost adapts the Node to machineops.UsageHost.
@@ -28,36 +39,20 @@ func (h usageMapHost) Loggerf(format string, args ...any) { h.n.logf(format, arg
 func (h usageMapHost) OffLimitsResolved(real string) error {
 	return h.n.offLimitsResolved(real)
 }
-func (h usageMapHost) ToTrash(real, shown string) (string, error) { return h.n.toTrash(real, shown) }
-func (h usageMapHost) TrashDirs() (string, string, error)         { return h.n.trashDirs() }
-func (h usageMapHost) RestoreOne(files, info string, t machineops.TrashID) error {
-	return h.n.restoreOne(files, info, trashID(t))
+func (h usageMapHost) ToTrash(real, shown string) (string, error) {
+	return h.n.machineEditor.ToTrash(real, shown)
 }
-func (h usageMapHost) VerifyTrashDirs() error { return h.n.verifyTrashDirs() }
+func (h usageMapHost) TrashDirs() (string, string, error) {
+	return h.n.machineEditor.TrashDirs()
+}
+func (h usageMapHost) RestoreOne(files, info string, t machinefile.TrashID) error {
+	return h.n.machineEditor.RestoreOne(files, info, t)
+}
+func (h usageMapHost) VerifyTrashDirs() error { return h.n.machineEditor.VerifyTrashDirs() }
 
 func (n *Node) usageService() *machineops.UsageService {
-	n.usageSvcOnce.Do(func() { n.usageSvc = machineops.NewUsageService(usageMapHost{n: n}) })
-	return n.usageSvc
-}
-
-func (n *Node) storageUsage(ctx context.Context, p proto.StorageUsageParams) (proto.StorageUsageReport, error) {
-	return n.usageService().Usage(ctx, p)
-}
-
-func (n *Node) storageCheck(ctx context.Context, p proto.StorageCheckParams) (proto.StorageCheckResult, error) {
-	return n.usageService().Check(ctx, p)
-}
-
-func (n *Node) storageTrash(ctx context.Context, p proto.StorageTrashParams) (proto.StorageTrashResult, error) {
-	return n.usageService().Trash(ctx, p)
-}
-
-func (n *Node) storageUntrash(ctx context.Context, p proto.StorageUntrashParams) (proto.StorageUntrashResult, error) {
-	return n.usageService().Untrash(ctx, p)
-}
-
-func (n *Node) storagePurge(ctx context.Context, p proto.StoragePurgeParams) (proto.StoragePurgeResult, error) {
-	return n.usageService().Purge(ctx, p)
+	wd, _ := n.workRoots.Dir(n.home, n.dir)
+	return n.usageSvc.GetWithWorkDir(usageMapHost{n: n}, wd)
 }
 
 // rememberTrash/purgeOne keep the file-edit white-box tests on the node entry
@@ -68,16 +63,4 @@ func (n *Node) rememberTrash(id, real string, bytes int64) {
 
 func (n *Node) purgeOne(id proto.StorageTrashID) proto.StoragePurgeItem {
 	return n.usageService().PurgeOne(id)
-}
-
-// trashID is the node-side codec record. It is a defined type (not an alias) so
-// the white-box suite keeps the lowercase encode method; conversions cross the
-// machineops boundary at the host seam.
-type trashID machineops.TrashID
-
-func (t trashID) encode() string { return machineops.TrashID(t).Encode() }
-
-func decodeTrashID(s string) (trashID, error) {
-	t, err := machineops.DecodeTrashID(s)
-	return trashID(t), err
 }

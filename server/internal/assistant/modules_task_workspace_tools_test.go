@@ -21,7 +21,7 @@ var taskWorkspaceTools = []string{
 	"workspace_directions", "workspace_profiles", "workspace_attention_prefs",
 	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
 	"workspace_write_conflicts", "workspace_merge_train",
-	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace", "workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_key_result_update", "workspace_okr_observation_record", "workspace_okr_controls_set", "workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace", "workspace_okr_get",
 }
 
 func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
@@ -258,15 +258,15 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 	const profileEdit = `{"edit":{"workspace_rules":{"branch_template":"review/{task-id}"},"task_workspace_preference":"prefer-new"}}`
 	for _, allowed := range []bool{false, true} {
 		out := approve("workspace_profiles", profileEdit, allowed, func() {
-			if cfg := e.s.settings(ctx); cfg.WorkspaceRules.BranchTemplate != "" || workspacePreferenceOf(cfg) != preferExisting {
-				t.Fatalf("profile changed before approval: %+v", cfg.WorkspaceRules)
+			if cfg := e.s.settings(ctx); cfg.Workspaces.Rules().BranchTemplate != "" || workspacePreferenceOf(cfg) != preferExisting {
+				t.Fatalf("profile changed before approval: %+v", cfg.Workspaces.Rules())
 			}
 		})
 		want := ""
 		if allowed {
 			want = "review/{task-id}"
 		}
-		if got := e.s.settings(ctx).WorkspaceRules.BranchTemplate; out.IsError || got != want {
+		if got := e.s.settings(ctx).Workspaces.Rules().BranchTemplate; out.IsError || got != want {
 			t.Fatalf("profile after allow=%v: got %q, want %q (%+v)", allowed, got, want, out)
 		}
 	}

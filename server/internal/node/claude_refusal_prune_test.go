@@ -36,15 +36,15 @@ import (
 func TestHealClearsTheCaches(t *testing.T) {
 	n := assistantNode(t)
 	path := writePruneFile(t, append(refusalTurnLines("one"), pruningLine("summary", `"s":"x"`)))
-	n.paths[pruneID] = path
-	n.metas[path] = quickMeta{}
+	n.localTranscripts.Paths().SetNow(pruneID, path)
+	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	pruned, hasClean := n.healClaudeRefusalTranscript(pruneID)
 	if !pruned || hasClean {
 		t.Fatalf("pruned=%v hasClean=%v", pruned, hasClean)
 	}
 	n.mu.Lock()
-	_, hasPath := n.paths[pruneID]
-	_, hasMeta := n.metas[path]
+	_, _, _, hasPath := n.localTranscripts.Paths().Get(pruneID)
+	_, hasMeta := n.transcriptMetaCache.Metas().Get(path)
 	n.mu.Unlock()
 	if hasPath || hasMeta {
 		t.Fatalf("the caches still hold the removed transcript: path=%v meta=%v", hasPath, hasMeta)
@@ -58,17 +58,17 @@ func TestHealClearsTheCaches(t *testing.T) {
 func TestHealLeavesACleanSession(t *testing.T) {
 	n := assistantNode(t)
 	path := writePruneFile(t, cleanTurn("one"))
-	n.paths[pruneID] = path
-	n.metas[path] = quickMeta{}
+	n.localTranscripts.Paths().SetNow(pruneID, path)
+	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	if pruned, _ := n.healClaudeRefusalTranscript(pruneID); pruned {
 		t.Fatal("a clean session was pruned")
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if _, ok := n.metas[path]; !ok {
+	if _, ok := n.transcriptMetaCache.Metas().Get(path); !ok {
 		t.Fatal("a clean session's meta was cleared")
 	}
-	if n.paths[pruneID] != path {
+	if n.localTranscripts.Paths().Path(pruneID) != path {
 		t.Fatal("a clean session's path was cleared")
 	}
 }
@@ -77,17 +77,17 @@ func TestHealLeavesACleanSession(t *testing.T) {
 // sessions/<pid>.json lock file), so it is stopped first and the next message starts cold on clean history.
 func TestAssistantSendHealsTheRefusalAndRestartsTheProcess(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	old := f.proc(id)
-	if old == nil || old.cmd == nil || old.cmd.Process == nil {
+	if old == nil || nowOf(old).Cmd == nil || nowOf(old).Cmd.Process == nil {
 		t.Fatal("no process for the first message")
 	}
 	// Real claude -p writes sessions/<pid>.json while warm; stopping old before pruning prevents self-blocking.
-	writeClaudeSession(t, f.n.home, old.cmd.Process.Pid, id, "sdk-cli")
+	writeClaudeSession(t, f.n.home, nowOf(old).Cmd.Process.Pid, id, "sdk-cli")
 	path := filepath.Join(f.dir, id+".jsonl")
 	lines := append([]string{}, cleanTurn("kept")...)
 	lines = append(lines, refusalTurnLines("refused")...)
@@ -95,10 +95,10 @@ func TestAssistantSendHealsTheRefusalAndRestartsTheProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.n.mu.Lock()
-	f.n.paths[id] = path
-	f.n.metas[path] = quickMeta{}
+	f.n.localTranscripts.Paths().SetNow(id, path)
+	f.n.transcriptMetaCache.Metas().Put(path, quickMeta{})
 	f.n.mu.Unlock()
-	if _, err := f.n.assistantSend(context.Background(), id, "", "claude", "second", nil, "", "", cliExec()); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "second"}, cliExec()); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.proc(id); got == nil || got == old {
@@ -117,7 +117,7 @@ func TestAssistantSendHealsTheRefusalAndRestartsTheProcess(t *testing.T) {
 // request above": that resend must keep the refused turn in the transcript so the fallback model still sees the prompt.
 func TestAssistantRecoveryResendKeepsRefusedTurnForFallbackModel(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,16 +129,15 @@ func TestAssistantRecoveryResendKeepsRefusedTurnForFallbackModel(t *testing.T) {
 	if err := os.WriteFile(path, []byte(wantBefore), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rec := &assistantTurnRecovery{retried: map[string]bool{}, used: map[string]bool{}, running: true}
 	f.n.mu.Lock()
-	f.n.paths[id] = path
-	f.n.recoveryReg().Set(id, rec)
+	f.n.localTranscripts.Paths().SetNow(id, path)
 	f.n.mu.Unlock()
+	rec := f.n.failTurn(f.proc(id)).Recovery()
 
 	rctx := withAssistantRecovery(context.Background(), rec, false)
 	nextExec := cliExec()
 	nextExec.Model = "fallback-model"
-	if _, err := f.n.assistantSend(rctx, id, "", "claude", "continue the request above", nil, "", "", nextExec); err != nil {
+	if _, err := f.n.admitAssistant(rctx, assistantMessage{id: id, launcher: "claude", text: "continue the request above"}, nextExec); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)

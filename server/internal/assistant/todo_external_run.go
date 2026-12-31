@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -131,7 +133,7 @@ func (s *Service) putTodoExternalRun(ctx context.Context, id string, run assista
 	}
 	var out Todo
 	var doneKeys [][2]string
-	var signal superviseSignal
+	var signal supervisequeue.Signal
 	st := s.todoDB()
 	if st != nil {
 		var row *db.TodoRow
@@ -159,6 +161,7 @@ func (s *Service) putTodoExternalRun(ctx context.Context, id string, run assista
 		}
 		current.ExternalRun = cloneExternalRun(&normalized)
 		current.UpdatedAt = now
+		current.StateRevision++
 		out = formatOwnedTodo(copyTodoLocked(current))
 		s.todos.mu.Unlock()
 	}
@@ -196,33 +199,33 @@ func (s *Service) externalRunWaitingNotice(id string, before *assistantwire.Todo
 
 // externalRunWaitingSignal is the wake for a run that waits on a confirmation; false when nobody supervises the to-do
 // or its review is already decided or pending.
-func externalRunWaitingSignal(t Todo, run assistantwire.TodoExternalRun) (superviseSignal, bool) {
+func externalRunWaitingSignal(t Todo, run assistantwire.TodoExternalRun) (supervisequeue.Signal, bool) {
 	if run.Status != assistantwire.TodoExternalRunStatusWaiting || t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor == "" {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	switch t.Supervision.state(t) {
-	case reviewAccepted, reviewCancelled, reviewNeedsUser, reviewUserCheck, reviewPending:
-		return superviseSignal{}, false
+	switch t.Supervision.StateOf(t) {
+	case todobook.ReviewAccepted, todobook.ReviewCancelled, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, todobook.ReviewPending:
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{
-		Todo: t.ID, Kind: sigIdle,
+	return supervisequeue.Signal{
+		Todo: t.ID, Kind: supervisequeue.SigIdle,
 		Key:    fmt.Sprintf("external-run:%s/%s@%s:%s", run.Source, run.RunID, run.Status, run.UpdatedAt.UTC().Format(time.RFC3339Nano)),
 		Detail: freshness.ExternalRunNotice(run),
 	}, true
 }
 
 // prepareExternalRunFollowUp builds the delivery edit before the external binding is committed.
-func (s *Service) prepareExternalRunFollowUp(ctx context.Context, t Todo, run assistantwire.TodoExternalRun, at time.Time) (superviseSignal, *db.TodoExternalRunFollowUp, error) {
+func (s *Service) prepareExternalRunFollowUp(ctx context.Context, t Todo, run assistantwire.TodoExternalRun, at time.Time) (supervisequeue.Signal, *db.TodoExternalRunFollowUp, error) {
 	g, ok := externalRunFailureSignal(t, run)
 	if !ok || !s.supervisionAllowed(ctx, g) || s.reporterStopped(ctx, t.Origin) {
-		return superviseSignal{}, nil, nil
+		return supervisequeue.Signal{}, nil, nil
 	}
 	key := todoruntime.NewKey(t.ID, g.Key, todoruntime.ExternalRunFollowUp())
 	g.At = at
 	g.Deliveries = []todoruntime.Key{key}
 	setting, edit, err := todoruntime.PrepareEnqueue(key, g)
 	if err != nil {
-		return superviseSignal{}, nil, err
+		return supervisequeue.Signal{}, nil, err
 	}
 	return g, &db.TodoExternalRunFollowUp{SettingKey: setting, Edit: edit}, nil
 }
@@ -253,13 +256,13 @@ func (s *Service) finishExternalRunForReview(ctx context.Context, id string, bef
 		if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor == "" {
 			return false
 		}
-		switch t.Supervision.state(t) {
-		case reviewAccepted, reviewCancelled, reviewNeedsUser, reviewUserCheck, reviewPending:
+		switch t.Supervision.StateOf(t) {
+		case todobook.ReviewAccepted, todobook.ReviewCancelled, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, todobook.ReviewPending:
 			return false
 		}
 		return true
 	}, func(v *Supervision) bool {
-		v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
+		v.State, v.Waits, v.ResumedAt = todobook.ReviewPending, nil, nil
 		return true
 	}, nil, db.TodoSupervisionGuard{ExternalRun: &db.TodoExternalRunReview{Prior: before, Next: next}})
 	return changed, ev, err
@@ -306,6 +309,7 @@ func (s *Service) clearTodoExternalRun(ctx context.Context, id string) (Todo, bo
 		if current.DoneAt == nil {
 			current.UpdatedAt = now
 		}
+		current.StateRevision++
 		out = formatOwnedTodo(copyTodoLocked(current))
 		s.todos.mu.Unlock()
 	}
@@ -326,8 +330,8 @@ func (s *Service) externalRunTerminalNotice(t Todo, before *assistantwire.TodoEx
 		return
 	}
 	if after.Status == assistantwire.TodoExternalRunStatusDone {
-		if current.Supervision.State == reviewPending {
-			s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(current.Supervision), Detail: freshness.ExternalRunNotice(after)})
+		if current.Supervision.State == todobook.ReviewPending {
+			s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(current.Supervision), Detail: freshness.ExternalRunNotice(after)})
 		}
 		return
 	}
@@ -336,23 +340,23 @@ func (s *Service) externalRunTerminalNotice(t Todo, before *assistantwire.TodoEx
 	}
 }
 
-func externalRunFailureSignal(t Todo, run assistantwire.TodoExternalRun) (superviseSignal, bool) {
+func externalRunFailureSignal(t Todo, run assistantwire.TodoExternalRun) (supervisequeue.Signal, bool) {
 	if !externalRunTerminal(&run) || run.Status == assistantwire.TodoExternalRunStatusDone ||
 		t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor == "" {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	switch t.Supervision.state(t) {
-	case reviewAccepted, reviewCancelled, reviewNeedsUser, reviewUserCheck, reviewPending:
-		return superviseSignal{}, false
+	switch t.Supervision.StateOf(t) {
+	case todobook.ReviewAccepted, todobook.ReviewCancelled, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, todobook.ReviewPending:
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{
-		Todo: t.ID, Kind: sigIdle,
+	return supervisequeue.Signal{
+		Todo: t.ID, Kind: supervisequeue.SigIdle,
 		Key:    fmt.Sprintf("external-run:%s/%s@%s:%s", run.Source, run.RunID, run.Status, run.UpdatedAt.UTC().Format(time.RFC3339Nano)),
 		Detail: freshness.ExternalRunNotice(run),
 	}, true
 }
 
-func (s *Service) externalRunFollowUpCurrent(g superviseSignal) bool {
+func (s *Service) externalRunFollowUpCurrent(g supervisequeue.Signal) bool {
 	t, ok := s.todoNow(g.Todo)
 	if !ok || t.ExternalRun == nil {
 		return false
@@ -361,7 +365,7 @@ func (s *Service) externalRunFollowUpCurrent(g superviseSignal) bool {
 	return ok && g.Key == run.Key && g.Detail == run.Detail
 }
 
-func (s *Service) externalRunFollowUpPaused(ctx context.Context, g superviseSignal) bool {
+func (s *Service) externalRunFollowUpPaused(ctx context.Context, g supervisequeue.Signal) bool {
 	if !slices.ContainsFunc(g.Deliveries, func(key todoruntime.Key) bool {
 		return key.Purpose() == todoruntime.ExternalRunFollowUp()
 	}) {
@@ -440,7 +444,7 @@ func (s *Service) writeExternalRunReply(w http.ResponseWriter, r *http.Request, 
 		apierr.WriteJSON(w, assistantwire.TaskExternalRunReply{Task: s.taskWritten(todo), Changed: changed})
 		return
 	}
-	apierr.WriteJSON(w, map[string]any{"todo": todo, "changed": changed})
+	apierr.WriteJSON(w, map[string]any{"todo": todo.Told(r.Context(), s.taskRunLinks), "changed": changed})
 }
 
 func (s *Service) toolTodoExternalRun(ctx context.Context, args json.RawMessage) (string, error) {
@@ -510,7 +514,7 @@ func (s *Service) toolTodoExternalRun(ctx context.Context, args json.RawMessage)
 		verb = "Already current:"
 	}
 	if todo.ExternalRun == nil {
-		return verb + " the external run was unlinked: " + todoLine(todo, time.Now(), s.location(ctx)), nil
+		return verb + " the external run was Unlinked: " + todoLine(todo, time.Now(), s.location(ctx)), nil
 	}
 	return verb + " external run " + todo.ExternalRun.Source + "/" + clip(oneLine(string(todo.ExternalRun.RunID)), 160) + " (" + string(todo.ExternalRun.Status) + "): " +
 		todoLine(todo, time.Now(), s.location(ctx)), nil

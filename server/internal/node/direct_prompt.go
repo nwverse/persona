@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The manager's direct prompt profile (assistant.orchestration_policy autonomous, docs/assistant/assistant.md "Prompt
+// The manager's direct prompt profile (assistant.prompt_direct = true, docs/assistant/assistant.md "Prompt
 // profiles") as this node applies it to the roles nodekit.DirectRole names: the complete supervision
 // policy is kept beside the instructions (nodekit.WriteSupervisionReference), their Claude process gets Claude Code's whole
 // built-in tool set and bundled skills (claudeAssistantMCPFlags, assistantCompactionSettings), and the command gate
@@ -42,22 +42,21 @@ func (n *Node) localSystemLayer(cwd string, m modelExecution) string {
 	return m.systemLayer()
 }
 
-// directSession reports whether session runs a process started with the direct launch (assistantProc.direct: the roles
+// directSession reports whether session runs a process started with the direct launch (ProcessStart.Direct: the roles
 // nodekit.DirectRole names, never a guest's or a supervision round's) in a directory the manager still prepares as direct.
 func (n *Node) directSession(session string) bool {
 	if session == "" {
 		return false
 	}
-	n.mu.Lock()
-	p := n.processes.Session(session)
-	n.mu.Unlock()
-	if p == nil || !p.direct {
+	ref, ok := n.Assistants().Current(session)
+	if !ok {
 		return false
 	}
-	p.mu.Lock()
-	cwd := p.cwd
-	p.mu.Unlock()
-	return n.preparedPrompt(cwd).direct
+	idn, _ := n.Assistants().Read(ref)
+	if !idn.Direct {
+		return false
+	}
+	return n.preparedPrompt(idn.Cwd).direct
 }
 
 // directDynamicName reports a command whose only reason for a card is a bare program name an expansion supplies ($TOOL,
@@ -68,7 +67,7 @@ func (n *Node) directSession(session string) bool {
 // gate leaves to the usual permission flow; under the direct launch the dynamic name is treated the same way. held
 // covers what always asks: a gate write, a call past its boundary, the gateway's owner approval, a space, remote or
 // guest conversation, and the Inbox.
-func directDynamicName(cfg proto.AssistantLark, v larkVerdict, command string, held bool) bool {
+func directDynamicName(cfg proto.AssistantLark, v larkgate.LarkVerdict, command string, held bool) bool {
 	return !held && v.Dynamic && v.Deny == "" && !v.Unparsed && !v.Unsure && !v.CliWrite && !v.SuspectOutbound &&
 		len(v.Calls) == 0 && len(v.Unread) == 0 && !v.NonCallMentionsGateOrCLI && !v.ExecutableEnv &&
 		!larkgate.TextMentionsGateOrCLI(cfg.Gates, command) && !shellDisallowsDirectDynamic(command)

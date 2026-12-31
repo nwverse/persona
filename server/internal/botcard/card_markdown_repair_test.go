@@ -114,6 +114,31 @@ func TestRepairStrongPunctuation(t *testing.T) {
 			want: `\**标签：**内容`,
 		},
 		{
+			name: "does not move escaped trailing punctuation that would expose odd backslash before closing delimiter",
+			in:   `**foo\:**bar`,
+			want: `**foo\:**bar`,
+		},
+		{
+			name: "does not move punctuation after triple backslash before closing delimiter",
+			in:   `**foo\\\:**bar`,
+			want: `**foo\\\:**bar`,
+		},
+		{
+			name: "moves trailing punctuation after even backslash run safely",
+			in:   `**foo\\:**bar`,
+			want: `**foo\\**:bar`,
+		},
+		{
+			name: "moves unescaped outer punctuation while stopping before escaped punctuation",
+			in:   `**foo\:)**bar`,
+			want: `**foo\:**)bar`,
+		},
+		{
+			name: "repairs opening punctuation while preserving escaped trailing punctuation",
+			in:   `a**(foo\:**bar`,
+			want: `a(**foo\:**bar`,
+		},
+		{
 			name: "skips backtick fenced code block",
 			in:   "```\n**标签：**内容\n```\n**标签：**内容",
 			want: "```\n**标签：**内容\n```\n**标签**：内容",
@@ -219,6 +244,96 @@ func TestProtectMarkdownURLs(t *testing.T) {
 			want: "Local [&#91;::1&#93;:8080/a&#95;b?x=&#91;1&#93;](http://[::1]:8080/a_b?x=%5B1%5D) now",
 		},
 		{
+			name: "bare url with asterisk wraps and escapes label while keeping path asterisk raw",
+			in:   "Glob https://example.com/files/a*b*c here",
+			want: "Glob [example.com/files/a&#42;b&#42;c](https://example.com/files/a*b*c) here",
+		},
+		{
+			name: "bare url with host wildcard encodes host asterisk and escapes label",
+			in:   "Wildcard https://*.example.com/docs here",
+			want: "Wildcard [&#42;.example.com/docs](https://%2A.example.com/docs) here",
+		},
+		{
+			name: "bare url with braces and caret encodes unsafe chars in href",
+			in:   "Query https://example.com/items/{id}?re=^foo here",
+			want: "Query [example.com/items/{id}?re=^foo](https://example.com/items/%7Bid%7D?re=%5Efoo) here",
+		},
+		{
+			name: "bare ipv6 url with braces and caret preserves host brackets and encodes query",
+			in:   "Local http://[::1]:8080/q?expr={a=b}^2 now",
+			want: "Local [&#91;::1&#93;:8080/q?expr={a=b}^2](http://[::1]:8080/q?expr=%7Ba=b%7D%5E2) now",
+		},
+		{
+			name: "bare promql grafana url encodes parens braces brackets while preserving underscore and tilde",
+			in:   "Panel https://grafana.example.com/explore?expr=rate(http_requests_total{job=~api}[5m])",
+			want: "Panel [grafana.example.com/explore?expr=rate(http&#95;requests&#95;total{j…](https://grafana.example.com/explore?expr=rate%28http_requests_total%7Bjob=~api%7D%5B5m%5D%29)",
+		},
+		{
+			name: "explicit promql grafana link encodes braces quotes pipes backslashes backticks carets",
+			in:   `[Grafana](https://grafana.example.com/explore?expr=rate(http_requests{job="api|web",re="^v\1` + "`" + `x"}[5m]))`,
+			want: `[Grafana](https://grafana.example.com/explore?expr=rate%28http_requests%7Bjob=%22api%7Cweb%22,re=%22%5Ev%5C1%60x%22%7D%5B5m%5D%29)`,
+		},
+		{
+			name: "bare url preceded by unescaped bang escapes bang to avoid fabricating an image",
+			in:   "!https://example.com/x_y",
+			want: `\![example.com/x&#95;y](https://example.com/x_y)`,
+		},
+		{
+			name: "bare url preceded by already escaped bang stays single escaped",
+			in:   `\!https://example.com/x_y`,
+			want: `\![example.com/x&#95;y](https://example.com/x_y)`,
+		},
+		{
+			name: "bare url preceded by even backslashes and bang escapes bang",
+			in:   `\\!https://example.com/x_y`,
+			want: `\\\![example.com/x&#95;y](https://example.com/x_y)`,
+		},
+		{
+			name: "bare url preceded by single backslash doubles backslash so opening bracket is not escaped",
+			in:   `\https://example.com/x_y`,
+			want: `\\[example.com/x&#95;y](https://example.com/x_y)`,
+		},
+		{
+			name: "bare url preceded by even backslashes preserves even run",
+			in:   `\\https://example.com/x_y`,
+			want: `\\[example.com/x&#95;y](https://example.com/x_y)`,
+		},
+		{
+			name: "bare url preceded by triple backslash pads to four backslashes",
+			in:   `\\\https://example.com/x_y`,
+			want: `\\\\[example.com/x&#95;y](https://example.com/x_y)`,
+		},
+		{
+			name: "bare url trims trailing unmatched opening brackets",
+			in:   "See https://example.com/a_b[[[ and https://example.com/c_d((({{{",
+			want: "See [example.com/a&#95;b](https://example.com/a_b)[[[ and [example.com/c&#95;d](https://example.com/c_d)((({{{",
+		},
+		{
+			name: "bare url wrapped in single underscore emphasis trims closing underscore",
+			in:   "_https://example.com/a_b_",
+			want: "_[example.com/a&#95;b](https://example.com/a_b)_",
+		},
+		{
+			name: "bare url wrapped in double underscore emphasis trims closing double underscore",
+			in:   "__https://example.com/a_b__",
+			want: "__[example.com/a&#95;b](https://example.com/a_b)__",
+		},
+		{
+			name: "bare url wrapped in parens and underscore emphasis trims both cleanly",
+			in:   "(_https://example.com/a_b_)",
+			want: "(_[example.com/a&#95;b](https://example.com/a_b)_)",
+		},
+		{
+			name: "intraword underscore earlier on line does not strip trailing underscore from url",
+			in:   "my_var https://example.com/a_b_",
+			want: "my_var [example.com/a&#95;b&#95;](https://example.com/a_b_)",
+		},
+		{
+			name: "identifier glued with underscore before scheme is not treated as bare url",
+			in:   "foo_https://example.com/a_b",
+			want: "foo_https://example.com/a_b",
+		},
+		{
 			name: "bare url inside bold delimiters trims trailing bold markers",
 			in:   "**see https://example.com/my_doc**",
 			want: "**see [example.com/my&#95;doc](https://example.com/my_doc)**",
@@ -248,6 +363,8 @@ func TestProtectMarkdownURLs(t *testing.T) {
 			in: strings.Join([]string{
 				"```",
 				"https://example.com/in_backtick_fence",
+				"!https://example.com/a*b{c}^d",
+				`\https://example.com/x_y`,
 				"```",
 				"~~~",
 				"https://example.com/in_tilde_fence",
@@ -255,7 +372,7 @@ func TestProtectMarkdownURLs(t *testing.T) {
 				"",
 				"    https://example.com/in_indented_code",
 				"",
-				"inline `https://example.com/in_inline_code`",
+				"inline `https://example.com/in_inline_code` and `!https://example.com/a*b{c}^d`",
 				"![img](https://example.com/pic_(1).png)",
 				"[ref link][id]",
 				"[id]: https://example.com/ref_def_(1)",
@@ -267,6 +384,8 @@ func TestProtectMarkdownURLs(t *testing.T) {
 			want: strings.Join([]string{
 				"```",
 				"https://example.com/in_backtick_fence",
+				"!https://example.com/a*b{c}^d",
+				`\https://example.com/x_y`,
 				"```",
 				"~~~",
 				"https://example.com/in_tilde_fence",
@@ -274,7 +393,7 @@ func TestProtectMarkdownURLs(t *testing.T) {
 				"",
 				"    https://example.com/in_indented_code",
 				"",
-				"inline `https://example.com/in_inline_code`",
+				"inline `https://example.com/in_inline_code` and `!https://example.com/a*b{c}^d`",
 				"![img](https://example.com/pic_(1).png)",
 				"[ref link][id]",
 				"[id]: https://example.com/ref_def_(1)",
@@ -321,6 +440,174 @@ func TestProtectMarkdownURLsLongLabelClippedBeforeEscaping(t *testing.T) {
 	// Verify clipping did not truncate an HTML entity.
 	if strings.Contains(label, "&#9…") || strings.Contains(label, "&#…") || strings.Contains(label, "&…") {
 		t.Fatalf("label clipped inside an HTML entity: %q", label)
+	}
+}
+
+func TestProtectMarkdownURLsMultiURLSameLine(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "counterexample bare url with leading underscore before bare url with trailing underscore",
+			in:   "https://one.example/_b https://two.example/c_",
+			want: "[one.example/&#95;b](https://one.example/_b) [two.example/c&#95;](https://two.example/c_)",
+		},
+		{
+			name: "bare url with double underscore before bare url with trailing double underscore",
+			in:   "https://one.example/__b https://two.example/c__",
+			want: "[one.example/&#95;&#95;b](https://one.example/__b) [two.example/c&#95;&#95;](https://two.example/c__)",
+		},
+		{
+			name: "real outer italic underscore across two plain urls trims closing underscore",
+			in:   "_https://one.example/a https://two.example/b_",
+			want: "_https://one.example/a https://two.example/b_",
+		},
+		{
+			name: "real outer italic underscore across two protected urls trims closing underscore",
+			in:   "_https://one.example/a_x https://two.example/b_y_",
+			want: "_[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)_",
+		},
+		{
+			name: "real outer double underscore across protected and plain urls trims closing double underscore",
+			in:   "__https://one.example/a_x https://two.example/b__",
+			want: "__[one.example/a&#95;x](https://one.example/a_x) https://two.example/b__",
+		},
+		{
+			name: "bare url with double asterisk before bare url with trailing double asterisk",
+			in:   "https://one.example/a**b https://two.example/c**",
+			want: "[one.example/a&#42;&#42;b](https://one.example/a**b) [two.example/c&#42;&#42;](https://two.example/c**)",
+		},
+		{
+			name: "bare url with double tilde before bare url with trailing double tilde",
+			in:   "https://one.example/a~~b https://two.example/c~~",
+			want: "[one.example/a&#126;&#126;b](https://one.example/a~~b) [two.example/c&#126;&#126;](https://two.example/c~~)",
+		},
+		{
+			name: "bare url with single asterisk before bare url with trailing single asterisk",
+			in:   "https://one.example/a*b https://two.example/c*",
+			want: "[one.example/a&#42;b](https://one.example/a*b) [two.example/c&#42;](https://two.example/c*)",
+		},
+		{
+			name: "real outer bold across two plain urls trims closing bold",
+			in:   "**https://one.example/a https://two.example/b**",
+			want: "**https://one.example/a https://two.example/b**",
+		},
+		{
+			name: "real outer bold across two protected urls trims closing bold",
+			in:   "**https://one.example/a_x https://two.example/b_y**",
+			want: "**[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)**",
+		},
+		{
+			name: "real outer strikethrough across two plain urls trims closing strikethrough",
+			in:   "~~https://one.example/a https://two.example/b~~",
+			want: "~~https://one.example/a https://two.example/b~~",
+		},
+		{
+			name: "real outer strikethrough across two protected urls trims closing strikethrough",
+			in:   "~~https://one.example/a_x https://two.example/b_y~~",
+			want: "~~[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)~~",
+		},
+		{
+			name: "real outer bold-italic across two protected urls trims closing triple asterisk",
+			in:   "***https://one.example/a_x https://two.example/b_y***",
+			want: "***[one.example/a&#95;x](https://one.example/a_x) [two.example/b&#95;y](https://two.example/b_y)***",
+		},
+		{
+			name: "escaped underscore before bare url does not strip trailing underscore",
+			in:   `\_https://two.example/c_`,
+			want: `\_[two.example/c&#95;](https://two.example/c_)`,
+		},
+		{
+			name: "escaped bold delimiter before bare url does not strip trailing double asterisk",
+			in:   `\**https://two.example/c**`,
+			want: `\**[two.example/c&#42;&#42;](https://two.example/c**)`,
+		},
+		{
+			name: "escaped single asterisk before bare url does not strip trailing asterisk",
+			in:   `\*https://two.example/c*`,
+			want: `\*[two.example/c&#42;](https://two.example/c*)`,
+		},
+		{
+			name: "escaped strikethrough delimiter before bare url does not strip trailing double tilde",
+			in:   `\~~https://two.example/c~~`,
+			want: `\~~[two.example/c&#126;&#126;](https://two.example/c~~)`,
+		},
+		{
+			name: "even backslash before underscore still trims closing underscore",
+			in:   `\\_https://two.example/c_`,
+			want: `\\_https://two.example/c_`,
+		},
+		{
+			name: "even backslash before double asterisk still trims closing double asterisk",
+			in:   `\\**https://two.example/c**`,
+			want: `\\**https://two.example/c**`,
+		},
+		{
+			name: "inline code underscore before bare url does not strip trailing underscore",
+			in:   "`_` https://two.example/c_",
+			want: "`_` [two.example/c&#95;](https://two.example/c_)",
+		},
+		{
+			name: "inline code double asterisk before bare url does not strip trailing double asterisk",
+			in:   "`**` https://two.example/c**",
+			want: "`**` [two.example/c&#42;&#42;](https://two.example/c**)",
+		},
+		{
+			name: "inline code double tilde before bare url does not strip trailing double tilde",
+			in:   "`~~` https://two.example/c~~",
+			want: "`~~` [two.example/c&#126;&#126;](https://two.example/c~~)",
+		},
+		{
+			name: "inline code single asterisk before bare url does not strip trailing asterisk",
+			in:   "`*` https://two.example/c*",
+			want: "`*` [two.example/c&#42;](https://two.example/c*)",
+		},
+		{
+			name: "explicit link containing double asterisk does not corrupt subsequent bare url",
+			in:   "[doc](https://one.example/a**b) https://two.example/c**",
+			want: "[doc](https://one.example/a**b) [two.example/c&#42;&#42;](https://two.example/c**)",
+		},
+		{
+			name: "explicit link containing double tilde does not corrupt subsequent bare url",
+			in:   "[doc](https://one.example/a~~b) https://two.example/c~~",
+			want: "[doc](https://one.example/a~~b) [two.example/c&#126;&#126;](https://two.example/c~~)",
+		},
+		{
+			name: "explicit link containing underscore does not corrupt subsequent bare url",
+			in:   "[doc](https://one.example/_b) https://two.example/c_",
+			want: "[doc](https://one.example/_b) [two.example/c&#95;](https://two.example/c_)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := protectMarkdownURLs(tc.in)
+			if got != tc.want {
+				t.Fatalf("protectMarkdownURLs(%q)\ngot  %q\nwant %q", tc.in, got, tc.want)
+			}
+			if again := protectMarkdownURLs(got); again != got {
+				t.Fatalf("protectMarkdownURLs not idempotent:\nfirst  %q\nsecond %q", got, again)
+			}
+			if strings.Contains(got, "%5F") || strings.Contains(got, "%5f") || strings.Contains(got, "%7E") || strings.Contains(got, "%7e") {
+				t.Fatalf("RFC 3986 unreserved char was percent-encoded: %q", got)
+			}
+			if hasUnescapedExternalHTTPImage(got) {
+				t.Fatalf("protectMarkdownURLs fabricated an unescaped external HTTP image: %q", got)
+			}
+
+			c1 := CardMarkdown(tc.in)
+			if c2 := CardMarkdown(c1); c2 != c1 {
+				t.Fatalf("CardMarkdown not idempotent on %q:\nfirst  %q\nsecond %q", tc.in, c1, c2)
+			}
+			if strings.Contains(c1, "%5F") || strings.Contains(c1, "%5f") || strings.Contains(c1, "%7E") || strings.Contains(c1, "%7e") {
+				t.Fatalf("CardMarkdown percent-encoded RFC 3986 unreserved char: %q", c1)
+			}
+			if hasUnescapedExternalHTTPImage(c1) {
+				t.Fatalf("CardMarkdown fabricated an unescaped external HTTP image: %q", c1)
+			}
+		})
 	}
 }
 
@@ -486,6 +773,11 @@ func TestRewriteExternalMarkdownImages(t *testing.T) {
 			want: `\![alt](https://example.com/a.png) and \\[alt](https://example.com/b.png)`,
 		},
 		{
+			name: "double bang before external image escapes preceding bang so no new image is fabricated",
+			in:   "!![alt](https://example.com/a.png)",
+			want: `\![alt](https://example.com/a.png)`,
+		},
+		{
 			name: "skips fenced code, indented code, inline code, and ref defs",
 			in: strings.Join([]string{
 				"```md",
@@ -596,6 +888,48 @@ func TestCardMarkdownRewritesExternalImagesAndStaysIdempotent(t *testing.T) {
 	}
 	if strings.Contains(got, "![系统架构]") || strings.Contains(got, "![CI]") || strings.Contains(got, "![Local]") || strings.Contains(got, "![](data:") {
 		t.Fatalf("CardMarkdown left external/local image unrewritten:\n%s", got)
+	}
+	if again := CardMarkdown(got); again != got {
+		t.Fatalf("CardMarkdown not idempotent:\nfirst:\n%s\nsecond:\n%s", got, again)
+	}
+}
+
+func TestCardMarkdownURLPrefixAndStrongBackslashHardening(t *testing.T) {
+	in := strings.Join([]string{
+		"!https://example.com/x_y",
+		`\https://example.com/x_y`,
+		`\\https://example.com/x_y`,
+		"!<https://example.com/a_b>",
+		"!![Chart](https://example.com/c.png)",
+		"_https://example.com/a_b_",
+		"https://example.com/a_b[[[",
+		`**foo\:**bar`,
+		"```",
+		"!https://example.com/x_y",
+		`\https://example.com/x_y`,
+		`**foo\:**bar`,
+		"```",
+		"inline `!https://example.com/x_y` and `**foo\\:**bar`",
+	}, "\n")
+
+	got := CardMarkdown(in)
+	for _, want := range []string{
+		`\![example.com/x&#95;y](https://example.com/x_y)`,
+		`\\[example.com/x&#95;y](https://example.com/x_y)`,
+		`\![https://example.com/a&#95;b](https://example.com/a_b)`,
+		`\![Chart](https://example.com/c.png)`,
+		`_[example.com/a&#95;b](https://example.com/a_b)_`,
+		`[example.com/a&#95;b](https://example.com/a_b)[[[`,
+		`**foo\:**bar`,
+		"```\n!https://example.com/x_y\n\\https://example.com/x_y\n**foo\\:**bar\n```",
+		"inline `!https://example.com/x_y` and `**foo\\:**bar`",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("CardMarkdown missing %q in:\n%s", want, got)
+		}
+	}
+	if hasUnescapedExternalHTTPImage(got) {
+		t.Fatalf("CardMarkdown fabricated an unescaped external HTTP image:\n%s", got)
 	}
 	if again := CardMarkdown(got); again != got {
 		t.Fatalf("CardMarkdown not idempotent:\nfirst:\n%s\nsecond:\n%s", got, again)

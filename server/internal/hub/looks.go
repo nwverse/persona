@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"slices"
 	"time"
@@ -65,7 +66,27 @@ func (h *Hub) extensionLookByID(id string) *personaPackage {
 	return pkg
 }
 
+// extensionLookByIDCached resolves one extension look by id using only in-memory cached bundles or legacy inline
+// LookPackages, never issuing a remote extensions.hub_call RPC.
+func (h *Hub) extensionLookByIDCached(id string) *personaPackage {
+	pkg, _ := personas.ResolveCachedLookByID(&h.ext.looks, id, h.extReporters(), h.extReportOf, h.builtinPersonaIDs(),
+		openExtensionPersonaPackage)
+	return pkg
+}
+
+// reportedExtensionLookItem returns the declared LookItem metadata for id without pulling its bundle over the bus.
+func (h *Hub) reportedExtensionLookItem(id string) (extension.LookItem, bool) {
+	return personas.LookupReportedLookItem(id, h.extReporters(), h.extReportOf, h.builtinPersonaIDs())
+}
+
+// errLookManagerHandshakePending is returned when a look bundle fetch would call back into a manager whose
+// manager.hello reply has not finished yet; calling it synchronously would deadlock against BusHub.waitHello.
+var errLookManagerHandshakePending = errors.New("manager handshake in progress")
+
 func (h *Hub) fetchExtensionLookBundle(mgrID string, ref extwire.LookRef, lookID string) (extwire.LookBundle, error) {
+	if h.busHelloReplyPending(mgrID) {
+		return extwire.LookBundle{}, errLookManagerHandshakePending
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), lookFetchTimeout)
 	defer cancel()
 	params := map[string]string{"extension": ref.Extension, "id": lookID}
@@ -73,7 +94,13 @@ func (h *Hub) fetchExtensionLookBundle(mgrID string, ref extwire.LookRef, lookID
 		params["digest"] = ref.Digest
 	}
 	var bundle extwire.LookBundle
-	return bundle, h.extCallTo(ctx, mgrID, extwire.HubLookBundle, params, &bundle)
+	err := h.extCallTo(ctx, mgrID, extwire.HubLookBundle, params, &bundle)
+	if err == nil && ref.Tiered {
+		// A tiered look's localized tier name only becomes known once its bundle is opened; notify managers if
+		// Hello.AssistantName changed from the pre-fetch LookRef fallback.
+		h.assistantUpdated()
+	}
+	return bundle, err
 }
 
 func openExtensionPersonaPackage(fsys fs.FS, id, extID, extName string) (*personaPackage, error) {
@@ -161,51 +188,52 @@ func (h *Hub) looksReported(old, now extwire.Report) {
 	if !slices.Equal(personas.LooksReportSignature(old), personas.LooksReportSignature(now)) {
 		h.broadcast(map[string]any{"type": "personas"})
 		h.peerComponent().MeshTouch()
+		// Runs on the bus read loop, so never block on a Postgres lookup here.
+		h.assistantUpdated()
 		if personas.ReportHasTieredLook(now) {
 			h.personaTiersWake()
 		}
 	}
 }
 
-// looksGone: an extension with looks was removed. When the chosen look was one of its own and no one gives it now,
-// the choice goes back to the default (switched off, the choice stays: the default only shows meanwhile).
+// looksGoneEnv supplies the root's settings, look listing and default-choice effects to the personas owner.
+func (h *Hub) looksGoneEnv() personas.LooksGoneEnv[lookView] {
+	return personas.LooksGoneEnv[lookView]{
+		Enabled: h.store != nil,
+		BeginOrDefer: func(onPaused func()) bool {
+			return h.quiesce.beginOrDefer(onPaused)
+		},
+		End: h.quiesce.end,
+		Choice: func(ctx context.Context) (string, bool, error) {
+			chosen, err := h.lookChoice(ctx)
+			if err != nil {
+				return "", false, err
+			}
+			if chosen == nil {
+				return "", false, nil
+			}
+			return chosen.ID, true, nil
+		},
+		Looks: h.looks,
+		ID:    func(v lookView) string { return v.ID },
+		ChooseDefault: func(ctx context.Context, looks []lookView) error {
+			_, err := h.chooseLook(ctx, extension.DefaultLook, looks)
+			return err
+		},
+		Logf: h.logf,
+	}
+}
+
+// looksGone is the extension-removal entry point; the pending list and the decision belong to personas.
 func (h *Hub) looksGone(ctx context.Context, ids []string) {
-	if h.store == nil {
-		return
-	}
-	if !h.quiesce.beginOrDefer(func() {
-		h.looksGoneMu.Lock()
-		h.looksGonePending = append(h.looksGonePending, ids...)
-		h.looksGoneMu.Unlock()
-	}) {
-		return
-	}
-	defer h.quiesce.end()
-	chosen, err := h.lookChoice(ctx)
-	if err != nil {
-		h.logf("look: read choice after removal: %v", err)
-		return
-	}
-	if chosen == nil || !slices.Contains(ids, chosen.ID) {
-		return
-	}
-	looks := h.looks()
-	if slices.ContainsFunc(looks, func(v lookView) bool { return v.ID == chosen.ID }) {
-		return
-	}
-	if _, err := h.chooseLook(ctx, extension.DefaultLook, looks); err != nil {
-		h.logf("look: back to the default after %s went: %v", chosen.ID, err)
-	}
+	h.looksGoneState.Check(ctx, ids, h.looksGoneEnv())
 }
 
 func (h *Hub) resumeLooksGone() {
 	if h.store == nil {
 		return
 	}
-	h.looksGoneMu.Lock()
-	ids := h.looksGonePending
-	h.looksGonePending = nil
-	h.looksGoneMu.Unlock()
+	ids := h.looksGoneState.TakePending()
 	if len(ids) == 0 {
 		return
 	}

@@ -35,7 +35,7 @@ func TestOrcaGraceCloseOnlyAnIdleShell(t *testing.T) {
 			if tc.process != nil {
 				o.SetProcess("term_1", tc.process)
 			}
-			n.agentTerminalOpened(h, host.PaneRef{Kind: host.Orca, ID: "tab1:leaf1"}, sidA)
+			n.reclaimer().Opened(h, host.PaneRef{Kind: host.Orca, ID: "tab1:leaf1"}, sidA)
 			o.SetScreen("term_1", "done.\n% ")
 			got := rounds(t, n, time.Now(), 0, testGrace, 3*testGrace)
 			closed := slices.Concat(got...)
@@ -64,7 +64,7 @@ func TestOrcaFinishedTerminalsByHand(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := n.hosts.Get(host.Orca).(*orcaHost)
-	n.agentTerminalOpened(h, host.PaneRef{Kind: host.Orca, ID: "tab1:leaf1"}, sidA)
+	n.reclaimer().Opened(h, host.PaneRef{Kind: host.Orca, ID: "tab1:leaf1"}, sidA)
 	o.SetProcess("term_1", orcarttest.Running("vi", orcaShellPID))
 	o.SetProcess("term_2", orcarttest.Running("htop", orcaShellPID))
 
@@ -87,30 +87,22 @@ func TestOrcaFinishedTerminalsByHand(t *testing.T) {
 	}
 
 	// Something runs in it: listed as kept, not closed.
-	out, err := n.closeFinished(t.Context(), "", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if closed, kept := out["closed"].([]finishedTerminal), out["kept"].([]finishedTerminal); len(closed) != 0 || len(kept) != 1 ||
+	closed, kept := n.reclaimer().CloseFinished(t.Context(), "", false)
+	if len(closed) != 0 || len(kept) != 1 ||
 		kept[0].Pane != "orca:tab1:leaf1" || kept[0].SessionID != sidA {
-		t.Fatalf("busy: %+v", out)
+		t.Fatalf("busy: closed %+v, kept %+v", closed, kept)
 	}
 	// Its shell at rest: closed, the user's terminal untouched.
 	o.SetProcess("term_1", orcarttest.ShellAtRest(orcaShellPID))
 	o.SetProcess("term_2", orcarttest.ShellAtRest(orcaShellPID))
-	out, err = n.closeFinished(t.Context(), "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if closed := out["closed"].([]finishedTerminal); len(closed) != 1 || closed[0].Pane != "orca:tab1:leaf1" {
-		t.Fatalf("preview: %+v", out)
+	closed, _ = n.reclaimer().CloseFinished(t.Context(), "", true)
+	if len(closed) != 1 || closed[0].Pane != "orca:tab1:leaf1" {
+		t.Fatalf("preview: %+v", closed)
 	}
 	if w := o.Writes(); len(w) != 0 {
 		t.Fatalf("the preview closed %v", w)
 	}
-	if _, err := n.closeFinished(t.Context(), "", false); err != nil {
-		t.Fatal(err)
-	}
+	n.reclaimer().CloseFinished(t.Context(), "", false)
 	if w := o.Writes(); len(w) != 1 || !w[0].Close || w[0].Handle != "term_1" {
 		t.Fatalf("closed %v", w)
 	}
@@ -136,7 +128,7 @@ func TestOrcaResumeInTheKeptShell(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := n.hosts.Get(host.Orca).(*orcaHost)
-			n.agentTerminalOpened(h, host.PaneRef{Kind: host.Orca, ID: "tabK:leafK"}, id)
+			n.reclaimer().Opened(h, host.PaneRef{Kind: host.Orca, ID: "tabK:leafK"}, id)
 			if busy {
 				o.SetProcess("term_k", orcarttest.Running("npm", orcaShellPID))
 			} else {

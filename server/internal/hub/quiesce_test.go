@@ -18,8 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/webpush"
 )
 
@@ -98,7 +99,7 @@ func TestDevelopmentPauseDefersDeviceSessionWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.quiesce.resume()
-	h.finishDeviceSession(7, time.Now(), "closed", 30)
+	h.deviceFinishes.Finish(h.deviceSessionWriter(), 7, time.Now(), "closed", 30)
 	h.nodeWorkers.Wait()
 	if store.finished != 0 {
 		t.Fatal("a device session was finished while writes were paused")
@@ -106,7 +107,7 @@ func TestDevelopmentPauseDefersDeviceSessionWrites(t *testing.T) {
 	// A connection that arrives now is served without a session row.
 	r := httptest.NewRequest(http.MethodGet, "/api/v1/ws", nil)
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{ID: "dev_fixture", Role: roleFull}))
-	if c := h.deviceSessionConnected(r, &client{}); c != nil {
+	if c := h.deviceSessionConnected(r); c != nil {
 		t.Fatal("a device session was inserted while writes were paused")
 	}
 	if store.inserted != 0 {
@@ -429,53 +430,30 @@ func TestDevelopmentPauseDefersTimedBackgroundWriters(t *testing.T) {
 		})
 	})
 
-	t.Run("push maintenance and held pushes", func(t *testing.T) {
-		prev := pushDeviceMaintenance
-		pushDeviceMaintenance = 10 * time.Millisecond
-		defer func() { pushDeviceMaintenance = prev }()
-
+	t.Run("held pushes and the web push key", func(t *testing.T) {
 		h := newTestHub(t)
 		store := &bgWriteStore{meshStore: newMeshStore()}
 		h.store = store
-		h.push = newPusher(t.TempDir(), store, func(string, ...any) {})
-		h.push.quiesce = &h.quiesce
-		h.push.web = newWebPusher(store, func(string, ...any) {})
-		h.push.web.quiesce = &h.quiesce
-		// Reset counters after startup reconciliation in newPusher.
-		store.pushReconciles.Store(0)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		if err := h.quiesce.pause(ctx); err != nil {
+		testPush(h, withStore(store), withWebStore(store))
+		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		go h.push.maintenanceLoop(ctx)
-		h.push.recordIntercept(heldPushRecord{At: time.Now(), Title: "held"})
-		// GET /api/v1/push/web must not persist a new VAPID key while paused.
-		if _, err := h.push.web.Key(context.Background()); err == nil {
-			t.Fatal("webpush key creation succeeded while paused")
+		if err := h.deliverPush(gradingNotification(assistantwire.LevelP1, "", "held")); err != nil {
+			t.Fatal(err)
 		}
-		// Each pass of the loop tries reconcileDevices first, whose refusal marks maintenance deferred; the held-push
-		// writer stops when its write is refused.
-		waitFor(t, "push maintenance and the held-push writer deferred while paused", func() bool {
-			h.push.mu.Lock()
-			deferred := h.push.maintenanceDeferred
-			h.push.mu.Unlock()
-			h.push.gradingMu.Lock()
-			defer h.push.gradingMu.Unlock()
-			return deferred && !h.push.gradingWriting
-		})
-		if n := store.pushReconciles.Load(); n != 0 {
-			t.Fatalf("ReconcilePushDevices ran %d times while paused", n)
+		// GET /api/v1/push/web must not persist a new VAPID key while paused.
+		if _, err := h.push.WebPusher().Key(context.Background()); err == nil {
+			t.Fatal("webpush key creation succeeded while paused")
 		}
 		if store.settingWrites(heldPushesSettingKey) != 0 {
 			t.Fatal("saveIntercepts wrote while paused")
 		}
-		if store.settingWrites(webPushKeysSetting) != 0 {
+		if store.settingWrites(pushapp.WebPushKeysSetting) != 0 {
 			t.Fatal("webpush key wrote while paused")
 		}
 		h.resumeDevelopmentWriters()
-		waitFor(t, "deferred push maintenance and held pushes ran after resume", func() bool {
-			return store.pushReconciles.Load() >= 1 && store.settingWrites(heldPushesSettingKey) >= 1
+		waitFor(t, "deferred held pushes written after resume", func() bool {
+			return store.settingWrites(heldPushesSettingKey) >= 1
 		})
 	})
 
@@ -621,7 +599,7 @@ func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 				a.SeenAt = time.Now()
 				return a
 			})
-			h.finishDeviceSession(42, time.Now(), "closed", 30)
+			h.deviceFinishes.Finish(h.deviceSessionWriter(), 42, time.Now(), "closed", 30)
 
 			waitFor(t, "ext report deferred while paused", func() bool {
 				h.ext.saveMu.Lock()
@@ -749,87 +727,6 @@ func TestExtReportSaveResumeInterleaving(t *testing.T) {
 			return err == nil && ok && slices.Equal(got.Features, want.Features)
 		})
 	})
-}
-
-// Finding #5 (devicesessions.go): deterministic interleavings between
-// finishDeviceSession and resumeDevelopmentWriters, preserving FIFO order.
-func TestDeviceSessionFinishResumeInterleavingAndOrder(t *testing.T) {
-	for _, point := range []string{"after-append", "in-beginOrDefer", "after-refuse"} {
-		t.Run(point, func(t *testing.T) {
-			h := newTestHub(t)
-			store := &orderedDeviceSessionWrites{meshStore: newMeshStore()}
-			h.store = store
-			ctx := context.Background()
-			if err := h.quiesce.pause(ctx); err != nil {
-				t.Fatal(err)
-			}
-			reached := make(chan struct{})
-			release := make(chan struct{})
-			var once sync.Once
-			hook := func() {
-				once.Do(func() {
-					close(reached)
-					<-release
-				})
-			}
-			switch point {
-			case "after-append":
-				h.testAfterFinishAppend = hook
-			case "in-beginOrDefer":
-				h.quiesce.testOnPauseDefer = hook
-			default:
-				h.testAfterFinishRefuse = hook
-			}
-
-			finish1Done := make(chan struct{})
-			go func() {
-				h.finishDeviceSession(7, time.Now(), "first", 30)
-				close(finish1Done)
-			}()
-			select {
-			case <-reached:
-			case <-time.After(time.Second):
-				t.Fatalf("finishDeviceSession did not reach %s", point)
-			}
-
-			// Resume races right at the interleaving point, and a second session
-			// ends right after resume starts.
-			resumeDone := startResume(t, h)
-			close(release)
-			select {
-			case <-finish1Done:
-			case <-time.After(time.Second):
-				t.Fatal("finishDeviceSession(7) did not return")
-			}
-			select {
-			case <-resumeDone:
-			case <-time.After(time.Second):
-				t.Fatal("resumeDevelopmentWriters did not return")
-			}
-
-			h.finishDeviceSession(8, time.Now(), "second", 30)
-			h.nodeWorkers.Wait()
-
-			store.mu.Lock()
-			got := slices.Clone(store.ids)
-			store.mu.Unlock()
-			if !slices.Equal(got, []int64{7, 8}) {
-				t.Fatalf("finished session ids = %v, want [7 8]", got)
-			}
-		})
-	}
-}
-
-type orderedDeviceSessionWrites struct {
-	*meshStore
-	ids []int64
-}
-
-func (s *orderedDeviceSessionWrites) FinishDeviceSession(_ context.Context, id int64, _ time.Time, _ string, _ int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ids = append(s.ids, id)
-	return nil
 }
 
 type busSeenRecord struct {
@@ -1110,106 +1007,6 @@ func (s *hookedSettingsStore) SaveLiveActivity(_ context.Context, v db.LiveActiv
 	s.laSeq = append(s.laSeq, v.PushToken)
 	s.hookMu.Unlock()
 	return nil
-}
-
-// Deferred Codex inventory writes cannot overwrite a newer post-resume report.
-func TestResumedCodexInventoryCannotOverwriteNewerReport(t *testing.T) {
-	t.Run("newer report arrives while resumed write is in flight", func(t *testing.T) {
-		h := newTestHub(t)
-		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store = store
-		m := newMachine(h, MachineConfig{ID: "box"})
-		oldRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/old-home"})
-		newRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/new-home"})
-
-		ctx := context.Background()
-		if err := h.quiesce.pause(ctx); err != nil {
-			t.Fatal(err)
-		}
-		m.rememberCodexInventory(oldRaw)
-
-		inOldPut := make(chan struct{})
-		releaseOld := make(chan struct{})
-		var once sync.Once
-		store.onPut = func(key string, v any) {
-			if cfg, ok := v.(proto.CodexConfig); ok && cfg.LegacyHome == "/old-home" {
-				once.Do(func() {
-					close(inOldPut)
-					<-releaseOld
-				})
-			}
-		}
-
-		h.resumeDevelopmentWriters()
-		select {
-		case <-inOldPut:
-		case <-time.After(2 * time.Second):
-			t.Fatal("resumed Codex inventory write did not start")
-		}
-		newerDone := make(chan struct{})
-		go func() {
-			m.rememberCodexInventory(newRaw)
-			close(newerDone)
-		}()
-		waitFor(t, "newer Codex inventory queued", func() bool {
-			h.codexPendingMu.Lock()
-			defer h.codexPendingMu.Unlock()
-			return h.codexPending["box"].gen >= 2
-		})
-		close(releaseOld)
-		select {
-		case <-newerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("newer Codex inventory did not finish")
-		}
-		h.nodeWorkers.Wait()
-		var got proto.CodexConfig
-		if ok, err := store.Setting(ctx, codexInventoryKey("box"), &got); err != nil || !ok || got.LegacyHome != "/new-home" {
-			t.Fatalf("stored Codex inventory = %+v (ok=%v err=%v), want /new-home", got, ok, err)
-		}
-	})
-
-	t.Run("newer report arrives before resumed worker acquires write lock", func(t *testing.T) {
-		h := newTestHub(t)
-		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store = store
-		m := newMachine(h, MachineConfig{ID: "box"})
-		oldRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/old-home"})
-		newRaw, _ := json.Marshal(proto.CodexConfig{LegacyHome: "/new-home"})
-
-		ctx := context.Background()
-		if err := h.quiesce.pause(ctx); err != nil {
-			t.Fatal(err)
-		}
-		m.rememberCodexInventory(oldRaw)
-		h.codexPendingMu.Lock()
-		entry := h.codexPending["box"]
-		h.codexPendingMu.Unlock()
-
-		entry.mu.Lock()
-		h.resumeDevelopmentWriters()
-		newerDone := make(chan struct{})
-		go func() {
-			m.rememberCodexInventory(newRaw)
-			close(newerDone)
-		}()
-		waitFor(t, "newer Codex inventory queued", func() bool {
-			h.codexPendingMu.Lock()
-			defer h.codexPendingMu.Unlock()
-			return entry.gen >= 2
-		})
-		entry.mu.Unlock()
-		select {
-		case <-newerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("newer Codex inventory did not finish")
-		}
-		h.nodeWorkers.Wait()
-		var got proto.CodexConfig
-		if ok, err := store.Setting(ctx, codexInventoryKey("box"), &got); err != nil || !ok || got.LegacyHome != "/new-home" {
-			t.Fatalf("stored Codex inventory = %+v (ok=%v err=%v), want /new-home", got, ok, err)
-		}
-	})
 }
 
 // Deferred assistant profile saves cannot overwrite a newer post-resume profile.
@@ -1639,15 +1436,13 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			f := newFakePushService(t)
-			h := webPushHub(t, f)
 			store := &bgWriteStore{meshStore: newMeshStore()}
+			h := webPushHub(t, f, withWebStore(store))
 			h.store = store
-			w := h.push.web
-			w.store = store
-			w.quiesce = &h.quiesce
+			w := h.push.WebPusher()
 
 			b := f.browser(t, "/push/first")
-			sub := webSub{Device: "web-first", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
+			sub := push.Subscription{Device: "web-first", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
 			if err := w.Subscribe(sub); err != nil {
 				t.Fatal(err)
 			}
@@ -1667,7 +1462,7 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 			}
 
 			payload := []byte(`{"v":1,"kind":"alert","title":"Deferred first push"}`)
-			msg := webpush.Message{TTL: webPushTTL, Urgency: webpush.UrgencyHigh}
+			msg := webpush.Message{TTL: push.AwayFor, Urgency: webpush.UrgencyHigh}
 
 			if raceResume {
 				inDefer := make(chan struct{})
@@ -1693,7 +1488,7 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 				waitFor(t, "first push queued while paused", func() bool {
 					return w.PendingPushCount() == 1
 				})
-				if store.settingWrites(webPushKeysSetting) != 0 {
+				if store.settingWrites(pushapp.WebPushKeysSetting) != 0 {
 					t.Fatal("VAPID key was written while paused")
 				}
 				if d := w.Delivery(sub.Device); d.FailedAt != nil || d.Error != "" {
@@ -1715,8 +1510,8 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 			if got["title"] != "Deferred first push" {
 				t.Fatalf("delivered push = %v, want Deferred first push", got)
 			}
-			if store.settingWrites(webPushKeysSetting) != 1 {
-				t.Fatalf("VAPID key setting writes = %d, want 1", store.settingWrites(webPushKeysSetting))
+			if store.settingWrites(pushapp.WebPushKeysSetting) != 1 {
+				t.Fatalf("VAPID key setting writes = %d, want 1", store.settingWrites(pushapp.WebPushKeysSetting))
 			}
 			waitFor(t, "delivery noted as OK and sent callback invoked after resume", func() bool {
 				d := w.Delivery(sub.Device)
@@ -1740,15 +1535,13 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 // subscription, stays chained behind the deferred queue entry and delivers second.
 func TestWebPushDeferredPushNotOvertakenByPostResumeDispatch(t *testing.T) {
 	f := newFakePushService(t)
-	h := webPushHub(t, f)
 	store := &bgWriteStore{meshStore: newMeshStore()}
+	h := webPushHub(t, f, withWebStore(store))
 	h.store = store
-	w := h.push.web
-	w.store = store
-	w.quiesce = &h.quiesce
+	w := h.push.WebPusher()
 
 	b := f.browser(t, "/push/order")
-	sub := webSub{Device: "web-order", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
+	sub := push.Subscription{Device: "web-order", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
 	if err := w.Subscribe(sub); err != nil {
 		t.Fatal(err)
 	}
@@ -1757,7 +1550,7 @@ func TestWebPushDeferredPushNotOvertakenByPostResumeDispatch(t *testing.T) {
 	if err := h.quiesce.pause(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	msg := webpush.Message{TTL: webPushTTL, Urgency: webpush.UrgencyHigh}
+	msg := webpush.Message{TTL: push.AwayFor, Urgency: webpush.UrgencyHigh}
 	w.Dispatch(sub, []byte(`{"v":1,"kind":"alert","title":"First deferred"}`), msg)
 	waitFor(t, "first push deferred while paused", func() bool {
 		return w.PendingPushCount() == 1
@@ -1770,7 +1563,7 @@ func TestWebPushDeferredPushNotOvertakenByPostResumeDispatch(t *testing.T) {
 	// The newer push must remain queued behind the deferred push's open done channel.
 	f.none(t)
 
-	h.push.resumeWrites()
+	h.push.ResumeWrites()
 
 	first := webOpened(t, b, f.next(t))
 	second := webOpened(t, b, f.next(t))
@@ -1804,19 +1597,19 @@ func TestPushRegisterRespectsQuiesceAndAdmittedContext(t *testing.T) {
 		h := newTestHub(t)
 		store := &hookedDeviceStore{meshStore: newMeshStore()}
 		h.store = store
-		h.push.store = store
+		testPush(h, withStore(store))
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		defer h.quiesce.resume()
 
-		if err := h.push.register(Device{DeviceID: "dev-paused", Name: "Phone"}); err == nil {
+		if err := register(h.push, push.Device{DeviceID: "dev-paused", Name: "Phone"}); err == nil {
 			t.Fatal("direct register succeeded while writes were paused")
 		}
 		if n := store.upserts.Load(); n != 0 {
 			t.Fatalf("UpsertDevice ran %d times while paused", n)
 		}
-		if _, ok := h.push.device("dev-paused"); ok {
+		if _, ok := h.push.DeviceByID("dev-paused"); ok {
 			t.Fatal("refused registration was published in memory")
 		}
 	})
@@ -1833,11 +1626,11 @@ func TestPushRegisterRespectsQuiesceAndAdmittedContext(t *testing.T) {
 			},
 		}
 		h.store = store
-		h.push.store = store
+		testPush(h, withStore(store))
 
 		regErr := make(chan error, 1)
 		go func() {
-			regErr <- h.push.register(Device{DeviceID: "dev-inflight", Name: "Phone"})
+			regErr <- register(h.push, push.Device{DeviceID: "dev-inflight", Name: "Phone"})
 		}()
 		awaitDone(t, inUpsert, time.Second, "direct register did not reach UpsertDevice")
 
@@ -1861,7 +1654,7 @@ func TestPushRegisterRespectsQuiesceAndAdmittedContext(t *testing.T) {
 		h := newTestHub(t)
 		store := &hookedDeviceStore{meshStore: newMeshStore()}
 		h.store = store
-		h.push.store = store
+		testPush(h, withStore(store))
 
 		mux := http.NewServeMux()
 		h.deviceRoutes(mux)
@@ -1964,7 +1757,7 @@ func TestFinishDeviceSessionIsNonBlockingAndSerialized(t *testing.T) {
 		burstDone := make(chan struct{})
 		go func() {
 			for id := int64(1); id <= 4; id++ {
-				h.finishDeviceSession(id, time.Now(), "closed", 30)
+				h.deviceFinishes.Finish(h.deviceSessionWriter(), id, time.Now(), "closed", 30)
 			}
 			close(burstDone)
 		}()
@@ -1972,7 +1765,7 @@ func TestFinishDeviceSessionIsNonBlockingAndSerialized(t *testing.T) {
 		awaitDone(t, entered, time.Second, "background flush worker did not start")
 
 		// Second schedule call while worker is running must not spawn another worker.
-		h.scheduleDeviceSessionFinishes()
+		h.deviceFinishes.Schedule(h.deviceSessionWriter())
 		close(release)
 		h.nodeWorkers.Wait()
 
@@ -1986,10 +1779,7 @@ func TestFinishDeviceSessionIsNonBlockingAndSerialized(t *testing.T) {
 		if maxConc != 1 {
 			t.Fatalf("max concurrent FinishDeviceSession = %d, want 1", maxConc)
 		}
-		h.deviceFinishesMu.Lock()
-		running := h.deviceFinishesRunning
-		queued := len(h.deviceFinishes)
-		h.deviceFinishesMu.Unlock()
+		queued, running, _ := h.deviceFinishes.Pending()
 		if running || queued != 0 {
 			t.Fatalf("after drain: running=%v queued=%d, want false/0", running, queued)
 		}
@@ -2029,8 +1819,8 @@ func TestFinishDeviceSessionIsNonBlockingAndSerialized(t *testing.T) {
 			return h.quiesce.paused
 		})
 
-		h.finishDeviceSession(10, time.Now(), "closed", 30)
-		h.finishDeviceSession(11, time.Now(), "closed", 30)
+		h.deviceFinishes.Finish(h.deviceSessionWriter(), 10, time.Now(), "closed", 30)
+		h.deviceFinishes.Finish(h.deviceSessionWriter(), 11, time.Now(), "closed", 30)
 		h.nodeWorkers.Wait()
 
 		// Wait for pauseDevelopmentWriters to observe cancellation before ending
@@ -2062,78 +1852,19 @@ func TestFinishDeviceSessionIsNonBlockingAndSerialized(t *testing.T) {
 	})
 }
 
-// Deferred APNs/relay dead-token forgets must not delete a device that was
-// revoked and re-registered under a new credential, even when the physical
-// phone presents the exact same APNs token and relay URL under a frozen clock.
-func TestPushDeferredForgetDoesNotClobberRevokedAndReregisteredSameToken(t *testing.T) {
-	for _, mode := range []string{"revoke-before-resume", "revoke-after-resume-pop"} {
-		t.Run(mode, func(t *testing.T) {
-			h := newTestHub(t)
-			rows := &deviceRows{rows: map[string]db.Device{}}
-			h.store, h.push.store, h.push.quiesce = rows, rows, &h.quiesce
-			fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-			h.push.now = func() time.Time { return fixed }
-
-			old := Device{
-				DeviceID: "phone-1", Name: "Phone", Kind: "iphone",
-				Credential: "cred-old", CredentialID: "cred-old",
-				APNSToken: "reused-tok", RelayURL: "https://relay.example.com",
-				RelayGrant: "grant-old", PushKey: "pk-same", Topic: "app.example", APNSEnv: "production",
-			}
-			if err := h.push.register(old); err != nil {
-				t.Fatal(err)
-			}
-			old, _ = h.push.device("phone-1")
-			if err := h.quiesce.pause(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			h.push.forgetIfCurrent(old)
-
-			newer := old
-			newer.Credential, newer.CredentialID, newer.RelayGrant = "cred-new", "cred-new", "grant-new"
-			h.quiesce.resume()
-			if mode == "revoke-before-resume" {
-				h.revokePushCredential("cred-old")
-				if err := h.push.register(newer); err != nil {
-					t.Fatal(err)
-				}
-				h.resumePushWriters()
-			} else {
-				h.push.saveMu.Lock()
-				h.resumePushWriters()
-				h.push.saveMu.Unlock()
-				h.revokePushCredential("cred-old")
-				if err := h.push.register(newer); err != nil {
-					t.Fatal(err)
-				}
-			}
-			h.push.saveMu.Lock()
-			h.push.saveMu.Unlock()
-
-			got, ok := h.push.device("phone-1")
-			if !ok || got.Credential != "cred-new" || got.RelayGrant != "grant-new" {
-				t.Fatalf("device after replay = %+v (ok=%v), want cred-new", got, ok)
-			}
-			if persisted, ok, _ := rows.row("phone-1"); !ok || persisted.Credential != "cred-new" {
-				t.Fatalf("persisted device = %+v (ok=%v), want cred-new", persisted, ok)
-			}
-		})
-	}
-}
-
 // Deferred Web Push forgets and first-key dispatches must respect revocation
 // and re-subscription: stale forgets cannot drop the newer subscription, and
 // stale first-key dispatches neither mint a VAPID key nor clobber newer status.
 func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t *testing.T) {
-	setup := func(t *testing.T) (*fakePushService, *Hub, *bgWriteStore, *webPusher) {
+	setup := func(t *testing.T) (*fakePushService, *Hub, *bgWriteStore, *pushapp.WebPusher) {
 		t.Helper()
 		f := newFakePushService(t)
-		h := webPushHub(t, f)
 		store := &bgWriteStore{meshStore: newMeshStore()}
-		h.store, h.push.web.store, h.push.web.quiesce = store, store, &h.quiesce
-		return f, h, store, h.push.web
+		h := webPushHub(t, f, withWebStore(store))
+		h.store = store
+		return f, h, store, h.push.WebPusher()
 	}
-	subscribe := func(t *testing.T, w *webPusher, s webSub) webSub {
+	subscribe := func(t *testing.T, w *pushapp.WebPusher, s push.Subscription) push.Subscription {
 		t.Helper()
 		if err := w.Subscribe(s); err != nil {
 			t.Fatal(err)
@@ -2141,13 +1872,13 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		got, _ := w.Get(s.Device)
 		return got
 	}
-	waitTailsEmpty := func(t *testing.T, w *webPusher) {
+	waitTailsEmpty := func(t *testing.T, w *pushapp.WebPusher) {
 		t.Helper()
 		waitFor(t, "queue tail cleaned up", func() bool {
 			return w.ActiveQueueCount() == 0
 		})
 	}
-	watchRetired := func(w *webPusher) <-chan struct{} {
+	watchRetired := func(w *pushapp.WebPusher) <-chan struct{} {
 		retired := make(chan struct{}, 1)
 		w.SetOnSent(func(_ string, _ int, err error) {
 			if errors.Is(err, pushapp.ErrWebPushRetired) {
@@ -2165,7 +1896,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 		w.SetClock(func() time.Time { return fixed })
 		b := f.browser(t, "/push/same-ep")
-		sub1 := subscribe(t, w, webSub{Device: "web-1", Credential: "cred-old", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: "vapid"})
+		sub1 := subscribe(t, w, push.Subscription{Device: "web-1", Credential: "cred-old", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: "vapid"})
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -2185,26 +1916,26 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 	t.Run("revoked first-key deferred push skips key creation and unblocks resubscribe", func(t *testing.T) {
 		f, h, store, w := setup(t)
 		b := f.browser(t, "/push/revoke-key")
-		sub1 := subscribe(t, w, webSub{Device: "web-rk", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth})
+		sub1 := subscribe(t, w, push.Subscription{Device: "web-rk", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth})
 		retired := watchRetired(w)
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		w.Dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: push.AwayFor})
 		waitFor(t, "stale first-key push deferred", func() bool {
 			return w.PendingPushCount() == 1
 		})
 		h.revokePushCredential("cred-1")
 		h.resumeDevelopmentWriters()
 		awaitDone(t, retired, 2*time.Second, "revoked deferred push did not retire on resume")
-		if n := store.settingWrites(webPushKeysSetting); n != 0 {
+		if n := store.settingWrites(pushapp.WebPushKeysSetting); n != 0 {
 			t.Fatalf("VAPID key writes = %d, want 0 for revoked subscription", n)
 		}
 		f.none(t)
 		sub2 := sub1
 		sub2.Credential = "cred-2"
 		sub2 = subscribe(t, w, sub2)
-		w.Dispatch(sub2, []byte(`{"v":1,"title":"fresh"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub2, []byte(`{"v":1,"title":"fresh"}`), webpush.Message{TTL: push.AwayFor})
 		if got := webOpened(t, b, f.next(t)); got["title"] != "fresh" {
 			t.Fatalf("delivered = %v, want fresh", got)
 		}
@@ -2214,7 +1945,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 	t.Run("revoked before pause callback releases FIFO queue head", func(t *testing.T) {
 		f, h, _, w := setup(t)
 		b := f.browser(t, "/push/revoke-before-pause-cb")
-		sub1 := subscribe(t, w, webSub{Device: "web-race", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth})
+		sub1 := subscribe(t, w, push.Subscription{Device: "web-race", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth})
 		retired := watchRetired(w)
 		inDefer, releaseDefer := make(chan struct{}), make(chan struct{})
 		var once sync.Once
@@ -2222,7 +1953,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		w.Dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: push.AwayFor})
 		awaitDone(t, inDefer, 2*time.Second, "stale dispatch did not enter pause callback")
 		h.revokePushCredential("cred-1")
 		sub2 := sub1
@@ -2231,7 +1962,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		close(releaseDefer)
 		awaitDone(t, retired, 2*time.Second, "dropped stale dispatch did not retire")
 		h.resumeDevelopmentWriters()
-		w.Dispatch(sub2, []byte(`{"v":1,"title":"unblocked"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub2, []byte(`{"v":1,"title":"unblocked"}`), webpush.Message{TTL: push.AwayFor})
 		if got := webOpened(t, b, f.next(t)); got["title"] != "unblocked" {
 			t.Fatalf("delivered = %v, want unblocked", got)
 		}
@@ -2250,19 +1981,15 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		}
 	}
 	markRevoked := func(h *Hub, cred string) {
-		h.devtok.mu.Lock()
-		if h.devtok.revokedIDs == nil {
-			h.devtok.revokedIDs = map[string]time.Time{}
-		}
-		h.devtok.revokedIDs[cred] = time.Now()
-		h.devtok.mu.Unlock()
+		h.devtok.devices.Revoke(cred)
 	}
 
 	t.Run("paused save and hold dropped on revoke", func(t *testing.T) {
 		h := newTestHub(t)
 		store := &liveActivityOrderStore{meshStore: newMeshStore()}
-		h.store, h.push.store = store, store
-		must(t, h.push.register(Device{DeviceID: "dev1", Credential: "cred-1", CredentialID: "cred-1", APNSToken: "apns"}))
+		h.store = store
+		testPush(h, withStore(store))
+		must(t, register(h.push, push.Device{DeviceID: "dev1", Credential: "cred-1", CredentialID: "cred-1", APNSToken: "apns"}))
 		must(t, h.quiesce.pause(context.Background()))
 		must(t, h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "stale-tok" }))
 		h.live.holdStart(context.Background(), "dev1", time.Now(), fleetMaxAge)
@@ -2287,8 +2014,9 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 	t.Run("in-flight resumed save drains before revoke returns and newer update wins", func(t *testing.T) {
 		h := newTestHub(t)
 		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store, h.push.store = store, store
-		must(t, h.push.register(Device{DeviceID: "dev1", Credential: "cred-1", CredentialID: "cred-1", APNSToken: "apns-1"}))
+		h.store = store
+		testPush(h, withStore(store))
+		must(t, register(h.push, push.Device{DeviceID: "dev1", Credential: "cred-1", CredentialID: "cred-1", APNSToken: "apns-1"}))
 		must(t, h.quiesce.pause(context.Background()))
 		must(t, h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "stale-tok" }))
 		inOld, releaseOld := make(chan struct{}), make(chan struct{})
@@ -2309,7 +2037,7 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		}
 		close(releaseOld)
 		awaitDone(t, revokeDone, 2*time.Second, "revokePushCredential did not finish")
-		must(t, h.push.register(Device{DeviceID: "dev1", Credential: "cred-2", CredentialID: "cred-2", APNSToken: "apns-2"}))
+		must(t, register(h.push, push.Device{DeviceID: "dev1", Credential: "cred-2", CredentialID: "cred-2", APNSToken: "apns-2"}))
 		must(t, h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "fresh-tok" }))
 		h.nodeWorkers.Wait()
 		store.hookMu.Lock()
@@ -2323,14 +2051,15 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 	t.Run("revoke plus immediate repair neither resurrects old save nor drops new save", func(t *testing.T) {
 		h := newTestHub(t)
 		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store, h.push.store = store, store
-		must(t, h.push.register(Device{DeviceID: "dev1", Credential: "cred-old", CredentialID: "cred-old", APNSToken: "apns-1"}))
+		h.store = store
+		testPush(h, withStore(store))
+		must(t, register(h.push, push.Device{DeviceID: "dev1", Credential: "cred-old", CredentialID: "cred-old", APNSToken: "apns-1"}))
 		must(t, h.quiesce.pause(context.Background()))
 		must(t, h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "stale-tok" }))
 		// Unpause writes, mark cred-old revoked, and immediately re-pair dev1 under cred-new before resume.
 		h.quiesce.resume()
 		markRevoked(h, "cred-old")
-		must(t, h.push.register(Device{DeviceID: "dev1", Credential: "cred-new", CredentialID: "cred-new", APNSToken: "apns-2"}))
+		must(t, register(h.push, push.Device{DeviceID: "dev1", Credential: "cred-new", CredentialID: "cred-new", APNSToken: "apns-2"}))
 		h.resumePushWriters()
 		h.nodeWorkers.Wait()
 		store.hookMu.Lock()
@@ -2379,12 +2108,13 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		defer relay.Close()
 		h := newTestHub(t)
 		store := &hookedSettingsStore{meshStore: newMeshStore()}
-		h.store, h.push.store = store, store
-		dev := Device{
+		h.store = store
+		testPush(h, withStore(store))
+		dev := push.Device{
 			DeviceID: "dev1", Credential: "cred-old", CredentialID: "cred-old",
 			APNSToken: "apns-1", Topic: "app.example", RelayURL: relay.URL, RelayGrant: "g1", PushKey: "k1",
 		}
-		must(t, h.push.register(dev))
+		must(t, register(h.push, dev))
 		must(t, h.quiesce.pause(context.Background()))
 		must(t, h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) {
 			v.PushToken, v.StartedAt = "tok-active", time.Now()
@@ -2393,7 +2123,7 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 		h.quiesce.resume()
 		markRevoked(h, "cred-old")
 		dev.Credential, dev.CredentialID, dev.RelayGrant = "cred-new", "cred-new", "g2"
-		must(t, h.push.register(dev))
+		must(t, register(h.push, dev))
 		h.revokePushCredential("cred-old")
 		if row, _ := h.live.Row("dev1"); row.PushToken != "tok-active" {
 			t.Fatalf("transferred device row after cred-old revoke = %q, want tok-active", row.PushToken)
@@ -2436,10 +2166,10 @@ func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testin
 
 	t.Run("endCredential cleans up orphan row after device forgotten", func(t *testing.T) {
 		h := newTestHub(t)
-		dev := Device{DeviceID: "dev-orphan", Credential: "cred-old", CredentialID: "cred-old", APNSToken: "apns-1"}
-		must(t, h.push.register(dev))
+		dev := push.Device{DeviceID: "dev-orphan", Credential: "cred-old", CredentialID: "cred-old", APNSToken: "apns-1"}
+		must(t, register(h.push, dev))
 		must(t, h.live.updateContext(context.Background(), "dev-orphan", func(v *db.LiveActivity) { v.PushToken = "orphan-tok" }))
-		h.push.forget(dev)
+		h.push.SignedOut("cred-old") // forgets the device alone
 		h.live.endCredential("cred-old")
 		_, hasRow := h.live.Row("dev-orphan")
 		hasReg := h.live.HasRowReg("dev-orphan")
@@ -2531,4 +2261,133 @@ func goroutineWaitsOnLockIn(id, fn string) bool {
 		return strings.Contains(header, "Mutex") || strings.Contains(header, "semacquire")
 	}
 	return false
+}
+
+type orderedDeviceSessionWrites struct {
+	*meshStore
+	mu  sync.Mutex
+	ids []int64
+}
+
+func (s *orderedDeviceSessionWrites) FinishDeviceSession(_ context.Context, id int64, _ time.Time, _ string, _ int) error {
+	s.mu.Lock()
+	s.ids = append(s.ids, id)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *orderedDeviceSessionWrites) finishedIDs() []int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.ids)
+}
+
+// TestDeviceSessionFinishResumeInterleavingAndOrder drives every interleaving through the real
+// Finish entry and the Hub's real quiesce/resume path. No test-only queue append or production hook
+// is used; writer wrappers only block at an existing admission boundary.
+func TestDeviceSessionFinishResumeInterleavingAndOrder(t *testing.T) {
+	for _, point := range []string{"after-append-before-begin", "in-beginOrDefer", "after-refuse"} {
+		t.Run(point, func(t *testing.T) {
+			h := newTestHub(t)
+			store := &orderedDeviceSessionWrites{meshStore: newMeshStore()}
+			h.store = store
+			if err := h.quiesce.pause(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			reached := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			hook := func() {
+				once.Do(func() {
+					close(reached)
+					<-release
+				})
+			}
+			base := h.deviceSessionWriter()
+			begin := h.quiesce.beginOrDefer
+			if point == "in-beginOrDefer" {
+				begin = func(onPaused func()) bool {
+					return h.quiesce.beginOrDefer(func() {
+						onPaused()
+						queued, running, resumeNeeded := h.deviceFinishes.Pending()
+						if queued != 1 || running || !resumeNeeded {
+							t.Errorf("inside paused callback: queued=%d running=%v resumeNeeded=%v", queued, running, resumeNeeded)
+						}
+						hook()
+					})
+				}
+			}
+			if point == "after-append-before-begin" {
+				begin = func(onPaused func()) bool {
+					hook()
+					return h.quiesce.beginOrDefer(onPaused)
+				}
+			}
+			if point == "after-refuse" {
+				begin = func(onPaused func()) bool {
+					ok := h.quiesce.beginOrDefer(onPaused)
+					if !ok {
+						hook()
+					}
+					return ok
+				}
+			}
+			w := httpauth.NewDeviceSessionWriter(store, begin, h.quiesce.end, func(run func()) {
+				h.nodeWorkers.Add(1)
+				go func() {
+					defer h.nodeWorkers.Done()
+					run()
+				}()
+			}, h.logf)
+
+			finishDone := make(chan struct{})
+			go func() {
+				h.deviceFinishes.Finish(w, 7, time.Now(), "first", 30)
+				close(finishDone)
+			}()
+			select {
+			case <-reached:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("finish did not reach %s", point)
+			}
+			queued, running, resumeNeeded := h.deviceFinishes.Pending()
+			if queued != 1 {
+				t.Fatalf("at %s: queued=%d, want the first entry still pending", point, queued)
+			}
+			if point != "after-append-before-begin" && (running || !resumeNeeded) {
+				t.Fatalf("at %s: running=%v resumeNeeded=%v, want false/true", point, running, resumeNeeded)
+			}
+
+			resumeDone := startResume(t, h)
+			if point != "in-beginOrDefer" {
+				select {
+				case <-resumeDone:
+				case <-time.After(3 * time.Second):
+					t.Fatalf("resume did not return at %s", point)
+				}
+			}
+			close(release)
+			select {
+			case <-finishDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Finish did not return")
+			}
+			select {
+			case <-resumeDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("resume did not return")
+			}
+			h.nodeWorkers.Wait()
+
+			if got := store.finishedIDs(); !slices.Equal(got, []int64{7}) {
+				t.Fatalf("first entry after resume = %v, want [7] without a second Finish", got)
+			}
+			h.deviceFinishes.Finish(base, 8, time.Now(), "second", 30)
+			h.nodeWorkers.Wait()
+			if got := store.finishedIDs(); !slices.Equal(got, []int64{7, 8}) {
+				t.Fatalf("FIFO writes = %v, want [7 8]", got)
+			}
+		})
+	}
 }

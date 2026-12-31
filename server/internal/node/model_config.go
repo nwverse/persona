@@ -1,16 +1,21 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -21,27 +26,29 @@ import (
 // never enter the fingerprint JSON.
 type modelExecution struct {
 	modelswitch.Execution
-	startEcho       *echoRecord
+	startEcho       *transcriptindex.EchoRecord
 	taskSpace       *taskSpace
 	opening         *record.OpeningRecord
 	launcherGuessed bool
-	supervision     bool // the turn is the manager's supervision delivery identity (message_source "supervision"); protects recovery and cancellation
 }
 
-// supervisionDeliveryKey marks a send that is the manager's own supervision message (message_source "supervision").
-type supervisionDeliveryKey struct{}
+// terminal is what the record of a terminal start keeps of m.
+func (m modelExecution) terminal() recordwire.TerminalExecution {
+	return recordwire.TerminalExecution{Model: m.Model, Effort: m.Effort, Fingerprint: m.Fingerprint, ServiceTier: m.ServiceTier, ConfigDir: m.ConfigDir,
+		TaskInstructions: m.TaskInstructions, Visitor: m.Visitor, Readonly: m.EnforceReadonly}
+}
 
-type messageSourceKindKey struct{}
+// sent is what the record of an assistant conversation keeps of the execution its process runs with.
+func (m modelExecution) sent() recordwire.SendExecution {
+	return recordwire.SendExecution{Model: m.Model, Fingerprint: m.Fingerprint, Effort: m.Effort, ConfigDir: m.ConfigDir,
+		Origin: m.Origin, OriginKnown: m.OriginKnown, Visitor: m.Visitor, Router: m.IsRouter(), Supervision: m.Supervision,
+		IsMain: m.IsMain, IsLeader: m.IsLeader, FollowsSetting: m.FollowsSetting, Strict: m.Strict, PersistedModel: m.PersistedModel,
+		MainCompactWindow: m.MainCompactWindow, Policy: m.SupervisionInstructions, Style: m.StyleInstructions, Prompt: m.SystemPrompt, Role: m.SupervisionRole}
+}
 
-// Carry the source kind for recall without granting other sources supervision privileges.
-func withSupervisionDelivery(ctx context.Context, src *proto.MessageSource) context.Context {
-	if src == nil {
-		return ctx
-	}
-	if src.Kind == proto.SourceSupervision {
-		return context.WithValue(ctx, supervisionDeliveryKey{}, true)
-	}
-	return context.WithValue(ctx, messageSourceKindKey{}, src.Kind)
+// executionOf is e, which p runs or ran, as a send takes it: on the opening record p was started on.
+func executionOf(p *nodeassistant.Process, e modelswitch.Execution) modelExecution {
+	return modelExecution{Execution: e, opening: p.OpenedOn()}
 }
 
 // runtimePolicyDropped decides what a runtime conversation does with a supervision policy it cannot carry: a runtime has no
@@ -49,8 +56,8 @@ func withSupervisionDelivery(ctx context.Context, src *proto.MessageSource) cont
 // leave a supervisor unsupervised; anything else (a person's message the hub could not tell was for a runtime
 // conversation) goes through without the policy rather than shutting that conversation's owner out.
 func (n *Node) runtimePolicyDropped(ctx context.Context, id string) error {
-	_, preparing := ctx.Value(segmentTitleKey{}).(string)
-	if preparing || ctx.Value(supervisionDeliveryKey{}) == true {
+	_, preparing := ctx.Value(nodeassistant.SegmentTitleKey{}).(string)
+	if preparing || sessionassistant.IsSupervision(ctx) {
 		return n.supervisionRuntimeRefusal(ctx)
 	}
 	n.logf("assistant %s: runs on a runtime, which has no channel for supervision policy: sending the message without it", short(id))
@@ -59,16 +66,14 @@ func (n *Node) runtimePolicyDropped(ctx context.Context, id string) error {
 
 func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
 	// Use an existing inventory only. A refusal must not start engines or shell discovery.
-	launcherCache.Lock()
-	list := append([]proto.Launcher(nil), launcherCache.list...)
-	launcherCache.Unlock()
+	list := mprobe.DefaultDiscovery.List()
 	if n.runtimes != nil {
 		list = n.runtimes.withShell(n.runtimes.launchers(), list)
 	}
-	list = append(list, n.managedInferLaunchers()...)
+	list = append(list, n.managed.Infer()...)
 	names := proto.SupervisionLauncherNames(list)
 	return refusal(assistantwire.CodeSupervisionRuntime, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_runtime",
-		supervisionNamesArgs(i18n.From(ctx), names)), map[string]any{"launchers": names})
+		nodeassistant.SupervisionNamesArgs(i18n.From(ctx), names)), map[string]any{"launchers": names})
 }
 
 // Preserve the runtime's delivery evidence. A coded refusal alone does not prove
@@ -79,19 +84,8 @@ func (n *Node) localizeSupervisionRefusal(ctx context.Context, err error) error 
 		func() *rpc.Error { return n.supervisionRuntimeRefusal(ctx).(*rpc.Error) })
 }
 
-func supervisionNamesArgs(lang i18n.Lang, names []string) i18n.Args {
-	label := strings.Join(names, ", ")
-	if label == "" {
-		label = i18n.T(lang, "rpc-errors.assistant_supervision_none")
-	}
-	return i18n.Args{"launchers": label}
-}
-
 func (m modelExecution) check(launcher string) error { return m.Execution.Check(launcher) }
 func (m modelExecution) checkModel() error           { return m.Execution.CheckModel() }
-func assistantOriginToolPolicy(origin string) string {
-	return modelswitch.AssistantOriginToolPolicy(origin)
-}
 func (n *Node) executionFingerprint(l string, m modelExecution) string {
 	return n.fingerprintOf(l, m, true)
 }
@@ -103,15 +97,8 @@ func fingerprintFields(m modelExecution, turn bool) modelExecution {
 func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) string {
 	model := m.Model
 	m = fingerprintFields(m, turn)
-	l, ok := n.managedCatalog(launcher)
+	l, ok := n.managed.Catalog(launcher)
 	return modelswitch.FingerprintBytes(m.Execution, model, l, ok)
-}
-func (n *Node) catalogFingerprint(launcher string) string {
-	l, ok := n.managedCatalog(launcher)
-	return modelswitch.CatalogFingerprintBytes(l, ok)
-}
-func modelStartKey(l proto.ManagedLauncher, model string) []byte {
-	return modelswitch.ModelStartKey(l, model)
 }
 func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
 	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
@@ -121,7 +108,7 @@ func (n *Node) processKeyDiff(launcher string, before, after modelExecution) str
 	if names, changed := nodekit.ChangedFields(b, a); changed {
 		return "execution_fields" + names
 	}
-	l, ok := n.managedCatalog(launcher)
+	l, ok := n.managed.Catalog(launcher)
 	return modelswitch.ProcessKeyDiffCategory(b.Execution, a.Execution, b.Fingerprint, a.Fingerprint, "", l, ok)
 }
 func executionOption(options []modelExecution) modelExecution {
@@ -178,22 +165,10 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	return launcher, modelExecution{Execution: exec}, true
 }
 
-// strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
-func strictProtectedExecution(m modelExecution) bool {
-	return m.supervision || modelswitch.StrictProtectedExecution(m.Execution)
-}
-
 // --- modelswitch compatibility aliases ---
 // Compatibility aliases for the model-switch rule core moved to
 // node/agentexec/modelswitch. White-box tests and the remaining Node orchestration
 // keep naming these root symbols unchanged.
-func resolveRouterSessionState(p assistantwire.SessionProfile, s string, e bool) (bool, error) {
-	return modelswitch.ResolveRouterSessionState(p, s, e)
-}
-func resolveRouterMode(r bool, m string, e bool) (string, error) {
-	return modelswitch.ResolveRouterMode(r, m, e)
-}
-func modelCommand(model string) (string, error) { return modelswitch.ModelCommand(model) }
 
 type (
 	pendingModel = modelswitch.PendingModel
@@ -202,6 +177,6 @@ type (
 
 const pendingModelTTL = modelswitch.PendingModelTTL
 
-// modelLook stays root-owned because white-box tests shorten the same variable
+// modelLook stays root-owned because white-box tests doctor.Shorten the same variable
 // the setModel poll loop reads.
 var modelLook = 200 * time.Millisecond

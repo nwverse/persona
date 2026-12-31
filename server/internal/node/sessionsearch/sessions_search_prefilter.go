@@ -1,4 +1,4 @@
-// Package sessionsearch prefilters transcript lines and caches search candidate metadata.
+// Package sessionsearch prefilters transcript lines for a search.
 //
 //persona:layer application
 package sessionsearch

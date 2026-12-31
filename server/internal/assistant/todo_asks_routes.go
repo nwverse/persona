@@ -347,7 +347,7 @@ func (s *Service) answerRetry(ctx context.Context, ask ownAsk, in assistantwire.
 	}
 	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it
 	t, ok := s.todoNow(ask.todo)
-	if !ok || !t.failedStart() || !t.DoneAt.Equal(at) {
+	if !ok || !t.FailedStart() || !t.DoneAt.Equal(at) || s.todoSuperseded(t) {
 		return acceptance.ErrRoundOver
 	}
 	if in.Outcome == answerLater {
@@ -397,7 +397,7 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		writeTypedNothing(w, http.StatusConflict, "not_declinable", err)
 	case errors.As(err, new(answerRecorded)):
 		writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
-	case errors.Is(err, errDecisionOption), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
+	case errors.Is(err, errDecisionOption), errors.Is(err, errFindingDropTextCannotDrop), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
 	case errors.Is(err, acceptance.ErrStore):
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", i18n.Err("http-status.unavailable"))

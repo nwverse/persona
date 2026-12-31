@@ -87,7 +87,7 @@ func (s *Strength) HealthStatus(ctx context.Context, req healthapi.StatusRequest
 	if now.IsZero() {
 		now = s.clock.Now()
 	}
-	summary, err := s.store.Summary(ctx, now.AddDate(0, 0, -7))
+	summary, err := s.weeklySummary(ctx, now)
 	if err != nil {
 		return healthapi.Status{}, err
 	}
@@ -95,10 +95,14 @@ func (s *Strength) HealthStatus(ctx context.Context, req healthapi.StatusRequest
 	if lang == "" {
 		lang = s.locale
 	}
+	detail := countText(lang, "status.workout_one", "status.workout_many", summary.Workouts)
+	if summary.Warmups != 0 || summary.Standalone != 0 {
+		detail = tr(lang, "status.breakdown", "workouts", detail, "warmups", summary.Warmups, "standalone", summary.Standalone)
+	}
 	return healthapi.Status{
 		Ready:  true,
 		Value:  countText(lang, "status.set_one", "status.set_many", summary.Sets),
-		Detail: countText(lang, "status.workout_one", "status.workout_many", summary.Workouts),
+		Detail: detail,
 	}, nil
 }
 
@@ -138,8 +142,7 @@ func (s *Strength) UpdateExercise(ctx context.Context, id ExerciseID, patch func
 	return s.store.UpdateExercise(ctx, id, patch, s.clock.Now())
 }
 
-// DeleteExercise soft-deletes an exercise. Its catalog link and history stay
-// stored, and historical sets remain readable.
+// DeleteExercise soft-deletes the exercise and hides its sets from history and reports.
 func (s *Strength) DeleteExercise(ctx context.Context, id ExerciseID) (Exercise, error) {
 	if s.store == nil {
 		return Exercise{}, ErrUnavailable
@@ -148,6 +151,36 @@ func (s *Strength) DeleteExercise(ctx context.Context, id ExerciseID) (Exercise,
 		return Exercise{}, ErrInvalidExercise
 	}
 	return s.store.DeleteExercise(ctx, id, s.clock.Now())
+}
+
+// ExerciseForArchive looks up an existing personal exercise, including an
+// archived one, without treating a tombstone as restorable.
+func (s *Strength) ExerciseForArchive(ctx context.Context, id ExerciseID) (Exercise, error) {
+	if s.store == nil {
+		return Exercise{}, ErrUnavailable
+	}
+	if !validRecordID(string(id), 128) {
+		return Exercise{}, ErrInvalidExercise
+	}
+	exercise, err := s.store.Exercise(ctx, id)
+	if err != nil {
+		return Exercise{}, err
+	}
+	if exercise == nil || exercise.DeletedAt != nil {
+		return Exercise{}, ErrNotFound
+	}
+	return *exercise, nil
+}
+
+// SetExerciseArchived keeps the exercise and its training history intact.
+func (s *Strength) SetExerciseArchived(ctx context.Context, id ExerciseID, archived bool) (bool, error) {
+	if s.store == nil {
+		return false, ErrUnavailable
+	}
+	if !validRecordID(string(id), 128) {
+		return false, ErrInvalidExercise
+	}
+	return s.store.SetExerciseArchived(ctx, id, archived, s.clock.Now())
 }
 
 // LinkCatalog changes only the catalog reference. expected is the key the
@@ -294,7 +327,7 @@ func (s *Strength) Settle(ctx context.Context, command SettlementCommand) (Settl
 	if err != nil {
 		return SettlementResult{}, err
 	}
-	if result.Draft == nil && draft != nil {
+	if result.Draft == nil && draft != nil && result.Outcome != SettlementNotFound {
 		result.Draft = draft
 	}
 	if result.Receipt == nil && result.Draft != nil && result.Draft.Status.Settled() && result.Draft.SettlementCommand != "" {
@@ -341,8 +374,7 @@ func (s *Strength) Report(ctx context.Context, query ReportQuery) (Report, error
 	if days != 30 && days != 90 && days != 365 {
 		days = 30
 	}
-	until := s.clock.Now()
-	from := until.AddDate(0, 0, -days)
+	from, until := s.dayWindow(s.clock.Now(), days)
 	workouts, err := s.store.WorkoutsBetween(ctx, from, until, 0)
 	if err != nil {
 		return Report{}, err

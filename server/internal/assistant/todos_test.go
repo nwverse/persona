@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"slices"
 	"strings"
@@ -452,7 +454,7 @@ func TestUserCompletionWinsLateSupervisorAcceptance(t *testing.T) {
 		t.Fatalf("PATCH %d, review closed %v: %v", status, closed, reviewErr)
 	}
 	reloadTodos(t, e.s)
-	e.s.taskWorking(ctx, "box", "s1", startRow{})
+	e.s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	stored, err := g.DB.GetTodo(ctx, todo.ID)
 	got := todoNow(e.s, todo.ID)
 	if err != nil || stored.DoneAt == nil || stored.DoneBy != "" || got.DoneAt == nil || got.DoneBy != "" {
@@ -934,7 +936,7 @@ func TestColdTodoProgressView(t *testing.T) {
 		t.Fatal("precondition: completed history was not kept cold")
 	}
 	read := func(text string) *TaskProgress {
-		p := &TaskProgress{Kind: upReportProgress, Text: text, Evidence: []string{"reference"}}
+		p := &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, Evidence: []string{"reference"}}
 		s.todos.mu.Lock()
 		s.todos.todos["history"].Supervision.Progress = p
 		s.todos.mu.Unlock()

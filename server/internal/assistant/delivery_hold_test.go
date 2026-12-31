@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -19,8 +22,8 @@ import (
 // keeps today's other, and an unsupervised task keeps its owner hold (#10787).
 func TestSupervisedDeliveryHoldWaitsForItsSupervisor(t *testing.T) {
 	at := time.Date(2026, 11, 22, 16, 40, 49, 0, time.UTC)
-	hold := func() *TodoDelivery {
-		return &TodoDelivery{State: deliveryPR, Gate: "等用户批授权卡实发验收", Unblock: unblockUser, At: at}
+	hold := func() *stages.TodoDelivery {
+		return &stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at}
 	}
 	supervised := func(state string, reviews ...TaskReview) *Supervision {
 		return &Supervision{Supervisor: "conv1", State: state, Reviews: reviews}
@@ -31,22 +34,22 @@ func TestSupervisedDeliveryHoldWaitsForItsSupervisor(t *testing.T) {
 		want  string
 		owner bool
 	}{
-		{"supervised, no review", Todo{Delivery: hold(), Supervision: supervised("")}, unblockSupervisor, false},
+		{"supervised, no review", Todo{Delivery: hold(), Supervision: supervised("")}, stages.UnblockSupervisor, false},
 		{"supervised, review before the hold", Todo{Delivery: hold(), Supervision: supervised("",
-			TaskReview{At: at.Add(-time.Hour), Verdict: reviewRework, Note: "补测试"})}, unblockSupervisor, false},
-		{"the supervisor's needs_user after it", Todo{Delivery: hold(), Supervision: supervised(reviewNeedsUser,
-			TaskReview{At: at.Add(time.Minute), Verdict: reviewNeedsUser, Reason: "批群 A 实发"})}, unblockUser, true},
-		{"the supervisor's needs_user before it", Todo{Delivery: hold(), Supervision: supervised(reviewNeedsUser,
-			TaskReview{At: at.Add(-time.Minute), Verdict: reviewNeedsUser, Reason: "批群 A 实发"})}, unblockUser, true},
-		{"parked on a date after it", Todo{Delivery: hold(), Supervision: supervised(reviewParked,
-			TaskReview{At: at.Add(100 * time.Second), Verdict: reviewParked, WaitingOn: parkDate, Reason: "03:30 再看"})}, unblockOther, false},
-		{"unsupervised", Todo{Delivery: hold()}, unblockUser, true},
-		{"no supervisor named", Todo{Delivery: hold(), Supervision: &Supervision{}}, unblockUser, true},
+			TaskReview{At: at.Add(-time.Hour), Verdict: todobook.ReviewRework, Note: "补测试"})}, stages.UnblockSupervisor, false},
+		{"the supervisor's needs_user after it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
+			TaskReview{At: at.Add(time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
+		{"the supervisor's needs_user before it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
+			TaskReview{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
+		{"parked on a date after it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewParked,
+			TaskReview{At: at.Add(100 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: parkDate, Reason: "03:30 再看"})}, stages.UnblockOther, false},
+		{"unsupervised", Todo{Delivery: hold()}, stages.UnblockUser, true},
+		{"no supervisor named", Todo{Delivery: hold(), Supervision: &Supervision{}}, stages.UnblockUser, true},
 	}
 	for _, tc := range cases {
 		got := currentDelivery(tc.todo)
-		if got.Unblock != tc.want || got.waitsForOwner() != tc.owner {
-			t.Errorf("%s: unblock %q (owner %v), want %q (owner %v)", tc.name, got.Unblock, got.waitsForOwner(), tc.want, tc.owner)
+		if got.Unblock != tc.want || got.WaitsForOwner() != tc.owner {
+			t.Errorf("%s: unblock %q (owner %v), want %q (owner %v)", tc.name, got.Unblock, got.WaitsForOwner(), tc.want, tc.owner)
 		}
 		again := tc.todo
 		again.Delivery = got
@@ -63,10 +66,10 @@ func TestDeliveryHoldGoesToItsSupervisorOnce(t *testing.T) {
 	s, f, todo := newSupervisedServiceOn(t, planUpdateStore{&planMemStore{memStore: st, plans: map[string]db.TaskPlanRow{}}})
 	ctx := context.Background()
 	at := time.Now().Add(-2 * deliveryHoldSettle).UTC()
-	if !s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR, Gate: "等用户批授权卡实发验收", Unblock: unblockUser, At: at}) {
+	if !s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at}) {
 		t.Fatal("hold not kept")
 	}
-	if got := formatTodo(todoNow(s, todo.ID)).Delivery; got.Unblock != unblockSupervisor || !got.SupervisorTold.IsZero() {
+	if got := formatTodo(todoNow(s, todo.ID)).Delivery; got.Unblock != stages.UnblockSupervisor || !got.SupervisorTold.IsZero() {
 		t.Fatalf("the apps read %+v", got)
 	}
 	if got := s.snapshotApprovals(ctx, ""); len(got) != 0 {
@@ -89,29 +92,29 @@ func TestDeliveryHoldGoesToItsSupervisorOnce(t *testing.T) {
 	if todoNow(s, todo.ID).Delivery.SupervisorTold.IsZero() {
 		t.Fatal("not kept on the hold")
 	}
-	var stages map[string]todoStage
-	if raw, ok := st.Raw(reportStagesKey); !ok || json.Unmarshal(raw, &stages) != nil || stages[todo.ID].Delivery.SupervisorTold.IsZero() {
+	var saved map[string]stages.TodoStage
+	if raw, ok := st.Raw(stages.Key); !ok || json.Unmarshal(raw, &saved) != nil || saved[todo.ID].Delivery.SupervisorTold.IsZero() {
 		t.Fatalf("not stored: %s", raw)
 	}
 	forgetSignals(t, s)
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("told twice: %v", got)
 	}
 	// The same hold reported again with no review since: still told.
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR, Gate: "等用户批授权卡实发验收", Unblock: unblockUser, At: at.Add(time.Minute)})
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at.Add(time.Minute)})
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("the same hold told again: %v", got)
 	}
 	// A review, then a new owner hold: told anew.
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewRework, Note: "先把切换做完"})
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Note: "先把切换做完"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR, Gate: "等用户批授权卡实发验收", Unblock: unblockUser,
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser,
 		At: time.Now().Add(time.Second).UTC()})
 	if got := todoNow(s, todo.ID).Delivery; !got.SupervisorTold.IsZero() {
 		t.Fatalf("a hold after a review kept the old mark: %+v", got)
@@ -126,15 +129,15 @@ func TestDeliveryHoldAfterNeedsUserIsTheOwners(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	ctx := context.Background()
 	at := time.Now().Add(-2 * deliveryHoldSettle).UTC()
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR, Gate: "等用户批授权卡实发验收", Unblock: unblockUser, At: at})
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at})
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewNeedsUser, Reason: "批群 A 实发"})
+		v.State = todobook.ReviewNeedsUser
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := formatTodo(todoNow(s, todo.ID)).Delivery; got.Unblock != unblockUser {
+	if got := formatTodo(todoNow(s, todo.ID)).Delivery; got.Unblock != stages.UnblockUser {
 		t.Fatalf("after needs_user the apps read %+v", got)
 	}
 	if got := s.snapshotApprovals(ctx, ""); len(got) != 1 {
@@ -146,7 +149,7 @@ func TestDeliveryHoldAfterNeedsUserIsTheOwners(t *testing.T) {
 		t.Fatal("the snapshot's task list does not say it waits for the owner")
 	}
 	s.superviseWatch(ctx, time.Now())
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("an owner's hold went to the supervisor: %v", got)
 	}
 }
@@ -158,7 +161,7 @@ func TestDeliveryHoldUnderStopWaitsForTheUser(t *testing.T) {
 	ctx := context.Background()
 	s.markReporter(ctx, "box", todo.Origin)
 	s.setReporterStopped(ctx, todo.Origin, "app")
-	s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryPR, Gate: "等用户批授权卡实发验收", Unblock: unblockUser,
+	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser,
 		At: time.Now().Add(-2 * deliveryHoldSettle).UTC()})
 	s.superviseWatch(ctx, time.Now())
 	if !todoNow(s, todo.ID).Delivery.SupervisorTold.IsZero() {

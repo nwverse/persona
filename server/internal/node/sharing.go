@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -64,7 +65,7 @@ func (n *Node) creationResultWithTodo(s *proto.Session, err error, resume, creat
 		devicewire.ShareCreationLogWithReason(n.logf, id, "node_receipt", result, creationFailureReason(err))
 		return out, err
 	}
-	shown, persistAvailable, agreed := n.state.confirmCreation(s, n.resolveAlias, creation, incarnation, todoCreationID)
+	shown, persistAvailable, agreed := n.state.ConfirmCreation(s, n.resolveAlias, creation, incarnation, todoCreationID)
 	if !agreed {
 		devicewire.ShareCreationLog(n.logf, id, "node_receipt", "identity_conflict")
 		return out, err
@@ -118,7 +119,7 @@ func (n *Node) agyDesktopRootFor(conversation string) string {
 	if len(roots) == 0 {
 		return ""
 	}
-	if !uuidRe.MatchString(conversation) {
+	if !sessionassistant.UUIDPattern.MatchString(conversation) {
 		return roots[0]
 	}
 	for _, root := range roots {
@@ -167,7 +168,7 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 		return devicewire.ShareProjection{Reason: reason, Messages: []devicewire.ShareProjectionMessage{}}, nil
 	}
 	sessionID := string(p.SessionID)
-	runtimeTranscript := n.runtimes.transcriptOf(sessionID)
+	runtimeTranscript := n.runtimes.TranscriptOf(sessionID)
 	if n.isAssistantShareSession(sessionID, runtimeTranscript, "") {
 		return deny("source_unsupported")
 	}
@@ -176,10 +177,10 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	if p.Incarnation == "" || (!validID(sessionID) && !codex && runtimeTranscript == "" && !agySupported) {
 		return deny("source_unsupported")
 	}
-	if state, ok := n.state.get(sessionID); ok && state.Incarnation != "" {
+	if state, ok := n.state.Get(sessionID); ok && state.Incarnation() != "" {
 		if p.Inspect {
-			p.Incarnation = state.Incarnation
-		} else if state.Incarnation != p.Incarnation {
+			p.Incarnation = state.Incarnation()
+		} else if state.Incarnation() != p.Incarnation {
 			return deny("source_changed")
 		}
 	}

@@ -13,6 +13,10 @@ import "slices"
 type TurnOrigin struct {
 	// Complete reports that Opening and UserItems cover the entire latest turn authoritatively without truncation.
 	Complete bool `json:"complete"`
+	// AllRoleProvenance reports that UserItems retains every non-user item carrying Wake, Task, Source, Injected,
+	// or From provenance across the full turn (not only non-user Wake items emitted by older nodes). Callers
+	// checking all-role provenance on capped pages fail closed when this is false.
+	AllRoleProvenance bool `json:"all_role_provenance,omitempty"`
 	// Opening is the first item of the latest turn's opening entry (matching turnread.SplitLastTurn's turn[0]).
 	Opening *Item `json:"opening,omitempty"`
 	// UserItems lists every non-tool-result user item (text, image, wake, injected, queued, peer, task-notice, etc.)
@@ -70,6 +74,46 @@ func (t *TurnOrigin) MapItems(fn func([]Item) []Item) *TurnOrigin {
 	}
 	if len(cp.BriefItems) > 0 {
 		cp.BriefItems = fn(cp.BriefItems)
+	}
+	return cp
+}
+
+// WithoutMemoryInjections returns a TurnOrigin whose Opening, UserItems, and
+// BriefItems carry no MemoryInjections, copying only when needed (including when
+// Complete is false).
+func (t *TurnOrigin) WithoutMemoryInjections() *TurnOrigin {
+	if t == nil {
+		return nil
+	}
+	dirty := t.Opening != nil && len(t.Opening.MemoryInjections) > 0
+	if !dirty {
+		for _, it := range t.UserItems {
+			if len(it.MemoryInjections) > 0 {
+				dirty = true
+				break
+			}
+		}
+	}
+	if !dirty {
+		for _, it := range t.BriefItems {
+			if len(it.MemoryInjections) > 0 {
+				dirty = true
+				break
+			}
+		}
+	}
+	if !dirty {
+		return t
+	}
+	cp := t.Clone()
+	if cp.Opening != nil {
+		cp.Opening.MemoryInjections = nil
+	}
+	if len(cp.UserItems) > 0 {
+		cp.UserItems = WithoutMemoryInjections(cp.UserItems)
+	}
+	if len(cp.BriefItems) > 0 {
+		cp.BriefItems = WithoutMemoryInjections(cp.BriefItems)
 	}
 	return cp
 }

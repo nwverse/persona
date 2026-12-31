@@ -11,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -295,7 +297,7 @@ func TestInboxSoftMatchFailedSaveRollsBack(t *testing.T) {
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
 	s.inbox.Release()
-	if s.inbox.Save(ctx, []*record.InboxItem{it})[it.ID] {
+	if s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))[it.ID] {
 		t.Fatal("save fixture")
 	}
 	if _, err := s.toolTaskPlanFrom(ctx, "box", conversation, softTestArgs("Example Review", "Alice Example", "")); err != nil {
@@ -362,7 +364,7 @@ func TestInboxSoftMatchMainAndVerifiedDirection(t *testing.T) {
 				item := received(t, d.f, d.mainID)
 				if entry == "forged relay" {
 					d.s.quotes.Mu.Lock()
-					d.s.quotes.M = map[string]relayQuote{}
+					d.s.quotes.M = map[string]relayfold.QuoteRecord[briefs.BriefRequest]{}
 					d.s.quotes.Mu.Unlock()
 				}
 				d.f.setItems(item)
@@ -397,7 +399,7 @@ func TestInboxSoftMatchSurvivesRestart(t *testing.T) {
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
 	s.inbox.Release()
-	if s.inbox.Save(ctx, []*record.InboxItem{it})[it.ID] {
+	if s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}))[it.ID] {
 		t.Fatal("save fixture")
 	}
 	if _, err := s.toolTaskPlanFrom(ctx, "box", conversation, softTestArgs("Example Review", "Alice Example", "")); err != nil {

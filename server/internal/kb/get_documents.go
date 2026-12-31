@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -16,16 +17,49 @@ const (
 	documentFileBytes  = 4 << 20
 )
 
+// ArchiveHiddenItem applies the archive deletion fence to an already-loaded item
+// without triggering an unbounded full-file decode from disk.
+func (e *Engine) ArchiveHiddenItem(it *Item) bool {
+	if e == nil || e.ArchiveFence == nil {
+		return false
+	}
+	exclusions := e.ArchiveFence()
+	if len(exclusions) == 0 {
+		return false
+	}
+	if it == nil || it.ID == "" {
+		return true
+	}
+	switch it.Kind {
+	case KindDoc, KindMeeting, KindEvent:
+	default:
+		return false
+	}
+	owner, chat := it.Source, it.Where
+	for _, x := range exclusions {
+		if x.source == "" || sourceOwns(x.source, append([]string{x.source}, x.aliases...), owner, "", it.ID) {
+			return true
+		}
+	}
+	return owner == "" && chat != "" && e.ArchiveHidden(KindChat, chat)
+}
+
 // GetDocuments reads only the requested files. Reserve space for every status
 // before filling rows so even an oversized first document cannot hide later IDs.
-func (s *Store) GetDocuments(ctx context.Context, p assistantwire.KBGetParams, hidden func(bool, string) bool) (*assistantwire.KBGetResult, error) {
+func (s *Store) GetDocuments(ctx context.Context, p assistantwire.KBGetParams, hidden func(bool, string) bool, archiveHidden func(*Item) bool) (out *assistantwire.KBGetResult, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if p.IDs == nil || p.Validate() != "" || hidden == nil {
 		return nil, errors.New("invalid document batch")
 	}
-	out := &assistantwire.KBGetResult{Detail: &Detail{Kind: KindDoc, Meta: json.RawMessage("{}")}}
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			out, err = nil, memorypurge.ErrRevoked
+		}
+	}()
+	out = &assistantwire.KBGetResult{Detail: &Detail{Kind: KindDoc, Meta: json.RawMessage("{}")}}
 	for _, id := range p.IDs {
 		out.Documents = append(out.Documents, assistantwire.KBGetDocument{ID: id, Status: "not_found"})
 	}
@@ -35,7 +69,7 @@ func (s *Store) GetDocuments(ctx context.Context, p assistantwire.KBGetParams, h
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		it := s.batchDocument(ctx, string(row.ID), p.IncludeBody, hidden)
+		it := s.batchDocument(ctx, string(row.ID), p.IncludeBody, hidden, archiveHidden)
 		if it == nil {
 			continue
 		}
@@ -54,7 +88,7 @@ func (s *Store) GetDocuments(ctx context.Context, p assistantwire.KBGetParams, h
 	return out, ctx.Err()
 }
 
-func (s *Store) batchDocument(ctx context.Context, id string, body bool, hidden func(bool, string) bool) *Item {
+func (s *Store) batchDocument(ctx context.Context, id string, body bool, hidden func(bool, string) bool, archiveHidden func(*Item) bool) *Item {
 	path := filepath.Join(s.Dir, KindDoc, SafeID(id)+".json")
 	dir, err := os.Lstat(filepath.Dir(path))
 	if err != nil || !dir.IsDir() {
@@ -65,7 +99,9 @@ func (s *Store) batchDocument(ctx context.Context, id string, body bool, hidden 
 		return nil
 	}
 	visible := func(it *Item) bool {
-		return it.Kind == KindDoc && it.ID == id && !hidden(SensitivityOfItem(it))
+		return it.Kind == KindDoc && it.ID == id &&
+			(archiveHidden == nil || !archiveHidden(it)) &&
+			!hidden(SensitivityOfItem(it))
 	}
 	it, ok, err := s.itemMetadataAt(ctx, path, info)
 	if err != nil || !ok || !visible(it) || ctx.Err() != nil {

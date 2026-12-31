@@ -26,13 +26,9 @@ func TestRuntimeSessionPublishesCoalesce(t *testing.T) {
 	_, h := listedRuntime(t, n, "coalesce")
 	waitFor(t, "initial list", func() bool { return len(hub.lastList()) > 0 })
 	waitFor(t, "initial build finished", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return !n.listPush.building
+		return !n.listPush.Building()
 	})
-	n.listPush.mu.Lock()
-	before := n.listPush.pushed
-	n.listPush.mu.Unlock()
+	before := n.listPush.Pushed()
 	offlineCache.Lock()
 	done := make(chan struct{})
 	go func() {
@@ -66,13 +62,9 @@ func TestRuntimeSessionPublishesCoalesce(t *testing.T) {
 		return false
 	})
 	waitFor(t, "coalesced builds finished", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return !n.listPush.building
+		return !n.listPush.Building()
 	})
-	n.listPush.mu.Lock()
-	builds := n.listPush.pushed - before
-	n.listPush.mu.Unlock()
+	builds := n.listPush.Pushed() - before
 	if builds != 2 {
 		t.Fatalf("burst built %d lists, want 2", builds)
 	}
@@ -86,9 +78,7 @@ func TestRuntimeSessionPublishWaitsForBotmuxConfig(t *testing.T) {
 	n, _ := runtimeNodeTapped(t, nil, w)
 	_, h := listedRuntime(t, n, "configured")
 	waitFor(t, "initial runtime build", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return n.listPush.pushed > 0 && !n.listPush.building
+		return n.listPush.Pushed() > 0 && !n.listPush.Building()
 	})
 	if got := len(w.changed()); got != 0 {
 		t.Fatalf("published %d incomplete lists before botmux configuration", got)
@@ -97,9 +87,7 @@ func TestRuntimeSessionPublishWaitsForBotmuxConfig(t *testing.T) {
 	n.runtimeHost.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"configured","title":"ready"}]}`))
 	waitFor(t, "configured runtime list", func() bool { return len(w.changed()) > 0 })
 	waitFor(t, "configured build finished", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return !n.listPush.building
+		return !n.listPush.Building()
 	})
 }
 
@@ -108,16 +96,12 @@ func TestRuntimeSessionPublishUsesRevs(t *testing.T) {
 	n, _ := runtimeNodeTapped(t, nil, w)
 	_, h := listedRuntime(t, n, "revision")
 	waitFor(t, "initial runtime build", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return n.listPush.pushed > 0 && !n.listPush.building
+		return n.listPush.Pushed() > 0 && !n.listPush.Building()
 	})
 	before := len(w.changed())
 	n.runtimeHost.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"revision","rev":5}]}`))
 	waitFor(t, "revision build finished", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return !n.listPush.building
+		return !n.listPush.Building()
 	})
 	if got := len(w.changed()); got != before {
 		t.Fatalf("revision-only update sent a full list: %d -> %d", before, got)
@@ -146,9 +130,7 @@ func TestRuntimePublishSharesNotifyQueue(t *testing.T) {
 	n, _ := runtimeNodeTapped(t, nil, w)
 	_, h := listedRuntime(t, n, "mixed")
 	waitFor(t, "initial runtime build", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return n.listPush.pushed > 0 && !n.listPush.building
+		return n.listPush.Pushed() > 0 && !n.listPush.Building()
 	})
 	before := len(w.changed())
 	offlineCache.Lock()
@@ -165,10 +147,8 @@ func TestRuntimePublishSharesNotifyQueue(t *testing.T) {
 	if got := len(w.changed()); got != before+1 {
 		t.Fatalf("full-list notification lost behind runtime revisions: %d -> %d", before, got)
 	}
-	n.listPush.mu.Lock()
-	defer n.listPush.mu.Unlock()
-	if n.listPush.pushed != 3 || n.listPush.building {
-		t.Fatalf("mixed requests built %d lists, building=%v", n.listPush.pushed, n.listPush.building)
+	if n.listPush.Pushed() != 3 || n.listPush.Building() {
+		t.Fatalf("mixed requests built %d lists, building=%v", n.listPush.Pushed(), n.listPush.Building())
 	}
 }
 
@@ -201,7 +181,7 @@ func TestRuntimeRewindResetsRewatchCursor(t *testing.T) {
 				defer hub.mu.Unlock()
 				return len(hub.items) == 2
 			})
-			if got := n.runtimes.lastPushed("rewind"); got != tc.want {
+			if got := n.runtimes.watches.Load().Cursor("rewind"); got != tc.want {
 				t.Fatalf("cursor after rewrite = %d, want %d", got, tc.want)
 			}
 			_ = rt.conn.Close()
@@ -275,7 +255,7 @@ func TestRuntimeLatestFoldKeepsCurrentNarration(t *testing.T) {
 func TestRuntimeDeltaWaitsForPendingDelta(t *testing.T) {
 	n, hub := runtimeNode(t)
 	_, h := listedRuntime(t, n, "delta")
-	n.deltaMu.Lock()
+	n.deltaOrder.Lock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -287,7 +267,7 @@ func TestRuntimeDeltaWaitsForPendingDelta(t *testing.T) {
 		early = true
 	case <-time.After(100 * time.Millisecond):
 	}
-	n.deltaMu.Unlock()
+	n.deltaOrder.Unlock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -303,29 +283,78 @@ func TestRuntimeDeltaWaitsForPendingDelta(t *testing.T) {
 	})
 }
 
-func TestRuntimeWatchHistoryLifecycle(t *testing.T) {
-	for _, action := range []string{"unwatch", "reset", "unwatched"} {
-		t.Run(action, func(t *testing.T) {
-			n, _ := runtimeNode(t)
-			_, h := listedRuntime(t, n, "lifecycle")
-			push := func(seq int) {
-				n.runtimeEvent(h, "session.items", json.RawMessage(fmt.Sprintf(`{"session_id":"lifecycle","history":"h","to_seq":%d,"items":[]}`, seq)))
-			}
-			if action != "unwatched" {
-				n.runtimes.watch(h, "lifecycle", 20, "", nil)
-			}
-			push(20)
-			switch action {
-			case "unwatch":
-				n.runtimes.unwatch("lifecycle")
-			case "reset":
-				n.runtimes.resetWatches()
-			}
-			n.runtimes.watch(h, "lifecycle", 20, "", nil)
-			push(5)
-			if got := n.runtimes.lastPushed("lifecycle"); got != 5 {
-				t.Fatalf("new watch retained old history after %s: cursor %d, want 5", action, got)
-			}
-		})
+func TestRuntimeItemsCommittedWatermarkCapsCursor(t *testing.T) {
+	n, hub := runtimeNode(t)
+	rt, _ := listedRuntime(t, n, "committed")
+	if _, err := nodeCall(t, n, "session.watch", map[string]any{"session_id": "committed", "since_seq": 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.peer.Notify("session.items", json.RawMessage(`{"session_id":"committed","items":[],"to_seq":5,"committed_to_seq":4}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "committed push forwarded", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.items) == 1
+	})
+	if got := n.hubWatches().Cursor("committed"); got != 4 {
+		t.Fatalf("cursor after committed push = %d, want 4", got)
+	}
+	_ = rt.conn.Close()
+	waitFor(t, "runtime gone", func() bool { return n.runtimes.ownerOf("committed") == nil })
+	next, _ := listedRuntime(t, n, "committed")
+	waitFor(t, "runtime rewatched", func() bool { return len(next.got("session.watch")) == 1 })
+	var watch struct {
+		SinceSeq int `json:"since_seq"`
+	}
+	if err := json.Unmarshal(next.got("session.watch")[0], &watch); err != nil {
+		t.Fatal(err)
+	}
+	if watch.SinceSeq != 4 {
+		t.Fatalf("rewatch since_seq = %d, want 4", watch.SinceSeq)
+	}
+	if err := next.peer.Notify("session.items", json.RawMessage(`{"session_id":"committed","items":[],"to_seq":5}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "persisted push forwarded", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.items) == 2
+	})
+	if got := n.hubWatches().Cursor("committed"); got != 5 {
+		t.Fatalf("cursor after persisted push = %d, want 5", got)
+	}
+}
+
+func TestRuntimeItemsCommittedWatermarkZero(t *testing.T) {
+	n, hub := runtimeNode(t)
+	rt, _ := listedRuntime(t, n, "zero")
+	if _, err := nodeCall(t, n, "session.watch", map[string]any{"session_id": "zero", "since_seq": 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.peer.Notify("session.items", json.RawMessage(`{"session_id":"zero","items":[],"to_seq":5,"committed_to_seq":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "zero-watermark push forwarded", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.items) == 1
+	})
+	if got := n.hubWatches().Cursor("zero"); got != 0 {
+		t.Fatalf("cursor after committed_to_seq 0 = %d, want 0", got)
+	}
+}
+
+// A push read before another connection took the session over must not move the cursor its successor is asked from.
+func TestRuntimeWatchReplacedConnectionCannotMoveTheCursor(t *testing.T) {
+	n, _ := runtimeNode(t)
+	_, old := listedRuntime(t, n, "handover")
+	gen, _ := n.runtimes.ownsGen(old, "handover") // where the old connection's push was when the new one listed
+	next, _ := listedRuntime(t, n, "other")
+	pushRuntimeRetryList(t, next, runtimeRetryList("handover"))
+	book := n.runtimes.watches.Load()
+	book.Watch(n.runtimes.ownerOf("handover").serial, "handover", 20, "new", t.Context())
+	if n.runtimes.acceptItems(book, old, "handover", gen, 99, "old", false) || book.Cursor("handover") != 20 {
+		t.Fatalf("the replaced connection moved the cursor to %d", book.Cursor("handover"))
 	}
 }

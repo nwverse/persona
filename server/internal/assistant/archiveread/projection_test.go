@@ -10,7 +10,7 @@ import (
 
 func archiveRec(machine, session string, archived bool, changed time.Time) Record {
 	return Record{
-		Session:   proto.Session{MachineID: machine, SessionID: session, Status: proto.StatusOffline, State: proto.StateOffline},
+		Session:   storedSession{MachineID: machine, SessionID: session, Status: proto.StatusOffline, State: proto.StateOffline},
 		Archived:  archived,
 		ChangedAt: changed,
 	}
@@ -254,9 +254,9 @@ func TestArchivedAtSessionMatchesAliasesAndNewestRestore(t *testing.T) {
 		t.Fatal("unloaded ledger reported archived")
 	}
 	aliasedArchived := archiveRec("mac", "canon-1", true, t1)
-	aliasedArchived.Session.SetAliases([]string{"pane-1"})
+	aliasedArchived.Session.Hierarchy = &proto.SessionHierarchy{Aliases: []string{"pane-1"}}
 	overriddenArchived := archiveRec("mac", "canon-2", true, t1)
-	overriddenArchived.Session.SetAliases([]string{"pane-2"})
+	overriddenArchived.Session.Hierarchy = &proto.SessionHierarchy{Aliases: []string{"pane-2"}}
 	records := map[string]Record{
 		RuntimeListID("mac", "canon-1"): aliasedArchived,
 		RuntimeListID("mac", "canon-2"): overriddenArchived,
@@ -280,6 +280,72 @@ func TestArchivedAtSessionMatchesAliasesAndNewestRestore(t *testing.T) {
 		at, got := ledger.ArchivedAtSession(tc.machine, tc.session, tc.aliases...)
 		if got != tc.want || !at.Equal(tc.wantAt) {
 			t.Errorf("%s: ArchivedAtSession = (%v, %t), want (%v, %t)", tc.name, at, got, tc.wantAt, tc.want)
+		}
+	}
+}
+
+func TestReadOnlyActivityDoesNotPlanARestore(t *testing.T) {
+	at := time.Unix(100, 0).UTC()
+	key := RuntimeListID("box", "chat")
+	ledger := map[string]Record{key: archiveRec("box", "chat", true, at)}
+	pending := map[string]bool{}
+	rows := []proto.Session{{SessionID: "chat", UpdatedAt: at.Add(time.Minute)}}
+	MarkSessions("box", rows, ledger, pending, 0)
+	if rows[0].Archived || !ledger[key].Archived || len(pending) != 0 {
+		t.Fatal("a read must reflect activity without changing the archive or scheduling a write")
+	}
+	var snapshot Publication
+	snapshot.Store(&ledger)
+	if got := snapshot.Project("box", nil, 0, true).Whole(); len(got) != 1 || !got[0].Archived {
+		t.Fatal("the stored row should remain archived")
+	}
+	next, _ := PlanRestores("box", rows, ledger, pending, 0, func() time.Time { return at.Add(2 * time.Minute) })
+	if rec, ok := next[key]; !ok || rec.Archived || !pending[key] || !ledger[key].Archived || rec.Source == nil || rec.Source.Action != proto.ArchiveActionActivityRestore {
+		t.Fatal("publication should plan a restore in a separate ledger")
+	}
+}
+
+// What is kept of a bot's chat says whose it is, and nothing is written into a record from before that does not: the computer's book of
+// its bots' chats knows it (devices).
+func TestARecordSaysWhoseChatItIs(t *testing.T) {
+	chat := proto.Session{MachineID: "mac", SessionID: "chat", Title: "Release notes", Status: proto.StatusIdle, UpdatedAt: time.Now().Add(-time.Hour).UTC()}
+	chat.SetBot(&proto.BotRef{ID: "b1", Name: "Helper", Home: true, Untitled: true})
+	want := proto.BotRef{ID: "b1", Name: "Helper", Untitled: true} // which is the open Home Chat is for the computer to say
+	plain := chat
+	plain.SetBot(nil)
+	if kept := Snapshot(chat); kept.Bot() == nil || *kept.Bot() != want || !chat.Bot().Home {
+		t.Fatalf("kept as %+v, the row itself %+v", kept.Bot(), chat.Bot())
+	}
+	if kept := Snapshot(plain); kept.IsBot() || kept.Hierarchy != nil {
+		t.Fatalf("a session of nobody's kept as %+v", kept.Hierarchy)
+	}
+	old := map[string]Record{RuntimeListID("mac", "chat"): {Session: KeepSession(Snapshot(plain)), Archived: true, ChangedAt: time.Now().UTC()}}
+	if next, _ := PlanRestores("mac", []proto.Session{chat}, old, map[string]bool{}, 0, time.Now); next != nil {
+		t.Errorf("a record that had ended was written again: %+v", next)
+	}
+}
+
+// The row that the archive as last published has of a session is read without waiting for the archive. Before the first there is no word of
+// any session, which is not that there is none.
+func TestThePublishedRow(t *testing.T) {
+	var p Publication
+	if _, archived, read := p.Row("studio", "old"); archived || read {
+		t.Errorf("nothing published: %t, %t", archived, read)
+	}
+	if all := p.All(); all.Of != nil || len(all.Records) != 0 {
+		t.Errorf("all of nothing: %+v", all)
+	}
+	records := map[string]Record{RuntimeListID("studio", "old"): {Session: KeepSession(proto.Session{MachineID: "studio", SessionID: "old", Cwd: "/work/site"}), Archived: true}}
+	p.Store(&records)
+	if row, archived, read := p.Row("studio", "old"); !archived || !read || row.Cwd != "/work/site" || !row.Archived {
+		t.Errorf("its record: %+v, %t, %t", row, archived, read)
+	}
+	if all := p.All(); all.Of != &records || len(all.Records) != 1 || len(all.Keys)+len(all.Rows) != 0 {
+		t.Errorf("all of it: %+v", all)
+	}
+	for _, of := range [][2]string{{"studio", "other"}, {"laptop", "old"}} {
+		if _, archived, read := p.Row(of[0], of[1]); archived || !read {
+			t.Errorf("%v: %t, %t", of, archived, read)
 		}
 	}
 }

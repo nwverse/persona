@@ -7,17 +7,97 @@ import UIKit
 
 /// Surface chrome, folding headers, compact floating chrome, and header layout modifiers for `ChatView`.
 extension ChatView {
+    #if os(iOS)
+    /// Horizontal container safe-area edge expanded by the chat reading area & composer on unfolded iPhone Duo
+    /// landscape when `DuoTrailingActionRail` is off; `nil` elsewhere.
+    var duoExpandedSideEdge: HorizontalEdge? {
+        DuoExpandedReadingAreaLayout.expandedHorizontalEdge(
+            duoSideBarEdge: duoSideBarEdge,
+            trailingActionRailShown: duoTrailingActionRailShown,
+            inDrawer: split?.drawer == true,
+            isHosted: host != nil
+        )
+    }
+
+    /// True when an Agent chat on unfolded iPhone Duo landscape expands into `duoExpandedSideEdge` and keeps its
+    /// header actions inside `sideHeaderCapsule()` instead of floating vertical system `sideBarItems` over messages.
+    var usesExpandedSideHeaderCapsuleOnly: Bool {
+        DuoExpandedReadingAreaLayout.usesHeaderCapsuleOnly(
+            isDevStyle: style == .dev,
+            expandedEdge: duoExpandedSideEdge,
+            backgroundActivity: backgroundActivity,
+            isHosted: host != nil
+        )
+    }
+    #endif
+
+    /// Whether vertical system toolbar items (`sideBarItems`) are hosted in the navigation bar's side column.
+    var showsSystemSideBar: Bool {
+        #if os(iOS)
+        sideBars && !usesExpandedSideHeaderCapsuleOnly
+        #else
+        sideBars
+        #endif
+    }
+
     /// Maximum readable line width for transcript rows and composer controls, applied inside the full-width ScrollView
     /// so touch-scrolling always works across 100% of the detail pane including outer margins.
     var readingMeasure: CGFloat {
         #if os(iOS)
-        if style == .dev && horizontalSizeClass == .regular && pane != .chat {
-            return .infinity
-        }
-        if wideWidth { return Self.wideReadableWidth }
-        return UIDevice.current.userInterfaceIdiom == .phone ? Self.duoReadableWidth : Self.readableWidth
+        return DuoExpandedReadingAreaLayout.chatReadingMeasure(
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            isDevWorkspaceSplit: style == .dev && horizontalSizeClass == .regular && pane != .chat,
+            expandedEdge: duoExpandedSideEdge,
+            wideWidth: wideWidth
+        )
         #else
         return Self.readableWidth
+        #endif
+    }
+
+    /// Whether Markdown prose inside chat bubbles lifts the 680 pt `MarkdownProse.measure` cap on unfolded iPhone Duo
+    /// landscape so prose fills expanded assistant bubbles with only standard inner padding.
+    var usesUnboundedMarkdownProse: Bool {
+        #if os(iOS)
+        DuoExpandedReadingAreaLayout.usesUnboundedProse(
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            readingMeasure: readingMeasure
+        )
+        #else
+        false
+        #endif
+    }
+
+    /// True when the chat footer hosts floating status/action pills above the composer (Assistant action bar,
+    /// Plan pill, or regular-width Agent steer bar) and therefore requires a solid page backdrop behind the footer
+    /// so scrolled transcript bubbles and task cards never bleed through behind the pills.
+    nonisolated static func usesFooterStatusBackdrop(
+        isAssistant: Bool,
+        hasFooterPlan: Bool,
+        isRegularWidth: Bool,
+        isWorking: Bool,
+        steersQueue: Bool
+    ) -> Bool {
+        isAssistant || hasFooterPlan || (isRegularWidth && isWorking && steersQueue)
+    }
+
+    var hasFooterStatusBackdrop: Bool {
+        #if os(iOS)
+        Self.usesFooterStatusBackdrop(
+            isAssistant: style == .assistant,
+            hasFooterPlan: footerPlan != nil,
+            isRegularWidth: horizontalSizeClass == .regular,
+            isWorking: status.isActive,
+            steersQueue: session?.steersQueue == true
+        )
+        #else
+        Self.usesFooterStatusBackdrop(
+            isAssistant: style == .assistant,
+            hasFooterPlan: footerPlan != nil,
+            isRegularWidth: false,
+            isWorking: status.isActive,
+            steersQueue: session?.steersQueue == true
+        )
         #endif
     }
 
@@ -26,10 +106,23 @@ extension ChatView {
         // two longer at its end, where each slot holds all before it.
         // Keep the surface full-width so the transcript ScrollView accepts scroll drags anywhere across the pane;
         // `readingMeasure` constrains inner transcript rows and footer controls instead.
+        #if os(iOS)
+        let expandedEdge = duoExpandedSideEdge
+        #endif
         let beforeHeader = base
         // Where a message's action bar may go (MessageMenu): this chat, not the whole screen.
         .coordinateSpace(.named(MessageMenu.area))
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { menu.areaWidth = $0 }
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            #if os(iOS)
+            DuoExpandedReadingAreaLayout.effectiveAreaWidth(
+                safeWidth: geometry.size.width,
+                safeAreaInsets: geometry.safeAreaInsets,
+                expandedEdge: expandedEdge
+            )
+            #else
+            geometry.size.width
+            #endif
+        } action: { menu.areaWidth = $0 }
         .frame(maxWidth: .infinity)
         .background(Theme.pageBackground)
         .background {
@@ -60,14 +153,15 @@ extension ChatView {
             .navigationBarTitleDisplayMode(.inline)
             // Agents chats draw their own header (devChrome) so it can follow the scroll; the assistant's floats over the
             // chat (AssistantTopBar, drawn by AssistantView over this page and the new-conversation page). Where the system
-            // puts bars down the side (iPhone Duo), an Agents chat hands its actions to it instead: they go in that column.
-            .toolbarVisibility(backgroundActivity || sideBars ? .visible : .hidden, for: .navigationBar)
-            .navigationBarBackButtonHidden(backgroundActivity || (sideBars && !systemBack))
-            .pageToolbar { if sideBars { sideBarItems } }
+            // puts bars down the side (iPhone Duo), an Agents chat hands its actions to it unless expanded Duo landscape
+            // hosts actions inside `sideHeaderCapsule()` so messages expand edge-to-edge cleanly.
+            .toolbarVisibility(backgroundActivity || showsSystemSideBar ? .visible : .hidden, for: .navigationBar)
+            .navigationBarBackButtonHidden(backgroundActivity || (showsSystemSideBar && !systemBack))
+            .pageToolbar { if showsSystemSideBar { sideBarItems } }
             // The system draws that bar's title over the content, not in the column: a second title right above the
             // header's own. Removed while the header shows its title; while typing the header is only fog, and the
             // system's title names the session.
-            .toolbar(removing: sideBars && !composerTyping ? .title : nil)
+            .toolbar(removing: showsSystemSideBar && !composerTyping ? .title : nil)
             .readsVerticalBars($barsVertical)
             .stackSegment()
         return applyChatSurfaceHeader(navReady)
@@ -104,7 +198,7 @@ extension ChatView {
             // an Agent `ChatView` root can leave UIKit's `UINavigationBar` frame uncollapsed (~106 pt ghost safe-area inset)
             // despite `.toolbarVisibility(.hidden, for: .navigationBar)`. Collapse it via `HiddenNavBarBridge`.
             .background {
-                if style == .dev, horizontalSizeClass == .regular, !backgroundActivity, !sideBars {
+                if style == .dev, horizontalSizeClass == .regular, !backgroundActivity, !showsSystemSideBar {
                     HiddenNavBarBridge(
                         delays: HiddenNavBarBridge.chatDelays,
                         requireSingleViewController: false
@@ -165,16 +259,8 @@ extension ChatView {
 
 
     #if os(iOS)
-    var compactFloatingInputs: CompactFloatingChromeInputs {
-        let s = session
-        let autoResumeStopped = s?.isStopped == true && canAutoResumeStopped()
-        let hasBlockingCard = !pendingCards.isEmpty
-            || dock.trayOpen
-            || (s?.isStopped == true && !autoResumeStopped)
-            || s?.isTerminalOnly == true
-            || (s?.canSend == false && !autoResumeStopped && s?.sourceSubtitle != nil)
-            || (s == nil && model.missingSessionReason(key) != nil)
-        return CompactFloatingChromeInputs(
+    private var floatingEligibility: CompactFloatingChromeInputs {
+        CompactFloatingChromeInputs(
             preferenceEnabled: compactFloatingChrome,
             isCompactWidth: horizontalSizeClass == .compact,
             isBackgroundActivity: backgroundActivity,
@@ -183,21 +269,39 @@ extension ChatView {
             isHostedSheet: host != nil,
             isChatPane: pane == .chat,
             isPickMode: pick.on,
-            isSideBars: sideBars,
-            isFocused: composerTyping,
-            hasDraft: floatingChrome.hasDraft,
-            hasAttachments: floatingChrome.hasAttachments,
-            isDictating: floatingChrome.isDictating,
-            hasMentionMenu: mentionOpen,
-            hasBlockingFooterContent: hasBlockingCard,
-            attachPresented: floatingChrome.isAttachPresented
+            isSideBars: sideBars
         )
     }
 
-    var compactFloatingActive: Bool { compactFloatingInputs.isEligible }
+    var compactFloatingInputs: CompactFloatingChromeInputs {
+        var inputs = floatingEligibility
+        guard inputs.isEligible else { return inputs }
+        let s = session
+        let autoResumeStopped = s?.isStopped == true && canAutoResumeStopped()
+        let hasBlockingCard = !pendingCards.isEmpty
+            || dock.trayOpen
+            || (s?.isStopped == true && !autoResumeStopped)
+            || s?.isTerminalOnly == true
+            || (s?.canSend == false && !autoResumeStopped && s?.sourceSubtitle != nil)
+            || (s == nil && model.missingSessionReason(key) != nil)
+        inputs.isFocused = composerTyping
+        inputs.hasDraft = floatingChrome.hasDraft
+        inputs.hasAttachments = floatingChrome.hasAttachments
+        inputs.isDictating = floatingChrome.isDictating
+        inputs.hasMentionMenu = mentionOpen
+        inputs.hasBlockingFooterContent = hasBlockingCard
+        inputs.attachPresented = floatingChrome.isAttachPresented
+        return inputs
+    }
+
+    var compactFloatingActive: Bool { floatingEligibility.isEligible }
 
     var compactFloatingCollapsed: Bool {
-        floatingChrome.state.isCollapsed(for: compactFloatingInputs)
+        !floatingChrome.manuallyExpanded && compactFloatingInputs.canCollapse
+    }
+
+    var compactFloatingLayoutCollapsed: Bool {
+        !floatingChrome.reservesFooterSpace && compactFloatingInputs.canCollapse
     }
 
     @inline(never) func handleCompactFloatingDrag(delta: CGFloat) {
@@ -258,9 +362,8 @@ extension ChatView {
             },
             onExpand: {
                 Haptics.tap()
-                withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.layout) {
-                    floatingChrome.expandAndFocus()
-                }
+                // Show the warm shell at full opacity on the tap frame.
+                floatingChrome.expandAndFocus()
             },
             onScrollToBottom: jumpToEnd
         )
@@ -276,13 +379,6 @@ extension ChatView {
             controller: floatingChrome,
             onDraftOrAttachmentSettled: { settleCompactFloatingIfIdle() }
         )
-        .onChange(of: model.composerFocus == key) { _, wantsFocus in
-            if wantsFocus {
-                withAnimation(Theme.Motion.reduced ? nil : Theme.Motion.layout) {
-                    floatingChrome.expandAndFocus()
-                }
-            }
-        }
         .onChange(of: floatingChrome.isAttachPresented) { _, presented in
             if !presented { settleCompactFloatingIfIdle() }
         }
@@ -305,7 +401,7 @@ extension ChatView {
     }
     #else
     var compactFloatingActive: Bool { false }
-    var compactFloatingCollapsed: Bool { false }
+    var compactFloatingLayoutCollapsed: Bool { false }
     #endif
 
     /// The finger lifted: never stay half folded. At the newest the chrome folds (the page is all chat); elsewhere
@@ -445,7 +541,7 @@ extension ChatView {
     /// title over the content, and the header is only fog. Not in a hosting sheet, which has a bar of its own.
     var pinsSideTop: Bool {
         #if os(iOS)
-        sideBars && split?.sideBars == true && host == nil && !composerTyping
+        sideBars && split?.sideBars == true && host == nil && (!composerTyping || usesExpandedSideHeaderCapsuleOnly)
         #else
         false
         #endif
@@ -478,11 +574,10 @@ extension ChatView {
     /// (2026-11-04). The system's title over the content says which session it is then (it is removed while the
     /// header shows its own).
     /// Top inset applied directly inside `sideHeader` when `pinsSideTop` clears the container's top safe area,
-    /// matching `AssistantView.pinDuoSideTop` (`Theme.Space.s`) so Persona and Agent capsules align flush with the
-    /// left sidebar's Assistant header (`y ≈ 10 pt`) without clipping or drifting low.
+    /// matching `AssistantView.pinDuoSideTop` so Persona and Agent capsules align with the sidebar header.
     var sideHeaderTopInset: CGFloat {
         #if os(iOS)
-        pinsSideTop ? Theme.Space.s : 0
+        pinsSideTop ? SplitTopPadState.minimum : 0
         #else
         0
         #endif
@@ -547,6 +642,16 @@ extension ChatView {
         #endif
     }
 
+    /// A root Agent chat with its regular-width sidebar collapsed hosts a standalone circular Show Sidebar button
+    /// beside `ConversationCapsuleTopBar` so it matches `AssistantTopBar` with zero duplicate toolbar items.
+    var showsStandaloneSidebarButton: Bool {
+        #if os(iOS)
+        backShowsList && split?.drawer != true
+        #else
+        false
+        #endif
+    }
+
     /// The header's leading button: back to the chat from files / Git; on the chat ‹, or a hosting page's ✕ / ‹.
     /// A root picked in the list, with the list closed (#8603): the sidebar's button, as on the main conversation, not a ‹
     /// that opened the sidebar. Only a page pushed from inside another has ‹.
@@ -604,6 +709,13 @@ struct ChatWorkflowBarSlot: View {
     }
 }
 
+
+/// Whether the chat's composer has the keyboard (`ChatView.composerTyping`). Set when the field's focus changes, read only
+/// by the views that change with it, so focusing the field does not evaluate the whole chat page again.
+@Observable
+final class ComposerTypingFocus {
+    var typing = false
+}
 
 /// How far the Agents header is folded (0 = open, maxCollapse = just the slim bar). Written on every scroll frame
 /// (`fold(to:animation:)`), read only by `ChromeHeader`, so following the finger redraws the header and nothing else.

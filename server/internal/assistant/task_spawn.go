@@ -12,7 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -74,7 +74,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	ceiling, source := s.callerCapabilityCeiling(ctx, machine, session)
 	assigned := false
 	for _, agent := range t.Agents {
-		if agent.MachineID == machine && agent.SessionID == session && agent.active() &&
+		if agent.MachineID == machine && agent.SessionID == session && agent.Active() &&
 			(agent.Source == "manual" || agent.Source == sourceLeader || agent.Source == sourceWorker) {
 			assigned = true
 		}
@@ -123,7 +123,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if roleReadonly {
 		child.Capability = "readonly"
 	}
-	child.DelegatedReadScopes, err = readAccess(s).Grant(ctx, machine, session, false, a.ReadScopes)
+	child.DelegatedReadScopes, err = readAccess(s).Grant(ctx, machine, session, false, a.ReadScopes.Raw())
 	if err != nil {
 		return "", err
 	}
@@ -172,9 +172,7 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if !active || current.ID != t.ID {
 		err = errors.New("the caller's task changed or closed during the start")
 	} else {
-		s.restage(startCtx, t.ID, func(st *todoStage) {
-			st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, child.verifiedReportChannel)
-		})
+		s.restage(startCtx, t.ID, stages.ReportChannel(s.canonical(mid), sid, child.verifiedReportChannel))
 		err = s.linkTodoAgentWithSource(startCtx, t.ID, mid, sid, a.Title, child.Cwd, child.startedAgent, "", "spawned", machine+"/"+session)
 	}
 	if err != nil {
@@ -228,7 +226,7 @@ func (s *Service) spawnTask(ctx context.Context, machine, session string) (Todo,
 // layer verdict (#11999): display ancestry, titles and directories never decide it.
 func spawnedCaller(t Todo, machine, session string) bool {
 	for _, a := range t.Agents {
-		if a.MachineID == machine && a.SessionID == session && a.active() && a.Source == sourceSpawned {
+		if a.MachineID == machine && a.SessionID == session && a.Active() && a.Source == sourceSpawned {
 			return true
 		}
 	}

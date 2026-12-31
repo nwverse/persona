@@ -37,7 +37,9 @@ func mustImport(t *testing.T, err error) {
 func importRegistry(t *testing.T, d *db.DB, dir string) *extension.Registry {
 	t.Helper()
 	r := extension.NewRegistry(dir, d, nil, 0)
-	r.Bootstraps = settings.BuiltinBootstraps(reviews.WeeklyBootstrap(time.UTC))
+	r.Bootstraps = settings.BuiltinBootstraps(map[string]extension.BuiltinBootstrap{
+		reviews.WeeklyID: reviews.WeeklyBootstrap(time.UTC),
+	})
 	sw, err := settings.ReadModuleSwitch(t.Context(), d)
 	mustImport(t, err)
 	for _, id := range sw.Off(nil) {
@@ -78,6 +80,20 @@ func importSnapshot(t *testing.T, d *db.DB) string {
 	return s
 }
 
+func seedDefaultRelease(t *testing.T, d *db.DB, version string) {
+	t.Helper()
+	switch version {
+	case "v0.10.1", "v0.17.0":
+		seedRelease(t, d, version)
+	case "v0.28.0":
+		raw, err := os.ReadFile("testdata/default-on-v0.28.0.json")
+		mustImport(t, err)
+		var seed map[string]any
+		mustImport(t, json.Unmarshal(raw, &seed))
+		mustImport(t, d.PutSettings(t.Context(), seed))
+	}
+}
+
 // The release manager and weekly module produced these records in disposable
 // databases. Keep just the setting subtree and the personal todo columns used
 // by the booking. The todo id is replaced in both places.
@@ -95,10 +111,19 @@ func seedRelease(t *testing.T, d *db.DB, release string) {
 		SELECT id,title,due_at,item_type,origin FROM jsonb_populate_record(NULL::todos,$1)`, data.Todo)
 }
 
-// The four receipt-based slots must give exactly the pre-import result: the
-// old registry skipped their bootstrap and only attempted evidence backfill.
+var retiredDefaults = []string{"briefing", "second-opinion", "web-publishing", "knowledge-history"}
+
+// Isolate import-only assertions from the independent missing-row backfill.
+func holdRetiredDefaults(r *extension.Registry) {
+	for _, id := range retiredDefaults {
+		r.HoldBuiltin(id)
+	}
+}
+
+// The four default-on entries use only evidence backfill, regardless of
+// whether the registry has bootstraps for other slots.
 func TestRetiredImportBackfillOnly(t *testing.T) {
-	ids := []string{"briefing", "second-opinion", "web-publishing", "knowledge-history"}
+	ids := retiredDefaults
 	for _, receipt := range []bool{false, true} {
 		for _, choice := range []string{"none", "on", "off"} {
 			seed := map[string]any{}

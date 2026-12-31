@@ -38,10 +38,11 @@ type Host interface {
 // and undoes the change when the save fails, all under one hold of the lock; what follows (cards, pushes, sends) is the
 // caller's, after it returns. The lock is below a task's turn and above the to-do lock.
 type Book struct {
-	host  Host
-	turns turns
-	gate  *roundbind.Judging
-	logf  func(string, ...any)
+	host   Host
+	turns  turns
+	rework sync.Map // task ID -> *reworkWait
+	gate   *roundbind.Judging
+	logf   func(string, ...any)
 
 	raising    sync.Mutex // serializes outside raises and their caller refs; before a turn and mu
 	mu         sync.Mutex
@@ -391,6 +392,7 @@ func (a *Ask) clone() Ask {
 	cp.OutsideAnswer = clonePtr(a.OutsideAnswer)
 	cp.AgentReply = clonePtr(a.AgentReply)
 	cp.Answer = clonePtr(a.Answer)
+	cp.PriorAgents = slices.Clone(a.PriorAgents)
 	cp.Feedback = clonePtr(a.Feedback)
 	cp.ResumeTerminal = clonePtr(a.ResumeTerminal)
 	cp.Unsettled = slices.Clone(a.Unsettled)
@@ -409,4 +411,28 @@ func (rec *OutsideDecision) clone() OutsideDecision {
 	cp.Action = clonePtr(rec.Action)
 	cp.Ask = rec.Ask.clone()
 	return cp
+}
+
+// A rework can outlive the caller, but not a superseding decision. The
+// registry lock never covers a node call or a ledger operation.
+type reworkWait struct{ cancel context.CancelFunc }
+
+func (b *Book) CancelRework(task string) {
+	if b == nil {
+		return
+	}
+	if old, ok := b.rework.LoadAndDelete(task); ok {
+		old.(*reworkWait).cancel()
+	}
+}
+
+// StartRework installs the cancellation handle while the caller still has the
+// review turn, and bounds the delivery to wait. A stale return must not remove the next round's handle.
+func (b *Book) StartRework(ctx context.Context, task string, wait time.Duration) (context.Context, func()) {
+	ctx, cancel := b.gate.Detach(ctx, wait)
+	w := &reworkWait{cancel}
+	if old, ok := b.rework.Swap(task, w); ok {
+		old.(*reworkWait).cancel()
+	}
+	return ctx, func() { b.rework.CompareAndDelete(task, w); cancel() }
 }

@@ -7,6 +7,7 @@
 package node
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,8 +26,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
@@ -110,9 +116,6 @@ func TestMain(m *testing.M) {
 			code = nodeTestMain(m)
 		}
 	}
-	if externalAdapterStageDir != "" {
-		_ = os.RemoveAll(externalAdapterStageDir)
-	}
 	code = codexhome.CheckTempFixtures(code, "", "cxbus")
 	cleanupHome()
 	os.Exit(code)
@@ -180,7 +183,7 @@ func nodeTestModes() (code int, done bool) {
 		if f := os.Getenv("NODE_TEST_PREFLIGHT_STARTED"); f != "" {
 			_ = os.WriteFile(f, []byte(time.Now().Format(time.RFC3339Nano)), 0o600)
 		}
-		preflightChild(os.Args[1:], os.Stdout)
+		PreflightChild(os.Args[1:], os.Stdout)
 		return 0, true
 	}
 	return 0, false
@@ -227,7 +230,7 @@ func nodeTestMain(m *testing.M) int {
 	// Nor the user's T3 Code: its home points nowhere and its command line is not found (a test that wants one sets
 	// its own).
 	os.Setenv("T3CODE_HOME", "/tmp/persona-test-no-t3code")
-	t3codeBin = func() string { return "" }
+	t3code.Bin = func() string { return "" }
 	// Nor the user's login shell on macOS, where the account's bash or zsh decides the node's shell (loginShellProgram,
 	// #16217): the fixtures write ~/.zshrc, so a developer whose login shell is bash would run them in a bash that
 	// never reads it. zsh, as on most Macs; a test that wants another sets SHELL, or macLoginShell for an unset one.
@@ -433,7 +436,7 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 	acpRow := "agy-" + agyTestID
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nil) // a call that reached it would fail: it has no peer
-	companion.ready, companion.hello.Runtime = true, agyAgent
+	readyAs(companion, agyAgent, "")
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: orcaCwd, Status: proto.StatusIdle}})
 	file := agyTestFile(t, n.agyDataRoot(), agyTestID, `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-01T00:00:00Z","content":"<USER_REQUEST>\nFix the auth bug\n</USER_REQUEST>"}`+"\n")
 	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", ""))
@@ -548,7 +551,7 @@ func TestOrcaSendAfterTheAgentExited(t *testing.T) {
 	if tr := o.Trace("terminal.send"); len(tr) != 0 {
 		t.Errorf("typed: %v", tr)
 	}
-	time.Sleep(orcaProcsMaxAge)
+	staleScan(n.hosts.Get(host.Orca).(*orcaHost))
 	if m := byID(listSessions(t, n)); m[sidA].PaneID != "" {
 		t.Errorf("an exited agent still listed live: %+v", m[sidA])
 	}
@@ -942,7 +945,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	n.claudeStart, n.claudeReady = 200*time.Millisecond, 200*time.Millisecond
 	exit()
 	procs.set("tab1:leaf1") // suspended: no claude in front
-	time.Sleep(orcaProcsMaxAge)
+	staleScan(n.hosts.Get(host.Orca).(*orcaHost))
 	listSessions(t, n)
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
 	if code, data := refusalOf(t, err); code != "agent_not_in_front" || data["delivered"] != "none" {
@@ -955,11 +958,9 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 		t.Errorf("wrote %+v", w)
 	}
 	o.SetTerminals() // the terminal closed: a message is refused, Resume brings it back in a new one with its launcher
-	n.state.mu.Lock()
-	st := n.state.Sessions[sidA]
+	st := recordtest.Of(n.state, sidA)
 	st.Launcher = "claude-gpt"
-	n.state.Sessions[sidA] = st
-	n.state.mu.Unlock()
+	recordtest.Set(n.state, sidA, st)
 	_, err = request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"})
 	if code, _ := refusalOf(t, err); code != agentStopped {
 		t.Fatalf("a message to a stopped agent: %v", err)
@@ -976,9 +977,7 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	}
 	const cx = "0e000000-0000-4000-8000-0000000000fe" // a Codex Persona started, exited: its rollout is no Claude transcript
 	writeRollout(t, n.home, cx, orcaCwd, time.Now(), time.Now().Add(-time.Minute))
-	n.state.mu.Lock()
-	n.state.Sessions[cx] = sessionState{Launcher: "codex", Cwd: orcaCwd}
-	n.state.mu.Unlock()
+	recordtest.Set(n.state, cx, recordtest.Row{Launcher: "codex", Cwd: orcaCwd})
 	o.Reset()
 	_, err = request(t, n, "session.send", map[string]any{"session_id": cx, "text": "hello"})
 	if code, _ := refusalOf(t, err); code != agentStopped {
@@ -1000,7 +999,6 @@ func TestNotRunningOnAnEngineWithoutResume(t *testing.T) {
 	})
 	exitHerdr()
 	hc.setTerminals()
-	time.Sleep(time.Second) // past the failed-list cache
 	listSessions(t, hn)
 	_, err = request(t, hn, "session.start", map[string]any{"resume_session_id": sidA})
 	if isRefusal(err, "not_running") {
@@ -1095,8 +1093,8 @@ func TestOrcaHookPaneBinding(t *testing.T) {
 	if hook(sidA); boundTo(n, pane) != sidA {
 		t.Error("an Orca pane not bound on an Orca machine")
 	}
-	receipt := func() bool { st, _ := n.state.get(sidA); return st.OrcaTerminal != nil }
-	n.state.put(sidA, sessionState{Pane: pane, OrcaTerminal: &orcaTerminalOwner{}})
+	receipt := func() bool { st, _ := recordtest.Get(n.state, sidA); return st.OrcaTerminal != nil }
+	recordtest.Put(n.state, sidA, recordtest.Row{Pane: pane, OrcaTerminal: &recordwire.OrcaTerminal{}})
 	token := bindReadonlyReport(t, n, pane, sidA)
 	if hook(sidA); !receipt() || !n.readonlyReports.Make().Has(token) {
 		t.Error("a repeated hook ended the pane's grant or its terminal receipt")
@@ -1226,5 +1224,134 @@ func TestOrcaWorkersFoldUnderTheirCoordinator(t *testing.T) {
 	}
 	if inv := o.Invalid(); len(inv) != 0 {
 		t.Errorf("params Orca would refuse: %v", inv)
+	}
+}
+
+// runFakeClaudeUsageCLI implements both Claude Code's stream-json control protocol and `-p /usage` for tests.
+// Invoked from TestMain before the test harness unsets CLAUDE_CONFIG_DIR.
+func runFakeClaudeUsageCLI() {
+	if os.Getenv("PERSONA_TEST_REQUIRE_WRAPPER") == "1" && os.Getenv("PERSONA_TEST_CLAUDE_WRAPPER") != "1" {
+		exitNodeTest(1)
+	}
+	cfgEnv, set := os.LookupEnv("CLAUDE_CONFIG_DIR")
+	dir := cfgEnv
+	if !set {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".claude")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fixture-control")); err != nil {
+		if h := os.Getenv("PERSONA_TEST_CLAUDE_DEFAULT_DIR"); h != "" {
+			dir = h
+		}
+	}
+	val := "<unset>"
+	if set {
+		val = cfgEnv
+	}
+	_ = os.WriteFile(filepath.Join(dir, "fixture-config-dir-env"), []byte(val), 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, "fixture-count"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err == nil {
+		_, _ = f.WriteString("1\n")
+		_ = f.Close()
+	}
+
+	args := os.Args
+	// The --settings this invocation got, so a test can read what a directory's claude is started with. The file itself
+	// lives in the probe's own temporary directory and is gone by the time the test looks.
+	if i := slices.Index(args, "--settings"); i >= 0 && i+1 < len(args) {
+		rec := map[string]any{"path": args[i+1]}
+		if st, err := os.Stat(args[i+1]); err == nil {
+			rec["mode"] = st.Mode().Perm().String()
+		}
+		if b, err := os.ReadFile(args[i+1]); err == nil {
+			var s map[string]any
+			if json.Unmarshal(b, &s) == nil {
+				rec["settings"] = s
+			}
+		}
+		if b, err := json.Marshal(rec); err == nil {
+			if f, err := os.OpenFile(filepath.Join(dir, "fixture-settings"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.Write(append(b, '\n'))
+				_ = f.Close()
+			}
+		}
+	}
+	if slices.Contains(args, "/usage") {
+		body, _ := os.ReadFile(filepath.Join(dir, "fixture-print"))
+		_, _ = os.Stdout.Write(body)
+		return
+	}
+
+	// As Claude Code does: sessions/<pid>.json while it runs, removed when it ends on its own (end of input), left
+	// behind when it is killed.
+	register := os.Getenv("PERSONA_TEST_CLAUDE_USAGE_REGISTER") == "1"
+	if register {
+		reg := filepath.Join(dir, "sessions", strconv.Itoa(os.Getpid())+".json")
+		_ = os.MkdirAll(filepath.Dir(reg), 0o700)
+		_ = os.WriteFile(reg, []byte(`{"pid":`+strconv.Itoa(os.Getpid())+`}`), 0o600)
+		defer os.Remove(reg)
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	for scanner.Scan() {
+		var msg struct {
+			Type      string `json:"type"`
+			RequestID string `json:"request_id"`
+			Request   struct {
+				Subtype string `json:"subtype"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &msg) != nil || msg.Type != "control_request" {
+			continue
+		}
+		switch msg.Request.Subtype {
+		case "initialize":
+			body, _ := os.ReadFile(filepath.Join(dir, "fixture-control"))
+			if strings.TrimSpace(string(body)) == "init-crash" {
+				exitNodeTest(1)
+			}
+			_ = out.Encode(map[string]any{
+				"type": "control_response",
+				"response": map[string]any{
+					"subtype":    "success",
+					"request_id": msg.RequestID,
+					"response":   map[string]any{"account": map[string]any{"subscriptionType": "Claude Pro"}},
+				},
+			})
+		case "get_usage":
+			body, err := os.ReadFile(filepath.Join(dir, "fixture-control"))
+			if err != nil {
+				exitNodeTest(1)
+			}
+			switch strings.TrimSpace(string(body)) {
+			case "block":
+				_ = os.WriteFile(filepath.Join(dir, "fixture-started"), nil, 0o600)
+				continue // stay blocked in scanner.Scan() until killed by cancel
+			case "unsupported":
+				_ = out.Encode(map[string]any{
+					"type": "control_response",
+					"response": map[string]any{
+						"subtype":    "error",
+						"request_id": msg.RequestID,
+						"error":      "Unsupported control request subtype: get_usage",
+					},
+				})
+				return
+			default:
+				_ = out.Encode(map[string]any{
+					"type": "control_response",
+					"response": map[string]any{
+						"subtype":    "success",
+						"request_id": msg.RequestID,
+						"response":   json.RawMessage(body),
+					},
+				})
+				if register {
+					continue // wait for more input, as Claude Code does
+				}
+				return
+			}
+		}
 	}
 }

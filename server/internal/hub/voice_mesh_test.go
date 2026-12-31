@@ -26,9 +26,9 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type voiceMeshHub struct {
@@ -51,11 +51,9 @@ func startVoiceMeshHub(t *testing.T, id, name string, machines []MachineConfig, 
 		logger:  log.New(io.Discard, "", 0),
 		byID:    map[string]*Machine{},
 		clients: map[*client]struct{}{},
-		calls:   map[string]chan proto.ToolResult{},
-		push:    newPusher(cfg.dir, nil, func(string, ...any) {}),
 	}
+	testPush(h)
 	h.live = newLiveActivities(h)
-	h.push.hubID = h.hubID
 	h.store = st
 	h.public.id = id
 	h.bus.idents = &memIdents{}
@@ -433,7 +431,7 @@ func TestVoiceForwardedThroughMeshMember(t *testing.T) {
 	waitLocalVoiceReady(t, center, centerTok)
 	eventually(t, 15*time.Second, "voice extension reachable via member with handed-over token", func() bool {
 		st, b := member.do(t, "GET", "/api/v1/extensions", memberTok, "")
-		return st == 200 && hasRunningVoiceExtension(b, "extensions")
+		return st == 200 && voicetest.HasRunningExtension(b, "extensions", "voice", "voice")
 	})
 
 	h2Client := &http.Client{

@@ -92,7 +92,7 @@ func newFake(t *testing.T) (*fakeHindsight, *engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f, &engine{cfg: cfg, client: newClient(t.Context(), cfg, "", s.Client()), dir: t.TempDir()}
+	return f, &engine{cfg: cfg, client: newClient(t.Context(), cfg, "", s.Client()), dir: t.TempDir(), recalls: &heldRecalls{}}
 }
 
 func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
@@ -411,7 +411,7 @@ func TestHindsightBankAndScopeIsolation(t *testing.T) {
 	}
 }
 
-func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
+func TestHindsightRecallPreservesProviderOrder(t *testing.T) {
 	f, e := newFake(t)
 	retain := func(source, project, text string) providerMemory {
 		p := fixtureRetain("default", source, project, text, 1)
@@ -460,8 +460,8 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	want := []string{world.ID, experience.ID, fresh.ID, partial.ID, standalone.ID}
-	for _, limit := range []int{5, 2} {
+	want := []string{covered.ID, fresh.ID, world.ID, experience.ID, partial.ID, standalone.ID}
+	for _, limit := range []int{6, 2} {
 		result, err := e.recall(context.Background(), recallRequest{access: a, Query: "gate", Limit: limit})
 		if err != nil || result.Degraded != "" || result.Truncated != (limit < len(want)) {
 			t.Fatalf("recall with limit %d: %+v, %v", limit, result, err)
@@ -473,8 +473,8 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 		if !slices.Equal(ids, want[:limit]) {
 			t.Fatalf("recall order with limit %d: got %v, want %v", limit, ids, want[:limit])
 		}
-		if result.Candidates[0].Text != world.Text || result.Candidates[1].Text != experience.Text {
-			t.Fatal("consolidation lost source details", result.Candidates)
+		if result.Candidates[0].Text != covered.Text || result.Candidates[1].Text != fresh.Text {
+			t.Fatal("provider order changed", result.Candidates)
 		}
 	}
 	env := entriesV2Params("", []string{"atlas"}, "gate")
@@ -483,13 +483,13 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 		t.Fatalf("legacy page: %+v %v", legacy, err)
 	}
 	page, err := e.answerEntries(t.Context(), env)
-	if err != nil || len(page.Entries) != 5 || page.Entries[0].Text != world.Text || page.Entries[1].Text != experience.Text || page.Entries[2].Text != fresh.Text {
-		t.Fatalf("projected raw facts after folding: %+v, %v", page, err)
+	if err != nil || len(page.Entries) != 6 || page.Entries[0].Text != covered.Text || page.Entries[1].Text != fresh.Text || page.Entries[2].Text != world.Text || page.Entries[3].Text != experience.Text {
+		t.Fatalf("projected facts: %+v, %v", page, err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i, refs := range [][]string{{"thread"}, {"thread"}} {
-		got := page.Entries[3+i]
+		got := page.Entries[4+i]
 		if !got.Observation || got.SourceRef != refs[0] || !slices.Equal(got.SourceRefs, refs) {
 			t.Fatalf("observation provenance: %+v", got)
 		}
@@ -498,7 +498,7 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 	if string(body["budget"]) != `"mid"` || string(body["max_tokens"]) != "4096" || string(body["include"]) != `{"source_facts":{"max_tokens":4096}}` {
 		t.Fatalf("recall budget: %s", body)
 	}
-	if string(body["types"]) != `["world","experience","observation"]` || string(body["prefer_observations"]) != "false" || !strings.Contains(string(body["include"]), "source_facts") {
+	if string(body["types"]) != `["world","experience","observation"]` || string(body["prefer_observations"]) != "true" || !strings.Contains(string(body["include"]), "source_facts") {
 		t.Fatal("mixed recall must fetch both types with their lineage", body)
 	}
 }
@@ -521,9 +521,8 @@ func TestRetainContextReachesProvider(t *testing.T) {
 	}
 }
 
-func TestHindsightRetainRevisionAndResume(t *testing.T) {
-	f, e := newFake(t)
-	p := fixtureRetain("alpha", "source", "atlas", "VIOLET-731", 1)
+func interruptAfterSubmission(t *testing.T, f *fakeHindsight, e *engine, p retainRequest) receipt {
+	t.Helper()
 	// Interrupt only after submission. A wall-clock timeout can expire
 	// during bank creation, before there is a pending operation to fence.
 	started := make(chan struct{})
@@ -546,6 +545,13 @@ func TestHindsightRetainRevisionAndResume(t *testing.T) {
 	if err != nil || r.Status != "pending" || r.ProviderOperation == "" {
 		t.Fatalf("timeout receipt: %+v %v", r, err)
 	}
+	return r
+}
+
+func TestHindsightRetainRevisionAndResume(t *testing.T) {
+	f, e := newFake(t)
+	p := fixtureRetain("alpha", "source", "atlas", "VIOLET-731", 1)
+	r := interruptAfterSubmission(t, f, e, p)
 	// Recreate the adapter with its existing persisted state.
 	restarted := &engine{cfg: e.cfg, client: e.client, dir: e.dir}
 	newer := p
@@ -593,9 +599,7 @@ func TestHindsightPurgeReadbackAndRetry(t *testing.T) {
 	f, e := newFake(t)
 	p := fixtureRetain("alpha", "source", "atlas", "JADE-842", 1)
 	r := retainComplete(t, e, p)
-	m := reflectRequest{partition: p.partition, OperationID: "model-create", ModelID: "summary", Scope: p.Scope, Visibility: p.Visibility, Revision: 1, Name: "Summary", Query: "Gate code"}
-	mr, err := e.reflect(context.Background(), m)
-	mustComplete(t, mr, err)
+	modelID := seedLegacyModel(t, t.Context(), e, p, "Gate code")
 	f.mu.Lock()
 	b := f.banks[r.BankID]
 	for _, fact := range b.units {
@@ -629,7 +633,7 @@ func TestHindsightPurgeReadbackAndRetry(t *testing.T) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	modelPath := "/v1/default/banks/" + r.BankID + "/mental-models/" + mr.ModelID
+	modelPath := "/v1/default/banks/" + r.BankID + "/mental-models/" + modelID
 	for _, call := range []string{"DELETE " + modelPath, "GET " + modelPath, "GET " + modelPath + "/history"} {
 		if !slices.Contains(f.calls, call) {
 			t.Fatal("missing readback", call)
@@ -644,9 +648,7 @@ func TestHindsightPurgeResumesAmongUnmanagedRecords(t *testing.T) {
 	f, e := newFake(t)
 	p := fixtureRetain("alpha", "source", "atlas", "JADE-842", 1)
 	r := retainComplete(t, e, p)
-	model := reflectRequest{partition: p.partition, OperationID: "model-create", ModelID: "summary", Scope: p.Scope, Visibility: p.Visibility, Revision: 1, Name: "Summary", Query: "Gate code"}
-	mr, err := e.reflect(t.Context(), model)
-	mustComplete(t, mr, err)
+	seedLegacyModel(t, t.Context(), e, p, "Gate code")
 	f.mu.Lock()
 	b := f.banks[r.BankID]
 	// Another writer's observation has lost its source fact.
@@ -674,13 +676,8 @@ func TestHindsightPurgeResumesAmongUnmanagedRecords(t *testing.T) {
 	}
 }
 
-func TestHindsightInspectReportsUnverifiedDocument(t *testing.T) {
+func TestHindsightPurgeUnverifiedDocuments(t *testing.T) {
 	f, e := newFake(t)
-	inspect := func(p retainRequest) error {
-		a := access{partition: p.partition, Scopes: []scope{p.Scope}, Visibility: []string{p.Visibility}}
-		_, err := e.inspect(t.Context(), inspectRequest{access: a, Kind: "document", ID: p.Source.documentID()})
-		return err
-	}
 	lost := fixtureGlobalRetain("lost", "LOST-FIXTURE", "assistant_only")
 	r := retainComplete(t, e, lost)
 	partial := fixtureGlobalRetain("partial", "PARTIAL-FIXTURE", "assistant_only")
@@ -691,17 +688,11 @@ func TestHindsightInspectReportsUnverifiedDocument(t *testing.T) {
 	maps.DeleteFunc(b.units, func(_ string, m providerMemory) bool { return m.DocumentID == r.DocumentID })
 	f.mu.Unlock()
 	for _, p := range []retainRequest{lost, partial} {
-		if err := inspect(p); err != errConflict {
-			t.Fatalf("%s hid its data from the purge: %v", p.Source.ID, err)
-		}
 		pr, err := e.purge(t.Context(), purgeRequest{partition: p.partition, PurgeID: "forget-" + p.Source.ID, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility})
 		mustComplete(t, pr, err)
-		if err := inspect(p); err != errDenied {
-			t.Fatalf("%s remained after purge: %v", p.Source.ID, err)
+		if d := loadStateFor(t, e, p.partition).Documents[p.Source.documentID()]; !d.Purged || d.Uncommitted {
+			t.Fatalf("missing tombstone for %s", p.Source.ID)
 		}
-	}
-	if err := inspect(fixtureGlobalRetain("never-sent", "x", "assistant_only")); err != errDenied {
-		t.Fatalf("unknown document: %v", err)
 	}
 }
 
@@ -1092,13 +1083,7 @@ func TestHindsightArchiveRetainRecoversPreviousReceipt(t *testing.T) {
 	previous := fixtureGlobalRetain("previous-archive", "PREVIOUS-PRIVATE-FIXTURE", "assistant_only")
 	next := fixtureGlobalRetain("next-archive", "NEXT-PRIVATE-FIXTURE", "assistant_only")
 	next.Source.Revision = previous.Source.Revision + 1
-	f.pauseRetain = true
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	pending, err := e.retain(ctx, previous)
-	cancel()
-	if err != nil || pending.Status != "pending" || pending.ProviderOperation == "" {
-		t.Fatalf("previous write did not leave a pending receipt: %+v %v", pending, err)
-	}
+	pending := interruptAfterSubmission(t, f, e, previous)
 	assertBusy := func() {
 		t.Helper()
 		if r, err := e.retain(t.Context(), next); err != errBusy {
@@ -1645,8 +1630,8 @@ func TestHindsightNoRuleMirrorOrModelRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	handlers := program(nil).Namespaces
-	if len(manifest.Permissions.Hub) != 0 || len(manifest.Contributes.Connectors) != 0 || handlers["connector"] != nil {
-		t.Fatal("unexpected ledger access or connector")
+	if !slices.Equal(manifest.Permissions.Hub, []string{"assistant.read"}) || len(manifest.Contributes.Connectors) != 0 || handlers["connector"] != nil {
+		t.Fatal("expected only assistant.read and no connector")
 	}
 	for _, method := range []string{"models.read", "models.refresh", "reflect", "inspect", "mutate"} {
 		_, err := handlers["memory"](t.Context(), method, json.RawMessage(`{"contribution":"hindsight-memory","contract_version":2}`))
@@ -1689,46 +1674,15 @@ func TestHindsightPurgeSkipsUnmanagedModel(t *testing.T) {
 	retainComplete(t, restarted, fixtureGlobalRetain("three", "Third", "shared_with_workers"))
 }
 
-func TestHindsightRecallScorePolicy(t *testing.T) {
-	literal := providerMemory{Scores: &recallScores{}, Text: "記憶検索の結果"} // i18n-ignore: provider text
-	if !literal.supportsQuery("記憶検索") || literal.supportsQuery("") {    // i18n-ignore: query
-		t.Fatal("expected a nonempty literal match without a keyword score")
-	}
-	f, e := newFake(t)
-	r := retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Orchard irrigation schedule", 1))
-	a := fixtureAccess("default", "atlas")
-	for _, tc := range []struct {
-		scores string
-		want   int
-	}{
-		{"null", 1},
-		{`{"final":1.09,"semantic":0.82,"keyword":null,"reranker":null}`, 0},
-		{`{"final":1.09,"keyword":0}`, 0},
-		{`{"final":1.09,"keyword":0.1,"reranker":null}`, 1},
-		{`{"final":0.001,"reranker":0.001,"keyword":null}`, 1},
-	} {
-		var scores *recallScores
-		if err := json.Unmarshal([]byte(tc.scores), &scores); err != nil {
-			t.Fatal(err)
-		}
-		f.mu.Lock()
-		for id, m := range f.banks[r.BankID].units {
-			m.Scores = scores
-			f.banks[r.BankID].units[id] = m
-		}
-		f.mu.Unlock()
-		if got := len(recallFixture(t, e, a).Candidates); got != tc.want {
-			t.Errorf("scores %s: got %d, want %d", tc.scores, got, tc.want)
-		}
-	}
-}
-
 func TestHindsightRecallOptions(t *testing.T) {
 	f, e := newFake(t)
 	retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Synthetic gate code", 1))
 	for _, tc := range []struct{ settings, rerank, floor string }{
-		{`{}`, `{"prune":true}`, ""},
-		{`{"recall_rerank_prune":false,"recall_min_score":1.08}`, `{"prune":false}`, `{"final":1.08}`},
+		{`{}`, `{"prune":true}`, `{"reranker":0.25}`},
+		{`{"recall_rerank_prune":false,"recall_min_score":0.4}`, `{"prune":false}`, `{"reranker":0.4}`},
+		{`{"recall_min_score":0.5}`, `{"prune":true}`, `{"reranker":0.5}`},
+		{`{"recall_min_score":1.08}`, `{"prune":true}`, `{"reranker":0.25}`}, // saved for min_scores.final
+		{`{"recall_min_score":0}`, `{"prune":true}`, ""},
 	} {
 		cfg := config{Endpoint: e.cfg.Endpoint, Enabled: true, OwnerID: e.cfg.OwnerID}
 		if err := json.Unmarshal([]byte(tc.settings), &cfg); err != nil {
@@ -1747,8 +1701,85 @@ func TestHindsightRecallOptions(t *testing.T) {
 			t.Errorf("unexpected options for %s: %s %s", tc.settings, body["rerank"], body["min_scores"])
 		}
 	}
-	negative := -0.1
-	if _, err := normalizeConfig(config{RecallMinScore: &negative}, ""); err == nil {
-		t.Fatal("accepted negative minimum")
+}
+
+func TestRecallLedgerSameLengthReplacement(t *testing.T) {
+	_, e := newFake(t)
+	b, err := e.bankFor(fixtureAccess("default", "atlas").partition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.state = bankState{Documents: map[string]documentRecord{}, Models: map[string]modelRecord{}, Receipts: map[string]savedReceipt{}}
+	for _, gen := range []uint64{1, 2} {
+		b.state.Generation = gen
+		if err := b.save(); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			state, err := b.readState(e.recalls)
+			if err != nil || state.Generation != gen {
+				t.Fatalf("generation %d: %v", state.Generation, err)
+			}
+		}
+	}
+}
+
+func TestHindsightRecallScorePolicy(t *testing.T) {
+	f, e := newFake(t)
+	r := retainComplete(t, e, fixtureRetain("default", "world", "atlas", "Orchard irrigation schedule", 1))
+	a := fixtureAccess("default", "atlas")
+	b, err := e.openBank(t.Context(), a.partition, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.banks[r.BankID].units {
+		for _, scores := range []string{"null", `{"final":1.09,"semantic":0.82,"keyword":null,"reranker":null}`, `{"final":1.09,"keyword":0}`, `{"final":1.09,"keyword":0.1,"reranker":null}`, `{"final":0.001,"reranker":0.001,"keyword":null}`} {
+			var hit providerMemory
+			raw, err := json.Marshal(struct {
+				providerMemory
+				Scores json.RawMessage `json:"scores"`
+			}{m, json.RawMessage(scores)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &hit); err != nil {
+				t.Fatal(err)
+			}
+			got := b.recallCandidates(a, recallResponse{Results: []providerMemory{hit}})
+			if len(got) != 1 || got[0].ID != m.ID {
+				t.Fatalf("provider result lost for scores %s", scores)
+			}
+		}
+		return
+	}
+	t.Fatal("missing fixture")
+}
+
+func TestRecallRetiresOnlyChangedDocument(t *testing.T) {
+	f, e := newFake(t)
+	first := fixtureGlobalRetain("one", "Old", "shared_with_workers")
+	r := retainComplete(t, e, first)
+	retainComplete(t, e, fixtureGlobalRetain("two", "Current", "shared_with_workers"))
+	b, err := e.openBank(t.Context(), first.partition, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	f.mu.Lock()
+	f.beforeRecall = func() {
+		doc := b.state.Documents[r.DocumentID]
+		doc.Superseded = true
+		b.state.Documents[r.DocumentID] = doc
+		if err := b.save(); err != nil {
+			t.Error(err)
+		}
+	}
+	f.mu.Unlock()
+	out, err := e.answerEntries(t.Context(), entriesV2Params("", nil, "gate"))
+	if err != nil || len(out.Entries) != 1 || out.Entries[0].Text != "Current" {
+		t.Fatalf("retirement during recall: %v %v", out, err)
 	}
 }

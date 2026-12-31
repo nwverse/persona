@@ -52,9 +52,7 @@ func (s *Service) observeTodoWrite(ctx context.Context, id, newParent string, co
 			}
 		}
 	}
-	s.todos.mu.RLock()
-	obs.ids = s.todosAroundLocked(heads)
-	s.todos.mu.RUnlock()
+	obs.ids = s.todos.aroundIDs(heads)
 	rows, p, err := s.projectTodoWriteWindow(ctx, obs)
 	if err == nil && obs.writes == s.revision.Writes() {
 		obs.counts = todoWriteCounts(rows, p)
@@ -71,7 +69,7 @@ func (s *Service) observeTodoWrite(ctx context.Context, id, newParent string, co
 }
 
 func (s *Service) projectTodoWriteWindow(ctx context.Context, obs *todoWriteObservation) ([]listedTodo, todoProjection, error) {
-	rows, err := s.collectTodoRows(ctx, false, obs.ids, zoneOf(obs.cfg.Timezone))
+	rows, err := s.collectTodoRows(ctx, false, obs.ids, obs.cfg.Zone.Location())
 	if err != nil {
 		return nil, todoProjection{}, err
 	}
@@ -84,7 +82,7 @@ func (s *Service) projectTodoWriteWindow(ctx context.Context, obs *todoWriteObse
 }
 
 func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteObservation, t *Todo) todoWriteResponse {
-	out := todoWriteResponse{Todo: t, OK: t == nil}
+	out := todoWriteResponse{Todo: t.Told(ctx, s.taskRunLinks), OK: t == nil}
 	if obs == nil {
 		return out
 	}

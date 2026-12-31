@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,8 +31,8 @@ func (s *Service) taskPlanApproval() {
 				break
 			}
 		}
-		if t.planPending != pending {
-			t.planPending, changed = pending, true
+		if t.PlanPending != pending {
+			t.PlanPending, changed = pending, true
 		}
 	}
 	s.todos.mu.Unlock()
@@ -86,7 +87,7 @@ func (s *Service) taskStageSessions(ctx context.Context, d DeviceSessions) {
 		s.tasks.stageReplies[ref] = key
 		s.tasks.mu.Unlock()
 		if t.StageKind == "" {
-			s.restage(ctx, t.ID, nil)
+			s.restage(ctx, t.ID, stages.Mark{})
 		}
 		if strings.TrimSpace(c.LastText) == "" {
 			continue

@@ -2,6 +2,7 @@ package botcard
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/url"
 	"strconv"
@@ -114,15 +115,25 @@ func RenderAnswer(answer string, budget, maxParts int) Answer {
 // RenderAnswerWith is RenderAnswer with label naming the button of a bare address in the answer (what it opens: "Open
 // the conversation"); nil, or "" from it, names it by its host. A link written with words keeps them.
 func RenderAnswerWith(answer string, budget, maxParts int, label func(*url.URL) string) Answer {
+	return RenderAnswerWithImages(context.Background(), answer, budget, maxParts, label, nil)
+}
+
+// RenderAnswerWithImages is RenderAnswerWith with an optional resolver for standalone Markdown block
+// images (`![alt](dest)` on a line of their own outside code blocks). Resolved images become native
+// Card 2.0 img elements in document order (up to answerMaxImages per answer); failed, blocked, or
+// overflow images fall back into prose where CardMarkdown rewrites them safely without losing text.
+func RenderAnswerWithImages(ctx context.Context, answer string, budget, maxParts int, label func(*url.URL) string, images AnswerImageResolver) Answer {
 	lines := strings.Split(strings.ReplaceAll(answer, "\r\n", "\n"), "\n")
 	var (
-		title, status string
-		blocks        []answerBlock
-		prose         []string
-		links         []linkItem
-		seenURL       = map[string]bool{}
-		started       bool
-		fence         string
+		title, status   string
+		blocks          []answerBlock
+		prose           []string
+		links           []linkItem
+		seenURL         = map[string]bool{}
+		started         bool
+		blockTracker    = newMarkdownBlockTracker()
+		resolvedImages  int
+		attemptedImages int
 	)
 	flush := func() {
 		text := strings.Trim(strings.Join(prose, "\n"), "\n")
@@ -143,23 +154,43 @@ func RenderAnswerWith(answer string, budget, maxParts int, label func(*url.URL) 
 	}
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
+		isCodeLine := blockTracker.step(line)
 		t := strings.TrimSpace(line)
-		if fence != "" {
+		if isCodeLine {
 			prose = append(prose, line)
-			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
-				fence = ""
+			if t != "" {
+				started = true
 			}
-			continue
-		}
-		if f := fenceMarker(t); f != "" {
-			fence = f
-			prose = append(prose, line)
-			started = true
 			continue
 		}
 		if t == "" {
 			prose = append(prose, line)
 			continue
+		}
+		if images != nil {
+			if pics, ok := answerBlockImages(t); ok {
+				started = true
+				for _, pic := range pics {
+					if isFeishuImageKey(pic.dest) {
+						prose = append(prose, pic.raw)
+						continue
+					}
+					if resolvedImages < answerMaxImages && attemptedImages < answerMaxImageAttempts {
+						attemptedImages++
+						if imgKey, ok := images.ResolveAnswerImage(ctx, pic.alt, pic.dest); ok {
+							if blk, ok := answerImageBlock(imgKey, pic.alt, pic.raw); ok {
+								flush()
+								blocks = append(blocks, blk)
+								resolvedImages++
+								continue
+							}
+						}
+					}
+					addLinks(pic.raw)
+					prose = append(prose, pic.raw)
+				}
+				continue
+			}
 		}
 		addLinks(t)
 		if !started && strings.HasPrefix(t, "# ") {
@@ -183,13 +214,24 @@ func RenderAnswerWith(answer string, budget, maxParts int, label func(*url.URL) 
 			blocks = append(blocks, fitBlocks(t, budget, answerNote)...)
 		case isTableStart(lines, i):
 			flush()
+			blockTracker.step(lines[i+1])
 			j := i + 2
+			stoppedOnCode := false
 			for j < len(lines) && isTableRow(lines[j]) {
+				if blockTracker.step(lines[j]) {
+					stoppedOnCode = true
+					break
+				}
 				addLinks(lines[j])
 				j++
 			}
 			blocks = append(blocks, answerTables(lines[i:j], budget)...)
-			i = j - 1
+			if stoppedOnCode {
+				prose = append(prose, lines[j])
+				i = j
+			} else {
+				i = j - 1
+			}
 		default:
 			prose = append(prose, line)
 		}
@@ -522,42 +564,45 @@ func isTableStart(lines []string, i int) bool {
 
 func isTableRow(line string) bool {
 	t := strings.TrimSpace(line)
-	return t != "" && strings.Contains(t, "|") && fenceMarker(t) == ""
+	return t != "" && strings.Contains(t, "|")
 }
 
-// markdownTableBlocks scans md (fence-aware) and returns the line ranges [start, end) of every
+// markdownTableBlocks scans md (code-block-aware) and returns the line ranges [start, end) of every
 // GFM pipe table, in order. A table starts where isTableStart recognizes a header+separator pair
-// and runs through the following pipe rows, exactly as RenderAnswer groups them.
+// and runs through the following pipe rows, exactly as RenderAnswer groups them, never crossing
+// into fenced or indented code blocks.
 func markdownTableBlocks(md string) [][2]int {
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	var blocks [][2]int
-	fence := ""
+	tracker := newMarkdownBlockTracker()
 	for i := 0; i < len(lines); i++ {
-		t := strings.TrimSpace(lines[i])
-		if fence != "" {
-			if strings.HasPrefix(t, fence) && strings.Trim(t, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if f := fenceMarker(t); f != "" {
-			fence = f
+		if tracker.step(lines[i]) {
 			continue
 		}
 		if !isTableStart(lines, i) {
 			continue
 		}
+		tracker.step(lines[i+1])
 		j := i + 2
+		stoppedOnCode := false
 		for j < len(lines) && isTableRow(lines[j]) {
+			if tracker.step(lines[j]) {
+				stoppedOnCode = true
+				break
+			}
 			j++
 		}
 		blocks = append(blocks, [2]int{i, j})
-		i = j - 1
+		if stoppedOnCode {
+			i = j
+		} else {
+			i = j - 1
+		}
 	}
 	return blocks
 }
 
-// CountMarkdownTables reports how many GFM pipe tables md contains outside fenced code.
+// CountMarkdownTables reports how many GFM pipe tables md contains outside fenced and indented code blocks.
 // Feishu renders each such table as a table component and counts it against MaxCardTables.
 func CountMarkdownTables(md string) int { return len(markdownTableBlocks(md)) }
 
@@ -565,7 +610,7 @@ func CountMarkdownTables(md string) int { return len(markdownTableBlocks(md)) }
 // deterministically) and rewrites every later table into the same bullet fallback the answer
 // renderer uses (tableFallback), so its rows' text survives without adding a table component.
 // It returns the rewritten markdown and how many tables were kept. maxTables < 0 disables the
-// limit. Fenced code is never touched.
+// limit. Fenced and indented code blocks are never touched.
 func LimitMarkdownTables(md string, maxTables int) (string, int) {
 	blocks := markdownTableBlocks(md)
 	if maxTables < 0 || len(blocks) <= maxTables {
@@ -588,12 +633,51 @@ func LimitMarkdownTables(md string, maxTables int) (string, int) {
 			for i, h := range head {
 				names[i] = clipRunes(strings.ReplaceAll(strings.TrimSpace(stripBold(h)), "|", "/"), answerMaxCell)
 			}
-			out = append(out, tableFallback(names, block[2:]))
+			fb := tableFallback(names, block[2:])
+			if fb != "" && followsIndentedLine(lines, end) {
+				fb = nonListFallback(fb, leadingIndentSlice(lines[start]))
+			}
+			if fb != "" {
+				out = append(out, fb)
+			}
 		}
 		last = end
 	}
 	out = append(out, lines[last:]...)
 	return strings.Join(out, "\n"), kept
+}
+
+// followsIndentedLine reports whether the next non-blank line at or after end is indented at least
+// 4 columns. Replacing a preceding table with CommonMark "- " list items would otherwise open a
+// list container that turns a following 4-space indented code block into list continuation prose.
+func followsIndentedLine(lines []string, end int) bool {
+	for k := end; k < len(lines); k++ {
+		if strings.TrimSpace(lines[k]) == "" {
+			continue
+		}
+		return leadingIndentColumns(lines[k]) >= 4
+	}
+	return false
+}
+
+func leadingIndentSlice(line string) string {
+	idx, _ := leadingIndentPos(line)
+	return line[:idx]
+}
+
+// nonListFallback rewrites tableFallback's "- " bullet lines to use "• " with the original table's
+// leading indentation so they neither open a new CommonMark list container nor break an enclosing
+// list item that contains a subsequent indented block.
+func nonListFallback(fb, indent string) string {
+	fbLines := strings.Split(fb, "\n")
+	for i, l := range fbLines {
+		if rest, ok := strings.CutPrefix(l, "- "); ok {
+			fbLines[i] = indent + "• " + rest
+		} else {
+			fbLines[i] = indent + l
+		}
+	}
+	return strings.Join(fbLines, "\n")
 }
 
 // tableCells splits a pipe table's line into its cells ("\|" is a pipe inside one).
@@ -618,17 +702,6 @@ func tableCells(line string) []string {
 		}
 	}
 	return append(cells, strings.TrimSpace(b.String()))
-}
-
-// fenceMarker is the backticks or tildes opening a code fence on line t, if it opens one.
-func fenceMarker(t string) string {
-	for _, f := range []string{"```", "~~~"} {
-		if strings.HasPrefix(t, f) {
-			n := len(t) - len(strings.TrimLeft(t, f[:1]))
-			return t[:n]
-		}
-	}
-	return ""
 }
 
 // isSectionLine: a line like "1. Background" or "**2. Conclusion**" in Chinese numerals (short and without sentence punctuation: a heading).

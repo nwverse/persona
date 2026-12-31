@@ -135,6 +135,7 @@ func secondaryPageRegionDecls() []regionDecl {
 					recAt("harmony:regular", hidden, "harmony").
 					hostPreAdoption("harmony", pinned),
 				webEntry("module/task-workspace/board-mode", hidden).webPreAdoptionMount(pinned),
+				webEntry("module/task-workspace/panorama", hidden),
 			},
 		},
 		{
@@ -149,7 +150,6 @@ func secondaryPageRegionDecls() []regionDecl {
 			id: "core/tasks.direction-okr", domain: "secondary", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("module/task-workspace/direction-okr", pinned),
-				webEntry("module/task-workspace/direction-okr-collection", hidden),
 			},
 		},
 		{
@@ -214,6 +214,7 @@ func secondaryPageRegionDecls() []regionDecl {
 				webEntry("core/tasks.story-journey-body", hidden),
 				webEntry("core/tasks.story-scene-journey", hidden),
 				webEntry("core/tasks.story-shared-journey", hidden),
+				webEntry("core/tasks.agent-steps", hidden),
 			},
 		},
 		{
@@ -250,6 +251,7 @@ func secondaryPageRegionDecls() []regionDecl {
 				webEntry("core/devices.share-setup", pinned),
 				webEntry("core/devices.connection-details", pinned),
 				webEntry("core/devices.paired-devices", pinned),
+				webEntry("core/devices.work-dir", hidden),
 				// Harmony machine detail danger-zone initiate-remove button; the dialog's
 				// confirm/cancel actions stay exempt (#45619).
 				hostedEntry("core/devices.remove-machine", hidden).

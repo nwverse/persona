@@ -130,3 +130,12 @@ func (h *Host) ForegroundShellPID(ctx context.Context, terminal CloseTerminal) (
 	}
 	return process.ShellPID(), process.Foreground()
 }
+
+// ReadOriginal reads only this verified incarnation, without display's handle refresh.
+func (h *Host) ReadOriginal(ctx context.Context, t CloseTerminal) (string, error) {
+	screen, err := h.c.Read(ctx, t.Target())
+	if err != nil {
+		return "", err
+	}
+	return screen.Text(), nil
+}

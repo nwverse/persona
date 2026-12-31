@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -23,7 +25,7 @@ func TestTodoOutboxCommittedPRFactReplaysPostgres(t *testing.T) {
 	worker := outboxWorker(proto.StatusIdle)
 	s, f, task := newBoundPRTask(t, st, worker)
 	now := time.Now().UTC()
-	status := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-merge", CheckedAt: now}
+	status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-merge", CheckedAt: now}
 	if err := s.applyPRStatus(ctx, task, status); err != nil {
 		t.Fatal(err)
 	}
@@ -32,8 +34,8 @@ func TestTodoOutboxCommittedPRFactReplaysPostgres(t *testing.T) {
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err == nil {
 		t.Fatal("the outbox write should fail after the fact commits")
 	}
-	var stages map[string]todoStage
-	if _, err := st.Setting(ctx, reportStagesKey, &stages); err != nil || stages[task.ID].PRStatus.State != "merged" {
+	var saved map[string]stages.TodoStage
+	if _, err := st.Setting(ctx, stages.Key, &saved); err != nil || saved[task.ID].PRStatus.State != "merged" {
 		t.Fatalf("merge fact did not commit: %v", err)
 	}
 	claims, err := st.SettingsPrefix(ctx, prStatusClaimPrefix)
@@ -46,7 +48,7 @@ func TestTodoOutboxCommittedPRFactReplaysPostgres(t *testing.T) {
 	if err := restarted.replayPRStatusClaims(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := wakeDeliveryKey(superviseSignal{Todo: task.ID, Kind: sigPRMerged, Key: prMergeSignalKey(task.PRURL)})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigPRMerged, Key: prMergeSignalKey(task.PRURL)})
 	requireTodoDeliveryState(t, restarted, key, todoruntime.Queued())
 	sendV2WakeupDigest(t, restarted)
 	waitFor(t, "confirmed merge wake", func() bool { return todoDeliveryState(t, restarted, key) == todoruntime.Acked() })
@@ -69,7 +71,7 @@ func TestTodoOutboxQueuedAndDispatchedReplayPostgres(t *testing.T) {
 	if _, err := s.editTodo(ctx, child.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	key := wakeDeliveryKey(superviseSignal{Todo: parent.ID, Kind: sigParentCloseout, Key: parentCloseoutKey(parent, []Todo{child})})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: parent.ID, Kind: supervisequeue.SigParentCloseout, Key: parentCloseoutKey(parent, []Todo{child})})
 	requireTodoDeliveryState(t, s, key, todoruntime.Queued())
 	unblockOutboxWrites(t, st)
 
@@ -121,7 +123,7 @@ func TestTodoOutboxPREventReceiptsPostgres(t *testing.T) {
 				return agentSendReply{OK: true, Queued: true}, nil
 			})
 			ctx := t.Context()
-			status := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-worker", Checks: "failure", CheckedAt: time.Now().UTC()}
+			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-worker", Checks: "failure", CheckedAt: time.Now().UTC()}
 			var racers sync.WaitGroup
 			for range 5 {
 				racers.Go(func() {
@@ -131,7 +133,7 @@ func TestTodoOutboxPREventReceiptsPostgres(t *testing.T) {
 				})
 			}
 			racers.Wait()
-			event := extractPREvents(task, todoStage{PR: task.PRURL}, nil, status)[0]
+			event := extractPREvents(task, stages.TodoStage{PR: task.PRURL}, nil, status)[0]
 			e := requirePREventState(t, s, event, todoruntime.Dispatched(), todoruntime.Worker())
 			if sends.Load() != 1 || e.Attempt() != 1 {
 				t.Fatalf("duplicate scans made %d sends, %d attempts", sends.Load(), e.Attempt())

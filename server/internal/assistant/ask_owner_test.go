@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -166,7 +168,7 @@ func TestAgentCardsToOwnerFailsTowardTheExistingRoute(t *testing.T) {
 	if e.s.ownerKeepsAgentCard(ctx, askQuestion("ix_ghost", "ghost-agent")) {
 		t.Fatal("a session the node does not know was treated as an ordinary Agent")
 	}
-	e.s.originSet(ctx, "mac", "worker-2", OriginTask, "task_scheduled", "")
+	e.s.originSet(ctx, "mac", "worker-2", conversationhistory.OriginTask, "task_scheduled", "")
 	if e.s.ownerKeepsAgentCard(ctx, askPermission("ix_sched", "worker-2")) {
 		t.Fatal("a scheduled assistant conversation's card lost its reviewer")
 	}
@@ -185,7 +187,7 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 		off := false
 		v.AgentCardSupervision = ""
 		v.AgentCardsToOwner = nil
-		v.MainTasksQuiet = &off // push cards from closed main-originated tasks too
+		v.TaskQuiet.Turn(off) // push cards from closed main-originated tasks too
 	})
 	if scope, legacy := e.s.agentCardSupervision(ctx), e.s.agentCardsToOwner(ctx); scope != agentCardSupervisionMainOnly || legacy {
 		t.Fatalf("default supervision = (%q, %v), want main_only with the legacy switch off", scope, legacy)
@@ -219,7 +221,7 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 	openTask("Main->Lead task", "conv1", "lead1", "main-lead-worker", "manual", "")
 	openTask("Side task", "side1", "side1", "side-worker", "manual", "")
 	closedMainTodo := openTask("Done main", "conv1", "conv1", "closed-main-worker", "manual", "")
-	if _, _, err := e.s.updateSupervision(ctx, closedMainTodo.ID, func(v *Supervision) bool { v.State = reviewAccepted; return true }); err != nil {
+	if _, _, err := e.s.updateSupervision(ctx, closedMainTodo.ID, func(v *Supervision) bool { v.State = todobook.ReviewAccepted; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.autoDoneTodo(ctx, closedMainTodo.ID, "accepted", time.Now().UTC()); err != nil {
@@ -503,7 +505,7 @@ func TestAgentCardSupervisionNarrowingReleasesOnlyOutOfScopeHeldCards(t *testing
 	ctx := context.Background()
 	setSettings(t, e.s, func(v *Settings) {
 		off := false
-		v.MainTasksQuiet = &off // push main-originated task cards when released to owner
+		v.TaskQuiet.Turn(off) // push main-originated task cards when released to owner
 	})
 	mainTodo, err := e.s.createTodo(ctx, "Main task", "from main", "conv1", "")
 	if err != nil {

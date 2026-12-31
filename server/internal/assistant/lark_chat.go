@@ -8,13 +8,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -176,7 +179,7 @@ func (h larkHost) PutSetting(ctx context.Context, key string, value any) error {
 func (h larkHost) CallApp(ctx context.Context, app, method string, params, out any) error {
 	return h.s.appCall(ctx, app, method, params, out)
 }
-func (h larkHost) ForgetTurns() { h.s.forgetChannelTurns(channel.Feishu) }
+func (h larkHost) ForgetTurns() { h.s.channels().Unbound(channel.Feishu) }
 
 func (h larkHost) RecallRun(messageID string) {
 	h.s.recallChannelRun(channel.Feishu, messageID, channel.ClientMsgID(channel.Feishu, messageID))
@@ -263,7 +266,7 @@ func (h larkHost) InterruptConversation(ctx context.Context, rt assistantwire.Ch
 
 func (h larkHost) TurnPending(machine, session string) bool { return h.s.turnPending(machine, session) }
 
-func (h larkHost) FeishuRuns() int                             { return h.s.channelWaiting(channel.Feishu).Answers }
+func (h larkHost) FeishuRuns() int                             { return h.s.channels().Waiting(channel.Feishu).Answers }
 func (h larkHost) VisiblePending() []proto.Interaction         { return h.s.visiblePendingInteractions() }
 func (h larkHost) PendingQuestion(ix proto.Interaction) string { return pendingQuestion(ix) }
 
@@ -301,7 +304,7 @@ func (h larkHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
 
 func (h larkHost) AskStateFor(ix proto.Interaction) (ended, pending bool) {
 	_, pending = h.s.pendingIx(ix.ID)
-	return h.s.interactionEndedFor(ix), pending
+	return h.s.channels().OverFor(ix), pending
 }
 
 // AskPostHook is the existing test-only race hook; the module calls it through
@@ -333,15 +336,20 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	l, id, card := s.botLang(ctx), a.Str("id"), a.Context.MessageID
 	var result acceptResult
 	var err error
-	ask, hasAsk := s.accept.Ask(id)
-	// Carry the card's round through the action lock so a later replacement cannot inherit this press.
-	cardRound := ""
+	ask, readable, hasAsk := s.accept.Read(id)
+	if !readable {
+		return "error", i18n.T(l, "http-status.unavailable")
+	}
+	cardRound, at := "", a.Str("asked_at")
 	if hasAsk {
 		cardRound = ask.AskedAt.UTC().Format(timeKeyLayout)
 	}
+	if at != "" && (!hasAsk || !decisionformat.RoundMatchesAskedAt(at, ask.AskedAt)) {
+		return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
+	}
 	currentCard := hasAsk && (card == "" || card == ask.MessageID || slices.Contains(ask.Messages, card))
-	answerCtx := withOwnerDecisionAnswer(ctx)
-	if ownerFindingDropRequested(ctx) && card != "" && a.Str("asked_at") == "" {
+	answerCtx := decisionformat.WithConfirmInAppOnly(withOwnerDecisionAnswer(ctx))
+	if ownerFindingDropRequested(ctx) && card != "" && at == "" {
 		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
 	}
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
@@ -358,9 +366,8 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 		if opt == ask.Recommend {
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
-	} else if at := a.Str("asked_at"); at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
-		passCtx := ownerPassContext(s, withOwnerDecisionAnswer(approvaldurable.WithoutCompositeOneShot(ctx)), id, "", at)
-		result, err = s.acceptReviewRound(passCtx, id, at)
+	} else if at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
+		result, err = s.acceptReviewRound(ownerPassContext(s, decisionformat.WithConfirmInAppOnly(withOwnerDecisionAnswer(approvaldurable.WithoutCompositeOneShot(ctx))), id, "", at), id, at)
 	} else {
 		result, err = s.acceptTry(ownerPassContext(s, answerCtx, id, card, ""), id, card)
 	}
@@ -372,6 +379,12 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	}
 	if errors.Is(err, errFindingDropOwnerRequired) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 		return "error", i18n.Localize(err, l)
+	}
+	if errors.Is(err, acceptance.ErrRoundOver) {
+		return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
+	}
+	if errors.Is(err, decisionformat.ErrConfirmInApp) || errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		return "error", i18n.T(l, "assistant-reports.execution_confirm_in_app")
 	}
 	if err != nil { // another delivery failure: not taken, nothing recorded, the button works again
 		return "error", i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)})
@@ -424,12 +437,12 @@ func (s *Service) startChatAgent(ctx context.Context, machine string, params map
 	if err == nil {
 		nameFrom, _ := params["prompt"].(string)
 		requested, _ := params["tab_name"].(string)
-		s.nameAgentTabLater(agentTabNameStart(machine, sess, requested, nameFrom))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(machine, sess, requested, nameFrom))
 	}
 	return sess, err
 }
 
-func (h larkHost) StartChannelRun(r *channel.Run) { h.s.startChannelRun(r) }
+func (h larkHost) StartChannelRun(r *channel.Run) { h.s.channels().Start(r, nil) }
 
 // ---- the nudges ----
 
@@ -453,7 +466,7 @@ func (h larkHost) ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool) 
 func (h larkHost) EnsureTodosLoaded(ctx context.Context) error { return h.s.ensureTodosLoaded(ctx) }
 
 func (h larkHost) TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo, bool) {
-	t, ok := h.s.todoOfThread(TodoThread{Channel: channel.Feishu, ChatID: chatID, ThreadID: threadID})
+	t, ok := h.s.todos.todoInThread(TodoThread{Channel: channel.Feishu, ChatID: chatID, ThreadID: threadID})
 	if !ok {
 		return assistantwire.ChatTodo{}, false
 	}
@@ -549,7 +562,7 @@ func (h larkHost) OpenTodo(ctx context.Context, o assistantwire.ChatOpenTodo) (s
 		}
 	}
 	if err == nil && o.Source != nil {
-		src := TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, ThreadID: string(o.Source.ThreadID), Anchor: o.Source.Anchor,
+		src := db.TodoSource{Channel: o.Source.Channel, ChatID: o.Source.ChatID, MessageID: o.Source.MessageID, ThreadID: string(o.Source.ThreadID), Anchor: o.Source.Anchor,
 			Handoff: o.Source.Handoff}
 		if err = s.setTodoSource(ctx, todo.ID, src); err == nil {
 			s.todosChanged(ctx)
@@ -573,7 +586,7 @@ func (h larkHost) OpenTodo(ctx context.Context, o assistantwire.ChatOpenTodo) (s
 		}
 		return "", err
 	}
-	if _, err := s.appendFeed(ctx, o.Origin, feedTask, todo.ID, nil); err != nil {
+	if _, err := s.appendFeedAt(ctx, o.Origin, feedTask, todo.ID, nil, time.Now()); err != nil {
 		s.logf("task %s: feed: %v", todo.ID, err)
 	}
 	return todo.ID, nil
@@ -615,7 +628,7 @@ func (h larkHost) AlertLarkUndelivered(ctx context.Context, chatID, threadID, me
 	devicelist.AlertUndelivered(s.lang(ctx), main, chatID, threadID, messageID, space, code,
 		space != "" && s.trackPolicy(ctx, space).Redacts(), s.logf,
 		func(body string) error {
-			_, err := s.appendFeed(ctx, main, feedNotice, messageID, noticeBody{Text: body})
+			_, err := s.appendFeedAt(ctx, main, feedNotice, messageID, noticeBody{Text: body}, time.Now())
 			return err
 		},
 		func(title, body string) {

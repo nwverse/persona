@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
@@ -52,12 +53,12 @@ func (s *Service) validateQueuedHandoff(ctx context.Context, in queuedInboxHando
 	if err := s.inboxReady(ctx); err != nil {
 		return err
 	}
-	it, ok := s.inbox.Live(in.Item)
+	r, ok := s.inbox.HandoffTarget(in.Item)
 	if !ok {
 		return ledger.ErrNoItem
 	}
 	if !in.Main {
-		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
+		allowed, err := s.inboxRefModelAllowed(ctx, r)
 		if err != nil {
 			return err
 		}
@@ -65,7 +66,7 @@ func (s *Service) validateQueuedHandoff(ctx context.Context, in queuedInboxHando
 			return record.ErrCannotReply
 		}
 	}
-	return handoffErr(s.inbox.QueuedHandoffRefusal(it, in.Session, in.ReviewGeneration, in.Version))
+	return handoffErr(s.inbox.QueuedHandoffRefusal(r, in.Session, in.ReviewGeneration, in.Version))
 }
 
 func (s *Service) deliverQueuedInboxHandoff(ctx context.Context, in queuedInboxHandoff, id string, device wireids.DeviceID) (interactiveTurnResult, error) {
@@ -81,7 +82,7 @@ func (s *Service) deliverQueuedInboxHandoff(ctx context.Context, in queuedInboxH
 		return interactiveTurnResult{Session: &proto.Session{MachineID: target.MachineID, SessionID: target.SessionID}}, err
 	}
 	if in.Session == nil {
-		started, err := s.launchAppConversation(ctx, appConversationStart{Start: StartParams{Text: in.Text, Images: in.Images, Origin: OriginUser, ClientMsgID: id}, Device: device})
+		started, err := s.launchAppConversation(ctx, appConversationStart{Start: StartParams{Text: in.Text, Images: in.Images, Origin: conversationhistory.OriginUser, ClientMsgID: id}, Device: device})
 		return interactiveTurnResult{Session: &started.Session, LauncherNote: started.LauncherNote}, err
 	}
 	to := *in.Session

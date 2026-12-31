@@ -47,7 +47,67 @@ func hasControlChar(s string) bool {
 
 // sanitizeBreak splits tokens and strips characters that can hide or reorder text in an error message.
 func sanitizeBreak(r rune) bool {
-	return r <= 0x20 || isUnsafeURLRune(r)
+	return r <= 0x20 || unicode.IsSpace(r) || isUnsafeURLRune(r)
+}
+
+// compactView drops every rune sanitizeBreak marks as well as U+FFFD replacement runes (from invalid UTF-8),
+// returning the remaining text and, for each byte of it, the start and end byte offsets of that byte's rune in s.
+// Offsets keep redaction boundaries aligned with s even when whitespace, controls, BiDi, invisible format characters,
+// or invalid UTF-8 bytes are inserted inside a scheme or delimiter.
+func compactView(s string) (view string, starts, ends []int) {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, w := utf8.DecodeRuneInString(s[i:])
+		if sanitizeBreak(r) || r == utf8.RuneError {
+			i += w
+			continue
+		}
+		start, end := i, i+w
+		b.WriteString(s[start:end])
+		for k := 0; k < w; k++ {
+			starts = append(starts, start)
+			ends = append(ends, end)
+		}
+		i = end
+	}
+	return b.String(), starts, ends
+}
+
+// asciiLower lowercases ASCII letters only, preserving exact byte offsets with s.
+func asciiLower(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// firstQueryFrag returns the earliest query or fragment delimiter index in lowerView[from:] (as an offset into
+// lowerView) and the visible marker ("?" or "#") to preserve in the redacted output, or (-1, "").
+func firstQueryFrag(lowerView string, from int) (int, string) {
+	sub := lowerView[from:]
+	best := -1
+	marker := ""
+	consider := func(idx int, m string) {
+		if idx >= 0 && (best < 0 || idx < best) {
+			best = idx
+			marker = m
+		}
+	}
+	consider(strings.IndexByte(sub, '?'), "?")
+	consider(strings.IndexByte(sub, '#'), "#")
+	consider(strings.Index(sub, "%3f"), "?")
+	consider(strings.Index(sub, "%23"), "#")
+	if best < 0 {
+		return -1, ""
+	}
+	return from + best, marker
 }
 
 func isSchemeStart(c byte) bool {
@@ -79,33 +139,40 @@ func schemePrefixLen(s string) int {
 }
 
 // redactSecrets removes credentials and query/fragment payloads from an invalid address before it is shown.
-// Passwords may contain '@', '%40', spaces, slashes, backslashes, '?' or '#'; splitting first, stopping at the
-// first scheme delimiter, or redacting the query before the userinfo would leak parts of them.
+// Passwords may contain '@', '%40', '%2540', spaces, slashes, backslashes, '?' or '#'; splitting first, stopping at
+// the first scheme delimiter, or redacting the query before the userinfo would leak parts of them. Delimiter and
+// scheme scans run on the compact view, so break characters or invalid UTF-8 inserted inside them cannot hide a
+// delimiter, and encoded query/fragment markers ('%3f', '%23') are handled alongside literal '?' and '#'.
 func redactSecrets(s string) string {
-	q := strings.IndexAny(s, "?#")
+	view, starts, ends := compactView(s)
+	lower := asciiLower(view)
+	q, qMark := firstQueryFrag(lower, 0)
 	uEnd := 0
-	if at := strings.LastIndexByte(s, '@'); at >= 0 {
+	if at := strings.LastIndexByte(lower, '@'); at >= 0 {
 		uEnd = at + 1
 	}
-	if idx := strings.LastIndex(s, "%40"); idx >= 0 && idx+3 > uEnd {
+	if idx := strings.LastIndex(lower, "%40"); idx >= 0 && idx+3 > uEnd {
 		uEnd = idx + 3
+	}
+	if idx := strings.LastIndex(lower, "%2540"); idx >= 0 && idx+5 > uEnd {
+		uEnd = idx + 5
 	}
 	if uEnd > 0 {
 		prefix := ""
-		if n := schemePrefixLen(s); n > 0 && n <= uEnd {
-			prefix = s[:n]
+		if n := schemePrefixLen(view); n > 0 && n <= uEnd {
+			prefix = s[:ends[n-1]]
 		}
 		if q >= 0 && q < uEnd {
 			return prefix + "[REDACTED]"
 		}
-		rest := s[uEnd:]
-		if rq := strings.IndexAny(rest, "?#"); rq >= 0 {
-			rest = rest[:rq] + string(rest[rq]) + "[REDACTED]"
+		restStart := ends[uEnd-1]
+		if rq, rMark := firstQueryFrag(lower, uEnd); rq >= 0 {
+			return prefix + "[REDACTED]@" + s[restStart:starts[rq]] + rMark + "[REDACTED]"
 		}
-		return prefix + "[REDACTED]@" + rest
+		return prefix + "[REDACTED]@" + s[restStart:]
 	}
 	if q >= 0 {
-		return s[:q] + string(s[q]) + "[REDACTED]"
+		return s[:starts[q]] + qMark + "[REDACTED]"
 	}
 	return s
 }

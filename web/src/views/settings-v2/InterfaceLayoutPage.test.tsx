@@ -70,6 +70,11 @@ import {
 } from "../chat/composer-saved-prompt-placements";
 import { CONVERSATION_CHAT_WIDTH, CONVERSATION_TASKS } from "../chat/conversation-header-placements";
 import {
+  LINK_ROUTING_CHOOSE_MACHINE,
+  LINK_ROUTING_REGION,
+  LINK_ROUTING_REMEMBER_RULE,
+} from "../link/link-routing-placements";
+import {
   SIDEBAR_PAGE_MANAGEMENT,
   WORKBENCH_REGIONS,
 } from "./interface-layout-catalog";
@@ -433,8 +438,9 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(69);
+    expect(WORKBENCH_REGIONS.length).toBe(71);
     for (const id of [
+      "core/link-routing",
       "core/conversation.header-actions",
       "core/conversation.header-overflow",
       "core/settings.meeting-auto-join",
@@ -453,6 +459,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/composer.attachments-menu",
       "core/conversation.checkpoint-fork",
       "core/conversation.background-drawer",
+      "core/conversation.queue-wait",
       "core/conversation.rewind",
       "core/conversation.compact-window",
       "core/model.agy-accounts",
@@ -522,11 +529,18 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/conversation.copy-session-id": "more",
       "core/conversation.delete": "more",
     });
+    const linkRoutingRegion = WORKBENCH_REGIONS.find((r) => r.id === LINK_ROUTING_REGION)!;
+    expect(linkRoutingRegion).toMatchObject({ domain: "chat", owner: "ui_placements", clients: ["web"], common: true });
+    expect(Object.fromEntries(linkRoutingRegion.items.map((i) => [i.id, i.defaultVisibility]))).toEqual({
+      [LINK_ROUTING_CHOOSE_MACHINE]: "hidden",
+      [LINK_ROUTING_REMEMBER_RULE]: "hidden",
+    });
     const detailRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/tasks.detail-toolbar")!;
     expect(Object.fromEntries(detailRegion.items.filter((i) => !i.hostProtected).map((i) => [i.id, i.defaultVisibility]))).toMatchObject({
       "core/tasks.role-pipeline": "hidden",
       "core/tasks.story-diagram": "hidden",
       "core/tasks.story-claim-link": "hidden",
+      "core/tasks.agent-steps": "hidden",
       "core/tasks.watch-info": "pinned",
     });
     const footerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/message.footer")!;
@@ -592,6 +606,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       ["core/navigation.sidebar-agents-archives", "hidden"],
       ["core/navigation.sidebar-agents-mark-all-seen", "hidden"],
       ["core/navigation.sidebar-agents-snoozed", "hidden"],
+      ["core/navigation.sidebar-agents-hidden", "hidden"],
     ]);
     const sidebarFooterRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-footer")!;
     expect(sidebarFooterRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
@@ -1135,6 +1150,71 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(seeded.patches[1].operations).toMatchObject([
       { op: "clear_override", target: { ...target, id }, leaf: "visibility" },
     ]);
+  });
+
+  it.each([
+    [LINK_ROUTING_CHOOSE_MACHINE, "Where to open picker"],
+    [LINK_ROUTING_REMEMBER_RULE, "Remember rule checkbox"],
+  ])("renders %s under core/link-routing and toggles between hidden and pinned", async (itemId, title) => {
+    const id = uIPlacementID(itemId);
+    const region = { scope: uIPlacementScope("web:regular"), region_id: uIPlacementRegionID(LINK_ROUTING_REGION) };
+    const recommendation: UIPlacementBucket = {
+      ...region,
+      entries: [
+        { id: uIPlacementID(LINK_ROUTING_CHOOSE_MACHINE), visibility: "hidden", binding: { hosts: ["web"] } },
+        { id: uIPlacementID(LINK_ROUTING_REMEMBER_RULE), visibility: "hidden", binding: { hosts: ["web"] } },
+      ],
+    };
+    const initial = makeSnapshot();
+    initial.recommendation.baseline.push(recommendation);
+    const savedPinned = makeSnapshot({
+      revision: "rev-2",
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "pinned" }] }],
+    });
+    savedPinned.recommendation = initial.recommendation;
+    savedPinned.layout.baseline.push({ ...region, entries: [{ id, visibility: "hidden", binding: { hosts: ["web"] } }] });
+    const savedHidden = makeSnapshot({
+      revision: "rev-3",
+      headerRegularOverrides: [{ ...region, entries: [{ id, visibility: "hidden" }] }],
+    });
+    savedHidden.recommendation = initial.recommendation;
+    savedHidden.layout.baseline.push({ ...region, entries: [{ id, visibility: "hidden", binding: { hosts: ["web"] } }] });
+    let responseCount = 0;
+    const seeded = await seedLivePlacements(initial, () => {
+      const next = responseCount === 0 ? savedPinned : savedHidden;
+      responseCount += 1;
+      seeded.setCurrent(next);
+      return Response.json(next);
+    });
+
+    await act(async () => root.render(<InterfaceLayoutPage />));
+    await flush();
+
+    const card = host.querySelector<HTMLElement>(`[data-feed-slot="${LINK_ROUTING_REGION}"]`);
+    expect(card).not.toBeNull();
+    const row = card!.querySelector<HTMLElement>(`[data-deck-row="${itemId}"]`);
+    expect(row?.textContent).toContain(title);
+    expect(row?.getAttribute("data-entry-source")).toBe("adoptable");
+    // Both controls keep their place: no reorder handles, and only pinned/hidden modes.
+    expect(card!.querySelector(".uil-drag-handle")).toBeNull();
+    expect(card!.querySelector(`[data-vis-btn="${itemId}:more"]`)).toBeNull();
+    expect(card!.querySelector<HTMLButtonElement>(`[data-vis-btn="${itemId}:hidden"]`)?.getAttribute("aria-pressed")).toBe("true");
+    expect(seeded.patches).toHaveLength(0);
+
+    await act(async () => card!.querySelector<HTMLButtonElement>(`[data-vis-btn="${itemId}:pinned"]`)!.click());
+    await flush();
+    expect(seeded.patches[0].operations).toMatchObject([
+      { op: "adopt_recommendation", confirmed: [{ target: { ...region, id }, leaf: "binding" }] },
+      { op: "set_visibility", target: { ...region, id }, visibility: "pinned" },
+    ]);
+    expect(card!.querySelector<HTMLButtonElement>(`[data-vis-btn="${itemId}:pinned"]`)?.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => card!.querySelector<HTMLButtonElement>(`[data-vis-btn="${itemId}:hidden"]`)!.click());
+    await flush();
+    expect(seeded.patches[1].operations).toEqual([
+      { op: "set_visibility", target: { ...region, id }, visibility: "hidden" },
+    ]);
+    expect(card!.querySelector<HTMLButtonElement>(`[data-vis-btn="${itemId}:hidden"]`)?.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("adopts chat width only on regular Web and previews the saved header action", async () => {
@@ -2606,6 +2686,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The two opt-in roundtable actions and the result links in Messages (#18605) add three.
     // The per-chat context window presets and apply-global button (#41052) add two.
     // The question outline pinned above conversations (core/conversation.question-outline, #38708) adds one.
+    // Extension panels in a conversation's header (core/conversation.extension-panels) adds one.
     // Message reactions add one opt-in footer entry.
     // Unadopted core/usage.task-outcomes entries (7 existing and 9 review controls) ship hidden in WEB_UI_PLACEMENTS_RELEASED.
     // The Standard template (#44011) hides seventeen more on a wide window.
@@ -2613,7 +2694,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Agent session snooze (core/agents.row-snooze + core/navigation.sidebar-agents-snoozed, #44352) adds two opt-in hidden entries.
     // Per-turn referenced memories capsule (core/message.turn-memory, #45551) adds one opt-in hidden entry.
     // Decision custom reply image picker button (core/conversation.decision-reply-images, #45841) adds one opt-in hidden entry.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("86");
+    // The Steps section of task detail (core/tasks.agent-steps, #49376) adds one opt-in hidden entry.
+    // A bot's other chats in the conversation header (core/conversation.bot-chats, #50239) starts hidden: 87 + 1 = 88.
+    // The opt-in direction to-do tree (core/navigation.conversation-direction-todo-tree, #45815) starts hidden: 88 + 1 = 89.
+    // The opt-in inline show-hidden-sessions toggle (core/navigation.sidebar-agents-hidden) starts hidden: 89 + 1 = 90.
+    // The opt-in per-computer work folder setting (core/devices.work-dir, #51147) starts hidden: 91 + 1 = 92.
+    // The hidden-by-default link routing picker controls (core/link-routing.choose-machine and
+    // core/link-routing.remember-rule) add two opt-in hidden entries: 92 + 2 = 94.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("94");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
@@ -2626,6 +2714,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-create-direction:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-direction-todo-tree:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.draft-preview:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.direction-handoff:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
@@ -2895,7 +2984,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const agentsPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(agentsPop).not.toBeNull();
     expect(agentsPop.dataset.popoverRegion).toBe("core/navigation.sidebar-agents");
-    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(10); // with the Snoozed section (#44352)
+    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(11); // with Snoozed (#44352) and Show hidden sessions
 
     await act(async () => {
       agentsPop.querySelector<HTMLButtonElement>('[data-rpop-vis="core/navigation.sidebar-history:hidden"]')!.click();

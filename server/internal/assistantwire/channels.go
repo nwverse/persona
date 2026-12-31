@@ -2,6 +2,7 @@ package assistantwire
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -193,7 +194,7 @@ const (
 	// ChannelsSend: {channel, ref, text, kind, reply_to?, ask?} → {message_id?}: one piece to the owner (retried with the same
 	// ref, but not with ask, a question's buttons); CodeCannotSend when there is nowhere to send to yet.
 	ChannelsSend = "channels.send"
-	// ChannelsEdit: {channel, message_id, text} → {}: the text of a message sent before, without its buttons (tried again).
+	// ChannelsEdit: {channel, work_receipt} to finish an indicator, or {channel, message_id, text} → {}: the text of a message sent before, without its buttons (tried again).
 	ChannelsEdit = "channels.edit"
 	// ChannelsTyping: {channel, on} → {}.
 	ChannelsTyping = "channels.typing"
@@ -222,6 +223,8 @@ const (
 	// CodeTryAgain: the assistant could not take an owner's message now (what it needs of the hub did not answer):
 	// the hub hands it over again, as after a cut-off call.
 	CodeTryAgain = "try_again"
+	// CodeNotChannelOwner: the call came from a program that does not own the channel any more. Nothing was kept or answered.
+	CodeNotChannelOwner = "permission_denied"
 )
 
 // ChannelReceive is channels.receive's params.
@@ -230,6 +233,10 @@ type ChannelReceive struct {
 	Message json.RawMessage `json:"message"` // channel.Message
 	// Action is the owner's action: what answers a card with this message passes it (InteractionsResolve).
 	Action string `json:"action,omitempty"`
+	// OwnerGeneration is the capability owner's generation (capabilitywire.Tenure) the program that made the call was
+	// started under. Only the manager sets it, for a channel with a declared successor. It has nothing to do with the
+	// conversation generation a receipt keeps.
+	OwnerGeneration int64 `json:"owner_generation,omitempty"`
 }
 
 // ChannelMessageID is a chat app's id of a message sent to a plugin's channel.
@@ -243,6 +250,8 @@ type ChannelPress struct {
 	Button    string           `json:"button"`
 	Confirmed bool             `json:"confirmed,omitempty"`
 	Action    string           `json:"action"`
+	// OwnerGeneration is ChannelReceive's.
+	OwnerGeneration int64 `json:"owner_generation,omitempty"`
 }
 
 type ChannelChatID string
@@ -343,8 +352,25 @@ type FeishuMessage struct {
 	// (#11803); FeishuFromGroupMention is the owner's top-level "@bot …" (empty thread_id) in an opted-in ordinary group;
 	// FeishuFromTopicAnswer is an unmentioned owner reply in a topic of a require_owner_mention group admitted solely to
 	// settle a waiting single-question card. "" for the usual two.
-	From string `json:"from,omitempty"`
+	From string             `json:"from,omitempty"`
+	Wake *FeishuMentionWake `json:"wake,omitempty"`
 }
+
+// FeishuMentionWake carries the owner question and untrusted data read by the mention connector.
+type FeishuMentionWake struct {
+	Question    string         `json:"question"`
+	LarkxChatID FeishuChatID   `json:"larkx_chat_id"`
+	ThreadID    FeishuThreadID `json:"thread_id,omitempty"` // verified open-platform thread, set by the hub
+	Quote       string         `json:"quote,omitempty"`
+	Context     string         `json:"context,omitempty"`
+	Images      []proto.Image  `json:"images,omitempty"`
+}
+
+// FeishuFromMentionWake is the paired owner's structured mention from LarkAgentX.
+const FeishuFromMentionWake = "mention_wake"
+
+// FeishuMentionWakeSynthetic identifies a read source with no open-platform anchor.
+func FeishuMentionWakeSynthetic(id string) bool { return strings.HasPrefix(id, "bw_") }
 
 // OwnerApprovalProof is the hub-authenticated location and exact text of an
 // owner's direct reply. It is returned only after the matching one-use owner

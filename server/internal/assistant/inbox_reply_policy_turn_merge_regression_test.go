@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -41,7 +42,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassificationLegacy
 			t.Errorf("test did not reach the post-classification / pre-delivery window: %+v", it)
 			return
 		}
-		_, _, suggestErr = h.Service.suggest(context.Background(), "s1", suggestIn{Kind: record.SuggestReply,
+		_, _, suggestErr = h.Service.suggest(context.Background(), "s1", assist.SuggestIn{Kind: record.SuggestReply,
 			Text: "Old turn text that predates the classified content", ProcessingTurn: oldTurn})
 	}
 	h.Service.handPass(context.Background())
@@ -107,7 +108,7 @@ func TestInboxReplyPolicyRemergeUndoPreUpgradeSurvivorKeepsMemberScopeLegacySche
 	h.Service.inbox.look().Items()[member.ID] = member
 	h.Service.inbox.look().Items()[newer.ID] = newer
 	survivor, _ := h.Service.inbox.Merge([]*record.InboxItem{old, newer}, time.Now())
-	if survivor != newer {
+	if survivor != h.Service.inboxRef(newer) {
 		h.Service.inbox.Release()
 		t.Fatalf("remerge survivor = %+v, want newer row", survivor)
 	}
@@ -139,7 +140,7 @@ func TestInboxReplyPolicyCollectionFollowMergedAppliesBothMembersNewestFirst(t *
 	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "new-member", Last: "new-1", At: base.Add(2 * time.Minute), Context: "Restricted newest member update"},
 		{Thread: "old-member", Last: "old-1", At: base.Add(time.Minute), Context: "Restricted older member update"},
-	}, time.Now())
+	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
 	if survivor.Count != 3 || !survivor.UpdatedAt.Equal(base.Add(2*time.Minute)) {
@@ -188,7 +189,7 @@ func TestInboxReplyPolicyOldTurnCannotPublishAfterNewContentClassification(t *te
 			t.Errorf("test did not reach the post-classification / pre-delivery window: %+v", it)
 			return
 		}
-		_, _, suggestErr = h.Service.suggest(context.Background(), "s1", suggestIn{Kind: record.SuggestReply,
+		_, _, suggestErr = h.Service.suggest(context.Background(), "s1", assist.SuggestIn{Kind: record.SuggestReply,
 			Text: "Old turn text that predates the classified content", ProcessingTurn: oldTurn})
 	}
 	h.Service.handPass(context.Background())
@@ -253,7 +254,7 @@ func TestInboxReplyPolicyRemergeUndoPreUpgradeSurvivorKeepsMemberScope(t *testin
 	h.Service.inbox.look().Items()[member.ID] = member
 	h.Service.inbox.look().Items()[newer.ID] = newer
 	survivor, _ := h.Service.inbox.Merge([]*record.InboxItem{old, newer}, time.Now())
-	if survivor != newer {
+	if survivor != h.Service.inboxRef(newer) {
 		h.Service.inbox.Release()
 		t.Fatalf("remerge survivor = %+v, want newer row", survivor)
 	}

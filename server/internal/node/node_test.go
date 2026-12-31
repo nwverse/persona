@@ -5,92 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
-
-func TestParseLaunchersSimple(t *testing.T) {
-	// `_claude_launchers` pads the name to 26 columns and the base URL to 40.
-	out := "claude                     " + strings.Repeat(" ", 40) + "默认\n" +
-		"cc_ds                      " + strings.Repeat(" ", 40) + "deepseek\n"
-	got := parseLaunchers(out)
-	// An older helper's display placeholder reads as no model on the wire, not as a model ID.
-	want := []proto.Launcher{
-		{Name: "claude"},
-		{Name: "cc_ds", Model: "deepseek"},
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestParseLaunchersWithBaseURL(t *testing.T) {
-	line := "cc_kimi"
-	if len(line) < 26 {
-		line += strings.Repeat(" ", 26-len(line))
-	}
-	base := "https://example.com/anthropic/api"
-	line += base + strings.Repeat(" ", 40-len(base)) + "kimi-latest"
-
-	got := parseLaunchers(line + "\n")
-	if len(got) != 1 {
-		t.Fatalf("got %+v", got)
-	}
-	if got[0].Name != "cc_kimi" || got[0].BaseURL != base || got[0].Model != "kimi-latest" {
-		t.Fatalf("unexpected launcher %+v", got[0])
-	}
-}
-
-// When the base URL overflows its 40-column field the two values run together; the parser keeps them as one string
-// rather than losing the line, and the name is still usable.
-func TestParseLaunchersBaseURLTooLong(t *testing.T) {
-	name := "cc_long" + strings.Repeat(" ", 26-len("cc_long"))
-	line := name + strings.Repeat("u", 50) + " model-x"
-	got := parseLaunchers(line + "\n")
-	if len(got) != 1 {
-		t.Fatalf("got %+v", got)
-	}
-	if got[0].Name != "cc_long" {
-		t.Fatalf("name = %q", got[0].Name)
-	}
-	if !strings.HasPrefix(got[0].BaseURL, "uuuu") {
-		t.Fatalf("base url = %q", got[0].BaseURL)
-	}
-	// Everything after column 66 is the model, including the tail of the overflowed URL.
-	if got[0].Model != "uuuuuuuuuu model-x" {
-		t.Fatalf("model = %q", got[0].Model)
-	}
-}
-
-func TestParseLaunchersDashMeansNoURL(t *testing.T) {
-	line := "claude"
-	if len(line) < 26 {
-		line += strings.Repeat(" ", 26-len(line))
-	}
-	line += "-" + strings.Repeat(" ", 39) + "sonnet"
-	got := parseLaunchers(line)
-	if len(got) != 1 || got[0].BaseURL != "" || got[0].Model != "sonnet" {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestParseLaunchersSkipsJunk(t *testing.T) {
-	out := "\n  \n_loading…\n123bad model\nok_1 \n"
-	got := parseLaunchers(out)
-	for _, l := range got {
-		if l.Name != "ok_1" && !shellcmd.NameRe.MatchString(l.Name) {
-			t.Fatalf("junk line accepted: %+v", l)
-		}
-	}
-	if len(got) != 1 || got[0].Name != "ok_1" {
-		t.Fatalf("got %+v", got)
-	}
-}
 
 // Pure Claude startup screen and key classifier tests live next to the
 // classifiers in agentexec/claude (trust_test.go, readyscreen_test.go).
@@ -128,26 +49,6 @@ func TestToolSummaryTruncatesLongInput(t *testing.T) {
 	}
 	if !strings.HasSuffix(got, "…") {
 		t.Fatalf("expected an ellipsis, got %q", got[len(got)-10:])
-	}
-}
-
-func TestShellQuote(t *testing.T) {
-	cases := map[string]string{
-		"/usr/local/bin/personad": "/usr/local/bin/personad",
-		"":                        "''",
-		"with space":              "'with space'",
-		"it's":                    `'it'\''s'`,
-		"$HOME":                   "'$HOME'",
-		"a;b":                     "'a;b'",
-		"a-b_c.d/e":               "a-b_c.d/e",
-		// a backslash outside the quotes, which fish would read as an escape inside them (#2867)
-		`C:\x`:  `'C:'\\'x'`,
-		`a\';#`: `'a'\\''\'';#'`,
-	}
-	for in, want := range cases {
-		if got := shellQuote(in); got != want {
-			t.Fatalf("shellQuote(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 
@@ -226,7 +127,7 @@ func TestParseClaudeVersion(t *testing.T) {
 		"\x1b]1337;RemoteHost=me@box\x07\x1b]1337;ShellIntegrationVersion=14;shell=zsh\x072.1.283 (Claude Code)\n": "2.1.283",
 		"\x1b[31mERROR\x1b[39m: gitstatus failed\n\x1b[32m2.1.300\x1b[39m (Claude Code)":                           "2.1.300",
 	} {
-		if got := parseClaudeVersion(out); got != want {
+		if got := nodekit.ParseClaudeVersion(out); got != want {
 			t.Errorf("%q: %q, want %q", out, got, want)
 		}
 	}

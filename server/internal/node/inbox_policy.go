@@ -5,8 +5,11 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/localpath"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,12 +23,6 @@ const (
 	inboxMemoryWriteRefusal = "Inbox conversations do not write to shared auto-memory; record conclusions in the knowledge base with kb_update instead."
 )
 
-// inboxPermissionMode accepts only the manager's dedicated AI-twin field. The pure rule lives
-// in inboxpolicy; this wrapper preserves the node call sites.
-func inboxPermissionMode(configured, current string, keepCurrent bool) string {
-	return inboxpolicy.PermissionMode(configured, current, keepCurrent)
-}
-
 // assistantOrigin is the manager-recorded origin for a model call. Session state covers Claude from before process
 // start and every resumed conversation; the process record covers Codex while its proc-* key is becoming a thread id.
 func (n *Node) assistantOrigin(id string) string {
@@ -37,26 +34,21 @@ func (n *Node) assistantOrigin(id string) string {
 // have changed since then and must not inherit directory-local assumptions made for the original assistant directory.
 func (n *Node) assistantOriginCwd(id string) (string, string) {
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.Origin != "" {
-			return st.Origin, st.Cwd
+		if st, ok := n.state.Get(id); ok && st.Origin() != "" {
+			return st.Origin(), st.Cwd()
 		}
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	read := func(p *assistantProc) (string, string) {
-		if p == nil {
-			return "", ""
-		}
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.origin, p.cwd
+	if idn, ok := n.processes.Local(id); ok {
+		return idn.Origin, idn.Cwd
 	}
-	if p := n.localAssistantProcLocked(id); p != nil {
-		return read(p)
-	}
-	for _, p := range n.processes.Keys() {
-		if p != nil && (p.id == id || p.cx != nil && p.cx.key == id) {
-			return read(p)
+	// The session and provisional lookups above miss a Codex process whose own
+	// id or connection key names this conversation under another entry.
+	for _, provisional := range n.processes.ProvisionalIdentities() {
+		idn := provisional.Identity()
+		if string(idn.ID) == id || idn.Key == id {
+			return idn.Origin, idn.Cwd
 		}
 	}
 	return "", ""
@@ -77,22 +69,14 @@ type inboxSecretEntry struct {
 	directory bool
 }
 
-// agySecretNames / agyInboxPolicyDirName are the canonical rule data owned by inboxpolicy.
-var agySecretNames = inboxpolicy.AgySecretNames
-
-const agyInboxPolicyDirName = inboxpolicy.AgyInboxPolicyDirName
-
 // inboxRuntimePolicy is the node-computed isolation policy delivered to the verified built-in
 // Antigravity companion. It is an alias so JSON field names stay identical.
 type inboxRuntimePolicy = inboxpolicy.RuntimePolicy
 
-// inboxOwnSteps is the asking conversation's own spilled-steps exception.
-type inboxOwnSteps = inboxpolicy.OwnSteps
-
 // inboxOwnStepsFor grants the exception to a read or in-file search asked by the Antigravity
 // conversation itself. Runtime/session parsing stays Node-specific; the path decision is in
 // inboxpolicy.
-func inboxOwnStepsFor(runtimeID, sessionID, toolName string) inboxOwnSteps {
+func inboxOwnStepsFor(runtimeID, sessionID, toolName string) inboxpolicy.OwnSteps {
 	return inboxpolicy.BuildOwnSteps(runtimeID == agyRuntimeID, toolName, func() (string, bool) { return agyConversationID(sessionID) })
 }
 
@@ -113,7 +97,7 @@ func (n *Node) inboxSecretDenyEntries(includeAgy bool) []inboxSecretEntry {
 	}
 	core := inboxpolicy.BuildSecretDenyEntries(inboxpolicy.SecretDenySpec{
 		Dir: n.dir, Home: n.home, DataSecrets: identity.DataSecrets, DataCredentialGlobs: identity.DataCredentialGlobs(),
-		DataSecretDirs: identity.DataSecretDirs, SecretDirs: secretDirs, SecretFiles: secretFiles,
+		DataSecretDirs: identity.DataSecretDirs, SecretDirs: machinefile.SecretHomeDirs, SecretFiles: machinefile.SecretHomeFiles,
 		AgyManagedProfileDir: identity.AgyManagedProfileDir, ClaudeDirs: claude, ClaudeSecretNames: claudeSecretNames,
 		CodexDirs: codex, CodexSecretNames: codexSecretNames, IncludeAgy: includeAgy, AgyRoots: agyRoots,
 	})
@@ -155,7 +139,7 @@ func (n *Node) assistantSharedMemoryDirs(cwds ...string) []string {
 	if n.home != "" {
 		assistantHome = identity.AssistantDir(n.home)
 	}
-	return inboxpolicy.BuildSharedMemoryDirs(n.dir, assistantHome, cwds, oneMemory, memoryKey, n.memoryDir, n.projectDirs())
+	return inboxpolicy.BuildSharedMemoryDirs(n.dir, assistantHome, cwds, nodeassistant.OneMemory, localext.MemoryKey, n.memoryOwner().Dir, n.projectDirs())
 }
 
 func (n *Node) inboxSharedMemoryDenyPaths(cwds ...string) []string {
@@ -171,10 +155,10 @@ func (n *Node) inboxPolicyEngine() *inboxpolicy.Engine {
 		inboxpolicy.WithResolver(func(p string) (string, error) {
 			real, err := n.realPath(p)
 			if err != nil {
-				if errors.Is(err, errOffLimits) {
+				if errors.Is(err, localpath.ErrOffLimits) {
 					return real, inboxpolicy.ErrOffLimits
 				}
-				if errors.Is(err, errTooManyLinks) {
+				if errors.Is(err, localpath.ErrTooManyLinks) {
 					return real, inboxpolicy.ErrTooManyLinks
 				}
 				return real, err
@@ -182,7 +166,7 @@ func (n *Node) inboxPolicyEngine() *inboxpolicy.Engine {
 			return real, nil
 		}),
 		inboxpolicy.WithOffLimits(func(p string) error {
-			if err := n.offLimits(p); err != nil && errors.Is(err, errOffLimits) {
+			if err := n.offLimits(p); err != nil && errors.Is(err, localpath.ErrOffLimits) {
 				return inboxpolicy.ErrOffLimits
 			}
 			return nil
@@ -230,12 +214,12 @@ func (n *Node) inboxSecretPathDeniedIn(rawPath, baseCwd string) bool {
 }
 
 func (n *Node) inboxSecretPathDeniedWithMode(rawPath, baseCwd string, recursive bool) bool {
-	return n.inboxSecretPathDeniedFor(inboxOwnSteps{}, rawPath, baseCwd, recursive)
+	return n.inboxSecretPathDeniedFor(inboxpolicy.OwnSteps{}, rawPath, baseCwd, recursive)
 }
 
 // inboxSecretPathDeniedFor is inboxSecretPathDeniedWithMode for a caller that knows which conversation asks: own lets
 // that conversation read its own spilled tool outputs and nothing else in the policy folder.
-func (n *Node) inboxSecretPathDeniedFor(own inboxOwnSteps, rawPath, baseCwd string, recursive bool) bool {
+func (n *Node) inboxSecretPathDeniedFor(own inboxpolicy.OwnSteps, rawPath, baseCwd string, recursive bool) bool {
 	return n.inboxPolicyEngine().SecretPathDeniedFor(own, rawPath, baseCwd, recursive)
 }
 
@@ -244,41 +228,18 @@ func (n *Node) resolveInboxBaseDir(raw, fallbackBase string) ([]string, bool) {
 }
 
 func (n *Node) inboxRuntimePermissionSecretDenied(toolName string, toolInput json.RawMessage, baseCwd string) bool {
-	return n.inboxRuntimePermissionSecretDeniedFor(inboxOwnSteps{}, toolName, toolInput, baseCwd)
+	return n.inboxRuntimePermissionSecretDeniedFor(inboxpolicy.OwnSteps{}, toolName, toolInput, baseCwd)
 }
 
 // inboxRuntimePermissionSecretDeniedFor is inboxRuntimePermissionSecretDenied with the asking conversation's own
 // spilled tool outputs readable (inboxOwnStepsFor decides whether the tool gets that).
-func (n *Node) inboxRuntimePermissionSecretDeniedFor(own inboxOwnSteps, toolName string, toolInput json.RawMessage, baseCwd string) bool {
+func (n *Node) inboxRuntimePermissionSecretDeniedFor(own inboxpolicy.OwnSteps, toolName string, toolInput json.RawMessage, baseCwd string) bool {
 	return n.inboxPolicyEngine().RuntimePermissionSecretDeniedFor(own, toolName, toolInput, baseCwd)
 }
 
-// Pure rule functions move to inboxpolicy; these aliases preserve the node package surface and
-// the existing white-box call sites and secgate option wiring.
-var (
-	inboxPathKey                 = inboxpolicy.PathKey
-	inboxDecodeFileURI           = inboxpolicy.DecodeFileURI
-	inboxJoinUncleaned           = inboxpolicy.JoinUncleaned
-	inboxExpandHomeUncleaned     = inboxpolicy.ExpandHomeUncleaned
-	inboxLiteralTildePresent     = inboxpolicy.LiteralTildePresent
-	inboxUncleanedCandidates     = inboxpolicy.UncleanedCandidates
-	inboxSensitiveVirtualRoot    = inboxpolicy.SensitiveVirtualRoot
-	inboxPathIsAncestorOfPattern = inboxpolicy.PathIsAncestorOfPattern
-	inboxDenyPatternMatches      = inboxpolicy.DenyPatternMatches
-	isInboxContentSearchTool     = inboxpolicy.IsContentSearchTool
-	isInboxTextEditTool          = inboxpolicy.IsTextEditTool
-	isInboxRecursiveSearchTool   = inboxpolicy.IsRecursiveSearchTool
-	isInboxFileOrSearchTool      = inboxpolicy.IsFileOrSearchTool
-	inboxPatternCheck            = inboxpolicy.PatternCheck
-	appendInboxStringOrSlice     = inboxpolicy.AppendStringOrSlice
-	collectInboxToolPaths        = inboxpolicy.CollectToolPaths
-	inboxOriginalAndResolved     = inboxpolicy.OriginalAndResolved
-	inboxReadDenyRule            = inboxpolicy.ReadDenyRule
-)
-
 // inboxLarkOutbound says whether a parsed command can make a Lark change or is too opaque to prove read-only. It runs
 // before configured allows, bypass-safe bot send/reply, and phone confirmation: none of those is an Inbox confirmation.
-func inboxLarkOutbound(cfg proto.AssistantLark, v larkVerdict, command string) bool {
+func inboxLarkOutbound(cfg proto.AssistantLark, v larkgate.LarkVerdict, command string) bool {
 	for _, c := range v.Calls {
 		if !larkgate.LarkCallRead(cfg.Gates, c) {
 			return true

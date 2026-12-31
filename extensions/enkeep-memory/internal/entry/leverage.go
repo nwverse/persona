@@ -535,6 +535,9 @@ func SetFastHot(e *Entry, day string) {
 	if e == nil || day == "" {
 		return
 	}
+	if d := e.LatestDisposition(); d != nil && day <= d.PendingDay {
+		return
+	}
 	e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, FlagFastHot) })
 	e.Flags = append(e.Flags, FlagFastHot+day)
 }
@@ -556,6 +559,11 @@ func IsFastHot(e *Entry, now time.Time, ttlDays int) bool {
 		ttlDays = 7
 	}
 	return now.Sub(t) <= time.Duration(ttlDays)*24*time.Hour
+}
+
+// IsPendingDisposition reports whether a live correction still needs a supervisor destination.
+func IsPendingDisposition(e *Entry) bool {
+	return e != nil && e.Live() && FastHotDay(e) != "" && e.ResolvedDisposition() == nil
 }
 
 // ColdStartEligible reports whether e qualifies for L0 cold-start fallback when its standing bucket has no L1 entries

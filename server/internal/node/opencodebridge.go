@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -129,7 +131,7 @@ var opencodeBridgeCommand = func(ctx context.Context, rh *RuntimeHost, opencodeB
 	}
 	args := light.OpencodeBridgeArgs(dir, rh.dialPath(), opencodeBin, instance, ownProgram())
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
+	cmd.Env = secgate.WithOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
@@ -140,6 +142,37 @@ func isOpencodeRuntimeHello(hello runtimeHello) bool {
 	return hello.Runtime == opencodeRuntimeID ||
 		strings.HasPrefix(hello.Runtime, opencodeRuntimeID+"-") ||
 		hello.Agent == opencodeAgent
+}
+
+// admit: an external opencode companion or plugin takes over from the built-in companion.
+func (b *opencodeBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, hello runtimeHello) (a companionAdmission, err error) {
+	if h.isDaemon() || !isOpencodeRuntimeHello(hello) {
+		return a, nil
+	}
+	named := hello.Runtime == opencodeRuntimeID
+	if instance := rh.builtinOpencodeInstance(); instance != "" && !(named && hello.Instance == instance) {
+		if named {
+			a.replaces = replacesInstance(instance)
+		}
+		err = a.takeOver(ctx, "opencode", &b.takeover, func() (*runtimeConn, bool) { return rh.opencodePeers(instance) }, cmp.Or(b.yieldGrace, opencodeYieldGrace), (*runtimeConn).waitAgyIdle)
+	}
+	if named {
+		a.registered = func() []string {
+			rh.noteOpencodeHello(hello.Instance)
+			return nil
+		}
+	}
+	return a, err
+}
+
+func (b *opencodeBridge) joined(rh *RuntimeHost, h *runtimeConn, _ runtimeHello) { b.left(rh, h) }
+
+func (b *opencodeBridge) left(rh *RuntimeHost, h *runtimeConn) bool {
+	if !h.isOpencodeRuntime() {
+		return false
+	}
+	rh.wakeOpencodeBridge()
+	return true
 }
 
 func (h *runtimeConn) isOpencodeRuntime() bool {

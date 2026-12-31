@@ -39,22 +39,27 @@ Files mentioning each type after stripping comments and string text with `script
   It imports only Foundation and os. The device idiom and hello dictionary stay in the host. The iOS, visionOS and
   watchOS apps, both share extensions and three widget targets consume the same product. Notification extensions do
   not need it. `PersonaWire` keeps its existing contracts. `PersonaCore` remains the Rust binding, **not** the app layer.
+- Second cut (#49263): `PersonaAppCore` owns only refresh scheduling. The iOS and visionOS apps and `PersonaTests`
+  link it directly. It imports only Foundation. The host decides which hub, query and mutation revision may publish.
+- Settings (#49264, #50042): the iOS and visionOS hosts share `PersonaSettings`. Field conversion imports only
+  Foundation. Chart geometry imports only `PersonaExtensionWire`, a product of the `PersonaWire` package. The hosts
+  still import that product directly for the chart inputs. Watch, widgets and shares do not link `PersonaSettings`.
 
 ## One row per pull request
 
 These are independent landing points, not a stack to merge together. Arrows mean *imports*. Start each row from
-current main, verify its consumers and merge before building on its API. Rows 3, 5, 6 and 8 can start without waiting
-for `AppModel` to move. Names after the first row are proposed package or target names.
+current main, verify its consumers and merge before building on its API. Rows 5, 6 and 8 can start without waiting
+for `AppModel` to move. Package and target names are proposals until their slice lands.
 
 | Slice | Boundary and dependency direction | Evidence specific to this cut |
 | --- | --- | --- |
 | 1. Client info | Host and mixed tests → `PersonaClientInfo` → system libraries. No package dependencies. | Header sanitization, protocol floors, version/channel and widget detection in SwiftPM; real request, hello and trace propagation in the host. |
-| 2. App scheduling | Host → `PersonaAppCore`: move `CoalescedRefresh` and `HintWindow`, retaining explicit `@MainActor`, injected time and cancellation. Owners still fence publication by hub and mutation revision. | Move `CoalescedRefreshTests`; keep `SessionRefreshTests` and `SessionHintsInSightTests` exercising the host. |
-| 3. Settings values | Settings host → `PersonaSettings` (logic target): start with `ExtensionFieldValues`. Pass the zone and day; keep picker bindings and translation in the host. | Move `ExtensionFieldValuesTests`: date and time round trips, bounds and ordered choices. |
-| 4. Settings geometry | `PersonaSettings` → `PersonaWire` for `ExtensionChartGeometry`; keep rendering and selection in the app. | `ExtensionChartGeometryTests` in the package; `DataChartSelectionTests` still in the host. |
-| 5. Chat composer | Chat host → `PersonaChat` (logic target): `ComposerBannerCoordinator` and its input values, not `ChatView` or the stores they came from. | Move `ComposerBannerCoordinatorTests`, including critical prompts and priority. |
+| 2. App scheduling | Host → `PersonaAppCore` → system libraries. `CoalescedRefresh` and `HintWindow` retain explicit `@MainActor`, injected time and cancellation. Owners still fence publication by hub and mutation revision. | `CoalescedRefreshTests` in SwiftPM; `SessionRefreshTests` and `SessionHintsInSightTests` exercise the host. |
+| 3. Settings values | Settings host → `PersonaSettings` for `ExtensionFieldValues`. Pass the zone and day; keep picker bindings and translation in the host. | `ExtensionFieldValuesTests` in SwiftPM: date and time round trips, bounds and ordered choices. |
+| 4. Settings geometry | Host → `PersonaSettings` → `PersonaExtensionWire` for `ExtensionChartGeometry`. `ExtensionChartV17`, `ExtensionComponents` and `DataChart` keep rendering and selection in the app. | `ExtensionChartGeometryTests` in SwiftPM cover gaps, stacks, axes and coordinates. `DataChartSelectionTests` stays in `PersonaTests`. |
+| 5. Chat composer | iOS and visionOS hosts → `PersonaChat` → Swift standard library (#49348). `ComposerBannerCoordinator` takes value inputs; `ChatView`, stores and rendering stay in the host. | `ComposerBannerCoordinatorTests` in SwiftPM cover each protected prompt, single-slot priority and which advisories yield. |
 | 6. Assistant start | Assistant host → `PersonaAssistant` (logic target): move `AssistantStartDecision`. Feed generation, operation and outcome in; perform navigation and haptics in the caller. | Split stale completion cases from `DictationControlRequestTests`; leave routing and real pending-state tests there. |
-| 7. Conversation order | `PersonaAssistant` takes generic rows and IDs. Keep `ConversationOrder.sorted`'s `Session` overload, persistence and optimistic writes in a host adapter. | Split `ConversationOrderTests` at the `Session` boundary; retain `ConversationArrangeTests` for concurrent writes and rollback. |
+| 7. Conversation order | `Persona`, `PersonaVision` and `PersonaTests` → `PersonaAssistant` → Foundation (#51112). `ConversationOrder` sorts generic rows and moves IDs. `ConversationArrange.swift` keeps the `Session` overload and optimistic writes to the hub. | SwiftPM `ConversationOrderTests` cover sorting, moves, filtered steps and drop offsets. The hosted suite checks `sessionID`, Recent and wire encoding. `ConversationArrangeTests` cover concurrent writes and rollback. |
 | 8. Identity | Extract `MachineRef` and `SessionKey` from `Models.swift` together into `PersonaWire` after separating host lookups. No new wire format or duplicate ID. | Pin grouped and default paths, decoding and older cache keys. Keep app navigation and restoration tests. |
 | 9. Stream pacing | `PersonaAppCore` → `PersonaWire` for keys. Move `DeltaPacer` with its clock inputs; keep transport, observation and publication inside the app. | Move pure `StreamPacingTests` cases, retain live reply and wake-order coverage. |
 | 10. Shared presentation | Extract the numeric metrics in `SidebarMetrics.swift` into a design target. Keep the `Theme.Sidebar` adapter in the host until `Theme` can move. Pass style and preference values down, never a singleton. | Keep token and isolation scans covering the new paths. Check watch availability, dynamic type and light/dark parity. |

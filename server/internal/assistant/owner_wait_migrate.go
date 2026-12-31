@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // judgeOwnerWaitOnly: t waits on the owner only because the done judge said so, the way versions before decision
@@ -12,11 +15,11 @@ import (
 // parked) are the supervisor's own and are not this.
 func judgeOwnerWaitOnly(t Todo) bool {
 	v := t.Supervision
-	if t.DoneAt != nil || v == nil || v.State != reviewNeedsUser || v.Waits == nil {
+	if t.DoneAt != nil || v == nil || v.State != todobook.ReviewNeedsUser || v.Waits == nil {
 		return false
 	}
 	r := triageLatestReview(v)
-	return r == nil || r.Verdict != reviewParked && r.At.Before(v.Waits.At)
+	return r == nil || r.Verdict != todobook.ReviewParked && r.At.Before(v.Waits.At)
 }
 
 // migrateOwnerWaits moves the owner waits earlier versions put straight in front of the owner (needs_user from the
@@ -33,7 +36,7 @@ func (s *Service) migrateOwnerWaits(ctx context.Context) []string {
 		}, func(v *Supervision) bool {
 			v.State = ""
 			if v.Round > 0 {
-				v.State = reviewRework
+				v.State = todobook.ReviewRework
 			}
 			return true
 		})
@@ -46,7 +49,7 @@ func (s *Service) migrateOwnerWaits(ctx context.Context) []string {
 		}
 		moved = append(moved, t.ID)
 		s.todoPushOver(t.ID) // the hub's needs_user push for it is over
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: t.Supervision.Waits.Work.UTC().Format(time.RFC3339Nano),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: t.Supervision.Waits.Work.UTC().Format(time.RFC3339Nano),
 			Detail: ownerWaitDetail(reason)})
 	}
 	if len(moved) > 0 {

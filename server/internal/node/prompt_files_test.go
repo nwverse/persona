@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -53,7 +55,7 @@ func TestPromptFilesBindExecutionAndFailBeforeDelivery(t *testing.T) {
 		t.Fatalf("resolve: %+v %v", selected, err)
 	}
 	for _, changed := range []string{strings.Replace(text, `launcher="claude"`, `launcher="other"`, 1), strings.Replace(text, `cwd="`+cwd+`"`, `cwd="/another"`, 1), strings.Replace(text, `machine="`+f.n.machineID+`"`, `machine="other"`, 1)} {
-		if _, err := f.n.assistantSend(ctx, "", cwd, "claude", changed, nil, "default", "", modelExecution{}); err == nil {
+		if _, err := f.n.admitAssistant(ctx, assistantMessage{cwd: cwd, launcher: "claude", text: changed, mode: "default"}, modelExecution{}); err == nil {
 			t.Fatal("stale selection delivered")
 		}
 	}
@@ -84,7 +86,7 @@ func TestPromptFilesBindExecutionAndFailBeforeDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := f.file("stdin.jsonl")
-	if _, err := f.n.assistantSend(ctx, id, cwd, "claude", text, nil, "default", "", modelExecution{}); err == nil {
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: "claude", text: text, mode: "default"}, modelExecution{}); err == nil {
 		t.Fatal("deleted file delivered")
 	}
 	if f.file("stdin.jsonl") != before {
@@ -114,7 +116,7 @@ func TestAssistantContentMatchesFileAudienceRefusals(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := newUUID()
-			f.n.state.put(id, sessionState{Cwd: cwd, Launcher: "claude", Guest: tc.guest, Origin: tc.storedOrigin, OriginKnown: true})
+			recordtest.Put(f.n.state, id, recordtest.Row{Cwd: cwd, Launcher: "claude", Guest: tc.guest, Origin: tc.storedOrigin, OriginKnown: true})
 			params := map[string]any{"session_id": id, "cwd": cwd, "launcher": "claude", "text": selection,
 				"origin": tc.rawOrigin, "origin_known": tc.originKnown, "public": tc.public, "task_execution": true, "task_input": true}
 			_, checkErr := nodeCall(t, f.n, "assistant.content", params)
@@ -151,7 +153,7 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.mu.Lock()
-	spare := n.spare
+	spare := n.processes.Spare()
 	n.mu.Unlock()
 	if spare == nil {
 		t.Fatal("missing warm spare")
@@ -165,12 +167,12 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	_, err := nodeCall(t, n, "assistant.send", send)
 	assertFileRefusalDelivery(t, err)
 	n.mu.Lock()
-	stillSpare := n.spare == spare
+	stillSpare := n.processes.Spare() == spare
 	n.mu.Unlock()
-	if !stillSpare || !spare.alive() || f.proc(spare.id) != nil {
+	if !stillSpare || !spare.Alive() || f.proc(spare.ID()) != nil {
 		t.Fatal("rejected send moved the warmed process into the conversation registry")
 	}
-	if _, ok := n.state.get(spare.id); ok {
+	if _, ok := recordtest.Get(n.state, spare.ID()); ok {
 		t.Fatal("rejected send persisted the spare as a conversation")
 	}
 
@@ -178,7 +180,7 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	send["new_session_id"] = coldID
 	_, err = nodeCall(t, n, "assistant.send", send)
 	assertFileRefusalDelivery(t, err)
-	if _, ok := n.state.get(coldID); ok || f.proc(coldID) != nil {
+	if _, ok := recordtest.Get(n.state, coldID); ok || f.proc(coldID) != nil {
 		t.Fatal("rejected cold start left a conversation")
 	}
 	delete(send, "new_session_id")
@@ -192,7 +194,7 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	var started struct {
 		ID string `json:"session_id"`
 	}
-	if err := json.Unmarshal(reply, &started); err != nil || started.ID != spare.id || f.proc(spare.id) != spare {
+	if err := json.Unmarshal(reply, &started); err != nil || started.ID != spare.ID() || f.proc(spare.ID()) != spare {
 		t.Fatalf("valid selection did not reuse the spare: %s (%v)", reply, err)
 	}
 	f.idle(t, started.ID)
@@ -203,7 +205,7 @@ func TestPromptFileRefusalKeepsWarmSpareAndConversationState(t *testing.T) {
 	send["session_id"], send["origin"] = started.ID, "channel"
 	_, err = nodeCall(t, n, "assistant.send", send)
 	assertFileRefusalDelivery(t, err)
-	st, ok := n.state.get(started.ID)
+	st, ok := recordtest.Get(n.state, started.ID)
 	if !ok || st.Origin != "task" || f.proc(started.ID) != spare || f.file("stdin.jsonl") != sent {
 		t.Fatal("rejected selection changed the existing conversation or delivered another turn")
 	}
@@ -245,17 +247,12 @@ func TestPromptFilesLocalBuiltinAgyValidationAndDelivery(t *testing.T) {
 	n.dir = filepath.Join(n.home, ".persona")
 	assistantHub(hub)
 	fr, conn := dialBuiltinAgyForPromptFiles(t, n, "builtin-files-1", nil)
-	if !n.runtimeSupportsPromptFiles(conn) {
-		t.Fatal("verified local built-in agy should satisfy runtimeSupportsPromptFiles")
+	if !n.promptFilesSupported(conn) {
+		t.Fatal("verified local built-in agy should satisfy the localPromptFiles capability")
 	}
 
 	// Register a Persona-managed agy launcher backed by the same verified built-in companion.
-	n.managed.mu.Lock()
-	if n.managed.byID == nil {
-		n.managed.byID = map[string]proto.ManagedLauncher{}
-	}
-	n.managed.byID["my-agy"] = proto.ManagedLauncher{Name: "my-agy", Agent: agyAgent}
-	n.managed.mu.Unlock()
+	n.setManaged(append(n.managed.Entries(), proto.ManagedLauncher{Name: "my-agy", Agent: agyAgent}))
 
 	cwd := resolved(t, t.TempDir())
 	notesPath := filepath.Join(cwd, "notes.txt")
@@ -411,8 +408,8 @@ func TestPromptFilesLocalBuiltinAgyValidationAndDelivery(t *testing.T) {
 	// 7. Existing guest, service_tier, and config_dir rejections stay untouched on built-in agy.
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
 		"cwd": cwd, "launcher": "agy", "text": "hello", "guest": map[string]any{"tools": []string{"lark_agent_reply"}},
-	}); err == nil || !strings.Contains(err.Error(), errGuestAgent.Error()) || refusalCode(err) != "visitor_unsupported" {
-		t.Fatalf("guest on built-in agy: got %v, want %v", err, errGuestAgent)
+	}); err == nil || !strings.Contains(err.Error(), assistantguest.ErrAgent.Error()) || refusalCode(err) != "visitor_unsupported" {
+		t.Fatalf("guest on built-in agy: got %v, want %v", err, assistantguest.ErrAgent)
 	}
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
 		"cwd": cwd, "launcher": "agy", "text": normalPrompt, "task_input": true, "service_tier": "fast",
@@ -468,9 +465,9 @@ func TestPromptFilesLocalBuiltinAgyAudienceAndPathGuards(t *testing.T) {
 
 	// 1. Audience refusals MUST run BEFORE runtime handling (guest, public, originInbox).
 	inboxSession := "agy-inbox-existing"
-	n.state.put(inboxSession, sessionState{Cwd: cwd, Launcher: "agy", Origin: originInbox, OriginKnown: true})
+	recordtest.Put(n.state, inboxSession, recordtest.Row{Cwd: cwd, Launcher: "agy", Origin: originInbox, OriginKnown: true})
 	guestSession := "agy-guest-existing"
-	n.state.put(guestSession, sessionState{Cwd: cwd, Launcher: "agy", Guest: []string{"lark_agent_reply"}})
+	recordtest.Put(n.state, guestSession, recordtest.Row{Cwd: cwd, Launcher: "agy", Guest: []string{"lark_agent_reply"}})
 	if err := fr.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": inboxSession, "cwd": cwd, "agent": agyAgent, "started_by_persona": true, "status": "idle"},
 		{"session_id": guestSession, "cwd": cwd, "agent": agyAgent, "started_by_persona": true, "status": "idle"},
@@ -662,9 +659,7 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 		assistantHub(hub)
 		cwd := resolved(t, t.TempDir())
 		writeFile(t, filepath.Join(cwd, "notes.txt"), "data")
-		n.managed.mu.Lock()
-		n.managed.byID = map[string]proto.ManagedLauncher{"my-agy": {Name: "my-agy", Agent: agyAgent}}
-		n.managed.mu.Unlock()
+		setManagedEntries(n, map[string]proto.ManagedLauncher{"my-agy": {Name: "my-agy", Agent: agyAgent}})
 
 		for _, launcher := range []string{"agy", "my-agy"} {
 			sel := makeSelection(n.machineID, cwd, launcher)
@@ -715,9 +710,9 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 			_, _, ok3 := n.runtimes.rowOf("agy-own-1")
 			return ok1 && ok2 && ok3
 		})
-		n.state.put("agy-remote-latched", sessionState{Cwd: cwd, Launcher: "agy", RemoteAgent: true})
+		recordtest.Put(n.state, "agy-remote-latched", recordtest.Row{Cwd: cwd, Launcher: "agy", RemoteAgent: true})
 		claudeID := newUUID()
-		n.state.put(claudeID, sessionState{Cwd: cwd, Launcher: "claude"})
+		recordtest.Put(n.state, claudeID, recordtest.Row{Cwd: cwd, Launcher: "claude"})
 
 		for _, tc := range []struct {
 			name            string
@@ -786,9 +781,7 @@ func TestPromptFilesManagedAgyStrictMultiTurnAndCwdDriftAndSecrets(t *testing.T)
 		n, hub := runtimeNode(t)
 		n.machineID = "box"
 		assistantHub(hub)
-		n.managed.mu.Lock()
-		n.managed.byID = map[string]proto.ManagedLauncher{"my-agy": {Name: "my-agy", Agent: agyAgent}}
-		n.managed.mu.Unlock()
+		setManagedEntries(n, map[string]proto.ManagedLauncher{"my-agy": {Name: "my-agy", Agent: agyAgent}})
 		host, _ := dialBuiltinAgyForPromptFiles(t, n, "managed-strict-inst", nil)
 
 		cwdA := resolved(t, t.TempDir())
@@ -877,7 +870,7 @@ func TestPromptFilesManagedAgyStrictMultiTurnAndCwdDriftAndSecrets(t *testing.T)
 			_, _, ok := n.runtimes.rowOf("agy-asst-drift-1")
 			return ok
 		})
-		n.state.put("agy-asst-drift-1", sessionState{Cwd: asstDir, Launcher: "my-agy", RuntimeAssistant: true})
+		recordtest.Put(n.state, "agy-asst-drift-1", recordtest.Row{Cwd: asstDir, Launcher: "my-agy", RuntimeAssistant: true})
 
 		selDrift := fmt.Sprintf(`<persona-context kind="file" path="other.txt" machine="%s" cwd="%s" launcher="my-agy" runtime="">Other</persona-context>`+"\n\nDrift", n.machineID, cwdB)
 		_, err = nodeCall(t, n, "assistant.content", map[string]any{

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -100,8 +101,8 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 		reviews         []TaskReview
 	}{
 		{name: "active open todo"},
-		{name: "second active open todo", state: reviewParked, second: true, reviews: []TaskReview{{Verdict: reviewParked, Until: time.Now().Add(time.Hour), WaitingOn: parkExternalEvent}}},
-		{name: "user acceptance", state: reviewUserCheck, reviews: []TaskReview{{Verdict: reviewUserCheck, UserCheck: true}}},
+		{name: "second active open todo", state: todobook.ReviewParked, second: true, reviews: []TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}},
+		{name: "user acceptance", state: todobook.ReviewUserCheck, reviews: []TaskReview{{Verdict: todobook.ReviewUserCheck, UserCheck: true}}},
 		{name: "missing todo row", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,7 +151,7 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	s.todos.activeBySession[key] = todo.ID
 	td.Origin, td.Phase, td.DoneAt = "conv1", assistantwire.TaskPhaseDone, nil
 	td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: now.Add(time.Hour)}
-	td.Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{At: now, Verdict: reviewParked, Until: now.Add(time.Hour), WaitingOn: parkExternalEvent}}}
+	td.Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}}
 	s.todos.mu.Unlock()
 	if got := s.doneTaskAgents(); len(got) != 0 {
 		t.Fatalf("phase=done with done_at=null was treated as completed: %+v", got)
@@ -164,14 +165,14 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, idleSeen{key: old, idlePrimed("box"): now})
 	assertFakeRetired(t, f, "session-a")
-	if cur, ok := s.openTodoOfAgent("box", "session-a"); !ok || cur.ID != todo.ID {
+	if cur, ok := s.todos.activeTodo([2]string{"box", "session-a"}); !ok || cur.ID != todo.ID {
 		t.Fatalf("retirement cut the resume link: todo=%q active=%v", todo.ID, ok)
 	}
 	row.Status, row.PaneID = proto.StatusOffline, ""
 	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
 	f.setSessions("box", row)
 	s.orphanWatch(ctx, now.Add(3*time.Minute))
-	cur, _ := s.openTodoOfAgent("box", "session-a")
+	cur, _ := s.todos.activeTodo([2]string{"box", "session-a"})
 	if o, ok := s.orphans.Snapshot(todo.ID); ok {
 		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
 	}
@@ -211,7 +212,7 @@ func TestIdleCloseRetiresNonPaneRuntimesAndProtectsUnsafeSessions(t *testing.T) 
 	}
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID, v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "desktop-agy-main", "box", "desktop-agy-sup", "box"
-		v.PinnedConversations = []assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}}
+		v.Lists.SetPins([]assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}})
 	})
 	s.agentPrefs().SetPins(assistantwire.Pins{Sessions: []string{"box/agy-alias-pin"}})
 	putTodo(s, Todo{ID: "todo-open", Origin: "conv1", UpdatedAt: now, Agents: []TodoAgent{{MachineID: "box", SessionID: "desktop-agy-todo"}}})

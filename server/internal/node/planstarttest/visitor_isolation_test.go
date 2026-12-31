@@ -627,7 +627,7 @@ func TestVisitorAssistantIsolationReloadAndOwnerParity(t *testing.T) {
 		Visitor bool `json:"visitor"`
 	}
 	if json.Unmarshal(rawSaved, &persisted) != nil || !persisted.Visitor {
-		t.Fatalf("persisted sessionState for %s missing visitor=true: %s", visID, rawSaved)
+		t.Fatalf("persisted session record for %s missing visitor=true: %s", visID, rawSaved)
 	}
 
 	// 3. Owner assistant start on the exact same node adopts/runs with owner built-ins and auto-memory intact.
@@ -2115,7 +2115,7 @@ func TestVisitorAnswerUnderOwnerAgySessionLeavesItRunning(t *testing.T) {
 	}
 }
 
-// Nit 2: visitor Codex assistant conversations set assistantProc.visitor at spawn time so they are exempt
+// Nit 2: visitor Codex assistant conversations are marked a visitor's at spawn time so they are exempt
 // from #38658's Space decisions_query requirement, while owner Space conversations on Codex stay refused.
 func TestVisitorCodexSpaceToolsExemption(t *testing.T) {
 	for _, visitor := range []bool{false, true} {

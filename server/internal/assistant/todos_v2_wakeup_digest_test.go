@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -50,7 +53,7 @@ func TestTodosV2WakeupUnblockedDigest(t *testing.T) {
 				upstream = newMergeTrainTask(t, s, "Upstream change", url)
 				upstreams[url] = upstream
 			}
-			if err := s.applyPRStatus(t.Context(), upstream, TodoPRStatus{URL: url, State: "merged", CheckedAt: time.Now().UTC()}); err != nil {
+			if err := s.applyPRStatus(t.Context(), upstream, stages.TodoPRStatus{URL: url, State: "merged", CheckedAt: time.Now().UTC()}); err != nil {
 				t.Fatal(err)
 			}
 			sendV2WakeupDigest(t, s)
@@ -91,8 +94,8 @@ func TestTodosV2WakeupAcceptanceCoalescesAfterDigest(t *testing.T) {
 		}
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		after := s.supervise.pending[dep.ID+"|"+sigTodoReady]
-		unblocked := s.supervise.pending[dep.ID+"|"+sigBlockersUnblocked]
+		after := s.supervise.pending[dep.ID+"|"+supervisequeue.SigTodoReady]
+		unblocked := s.supervise.pending[dep.ID+"|"+supervisequeue.SigBlockersUnblocked]
 		checkedAtUnblock = strings.HasPrefix(after.Key, "after:") && unblocked.Key == ""
 	})
 	if closed, err := s.reviewDoneTodo(ctx, pre.ID, "accepted", true); err != nil || !closed {
@@ -136,12 +139,12 @@ func TestTodosV2WakeupDiscardsPersistedMergeTrainPromotion(t *testing.T) {
 	setTodosV2Enabled(t, s, true)
 	first := newMergeTrainTask(t, s, "First PR", "https://github.com/example/app/pull/471")
 	next := newMergeTrainTask(t, s, "Next PR", "https://github.com/example/app/pull/472")
-	observeMergeTrainPR(t, s, first, TodoPRStatus{State: "merged"})
-	observeMergeTrainPR(t, s, next, TodoPRStatus{State: "open"})
-	g := superviseSignal{Todo: next.ID, Kind: sigMergeTrainTurn, Key: "old-turn", PRURL: next.PRURL, To: "conv1",
-		MergeTrainTurn: &mergeTrainTurnWake{RepoKey: "github.com/example/app", PreviousPRURL: first.PRURL, PreviousState: "merged"}}
+	observeMergeTrainPR(t, s, first, stages.TodoPRStatus{State: "merged"})
+	observeMergeTrainPR(t, s, next, stages.TodoPRStatus{State: "open"})
+	g := supervisequeue.Signal{Todo: next.ID, Kind: supervisequeue.SigMergeTrainTurn, Key: "old-turn", PRURL: next.PRURL, To: "conv1",
+		MergeTrainTurn: &supervisequeue.MergeTrainTurnWake{RepoKey: "github.com/example/app", PreviousPRURL: first.PRURL, PreviousState: "merged"}}
 	// Model an already-queued digest saved by an older manager.
-	msg := relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{g}), Text: "Previous PR merged"}
+	msg := relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), Text: "Previous PR merged"}
 	if _, stale, keep, _ := s.recheckQueuedDigestDetailed(t.Context(), "conv1", msg); !stale || keep {
 		t.Fatalf("retired promotion: stale=%v keep=%v", stale, keep)
 	}
@@ -211,7 +214,7 @@ func TestTodosV2WakeupQueuedUnblockRechecksCurrentBlockers(t *testing.T) {
 	url := "https://github.com/example/app/pull/481"
 	mustAddTodoBlocker(t, ctx, s, waiter.ID, todoBlockerKindPRMerged, url, "")
 	upstream := newMergeTrainTask(t, s, "Upstream change", url)
-	if err := s.applyPRStatus(ctx, upstream, TodoPRStatus{URL: url, State: "merged", CheckedAt: time.Now().UTC()}); err != nil {
+	if err := s.applyPRStatus(ctx, upstream, stages.TodoPRStatus{URL: url, State: "merged", CheckedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
 	sendV2WakeupDigest(t, s)
@@ -221,7 +224,7 @@ func TestTodosV2WakeupQueuedUnblockRechecksCurrentBlockers(t *testing.T) {
 	mustAddTodoBlocker(t, ctx, s, waiter.ID, todoBlockerKindPRMerged, "https://github.com/example/app/pull/482", "")
 	f.setSessions("server", idle)
 	drainRelayTest(t, s, idle)
-	if got := wakeupDigests(f, "conv1", waiter.ID, "blockers_unblocked"); len(got) != 0 || s.queuedFor("conv1") != 0 {
+	if got := wakeupDigests(f, "conv1", waiter.ID, "blockers_unblocked"); len(got) != 0 || s.relays.QueueCount("conv1") != 0 {
 		t.Fatalf("a new active blocker must retract the waiting digest entry, got %q", got)
 	}
 }

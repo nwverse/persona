@@ -282,9 +282,12 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 	if !wokeNew {
 		t.Fatalf("expected wake delivery into a new conversation, got sends: %+v", sends)
 	}
-	origins, _ := f.Service.conversationOrigins() // the conversation the wake started is the watch's
-	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" || origins[newWakeSession].ref != string(gotNew.ID) {
-		t.Fatalf("new conversation %s (origin %+v) wake = %+v/live=%v, want %q/live=true on server", newWakeSession, origins[newWakeSession], mark, live, gotNew.ID)
+	started, _ := f.Service.origins().Of(t.Context(), newWakeSession) // the conversation the wake started is the watch's
+	if watchID, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || watchID != gotNew.ID || started.Ref() != string(gotNew.ID) {
+		t.Fatalf("new conversation was not marked as the watch wake: watch=%q live=%v started=%s", watchID, live, started.Ref())
+	}
+	if _, live := f.Service.activeExternalWatchWake("another-machine", newWakeSession, now); live {
+		t.Fatal("the wake mark was accepted on another machine")
 	}
 
 	// When the originating conversation is gone, wake falls back to starting a new conversation.
@@ -506,7 +509,7 @@ func TestInboxConnectorEventCarriesTheNewestMessageFullTextOnce(t *testing.T) {
 		thing := connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Title: "Ops chat", Preview: clipRunesTo(long, 200),
 			LastText: lastText, Mentioned: true, Last: "om_1", At: time.Now(), Tags: []connector.Tag{{Key: connector.TagChat, Value: "oc_example"}}}
 		h.Service.inbox.Hold()
-		h.Service.inbox.bare().ApplyConnector("larkx", "LarkX", []connector.InboxThing{thing}, time.Now())
+		h.Service.inbox.bare().ApplyConnector("larkx", "LarkX", []connector.InboxThing{thing}, time.Now(), false)
 		it := h.Service.inbox.look().Items()[source.ItemID("larkx", thing.Thread, thing.Last)]
 		h.Service.inbox.Release()
 		if it == nil || len(it.CapturedMoves()) != 1 || it.CapturedMoves()[0].Body != lastText || it.CapturedMoves()[0].Summary != thing.Preview || !slices.Equal(it.CapturedMoves()[0].Mentions, []string{w.ExternalMentionMe}) {

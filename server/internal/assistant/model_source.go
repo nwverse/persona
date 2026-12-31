@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -39,15 +38,11 @@ func (s *Service) conversationModelSource(ctx context.Context, machine, id strin
 		source.Role = "background"
 		return source
 	}
-	s.origins.mu.Lock()
 	var origin, ref string
-	originsKnown := s.originsLocked(ctx)
-	if originsKnown {
-		if o := s.origins.m[id]; o != nil && (o.MachineID == "" || o.MachineID == machine) {
-			origin, ref = o.Origin, o.Ref
-		}
+	o, originsKnown := s.origins().Of(ctx, id)
+	if o.Names(machine) {
+		origin, ref = o.Kind(), o.Ref()
 	}
-	s.origins.mu.Unlock()
 	c, ok := s.session(ctx, machine, id)
 	return models.ClassifyConversationSource(id, originsKnown, origin, ref, func(r string) string {
 		if task, ok := s.schedule().ScheduledTask(ctx, r); ok {
@@ -72,20 +67,5 @@ func (s *Service) modelSourceTodo(ctx context.Context, machine, id string) strin
 	if s.ensureTodosLoaded(ctx) != nil {
 		return ""
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if todo := s.todos.activeBySession[[2]string{machine, id}]; todo != "" {
-		return todo
-	}
-	// A completed task still owns its Agent's subsequent requests until it is reassigned.
-	var latest time.Time
-	var found string
-	for _, todo := range s.todos.todos {
-		for _, agent := range todo.Agents {
-			if agent.MachineID == machine && agent.SessionID == id && (found == "" || agent.LinkedAt.After(latest) || agent.LinkedAt.Equal(latest) && todo.ID > found) {
-				found, latest = todo.ID, agent.LinkedAt
-			}
-		}
-	}
-	return found
+	return s.todos.workOwnerID([2]string{machine, id})
 }
