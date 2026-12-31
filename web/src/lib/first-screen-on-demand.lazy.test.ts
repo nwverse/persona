@@ -116,4 +116,20 @@ describe("first-screen code loaded on demand", () => {
     expect(read("./mac-chrome.ts")).not.toMatch(valueImport("mac-contour"));
     expect(read("../views/shell/overlays/MacChrome.tsx")).toMatch(valueImport("mac-contour"));
   });
+
+  it("keeps rare chat rows, forward bubble body, and collapsed model summary off the first screen", () => {
+    const segment = read("../views/chat/SegmentView.tsx");
+    for (const mod of ["ModelChangeDivider", "SideRequestLabel", "ForwardCard"]) {
+      expect(segment, mod).not.toMatch(valueImport(mod));
+    }
+    expect(read("../views/shell/chat/Composer.tsx")).not.toMatch(valueImport("ForwardCard"));
+    expect(read("../views/shell/chat/Messages.tsx")).not.toMatch(valueImport("FoldedReport"));
+    expect(read("../views/shell/chat/ChatView.tsx")).not.toMatch(valueImport("CollapsedComposerModel"));
+    expect(read("../views/shell/chat/ChatView.tsx")).not.toMatch(valueImport("forward"));
+    expect(read("../views/shell/chat/ForwardHost.tsx")).not.toMatch(valueImport("forward"));
+    const afterPaint = read("../views/after-paint.tsx");
+    for (const spec of ['import("./chat/ModelChangeDivider")', 'import("./chat/SideRequestLabel")', 'import("./chat/CollapsedComposerModel")', 'import("./chat/PeerMessages")', 'import("./chat/ForwardCard")']) {
+      expect(afterPaint, spec).toContain(spec);
+    }
+  });
 });
