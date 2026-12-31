@@ -12,7 +12,7 @@ import (
 
 // SuggestState is the outcome of the item-state part of a suggestion check. The root maps the non-OK values to its
 // tool-facing errors, keeping the existing wording and error classes.
-type SuggestState int
+type SuggestState = int
 
 const (
 	SuggestStateOK SuggestState = iota
