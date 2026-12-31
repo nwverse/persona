@@ -97,15 +97,14 @@ func (port briefTodoPort) buildWorkspaceBoard(ctx context.Context, query modapi.
 		endBuild(-1)
 		return nil, err
 	}
-	matched, keptFacts := workspace.FilterBoardRows(ctx, query, read.rows, read.facts, read.now, func(i int, row listedTodo) workspace.BoardFilterRow {
-		info := workspace.BoardFilterRow{Listed: read.tasks[i].listed, DirectionID: modapi.WorkspaceDirectionID(row.EffectiveDirectionID), Repos: read.repos[row.ID], HasOwner: row.Responsible != nil, Notes: row.Notes}
-		if query.StaleAfter != 0 {
-			info.Section, _ = classifyBoardSection(row)
-			if sv := row.Supervision; sv != nil && sv.Progress != nil {
-				info.ReportedAt, info.ProgressLine, info.ProgressText = sv.Progress.At, sv.Progress.Line, sv.Progress.Text
-			}
+	matched, keptFacts := workspace.FilterBoardRows(ctx, query, read.rows, read.facts, read.now, func(i int, row listedTodo) (bool, modapi.WorkspaceDirectionID, []repository.TaskRepository) {
+		return read.tasks[i].listed, modapi.WorkspaceDirectionID(row.EffectiveDirectionID), read.repos[row.ID]
+	}, func(row listedTodo) (assistantwire.TodoBoardSectionKey, time.Time, string, string, bool, string) {
+		section, _ := classifyBoardSection(row)
+		if sv := row.Supervision; sv != nil && sv.Progress != nil {
+			return section, sv.Progress.At, sv.Progress.Line, sv.Progress.Text, row.Responsible != nil, row.Notes
 		}
-		return info
+		return section, time.Time{}, "", "", row.Responsible != nil, row.Notes
 	}, func(row *listedTodo) { row.ChildSummary = nil })
 	populateTodoParentTitles(matched)
 	board := port.s.todoBoardOf(ctx, matched, todoProjection{repos: read.repos, facts: keptFacts}, read.directions, todoBoardOptions{

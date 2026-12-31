@@ -93,19 +93,6 @@ func StaleBoardExcluded(
 	return false
 }
 
-// BoardFilterRow carries the fields FilterBoardRows needs to evaluate query and stale-window rules.
-type BoardFilterRow struct {
-	Listed       bool
-	DirectionID  modapi.WorkspaceDirectionID
-	Repos        []repository.TaskRepository
-	Section      assistantwire.TodoBoardSectionKey
-	ReportedAt   time.Time
-	ProgressLine string
-	ProgressText string
-	HasOwner     bool
-	Notes        string
-}
-
 // FilterBoardRows applies workspace board direction/repository and optional stale-window filters.
 func FilterBoardRows[Row any](
 	ctx context.Context,
@@ -113,20 +100,24 @@ func FilterBoardRows[Row any](
 	rows []Row,
 	facts []projection.Facts,
 	now time.Time,
-	inspect func(i int, row Row) BoardFilterRow,
+	matchMeta func(i int, row Row) (bool, modapi.WorkspaceDirectionID, []repository.TaskRepository),
+	staleMeta func(row Row) (assistantwire.TodoBoardSectionKey, time.Time, string, string, bool, string),
 	clearChild func(*Row),
 ) ([]Row, []projection.Facts) {
 	matches := taskapp.WorkspaceBoardFilter(query)
 	matched := rows[:0]
 	var keptFacts []projection.Facts
 	for i, row := range rows {
-		info := inspect(i, row)
-		if !info.Listed || !matches(info.DirectionID, info.Repos) {
+		listed, dirID, repos := matchMeta(i, row)
+		if !listed || !matches(dirID, repos) {
 			continue
 		}
-		if query.StaleAfter != 0 && (!OpenSection(info.Section) ||
-			StaleBoardExcluded(ctx, &facts[i], info.ReportedAt, info.ProgressLine, info.ProgressText, info.HasOwner, info.Notes, now, query.StaleAfter)) {
-			continue
+		if query.StaleAfter != 0 {
+			section, reportedAt, progressLine, progressText, hasOwner, notes := staleMeta(row)
+			if !OpenSection(section) ||
+				StaleBoardExcluded(ctx, &facts[i], reportedAt, progressLine, progressText, hasOwner, notes, now, query.StaleAfter) {
+				continue
+			}
 		}
 		clearChild(&row)
 		matched = append(matched, row)
