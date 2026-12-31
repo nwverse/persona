@@ -438,7 +438,9 @@ class ServerBuildSubLanesTests(unittest.TestCase):
     def test_gofmt_runs_chunks_in_parallel_preserving_sorted_output(self):
         import contextlib
         import io
-        import gofmt as gofmt_mod
+        spec = importlib.util.spec_from_file_location("gofmt_under_test", ROOT / "scripts/ci/gofmt.py")
+        gofmt_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gofmt_mod)
         with tempfile.TemporaryDirectory(prefix="persona-gofmt-par-") as tmp_str:
             root = Path(tmp_str)
             files = []
