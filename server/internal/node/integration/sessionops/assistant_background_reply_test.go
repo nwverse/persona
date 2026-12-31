@@ -1,6 +1,4 @@
-//go:build !node_shard || node_assistant
-
-package node
+package sessionops_test
 
 import (
 	"encoding/json"
@@ -8,12 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // #14653: a turn of the assistant's in which a call is moved to the background (it waited past 120 s on an approval
@@ -22,15 +18,15 @@ import (
 // which conversation_read reads). The stream-json events and transcript lines are hand-built in the shape of Claude
 // Code's; no real Claude Code ran.
 func TestAssistantBackgroundedCallKeepsTheFinalReply(t *testing.T) {
-	n := assistantNode(t)
-	all, pw := hubPushes(n)
-	t.Cleanup(func() { pw.Close() })
 	const id = "11111111-2222-3333-4444-555555555514"
 	const final = "The doc update waits for your approval on the card; once you approve it, it goes through."
-	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
-	path := filepath.Join(n.home, "transcript.jsonl")
-	n.localTranscripts.Files().Put(id, transcript.NewFile(path))
-	n.watchBook.ReplaceActive(map[string]*watch{id: {cancel: func() {}}})
+
+	saved := map[string]any{}
+	n := startNodeWithPrep(t, nil, saved, func(dir string) { saved[id] = recordtest.Row{Launcher: "claude", Cwd: filepath.Join(dir, "assistant")} })
+	path := assistantProjectPath(os.Getenv("HOME"), id)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
 	p := testProc(agentexec.ProcessStart{ID: id})
 
 	env := `"isSidechain":false,"userType":"external","entrypoint":"sdk-cli","cwd":"/home/u/.persona/assistant","sessionId":"` + id + `","version":"2.1.293"`
@@ -57,45 +53,41 @@ func TestAssistantBackgroundedCallKeepsTheFinalReply(t *testing.T) {
 			ev(`{"type":"message_stop"}`),
 		}
 	}
-	stream := func(lines ...string) { n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n")) }
+	stream := func(lines ...string) { feedAssistant(n, p, lines...) }
 
 	// The words before the call, the call, and its placeholder result once it was moved to the background.
 	write(4)
+	n.configure()
+	n.must("session.watch", map[string]any{"session_id": id})
+	quoted, _ := json.Marshal(final)
 	stream(append(text("Writing the summary into the doc now."),
 		`{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b7q2k9x1m","task_type":"local_bash","description":"Update the doc"}]}`)...)
 	// The final reply, its line, the turn's end.
 	write(len(lines))
-	stream(append(text(final), `{"type":"result","subtype":"success","is_error":false,"result":`+jsonString(t, final)+`}`)...)
+	stream(append(text(final), `{"type":"result","subtype":"success","is_error":false,"result":`+string(quoted)+`}`)...)
 
-	var live, pushed bool
-	for deadline := time.After(2 * time.Second); !live || !pushed; {
-		select {
-		case m := <-all:
-			switch m.Event {
-			case "session.delta":
-				var d struct {
-					Text string `json:"text"`
-				}
-				_ = json.Unmarshal(m.Params, &d)
-				live = live || d.Text == final
-			case "session.items":
-				var b struct {
-					Items []proto.Item `json:"items"`
-				}
-				_ = json.Unmarshal(m.Params, &b)
-				pushed = pushed || hasFinalReply(b.Items, final)
+	n.until("the final live text and pushed item", func() bool {
+		var live, pushed bool
+		for _, raw := range n.events("session.delta") {
+			var d struct{ Text string }
+			if json.Unmarshal([]byte(raw), &d) == nil && d.Text == final {
+				live = true
 			}
-		case <-deadline:
-			t.Fatalf("final reply: live text %v, pushed item %v", live, pushed)
 		}
-	}
-
+		for _, raw := range n.events("session.items") {
+			var d struct{ Items []proto.Item }
+			if json.Unmarshal([]byte(raw), &d) == nil && hasFinalReply(d.Items, final) {
+				pushed = true
+			}
+		}
+		return live && pushed
+	})
 	raw, _ := json.Marshal(map[string]any{"session_id": id, "turns": 2, "lazy_images": true})
-	out, err := n.handle(t.Context(), "session.items", raw)
+	out, err := nodeCall(t, n, "session.items", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if items := out.(map[string]any)["items"].([]proto.Item); !hasFinalReply(items, final) {
+	if items := itemsIn(t, out); !hasFinalReply(items, final) {
 		t.Fatalf("session.items (conversation_read) has no final reply: %+v", items)
 	}
 }
@@ -107,4 +99,13 @@ func hasFinalReply(items []proto.Item, text string) bool {
 		}
 	}
 	return false
+}
+
+func itemsIn(t *testing.T, raw json.RawMessage) []proto.Item {
+	t.Helper()
+	var r struct{ Items []proto.Item }
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r.Items
 }

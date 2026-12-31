@@ -392,7 +392,7 @@ type Node struct {
 	withdraws       withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
 	cx              codexCards              // Codex questions and approvals listed to the hub (codexask.go)
 	forked          map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
-	// forked background supervision round session id -> base supervisor id (assistant_round.go)
+
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
 	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out
@@ -584,7 +584,6 @@ type assistantState struct {
 	skillImports        assistantskills.Importer             // native skill-directory importer
 	settledCompactions  nodeassistant.SettledCompactions     // Compaction=Done rows for conversations with no live process or transcript (#24951)
 	assistantCategories map[string]agentexec.CategoriesState // session id -> last manager-attested categories
-	roundForks          map[string]string                    // forked supervision round id -> base supervisor id
 	recoveries          *nodeassistant.Recoveries            // shared by generations/keeper
 	recoveryClosed      bool                                 // the ending Node halted recovery attempts
 	profileSeedMu       sync.Mutex                           // orders assistant profile hook-seed across starts
@@ -763,6 +762,7 @@ func New(version string, args ...any) (*Node, error) {
 	n.syncHerdrHostBlocked()
 	n.resetSignals()
 	n.state = newRecords()
+	n.assistantState.recoveries = nodeassistant.NewRecoveries()
 	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
 		diskindex.ConfigureRoot(cacheDir, diskindex.DefaultMaxBytes)
@@ -1109,7 +1109,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() })
 	}
 	forgetOfflineScan()
-	n.flushSegmentInputs()
+	n.assistantExec().FlushSegmentInputs(n.state)
 	n.books().Switches().Receive(switchConnection{n}, n.state)
 	n.takeReviews()
 	n.state.ClearStoppedTasks(n.takeStoppedTasks)
@@ -1262,7 +1262,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
-			return n.assistantSegmentTurn(ctx, method, params)
+			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeSessionID), ctx, method, params, n.checkLiveAssistantDir)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
@@ -2173,9 +2173,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			sctx = nodekit.WithGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
 		}
-		var round *roundResult
+		var round *nodeassistant.RoundResult
 		if p.SuperviseRound && p.SessionID != "" && p.NewSessionID == "" && p.Guest == nil {
-			sctx, round = withSuperviseRound(sctx)
+			sctx, round = nodeassistant.WithSuperviseRound(sctx)
 		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
@@ -2243,9 +2243,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				var err error
 				id, err = send()
 				if err == nil {
-					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 					if id != "" && id != p.SessionID {
-						n.recordSegmentInput(id, opts.ClientMsgID)
+						n.assistantExec().RecordSegmentInput(n.state, id, opts.ClientMsgID)
 					}
 				}
 				return *queued, err
@@ -2254,16 +2254,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if id == "" {
 					id = p.SessionID // the same message asked again: its first send's receipt answers
 				}
-				n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+				n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 				if id != p.SessionID {
-					n.recordSegmentInput(id, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, id, opts.ClientMsgID)
 				}
 			}
-			return round.answer(n.assistantSendResult(id, &cachedQueued)), err
+			return round.Answer(n.assistantSendResult(id, &cachedQueued)), err
 		}
 		if p.NewSessionID == "" || opts.ClientMsgID == "" {
 			id, err := send()
-			return round.answer(n.assistantSendResult(id, queued)), err
+			return round.Answer(n.assistantSendResult(id, queued)), err
 		}
 		// A start under a given id with its first message's client_msg_id (a meeting's room, its follow-up, Just me's
 		// new main chat): sent once, and its transcript item carries the id, as a session.send's (echo.go).
@@ -2454,7 +2454,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if syntheticSegment {
 				err := sendFn()
 				if err == nil {
-					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 				}
 				return err
 			}
@@ -2579,7 +2579,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.rewind(ctx, p.SessionID, o)
 	case "session.branches": // read-only Claude JSONL abandoned branch summaries (#18238)
-		branches, err := n.sessionBranches(p.SessionID)
+		branches, err := nodeassistant.SessionBranches(n, p.SessionID)
 		if err != nil {
 			return nil, err
 		}

@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
@@ -59,6 +60,7 @@ func TestClaudePowerShellPreferencesPreserveUserPolicy(t *testing.T) {
 		t.Fatal("a start without its settings file went on")
 	}
 }
+
 func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 	for _, assistant := range []bool{false, true} {
 		dir := t.TempDir()
@@ -88,13 +90,14 @@ func TestClaudePowerShellGeneratedHooksPreserveLegacyBash(t *testing.T) {
 			t.Fatal("generated Bash deny")
 		}
 	}
-	for _, tools := range []string{assistantBuiltinTools, assistantInboxBuiltinTools, roundBuiltinTools} {
+	for _, tools := range []string{assistantBuiltinTools, assistantInboxBuiltinTools, nodeassistant.W123RoundBuiltinTools} {
 		got := strings.Split(claudeShellBuiltins("windows", tools), ",")
 		if !slices.Contains(got, "PowerShell") || !slices.Contains(got, "Bash") {
 			t.Fatal(got)
 		}
 	}
 }
+
 func TestClaudePowerShellModelSettingsReuseOpenFile(t *testing.T) {
 	dir := t.TempDir()
 	payload := []byte(`{"env":{"FIXTURE":"one"}}`)
