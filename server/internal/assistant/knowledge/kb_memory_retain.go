@@ -206,7 +206,7 @@ func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consum
 	default:
 		return nil, kbwire.ErrSourceEventGap
 	}
-	if kb.AutomatedFeed(chat) {
+	if kb.AutomatedFeed(chat) || ref.Day != "" && len(raw) <= kbwire.RetainContentMost && kb.AutomatedDay(chat, string(raw)) {
 		return nil, nil // Notices stay in the archive. Summaries and remembered items have their own sources.
 	}
 	cats, valid := retainCategories(chat.SensitiveCategories)
@@ -230,7 +230,7 @@ func (c *Component) retainChatMaterial(ctx context.Context, e *kb.Engine, consum
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		if !ok || pending.Ref.Day != "" && kb.AutomatedDay(chat, content) {
 			return nil, nil // Removed material is no longer eligible for replay.
 		}
 		if strings.ContainsRune(content, 0) {
