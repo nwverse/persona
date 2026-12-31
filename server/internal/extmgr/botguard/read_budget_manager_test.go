@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -218,6 +219,16 @@ func rbTestModules() moduleswitch.Set {
 
 func rbStartManager(t *testing.T, st extmgr.Store, domain string) *extmgr.Manager {
 	t.Helper()
+	m, stop := rbStartManagerWithStop(t, st, domain)
+	t.Cleanup(stop)
+	return m
+}
+
+func rbStartManagerWithStop(t *testing.T, st extmgr.Store, domain string) (*extmgr.Manager, func()) {
+	t.Helper()
+	if !botport.InBuild() {
+		t.Skip("lark bot client not in build")
+	}
 	dir := t.TempDir()
 	cfg := &extmgr.Config{
 		Token:     "synthetic",
@@ -243,22 +254,27 @@ func rbStartManager(t *testing.T, st extmgr.Store, domain string) *extmgr.Manage
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- m.Run(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
 	select {
 	case <-m.Started():
 	case <-time.After(15 * time.Second):
+		stop()
 		t.Fatal("manager did not start")
 	}
 	if _, ok, err := m.AppCall(context.Background(), assistantwire.AppCall{
 		AppID:  assistantwire.AppFeishu,
 		Method: assistantwire.FeishuStatusGet,
 	}); !ok || err != nil {
+		stop()
 		t.Fatalf("feishu.status: handled=%v err=%v", ok, err)
 	}
-	return m
+	return m, stop
 }
 
 func rbPost(m *extmgr.Manager, params map[string]any) error {
@@ -560,7 +576,7 @@ func TestReadReplyBudgetPersistenceRollbackAndRestartRecovery(t *testing.T) {
 			"kind":       "read",
 			"replies":    7, // 7 slots already used; next card is the 8th and final slot
 		}})
-		m1 := rbStartManager(t, st, api.srv.URL)
+		m1, stopM1 := rbStartManagerWithStop(t, st, api.srv.URL)
 
 		st.mu.Lock()
 		st.putHook = func(key string, _ []byte, commit func()) error {
@@ -574,21 +590,38 @@ func TestReadReplyBudgetPersistenceRollbackAndRestartRecovery(t *testing.T) {
 
 		err := rbPost(m1, map[string]any{"reply_to": "om_src_restart", "card": rbSampleCard("slot-8"), "uuid": "rd-slot-8"})
 		if rbRPCCode(err) != assistantwire.CodeFeishuReplyBudgetUnavailable {
+			stopM1()
 			t.Fatalf("committed timeout error = %v (code=%q), want %s", err, rbRPCCode(err), assistantwire.CodeFeishuReplyBudgetUnavailable)
 		}
 		if api.replyCount() != 0 {
+			stopM1()
 			t.Fatalf("sent %d HTTP replies after committed-write timeout, want 0", api.replyCount())
 		}
+		// Explicitly stop m1 before starting m2, and confirm the 8th-slot reservation is already durable.
+		stopM1()
+		if replies, slots := st.sourceReplies(t, "om_src_restart"); replies != 8 || slots != 1 {
+			t.Fatalf("persisted state before restart: replies=%d slots=%d, want 8/1", replies, slots)
+		}
 
-		// Clear store timeout and start a fresh manager (simulating restart) on the same store.
+		// Install a write-failing hook before m2 starts to prove m2 reuses the persisted slot with zero store writes.
+		var writesDuringM2 atomic.Int32
 		st.mu.Lock()
-		st.putHook = nil
+		st.putHook = func(key string, _ []byte, _ func()) error {
+			if key == rbSettingsKey {
+				writesDuringM2.Add(1)
+				return errors.New("unexpected bot settings write during persisted slot reuse")
+			}
+			return nil
+		}
 		st.mu.Unlock()
 		m2 := rbStartManager(t, st, api.srv.URL)
 
-		// Retrying the 8th card with the same key reuses the committed reservation without double-charging.
+		// Retrying the 8th card with the same key reuses the committed reservation without double-charging or writing.
 		if err := rbPost(m2, map[string]any{"reply_to": "om_src_restart", "card": rbSampleCard("slot-8"), "uuid": "rd-slot-8"}); err != nil {
 			t.Fatalf("retry after manager restart at 8th slot: %v", err)
+		}
+		if writesDuringM2.Load() != 0 {
+			t.Fatalf("m2 performed %d bot settings writes during slot reuse, want 0", writesDuringM2.Load())
 		}
 		if api.replyCount() != 1 {
 			t.Fatalf("reply count=%d, want 1", api.replyCount())
