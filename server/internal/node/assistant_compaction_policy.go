@@ -26,7 +26,7 @@ type assistantCompaction struct {
 	cacheProxyNoProxyLower string
 	assistant.CompactPolicy
 	ownSettings string
-	// profile: the conversation's Claude config directory as the policy resolves it, "" for none (assistantUserSetup).
+	// profile: the conversation's Claude config directory as the policy resolves it, "" for none.
 	profile string
 	// endpoint: the ANTHROPIC_BASE_URL a Claude start's requests go to, "" Anthropic's own API, as the layers below give
 	// it (claudeEndpoint); endpointKnown: they could tell (a managed provider, a launcher the probe saw); ownToolSearch:
@@ -128,7 +128,7 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 	}
 	opts := nodeassistant.NewCompactSettings(c.Env(), c.toolSearchOff, c.direct)
 	opts.Apply(doc, c.cacheProxyBase, c.cacheProxyNoProxyUpper, c.cacheProxyNoProxyLower)
-	n.assistantUserSetup(doc, cwd, c.profile)
+	n.profiles().ApplyUserSetup(doc, cwd, c.profile)
 	origin := c.origin
 	if !c.originKnown && origin != originInbox {
 		origin = n.assistantOrigin(id)
