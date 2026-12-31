@@ -56,7 +56,6 @@ module outbound-style
 module proposal-brief
 module captures
 # Module roots, standard extensions and portable driver clients.
-go server/extensions/engines-extra/... engines-extra
 go server/extensions/imessage/... imessage
 go server/extensions/lark/... lark
 go server/extensions/mail/... mail

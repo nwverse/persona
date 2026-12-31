@@ -474,10 +474,10 @@ needs in its own terms:
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
 - optional terminal engines (Tern, Rex) use [in-process drivers](../integrations/engines.md#optional-terminal-drivers).
-  The standalone Go module in `server/extensions/engines-extra` contains the two portable CLI clients.
-  Their trusted host adapters stay in `server/internal/modules/engines-extra`. The node composition root
+  Their standard-library CLI clients (`rexcli`, `terncli`) and trusted host adapters (`rexhost`, `ternhost`)
+  live together under `server/internal/modules/engines-extra`. The node composition root
   (`server/internal/modules/all/node/enginesextra.go`) registers both through `server/internal/node/engineport`.
-  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on either directory.
+  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on the module.
   Herdr and Orca belong to Core in every build.
 
 The hub relays the default manager's effective extra-engine switch to connected computers through `node.configure`.
