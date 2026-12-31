@@ -10,7 +10,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runMbtAsync, runSequenceAsync, type AsyncMbtModel } from "../test/mbt-engine";
 import { setToken } from "./api";
 import { resetBotBlockedForTests } from "./bot-blocked";
-import { botNews, shut } from "./bot-shut";
+import { botNews, shut, waits } from "./bot-shut";
 import { connect, getState, reset } from "./store";
 import type { Interaction, Session } from "./types";
 
@@ -25,7 +25,8 @@ interface Action { does: (typeof DOES)[number]; mid: Mid }
 interface Chat { marked: boolean; away: boolean; gone: boolean; opens: number; empty: number; sure: number }
 type State = Record<Mid, Chat>;
 interface Seen { shut: boolean; card: "words" | "neutral" | "gone" }
-interface Page { chats: Record<Mid, Seen>; asks: number; other: string[] }
+/** `out`: how many reads of the cards are. `last`: whether a card's wait ends with the next change of the list. */
+interface Page { chats: Record<Mid, Seen>; asks: number; out: number; last: boolean; other: string[] }
 
 class Socket {
   static OPEN = 1;
@@ -57,7 +58,7 @@ const page = (): Page => ({
     const ix = getState().interactions.find((x) => x.id === `i-${mid}`), says = /Roll back|Now|Login page/.test(JSON.stringify(ix) ?? "");
     return [mid, { shut: shut.has(`${mid}/side`), card: !ix ? "gone" : says ? "words" : "neutral" }];
   })) as Page["chats"],
-  asks, other,
+  asks, out: cards.length, last: [...waits.values()].includes(1), other,
 });
 const push = (mid: Mid) => Socket.last.push({ type: "interaction", interaction: card(mid, hub[mid].marked) });
 
@@ -137,6 +138,8 @@ const model: AsyncMbtModel<State, Action, Page> = {
     }
     if (does === "refusal" && !observed.chats[mid].shut) wrong.push(`${mid} was refused, and is open`);
     if (["block", "end", "card again", "refusal"].includes(does) && before && ((!before.chats[twin].shut && observed.chats[twin].shut) || (before.chats[twin].card === "words" && observed.chats[twin].card !== "words"))) wrong.push("the chat of the same id on the other computer closed too");
+    // one whose wait ends now has not been read for yet
+    if (does === "list without news" && before?.out && observed.out > before.out + (before.last ? 1 : 0)) wrong.push("a change of the list has the cards read beside a read that is out");
     if (observed.other.length) wrong.push(`asked for by itself: ${observed.other.join(", ")}`);
     count("a row lost while a card waits", does === "a row is lost" && was?.shut && was.card === "neutral");
     count("refused with its card open", does === "refusal" && was?.card === "words");
@@ -217,6 +220,20 @@ it("keeps the card of a refused chat closed with it, asks no more than it may, a
     // a list opens it, and its card with it. The next refusal closes both at once, and asks for nothing once the three times are over
     for (let i = 0; i < 4; i++) {
       await tell({ does: "list", mid });
+      if (i % 2) {
+        // the list changes for the last time while the cards are read for that, and the read is lost: once more, and that is all
+        expect(cards.length, says("the cards are read")).toBe(1);
+        for (let n = 0; n < i; n++) await tell({ does: "list without news", mid });
+        expect(cards.length, says("nothing is read beside that")).toBe(1);
+        await tell({ does: "the cards are lost", mid });
+        expect([cards.length, at().card], says("the last change is not forgotten")).toEqual([1, "neutral"]);
+        if (i === 3) {
+          await tell({ does: "the cards are lost", mid });
+          expect(cards.length, says("a hub that fails on is left alone")).toBe(0);
+          await tell({ does: "list without news", mid });
+        }
+        count("read once more for the last change");
+      }
       await drain();
       expect(at(), says("a list has it")).toEqual(open);
       await tell({ does: "refusal", mid });
@@ -235,5 +252,5 @@ it("keeps the card of a refused chat closed with it, asks no more than it may, a
     expect([at(), cards.length + rows.length], says("the real end")).toEqual([open, 0]);
     expect(other, says("sent or read by itself")).toEqual([]);
   }
-  for (const [name, least] of Object.entries({ "a card that goes by no row": 10, "a row lost while a card waits": 200, "refused with its card open": 100, "refused while its cards or its row were read": 300, "refused past the three times": 200, "refused until nothing asks any more": 199, "closed with its card open past the three times": 500 })) expect(hits[name] ?? 0, name).toBeGreaterThan(least);
+  for (const [name, least] of Object.entries({ "read once more for the last change": 399, "a card that goes by no row": 10, "a row lost while a card waits": 200, "refused with its card open": 100, "refused while its cards or its row were read": 300, "refused past the three times": 200, "refused until nothing asks any more": 199, "closed with its card open past the three times": 500 })) expect(hits[name] ?? 0, name).toBeGreaterThan(least);
 }, 60_000);

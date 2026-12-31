@@ -67,7 +67,7 @@ func (c *Conn) fromProgramKB(ctx context.Context, method string, params json.Raw
 			return nil, err
 		}
 		r, err := c.cfg.KB.PutItems(ctx, p.Items)
-		return serve.ItemsPutResult{Written: r.Written, Updated: r.Updated, Skipped: r.Skipped}, err
+		return r, err
 	case serve.MPostsPut:
 		var p serve.PostsPutParams
 		if err := json.Unmarshal(params, &p); err != nil {

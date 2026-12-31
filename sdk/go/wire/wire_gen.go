@@ -8628,6 +8628,8 @@ type ConnectorKBEvidence struct {
 type ConnectorDocTitleParams struct {
 	Contribution string `json:"contribution"`
 	URL          string `json:"url"`
+	// Optional account binding resolved from the stored item's independent sources; omitted for accountless connectors.
+	Account string `json:"account,omitempty"`
 }
 
 // ConnectorDocTitle: items.doc_title's answer: empty when it cannot be read.
@@ -8882,11 +8884,32 @@ type ConnectorItemsPutParams struct {
 
 // ConnectorItemsPut: connector.items.put's durable acknowledgment: counts of the single ingestion core for this
 // batch. written is newly stored, updated is an existing item changed and rewritten, skipped is an item not written
-// (idempotent unchanged, a selection or ownership gate, a stale revision or an expired document).
+// (idempotent unchanged, a selection or ownership gate, a stale revision, an expired document or a permanent source
+// conflict). conflicts and rejected contain the same per-entry permanent refusals; both are omitted when there are
+// none. Valid entries in the batch still commit.
 type ConnectorItemsPut struct {
 	Written int `json:"written"`
 	Updated int `json:"updated"`
 	Skipped int `json:"skipped"`
+	// Permanent per-entry source or account conflicts, in request batch order.
+	Conflicts []ConnectorItemConflict `json:"conflicts,omitempty"`
+	// The same rejected entries as conflicts, for connectors that read either field name.
+	Rejected []ConnectorItemConflict `json:"rejected,omitempty"`
+}
+
+// ConnectorItemConflict: one connector.items.put entry refused before any source, alias, signal or body merge.
+type ConnectorItemConflict struct {
+	// Zero-based index in the request items array.
+	Index int `json:"index"`
+	// The incoming canonical key, or the item id when it has no canonical key.
+	Key string `json:"key"`
+	// source_conflict for a cross-channel target, or account_conflict for an account mismatch or an attempted claim of
+	// an unscoped legacy shell.
+	Code string `json:"code"`
+	// cross_source_denied, account_mismatch or self_origin_cannot_claim_unscoped_shell.
+	Reason string `json:"reason"`
+	// Always true; the same entry must not be retried unchanged.
+	Permanent bool `json:"permanent"`
 }
 
 // ConnectorPostsCommentsParams: connector.posts.comments: replace one of its archived posts' comments, read when it
@@ -18571,6 +18594,7 @@ var newDef = map[string]func() any{
 	"ConnectorPostsPut":                   func() any { return new(ConnectorPostsPut) },
 	"ConnectorItemsPutParams":             func() any { return new(ConnectorItemsPutParams) },
 	"ConnectorItemsPut":                   func() any { return new(ConnectorItemsPut) },
+	"ConnectorItemConflict":               func() any { return new(ConnectorItemConflict) },
 	"ConnectorPostsCommentsParams":        func() any { return new(ConnectorPostsCommentsParams) },
 	"ConnectorPostsPendingParams":         func() any { return new(ConnectorPostsPendingParams) },
 	"ConnectorPostsPending":               func() any { return new(ConnectorPostsPending) },

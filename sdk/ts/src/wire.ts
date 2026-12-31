@@ -8860,6 +8860,10 @@ export interface ConnectorKBEvidence {
 export interface ConnectorDocTitleParams {
   contribution: string;
   url: string;
+  /**
+   * Optional account binding resolved from the stored item's independent sources; omitted for accountless connectors.
+   */
+  account?: string;
 }
 
 /**
@@ -9173,12 +9177,37 @@ export interface ConnectorItemsPutParams {
 /**
  * connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly
  * stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a
- * selection or ownership gate, a stale revision or an expired document).
+ * selection or ownership gate, a stale revision, an expired document or a permanent source conflict). conflicts and
+ * rejected contain the same per-entry permanent refusals; both are omitted when there are none. Valid entries in the
+ * batch still commit.
  */
 export interface ConnectorItemsPut {
   written: number;
   updated: number;
   skipped: number;
+  /** Permanent per-entry source or account conflicts, in request batch order. */
+  conflicts?: ConnectorItemConflict[];
+  /** The same rejected entries as conflicts, for connectors that read either field name. */
+  rejected?: ConnectorItemConflict[];
+}
+
+/**
+ * One connector.items.put entry refused before any source, alias, signal or body merge.
+ */
+export interface ConnectorItemConflict {
+  /** Zero-based index in the request items array. */
+  index: number;
+  /** The incoming canonical key, or the item id when it has no canonical key. */
+  key: string;
+  /**
+   * source_conflict for a cross-channel target, or account_conflict for an account mismatch or an attempted claim of
+   * an unscoped legacy shell.
+   */
+  code: string;
+  /** cross_source_denied, account_mismatch or self_origin_cannot_claim_unscoped_shell. */
+  reason: string;
+  /** Always true; the same entry must not be retried unchanged. */
+  permanent: boolean;
 }
 
 /**
