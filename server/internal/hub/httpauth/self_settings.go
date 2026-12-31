@@ -214,7 +214,7 @@ func (h *SelfSettings) Run(ctx context.Context, from, machine, sessionID string,
 
 func orNone(s string) string {
 	if strings.TrimSpace(s) == "" {
-		return "（无）"
+		return "（无）" // i18n-ignore: existing legacy fallback moved from internal/hub/self_settings.go
 	}
 	return s
 }
