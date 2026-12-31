@@ -88,7 +88,10 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				rejectItemWrite(&res, index, conflict)
 				continue
 			}
-			if old != nil && !directOK && it.CanonicalKey == "" {
+			if old == nil {
+				// The target was deleted after the initial read; the validated incoming item is a new write.
+				ok, aliasTarget = false, false
+			} else if !directOK && it.CanonicalKey == "" {
 				aliasTarget = true
 			}
 		} else if pushed {
@@ -119,10 +122,16 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				if pushed {
 					// Revalidate every named candidate immediately before the canonical merge and neighbor
 					// convergence; a conflict here still precedes every write.
-					if _, _, conflict := e.admitItemWrite(&aligned, old, &it, source, false); conflict != nil {
+					fresh, _, conflict := e.admitItemWrite(&aligned, old, &it, source, false)
+					if conflict != nil {
 						rejectItemWrite(&res, index, conflict)
 						continue
 					}
+					if fresh == nil {
+						res.Skipped++
+						continue
+					}
+					old = fresh
 				}
 				merged, err := e.mergeCanonical(old, &it, source, completion)
 				if err != nil {
@@ -166,6 +175,10 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// An ID alone cannot identify an owner: legacy or colliding items stay
 			// with their original source unless a stored chat proves ownership.
 			owner := e.itemSource(old)
+			if pushed && owner == "" {
+				rejectItemWrite(&res, index, itemWriteConflict(&it, itemConflictSource, reasonCrossSource))
+				continue
+			}
 			if owner != source && !(pushed && larkLikeSource(source)) {
 				res.Skipped++
 				continue
@@ -185,8 +198,13 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				// Merge into that survivor instead of updating the hollow file, then deleting it.
 				if canonical, found := aligned.findCanonical(e.Store, &it); found && canonical.ID != old.ID {
 					if pushed {
-						if _, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false); conflict != nil {
+						fresh, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false)
+						if conflict != nil {
 							rejectItemWrite(&res, index, conflict)
+							continue
+						}
+						if fresh == nil {
+							res.Skipped++
 							continue
 						}
 					}
@@ -264,8 +282,13 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// beside it. An unsaved sighting may add only the canonical fields another source may contribute.
 			if canonical, found := aligned.findCanonical(e.Store, &it); found {
 				if pushed {
-					if _, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false); conflict != nil {
+					fresh, _, conflict := e.admitItemWrite(&aligned, canonical, &it, source, false)
+					if conflict != nil {
 						rejectItemWrite(&res, index, conflict)
+						continue
+					}
+					if fresh == nil {
+						res.Skipped++
 						continue
 					}
 				}
@@ -287,6 +310,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 		if err := e.Store.PutItem(&it); err != nil {
 			return res, err
 		}
+		aligned.add(&it)
 		if ok {
 			res.Updated++
 		} else {

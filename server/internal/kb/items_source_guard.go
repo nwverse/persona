@@ -171,6 +171,9 @@ func (e *Engine) canonicalTargetByNames(it *Item) (*Item, bool) {
 // connector source; an explicit channel naming another connector is never accepted from that call.
 func admittedIncomingSources(incoming *Item, source string) ([]kbwire.SourceRef, map[string]bool, bool, *kbwire.ItemConflict) {
 	fallback := fallbackSourceChannel(source)
+	if fallback == "" {
+		return nil, nil, false, itemWriteConflict(incoming, itemConflictSource, reasonCrossSource)
+	}
 	refs := normalizedSourceRefs(incoming.Sources, fallback)
 	for _, ref := range refs {
 		if ref.Channel != fallback {
@@ -197,6 +200,12 @@ func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, s
 	if e == nil || e.Store == nil || incoming == nil {
 		return old, "", nil
 	}
+	fallbackIn := fallbackSourceChannel(source)
+	inRefs, inAccounts, inAccountsValid, incomingConflict := admittedIncomingSources(incoming, source)
+	if incomingConflict != nil {
+		return old, "", incomingConflict
+	}
+	inChannels := sourceChannelSet(inRefs, fallbackIn)
 	ordered := make([]*Item, 0, 2)
 	seen := map[string]bool{}
 	addID := func(id string) {
@@ -235,19 +244,18 @@ func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, s
 	}
 	primary := ordered[0]
 
-	fallbackIn := fallbackSourceChannel(source)
-	inRefs, inAccounts, inAccountsValid, incomingConflict := admittedIncomingSources(incoming, source)
-	if incomingConflict != nil {
-		return primary, "", incomingConflict
-	}
-	inChannels := sourceChannelSet(inRefs, fallbackIn)
 	active := larkLikeSource(source) || larkLikeSource(incoming.Source) || hasLiveKBRef(inRefs) || len(inAccounts) > 0
 	for _, candidate := range ordered {
 		fallbackOld := fallbackSourceChannel(e.itemSource(candidate))
 		oldRefs := normalizedSourceRefs(candidate.Sources, fallbackOld)
-		oldAccounts, _ := sourceAccountSet(oldRefs)
-		if larkLikeSource(fallbackOld) || hasLiveKBRef(oldRefs) || len(oldAccounts) > 0 {
+		oldAccounts, oldAccountsValid := sourceAccountSet(oldRefs)
+		if !oldAccountsValid || larkLikeSource(fallbackOld) || hasLiveKBRef(oldRefs) || len(oldAccounts) > 0 {
 			active = true
+		}
+		for _, ref := range oldRefs {
+			if larkLikeSource(ref.Channel) {
+				active = true
+			}
 		}
 	}
 	if !active {
@@ -267,15 +275,15 @@ func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, s
 		fallbackOld := fallbackSourceChannel(e.itemSource(candidate))
 		oldRefs := normalizedSourceRefs(candidate.Sources, fallbackOld)
 		oldChannels := sourceChannelSet(oldRefs, fallbackOld)
-		if len(oldChannels) > 1 {
+		if len(oldChannels) != 1 || len(inChannels) != 1 {
 			return primary, "", itemWriteConflict(incoming, itemConflictSource, reasonCrossSource)
 		}
-		if len(oldChannels) == 1 && len(inChannels) == 1 {
-			for channel := range oldChannels {
-				if !inChannels[channel] {
-					return primary, "", itemWriteConflict(incoming, itemConflictSource, reasonCrossSource)
-				}
-			}
+		channelMatches := false
+		for channel := range oldChannels {
+			channelMatches = channelMatches || inChannels[channel]
+		}
+		if !channelMatches {
+			return primary, "", itemWriteConflict(incoming, itemConflictSource, reasonCrossSource)
 		}
 		oldAccounts, oldAccountsValid := sourceAccountSet(oldRefs)
 		if !oldAccountsValid || len(oldAccounts) > 1 {
@@ -313,9 +321,6 @@ func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, s
 func (e *Engine) completeLegacyAccount(old *Item, account, channel string) {
 	if len(old.Sources) == 0 {
 		owner := channel
-		if owner == "" {
-			owner = gatewaySource
-		}
 		entry := sourceEntry
 		if owner == gatewaySource {
 			entry = larksyncwire.EntryGateway

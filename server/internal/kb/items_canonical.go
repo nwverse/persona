@@ -294,7 +294,10 @@ func (e *Engine) mergeCanonical(old, it *Item, source string, completedAccount .
 		} else if it.Content != "" && strings.HasPrefix(old.Note, "unreadable:") {
 			next.Note = ""
 		}
-		next.Content, next.Revision, next.BodyHash, next.CanonicalKey = it.Content, it.Revision, it.BodyHash, it.CanonicalKey
+		next.Content, next.Revision, next.BodyHash = it.Content, it.Revision, it.BodyHash
+		if it.CanonicalKey != "" {
+			next.CanonicalKey = it.CanonicalKey
+		}
 		next.Aliases = mergeAliases(old.ID, old.Aliases, append([]string{it.ID}, it.Aliases...))
 		if next.taggingChanged(old) {
 			next.TaggedAt = time.Time{}
