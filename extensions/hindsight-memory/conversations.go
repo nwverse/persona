@@ -43,6 +43,7 @@ type conversationInput struct {
 type conversations struct {
 	input  conversationInput
 	run    func(context.Context, conversationInput) ([]labeledEntry, error)
+	seen   map[string]wire.AssistantConversation
 	cancel context.CancelFunc
 }
 
@@ -62,20 +63,13 @@ func startConversations(ctx context.Context, c config, dir string, h conversatio
 		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
 	}}
 	go func() {
-		ticker := time.NewTicker(time.Minute)
-		defer ticker.Stop()
-		var seen map[string]wire.AssistantConversation
 		for ctx.Err() == nil {
-			rows, err := bridge.sync(ctx, h, seen)
-			if err == nil {
-				seen = rows
-			} else if ctx.Err() == nil {
+			if err := bridge.sync(ctx, h); err != nil && ctx.Err() == nil {
 				println("Conversation sync failed; retrying in one minute")
 			}
 			select {
 			case <-ctx.Done():
-				return
-			case <-ticker.C:
+			case <-time.After(time.Minute):
 			}
 		}
 	}()
@@ -108,9 +102,8 @@ func nodeRunner(script string) func(context.Context, conversationInput) ([]label
 	}
 }
 
-func (c *conversations) inventory(ctx context.Context, h conversationHub) (map[string]wire.AssistantConversation, error) {
+func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire.AssistantConversationsParams) (map[string]wire.AssistantConversation, error) {
 	rows := map[string]wire.AssistantConversation{}
-	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: true, Limit: 200}
 	for {
 		page, err := h.AssistantConversations(ctx, p)
 		if err != nil {
@@ -133,15 +126,19 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub) (map[s
 	}
 }
 
-func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[string]wire.AssistantConversation) (map[string]wire.AssistantConversation, error) {
-	current, err := c.inventory(ctx, h)
+func (c *conversations) sync(ctx context.Context, h conversationHub) error {
+	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: c.seen == nil, Limit: 200}
+	if c.seen != nil {
+		p.Since = time.Now().UTC().Add(-7*24*time.Hour + 5*time.Minute).Format(time.RFC3339)
+	}
+	current, err := c.inventory(ctx, h, p)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	in := c.input
 	in.Rows = []conversationRow{}
 	for id, r := range current {
-		if old, ok := seen[id]; ok && old.Project == r.Project && old.Updated.Equal(r.Updated) {
+		if old, ok := c.seen[id]; ok && old.Project == r.Project && old.Updated.Equal(r.Updated) {
 			continue
 		}
 		row := conversationRow{ID: id, Project: r.Project}
@@ -149,7 +146,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 		for {
 			page, err := h.AssistantMessages(ctx, p)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			for _, m := range page.Messages {
 				historical := m.Origin == "" && (m.SenderKind == "" || m.SenderKind == "human")
@@ -162,28 +159,32 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 				break
 			}
 			if p.AfterSeq != nil && *page.NextSeq <= *p.AfterSeq {
-				return nil, errors.New("invalid message cursor")
+				return errors.New("invalid message cursor")
 			}
 			p.AfterSeq = page.NextSeq
 		}
 		in.Rows = append(in.Rows, row)
 	}
 	if len(in.Rows) > 0 {
-		latest, err := c.inventory(ctx, h)
+		latest, err := c.inventory(ctx, h, p)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		in.Rows = slices.DeleteFunc(in.Rows, func(row conversationRow) bool {
 			next, ok := latest[row.ID]
-			if !ok || next.Project != row.Project {
-				delete(current, row.ID)
-				return true
-			}
-			return false
+			return !ok || next.Project != row.Project
 		})
 	}
-	_, err = c.run(ctx, in)
-	return current, err
+	if _, err = c.run(ctx, in); err != nil {
+		return err
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]wire.AssistantConversation)
+	}
+	for _, row := range in.Rows {
+		c.seen[row.ID] = current[row.ID]
+	}
+	return nil
 }
 
 func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []labeledEntry {
@@ -210,8 +211,7 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	ch := make(chan []labeledEntry, 1)
 	go func() {
 		defer close(ch)
-		entries, err := c.run(ctx, in)
-		if err == nil {
+		if entries, err := c.run(ctx, in); err == nil {
 			ch <- entries
 		}
 	}()

@@ -19,11 +19,8 @@ type conversationFixture struct {
 }
 
 func (h conversationFixture) AssistantConversations(_ context.Context, p wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error) {
-	if p.Since != "1970-01-01T00:00:00Z" {
+	if p.Since == "" {
 		return wire.AssistantConversationsResult{}, errors.New("missing history start")
-	}
-	if !p.IncludeArchived {
-		return wire.AssistantConversationsResult{}, errors.New("archives excluded")
 	}
 	n := 1
 	if p.Offset == 0 {
@@ -63,11 +60,11 @@ func TestConversationPagesAndIdentity(t *testing.T) {
 	}}
 	var sent []conversationRow
 	c := conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in.Rows; return nil, nil }}
-	seen, err := c.sync(t.Context(), h, nil)
+	err := c.sync(t.Context(), h)
 	if err != nil || len(sent) != 1 || sent[0].ID != "root" || !reflect.DeepEqual(sent[0].Messages, []wire.AssistantMessage{h.messages[0], h.messages[2], h.messages[4], h.messages[5]}) {
 		t.Fatalf("projection: %v %v", sent, err)
 	}
-	if _, err = c.sync(t.Context(), h, seen); err != nil || len(sent) != 0 {
+	if err = c.sync(t.Context(), h); err != nil || len(sent) != 0 {
 		t.Fatal("unchanged rows resent")
 	}
 }
@@ -226,14 +223,18 @@ func TestConversationSelectionAndRemoval(t *testing.T) {
 	}, messages: []wire.AssistantMessage{{Role: "user", SenderKind: "human", Text: "card"}}}
 	var sent conversationInput
 	c := conversations{input: conversationInput{IDs: []string{"root", "home"}, Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in; return nil, nil }}
-	seen, err := c.sync(t.Context(), h, nil)
-	if err != nil || len(sent.Rows) != 2 || seen["home"].ID != "home" || seen["root"].ID != "root" {
+	err := c.sync(t.Context(), h)
+	if err != nil || len(sent.Rows) != 2 || c.seen["home"].ID != "home" || c.seen["root"].ID != "root" {
 		t.Fatal("selection mismatch")
 	}
-	c.input.Projects = nil
-	seen, err = c.sync(t.Context(), h, seen)
-	if err != nil || len(seen) != 1 || len(sent.Projects) != 0 || len(sent.Rows) != 0 {
+	// A configuration change starts a fresh bridge with the new grants.
+	c = conversations{input: conversationInput{IDs: c.input.IDs}, run: c.run}
+	err = c.sync(t.Context(), h)
+	if err != nil || len(c.seen) != 1 || len(sent.Projects) != 0 || len(sent.Rows) != 1 || sent.Rows[0].ID != "home" {
 		t.Fatal("revocation was not forwarded")
+	}
+	if err = c.sync(t.Context(), h); err != nil || len(sent.Rows) != 0 || len(sent.Projects) != 0 {
+		t.Fatal("revoked or unchanged conversation resent")
 	}
 }
 
@@ -259,15 +260,96 @@ func TestConversationUpdatedDuringRead(t *testing.T) {
 		sent = in.Rows
 		return nil, nil
 	}}
-	seen, err := c.sync(t.Context(), h, nil)
-	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Messages, h.messages[:1]) || !seen["root"].Updated.Equal(start) {
+	err := c.sync(t.Context(), h)
+	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Messages, h.messages[:1]) || !c.seen["root"].Updated.Equal(start) {
 		t.Fatalf("first snapshot dropped or advanced: rows=%d err=%v", len(sent), err)
 	}
-	seen, err = c.sync(t.Context(), h, seen)
-	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Messages, h.messages) || !seen["root"].Updated.Equal(h.rows[0].Updated) {
+	err = c.sync(t.Context(), h)
+	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Messages, h.messages) || !c.seen["root"].Updated.Equal(h.rows[0].Updated) {
 		t.Fatalf("next snapshot missed the new message: rows=%d err=%v", len(sent), err)
 	}
-	if _, err = c.sync(t.Context(), h, seen); err != nil || len(sent) != 0 {
+	if err = c.sync(t.Context(), h); err != nil || len(sent) != 0 {
 		t.Fatal("unchanged snapshot resent")
+	}
+}
+
+type windowFixture struct {
+	conversationFixture
+	requests              []wire.AssistantConversationsParams
+	failPage, omitRecheck bool
+}
+
+func (h *windowFixture) AssistantConversations(ctx context.Context, p wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error) {
+	h.requests = append(h.requests, p)
+	if h.failPage {
+		if p.Offset != 0 {
+			return wire.AssistantConversationsResult{}, errors.New("second page unavailable")
+		}
+		n := 1
+		return wire.AssistantConversationsResult{Items: h.rows, NextOffset: &n}, nil
+	}
+	if h.omitRecheck && len(h.requests) == 4 {
+		return wire.AssistantConversationsResult{}, nil
+	}
+	return h.conversationFixture.AssistantConversations(ctx, p)
+}
+
+func TestConversationInventoryWindow(t *testing.T) {
+	old := wire.AssistantConversation{ID: "cold", Main: true, Origin: "user", Updated: time.Now().Add(-9 * 24 * time.Hour)}
+	h := &windowFixture{conversationFixture: conversationFixture{rows: []wire.AssistantConversation{old}, messages: []wire.AssistantMessage{{Role: "user", Text: "first"}}}}
+	var sent []conversationRow
+	c := conversations{run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in.Rows; return nil, nil }}
+	err := c.sync(t.Context(), h)
+	if err != nil || len(sent) != 1 || len(h.requests) != 4 {
+		t.Fatalf("initial sync: %v, calls %d", err, len(h.requests))
+	}
+	for _, p := range h.requests {
+		if !p.IncludeArchived || p.Since != "1970-01-01T00:00:00Z" {
+			t.Fatalf("incomplete initial window: %+v", p)
+		}
+	}
+	checkRecent := func() {
+		t.Helper()
+		if len(h.requests) == 0 {
+			t.Fatal("no inventory requests")
+		}
+		for _, p := range h.requests {
+			since, e := time.Parse(time.RFC3339Nano, p.Since)
+			age := time.Since(since)
+			if e != nil || p.IncludeArchived || age > 7*24*time.Hour || age < 7*24*time.Hour-10*time.Minute || p.Since != h.requests[0].Since {
+				t.Errorf("unexpected live window: %+v", p)
+			}
+		}
+	}
+	h.requests = nil
+	h.rows = nil
+	err = c.sync(t.Context(), h)
+	checkRecent()
+	if err != nil || len(sent) != 0 || c.seen[old.ID] != old {
+		t.Fatalf("cold entry lost: %v", err)
+	}
+	active := old
+	active.Updated = time.Now()
+	h.rows = []wire.AssistantConversation{active}
+	h.messages = append(h.messages, wire.AssistantMessage{Role: "user", Text: "second"})
+	h.requests = nil
+	h.failPage = true
+	if err = c.sync(t.Context(), h); err == nil || c.seen[old.ID] != old || len(sent) != 0 {
+		t.Fatal("partial page advanced the snapshot")
+	}
+	h.requests = nil
+	h.failPage = false
+	h.omitRecheck = true
+	err = c.sync(t.Context(), h)
+	checkRecent()
+	if err != nil || len(sent) != 0 || c.seen[old.ID] != old {
+		t.Fatal("missing recheck row removed or advanced the snapshot")
+	}
+	h.requests = nil
+	h.omitRecheck = false
+	err = c.sync(t.Context(), h)
+	checkRecent()
+	if err != nil || len(h.requests) != 4 || len(sent) != 1 || len(sent[0].Messages) != 2 || c.seen[old.ID] != active {
+		t.Fatalf("reactivation: %v", err)
 	}
 }
