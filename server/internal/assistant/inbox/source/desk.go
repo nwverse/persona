@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"cmp"
 	"maps"
 	"sync"
@@ -35,6 +36,8 @@ type Host interface {
 	OwnerActive(chat string, at, now time.Time)
 	// Claim is the stable id of an event a source tells more than once.
 	Claim(event string) string
+	// InboxConfig is the hub's current Inbox configuration, read fresh.
+	InboxConfig(ctx context.Context) assistantwire.InboxConfig
 }
 
 // What a desk and a pass can do includes the directory's and the step's, whose fields stay their own.

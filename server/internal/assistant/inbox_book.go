@@ -128,7 +128,7 @@ func (b *inboxBook) assemble(host inboxHost) {
 	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
 	b.Book.SetThreadTargets(host)
 	b.externalWake = make(chan struct{}, 1)
-	b.sources = source.NewDesk(b.Book, sourceHost{Base: host.s, b: b}, source.ExtensionRules(func() any { return host.s.ext }))
+	b.sources = source.NewDesk(b.Book, sourceHost{Base: host.s, s: host.s, b: b}, source.ExtensionRules(func() any { return host.s.ext }))
 	b.links = inboxlink.NewLinker(b.Book, b.sources.Rules)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
@@ -139,7 +139,12 @@ func (s *Service) inboxLinks() *inboxlink.Linker { return s.inbox.links }
 // sourceHost is what the sources need of the flows here. The ledger's hold guards what it reads.
 type sourceHost struct {
 	platform.Base
+	s *Service
 	b *inboxBook
+}
+
+func (h sourceHost) InboxConfig(ctx context.Context) assistantwire.InboxConfig {
+	return h.s.inboxConfig(ctx)
 }
 
 func (h sourceHost) OwnerActive(chat string, at, now time.Time) {

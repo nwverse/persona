@@ -1,6 +1,7 @@
 package source
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger/ledgertest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -31,6 +33,7 @@ type orderHost struct {
 
 func (orderHost) OwnerActive(string, time.Time, time.Time) {}
 func (orderHost) Claim(string) string                      { return "" }
+func (orderHost) InboxConfig(context.Context) assistantwire.InboxConfig { return assistantwire.InboxConfig{} }
 
 func orderDesk() *Desk {
 	return NewDesk(ledger.New(orderCore{}, nil, nil, nil, nil, nil, nil),
