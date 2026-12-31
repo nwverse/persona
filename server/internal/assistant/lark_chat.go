@@ -346,16 +346,8 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if ownerFindingDropRequested(ctx) && card != "" && a.Str("asked_at") == "" {
 		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
 	}
-	if answerCtx.Value(ownerDecisionCardKey{}) == true && currentCard && hasAsk && a.Str("resp") == "" && a.Str("asked_at") == "" {
-		selected := strings.TrimSpace(a.Str("opt"))
-		if selected == "" {
-			selected = strings.TrimSpace(ask.Recommend)
-		}
-		if selected != "" && slices.ContainsFunc(ask.Options, func(o DecisionOption) bool {
-			return strings.TrimSpace(o.Label) == selected && decisionformat.OptionNeedsInAppConfirm(o)
-		}) {
-			return "error", i18n.T(l, "assistant-reports.execution_confirm_in_app")
-		}
+	if msg, blocked := decisionformat.FeishuAcceptRefusal(l, hasAsk, !ask.AcceptedAt.IsZero(), ask.IsDecision(), currentCard, a.Str("asked_at"), cardRound, a.Str("resp"), a.Str("opt"), ask.Recommend, ask.Options); blocked {
+		return "error", msg
 	}
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
 		if currentCard {

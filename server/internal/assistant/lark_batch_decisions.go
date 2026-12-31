@@ -76,7 +76,7 @@ func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
 		return false
 	}
 	why := strings.TrimSpace(a.WhyOwner)
-	if acceptance.NeverDefault(why) || why == whyOnlyOwnerKnow || decisionPushLevel(why) == assistantwire.LevelP0 {
+	if acceptance.NeverDefault(why) || why == whyOnlyOwnerKnow || decisionPushLevel(why) == assistantwire.LevelP0 || grantsByPress(a.Options, rec) {
 		return false
 	}
 	if !a.Reversible || manualTerminalRecommendation(a, t.Agents) {
@@ -103,7 +103,9 @@ func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
 		return "assistant-reports.batch_reason_irreversible"
 	case why == whyVisible:
 		return "assistant-reports.batch_reason_visible"
-	case why == whyOnlyOwnerKnow, grantsByPress(a.Options, a.Recommend):
+	case grantsByPress(a.Options, a.Recommend):
+		return "assistant-reports.execution_confirm_in_app"
+	case why == whyOnlyOwnerKnow:
 		return "assistant-reports.batch_reason_owner_knows"
 	case why == whyAcceptance:
 		return "assistant-reports.batch_reason_acceptance"

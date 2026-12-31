@@ -107,16 +107,37 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 	const todoID = "todo-35967"
 	const appURL = "https://hub.example/todos/todo-35967"
 
-	t.Run("recommended writable option with public URL renders primary open_url button", func(t *testing.T) {
+	buildCardJSON := func(t *testing.T, actions []botcard.Button, note string) string {
+		t.Helper()
+		c := botcard.NewCard("Decision", botcard.Orange, "")
+		c.Buttons(actions...)
+		if note != "" {
+			c.Note(note)
+		}
+		js := c.JSON()
+		if err := botcard.ValidateOverflowActions(js); err != nil {
+			t.Fatalf("ValidateOverflowActions failed on real rendered card: %v\n%s", err, js)
+		}
+		return js
+	}
+
+	t.Run("recommended writable option with public URL renders one primary open_url button and no OK hint", func(t *testing.T) {
 		options := []assistantwire.TodoDecisionOption{
 			{Label: "Apply writable fix", GrantsExecute: true, ExecutionPermission: writableOfferFixture()},
 			{Label: "Keep reading only"},
 			{Label: "Pause for later"},
 		}
+		if got := DecisionHintKey(options[0].Label, options); got != "" {
+			t.Fatalf("DecisionHintKey = %q, want empty (no Reply OK hint)", got)
+		}
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			actions, note := CardActionsWithAppLink(lang, todoID, options[0].Label, options, []string{"decide_yourself"}, appURL)
-			if note != "" {
-				t.Fatalf("%s: unexpected note %q when public URL is set", lang, note)
+			actions, note, usedAppURL := CardActionsWithAppLink(lang, todoID, options[0].Label, options, []string{"decide_yourself"}, appURL)
+			if note != "" || !usedAppURL {
+				t.Fatalf("%s: note=%q usedAppURL=%v, want empty note and usedAppURL=true", lang, note, usedAppURL)
+			}
+			js := buildCardJSON(t, actions, note)
+			if strings.Contains(js, options[0].Label) {
+				t.Fatalf("%s: writable recommendation label leaked into card callbacks: %s", lang, js)
 			}
 			if len(actions) != 4 {
 				t.Fatalf("%s: len(actions) = %d, want 4", lang, len(actions))
@@ -136,97 +157,128 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 		}
 	})
 
-	t.Run("recommended writable option without public URL renders no button and plain note", func(t *testing.T) {
+	t.Run("recommended writable option without public URL renders no button and everyday trilingual note", func(t *testing.T) {
 		options := []assistantwire.TodoDecisionOption{
 			{Label: "Apply writable fix", GrantsExecute: true, ExecutionPermission: writableOfferFixture()},
 			{Label: "Keep reading only"},
 		}
-		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			actions, note := CardActionsWithAppLink(lang, todoID, options[0].Label, options, []string{"decide_yourself"}, "")
-			if !strings.Contains(note, "1") || !strings.Contains(note, "Persona") {
-				t.Fatalf("%s: note = %q, want option 1 and Persona guidance", lang, note)
+		for _, tc := range []struct {
+			lang      i18n.Lang
+			wantParts []string
+			ban       []string
+		}{
+			{i18n.En, []string{"1", "edit files", "Persona app"}, []string{"Writable execution", "execution mode"}},
+			{i18n.ZhHans, []string{"1", "修改文件", "Persona App"}, []string{"可写执行", "执行模式"}},
+			{i18n.Ja, []string{"1", "編集", "Personaアプリ", "ToDo"}, []string{"Persona アプリ", " ToDo "}},
+		} {
+			actions, note, usedAppURL := CardActionsWithAppLink(tc.lang, todoID, options[0].Label, options, []string{"decide_yourself"}, "")
+			if usedAppURL {
+				t.Fatalf("%s: usedAppURL=true without public URL", tc.lang)
 			}
-			for _, a := range actions {
-				if v := buttonCallbackValue(a); v != nil && v["opt"] == options[0].Label {
-					t.Fatalf("%s: rendered doomed callback button for writable recommendation: %v", lang, a)
+			for _, part := range tc.wantParts {
+				if !strings.Contains(note, part) {
+					t.Fatalf("%s: note = %q, missing %q", tc.lang, note, part)
 				}
-				if v := buttonCallbackValue(a); v != nil && v["a"] == "accept" && v["opt"] == nil && a["tag"] != "overflow" {
-					t.Fatalf("%s: rendered doomed recommendation accept button: %v", lang, a)
+			}
+			for _, bad := range tc.ban {
+				if strings.Contains(note, bad) {
+					t.Fatalf("%s: note = %q, contains %q", tc.lang, note, bad)
 				}
+			}
+			js := buildCardJSON(t, actions, note)
+			if strings.Contains(js, options[0].Label) {
+				t.Fatalf("%s: writable recommendation leaked into callbacks: %s", tc.lang, js)
 			}
 			if v := buttonCallbackValue(actions[0]); v["opt"] != options[1].Label {
-				t.Fatalf("%s: non-writable option 2 missing callback button: %v", lang, actions[0])
+				t.Fatalf("%s: non-writable option 2 missing callback button: %v", tc.lang, actions[0])
 			}
 		}
 	})
 
-	t.Run("numbered and overflow writable options never render callback or overflow items", func(t *testing.T) {
+	t.Run("multiple writable options emit at most one app link button plus locale-separated note", func(t *testing.T) {
 		options := []assistantwire.TodoDecisionOption{
 			{Label: "Keep reading only"},
 			{Label: "Apply fix on box", GrantsExecute: true, ExecutionPermission: writableOfferFixture()},
 			{Label: "Pause for later"},
 			{Label: "Apply full fix on server", GrantsExecute: true, ExecutionPermission: writableOfferFixture()},
 		}
-		actions, note := CardActionsWithAppLink(i18n.En, todoID, options[0].Label, options, []string{"decide_yourself"}, appURL)
-		if note != "" {
-			t.Fatalf("unexpected note %q with public URL", note)
-		}
-		raw, err := json.Marshal(actions)
-		if err != nil {
-			t.Fatal(err)
-		}
-		js := string(raw)
-		if strings.Contains(js, options[1].Label) || strings.Contains(js, options[3].Label) {
-			t.Fatalf("writable option labels leaked into callback payloads: %s", js)
-		}
-		var openCount, nonWritableCount int
-		for _, a := range actions {
-			if buttonBehaviorType(a) == "open_url" && buttonOpenURL(a) == appURL {
-				openCount++
-				continue
+		for _, tc := range []struct {
+			lang    i18n.Lang
+			wantSep string
+		}{
+			{i18n.En, "2, 4"},
+			{i18n.ZhHans, "2、4"},
+			{i18n.Ja, "2、4"},
+		} {
+			actions, note, usedAppURL := CardActionsWithAppLink(tc.lang, todoID, options[0].Label, options, []string{"decide_yourself"}, appURL)
+			if !usedAppURL || !strings.Contains(note, tc.wantSep) {
+				t.Fatalf("%s: usedAppURL=%v note=%q, want usedAppURL=true and %q", tc.lang, usedAppURL, note, tc.wantSep)
 			}
-			if a["tag"] == "overflow" {
-				opts := a["options"].([]any)
-				if len(opts) != 1 {
-					t.Fatalf("overflow options = %v, want only decide_yourself", opts)
+			js := buildCardJSON(t, actions, note)
+			if strings.Contains(js, options[1].Label) || strings.Contains(js, options[3].Label) {
+				t.Fatalf("%s: writable option labels leaked into callback payloads: %s", tc.lang, js)
+			}
+			openCount := 0
+			for _, a := range actions {
+				if buttonBehaviorType(a) == "open_url" && buttonOpenURL(a) == appURL {
+					openCount++
 				}
-				continue
+				if a["tag"] == "overflow" {
+					opts := a["options"].([]any)
+					if len(opts) != 1 {
+						t.Fatalf("%s: overflow options = %v, want only decide_yourself", tc.lang, opts)
+					}
+				}
 			}
-			nonWritableCount++
-		}
-		if openCount != 2 || nonWritableCount != 2 {
-			t.Fatalf("openCount=%d nonWritableCount=%d, want 2 and 2; actions=%v", openCount, nonWritableCount, actions)
+			if openCount != 1 {
+				t.Fatalf("%s: openCount=%d, want exactly 1 deduplicated open_url button", tc.lang, openCount)
+			}
 		}
 
-		// Without a public URL, neither writable option renders a button or overflow entry, and both are named in the note.
-		noURLActions, noURLNote := CardActionsWithAppLink(i18n.En, todoID, options[0].Label, options, []string{"decide_yourself"}, "")
-		if !strings.Contains(noURLNote, "2, 4") {
-			t.Fatalf("noURLNote = %q, want option numbers 2, 4", noURLNote)
+		noURLActions, noURLNote, used := CardActionsWithAppLink(i18n.En, todoID, options[0].Label, options, []string{"decide_yourself"}, "")
+		if used || !strings.Contains(noURLNote, "2, 4") {
+			t.Fatalf("noURL used=%v note=%q, want false and '2, 4'", used, noURLNote)
 		}
-		noURLRaw, err := json.Marshal(noURLActions)
-		if err != nil {
-			t.Fatal(err)
-		}
-		noURLJS := string(noURLRaw)
+		noURLJS := buildCardJSON(t, noURLActions, noURLNote)
 		if strings.Contains(noURLJS, options[1].Label) || strings.Contains(noURLJS, options[3].Label) {
 			t.Fatalf("writable option labels leaked into no-URL callbacks: %s", noURLJS)
 		}
-		if err := botcard.ValidateOverflowActions(`{"schema":"2.0","body":{"elements":[]}}`); err != nil {
-			t.Fatal(err)
-		}
 	})
 
-	t.Run("grants_execute without ExecutionPermission offer stays actionable", func(t *testing.T) {
+	t.Run("grants_execute with nil ExecutionPermission still requires in-app confirmation", func(t *testing.T) {
 		options := []assistantwire.TodoDecisionOption{
 			{Label: "Proceed", GrantsExecute: true, ExecutionPermission: nil},
 			{Label: "Hold"},
 		}
-		actions, note := CardActionsWithAppLink(i18n.En, todoID, options[0].Label, options, nil, "")
-		if note != "" {
-			t.Fatalf("unexpected note %q when no ExecutionPermission offer is attached", note)
+		actions, note, used := CardActionsWithAppLink(i18n.En, todoID, options[0].Label, options, nil, "")
+		if used || !strings.Contains(note, "1") {
+			t.Fatalf("expected in-app note for nil-offer GrantsExecute option, got used=%v note=%q", used, note)
 		}
-		if buttonBehaviorType(actions[0]) != "callback" {
-			t.Fatalf("expected callback button when no offer requires app confirmation, got %v", actions[0])
+		if buttonBehaviorType(actions[0]) != "callback" || buttonCallbackValue(actions[0])["opt"] != "Hold" {
+			t.Fatalf("expected only non-writable Hold callback button, got %v", actions)
+		}
+		buildCardJSON(t, actions, note)
+	})
+
+	t.Run("FeishuAcceptRefusal preserves already_handled for closed or mismatched rounds", func(t *testing.T) {
+		options := []assistantwire.TodoDecisionOption{
+			{Label: "Apply fix", GrantsExecute: true, ExecutionPermission: nil},
+			{Label: "Hold"},
+		}
+		if _, blocked := FeishuAcceptRefusal(i18n.En, true, true, true, true, "", "r1", "", "", "Apply fix", options); blocked {
+			t.Fatal("closed round must not be intercepted as execution_confirm_in_app")
+		}
+		if _, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, false, "", "r1", "", "", "Apply fix", options); blocked {
+			t.Fatal("non-current card must not be intercepted")
+		}
+		if _, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, false, "old-round", "new-round", "", "", "Apply fix", options); blocked {
+			t.Fatal("mismatched briefing round must not be intercepted")
+		}
+		if msg, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, true, "", "r1", "", "", "Apply fix", options); !blocked || !strings.Contains(msg, "Persona app") {
+			t.Fatalf("open round writable choice = (%q, %v), want blocked with Persona app guidance", msg, blocked)
+		}
+		if msg, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, false, "r1", "r1", "", "", "Apply fix", options); !blocked || !strings.Contains(msg, "Persona app") {
+			t.Fatalf("matching briefing round writable choice = (%q, %v), want blocked", msg, blocked)
 		}
 	})
 }

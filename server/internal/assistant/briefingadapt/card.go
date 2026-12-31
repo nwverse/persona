@@ -132,6 +132,15 @@ func (runner *Runner) briefCardWithHeader(f *modapi.BriefSnapshot, label, answer
 		}
 		if rec := a.RecommendText; asked && rec != "" {
 			md += "\n" + botcard.EscapeMarkdown(rec)
+			if a.RecommendInApp {
+				if u := deeplink.Web(f.Web, deeplink.Todo(r.ID)); botcard.MarkdownLinkOK(u) {
+					accept = append(accept, briefBlock{md: md, plain: runner.prompts.BoardRowPlain(f.Lang, i+1, r), btn: botcard.PageBtn(i18n.T(l, "assistant-reports.decision_confirm_in_app_button"), u), todo: r.ID})
+				} else {
+					md += "\n" + botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.execution_confirm_in_app"))
+					accept = append(accept, briefBlock{md: md, plain: runner.prompts.BoardRowPlain(f.Lang, i+1, r)})
+				}
+				continue
+			}
 			btnLabel = i18n.T(l, "assistant-reports.verdict_take")
 		} else if asked && a.Decide {
 			// Nothing recommended: there is nothing for a button to take, the owner answers its card.

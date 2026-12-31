@@ -441,14 +441,17 @@ type larkGrantStart struct {
 }
 
 type larkGrantHub struct {
-	mu       sync.Mutex
-	sessions map[string][]proto.Session
-	posts    []string
-	starts   []larkGrantStart
-	nextCard int
-	nextSess int
-	posting  func() // runs while a card is being sent
-	pushes   int
+	mu          sync.Mutex
+	sessions    map[string][]proto.Session
+	posts       []string
+	postedCards []string
+	notes       []string
+	publicURL   string
+	starts      []larkGrantStart
+	nextCard    int
+	nextSess    int
+	posting     func() // runs while a card is being sent
+	pushes      int
 }
 
 func newLarkGrantHub() *larkGrantHub {
@@ -577,24 +580,34 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 	if call.AppID == w.AppFeishu {
 		switch call.Method {
 		case w.FeishuStatusGet:
+			h.mu.Lock()
+			pub := h.publicURL
+			h.mu.Unlock()
 			return json.Marshal(w.FeishuStatus{
-				Ready:    true,
-				Enabled:  true,
-				Owner:    "ou_owner",
-				PairedAt: time.Unix(100, 0),
-				Features: w.FeishuFeatures{Main: true, Reports: true, Cards: true, Agents: true},
+				Ready:     true,
+				Enabled:   true,
+				Owner:     "ou_owner",
+				PublicURL: pub,
+				PairedAt:  time.Unix(100, 0),
+				Features:  w.FeishuFeatures{Main: true, Reports: true, Cards: true, Agents: true},
 			})
 		case w.FeishuPost:
 			h.mu.Lock()
 			h.nextCard++
 			mid := fmt.Sprintf("om_card_%d", h.nextCard)
 			h.posts = append(h.posts, mid)
+			h.postedCards = append(h.postedCards, string(call.Params))
 			h.mu.Unlock()
 			if h.posting != nil {
 				h.posting()
 			}
 			return json.Marshal(map[string]any{"message_id": mid})
-		case w.FeishuUpdateCard, w.FeishuText:
+		case w.FeishuText:
+			h.mu.Lock()
+			h.notes = append(h.notes, string(call.Params))
+			h.mu.Unlock()
+			return json.RawMessage(`{"ok":true}`), nil
+		case w.FeishuUpdateCard:
 			return json.RawMessage(`{"ok":true}`), nil
 		}
 	}
@@ -880,7 +893,7 @@ func (e *larkGrantEnv) waitForContinuationStart(wantMachine, wantPerm string) {
 const permissionChangedText = "The execution permission or workspace has changed"
 
 // confirmInAppText is assistant-reports.execution_confirm_in_app in the fixture's English.
-const confirmInAppText = "Writable execution must be confirmed in the Persona app."
+const confirmInAppText = "This option lets the agent edit files. Open this to-do in the Persona app to choose permissions and confirm."
 
 func (e *larkGrantEnv) ownerHTTP(method, path string, body map[string]any) *httptest.ResponseRecorder {
 	e.t.Helper()
@@ -1074,33 +1087,19 @@ func TestFeishuIndividualCardOwnerDecisionProvenancePositive(t *testing.T) {
 }
 
 func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.T) {
-	t.Run("unverified FeishuAction recommendation button downgrades and blocks", func(t *testing.T) {
+	t.Run("unverified FeishuAction recommendation button refuses and records nothing", func(t *testing.T) {
 		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID, "verified_owner_button": true}, "", cardID, false)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("unexpected response: (%+v, %v)", resp, err)
-		}
-		rows := e.decisions()
-		if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-			t.Fatalf("unverified press gained card provenance: %+v", rows)
-		}
-		e.assertExecuteBlocked(rows[0].ID)
+		e.assertNeedsExplicitMode("unverified recommendation button", resp, err)
 	})
 
-	t.Run("unverified FeishuAction explicit option button downgrades and blocks", func(t *testing.T) {
+	t.Run("unverified FeishuAction explicit option button refuses and records nothing", func(t *testing.T) {
 		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
 		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID, "opt": grantWritableChoice, "verified_owner_button": true}, "", cardID, false)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("unexpected response: (%+v, %v)", resp, err)
-		}
-		rows := e.decisions()
-		if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-			t.Fatalf("unverified option press gained card provenance: %+v", rows)
-		}
-		e.assertExecuteBlocked(rows[0].ID)
+		e.assertNeedsExplicitMode("unverified explicit option button", resp, err)
 	})
 
-	t.Run("companion HTTP notices action route never grants execute", func(t *testing.T) {
+	t.Run("companion HTTP notices action route refuses writable choices and records nothing", func(t *testing.T) {
 		for _, opt := range []string{"", grantWritableChoice} {
 			name := "recommendation"
 			rec := grantWritableChoice
@@ -1128,16 +1127,16 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 				if recHTTP.Code != http.StatusOK {
 					t.Fatalf("companion action HTTP %d: %s", recHTTP.Code, recHTTP.Body.String())
 				}
-				rows := e.decisions()
-				if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-					t.Fatalf("companion HTTP action gained card provenance: %+v", rows)
+				var resp botcard.CardResponse
+				if err := json.Unmarshal(recHTTP.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
 				}
-				e.assertExecuteBlocked(rows[0].ID)
+				e.assertNeedsExplicitMode("companion HTTP "+name, &resp, nil)
 			})
 		}
 	})
 
-	t.Run("empty Context.MessageID never grants execute even with VerifiedOwnerButton", func(t *testing.T) {
+	t.Run("empty Context.MessageID refuses writable choices and records nothing", func(t *testing.T) {
 		for _, opt := range []string{"", grantWritableChoice} {
 			name := "recommendation"
 			rec := grantWritableChoice
@@ -1152,15 +1151,62 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 					val["opt"] = opt
 				}
 				resp, err := e.pressFeishuCard(val, "", "", true)
-				if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-					t.Fatalf("unexpected response: (%+v, %v)", resp, err)
-				}
-				rows := e.decisions()
-				if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-					t.Fatalf("empty MessageID press gained card provenance: %+v", rows)
-				}
-				e.assertExecuteBlocked(rows[0].ID)
+				e.assertNeedsExplicitMode("empty MessageID "+name, resp, err)
 			})
+		}
+	})
+
+	t.Run("historical ask with GrantsExecute=true and nil ExecutionPermission is refused", func(t *testing.T) {
+		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+		e.editStoredAsk(func(ask map[string]any) {
+			opts, _ := ask["options"].([]any)
+			for _, raw := range opts {
+				if m, ok := raw.(map[string]any); ok {
+					delete(m, "execution_permission")
+				}
+			}
+		})
+		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID}, "", cardID, true)
+		e.assertNeedsExplicitMode("historical nil-offer writable button", resp, err)
+	})
+
+	t.Run("closed round still returns already_handled", func(t *testing.T) {
+		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+		e.editStoredAsk(func(ask map[string]any) {
+			ask["accepted_at"] = time.Now().UTC()
+		})
+		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID}, "", cardID, true)
+		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "info" || !strings.Contains(strings.ToLower(resp.Toast.Content), "already") {
+			t.Fatalf("closed round = (%+v, %v), want info already_handled", resp, err)
+		}
+		if rows := e.decisions(); len(rows) != 0 {
+			t.Fatalf("closed round recorded decisions: %+v", rows)
+		}
+	})
+
+	t.Run("real posted Feishu card JSON omits writable callbacks and OK hint", func(t *testing.T) {
+		e, _, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+		e.hub.mu.Lock()
+		posts := slices.Clone(e.hub.postedCards)
+		e.hub.mu.Unlock()
+		if len(posts) == 0 {
+			t.Fatal("expected at least one FeishuPost card")
+		}
+		var payload struct {
+			Card json.RawMessage `json:"card"`
+		}
+		if err := json.Unmarshal([]byte(posts[len(posts)-1]), &payload); err != nil {
+			t.Fatal(err)
+		}
+		cardJSON := string(payload.Card)
+		if err := botcard.ValidateOverflowActions(cardJSON); err != nil {
+			t.Fatalf("ValidateOverflowActions failed on posted card: %v\n%s", err, cardJSON)
+		}
+		if strings.Contains(cardJSON, "Reply to this: “OK”") || strings.Contains(cardJSON, "Take the recommendation") {
+			t.Fatalf("posted writable card still offers OK/take recommendation: %s", cardJSON)
+		}
+		if !strings.Contains(cardJSON, "Persona app") {
+			t.Fatalf("posted writable card without public URL missing plain Persona app guidance: %s", cardJSON)
 		}
 	})
 
@@ -1190,7 +1236,7 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		}
 	})
 
-	t.Run("briefing shortcut button never grants execute even with VerifiedOwnerButton and MessageID", func(t *testing.T) {
+	t.Run("briefing shortcut button refuses writable recommendation and records nothing", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
 			withOpt   bool
@@ -1210,19 +1256,12 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 					mid = cardID
 				}
 				resp, err := e.pressFeishuCard(val, "", mid, true)
-				if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-					t.Fatalf("unexpected briefing response: (%+v, %v)", resp, err)
-				}
-				rows := e.decisions()
-				if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-					t.Fatalf("briefing button gained card provenance: %+v", rows)
-				}
-				e.assertExecuteBlocked(rows[0].ID)
+				e.assertNeedsExplicitMode("briefing "+tc.name, resp, err)
 			})
 		}
 	})
 
-	t.Run("Feishu chat text reply OK never grants execute", func(t *testing.T) {
+	t.Run("Feishu chat text reply OK refuses writable recommendation and records nothing", func(t *testing.T) {
 		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
 		var ev botcard.MessageEvent
 		ev.Sender.SenderID.OpenID = "ou_owner"
@@ -1241,18 +1280,24 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		if err := e.svc.FeishuMessage(t.Context(), assistant.FeishuMessage{Event: raw}); err != nil {
 			t.Fatalf("FeishuMessage reply OK: %v", err)
 		}
-		waitUntil(t, "chat text reply decision recorded", func() bool {
-			return len(e.decisions()) > 0
+		waitUntil(t, "chat text reply sends in-app guidance", func() bool {
+			e.hub.mu.Lock()
+			defer e.hub.mu.Unlock()
+			return len(e.hub.notes) > 0
 		})
-		rows := e.decisions()
-		if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-			t.Fatalf("chat text reply OK gained card provenance: %+v", rows)
+		e.hub.mu.Lock()
+		note := strings.Join(e.hub.notes, "\n")
+		e.hub.mu.Unlock()
+		if !strings.Contains(note, confirmInAppText) {
+			t.Fatalf("reply OK note = %q, want %q", note, confirmInAppText)
 		}
-		e.assertExecuteBlocked(rows[0].ID)
+		if rows := e.decisions(); len(rows) != 0 {
+			t.Fatalf("chat text reply OK recorded decisions: %+v", rows)
+		}
+		e.assertExecuteBlocked("")
 	})
 
-	// A batch confirm takes only a recommendation that has a default, and a recommendation that grants execution has none
-	// any more: such a card is refused. One kept from before that is still confirmed, without the grant.
+	// A batch confirm never accepts a recommendation that grants execution, even for historical asks with reversible=true.
 	t.Run("Feishu batch card action never grants execute", func(t *testing.T) {
 		withDefault := decisionSeed{recommend: grantResearchChoice, reversible: true, deadline: "2h"}
 		for _, tc := range []struct {
@@ -1263,7 +1308,7 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 			toast    string
 			recorded bool
 		}{
-			{"recommends the grant, kept with a default", decisionSeed{recommend: grantWritableChoice}, true, grantWritableChoice, "success", true},
+			{"recommends the grant, kept with a default", decisionSeed{recommend: grantWritableChoice}, true, grantWritableChoice, "warning", false},
 			{"recommends the grant", decisionSeed{recommend: grantWritableChoice}, false, grantWritableChoice, "warning", false},
 			{"names a grant that is not recommended", withDefault, false, grantWritableChoice, "warning", false},
 			{"recommends no grant", withDefault, false, grantResearchChoice, "success", true},
