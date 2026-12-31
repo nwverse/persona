@@ -39,11 +39,11 @@ export function RefusalUpdatesPausedLine({
   const count = Math.max(0, session.updates_paused_count ?? 0);
   const pausedLabel = t("chat-refusal.updates_paused");
   const waitingLabel = count > 0 ? t("chat-refusal.updates_waiting", { count }) : "";
-  const openConfirm = () => {
+  const handleRecover = () => {
     if (!canResume || offline || resuming) return;
     setConfirmOpen(true);
   };
-  const closeConfirm = () => {
+  const cancel = () => {
     if (resuming) return;
     setConfirmOpen(false);
   };
@@ -96,7 +96,7 @@ export function RefusalUpdatesPausedLine({
               testId="resume-updates"
               busy={resuming}
               disabled={offline || resuming}
-              onClick={openConfirm}
+              onClick={handleRecover}
             >
               {t("chat-refusal.resume_updates")}
             </Button>
@@ -105,7 +105,7 @@ export function RefusalUpdatesPausedLine({
       </div>
       <Dialog
         open={confirmOpen && canResume && (!offline || resuming)}
-        onClose={closeConfirm}
+        onClose={cancel}
         closeOnBack
         title={t("chat-refusal.resume_updates_confirm_title")}
         describedBy={confirmDescId}
@@ -115,7 +115,7 @@ export function RefusalUpdatesPausedLine({
               tone="quiet"
               testId="cancel-resume-updates"
               disabled={resuming}
-              onClick={closeConfirm}
+              onClick={cancel}
             >
               {t("common.cancel")}
             </Button>
