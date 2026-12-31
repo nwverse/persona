@@ -187,10 +187,11 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 
 func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery, owner, uncertain bool) error {
 	id := string(dest.Target.ID)
-	t, _ := s.todoNow(id)
+	var t Todo
 	main := ""
 	leaderRef := false
 	if dest.Target.Kind == w.ExternalTargetTodo {
+		t, _ = s.todoNow(id)
 		main = s.settings(ctx).Main
 		leaderRef = t.Origin != "" && s.isLeaderRef(t.Origin)
 	}
