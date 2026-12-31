@@ -34,10 +34,9 @@ func (b *visitorStarts) reservePi(ctx context.Context, h Host, root, id string) 
 	if reserved, _ := b.isReservedLocked(now, id); reserved || b.NoRetry[id] || b.book[id] != "" {
 		return ErrOwnershipUnavailable
 	}
-	if err := b.keep(ctx, h, root, id); err != nil {
+	if err := b.commitBooksLocked(ctx, h, root, id, now, []string{id}, true, "", ""); err != nil {
 		return refusedAs(ErrOwnershipUnavailable.Code, "a visitor's start is kept as theirs before it is made, and it could not be (%v); nothing was started", err)
 	}
-	b.noteAndSaveGivenLocked(ctx, h, now, []string{id}, true, nil)
 	return nil
 }
 

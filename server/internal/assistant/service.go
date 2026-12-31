@@ -1179,7 +1179,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 		from, _ := ctx.Value(startFromKey{}).(string)                                                                          // else what started it
 		root, known, err := larkxComponent(s).KeepStart(ctx, cmp.Or(requestrole.Visitor(ctx), s.visitor(ctx, "", cmp.Or(todo.Origin, from))), cmp.Or(todo.Origin, from), device, method, p, s.startRuns, func(ctx context.Context, machine string) (func(string) (bool, error), error) {
 			given, _ := p["new_session_id"].(string)
-			if p["launcher"] != "codex" {
+			if method != DeviceAssistantSend && p["launcher"] != "codex" {
 				given = ""
 			}
 			return s.knownBefore(ctx, machine, given)

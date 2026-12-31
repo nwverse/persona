@@ -277,6 +277,7 @@ func TestVisitorStartRefusedBeforeDispatchCanRetryUnderSameID(t *testing.T) {
 		{name: "pi agent", method: start, launcher: "pi", id: "pi-a1", picksOwn: true},
 		{name: "kiro agent", method: start, launcher: "kiro", id: "kiro-a1", retrySame: true},
 		{name: "kiro conversation unprefixed", method: send, launcher: "kiro", id: "chosen-1", retrySame: true},
+		{name: "opencode conversation unprefixed", method: send, launcher: "opencode", id: "chosen-oc-1", retrySame: true},
 		{name: "hermes agent", method: start, launcher: "hermes", id: "hermes-a1", retrySame: true},
 		{name: "claude agent", method: start, launcher: "claude", id: "claude-a1", retrySame: true},
 	}
@@ -298,7 +299,7 @@ func TestVisitorStartRefusedBeforeDispatchCanRetryUnderSameID(t *testing.T) {
 			if (refusal == "known error" || refusal == "known nil") && lc.launcher == "claude" {
 				continue
 			}
-			if refusal == "outdated node" && lc.launcher != "kiro" && lc.launcher != "hermes" && lc.launcher != "codex" {
+			if refusal == "outdated node" && lc.launcher != "kiro" && lc.launcher != "hermes" && lc.launcher != "codex" && lc.launcher != "opencode" {
 				continue
 			}
 			if refusal == "owner starting during agy bind" && lc.launcher != "agy" {
@@ -790,6 +791,32 @@ func (w *writeThenErrStore) PutSetting(ctx context.Context, key string, v any) e
 	return nil
 }
 
+// atomicTestStore implements batchStore (PutSettings) atomically like *db.DB, with hooks to simulate
+// ambiguous write-then-error (mutation landed) and definite cross-manager lease loss (another manager
+// committed the same id -> root with a different nonce).
+type atomicTestStore struct {
+	*testStore
+	errAfterCommit bool
+	onPutSettings  func(values map[string]any) error
+}
+
+func (a *atomicTestStore) PutSettings(ctx context.Context, values map[string]any) error {
+	if a.onPutSettings != nil {
+		if err := a.onPutSettings(values); err != nil {
+			return err
+		}
+	}
+	for k, v := range values {
+		if err := a.testStore.PutSetting(ctx, k, v); err != nil {
+			return err
+		}
+	}
+	if a.errAfterCommit {
+		return errLost
+	}
+	return nil
+}
+
 // Kiro and OpenCode conversations prefix caller-supplied ids with "<agent>-". Both the raw caller id
 // and the prefixed runtime id must be checked for conflicts and recorded together on commit, and
 // neither may be written on refusal.
@@ -877,7 +904,46 @@ func TestVisitorStartPrefixedRawIDProtection(t *testing.T) {
 				}
 			}
 		})
+
+		t.Run(rt+"/prefixed direct commit does not grant raw again bypass over owner raw id", func(t *testing.T) {
+			h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+			s := &Service{}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			// 1. Owner reserves raw id "shared-raw".
+			if _, finish, err := s.KeepStart(ctx, "", "", "mac", send, map[string]any{"launcher": "claude", "new_session_id": "shared-raw"}, runsFor("claude"), noKnown); err != nil {
+				t.Fatal(err)
+			} else if finish != nil {
+				_, _ = finish("")
+			}
+			// 2. Visitor directly commits already-prefixed "<rt>-shared-raw" (does NOT establish RawAlias["shared-raw"]).
+			directP := map[string]any{"launcher": rt, "new_session_id": rt + "-shared-raw"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", send, directP, runsFor(rt), noKnown); err != nil {
+				t.Fatalf("direct prefixed %s start failed: %v", rt, err)
+			}
+			// 3. Same-root request with raw "shared-raw" must NOT bypass owner's Given["shared-raw"].
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", send, map[string]any{"launcher": rt, "new_session_id": "shared-raw"}, runsFor(rt), noKnown); err == nil {
+				t.Fatalf("%s bypassed owner reservation on raw id via already-prefixed book entry", rt)
+			}
+		})
 	}
+
+	t.Run("hermes agent with hermes-X does not block unrelated owner raw id X", func(t *testing.T) {
+		h := &stopHost{testHost: &testHost{store: &testStore{}}, stopped: &[]string{}}
+		s := &Service{}
+		s.Bind(h, WithWorkspaceHost(h))
+
+		// Hermes agent explicitly starts under "hermes-unrelated" (never mapped from "unrelated").
+		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "hermes", "session_id": "hermes-unrelated"}, runsFor("hermes"), noKnown); err != nil {
+			t.Fatalf("hermes agent start failed: %v", err)
+		}
+		// Owner starting with independent explicit id "unrelated" must succeed.
+		if _, finish, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "claude", "session_id": "unrelated"}, runsFor("claude"), noKnown); err != nil {
+			t.Fatalf("owner start under unrelated id was falsely rejected: %v", err)
+		} else if finish != nil {
+			_, _ = finish("")
+		}
+	})
 }
 
 // Once a self-ID launcher (Codex, Antigravity, Pi) commits a session id, even the same visitor root
@@ -937,12 +1003,48 @@ func TestVisitorStartSelfIDLauncherNoCrossLauncherReuse(t *testing.T) {
 				}
 			}
 		})
+
+		t.Run(selfLauncher+" fails closed when ownersKey write fails", func(t *testing.T) {
+			st := &flakyStore{testStore: &testStore{}, unsavedKey: ownersKey}
+			boot := func() *Service {
+				h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
+				s := &Service{newID: h.allocSessionID}
+				s.Bind(h, WithWorkspaceHost(h))
+				return s
+			}
+			s := boot()
+			const id = "owners-write-fail-id"
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": selfLauncher, "session_id": id}, runsFor(selfLauncher), noKnown); err == nil {
+				t.Fatalf("%s succeeded even though ownersKey (NoRetry) failed to persist", selfLauncher)
+			}
+			// Neither startsKey nor ownersKey may have been partially committed.
+			st.unsaved, st.unsavedKey = false, ""
+			restarted := boot()
+			if kept, err := restarted.VisitorKept(ctx, id); err != nil || kept != "" {
+				t.Fatalf("partial startsKey commit leaked after ownersKey write failure: kept=%q err=%v", kept, err)
+			}
+			// Since nothing was sent, retrying the same id after store recovery succeeds and enforces NoRetry.
+			p := map[string]any{"launcher": selfLauncher, "session_id": id}
+			if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, p, runsFor(selfLauncher), noKnown); err != nil {
+				t.Fatalf("%s retry after ownersKey write failure recovery failed: %v", selfLauncher, err)
+			}
+			if selfLauncher == "agy" {
+				restarted.EndBinding(p)
+			}
+			restarted2 := boot()
+			for _, target := range []string{"hermes", "claude"} {
+				if _, _, err := restarted2.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": target, "session_id": id}, runsFor(target), noKnown); err == nil {
+					t.Fatalf("%s reused %s id after recovery commit and restart", target, selfLauncher)
+				}
+			}
+		})
 	}
 }
 
-// If PutSetting(startsKey) writes the reservation to storage and then returns an error (e.g. ack loss),
-// keep() reads back under b.mu, confirms the reservation landed, and completes commit instead of
-// falsely failing and permanently locking out the id.
+// If PutSetting/PutSettings writes the reservation to storage and then returns an error (ack loss),
+// commitBooksLocked reads back both books and accepts ONLY if startsKey has session -> root AND
+// ownersKey.Commits[session] matches this call's unique random nonce. A write refused after another
+// manager already committed the same (session, root) with a different nonce MUST remain rejected.
 func TestVisitorStartWriteThenErrorStartsKey(t *testing.T) {
 	ctx := t.Context()
 	start := assistantwire.DeviceSessionStart
@@ -959,7 +1061,7 @@ func TestVisitorStartWriteThenErrorStartsKey(t *testing.T) {
 	}
 
 	for _, launcher := range []string{"codex", "agy", "pi"} {
-		t.Run(launcher+"/write-then-error completes commit", func(t *testing.T) {
+		t.Run(launcher+"/single-key write-then-error completes commit", func(t *testing.T) {
 			st := &writeThenErrStore{testStore: &testStore{}, errOnPut: true}
 			h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
 			s := &Service{newID: h.allocSessionID}
@@ -973,9 +1075,67 @@ func TestVisitorStartWriteThenErrorStartsKey(t *testing.T) {
 				s.EndBinding(p)
 			}
 			st.errOnPut = false
-			// Subsequent retry must be rejected because the start was committed and dispatched.
 			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": launcher, "session_id": "ack-lost-id"}, runsFor(launcher), noKnown); err == nil {
 				t.Fatalf("%s allowed duplicate start after committed write-then-error", launcher)
+			}
+		})
+
+		t.Run(launcher+"/atomic PutSettings write-then-error completes commit", func(t *testing.T) {
+			st := &atomicTestStore{testStore: &testStore{}, errAfterCommit: true}
+			h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
+			s := &Service{newID: h.allocSessionID}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			p := map[string]any{"launcher": launcher, "session_id": "atomic-ack-lost-id"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, p, runsFor(launcher), noKnown); err != nil {
+				t.Fatalf("%s atomic write-then-error failed despite matching commit nonce: %v", launcher, err)
+			}
+			if launcher == "agy" {
+				s.EndBinding(p)
+			}
+			st.errAfterCommit = false
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": launcher, "session_id": "atomic-ack-lost-id"}, runsFor(launcher), noKnown); err == nil {
+				t.Fatalf("%s allowed duplicate start after atomic write-then-error", launcher)
+			}
+		})
+
+		t.Run(launcher+"/cross-manager lease loss with same root is NOT treated as own commit", func(t *testing.T) {
+			shared := &testStore{}
+			// Manager 2 (the new lease holder) commits (id -> root) with its own random nonce.
+			m2Store := &atomicTestStore{testStore: shared}
+			h2 := storeHost{stopHost{testHost: &testHost{store: shared}, stopped: &[]string{}}, m2Store}
+			m2 := &Service{newID: h2.allocSessionID}
+			m2.Bind(h2, WithWorkspaceHost(h2))
+
+			// Manager 1 loaded empty books earlier; when it tries to write, lease is lost right after m2 commits.
+			m1Store := &atomicTestStore{testStore: shared}
+			h1 := storeHost{stopHost{testHost: &testHost{store: shared}, stopped: &[]string{}}, m1Store}
+			m1 := &Service{newID: h1.allocSessionID}
+			m1.Bind(h1, WithWorkspaceHost(h1))
+
+			// Prime m1's in-memory books while store is empty.
+			if _, err := m1.VisitorKept(ctx, "probe"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m1.starts.gave(m1.host, "probe"); err != nil {
+				t.Fatal(err)
+			}
+
+			m1Store.onPutSettings = func(map[string]any) error {
+				// Simulate manager handoff: m2 wins the lease and commits the exact same (id, root),
+				// while m1's write is rejected with lease-lost error.
+				p2 := map[string]any{"launcher": launcher, "session_id": "lease-race-id"}
+				if _, _, err := m2.KeepStart(ctx, "root", "", "mac", start, p2, runsFor(launcher), noKnown); err != nil {
+					t.Errorf("m2 commit failed: %v", err)
+				}
+				if launcher == "agy" {
+					m2.EndBinding(p2)
+				}
+				return errors.New("writer lease lost")
+			}
+
+			if _, _, err := m1.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": launcher, "session_id": "lease-race-id"}, runsFor(launcher), noKnown); err == nil {
+				t.Fatalf("%s old manager falsely treated new manager's commit of same root as its own", launcher)
 			}
 		})
 	}
