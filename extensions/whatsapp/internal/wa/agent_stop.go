@@ -206,9 +206,11 @@ func (a *agentRunner) stopOthersLocked(run *AgentRun, cut time.Time) []*AgentRun
 		}
 		ended := cut
 		r.State, r.EndedAt = "stopped", &ended
-		// A local stop suppresses every reply now. Only a confirmed stop
-		// (including one reported by the app) can settle the shared retry.
-		r.StopPending = run.StopPending
+		// A local stop must neither drop a pending retry nor create one
+		// in another chat that happens to use the same session.
+		if !run.StopPending {
+			r.StopPending = false
+		}
 		r.PendingFallbackBody, r.PendingFallbackError = "", ""
 		stopped = append(stopped, r)
 	}

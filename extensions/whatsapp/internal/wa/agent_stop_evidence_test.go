@@ -62,8 +62,9 @@ func TestAgentStopMissingEvidence(t *testing.T) {
 			if _, err := conn.agent.toolAgentReply(t.Context(), json.RawMessage(`{"text":"late","request":"REQ1"}`)); err == nil {
 				t.Error("stopped request accepted a reply")
 			}
-			retry := len(be.sentTexts) == 1 && strings.Contains(be.sentTexts[0].text, "/stop") && !strings.Contains(be.sentTexts[0].text, "已经结束")
-			t.Logf("lookup=%d stops=%d reads=%d interrupts=%d state=%s pending=%v sibling=%v retry=%v", status, stops.Load(), reads.Load(), interrupts.Load(), run.State, run.StopPending, sibling.StopPending, retry)
+			ended := len(be.sentTexts) > 0 && strings.Contains(be.sentTexts[0].text, "已经结束")
+			retry := len(be.sentTexts) == 1 && strings.Contains(be.sentTexts[0].text, "/stop") && !ended
+			t.Logf("lookup=%d stops=%d reads=%d interrupts=%d state=%s pending=%v sibling=%v ended=%v retry=%v", status, stops.Load(), reads.Load(), interrupts.Load(), run.State, run.StopPending, sibling.StopPending, ended, retry)
 			if stops.Load() != 1 || reads.Load() != 1 || interrupts.Load() != 0 || run.State != "stopped" || !run.StopPending || !sibling.StopPending || !other.StopPending || !retry {
 				t.Fatalf("unconfirmed stop lost retry or sent an unexpected message: %+v", be.sentTexts)
 			}
@@ -84,6 +85,77 @@ func TestAgentStopMissingEvidence(t *testing.T) {
 				if r.State != "stopped" || r.StopPending != (r.MachineID == other.MachineID) {
 					t.Errorf("wrong state for %s: %s pending=%v", r.MessageID, r.State, r.StopPending)
 				}
+			}
+		})
+	}
+}
+
+// A stop suppresses replies across the shared session, but retry eligibility
+// belongs to the chat that requested it. Only confirmation can shrink that set.
+func TestAgentStopSiblingRetryModel(t *testing.T) {
+	for _, sameMachine := range []bool{false, true} {
+		for _, pending := range []bool{false, true} {
+			t.Run(fmt.Sprintf("sameMachine=%t/pending=%t", sameMachine, pending), func(t *testing.T) {
+				conn, _, fh, _, now := setupAgentTest(t, regCfg(), t.TempDir())
+				target := regStartOne(t, conn, fh, *now)
+				target.MainSession = true
+				sibling := *target
+				sibling.ChatJID, sibling.MessageID, sibling.State = regOther, "earlier", "replied"
+				if !sameMachine {
+					sibling.MachineID = "another-machine"
+				}
+				if pending {
+					sibling.State, sibling.StopPending = "stopped", true
+				}
+				conn.agent.runs = append(conn.agent.runs, &sibling)
+
+				for _, confirmed := range []bool{false, true} {
+					fh.mu.Lock()
+					fh.stopStatus, fh.stopResp = http.StatusNotFound, nil
+					if confirmed {
+						fh.stopStatus, fh.stopResp = http.StatusOK, map[string]any{"conversation": true}
+					}
+					fh.mu.Unlock()
+					*now = now.Add(time.Second)
+					stop := regOwnMsg(fmt.Sprintf("STOP-%t", confirmed), regFriend, "/stop", *now)
+					deliverLive(conn, stop, Chat{Kind: "dm"})
+					conn.agent.mu.Lock()
+					retry := conn.agent.stopTargetLocked(regOther, Message{})
+					conn.agent.mu.Unlock()
+					wantRetry := pending && !(sameMachine && confirmed)
+					wantSuppressed := pending || sameMachine
+					if target.State != "stopped" || target.StopPending == confirmed ||
+						sibling.StopPending != wantRetry || (retry == &sibling) != wantRetry ||
+						sibling.takesReplies() == wantSuppressed {
+						t.Fatalf("confirmed=%t: target pending=%t, sibling state=%s pending=%t retry=%t",
+							confirmed, target.StopPending, sibling.State, sibling.StopPending, retry != nil)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestAgentStopNoFallbackOnUnrelatedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   map[string]any
+	}{
+		{http.StatusOK, map[string]any{}},
+		{http.StatusForbidden, map[string]any{"code": "bot_blocked"}},
+		{http.StatusNotFound, map[string]any{"code": "session_hidden"}},
+		{http.StatusGatewayTimeout, map[string]any{"error": "timeout"}},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			fh := newFakeHub(t)
+			fh.mu.Lock()
+			fh.stopStatus, fh.stopResp = tc.status, tc.body
+			fh.mu.Unlock()
+			a := &agentRunner{hub: fh.api()}
+			// A substring in the path is not a 404 response.
+			res, err := a.stopAtHub(t.Context(), "m", "s404")
+			if err == nil || res.Already || res.Conversation || fh.countPath(http.MethodGet, "/sessions") != 0 || fh.countPath(http.MethodPost, "/interrupt") != 0 {
+				t.Fatalf("unexpected fallback or confirmation: %+v, error %v", res, err)
 			}
 		})
 	}
@@ -150,12 +222,16 @@ func TestAgentStopEmptyLookupAfterLateStart(t *testing.T) {
 	if run.State != "stopped" || len(be.sentTexts) != 1 || fh.countPath(http.MethodPost, "/stop") != 0 {
 		t.Fatal("expected local stop before startup completes")
 	}
+	fh.mu.Lock()
 	fh.stopStatus = http.StatusNotFound
+	fh.mu.Unlock()
 	conn.agent.finishStart(t.Context(), run, "", agentStarted{machineID: "m", sessionID: "s"}, nil, nil)
 	if run.State != "stopped" || !run.StopPending || len(be.sentTexts) != 2 || !strings.Contains(be.sentTexts[1].text, "/stop") || fh.countPath(http.MethodGet, "/sessions") != 1 {
 		t.Fatalf("late start lost pending stop: state=%s pending=%v notices=%+v", run.State, run.StopPending, be.sentTexts)
 	}
+	fh.mu.Lock()
 	fh.stopStatus, fh.stopResp = http.StatusOK, map[string]any{"already": true}
+	fh.mu.Unlock()
 	deliverLive(conn, regOwnMsg("STOP2", regFriend, "/stop", now.Add(time.Second)), Chat{Kind: "dm"})
 	if run.State != "stopped" || run.StopPending || len(be.sentTexts) != 3 || !strings.Contains(be.sentTexts[2].text, "已经结束") || fh.countPath(http.MethodPost, "/stop") != 2 {
 		t.Fatal("explicit completion on retry did not settle the late stop")
@@ -169,14 +245,15 @@ func TestAgentStopAppReportMatchesMachine(t *testing.T) {
 	pending.MessageID, pending.MachineID = "earlier", "another-machine"
 	pending.State, pending.StopPending = "stopped", true
 	conn.agent.runs = append(conn.agent.runs, &pending)
-	report := map[string]any{"session_id": open.SessionID, "stopped_by": "app", "stopped_at": now.Add(time.Second)}
-	fh.reporters = []map[string]any{report}
+	fh.mu.Lock()
+	fh.reporters = []map[string]any{{"session_id": open.SessionID, "stopped_by": "app", "stopped_at": now.Add(time.Second)}}
+	fh.mu.Unlock()
 	conn.agent.stoppedInApp(t.Context())
 	if !open.isOpen() || !pending.StopPending || len(be.sentTexts) != 0 {
 		t.Fatal("ambiguous app report settled a stop")
 	}
 	fh.mu.Lock()
-	report["machine_id"] = open.MachineID
+	fh.reporters = []map[string]any{{"machine_id": open.MachineID, "session_id": open.SessionID, "stopped_by": "app", "stopped_at": now.Add(time.Second)}}
 	fh.mu.Unlock()
 	conn.agent.stoppedInApp(t.Context())
 	if open.State != "stopped" || !pending.StopPending || len(be.sentTexts) != 1 {
