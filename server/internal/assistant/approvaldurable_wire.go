@@ -792,13 +792,9 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 			ix.Resumable = true
 		}
 	}
-	if burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix); burst.Tripped() {
-		if res, ok := burst.FailClosedResolution(ix); ok {
-			s.approvalDurable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
-			s.noteCardBurstTripped(ix, burst)
-			return errors.New(res.Message)
-		}
-	} else if note := burst.CoalesceNote(); note != "" {
+	burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix)
+	s.noteCardBurstNotice(ix, burst)
+	if note := burst.CoalesceNote(); note != "" {
 		ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
 	}
 	var waitingUntil time.Time

@@ -600,7 +600,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 	})
 	chain.Match(func(c custody.Chain) { s.logf("card %s on its custody chain: %s", ix.ID, custodyadapt.Log(c)) },
 		func() { s.logf("card %s on its custody chain: %s", ix.ID, via) })
-	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed && !v.JustNoticed() {
 		s.noteCardBurstCoalesced(ix, v, "chain_route")
 		return true
 	}
