@@ -330,10 +330,10 @@ type Service struct {
 	// extOwners keeps the extensions the user marked as their own for the profile (internal/assistant/infoaccess).
 	extOwners infoaccess.OwnerCache
 	// startDefaultsFor answers a task start's defaults from the extension layer (start_defaults.go); nil: no defaults.
-	startDefaultsFor func(ctx context.Context, facts StartFacts) (StartDefaults, bool, error)
-	// startCandidates lists the presets a start-defaults rule can pick on a machine (start_candidates.go); nil: the
+	startDefaultsFor func(ctx context.Context, facts models.StartFacts) (models.StartDefaults, bool, error)
+	// startCandidates lists the presets a start-defaults rule can pick on a machine (models/start_candidates.go); nil: the
 	// built-in model-profile source. A dynamic candidates source is injected here without touching matching or retries.
-	startCandidates startCandidateSource
+	startCandidates models.CandidateSource
 	modelsComponent atomic.Pointer[models.Component] // platform_host.go: models()
 	viewsComponent  atomic.Pointer[views.Component]  // platform_host.go: viewsComp()
 	// todoCategoriesComponent is Smart Categories, optional to-do organization metadata (todocategories_wire.go:
@@ -926,6 +926,9 @@ func New(o Options) *Service {
 	s.schedule().ScheduleGrantRoutes()
 	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 	defer reg.Seal()       // New returns it sealed: registering later is a defect
+	domainEntries.Register(reg,
+		func(k seam.Kernel, routes func(*Service)) { s.routesThrough(k, func() { routes(s) }) },
+		func(ctx context.Context, loop func(*Service, context.Context)) { loop(s, ctx) })
 	assembly.Register(reg, s.store, s, s.agentNaming(), s.readiness(),
 		func(id string) (string, bool) { m, ok := s.fleetMachineByID(id, false); return m.ID, ok },
 		s.extensionReaderRequest,
@@ -950,8 +953,8 @@ func New(o Options) *Service {
 	// Keep workout validation/retry semantics available as soon as Health is claimed or frozen (including live claim without restart).
 	assembly.RegisterWorkouts(reg, s.workouts())
 	assembly.RegisterMemoryDreaming(reg, s.memoryDreams())
-	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
-	reg.Register(saved.NewModule(func() any { return s.store() }, s.event).WithOriginals(s.call))
+	reg.Register(saved.NewModule(func() saved.PromptStore { return s.store() }, assembly.SavedRevisions(s.store),
+		func() seam.Broadcaster { return s.currentHub() }).WithOriginals(s.call))
 	assembly.RegisterExternalSources(reg, s.externalSources())
 	reg.Register(integrationsV1Compat{s: s})
 	reg.Register(s.overviewDigestRoutes().WithIDs(promisecheckadapt.IDs)) // the Overview's digest and outline; its extraction (#38708)

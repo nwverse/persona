@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // QueueTexts is what a queue shows of its messages, in order.
@@ -42,16 +43,21 @@ func QueueChangedRefusal() error {
 	return queueRefusal("queue_changed", "the queue changed meanwhile: look again", map[string]any{"reason": "queue_changed"})
 }
 
+type queueEditResult struct {
+	proto.QueueEdit
+	withdrawn []wireids.ClientMsgID
+}
+
 // EditQueue leaves the messages keep names waiting for Claude Code, in that order, and takes the others out. keep indexes
 // the queue as listed, which has to be expected when the app names one. edited: the queue may be another now. Its caller
 // lets no message in meanwhile, and nothing take p or let it go: between the last cancel and the first write again
 // nothing is queued, and p may look settled. journal keeps what a move may lose until its outcome is known.
-func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, journal string) (answer proto.QueueEdit, edited bool, err error) {
+func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, journal string) (answer queueEditResult, edited bool, err error) {
 	queue := p.Queued()
 	if len(queue) == 0 {
 		return answer, false, queueRefusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
-	answer = proto.QueueEdit{Queue: QueueTexts(queue), Images: queueImages(queue)}
+	answer.QueueEdit = proto.QueueEdit{Queue: QueueTexts(queue), Images: queueImages(queue)}
 	if QueueChanged(expected, answer.Queue) {
 		return answer, false, QueueChangedRefusal()
 	}
@@ -89,6 +95,10 @@ func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, 
 		}
 		cancelled[i] = ok
 		edited = edited || ok
+		// Moves cancel a CLI command too, but retain its original delivery.
+		if ok && !seen[i] {
+			answer.withdrawn = append(answer.withdrawn, queue[i].DeliveryID)
+		}
 		taken = taken || !ok && !seen[i]
 	}
 	if change != nil {

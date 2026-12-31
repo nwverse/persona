@@ -180,7 +180,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 		}
 
 		// Metadata views (start-defaults candidateSource and New Agent pickerTiers) agree on agy.
-		cands, err := s.candidateSource().candidates(ctx, "server", []string{"dev"})
+		cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev"})
 		if err != nil || !cands["dev"].Available || cands["dev"].Launcher != "agy" {
 			t.Fatalf("candidateSource = %+v (%v), want agy", cands, err)
 		}
@@ -217,7 +217,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 
 		// Health failure on agy also aligns pickTierCandidate and metadata to claude.
 		s.models().RecordHealth(ctx, "server", "agy", models.HealthResult{Agent: "agy", Model: "agy-default", Err: "API Error: Individual quota reached. Resets in 24h.", Source: models.HealthSourceCheck})
-		cands, err := s.candidateSource().candidates(ctx, "server", []string{"dev"})
+		cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"dev"})
 		if err != nil || !cands["dev"].Available || cands["dev"].Launcher != "claude" {
 			t.Fatalf("candidateSource with agy down = %+v (%v), want claude", cands, err)
 		}
@@ -365,7 +365,7 @@ func TestExplicitUserConfigurationsPreserved(t *testing.T) {
 	if err != nil || pick.Candidate != 0 || pick.Tier.Launcher != "codex" || pick.Policy != models.CandidatePolicyOrdered {
 		t.Fatalf("ordered tier pick = %+v (%v), want codex at 0", pick, err)
 	}
-	cands, err := s.candidateSource().candidates(ctx, "server", []string{"strict-ordered"})
+	cands, err := s.candidateSource().StartCandidates(ctx, "server", []string{"strict-ordered"})
 	if err != nil || !cands["strict-ordered"].Available || cands["strict-ordered"].Launcher != "codex" {
 		t.Fatalf("ordered candidateSource = %+v (%v), want codex", cands, err)
 	}

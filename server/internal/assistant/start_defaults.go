@@ -25,87 +25,16 @@ import (
 // startdefaults.MaxExpiry, so a stopped or uninstalled extension leaves nothing in force. With no policy, an expired one
 // or no rule that fits a task, the task starts exactly as it would without the feature (apart from the Codex goal
 // default, startdefaults.GoalSource), and explicit caller values always win.
+//
+// The policy itself and its matching rules live in startdefaults; the task-facing values and candidate selection are
+// in models. This file collects those facts from the task and applies the chosen values to the real start.
 
-// StartDefaults is what one policy rule gives a task start.
-type StartDefaults struct {
-	// By says who wrote the policy (an extension's id, or owner), for the task's why and the logs.
-	By string
-	// Presets: the Agent presets (model profile tiers) to try. The highest priority with a usable candidate wins;
-	// within it the first one the task's computer can start now wins, or one of them by weight when weights differ.
-	// A preset that cannot be read, whose launcher the computer lacks or whose launcher is at its usage limit is
-	// passed over. None: keep the start's own launcher and model.
-	Presets []PresetChoice
-	// Effort: applied when the caller gave none and the caller's own tier has none either.
-	Effort string
-	// Ultracode: applied only to a Claude Code start whose caller did not say.
-	Ultracode *bool
-	// AgyMode: Antigravity execution mode ("boost", "goal", or "teamwork"), applied only to an Antigravity (agy)
-	// start whose caller did not specify agy_mode, subject to safety guardrails (origin:inbox, guest, read-only/light).
-	AgyMode string
-	// Goal: startdefaults.GoalFromDoneWhen turns the task's done_when into one checkable condition typed as /goal after the first
-	// message (docs/integrations/agent-goal.md "A goal set at the start"); startdefaults.GoalOff asks for none, not even the Codex
-	// default; "" leaves it to the default (startGoalSource). Only new Claude Code and Codex starts take a goal.
-	Goal string
-	// PlanFirst asks for the self-planning constraint in the task's prompt, for a launcher whose model does not act
-	// on a thinking-effort setting (the prompt is then the only lever).
-	PlanFirst bool
-}
-
-// PresetChoice is one preset of StartDefaults: its name is a model profile tier, Priority orders the usable ones
-// (larger wins; omitted is 0) and Weight shares starts within the highest-priority usable group (0 counts as 1).
-type PresetChoice struct {
-	Name     string
-	Priority int
-	Weight   int
-}
-
-// StartFacts is what a rule is matched against: only the kind of work, never the task's words.
-type StartFacts struct {
-	Machine, Role string
-	Readonly      bool
-	// Supervisor: the class of the conversation that follows the task up, as the dispatch policy names classes (main,
-	// leader, background_supervisor, scheduled, other); "" when no conversation does.
-	Supervisor string
-	// DoneWhen: how many acceptance criteria the task has (the criteria themselves stay in the task).
-	DoneWhen int
-	// Origin: restricted conversation origin (e.g. conversationhistory.OriginInbox) when known or fail-closed on store failure.
-	Origin string
-	// Guest: true when the task originates from or is supervised by a guest conversation (or store failure).
-	Guest bool
-	// Workload: optional placement workload class ("light", "standard", "heavy", or "").
-	Workload string
-	// Permission: task permission mode (e.g. "plan") used by read-only safety guardrails.
-	Permission string
-	// WorkMode: optional task brief work mode ("execute", "research", "coordinate", or "").
-	WorkMode string
-	// Direction: authoritative direction ID above the task (from directionForTodo or active leader), "" when none.
-	Direction string
-	// Project: authoritative KB project slug (explicit task/todo project, else direction's), "" when none.
-	// TaskType is the saved task_plan classification; "" means it was not supplied, not explicit "unknown".
-	Project, TaskType string
-}
-
-// startDefaults is the defaults the policy in force gives a task with these facts; false when none applies (no
-// policy, an expired one, or no rule fits). Tests stub it with startDefaultsFor.
-func (s *Service) startDefaults(ctx context.Context, facts StartFacts) (StartDefaults, bool, error) {
-	if s.startDefaultsFor != nil {
-		return s.startDefaultsFor(ctx, facts)
+// candidateSource answers with the Service's injected source, or the model-profile one the models component owns.
+func (s *Service) candidateSource() models.CandidateSource {
+	if s.startCandidates != nil {
+		return s.startCandidates
 	}
-	start, fits := fitStartDefaults(s.settings(ctx).StartDefaults.InForce(time.Now().UTC()), facts)
-	return startDefaultsOf(start), fits, nil
-}
-
-// fitStartDefaults is what p gives a task with these facts.
-func fitStartDefaults(p startdefaults.Policy, f StartFacts) (startdefaults.Start, bool) {
-	return p.Fit(f.Supervisor, f.Role, f.Readonly, f.Direction, f.Project, f.TaskType)
-}
-
-func startDefaultsOf(start startdefaults.Start) StartDefaults {
-	d := StartDefaults{By: start.Author(), Effort: start.Effort(), Ultracode: start.Ultracode(), AgyMode: start.AgyMode(), Goal: start.Goal(), PlanFirst: start.PlanFirst()}
-	start.Presets(func(name string, priority, weight int) {
-		d.Presets = append(d.Presets, PresetChoice{Name: name, Priority: priority, Weight: weight})
-	})
-	return d
+	return s.models()
 }
 
 // presetEntropy is the trusted source the weight roll reads (swappable in tests).
@@ -113,6 +42,16 @@ var presetEntropy io.Reader = crand.Reader
 
 // presetIntN rolls over the usable presets' weights from presetEntropy; injectable for tests.
 var presetIntN = func(n int) int { return startdefaults.RollWeight(presetEntropy, n) }
+
+// startDefaults is the defaults the policy in force gives a task with these facts; false when none applies (no
+// policy, an expired one, or no rule fits). Tests stub it with startDefaultsFor.
+func (s *Service) startDefaults(ctx context.Context, facts models.StartFacts) (models.StartDefaults, bool, error) {
+	if s.startDefaultsFor != nil {
+		return s.startDefaultsFor(ctx, facts)
+	}
+	start, fits := models.FitStartDefaults(s.settings(ctx).StartDefaults.InForce(time.Now().UTC()), facts)
+	return models.StartDefaultsOf(start), fits, nil
+}
 
 // taskSupervisorClass is the class (dispatch policy's) of the conversation that follows a task up: the one its
 // supervision ledger names (written when the plan started, before the agent), else the leader conversation the plan
@@ -180,11 +119,6 @@ func roleOf(t *PlanTask) string {
 		return roleLeader
 	}
 	return "worker"
-}
-
-// resolveStartDefaultsAgyMode returns the effective agy_mode from a matched start-defaults rule.
-func resolveStartDefaultsAgyMode(mode string, facts StartFacts, agent string) (effective, ignoredReason string) {
-	return startdefaults.ResolveAgyMode(mode, facts.Guest, facts.Origin, conversationhistory.OriginInbox, agent, facts.Readonly, facts.Permission, facts.WorkMode, facts.Workload)
 }
 
 // conversationAgyRestriction reports whether session belongs to an origin:inbox or guest
@@ -325,7 +259,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 }
 
 // taskStartFacts collects the task's immutable work facts for start-defaults matching and safety guardrails.
-func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) StartFacts {
+func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) models.StartFacts {
 	origin, guest := s.taskOriginAndGuest(ctx, t)
 	direction, project := s.taskDirectionAndProject(ctx, t)
 	workload := ""
@@ -344,7 +278,7 @@ func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) StartFacts {
 			workMode = string(brief.WorkModeNow)
 		}
 	}
-	return StartFacts{
+	return models.StartFacts{
 		Machine:    t.Machine,
 		Role:       roleOf(t),
 		Readonly:   t.Readonly,
@@ -361,12 +295,12 @@ func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) StartFacts {
 
 // taskStartDefaults is the policy's defaults for task t's start, with the computed StartFacts, false when none applies.
 // It is asked once per start try, before anything is resolved, with only the kind of work.
-func (s *Service) taskStartDefaults(ctx context.Context, t *PlanTask) (StartDefaults, StartFacts, bool) {
+func (s *Service) taskStartDefaults(ctx context.Context, t *PlanTask) (models.StartDefaults, models.StartFacts, bool) {
 	facts := s.taskStartFacts(ctx, t)
 	d, ok, err := s.startDefaults(ctx, facts)
 	if err != nil {
 		s.logf("task %s: start defaults: %v", t.TodoID, err)
-		return StartDefaults{}, facts, false
+		return models.StartDefaults{}, facts, false
 	}
 	return d, facts, ok
 }
@@ -375,7 +309,7 @@ func (s *Service) taskStartDefaults(ctx context.Context, t *PlanTask) (StartDefa
 // start is resolved: the start then goes through the tier exactly as if the task had named it (the launcher fit, its
 // permission and the launch fingerprint all follow). params' launcher, model and effort go back to the caller's own,
 // so a preset chosen by an earlier try does not pin this one. The returned note is for the task's why.
-func (s *Service) applyStartPreset(ctx context.Context, t *PlanTask, caller models.StartPick, d StartDefaults, params map[string]any) string {
+func (s *Service) applyStartPreset(ctx context.Context, t *PlanTask, caller models.StartPick, d models.StartDefaults, params map[string]any) string {
 	if caller.Launcher != "" || caller.Model != "" || caller.Tier != "" {
 		return "" // a preset would override a launcher, model or tier the task named itself
 	}
@@ -386,7 +320,7 @@ func (s *Service) applyStartPreset(ctx context.Context, t *PlanTask, caller mode
 	if len(d.Presets) == 0 {
 		return ""
 	}
-	name, note, found := s.chooseStartPreset(ctx, t.Machine, d.Presets)
+	name, note, found := models.ChoosePreset(ctx, s.candidateSource(), t.Machine, d.Presets, presetIntN)
 	if !found {
 		return note
 	}
@@ -400,7 +334,7 @@ func (s *Service) applyStartPreset(ctx context.Context, t *PlanTask, caller mode
 // launcher fit (agent: what runs, "claude" for Claude Code, "agy" for Antigravity); the goal is applyStartGoal's. caller
 // is what the task named before any tier, Model Settings, the fit or a preset filled something in. Explicit caller values
 // always win; why is the preset's note, said with the rest.
-func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller models.StartPick, facts StartFacts, d StartDefaults, agent string, params map[string]any, why string) {
+func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller models.StartPick, facts models.StartFacts, d models.StartDefaults, agent string, params map[string]any, why string) {
 	claude := agent == "claude"
 	// Effort, strongest first: the caller's own effort, then the effort of a tier the caller named; otherwise the
 	// policy's effort wins over a preset's and Model Settings' default (the policy says how this kind of task starts).
@@ -427,7 +361,7 @@ func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller mode
 		if strings.TrimSpace(t.Permission) == "plan" || strings.TrimSpace(caller.Permission) == "plan" {
 			facts.Permission = "plan"
 		}
-		if eff, ignored := resolveStartDefaultsAgyMode(d.AgyMode, facts, agent); eff != "" {
+		if eff, ignored := startdefaults.ResolveAgyMode(d.AgyMode, facts.Guest, facts.Origin, conversationhistory.OriginInbox, agent, facts.Readonly, facts.Permission, facts.WorkMode, facts.Workload); eff != "" {
 			mode := eff
 			t.AgyMode = &mode
 			t.startFilled.AgyMode = true
@@ -449,10 +383,10 @@ func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller mode
 // applyStartGoal adds the task's goal to its start when startdefaults.GoalSource says so: Claude Code's /goal and Codex's
 // alike, typed after the first message (docs/integrations/agent-goal.md). It runs on every start try, with or without
 // a policy rule; a goal over proto.StartGoalMax is left out and logged. refusedHere says the start is one the node is
-// known to refuse a goal for (defaultGoalRefusedOn): the built-in default is then left out, logged, rather than sent
+// known to refuse a goal for (models.DefaultGoalRefusedOn): the built-in default is then left out, logged, rather than sent
 // to be refused and started again; a rule's goal still goes, so its refusal reaches the task's why. byDefault says the
 // goal sent is the built-in default, whose refusal is only logged (startTaskAgent).
-func (s *Service) applyStartGoal(ctx context.Context, t *PlanTask, d StartDefaults, ruled bool, agent string, refusedHere bool, params map[string]any) (byDefault bool) {
+func (s *Service) applyStartGoal(ctx context.Context, t *PlanTask, d models.StartDefaults, ruled bool, agent string, refusedHere bool, params map[string]any) (byDefault bool) {
 	resume, _ := params["resume_session_id"].(string)
 	goal, byDefault := startdefaults.GoalSource(d.Goal, ruled, agent, resume != "", len(t.DoneWhen))
 	if !goal {
@@ -469,102 +403,6 @@ func (s *Service) applyStartGoal(ctx context.Context, t *PlanTask, d StartDefaul
 	}
 	params["goal"] = text
 	return byDefault
-}
-
-// defaultGoalRefusedOn reports whether the hub already knows m's node refuses a /goal start.
-func defaultGoalRefusedOn(m Device, params map[string]any, agent models.StartAgent) bool {
-	return models.DefaultGoalRefusedOn(m, params, agent)
-}
-
-// chooseStartPreset picks among the usable presets: the highest priority with at least one usable wins, and within
-// it the first usable one, or one of the weighted ones. Usability comes from the candidate source
-// (start_candidates.go), the same data GET worker-presets serves: a preset the profile lacks, whose launcher the
-// computer lacks or whose launcher is at its usage limit is passed over (a launch that failed for another reason
-// still gets tried, the way an ordinary default does). Omitted priorities are all 0, one group, the pre-priority
-// behavior. It reads and writes nothing of the task, so a preview shares this exact path.
-func (s *Service) chooseStartPreset(ctx context.Context, machine string, choices []PresetChoice) (name, note string, found bool) {
-	source, err := s.candidateSource().candidates(ctx, machine, requestedStartCandidateNames(choices))
-	if err != nil {
-		return "", "", false
-	}
-	usable, skipped := usablePresets(choices, source)
-	if len(usable) == 0 {
-		return "", joinSkipped(skipped), false
-	}
-	pick := weightedPreset(presetIntN, usable)
-	note = "preset " + pick.Name
-	if len(skipped) > 0 {
-		note += " (passed over: " + joinSkipped(skipped) + ")"
-	}
-	return pick.Name, note, true
-}
-
-// skippedPreset is one candidate a rule passed over, with its name and reason kept apart, so a structured reader
-// (the preview) never has to split them back out of a display string — a legal name may itself contain ": ".
-type skippedPreset struct {
-	Name   string
-	Reason string
-}
-
-// joinSkipped renders the skipped presets for a task's why: "name: reason", in the order they were passed over.
-func joinSkipped(skipped []skippedPreset) string {
-	parts := make([]string, 0, len(skipped))
-	for _, s := range skipped {
-		parts = append(parts, s.Name+": "+s.Reason)
-	}
-	return strings.Join(parts, "; ")
-}
-
-// usablePresets splits the choices into those the source says can start now, in their stated order with weight 0
-// read as 1, and the reasons the rest were passed over. An empty or unreadable source leaves nothing usable.
-func usablePresets(choices []PresetChoice, source map[string]startCandidate) (usable []PresetChoice, skipped []skippedPreset) {
-	for _, c := range choices {
-		if c.Name == "" {
-			continue
-		}
-		cand, ok := source[c.Name]
-		if !ok {
-			skipped = append(skipped, skippedPreset{Name: c.Name, Reason: "unknown preset"})
-			continue
-		}
-		if !cand.Available {
-			skipped = append(skipped, skippedPreset{Name: c.Name, Reason: cand.Reason})
-			continue
-		}
-		usable = append(usable, PresetChoice{Name: c.Name, Priority: c.Priority, Weight: max(c.Weight, 1)})
-	}
-	return usable, skipped
-}
-
-// topPriorityGroup is the usable presets of the highest priority that has any, order and weights kept.
-func topPriorityGroup(usable []PresetChoice) []PresetChoice {
-	priorities := make([]int, len(usable))
-	for i, c := range usable {
-		priorities[i] = c.Priority
-	}
-	idxs := startdefaults.TopPriorityIndices(priorities)
-	if len(idxs) == 0 {
-		return nil
-	}
-	group := make([]PresetChoice, len(idxs))
-	for i, idx := range idxs {
-		group[i] = usable[idx]
-	}
-	return group
-}
-
-// weightedPreset picks one of the usable presets of the winning priority group.
-func weightedPreset(roll func(int) int, usable []PresetChoice) PresetChoice {
-	priorities := make([]int, len(usable))
-	weights := make([]int, len(usable))
-	for i, c := range usable {
-		priorities[i], weights[i] = c.Priority, c.Weight
-	}
-	idx := startdefaults.PickWeightedIndex(roll, priorities, weights)
-	if idx < 0 {
-		return PresetChoice{}
-	}
-	return usable[idx]
 }
 
 // goalRefusal: a session.start that carried a goal was refused for it (an old node, an agent other than Claude Code or
