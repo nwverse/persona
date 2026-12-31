@@ -6,14 +6,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 // TestNamesCoalescesConcurrentLoads: concurrent callers share one subprocess load, a canceled peer leaves
 // the load running for the others, and the result is cached.
 func TestNamesCoalescesConcurrentLoads(t *testing.T) {
+	synctest.Test(t, testNamesCoalescesConcurrentLoads)
+}
+
+func testNamesCoalescesConcurrentLoads(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	releaseLoad := sync.OnceFunc(func() { close(release) })
+	defer releaseLoad()
 	var once sync.Once
 	var calls atomic.Int32
 
@@ -42,7 +49,15 @@ func TestNamesCoalescesConcurrentLoads(t *testing.T) {
 	go func() { defer wg.Done(); resB, errB = r.names(context.Background()) }()
 
 	<-entered
+	// The hook can start before the second caller joins the load.
+	synctest.Wait()
+	r.mu.Lock()
+	joined := r.loading != nil && r.loading.waiters == 2
+	r.mu.Unlock()
 	cancelA()
+	if !joined {
+		t.Fatal("expected both callers to wait on the same load before cancellation")
+	}
 	select {
 	case <-doneA:
 	case <-time.After(2 * time.Second):
@@ -55,7 +70,7 @@ func TestNamesCoalescesConcurrentLoads(t *testing.T) {
 		t.Fatalf("load calls = %d, want 1 (cancel must not restart it)", got)
 	}
 
-	close(release)
+	releaseLoad()
 	wg.Wait()
 	if errB != nil || resB == nil {
 		t.Fatalf("remaining peer: res=%v err=%v", resB, errB)
