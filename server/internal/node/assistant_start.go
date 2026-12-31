@@ -23,6 +23,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -473,7 +474,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	}
 	env = identity.Environment(env, gateEnv...)
 	if guest {
-		env = withOpGuardEnv(env, n.dir)
+		env = secgate.WithOpGuardEnv(env, n.dir)
 	}
 	shell, err := interactiveShell()
 	if err != nil {

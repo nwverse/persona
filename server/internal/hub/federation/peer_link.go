@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -27,8 +28,8 @@ import (
 
 // Peers run RPC over a pinned WebSocket. The smaller dialer's connection wins a simultaneous dial.
 const (
-	peerPath                                = "/api/v1/peer"
-	peerPairPath                            = "/api/v1/peer/pair"
+	peerPath                                = httpauth.PeerPath
+	peerPairPath                            = httpauth.PeerPairPath
 	peerQueueLimit                          = 8192
 	peerCloseDuplicate websocket.StatusCode = 4011
 	peerCloseUnpaired  websocket.StatusCode = 4012

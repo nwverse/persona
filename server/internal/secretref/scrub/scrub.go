@@ -31,6 +31,47 @@ type SecretScrubber struct {
 // NewSecretScrubber returns an empty scrubber that hides nothing until Add.
 func NewSecretScrubber() *SecretScrubber { return &SecretScrubber{} }
 
+// ReadOnly is a read-only view of a SecretScrubber that can hide values without exposing Add or Wipe.
+type ReadOnly struct{ s *SecretScrubber }
+
+// ReadOnly returns a read-only view of s.
+func (s *SecretScrubber) ReadOnly() ReadOnly { return ReadOnly{s: s} }
+
+// Active reports whether there is something to hide.
+func (r ReadOnly) Active() bool { return r.s != nil && r.s.Active() }
+
+// Bytes hides every value and its base64 in b.
+func (r ReadOnly) Bytes(b []byte) []byte {
+	if r.s == nil {
+		return b
+	}
+	return r.s.Bytes(b)
+}
+
+// Base64 hides every value in a base64 payload.
+func (r ReadOnly) Base64(data string) string {
+	if r.s == nil {
+		return data
+	}
+	return r.s.Base64(data)
+}
+
+// Line hides every value inside one JSON line's string values.
+func (r ReadOnly) Line(b []byte) []byte {
+	if r.s == nil {
+		return b
+	}
+	return r.s.Line(b)
+}
+
+// Filter hides every value in an outgoing RPC line.
+func (r ReadOnly) Filter(line []byte) []byte {
+	if r.s == nil {
+		return line
+	}
+	return r.s.Filter(line)
+}
+
 // Add records one handed-over value and rebuilds the form indexes.
 func (s *SecretScrubber) Add(value []byte) {
 	s.mu.Lock()

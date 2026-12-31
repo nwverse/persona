@@ -173,7 +173,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	updates := make(chan string, 1)
 	tailcatUpdate := make(chan struct{}, 1)
 	reload := &node.ResidentReload{}
-	reload.SetBundleExit(cancel)
+	reload.SetBundlePark(nodeupdate.NewBundlePark(cancel))
 	transport.SetReload(reload)
 	var updater *nodeupdate.Manager
 	updater = nodeupdate.New(b.Version, func(id string) {

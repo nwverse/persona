@@ -1180,10 +1180,8 @@ of entry goes through the same design. The central lists keep the entries they h
   may leave out and the owner may switch off; the modules registered here are part of Persona Core.
 - **Two ways in, one registry**:
   - A module in a subpackage is registered from `New`, where its central line was, and takes its own dependencies,
-    typed port interfaces, through its own constructor: `reg.Register(saved.NewModule(store, events))`.
-    `saved/module.go` builds `saved.Host` from what `NewModule` was given and the `Kernel`'s services, so `saved.Host`
-    stays saved's own adapter and no kernel infrastructure feeds it. saved's own store and events are not typed yet
-    (#15222, "Validated and sealed" below); a new module does not copy them.
+    typed port interfaces, through its own constructor. For example, `saved/module.go` builds `saved.Host` from
+    the ports `saved.NewModule` was given and the `Kernel`'s services ("Validated and sealed" below).
   - A domain inside package `assistant` calls a package-level front door from an `init()` in its own file, and its
     names are values, validated where they are made: `registerRoutes(seam.NewModuleName("x"), (*Service).xRoutes)`,
     `registerTools(after, …)` or `registerLoop(seam.NewLoopName("x"), (*Service).xLoop)`. `New` adds them to the same
@@ -1202,8 +1200,8 @@ of entry goes through the same design. The central lists keep the entries they h
   3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
      (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots.
      Its loops take the `Loop` slot #16163 designed, `server/internal/assistant/kernel/seam/loops.go` as draft
-     #16183 wrote it, which `registerLoop` then adds the listed loops through;
-  4. `registerRoutes` and `registerLoop` (#7891);
+     #16183 wrote it;
+  4. `registerRoutes` and `registerLoop` in `server/internal/assistant/seam_slots.go` (#16163, #7891);
   5. `registerTools`, with or just before the Inbox's tools (S5).
 
   Until a slot exists, its entries go where they went before. The route calls already in `New`, and the tools and
@@ -1221,8 +1219,8 @@ implements in `server/internal/assistant/seam_ports.go`:
 ```go
 reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 defer reg.Seal()       // New returns it sealed: registering later is a defect
-// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
-reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
+reg.Register(saved.NewModule(func() saved.PromptStore { return s.store() }, assembly.SavedRevisions(s.store),
+    func() seam.Broadcaster { return s.currentHub() }).WithOriginals(s.call))
 ```
 
 A module names itself and registers through the `Kernel` it is handed (`server/internal/assistant/saved/module.go`):
@@ -1240,19 +1238,22 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   `Registry.Register` a name another module took. `seam.NewRoute(pattern, serve)` refuses a pattern in neither
   `assistantwire.Routes` nor `assistantwire.InboxRoutes` and a nil handler, and `Kernel.Route` a pattern already
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
+- **Domain entries.** `registerRoutes` and `registerLoop` reject zero names, duplicate names within each kind and nil
+  functions during `init`. Before other modules register, `New` binds each route group through `routesThrough` under its
+  own module name and any loops under `assistant-loops`. The registry checks for collisions across modules.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
-  is a defect. It offers the services every module uses (`Route`, `Full` and `BodyError`) and the slots that replace
-  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot`
-  below); never a
-  store, an untyped event or a domain method. `Kernel.Publish(ctx, assistantwire.Event)`, the service that publishes
-  contract events to the apps, comes with its first user, saved's events (#15222, with `assistantwire.Event` and a
-  golden per event kind): no module of the kernel builds a `map[string]any` event yet. A module takes its own
-  dependencies through its own constructor, as typed port interfaces `New` hands it: no `any`, no map of them and no
-  runtime assertion to get a port back ("Domain model", "Typed seams").
-- **saved's legacy ports.** `saved.NewModule` is the one exception, and not an example to copy: it takes saved's store
-  as `func() any` and its events as `func(context.Context, map[string]any)`, the shape `saved.Host` always had, and
-  saved asserts its ports back out of that store at run time. It stays only because open drafts edit `saved.go` and
-  the files that make those assertions; #15222 gives saved typed ports once they land.
+  is a defect. It offers shared services (`Route`, `Full`, `BodyError` and `Publish`) and the slots that replace
+  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot` below).
+  The kernel exposes no store, untyped event or domain method. A module receives typed ports through its constructor
+  from `New`, without `any`, a map of dependencies or runtime assertions to recover them ("Domain model", "Typed seams").
+- **Publishing to apps.** During registration, `Kernel.WithBroadcaster` binds the current hub provider to the module's
+  copy of the kernel. `Kernel.Publish(ctx, assistantwire.Event)` marshals a contract struct and sends it through
+  `Hub.Broadcast`. Saved uses one struct per event kind. `TestSavedEventGoldens` pins the exact JSON sent by all three
+  routes, including the order of the saved search revision and type (#15222).
+- **Saved storage.** Prompts use `saved.PromptStore`. Searches and stars require `saved.RevisionedSettings` for
+  atomic updates. The production database must implement both. At the composition boundary, `assembly.SavedRevisions`
+  checks for revision support on each lookup so a replacement store can still serve prompts alone. Each provider
+  returns nil when its store is unavailable.
 - **Bus methods.** `seam.NewBusMethod[P, R](name, fn)` refuses an empty name, one that is not lower-case words joined
   by dots (`inbox.repo_mutes`), a name no domain lists as a module's, and a nil `fn`; `Kernel.Bus` refuses a name
   another module registered. A domain lists its modules' methods from an init() in its own wire file,
@@ -1284,7 +1285,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   and fails on a listed name among them.
 - **Loops.** `seam.NewLoopName(name)` refuses what `seam.NewModuleName` does; `Kernel.Loop(name, run)` refuses a
   zero name, a name another loop took (whichever module registered it) and a nil `run`. `Service.Run` calls
-  `Registry.StartLoops` once, after the loops it lists and before `scheduleLoop`, and each registered loop runs on a
+  `Registry.StartLoops` once, after the loops it lists and before `s.schedule().ScheduleLoop(ctx)`, and each registered loop runs on a
   goroutine of its own until Run's context ends, with no recover around it, as the listed ones have none: the knowledge
   base's `knowledge-archive` and `knowledge-history` loops.
 - **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
@@ -1403,6 +1404,18 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   rewritten to an IP literal, this path cannot bind the connection to the validated address. Full network-layer
   connection binding is the responsibility of the in-app remote browser (PR2).
   The hub answers `node_outdated` for a node that does not announce the capability.
+- The in-app remote browser (cross-machine link routing PR2) extends the existing preview routes instead of adding
+  routes: `previeworigin` validates a `url` + `allow_private_network` request with `internal/netaddr`, gates it on
+  the node's `preview_url_v1` capability, audits only scheme/host/port through the machine audit store, and relays
+  `preview.open` with the URL mode parameters. On the node, `node/preview/local` runs separate Persona-managed
+  browser Hosts and profiles (`persona/remote-browser/strict` and `persona/remote-browser/private-allowed`, each
+  0700 with parent/child symlink and owner checks, no downloads, own idle timeout and tab ceiling) behind a
+  loopback policy proxy with a random per-instance Basic credential (never on the Chromium command line; answered
+  over CDP only for `Proxy` auth challenges) whose dialer re-checks the resolved IP before connect, plus CDP
+  navigation/popup checks; the dev-server preview path and its profile are unchanged. The web rule engine and
+  governed picker add the optional `open_mode: in_app` on `open_machine` rules (decision kind `app`) gated on
+  the machine list's optional `preview_url` field; URL previews require the own registered full-device credential,
+  and policy or outdated-node refusals to WebSocket upgrades arrive as one structured error frame.
 
 ### Resident session execution
 
@@ -1446,6 +1459,8 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
+  - direct top-level `s.X(…)` calls in the assistant's `New` in `service.go`, by method name (`s.archiveRoutes`), with new route groups going through `registerRoutes`;
+  - `go` statements in `Service.Run` in `service_run.go`, including conditional starts, by callee (`s.a2aLoop`), with new loops going through `registerLoop`;
   - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
@@ -1692,9 +1707,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   (the ledger, the names shown, the queued pass and the naming jobs under way) is the component's; the root reaches it
   through `s.agentNaming()`, which makes it on first use in the `Service`'s own `agentNames` field. `kernel/assembly`
   supplies its `Host` and registers the autoname route through `kernel/seam`; no root wire adapter remains. A start's
-  tab naming (`agent_tab_start.go`) stays in the root and
-  runs as one of the component's jobs (`Go`): none starts once the assistant has stopped, and a test waits for it with
-  the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
+  tab naming (`agentnaming/start_tab.go`) runs as one of the component's jobs (`Go`): none starts once the assistant has
+  stopped, and a test waits for it with the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
   with the settings (`profile.go` and `profile_write.go`), which hand the component its `Prefs`. The fleet's lists call
   `NameRow` directly, and `dispatch_test.go` exercises that same component entry through its `Service`. The root's
   integration tests of the naming stay in the root while they build a `Service`, seeding and reading the ledger

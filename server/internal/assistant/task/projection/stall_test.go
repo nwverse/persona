@@ -89,6 +89,19 @@ func TestAliveBackgroundShellRequiresProgress(t *testing.T) {
 	}
 }
 
+func TestScheduledMonitorDefersStuckWatchWhileWaiting(t *testing.T) {
+	start := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	for _, description := range []string{"Cron: 0 */2 * * * Check status", "Timer: 2h, Prompt: Check status"} {
+		c := proto.Session{
+			Status: proto.StatusDone, State: proto.StateWorking, UpdatedAt: start, BackgroundWorking: true, BackgroundWaiting: true,
+			Background: []proto.BackgroundTask{{Kind: proto.BackgroundTaskKindMonitor, StartedAt: start, Description: description}},
+		}
+		if !DefersStuckWatch(c, start.Add(time.Hour), false) {
+			t.Errorf("%q raised a stuck signal while waiting", description)
+		}
+	}
+}
+
 func TestBackgroundShellWaitDefersStuckWatch(t *testing.T) {
 	now := time.Now()
 	c := proto.Session{

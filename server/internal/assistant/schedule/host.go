@@ -38,7 +38,7 @@ type Host interface {
 	platform.SessionLookup
 	platform.Request
 
-	// ActiveExternalWatchWake is the watch of Service.activeExternalWatchWake's mark (1 uses).
+	// ActiveExternalWatchWake is the watch of source.Desk's active wake mark (1 uses).
 	ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
 	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
 	// The root implementation owns all safety fences and the activity-aware commit.

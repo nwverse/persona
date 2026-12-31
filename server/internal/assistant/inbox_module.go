@@ -56,7 +56,7 @@ func (h inboxHost) RuleVisibility(ctx context.Context, hasExt bool) (inboxcontex
 	return resolveExtRuleVis(ctx, h.s, hasExt)
 }
 func (h inboxHost) LoadBeside(ctx context.Context) bool {
-	return h.s.loadInboxFolders(ctx) && h.s.loadMailBaselines(ctx)
+	return h.s.loadInboxFolders(ctx) && h.s.inbox.sources.LoadMailBaselines(ctx)
 }
 
 func (h inboxHost) Configure(ctx context.Context) {

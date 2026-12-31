@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -376,7 +377,7 @@ func TestLinkSwitchSucceeded(t *testing.T) {
 	for range 2 {
 		requireNoError(t, busEnd(h, nil, end))
 	}
-	if _, ok := h.authenticate(ctx, out["token"].(string)); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, out["token"].(string), h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a switch that succeeded lost its credential or its kind")
 	}
 	requireThat(t, !h.linkSwitch.live("lsw-bare", time.Now()), "still switching")
@@ -470,7 +471,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	// A link computer that never switched.
 	linkTok, _ := linkToken(t, h, "lsw-link")
 	requireNoError(t, rollBack("lsw-link", newSwitchOp(), ""))
-	if _, ok := h.authenticate(ctx, linkTok); !ok || diskKind(t, h, "lsw-link") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, linkTok, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-link") != "link" {
 		t.Fatal("a rollback on a computer that never switched revoked its credential or changed its kind")
 	}
 
@@ -482,7 +483,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	requireThat(t, code == 200, "redeem %d", code)
 	cred := out["token"].(string)
 	requireNoError(t, rollBack("lsw-bare", newSwitchOp(), ""))
-	if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" {
 		t.Fatal("a rollback of another operation undid this switch")
 	}
 	// This hub restarted: its memory of the switch is gone, the audit says it began.
@@ -553,7 +554,7 @@ func TestLinkSwitchRollbackAfterSuccessIsRefused(t *testing.T) {
 			refusedWith(t, c.name, busEnd(h, c.conn, devicewire.LinkSwitchEnd{MachineID: "lsw-bare", Operation: op, PairHash: c.hash,
 				Outcome: devicewire.LinkSwitchRolledBack}), c.code)
 		}
-		if _, ok := h.authenticate(ctx, cred); !ok || diskKind(t, h, "lsw-bare") != "link" || h.cfgEntry("lsw-bare").Kind != kindLink {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || diskKind(t, h, "lsw-bare") != "link" || h.cfgEntry("lsw-bare").Kind != kindLink {
 			t.Fatal("a succeeded switch was undone")
 		}
 	}
@@ -719,7 +720,7 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	code, out := redeem(t, h, pairTokenOf(t, got.Link), `{}`)
 	requireThat(t, code == 200, "redeem %d %v", code, out)
 	cred, credID := out["token"].(string), out["id"].(string)
-	if p, ok := h.authenticate(ctx, cred); !ok || p.ID != credID { // its lookup is cached now
+	if p, ok := h.devtok.devices.Authenticate[principal](ctx, cred, h.credentialLookupDeps()); !ok || p.ID != credID { // its lookup is cached now
 		t.Fatal("its credential does not work")
 	}
 	// Another credential for it, made as any pairing would while it is kind link: not this switch's.
@@ -741,7 +742,7 @@ func TestLinkSwitchRollbackClosesItsLink(t *testing.T) {
 	})
 	requireThat(t, !switchCredentialWorks(h, ctx, cred), "its credential still works (a cached lookup)")
 	for name, tok := range map[string]string{"the other credential for it": other, "another computer's": deskTok} {
-		if _, ok := h.authenticate(ctx, tok); !ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, tok, h.credentialLookupDeps()); !ok {
 			t.Fatalf("%s was revoked", name)
 		}
 	}
@@ -876,6 +877,6 @@ func beginFixtureSwitch(h *Hub, mid, op string) (devicewire.LinkSwitchBegun, err
 }
 
 func switchCredentialWorks(h *Hub, ctx context.Context, credential string) bool {
-	_, ok := h.authenticate(ctx, credential)
+	_, ok := h.devtok.devices.Authenticate[principal](ctx, credential, h.credentialLookupDeps())
 	return ok
 }

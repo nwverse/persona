@@ -1,4 +1,5 @@
-import { taskSubject, type TaskIndex } from "./tasks";
+import { taskSubject } from "./task-more";
+import type { TaskIndex } from "./tasks";
 import type { Item, TaskNote } from "./types";
 
 export interface FinishedTask {

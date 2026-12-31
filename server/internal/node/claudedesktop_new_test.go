@@ -300,7 +300,7 @@ func TestADesktopStartRefusesWhatTheAppCannotRun(t *testing.T) {
 		{map[string]any{"cwd": filepath.Join(dir, "missing", "new"), "launcher": "claude-desktop", "prompt": "hi"}, "", "does not exist"},
 		{map[string]any{"cwd": "relative-new", "launcher": "claude-desktop", "prompt": "hi"}, "", "does not exist"},
 		{map[string]any{"cwd": file, "launcher": "claude-desktop", "prompt": "hi"}, "", "is not a directory"},
-		{map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, secretEnvAgentCode, ""},
+		{map[string]any{"cwd": dir, "launcher": "claude-desktop", "prompt": "hi", "secret_ticket": strings.Repeat("a", 64)}, "secret_env_agent", ""},
 	} {
 		_, err := startDesktop(t, n, c.params)
 		var re *rpc.Error
@@ -553,20 +553,6 @@ func TestADesktopStartIsSeededUnderItsFolderNotItsFirstMessage(t *testing.T) {
 	}
 	if b, err := os.ReadFile(findTranscript(t, home, s.SessionID)); err != nil || strings.Contains(string(b), "PDF") {
 		t.Fatalf("the first message is in the seeded transcript (%v):\n%s", err, b)
-	}
-}
-
-func TestDesktopTitleIsTheFirstLineOfTheFirstMessage(t *testing.T) {
-	long := strings.Repeat("长", desktop.TitleMax+5)
-	for _, c := range []struct{ prompt, want string }{
-		{"  fix   the\tlogin page \nand more", "fix the login page"},
-		{"\n\n  第二行开始\n", "第二行开始"},
-		{long, strings.Repeat("长", desktop.TitleMax) + "…"},
-		{"   \n ", "report"},
-	} {
-		if got := desktop.PromptTitle(c.prompt, "/src/report"); got != c.want {
-			t.Errorf("%q: %q, want %q", c.prompt, got, c.want)
-		}
 	}
 }
 

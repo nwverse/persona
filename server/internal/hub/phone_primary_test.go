@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -106,13 +107,13 @@ func primaryPhoneHub(t *testing.T, tools ...string) (*Hub, *primaryQueueStore, *
 	store := &primaryQueueStore{meshStore: newMeshStore()}
 	h.store = store
 	sink := &fleetPushSink{}
-	h.push.relay = &http.Client{Transport: sink}
+	setRelay(h, sink)
 	key, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, d := range []struct{ id, name string }{{"iphone", "Test iPhone"}, {"ipad", "Test iPad"}} {
-		if err := h.push.register(Device{DeviceID: d.id, Name: d.id, Kind: "iphone", APNSToken: d.id + "-device", Topic: "app.example",
+		if err := register(h.push, push.Device{DeviceID: d.id, Name: d.id, Kind: "iphone", APNSToken: d.id + "-device", Topic: "app.example",
 			PushKey: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()), RelayURL: "https://relay.example", RelayGrant: "grant-" + d.id,
 			CredentialID: "dev_" + d.id, Credential: "dev_" + d.id}); err != nil {
 			t.Fatal(err)

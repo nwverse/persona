@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -795,5 +796,58 @@ func TestCheckPaneReadsTheBoxDespiteCutAnswers(t *testing.T) {
 	}
 	if len(g.readLines) != 3 {
 		t.Fatalf("the splice did not match the first time: reads %v", g.readLines)
+	}
+}
+
+// Sends that wait for a start get the input in the order they came, and one that gives up keeps the order behind it.
+func TestSendsWaitingForAStartKeepTheirOrder(t *testing.T) {
+	n, _ := testNode(t)
+	r := &startRec{done: make(chan struct{})}
+	n.starts.add(sidA, r)
+	var mu sync.Mutex
+	var order []int
+	var wg sync.WaitGroup
+	tail := func() <-chan struct{} {
+		return n.execution().Waiting(sidA)
+	}
+	gone, giveUp := context.WithCancel(context.Background())
+	defer giveUp()
+	for i := range 20 {
+		prev := tail()
+		ctx := context.Background()
+		if i == 7 {
+			ctx = gone
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock, err := n.inputTurn(ctx, sidA)
+			if err != nil {
+				if i != 7 {
+					t.Errorf("send %d: %v", i, err)
+				}
+				return
+			}
+			mu.Lock()
+			order = append(order, i)
+			mu.Unlock()
+			time.Sleep(time.Millisecond)
+			unlock()
+		}()
+		waitFor(t, "in line", func() bool { return tail() != prev })
+		if i == 7 {
+			giveUp()
+		}
+	}
+	n.starts.finish(sidA, nil)
+	wg.Wait()
+	want := []int{}
+	for i := range 20 {
+		if i != 7 {
+			want = append(want, i)
+		}
+	}
+	if !slices.Equal(order, want) {
+		t.Fatalf("order %v", order)
 	}
 }

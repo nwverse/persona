@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -24,26 +23,6 @@ import (
 
 // InboxConnector is the wire shape kept in assistantwire.
 type InboxConnector = assistantwire.InboxConnector
-
-// settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
-// source…) as done, with why; nothing is deleted. The hub asks the connector (inbox.settle).
-func (s *Service) settleConnector(ctx context.Context, id string) []ledger.Ref {
-	threads := s.inbox.sources.OpenThreads(id)
-	if len(threads) == 0 {
-		return nil
-	}
-	var res struct {
-		Over map[string]string `json:"over"`
-	}
-	if err := s.appCall(ctx, AppInbox, inboxSettle, map[string]any{"source": id, "threads": threads}, &res); err != nil {
-		s.logf("inbox: %s: settle: %v", id, err)
-		return nil
-	}
-	if len(res.Over) == 0 {
-		return nil
-	}
-	return s.inbox.sources.Over(id, res.Over, time.Now())
-}
 
 // replyConnectorItem sends the user's reply to a connector's item, to its thread through the connector (the hub's);
 // the same text on an item already replied to went out already.

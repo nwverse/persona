@@ -58,7 +58,7 @@ runtime budget enforcing every notification.
 | Memory | [`kb/`](../../server/internal/kb/), [knowledge guide](../assistant/knowledge.md) |
 | Inputs | [`assistant/`](../../server/internal/assistant/), [`connector/`](../../server/internal/connector/), [feature map](../feature-map.md) |
 | Computers | [`devices/`](../../server/internal/devices/), [`node/`](../../server/internal/node/), [`host/`](../../server/internal/host/) |
-| Attention | [`attention.go`](../../server/internal/assistant/attention.go), [`attentionmode/attention.go`](../../server/internal/assistant/attentionmode/attention.go), [`northstar/north_star.go`](../../server/internal/assistant/northstar/north_star.go), [`hub/push_attention.go`](../../server/internal/hub/push_attention.go) |
+| Attention | [`attention.go`](../../server/internal/assistant/attention.go), [`attentionmode/attention.go`](../../server/internal/assistant/attentionmode/attention.go), [`northstar/north_star.go`](../../server/internal/assistant/northstar/north_star.go), [`hub/push/push_attention.go`](../../server/internal/hub/push/push_attention.go) |
 | Core membership / optional features | [Core and modules](core-and-modules.md) |
 
 ## 2. Work: from request to accepted outcome
@@ -414,7 +414,7 @@ profiles do not constitute a universal signed task profile.
 Sources: [Agent sandbox and limitations](../server/agent-sandbox.md),
 [Linux implementation](../../server/internal/extension/sandbox/agent_bwrap.go),
 [command-gate proxy](../../server/internal/node/larkgate/gate_proxy.go),
-[secret handoff](../../server/internal/node/secretenv.go),
+[secret handoff](../../server/internal/node/secgate/secrets/handoff.go),
 [channel credentials](../../server/internal/assistant/models/execution_channel_credentials.go)
 and [MCP configuration](../../server/internal/node/assistant_mcp.go).
 

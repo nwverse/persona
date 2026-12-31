@@ -65,7 +65,7 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 				release()
 				wantPath := n.assistantBin(cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
 				if secgate.OpGuardActive(n.dir) {
-					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
+					wantPath = n.assistantBin(cwd) + string(os.PathListSeparator) + secgate.PrependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
 				}
 				if !slices.Contains(env, "PERSONA_ASSISTANT_BIN="+n.assistantBin(cwd)) ||
 					!slices.Contains(env, "PATH="+wantPath) {

@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
@@ -20,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/titlelang"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -178,54 +176,6 @@ func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (m
 	return params, nil
 }
 
-// tabNameSyncTimeout is the agent.title budget on the paths that still answer a caller: the
-// agents.tab_name bus method and the autonameTabs batch. It stays at the original eight seconds;
-// only the detached start-naming job uses the longer agentTitleAsyncTimeout. A var so tests can
-// compress it.
-var tabNameSyncTimeout = 8 * time.Second
-
-// tabName is tabNameWithTimeout with the short synchronous budget.
-func (s *Service) tabName(ctx context.Context, prompt string) string {
-	return s.tabNameWithTimeout(ctx, prompt, tabNameSyncTimeout)
-}
-
-// tabNameWithTimeout asks agent.title for a short localized Agent title using the given model budget.
-// "" when there is no message or the model fails: the session keeps its placeholder.
-func (s *Service) tabNameWithTimeout(ctx context.Context, prompt string, timeout time.Duration) string {
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
-		return ""
-	}
-	if r := []rune(prompt); len(r) > 1500 {
-		prompt = string(r[:1500])
-	}
-	lang := titlelang.Hint(prompt)
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	r, err := s.models().PurposeModel("agent.title").Chat(cctx, ai.Request{
-		System:          prompts.RenderTabName(),
-		Messages:        []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderTabNameInput(prompts.TabNameInput{Prompt: prompt, Language: lang})}},
-		MaxTokens:       200,
-		DisableThinking: true,
-	})
-	if err != nil {
-		if !ai.IsPaused(err) {
-			s.logf("tab name: %v", err)
-		}
-		return ""
-	}
-	cleaned := stripTitleThinking(r.Text)
-	if titleReplyIsThinkingLeak(cleaned) {
-		s.logf("tab name: dropped thinking leakage %q", clip(oneLine(r.Text), 80))
-		return ""
-	}
-	name := agentnaming.FinalizeTitle(r.Text, prompt, lang, true)
-	if name == "" {
-		s.logf("tab name: nothing usable in %q", clip(oneLine(r.Text), 80))
-	}
-	return name
-}
-
 // nameStartedAgent records the dispatched Agent's initial Persona title. Use the actual tab label when the host
 // made the requested name unique. Default placeholders stay out of InitialTitle so background naming can replace them,
 // and runtime sessions (such as T3 Code) keep their own runtime-reported titles without a local placeholder overlay.
@@ -306,8 +256,8 @@ func (s *Service) autonameTabs(ctx context.Context, dryRun, all bool) []TabRenam
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if names[i] = s.tabName(ctx, t.c.Title); names[i] == "" { // the small model comes back empty now and then
-				names[i] = s.tabName(ctx, t.c.Title)
+			if names[i] = s.agentNaming().TabNameSynchronously(ctx, t.c.Title); names[i] == "" { // the small model comes back empty now and then
+				names[i] = s.agentNaming().TabNameSynchronously(ctx, t.c.Title)
 			}
 		}()
 	}

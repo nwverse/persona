@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
@@ -28,12 +29,12 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					if id == "other" {
 						credential = "dev_other"
 					}
-					d := Device{DeviceID: id, Credential: credential, CredentialID: credential, APNSToken: id + "-device", Topic: "app.example",
+					d := push.Device{DeviceID: id, Credential: credential, CredentialID: credential, APNSToken: id + "-device", Topic: "app.example",
 						RelayURL: "https://relay.example.com", RelayGrant: "grant", PushKey: id + "-key"}
 					if id == "unreachable" {
 						d.RelayURL = ""
 					}
-					if err := h.push.register(d); err != nil {
+					if err := register(h.push, d); err != nil {
 						t.Fatal(err)
 					}
 					la.update(id, func(v *db.LiveActivity) {
@@ -45,7 +46,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					la.SeedDeviceDeliveryForTest(id, []byte("previous state"), t0, 3)
 				}
 				// Revocation must dismiss a running activity even if its preference has since been disabled.
-				if err := h.push.setPrefs("tablet", NotifyPrefs{LiveActivity: false}); err != nil {
+				if err := setPrefs(h.push, "tablet", push.NotifyPrefs{LiveActivity: false}); err != nil {
 					t.Fatal(err)
 				}
 				other, _ := la.Row("other")
@@ -54,7 +55,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 				release := make(chan struct{})
 				unblock := sync.OnceFunc(func() { close(release) })
 				defer unblock()
-				h.push.relay = &http.Client{Transport: registrationTransport(func(r *http.Request) (*http.Response, error) {
+				setRelay(h, registrationTransport(func(r *http.Request) (*http.Response, error) {
 					var req relayproto.PushRequest
 					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 						return nil, err
@@ -65,9 +66,9 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					mu.Unlock()
 					<-release
 					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
-				})}
+				}))
 				done := make(chan struct{})
-				go func() { h.revoked("dev_revoked"); close(done) }()
+				go func() { h.devtok.devices.RevokeCredential("dev_revoked", h.revocationDeps()); close(done) }()
 				synctest.Wait()
 				select {
 				case <-done:
@@ -95,7 +96,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					}
 				}
 				for _, id := range []string{"phone", "tablet", "idle", "unreachable"} {
-					if _, ok := h.push.device(id); !ok {
+					if _, ok := h.push.DeviceByID(id); !ok {
 						t.Fatalf("%s forgotten before end attempts completed", id)
 					}
 					if _, ok := la.Row(id); ok {
@@ -105,7 +106,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 				unblock()
 				<-done
 				synctest.Wait()
-				if got := h.push.list(); len(got) != 1 || got[0].DeviceID != "other" {
+				if got := h.push.List(); len(got) != 1 || got[0].DeviceID != "other" {
 					t.Fatalf("revocation did not forget exactly its devices: %+v", got)
 				}
 				gotLast, gotEpisode, gotEmptyAt, gotDoneSince, gotAnsweredAt := la.SharedState()
@@ -118,8 +119,8 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					la.RowCount() != 1 || la.SentCount() != 1 || la.SentAtCount() != 1 || la.StartedCount() != 1 {
 					t.Fatal("revocation changed shared fleet state or retained revoked device state")
 				}
-				h.revoked("dev_revoked")
-				h.revoked("")
+				h.devtok.devices.RevokeCredential("dev_revoked", h.revocationDeps())
+				h.devtok.devices.RevokeCredential("", h.revocationDeps())
 				synctest.Wait()
 				if gotOther, _ := la.Row("other"); len(requests) != 2 || gotOther != other {
 					t.Fatal("repeated or empty revocation sent more pushes or changed another activity")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/url"
 	"slices"
@@ -32,7 +33,7 @@ func TestExternalSourceRoutesRequireFullCredentials(t *testing.T) {
 		}
 		method, path, _ := strings.Cut(pattern, " ")
 		for _, role := range []string{roleAnswer, roleLink, federation.RolePeer, roleLinkPair, federation.RolePeerPair} {
-			if allowed(principal{Role: role}, method, strings.ReplaceAll(path, "{id}", "fixture")) {
+			if httpauth.Allowed(role, method, strings.ReplaceAll(path, "{id}", "fixture")) {
 				t.Errorf("%s can call %s", role, pattern)
 			}
 		}
@@ -104,7 +105,7 @@ func TestExternalWatchesRoutesRequireFullCredentialsAndRelayToSelectedManager(t 
 		}
 		method, path, _ := strings.Cut(pattern, " ")
 		for _, role := range []string{roleAnswer, roleLink, federation.RolePeer, roleLinkPair, federation.RolePeerPair} {
-			if allowed(principal{Role: role}, method, strings.ReplaceAll(path, "{id}", "watch_1")) {
+			if httpauth.Allowed(role, method, strings.ReplaceAll(path, "{id}", "watch_1")) {
 				t.Errorf("%s can call %s", role, pattern)
 			}
 		}

@@ -857,11 +857,15 @@ go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/channelcall core
 go server/internal/extmgr/computerpersona core
+go server/internal/extmgr/contribevents core
+go server/internal/extmgr/contribsync core
 go server/internal/extmgr/eventbus core
+go server/internal/extmgr/extpath core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/healthclaim core
 go server/internal/extmgr/hostmodule core
 go server/internal/extmgr/inboxsettings core
+go server/internal/extmgr/invokehttp core
 go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
@@ -906,6 +910,7 @@ go server/internal/hub/artifacts/rules core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/clientop/integration core
+go server/internal/hub/device/relay core
 go server/internal/hub/extterminal core
 go server/internal/hub/extterminal/extsocket core
 go server/internal/hub/extterminal/extsocket/extsockettest core
@@ -1052,6 +1057,7 @@ go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
 go server/internal/node/agentexec/claude/peer core
+go server/internal/node/agentexec/claude/ultracode core
 go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core
@@ -1181,6 +1187,7 @@ go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
 go server/internal/node/secgate/inboxpolicy core
 go server/internal/node/secgate/readonlyreport core
+go server/internal/node/secgate/secrets core
 go server/internal/node/secgate/taskboundary core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core

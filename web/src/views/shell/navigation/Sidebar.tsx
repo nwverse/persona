@@ -58,7 +58,7 @@ import { countsLabel, conversationDirectionCounts, directionHint, directionLabel
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
-import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
+import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
@@ -337,12 +337,12 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const conversationTrees = useMemo(() => new Map(conversationNodes.map((node) => [node.id, node])), [conversationNodes]);
   const orthogonal = conversationPinsOrthogonal(assistant);
   const { treeRunningIds, treeNeedsYouIds } = useMemo(() => {
-    const running = new Set(conversationNodes.filter((node) => node.running).map((node) => node.id));
+    const running = new Set(conversationNodes.filter(directionExecuting).map((node) => node.id));
     const needsYou = new Set<string>();
     if (orthogonal) {
       for (const node of directionTree?.directions ?? []) {
         if (node.secretary) continue;
-        if (node.running) running.add(node.id);
+        if (directionExecuting(node)) running.add(node.id);
         if ((node.counts?.needs_you ?? 0) > 0) needsYou.add(node.id);
       }
     }
@@ -710,7 +710,7 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     } : dragHeaderProps;
     const draw = (leading?: React.ReactNode) => {
       const row = (
-        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={arrangeId} groupRowId={groupRowId} directionId={node?.id} workingMark={node?.running} subtask={subtask} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
+        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={arrangeId} groupRowId={groupRowId} directionId={node?.id} workingMark={directionExecuting(node)} subtask={subtask} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
       );
       return wrappedDragHeader ? <div data-direction-drag-handle={id} {...wrappedDragHeader}>{row}</div> : row;
     };

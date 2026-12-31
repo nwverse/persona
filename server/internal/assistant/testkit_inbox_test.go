@@ -948,7 +948,7 @@ func (h *inboxHub) asExtension(id string, on bool) {
 	if on {
 		h.Service.inbox.sources.Extends([]string{id})
 	} else {
-		h.Service.inbox.forgetSources() // the next round says the others again
+		h.Service.inbox.forgetSources(h.Service) // the next round says the others again
 	}
 }
 

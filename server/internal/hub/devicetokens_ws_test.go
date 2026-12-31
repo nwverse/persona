@@ -75,7 +75,7 @@ func TestDeviceRevokedDuringWebSocketRegistration(t *testing.T) {
 	if clients != 0 || connections != 1 {
 		t.Fatalf("before revocation: clients=%d, connections=%d; want 0, 1", clients, connections)
 	}
-	h.revoked(deviceID)
+	h.devtok.devices.RevokeCredential(deviceID, h.revocationDeps())
 	release()
 
 	if _, data, err := conn.Read(ctx); err == nil {

@@ -189,6 +189,9 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 	}
 	todoruntime.ObserveJourneyRuns(ctx, &in, c.host.RunSessions)
 	fullDetails := len(full) == 0 || full[0]
+	if fullDetails {
+		c.hydrateReportProgress(ctx, todo.ID(), &in)
+	}
 	waiting, askedAt, pending, known, cannot := c.host.AskWaiting(ctx, todo, fullDetails)
 	in.PendingDecisionKnown = known
 	if waiting {

@@ -1518,6 +1518,10 @@ type SegmentHandoff struct {
 	WorkflowProtocols string
 	Text              string
 	Partial           bool
+	// HistoryMissing says the source history could not be fully read (offline source, coverage gap, incomplete
+	// stored items). Partial only means the inline excerpt was bounded by the compact budget while the full history
+	// stays reachable via conversation_read and the listed transcripts.
+	HistoryMissing bool
 }
 
 func RenderSegmentHandoff(h SegmentHandoff) string { return render("assistant/segment_handoff", h) }

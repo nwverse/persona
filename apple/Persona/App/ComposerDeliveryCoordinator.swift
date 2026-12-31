@@ -626,6 +626,10 @@ final class ComposerDeliveryCoordinator {
 
     /// Check at dispatch time too: capabilities can change while a menu or outbox bubble is on screen.
     func allowSend(_ key: SessionKey, forMessage: Bool = false, in model: AppModel) -> Bool {
+        guard !model.botBlocks.shuts(chat: key) else {
+            model.toast = Toast(BotBlocked.words)
+            return false
+        }
         guard let s = model.session(key) else { return false }
         guard s.canSend, !s.isHealth || model.link(key.group)?.loadsHealth == true else {
             model.toast = Toast(s.sourceSubtitle ?? String(localized: "This session is view-only"), style: .error)
@@ -803,15 +807,18 @@ final class ComposerDeliveryCoordinator {
             id: clientMsgID ?? UUID(),
             delivery: FollowUpDelivery(steer: followUpSteer(key, text: text, in: app), launcher: launcher, model: modelPick)
         )
+        var tries = directSendRetries[retryKey] == nil ? 0 : 1
         directSendRetries[retryKey] = op
         let socket = app.socket(key.group)
         do {
             try await OpRetry.untilDelivered(keepTrying: { socket?.takesWrites == true }) {
+                tries += 1
                 try await api.send(key, text: text, images: images, launcher: op.delivery.launcher, model: op.delivery.model,
                                    clientMsgID: op.id.uuidString, opID: op.id, steer: op.delivery.steer)
             }
         } catch {
-            if Self.directSendDidNotDeliver(error) { directSendRetries[retryKey] = nil }
+            // A bot blocked meanwhile says nothing of an earlier try: its id stays.
+            if Self.directSendDidNotDeliver(error), !BotBlocked.refused(error) || tries == 1 { directSendRetries[retryKey] = nil }
             throw error
         }
         directSendRetries[retryKey] = nil

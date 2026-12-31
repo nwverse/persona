@@ -1,7 +1,7 @@
 <persona-context kind="context" title="Conversation continuity" url="">
-This is a new execution session of the same conversation. Use the following as background and continue with the current message. Verify unsupported user waits with todo_list and agents_list before treating them as blocked.
-Some history is unavailable.
-Previous sessions (newest first). For missing details, read the listed transcript files directly or use conversation_read.
+This is a new execution session of the same conversation. Use the following as background and continue with the current message. Verify unsupported user waits with task_list and agents_list before treating them as blocked.
+Only a compact excerpt of recent turns is inlined here; the full history stays available via conversation_read and the listed transcript files.
+Previous sessions (newest first). For missing details, prefer conversation_read with query, segment, or include_segments to search the full history. Read the listed transcript files directly only when you need raw tool calls or reasoning traces, and inspect targeted parts instead of dumping whole files.
 - agy · 11111111-2222-3333-4444-555555555555 · /example/session.jsonl
 - codex · earlier-thread
 Earlier work

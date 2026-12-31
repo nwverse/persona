@@ -7,24 +7,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// applyGroupStates applies the source's state reports. Normal batches are returned untouched for relateBatches.
-func (s *Service) applyGroupStates(ctx context.Context, src assistantwire.InboxSource, things []connector.InboxThing) ([]connector.InboxThing, []ledger.Ref) {
-	rest, reports := source.Reports(things)
-	if len(reports) == 0 {
-		return rest, nil
-	}
-	return rest, s.inbox.sources.Reported(src.ID, reports, s.inboxConfig(ctx).Agent, s.location(ctx))
-}
 
 const coordWakeFrom = "coord-send-wake-"
 

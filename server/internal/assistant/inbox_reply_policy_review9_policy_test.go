@@ -333,7 +333,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosedLegacySchema(t *testing.T) {
 			it.Tier, it.TriagedAt = record.TierAction, it.Last
 			h.Service.inbox.Release()
 			if tc.clippedBody {
-				if !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
+				if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
 					t.Fatal("clipped-body fixture could not read its mail body")
 				}
 				if it.BodyOf != it.Last || strings.Contains(it.Context, restrictedSuffix) {
@@ -666,7 +666,7 @@ func TestInboxReplyPolicyIncompleteMailFailsClosed(t *testing.T) {
 			it.Tier, it.TriagedAt = record.TierAction, it.Last
 			h.Service.inbox.Release()
 			if tc.clippedBody {
-				if !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
+				if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
 					t.Fatal("clipped-body fixture could not read its mail body")
 				}
 				if it.BodyOf != it.Last || strings.Contains(it.Context, restrictedSuffix) {

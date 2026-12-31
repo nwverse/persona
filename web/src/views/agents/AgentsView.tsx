@@ -68,7 +68,7 @@ function Header({ title, sub, avatar, onToggleSidebar }: { title: string; sub?: 
       <IconButton icon="sidebar" label={t("agents-agentsview.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
       {avatar && <AgentAvatar s={avatar} size={28} />}
       <div className="min-w-0 flex-1">
-        <h1 className="truncate text-[14px] font-semibold text-ink">{title}</h1>
+        <h1 className="truncate text-card-title font-semibold text-ink">{title}</h1>
         {sub && <p className="truncate text-[11.5px] text-ink-3">{sub}</p>}
       </div>
     </header>

@@ -203,8 +203,8 @@ func TestStartDefaultsPresetSpeedAndCallerOverride11141(t *testing.T) {
 			f.zshrc["box"] = []proto.Launcher{{Name: "gateway", Source: "zshrc", Agent: "codex"}}
 			saveTiers(t, s, map[string]models.ModelTier{"deep": speedTier11141(t,
 				models.ModelTier{Launcher: "gateway", Model: "gw-deep", Effort: "high"}, "fast")})
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Presets: []PresetChoice{{Name: "deep"}}, By: "Example"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Presets: []models.PresetChoice{{Name: "deep"}}, By: "Example"}, true
 			})
 			task := speedTask11141(t, defaultsTask(), tc.callerSpeed)
 			if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -227,8 +227,8 @@ func TestStartDefaultsPresetSpeedNotStoredOnRetry11141(t *testing.T) {
 	saveTiers(t, s, map[string]models.ModelTier{"deep": speedTier11141(t,
 		models.ModelTier{Launcher: "gateway", Model: "gw-deep", Effort: "high"}, "fast")})
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "deep"}}, By: "Example"}, policy
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "deep"}}, By: "Example"}, policy
 	})
 	ctx := context.Background()
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Fix the build","prompt":"fix the build",

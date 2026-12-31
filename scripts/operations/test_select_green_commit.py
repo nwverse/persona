@@ -76,7 +76,13 @@ class SelectGreenCommitTests(unittest.TestCase):
         jobs += [
             {"name": "server / Server ${{ matrix.shard }}", "status": "completed", "conclusion": "skipped"},
             {"name": "server / Server build-compile (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-1 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-2 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-vet-3 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-windows (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-1 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-2 (no tests)", "status": "completed", "conclusion": "success"},
+            {"name": "server / Server build-windows-vet-3 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-tags (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-modules-1 (no tests)", "status": "completed", "conclusion": "success"},
             {"name": "server / Server build-modules-2 (no tests)", "status": "completed", "conclusion": "success"},

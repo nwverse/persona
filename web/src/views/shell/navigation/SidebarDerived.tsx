@@ -36,7 +36,7 @@ import { conversationDirectionCounts, directionExternal, directionHint, directio
 import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask-status";
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
-import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
+import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { hasVisibleDirectionChildren, resolveSidebarDirections, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
 import { conversationPage } from "../../../lib/conversation-page";
@@ -440,7 +440,7 @@ export function SidebarDerived({ route, onSearch: rawOnSearch, onNewAgent, onNav
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main), [allConversations, assistant?.main]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
   const recentCount = convPlacement.recentLimit;
-  const treeRunningIds = useMemo(() => new Set(conversationNodes.filter((d) => d.running).map((d) => d.id)), [conversationNodes]);
+  const treeRunningIds = useMemo(() => new Set(conversationNodes.filter(directionExecuting).map((d) => d.id)), [conversationNodes]);
   const treeNeedsYouIds = useMemo(() => new Set(directionTree?.directions.filter((d) => !d.secretary && d.counts.needs_you).map((d) => d.id)), [directionTree]);
   const heldMainline = useHeldPersonaChats(
     mainline,

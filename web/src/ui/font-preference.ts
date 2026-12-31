@@ -41,8 +41,8 @@ export const SERIF_PROSE_CSS =
 const DEFAULT: FontChoice = { preset: "default" };
 // index.html's before-paint copy is checked against this implementation by font-preference.test.ts.
 export const FONT_FALLBACKS = {
-  sans: 'Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif',
-  mono: '"JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, monospace',
+  sans: 'Inter, "Inter Fallback", "Inter Fallback DejaVu", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", ui-sans-serif, system-ui, sans-serif',
+  mono: '"JetBrains Mono", "JetBrains Mono Fallback", "SF Mono", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", monospace',
 };
 /** One installed family, not CSS, a list, a URL, or a control sequence. */
 export function validFontFamily(value: unknown): value is string {

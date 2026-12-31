@@ -748,3 +748,80 @@ func TestAgyPaneRevFollowsTheTranscript(t *testing.T) {
 		t.Fatalf("pane without a transcript rev = %d, want 0", got)
 	}
 }
+
+func TestAgyRuntimeContextBreakdownLiveDeltaMappedConversationAndRewind(t *testing.T) {
+	resetAgyModelWindowCache(t)
+	n, _ := runtimeNode(t)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	t.Cleanup(freshOffline)
+
+	const (
+		convID  = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+		aliasID = "agyd-us-live-mapped"
+	)
+	profileRoot := t.TempDir()
+	agyTestFile(t, profileRoot, convID, ""+
+		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Follow repo conventions."}`+"\n"+
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Investigate context breakdown drop."}`+"\n"+
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"claude-opus-5-5-high","content":"Reading logs.","input_tokens":460000,"output_tokens":12000,"tool_calls":[{"name":"read_file","args":{"path":"usageorch.go"}}]}`+"\n"+
+		`{"step_index":3,"type":"GENERIC","status":"DONE","content":"`+strings.Repeat("tool output payload ", 40)+`"}`+"\n")
+
+	rt := dialRuntime(t, n, map[string]any{
+		"runtime": "agyd-us", "name": "Antigravity US", "agent": agyAgent, "launcher": "agyd-us",
+		"data_dir": profileRoot,
+		"caps":     map[string]any{"send": true, "interrupt": true},
+	})
+	pushRow := func(ctxTokens, outTokens int) proto.Session {
+		t.Helper()
+		row := map[string]any{
+			"session_id": aliasID, "agent": agyAgent, "cwd": n.home, "status": "working", "launcher": "agyd-us",
+			"model": "claude-opus-5-5-high", "context_window": 500_000,
+			"agy_conversation": convID,
+		}
+		if ctxTokens > 0 {
+			row["context_tokens"] = ctxTokens
+		}
+		if outTokens > 0 {
+			row["output_tokens"] = outTokens
+		}
+		_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
+		waitFor(t, "agyd-us session updated", func() bool {
+			s := listed(t, n)[aliasID]
+			return s.SessionID == aliasID && int(s.ContextTokens) == ctxTokens && int(s.OutputTokensValue()) == outTokens
+		})
+		return listed(t, n)[aliasID]
+	}
+
+	// Live streaming / ACP usage_update leads disk (489K vs 460K, output 12350 vs 12000):
+	// breakdown is resolved via mapped agyRuntimeConversation and scaled to live 489K.
+	live := pushRow(489_000, 12_350)
+	bd := live.ContextBreakdown()
+	if bd == nil || bd.Source != proto.ContextBreakdownEstimated ||
+		bd.SystemAndRules == nil || bd.Conversation == nil || bd.ToolOutputs == nil || bd.Free == nil {
+		t.Fatalf("live delta breakdown = %+v, want scaled estimated breakdown", bd)
+	}
+	if sum := *bd.SystemAndRules + *bd.Conversation + *bd.ToolOutputs; sum != 489_000 {
+		t.Fatalf("live delta breakdown sum = %d, want 489000", sum)
+	}
+	if *bd.Free != 11_000 {
+		t.Fatalf("live delta free = %d, want 11000", *bd.Free)
+	}
+
+	// Rewind where cumulative output dropped below disk (even if live context >= disk) must drop breakdown.
+	rewoundOut := pushRow(470_000, 4_000)
+	if bd := rewoundOut.ContextBreakdown(); bd != nil {
+		t.Fatalf("rewound output breakdown = %+v, want nil", bd)
+	}
+
+	// Rewind or pre-flush compaction where live context dropped below disk must drop breakdown.
+	rewoundCtx := pushRow(80_000, 12_350)
+	if bd := rewoundCtx.ContextBreakdown(); bd != nil {
+		t.Fatalf("rewound context breakdown = %+v, want nil", bd)
+	}
+
+	// Cleared session (context_tokens=0) must stay nil.
+	cleared := pushRow(0, 0)
+	if bd := cleared.ContextBreakdown(); bd != nil {
+		t.Fatalf("cleared session breakdown = %+v, want nil", bd)
+	}
+}

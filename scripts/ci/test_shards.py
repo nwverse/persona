@@ -769,6 +769,7 @@ class ShardTests(unittest.TestCase):
         self.assertLess(workflow.index(setup), workflow.index("      - name: Server checks"))
         workflow = (ROOT / ".github/workflows/runtimes-test.yml").read_text()
         setup = """      - uses: oven-sh/setup-bun@v2
+        if: matrix.shard == 'sdk-and-integrations'
         with:
           bun-version: '1.4.2'
 """
@@ -783,8 +784,8 @@ class ShardTests(unittest.TestCase):
         shards = [*server.SHARDS, *("core-" + shard for shard in server.SHARDS)]
         self.assertIn(f"shard: [{', '.join(shards)}]", workflow)
         self.assertIn(
-            """fromJSON(inputs.tests && '["build-compile", "build-windows", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || """
-            """'["build-compile", "build-windows", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]')""",
+            """fromJSON(inputs.tests && '["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || """
+            """'["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]')""",
             workflow,
         )
         self.assertIn("      CI_SERVER_TESTS: only\n      PERSONA_CI_SERVER_VETTED: '1'\n", workflow)
@@ -907,7 +908,7 @@ class ShardTests(unittest.TestCase):
         self.assertNotIn("~/go/pkg/mod", save)
         self.assertIn("key: ${{ steps.go-cache.outputs.cache-primary-key }}", save)
         self.assertIn(
-            "CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (matrix.shard == 'build-windows' && 'build-windows' || (matrix.shard == 'build-tags' && 'build-tags' || 'build')) }}\n",
+            "CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (startsWith(matrix.shard, 'build-windows') && 'build-windows' || (matrix.shard == 'build-tags' && 'build-tags' || 'build')) }}\n",
             checks,
         )
 

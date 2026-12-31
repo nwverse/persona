@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -243,7 +244,7 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 	if code, out := ownershipGet(t, h, srv, http.MethodPost, "/api/v1/interactions/ix-b/clarify", nil); code != http.StatusOK || out["who"] != "m-0a0b0c" {
 		t.Fatalf("clarify: %d %v", code, out)
 	}
-	rev := askRev(proto.Question{Question: "Which option?", Options: []proto.QuestionOption{{Label: "First"}}})
+	rev := pushburst.AskRev(proto.Question{Question: "Which option?", Options: []proto.QuestionOption{{Label: "First"}}})
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/interactions/ix-b/choose", strings.NewReader(`{"option":0,"rev":"`+rev+`"}`))
 	req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	req.Header.Set(ManagerHeader, assistantwire.AssistantID)

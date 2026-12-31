@@ -1211,7 +1211,7 @@ scrolling stays on RFB's notches.
   (CGMomentumScrollPhase: 0 none, 1 begin, 2 continue, 3 end), three reserved bytes, then dy and dx as `f32` Mac points
   (> 0 shows what is above or to the left, as the RFB wheel's up and CGEvent's axes). Another version is refused, never
   guessed at. The node hands the helper the same 16 bytes.
-- **The node** (`internal/modules/screen-share/nodescreen/rfbinput.go`, `node/inputhelper.go`): on a Mac every paired 5900 stream (after the login observer)
+- **The node** (`internal/modules/screen-share/nodescreen/rfbinput.go`, `node/machineops/inputhelper`): on a Mac every paired 5900 stream (after the login observer)
   is read on the phone's side.
   - **The handshake** is followed as the bytes go by. With types 1, 2 and 30, macOS's Screen Sharing speaks plain RFB
     after the login (type 30's key length comes from Screen Sharing's own bytes). With Apple's other types (33, 35, 36)

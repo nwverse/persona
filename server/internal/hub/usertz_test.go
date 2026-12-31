@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 func TestUserLocationUsesManagerProfile(t *testing.T) {
@@ -76,9 +77,8 @@ func TestUserLocationFollowsDefaultManager(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.push.userLoc = h.userLocation
-	h.push.now = func() time.Time { return time.Date(2026, 1, 10, 13, 30, 0, 0, time.UTC) }
-	prefs := NotifyPrefs{Quiet: QuietHours{Enabled: true, Start: "22:00", End: "07:00"}}
+	setPushClock(h, func() time.Time { return time.Date(2026, 1, 10, 13, 30, 0, 0, time.UTC) })
+	prefs := push.NotifyPrefs{Quiet: push.QuietHours{Enabled: true, Start: "22:00", End: "07:00"}}
 	for _, tc := range []struct {
 		id, zone string
 		quiet    bool
@@ -90,7 +90,7 @@ func TestUserLocationFollowsDefaultManager(t *testing.T) {
 		requireNoError(t, store.PutSetting(ctx, managerDefaultKey, tc.id))
 		h.ownersChanged()
 		waitUntil(t, "the zone of "+tc.id, func() bool { return h.userLocation().String() == tc.zone })
-		if got := h.push.inQuiet(prefs); got != tc.quiet {
+		if got := h.push.InQuiet(prefs); got != tc.quiet {
 			t.Errorf("default %s: quiet = %t, want %t", tc.id, got, tc.quiet)
 		}
 	}

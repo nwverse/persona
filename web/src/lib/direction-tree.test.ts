@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
+import { normalizeSpaceSupervisors } from "./space-supervisors";
 import type { Session } from "./types";
 
 import { directionTaskNode } from "./direction-agent-tree";
@@ -430,22 +431,24 @@ describe("space supervisor projection compatibility", () => {
     expect(tree.directions).toEqual(normalizeTree(TREE).directions);
     expect(leaderDirections(tree).map((d) => d.id)).toEqual(["lead-a", "lead-b"]);
     expect(conversationDirections(tree)).toEqual([]);
-    expect(tree.space_supervisors?.[0]).toMatchObject({ id: "lead-space-1", space_slug: "travel-space", scope: "space", counts: row.counts, running: true, progress: row.progress });
-    expect(tree.space_supervisors?.[0].tasks[0].state).toBe("queued");
+    const spaces = normalizeSpaceSupervisors(tree.space_supervisors);
+    expect(spaces[0]).toMatchObject({ id: "lead-space-1", space_slug: "travel-space", scope: "space", counts: row.counts, running: true, progress: row.progress });
+    expect(spaces[0].tasks[0].state).toBe("queued");
   });
 
   it("accepts legacy absent/empty fields, rejects malformed rows and never guesses spaces from directions", () => {
     expect(normalizeTree(TREE)).not.toHaveProperty("space_supervisors");
     expect(normalizeTree({ ...TREE, space_supervisors: [] })).not.toHaveProperty("space_supervisors");
     const tree = normalizeTree({ directions: [], space_supervisors: [null, {}, { ...row, scope: "direction" }, { ...row, id: "" }, { ...row, space_slug: 42 }, row] });
-    expect(tree.space_supervisors).toHaveLength(1);
+    expect(normalizeSpaceSupervisors(tree.space_supervisors)).toHaveLength(1);
     expect(leaderDirections(tree)).toEqual([]);
   });
 
   it("drops private names, task titles, agents and progress while preserving authoritative counts/state", () => {
-    const tree = normalizeTree({ directions: [], space_supervisors: [{ ...row, private: true }] });
-    expect(tree.space_supervisors?.[0]).toMatchObject({ name: "", tasks: [], counts: row.counts, running: true });
-    expect(tree.space_supervisors?.[0].progress).toBeUndefined();
+    const tree = normalizeTree({ directions: [], space_supervisors: [{ ...row, private: true, executing: false }] });
+    const spaces = normalizeSpaceSupervisors(tree.space_supervisors);
+    expect(spaces[0]).toMatchObject({ name: "", tasks: [], counts: row.counts, running: true, executing: false });
+    expect(spaces[0].progress).toBeUndefined();
     expect(JSON.stringify(tree)).not.toContain("Book train");
     expect(JSON.stringify(tree)).not.toContain("Comparing routes");
   });

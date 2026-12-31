@@ -14,7 +14,7 @@ func (h *Hub) appendScalarSelfSettings(out []selfSetting, withStore, withPush bo
 	var pushOn func() bool
 	var setPush func(context.Context, bool) error
 	if withPush {
-		pushOn, setPush = h.push.pushGradingOn, h.setPushGrading
+		pushOn, setPush = h.push.GradingOn, h.setPushGrading
 	}
 	var rd func(context.Context) (i18n.Lang, bool, error)
 	var wr func(context.Context, i18n.Lang) (bool, error)

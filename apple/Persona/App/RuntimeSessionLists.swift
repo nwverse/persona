@@ -123,8 +123,8 @@ private extension HubLink {
         if let list = lists[link.group] { return list }
         let group = link.group
         let list = SessionListModel<Session>(id: { $0.id }, removalID: { SessionListIdentity.runtime($0, group: group)?.path },
-            fetch: { [weak link] query, cursor, since in
-                guard let link else { throw CancellationError() }
+            fetch: { [weak link, weak model] query, cursor, since in
+                guard let link, let model else { throw CancellationError() }
                 if cursor == nil { try await link.waitForSessionListHello() }
                 var api = link.api
                 // A filtered root still needs every quick-filter count, not only the selected state's membership.
@@ -132,7 +132,7 @@ private extension HubLink {
                 api.sessionsPageCounts = api.sessionsPageCounts && query.state.isEmpty
                 // The Agents list draws its spaces in the hub's order (#19150); a section's pages need none.
                 api.sessionsSpaceOrder = link.features.contains(SpaceOrder.feature)
-                return try await api.sessionListPage(query, cursor: cursor, since: since)
+                return try await model.sessionPage(query, cursor: cursor, since: since, of: api)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 var query = query
@@ -355,10 +355,10 @@ private extension HubLink {
         // Bounded independently of the hub's cursor retention.
         if sections.count >= 24 { return }
         let page = SessionListModel<Session>(id: { $0.id }, removalID: { SessionListIdentity.runtime($0, group: scope.hub)?.path },
-            fetch: { [weak link] query, cursor, since in
-                guard let link else { throw CancellationError() }
+            fetch: { [weak link, weak model] query, cursor, since in
+                guard let link, let model else { throw CancellationError() }
                 if cursor == nil { try await link.waitForSessionListHello() }
-                return try await link.api.sessionListPage(query, cursor: cursor, since: since)
+                return try await model.sessionPage(query, cursor: cursor, since: since, of: link.api)
             }, counts: { [weak link] query in
                 guard let link else { throw CancellationError() }
                 return try await link.api.sessionListCounts(query)
@@ -452,6 +452,7 @@ extension AppModel {
     /// equal, so nothing that reads the sessions redraws (#4683).
     func landSessionSummaries(_ rows: [Session], group: String) {
         let rows = keepingUndeletedConversations(rows)
+        botBlocks.know(sessions: rows, group: group)
         // Merge against the raw unfolded rows in `sessionsByMachine`, not folded `allSessions`: otherwise a folded
         // `.unread` state from a side session would overwrite the parent's own raw state on a later page landing (#13524).
         // Only the computers the rows are of: the others' lists are left as they are, not copied and compared (#50715).

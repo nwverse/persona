@@ -1215,12 +1215,12 @@ func (tb *treeBuild) tree(names, conversations map[string]string) directionTree 
 	chats := make(map[string]*treeDirection, len(conversations))
 	out := directionTree{Directions: make([]treeDirection, 0, len(tb.leads)+1)}
 	for _, id := range tb.leads {
-		groups[id] = &treeDirection{ID: id, Name: names[id], Tasks: []treeTask{}}
+		groups[id] = &treeDirection{ID: id, Name: names[id], Tasks: []treeTask{}, Executing: proto.Bool(false)}
 	}
 	for id, name := range conversations {
-		chats[id] = &treeDirection{ID: id, Name: name, Tasks: []treeTask{}}
+		chats[id] = &treeDirection{ID: id, Name: name, Tasks: []treeTask{}, Executing: proto.Bool(false)}
 	}
-	sec := &treeDirection{ID: tb.main, Secretary: true, Tasks: []treeTask{}}
+	sec := &treeDirection{ID: tb.main, Secretary: true, Tasks: []treeTask{}, Executing: proto.Bool(false)}
 	for _, id := range tb.open {
 		if _, nested := tb.workerAt[id]; nested {
 			continue
@@ -1239,7 +1239,7 @@ func (tb *treeBuild) tree(names, conversations map[string]string) directionTree 
 		if state == treeReview && isUserCheck(t) {
 			g.Counts.UserCheck++
 		}
-		g.Running = g.Running || running
+		g.AddActivity(running, sidebar.TreeExecuting(agents))
 		var reason assistantwire.TodoReason
 		if state == treePlanned && tb.views[id].Reason == assistantwire.TodoReasonQueued {
 			reason = assistantwire.TodoReasonQueued
@@ -1359,7 +1359,7 @@ func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 		if st == proto.StateNeedsYou && tb.heldOnly[[2]string{tb.s.canonical(machine), id}] {
 			st = proto.StateWorking
 		}
-		n.Title, n.Agent, n.State = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st
+		n.Title, n.Agent, n.State, n.BackgroundWaiting = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st, sidebar.SessionBackgroundWaiting(st, &c)
 	}
 	return n
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -26,8 +27,10 @@ import (
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -128,8 +131,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, refused
 	}
 	launcher = runs
-	if execution.SecretTicket != "" && resume != "" { // a hand-off goes only to a new start (secretenv.go)
-		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
+	if execution.SecretTicket != "" && resume != "" { // a hand-off goes only to a new start (secgate/secrets)
+		return nil, secrets.RefuseStart()
 	}
 	if resume != "" || newID != "" || execution.Visitor {
 		if err := n.awaitStateLoaded(ctx); err != nil {
@@ -197,13 +200,15 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, err
 		}
 	}
+	var handoff secrets.Start
 	if execution.SecretTicket != "" {
-		if err := n.secretStartProblem(kind, launcher, resume, execution.SecretTicket); err != nil {
+		handoff, err = secrets.Process().Reserve(execution.SecretTicket, kind, resume, n.secretLauncher(launcher))
+		if err != nil {
 			return nil, err
 		}
-		defer func() { // this start took the ticket: failed, nothing else may fetch its values (secretenv.go)
+		defer func() { // this start took the ticket: failed, nothing else may fetch its values (secgate/secrets)
 			if startErr != nil {
-				n.handoffs().take(execution.SecretTicket, false)
+				handoff.Drop()
 				startErr = withoutAnswers(startErr) // nor can an answer start it again with them (start.continue)
 			}
 		}()
@@ -214,7 +219,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			// command) would type something else into the pane and get the first message.
 			return nil, fmt.Errorf("omp starts only with the launcher named omp, not %q", launcher)
 		}
-		if (resume != "" && execution.Model != "") || mode != "" || effort != "" || wantsUltracode(execution.Ultracode) {
+		if (resume != "" && execution.Model != "") || mode != "" || effort != "" || ultracode.Wanted(execution.Ultracode) {
 			return nil, ompOptionsRefusal(ctx)
 		}
 		if execution.Model != "" {
@@ -277,8 +282,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if backend := localws.LaunchFrom(ctx); backend != nil && codex && !execution.EnforceReadonly {
 		argv = codexcli.WorktreeArgs(argv, mode, backend.Repositories(), codexstart.ValueFlags)
 	}
-	if codex && execution.SecretTicket != "" { // Codex would start without the values (secretenv.go)
-		return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
+	if codex && execution.SecretTicket != "" { // Codex would start without the values (secgate/secrets)
+		return nil, secrets.RefuseStart()
 	}
 	if mode == "plan" || execution.EnforceReadonly || (codex && codexModeIsReadOnly(mode)) {
 		if codex {
@@ -293,8 +298,10 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, readonlyStartUnsupported()
 		}
 	}
-	if err := n.checkUltracodeStart(ctx, execution.Ultracode, kind); err != nil {
-		return nil, err
+	if ultracode.Wanted(execution.Ultracode) {
+		if err := n.checkUltracodeStart(ctx, kind); err != nil {
+			return nil, err
+		}
 	}
 	if execution.Model != "" && kind != ompAgent && workAgentKind(launcher, kind) == "" {
 		agent, err := n.launcherModelCheck(ctx, launcher, execution.Model)
@@ -430,7 +437,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		Ctx: ctx, Cwd: cwd, Launcher: launcher, Prompt: prompt,
 		Resume: resume, Mode: mode, Effort: effort, TabName: tabName, NewID: newID,
 		ResumeWithTranscript: resumeWithTranscript, Execution: execution, Launch: launch,
-		Workspace: ws, InstructionFile: instructionFile, InstructionChannel: instructionChannel, Visitor: visitor,
+		Workspace: ws, InstructionFile: instructionFile, InstructionChannel: instructionChannel, Visitor: visitor, Handoff: handoff,
 	}
 	started, startErr = owner.Start(req)
 	prompt = req.Prompt // the start-echo defer records the text actually sent
@@ -516,6 +523,7 @@ type claudeStartRequest struct {
 	InstructionFile      string
 	InstructionChannel   string
 	Visitor              bool
+	Handoff              secrets.Start // set when Execution has a secret ticket
 }
 
 func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
@@ -601,13 +609,13 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 	}
 	// No tier alias on the command line for a gateway provider (#10365): its model for that tier, else its default.
-	var mcpPolicy *recordwire.MCPPolicy
-	if visitor {
-		mcpPolicy = &recordwire.MCPPolicy{Mode: agentMCPPersonaOnly}
-	} else {
-		mcpPolicy = n.agentMCPolicyForStart(id, resume, launcher, cwd)
-		mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
-	}
+	exposure := mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf)
+	previous, recorded := n.state.Get(id)
+	mcpPolicy := exposure.WithClaudeProfile(exposure.ForStart(previous, recorded, resume != "", visitor, launcher, cwd), launcher, execution.ConfigDir,
+		func() (string, bool) {
+			dir, known := n.launcherClaudeDir(ctx, launcher)
+			return n.claudeConfigPathForDir(dir), known && dir != ""
+		})
 	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Model: modelArg, Effort: effort, Managed: managedRestart,
 		Plugins: n.claudeLoadsPlugins(ctx) && !visitor, Visitor: visitor, TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
 	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
@@ -668,7 +676,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor, lineSpec.Display, lineSpec.SkipLiveReplies = effectiveMode, enforceReadonly, visitor, spec.Display, skipLive
 	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+secgate.PlanThenFlags(effectiveMode, planThen, proto.PermissionModes), localShellQuote)
 	if execution.SecretTicket != "" {
-		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
+		line = req.Handoff.Command(line, n.launcherCommandQ(launcher, localShellQuote), n.bin, localShellQuote)
 	}
 	line = termherdr.WithVisitorEnv(termherdr.WithDispatchReadonlyEnv(line, enforceReadonly), visitor)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
@@ -704,7 +712,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	if modelswitch.CdFirst(ctx) { // a launcher switch in a shell that is not in the conversation's folder (launcher_switch.go)
 		cmd = cdThen(cwd, cmd, shells...)
 	}
-	n.beginUltracodeProcess(id, resume != "", true, time.Now())
+	n.ultraSwitches().Begin(id, resume != "", n.startWait(), time.Now())
 	typed, err := n.typeStart(ctx, launch, created, ws, id, cmd, shells...) // typedstart.go
 	if err != nil {
 		return nil, err
@@ -748,10 +756,14 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		goal = execution.Goal
 	}
 	// Before the first prompt; never a failed start: Claude is up, and ultracode_note says why it is not on.
-	if n.startUltracode(ctx, id, pane, execution.Ultracode) && prompt != "" {
+	unsure, err := n.ultraSwitches().Start(ctx, id, pane, execution.Ultracode)
+	if err != nil {
+		n.logf("start %s: ultracode: %v", id, err)
+	}
+	if unsure && prompt != "" {
 		// The command may still sit in the input box: the first prompt would be typed after it and sent with it. Left
 		// to the user as one held back by a dialog is (firstPrompt).
-		if err := n.ultracodeBoxClear(ctx, pane); err != nil {
+		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
 			why := lostUltracode
 			if rpcCode(err) == screen.DialogOpen {
 				why = lostDialog
@@ -787,15 +799,12 @@ func resumeUnknown() error {
 
 // resumeKnown: this computer has something of conversation id to resume: its transcript, a start of it (one that
 // failed included), a Claude process of it that it saw (a hook's SessionStart before a first message wrote the
-// transcript, ultracode.go), or its record (once the hub's copy of the records has come, or the start's time is up).
+// transcript, agentexec/claude/ultracode), or its record (once the hub's copy of the records has come, or the start's time is up).
 func (n *Node) resumeKnown(ctx context.Context, id string) bool {
 	if n.transcriptPath(id) != "" || n.starts.get(id) != nil {
 		return true
 	}
-	n.mu.Lock()
-	hasUltra := n.ultracodes[id] != nil
-	n.mu.Unlock()
-	if hasUltra {
+	if n.ultracodeBook.Known(id) {
 		return true
 	}
 	_ = n.state.Loaded(ctx)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
@@ -41,24 +42,24 @@ func (f *splitAPNs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // pushOutcomes hands over each push result the hub notes (accepted or failed). The hub notes it after the transport
 // returned, so the device's route already reflects that push.
-func pushOutcomes(h *Hub) <-chan trafficKey {
-	ch := make(chan trafficKey, 64)
-	h.push.traffic = func(k trafficKey, _ int64, _ time.Duration) {
-		if k.action != "attempt" {
+func pushOutcomes(h *Hub) <-chan push.TrafficEvent {
+	ch := make(chan push.TrafficEvent, 64)
+	onPush(h, func(k push.TrafficEvent) {
+		if k.Action != "attempt" {
 			ch <- k
 		}
-	}
+	})
 	return ch
 }
 
 // nextOutcome waits for the next result of a push from source ("app" for alerts, "liveactivity").
-func nextOutcome(t *testing.T, ch <-chan trafficKey, source string) trafficKey {
+func nextOutcome(t *testing.T, ch <-chan push.TrafficEvent, source string) push.TrafficEvent {
 	t.Helper()
 	timeout := time.After(5 * time.Second)
 	for {
 		select {
 		case k := <-ch:
-			if k.source == source {
+			if k.Source == source {
 				return k
 			}
 		case <-timeout:
@@ -77,24 +78,24 @@ func TestLiveActivitySuccessKeepsDirectAlertFailure(t *testing.T) {
 	h := directHub(t, &splitAPNs{status: map[string]int{"devtok": http.StatusBadRequest}})
 	h.store = newFleetStartStore()
 	results := pushOutcomes(h)
-	h.push.notifyDone("m1", "laptop", "s1", "Refactor", "Done", nil)
-	if k := nextOutcome(t, results, "app"); k.action != "failed" {
+	pushDone(h.push, "m1", "laptop", "s1", "Refactor", "Done", nil)
+	if k := nextOutcome(t, results, "app"); k.Action != "failed" {
 		t.Fatalf("alert %+v", k)
 	}
-	if r, _ := h.push.routeOfID("phone"); r.Reason != pushFailed {
+	if r, _ := h.push.RouteOfID("phone"); r.Reason != push.RouteFailed {
 		t.Fatalf("after a refused alert: %+v", r)
 	}
 
 	sendLiveActivityUpdate(h, "acttok")
-	if k := nextOutcome(t, results, "liveactivity"); k.action != "accepted" {
+	if k := nextOutcome(t, results, "liveactivity"); k.Action != "accepted" {
 		t.Fatalf("live activity %+v", k)
 	}
-	r, _ := h.push.routeOfID("phone")
-	if r.Route != pushDirect || r.Reason != pushFailed || !strings.Contains(r.Detail, "BadTopic") {
+	r, _ := h.push.RouteOfID("phone")
+	if r.Route != push.RouteDirect || r.Reason != push.RouteFailed || !strings.Contains(r.Detail, "BadTopic") {
 		t.Fatalf("an accepted Live Activity push hid the failing alerts: %+v", r)
 	}
 	// It still shows the app is installed: the device's last accepted push moves on.
-	if d, _ := h.push.device("phone"); d.LastPushAt.IsZero() {
+	if d, _ := h.push.DeviceByID("phone"); d.LastPushAt.IsZero() {
 		t.Fatal("an accepted Live Activity push did not count as accepted")
 	}
 }
@@ -103,16 +104,16 @@ func TestLiveActivityFailureLeavesDirectRouteClean(t *testing.T) {
 	h := directHub(t, &splitAPNs{status: map[string]int{"acttok": http.StatusBadRequest}})
 	h.store = newFleetStartStore()
 	results := pushOutcomes(h)
-	h.push.notifyDone("m1", "laptop", "s1", "Refactor", "Done", nil)
-	if k := nextOutcome(t, results, "app"); k.action != "accepted" {
+	pushDone(h.push, "m1", "laptop", "s1", "Refactor", "Done", nil)
+	if k := nextOutcome(t, results, "app"); k.Action != "accepted" {
 		t.Fatalf("alert %+v", k)
 	}
 
 	sendLiveActivityUpdate(h, "acttok")
-	if k := nextOutcome(t, results, "liveactivity"); k.action != "failed" || k.status != http.StatusBadRequest {
+	if k := nextOutcome(t, results, "liveactivity"); k.Action != "failed" || k.Status != http.StatusBadRequest {
 		t.Fatalf("live activity %+v", k)
 	}
-	if r, _ := h.push.routeOfID("phone"); r.Route != pushDirect || r.Reason != "" {
+	if r, _ := h.push.RouteOfID("phone"); r.Route != push.RouteDirect || r.Reason != "" {
 		t.Fatalf("a refused Live Activity push flagged working alerts: %+v", r)
 	}
 }
@@ -125,7 +126,7 @@ func TestLiveActivityRelayResultLeavesRoute(t *testing.T) {
 		after   string // the route's reason after the alert and the Live Activity update
 		alertOK bool
 	}{
-		{name: "alerts fail", refuse: "alert", after: pushFailed},
+		{name: "alerts fail", refuse: "alert", after: push.RouteFailed},
 		{name: "live activity fails", refuse: "liveactivity", after: "", alertOK: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -145,18 +146,17 @@ func TestLiveActivityRelayResultLeavesRoute(t *testing.T) {
 					next.ServeHTTP(w, r)
 				})
 			})
-			h.push.retryWaits = nil
 			h.store = newFleetStartStore()
 			results := pushOutcomes(h)
-			h.push.notifyDone("m1", "laptop", "s1", "Refactor", "Done", nil)
-			if k := nextOutcome(t, results, "app"); (k.action == "accepted") != c.alertOK {
+			pushDone(h.push, "m1", "laptop", "s1", "Refactor", "Done", nil)
+			if k := nextOutcome(t, results, "app"); (k.Action == "accepted") != c.alertOK {
 				t.Fatalf("alert %+v", k)
 			}
 			sendLiveActivityUpdate(h, "abcdef0123456789abcdef0123456789")
-			if k := nextOutcome(t, results, "liveactivity"); (k.action == "accepted") == c.alertOK {
+			if k := nextOutcome(t, results, "liveactivity"); (k.Action == "accepted") == c.alertOK {
 				t.Fatalf("live activity %+v", k)
 			}
-			if r, _ := h.push.routeOfID("phone"); r.Route != pushRelay || r.Reason != c.after {
+			if r, _ := h.push.RouteOfID("phone"); r.Route != push.RouteRelay || r.Reason != c.after {
 				t.Fatalf("route %+v, want reason %q", r, c.after)
 			}
 		})

@@ -322,7 +322,10 @@
       "kind": "api",
       "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
       "providers": [
-        {"file": "server/internal/hub/push_grading.go", "match": "route", "value": "GET /api/v1/push/ln-mode"}
+        {
+          "file": "server/internal/hub/push_wiring.go", "match": "route", "value": "GET /api/v1/push/ln-mode",
+          "moved_from": {"file": "server/internal/hub/push/push_grading.go", "match": "route", "value": "GET /api/v1/push/ln-mode"}
+        }
       ],
       "consumers": [
         {"match": "route", "value": "GET /api/v1/push/ln-mode"}
@@ -336,7 +339,10 @@
       "kind": "api",
       "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
       "providers": [
-        {"file": "server/internal/hub/push_grading.go", "match": "route", "value": "PUT /api/v1/push/ln-mode"}
+        {
+          "file": "server/internal/hub/push_wiring.go", "match": "route", "value": "PUT /api/v1/push/ln-mode",
+          "moved_from": {"file": "server/internal/hub/push/push_grading.go", "match": "route", "value": "PUT /api/v1/push/ln-mode"}
+        }
       ],
       "consumers": [
         {"match": "route", "value": "PUT /api/v1/push/ln-mode"}
@@ -2123,7 +2129,7 @@
       "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
       "providers": [
         {"file": "server/internal/compat/legacy.go", "match": "symbol", "value": "WakeField", "count": 1},
-        {"file": "server/internal/hub/push_send.go", "match": "symbol", "value": "WakeField", "count": 1}
+        {"file": "server/internal/hub/push/push_send.go", "match": "symbol", "value": "WakeField", "count": 1}
       ],
       "consumers": [
         {"match": "json-key", "value": "jarvis_wake"}

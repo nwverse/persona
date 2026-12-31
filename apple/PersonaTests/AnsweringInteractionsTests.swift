@@ -37,6 +37,22 @@ struct AnsweringInteractionsTests {
         #expect(a.putsBack("ix1"))
     }
 
+    @Test func whatTheHubSaysMeanwhileIsKeptForTheCard() {
+        func card(_ title: String?, _ id: String = "ix1") -> Interaction { Interaction(id: id, machineID: "m", sessionID: "s", sessionTitle: title, kind: .permission) }
+        var a = AnsweringInteractions()
+        a.hear(card("Before"), live: true) // not being answered: nothing to remember
+        a.begin("ix1")
+        #expect(a.told("ix1") == nil)
+        a.hear(card("Listed"), live: false)
+        #expect(a.told("ix1")?.sessionTitle == "Listed")
+        a.hear(card(nil), live: true)
+        a.hear(card("Listed"), live: false) // asked for earlier
+        a.hear(card("Another", "ix2"), live: true)
+        #expect(a.told("ix1") == card(nil) && a.told("ix2") == nil)
+        a.finish("ix1")
+        #expect(a.told("ix1") == nil)
+    }
+
     @Test func anOldCompletionCannotClearAReplacementInFlight() {
         var a = AnsweringInteractions()
         a.begin("ix1", occurrence: "2026-11-21T12:00:00Z")

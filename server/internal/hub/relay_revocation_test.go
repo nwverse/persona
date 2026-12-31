@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+
 	"github.com/nwverse/persona/server/internal/preview"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -209,7 +210,7 @@ func TestRevokingEndsMachineRelays(t *testing.T) {
 				}
 				relayBackendClosed(t, c.backend)
 			}
-			if _, ok := h.authenticate(ctx, gone); ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, gone, h.credentialLookupDeps()); ok {
 				t.Fatal("revoked credential still authenticates")
 			}
 			relayRoundTrip(t, liveConn.ws, liveConn.backend, tc.framed)
@@ -285,7 +286,7 @@ func TestMachineRelayRevokedAfterAuthentication(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("request never passed authentication")
 			}
-			h.revoked(id)
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 			unblock()
 			select {
 			case err := <-result:

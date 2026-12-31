@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -217,7 +218,7 @@ var agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agy
 		args = append(args, "--instance", instance)
 	}
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(setEnvVar(slices.Clone(os.Environ()), "PERSONA_RUNTIME_SOCKET", rh.dialPath())), rh.dataDir)
+	cmd.Env = secgate.WithOpGuardEnv(js.env(setEnvVar(slices.Clone(os.Environ()), "PERSONA_RUNTIME_SOCKET", rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }

@@ -305,7 +305,7 @@ func TestInboxWakeSlotsStopThenReplyAdmissionRestoresWaiting(t *testing.T) {
 		t.Fatal("the Agent stop was not recorded")
 	}
 	report := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
 	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 
 	h.Service.inbox.Hold()

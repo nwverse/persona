@@ -30,7 +30,7 @@ PASSED = {"config": "push relay: configured in the release config",
 
 def problem(value) -> str:
     """Why value is not a relay address a release can ship, or "" when it is. The App registers only with https
-    (apple/Persona/App/PushRelay.swift) and the hub ignores a relay with a query (server/internal/hub/push.go)."""
+    (apple/Persona/App/PushRelay.swift) and the hub ignores a relay with a query (server/internal/hub/push/push.go)."""
     if not isinstance(value, str) or not value.strip():
         return "is empty"
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value) or "$(" in value:

@@ -87,7 +87,7 @@ func newTestTerminals(dir string) *testTerminals {
 }
 
 func (d *testTerminals) manager() *Manager {
-	return NewManager(&d.streams, NewLink(rpc.New("node", d), host.NewRegistry(d.hosts...), scrub.NewSecretScrubber(), d.dir, Lease), d)
+	return NewManager(&d.streams, NewLink(rpc.New("node", d), host.NewRegistry(d.hosts...), scrub.NewSecretScrubber().ReadOnly(), d.dir, Lease), d)
 }
 
 // Write is the hub's end of the connection.

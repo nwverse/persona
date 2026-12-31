@@ -228,7 +228,7 @@ func TestBotChatTitlesAndChatTabsWithTitles(t *testing.T) {
 	ctx := context.Background()
 
 	bot := proto.OrcaBot{BotID: "bot-1", Name: "mybot"}
-	open, titles, untitled, err := c.BotChatTitles(ctx, &bot)
+	open, titles, untitled, all, err := c.BotChatTitles(ctx, &bot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,6 +247,10 @@ func TestBotChatTitlesAndChatTabsWithTitles(t *testing.T) {
 
 	if !slices.Equal(untitled, []proto.OrcaRef{"chat-blank", "chat-was-home"}) || f.Params("bots.chats")[0]["all"] != true {
 		t.Fatalf("without a name: %v, asked with %v", untitled, f.Params("bots.chats")[0])
+	}
+
+	if !slices.Equal(all, []proto.OrcaRef{"chat-closed", "chat-home", "chat-side", "chat-blank", "chat-was-home"}) {
+		t.Fatalf("all its chats: %v", all)
 	}
 
 	trees, tabTitles, customTitles, err := c.ChatTabsWithTitles(ctx)

@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,9 +22,9 @@ func TestNotifyReplayUntilDeviceAck(t *testing.T) {
 	phone, other := connect("phone"), connect("other")
 	legacy := ringConnect(t, h, "old", "ws_notify")
 	send := func(title string) {
-		payload := notifyPayload(notifyRequest{Title: title, Level: levelActive}, "", "")
+		payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: title, Level: extwire.LevelActive}, "", "")
 		payload["id"] = "same-replacement-key"
-		h.notifyWSFrom("", kindAlert, func(i18n.Lang) map[string]any { return payload }, nil, quietNone)
+		h.notifyWSFrom("", push.KindAlert, func(i18n.Lang) map[string]any { return payload }, nil, push.QuietNone)
 	}
 	send("first")
 	send("replacement")
@@ -75,10 +78,10 @@ func TestNotifyReplayUsesCurrentPreferencesWhenRetainingOffline(t *testing.T) {
 	}
 	live := connect("live")
 	ringDisconnect(h, connect("away"))
-	h.notifyWSFrom("manager", kindAlert, func(i18n.Lang) map[string]any {
-		requireNoError(t, h.push.setPrefs("away", NotifyPrefs{MutedManagers: []string{"manager"}}))
-		return notifyPayload(notifyRequest{Title: "notice"}, "", "")
-	}, nil, quietNone)
+	h.notifyWSFrom("manager", push.KindAlert, func(i18n.Lang) map[string]any {
+		requireNoError(t, setPrefs(h.push, "away", push.NotifyPrefs{MutedManagers: []string{"manager"}}))
+		return pushburst.NotifyPayload(extwire.NotifyRequest{Title: "notice"}, "", "")
+	}, nil, push.QuietNone)
 
 	frames := ringDecoded(t, ringSent(live))
 	if len(frames) != 1 {
@@ -146,8 +149,8 @@ func TestNotifyReplayPrefersCapableSocketOfSameDevice(t *testing.T) {
 func TestNotifyReplaySkipsLostCapability(t *testing.T) {
 	h := ringHub(t)
 	ringDisconnect(h, ringConnect(t, h, "phone", "elicitation", "ws_notify", proto.FeatureNotifyReplay))
-	payload := notifyPayload(notifyRequest{Title: "form", Level: levelActive}, "", "")
-	h.notifyWSFrom("", "interaction", func(i18n.Lang) map[string]any { return payload }, nil, quietNone, "elicitation")
+	payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "form", Level: extwire.LevelActive}, "", "")
+	h.notifyWSFrom("", "interaction", func(i18n.Lang) map[string]any { return payload }, nil, push.QuietNone, "elicitation")
 	if len(h.rings.devices["phone"].events) != 1 {
 		t.Fatal("capable device did not retain its notification")
 	}
@@ -159,8 +162,8 @@ func TestNotifyReplaySkipsLostCapability(t *testing.T) {
 func TestNotifyReplayPreservesUnackedCapabilityForOverlappingReplaySocket(t *testing.T) {
 	h := ringHub(t)
 	capable := ringConnect(t, h, "phone", "elicitation", "ws_notify", proto.FeatureNotifyReplay)
-	payload := notifyPayload(notifyRequest{Title: "form", Level: levelActive}, "", "")
-	h.notifyWSFrom("", "interaction", func(i18n.Lang) map[string]any { return payload }, nil, quietNone, "elicitation")
+	payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "form", Level: extwire.LevelActive}, "", "")
+	h.notifyWSFrom("", "interaction", func(i18n.Lang) map[string]any { return payload }, nil, push.QuietNone, "elicitation")
 	live := ringDecoded(t, ringSent(capable))
 	if len(live) != 1 || live[0]["delivery_id"] == nil {
 		t.Fatalf("capable socket did not receive elicitation with delivery_id: %v", live)
@@ -211,13 +214,11 @@ func TestNotifyReplayEligibility(t *testing.T) {
 			var required []string
 			switch mode {
 			case "muted":
-				if err := h.push.setPrefs(device, NotifyPrefs{MutedManagers: []string{"manager"}}); err != nil {
+				if err := setPrefs(h.push, device, push.NotifyPrefs{MutedManagers: []string{"manager"}}); err != nil {
 					t.Fatal(err)
 				}
 			case "push-route":
-				h.push.mu.Lock()
-				h.push.devices["registration"] = Device{DeviceID: "registration", CredentialID: device, APNSToken: "token", RelayURL: "https://relay.example", RelayGrant: "grant", PushKey: "key"}
-				h.push.mu.Unlock()
+				requireNoError(t, register(h.push, push.Device{DeviceID: "registration", CredentialID: device, APNSToken: "token", RelayURL: "https://relay.example", RelayGrant: "grant", PushKey: "key"}))
 			case "missing-capability":
 				required = []string{"elicitation"}
 			case "unremembered":
@@ -225,8 +226,8 @@ func TestNotifyReplayEligibility(t *testing.T) {
 				delete(h.rings.devices, device)
 				h.mu.Unlock()
 			}
-			payload := notifyPayload(notifyRequest{Title: mode, Level: levelActive}, "", "")
-			h.notifyWSFrom("manager", kindAlert, func(i18n.Lang) map[string]any { return payload }, nil, quietNone, required...)
+			payload := pushburst.NotifyPayload(extwire.NotifyRequest{Title: mode, Level: extwire.LevelActive}, "", "")
+			h.notifyWSFrom("manager", push.KindAlert, func(i18n.Lang) map[string]any { return payload }, nil, push.QuietNone, required...)
 			got := ringDecoded(t, ringSent(phone))
 			wantLive := mode == "push-route" || mode == "unremembered" || mode == "unpaired"
 			if (len(got) == 1) != wantLive || len(got) > 0 && got[0]["delivery_id"] != nil {

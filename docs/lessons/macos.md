@@ -393,6 +393,15 @@ the same cause. Recheck scrolling, folding and layout separately with synthetic 
   64 KB, typed text still came back later (p50 374 ms against 215 for stop-and-wait over a 25 ms, 30 Mbit/s link,
   slower in all 5 interleaved pairs, median +81 ms). The app asks for the next update once one is in (`RFBFrameTests.nextUpdateIsAskedOnceAnUpdateIsIn`).
 
+## Screen Sharing can greet on 127.0.0.1 and still drop the session (2026-12-31, #17923)
+
+- A Mac can have two loopback listeners on port 5900. Both send the RFB greeting, but only the IPv6 one may complete
+  the handshake, so a probe that reads the greeting on IPv4 reports the screen as available and the relayed session
+  then drops before authentication. A probe hardcoded to 127.0.0.1 also misses a Mac that listens only on IPv6.
+- The screen availability probe and the port relay take one candidate list, `localport.DialTargetsFor`. An unspecified
+  listener on 5900 on macOS is tried on `[::1]` first, with 127.0.0.1 as the fallback. Explicit bindings and every
+  other port keep their order. The first candidate that accepts decides, because it is the one the relay keeps.
+
 ## The Dock draws a badge only for an app that asked for notifications (2026-11-12, #5824)
 
 - `NSApp.dockTile.badgeLabel` was set ("6", read back with `lsappinfo info -only StatusLabel -app <bundle id>`), yet

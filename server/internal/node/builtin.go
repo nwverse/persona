@@ -91,21 +91,21 @@ func builtinCall(ctx context.Context, id, method string, params json.RawMessage,
 		}
 		switch method {
 		case "status": // ego lite on this Mac, asked only while the user has the extension on (nodebrowser)
-			return linkbrowser.EnrichBrowserStatus(ctx, bridge.Status(ctx), screenVideoStatus, screenInputStatus, phoneScreenStatus), nil
+			return linkbrowser.EnrichBrowserStatus(ctx, bridge.Status(ctx), screenVideoStatus, personaInput.Status, phoneScreenStatus), nil
 		case "install": // background job; its state comes back with status
 			b, err := bridge.Install(ctx)
 			if err != nil {
 				return nil, err
 			}
-			return linkbrowser.EnrichBrowserStatus(ctx, b, screenVideoStatus, screenInputStatus, phoneScreenStatus), nil
+			return linkbrowser.EnrichBrowserStatus(ctx, b, screenVideoStatus, personaInput.Status, phoneScreenStatus), nil
 		case "open": // background job; its state comes back with status
 			b, err := bridge.Open(ctx)
 			if err != nil {
 				return nil, err
 			}
-			return linkbrowser.EnrichBrowserStatus(ctx, b, screenVideoStatus, screenInputStatus, phoneScreenStatus), nil
+			return linkbrowser.EnrichBrowserStatus(ctx, b, screenVideoStatus, personaInput.Status, phoneScreenStatus), nil
 		case "cancel":
-			return linkbrowser.EnrichBrowserStatus(ctx, bridge.Cancel(ctx), screenVideoStatus, screenInputStatus, phoneScreenStatus), nil
+			return linkbrowser.EnrichBrowserStatus(ctx, bridge.Cancel(ctx), screenVideoStatus, personaInput.Status, phoneScreenStatus), nil
 		case "call":
 			return bridge.Call(ctx, params)
 		case "download_info":

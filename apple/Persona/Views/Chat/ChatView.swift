@@ -87,6 +87,8 @@ struct ChatView: View {
     /// Its side sessions' sheet and the side shown over it (#7944, `SideSessionsPresentation`): one reference, so the
     /// page's value stays as small as it was (`MainPagesStackTests`).
     @State var sideUI: SideSessionsUI
+    /// Its bot's chats, when it is a bot's (#50237): one reference too.
+    @State var botUI = BotChatsUI()
     #if os(iOS)
     /// The review page of this session's changes (#151).
     @State var reviewRequest: ReviewRequest?
@@ -431,7 +433,12 @@ struct ChatView: View {
     typealias Body = AnyView
 
     var body: AnyView {
-        buildBody()
+        model.botBlocks.shuts(chat: key) ? blockedPage() : buildBody()
+    }
+
+    /// Its bot is blocked (#50237): the page stays, and shows and reads nothing of the chat.
+    @inline(never) func blockedPage() -> AnyView {
+        AnyView(BotBlockedChat(key: key) { [botUI] in botUI.showsChats = false })
     }
 
     @inline(never) func buildBody() -> AnyView {
@@ -1791,6 +1798,10 @@ struct ChatView: View {
         }
         if style == .dev, let host { hostedMenuItems(host) }
         if style == .dev, let session {
+            if headerVisibility(.botChats) == .more, showsBotChats {
+                Button { botUI.showsChats = true } label: { Label("Bot Chats", systemImage: Theme.Icon.agentChat).lineLimit(1) }
+                    .accessibilityIdentifier("chat-bot-chats")
+            }
             if headerVisibility(.overview) == .more, model.connection.shown == .online {
                 Button { overviewUI.openOverview() } label: {
                     Label("Session overview [Session Overview]", systemImage: Theme.Icon.info)
@@ -2124,31 +2135,38 @@ struct ChatView: View {
     /// The title keeps its native position and Share lives in the More menu. One additional pin fits beside them.
     var pinnedAgentAction: ConversationHeaderPlacement? {
         guard style == .dev, let session, let placements = conversationPlacements else { return nil }
+        // The one pin a bot's chat has room for is its chats' where the user pinned them; the others are in ⋯ as well.
+        if placements.visibility(of: ConversationHeaderPlacement.botChats.id) == .pinned, showsBotChats { return .botChats }
         return placements.entries.lazy.filter { $0.visibility == .pinned }
             .compactMap { ConversationHeaderPlacement(rawValue: $0.id.rawValue) }.first { action in
                 switch action {
                 case .files: self.panes.contains(.files) && self.pane != .files
                 case .rename: session.canRename
                 case .terminal: session.canTerminal
-                case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
+                case .botChats, .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
                 }
             }
     }
 
+    /// Bot Chats is offered in a bot's own chat, once the server says it lists that bot's chats.
+    var showsBotChats: Bool { host == nil && BotDirectory.shared.target(BotAddress(session)) != nil }
+
     @ViewBuilder func pinnedAgentShortcut(compact: Bool) -> some View {
         if let action = pinnedAgentAction {
             switch action {
-            case .files, .rename, .terminal:
+            case .files, .rename, .terminal, .botChats:
                 let title: LocalizedStringKey = switch action {
                 case .files: "Files"
                 case .rename: "Rename Agent"
                 case .terminal: "Terminal"
+                case .botChats: "Bot Chats"
                 default: ""
                 }
                 let symbol: String = switch action {
                 case .files: SessionPane.files.symbol
                 case .rename: Theme.Icon.edit
                 case .terminal: Theme.Icon.terminal
+                case .botChats: Theme.Icon.agentChat
                 default: ""
                 }
                 Button {
@@ -2157,6 +2175,7 @@ struct ChatView: View {
                     case .files: withAnimation(Theme.Motion.standard) { pane = .files }
                     case .rename: if let session, session.canRename { renaming = session }
                     case .terminal: if session?.canTerminal == true { openTerminal() }
+                    case .botChats: botUI.showsChats = true
                     default: break
                     }
                 } label: {
@@ -2178,17 +2197,19 @@ struct ChatView: View {
     @ViewBuilder func pinnedAgentCapsuleShortcut() -> some View {
         if let action = pinnedAgentAction {
             switch action {
-            case .files, .rename, .terminal:
+            case .files, .rename, .terminal, .botChats:
                 let title: String = switch action {
                 case .files: String(localized: "Files")
                 case .rename: String(localized: "Rename Agent")
                 case .terminal: String(localized: "Terminal")
+                case .botChats: String(localized: "Bot Chats")
                 default: ""
                 }
                 let symbol: String = switch action {
                 case .files: SessionPane.files.symbol
                 case .rename: Theme.Icon.edit
                 case .terminal: Theme.Icon.terminal
+                case .botChats: Theme.Icon.agentChat
                 default: ""
                 }
                 ConversationTopBarCircleButton(
@@ -2201,6 +2222,7 @@ struct ChatView: View {
                     case .files: withAnimation(Theme.Motion.standard) { pane = .files }
                     case .rename: if let session, session.canRename { renaming = session }
                     case .terminal: if session?.canTerminal == true { openTerminal() }
+                    case .botChats: botUI.showsChats = true
                     default: break
                     }
                 }
@@ -2336,8 +2358,9 @@ struct ChatView: View {
                     id: "task-detail.fullscreen"
                 ) { expand(key) }
             }
-            if let s = session, !s.assistant, (!compact || !showBack) {
-                CodingAgentAvatar(session: s, side: Theme.Size.well, ringColor: Theme.pageBackground, decorative: true)
+            // A bot is told by its own avatar, so a phone's header shows it beside ‹ as well (#50237).
+            if let s = session, !s.assistant, !compact || !showBack || s.isBot {
+                ChatHeaderAvatar(session: s, side: Theme.Size.well)
             }
         }
     }
@@ -2474,7 +2497,7 @@ struct ChatView: View {
                 }
             }
             #if os(iOS)
-            if pinnedAgentAction == .rename { pinnedAgentShortcut(compact: true) }
+            if pinnedAgentAction == .rename || pinnedAgentAction == .botChats { pinnedAgentShortcut(compact: true) }
             #endif
             Menu { moreMenuItems } label: { Label("More", systemImage: Theme.Icon.more) }
         }
@@ -2675,7 +2698,7 @@ struct ChatView: View {
         let devSession = style == .dev ? session.flatMap { $0.assistant ? nil : $0 } : nil
         return HStack(spacing: Theme.Space.s) {
             if let s = devSession {
-                CodingAgentAvatar(session: s, side: Theme.Size.iconS, ringColor: Theme.pageBackground, decorative: true)
+                ChatHeaderAvatar(session: s, side: Theme.Size.iconS)
             }
             VStack(alignment: devSession != nil ? .leading : .center, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.xs) {

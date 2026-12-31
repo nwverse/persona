@@ -626,7 +626,7 @@ func (h *Hub) revokeLinkSwitch(ctx context.Context, mid, pairHash string) (int, 
 		if err != nil || id == "" {
 			return 0, err
 		}
-		h.revoked(id)
+		h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 		return 1, nil
 	}
 	if mc := h.knownEntry(mid); mc == nil || mc.Kind != kindLink {
@@ -641,7 +641,7 @@ func (h *Hub) revokeLinkSwitch(ctx context.Context, mid, pairHash string) (int, 
 		return 0, err
 	}
 	for _, id := range ids {
-		h.revoked(id)
+		h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 	}
 	return len(ids), nil
 }

@@ -361,7 +361,7 @@ function OwnedEntryDetail({ kind, id, query, reloadKey, listCollapsed, onToggleL
               <div className="flex items-center gap-3.5">
                 <Tile entry={e} size={48} />
                 <div className="min-w-0 flex-1">
-                  <h1 className="line-clamp-3 text-[20px] font-semibold leading-snug tracking-tight text-ink">{e.name}</h1>
+                  <h1 className="line-clamp-3 text-xl font-semibold leading-snug tracking-tight text-ink">{e.name}</h1>
                   {!pilot && <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                     <Badges entry={e} status={status} asProject />
                   </div>}

@@ -40,18 +40,6 @@ func previewDomainOf(raw string) (string, error) {
 	return previeworigin.DomainOf(raw)
 }
 
-func isValidDNSLabel(label string) bool {
-	return previeworigin.ValidDNSLabel(label)
-}
-
-func previewRequestHost(rawHost string) string {
-	return previeworigin.RequestHost(rawHost)
-}
-
-func hostMatchesPreviewDomain(host, domain string) bool {
-	return previeworigin.MatchesDomain(host, domain)
-}
-
 func canonicalPreviewOrigin(raw string, allowPath bool) string {
 	return previeworigin.CanonicalOrigin(raw, allowPath)
 }
@@ -83,7 +71,7 @@ func (c *Config) checkPreview() error {
 		return errors.New("preview.cert_file requires public.tls_listen")
 	}
 	if o := canonicalPreviewOrigin(c.PublicURL, true); o != "" {
-		if u, err := url.Parse(o); err == nil && hostMatchesPreviewDomain(u.Hostname(), domain) {
+		if u, err := url.Parse(o); err == nil && previeworigin.MatchesDomain(u.Hostname(), domain) {
 			return fmt.Errorf("preview.domain %q must not overlap public_url %q", domain, c.PublicURL)
 		}
 	}
@@ -93,14 +81,14 @@ func (c *Config) checkPreview() error {
 			o = canonicalPreviewOrigin("https://"+strings.TrimSpace(adv), true)
 		}
 		if o != "" {
-			if u, err := url.Parse(o); err == nil && hostMatchesPreviewDomain(u.Hostname(), domain) {
+			if u, err := url.Parse(o); err == nil && previeworigin.MatchesDomain(u.Hostname(), domain) {
 				return fmt.Errorf("preview.domain %q must not overlap public.advertise %q", domain, adv)
 			}
 		}
 	}
 	if c.Sharing != nil && c.Sharing.PublicOrigin != "" {
 		if o := canonicalPreviewOrigin(c.Sharing.PublicOrigin, false); o != "" {
-			if u, err := url.Parse(o); err == nil && hostMatchesPreviewDomain(u.Hostname(), domain) {
+			if u, err := url.Parse(o); err == nil && previeworigin.MatchesDomain(u.Hostname(), domain) {
 				return fmt.Errorf("preview.domain %q must not overlap sharing.public_origin %q", domain, c.Sharing.PublicOrigin)
 			}
 		}
@@ -110,7 +98,7 @@ func (c *Config) checkPreview() error {
 		if o == "" {
 			return fmt.Errorf("preview.allowed_ancestors: %q must be a canonical http:// or https:// origin", anc)
 		}
-		if u, err := url.Parse(o); err == nil && hostMatchesPreviewDomain(u.Hostname(), domain) {
+		if u, err := url.Parse(o); err == nil && previeworigin.MatchesDomain(u.Hostname(), domain) {
 			return fmt.Errorf("preview.allowed_ancestors: %q must not be under preview.domain %q", anc, domain)
 		}
 	}

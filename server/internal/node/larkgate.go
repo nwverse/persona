@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/voicelint"
@@ -396,7 +397,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 			access.InboxReadOnly() &&
 			!n.assistantLarkInvalid() &&
 			cuaBashVerdict(ctx, command) == "" &&
-			opBashVerdict(command) == "" &&
+			secrets.OpRefusal(command) == "" &&
 			n.inboxLocalReadOnlyBash(command, cwd, launchCwd, cfg, v) {
 			return larkCheckOutcome{decision: "allow", reason: "读操作"}, nil
 		}

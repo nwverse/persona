@@ -239,7 +239,7 @@ type sendOpts struct {
 	// idle_compact_if_full can require checked idle compaction before Agy task input.
 	RequireIdleCompact bool `json:"require_idle_compact,omitempty"`
 	// readBox: a screen that cannot be read refuses (unreadBoxRefusal) instead of passing for an empty box. After a
-	// command that may still sit in the box (ultracode.go), not knowing is not enough to type after it.
+	// command that may still sit in the box (agentexec/claude/ultracode), not knowing is not enough to type after it.
 	readBox       bool
 	lockedSession string // only a send holding this session's input lock may recover a takeback, or probe a herdr box
 	// boxByCaller: the caller reads Claude's box itself right after this check, to refuse in words of its own (an
@@ -699,7 +699,7 @@ func (n *Node) closeNotices(ctx context.Context, pane, shown string, ansi bool) 
 	return shown, nil
 }
 
-// noticeSettle is how long Claude has to take a notice off the screen after Enter. Tests shorten it.
+// noticeSettle is how long Claude has to take a notice off the screen after Enter. Tests doctor.Shorten it.
 var noticeSettle = time.Second
 
 func draftMessage(draft string) string {

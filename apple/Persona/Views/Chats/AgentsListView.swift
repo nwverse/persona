@@ -39,6 +39,7 @@ struct AgentsList: View {
     var showsPersonalEntry: Bool
     /// How many personal agent conversations there are, for their group's heading (nil while unknown).
     var personalCount: Int?
+    var personalWaiting = 0
     /// Open Home Chats of bots that currently have a visible row in Bots (#42034).
     var listedBotChats: Set<SessionKey> = []
     var refreshPersonalEntry: (() async -> Void)? = nil
@@ -965,7 +966,8 @@ struct AgentsList: View {
         } else if let first = row.cards.first {
             if compact {
                 agentNavigationLink(first.sessionKey) {
-                    CompactInteractionRow(interaction: first, machine: machine(first.machineRef)?.title, more: row.cards.count - 1)
+                    CompactInteractionRow(interaction: first, machine: machine(first.machineRef)?.title, more: row.cards.count - 1,
+                                          sessionTitleOverride: first.botChatName(session(first.sessionKey)))
                 }
                 .listRowInsets(CompactList.rowInsets)
                 .accessibilityIdentifier("agents.interaction")
@@ -1043,6 +1045,7 @@ struct AgentsList: View {
 
     func interactionSessionTitleOverride(for ix: Interaction) -> String? {
         guard !ix.isSessionless, let s = session(ix.sessionKey) else { return nil }
+        if let chat = ix.botChatName(s) { return chat }
         return s.displayTabName(preferTab: model.prefersHerdrTabName(for: s))
     }
 
@@ -1079,6 +1082,7 @@ struct AgentsList: View {
     /// this is the same as pushing it.
     func openFromList(_ value: some Hashable) {
         openedWorkspace = nil
+        if let key = value as? SessionKey { model.askedFor(key) }
         #if os(iOS)
         if let unified {
             // The page beside the one sidebar (#8359, #8603): its root replaced, not pushed. A space at the root is index -1 (`openSpace`).
@@ -1697,7 +1701,7 @@ private struct AgentsPersonalEntrySectionView: View {
     var body: some View {
         let list = host.list
         Section {
-            AgentsPersonalHeading(count: list.personalCount) { list.openFromList(PersonalAgentsRoute()) }
+            AgentsPersonalHeading(count: list.personalCount, waiting: list.personalWaiting) { list.openFromList(PersonalAgentsRoute()) }
                 .modifier(ButtonRowInsets(edges: AgentsList.hostHeadingInsets))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)

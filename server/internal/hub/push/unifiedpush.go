@@ -20,15 +20,17 @@ import (
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
+// How this hub's pushes reach a device, and why one does not go (docs/operations/push-relay.md, #5998).
 const (
-	RouteDirect      = "direct"
-	RouteRelay       = "relay"
+	RouteDirect      = "direct" // the hub's own APNs key (apns.json)
+	RouteRelay       = "relay"  // the relay the phone registered with
 	RouteNone        = "none"
-	ReasonNoToken    = "no_token"
-	ReasonRelayFail  = "relay_failed"
-	ReasonNoRelay    = "no_relay"
-	ReasonNoKey      = "no_push_key"
-	RelayErrorMaxLen = 300
+	ReasonNoToken    = "no_token"     // the device has no APNs token: notifications not allowed, or APNs refused it
+	ReasonRelayFail  = "relay_failed" // the phone's relay registration failed (Detail: its words)
+	ReasonNoRelay    = "no_relay"     // no apns.json, and the phone names no relay (a build without one, or an older app)
+	RouteFailed      = "push_failed"  // the way is there, but the last push did not go (Detail: APNs' or the relay's words)
+	ReasonNoKey      = "no_push_key"  // office network mode: the phone registered no push key, so nothing it can open is sent
+	RelayErrorMaxLen = 300            // bounds what a phone may say about its relay registration
 )
 
 // NewUnifiedPushClient returns an HTTP client for outbound UnifiedPush delivery that refuses

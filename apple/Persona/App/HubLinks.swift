@@ -518,9 +518,14 @@ extension AppModel {
     /// Persona page shows (`APIClient.showing`).
     func api(_ group: String) -> APIClient? {
         #if DEBUG
-        if let apiForTests { return apiForTests }
+        if var client = apiForTests {
+            if client.bots == nil { client.bots = botBlocks }
+            return client
+        }
         #endif
-        return link(group)?.api.showing(assistantPick(in: group))
+        var client = link(group)?.api.showing(assistantPick(in: group))
+        client?.bots = botBlocks
+        return client
     }
 
     /// Back in the app: every group's socket opens again.
@@ -1107,6 +1112,9 @@ extension AppModel {
         forgetGroups([group])
         if removedCurrent { hubChanged() }
         pushWatchConfigs()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
     }
 
     /// One hub of a group goes (the group stays with its other hubs). Its last hub: the group goes.
@@ -1205,7 +1213,7 @@ extension AppModel {
 
     private func quietless(_ fleet: FleetState, group: String) -> FleetState {
         let blocked = Set(pendingInteractions.filter { $0.group == group && $0.requiresInput }.map(\.id))
-        return fleet.leavingOut { item in
+        return withholdingBlocked(fleet, group: group).leavingOut { item in
             guard let k = item.key else { return false }
             return isQuiet(SessionKey(group: group, machineID: k.machine, sessionID: k.session))
         }.hidingQuickApprove(for: blocked)
