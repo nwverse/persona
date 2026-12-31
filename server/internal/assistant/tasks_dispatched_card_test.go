@@ -258,11 +258,9 @@ func automaticAdmissionWithLateOverlap(t *testing.T, message string) (*Service, 
 	old, _ = s.todoNow(old.ID)
 	f.setSessions("box", proto.Session{SessionID: oldSession, MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle})
 	f.mu.Lock()
-	f.hello.Locale, f.dispatchMatch = "en", `{}` // at first no usable answer: one that says "none" would stand (#39847)
 	f.mu.Unlock()
 	st.afterCreate = sync.OnceFunc(func() {
 		f.mu.Lock()
-		f.dispatchMatch = `{"candidate":1,"proposed_evidence":"login crash","existing_evidence":"Login compiler fix"}`
 		f.mu.Unlock()
 	})
 	return s, f, st, old

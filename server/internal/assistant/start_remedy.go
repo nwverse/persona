@@ -270,10 +270,12 @@ func (s *Service) retryRemedy(ctx context.Context, todo Todo, p *TaskPlan, i int
 	if pt.Start != nil {
 		attempt = pt.Start.Attempt + 1
 	}
-	if attempt > startRemedyRetries && pt.startAttempt == nil { // a kept key asks after the same start: not one more
-		return "", fmt.Errorf("already started again %d times: tell the user why it does not start and what to check", startRemedyRetries)
-	}
 	from := s.ranLauncher(ctx, pt) // what the failed start ran, which a tier or a policy may have chosen
+	// The cap bounds automatic retries only. An explicit launcher switch or the owner's own retry starts a fresh
+	// count; the supervisor's task_retry is an explicit action too and is never refused by the old attempt cap.
+	if with.launcher != "" && with.launcher != from || with.by == "user" {
+		attempt = 1
+	}
 	step := startRemedyBody{Action: "retry", By: cmp.Or(with.by, "assistant"), Attempt: attempt, Reason: reason}
 	switch {
 	case remedied:

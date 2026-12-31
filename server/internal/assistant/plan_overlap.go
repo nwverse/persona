@@ -320,8 +320,15 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 			continue
 		}
 		covered := dispatchmatch.Covered(todo.ID, distinct)
-		// 4. Same originating message: exact title matches overlap deterministically, so splitting one
-		// request into distinct subtasks needs no suspected-overlap or distinct_from declaration.
+		// An explicit task/session reference to a read-only to-do still feeds the read-only approval gate;
+		// it is not a general duplicate refusal.
+		if explicitCount == 1 && todo.ID == explicitID && !task.Readonly && s.taskStage(ctx, todo.ID).Readonly &&
+			s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, distinct, excludePlanID != "", true) {
+			priority.Add(candidateIndex, wireids.TodoID(todo.ID), true)
+			continue
+		}
+		// 4. Same originating message: an exact title match is the same launch operation. Splitting one request
+		// into distinct subtasks (different titles) is not an overlap.
 		sameReq := false
 		if req != nil && req.Conversation != "" && req.MessageID != "" && todo.DoneAt == nil {
 			if brief, ok := s.tbriefs.OfTodo(s, todo.ID); ok && brief.Request != nil {
@@ -329,47 +336,35 @@ func (s *Service) deterministicTaskOverlap(ctx context.Context, self, excludePla
 			}
 		}
 		sameTitle := dispatchmatch.SameTitle(task.Title, todo.Title)
-		if covered && ((explicitCount == 1 && todo.ID == explicitID) || sameReq && sameTitle) {
-			if s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, distinct, excludePlanID != "", true) {
-				priority.Add(candidateIndex, wireids.TodoID(todo.ID), true)
-			}
-			continue
-		}
 		if sameReq && sameTitle {
 			if task.Readonly || !s.taskStage(ctx, todo.ID).Readonly {
 				priority.Confirm(candidateIndex)
 				break
 			}
-			priority.Add(candidateIndex, wireids.TodoID(todo.ID), false)
-			continue
-		}
-
-		// 5. Exact normalized title match against an active or recently done reusable to-do.
-		if !sameTitle {
-			continue
-		}
-		if todo.DoneAt == nil {
-			active := s.todoHasActiveAgent(ctx, todo)
-			reusable := !active && s.reusableDispatchAgent(ctx, todo)
-			if !active && !reusable {
-				continue
-			}
-			if !covered && dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) && (task.Readonly || !s.taskStage(ctx, todo.ID).Readonly) {
-				priority.Confirm(candidateIndex)
-				break
-			}
-		} else if time.Since(*todo.DoneAt) > dispatchRecentClose || !s.reusableDispatchAgent(ctx, todo) {
-			continue
-		}
-		if covered {
-			// A bare distinct_from cannot clear an open read-only scope mismatch; keep this title match
-			// visible for the same explicit Start override.
 			if s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, distinct, excludePlanID != "", true) {
 				priority.Add(candidateIndex, wireids.TodoID(todo.ID), true)
 			}
 			continue
 		}
-		priority.Add(candidateIndex, wireids.TodoID(todo.ID), covered)
+
+		// 5. Exact normalized title against an Agent that is still running. Same origin/direction and effective
+		// scope make it the same work; a different scope is a receipt hint and starts independently.
+		if !sameTitle || todo.DoneAt != nil {
+			continue
+		}
+		if !s.todoHasActiveAgent(ctx, todo) {
+			continue
+		}
+		if dispatchmatch.SameOriginOrDirection(self, task.DirectionID, todo.Origin, todo.DirectionID) && s.effectiveScopeMatches(ctx, self, task, todo) &&
+			(task.Readonly || !s.taskStage(ctx, todo.ID).Readonly) {
+			priority.Confirm(candidateIndex)
+			break
+		}
+		// A read-only to-do keeps its approval gate even when the scope differs.
+		if !task.Readonly && s.taskStage(ctx, todo.ID).Readonly &&
+			s.readonlyOverlapBlocked(ctx, taskIndex, task, todo, distinct, excludePlanID != "", true) {
+			priority.Add(candidateIndex, wireids.TodoID(todo.ID), covered)
+		}
 	}
 	candidateIndex, confirmed, ok := priority.Winner()
 	if !ok {
@@ -544,19 +539,6 @@ func (s *Service) refreshOpenPlanSuspectedOverlaps(ctx context.Context, conversa
 			}
 		}
 		var suspected []assistantwire.PlanTaskOverlap
-		if repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, skip, false); repoErr == nil && len(repoConflicts) > 0 {
-			for _, c := range repoConflicts {
-				skip[c.taskIndex] = true
-				suspected = append(suspected, assistantwire.PlanTaskOverlap{
-					TaskIndex: c.taskIndex,
-					Certainty: assistantwire.PlanOverlapCertaintySuspected,
-					TodoID:    c.todo,
-					TodoTitle: c.todoTitle,
-					TodoURL:   c.todoURL,
-					TodoState: c.todoState,
-				})
-			}
-		}
 		for i, t := range p.Tasks {
 			if s.tasks.overlaps.Basis() != version {
 				return
@@ -571,7 +553,7 @@ func (s *Service) refreshOpenPlanSuspectedOverlaps(ctx context.Context, conversa
 			if t.Brief != nil {
 				req = t.Brief.Request
 			}
-			if err := s.checkDispatchReuseAt(withReadonlyOverlapPreview(ctx), p.Conversation, p.ID, i, t, req, true, true); err != nil {
+			if err := s.checkDispatchReuseAt(withReadonlyOverlapPreview(ctx), p.Conversation, p.ID, i, t, req, true); err != nil {
 				var ov dispatchOverlap
 				if errors.As(err, &ov) && ov.todoID != "" {
 					suspected = append(suspected, assistantwire.PlanTaskOverlap{
@@ -659,12 +641,8 @@ func (s *Service) overlapErrorForMatch(ctx context.Context, caller string, task 
 	if s.taskStage(ctx, todo.ID).Readonly && !task.Readonly {
 		err = i18n.Err(dispatchmatch.ReadonlyOverlapErrorKey(todo.DoneAt != nil), i18n.Args{"todo": todo.ID})
 	} else {
-		ids := []string{todo.ID}
-		for _, id := range match.extraTodos {
-			ids = append(ids, string(id))
-		}
 		target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)
-		err = dispatchmatch.ExistingTodoErrorForState(todo.ID, todo.Title, "matches this request", target, canSend, todo.DoneAt != nil, dispatchmatch.Missing(ids, distinctReasonMap(task)))
+		err = dispatchmatch.ExistingTodoEntryError(todo.ID, todo.Title, "matches this request", target, canSend, todo.DoneAt != nil)
 	}
 	return dispatchOverlap{error: err, todoID: todo.ID, todoTitle: todo.Title, taskIndex: match.overlap.TaskIndex,
 		certainty: match.overlap.Certainty, todoState: match.overlap.TodoState, hardIdentity: match.hardIdentity}
@@ -738,13 +716,9 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 	for i := range p.Tasks {
 		skipSlow[i] = opts.excluded[i] || p.Tasks[i].Skipped || matched[i]
 	}
-	repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, skipSlow, s.autonomousOrchestration(ctx))
-	if repoErr != nil {
-		return false, nil, planInvalid{repoErr}
-	}
-	for _, c := range repoConflicts {
-		matched[c.taskIndex] = true
-		conflicts = append(conflicts, c)
+	// Repository links shared with open to-dos are hints only; attach them to the tasks for the start receipt.
+	if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, p.Tasks, skipSlow); err != nil {
+		return false, nil, planInvalid{err}
 	}
 
 	for i := range p.Tasks {
@@ -755,7 +729,7 @@ func (s *Service) resolvePlanStartOverlaps(ctx context.Context, p *TaskPlan, fro
 		if p.Tasks[i].Brief != nil {
 			req = p.Tasks[i].Brief.Request
 		}
-		if err := s.checkDispatchReuseAt(ctx, p.Conversation, p.ID, i, p.Tasks[i], req, true, false); err != nil {
+		if err := s.checkDispatchReuseAt(ctx, p.Conversation, p.ID, i, p.Tasks[i], req, true); err != nil {
 			var ov dispatchOverlap
 			if errors.As(err, &ov) {
 				conflicts = append(conflicts, planOverlapConflict{

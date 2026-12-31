@@ -13,45 +13,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-func TestDispatchReuseStopsPlanAndDirectStart(t *testing.T) {
-	calls := []struct {
-		name string
-		args any
-	}{
-		{"task_plan", briefTask(nil)},
-		{"agent_start", map[string]any{"machine": "box", "cwd": "/code/app", "prompt": "Investigate coverage",
-			"worktree": map[string]string{"branch": "new-work"}}},
-	}
-	for _, call := range calls {
-		t.Run(call.name, func(t *testing.T) {
-			s, f, _ := briefService(t, "")
-			todo := mustCreateTodo(t, t.Context(), s, "Investigate coverage", "")
-			session := "01a20000-0000-7000-8000-000000000001"
-			if err := s.linkTodoAgent(t.Context(), todo.ID, "box", session, "coverage", "/code/app", "claude"); err != nil {
-				t.Fatal(err)
-			}
-			for _, reference := range []string{todo.ID, session, session[:8]} {
-				f.setItems(proto.Item{ID: "request", Role: "user", Kind: proto.KindText, Text: "Continue work on " + reference})
-				got, refused := tool(t, s, call.name, call.args)
-				if !refused || !strings.Contains(got, todo.ID) || !strings.Contains(got, "distinct_from") {
-					t.Fatalf("expected reuse choice for %s: %v %s", reference, refused, got)
-				}
-				if n := todoCount(s); n != 1 || len(f.started()) != 0 {
-					t.Fatalf("refusal changed state: todos=%d starts=%d", n, len(f.started()))
-				}
-			}
-		})
-	}
-}
 
 func TestDispatchReuseRechecksSavedPlanAtStart(t *testing.T) {
 	s, f, _ := briefService(t, "")
 	todo := mustCreateTodo(t, t.Context(), s, "Existing investigation", "")
 	orig := briefs.BriefRequest{Text: "Continue related work", Conversation: "conv1", MessageID: "owner-turn"}
 	f.setItems(proto.Item{ID: orig.MessageID, Role: "user", Kind: proto.KindText, Text: orig.Text})
-	got, refused := tool(t, s, "task_plan", briefTask(map[string]any{"owner_step": "outward"}))
+	got, refused := tool(t, s, "task_plan", briefTask(map[string]any{
+		"title": "Existing investigation", "owner_step": "outward",
+	}))
 	if refused {
 		t.Fatalf("plan failed before the binding: %s", got)
 	}
@@ -61,15 +33,23 @@ func TestDispatchReuseRechecksSavedPlanAtStart(t *testing.T) {
 	}
 	id := fields[1]
 	s.briefFor(t.Context(), briefs.BriefRecord{Request: &orig, StartedBy: briefs.ByOwner}, todo, nil, 0)
-	if _, err := s.startPlan(t.Context(), id, nil, false); err == nil || !strings.Contains(err.Error(), todo.ID) {
-		t.Fatalf("Start accepted a new binding: %v", err)
+	// The same request and title is the same launch operation: Start returns the original task entry
+	// (auto-covered) instead of starting a second Agent.
+	if _, err := s.startPlan(t.Context(), id, nil, false); err != nil && !errors.Is(err, errPlanNotOpen) {
+		t.Fatalf("Start replay failed: %v", err)
 	}
 	if n := todoCount(s); n != 1 || len(f.started()) != 0 {
 		t.Fatalf("Start changed state: todos=%d starts=%d", n, len(f.started()))
 	}
 	p, err := s.loadPlan(t.Context(), id)
-	if err != nil || p.State != planOpen {
-		t.Fatalf("plan did not stay open: %+v %v", p, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.State != planDismissed {
+		t.Fatalf("replayed plan should be dismissed as covered, got state=%s tasks=%+v", p.State, p.Tasks)
+	}
+	if len(p.Tasks) != 1 || p.Tasks[0].CoveredBy == nil || p.Tasks[0].CoveredBy.TodoID != wireids.TodoID(todo.ID) {
+		t.Fatalf("task was not attributed to the original to-do: %+v", p.Tasks)
 	}
 }
 

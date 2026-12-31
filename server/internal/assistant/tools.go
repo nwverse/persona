@@ -1265,9 +1265,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		intent.TodoID = targetTodo.ID
-		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.autonomousOrchestration(ctx)); err != nil {
-			return "", err
-		}
 		if err := s.checkDispatchReuseForStart(ctx, self, intent, origin.Request); err != nil {
 			return "", err
 		}

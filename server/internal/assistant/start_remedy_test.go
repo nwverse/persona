@@ -185,20 +185,21 @@ func TestRemedyExpiresWithItsTab(t *testing.T) {
 	}
 }
 
-// Three retries at most: a fourth is refused, and a failure after the third is not remedied again.
-func TestRemedyRetriesAreCapped(t *testing.T) {
+// The automatic remedy stays bounded after the cap; explicit retries are no longer refused by the count.
+func TestRemedyAutomaticBudgetStopsBeginRemedy(t *testing.T) {
 	s, f := newQuietService(t)
 	ctx := context.Background()
 	todo, p := remedyingTask(t, s, f, keptRefusal(proto.CodeShellWaiting))
 	requireSupervisionOK(t, s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Start.Attempt = startRemedyRetries }))
-	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
-	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err == nil || !strings.Contains(err.Error(), "3 times") {
-		t.Fatalf("a fourth retry: %v", err)
-	}
 	loaded, _ := s.loadPlan(ctx, p.ID)
 	if s.beginRemedy(ctx, p.ID, 0, loaded.Tasks[0], keptRefusal(proto.CodeShellWaiting), proto.CodeShellWaiting,
 		map[string]string{"pane": "w1:p2", "kept_until": time.Now().Add(time.Minute).UTC().Format(time.RFC3339)}, "x") {
-		t.Fatal("remedied after the last retry")
+		t.Fatal("automatic remedy still armed after the retry budget")
+	}
+	// The explicit task_retry tool is not blocked by the attempt count.
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "reason": "再试一次"})
+	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil && strings.Contains(err.Error(), "already started again") {
+		t.Fatalf("explicit retry was capped by the automatic budget: %v", err)
 	}
 }
 
