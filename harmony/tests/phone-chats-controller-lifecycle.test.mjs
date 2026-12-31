@@ -385,3 +385,228 @@ test('PhoneChatsController.refreshBarCatalog ignores sidebar_enabled while honor
   assert.deepEqual(quickCtrl.barOrder, ['future-unavailable']);
   assert.deepEqual(JSON.parse(quickUnpinLook.prefs.get(barKey)), ['future-unavailable']);
 });
+
+test('PhoneChatsController live catalog refresh during More edit keeps availability, full state, drag/tap, confirm, and cancel consistent', async () => {
+  const titles = (kind) => kind;
+
+  async function mountEditing({ savedBar, sidebarConfig, appsVisible = false, counts = {} }) {
+    const look = makeLook(true);
+    let barWrites = 0;
+    const origWrite = look.writeDevicePreference.bind(look);
+    look.writeDevicePreference = async (k, v) => {
+      if (k.startsWith('phoneChats.bar.')) barWrites++;
+      return origWrite(k, v);
+    };
+    const ctrl = new PhoneChatsController(look);
+    const state = { appsVisible, counts: { agents: 0, inbox: 0, todo: 0, persona: 0, ...counts } };
+    const model = makeModel();
+    model.sidebarConfig = JSON.stringify(sidebarConfig);
+    model.inboxPageVisible = () => !parseHiddenHubPages(model.sidebarConfig).has('inbox');
+    model.todosPageVisible = () => {
+      const h = parseHiddenHubPages(model.sidebarConfig);
+      return !h.has('todos') && !h.has('todo');
+    };
+    model.knowledgePageVisible = () => !isHubPageHidden('knowledge', model.sidebarConfig, false);
+    const scope = ctrl.scopeFor(model);
+    const barKey = phoneChatBarKey(scope);
+    if (savedBar !== null) {
+      look.prefs.set(barKey, JSON.stringify(savedBar));
+    }
+    const refresh = () => ctrl.refreshBarCatalog(
+      model,
+      state.appsVisible,
+      titles,
+      (k) => (k === 'agents' ? state.counts.agents : (k === 'inbox' || k === 'todo' ? state.counts[k] : 0)),
+      'Chats',
+      'More',
+      state.counts.persona
+    );
+    // Exact Index.ets:579 onPhoneChatsContextChanged() order: refresh -> reconcile -> syncScope.
+    const fireMonitor = async () => {
+      refresh();
+      ctrl.reconcileAfterDirectoryUpdate(model);
+      await ctrl.syncScope(model, false);
+    };
+    await ctrl.syncScope(model, false);
+    ctrl.activeMoreShown = true;
+    refresh();
+    ctrl.beginBarEdit();
+    return { look, ctrl, model, state, scope, barKey, refresh, fireMonitor, getWrites: () => barWrites };
+  }
+
+  // Case 1A: applications.visible false -> true while editing empty bar: tap, drag, untouched confirm + re-enter, cancel.
+  {
+    const h = await mountEditing({
+      savedBar: [],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], pages: { order: [], hidden: [] } },
+      appsVisible: false
+    });
+    assert.equal(h.ctrl.canMoveCard('applications'), false);
+    h.state.appsVisible = true;
+    await h.fireMonitor();
+    assert.equal(h.ctrl.editingBar, true);
+    assert.equal(h.ctrl.displayFull, false);
+    assert.equal(h.ctrl.displayMain.some((c) => c.id === 'applications'), true);
+    assert.equal(h.ctrl.canMoveCard('applications'), true);
+    // Untouched confirm must NOT revert `applications` back to unmovable on re-enter.
+    assert.equal(h.ctrl.confirmBarEdit(h.model, []), true);
+    assert.equal(h.getWrites(), 0);
+    h.ctrl.beginBarEdit();
+    assert.equal(h.ctrl.canMoveCard('applications'), true);
+    assert.equal(h.ctrl.chooseBarCard('applications'), 'added');
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'applications', 'more']);
+    assert.equal(h.ctrl.displayMain.some((c) => c.id === 'applications'), false);
+    assert.equal(h.ctrl.confirmBarEdit(h.model, []), true);
+    assert.equal(h.getWrites(), 1);
+    assert.deepEqual(JSON.parse(h.look.prefs.get(h.barKey)), ['applications']);
+
+    // Drag-from-More path on empty bar right after arrival.
+    const hd = await mountEditing({
+      savedBar: [],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], pages: { order: [], hidden: [] } },
+      appsVisible: false
+    });
+    hd.state.appsVisible = true;
+    await hd.fireMonitor();
+    assert.equal(hd.ctrl.beginCardDrag('applications', false), true);
+    hd.ctrl.updateCardDragSlot(0);
+    assert.equal(hd.ctrl.endCardDrag(false, false), true);
+    assert.deepEqual(hd.ctrl.displayTabs.map((c) => c.id), ['assistant', 'applications', 'more']);
+    assert.equal(hd.ctrl.confirmBarEdit(hd.model, []), true);
+    assert.deepEqual(JSON.parse(hd.look.prefs.get(hd.barKey)), ['applications']);
+  }
+
+  // Case 1B: applications.visible false -> true while editing open-slot bar with existing valid draft (keeps draft & allows adding apps; cancel discards draft).
+  {
+    const h = await mountEditing({
+      savedBar: ['agents', 'todos'],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], pages: { order: [], hidden: [] } },
+      appsVisible: false
+    });
+    assert.equal(h.ctrl.chooseBarCard('inbox'), 'added');
+    h.state.appsVisible = true;
+    await h.fireMonitor();
+    assert.equal(h.ctrl.editingBar, true);
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'inbox', 'more']);
+    assert.equal(h.ctrl.displayFull, false);
+    assert.equal(h.ctrl.canMoveCard('applications'), true);
+    assert.equal(h.ctrl.chooseBarCard('applications'), 'added');
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'inbox', 'applications', 'more']);
+    assert.equal(h.ctrl.displayFull, true);
+    assert.equal(h.ctrl.confirmBarEdit(h.model, []), true);
+    assert.equal(h.getWrites(), 1);
+    assert.deepEqual(JSON.parse(h.look.prefs.get(h.barKey)), ['agents', 'todos', 'inbox', 'applications']);
+
+    // Cancel path preserves live `applications` availability and discards unsaved `inbox`.
+    const hc = await mountEditing({
+      savedBar: ['agents', 'todos'],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], pages: { order: [], hidden: [] } },
+      appsVisible: false
+    });
+    assert.equal(hc.ctrl.chooseBarCard('inbox'), 'added');
+    hc.state.appsVisible = true;
+    await hc.fireMonitor();
+    hc.ctrl.cancelBarEdit();
+    assert.equal(hc.ctrl.editingBar, false);
+    assert.equal(hc.getWrites(), 0);
+    assert.deepEqual(hc.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'more']);
+    assert.equal(hc.ctrl.canMoveCard('applications'), true);
+    assert.deepEqual(JSON.parse(hc.look.prefs.get(hc.barKey)), ['agents', 'todos']);
+  }
+
+  // Case 2A & 2B: full 4-item bar when `inbox` is omitted (`sidebar_omitted`) or route-blocked (`hidden_pages`).
+  for (const nextConfig of [
+    { sidebar_enabled: [], sidebar_omitted: ['inbox'], pages: { order: [], hidden: [] } },
+    { sidebar_enabled: [], sidebar_omitted: [], hidden_pages: ['inbox'], pages: { order: [], hidden: [] } }
+  ]) {
+    // Untouched edit updates live: 3 visible tabs, displayFull=false, `health` tappable & draggable, unavailable `inbox` slot preserved on confirm & restored when inbox returns.
+    const h = await mountEditing({
+      savedBar: ['agents', 'inbox', 'todos', 'kb'],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], hidden_pages: [], pages: { order: [], hidden: [] } }
+    });
+    assert.equal(h.ctrl.displayFull, true);
+    h.model.sidebarConfig = JSON.stringify(nextConfig);
+    await h.fireMonitor();
+    assert.equal(h.ctrl.editingBar, true);
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'kb', 'more']);
+    assert.equal(h.ctrl.displayFull, false);
+    assert.equal(h.ctrl.canMoveCard('health'), true);
+    // Untouched confirm must NOT resurrect false displayFull=true on re-enter.
+    assert.equal(h.ctrl.confirmBarEdit(h.model, []), true);
+    assert.equal(h.getWrites(), 0);
+    assert.equal(h.ctrl.displayFull, false);
+    h.ctrl.beginBarEdit();
+    assert.equal(h.ctrl.displayFull, false);
+    assert.equal(h.ctrl.chooseBarCard('health'), 'added');
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'kb', 'health', 'more']);
+    assert.equal(h.ctrl.displayMain.some((c) => c.id === 'health'), false);
+    assert.equal(h.ctrl.confirmBarEdit(h.model, []), true);
+    assert.equal(h.getWrites(), 1);
+    assert.deepEqual(JSON.parse(h.look.prefs.get(h.barKey)), ['agents', 'inbox', 'todos', 'kb', 'health']);
+
+    // Restoring `inbox` puts it back in slot 1 and demotes tail `health` back to More without duplicating either.
+    h.model.sidebarConfig = JSON.stringify({ sidebar_enabled: [], sidebar_omitted: [], hidden_pages: [], pages: { order: [], hidden: [] } });
+    await h.fireMonitor();
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'inbox', 'todos', 'kb', 'more']);
+    assert.equal(h.ctrl.displayFull, true);
+    assert.equal(h.ctrl.displayMain.some((c) => c.id === 'health'), true);
+    assert.equal(h.ctrl.displayMain.some((c) => c.id === 'inbox'), false);
+
+    // Modified draft on full bar (user unpinned `kb`) when `inbox` disappears -> safely cancels with 0 writes and never corrupts unavailable `inbox` slot.
+    const hm = await mountEditing({
+      savedBar: ['agents', 'inbox', 'todos', 'kb'],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], hidden_pages: [], pages: { order: [], hidden: [] } }
+    });
+    assert.equal(hm.ctrl.placeCard('kb', null), true);
+    hm.model.sidebarConfig = JSON.stringify(nextConfig);
+    await hm.fireMonitor();
+    assert.equal(hm.ctrl.editingBar, false);
+    assert.equal(hm.ctrl.displayFull, false);
+    assert.deepEqual(hm.ctrl.displayTabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'kb', 'more']);
+    assert.equal(hm.ctrl.confirmBarEdit(hm.model, []), false);
+    assert.equal(hm.getWrites(), 0);
+    assert.deepEqual(JSON.parse(hm.look.prefs.get(hm.barKey)), ['agents', 'inbox', 'todos', 'kb']);
+
+    // Active drag while `inbox` disappears -> cancels drag/edit safely and refuses stale endCardDrag.
+    const hd = await mountEditing({
+      savedBar: ['agents', 'inbox', 'todos', 'kb'],
+      sidebarConfig: { sidebar_enabled: [], sidebar_omitted: [], hidden_pages: [], pages: { order: [], hidden: [] } }
+    });
+    assert.equal(hd.ctrl.beginCardDrag('kb', true), true);
+    hd.ctrl.updateCardDragSlot(0);
+    hd.model.sidebarConfig = JSON.stringify(nextConfig);
+    await hd.fireMonitor();
+    assert.equal(hd.ctrl.editingBar, false);
+    assert.equal(hd.ctrl.liftCardId, '');
+    assert.equal(hd.ctrl.endCardDrag(false, false), false);
+    assert.equal(hd.getWrites(), 0);
+    assert.deepEqual(JSON.parse(hd.look.prefs.get(hd.barKey)), ['agents', 'inbox', 'todos', 'kb']);
+  }
+
+  // Case 3: Controls — counts-only, sidebar_enabled-only, and pages.order-only (same set) preserve draft; Health alias + invisible slot still commit cleanly.
+  {
+    const h = await mountEditing({
+      savedBar: ['p:health/home', 'future-unavailable'],
+      sidebarConfig: { sidebar_enabled: ['inbox'], sidebar_omitted: [], pages: { order: ['inbox', 'todos', 'kb', 'health'], hidden: [] } },
+      counts: { agents: 1, inbox: 0, todo: 2, persona: 0 }
+    });
+    assert.equal(h.ctrl.chooseBarCard('inbox'), 'added');
+    // Counts-only refresh
+    h.state.counts = { agents: 4, inbox: 3, todo: 5, persona: 1 };
+    h.refresh();
+    assert.equal(h.ctrl.editingBar, true);
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'health', 'inbox', 'more']);
+    // sidebar_enabled-only + pages.order-only (same available set) via monitor
+    h.model.sidebarConfig = JSON.stringify({
+      sidebar_enabled: [],
+      sidebar_omitted: [],
+      pages: { order: ['health', 'kb', 'todos', 'inbox'], hidden: [] }
+    });
+    await h.fireMonitor();
+    assert.equal(h.ctrl.editingBar, true);
+    assert.deepEqual(h.ctrl.displayTabs.map((c) => c.id), ['assistant', 'health', 'inbox', 'more']);
+    assert.equal(h.ctrl.confirmBarEdit(h.model, []), true);
+    assert.equal(h.getWrites(), 1);
+    assert.deepEqual(JSON.parse(h.look.prefs.get(h.barKey)), ['health', 'future-unavailable', 'inbox']);
+  }
+});

@@ -366,6 +366,130 @@ test('PhoneBarEditorModel transactions commit only on Done, discard on Cancel/st
   assert.equal(moreLabel, 'More, Waiting for You');
 });
 
+test('PhoneBarOrder.equals compares available as an order-independent set and PhoneBarEditorModel reconciles live catalog availability changes safely', () => {
+  // PhoneBarOrder.equals must ignore insertion order of `available` while distinguishing set changes.
+  const ordA = new PhoneBarOrder(['agents', 'inbox'], ['agents', 'inbox', 'todos'], false);
+  const ordSameSetReordered = new PhoneBarOrder(['agents', 'inbox'], ['todos', 'agents', 'inbox'], false);
+  const ordAdded = new PhoneBarOrder(['agents', 'inbox'], ['agents', 'inbox', 'todos', 'applications'], false);
+  const ordRemoved = new PhoneBarOrder(['agents', 'inbox'], ['agents', 'todos'], false);
+  assert.equal(ordA.equals(ordSameSetReordered), true);
+  assert.equal(ordA.equals(ordAdded), false);
+  assert.equal(ordA.equals(ordRemoved), false);
+
+  const scope = makePhoneChatScope('hub-a', 'acct-1', 'assistant');
+  const makeInput = (ids, saved, countMap = {}) => ({
+    scope,
+    main: ids.map((id) => makeCard(id, id, { count: countMap[id] ?? 0 })),
+    away: [],
+    savedOrder: saved,
+    messages: false,
+    assistantCard: makeCard(PHONE_CHATS_FIXED_LEADING_ID, 'Chats', { movable: false }),
+    moreCard: makeCard(PHONE_CHATS_FIXED_TRAILING_ID, 'More', { movable: false })
+  });
+
+  // 1. Controls: counts-only and same-set card-order changes keep editing, draft, and active drag intact.
+  const controlEditor = new PhoneBarEditorModel();
+  controlEditor.updateCatalog(makeInput(['agents', 'todos', 'inbox', 'health'], ['agents', 'todos']));
+  controlEditor.beginEdit();
+  assert.equal(controlEditor.choose('inbox'), 'added');
+  assert.equal(controlEditor.beginDrag('inbox', true), true);
+  controlEditor.updateCatalog(makeInput(['health', 'inbox', 'todos', 'agents'], ['agents', 'todos'], { inbox: 7, agents: 4 }));
+  assert.equal(controlEditor.editing, true);
+  assert.equal(controlEditor.liftCardId, 'inbox');
+  assert.equal(controlEditor.endDrag(true, false), false);
+  assert.deepEqual(controlEditor.display.tabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'inbox', 'more']);
+
+  // 2. Additive arrival (`applications`) while editing with a valid draft preserves the draft and makes the new card movable.
+  let saved = ['agents', 'todos'];
+  const addEditor = new PhoneBarEditorModel();
+  addEditor.updateCatalog(makeInput(['agents', 'todos', 'inbox'], saved));
+  addEditor.beginEdit();
+  assert.equal(addEditor.choose('inbox'), 'added');
+  addEditor.updateCatalog(makeInput(['agents', 'todos', 'inbox', 'applications'], saved));
+  assert.equal(addEditor.editing, true);
+  assert.equal(addEditor.canMove('applications'), true);
+  assert.equal(addEditor.display.full, false);
+  assert.equal(addEditor.choose('applications'), 'added');
+  assert.deepEqual(addEditor.display.tabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'inbox', 'applications', 'more']);
+  assert.equal(addEditor.display.main.some((c) => c.id === 'applications'), false);
+  assert.equal(addEditor.confirm(scope, saved, (next) => { saved = next; return true; }), true);
+  assert.deepEqual(saved, ['agents', 'todos', 'inbox', 'applications']);
+  assert.equal(addEditor.canMove('applications'), true);
+
+  // 3. Untouched confirm after `applications` arrives on empty bar keeps `applications` movable on re-enter.
+  let emptySaved = [];
+  let emptyWrites = 0;
+  const emptyEditor = new PhoneBarEditorModel();
+  emptyEditor.updateCatalog(makeInput(['agents', 'inbox'], emptySaved));
+  emptyEditor.beginEdit();
+  emptyEditor.updateCatalog(makeInput(['agents', 'inbox', 'applications'], emptySaved));
+  assert.equal(emptyEditor.editing, true);
+  assert.equal(emptyEditor.canMove('applications'), true);
+  assert.equal(emptyEditor.confirm(scope, emptySaved, (next) => { emptyWrites++; emptySaved = next; return true; }), true);
+  assert.equal(emptyWrites, 0);
+  emptyEditor.beginEdit();
+  assert.equal(emptyEditor.canMove('applications'), true);
+  assert.equal(emptyEditor.choose('applications'), 'added');
+  assert.equal(emptyEditor.confirm(scope, emptySaved, (next) => { emptyWrites++; emptySaved = next; return true; }), true);
+  assert.equal(emptyWrites, 1);
+  assert.deepEqual(emptySaved, ['applications']);
+
+  // 4. Active drag interrupted by availability change cancels cleanly without committing a stale drag.
+  const dragEditor = new PhoneBarEditorModel();
+  dragEditor.updateCatalog(makeInput(['agents', 'inbox', 'todos', 'kb', 'health'], ['agents', 'inbox', 'todos', 'kb']));
+  dragEditor.beginEdit();
+  assert.equal(dragEditor.beginDrag('inbox', true), true);
+  dragEditor.updateDragSlot(0);
+  dragEditor.updateCatalog(makeInput(['agents', 'todos', 'kb', 'health'], ['agents', 'inbox', 'todos', 'kb']));
+  assert.equal(dragEditor.editing, false);
+  assert.equal(dragEditor.liftCardId, '');
+  assert.equal(dragEditor.endDrag(false, false), false);
+  assert.equal(dragEditor.display.full, false);
+  assert.deepEqual(dragEditor.display.tabs.map((c) => c.id), ['assistant', 'agents', 'todos', 'kb', 'more']);
+
+  // 5. Adjusting a pinned card that disappears cancels safely instead of leaving a dangling adjusting target.
+  const adjustEditor = new PhoneBarEditorModel();
+  adjustEditor.updateCatalog(makeInput(['agents', 'inbox', 'todos', 'kb'], ['agents', 'inbox', 'todos', 'kb']));
+  adjustEditor.beginEdit();
+  assert.equal(adjustEditor.choose('inbox'), 'adjusting');
+  assert.equal(adjustEditor.adjusting?.id, 'inbox');
+  adjustEditor.updateCatalog(makeInput(['agents', 'todos', 'kb'], ['agents', 'inbox', 'todos', 'kb']));
+  assert.equal(adjustEditor.editing, false);
+  assert.equal(adjustEditor.adjusting, null);
+  assert.equal(adjustEditor.display.full, false);
+
+  // 6. Modified draft invalidated when a draft-added card disappears OR a preserved invisible slot wakes up -> cancels with 0 writes.
+  let hiddenSaved = ['agents', 'future', 'todos'];
+  let hiddenWrites = 0;
+  const wakeEditor = new PhoneBarEditorModel();
+  wakeEditor.updateCatalog(makeInput(['agents', 'todos', 'kb', 'health'], hiddenSaved));
+  wakeEditor.beginEdit();
+  assert.equal(wakeEditor.choose('kb'), 'added');
+  assert.equal(wakeEditor.choose('health'), 'added');
+  assert.equal(wakeEditor.display.full, true);
+  // Restoring `future` changes the baseline visible slots while the draft is modified -> cancel cleanly, no eviction/write.
+  wakeEditor.updateCatalog(makeInput(['agents', 'future', 'todos', 'kb', 'health'], hiddenSaved));
+  assert.equal(wakeEditor.editing, false);
+  assert.equal(wakeEditor.confirm(scope, hiddenSaved, () => { hiddenWrites++; return true; }), false);
+  assert.equal(hiddenWrites, 0);
+  assert.deepEqual(wakeEditor.display.tabs.map((c) => c.id), ['assistant', 'agents', 'future', 'todos', 'more']);
+  assert.equal(wakeEditor.display.full, false);
+  assert.equal(wakeEditor.display.main.some((c) => c.id === 'future'), false);
+
+  // Draft-added card disappears before confirm -> cancels so dead card is never persisted.
+  let deadSaved = ['agents', 'todos'];
+  let deadWrites = 0;
+  const deadEditor = new PhoneBarEditorModel();
+  deadEditor.updateCatalog(makeInput(['agents', 'todos', 'inbox'], deadSaved));
+  deadEditor.beginEdit();
+  assert.equal(deadEditor.choose('inbox'), 'added');
+  deadEditor.updateCatalog(makeInput(['agents', 'todos'], deadSaved));
+  assert.equal(deadEditor.editing, false);
+  assert.equal(deadEditor.confirm(scope, deadSaved, () => { deadWrites++; return true; }), false);
+  assert.equal(deadWrites, 0);
+  assert.deepEqual(deadSaved, ['agents', 'todos']);
+});
+
 test('partitionPhoneChatHistory separates Main, Pinned, custom groups, and Chats; resolvePhoneHistorySwipeAction blocks pinned archive', () => {
   const row = (id, opts = {}) => ({
     id,
