@@ -20,9 +20,9 @@ jobs:
     env:
       CI_PYTHON_SHARD_INDEX: ${{ matrix.shard }}
       CI_PYTHON_SHARD_COUNT: '12'
-      # 6 workers per shard keeps 12 shards well under 2m on persona-linux-fast while avoiding CPU/fork starvation on
-      # timing-sensitive subprocess/mock-hub suites.
-      CI_PYTHON_JOBS: '6'
+      # 4 workers per shard keeps all 12 shards well under 2m on 6C persona-linux-fast runners without
+      # CPU/timer starvation on timing-sensitive mock-hub suites (e.g. test_voice_mock).
+      CI_PYTHON_JOBS: '4'
       # The lockfile-pinned TypeScript activates the heavier governance/ratchet suites; give them more than the
       # 180s default per-suite cap (the launcher still bounds the whole shard).
       CI_PYTHON_SUITE_SECONDS: '450'

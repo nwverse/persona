@@ -47,9 +47,9 @@ jobs:
             jobs: '1'
             test_concurrency: '3'
           - shard: sdk-and-integrations
-            runs-on: persona-linux-heavy
-            jobs: '4'
-            test_concurrency: '3'
+            runs-on: persona-linux-fast
+            jobs: '3'
+            test_concurrency: '2'
     env:
       CI_RUNTIMES_SHARD: ${{ matrix.shard }}
       CI_RUNTIMES_JOBS: ${{ matrix.jobs }}
