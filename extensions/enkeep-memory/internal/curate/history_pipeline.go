@@ -507,11 +507,6 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 		return nil, nil
 	}
 	st := c.St
-	var pendingTombstones []entry.LineageTombstone
-	if snap := st.LiveDelta().Snapshot(); snap != nil {
-		pendingTombstones = snap.ActiveTombstones
-	}
-
 	candidates := make([]*entry.Entry, 0, len(entries))
 	candEvs := make([][]entry.Evidence, 0, len(entries))
 	candFacets := make(map[entry.Facet]bool, len(entries))
@@ -530,8 +525,7 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 			continue
 		}
 		id := canonicalHistoryEntryID(e)
-		if store.IsEntrySuppressedByTombstones(e, id, st.S.WrongLineages) ||
-			store.IsEntrySuppressedByTombstones(e, id, pendingTombstones) {
+		if c.wrongLineageBlocks(e, id, true) {
 			continue
 		}
 		candidates = append(candidates, e)
@@ -547,8 +541,7 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 			return false
 		}
 		return history.IsProtectedHistoryEntry(cand) ||
-			store.IsEntrySuppressedByTombstones(cand, cand.ID, st.S.WrongLineages) ||
-			store.IsEntrySuppressedByTombstones(cand, cand.ID, pendingTombstones)
+			c.wrongLineageBlocks(cand, cand.ID, true)
 	}
 
 	blocked := make([]bool, len(candidates))
