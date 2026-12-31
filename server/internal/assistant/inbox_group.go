@@ -11,9 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
-	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -102,17 +100,6 @@ func (s *Service) relateBatches(ctx context.Context, c assistantwire.InboxSource
 	return rest
 }
 
-// groupEvent is an event as the events tool lists it, and as the model's answer may name it.
-type groupEvent struct {
-	ID      string          `json:"id"`
-	Title   string          `json:"title"`
-	Summary string          `json:"summary,omitempty"`
-	Tier    string          `json:"tier,omitempty"`
-	Version string          `json:"version"`
-	Done    bool            `json:"done"`
-	Meta    json.RawMessage `json:"meta"`
-}
-
 // relateBatch relates one batch: by the model, else by the connector's fallback; then has each event written.
 func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing) {
 	fullCfg, allowed := s.inboxVisibilityBatchAllowed(ctx, c.ID, t)
@@ -120,7 +107,7 @@ func (s *Service) relateBatch(ctx context.Context, c assistantwire.InboxSource, 
 		s.noteGroupWhy(c.ID, "chat visibility or its configuration withheld this batch before any model or connector read")
 		return
 	}
-	events := s.groupEvents(c.ID, t.Thread, "", fullCfg.Visibility)
+	events := s.inbox.sources.GroupEventViews(c.ID, t.Thread, "", fullCfg.Visibility)
 	plan, why := (*source.GroupPlan)(nil), "grouping by the model is switched off in Settings › Models"
 	scoped, off := s.inbox.sources.ExternalGroupingConfigured(ctx, c, t), s.models().PurposeDisabled(ctx, assistantwire.PurposeInboxTriageGroup)
 	if scoped {
@@ -172,46 +159,10 @@ func (s *Service) noteGroupWhy(id, why string) {
 	}
 }
 
-// groupEvents are the conversation's events as the model and the connector are given them.
-func (s *Service) groupEvents(connectorID, thread, query string, visibility *assistantwire.InboxVisibilityConfig) []groupEvent {
-	items := s.inbox.sources.GroupEvents(connectorID, thread, query, visibility)
-	out := make([]groupEvent, 0, len(items))
-	for i := range items {
-		it := &items[i]
-		out = append(out, groupEvent{ID: it.ID, Title: it.Title, Summary: it.Summary, Tier: it.Tier, Version: record.VersionOf(it), Done: it.DoneAt != nil, Meta: it.Meta})
-	}
-	return out
-}
-
-type groupAssign struct {
-	Message string `json:"message"`
-	Event   string `json:"event"`
-}
-type groupEventDesc struct {
-	Event        string `json:"event"`
-	Title        string `json:"title"`
-	Summary      string `json:"summary"`
-	Tier         string `json:"tier"`
-	ResponseTier string `json:"response_tier"`
-	Reason       string `json:"reason"`
-	Urgent       bool   `json:"urgent"`
-	Reopen       *bool  `json:"reopen"`
-	Continues    string `json:"continues"`
-	Settled      any    `json:"settled"` // "replied" | "over"; anything else (false, null…) is ignored
-}
-
-// groupAnswer is one model reply: a tool call, or the answer.
-type groupAnswer struct {
-	Tool   string           `json:"tool"`
-	Args   json.RawMessage  `json:"args"`
-	Assign []groupAssign    `json:"assign"`
-	Events []groupEventDesc `json:"events"`
-}
-
 // askGroup has the model relate the batch, calling tools at most groupCalls times, within groupTimeout. One invalid
 // answer is handed back for correction, consuming one of those call allowances without adding a tool call. nil and why
 // when the model can't or its answer still does not hold up (the fallback then groups it).
-func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing, events []groupEvent) (*source.GroupPlan, string) {
+func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing, events []source.GroupEvent) (*source.GroupPlan, string) {
 	ctx, cancel := context.WithTimeout(ctx, groupTimeout)
 	defer cancel()
 	rules := strings.TrimSpace(t.Rules)
@@ -222,7 +173,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 	system := prompts.RenderInboxGroup(prompts.InboxGroup{Owner: hello.Owner, Aliases: s.settings(ctx).OwnerAliases, MetaDescription: strings.TrimSpace(c.MetaDescription),
 		Rules: rules, MaxCalls: groupCalls, NewMax: inboxreconcile.GroupNewMax, OpenMax: source.GroupOpenMax, DoneMax: source.GroupDoneMax,
 		DoneDays: int(source.GroupDoneFor / (24 * time.Hour)), Language: answerLanguage(hello.Locale)})
-	seen := map[string]groupEvent{} // every event the model was shown: the only ones its answer may name
+	seen := map[string]source.GroupEvent{} // every event the model was shown: the only ones its answer may name
 	for _, e := range events {
 		seen[e.ID] = e
 	}
@@ -238,7 +189,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 		if retried {
 			in.Left-- // the correction spends an allowance, but is not a tool call in Calls
 		}
-		var out groupAnswer
+		var out source.GroupAnswer
 		sctx, scancel := context.WithTimeout(ctx, groupStepTimeout)
 		input := prompts.RenderInboxGroupInput(in)
 		in.Problem = "" // a correction is shown on the immediately following request only
@@ -257,7 +208,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 		case err != nil:
 			return nil, why + err.Error()
 		case out.Tool == "":
-			plan, checkErr := checkGroupAnswer(out, t.Group.New, seen)
+			plan, checkErr := source.CheckGroupAnswer(out, t.Group.New, seen)
 			if checkErr == nil {
 				return plan, ""
 			}
@@ -283,7 +234,7 @@ func (s *Service) askGroup(ctx context.Context, c assistantwire.InboxSource, t c
 
 // groupTool runs one tool for the model: events here, the conversation's through the connector (at the hub). A
 // failure is the tool's answer ({"error": …}), the call counted.
-func (s *Service) groupTool(ctx context.Context, connectorID, thread, name string, args json.RawMessage, seen map[string]groupEvent) string {
+func (s *Service) groupTool(ctx context.Context, connectorID, thread, name string, args json.RawMessage, seen map[string]source.GroupEvent) string {
 	fullCfg, configErr := s.inboxConfigFresh(ctx)
 	if configErr != nil {
 		return jsonText(map[string]string{"error": "Inbox visibility configuration is unavailable; no conversation read was performed"})
@@ -294,7 +245,7 @@ func (s *Service) groupTool(ctx context.Context, connectorID, thread, name strin
 			Query string `json:"query"`
 		}
 		_ = json.Unmarshal(args, &a)
-		events := s.groupEvents(connectorID, thread, a.Query, fullCfg.Visibility)
+		events := s.inbox.sources.GroupEventViews(connectorID, thread, a.Query, fullCfg.Visibility)
 		for _, e := range events {
 			seen[e.ID] = e
 		}
@@ -324,51 +275,9 @@ func (s *Service) groupTool(ctx context.Context, connectorID, thread, name strin
 	return jsonText(map[string]string{"error": "没有这个工具：" + name})
 }
 
-// checkGroupAnswer holds the model's answer to the rules: every new message in exactly one event; an existing event
-// only one it was shown, whether open or done; a new one (new:<n>) may continue a done one it was shown; every event
-// used described, with a known tier and a title. Reopen is retained only for an event shown done. The prompt's
-// new-event limit is guidance, not a validation failure.
-func checkGroupAnswer(out groupAnswer, fresh []string, seen map[string]groupEvent) (*source.GroupPlan, error) {
-	events, err := inboxreconcile.ValidateGroupAnswer(fresh, out.Assign,
-		func(a groupAssign) (string, string) { return a.Message, a.Event },
-		out.Events, func(d groupEventDesc) string { return d.Event },
-		seen, func(s groupEvent) bool { return s.Done },
-		func(ev string, msgs []string, d groupEventDesc, isNew bool, s groupEvent, _ bool) (source.Planned, error) {
-			if !connector.Tier(d.Tier).Known() {
-				return source.Planned{}, fmt.Errorf("事件 %q 的分级 %q 不对", ev, d.Tier)
-			}
-			if strings.TrimSpace(d.Title) == "" {
-				return source.Planned{}, fmt.Errorf("事件 %q 没有标题", ev)
-			}
-			id := ev
-			if isNew {
-				id = ""
-			}
-			pe := source.Plan(id, msgs...).Worded(d.Title, d.Summary, d.Reason).
-				Ranked(d.Tier, inboxautoagent.NormalizeResponseTier(d.ResponseTier), d.Urgent && d.Tier == record.TierAction)
-			if isNew && d.Continues != "" {
-				if cs, ok := seen[d.Continues]; !ok || !cs.Done {
-					return source.Planned{}, fmt.Errorf("事件 %q 接着的 %q 不是查到的已处理的事", ev, d.Continues)
-				}
-				pe = pe.Continuing(d.Continues)
-			}
-			if !isNew && s.Done {
-				pe = pe.Reopening(d.Reopen)
-			}
-			if how, _ := d.Settled.(string); (how == source.SettledReplied || how == source.SettledOver) && d.Tier != record.TierAction && !isNew && !s.Done {
-				pe = pe.Settling(how)
-			}
-			return pe, nil
-		})
-	if err != nil {
-		return nil, err
-	}
-	return source.ModelPlan(events...), nil
-}
-
 // fallbackGroup has the connector group the batch by structure, with the same events the model would have seen,
 // and holds its answer to the same rules (each new message once; an existing event a listed one, open or done).
-func (s *Service) fallbackGroup(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing, events []groupEvent) (*source.GroupPlan, error) {
+func (s *Service) fallbackGroup(ctx context.Context, c assistantwire.InboxSource, t connector.InboxThing, events []source.GroupEvent) (*source.GroupPlan, error) {
 	listed := map[string]bool{}
 	candidateIDs := make([]string, 0, len(events))
 	in := connector.GroupFallback{Thread: t.Thread, Batch: t.Group.Batch, Events: []connector.GroupEvent{}}
