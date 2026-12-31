@@ -425,6 +425,7 @@ def _when_branch_values(source, body, close):
         if idx == len(arrows) - 1:
             val_end = close
         else:
+            if_limit = limit - 1 if limit > val_start and words[limit - 1] == 'else' else limit
             pos = val_start
             open_ifs = 0
             prev_end_tok = None
@@ -440,11 +441,21 @@ def _when_branch_values(source, body, close):
                         val_end = pos
                         break
                 if word == 'if' and pos + 1 < limit and words[pos + 1] == '(':
-                    open_ifs += 1
+                    then_pos = source.ends[pos + 1] + 1
+                    if _find_matching_else(source, then_pos, if_limit) is not None:
+                        open_ifs += 1
                     prev_end_tok = source.ends[pos + 1]
                     prev_word = ')'
                     pos = prev_end_tok + 1
                     continue
+                if word == 'when':
+                    after_subj = source.after(pos + 1, '(')
+                    if after_subj < limit and words[after_subj] == '{':
+                        end_tok = source.ends[after_subj]
+                        prev_end_tok = end_tok
+                        prev_word = '}'
+                        pos = end_tok + 1
+                        continue
                 if word == 'else' and open_ifs > 0:
                     open_ifs -= 1
                 end_tok = source.ends.get(pos, pos)
@@ -460,24 +471,85 @@ def _when_branch_values(source, body, close):
         yield val_start, val_end
 
 
-def _callback_branches(source, start, end, *, in_branch=False):
-    """Yield live (start, end) branch return-value spans for a Kotlin click/long-click expression.
+def _last_kotlin_statement(source, start, end):
+    """Return the (stmt_start, stmt_end) span of the last top-level statement in a Kotlin block."""
+    words = source.words
+    lines = source.lines
+    while start < end and words[start] == ';':
+        start += 1
+    while end > start and words[end - 1] == ';':
+        end -= 1
+    if start >= end:
+        return start, end
+    stmt_start = start
+    pos = start
+    open_ifs = 0
+    prev_end_tok = None
+    prev_word = None
+    while pos < end:
+        word = words[pos]
+        if word == ';':
+            pos += 1
+            while pos < end and words[pos] == ';':
+                pos += 1
+            if pos < end:
+                stmt_start = pos
+            open_ifs = 0
+            prev_end_tok = None
+            prev_word = None
+            continue
+        if prev_end_tok is not None and open_ifs == 0 and lines[pos] > lines[prev_end_tok]:
+            if prev_word not in _KT_CONT_AFTER and word not in _KT_CONT_BEFORE and word != 'else':
+                stmt_start = pos
+        if word == 'if' and pos + 1 < end and words[pos + 1] == '(':
+            then_pos = source.ends[pos + 1] + 1
+            if _find_matching_else(source, then_pos, end) is not None:
+                open_ifs += 1
+            prev_end_tok = source.ends[pos + 1]
+            prev_word = ')'
+            pos = prev_end_tok + 1
+            continue
+        if word == 'when':
+            after_subj = source.after(pos + 1, '(')
+            if after_subj < end and words[after_subj] == '{':
+                end_tok = source.ends[after_subj]
+                prev_end_tok = end_tok
+                prev_word = '}'
+                pos = end_tok + 1
+                continue
+        if word == 'else' and open_ifs > 0:
+            open_ifs -= 1
+        end_tok = source.ends.get(pos, pos)
+        prev_end_tok = end_tok
+        prev_word = words[end_tok]
+        pos = end_tok + 1
+    while stmt_start < end and words[stmt_start] == ';':
+        stmt_start += 1
+    while end > stmt_start and words[end - 1] == ';':
+        end -= 1
+    return stmt_start, end
 
-    Yields nothing if and only if the expression can never execute anything beyond null, Unit,
-    or empty/all-null branches.
+
+def _callback_branches(source, start, end, *, allow_block=False):
+    """Yield live (kind, start, end) callback branches for a Kotlin click/long-click expression.
+
+    `kind` is `'lambda'` for a click-executed `{ ... }` lambda literal and `'expr'` for a non-lambda
+    expression evaluating to `(() -> Unit)?`. Yields nothing if and only if the expression can never
+    execute anything beyond null, Unit, or empty/all-null branches.
     """
     words = source.words
     while start < end and words[start] == ';':
         start += 1
     while end > start and words[end - 1] == ';':
         end -= 1
-    start, end = _strip_outer_parens_span(source, start, end)
+    had_parens = False
+    while start + 1 < end and words[start] == '(' and source.ends[start] == end - 1:
+        had_parens = True
+        start += 1
+        end -= 1
+    if had_parens:
+        allow_block = False
     if start >= end:
-        return
-    elvis = _split_top_elvis(source, start, end)
-    if elvis is not None:
-        yield from _callback_branches(source, start, elvis, in_branch=in_branch)
-        yield from _callback_branches(source, elvis + 2, end, in_branch=in_branch)
         return
     if end == start + 1 and words[start] in ('null', 'Unit'):
         return
@@ -485,17 +557,22 @@ def _callback_branches(source, start, end, *, in_branch=False):
         then_pos = source.ends[start + 1] + 1
         else_pos = _find_matching_else(source, then_pos, end)
         if else_pos is not None:
-            yield from _callback_branches(source, then_pos, else_pos, in_branch=True)
-            yield from _callback_branches(source, else_pos + 1, end, in_branch=True)
+            yield from _callback_branches(source, then_pos, else_pos, allow_block=True)
+            yield from _callback_branches(source, else_pos + 1, end, allow_block=True)
             return
-        yield from _callback_branches(source, then_pos, end, in_branch=True)
+        yield from _callback_branches(source, then_pos, end, allow_block=True)
         return
     if words[start] == 'when':
         body = source.after(start + 1, '(')
         if body < end and words[body] == '{' and source.ends[body] == end - 1:
             for val_start, val_end in _when_branch_values(source, body, source.ends[body]):
-                yield from _callback_branches(source, val_start, val_end, in_branch=True)
+                yield from _callback_branches(source, val_start, val_end, allow_block=True)
             return
+    elvis = _split_top_elvis(source, start, end)
+    if elvis is not None:
+        yield from _callback_branches(source, start, elvis, allow_block=False)
+        yield from _callback_branches(source, elvis + 2, end, allow_block=False)
+        return
     if words[start] == '{' and source.ends[start] == end - 1:
         inner = start + 1
         inner_end = end - 1
@@ -503,31 +580,52 @@ def _callback_branches(source, start, end, *, in_branch=False):
             inner += 1
         while inner_end > inner and words[inner_end - 1] == ';':
             inner_end -= 1
-        if words[inner:inner + 2] == ['-', '>']:
-            inner += 2
-            while inner < inner_end and words[inner] == ';':
-                inner += 1
-            if inner >= inner_end or all(w in (';', 'Unit') for w in words[inner:inner_end]):
+        if not allow_block or words[inner:inner + 2] == ['-', '>']:
+            if words[inner:inner + 2] == ['-', '>']:
+                inner += 2
+                while inner < inner_end and words[inner] == ';':
+                    inner += 1
+            if inner >= inner_end or all(w in (';', 'Unit', 'null', '(', ')') for w in words[inner:inner_end]):
                 return
-            if not list(_callback_branches(source, inner, inner_end, in_branch=True)):
-                return
-            yield start, end
+            yield 'lambda', start, end
             return
-        if inner >= inner_end or all(w in (';', 'Unit') for w in words[inner:inner_end]):
+        if inner >= inner_end:
             return
-        inner_branches = list(_callback_branches(source, inner, inner_end, in_branch=True))
-        if not inner_branches:
-            return
-        if in_branch and (
-            words[inner] in ('if', 'when', '(')
-            or _split_top_elvis(source, inner, inner_end) is not None
-            or bool(identity(words[inner:inner_end]))
-        ):
-            yield from inner_branches
-            return
-        yield start, end
+        last_start, last_end = _last_kotlin_statement(source, inner, inner_end)
+        yield from _callback_branches(source, last_start, last_end, allow_block=False)
         return
-    yield start, end
+    yield 'expr', start, end
+
+
+def _is_pure_atomic_branch(source, kind, start, end, atomic):
+    """Whether a live callback branch can only invoke a single atomic action with no extra work."""
+    words = source.words
+    if kind == 'expr':
+        direct = identity(words[start:end])
+        return bool(direct) and atomic(direct)
+    inner = start + 1
+    inner_end = end - 1
+    while inner < inner_end and words[inner] == ';':
+        inner += 1
+    if words[inner:inner + 2] == ['-', '>']:
+        inner += 2
+        while inner < inner_end and words[inner] == ';':
+            inner += 1
+    while inner_end > inner and words[inner_end - 1] == ';':
+        inner_end -= 1
+    if inner >= inner_end:
+        return False
+    pos = inner
+    if not re.fullmatch(r'[\w$]+', words[pos]):
+        return False
+    pos += 1
+    while pos + 1 < inner_end and words[pos] == '.' and re.fullmatch(r'[\w$]+', words[pos + 1]):
+        pos += 2
+    if pos >= inner_end or words[pos] != '(' or source.ends.get(pos) != inner_end - 1:
+        return False
+    if any(w in ('(', '{', '=') for w in words[pos + 1:inner_end - 1]):
+        return False
+    return atomic(''.join(words[inner:pos]))
 
 
 def _has_runnable_callback(source, start, end):
@@ -560,14 +658,49 @@ def _is_jrow_content_overload(source, start, after_paren, fields):
     ]
     if not pos_args:
         return 'title' not in fields
-    arg0 = pos_args[0]
-    if arg0 and (arg0[0] == 'Modifier' or arg0 == ['modifier'] or (len(arg0) >= 2 and arg0[0] == 'modifier' and arg0[1] == '.')):
-        return True
-    if len(pos_args) >= 9 and (
-        pos_args[7] in (['true'], ['false']) or (pos_args[8] and pos_args[8][0] == 'Role')
+    # Without a trailing lambda or named `content`, the content overload requires all 10 positional
+    # arguments because `content` (pos 9) has no default value in Lists.kt:509.
+    if len(pos_args) != 10:
+        return False
+    is_bool = lambda a: a in (['true'], ['false'])
+    is_null = lambda a: a == ['null']
+    is_str = lambda a: bool(a) and bool(literal(a[:1]))
+    is_call = lambda a: bool(a) and (a[0] in ('{', '::') or (len(a) >= 2 and a[0] == '(' and a[1] == '{'))
+    is_mod = lambda a: bool(a) and a[0] in ('Modifier', 'modifier')
+    is_role = lambda a: bool(a) and a[0] == 'Role'
+    if (
+        is_mod(pos_args[0])
+        or is_null(pos_args[1]) or is_call(pos_args[1])
+        or is_call(pos_args[2]) or is_call(pos_args[3])
+        or is_str(pos_args[4])
+        or is_bool(pos_args[5]) or is_bool(pos_args[6]) or is_bool(pos_args[7])
+        or is_role(pos_args[8])
+        or is_call(pos_args[9])
     ):
         return True
-    return False
+    if (
+        is_str(pos_args[0])
+        or is_mod(pos_args[1])
+        or is_str(pos_args[2])
+        or is_null(pos_args[5]) or is_str(pos_args[5])
+        or is_null(pos_args[6]) or is_call(pos_args[6])
+        or is_null(pos_args[7]) or is_call(pos_args[7])
+        or is_null(pos_args[8]) or is_call(pos_args[8])
+        or is_bool(pos_args[9])
+    ):
+        return False
+    joined = [''.join(arg).lower() for arg in pos_args]
+    content_hints = (
+        ('modifier' in joined[0])
+        + ('role' in joined[8])
+        + ('content' in joined[9] or 'slot' in joined[9])
+    )
+    title_hints = (
+        ('title' in joined[0])
+        + ('modifier' in joined[1])
+        + ('chevron' in joined[9])
+    )
+    return content_hints > title_hints
 
 
 def _jcontrol_actions(source, index, strict=False):
@@ -596,11 +729,10 @@ def _jcontrol_actions(source, index, strict=False):
         branches = list(_callback_branches(source, *span))
         if not branches:
             continue
-        branch_ops = [operation(words[b_start:b_end]) for b_start, b_end in branches]
-        named = list(dict.fromkeys(op for op in branch_ops if op))
-        has_anonymous = any(not op for op in branch_ops)
-        if not has_anonymous and named and all(atomic(op) for op in named):
+        if all(_is_pure_atomic_branch(source, kind, b_start, b_end, atomic) for kind, b_start, b_end in branches):
             continue
+        branch_ops = [operation(words[b_start:b_end]) for _, b_start, b_end in branches]
+        named = list(dict.fromkeys(op for op in branch_ops if op))
         action = '+'.join(named)
         parts = (name, 'onLongClick', action) if arg_name == 'onLongClick' else (name, action)
         results.append(' '.join(filter(None, parts)))

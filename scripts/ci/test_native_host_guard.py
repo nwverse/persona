@@ -222,6 +222,9 @@ class NativeHosts(unittest.TestCase):
                 '{ null }', '({ null })', '{ -> null }',
                 'if (enabled) null else null', 'if (enabled) ({}) else null',
                 'if (enabled) { null } else { null }',
+                'if (enabled) { log(); null } else null',
+                'if (enabled) {\n log()\n null\n} else null',
+                'if (enabled) null ?: null else null',
                 'if (enabled) null else if (open()) null else null',
                 'null ?: null',
                 'when (enabled) { true -> null; else -> null }',
@@ -231,6 +234,7 @@ class NativeHosts(unittest.TestCase):
                 'when (x) { is State.A -> { null }\n is State.B -> { null } }',
                 'when (x) { 1, 2 -> null\n 3, 4 -> null }',
                 'when { a -> null\n b && c -> null }',
+                'when (x) {\n 1 -> when (y)\n { 2 -> null; else -> null }\n else -> null\n}',
             ):
                 with self.subTest(control=control, dead=dead):
                     text = source.replace(click, f'onClick = {dead}')
@@ -247,10 +251,14 @@ class NativeHosts(unittest.TestCase):
                 ('onToggle', 'onToggle'),
                 ('({ onToggle() })', 'onToggle'),
                 ('{ folded = !folded }', ''),
+                ('{ if (tryOpen()) Unit else Unit }', 'tryOpen'),
                 ('if (enabled) onToggle else null', 'onToggle'),
                 ('if (enabled) { onToggle } else { null }', 'onToggle'),
+                ('if (enabled) { log(); onToggle } else null', 'onToggle'),
+                ('if (enabled) {\n log()\n onToggle\n} else null', 'onToggle'),
                 ('if (enabled) null else ({ folded = !folded })', ''),
                 ('if (enabled) null else if (open()) { onToggle } else { null }', 'onToggle'),
+                ('if (enabled) optional ?: onToggle else ({ folded = !folded })', 'optional+onToggle'),
                 ('null ?: onToggle', 'onToggle'),
                 ('when (enabled) { true -> null; else -> onToggle }', 'onToggle'),
                 ('when (enabled) { true -> ({ folded = !folded })\n else -> null }', ''),
@@ -260,6 +268,7 @@ class NativeHosts(unittest.TestCase):
                 ('when (x) { 1, 2 -> open\n 3, 4 -> onOther }', 'open+onOther'),
                 ('when { a -> open\n b && c -> null }', 'open'),
                 ('when (x) { a -> null ?: onToggle\n else -> null }', 'onToggle'),
+                ('when (x) {\n 1 -> when (y)\n { 2 -> onToggle; else -> null }\n else -> null\n}', 'onToggle'),
                 ('/* comment */ { folded = !folded }', ''),
             ):
                 with self.subTest(control=control, live=live):
@@ -294,6 +303,8 @@ class NativeHosts(unittest.TestCase):
             ('(onToggle)', 'JRow onOther'),
             ('if (enabled) onToggle else null', 'JRow onOther'),
             ('if (enabled) { onToggle } else { null }', 'JRow onOther'),
+            ('if (enabled) { log(); onToggle } else null', 'JRow onOther'),
+            ('if (enabled) optional ?: onToggle else ({ folded = !folded })', 'JRow optional+onOther'),
             ('if (canRun()) onToggle else null', 'JRow onOther'),
             ('null ?: onToggle', 'JRow onOther'),
             ('when (check()) { true -> onToggle; else -> null }', 'JRow onOther'),
@@ -302,6 +313,7 @@ class NativeHosts(unittest.TestCase):
             ('when (x) { 1, 2 -> onToggle\n 3, 4 -> onAlt }', 'JRow onOther+onAlt'),
             ('when { a -> onToggle\n b && c -> null }', 'JRow onOther'),
             ('when (x) { a -> onToggle\n close() -> null }', 'JRow onOther'),
+            ('when (x) {\n 1 -> when (y)\n { 2 -> onToggle; else -> null }\n else -> null\n}', 'JRow onOther'),
         ):
             with self.subTest(expr=expr):
                 before = app_bar(f'JRow(title, onClick = {expr})')
@@ -310,12 +322,21 @@ class NativeHosts(unittest.TestCase):
         # Condition calling an atomic helper must not mask the live branch target.
         atomic_cond = app_bar('JSectionHeader(title, onClick = if (close()) onOther else null)')
         self.blocked(SCREEN, app_bar(''), atomic_cond, 'JSectionHeader onOther')
-        # An anonymous live branch paired with an atomic branch must NOT be exempted.
+        # A click-executed lambda whose condition calls work must remain live even if both branches yield Unit.
+        click_cond = app_bar('JSectionHeader(title, onClick = { if (tryOpen()) Unit else Unit })')
+        self.blocked(SCREEN, app_bar(''), click_cond, '1 new JSectionHeader tryOpen')
+        # An anonymous live branch or a state-mutating + close() lambda must NOT be exempted as atomic.
         mixed_anon = app_bar('JSectionHeader(title, onClick = if (enabled) ({ folded = !folded }) else close)')
         self.blocked(SCREEN, app_bar(''), mixed_anon, '1 new JSectionHeader close')
-        # A purely atomic callback stays exempted.
-        pure_atomic = app_bar('JSectionHeader(title, onClick = close)')
-        self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: pure_atomic}), [])
+        mutating_close = app_bar(
+            'JSectionHeader(title, onClick = if (interactive) ({ ranked.folds[tier] = !group.folded; close() }) else ({ close() }))'
+        )
+        self.blocked(SCREEN, app_bar(''), mutating_close, '1 new JSectionHeader close')
+        # Purely atomic callbacks (direct reference or single atomic call lambda) stay exempted.
+        for pure_atomic in ('close', '{ close() }', 'if (enabled) ({ close() }) else close'):
+            with self.subTest(pure_atomic=pure_atomic):
+                snippet = app_bar(f'JSectionHeader(title, onClick = {pure_atomic})')
+                self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: snippet}), [])
 
     def test_jsectionheader_and_jrow_positional_click_and_long_click_are_guarded(self):
         # JSectionHeader(title, modifier, count, status, trailing, onClick)
@@ -325,6 +346,10 @@ class NativeHosts(unittest.TestCase):
             ('JRow(Modifier, null, open) { Text(title) }', '1 new JRow open'),
             ('JRow(Modifier, null, open, onLong, null, false, true, false, Role.Button, contentSlot)', '1 new JRow open'),
             ('JRow(Modifier, null, open, onLong, null, false, true, false, Role.Button, contentSlot)', '1 new JRow onLongClick onLong'),
+            ('JRow(rowModifier, null, onOpen, onLong, null, false, true, isSelected, rowRole, contentSlot)', '1 new JRow onOpen'),
+            ('JRow(rowModifier, null, onOpen, onLong, null, false, true, isSelected, rowRole, contentSlot)', '1 new JRow onLongClick onLong'),
+            ('JRow(rowModifier, rowTrailing, onOpen, onLong, clickLabel, showChevron, isEnabled, isSelected, rowRole, contentSlot)', '1 new JRow onOpen'),
+            ('JRow(rowModifier, rowTrailing, onOpen, onLong, clickLabel, showChevron, isEnabled, isSelected, rowRole, contentSlot)', '1 new JRow onLongClick onLong'),
             ('JRow(event.key, Modifier, null, null, null, null, null, open)', '1 new JRow open'),
             ('JRow(event.key, Modifier, null, null, null, null, null, null, onLong)', '1 new JRow onLongClick onLong'),
             ('JSectionHeader(title, Modifier, null, null, null, callback)', '1 new JSectionHeader callback'),
@@ -337,6 +362,7 @@ class NativeHosts(unittest.TestCase):
         for dead in (
             'JRow(Modifier, null, null) { Text(title) }',
             'JRow(Modifier, null, null, null, null, false, true, false, Role.Button, contentSlot)',
+            'JRow(rowModifier, null, null, null, null, false, true, isSelected, rowRole, contentSlot)',
             'JRow(Modifier, null, { -> Unit }, null) { Text(title) }',
             'JRow(event.key, Modifier, null, null, null, null, null, null, { -> })',
             'JSectionHeader(title, Modifier, null, null, null, if (flag) null else null)',
