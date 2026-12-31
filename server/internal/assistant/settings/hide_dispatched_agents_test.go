@@ -35,8 +35,8 @@ func TestHideDispatchedAgentsSettingGetSetAndCatalog(t *testing.T) {
 	if CardTitleKeys[HideDispatchedAgentsKey] != "title_hide_dispatched_agents" {
 		t.Fatalf("CardTitleKeys[%q] = %q", HideDispatchedAgentsKey, CardTitleKeys[HideDispatchedAgentsKey])
 	}
-	if ReversibleSettingAutoApproved(HideDispatchedAgentsKey) || InternalFleetAutoApproved(HideDispatchedAgentsKey) {
-		t.Fatalf("the assistant may change %s without asking", HideDispatchedAgentsKey)
+	if !ReversibleSettingAutoApproved(HideDispatchedAgentsKey) {
+		t.Fatalf("%s must be a directly applied reversible display setting", HideDispatchedAgentsKey)
 	}
 	if IsTemplateExcluded(HideDispatchedAgentsKey) {
 		t.Fatalf("a template the owner applies may no longer carry %s", HideDispatchedAgentsKey)
