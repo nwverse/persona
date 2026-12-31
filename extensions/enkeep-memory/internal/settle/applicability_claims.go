@@ -43,6 +43,11 @@ type ClaimsCorrection struct {
 // ClaimsContext is what a reading needs besides the groups.
 type ClaimsContext struct {
 	ID string
+	// ReviewLegacyProjectScope is fixed by the top-level carrier and never
+	// recomputed for individual members. It enables read-only legacy scope review.
+	ReviewLegacyProjectScope bool `json:"-"`
+	// ColdEntryLookup resolves a cold member only during pool construction.
+	ColdEntryLookup func(string) *entry.Entry `json:"-"`
 	// PersonFact marks a fact about the user (see ApplicabilityInput). It is
 	// used only when there is no entry to derive it from: a member without
 	// Entry, or a direct ClaimGroupInput call. Wherever an entry is at hand
@@ -430,16 +435,17 @@ func claimGroupCorrections(g entry.ClaimGroup, cs []ClaimsCorrection) []Applicab
 func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 	verifiedPlace := claimGroupPlaceActive(g)
 	in := ApplicabilityInput{
-		ID:                  ctx.ID + "#" + g.ID,
-		LegacyDefaultGlobal: ClaimGroupLegacyDefaultGlobal(g),
-		PersonFact:          ctx.PersonFact && verifiedPlace,
-		KnownProjects:       ctx.KnownProjects,
-		KnownProjectSet:     ctx.KnownProjectSet,
-		MainSpaceNames:      ctx.MainSpaceNames,
-		MainSpaceNameSet:    ctx.MainSpaceNameSet,
-		Reach:               g.K.R,
-		Corrections:         claimGroupCorrections(g, ctx.Corrections),
-		Evidence:            make([]entry.Evidence, 0, len(g.P)),
+		ID:                       ctx.ID + "#" + g.ID,
+		LegacyDefaultGlobal:      ClaimGroupLegacyDefaultGlobal(g),
+		PersonFact:               ctx.PersonFact && verifiedPlace,
+		reviewLegacyProjectScope: ctx.ReviewLegacyProjectScope,
+		KnownProjects:            ctx.KnownProjects,
+		KnownProjectSet:          ctx.KnownProjectSet,
+		MainSpaceNames:           ctx.MainSpaceNames,
+		MainSpaceNameSet:         ctx.MainSpaceNameSet,
+		Reach:                    g.K.R,
+		Corrections:              claimGroupCorrections(g, ctx.Corrections),
+		Evidence:                 make([]entry.Evidence, 0, len(g.P)),
 	}
 	if !verifiedPlace {
 		in.Reach = ""
@@ -498,7 +504,7 @@ func ClaimGroupInput(g entry.ClaimGroup, ctx ClaimsContext) ApplicabilityInput {
 
 // ReadClaims reads every group of a store.
 func ReadClaims(c *entry.Claims, ctx ClaimsContext) ClaimsReading {
-	return readClaims(c, ctx, ClaimsSupersession)
+	return readClaims(c, ctx, ClaimsSupersession, nil)
 }
 
 func ensureClaimsContextSets(ctx *ClaimsContext) {
@@ -510,7 +516,7 @@ func ensureClaimsContextSets(ctx *ClaimsContext) {
 	}
 }
 
-func readClaims(c *entry.Claims, ctx ClaimsContext, supersede bool) ClaimsReading {
+func readClaims(c *entry.Claims, ctx ClaimsContext, supersede bool, member *entry.Entry) ClaimsReading {
 	r := ClaimsReading{ID: ctx.ID, supersede: supersede}
 	if c == nil {
 		return r
@@ -518,6 +524,9 @@ func readClaims(c *entry.Claims, ctx ClaimsContext, supersede bool) ClaimsReadin
 	ensureClaimsContextSets(&ctx)
 	for _, g := range c.G {
 		in := ClaimGroupInput(g, ctx)
+		if ctx.ReviewLegacyProjectScope {
+			bindLegacyEntryProvenance(&in, member, ctx.Seed)
+		}
 		r.Groups = append(r.Groups, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in)})
 	}
 	return r
@@ -585,20 +594,23 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 	var cacheKey hotMemberCacheKey
 	if useCache {
 		cacheKey = hotMemberCacheKey{
-			entryPtr:   e,
-			claimsPtr:  c,
-			seedPtr:    ctx.Seed,
-			born:       born,
-			status:     e.Status,
-			mergedInto: e.MergedInto,
-			deleted:    e.Deleted,
-			validFrom:  e.ValidFrom,
-			validTo:    e.ValidTo,
-			scopesLen:  len(e.Scopes),
-			evLen:      ctxEntryEvidenceCount(ctx, e),
-			personFact: personFact,
-			supersede:  supersede,
-			ctxDigest:  ctx.MemberCacheCtxDigest,
+			entryPtr:           e,
+			claimsPtr:          c,
+			seedPtr:            ctx.Seed,
+			born:               born,
+			status:             e.Status,
+			mergedInto:         e.MergedInto,
+			deleted:            e.Deleted,
+			validFrom:          e.ValidFrom,
+			validTo:            e.ValidTo,
+			scopesLen:          len(e.Scopes),
+			evLen:              ctxEntryEvidenceCount(ctx, e),
+			personFact:         personFact,
+			reviewLegacy:       ctx.ReviewLegacyProjectScope,
+			scopeVersion:       e.OriginVersion,
+			scopeUserProtected: legacyEntryUserProtected(e, ctx.Seed),
+			supersede:          supersede,
+			ctxDigest:          ctx.MemberCacheCtxDigest,
 		}
 		if c != nil {
 			cacheKey.claimsVer = c.V
@@ -623,7 +635,7 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 		ok, why = c.ReadableFor(ev)
 	}
 	if ok {
-		r = readClaims(c, ctx, supersede)
+		r = readClaims(c, ctx, supersede, e)
 	} else {
 		evEntry := e
 		if e != nil && ctx.EntryEvidence != nil {
@@ -639,6 +651,10 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 			// the domain): read those fields as before, with the global unknown.
 			ensureClaimsContextSets(&ctx)
 			in := ApplicabilityFromEntry(evEntry, true, allEvents(ctx.Corrections), ctx.KnownProjects)
+			in.reviewLegacyProjectScope = ctx.ReviewLegacyProjectScope
+			if ctx.ReviewLegacyProjectScope {
+				bindLegacyEntryProvenance(&in, e, ctx.Seed)
+			}
 			in.ID = ctx.ID
 			in.KnownProjectSet = ctx.KnownProjectSet
 			in.MainSpaceNames = ctx.MainSpaceNames
@@ -646,7 +662,7 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 			r = ClaimsReading{ID: ctx.ID, supersede: supersede, Fallback: ClaimsFallbackEntryFields}
 			r.Groups = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in)}}
 		} else {
-			r = readClaims(lc, ctx, supersede)
+			r = readClaims(lc, ctx, supersede, e)
 			r.Fallback = why
 		}
 	}
@@ -1144,21 +1160,48 @@ func readMember(m ClaimsMember, ctx ClaimsContext, supersede bool) []ClaimGroupR
 	if m.Claims == nil || m.Claims.Rejected() || m.Claims.V < 1 || m.Claims.V > entry.ClaimsVersion || !m.Claims.GroupsWellFormed() {
 		return nil
 	}
-	return readClaims(m.Claims, ctx, supersede).Groups
+	return readClaims(m.Claims, ctx, supersede, nil).Groups
 }
 
 func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede bool, resident bool) []ClaimGroupReading {
 	if cm == nil {
 		return nil
 	}
+	var cold *entry.Entry
+	lookupStatus := uint8(0)
+	needsCold := ctx.ReviewLegacyProjectScope && cm.Seed == nil && cm.Fallback != nil
+	if ctx.ReviewLegacyProjectScope && cm.Seed == nil {
+		for _, g := range cm.Groups {
+			if g.K.B == "" {
+				needsCold = true
+				break
+			}
+		}
+	}
+	if needsCold && ctx.ColdEntryLookup != nil {
+		cold = ctx.ColdEntryLookup(cm.MemberRefID())
+		if cold != nil {
+			lookupStatus = 1
+		} else {
+			lookupStatus = 2
+		}
+	}
+	scopeVersion := ""
+	if cold != nil {
+		scopeVersion = cold.OriginVersion
+	}
 	useCache := resident && ctx.MemberCache != nil && len(ctx.Corrections) == 0 && ctx.MemberCacheCtxDigest != ([32]byte{})
 	var cacheKey coldMemberCacheKey
 	if useCache {
 		cacheKey = coldMemberCacheKey{
-			coldPtr:   cm,
-			groupsLen: len(cm.Groups),
-			supersede: supersede,
-			ctxDigest: ctx.MemberCacheCtxDigest,
+			coldPtr:            cm,
+			groupsLen:          len(cm.Groups),
+			supersede:          supersede,
+			reviewLegacy:       ctx.ReviewLegacyProjectScope,
+			coldLookup:         lookupStatus,
+			scopeVersion:       scopeVersion,
+			scopeUserProtected: legacyEntryUserProtected(cold, cm.Seed),
+			ctxDigest:          ctx.MemberCacheCtxDigest,
 		}
 		if groups, hit := ctx.MemberCache.getCold(cacheKey, ctx.ID); hit {
 			return groups
@@ -1170,20 +1213,24 @@ func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede
 	if cm.Fallback != nil {
 		ensureClaimsContextSets(&ctx)
 		in := ApplicabilityInput{
-			ID:                  ctx.ID,
-			Scopes:              cm.Fallback.Scopes,
-			PersonFact:          cm.PersonFact,
-			Evidence:            cm.Fallback.Evidence,
-			Seed:                cm.Seed,
-			Vt:                  cm.Fallback.Vt,
-			Reach:               cm.Fallback.Reach,
-			Horizon:             cm.Fallback.Horizon,
-			LegacyDefaultGlobal: true,
-			KnownProjects:       ctx.KnownProjects,
-			KnownProjectSet:     ctx.KnownProjectSet,
-			MainSpaceNames:      ctx.MainSpaceNames,
-			MainSpaceNameSet:    ctx.MainSpaceNameSet,
-			Corrections:         allEvents(ctx.Corrections),
+			ID:                       ctx.ID,
+			Scopes:                   cm.Fallback.Scopes,
+			PersonFact:               cm.PersonFact,
+			Evidence:                 cm.Fallback.Evidence,
+			Seed:                     cm.Seed,
+			Vt:                       cm.Fallback.Vt,
+			Reach:                    cm.Fallback.Reach,
+			Horizon:                  cm.Fallback.Horizon,
+			LegacyDefaultGlobal:      true,
+			KnownProjects:            ctx.KnownProjects,
+			KnownProjectSet:          ctx.KnownProjectSet,
+			MainSpaceNames:           ctx.MainSpaceNames,
+			MainSpaceNameSet:         ctx.MainSpaceNameSet,
+			Corrections:              allEvents(ctx.Corrections),
+			reviewLegacyProjectScope: ctx.ReviewLegacyProjectScope,
+		}
+		if ctx.ReviewLegacyProjectScope {
+			bindLegacyEntryProvenance(&in, cold, cm.Seed)
 		}
 		out = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in)}}
 	} else if len(cm.Groups) > 0 {
@@ -1191,6 +1238,9 @@ func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede
 		out = make([]ClaimGroupReading, 0, len(cm.Groups))
 		for _, g := range cm.Groups {
 			in := ClaimGroupInput(g, ctx)
+			if ctx.ReviewLegacyProjectScope && g.K.B == "" {
+				bindLegacyEntryProvenance(&in, cold, cm.Seed)
+			}
 			out = append(out, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in)})
 		}
 	}

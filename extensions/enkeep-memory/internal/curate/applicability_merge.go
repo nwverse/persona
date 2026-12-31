@@ -17,7 +17,6 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -939,8 +938,7 @@ func evidenceIsDirectUserWithHint(ev entry.Evidence, hint entry.SessionQuoteHint
 // stripping any "@<ruleset>" suffix before checking whether the daily prompt
 // version is at least n. History-channel suffixes are checked separately.
 func originVersionDailyAtLeast(originVersion string, n int) bool {
-	prompt, _, _ := strings.Cut(strings.TrimSpace(originVersion), "@")
-	return schema.DailyAtLeast(prompt, n)
+	return entry.OriginVersionDailyAtLeast(originVersion, n)
 }
 
 func originVersionIsHistoryChannel(originVersion string) bool {

@@ -614,6 +614,8 @@ type WireFoldOptions struct {
 	// folded output is cached directly on the slot, while keeping container
 	// ReadingFromEntriesResolved caching intact on Source.ReadCache.
 	skipFoldCache bool
+	reviewLegacy  bool
+	coldLookup    func(string) *entry.Entry
 }
 
 // WireFoldResult is the output of folding one entry or reading for wire delivery.
@@ -625,6 +627,7 @@ type WireFoldResult struct {
 	Degraded      bool
 	UserDeadlines bool
 	Raw           settle.WireApplicability
+	reviewLegacy  bool
 }
 
 // CheckWireSystemMapping reports whether expectedHubSystemID matches the
@@ -1542,13 +1545,20 @@ func FoldEntriesForWire(id string, entries []*entry.Entry, opts WireFoldOptions,
 	if reader == nil {
 		reader = memsrcReadingFromEntriesResolved
 	}
-	rr := reader(opts.Source, id, live, bindStateClaimsContext(opts.State, opts.Base.claimsContext(id)))
+	claimsCtx := opts.Base.claimsContext(id)
+	claimsCtx.ReviewLegacyProjectScope = opts.reviewLegacy
+	claimsCtx.ColdEntryLookup = opts.coldLookup
+	rr := reader(opts.Source, id, live, bindStateClaimsContext(opts.State, claimsCtx))
 	if !rr.PerEntryCorrections {
-		return foldResolvedReadingForWire(id, rr, live, opts, audit, true)
+		res := foldResolvedReadingForWire(id, rr, live, opts, audit, true)
+		res.reviewLegacy = opts.reviewLegacy
+		return res
 	}
 
 	inspectedClaims := inspectEntriesClaimsHealth(opts.State, live, opts.Source, audit)
-	return foldResolvedReadingForWire(id, rr, live, opts, audit, !inspectedClaims)
+	res := foldResolvedReadingForWire(id, rr, live, opts, audit, !inspectedClaims)
+	res.reviewLegacy = opts.reviewLegacy
+	return res
 }
 
 type wirePoolDeadlines struct {
@@ -1557,9 +1567,10 @@ type wirePoolDeadlines struct {
 }
 
 type wirePoolAttached struct {
-	where *settle.WireWhere
-	who   *settle.WireWho
-	when  *settle.WireWhen
+	where        *settle.WireWhere
+	who          *settle.WireWho
+	when         *settle.WireWhen
+	reviewLegacy bool
 }
 
 const (
@@ -2142,9 +2153,10 @@ func recordWirePoolNoSend(ws *wirePoolState, baseIdx int, id string) {
 
 func recordWirePoolAttached(ws *wirePoolState, baseIdx int, id string, res WireFoldResult, unifiedLine bool, intern *wirePoolInterner) {
 	wa := wirePoolAttached{
-		where: intern.internWhere(res.Where),
-		who:   intern.internWho(res.Who),
-		when:  intern.internWhen(res.When),
+		where:        intern.internWhere(res.Where),
+		who:          intern.internWho(res.Who),
+		when:         intern.internWhen(res.When),
+		reviewLegacy: res.reviewLegacy,
 	}
 	ws.setCode(baseIdx, id, intern.internTriple(ws, wa))
 	if !unifiedLine && len(res.Raw.Deadlines) > 0 {
@@ -2201,7 +2213,11 @@ func (w *wirePersonColdLookup) close() {
 // pool building, concurrent standing wire evaluation, and lazy recall slot
 // resolution. Callers handle committing the returned outcome into wirePoolState
 // (or merging local audit deltas in deterministic order).
-func evalWirePoolItemCore(st *store.State, id string, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, personCold *wirePersonColdLookup, audit *WireApplicabilityAudit) (noSend, attached bool, res WireFoldResult) {
+func evalWirePoolItemCore(st *store.State, id string, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, personCold *wirePersonColdLookup, audit *WireApplicabilityAudit, review bool) (noSend, attached bool, res WireFoldResult) {
+	opts.reviewLegacy = review
+	if settle.ReviewLegacyUniversalEntry(direct) {
+		opts.reviewLegacy = true
+	}
 	var backing []*entry.Entry
 	if direct != nil {
 		backing = []*entry.Entry{direct}
@@ -2245,7 +2261,10 @@ func evalWirePoolItemCore(st *store.State, id string, direct *entry.Entry, backi
 	// with user-grade exclusions go out bare without triples.
 	if opts.Source != nil && opts.Source.Active() {
 		effSrc := memsrcClaimsSource(st, opts.Source)
-		rr := memsrcReadingFromEntriesResolved(effSrc, id, backing, bindStateClaimsContext(st, opts.Base.claimsContext(id)))
+		claimsCtx := opts.Base.claimsContext(id)
+		claimsCtx.ReviewLegacyProjectScope = opts.reviewLegacy
+		claimsCtx.ColdEntryLookup = opts.coldLookup
+		rr := memsrcReadingFromEntriesResolved(effSrc, id, backing, bindStateClaimsContext(st, claimsCtx))
 		if evalWirePoolUnavailableFallbackToAudit(id, rr, opts, effSrc, audit) {
 			return true, false, WireFoldResult{}
 		}
@@ -2350,6 +2369,7 @@ type standingWireTask struct {
 	id         string
 	direct     *entry.Entry
 	backingIDs []string
+	review     bool
 }
 
 type standingWireEvalResult struct {
@@ -2388,6 +2408,7 @@ func evalStandingWireItemsWithOptions(st *store.State, standing []item, seen map
 			id:         id,
 			direct:     it.e,
 			backingIDs: it.backingIDs,
+			review:     it.x != nil && it.x.reviewLegacy,
 		})
 	}
 	if len(tasks) == 0 {
@@ -2402,7 +2423,7 @@ func evalStandingWireItemsWithOptions(st *store.State, standing []item, seen map
 	}
 	if workers <= 1 {
 		for _, t := range tasks {
-			evalWirePoolItem(st, t.id, -1, t.direct, t.backingIDs, opts, ws, intern, personCold)
+			evalWirePoolItem(st, t.id, -1, t.direct, t.backingIDs, opts, ws, intern, personCold, t.review)
 		}
 		return
 	}
@@ -2441,7 +2462,7 @@ func evalStandingWireItemsWithOptions(st *store.State, standing []item, seen map
 				}
 				t := tasks[k]
 				res := &results[k]
-				res.noSend, res.attached, res.foldRes = evalWirePoolItemCore(st, t.id, t.direct, t.backingIDs, opts, personCold, &res.audit)
+				res.noSend, res.attached, res.foldRes = evalWirePoolItemCore(st, t.id, t.direct, t.backingIDs, opts, personCold, &res.audit, t.review)
 			}
 		}()
 	}
@@ -2460,8 +2481,8 @@ func evalStandingWireItemsWithOptions(st *store.State, standing []item, seen map
 	}
 }
 
-func evalWirePoolItem(st *store.State, id string, baseIdx int, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, ws *wirePoolState, intern *wirePoolInterner, personCold *wirePersonColdLookup) {
-	noSend, attached, res := evalWirePoolItemCore(st, id, direct, backingIDs, opts, personCold, &ws.audit)
+func evalWirePoolItem(st *store.State, id string, baseIdx int, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, ws *wirePoolState, intern *wirePoolInterner, personCold *wirePersonColdLookup, review bool) {
+	noSend, attached, res := evalWirePoolItemCore(st, id, direct, backingIDs, opts, personCold, &ws.audit, review)
 	if noSend {
 		recordWirePoolNoSend(ws, baseIdx, id)
 	} else if attached {
@@ -2507,8 +2528,8 @@ func evalWirePoolUnavailableFallback(id string, baseIdx int, rr exitline.Resolve
 	return true
 }
 
-func evalWirePoolItemLocal(st *store.State, id string, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, audit *WireApplicabilityAudit) (noSend, attached bool, res WireFoldResult) {
-	return evalWirePoolItemCore(st, id, direct, backingIDs, opts, nil, audit)
+func evalWirePoolItemLocal(st *store.State, id string, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, audit *WireApplicabilityAudit, review bool) (noSend, attached bool, res WireFoldResult) {
+	return evalWirePoolItemCore(st, id, direct, backingIDs, opts, nil, audit, review)
 }
 
 func attachPageReadCache(src *exitline.ClaimsSource, cache *exitline.ClaimsReadCache) *exitline.ClaimsSource {
@@ -2587,9 +2608,10 @@ func (f *fusedRecallLazy) commitWireSlotLocked(slotIdx int, id string, wireNoSen
 	}
 	if wireHasAttach {
 		wa := wirePoolAttached{
-			where: f.intern.internWhere(wireFoldRes.Where),
-			who:   f.intern.internWho(wireFoldRes.Who),
-			when:  f.intern.internWhen(wireFoldRes.When),
+			where:        f.intern.internWhere(wireFoldRes.Where),
+			who:          f.intern.internWho(wireFoldRes.Who),
+			when:         f.intern.internWhen(wireFoldRes.When),
+			reviewLegacy: wireFoldRes.reviewLegacy,
 		}
 		f.ws.baseTriples[slotIdx] = f.intern.internTriple(f.ws, wa)
 		if !f.wireOpts.UnifiedLine && len(wireFoldRes.Raw.Deadlines) > 0 {
@@ -2687,7 +2709,7 @@ func (f *fusedRecallLazy) resolveWireOnly(slotIdx int, pageCache *exitline.Claim
 		if ci.cx != nil {
 			backingIDs = ci.cx.backingIDs
 		}
-		wireNoSend, wireHasAttach, wireFoldRes = evalWirePoolItemLocal(f.st, id, ci.e, backingIDs, localWireOpts, &localAudit)
+		wireNoSend, wireHasAttach, wireFoldRes = evalWirePoolItemLocal(f.st, id, ci.e, backingIDs, localWireOpts, &localAudit, ci.cx != nil && ci.cx.x.reviewLegacy)
 	}
 
 	func() {
@@ -2819,7 +2841,7 @@ func (f *fusedRecallLazy) resolveSlot(slotIdx int, pageCache *exitline.ClaimsRea
 			if ci.cx != nil {
 				backingIDs = ci.cx.backingIDs
 			}
-			wireNoSend, wireHasAttach, wireFoldRes = evalWirePoolItemLocal(f.st, id, ci.e, backingIDs, localWireOpts, &localAudit)
+			wireNoSend, wireHasAttach, wireFoldRes = evalWirePoolItemLocal(f.st, id, ci.e, backingIDs, localWireOpts, &localAudit, ci.cx != nil && ci.cx.x.reviewLegacy)
 			wireHasResult = true
 		}
 		isNoSend := wireNoSend
@@ -3153,7 +3175,7 @@ func buildWireAndUnifiedRecallState(
 			if ci.cx != nil {
 				backingIDs = ci.cx.backingIDs
 			}
-			evalWirePoolItem(st, id, i, ci.e, backingIDs, *wireOpts, ws, intern, &personCold)
+			evalWirePoolItem(st, id, i, ci.e, backingIDs, *wireOpts, ws, intern, &personCold, ci.cx != nil && ci.cx.x.reviewLegacy)
 		}
 		if wantUnified && !ws.isNoSendAt(i, ci.e.ID) {
 			it := entryToExitItemWithResolvedSource(ci.e, "", "", exitline.Identity{}, bindStateClaimsContext(st, settle.ClaimsContext{}), effSrc)
@@ -3229,7 +3251,7 @@ func buildWirePoolState(st *store.State, standing []item, baseItems []compactIte
 		if ci.cx != nil {
 			backingIDs = ci.cx.backingIDs
 		}
-		evalWirePoolItem(st, id, i, ci.e, backingIDs, opts, ws, intern, &personCold)
+		evalWirePoolItem(st, id, i, ci.e, backingIDs, opts, ws, intern, &personCold, ci.cx != nil && ci.cx.x.reviewLegacy)
 	}
 	ws.finish()
 	return ws
@@ -3257,7 +3279,7 @@ func buildSelfCardWirePoolState(st *store.State, selfCardItems []item, baseItems
 		if st != nil {
 			direct = st.Entries[id]
 		}
-		evalWirePoolItem(st, id, -1, direct, it.backingIDs, opts, ws, intern, &personCold)
+		evalWirePoolItem(st, id, -1, direct, it.backingIDs, opts, ws, intern, &personCold, it.x != nil && it.x.reviewLegacy)
 	}
 	for i := 0; i < baseEnd; i++ {
 		ci := baseItems[i]
@@ -3279,7 +3301,7 @@ func buildSelfCardWirePoolState(st *store.State, selfCardItems []item, baseItems
 		if ci.cx != nil {
 			backingIDs = ci.cx.backingIDs
 		}
-		evalWirePoolItem(st, id, i, ci.e, backingIDs, opts, ws, intern, &personCold)
+		evalWirePoolItem(st, id, i, ci.e, backingIDs, opts, ws, intern, &personCold, ci.cx != nil && ci.cx.x.reviewLegacy)
 	}
 	ws.finish()
 	return ws
@@ -3366,6 +3388,29 @@ func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine
 				}
 			}
 		}
+	}
+	if wa.reviewLegacy && ent.Where != nil {
+		subjects := make([]string, 0, len(ent.Subjects))
+		for _, s := range ent.Subjects {
+			if !hasProjectScopePrefix(s) {
+				subjects = append(subjects, s)
+			}
+		}
+		if ent.Where.Mode == settle.WireModeLimited {
+			for _, p := range ent.Where.Places {
+				if p.Kind != "project" {
+					continue
+				}
+				id := p.ID
+				if id == "" {
+					id = p.Name
+				}
+				if ps := ProjectScopeSubject(id); ps != "" && !slices.Contains(subjects, ps) && len(subjects) < MaxSubjects {
+					subjects = append(subjects, ps)
+				}
+			}
+		}
+		ent.Subjects = subjects
 	}
 	return applyRuleExecutorAllowlist(ent)
 }

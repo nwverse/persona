@@ -636,10 +636,6 @@ func stripEntryColdFieldsInPlace(e *entry.Entry) (coldLazyMeta, bool) {
 		e.Default = ""
 		stripped = true
 	}
-	if e.OriginVersion != "" {
-		e.OriginVersion = ""
-		stripped = true
-	}
 	if e.IngestedAt != "" {
 		e.IngestedAt = ""
 		stripped = true
@@ -1401,7 +1397,7 @@ func entryHasStrippableColdFields(e *entry.Entry) bool {
 	if e == nil {
 		return false
 	}
-	if e.Default != "" || e.OriginVersion != "" || e.IngestedAt != "" || e.Qual != "" ||
+	if e.Default != "" || e.IngestedAt != "" || e.Qual != "" ||
 		len(e.ActiveDays) > 0 || len(e.ObservedUserWeeks) > 0 || len(e.ObservedSceneTypes) > 0 ||
 		e.Impact.Action != "" {
 		return true

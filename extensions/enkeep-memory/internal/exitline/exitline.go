@@ -348,6 +348,9 @@ func ClaimsContextForEntry(e *entry.Entry, base settle.ClaimsContext) settle.Cla
 	if ctx.Seed == nil {
 		ctx.Seed = e.Seed
 	}
+	if !ctx.ReviewLegacyProjectScope && ctx.ID == e.ID {
+		ctx.ReviewLegacyProjectScope = settle.ReviewLegacyUniversalEntry(e)
+	}
 	return ctx
 }
 
@@ -1631,6 +1634,7 @@ func claimsReadingCacheKey(src *ClaimsSource, id string, entries []*entry.Entry,
 	b = appendCacheKeyStr(b, trimmedID)
 	b = appendCacheKeyStr(b, effBaseID)
 	b = appendCacheKeyBool(b, base.PersonFact)
+	b = appendCacheKeyBool(b, base.ReviewLegacyProjectScope)
 	b = append(b, baseKPDigest[:]...)
 	b = append(b, baseMSDigest[:]...)
 	b = append(b, effTodoDigest[:]...)
@@ -1654,6 +1658,8 @@ func claimsReadingCacheKey(src *ClaimsSource, id string, entries []*entry.Entry,
 			b = appendCacheKeyStr(b, e.Verdicts[n-1].Mark)
 		}
 		b = appendCacheKeyInt(b, len(e.Scopes))
+		b = appendCacheKeyStr(b, e.OriginVersion)
+		b = appendCacheKeyBool(b, settle.LegacyProjectUserProtected(e))
 		b = appendCacheKeyInt(b, len(e.Members))
 		if len(e.Members) > 0 {
 			b = appendCacheKeyUintptr(b, reflect.ValueOf(e.Members).Pointer())

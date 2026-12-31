@@ -690,6 +690,14 @@ func ledgerItemIdentity(r entry.ResidentLedgerItem, bucket string) exitline.Iden
 	return id
 }
 
+func ledgerClaimsContext(r entry.ResidentLedgerItem, ctx settle.ClaimsContext) settle.ClaimsContext {
+	protected := r.UserEdited || r.Origin == "seed" || entry.HasExplicitConfirmation(r.Origin, r.ConfirmedBy, r.HardReason)
+	ctx.ReviewLegacyProjectScope = (strings.HasPrefix(r.ID, "lr-") || strings.HasPrefix(r.ID, "lg-")) &&
+		!isLedgerOpsRunbook(r) && r.Kind != entry.LedgerKindCognitivePattern && r.BackingFacet != "persona" &&
+		(r.Origin == "extracted" || r.Origin == "corroborated_clue") && !protected
+	return ctx
+}
+
 func ledgerItemToExitItem(st *store.State, id, lane, prefix string, r entry.ResidentLedgerItem, coveredIDs []string, ctx settle.ClaimsContext) exitline.Item {
 	return ledgerItemToExitItemWithSource(st, id, lane, prefix, r, coveredIDs, ctx, nil)
 }
@@ -699,6 +707,7 @@ func ledgerItemToExitItemWithSource(st *store.State, id, lane, prefix string, r 
 }
 
 func ledgerItemToExitItemWithResolvedSource(st *store.State, id, lane, prefix string, r entry.ResidentLedgerItem, coveredIDs []string, ctx settle.ClaimsContext, effSrc *exitline.ClaimsSource) exitline.Item {
+	ctx = ledgerClaimsContext(r, ctx)
 	body := r.CanonicalText()
 	item := exitline.Item{
 		ID:                   id,

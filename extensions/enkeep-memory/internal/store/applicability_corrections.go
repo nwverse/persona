@@ -177,7 +177,6 @@ func trimColdEntryForSummaryCache(st *State, e *entry.Entry) *entry.Entry {
 	cp.Impact = entry.Impact{}
 	cp.Counters = nil
 	cp.Kinds = nil
-	cp.OriginVersion = ""
 	cp.Updated = ""
 	cp.IngestedAt = ""
 	cp.Qual = ""

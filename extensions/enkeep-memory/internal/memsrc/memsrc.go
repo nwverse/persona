@@ -1117,6 +1117,7 @@ type Entry struct {
 	Supersedes      string            `json:"supersedes,omitempty"`
 	PrivacyTier     entry.PrivacyTier `json:"-"`
 	ruleExecutors   []string
+	reviewLegacy    bool
 }
 
 // ErrBadAfter is an after this source did not give.
@@ -2441,27 +2442,6 @@ func entryHasExplicitGlobalClaims(st *store.State, e *entry.Entry) bool {
 	return ok
 }
 
-func stripInferredProjectScopesIfUniversalWhere(st *store.State, it item, ent Entry, renderCtx *pageRenderCtx) Entry {
-	if it.e == nil || ent.Where == nil || ent.Where.Mode != settle.WireModeAny || len(ent.Where.Places) > 0 {
-		return ent
-	}
-	if !entryHasInferredProjectCandidate(it.e) {
-		return ent
-	}
-	hasMarker := false
-	for _, s := range ent.Subjects {
-		if hasProjectScopePrefix(s) {
-			hasMarker = true
-			break
-		}
-	}
-	if !hasMarker {
-		return ent
-	}
-	ent.Subjects = subjectsWithCtxOpts(st, it.e, !it.standing, renderCtx, true, false)
-	return ent
-}
-
 func subjectsWithCtx(st *store.State, e *entry.Entry, allowRecallEnrichment bool, renderCtx *pageRenderCtx) []string {
 	return subjectsWithCtxOpts(st, e, allowRecallEnrichment, renderCtx, true, true)
 }
@@ -3003,9 +2983,6 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 		if !keep {
 			continue
 		}
-		if wireState != nil {
-			ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
-		}
 		if profileName == StandingProfileCore15 {
 			ent.Subjects = Core15WeldSubjects(ent.Subjects)
 		}
@@ -3209,9 +3186,6 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		if !keep {
 			return Entry{}, false
 		}
-		if wireState != nil && !effectiveUnified {
-			ent = stripInferredProjectScopesIfUniversalWhere(st, item{e: ci.e, forceActive: ci.flags&compactActive != 0}, ent, &renderCtx)
-		}
 		if emitContract2Meta {
 			ent = enrichContract2WireEntry(st, ent, ci.e, ci.last(), ci.sourceRef)
 		}
@@ -3295,9 +3269,6 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
 			if !keep {
 				continue
-			}
-			if wireState != nil {
-				ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
 			}
 			if emitContract2Meta {
 				ent = enrichContract2WireEntry(st, ent, it.e, it.last, it.sourceRef)
@@ -6022,6 +5993,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			Rank:          rank,
 			Subjects:      subjs,
 			ruleExecutors: slices.Clone(r.Executors),
+			reviewLegacy:  ledgerClaimsContext(r, settle.ClaimsContext{}).ReviewLegacyProjectScope,
 		}
 		if enrichAppSubjects && !blockProjectScopes && readingHasLimitedProject(reading) {
 			bare, scoped := extractRecallProjectSubjectsWithIndex(reading, getProjIndex())
