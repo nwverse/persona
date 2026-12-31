@@ -1,22 +1,23 @@
-package assistant
+package collect
 
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/selfcheck"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -35,55 +36,73 @@ import (
 //   3. What concrete rule or config action is recommended (strictly factual, never suggesting send-as-user or 1:1 DM auto-approval)?
 
 const (
-	selfCheckDefaultHours    = 24
-	selfCheckMaxHours        = 168
+	// DefaultHours is the window the report and daily brief use.
+	DefaultHours = 24
+	// MaxHours is the widest window the HTTP route accepts.
+	MaxHours                 = 168
 	selfCheckTopLimit        = selfcheck.TopLimit
 	selfCheckBotRepeatMin    = 2
 	selfCheckRecMaxPerBucket = selfcheck.RecMaxPerBucket
 )
 
+// selfCheckSentAsUserArchiveStore is the sent-as-user audit partition bot candidates read.
 type selfCheckSentAsUserArchiveStore interface {
 	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error)
 }
 
-func selfCheckSettings(ctx context.Context, s *Service) Settings {
-	if s.hub != nil {
-		return s.settings(ctx)
-	}
-	v, _ := s.settingsLastGood(ctx)
-	return v
+// northStarStore is the full readout capability the root required before preferring NorthStarCards. Keep every
+// method: a store that only implements the card query must keep falling back to confirmation counts exactly as before.
+type northStarStore interface {
+	Setting(context.Context, string, any) (bool, error)
+	NorthStarCards(context.Context, time.Time, time.Time) ([]db.NorthStarCard, error)
+	WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error)
 }
 
-func selfCheckLoadTodos(ctx context.Context, s *Service) error {
-	if s.hub == nil {
-		_, err := s.loadTodoInventory(ctx)
-		return err
-	}
-	return s.ensureTodosLoaded(ctx)
+// confirmationStore likewise keeps the root's complete capability set for the fallback decision.
+type confirmationStore interface {
+	MarkConfirmationNotified(context.Context, string, time.Time, time.Time, string) error
+	MarkConfirmationAutoAuthorized(context.Context, string, time.Time, time.Time, string, string) error
+	ConfirmationCounts(context.Context, time.Time, time.Time) ([]db.ConfirmationCount, error)
 }
 
-// selfCheckAt builds the read-only self-check summary over the trailing half-open window [since, until),
+func (c *Component) settingsFacts(ctx context.Context) SettingsFacts {
+	if c.host.HubPresent() {
+		return c.host.Settings(ctx)
+	}
+	return c.host.SettingsLastGood(ctx)
+}
+
+func (c *Component) loadTodos(ctx context.Context) error { return c.todos.Load(ctx) }
+
+// SettingsLocation is the resolved owner time zone the HTTP route anchors the report to.
+func (c *Component) SettingsLocation(ctx context.Context) *time.Location {
+	return c.settingsFacts(ctx).Location()
+}
+
+// At builds the read-only self-check summary over the trailing half-open window [since, until),
 // including observational 24h/7d throughput metrics.
-func (s *Service) selfCheckAt(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int) assistantwire.SelfCheckReport {
-	return s.selfCheckAtOpts(ctx, now, loc, lang, windowHours, true)
+func (c *Component) At(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int) assistantwire.SelfCheckReport {
+	return c.AtOpts(ctx, now, loc, lang, windowHours, true)
 }
 
-func (s *Service) selfCheckAtOpts(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int, includeThroughput bool) assistantwire.SelfCheckReport {
+// AtOpts is At with the observational sections optionally omitted (daily ledger and briefing).
+func (c *Component) AtOpts(ctx context.Context, now time.Time, loc *time.Location, lang i18n.Lang, windowHours int, includeThroughput bool) assistantwire.SelfCheckReport {
+	h := c.host
 	if loc == nil {
 		loc = time.UTC
 	}
 	if lang == "" {
-		if s.hub != nil {
-			lang = s.lang(ctx)
+		if h.HubPresent() {
+			lang = h.Lang(ctx)
 		} else {
 			lang = i18n.Default
 		}
 	}
 	if windowHours <= 0 {
-		windowHours = selfCheckDefaultHours
+		windowHours = DefaultHours
 	}
-	if windowHours > selfCheckMaxHours {
-		windowHours = selfCheckMaxHours
+	if windowHours > MaxHours {
+		windowHours = MaxHours
 	}
 	// Align to Postgres timestamptz microsecond precision so half-open bounds and usage span
 	// boundaries never collapse to duplicate timestamps on sub-microsecond instants.
@@ -109,36 +128,37 @@ func (s *Service) selfCheckAtOpts(ctx context.Context, now time.Time, loc *time.
 		Lines:           []string{},
 	}
 
-	nsCards, nsLoaded := s.collectSelfCheckInterventions(ctx, &rep, since, until, loc)
-	rep.Hotspots.FailingPurposes = s.collectSelfCheckPurposes(ctx, until, windowHours)
-	rep.Hotspots.StalledTasks = s.collectSelfCheckStalled(ctx, until)
-	botCandidates := s.collectSelfCheckBotCandidates(ctx, since, until)
-	autoReviewBlocked, autoReviewMode := s.collectSelfCheckAutoReviewBlocked(ctx, since, until)
+	nsCards, nsLoaded := c.collectInterventions(ctx, &rep, since, until, loc)
+	rep.Hotspots.FailingPurposes = c.collectPurposes(ctx, until, windowHours)
+	rep.Hotspots.StalledTasks = c.collectStalled(ctx, until)
+	botCandidates := c.collectBotCandidates(ctx, since, until)
+	autoReviewBlocked, autoReviewMode := c.collectAutoReviewBlocked(ctx, since, until)
 	if includeThroughput {
-		reuse7d := nsLoaded && windowHours == selfCheckThroughputDays*24
-		rep.Throughput = s.collectSelfCheckThroughput(ctx, until, loc, nsCards, reuse7d)
-		if s.hub != nil {
-			rep.AutopullStatus = s.collectSelfCheckAutopullStatus(ctx, until)
+		reuse7d := nsLoaded && windowHours == throughputDays*24
+		rep.Throughput = c.collectThroughput(ctx, until, loc, nsCards, reuse7d)
+		if h.HubPresent() {
+			rep.AutopullStatus = h.AutopullStatus(ctx, until)
 		}
-		rep.InstructionBloat = collectSelfCheckInstructionBloat(ctx, s)
-		rep.RuleAudit = s.rulebooks().AuditSummary(ctx, since, until)
+		rep.InstructionBloat = c.instructionBloat(ctx)
+		rep.RuleAudit = c.reports.RuleAudit(ctx, since, until)
 	}
 	rep.Recommendations = selfcheck.BuildRecommendations(
 		lang, &rep, botCandidates, autoReviewBlocked, autoReviewMode,
 		models.PurposeCircuitMinSamples, models.PurposeCircuitFailNum, models.PurposeCircuitFailDen,
 	)
-	rep.Lines = renderSelfCheckLines(lang, rep)
+	rep.Lines = selfcheck.RenderLines(lang, rep, selfcheck.ConfirmationKind)
 	return rep
 }
 
-func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assistantwire.SelfCheckReport, since, until time.Time, loc *time.Location) ([]db.NorthStarCard, bool) {
+func (c *Component) collectInterventions(ctx context.Context, rep *assistantwire.SelfCheckReport, since, until time.Time, loc *time.Location) ([]db.NorthStarCard, bool) {
+	h := c.host
 	// Postgres confirmation/north-star queries use inclusive <= $2 on microsecond timestamptz; subtract 1µs for [since, until).
 	inclusiveUntil := until.Add(-time.Microsecond)
 	if inclusiveUntil.Before(since) {
 		inclusiveUntil = since
 	}
 
-	st := s.store()
+	st := h.Store()
 	loaded := false
 	var nsCards []db.NorthStarCard
 
@@ -147,28 +167,28 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 	if nsStore, hasNS := st.(northStarStore); hasNS {
 		cards, err := nsStore.NorthStarCards(ctx, since, inclusiveUntil)
 		if err != nil {
-			s.logf("self_check: north star cards: %v", err)
+			h.Logf("self_check: north star cards: %v", err)
 		} else {
 			loaded = true
 			nsCards = cards
 			inWindow := func(t *time.Time) bool { return t != nil && !t.Before(since) && t.Before(until) }
 			grouped := map[string]*assistantwire.SelfCheckCategoryCount{}
-			for _, c := range cards {
-				if probeDir(c.Cwd) {
+			for _, card := range cards {
+				if northstar.ProbeDir(card.Cwd) {
 					continue
 				}
-				manual := inWindow(c.UserNotifiedAt)
-				auto := inWindow(c.AutoAuthorizedAt)
+				manual := inWindow(card.UserNotifiedAt)
+				auto := inWindow(card.AutoAuthorizedAt)
 				if !manual && !auto {
 					continue
 				}
-				cat := strings.TrimSpace(c.ToolName)
+				cat := strings.TrimSpace(card.ToolName)
 				if cat == "" {
-					cat = cmp.Or(c.Kind, "unknown")
+					cat = cmp.Or(card.Kind, "unknown")
 				}
 				entry := grouped[cat]
 				if entry == nil {
-					entry = &assistantwire.SelfCheckCategoryCount{Category: cat, Kind: selfcheck.ApprovalKind(c.Kind)}
+					entry = &assistantwire.SelfCheckCategoryCount{Category: cat, Kind: selfcheck.ApprovalKind(card.Kind)}
 					grouped[cat] = entry
 				}
 				if manual {
@@ -195,7 +215,7 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 		} else {
 			rows, err := confStore.ConfirmationCounts(ctx, since, inclusiveUntil)
 			if err != nil {
-				s.logf("self_check: confirmation counts: %v", err)
+				h.Logf("self_check: confirmation counts: %v", err)
 				rep.Interventions.Unknown = true
 			} else {
 				byKind := map[string]*assistantwire.SelfCheckCategoryCount{}
@@ -225,13 +245,13 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 	endDay := feedwindow.DayStart(until.Add(-time.Nanosecond).In(loc))
 	for d := feedwindow.DayStart(since.In(loc)); !d.After(endDay); d = d.AddDate(0, 0, 1) {
 		daySet[d.Format(time.DateOnly)] = true
-		if len(daySet) >= cardLedgerDays {
+		if len(daySet) >= cardledger.Days {
 			break
 		}
 	}
 	bugSources := map[string]int{}
 	for day := range daySet {
-		rows, ok := s.cardsOnChecked(ctx, day)
+		rows, ok := c.reports.CardsOnChecked(ctx, day)
 		if !ok {
 			rep.Interventions.CardsUnknown = true
 			rep.Interventions.CardsPushed = 0
@@ -241,10 +261,10 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 			rep.Interventions.TopCardBugN = 0
 			return nsCards, loaded
 		}
-		tally := tallyCards(rows)
+		tally := cardpolicy.TallyLedger(rows, cardpolicy.CategoryOf)
 		rep.Interventions.CardsPushed += tally.Total
 		rep.Interventions.CardsHeld += tally.Held
-		rep.Interventions.CardBugs += tally.ByKind[cardCatNone]
+		rep.Interventions.CardBugs += tally.ByKind[cardpolicy.LedgerCatNone]
 		for src, n := range tally.Bugs {
 			bugSources[src] += n
 		}
@@ -258,11 +278,12 @@ func (s *Service) collectSelfCheckInterventions(ctx context.Context, rep *assist
 	return nsCards, loaded
 }
 
-func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time, windowHours int) []assistantwire.SelfCheckPurposeFailure {
+func (c *Component) collectPurposes(ctx context.Context, until time.Time, windowHours int) []assistantwire.SelfCheckPurposeFailure {
+	h := c.host
 	byPurpose := map[string]assistantwire.SelfCheckPurposeFailure{}
 	liveHealthy := map[string]bool{}
 
-	for _, snap := range s.models().PurposeHealthSnapshots() {
+	for _, snap := range c.reports.PurposeHealthSnapshots() {
 		if snap.State == assistantwire.PurposeCircuitClosed && snap.WindowCalls >= models.PurposeCircuitMinSamples && snap.WindowFailures == 0 {
 			liveHealthy[snap.Purpose] = true
 			continue
@@ -293,11 +314,10 @@ func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time,
 		}
 	}
 
-	if st := s.models().ModelUsageStore(); st != nil {
-		days := max(2, (windowHours+23)/24+1)
-		usageMap, err := st.ModelUsageByPurpose(ctx, until, days)
+	days := max(2, (windowHours+23)/24+1)
+	if usageMap, available, err := c.reports.ModelUsageByPurpose(ctx, until, days); available {
 		if err != nil {
-			s.logf("self_check: model usage: %v", err)
+			h.Logf("self_check: model usage: %v", err)
 		} else {
 			for purpose, u := range usageMap {
 				if u.Calls <= 0 || u.Failures <= 0 {
@@ -353,16 +373,17 @@ func (s *Service) collectSelfCheckPurposes(ctx context.Context, until time.Time,
 	return out
 }
 
-func (s *Service) collectSelfCheckStalled(ctx context.Context, now time.Time) assistantwire.SelfCheckStalledSummary {
+func (c *Component) collectStalled(ctx context.Context, now time.Time) assistantwire.SelfCheckStalledSummary {
+	h := c.host
 	summary := assistantwire.SelfCheckStalledSummary{Samples: []assistantwire.SelfCheckStalledTask{}}
-	if err := selfCheckLoadTodos(ctx, s); err != nil {
-		s.logf("self_check: load todos: %v", err)
+	if err := c.loadTodos(ctx); err != nil {
+		h.Logf("self_check: load todos: %v", err)
 		summary.Unknown = true
 		return summary
 	}
-	for _, t := range s.todos.stalledTasks() {
+	for _, t := range c.todos.Stalled() {
 		var stalledState assistantwire.StalledTodoState
-		switch t.state {
+		switch t.State() {
 		case todobook.ReviewParked:
 			summary.Parked++
 			stalledState = assistantwire.StalledStateParked
@@ -374,21 +395,19 @@ func (s *Service) collectSelfCheckStalled(ctx context.Context, now time.Time) as
 			continue
 		}
 		ageHours := 0
-		if !t.since.IsZero() && now.After(t.since) {
-			ageHours = int(now.Sub(t.since) / time.Hour)
+		if since := t.Since(); !since.IsZero() && now.After(since) {
+			ageHours = int(now.Sub(since) / time.Hour)
 		}
 		summary.Samples = append(summary.Samples, assistantwire.SelfCheckStalledTask{
-			TodoID:   wireids.TodoID(t.id),
-			Title:    textfmt.Clip(textfmt.OneLine(t.title), 60),
+			TodoID:   wireids.TodoID(t.ID()),
+			Title:    textfmt.Clip(textfmt.OneLine(t.Title()), 60),
 			State:    stalledState,
 			AgeHours: ageHours,
 		})
 	}
 
 	summary.Total = summary.Parked + summary.NeedsUser
-	unattended := s.unattendedHandedOut()
-	ownerless, _ := unattendedOwnerless(unattended, selfCheckSettings(ctx, s))
-	summary.Unattended, summary.Unassigned = len(unattended), len(ownerless)
+	summary.Unattended, summary.Unassigned = c.todos.UnattendedCounts(ctx)
 	slices.SortFunc(summary.Samples, func(a, b assistantwire.SelfCheckStalledTask) int {
 		return cmp.Or(b.AgeHours-a.AgeHours, strings.Compare(string(a.TodoID), string(b.TodoID)))
 	})
@@ -400,11 +419,11 @@ func (s *Service) collectSelfCheckStalled(ctx context.Context, now time.Time) as
 
 // verifyBotGroupCandidate performs a fail-closed read-only check via AppInbox to ensure target is an active,
 // visibility-permitted group chat (never a 1:1 bot_dm/owner_dm, disabled, or excluded chat) for bot-identity sends.
-func (s *Service) verifyBotGroupCandidate(ctx context.Context, channel, target string) bool {
-	if s.hub == nil {
+func (c *Component) verifyBotGroupCandidate(ctx context.Context, channel, target string) bool {
+	if !c.host.HubPresent() {
 		return false
 	}
-	options := s.prepareOutboundOptions(ctx, channel, target, parsedOutboundMessage{}, "bot")
+	options := c.host.OutboundOptions(ctx, channel, target)
 	sender, ok := outboundvoice.CompositeBotOption(options, target)
 	return ok && sender.Connector == channel
 }
@@ -412,12 +431,13 @@ func (s *Service) verifyBotGroupCandidate(ctx context.Context, channel, target s
 // Existing sent-as-user rows and summaries share this archive partition.
 const selfCheckBotArchive = "larkcli"
 
-// collectSelfCheckBotCandidates finds strictly verified bot-channel group targets (identity=bot,
+// collectBotCandidates finds strictly verified bot-channel group targets (identity=bot,
 // let_through.kind=card, outcome=sent|already_delivered, non-recalled, verified active group scope) manually approved
 // >= selfCheckBotRepeatMin times in [since, until) without an existing standing authorization.
 // Owner-identity (send-as-user) rows and 1:1 DMs are ALWAYS excluded.
-func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, until time.Time) []selfcheck.BotRuleCandidate {
-	st, ok := s.store().(selfCheckSentAsUserArchiveStore)
+func (c *Component) collectBotCandidates(ctx context.Context, since, until time.Time) []selfcheck.BotRuleCandidate {
+	h := c.host
+	st, ok := h.Store().(selfCheckSentAsUserArchiveStore)
 	if !ok {
 		return nil
 	}
@@ -425,7 +445,7 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	// prepared sender must independently qualify for a recommendation.
 	rows, err := st.SentAsUsersForArchive(ctx, selfCheckBotArchive, since, until)
 	if err != nil {
-		s.logf("self_check: sent_as_user: %v", err)
+		h.Logf("self_check: sent_as_user: %v", err)
 		return nil
 	}
 	type key struct {
@@ -444,7 +464,7 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 		if n < selfCheckBotRepeatMin {
 			continue
 		}
-		grant, err := standing.MatchMessage(ctx, s, selfCheckBotArchive, k.target, k.scenario, "bot")
+		grant, err := standing.MatchMessage(ctx, h, selfCheckBotArchive, k.target, k.scenario, "bot")
 		if err != nil || grant != nil {
 			continue
 		}
@@ -459,7 +479,7 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	for _, cand := range preverified {
 		allowed, checked := verifiedGroup[cand.Target()]
 		if !checked {
-			allowed = s.verifyBotGroupCandidate(ctx, cand.Channel(), cand.Target())
+			allowed = c.verifyBotGroupCandidate(ctx, cand.Channel(), cand.Target())
 			verifiedGroup[cand.Target()] = allowed
 		}
 		if !allowed {
@@ -473,33 +493,34 @@ func (s *Service) collectSelfCheckBotCandidates(ctx context.Context, since, unti
 	return out
 }
 
-// collectSelfCheckAutoReviewBlocked counts hidden independent reviews that fast-failed due to unapprovable permission
+// collectAutoReviewBlocked counts hidden independent reviews that fast-failed due to unapprovable permission
 // blocking or auto-mode degradation within [since, until) while agents.review is still enabled on a non-bypass mode.
 // Strictly fail-open and low-noise: returns (0, "") when agents.review is off, already on bypassPermissions, todos
 // cannot be loaded, no recent permission-blocked fast-fail occurred, or a newer successful review (autoClean or
 // autoBlocking) completed after the latest blocked failure in the same window.
-func (s *Service) collectSelfCheckAutoReviewBlocked(ctx context.Context, since, until time.Time) (int, string) {
-	if s.hub == nil {
+func (c *Component) collectAutoReviewBlocked(ctx context.Context, since, until time.Time) (int, string) {
+	h := c.host
+	if !h.HubPresent() {
 		return 0, ""
 	}
-	target := s.autoReviewConfigTarget(ctx)
+	target := h.ReviewTarget(ctx)
 	mode := target.Permission
 	if !target.Configured || mode == proto.ModeBypass {
 		return 0, ""
 	}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
+	if err := c.loadTodos(ctx); err != nil {
 		return 0, ""
 	}
 	count := 0
 	var latestBlocked, latestSuccess time.Time
-	for _, r := range s.todos.reviewsEndedIn(since, until) {
+	for _, r := range c.todos.ReviewsEndedIn(since, until) {
 		switch {
-		case r.State == autoFailed && codereview.IsAutoReviewPermissionBlockError(r.Error):
+		case r.State == reviewStateFailed && codereview.IsAutoReviewPermissionBlockError(r.Error):
 			count++
 			if r.EndedAt.After(latestBlocked) {
 				latestBlocked = *r.EndedAt
 			}
-		case r.State == autoClean || r.State == autoBlocking:
+		case r.State == reviewStateClean || r.State == reviewStateBlocking:
 			if r.EndedAt.After(latestSuccess) {
 				latestSuccess = *r.EndedAt
 			}
@@ -511,27 +532,30 @@ func (s *Service) collectSelfCheckAutoReviewBlocked(ctx context.Context, since, 
 	return count, mode
 }
 
-func renderSelfCheckLines(lang i18n.Lang, rep assistantwire.SelfCheckReport) []string {
-	return selfcheck.RenderLines(lang, rep, confirmationKind)
-}
+const (
+	reviewStateFailed   = "failed"
+	reviewStateClean    = "clean"
+	reviewStateBlocking = "blocking"
+)
 
-// selfCheckReportText returns the daily self-check block appended quietly to the once-a-day card ledger digest
+// ReportText returns the daily self-check block appended quietly to the once-a-day card ledger digest
 // (reportCardLedger); empty when there are no actionable findings to report.
-func (s *Service) selfCheckReportText(ctx context.Context, now time.Time) string {
-	rep := s.selfCheckAtOpts(ctx, now, s.location(ctx), s.lang(ctx), selfCheckDefaultHours, false)
+func (c *Component) ReportText(ctx context.Context, now time.Time) string {
+	rep := c.AtOpts(ctx, now, c.host.Location(ctx), c.host.Lang(ctx), DefaultHours, false)
 	if !rep.Actionable() {
 		return ""
 	}
 	return strings.Join(rep.Lines, "\n")
 }
 
-// selfCheckBriefLines returns concise highlight lines for the daily briefing's confirmation section only when
+// BriefLines returns concise highlight lines for the daily briefing's confirmation section only when
 // notable operational issues exist (tripped/failing background model, stalled tasks, or a bot standing-rule candidate).
-func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now time.Time, loc *time.Location) []string {
+func (c *Component) BriefLines(ctx context.Context, lang i18n.Lang, now time.Time, loc *time.Location) []string {
+	h := c.host
 	if loc == nil {
-		loc = s.location(ctx)
+		loc = h.Location(ctx)
 	}
-	rep := s.selfCheckAtOpts(ctx, now, loc, lang, selfCheckDefaultHours, false)
+	rep := c.AtOpts(ctx, now, loc, lang, DefaultHours, false)
 	var out []string
 	for _, fp := range rep.Hotspots.FailingPurposes {
 		tripped := fp.CircuitState == assistantwire.PurposeCircuitOpen || fp.CircuitState == assistantwire.PurposeCircuitHalfOpen
@@ -542,12 +566,12 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 		if fp.ActiveFallback != "" {
 			out = append(out, i18n.T(lang, "assistant-self_check.brief_purpose_fallback", i18n.Args{
 				"purpose": fp.Purpose, "failures": fp.Failures, "calls": fp.Calls,
-				"rate": percent(fp.FailureRate), "fallback": fp.ActiveFallback,
+				"rate": northstar.Percent(fp.FailureRate), "fallback": fp.ActiveFallback,
 			}))
 		} else {
 			out = append(out, i18n.T(lang, "assistant-self_check.brief_purpose_tripped", i18n.Args{
 				"purpose": fp.Purpose, "failures": fp.Failures, "calls": fp.Calls,
-				"rate": percent(fp.FailureRate), "state": selfcheck.CircuitLabel(lang, fp.CircuitState),
+				"rate": northstar.Percent(fp.FailureRate), "state": selfcheck.CircuitLabel(lang, fp.CircuitState),
 			}))
 		}
 		break
@@ -571,10 +595,10 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 	}
 	for _, rec := range rep.Recommendations {
 		if rec.Code == assistantwire.SelfCheckRecAutoReviewBlocked {
-			if s.hub == nil {
+			if !h.HubPresent() {
 				break
 			}
-			cfg := s.reviewConfig(ctx)
+			cfg := h.ReviewConfig(ctx)
 			mode := cfg.PermissionMode()
 			if !cfg.On() || mode == proto.ModeBypass {
 				break
@@ -590,30 +614,15 @@ func (s *Service) selfCheckBriefLines(ctx context.Context, lang i18n.Lang, now t
 	return out
 }
 
-// selfCheckRoutes registers GET /api/v1/assistant/self-check (full credentials only).
-func (s *Service) selfCheckRoutes() {
-	s.handle("GET /api/v1/assistant/self-check", func(w http.ResponseWriter, r *http.Request) {
-		if !fullRole(r) {
-			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
-			return
-		}
-		hours := selfCheckDefaultHours
-		if raw := strings.TrimSpace(r.URL.Query().Get("hours")); raw != "" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 1 || n > selfCheckMaxHours {
-				apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-north_star.bad_query"))
-				return
-			}
-			hours = n
-		}
-		var lang i18n.Lang
-		if rawLang := strings.TrimSpace(r.URL.Query().Get("lang")); rawLang != "" {
-			lang = i18n.Match(rawLang)
-		}
-		if lang == "" && s.hub != nil {
-			lang = s.models().RequestCtxLang(r.Context())
-		}
-		rep := s.selfCheckAt(r.Context(), time.Now(), selfCheckSettings(r.Context(), s).Zone.Location(), lang, hours)
-		apierr.WriteJSON(w, rep)
-	})
+// ParseHours validates the HTTP hours query, returning false for a malformed or out-of-range value.
+func ParseHours(raw string) (int, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultHours, true
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > MaxHours {
+		return 0, false
+	}
+	return n, true
 }

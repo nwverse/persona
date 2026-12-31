@@ -551,6 +551,7 @@ go server/internal/assistant/secretfill core
 go server/internal/assistant/secrets core
 go server/internal/assistant/segmentrotate core
 go server/internal/assistant/selfcheck core
+go server/internal/assistant/selfcheck/collect core
 go server/internal/assistant/selfcheck/integration core
 go server/internal/assistant/sessionauth core
 go server/internal/assistant/sessionauth/sessionprofile core

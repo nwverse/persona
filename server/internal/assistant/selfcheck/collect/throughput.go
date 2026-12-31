@@ -1,14 +1,17 @@
-package assistant
+package collect
 
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/selfcheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -17,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/workspaceboard"
 )
 
 // Read-only, fail-open 24h & 7d throughput metrics attached to GET /api/v1/assistant/self-check.
@@ -32,18 +36,18 @@ import (
 //   4. Human interventions per 1,000 turns (NorthStarCards / ConfirmationCounts over total turns, safe 0 on zero turns).
 
 const (
-	selfCheckThroughputTopLimit = 16
-	selfCheckThroughputDays     = 7
-	selfCheckThroughputTimeout  = 8 * time.Second
-	selfCheckWorkerOpenCap      = 2 * time.Hour
-	selfCheckDefaultNightWindow = "23:00-08:59"
-	selfCheckMethodFsStat       = "fs.stat"
-	selfCheckMethodFileRead     = "file.read"
+	throughputTopLimit = 16
+	throughputDays     = 7
+	throughputTimeout  = 8 * time.Second
+	workerOpenCap      = 2 * time.Hour
+	defaultNightWindow = "23:00-08:59"
+	methodFsStat       = "fs.stat"
+	methodFileRead     = "file.read"
 )
 
-var selfCheckDefaultQuietWindow, _ = settings.ParseQuietHours("23:00-09:00")
+var defaultQuietWindow, _ = settings.ParseQuietHours("23:00-09:00")
 
-var selfCheckWorkerEventKinds = []string{
+var workerEventKinds = []string{
 	"sample",
 	"resumed",
 	"continued",
@@ -62,15 +66,26 @@ type selfCheckWorkEventStore interface {
 	WorkEventsBetween(ctx context.Context, since, until time.Time, kinds []string) ([]db.WorkEvent, error)
 }
 
+type todoRepositoryBatchStore interface {
+	ListTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error)
+}
+
+type workspaceBoardStore interface {
+	WorkspaceBoard(context.Context) (workspaceboard.State, error)
+	SaveWorkspaceBoard(context.Context, int64, workspaceboard.State) (workspaceboard.State, error)
+	ListWorkspaceSnapshots(context.Context) ([]db.WorkspaceSnapshotRow, error)
+	SaveWorkspaceSnapshot(context.Context, string, json.RawMessage) error
+}
+
 type workerInterval struct {
 	start time.Time
 	end   time.Time
 }
 
-// collectSelfCheckThroughput gathers observational 24h and 7d throughput metrics anchored at until in loc.
-// Strictly read-only, bounded by selfCheckThroughputTimeout, and fail-open: returns nil when ctx is canceled
+// collectThroughput gathers observational 24h and 7d throughput metrics anchored at until in loc.
+// Strictly read-only, bounded by throughputTimeout, and fail-open: returns nil when ctx is canceled
 // or no underlying database sub-source is available or succeeds (even when live Devices is configured).
-func (s *Service) collectSelfCheckThroughput(
+func (c *Component) collectThroughput(
 	ctx context.Context,
 	until time.Time,
 	loc *time.Location,
@@ -80,7 +95,7 @@ func (s *Service) collectSelfCheckThroughput(
 	if ctx.Err() != nil {
 		return nil
 	}
-	tctx, cancel := context.WithTimeout(ctx, selfCheckThroughputTimeout)
+	tctx, cancel := context.WithTimeout(ctx, throughputTimeout)
 	defer cancel()
 
 	if loc == nil {
@@ -90,9 +105,9 @@ func (s *Service) collectSelfCheckThroughput(
 	// never collapse to duplicate timestamps when now has sub-microsecond nanoseconds.
 	until = until.UTC().Truncate(time.Microsecond)
 	win24hStart := until.Add(-24 * time.Hour)
-	win7dStart := until.Add(-selfCheckThroughputDays * 24 * time.Hour)
+	win7dStart := until.Add(-throughputDays * 24 * time.Hour)
 
-	nightWindowLabel, nightWin := resolveSelfCheckNightWindow(selfCheckSettings(tctx, s))
+	nightWindowLabel, nightWin := resolveNightWindow(c.settingsFacts(tctx))
 	out := &assistantwire.SelfCheckThroughput{
 		Timezone:    loc.String(),
 		NightWindow: nightWindowLabel,
@@ -100,10 +115,10 @@ func (s *Service) collectSelfCheckThroughput(
 		ByEngine:    []assistantwire.SelfCheckEngineThroughput{},
 	}
 
-	usageHasData, usageComplete := s.collectSelfCheckUsageThroughput(tctx, out, win7dStart, win24hStart, until, loc, nightWin)
-	workersHistoryOK := s.collectSelfCheckWorkerConcurrency(tctx, out, win7dStart, win24hStart, until)
-	interventionsOK := s.collectSelfCheckThroughputInterventions(tctx, out, win7dStart, win24hStart, until, prefetched7dCards, hasPrefetched7dCards)
-	eff := collectSelfCheckEfficiency(tctx, s, win7dStart, win24hStart, until, out.TotalTokens7d, !usageComplete)
+	usageHasData, usageComplete := c.collectUsageThroughput(tctx, out, win7dStart, win24hStart, until, loc, nightWin)
+	workersHistoryOK := c.collectWorkerConcurrency(tctx, out, win7dStart, win24hStart, until)
+	interventionsOK := c.collectThroughputInterventions(tctx, out, win7dStart, win24hStart, until, prefetched7dCards, hasPrefetched7dCards)
+	eff := c.collectEfficiency(tctx, win7dStart, win24hStart, until, out.TotalTokens7d, !usageComplete)
 	effHasSignal := selfcheck.HasEfficiencySignal(eff)
 
 	if !usageHasData && !workersHistoryOK && !interventionsOK && !effHasSignal {
@@ -121,21 +136,22 @@ func (s *Service) collectSelfCheckThroughput(
 	return out
 }
 
-// collectSelfCheckUsageThroughput queries machine_usage spans aligned to local clock hours so one bounded
+// collectUsageThroughput queries machine_usage spans aligned to local clock hours so one bounded
 // 7d read yields exact 24h/7d totals, per-machine/per-engine splits, and daytime/nighttime shares.
 // Returns (hasData, complete): if UsageByMachine succeeds but UsageByAgent fails or ctx cancels, hasData is
 // true (retaining totals and machine splits) while complete is false so UsageUnknown is set honestly.
-func (s *Service) collectSelfCheckUsageThroughput(
+func (c *Component) collectUsageThroughput(
 	ctx context.Context,
 	out *assistantwire.SelfCheckThroughput,
 	win7dStart, win24hStart, until time.Time,
 	loc *time.Location,
 	nightWin settings.QuietWindow,
 ) (hasData, complete bool) {
+	h := c.host
 	if ctx.Err() != nil {
 		return false, false
 	}
-	uStore, ok := s.store().(selfCheckUsageSpanStore)
+	uStore, ok := h.Store().(selfCheckUsageSpanStore)
 	if !ok {
 		return false, false
 	}
@@ -147,7 +163,7 @@ func (s *Service) collectSelfCheckUsageThroughput(
 
 	machineSpans, err := uStore.UsageSpans(ctx, bounds, db.UsageByMachine)
 	if err != nil {
-		s.logf("self_check: throughput usage by machine: %v", err)
+		h.Logf("self_check: throughput usage by machine: %v", err)
 		return false, false
 	}
 	if ctx.Err() != nil {
@@ -194,8 +210,8 @@ func (s *Service) collectSelfCheckUsageThroughput(
 		if entry == nil {
 			machineName := ""
 			if machineKey != "" && machineKey != "unknown" {
-				if m, ok := s.fleetMachineByID(machineKey, false); ok {
-					machineName = strings.TrimSpace(m.Name)
+				if name, ok := c.fleet.FleetMachineName(machineKey); ok {
+					machineName = strings.TrimSpace(name)
 				}
 			}
 			entry = &assistantwire.SelfCheckMachineThroughput{
@@ -212,7 +228,7 @@ func (s *Service) collectSelfCheckUsageThroughput(
 		}
 	}
 
-	out.AvgDailyTokens7d = out.TotalTokens7d / selfCheckThroughputDays
+	out.AvgDailyTokens7d = out.TotalTokens7d / throughputDays
 	selfcheck.FinalizeDayNightSplit(&out.DayNight24h)
 	selfcheck.FinalizeDayNightSplit(&out.DayNight7d)
 
@@ -227,8 +243,8 @@ func (s *Service) collectSelfCheckUsageThroughput(
 			strings.Compare(string(a.MachineID), string(b.MachineID)),
 		)
 	})
-	if len(machines) > selfCheckThroughputTopLimit {
-		machines = machines[:selfCheckThroughputTopLimit]
+	if len(machines) > throughputTopLimit {
+		machines = machines[:throughputTopLimit]
 	}
 	out.ByMachine = machines
 
@@ -237,7 +253,7 @@ func (s *Service) collectSelfCheckUsageThroughput(
 	}
 	agentSpans, err := uStore.UsageSpans(ctx, bounds, db.UsageByAgent)
 	if err != nil {
-		s.logf("self_check: throughput usage by engine: %v", err)
+		h.Logf("self_check: throughput usage by engine: %v", err)
 		return true, false
 	}
 	if ctx.Err() != nil {
@@ -278,37 +294,38 @@ func (s *Service) collectSelfCheckUsageThroughput(
 			strings.Compare(a.Engine, b.Engine),
 		)
 	})
-	if len(engines) > selfCheckThroughputTopLimit {
-		engines = engines[:selfCheckThroughputTopLimit]
+	if len(engines) > throughputTopLimit {
+		engines = engines[:throughputTopLimit]
 	}
 	out.ByEngine = engines
 	return true, true
 }
 
-// collectSelfCheckWorkerConcurrency computes 24h & 7d peak concurrent active workers from session_work_events
+// collectWorkerConcurrency computes 24h & 7d peak concurrent active workers from session_work_events
 // and reads the live instantaneous active worker count from reachable fleet machines. Returns true ONLY when
 // historical work-events could be read (decoupled from live Devices presence so DB errors are never masked).
-func (s *Service) collectSelfCheckWorkerConcurrency(
+func (c *Component) collectWorkerConcurrency(
 	ctx context.Context,
 	out *assistantwire.SelfCheckThroughput,
 	win7dStart, win24hStart, until time.Time,
 ) bool {
+	h := c.host
 	if ctx.Err() != nil {
 		return false
 	}
-	if currentActive, liveOK := s.currentActiveWorkers(ctx); liveOK {
+	if currentActive, liveOK := c.currentActiveWorkers(ctx); liveOK {
 		out.CurrentActiveWorkers = currentActive
 	}
 
-	evStore, ok := s.store().(selfCheckWorkEventStore)
+	evStore, ok := h.Store().(selfCheckWorkEventStore)
 	if !ok {
 		return false
 	}
-	queryStart := win7dStart.Add(-selfCheckWorkerOpenCap)
+	queryStart := win7dStart.Add(-workerOpenCap)
 	inclusiveUntil := selfcheck.InclusiveUntil(queryStart, until)
-	events, err := evStore.WorkEventsBetween(ctx, queryStart, inclusiveUntil, selfCheckWorkerEventKinds)
+	events, err := evStore.WorkEventsBetween(ctx, queryStart, inclusiveUntil, workerEventKinds)
 	if err != nil {
-		s.logf("self_check: throughput work events: %v", err)
+		h.Logf("self_check: throughput work events: %v", err)
 		return false
 	}
 	if ctx.Err() != nil {
@@ -338,22 +355,23 @@ func (s *Service) collectSelfCheckWorkerConcurrency(
 	return true
 }
 
-func (s *Service) collectSelfCheckThroughputInterventions(
+func (c *Component) collectThroughputInterventions(
 	ctx context.Context,
 	out *assistantwire.SelfCheckThroughput,
 	win7dStart, win24hStart, until time.Time,
 	prefetched7dCards []db.NorthStarCard,
 	hasPrefetched7dCards bool,
 ) bool {
+	h := c.host
 	if ctx.Err() != nil {
 		return false
 	}
 	countCards := func(cards []db.NorthStarCard) {
-		for _, c := range cards {
-			if probeDir(c.Cwd) || c.UserNotifiedAt == nil {
+		for _, card := range cards {
+			if northstar.ProbeDir(card.Cwd) || card.UserNotifiedAt == nil {
 				continue
 			}
-			at := *c.UserNotifiedAt
+			at := *card.UserNotifiedAt
 			if at.Before(win7dStart) || !at.Before(until) {
 				continue
 			}
@@ -368,13 +386,13 @@ func (s *Service) collectSelfCheckThroughputInterventions(
 		return true
 	}
 
-	st := s.store()
+	st := h.Store()
 	inclusiveUntil := selfcheck.InclusiveUntil(win7dStart, until)
 
 	if nsStore, ok := st.(northStarStore); ok {
 		cards, err := nsStore.NorthStarCards(ctx, win7dStart, inclusiveUntil)
 		if err != nil {
-			s.logf("self_check: throughput north star cards: %v", err)
+			h.Logf("self_check: throughput north star cards: %v", err)
 		} else if ctx.Err() == nil {
 			countCards(cards)
 			return true
@@ -391,7 +409,7 @@ func (s *Service) collectSelfCheckThroughputInterventions(
 	inclusiveUntil24h := selfcheck.InclusiveUntil(win24hStart, until)
 	rows24h, err := confStore.ConfirmationCounts(ctx, win24hStart, inclusiveUntil24h)
 	if err != nil {
-		s.logf("self_check: throughput confirmation counts 24h: %v", err)
+		h.Logf("self_check: throughput confirmation counts 24h: %v", err)
 		return false
 	}
 	if ctx.Err() != nil {
@@ -399,7 +417,7 @@ func (s *Service) collectSelfCheckThroughputInterventions(
 	}
 	rows7d, err := confStore.ConfirmationCounts(ctx, win7dStart, inclusiveUntil)
 	if err != nil {
-		s.logf("self_check: throughput confirmation counts 7d: %v", err)
+		h.Logf("self_check: throughput confirmation counts 7d: %v", err)
 		return false
 	}
 	if ctx.Err() != nil {
@@ -418,32 +436,34 @@ func (s *Service) collectSelfCheckThroughputInterventions(
 }
 
 // currentActiveWorkers counts currently working non-assistant, non-hidden, non-archived agent sessions across
-// reachable fleet machines using decorated s.listedSessions (aligning with sampleWork and machines_list.go).
-func (s *Service) currentActiveWorkers(ctx context.Context) (count int, known bool) {
-	if s.devs == nil || ctx.Err() != nil {
+// reachable fleet machines using the decorated listed sessions (aligning with sampleWork and machines_list.go).
+func (c *Component) currentActiveWorkers(ctx context.Context) (count int, known bool) {
+	h := c.host
+	devs, present := c.fleet.FleetSummaries()
+	if !present || ctx.Err() != nil {
 		return 0, false
 	}
 	seen := map[[2]string]bool{}
-	for _, d := range s.devs.List() {
+	for _, d := range devs {
 		if ctx.Err() != nil {
 			break
 		}
 		if !d.Reachable {
 			continue
 		}
-		if shown, ok := s.devs.Shown(d.ID); ok && !shown.Listed {
+		if listed, ok := c.fleet.DeviceShown(d.ID); ok && !listed {
 			continue
 		}
-		list, err := s.listedSessions(ctx, d.ID)
+		list, err := c.fleet.ListedSessions(ctx, d.ID)
 		if err != nil {
-			s.logf("self_check: throughput listed sessions %s: %v", d.ID, err)
+			h.Logf("self_check: throughput listed sessions %s: %v", d.ID, err)
 			continue
 		}
-		for _, c := range list {
-			if c.HiddenByDirectory() || c.Assistant || c.Archived || c.State != proto.StateWorking {
+		for _, sess := range list {
+			if sess.HiddenByDirectory() || sess.Assistant || sess.Archived || sess.State != proto.StateWorking {
 				continue
 			}
-			k := [2]string{d.ID, c.SessionID}
+			k := [2]string{d.ID, sess.SessionID}
 			if !seen[k] {
 				seen[k] = true
 				count++
@@ -455,7 +475,7 @@ func (s *Service) currentActiveWorkers(ctx context.Context) (count int, known bo
 
 // buildWorkerIntervals pairs per-session start and end work events into bounded, per-session non-overlapping
 // intervals up to until. Every interval — both explicitly closed and unclosed — is capped at
-// selfCheckWorkerOpenCap so a missed turn-end event (triage disabled, settle-window restart, or delayed
+// workerOpenCap so a missed turn-end event (triage disabled, settle-window restart, or delayed
 // withdrawn) can never fabricate multi-day synthetic concurrency spikes across the 7d or 24h windows.
 func buildWorkerIntervals(events []db.WorkEvent, until time.Time) []workerInterval {
 	if len(events) == 0 {
@@ -470,7 +490,7 @@ func buildWorkerIntervals(events []db.WorkEvent, until time.Time) []workerInterv
 	open := map[[2]string]time.Time{}
 	intervals := make([]workerInterval, 0, len(ordered)/2+1)
 	emitBounded := func(start, end time.Time) {
-		if capEnd := start.Add(selfCheckWorkerOpenCap); capEnd.Before(end) {
+		if capEnd := start.Add(workerOpenCap); capEnd.Before(end) {
 			end = capEnd
 		}
 		if end.After(until) {
@@ -492,8 +512,8 @@ func buildWorkerIntervals(events []db.WorkEvent, until time.Time) []workerInterv
 				continue
 			}
 			if prev, isOpen := open[key]; isOpen {
-				if e.At.Sub(prev) > selfCheckWorkerOpenCap {
-					emitBounded(prev, prev.Add(selfCheckWorkerOpenCap))
+				if e.At.Sub(prev) > workerOpenCap {
+					emitBounded(prev, prev.Add(workerOpenCap))
 					open[key] = e.At
 				}
 			} else {
@@ -532,15 +552,15 @@ func peakConcurrentIntervals(intervals []workerInterval, winStart, winEnd time.T
 	return selfcheck.PeakConcurrentIntervals(converted, winStart, winEnd)
 }
 
-// resolveSelfCheckNightWindow resolves the local night-window specification for day/night throughput
+// resolveNightWindow resolves the local night-window specification for day/night throughput
 // classification from assistant.todos_v2_quiet_hours, falling back to 23:00-08:59 ([23:00, 09:00)) when unset or invalid.
-func resolveSelfCheckNightWindow(cfg Settings) (string, settings.QuietWindow) {
-	if qh := cfg.todosV2QuietHours(); qh != "" {
+func resolveNightWindow(cfg SettingsFacts) (string, settings.QuietWindow) {
+	if qh := cfg.QuietHours(); qh != "" {
 		if win, ok := settings.ParseQuietHours(qh); ok {
 			return qh, win
 		}
 	}
-	return selfCheckDefaultNightWindow, selfCheckDefaultQuietWindow
+	return defaultNightWindow, defaultQuietWindow
 }
 
 // buildThroughputUsageBoundsForWindow delegates span boundary generation (aligned to local hours
@@ -554,90 +574,93 @@ func spanTotalTokens(sp db.UsageSpan) int64 {
 	return max(sp.Input, 0) + max(sp.CacheWrite, 0) + max(sp.CacheRead, 0) + max(sp.Output, 0)
 }
 
-func collectSelfCheckEfficiency(
+func (c *Component) collectEfficiency(
 	ctx context.Context,
-	s *Service,
 	win7dStart, win24hStart, until time.Time,
 	totalTokens7d int64,
 	usageUnknown bool,
 ) *assistantwire.SelfCheckEfficiency {
+	h := c.host
 	if ctx.Err() != nil {
 		return nil
 	}
-	if err := selfCheckLoadTodos(ctx, s); err != nil {
-		s.logf("self_check: throughput efficiency load todos: %v", err)
+	if err := c.loadTodos(ctx); err != nil {
+		h.Logf("self_check: throughput efficiency load todos: %v", err)
 		return &assistantwire.SelfCheckEfficiency{Unknown: true}
 	}
-	entries := s.todos.efficiencySamples(win7dStart, until)
+	entries := c.todos.EfficiencySamples(win7dStart, until)
 	var repoQueryIDs []string
 	for _, e := range entries {
-		if e.readPRs && e.todoID != "" {
-			repoQueryIDs = append(repoQueryIDs, e.todoID)
+		if e.ReadPRs() && e.TodoID() != "" {
+			repoQueryIDs = append(repoQueryIDs, e.TodoID())
 		}
 	}
 
 	if len(repoQueryIDs) > 0 {
-		if batchStore, ok := s.store().(todoRepositoryBatchStore); ok {
+		if batchStore, ok := h.Store().(todoRepositoryBatchStore); ok {
 			if byTodo, err := batchStore.ListTodoRepositories(ctx, repoQueryIDs); err == nil {
 				for i := range entries {
-					for _, repo := range byTodo[entries[i].todoID] {
+					sample := entries[i].Sample()
+					for _, repo := range byTodo[entries[i].TodoID()] {
 						for _, link := range repo.Links {
 							if link.Role == repositorywire.LinkRoleReference {
 								if link.CanonicalURL != "" {
-									entries[i].sample = entries[i].sample.WithExcludedURLs(link.CanonicalURL)
+									sample = sample.WithExcludedURLs(link.CanonicalURL)
 								}
 								continue
 							}
 							if link.Kind == "pull_request" {
-								entries[i].sample = entries[i].sample.WithKnownPR(true)
+								sample = sample.WithKnownPR(true)
 							}
 							if link.CanonicalURL != "" {
-								entries[i].sample = entries[i].sample.WithURLs(link.CanonicalURL)
+								sample = sample.WithURLs(link.CanonicalURL)
 							}
 						}
 					}
+					entries[i] = NewEfficiencyEntry(entries[i].TodoID(), sample, entries[i].ReadPRs())
 				}
 			}
 		}
 	}
 	samples := make([]selfcheck.TodoSample, len(entries))
 	for i := range entries {
-		samples[i] = entries[i].sample
+		samples[i] = entries[i].Sample()
 	}
 	return selfcheck.ComputeEfficiency(samples, win7dStart, win24hStart, until, totalTokens7d, usageUnknown)
 }
 
-func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistantwire.SelfCheckInstructionBloat {
+func (c *Component) instructionBloat(ctx context.Context) *assistantwire.SelfCheckInstructionBloat {
+	h := c.host
 	if ctx.Err() != nil {
 		return nil
 	}
-	cfg := selfCheckSettings(ctx, s)
+	cfg := c.settingsFacts(ctx)
 	var assistantNotes string
-	if cfg.Notes != nil {
-		assistantNotes = strings.TrimSpace(*cfg.Notes)
-	} else if s.hub != nil {
-		assistantNotes = s.notes(ctx)
+	if notes := cfg.NotesValue(); notes != nil {
+		assistantNotes = strings.TrimSpace(*notes)
+	} else if h.HubPresent() {
+		assistantNotes = h.AssistantNotes(ctx)
 	}
 	var (
 		ids   []string
 		names map[string]string
 	)
-	if s.hub != nil {
-		ids, names = s.currentLeaders(ctx, cfg)
+	if h.HubPresent() {
+		ids, names = c.directions.CurrentLeaders(ctx, cfg)
 	} else {
-		ids, names = s.currentLeadersNamed(ctx, cfg, nil, false)
+		ids, names = c.directions.CurrentLeadersNamed(ctx, cfg, nil, false)
 	}
 	inactiveSet := map[string]bool{}
-	if s.hub != nil {
-		if inactive, err := s.inactiveDirectionLeaders(ctx, ids); err == nil {
+	if h.HubPresent() {
+		if inactive, err := c.directions.InactiveDirectionLeaders(ctx, ids); err == nil {
 			for _, id := range inactive {
 				inactiveSet[id] = true
 			}
 		}
 	}
 	var eng *kb.Engine
-	if s.knowledge != nil && s.hub != nil {
-		if e, err := s.knowledge.Get(ctx); err == nil {
+	if h.HubPresent() {
+		if e, err := h.KnowledgeEngine(ctx); err == nil {
 			eng = e
 		}
 	}
@@ -658,10 +681,10 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 	}
 
 	for _, id := range ids {
-		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || inactiveSet[id] {
+		if id == "" || id == cfg.Main() || id == cfg.BackgroundSupervisor() || inactiveSet[id] {
 			continue
 		}
-		d, exists, loaded := s.directions().Snapshot(ctx, id)
+		d, exists, loaded := c.directions.DirectionSnapshot(ctx, id)
 		if !loaded {
 			directionsUnknown = true
 			continue
@@ -677,10 +700,10 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 			if p := autopull.ResolveKBProject(eng, proj); p != nil {
 				seenProjects[p.Slug] = true
 				fallbackMachine := strings.TrimSpace(d.MachineID)
-				if fallbackMachine == "" && s.hub != nil {
-					fallbackMachine = s.directionMachine(ctx, cfg, id)
+				if fallbackMachine == "" && h.HubPresent() {
+					fallbackMachine = c.directions.DirectionMachine(ctx, cfg, id)
 				}
-				fallbackMachine = cmp.Or(fallbackMachine, cfg.MachineID)
+				fallbackMachine = cmp.Or(fallbackMachine, cfg.MachineID())
 				addProjectDirs(p, fallbackMachine)
 			}
 		}
@@ -690,30 +713,30 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 			if p == nil || seenProjects[p.Slug] || !settings.IsActiveProjectStatus(p.Status) {
 				continue
 			}
-			addProjectDirs(p, cfg.MachineID)
+			addProjectDirs(p, cfg.MachineID())
 		}
 	}
-	if bs, ok := s.store().(workspaceBoardStore); ok && bs != nil {
+	if bs, ok := h.Store().(workspaceBoardStore); ok && bs != nil {
 		if st, err := bs.WorkspaceBoard(ctx); err == nil {
-			for _, c := range st.Cards {
-				if !c.Archived && strings.TrimSpace(c.Cwd) != "" {
-					if m, dirPath, valid := autopull.ParseProjectDir(c.Cwd); valid {
-						rawRepos = append(rawRepos, selfcheck.NewRepoTarget(cmp.Or(m, s.effectiveBoardMachine(c.MachineID), cfg.MachineID), dirPath))
+			for _, card := range st.Cards {
+				if !card.Archived && strings.TrimSpace(card.Cwd) != "" {
+					if m, dirPath, valid := autopull.ParseProjectDir(card.Cwd); valid {
+						rawRepos = append(rawRepos, selfcheck.NewRepoTarget(cmp.Or(m, c.directions.EffectiveBoardMachine(card.MachineID), cfg.MachineID()), dirPath))
 					}
 				}
 			}
 		}
 	}
 
-	repos := selfcheck.DedupeRepoTargets(rawRepos, s.canonical, selfcheck.BloatMaxRepos)
+	repos := selfcheck.DedupeRepoTargets(rawRepos, c.fleet.CanonicalMachine, selfcheck.BloatMaxRepos)
 	knownReachable := map[string]bool{}
 	hasDeviceRoster := false
-	if s.devs != nil {
-		if devs := s.devs.List(); len(devs) > 0 {
+	if devs, present := c.fleet.FleetSummaries(); present {
+		if len(devs) > 0 {
 			hasDeviceRoster = true
 			for _, d := range devs {
 				if d.ID != "" {
-					knownReachable[s.canonical(d.ID)] = d.Reachable
+					knownReachable[c.fleet.CanonicalMachine(d.ID)] = d.Reachable
 				}
 			}
 		}
@@ -724,18 +747,18 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 			return nil, 1
 		}
 		if hasDeviceRoster {
-			if reachable, known := knownReachable[s.canonical(machine)]; known && !reachable {
+			if reachable, known := knownReachable[c.fleet.CanonicalMachine(machine)]; known && !reachable {
 				return nil, 1
 			}
 		}
 		callNode := func(method string, params, out any) error {
-			if s.devs != nil && s.devs.Has(machine) {
-				return s.nodeCall(pctx, machine, method, params, out)
+			if c.fleet.HasNode(machine) {
+				return h.NodeCall(pctx, machine, method, params, out)
 			}
-			if s.hub == nil {
-				return ErrNoDevice
+			if !h.HubPresent() {
+				return assistantwire.ErrNoDevice
 			}
-			return s.call(pctx, machine, method, params, out)
+			return h.Call(pctx, machine, method, params, out)
 		}
 		paths := make([]string, len(selfcheck.InstructionFileNames))
 		for i, name := range selfcheck.InstructionFileNames {
@@ -748,7 +771,7 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 				Size int64  `json:"size"`
 			} `json:"stats"`
 		}
-		if err := callNode(selfCheckMethodFsStat, map[string]any{"paths": paths}, &statRes); err != nil {
+		if err := callNode(methodFsStat, map[string]any{"paths": paths}, &statRes); err != nil {
 			return nil, 1
 		}
 		byPath := make(map[string]struct {
@@ -788,7 +811,7 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 					Text      string `json:"text"`
 					Truncated bool   `json:"truncated"`
 				}
-				if err := callNode(selfCheckMethodFileRead, map[string]any{"path": paths[i], "offset": 0, "stream": false}, &fc); err != nil {
+				if err := callNode(methodFileRead, map[string]any{"path": paths[i], "offset": 0, "stream": false}, &fc); err != nil {
 					measures = append(measures, selfcheck.NewRepoFileMeasure(name, st.size, 0))
 					continue
 				}
@@ -807,15 +830,15 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 	}
 
 	out := selfcheck.AuditInstructionBloat(ctx, assistantNotes, dirInputs, repos, directionsUnknown, probe)
-	if s.hub != nil {
+	if h.HubPresent() {
 		var extPlugins struct {
 			Instructions      string                                    `json:"instructions"`
 			InstructionBlocks []assistantwire.ExtensionInstructionBlock `json:"instruction_blocks"`
 		}
-		if err := s.appCall(ctx, AppPlugins, PluginsAssistant, struct {
+		if err := h.AppCall(ctx, assistantwire.AppPlugins, assistantwire.PluginsAssistant, struct {
 			Machine string `json:"machine_id"`
-		}{Machine: cfg.MachineID}, &extPlugins); err == nil {
-			selfcheck.AppendExtensionInstructionsBloat(out, instprep.EffectiveExtensionInstructionsText(cfg.Instructions.Mode(), extPlugins.Instructions, extPlugins.InstructionBlocks))
+		}{Machine: cfg.MachineID()}, &extPlugins); err == nil {
+			selfcheck.AppendExtensionInstructionsBloat(out, instprep.EffectiveExtensionInstructionsText(cfg.InstructionMode(), extPlugins.Instructions, extPlugins.InstructionBlocks))
 		}
 	}
 	return out

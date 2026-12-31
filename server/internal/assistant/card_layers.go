@@ -322,7 +322,7 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	if u := unattendedReport(s.unattendedBySupervisor(ctx, s.unattendedHandedOut())); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
-	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+	if sc := s.selfCheck().ReportText(ctx, now); sc != "" {
 		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
