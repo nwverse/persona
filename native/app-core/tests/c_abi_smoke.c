@@ -1797,6 +1797,71 @@ static void check_needs_you(const char *fixtures) {
     printf("c-abi: needs_you %zu/%zu complete objects; checked malformed inputs and wrong headers\n", matched, count);
 }
 
+/* ---------- Assistant entries: all platform lists, activity, and the complete grouped web tray ---------- */
+
+static void check_entries(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *file; size_t count; int tray_only; } suites[] = {
+        {"cases.json", 52, 0}, {"tray/cases.json", 10, 1},
+    };
+    char path[4096];
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != sizeof(suites) / sizeof(suites[0])) {
+        fail("entries", "manifest", "missing or unexpected suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t f = 0; f < sizeof(suites) / sizeof(suites[0]); f++) {
+        const char *file = suites[f].file;
+        JValue *names = jget(manifest, file);
+        snprintf(path, sizeof(path), "%s/entries/%s", fixtures, file);
+        JValue *doc = load_json(path);
+        JValue *cases = jget(doc, "cases");
+        long version = -1;
+        if (!jint(jget(doc, "version"), &version) || version != 1 || jcount(names) != suites[f].count ||
+            jcount(cases) != suites[f].count) {
+            fail("entries", file, "version or case count differs");
+            jfree(doc);
+            continue;
+        }
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[f].count; i++) {
+            JValue *c = jat(cases, i);
+            const char *name = jstr(jget(c, "name"));
+            const char *pinned = jstr(jat(names, i));
+            if (!name || !pinned || strcmp(name, pinned) != 0) {
+                fail("entries", file, "case name or order differs");
+                continue;
+            }
+            JValue *actual = project_case(persona_core_project_entries, jget(c, "input"));
+            JValue *expected = jget(c, "expected");
+            /* Only the ten grouping cases leave the mobile lists unspecified. */
+            JValue *got = suites[f].tray_only ? jget(actual, "tray") : actual;
+            JValue *want = suites[f].tray_only ? jget(expected, "tray") : expected;
+            if (!got || !want || (suites[f].tray_only && jcount(expected) != 1) || !jequal(got, want)) {
+                fail("entries", name, "complete expected object differs");
+            } else {
+                matched++;
+                JValue *wrong = jclone(want);
+                JValue *tray = suites[f].tray_only ? wrong : jget(wrong, "tray");
+                if (!jset(jget(tray, "running"), "n", jnumber(-1)) || jequal(got, wrong)) {
+                    fail("entries", name, "wrong nested count not detected");
+                }
+                jfree(wrong);
+            }
+            jfree(actual);
+        }
+        if (matched != suites[f].count) fail("entries", file, "incomplete replay");
+        printf("c-abi: entries/%s %zu/%zu complete results\n", file, matched, suites[f].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+    expect_empty(persona_core_project_entries, "entries", "invalid_utf8", "\xff");
+    expect_empty(persona_core_project_entries, "entries", "invalid_json", "not JSON");
+    expect_empty(persona_core_project_entries, "entries", "missing_fields", "{}");
+    expect_empty(persona_core_project_entries, "entries", "invalid_time",
+        "{\"conversation\":\"a\",\"main\":\"a\",\"now\":\"invalid\",\"todos\":[],\"sessions\":[],\"interactions\":[],\"plans\":{},\"feed\":[]}");
+}
+
 /* ---------- recents: the same original JSON documents as the ArkTS host replay ---------- */
 
 static void check_recents(const char *fixtures) {
@@ -2136,8 +2201,8 @@ static void check_sync(const char *fixtures) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory>\n");
+    if (argc != 3) {
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2146,6 +2211,7 @@ int main(int argc, char **argv) {
         "lines/ios/differences.json", "lines/folds.json", "lines/frozen.json", "lines/layout.json",
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
+        "entries/cases.json", "entries/tray/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -2161,6 +2227,7 @@ int main(int argc, char **argv) {
     }
     check_sort(argv[1]);
     check_needs_you(argv[1]);
+    check_entries(argv[1], argv[2]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -2178,6 +2245,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

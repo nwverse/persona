@@ -11,6 +11,7 @@ mod compat;
 pub mod agent_view_wire;
 pub mod answer;
 pub mod continuity;
+pub mod entries;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod item;

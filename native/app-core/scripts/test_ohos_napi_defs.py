@@ -26,6 +26,7 @@ RECORDS = [
     "function coreProjectSort(input: string): string",
     "function coreProjectAgentViews(input: string): string",
     "function coreProjectNeedsYou(input: string): string",
+    "function coreProjectEntries(input: string): string",
     "function coreProjectAnswer(input: string): string",
     "function coreDisplayAnswer(label: string): string",
     "function coreProjectStreamChunks(input: string): string",
