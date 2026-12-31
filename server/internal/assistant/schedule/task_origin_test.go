@@ -163,16 +163,25 @@ func TestToolScheduleRoutineRejectsForeignProtectedEdit(t *testing.T) {
 		{"title", `"title":"New title"`},
 		{"prompt", `"prompt":"new prompt"`},
 		{"run_if", `"run_if":{"command":"true"}`},
+		{"execution_machine_id", `"execution_machine_id":"remote"`},
+		{"todo_id_clear", `"todo_id":""`},
+		{"delivery", `"delivery":{}`},
 	} {
 		t.Run(field.name, func(t *testing.T) {
 			f := newFakeHubST().withMachine()
 			h := newTestServiceSK(t, f)
-			setTasks(h, Task{ID: "rt1", Title: "Routine", Prompt: "old prompt", Repeat: RepeatDaily,
-				Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "conv1"})
+			original := Task{ID: "rt1", Title: "Routine", Prompt: "old prompt", Repeat: RepeatDaily,
+				Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "conv1"}
+			setTasks(h, original)
 			_, err := h.ToolScheduleRoutine(context.Background(), "server", "main",
 				json.RawMessage(`{"id":"rt1",`+field.raw+`}`))
-			if err == nil || !strings.Contains(err.Error(), "creating conversation") {
-				t.Fatalf("%s edit err=%v, want authorization error", field.name, err)
+			if err == nil {
+				t.Fatalf("%s edit was accepted", field.name)
+			}
+			got, ok := taskByID(h, "rt1")
+			if !ok || got.Title != original.Title || got.Prompt != original.Prompt ||
+				got.ExecutionMachineID != original.ExecutionMachineID || got.TodoID != original.TodoID {
+				t.Fatalf("%s edit mutated the task: %+v", field.name, got)
 			}
 		})
 	}
@@ -206,20 +215,59 @@ func TestFollowupOnceUnauthorizedLeavesNoTask(t *testing.T) {
 }
 
 func TestRoutineProtectedEditMatrix(t *testing.T) {
-	if !routineEditChangesExecution("prompt", false, false, nil, nil, nil, nil, nil) {
-		t.Fatal("prompt change must be protected")
-	}
-	if !routineEditChangesExecution("", true, false, nil, nil, nil, nil, nil) {
-		t.Fatal("title change must be protected")
-	}
-	if !routineEditChangesExecution("", false, true, nil, nil, nil, nil, nil) {
-		t.Fatal("run_if change must be protected")
-	}
 	sp := func(v string) *string { return &v }
-	for _, field := range []*string{sp("remote"), sp("claude"), sp("model"), sp("low"), sp("tier")} {
-		if !routineEditChangesExecution("", false, false, field, field, field, field, field) {
-			t.Fatalf("execution change %v must be protected", field)
+	bp := func(v bool) *bool { return &v }
+	fields := []struct {
+		name string
+		set  func(*routineEditArgs)
+	}{
+		{"title", func(a *routineEditArgs) { a.Title = "new title" }},
+		{"prompt", func(a *routineEditArgs) { a.Prompt = "new prompt" }},
+		{"run_if", func(a *routineEditArgs) { a.RunIf = json.RawMessage(`{"command":"true"}`) }},
+		{"execution_machine_id", func(a *routineEditArgs) { a.ExecutionMachineID = sp("remote") }},
+		{"launcher", func(a *routineEditArgs) { a.Launcher = sp("claude") }},
+		{"model", func(a *routineEditArgs) { a.Model = sp("model") }},
+		{"effort", func(a *routineEditArgs) { a.Effort = sp("low") }},
+		{"tier", func(a *routineEditArgs) { a.Tier = sp("tier") }},
+		{"delivery", func(a *routineEditArgs) { a.Delivery = json.RawMessage(`{}`) }},
+		{"todo_id", func(a *routineEditArgs) { a.TodoID = sp("todo-1") }},
+		{"todo_id_clear", func(a *routineEditArgs) { a.TodoID = sp("") }},
+		{"report", func(a *routineEditArgs) { a.Report = bp(true) }},
+		{"inbox", func(a *routineEditArgs) { a.Inbox = sp("every") }},
+		{"inbox_source", func(a *routineEditArgs) { a.InboxSource = sp("source") }},
+		{"inbox_folder", func(a *routineEditArgs) { a.InboxFolder = sp("folder") }},
+		{"fresh_each_run", func(a *routineEditArgs) { a.FreshEachRun = bp(true) }},
+		{"push", func(a *routineEditArgs) { a.Push = sp("asked") }},
+		{"enabled_true", func(a *routineEditArgs) { a.Enabled = bp(true) }},
+		{"time", func(a *routineEditArgs) { a.Time = "09:00" }},
+		{"weekdays", func(a *routineEditArgs) { a.Weekdays = []int{1} }},
+		{"cron", func(a *routineEditArgs) { a.Cron = "0 * * * *" }},
+		{"until", func(a *routineEditArgs) { a.Until = json.RawMessage(`"2099-01-01T00:00:00Z"`) }},
+		{"page_id", func(a *routineEditArgs) { a.PageID = sp("page") }},
+		{"catch_up", func(a *routineEditArgs) { a.CatchUp = new(int) }},
+	}
+	for _, tc := range fields {
+		t.Run(tc.name, func(t *testing.T) {
+			var a routineEditArgs
+			tc.set(&a)
+			if !routineEditRequiresOrigin(a, false) {
+				t.Fatalf("%s edit must require origin authorization", tc.name)
+			}
+		})
+	}
+	safe := []routineEditArgs{
+		{Enabled: bp(false)},
+		{Tags: &[]string{"review"}},
+		{Enabled: bp(false), Tags: &[]string{"review"}},
+	}
+	for i, a := range safe {
+		if routineEditRequiresOrigin(a, false) {
+			t.Fatalf("safe metadata edit %d was rejected", i)
 		}
+	}
+	mixed := routineEditArgs{Enabled: bp(false), Prompt: "changed"}
+	if !routineEditRequiresOrigin(mixed, false) {
+		t.Fatal("pause plus prompt change must require origin")
 	}
 }
 

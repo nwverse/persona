@@ -1791,13 +1791,58 @@ type RoutinePage interface {
 	Edited(ctx context.Context)
 }
 
-func routineEditChangesExecution(prompt string, titleChanged, runIfSet bool, executionMachineID, launcher, model, effort, tier *string) bool {
-	return titleChanged || prompt != "" || runIfSet || executionMachineID != nil || launcher != nil || model != nil || effort != nil || tier != nil
+type routineEditArgs struct {
+	taskInboxDestination
+	ExecutionMachineID *string         `json:"execution_machine_id"`
+	TodoID             *string         `json:"todo_id"`
+	PageID             *string         `json:"page_id"`
+	FreshEachRun       *bool           `json:"fresh_each_run"`
+	ID                 string          `json:"id"`
+	Title              string          `json:"title"`
+	Tags               *[]string       `json:"tags"`
+	Prompt             string          `json:"prompt"`
+	Time               string          `json:"time"`
+	Weekdays           []int           `json:"weekdays"`
+	Cron               string          `json:"cron"`
+	Enabled            *bool           `json:"enabled"`
+	Report             *bool           `json:"report"`
+	CatchUp            *int            `json:"catch_up_window_minutes"`
+	Push               *string         `json:"push"`
+	Inbox              *string         `json:"inbox"`
+	Until              json.RawMessage `json:"until"`
+	RunIf              json.RawMessage `json:"run_if"`
+	Launcher           *string         `json:"launcher"`
+	Model              *string         `json:"model"`
+	Effort             *string         `json:"effort"`
+	Tier               *string         `json:"tier"`
+	Delivery           json.RawMessage `json:"delivery"`
+	UserRequested      bool            `json:"user_requested"`
+	AckAlert           string          `json:"ack_alert"`
+	AckNote            string          `json:"ack_note"`
+}
+
+// routineEditRequiresOrigin is the security whitelist: only pausing (Enabled=false) and/or changing tags may be
+// performed by a non-origin conversation without server-verified run provenance. Every other explicit update is
+// protected.
+func routineEditRequiresOrigin(a routineEditArgs, hasDelivery bool) bool {
+	if a.Enabled != nil && *a.Enabled {
+		return true
+	}
+	if a.Title != "" || a.Prompt != "" || len(a.RunIf) != 0 || a.Time != "" || len(a.Weekdays) != 0 || a.Cron != "" ||
+		len(a.Until) != 0 || a.FreshEachRun != nil || a.Push != nil || a.Inbox != nil || a.taskInboxDestination.present() ||
+		a.ExecutionMachineID != nil || a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil ||
+		a.TodoID != nil || a.Report != nil || a.CatchUp != nil || a.PageID != nil || hasDelivery || len(a.Delivery) != 0 {
+		return true
+	}
+	return false
 }
 
 func routineCallerMatchesOrigin(machine, self string, task Task, runVerified bool) bool {
 	machine = strings.TrimSpace(machine)
 	self = strings.TrimSpace(self)
+	if machine == "" || self == "" {
+		return false
+	}
 	if task.OriginSessionID != "" && task.OriginMachineID == machine && task.OriginSessionID == self {
 		return true
 	}
@@ -1814,38 +1859,7 @@ func routineCallerMatchesOrigin(machine, self string, task Task, runVerified boo
 
 // ToolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
 func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
-	var a struct {
-		taskInboxDestination
-		ExecutionMachineID *string `json:"execution_machine_id"`
-
-		TodoID       *string         `json:"todo_id"`
-		PageID       *string         `json:"page_id"`
-		FreshEachRun *bool           `json:"fresh_each_run"`
-		ID           string          `json:"id"`
-		Title        string          `json:"title"`
-		Tags         *[]string       `json:"tags"`
-		Prompt       string          `json:"prompt"`
-		Time         string          `json:"time"`
-		Weekdays     []int           `json:"weekdays"`
-		Cron         string          `json:"cron"`
-		Enabled      *bool           `json:"enabled"`
-		Report       *bool           `json:"report"` // left out: kept
-		CatchUp      *int            `json:"catch_up_window_minutes"`
-		Push         *string         `json:"push"`  // left out: a new routine defaults to asked, an existing one keeps its push
-		Inbox        *string         `json:"inbox"` // left out: a new routine puts nothing in the Inbox, an existing one keeps its setting
-		Until        json.RawMessage `json:"until"`
-		RunIf        json.RawMessage `json:"run_if"`
-		// The task's own model configuration (schedule_model.go): nil leaves it as it is, "" clears that part.
-		Launcher *string `json:"launcher"`
-		Model    *string `json:"model"`
-		Effort   *string `json:"effort"`
-		// Tier replaces the three (schedule_tier.go): nil leaves it, "" clears it.
-		Tier          *string         `json:"tier"`
-		Delivery      json.RawMessage `json:"delivery"`
-		UserRequested bool            `json:"user_requested"`
-		AckAlert      string          `json:"ack_alert"`
-		AckNote       string          `json:"ack_note"`
-	}
+	var a routineEditArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", err
 	}
@@ -2092,8 +2106,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	// so invalid arguments, missing IDs, or owner-only restrictions fail immediately.
 	mayBeMain := s.mayBeMainNow(ctx)
 	runOriginVerified := false
-	if a.ID != "" && (a.Prompt != "" || a.Title != "" || len(a.RunIf) != 0 || a.ExecutionMachineID != nil ||
-		a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil) {
+	if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
 		runOriginVerified = s.VerifiedRunTaskFor(ctx, machine, self, a.ID)
 	}
 	sc, err := s.LockedSchedule(ctx)
@@ -2124,9 +2137,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			sc.Mu.Unlock()
 			return "", ErrTaskSelectionsOwner
 		}
-		protectedEdit := routineEditChangesExecution(a.Prompt, a.Title != "" && title != old.Title, len(a.RunIf) != 0,
-			a.ExecutionMachineID, a.Launcher, a.Model, a.Effort, a.Tier)
-		if protectedEdit && !routineCallerMatchesOrigin(machine, self, old, runOriginVerified) {
+		if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, old, runOriginVerified) {
 			sc.Mu.Unlock()
 			return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
 		}
@@ -2189,8 +2200,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		applyNow := time.Now()
 		applyMayBeMain := s.mayBeMainNow(applyCtx)
 		commitRunOriginVerified := false
-		if a.ID != "" && (a.Prompt != "" || a.Title != "" || len(a.RunIf) != 0 || a.ExecutionMachineID != nil ||
-			a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil) {
+		if a.ID != "" && routineEditRequiresOrigin(a, hasDelivery) {
 			commitRunOriginVerified = s.VerifiedRunTaskFor(applyCtx, machine, self, a.ID)
 		}
 		sc, lockErr := s.LockedSchedule(applyCtx)
@@ -2225,9 +2235,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				sc.Mu.Unlock()
 				return "", ErrTaskSelectionsOwner
 			}
-			commitProtectedEdit := routineEditChangesExecution(a.Prompt, a.Title != "" && title != prev.Title,
-				len(a.RunIf) != 0, a.ExecutionMachineID, a.Launcher, a.Model, a.Effort, a.Tier)
-			if commitProtectedEdit && !routineCallerMatchesOrigin(machine, self, prev, commitRunOriginVerified) {
+			if routineEditRequiresOrigin(a, hasDelivery) && !routineCallerMatchesOrigin(machine, self, prev, commitRunOriginVerified) {
 				sc.Mu.Unlock()
 				return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
 			}
