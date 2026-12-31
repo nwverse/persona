@@ -98,40 +98,40 @@ function textOfNode(n: HNode): string {
 
 function walkPeople(node: HNode, matched: (query: string) => boolean) {
   if (!node.children) return;
-  const out: HNode[] = [];
+  const next: HNode[] = [];
   for (const c of node.children) {
     if (c.type === "text" && c.value) {
       const refs = findTextPersonRefs(c.value);
       if (refs.length === 0) {
-        out.push(c);
+        next.push(c);
         continue;
       }
       const parts = splitTextPersonRefs(c.value, refs, matched);
       if (parts.length === 1 && typeof parts[0] === "string") {
-        out.push(c);
+        next.push(c);
       } else {
         for (const p of parts) {
           if (typeof p === "string") {
-            if (p) out.push({ type: "text", value: p });
+            if (p) next.push({ type: "text", value: p });
           } else {
-            out.push(makePersonPillNode(p.query, c.value.slice(p.start, p.end)));
+            next.push(makePersonPillNode(p.query, c.value.slice(p.start, p.end)));
           }
         }
       }
       continue;
     }
     if (c.type !== "element" || c.tagName === "pre" || isMath(c)) {
-      out.push(c);
+      next.push(c);
       continue;
     }
     if (c.tagName === "a") {
       const href = typeof c.properties?.href === "string" ? c.properties.href : "";
       const parsed = href ? parsePersonaPersonHref(href) : null;
       if (parsed && matched(parsed.query)) {
-        out.push(makePersonPillNode(parsed.query, textOfNode(c) || href));
+        next.push(makePersonPillNode(parsed.query, textOfNode(c) || href));
         continue;
       }
-      out.push(c);
+      next.push(c);
       continue;
     }
     if (c.tagName === "code") {
@@ -139,17 +139,17 @@ function walkPeople(node: HNode, matched: (query: string) => boolean) {
         const raw = c.children[0].value ?? "";
         const cand = codePersonCandidate(raw);
         if (cand && matched(cand.query)) {
-          out.push(makePersonPillNode(cand.query, raw));
+          next.push(makePersonPillNode(cand.query, raw));
           continue;
         }
       }
-      out.push(c);
+      next.push(c);
       continue;
     }
     walkPeople(c, matched);
-    out.push(c);
+    next.push(c);
   }
-  node.children = out;
+  node.children = next;
 }
 
 // Convert only parsed break tags in cells before ReactMarkdown escapes its remaining raw nodes.

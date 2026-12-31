@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { api, enc, isAbort } from "../lib/api";
-import { fetchPersonCard, type PeopleLookupAction, type PeopleLookupCard, type ResolvedPerson } from "../lib/people-lookup";
+import { fetchPersonCard, type PeopleLookupCard, type ResolvedPerson } from "../lib/people-lookup";
 import { navigate } from "../lib/router";
 import { Button, copyText, IconButton, Spinner, toast } from "./atoms";
 import { Icon } from "./icons";
@@ -112,43 +112,38 @@ export function PersonCardPopover({
   const rawActions = card?.actions?.length ? card.actions : person.actions ?? [];
 
   const copyValue = handle || person.id;
-  const hasCopyAction = rawActions.some((a) => a.kind === "copy_id");
-  const hasUrlAction = rawActions.some((a) => a.kind === "open_url");
-  const actions: PeopleLookupAction[] = [
-    ...rawActions,
-    ...(!hasUrlAction && profileURL ? [{ kind: "open_url" as const, label: t("people-lookup.open_profile"), url: profileURL }] : []),
-    ...(!hasCopyAction ? [{ kind: "copy_id" as const, label: handle ? t("people-lookup.copy_handle") : t("people-lookup.copy_id"), value: copyValue }] : []),
-  ];
+  const externalAction = rawActions.find((a) => a.kind === "open_url" && a.url);
+  const externalURL = externalAction?.url || profileURL;
+  const externalLabel = externalAction?.label || t("people-lookup.open_profile");
+  const copyAction = rawActions.find((a) => a.kind === "copy_id" && a.value);
+  const copyLabel = copyAction?.label || (handle ? t("people-lookup.copy_handle") : t("people-lookup.copy_id"));
+  const copyTarget = copyAction?.value || copyValue;
+  const chatAction = rawActions.find((a) => a.kind === "open_chat" && a.messaging_source && a.user_id);
 
-  const handleAction = async (action: PeopleLookupAction) => {
-    if (action.kind === "copy_id" && action.value) {
-      const ok = await copyText(action.value);
+  const onCopyText = () => {
+    void copyText(copyTarget).then((ok) => {
       toast(ok ? t("ui-atoms.copied") : t("ui-atoms.copy_failed"), ok ? "ok" : "error");
-      return;
-    }
-    if (action.kind === "open_url" && action.url) {
-      window.open(action.url, "_blank", "noopener,noreferrer");
-      dismiss();
-      return;
-    }
-    if (action.kind === "open_chat" && action.messaging_source && action.user_id) {
-      setBusyChat(true);
-      try {
-        const opened = await api<{ conversation_id?: string }>(
-          `/messaging/${enc(action.messaging_source)}/users/${enc(action.user_id)}/chat`,
-          { method: "POST" },
-        );
-        if (opened?.conversation_id) {
-          navigate(`/messages/${enc(action.messaging_source)}/${enc(opened.conversation_id)}`);
-        } else {
-          navigate("/messages");
-        }
-        dismiss();
-      } catch {
-        toast(t("people-lookup.open_chat_failed"), "error");
-      } finally {
-        setBusyChat(false);
+    });
+  };
+
+  const onSendMessage = async () => {
+    if (!chatAction?.messaging_source || !chatAction.user_id) return;
+    setBusyChat(true);
+    try {
+      const opened = await api<{ conversation_id?: string }>(
+        `/messaging/${enc(chatAction.messaging_source)}/users/${enc(chatAction.user_id)}/chat`,
+        { method: "POST" },
+      );
+      if (opened?.conversation_id) {
+        navigate(`/messages/${enc(chatAction.messaging_source)}/${enc(opened.conversation_id)}`);
+      } else {
+        navigate("/messages");
       }
+      dismiss();
+    } catch {
+      toast(t("people-lookup.open_chat_failed"), "error");
+    } finally {
+      setBusyChat(false);
     }
   };
 
@@ -210,24 +205,39 @@ export function PersonCardPopover({
         </dl>
       )}
 
-      {actions.length > 0 && (
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5">
-          {actions.map((action, idx) => (
-            <Button
-              key={`${action.kind}-${idx}`}
-              tone={idx === 0 && action.kind !== "copy_id" ? "primary" : "secondary"}
-              busy={action.kind === "open_chat" && busyChat}
-              className="h-7 px-2.5 text-label"
-              onClick={() => void handleAction(action)}
-            >
-              {action.kind === "copy_id" && <Icon name="copy" size={12} className="mr-1" />}
-              {action.kind === "open_url" && <Icon name="external" size={12} className="mr-1" />}
-              {action.kind === "open_chat" && <Icon name="chat" size={12} className="mr-1" />}
-              {action.label}
-            </Button>
-          ))}
-        </div>
-      )}
+      <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-line pt-2.5">
+        {chatAction && (
+          <Button
+            tone="primary"
+            busy={busyChat}
+            className="h-7 px-2.5 text-label"
+            onClick={onSendMessage}
+          >
+            <Icon name="chat" size={12} className="mr-1" />
+            {chatAction.label}
+          </Button>
+        )}
+        {externalURL && (
+          <a
+            href={externalURL}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={dismiss}
+            className="inline-flex h-7 items-center gap-1 rounded-chip border border-line bg-hover px-2.5 text-label font-medium text-ink no-underline transition-colors hover:bg-hover-2"
+          >
+            <Icon name="external" size={12} />
+            {externalLabel}
+          </a>
+        )}
+        <Button
+          tone="secondary"
+          className="h-7 px-2.5 text-label"
+          onClick={onCopyText}
+        >
+          <Icon name="copy" size={12} className="mr-1" />
+          {copyLabel}
+        </Button>
+      </div>
     </div>,
     document.body,
   );

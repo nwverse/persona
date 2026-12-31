@@ -15,6 +15,12 @@ export function PersonPill({ query, fallback }: { query: string; fallback: strin
     return <span>{fallback}</span>;
   }
 
+  const toggleExpanded = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setOpen((v) => !v);
+  };
+
   return (
     <>
       <button
@@ -26,11 +32,7 @@ export function PersonPill({ query, fallback }: { query: string; fallback: strin
         aria-haspopup="dialog"
         aria-expanded={open}
         title={person.handle ? `${person.name} (${person.handle})` : person.name}
-        onClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen((v) => !v);
-        }}
+        onClick={toggleExpanded}
         className="person-pill"
       >
         <PersonAvatar name={person.name} avatarURL={person.avatar_url} size={16} />
