@@ -51,6 +51,8 @@ class RuntimesParallelTests(unittest.TestCase):
         (agy_test_dir / "big.test.js").write_text("// line\n" * 100, encoding="utf-8")
         (agy_test_dir / "med1.test.js").write_text("// line\n" * 60, encoding="utf-8")
         (agy_test_dir / "med2.test.js").write_text("// line\n" * 45, encoding="utf-8")
+        (agy_test_dir / "med3.test.js").write_text("// line\n" * 30, encoding="utf-8")
+        (agy_test_dir / "med4.test.js").write_text("// line\n" * 20, encoding="utf-8")
         (agy_test_dir / "small.test.js").write_text("// line\n" * 10, encoding="utf-8")
 
         fail_list = " ".join(fail_pkgs)
@@ -192,8 +194,9 @@ exec {real_node!r} "$@"
 """,
             )
             env["CI_RUNTIMES_TEST_CONCURRENCY"] = "3"
+            agy_shards = tuple(f"antigravity-{i}" for i in range(1, 7))
             seen_agy_files = []
-            for shard in ("antigravity-1", "antigravity-2", "antigravity-3", "opencode-1", "opencode-2", "sdk-and-integrations"):
+            for shard in (*agy_shards, "opencode-1", "opencode-2", "sdk-and-integrations"):
                 (tmp / "calls.log").write_text("", encoding="utf-8")
                 proc = subprocess.run(
                     [host_bash.bash(), str(tmp / "scripts/ci/runtimes.sh"), shard],
@@ -205,7 +208,7 @@ exec {real_node!r} "$@"
                 )
                 self.assertEqual(proc.returncode, 0, f"shard={shard}\n{proc.stdout}\n{proc.stderr}")
                 calls = (tmp / "calls.log").read_text().splitlines()
-                if shard in ("antigravity-1", "antigravity-2", "antigravity-3"):
+                if shard in agy_shards:
                     self.assertIn("antigravity:run check:build", calls)
                     self.assertNotIn("ts:ci --no-audit --no-fund", calls)
                     test_calls = [c for c in calls if c.startswith("node-test:antigravity:")]
@@ -229,6 +232,8 @@ exec {real_node!r} "$@"
                 "test/big.test.js",
                 "test/med1.test.js",
                 "test/med2.test.js",
+                "test/med3.test.js",
+                "test/med4.test.js",
                 "test/small.test.js",
             ]
             self.assertEqual(sorted(seen_agy_files), expected_agy)
@@ -645,7 +650,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(restore["with"]["path"], "web/node_modules/typescript")
             self.assertIn("web-typescript-only-v1-", restore["with"]["key"])
         ui_job = wf["jobs"]["ui-governance-ts"]
-        self.assertEqual(ui_job["runs-on"], "persona-linux-heavy")
+        self.assertEqual(ui_job["runs-on"], "persona-linux-fast")
         run_step = next(s for s in ui_job["steps"] if s.get("name") == "Run TS-gated UI governance suites with zero skips")
         script = run_step["run"]
         self.assertIn("concurrent.futures.ThreadPoolExecutor", script)

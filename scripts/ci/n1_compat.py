@@ -13,6 +13,7 @@ Blue-green cutover and rolling upgrades run the previous release (N-1) against t
 It does not run the previous release's full db test suite or a manager start against this schema: see the doc.
 The previous release is N1_PREVIOUS_TAG, else the newest vX.Y.Z tag that does not point at HEAD.
 """
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -62,7 +63,8 @@ def remove_container(name):
 def start_postgres(name):
     subprocess.run([DOCKER, "run", "--detach", "--name", name, "-e", "POSTGRES_USER=persona",
                     "-e", "POSTGRES_PASSWORD=n1-only", "-e", "POSTGRES_DB=persona", "-p", "127.0.0.1::5432",
-                    "postgres:18-alpine", "-c", "fsync=off", "-c", "synchronous_commit=off"],
+                    "postgres:18-alpine", "-c", "fsync=off", "-c", "synchronous_commit=off",
+                    "-c", "full_page_writes=off"],
                    check=True, capture_output=True, text=True, timeout=180)
     try:
         deadline = time.monotonic() + 90
@@ -70,7 +72,7 @@ def start_postgres(name):
                               "-c", "select 1"], capture_output=True, timeout=30).returncode != 0:
             if time.monotonic() > deadline:
                 raise Failed("Postgres readiness timed out")
-            time.sleep(1)
+            time.sleep(0.5)
         port = subprocess.run([DOCKER, "port", name, "5432/tcp"], capture_output=True, text=True,
                               check=True, timeout=30).stdout.strip().splitlines()[0].rsplit(":", 1)[1]
         return "postgres://persona:n1-only@127.0.0.1:{0}/persona?sslmode=disable".format(port)
@@ -81,7 +83,9 @@ def start_postgres(name):
 
 def go_test(server_dir, pattern, env, label, package="db"):
     """Run one test, verbose, and fail unless it passed (a skip would hide a broken probe)."""
-    result = subprocess.run(["go", "test", "-count=1", "-v", "-run", pattern, "./internal/" + package],
+    # Throwaway probe binaries need no DWARF debug info or redundant vet pass (build-vet-* vets HEAD).
+    result = subprocess.run(["go", "test", "-ldflags=-w", "-vet=off", "-count=1", "-v", "-run", pattern,
+                             "./internal/" + package],
                             cwd=server_dir, env=env, capture_output=True, text=True, timeout=GO_TIMEOUT)
     sys.stdout.write(result.stdout[-4000:])
     if result.returncode != 0 or "--- PASS: " + pattern.strip("^$") not in result.stdout:
@@ -117,15 +121,40 @@ def main():
     try:
         if not url:
             name = "persona-n1-{0}".format(os.getpid())
-            url = start_postgres(name)
-            container = name
-        env = clean_environment(os.environ)
-        temp = Path(tempfile.mkdtemp(prefix="persona-n1-"))
-        worktree = temp / "previous"
-        git("worktree", "add", "--detach", str(worktree), previous)
-        check_wire(previous, worktree, env)
-        go_test(ROOT / "server", "^TestN1CompatMigrate$", {**env, "PERSONA_N1_MIGRATE_URL": url}, "HEAD migrations")
+            # Start Postgres in parallel with environment cleanup, previous-tag worktree creation, and wire replay
+            # so container boot/init never sits serially on the critical path.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as prep:
+                pg_future = prep.submit(start_postgres, name)
+                try:
+                    env = clean_environment(os.environ)
+                    temp = Path(tempfile.mkdtemp(prefix="persona-n1-"))
+                    worktree = temp / "previous"
+                    git("worktree", "add", "--detach", str(worktree), previous)
+                except BaseException:
+                    try:
+                        pg_future.result()
+                        container = name
+                    except BaseException:
+                        pass
+                    raise
+                url = pg_future.result()
+                container = name
+        else:
+            env = clean_environment(os.environ)
+            temp = Path(tempfile.mkdtemp(prefix="persona-n1-"))
+            worktree = temp / "previous"
+            git("worktree", "add", "--detach", str(worktree), previous)
         shutil.copyfile(ROOT / PROBE, worktree / PROBE)
+        # Wire corpus replay is read-only and independent of Postgres migrations; run it concurrently with
+        # TestN1CompatMigrate so both Go test builds/runs overlap cleanly.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            wire_future = pool.submit(check_wire, previous, worktree, env)
+            migrate_future = pool.submit(
+                go_test, ROOT / "server", "^TestN1CompatMigrate$",
+                {**env, "PERSONA_N1_MIGRATE_URL": url}, "HEAD migrations",
+            )
+            migrate_future.result()
+            wire_future.result()
         go_test(worktree / "server", "^TestN1CompatProbe$", {**env, "PERSONA_N1_DATABASE_URL": url},
                 "previous release reading the migrated database")
         print("n1-compat: OK ({0} opens and reads the database migrated by HEAD)".format(previous))

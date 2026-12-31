@@ -6,9 +6,12 @@ source "$(dirname "$0")/common.sh"
 #
 # Optional first argument (or CI_RUNTIMES_SHARD):
 #   all                  - run everything (default, local & unsharded callers)
-#   antigravity-1        - integrations/antigravity install+check:build + LPT test shard 1/3
-#   antigravity-2        - integrations/antigravity install+check:build + LPT test shard 2/3
-#   antigravity-3        - integrations/antigravity install+check:build + LPT test shard 3/3
+#   antigravity-1        - integrations/antigravity install+check:build + LPT test shard 1/6
+#   antigravity-2        - integrations/antigravity install+check:build + LPT test shard 2/6
+#   antigravity-3        - integrations/antigravity install+check:build + LPT test shard 3/6
+#   antigravity-4        - integrations/antigravity install+check:build + LPT test shard 4/6
+#   antigravity-5        - integrations/antigravity install+check:build + LPT test shard 5/6
+#   antigravity-6        - integrations/antigravity install+check:build + LPT test shard 6/6
 #   opencode-1           - pinned OpenCode 1.19.6 native contracts (fake model)
 #   opencode-2           - pinned OpenCode 2.5.1 native contracts (fake model)
 #   sdk-and-integrations - TypeScript SDK + all integrations/* except antigravity
@@ -18,10 +21,10 @@ source "$(dirname "$0")/common.sh"
 # load-sensitive timers (such as rapid SIGTERM startup waits and ACP worker recycle windows).
 shard="${1:-${CI_RUNTIMES_SHARD:-all}}"
 case "$shard" in
-  all|antigravity-1|antigravity-2|antigravity-3|opencode-1|opencode-2|sdk-and-integrations)
+  all|antigravity-1|antigravity-2|antigravity-3|antigravity-4|antigravity-5|antigravity-6|opencode-1|opencode-2|sdk-and-integrations)
     ;;
   *)
-    printf 'runtimes: unknown shard %s; expected all, antigravity-1, antigravity-2, antigravity-3, opencode-1, opencode-2, or sdk-and-integrations\n' "$shard" >&2
+    printf 'runtimes: unknown shard %s; expected all, antigravity-1..6, opencode-1, opencode-2, or sdk-and-integrations\n' "$shard" >&2
     exit 2
     ;;
 esac
@@ -44,7 +47,7 @@ esac
 # Deterministically partition integrations/antigravity/test/*.test.js into N duration-balanced disjoint shards
 # using Longest Processing Time first (LPT) over measured CI weights (falling back to line count for new or
 # small files, tie-broken by filename). Every file belongs to exactly one shard so the union of
-# antigravity-1..3 is 100% of test/*.test.js.
+# antigravity-1..6 is 100% of test/*.test.js.
 select_antigravity_shard_files() {
   local shard_index="$1" shard_total="$2"
   python3 - "$shard_index" "$shard_total" <<'PY'
@@ -146,27 +149,28 @@ case "$shard" in
       node scripts/ci/opencode-contract.mjs --version 2.5.1
     exit 0
     ;;
-  antigravity-1|antigravity-2|antigravity-3)
+  antigravity-1|antigravity-2|antigravity-3|antigravity-4|antigravity-5|antigravity-6)
     shard_num="${shard#antigravity-}"
+    shard_total=6
     ci_run 'Antigravity runtime TypeScript install, typecheck and build check' 300 \
       bash -c 'cd integrations/antigravity && npm ci --no-audit --no-fund && npm run check:build'
     shard_files=()
     while IFS= read -r rel_file; do
       [ -n "$rel_file" ] && shard_files+=("$rel_file")
-    done < <(select_antigravity_shard_files "$shard_num" 3)
+    done < <(select_antigravity_shard_files "$shard_num" "$shard_total")
     if [ "${#shard_files[@]}" -eq 0 ]; then
-      printf 'runtimes: antigravity shard %s/3 selected 0 test files\n' "$shard_num" >&2
+      printf 'runtimes: antigravity shard %s/%s selected 0 test files\n' "$shard_num" "$shard_total" >&2
       exit 1
     fi
     hook_path="$(cd "$(dirname "$0")" && pwd)/node-test-shard-hook.mjs"
     if [ -f "integrations/antigravity/test/queue-handoff.test.js" ]; then
       PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js" \
-      PERSONA_NODE_TEST_SPLIT_SHARD="${shard_num}/3" \
-      ci_run "integrations/antigravity tests (shard ${shard_num}/3)" 300 \
+      PERSONA_NODE_TEST_SPLIT_SHARD="${shard_num}/${shard_total}" \
+      ci_run "integrations/antigravity tests (shard ${shard_num}/${shard_total})" 300 \
         bash -c 'cd integrations/antigravity && hook="$1" conc="$2"; shift 2; node --import "$hook" --test "--test-concurrency=$conc" "$@"' \
         bash "$hook_path" "$test_concurrency" "${shard_files[@]}"
     else
-      ci_run "integrations/antigravity tests (shard ${shard_num}/3)" 300 \
+      ci_run "integrations/antigravity tests (shard ${shard_num}/${shard_total})" 300 \
         bash -c 'cd integrations/antigravity && conc="$1"; shift; node --test "--test-concurrency=$conc" "$@"' \
         bash "$test_concurrency" "${shard_files[@]}"
     fi

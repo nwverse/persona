@@ -10,18 +10,18 @@ concurrency:
 jobs:
   scripts:
     name: Scripts and guards shard ${{ matrix.shard }}
-    runs-on: persona-linux-heavy
+    runs-on: persona-linux-fast
     timeout-minutes: 18
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 12
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     env:
       CI_PYTHON_SHARD_INDEX: ${{ matrix.shard }}
-      CI_PYTHON_SHARD_COUNT: '8'
-      # 6 workers per shard keeps 8 shards under 2m while avoiding CPU/fork starvation on timing-sensitive
-      # subprocess/mock-hub suites when multiple shards share a self-hosted runner host.
+      CI_PYTHON_SHARD_COUNT: '12'
+      # 6 workers per shard keeps 12 shards well under 2m on persona-linux-fast while avoiding CPU/fork starvation on
+      # timing-sensitive subprocess/mock-hub suites.
       CI_PYTHON_JOBS: '6'
       # The lockfile-pinned TypeScript activates the heavier governance/ratchet suites; give them more than the
       # 180s default per-suite cap (the launcher still bounds the whole shard).
@@ -141,7 +141,7 @@ jobs:
   # can never quietly turn the 65 gated tests into skipped passes again.
   ui-governance-ts:
     name: UI governance TypeScript tests
-    runs-on: persona-linux-heavy
+    runs-on: persona-linux-fast
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
