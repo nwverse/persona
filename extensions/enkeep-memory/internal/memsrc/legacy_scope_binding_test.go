@@ -22,7 +22,7 @@ func TestLedgerClaimsContextAdmission(t *testing.T) {
 		{name: "lp", rule: base("lp-old")},
 		{name: "ops-runbook", rule: func() entry.ResidentLedgerItem {
 			r := base("lr-ops")
-			r.MemoryClassV06 = entry.ClassOpsRunbook
+			r.MemoryClassV06 = string(entry.ClassOpsRunbook)
 			return r
 		}()},
 		{name: "cognitive-portrait", rule: func() entry.ResidentLedgerItem {
