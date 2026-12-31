@@ -1,4 +1,4 @@
-package extmgr
+package db
 
 import (
 	"encoding/json"
@@ -8,11 +8,10 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
-// TestFreshMemoryOnlyStartupPostgres runs in both the ordinary and persona_core_only test binaries: a real
-// database restart keeps a fresh standard built-in out of the plugins table, an unrelated older package keeps
-// its row, and the first owner switch inserts only the changed installation.
+// A real database restart keeps a fresh standard built-in out of the plugins table, an unrelated older package
+// keeps its row, and the first owner switch inserts only the changed installation.
 func TestFreshMemoryOnlyStartupPostgres(t *testing.T) {
-	store := isolatedExtensionStore(t)
+	store := open(t)
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	unrelated := extension.Record{

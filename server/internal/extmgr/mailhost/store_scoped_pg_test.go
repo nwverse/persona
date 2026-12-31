@@ -1,4 +1,4 @@
-package extmgr
+package mailhost_test
 
 import (
 	"bytes"
@@ -11,15 +11,32 @@ import (
 
 	sdk "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
+
+func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+
+func openScopedPostgres(t *testing.T) *db.DB {
+	t.Helper()
+	address := os.Getenv(dbtest.Env)
+	if address == "" {
+		t.Skip("real package-owned Postgres is required")
+	}
+	database, err := db.Open(t.Context(), address, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(database.Close)
+	return database
+}
 
 // A fresh installation uses its own worker wrapping key and database scope. A legacy mail_accounts.json in the
 // manager directory must not be imported, and another installation's worker ciphertext cannot be replayed.
 func TestMailScopedStoreCallIsolationAndReinstall(t *testing.T) {
 	ctx := t.Context()
-	database := storagePostgres(t)
+	database := openScopedPostgres(t)
 	dir := t.TempDir()
 	box := secretkey.NewWithFallback(filepath.Join(dir, "secret.key"))
 	installed := time.Date(2026, 12, 23, 2, 3, 4, 0, time.UTC)
