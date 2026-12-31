@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // A refused turn poisons everything Claude Code resumes after it. The CLI rebuilds the messages of a resume from the
@@ -253,6 +254,21 @@ func PruneClaudeRefusalFile(path string) (pruned bool, hasCleanTurns bool, err e
 	return true, false, nil
 }
 
+const pruneReplaceTries = 16
+
+var pausePruneReplaceBusy = func(try int) {
+	time.Sleep(min(time.Millisecond<<min(try-1, 8), 250*time.Millisecond))
+}
+
+func retryPruneReplace(tries int, isBusy func(error) bool, op func() error) error {
+	err := op()
+	for try := 1; err != nil && isBusy(err) && try < tries; try++ {
+		pausePruneReplaceBusy(try)
+		err = op()
+	}
+	return err
+}
+
 func replaceTranscriptPrefix(src *os.File, end int64) error {
 	target, err := filepath.EvalSymlinks(src.Name())
 	if err != nil {
@@ -269,7 +285,9 @@ func replaceTranscriptPrefix(src *os.File, end int64) error {
 	_, err = io.CopyN(tmp, io.NewSectionReader(src, 0, end), end)
 	err = errors.Join(err, tmp.Chmod(info.Mode().Perm()), tmp.Sync(), tmp.Close(), src.Close())
 	if err == nil {
-		err = os.Rename(tmp.Name(), target)
+		err = retryPruneReplace(pruneReplaceTries, isPruneReplaceBusy, func() error {
+			return replaceTranscriptFile(tmp.Name(), target)
+		})
 	}
 	if err != nil {
 		return errors.Join(err, os.Remove(tmp.Name()))

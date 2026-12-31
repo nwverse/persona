@@ -209,8 +209,77 @@ func TestPruneChangesHistoryOnReopen(t *testing.T) {
 			if !prunePermIs(info, 0o640) {
 				t.Errorf("target mode = %o, want 0640", info.Mode().Perm())
 			}
+			entries, err := os.ReadDir(filepath.Dir(target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".prune-") {
+					t.Errorf("leftover temp file after prune: %s", e.Name())
+				}
+			}
 		})
 	}
+}
+
+func TestRetryPruneReplace(t *testing.T) {
+	oldPause := pausePruneReplaceBusy
+	t.Cleanup(func() { pausePruneReplaceBusy = oldPause })
+
+	errBusy := errors.New("busy")
+	errFatal := errors.New("fatal")
+	isBusy := func(err error) bool { return errors.Is(err, errBusy) }
+
+	t.Run("succeeds_after_transient_busy", func(t *testing.T) {
+		pauses := 0
+		pausePruneReplaceBusy = func(int) { pauses++ }
+		attempts := 0
+		err := retryPruneReplace(4, isBusy, func() error {
+			attempts++
+			if attempts < 3 {
+				return errBusy
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if attempts != 3 || pauses != 2 {
+			t.Fatalf("attempts=%d pauses=%d, want 3 and 2", attempts, pauses)
+		}
+	})
+
+	t.Run("stops_immediately_on_non_busy_error", func(t *testing.T) {
+		pauses := 0
+		pausePruneReplaceBusy = func(int) { pauses++ }
+		attempts := 0
+		err := retryPruneReplace(4, isBusy, func() error {
+			attempts++
+			return errFatal
+		})
+		if !errors.Is(err, errFatal) {
+			t.Fatalf("err=%v, want %v", err, errFatal)
+		}
+		if attempts != 1 || pauses != 0 {
+			t.Fatalf("attempts=%d pauses=%d, want 1 and 0", attempts, pauses)
+		}
+	})
+
+	t.Run("returns_busy_when_tries_exhausted", func(t *testing.T) {
+		pauses := 0
+		pausePruneReplaceBusy = func(int) { pauses++ }
+		attempts := 0
+		err := retryPruneReplace(4, isBusy, func() error {
+			attempts++
+			return errBusy
+		})
+		if !errors.Is(err, errBusy) {
+			t.Fatalf("err=%v, want %v", err, errBusy)
+		}
+		if attempts != 4 || pauses != 3 {
+			t.Fatalf("attempts=%d pauses=%d, want 4 and 3", attempts, pauses)
+		}
+	})
 }
 
 func TestPruneCleanTranscriptUntouched(t *testing.T) {
