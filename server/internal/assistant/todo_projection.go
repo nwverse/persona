@@ -95,7 +95,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
 	}
-	facts, err := s.todoFactsOf(ctx, list, cfg.Zone.Location(), now)
+	facts, err := s.todoFactsWithSuperseded(ctx, list, cfg.Zone.Location(), superseded, now)
 	if err != nil {
 		return todoProjection{err: err}
 	}
@@ -191,7 +191,7 @@ func todoQueuedPlanIDs(list []listedTodo) []string {
 }
 
 // projectionQueuedTask shares display-only queued-plan reads within one round; dispatch and CAS keep fresh reads.
-func (s *Service) projectionQueuedTask(ctx context.Context, todo Todo, bounded bool, ids []string) (*PlanTask, error) {
+func (s *Service) projectionQueuedTask(ctx context.Context, todo Todo, bounded bool, ids []string, queueKey string) (*PlanTask, error) {
 	if bounded {
 		_, batch := s.store().(interface {
 			TaskPlansQueuedForTodos(context.Context, []string) ([]db.TaskPlanRow, error)
@@ -203,7 +203,10 @@ func (s *Service) projectionQueuedTask(ctx context.Context, todo Todo, bounded b
 			return &task, err
 		}
 	}
-	tasks, err := roundread.Do(ctx, queuedplans.ReadKey(bounded, ids), func() (map[string]*PlanTask, error) {
+	if queueKey == "" {
+		queueKey = queuedplans.ReadKey(bounded, ids)
+	}
+	tasks, err := roundread.Do(ctx, queueKey, func() (map[string]*PlanTask, error) {
 		if bounded {
 			return s.queuedTodoTasksForIDs(ctx, ids)
 		}
@@ -213,13 +216,17 @@ func (s *Service) projectionQueuedTask(ctx context.Context, todo Todo, bounded b
 }
 
 func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo, states map[string]assistantwire.TodoDisplayState, now time.Time, bounded bool, queueIDs []string) error {
+	var queueKey string
 	for i := range rows {
 		row := &rows[i]
 		state := states[row.ID].ExecutionState
 		if !todoWaitsForStart(row.Todo, now) || state != "" && state != "queued" && state != "idle" {
 			continue
 		}
-		task, err := s.projectionQueuedTask(ctx, row.Todo, bounded, queueIDs)
+		if queueKey == "" {
+			queueKey = queuedplans.ReadKey(bounded, queueIDs)
+		}
+		task, err := s.projectionQueuedTask(ctx, row.Todo, bounded, queueIDs, queueKey)
 		if err != nil {
 			rejectTodoListCache(ctx)
 			return fmt.Errorf("read start wait for todo %s: %w", row.ID, err)
@@ -344,6 +351,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		}
 	}
 	var candidates []candidateRead
+	var queueKey string
 	for i := range list {
 		row := &list[i]
 		row.ActiveBlockers, row.readinessWaits, row.Prerequisites = nil, nil, nil
@@ -353,7 +361,10 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		}
 		candidate := candidateRead{index: i}
 		if !todobook.TodoHasActiveAgent(row.Todo) {
-			task, err := s.projectionQueuedTask(ctx, row.Todo, bounded, queueIDs)
+			if queueKey == "" {
+				queueKey = queuedplans.ReadKey(bounded, queueIDs)
+			}
+			task, err := s.projectionQueuedTask(ctx, row.Todo, bounded, queueIDs, queueKey)
 			candidate.err = err
 			if task != nil {
 				candidate.task = task
@@ -682,13 +693,17 @@ func hasParkInteractionLink(v *Supervision) bool {
 // todoFactsOf are the rows of list as the projection reads them, with their active runs' sessions and those runs'
 // pending cards (todoRunCards), which say what a run that asks is asking.
 func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo, loc *time.Location, now time.Time) ([]projection.Facts, error) {
+	return s.todoFactsWithSuperseded(ctx, list, loc, nil, now)
+}
+
+func (s *Service) todoFactsWithSuperseded(ctx context.Context, list []listedTodo, loc *time.Location, superseded map[string][2]string, now time.Time) ([]projection.Facts, error) {
 	runs := s.todoRunsForRows(ctx, list)
 	if err := ctx.Err(); err != nil {
 		rejectTodoListCache(ctx)
 		return nil, err
 	}
 	facts := s.todoFactsWithRuns(ctx, list, loc, runs)
-	if err := s.projectRolePipelines(ctx, list, facts, runs, now); err != nil {
+	if err := s.projectRolePipelines(ctx, list, facts, runs, superseded, now); err != nil {
 		rejectTodoListCache(ctx)
 		return nil, err
 	}

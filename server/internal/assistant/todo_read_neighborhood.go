@@ -45,6 +45,16 @@ func todoRelatedKeys(t *Todo) []string {
 
 // todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
 func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
+	hasFailed := false
+	for i := range rows {
+		if rows[i].StartError != "" && !rows[i].Cancelled() {
+			hasFailed = true
+			break
+		}
+	}
+	if !hasFailed {
+		return nil
+	}
 	candidates := make([]Todo, len(rows))
 	for i := range rows {
 		candidates[i] = rows[i].Todo

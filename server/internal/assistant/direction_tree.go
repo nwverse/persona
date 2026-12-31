@@ -700,7 +700,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	leads, names := s.currentLeadersNamed(ctx, cfg, projectNames, namesOK)
 	all := s.directionTreeTodos()
 	// Resolve attribution before a hot window drops history needed for umbrella inference.
-	effectiveDirs := s.directionOwners(all).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
+	effectiveDirs := s.directionLeaderOwners(all).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
 	if cutoff := todolist.FromContext(ctx); !cutoff.IsZero() {
 		all, _, _ = todolist.Select(all, cutoff, func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 	}
@@ -885,6 +885,34 @@ func (s *Service) directionOwners(all []listedTodo) *treeBuild {
 	return tb
 }
 
+// directionLeaderOwners indexes only to-dos with a task-leader Agent, which is all taskOwner and
+// resolveEffectiveDirections inspect. Avoiding a full-list copy of ~1.5 KB listedTodo values eliminates
+// several megabytes of allocation per list build on histories with thousands of closed tasks.
+func (s *Service) directionLeaderOwners(all []listedTodo) *treeBuild {
+	tb := &treeBuild{s: s}
+	for i := range all {
+		t := &all[i]
+		hasLeader := false
+		for _, a := range t.Agents {
+			if a.Source == sourceLeader {
+				if tb.leaderAgent == nil {
+					tb.leaderAgent = map[[2]string][]string{}
+				}
+				k := [2]string{a.MachineID, a.SessionID}
+				tb.leaderAgent[k] = append(tb.leaderAgent[k], t.ID)
+				hasLeader = true
+			}
+		}
+		if hasLeader {
+			if tb.todos == nil {
+				tb.todos = map[string]listedTodo{}
+			}
+			tb.todos[t.ID] = *t
+		}
+	}
+	return tb
+}
+
 // treeBuild is one build of the tree: the to-dos placed, the sessions by machine and id, and what is nested where.
 type treeBuild struct {
 	s             *Service
@@ -978,7 +1006,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		facts[i] = f
 	}
 	// Hydrate role pipelines from the sessions and cards this build already read, rather than reading runs again.
-	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, now)
+	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, nil, now)
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		tb.views[all[i].ID] = v
 		if wait != nil {

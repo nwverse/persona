@@ -122,7 +122,7 @@ func (s *Service) populateTodoEffectiveDirections(items []listedTodo, directions
 	if len(items) == 0 {
 		return
 	}
-	resolved := s.directionOwners(items).resolveEffectiveDirections(items, directions)
+	resolved := s.directionLeaderOwners(items).resolveEffectiveDirections(items, directions)
 	for i := range items {
 		dirID := resolved[items[i].ID]
 		items[i].EffectiveDirectionID = dirID

@@ -710,6 +710,6 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	}
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.physicalAliases), func(directions map[string]string) map[string]string {
 		items := s.treeTodos()
-		return s.directionOwners(items).resolveEffectiveDirections(items, directions)
+		return s.directionLeaderOwners(items).resolveEffectiveDirections(items, directions)
 	}), nil
 }
