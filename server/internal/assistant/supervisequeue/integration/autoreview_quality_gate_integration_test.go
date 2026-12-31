@@ -274,6 +274,9 @@ type autoReviewHub struct {
 	snapshots       int
 	sends           []recordedSend
 	logs            []string
+	review          *proto.GitReview // what git.review answers instead of the default change
+	reviewErr       error
+	snapshotErr     error
 	startErr        error
 	sendErr         error
 	startModel      string
@@ -344,6 +347,10 @@ func (h *autoReviewHub) DeviceCall(ctx context.Context, call assistant.DeviceCal
 		}
 		return json.Marshal(proto.WorktreeStatus{Path: in.Cwd})
 	case "git.review":
+		if h.reviewErr != nil || h.review != nil {
+			raw, _ := json.Marshal(h.review)
+			return raw, h.reviewErr
+		}
 		return json.Marshal(proto.GitReview{
 			Root:  arWorktree,
 			Scope: proto.ReviewBranch,
@@ -362,6 +369,9 @@ func (h *autoReviewHub) DeviceCall(ctx context.Context, call assistant.DeviceCal
 		return json.Marshal(map[string]any{"launchers": h.launchers})
 	case "worktree.snapshot":
 		h.snapshots++
+		if h.snapshotErr != nil {
+			return nil, h.snapshotErr
+		}
 		entered, release := h.snapshotEntered, h.releaseSnapshot
 		if entered != nil || release != nil {
 			h.snapshotEntered = nil

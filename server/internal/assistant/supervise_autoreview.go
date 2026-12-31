@@ -277,19 +277,16 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 	effLauncher, effModel, _ := codereview.EffectiveLaunchModel(target, resolved)
 	effEffort := cmp.Or(resolved.Effort, target.Effort)
 	recordedModel := cmp.Or(codereview.CleanModelID(effModel), codereview.CleanModelID(sel.Reviewer().Model()))
+	sfKey := codereview.BuildKey(wireids.MachineID(run.MachineID), cmp.Or(rev.Root, repoRoot), *rev, effLauncher, effModel, effEffort, target.Permission)
 	if !s.updateAutoReview(ctx, todoID, run.ID, func(a *AutoReview) {
 		a.Launcher, a.Model, a.Effort = effLauncher, recordedModel, effEffort
 		a.WorkerLauncher, a.WorkerModel, a.SameModelWarning = workerID.Launcher(), workerID.Model(), sel.SameModelWarning()
-		a.RepoRoot = cmp.Or(run.RepoRoot, a.RepoRoot)
-		if len(otherRepos) > 0 {
-			a.OtherRepos = append([]string(nil), otherRepos...)
-		}
+		a.RecordChange(run.RepoRoot, otherRepos, sfKey, *rev)
 	}) {
 		return
 	}
 
 	coord := s.codeReviewCoord()
-	sfKey := codereview.BuildKey(wireids.MachineID(run.MachineID), cmp.Or(rev.Root, repoRoot), *rev, effLauncher, effModel, effEffort, target.Permission)
 	fl, waiterID, isLeader := coord.Flights().Acquire(sfKey)
 	if !isLeader {
 		if !s.updateAutoReview(ctx, todoID, run.ID, func(a *AutoReview) { a.DedupJoined = true }) {

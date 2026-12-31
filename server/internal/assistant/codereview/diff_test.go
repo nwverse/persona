@@ -152,3 +152,25 @@ func TestDiffDigestAndBuildKey(t *testing.T) {
 		t.Fatalf("unexpected key fields: %+v", k1)
 	}
 }
+
+func TestDiffStat(t *testing.T) {
+	files, added, deleted := codereview.DiffStat(proto.GitReview{Files: []proto.GitReviewFile{
+		{Path: "a.go", Added: 3, Deleted: 1}, {Path: "b.png", Binary: true}, {Path: "c.go", Deleted: 4},
+	}})
+	if files != 3 || added != 3 || deleted != 5 {
+		t.Fatalf("DiffStat = %d files +%d -%d, want 3 files +3 -5", files, added, deleted)
+	}
+	if files, added, deleted = codereview.DiffStat(proto.GitReview{}); files != 0 || added != 0 || deleted != 0 {
+		t.Fatalf("DiffStat of an empty change = %d files +%d -%d", files, added, deleted)
+	}
+}
+
+func TestBuildKeyBeforeTheFirstCommit(t *testing.T) {
+	k := codereview.BuildKey(wireids.MachineID("m1"), "/repo", proto.GitReview{
+		Root: "/repo", Scope: proto.ReviewUncommitted, Base: proto.GitReviewBase{Empty: true},
+		Files: []proto.GitReviewFile{{Path: "a.go", Status: "added", Added: 1, Untracked: true}},
+	}, "codex", "", "", proto.ModePlan)
+	if k.HeadSHA != "" || k.BaseSHA != "empty" || len(k.DiffDigest) != 64 {
+		t.Fatalf("key of a repository without a commit: %+v", k)
+	}
+}

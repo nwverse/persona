@@ -1,10 +1,13 @@
 package book
 
 import (
+	"cmp"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -46,7 +49,28 @@ type AutoReview struct {
 	DedupJoined bool   `json:"dedup_joined,omitempty"`
 	Error       string `json:"error,omitempty"`
 
+	// HeadSHA and the Diff fields record the scope git.review reported when the run collected its input, not that a
+	// reviewer read it: a run that then failed to start or was cancelled keeps them. Nothing decides on them. HeadSHA is
+	// empty before the first commit, DiffDigest also covers uncommitted edits on top of HeadSHA, and the counts are of
+	// the listed files. All are empty on a run that ended before they were recorded and on a ledger stored without them.
+	HeadSHA     string `json:"head_sha,omitempty"`
+	DiffDigest  string `json:"diff_digest,omitempty"`
+	DiffFiles   int    `json:"diff_files,omitempty"`
+	DiffAdded   int    `json:"diff_added,omitempty"`
+	DiffDeleted int    `json:"diff_deleted,omitempty"`
+
 	WorkerSessionID string `json:"-"`
+}
+
+// RecordChange records what the run was given to review: the repository it resolved to (repoRoot, empty when it is the
+// run's own folder), the other changed ones it leaves out, and the change's identity in key and size in rev.
+func (a *AutoReview) RecordChange(repoRoot string, otherRepos []string, key assistantwire.CodeReviewKey, rev proto.GitReview) {
+	a.RepoRoot = cmp.Or(repoRoot, a.RepoRoot)
+	if len(otherRepos) > 0 {
+		a.OtherRepos = slices.Clone(otherRepos)
+	}
+	a.HeadSHA, a.DiffDigest = key.HeadSHA, key.DiffDigest
+	a.DiffFiles, a.DiffAdded, a.DiffDeleted = codereview.DiffStat(rev)
 }
 
 func (a *AutoReview) ViewInput(todoID string, now time.Time) assistantwire.AutoReviewViewInput {

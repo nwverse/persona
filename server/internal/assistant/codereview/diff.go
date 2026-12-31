@@ -201,6 +201,14 @@ func DiffDigest(r proto.GitReview) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// DiffStat counts the files r lists and their added and deleted lines.
+func DiffStat(r proto.GitReview) (files, added, deleted int) {
+	for _, f := range r.Files {
+		added, deleted = added+f.Added, deleted+f.Deleted
+	}
+	return len(r.Files), added, deleted
+}
+
 // BuildKey constructs the canonical cross-path Singleflight deduplication key for one GitReview and reviewer target.
 func BuildKey(machineID wireids.MachineID, repoRoot string, rev proto.GitReview, launcher, model, effort, permission string) assistantwire.CodeReviewKey {
 	baseSHA := cmp.Or(strings.TrimSpace(rev.Base.Hash), strings.TrimSpace(rev.Base.Short))
