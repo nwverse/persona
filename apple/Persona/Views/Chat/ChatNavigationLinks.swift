@@ -319,7 +319,7 @@ extension ChatView {
         let parts = c.percentEncodedPath.split(separator: "/").compactMap { String($0).removingPercentEncoding }
         switch c.host {
         case "task" where parts.count == 1:
-            TasksStore.shared.detailTask = parts[0]
+            TaskNavigationRouter.shared.openTask(parts[0])
             return true
         case "kb" where parts.count >= 2 && KBKind(rawValue: parts[0]) != nil:
             let id = parts.dropFirst().joined(separator: "/")

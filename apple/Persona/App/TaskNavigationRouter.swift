@@ -29,21 +29,54 @@ final class TaskNavigationRouter {
     var openAfterBoard: String?
     var openAgentAfterBoard: SessionKey?
 
-    init() {}
+    /// Resolves the direct full-screen Agent `SessionKey` for a task ID when opening a conversation subtask on iOS.
+    /// Defaults to `TasksStore.shared.directAgentKey(forTaskID:)`; tests inject their own closure to stay isolated.
+    @ObservationIgnored private let resolveDirectAgent: @MainActor (String) -> SessionKey?
+    /// Whether tapping a task or standalone Agent from a conversation pushes the full-screen Agent `ChatView` directly.
+    /// True on iOS (matching web's full-page hand-off), false elsewhere.
+    @ObservationIgnored private let pushesDirectAgent: Bool
+
+    #if os(iOS)
+    static let defaultPushesDirectAgent = true
+    #else
+    static let defaultPushesDirectAgent = false
+    #endif
+
+    init(
+        pushesDirectAgent: Bool = TaskNavigationRouter.defaultPushesDirectAgent,
+        resolveDirectAgent: (@MainActor (String) -> SessionKey?)? = nil
+    ) {
+        self.pushesDirectAgent = pushesDirectAgent
+        self.resolveDirectAgent = resolveDirectAgent ?? { TasksStore.shared.directAgentKey(forTaskID: $0) }
+    }
 
     /// Whether either a task or standalone agent detail route is pending.
     var hasPendingDetail: Bool {
         detailTask != nil || detailAgent != nil
     }
 
-    /// Opens a task's detail sheet / pushed detail page, clearing any stale dispatch Agent selection.
+    /// Opens a conversation subtask: on iOS, pushes its most pressing active Agent full-screen when eligible (not
+    /// awaiting personal `user_check` verification and has an active Agent); otherwise opens the task detail fallback.
     func openTask(_ id: String) {
-        detailTask = id
+        if pushesDirectAgent, let key = resolveDirectAgent(id) {
+            expand(key)
+        } else {
+            fullAgent = nil
+            detailAgent = nil
+            detailTask = id
+        }
     }
 
-    /// Opens a standalone Agent's detail sheet / pushed detail page.
+    /// Opens a standalone Agent from a conversation: on iOS pushes its full-screen Agent page directly onto the
+    /// Assistant stack; elsewhere opens the detail sheet / pushed detail page.
     func openAgent(_ key: SessionKey) {
-        detailAgent = key
+        if pushesDirectAgent {
+            expand(key)
+        } else {
+            fullAgent = nil
+            detailTask = nil
+            detailAgent = key
+        }
     }
 
     /// Dismisses any active task or standalone Agent detail selection.
@@ -81,15 +114,16 @@ final class TaskNavigationRouter {
         showBoard = false
     }
 
-    /// Promotes any board-picked task or Agent into the active detail selection once the board dismisses.
+    /// Promotes any board-picked task or Agent once the board dismisses, following the same direct-Agent routing rules
+    /// as `openTask(_:)` and `openAgent(_:)`.
     func promoteAfterBoardDismissal() {
         if let id = openAfterBoard {
             openAfterBoard = nil
-            detailTask = id
+            openTask(id)
         }
         if let key = openAgentAfterBoard {
             openAgentAfterBoard = nil
-            detailAgent = key
+            openAgent(key)
         }
     }
 

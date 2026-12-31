@@ -28,18 +28,19 @@ final class TaskPageBackTests: XCTestCase {
         try pushed([], name: "header")
     }
 
-    /// A phone's sheet: its header's ✕ alone, no system bar.
-    @MainActor func testOnAPhoneTheSheetHasOneClose() throws {
+    /// On a phone, tapping an active subtask pushes the full-screen Agent page directly with one Back button leading
+    /// back to the main chat (no task sheet wrapper).
+    @MainActor func testOnAPhoneActiveSubtaskPushesFullAgentWithOneBack() throws {
         let app = launch([])
-        guard app.windows.firstMatch.frame.width < 700 else { throw XCTSkip("a sheet in compact width only") }
+        guard app.windows.firstMatch.frame.width < 700 else { throw XCTSkip("compact phone layout only") }
         openView(app)
-        let close = app.buttons.matching(NSPredicate(format: "label IN %@", ["关闭", "Close"]))
-        XCTAssertTrue(close.firstMatch.waitForExistence(timeout: 10), "no ✕ on the sheet:\n\(app.debugDescription)")
-        XCTAssertEqual(close.count, 1, "one ✕ on the sheet")
-        XCTAssertEqual(backs(app).count, 0, "no system bar's back over the sheet's header")
-        shot(app, "task-sheet-phone")
-        close.firstMatch.tap()
-        XCTAssertTrue(chat(app).waitForExistence(timeout: 10), "✕ did not lead back to the main chat")
+        let back = backs(app)
+        XCTAssertTrue(back.firstMatch.waitForExistence(timeout: 10), "no Back button on the pushed Agent page:\n\(app.debugDescription)")
+        XCTAssertEqual(back.count, 1, "one Back button on the pushed Agent page")
+        XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label IN %@", ["关闭", "Close"])).count, 0, "no sheet close button on the pushed Agent page")
+        shot(app, "task-agent-phone")
+        back.firstMatch.tap()
+        XCTAssertTrue(chat(app).waitForExistence(timeout: 10), "Back did not lead back to the main chat")
     }
 
     // MARK: -
