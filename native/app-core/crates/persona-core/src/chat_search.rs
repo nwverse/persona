@@ -49,6 +49,8 @@ struct Message {
 #[derive(Deserialize)]
 struct Injected {
     kind: String,
+    // Older records may identify an injection without carrying a display line. Never use raw text.
+    #[serde(default)]
     line: String,
     detail: Option<String>,
 }
@@ -60,6 +62,7 @@ struct Source {
 
 #[derive(Deserialize)]
 struct Task {
+    #[serde(default)]
     title: String,
     detail: Option<String>,
     status: Option<String>,
@@ -124,9 +127,6 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
         return Err("invalid message provenance");
     }
     let mut out = Projection::default();
-    if item.withdrawn {
-        return Ok(out);
-    }
     let text = item.text.as_deref().unwrap_or_default();
     match item.kind.as_str() {
         "text" if item.role == "user" => {
@@ -143,7 +143,7 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
             let (visible, reply) = assistant::card_text(text);
             out.add(Group::Text, &visible);
             if item.role == "assistant" {
-                out.keep(plain::search_plain(&reply));
+                out.keep(plain::search_plain(&reply)?);
             }
         }
         "thinking" => out.add(Group::Thinking, text),
@@ -170,6 +170,10 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
                 task.status.as_deref().unwrap_or_default(),
             ]),
         );
+    }
+    // Withdrawn items stay in transcript history and IndexText, but Android has no visible row.
+    if item.withdrawn {
+        out.fields.clear();
     }
     Ok(out)
 }

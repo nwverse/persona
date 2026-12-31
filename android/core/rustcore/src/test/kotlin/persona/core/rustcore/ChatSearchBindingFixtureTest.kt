@@ -45,6 +45,9 @@ class ChatSearchBindingFixtureTest {
         val image = """{"id":"m","seq":1,"kind":"image","role":"user"}"""
         assertEquals(Json.parseToJsonElement("""{"fields":[],"index":null}"""),
             Json.parseToJsonElement(NativeBridge.projectChatSearch(image)))
+        val legacy = """{"id":"m","seq":1,"kind":"text","role":"user","text":"raw","injected":{"kind":"notice"}}"""
+        assertEquals(Json.parseToJsonElement("""{"fields":[],"index":null}"""),
+            Json.parseToJsonElement(NativeBridge.projectChatSearch(legacy)))
         for (bad in listOf("not JSON", "[]", "{}", """{"item":$image}""",
             """{"id":"m","seq":1,"kind":"text","role":"user","injected":["system","hidden",null]}""",
             """{"id":"m","seq":1,"kind":"text","role":"user","text":1}""",

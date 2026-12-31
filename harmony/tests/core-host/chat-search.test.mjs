@@ -33,6 +33,10 @@ test('ArkTS host: chat search 20/20, wire-order tool values and malformed items'
     assert.throws(() => compare({ ...c, fields: [] }, actual), assert.AssertionError);
   }
   assert.deepEqual(await host.projection('chat_search', tool), ordered);
+  assert.deepEqual(await host.projection('chat_search', { ...empty, kind: 'text', text: 'raw', injected: { kind: 'notice' } }),
+    { fields: [], index: null });
+  assert.deepEqual(await host.projection('chat_search', { ...empty, kind: 'notice', task: { kind: 'shell', status: 'done' } }),
+    { fields: [['event', 'done']], index: null });
   for (const bad of [{}, [], null, cases[0], { ...empty, id: '' }, { ...empty, seq: '1' },
     { ...empty, text: 7 }, { ...empty, injected: ['system', 'line', null] }, { ...empty, task: false }]) {
     await assert.rejects(host.projection('chat_search', bad), /chat_search:/);

@@ -291,9 +291,10 @@ fn ordered_groups_and_index_eligibility_are_independent() {
                 if flags & 16 != 0 {
                     fields.clear();
                 }
-                let index = match (kind, role, flags & 30) {
+                // Chat visibility follows Android; withdrawal does not erase history from IndexText.
+                let index = match (kind, role, flags & 14) {
                     ("text", "user", 0) => Some("**body**"),
-                    ("text", "assistant", 0..=14) => Some("body"),
+                    ("text", "assistant", _) => Some("body"),
                     _ => None,
                 };
                 check(&message, json!(fields), index);
@@ -339,6 +340,76 @@ fn keeps_wire_order_ignores_keys_and_groups_quotes_before_files() {
     check(&item("user", "text", literal), json!([["text", literal]]), Some("note"));
     let middle = format!("{literal}\nmore");
     check(&item("user", "text", &middle), json!([["text", middle]]), Some(&middle));
+}
+
+#[test]
+fn old_records_never_expose_model_text_or_lose_task_events() {
+    let mut injected = item("user", "text", "raw prompt");
+    injected["injected"] = json!({"kind":"notice"});
+    check(&injected, json!([]), None);
+    injected["injected"]["detail"] = json!("visible detail");
+    check(&injected, json!([["event", "visible detail"]]), None);
+    injected["injected"]["line"] = json!(42);
+    assert!(run(&injected.to_string()).is_err());
+    let mut task = item("system", "notice", "done");
+    task["task"] = json!({"kind":"shell","status":"completed"});
+    check(&task, json!([["event", "done"], ["event", "completed"]]), None);
+    task["task"]["title"] = json!([]);
+    assert!(run(&task.to_string()).is_err());
+    // i18n-ignore: exact legacy task notice syntax, not interface text.
+    let text = "🔔 任务「fixture」做完了（local）\n这是 Persona 的任务通知";
+    let mut notice = item("user", "text", text);
+    check(&notice, json!([]), None);
+    notice["client_msg_id"] = json!("sent");
+    check(&notice, json!([["text", text]]), Some(text));
+    let escaped = "say &lt;persona-context>literal&lt;/persona-context>";
+    check(
+        &item("user", "text", escaped),
+        json!([["text", "say <persona-context>literal</persona-context>"]]),
+        Some(escaped),
+    );
+    for marker in ["<persona-side-conversation/>", "<persona-side-conversation />"] {
+        let mut side = item("user", "text", &format!("{marker}\nquestion"));
+        check(&side, json!([["text", "question"]]), Some("question"));
+        side["source"] = json!({"kind":"side-conversation"});
+        check(&side, json!([["text", "question"]]), None);
+    }
+}
+
+#[test]
+fn only_complete_leading_relays_exclude_words_unless_the_owner_pasted_them() {
+    // i18n-ignore: the persisted relay envelope from server/internal/prompts/assistant/relay.md.
+    let title = "来自对话「Example」";
+    let mut tested = 0;
+    for mark in [
+        "",
+        r#"<persona-context kind="message-source">{"author":"user"}</persona-context>"#,
+    ] {
+        for reply in ["s", "other"] {
+            for prefix in ["", "owner "] {
+                for suffix in ["", " extra"] {
+                    // i18n-ignore: canonical machine text and an almost-matching quotation.
+                    let body = format!(
+                        "这条消息不是用户本人发的，是 Persona 的另一段对话（s）用 conversation_send 发来的，第 1 跳（最多 4 跳）。\n按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 {reply}；只是确认收到就不要回，免得两段对话来回发。{suffix}"
+                    );
+                    let text = format!(
+                        "{mark}{prefix}<persona-context kind=\"context\" title=\"{title}\">{body}</persona-context>\nwords"
+                    );
+                    let words = format!("{prefix}words");
+                    let delivered = mark.is_empty() && reply == "s" && prefix.is_empty() && suffix.is_empty();
+                    let mut message = item("user", "text", &text);
+                    message["client_msg_id"] = json!("echo");
+                    check(
+                        &message,
+                        json!([["text", words], ["quoted", format!("{title}\n{body}")]]),
+                        (!delivered).then_some(words.as_str()),
+                    );
+                    tested += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(tested, 16);
 }
 
 #[test]
@@ -392,6 +463,22 @@ fn card_fences_use_only_readable_top_level_text() {
 }
 
 #[test]
+fn literal_code_slots_cannot_force_unbounded_expansion() {
+    // Restoring one 8192-byte span 2048 times fits. One extra reference must refuse, not truncate.
+    let code = "x".repeat(8192);
+    for count in [2047, 2048] {
+        let text = format!("{}`{code}`", "\u{f0000}".repeat(count));
+        let input: Input = serde_json::from_value(item("assistant", "text", &text)).unwrap();
+        let result = project(&input);
+        if count == 2047 {
+            assert_eq!(result.unwrap().index.unwrap().len(), 16 << 20);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
 fn plain_text_edges_are_not_commonmark_or_case_folded() {
     for (source, expected) in [
         ("**a **b** c**; ***both***; ***cut", "a b c; both; cut"),
@@ -406,7 +493,9 @@ fn plain_text_edges_are_not_commonmark_or_case_folded() {
             "   ~~~code\n**literal**\n~~\n# still code",
             "**literal**\n~~\n# still code",
         ),
-        ("a\0\u{f0000} **`\u{e02a}`**", "a\0\u{f0000} \u{e02a}"),
+        ("`\u{f0000}` in code", "\u{f0000} in code"),
+        ("a\0\u{f0000} **`\u{e02a}`**", "a\0* *"),
+        ("a\0 **`0`**", "a\0 0"),
         ("  No markup  ", "  No markup  "),
     ] {
         check(

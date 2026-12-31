@@ -229,9 +229,16 @@ array and a null index. Only user words and assistant replies enter the index. T
 contexts, file names, thinking, tool names, string values in tool input order, tool output and events. As in
 [the shared contract](../../spec/fixtures/chat-search/README.md), the hub supplies `injected.line` and any detail;
 this projection does not translate legacy prompts, cut snippets, search history or persist an index.
+A missing line on an older injection never makes its model prompt searchable. An explicit source or a complete
+leading relay with matching conversation IDs prevents indexing; an owner mark protects a pasted relay.
+Withdrawn items have no in-chat fields on Android, but still participate in the hub's history index. Escaped
+literal context tags are restored for the bubble only. On older messages without a source, the Web client's
+hidden side-conversation marker is removed before either output so it cannot enter a snippet.
 
 The assistant field keeps its Markdown. The index follows the hub's line-based `searchPlain`, including clipped
-bold, expressions and literal code. It shares delimiter matching with `markdown` and card label recovery with
+bold, expressions and literal code. Restored code spans share a byte budget of 16 MiB or the input size,
+whichever is greater, so repeated reserved characters cannot expand a small item without limit.
+It shares delimiter matching with `markdown` and card label recovery with
 `session_search`, not the rendering tree or session search's case folding. For cards without fallback text,
 the field omits the payload as on Web; the index keeps the hub placeholder. Tool inputs must be decoded from
 wire JSON, not a key-sorted map.

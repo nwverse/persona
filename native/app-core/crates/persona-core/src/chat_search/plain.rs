@@ -8,11 +8,14 @@ use regex_lite::{Captures, Regex};
 
 use crate::markdown_syntax::closing_backtick_run;
 
-pub(super) fn search_plain(md: &str) -> String {
-    // The hub returns an unmarked reply as-is, including its surrounding space.
+pub(super) fn search_plain(md: &str) -> Result<String, &'static str> {
+    // The hub leaves plain text alone, including its surrounding space.
     if !md.bytes().any(|b| b"*_`#>[~|-+!<\\0123456789".contains(&b)) {
-        return md.to_owned();
+        return Ok(md.to_owned());
     }
+    // Normally each code span is restored at most once. Literal occurrences of the hub's
+    // reserved code points can also name spans. Bound their total expansion per message.
+    let mut code_budget = md.len().max(16 << 20);
     let mut fence: Option<&str> = None;
     let mut lines = Vec::new();
     for mut line in md.split('\n') {
@@ -52,37 +55,32 @@ pub(super) fn search_plain(md: &str) -> String {
                 .map(str::trim)
                 .collect::<Vec<_>>()
                 .join(" ");
-            lines.push(inline(&row));
+            lines.push(inline(&row, &mut code_budget)?);
         } else {
-            lines.push(inline(line));
+            lines.push(inline(line, &mut code_budget)?);
         }
     }
-    lines.join("\n").trim().to_owned()
+    Ok(lines.join("\n").trim().to_owned())
 }
 
-// Protect escapes before scanning backticks. Unlike a single private-use scalar per span, these
-// non-word tokens cannot collide with source characters (including NUL) or run out of scalars.
-fn token(saved: &mut Vec<String>, value: String) -> String {
-    let slot = saved.len();
-    saved.push(value);
-    format!("\0{slot}\0")
-}
+// Use the same single-rune stand-ins as searchInline. A code span can be surrounded by markup
+// but must be opaque to it, including when it contains the code placeholder itself.
+const ESCAPED: u32 = 0xe000;
+const CODE: u32 = 0xf0000;
 
-fn restore(text: String, saved: &[String]) -> String {
-    if !text.contains('\0') {
-        return text;
+fn unescape(c: char) -> char {
+    match (c as u32).checked_sub(ESCAPED) {
+        Some(ascii @ 0..128) => ascii as u8 as char,
+        _ => c,
     }
-    pattern!(r"\x00([0-9]+)\x00")
-        .replace_all(&text, |m: &Captures<'_>| {
-            saved[m[1].parse::<usize>().expect("generated slot")].as_str()
-        })
-        .into_owned()
 }
 
-fn inline(line: &str) -> String {
+fn inline(line: &str, code_budget: &mut usize) -> Result<String, &'static str> {
     let mut saved = Vec::new();
-    let escaped = pattern!(r"\\[\\`*_{}\[\]()#+\-.!|>~<]|\x00").replace_all(line, |m: &Captures<'_>| {
-        token(&mut saved, m[0].strip_prefix('\\').unwrap_or(&m[0]).to_owned())
+    let escaped = pattern!(r"\\[\\`*_{}\[\]()#+\-.!|>~<]").replace_all(line, |m: &Captures<'_>| {
+        char::from_u32(ESCAPED + u32::from(m[0].as_bytes()[1]))
+            .unwrap()
+            .to_string()
     });
     let mut text = if escaped.contains('`') {
         mask_code(&escaped, &mut saved)
@@ -117,7 +115,18 @@ fn inline(line: &str) -> String {
             replace(&mut text, re, replacement);
         }
     }
-    restore(text, &saved)
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if let Some(code) = (c as u32).checked_sub(CODE).and_then(|i| saved.get(i as usize)) {
+            *code_budget = code_budget
+                .checked_sub(code.len())
+                .ok_or("chat search code expansion limit")?;
+            out.push_str(code);
+        } else {
+            out.push(unescape(c));
+        }
+    }
+    Ok(out)
 }
 
 fn replace(text: &mut String, pattern: &Regex, replacement: &str) {
@@ -146,8 +155,9 @@ fn mask_code(line: &str, saved: &mut Vec<String>) -> String {
         if code.starts_with(&[' ']) && code.ends_with(&[' ']) && code.iter().any(|&c| c != ' ') {
             code = &code[1..code.len() - 1];
         }
-        let literal = restore(code.iter().collect(), saved);
-        out.push_str(&token(saved, literal));
+        // Go's WriteRune emits the replacement character when all reserved scalars are used.
+        out.push(char::from_u32(CODE + saved.len() as u32).unwrap_or(char::REPLACEMENT_CHARACTER));
+        saved.push(code.iter().copied().map(unescape).collect());
         at = end + n;
     }
     out

@@ -7,16 +7,17 @@ use serde_json::Value;
 
 use super::{Group, Message, Projection, lines};
 use crate::{
-    compat::{CONTEXT_TAGS, FILE_TAGS},
+    cache_window::automatic_prompt,
+    compat::{CONTEXT_TAGS, message_namespaces},
     turns,
 };
 
 pub(super) fn project(item: &Message, raw: &str, out: &mut Projection) {
-    // A supervision template without its hub line is not searchable as raw owner prose. A
-    // protected paste or a client-authored input is never classified by matching its words.
+    // Reuse the core's exact old-hub templates. Without a display line, never use model prose
+    // as a fallback. A protected paste or client-authored input is not an injection.
     if item.client_msg_id.as_deref().unwrap_or_default().is_empty()
         && item.from.as_deref().unwrap_or_default().is_empty()
-        && turns::supervision_template(turns::leading_context_stripped(raw))
+        && automatic_prompt(raw)
         && !turns::protects_user(raw)
     {
         return;
@@ -25,8 +26,8 @@ pub(super) fn project(item: &Message, raw: &str, out: &mut Projection) {
     let mut parts = Parts::default();
     let text = parts.contexts(&text);
     let files = pattern!(&format!(
-        r"<(?:{0})\b([^>]*?)/?>(?:\s*</(?:{0})>)?",
-        FILE_TAGS.join("|")
+        r"<(?:{0})-file\b([^>]*?)/?>(?:\s*</(?:{0})-file>)?",
+        message_namespaces().join("|")
     ));
     let text = files.replace_all(&text, |m: &Captures<'_>| {
         let attrs = Attributes::parse(&m[1]);
@@ -49,6 +50,7 @@ pub(super) fn project(item: &Message, raw: &str, out: &mut Projection) {
     let text = pattern!(r"(?s)<attached_images>.*?</attached_images>").replace_all(&text, "");
     let text = pattern!(r"\[Image #\d+\]\s?").replace_all(&text, "");
     let text = without_anchors(&text);
+    let text = pattern!(r"<persona-side-conversation\s*/>[^\S\n]*\n?").replace_all(&text, "");
     let words = text.trim();
     let mut visible = words;
     let mut index = words;
@@ -63,9 +65,7 @@ pub(super) fn project(item: &Message, raw: &str, out: &mut Projection) {
             visible = &words[..tag.get(0).unwrap().start()];
         }
     }
-    let visible = unescape_tags(visible);
-    let visible = pattern!(r"<persona-side-conversation\s*/>[^\S\n]*\n?").replace_all(&visible, "");
-    out.add(Group::Text, visible.trim());
+    out.add(Group::Text, &unescape_tags(visible));
     for quote in parts.quoted {
         out.add(Group::Quoted, &quote);
     }
@@ -97,7 +97,11 @@ fn without_anchors(text: &str) -> Cow<'_, str> {
 
 fn unescape_tags(text: &str) -> Cow<'_, str> {
     // Restore escaped literal tags only after extracting real wrappers.
-    pattern!(&format!(r"&lt;(/?(?:{}|attached_images)\b)", CONTEXT_TAGS.join("|"))).replace_all(text, "<$1")
+    pattern!(&format!(
+        r"(?i)&lt;(\s*/?\s*(?:{}|attached_images)\b)",
+        CONTEXT_TAGS.join("|")
+    ))
+    .replace_all(text, "<$1")
 }
 
 #[derive(Default)]
@@ -137,6 +141,9 @@ impl Parts {
                     });
                 }
             } else if !attrs.hidden() {
+                if !source_seen && outside.trim().is_empty() && attrs.is_relay(body) {
+                    self.delivered = true;
+                }
                 let body = unescape_tags(body);
                 self.quoted.push(lines(&[&attrs.title, &without_anchors(&body)]));
             }
@@ -176,6 +183,24 @@ impl Attributes {
             }
         }
         attrs
+    }
+
+    /// A matching title alone is not provenance. Check the complete persisted envelope and
+    /// require the destination of the reply to match the sender (prompts.ParseRelaySource).
+    fn is_relay(&self, body: &str) -> bool {
+        // i18n-ignore: protocol text from server/internal/prompts/assistant/relay.md.
+        if self.kind != "context" || !self.title.starts_with("来自对话「") || !self.title.ends_with('」') {
+            return false;
+        }
+        // i18n-ignore: match both versions of the relay template, never ordinary quoted prose.
+        let relay = pattern!(&format!(
+            concat!(
+                r"^这条消息不是用户本人发的，是 (?:{}) 的另一段对话（([^\s（）]+)）用 [a-z][a-z0-9_]* 发来的，第 [0-9]+ 跳（最多 [0-9]+ 跳）。\n",
+                r"按里面说的做。要把结果告诉那段对话就用 conversation_send 发回 ([^\s；]+)；只是确认收到就不要回，免得两段对话来回发。$"
+            ),
+            crate::compat::relay_products().join("|")
+        ));
+        relay.captures(body).is_some_and(|m| m[1] == m[2])
     }
 
     fn hidden(&self) -> bool {
