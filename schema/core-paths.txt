@@ -80,6 +80,7 @@ headless apple/Packages/PersonaAssistant
 headless apple/Packages/PersonaChat
 headless apple/Packages/PersonaClientInfo
 headless apple/Packages/PersonaCore
+headless apple/Packages/PersonaDesign
 headless apple/Packages/PersonaTerminalVT
 headless apple/Packages/PersonaKit
 headless apple/Packages/TasksKernel/Sources/TasksKernel

@@ -1450,6 +1450,7 @@ apple apple/Packages/PersonaAssistant core
 apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
+apple apple/Packages/PersonaDesign core
 apple apple/Packages/PersonaInputKit core
 apple apple/Packages/PersonaIntegrations core
 apple apple/Packages/PersonaKit core

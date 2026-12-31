@@ -48,6 +48,7 @@ class AppleLinuxCITests(unittest.TestCase):
             "run_swift_package PersonaSettings",
             "run_swift_package PersonaChat 300",
             "run_swift_package PersonaAssistant 300",
+            "run_swift_package PersonaDesign 300 -Xswiftc -strict-concurrency=complete",
             "run_swift_package PersonaAgentSwitch",
             "run_swift_package PersonaIntegrations",
             "run_swift_package TasksKernel",

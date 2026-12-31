@@ -185,6 +185,12 @@ class AppleDesignRuleTests(unittest.TestCase):
         for rel in sorted(GLASS_FILES | {SECRET_ENTRY, UI_TEST_STYLE}):
             self.assertTrue((ROOT / rel).is_file(), f"{rel} moved: update the allow-list in this file")
 
+    def test_design_package_is_scanned_without_the_host_style_exemption(self):
+        source = "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift"
+        self.assertIn(source, swift_files())
+        self.assertEqual(findings(source, "switch AppStyle.current {"),
+                         [("app-style-branch", 1), ("app-style-read", 1)])
+
     def test_glass(self):
         page = "apple/Persona/Views/X.swift"
         self.assertEqual(findings(page, "content.glassEffect(.clear, in: shape)"), [("direct-glass", 1)])

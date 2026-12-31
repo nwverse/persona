@@ -8237,6 +8237,9 @@ class VerifyTests(unittest.TestCase):
         path = "apple/Packages/PersonaKit/Sources/PersonaKit/StreamChunks.swift"
         with patch.object(pr_watch_verify, "checked", return_value="+chunks.removeFirst()\n"):
             self.assertTrue(pr_watch_verify.non_ui_apple_change(".", SHA_BASE, SHA_A, [path]))
+        design = "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift"
+        with patch.object(pr_watch_verify, "checked", return_value="+public let row: Double = 48\n"):
+            self.assertFalse(pr_watch_verify.non_ui_apple_change(".", SHA_BASE, SHA_A, [design]))
         for changed in ("+import SwiftUI\n+struct ChunkView: View {}", "+Text(localized: \"Ready\")",
                         "+NavigationStack { Content() }", "+.sheet(isPresented: $shown) { Content() }",
                         "+.padding(8)", "+Image(systemName: \"checkmark\")"):

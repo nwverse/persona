@@ -343,6 +343,10 @@ class SourceKeysTest(unittest.TestCase):
         self.assertIn("Chinese/Japanese source literal", problems[0])
         self.assertIn("localized key not in Localizable", problems[1])
 
+    def test_design_package_sources_still_get_the_shared_source_checks(self):
+        source = ROOT / 'apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift'
+        self.assertIn(str(source), apple_l10n.source_files())
+
     def test_chinese_catalog_membership_never_excuses_a_source_literal(self):
         problems = self.check_source('Text("打开")', ("打开",))
         self.assertEqual(len(problems), 1)

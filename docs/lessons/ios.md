@@ -3863,7 +3863,10 @@ stayed red until another lane noticed.
 - Run it before merging any Swift change. The whole `PersonaTests` bundle costs a heavy-lock ticket, so for
   a pre-merge check replicate the test instead: its regexes are `TokenRatchetTests.metrics` and its counts
   are `TokenBaseline.json` beside it — run each regex over the files the branch changed under
-  `apple/{Persona,Modules,PersonaWatch,Shared}` and compare with the baseline.
+  `apple/{Persona,Modules,PersonaWatch,Shared,Packages/PersonaDesign/Sources}` and compare with the baseline.
+- A package can ship design values without importing SwiftUI (#50991). Moving them from `Shared/Design` keeps
+  automatic isolation and style scans but needs explicit token scan roots and path triggers. Check which targets
+  compile the adapter: the watch app and both shares do, but widgets list individual files.
 - Land **exactly** on the baseline. A count above it fails with "use Theme tokens"; a count *below* it fails
   too and asks for `TokenBaseline.json` to be deleted, regenerated and committed in the same PR, so a
   cleanup that happens to remove one more literal than planned turns into extra work.

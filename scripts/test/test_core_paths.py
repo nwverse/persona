@@ -22,6 +22,7 @@ SAMPLES = {
         "android/core/moduleapi/src/main/kotlin/A.kt", "native/app-core/Cargo.toml",
         "apple/Packages/PersonaAppCore/Sources/PersonaAppCore/HintWindow.swift",
         "apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift",
+        "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift",
         "apple/Packages/PersonaWire/Sources/PersonaWire/Wire.swift", "apple/Packages/PersonaModuleAPI/Package.swift",
         "apple/Persona/App/Modules.swift", "apple/modules.yml", "schema/core-paths.txt", "schema/module-classification.txt",
         "scripts/hooks/merge-pr.sh", ".github/CODEOWNERS", "server/internal/proto/proto.go",

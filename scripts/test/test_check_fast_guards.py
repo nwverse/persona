@@ -292,9 +292,17 @@ class CheckFastGuardSuitesTests(ScriptsRepoTestCase):
                 self.assertEqual(path not in others, "queued: scripts/test/test_apple_dev_build.py" in lines, lines)
                 self.assertFalse([line for line in lines if line.startswith("INFO  no fast check maps to")], lines)
 
+    def test_shared_and_packaged_design_sources_run_the_design_rules(self):
+        self.commit_on_top("scripts/test/test_apple_design_rules.py", PASSING, "base")
+        sources = ["apple/Shared/Design/SidebarMetrics.swift",
+                   "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift"]
+        for path, lines in self.plans(sources).items():
+            self.assertIn("queued: scripts/test/test_apple_design_rules.py", lines, path)
+
     def test_token_inputs_run_the_token_suite(self):
         self.commit_on_top("scripts/assets/test_gen_tokens.py", FAILING, "base")
         for path in ("spec/tokens/dimension.json", "apple/Shared/Design/Theme.swift",
+                     "apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift",
                      "android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"):
             with self.subTest(path=path):
                 self.write(path, "changed\n")
