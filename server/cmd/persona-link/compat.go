@@ -11,17 +11,17 @@ import (
 // Legacy service and executable names retained for automatic migration on upgrade/install
 // and read-only status/uninstall discovery before migration has run.
 const (
-	legacyLinkUnit         = "jarvis-link.service"
-	legacyLinkLabel        = "com.jarvis.link"
-	legacyNodeUnit         = "jarvisd-node.service"
-	transitionalNodeUnit   = "personad-node.service"
-	legacyNodeLabel        = "com.jarvis.node"
-	legacyTaskFile         = "jarvis-link-task.xml"
-	legacyServiceExe       = "jarvis-link-service.exe"
-	legacyDaemonFlag       = "--jarvisd"
-	legacyHubService       = "_jarvis-hub._tcp"
-	legacyLinkBinary       = "jarvis-link"
-	legacyNodeBinary       = "jarvisd"
+	legacyLinkUnit       = "jarvis-link.service"
+	legacyLinkLabel      = "com.jarvis.link"
+	legacyNodeUnit       = "jarvisd-node.service"
+	transitionalNodeUnit = "personad-node.service"
+	legacyNodeLabel      = "com.jarvis.node"
+	legacyTaskFile       = "jarvis-link-task.xml"
+	legacyServiceExe     = "jarvis-link-service.exe"
+	legacyDaemonFlag     = "--jarvisd"
+	legacyHubService     = "_jarvis-hub._tcp"
+	legacyLinkBinary     = "jarvis-link"
+	legacyNodeBinary     = "jarvisd"
 )
 
 func compatibleFlag(a, name string) string {
