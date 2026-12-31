@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchlimit"
@@ -361,7 +362,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	s.finishDispatchA2A(sctx, tracker, started, true, nil)
 	finished = true
 	title = s.nameStartedAgent(sctx, am.ID, started, title)
-	s.nameAgentTabLater(agentTabNameStart(am.ID, started, title, a.Prompt))
+	s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, started, title, a.Prompt))
 	if tracker == nil {
 		s.addDispatched(ctx, dispatchTask{FromMachine: machine, FromSession: session, Machine: s.canonical(am.ID),
 			Session: started.SessionID, Cwd: a.Cwd, Title: title, At: now})

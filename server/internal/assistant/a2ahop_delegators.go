@@ -9,8 +9,6 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -21,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"time"
 )
 
 func (s *Service) a2aConfig(ctx context.Context) assistantwire.A2AConfig {
@@ -455,15 +454,11 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			dev, ok := s.machineByName(ctx, machine)
 			return ok && dev.ID == machine
 		},
-		LogicalExecutionMachine: func(ctx context.Context, machine, session string) string {
-			return s.logicalExecutionMachine(ctx, machine, session)
-		},
-		FleetOn: func() bool { return s.fleetOn() },
-		SessionNow: func(ctx context.Context, machine, session string) (proto.Session, bool, error) {
-			return s.sessionNow(ctx, machine, session)
-		},
+		LogicalExecutionMachine: s.logicalExecutionMachine,
+		FleetOn:                 func() bool { return s.fleetOn() },
+		SessionNow:              s.sessionNow,
 		LogicalPickConversation: func(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
-			return s.logicalPickConversation(ctx, machine, session)
+			return s.logicalHistory().LogicalPickConversation(ctx, machine, session)
 		},
 		// The engine probes this dynamic value for its device notifier and in-turn Signal sink. The logical-history
 		// convergence moved the old physicalDevices accessor behind logicalHistory().
@@ -505,15 +500,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			return a2ahop.SessionPresenceView{Listed: p.listed, Absent: p.absent}
 		},
 		ReceiptRoute: func(machine, session string) a2ahop.ReceiptRouteView {
-			rootMachine, rootSession, hidden := s.logicalHistory().ReceiptRoute(machine, session)
-			if rootMachine != machine || rootSession != session {
-				return a2ahop.ReceiptRouteView{To: a2ahop.Ref{Machine: rootMachine, Session: rootSession}}
-			}
-			// session.get drops a row a newer hub deletion note hides (fleetSessionRow) while the node still lists it.
-			if row, ok := s.nodeSession(machine, session); !hidden && ok {
-				hidden = s.sessionHiddenByHubDeletion(machine, row)
-			}
-			return a2ahop.ReceiptRouteView{Hidden: hidden}
+			return a2ahop.ResolveReceiptRoute(machine, session, s.logicalHistory().ReceiptRoute, s.nodeSession, s.sessionHiddenByHubDeletion)
 		},
 		PendingInteractionsForSession: func(machine, session string) []proto.Interaction {
 			return s.pendingInteractionsForSession(machine, session)

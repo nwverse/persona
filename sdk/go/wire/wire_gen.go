@@ -189,8 +189,11 @@ type ExportedPoint struct {
 	ID          string `json:"id"`
 	Version     int    `json:"version"`
 	Description string `json:"description,omitempty"`
+	// When true, a contribution may name its own HTTP endpoint with invoke_path and the point owner can POST to it
+	// through /api/v1/extensions/<contributor>/<invoke_path>. Default false; other points are unchanged.
+	InvokeHTTP bool `json:"invoke_http,omitempty"`
 	// Each contribution's JSON Schema, in the configuration's subset (docs "Configuration: the form subset"); id is
-	// always there and required.
+	// always there and required. When invoke_http is true, require invoke_path as well.
 	Schema json.RawMessage `json:"schema,omitempty"`
 }
 
@@ -11354,8 +11357,8 @@ type AssistantConversation struct {
 	// The non-main space slug for a space conversation; omitted for the main conversation and direction-leader
 	// conversations, whose space is empty even when they plan work for a space.
 	Space string `json:"space,omitempty"`
-	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
-	// health space; omitted when space has no explicit domain, for the main conversation, for direction-leader
+	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for the
+	// built-in health space, and work for other named spaces; omitted for the main conversation, for direction-leader
 	// conversations, or on older hubs.
 	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation; omitted for the main conversation and
@@ -11403,8 +11406,8 @@ type AssistantSessionPlace struct {
 	// The non-main space slug; omitted for the main conversation and direction-leader conversations, whose space is
 	// empty.
 	Space string `json:"space,omitempty"`
-	// The explicitly configured memory domain of space (work, life, health, or general), or health for the built-in
-	// health space; omitted when space is empty, unset, not found, or on older hubs.
+	// The Hub-resolved memory domain of space (work, life, health, or general): explicit domain when set, health for the
+	// built-in health space, and work for other named spaces; omitted when space is empty, not found, or on older hubs.
 	SpaceDomain string `json:"space_domain,omitempty"`
 	// The bound knowledge-base project slug of a direction-leader conversation.
 	Project string `json:"project,omitempty"`

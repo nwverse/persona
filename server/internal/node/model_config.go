@@ -169,11 +169,6 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	return launcher, modelExecution{Execution: exec}, true
 }
 
-// strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
-func strictProtectedExecution(m modelExecution) bool {
-	return m.Supervision || modelswitch.StrictProtectedExecution(m.Execution)
-}
-
 // --- modelswitch compatibility aliases ---
 // Compatibility aliases for the model-switch rule core moved to
 // node/agentexec/modelswitch. White-box tests and the remaining Node orchestration
@@ -186,6 +181,6 @@ type (
 
 const pendingModelTTL = modelswitch.PendingModelTTL
 
-// modelLook stays root-owned because white-box tests shorten the same variable
+// modelLook stays root-owned because white-box tests doctor.Shorten the same variable
 // the setModel poll loop reads.
 var modelLook = 200 * time.Millisecond

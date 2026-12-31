@@ -233,13 +233,43 @@ func TestCapWindowAndMainWindowOn(t *testing.T) {
 	if got := MainWindowOn(deps, proto.ExternalLauncherPrefix+strings.Repeat("a", 32), 200_000); got != 0 {
 		t.Fatalf("external MainWindowOn = %d, want 0", got)
 	}
-	deps.agent = "codex"
-	if got := MainWindowOn(deps, "codex", 200_000); got != 0 {
-		t.Fatalf("unmanaged codex MainWindowOn = %d, want 0", got)
+	for _, agent := range []string{"codex", "traex"} {
+		deps.agent = agent
+		if got := MainWindowOn(deps, agent, 200_000); got != 0 {
+			t.Fatalf("unmanaged %s MainWindowOn = %d, want 0", agent, got)
+		}
 	}
 	deps.agentErr = errors.New("probe failed")
 	if got := MainWindowOn(deps, "unknown", 200_000); got != 0 {
 		t.Fatalf("errored probe MainWindowOn = %d, want 0", got)
+	}
+}
+
+// The threshold of a window the manager holds the conversation to does not rise with a model that has more, and falls
+// with one that has less. Without one it is the model's, or the launcher's own when that is smaller.
+func TestIdleThresholdFollowsTheModel(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		declared, limit int
+		at, at1M, at200 int
+	}{
+		{"nothing declared, held", 0, 400_000, 300_000, 300_000, 150_000},
+		{"1M declared, held", 1_000_000, 400_000, 300_000, 300_000, 150_000},
+		{"200K declared, held", 200_000, 400_000, 150_000, 150_000, 150_000},
+		{"nothing declared", 0, 0, 150_000, 750_000, 150_000},
+		{"1M declared", 1_000_000, 0, 750_000, 750_000, 150_000},
+	} {
+		window, pinned := sessionassistant.CapWindow(tt.declared, tt.limit, true)
+		p := sessionassistant.CompactPolicy{Window: window, PinWindow: pinned}
+		after := func(reported int) int {
+			if next, changed := FollowWindow(p.DeclaredWindow(), p.IdleThreshold(), reported); changed {
+				return next
+			}
+			return p.IdleThreshold()
+		}
+		if got := [3]int{p.IdleThreshold(), after(1_000_000), after(200_000)}; got != [3]int{tt.at, tt.at1M, tt.at200} {
+			t.Errorf("%s: %v, want %v", tt.name, got, [3]int{tt.at, tt.at1M, tt.at200})
+		}
 	}
 }
 
@@ -338,11 +368,11 @@ func (d *fakeSettingsDoc) Marshal() ([]byte, error) {
 }
 
 type fakeCompactionSettingsDeps struct {
-	origin      string
-	visitor     bool
-	memoryOff   bool
-	memDir      string
-	writtenData []byte
+	origin       string
+	visitor      bool
+	memoryOffDir string
+	memDir       string
+	writtenData  []byte
 }
 
 func (d *fakeCompactionSettingsDeps) LoadSettings(string, string) (SettingsDoc, error) {
@@ -351,9 +381,11 @@ func (d *fakeCompactionSettingsDeps) LoadSettings(string, string) (SettingsDoc, 
 func (d *fakeCompactionSettingsDeps) MergeOwnSettings(SettingsDoc, string, string) error { return nil }
 func (d *fakeCompactionSettingsDeps) Origin(string) string                               { return d.origin }
 func (d *fakeCompactionSettingsDeps) Visitor(string) bool                                { return d.visitor }
-func (d *fakeCompactionSettingsDeps) LocalMemoryOff(string) bool                         { return d.memoryOff }
-func (d *fakeCompactionSettingsDeps) ConversationMemoryDir(string, string) string        { return d.memDir }
-func (d *fakeCompactionSettingsDeps) InboxOrigin() string                                { return "inbox" }
+func (d *fakeCompactionSettingsDeps) LocalMemoryOff(cwd string) bool {
+	return cwd == d.memoryOffDir
+}
+func (d *fakeCompactionSettingsDeps) ConversationMemoryDir(string, string) string { return d.memDir }
+func (d *fakeCompactionSettingsDeps) InboxOrigin() string                         { return "inbox" }
 func (d *fakeCompactionSettingsDeps) AddNoProxy(base string, lookup func(string) string) (string, string) {
 	return base, base
 }
@@ -363,7 +395,7 @@ func (d *fakeCompactionSettingsDeps) Write(id string, b []byte) (string, error) 
 }
 
 func TestBuildCompactionSettings(t *testing.T) {
-	deps := &fakeCompactionSettingsDeps{memDir: "/mem/conv"}
+	deps := &fakeCompactionSettingsDeps{memDir: "/mem/conv", memoryOffDir: "/cwd-private"}
 	cs := NewCompactionSettings("", []string{"CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000"}, true, "http://127.0.0.1:43210/x", "127.0.0.1,localhost", "127.0.0.1,localhost", false, "/prof", "", false)
 	if _, err := BuildCompactionSettings(deps, "s1", "/cwd", "", cs); err != nil {
 		t.Fatal(err)
@@ -378,6 +410,9 @@ func TestBuildCompactionSettings(t *testing.T) {
 	}
 	if got["autoMemoryDirectory"] != "/mem/conv" {
 		t.Fatalf("autoMemoryDirectory = %v, want /mem/conv", got["autoMemoryDirectory"])
+	}
+	if _, set := env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]; set {
+		t.Fatal("local memory disabled for neighboring directory /cwd")
 	}
 
 	// Inbox origin disables auto-memory and deletes autoMemoryDirectory.
@@ -394,9 +429,12 @@ func TestBuildCompactionSettings(t *testing.T) {
 		t.Fatalf("inbox auto-memory not disabled: %v", got)
 	}
 
-	// A folder whose local memory is off gets none either.
-	deps.memoryOff = true
-	if _, err := BuildCompactionSettings(deps, "s3", "/cwd", "", cs); err != nil {
+	if _, set := env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"]; set {
+		t.Fatal("direct profile disabled bundled skills")
+	}
+
+	// Only the configured directory disables local memory for ordinary conversations.
+	if _, err := BuildCompactionSettings(deps, "s3", "/cwd-private", "", cs); err != nil {
 		t.Fatal(err)
 	}
 	got = nil
@@ -405,9 +443,6 @@ func TestBuildCompactionSettings(t *testing.T) {
 	}
 	if got["env"].(map[string]any)["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" || got["autoMemoryDirectory"] != nil {
 		t.Fatalf("local memory off left auto-memory on: %v", got)
-	}
-	if _, set := env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"]; set {
-		t.Fatal("direct profile disabled bundled skills")
 	}
 }
 

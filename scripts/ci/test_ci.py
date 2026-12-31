@@ -461,10 +461,21 @@ class PullRequestBaseTests(unittest.TestCase):
             base_dir = Path(tmp)
             origin = base_dir / "origin.git"
             seed = base_dir / "seed"
-            subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+            # Clear any runner-level GIT_TEMPLATE_DIR (which seeds `.git/objects/info/alternates` pointing
+            # at the real Persona bare mirror) when initializing synthetic local fixture repos so subtests
+            # 1-3 exercise clean non-alternate clones while subtests 4-6 explicitly configure their own mirror.
+            empty_template = base_dir / "empty-template"
+            empty_template.mkdir()
+            clean_git_env = {k: v for k, v in os.environ.items() if k != "GIT_TEMPLATE_DIR"}
+            clean_git_env["GIT_TEMPLATE_DIR"] = str(empty_template)
+
+            def git_init(*args):
+                subprocess.run(["git", "init", *args], env=clean_git_env, check=True)
+
+            git_init("--bare", "-q", str(origin))
             subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowFilter", "true"], check=True)
             subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
-            subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+            git_init("-q", "-b", "main", str(seed))
             subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
             subprocess.run(["git", "-C", str(seed), "config", "user.name", "t"], check=True)
 
@@ -491,7 +502,7 @@ class PullRequestBaseTests(unittest.TestCase):
 
             # 1) Shallow depth=2 PR merge checkout + --fetch-base --fetch-full-range brings in all 3 PR commits + origin/main.
             pr_clone = base_dir / "pr_clone"
-            subprocess.run(["git", "init", "-q", str(pr_clone)], check=True)
+            git_init("-q", str(pr_clone))
             subprocess.run(["git", "-C", str(pr_clone), "remote", "add", "origin", origin.as_uri()], check=True)
             subprocess.run(["git", "-C", str(pr_clone), "fetch", "-q", "--no-tags", "--depth=2",
                             "origin", f"+{merge_sha}:refs/remotes/pull/1/merge"], check=True)
@@ -499,7 +510,7 @@ class PullRequestBaseTests(unittest.TestCase):
             pr_event = base_dir / "pr_event.json"
             pr_event.write_text(json.dumps({"pull_request": {"base": {"sha": m0}, "head": {"sha": f2}}}))
             env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
-            env.update(GITHUB_EVENT_PATH=str(pr_event))
+            env.update(GITHUB_EVENT_PATH=str(pr_event), PERSONA_GIT_MIRROR=str(base_dir / "no-mirror"))
             res = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("paths.py")),
                  "--print-base", "--fetch-base", "--fetch-full-range"],
@@ -516,12 +527,13 @@ class PullRequestBaseTests(unittest.TestCase):
 
             # 2) Shallow depth=2 workflow_dispatch on feature branch fetches origin/main and computes exact merge-base.
             wd_clone = base_dir / "wd_clone"
-            subprocess.run(["git", "init", "-q", str(wd_clone)], check=True)
+            git_init("-q", str(wd_clone))
             subprocess.run(["git", "-C", str(wd_clone), "remote", "add", "origin", origin.as_uri()], check=True)
             subprocess.run(["git", "-C", str(wd_clone), "fetch", "-q", "--no-tags", "--filter=blob:none", "--depth=2",
                             "origin", "+refs/heads/feat:refs/remotes/origin/feat"], check=True)
             subprocess.run(["git", "-C", str(wd_clone), "checkout", "-q", "origin/feat"], check=True)
             wd_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            wd_env["PERSONA_GIT_MIRROR"] = str(base_dir / "no-mirror")
             res = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("paths.py")), "--print-base", "--fetch-base", "--base", "origin/main"],
                 cwd=wd_clone, env=wd_env, capture_output=True, text=True, timeout=30,
@@ -551,7 +563,7 @@ class PullRequestBaseTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main",
                             f"{recent_merge}:refs/pull/2/merge"], check=True)
             d20_clone = base_dir / "d20_clone"
-            subprocess.run(["git", "init", "-q", str(d20_clone)], check=True)
+            git_init("-q", str(d20_clone))
             subprocess.run(["git", "-C", str(d20_clone), "remote", "add", "origin", origin.as_uri()], check=True)
             subprocess.run(["git", "-C", str(d20_clone), "fetch", "-q", "--no-tags", "--depth=20",
                             "origin", f"+{recent_merge}:refs/remotes/pull/2/merge"], check=True)
@@ -559,7 +571,7 @@ class PullRequestBaseTests(unittest.TestCase):
             d20_event = base_dir / "d20_event.json"
             d20_event.write_text(json.dumps({"pull_request": {"base": {"sha": extra_commits[-3]}, "head": {"sha": r0}}}))
             d20_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
-            d20_env.update(GITHUB_EVENT_PATH=str(d20_event))
+            d20_env.update(GITHUB_EVENT_PATH=str(d20_event), PERSONA_GIT_MIRROR=str(base_dir / "no-mirror"))
             res = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("paths.py")),
                  "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
@@ -584,9 +596,9 @@ class PullRequestBaseTests(unittest.TestCase):
             # 4) Non-promisor repo with alternates avoids --filter=tree:0 on secondary fetches (preventing
             # index-pack --promisor repack_local_links overhead / SIGABRT on shared-cache runners).
             mirror = base_dir / "mirror.git"
-            subprocess.run(["git", "clone", "--bare", "-q", origin.as_uri(), str(mirror)], check=True)
+            subprocess.run(["git", "clone", "--bare", "-q", origin.as_uri(), str(mirror)], env=clean_git_env, check=True)
             alt_clone = base_dir / "alt_clone"
-            subprocess.run(["git", "init", "-q", str(alt_clone)], check=True)
+            git_init("-q", str(alt_clone))
             (alt_clone / ".git/objects/info/alternates").write_text(str(mirror / "objects") + "\n")
             subprocess.run(["git", "-C", str(alt_clone), "remote", "add", "origin", origin.as_uri()], check=True)
             subprocess.run(["git", "-C", str(alt_clone), "fetch", "-q", "--no-tags", "--depth=20",
@@ -608,6 +620,95 @@ class PullRequestBaseTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertNotEqual(promisor.stdout.strip(), "true")
+
+            # 5) Stale PR branched >30 main commits back (non-root ancestor) on a runner with a local bare mirror
+            # in alternates: pruning shallow boundaries whose parents exist in the alternate mirror resolves the
+            # complete `<base>..HEAD` range locally with zero remote `--deepen` or `--unshallow` fetches!
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "main"], check=True)
+            stale_branch_base = extra_commits[2]
+            for idx in range(32):
+                extra_commits.append(commit_in(seed, f"docs/old_{idx}.md", f"{idx}\n", f"main-old-{idx}"))
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "-b", "very-old-pr", stale_branch_base], check=True)
+            vp0 = commit_in(seed, "docs/vp0.md", "vp0\n", "vp0")
+            vp1 = commit_in(seed, "docs/vp1.md", "vp1\n", "vp1")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "--detach", extra_commits[-1]], check=True)
+            subprocess.run(["git", "-C", str(seed), "merge", "-q", "--no-ff", "-m", "merge very old pr", vp1], check=True)
+            old_merge = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main",
+                            f"{old_merge}:refs/pull/3/merge"], check=True)
+            # Refresh local bare mirror (simulating the runner's periodic mirror sync).
+            subprocess.run(["git", "-C", str(mirror), "fetch", "-q", origin.as_uri(), "+refs/heads/main:refs/heads/main"], check=True)
+
+            mirror_alt_clone = base_dir / "mirror_alt_clone"
+            git_init("-q", str(mirror_alt_clone))
+            (mirror_alt_clone / ".git/objects/info/alternates").write_text(str(mirror / "objects") + "\n")
+            subprocess.run(["git", "-C", str(mirror_alt_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(mirror_alt_clone), "fetch", "-q", "--no-tags", "--depth=5",
+                            "origin", f"+{old_merge}:refs/remotes/pull/3/merge"], check=True)
+            subprocess.run(["git", "-C", str(mirror_alt_clone), "checkout", "-q", "refs/remotes/pull/3/merge"], check=True)
+            # Verify the depth=5 clone actually starts shallow and hits a shallow boundary in base..HEAD
+            # before paths.py heals it locally via the alternate mirror with zero remote fetches.
+            self.assertTrue((mirror_alt_clone / ".git/shallow").is_file())
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
+                cwd=mirror_alt_clone, env=d20_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), extra_commits[-1])
+            self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertIn("paths: pruned ", res.stderr)
+            self.assertFalse((mirror_alt_clone / ".git/shallow").exists())
+            self.assertEqual(
+                set(subprocess.check_output(
+                    ["git", "-C", str(mirror_alt_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
+                ).split()),
+                {old_merge, vp1, vp0},
+            )
+
+            # 6) Non-alternate local mirror fallback (via PERSONA_GIT_MIRROR env var) fetches main/base locally
+            # without touching origin for unshallow.
+            fallback_clone = base_dir / "fallback_clone"
+            git_init("-q", str(fallback_clone))
+            subprocess.run(["git", "-C", str(fallback_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(fallback_clone), "fetch", "-q", "--no-tags", "--depth=5",
+                            "origin", f"+{old_merge}:refs/remotes/pull/3/merge"], check=True)
+            subprocess.run(["git", "-C", str(fallback_clone), "checkout", "-q", "refs/remotes/pull/3/merge"], check=True)
+            fb_env = dict(d20_env, PERSONA_GIT_MIRROR=str(mirror))
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
+                cwd=fallback_clone, env=fb_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), extra_commits[-1])
+            self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertIn("paths: fetched ", res.stderr)
+            self.assertEqual(
+                set(subprocess.check_output(
+                    ["git", "-C", str(fallback_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
+                ).split()),
+                {old_merge, vp1, vp0},
+            )
+
+    def test_local_mirror_git_helpers_pass_safe_directory_for_cross_uid_runner_mirrors(self):
+        mirror = Path("/var/cache/persona-git/persona.git")
+        cmd = paths._mirror_git_cmd(mirror, "cat-file", "-e", "abc^{commit}")
+        self.assertEqual(cmd[0], "git")
+        self.assertIn(f"safe.directory={mirror}", cmd)
+        self.assertEqual(cmd[-5:], ["-C", str(mirror), "cat-file", "-e", "abc^{commit}"])
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "foo", "GIT_CONFIG_VALUE_0": "bar"}, clear=False):
+            env = paths._env_with_safe_directory(mirror)
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "foo")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "bar")
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "safe.directory")
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], str(mirror))
+        self.assertGreaterEqual(int(env["GIT_CONFIG_COUNT"]), 2)
+
+        # Fail closed when probing a mirror fails (e.g. permission or git error).
+        with mock.patch.object(paths.subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", "dubious")):
+            self.assertTrue(paths._is_shallow_repo(mirror))
 
 
 class ManualWorkflowTests(unittest.TestCase):

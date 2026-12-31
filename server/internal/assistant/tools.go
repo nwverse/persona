@@ -1755,7 +1755,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), res.Session.SessionID, startTaint, time.Now())
 		s.nameStartedAgent(sctx, am.ID, res.Session, title)
-		s.nameAgentTabLater(agentTabNameStart(am.ID, res.Session, title, a.Prompt))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, res.Session, title, a.Prompt))
 		s.models().RecordStartSuccess(ctx, am.ID, models.RanLauncher(launcher, res.Instead, res.Session))
 		resolved.Todo, resolved.Workdir = task.ID, finalCwd
 		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
@@ -1982,7 +1982,7 @@ func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement,
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(m.ID), sess.SessionID, autonomy.ContentTaintFromContext(ctx), time.Now())
 		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
-		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
 		return fmt.Sprintf("Started on %s in %s: session %s (the start took longer than the wait; the session was "+
 			"confirmed %s), a task of this conversation (its card is in the conversation; %s).%s",
@@ -2126,10 +2126,12 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}); err != nil {
 		return "", err
 	}
-	if a.DecisionScope == "internal" && s.meetingHooks().JustMeNow(machine, sessionID) {
+	private := s.meetingHooks().JustMeNow(machine, sessionID)
+	if a.DecisionScope == "internal" && private {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
-	if a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID) {
+	ownerTurn := a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID)
+	if ownerTurn {
 		a = askvalidation.ForOwner(a)
 	}
 	args, expires, err := askvalidation.StoredInput(args, a, deadline, now, askUserWait)
@@ -2147,6 +2149,11 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	sessionRow, hasSessionRow := s.session(ctx, machine, sessionID)
 	if hasSessionRow {
 		ix.Cwd = sessionRow.Cwd
+		if sessionRow.Assistant && !private && !ownerTurn && sessionID != s.settings(ctx).Main && cardpolicy.OwnersOwnCard(ix, "") {
+			if turn := s.permissionTurnInput(ctx, ix); turn.err == nil && !turn.owner {
+				ix.Delegate = cardpolicy.WithOwnerReason(ix.Delegate, i18n.T(s.lang(ctx), "assistant-supervisors.owner_decision"))
+			}
+		}
 	}
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	if decisionbrief.AskUserRequired(a.DecisionScope, a.OwnerAction) {

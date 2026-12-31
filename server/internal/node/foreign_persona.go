@@ -3,13 +3,11 @@ package node
 import (
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,26 +38,7 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
-	return ownPersonaWithHome(home, realHome(home), nil, nodeassistant.W122GuestPathFold(), dataDirs...)
-}
-
-// Only the list's home alias outlives a pass. Refresh it so a retargeted home link is picked up.
-const listHomeAliasTTL = time.Minute
-
-type listHomeAlias struct {
-	mu      sync.Mutex
-	home    string
-	real    string
-	expires time.Time
-}
-
-func (c *listHomeAlias) resolve(home string, now time.Time, lookup func(string) string) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.home != home || !now.Before(c.expires) {
-		c.home, c.real, c.expires = home, lookup(home), now.Add(listHomeAliasTTL)
-	}
-	return c.real
+	return ownPersonaWithHome(home, realHome(home), nil, sessionassistant.GuestPathFold(), dataDirs...)
 }
 
 func ownPersonaWithHome(home, homeReal string, pass *listFS, fold bool, dataDirs ...string) ownPersona {
@@ -127,7 +106,7 @@ func (o ownPersona) assistantProject(base string) bool {
 		}
 	}
 	for _, prefix := range o.meetings {
-		if rest, ok := strings.CutPrefix(base, prefix); ok && uuidRe.MatchString(rest) {
+		if rest, ok := strings.CutPrefix(base, prefix); ok && sessionassistant.UUIDPattern.MatchString(rest) {
 			return true
 		}
 	}

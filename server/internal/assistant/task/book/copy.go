@@ -11,6 +11,22 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
+// EffectiveRuntime returns a todo's effective runtime phase and wait state without allocating a copy.
+// Completed tasks report done with no wait, and tasks reopened after their last runtime update clear stale
+// pre-reopen waits back to working.
+func (t Todo) EffectiveRuntime() (assistantwire.TaskPhase, *assistantwire.TaskWaitState) {
+	phase, wait := t.Phase, t.WaitState
+	if phase.Valid() {
+		switch {
+		case t.DoneAt != nil:
+			return assistantwire.TaskPhaseDone, nil
+		case t.ReopenedAt != nil && t.RuntimeAt.Before(*t.ReopenedAt):
+			return assistantwire.TaskPhaseWorking, nil
+		}
+	}
+	return phase, wait
+}
+
 // CopyTodo returns the snapshot root readers and mutation paths get. It shares nothing a caller can change with t: every
 // pointer, slice and map is its own (TestCopyTodoSharesNothing fails for a new field left out). The one pointer kept is
 // a history row's brief entry, which only package briefs can write.
@@ -20,15 +36,8 @@ func CopyTodo(t *Todo) Todo {
 	}
 	out := *t
 	out.ApplyCompletion(OwnCopy(t.DoneAt), t.DoneBy, t.DoneReason, t.StartError)
-	out.WaitState = OwnCopy(t.WaitState)
-	if t.Phase.Valid() {
-		switch {
-		case t.DoneAt != nil:
-			out.Phase, out.WaitState = assistantwire.TaskPhaseDone, nil
-		case t.ReopenedAt != nil && t.RuntimeAt.Before(*t.ReopenedAt):
-			out.Phase, out.WaitState = assistantwire.TaskPhaseWorking, nil
-		}
-	}
+	phase, wait := t.EffectiveRuntime()
+	out.Phase, out.WaitState = phase, OwnCopy(wait)
 	if t.PlanPending && t.DoneAt == nil && !t.StageVerified && taskview.StageIndex(t.Stage) <= taskview.StageIndex("develop") {
 		out.Stage = "plan" // approval is current, not a rollback of the stored forward-only stage
 	}
@@ -67,6 +76,24 @@ func CopyTodo(t *Todo) Todo {
 		out.ImageData[id] = slices.Clone(data)
 	}
 	return out
+}
+
+// CopyHeader returns a lightweight header-only copy for cold or historical rows, cloning only the slices and
+// supervision header fields mutated during list projection.
+func CopyHeader(t *Todo, cold bool) Todo {
+	row := *t
+	if cold {
+		row.HistoryHeader = true
+	}
+	row.After, row.Spaces, row.Agents = slices.Clone(row.After), slices.Clone(row.Spaces), slices.Clone(row.Agents)
+	if row.Supervision != nil {
+		sv := *row.Supervision
+		if len(sv.Criteria) > 0 {
+			sv.Criteria = slices.Clone(sv.Criteria)
+		}
+		row.Supervision = &sv
+	}
+	return row
 }
 
 // CopyAgents returns agents with their own times; never nil, since an app reads [] for no agents.

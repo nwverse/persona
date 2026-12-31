@@ -301,7 +301,7 @@ machine whose launcher keeps its routing in `<config dir>/settings.json`'s `env`
 `NODE_EXTRA_CA_CERTS`, a placeholder credential) that probe therefore signed in on the default credential path: it
 answered no windows for a directory the person uses every day, and that fallback rewrote the credential store of a
 directory a live session was using, which then reported its login expired. Flag settings always load whatever the
-sources say, so the fix carries that vocabulary in the probe's own `--settings` — `guestSettingsKeys` of the directory's
+sources say, so the fix carries that vocabulary in the probe's own `--settings` — `Settings` of the directory's
 `settings.json` (its `env`, login keys and model) through `keepGuestSettings`, written 0600 inside the probe's own
 temporary directory and never inline in argv, since that `env` can hold a token — read from the real directory even where
 the child's `CLAUDE_CONFIG_DIR` stays unset to reach the default Keychain item. Whenever a probe limits the setting
@@ -2392,7 +2392,7 @@ refused as `dialog_open` with nothing on the phone to answer.
   same check that ignored allow honoured deny.
 - `--setting-sources project` does not keep a `--settings` file out: flag settings always load, hooks, plugins and output
   style included. A launcher alias's `--settings` is a user settings file, so a process that must carry none of the user's
-  setup (a guest conversation, `node/assistant_guest.go` `guestSettingsKeys`) copies only what it needs from it (env, login, model).
+  setup (a guest conversation, `node/assistant/guest/prepare.go` `Settings`) copies only what it needs from it (env, login, model).
 - A node's session state is stored by the hub's manager (`db.NodeSession`): a field it does not keep is gone after the next node
   restart. Persist what decides how a process runs (a guest's tools and kind), and fail closed when it is missing.
 
@@ -2760,6 +2760,9 @@ message would have gone to the companion's `agy acp` and forked it. What every a
 Count that as open, from agy processes outside the node's own tree only (the companion's `agy acp` opens brain
 directories too), and treat an unreadable process table as open: refuse rather than fork. Deliver into a terminal only
 when exactly one agy has the conversation open.
+The Antigravity companion reads the same ownership itself (`integrations/antigravity/src/cli-presence.ts`): a check that
+reads only the lock repeats both misses above (#51469). It also shares one inspect-only session between a native cut
+check and a tail read, so it closes that session only after its last reader is done.
 
 ## First tool discovery can precede the session list (#14855)
 

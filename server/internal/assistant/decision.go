@@ -346,23 +346,22 @@ func findingDropTextMatchesDropOption(a *acceptance.Ask, text string) bool {
 	})
 }
 
-// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner. When freeText is true on a structured finding-drop card, the owner's custom reply is recorded for the supervisor and never authorizes dropping findings.
+// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner. When freeText is true on a structured finding-drop card, the owner's custom reply is recorded for the supervisor and never authorizes dropping findings. Only an option that drops findings needs them unchanged in the current report: any other answer settles the card however old its report is.
 func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.Ask, choice, leadsTo string, freeText bool) (acceptResult, error) {
 	if !ownerFindingDropRequested(ctx) || a.ByDefault {
 		return acceptResult{}, errFindingDropOwnerRequired
 	}
 	var drops []string
 	structured := hasFindingDropOption(a.Options)
-	if structured {
-		if err := validateFindingDropOptions(t, a.Options, a.AskedAt); err != nil {
-			return acceptResult{}, err
+	if structured && !freeText {
+		index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
+		if index < 0 {
+			return acceptResult{}, errDecisionOption
 		}
-		if !freeText {
-			index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
-			if index < 0 {
-				return acceptResult{}, errDecisionOption
+		if drops = a.Options[index].DropsFindings; len(drops) > 0 {
+			if err := validateFindingDropOptions(t, a.Options[index:index+1], a.AskedAt); err != nil {
+				return acceptResult{}, err
 			}
-			drops = a.Options[index].DropsFindings
 		}
 	}
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
@@ -855,11 +854,7 @@ func (s *Service) releaseHold(ctx context.Context, id string) {
 
 // ownerDecisionReturned says the latest needs_user review is back with its supervisor, so neither its ask nor the bare review may still look like a live owner decision. Fixed responses deliberately keep their existing visibility rules.
 func ownerDecisionReturned(v *Supervision) bool {
-	if v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
-		return false
-	}
-	r := v.Reviews[len(v.Reviews)-1]
-	return r.Verdict == todobook.ReviewNeedsUser && (!r.RecheckAt.IsZero() || !r.RestateAt.IsZero() && r.OwnerResponse == "")
+	return v.OwnerDecisionReturned()
 }
 
 // agedTaskDecision is shared by the read-only digest and the recheck sweep. Only the sweep requires a recommendation and excludes park extensions.

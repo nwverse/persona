@@ -65,10 +65,10 @@ func TestStartDefaultsConvergedNamesAndAliases(t *testing.T) {
 		t.Fatalf("the converged policy did not apply: %v", st)
 	}
 	// The stored policy (Postgres JSON) reads back after carrying both names.
-	if d, ok, _ := s.startDefaults(ctx, StartFacts{Role: "worker"}); !ok || d.Presets[1].Priority != 5 {
+	if d, ok, _ := s.startDefaults(ctx, models.StartFacts{Role: "worker"}); !ok || d.Presets[1].Priority != 5 {
 		t.Fatalf("the stored policy did not round-trip: %+v", d)
 	}
-	if d, ok, _ := s.startDefaults(ctx, StartFacts{Role: "leader"}); ok {
+	if d, ok, _ := s.startDefaults(ctx, models.StartFacts{Role: "leader"}); ok {
 		t.Fatalf("the stored policy lost its match: %+v", d)
 	}
 	// Old names still write, on this route and nested in PUT /api/v1/assistant.
@@ -83,7 +83,7 @@ func TestStartDefaultsConvergedNamesAndAliases(t *testing.T) {
 	if nrec.Code != http.StatusOK {
 		t.Fatalf("nested converged write: %d %s", nrec.Code, nrec.Body.String())
 	}
-	if d, ok, _ := s.startDefaults(ctx, StartFacts{}); !ok || d.Presets[0].Name != "deep" {
+	if d, ok, _ := s.startDefaults(ctx, models.StartFacts{}); !ok || d.Presets[0].Name != "deep" {
 		t.Fatalf("the nested write did not store the candidates: %+v", d)
 	}
 }
@@ -94,8 +94,8 @@ func TestStartDefaultsPriorityOrdersAndFallsThrough(t *testing.T) {
 	ctx := context.Background()
 	// Higher priority wins even when it is listed last.
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "quick", Priority: 1}, {Name: "deep", Priority: 9}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "quick", Priority: 1}, {Name: "deep", Priority: 9}}}, true
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
@@ -111,8 +111,8 @@ func TestStartDefaultsPriorityOrdersAndFallsThrough(t *testing.T) {
 		"quick":     {Launcher: "gateway", Model: "gw-quick"},
 		"plain":     {Launcher: "claude", Model: "claude-plain"},
 	})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{By: "Example", Presets: []PresetChoice{
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{By: "Example", Presets: []models.PresetChoice{
 			{Name: "elsewhere", Priority: 100}, {Name: "gone", Priority: 100},
 			{Name: "plain", Priority: 2}, {Name: "quick", Priority: 1},
 		}}, true
@@ -150,8 +150,8 @@ func TestStartDefaultsWeightsWithinTheTopPriority(t *testing.T) {
 	var bounds []int
 	presetIntN = func(n int) int { bounds = append(bounds, n); return n - 1 } // always the last of the rolled group
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{
 			{Name: "deep", Priority: 5, Weight: 1}, {Name: "quick", Priority: 5, Weight: 3},
 			{Name: "plain", Priority: 1, Weight: 40}, // lower priority: never in the roll, whatever its weight
 		}}, true
@@ -183,8 +183,8 @@ func TestStartDefaultsDuplicateChoicesKeepTheirWeights(t *testing.T) {
 	bound := 0
 	presetIntN = func(n int) int { bound = n; return 0 }
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "quick", Weight: 2}, {Name: "quick", Weight: 1}, {Name: "deep", Weight: 1}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "quick", Weight: 2}, {Name: "quick", Weight: 1}, {Name: "deep", Weight: 1}}}, true
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -205,13 +205,13 @@ func TestStartDefaultsRetryRerollsAndKeepsNothingOfTheOldRule(t *testing.T) {
 	presetIntN = func(n int) int { rolls++; return n - 1 } // deep(1), quick(3): the last roll picks quick
 	s, f := defaultsHub(t)
 	first := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		if first {
-			return StartDefaults{Ultracode: boolp(true), Effort: "max", Presets: []PresetChoice{
+			return models.StartDefaults{Ultracode: boolp(true), Effort: "max", Presets: []models.PresetChoice{
 				{Name: "deep", Priority: 1}, {Name: "quick", Priority: 5, Weight: 2}, {Name: "plain", Priority: 5, Weight: 1},
 			}}, true
 		}
-		return StartDefaults{}, false // the policy no longer applies at all
+		return models.StartDefaults{}, false // the policy no longer applies at all
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
@@ -985,12 +985,12 @@ func TestStartDefaultsCandidateSourceSeam(t *testing.T) {
 	ctx := context.Background()
 	s, f := defaultsHub(t)
 	var requested [][]string
-	s.startCandidates = stubCandidateSource{requested: &requested, rows: map[string]startCandidate{
+	s.startCandidates = stubCandidateSource{requested: &requested, rows: map[string]models.Candidate{
 		"deep":  {Name: "deep", Launcher: "gateway", Available: false, Reason: "gateway is not available yet"},
 		"quick": {Name: "quick", Launcher: "gateway", Available: true},
 	}}
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "deep", Priority: 5}, {Name: "quick", Priority: 1}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "deep", Priority: 5}, {Name: "quick", Priority: 1}}}, true
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
@@ -1005,8 +1005,8 @@ func TestStartDefaultsCandidateSourceSeam(t *testing.T) {
 	// An unreadable source keeps the old fail-closed behavior: no preset, the ordinary start, no error.
 	s2, f2 := defaultsHub(t)
 	s2.startCandidates = stubCandidateSource{err: context.DeadlineExceeded}
-	stubStartDefaults(s2, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "deep"}}}, true
+	stubStartDefaults(s2, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "deep"}}}, true
 	})
 	task = defaultsTask()
 	if _, _, err := s2.startTaskAgent(ctx, &task, false); err != nil {
@@ -1023,13 +1023,13 @@ func TestStartDefaultsCandidateSourceScopesAndCachesHidden(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		secretPresent bool
-		choices       []PresetChoice
+		choices       []models.PresetChoice
 		wantTier      string
 		wantRPCs      int
 	}{
-		{name: "visible choice ignores unrelated hidden tiers", secretPresent: true, choices: []PresetChoice{{Name: "quick"}}, wantTier: "quick", wantRPCs: 1},
-		{name: "requested tiers share a present hidden probe", secretPresent: true, choices: []PresetChoice{{Name: "hidden-a"}, {Name: "hidden-b"}}, wantTier: "hidden-a", wantRPCs: 1},
-		{name: "requested tiers share an absent hidden probe", secretPresent: false, choices: []PresetChoice{{Name: "hidden-a"}, {Name: "hidden-b"}}, wantRPCs: 1},
+		{name: "visible choice ignores unrelated hidden tiers", secretPresent: true, choices: []models.PresetChoice{{Name: "quick"}}, wantTier: "quick", wantRPCs: 1},
+		{name: "requested tiers share a present hidden probe", secretPresent: true, choices: []models.PresetChoice{{Name: "hidden-a"}, {Name: "hidden-b"}}, wantTier: "hidden-a", wantRPCs: 1},
+		{name: "requested tiers share an absent hidden probe", secretPresent: false, choices: []models.PresetChoice{{Name: "hidden-a"}, {Name: "hidden-b"}}, wantRPCs: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
@@ -1054,7 +1054,7 @@ func TestStartDefaultsCandidateSourceScopesAndCachesHidden(t *testing.T) {
 			f.mu.Unlock()
 			task := defaultsTask()
 			params := map[string]any{}
-			s.applyStartPreset(ctx, &task, models.StartPick{}, StartDefaults{Presets: tc.choices}, params)
+			s.applyStartPreset(ctx, &task, models.StartPick{}, models.StartDefaults{Presets: tc.choices}, params)
 			f.mu.Lock()
 			calls := 0
 			for _, call := range f.calls[before:] {
@@ -1089,7 +1089,7 @@ func TestStartDefaultsHiddenCandidateCacheIsPerLauncherAndAttempt(t *testing.T) 
 	f.mu.Lock()
 	before := len(f.calls)
 	f.mu.Unlock()
-	rows, err := s.candidateSource().candidates(ctx, "box", []string{"present", "absent"})
+	rows, err := s.candidateSource().StartCandidates(ctx, "box", []string{"present", "absent"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1108,7 +1108,7 @@ func TestStartDefaultsHiddenCandidateCacheIsPerLauncherAndAttempt(t *testing.T) 
 		t.Fatalf("hidden availability leaked between launchers: %+v", rows)
 	}
 
-	rows, err = s.candidateSource().candidates(ctx, "box", []string{"absent"})
+	rows, err = s.candidateSource().StartCandidates(ctx, "box", []string{"absent"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1119,7 +1119,7 @@ func TestStartDefaultsHiddenCandidateCacheIsPerLauncherAndAttempt(t *testing.T) 
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "absent", Source: "zshrc"})
 	f.mu.Unlock()
 	s.models().InvalidateLauncherListCache("box")
-	rows, err = s.candidateSource().candidates(ctx, "box", []string{"absent"})
+	rows, err = s.candidateSource().StartCandidates(ctx, "box", []string{"absent"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1141,7 +1141,7 @@ func TestStartDefaultsConvergedExpiryUnchanged(t *testing.T) {
 		t.Fatalf("an expiring converged policy was refused: %d %s", code, got)
 	}
 	storeStartDefaults(t, s, expiredStartDefaults)
-	if d, ok, _ := s.startDefaults(context.Background(), StartFacts{}); ok {
+	if d, ok, _ := s.startDefaults(context.Background(), models.StartFacts{}); ok {
 		t.Fatalf("an expired policy is still in force: %+v", d)
 	}
 }
@@ -1225,7 +1225,7 @@ func TestStartDefaultsPreviewMatchesRealStartSemantics(t *testing.T) {
 	}
 	// The preview reads the injected candidate source, the same one a start uses.
 	var requested [][]string
-	s.startCandidates = stubCandidateSource{requested: &requested, rows: map[string]startCandidate{
+	s.startCandidates = stubCandidateSource{requested: &requested, rows: map[string]models.Candidate{
 		"deep":  {Name: "deep", Launcher: "gateway", Available: false, Reason: "gateway is not available yet"},
 		"quick": {Name: "quick", Launcher: "gateway", Available: true},
 	}}
@@ -1541,7 +1541,7 @@ func TestStartDefaultsPreviewEmptyDraft(t *testing.T) {
 	if out["matched"] != false {
 		t.Fatalf("an empty draft should preview the no-policy start: %v", out)
 	}
-	if d, ok, _ := s.startDefaults(ctx, StartFacts{}); !ok || d.Effort != "max" {
+	if d, ok, _ := s.startDefaults(ctx, models.StartFacts{}); !ok || d.Effort != "max" {
 		t.Fatalf("the empty-draft preview cleared the stored policy: %+v", d)
 	}
 }

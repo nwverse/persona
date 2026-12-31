@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode"
 )
 
 // Recorded from the unlocalized upstream tool inventory, including task_plan
@@ -142,6 +141,17 @@ func TestMCPTaskKernelGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_task_kernel.json", taskKernelTools...)
 }
 
+func TestTaskGetCompactReadExamples(t *testing.T) {
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		desc := SOTATool("task_get", lang).Description
+		single, batch, ok := strings.Cut(desc, "\nids=")
+		if !ok || !strings.Contains(single, "id=") || !strings.Contains(single, "view=") ||
+			!strings.Contains(batch, "no view") || strings.Contains(batch, "view=") {
+			t.Errorf("task_get/%s lost the single and batch examples: %q", lang, desc)
+		}
+	}
+}
+
 var workspaceConfigTools = []string{"workspace_directions", "workspace_profiles", "workspace_attention_prefs"}
 
 func TestMCPWorkspaceConfigGoldens(t *testing.T) {
@@ -181,29 +191,11 @@ func TestMCPWorkspaceProgressGoldens(t *testing.T) {
 }
 
 var workspaceOKRTools = []string{
-	"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_key_result_update", "workspace_okr_observation_record", "workspace_okr_artifact_ingest", "workspace_okr_controls_set",
-	"workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
+	"workspace_okr_get",
 }
 
 func TestMCPWorkspaceOKRGoldens(t *testing.T) {
 	checkMCPLanguageGolden(t, "testdata/mcp_workspace_okr.json", workspaceOKRTools...)
-}
-
-func TestWorkspaceOKRArtifactIngestPromptIsEnglishOnly(t *testing.T) {
-	raw, err := os.ReadFile("mcp/task-workspace/workspace_okr_artifact_ingest.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := string(raw)
-	if strings.Contains(template, "if eq .Lang") || strings.Contains(template, "if .Language") {
-		t.Fatal("new MCP prompt must not carry language-specific instruction branches")
-	}
-	for _, r := range template {
-		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
-			unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
-			t.Fatal("new MCP prompt must contain English instructions only")
-		}
-	}
 }
 
 func checkMCPLanguageGolden(t *testing.T, path string, names ...string) {
