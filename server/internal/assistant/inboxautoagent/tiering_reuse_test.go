@@ -182,6 +182,15 @@ func TestCheckAgentTierAdmissionAndShallowLookupHint(t *testing.T) {
 		}
 	}
 
+	// Padded or uppercase kind is normalized before matching: a stored suggestion like " agent "
+	// still gets the hint instead of being silently skipped.
+	for _, padded := range []string{" agent ", "AGENT", "\tagent\n"} {
+		if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, padded,
+			"Search the knowledge base and draft a reply", "", "", false, false, false); hint == "" {
+			t.Errorf("expected hint for normalized kind %q", padded)
+		}
+	}
+
 	// The hint stays out of escape-hatch and explicit-cwd paths.
 	if hint := ShallowLookupAgentHint(assistantwire.ResponseTierAgentEligible, "agent", "Search the knowledge base", "sess-1", "", false, false, false); hint != "" {
 		t.Errorf("continuation must not carry the shallow hint: %q", hint)

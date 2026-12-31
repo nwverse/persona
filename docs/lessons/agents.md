@@ -3287,6 +3287,8 @@ message by what it says and when, not by its place or number, and let one in dou
 - `keep_sessions` exempts a session from the folder rules in every list that a computer makes, its history and its full-text search
   too. A new call that answers about several sessions has to go through the same rule on the manager.
 - An archive record is written anew from the row of now. What only the first record knew has to be carried over (`Record.Replaces`).
+  Records that lost it before cannot be mended from here, but look at what others still know by the same id. The computer answered
+  `unknown` for these chats, "Orca had it, I cannot say whose", and the server read it as no answer (#51904).
 - A sweep that finds nothing proves nothing about a source that the made-up data does not have. The stand-in agent wrote no
   transcript, and a sandbox below the system's temporary folder has no Codex home for the node. Check first that each sample is told
   while no rule is set.
