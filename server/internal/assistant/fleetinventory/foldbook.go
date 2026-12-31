@@ -53,30 +53,39 @@ func (b *FoldBook) FoldedUnder(machine, sid string) (underMachine, under, as, si
 	return um, u, a, s
 }
 
-// IndexState is a value snapshot of the cross-machine index and fold presence for one machine. It copies the maps so
-// callers (root integration tests and assembly) never hold the book's live maps.
-type IndexState struct {
-	MetaPresent   bool
-	FoldPresent   bool
-	Parents       map[string]bool
-	Children      map[string]bool
-}
-
-// IndexState returns the machine's index snapshot under the fold lock.
-func (b *FoldBook) IndexState(machine string) IndexState {
+// MetaPresent reports whether machine has fold metadata cached.
+func (b *FoldBook) MetaPresent(machine string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	st := IndexState{MetaPresent: b.meta[machine] != nil}
-	if _, ok := b.folds[machine]; ok {
-		st.FoldPresent = true
-	}
+	return b.meta[machine] != nil
+}
+
+// FoldPresent reports whether machine has a computed fold cached.
+func (b *FoldBook) FoldPresent(machine string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.folds[machine]
+	return ok
+}
+
+// CrossParents returns a copy of the parent machines referenced by child machine.
+func (b *FoldBook) CrossParents(machine string) map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if p := b.crossParents[machine]; len(p) > 0 {
-		st.Parents = maps.Clone(p)
+		return maps.Clone(p)
 	}
+	return nil
+}
+
+// CrossChildren returns a copy of the child machines referencing parent machine.
+func (b *FoldBook) CrossChildren(machine string) map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if c := b.crossChildren[machine]; len(c) > 0 {
-		st.Children = maps.Clone(c)
+		return maps.Clone(c)
 	}
-	return st
+	return nil
 }
 
 // Edge reports the two directions of the parent/child index between child and parent.

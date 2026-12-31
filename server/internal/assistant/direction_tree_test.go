@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -1029,12 +1030,19 @@ func TestCardStateChangedRefreshesTodoViewsAndDirectionTree(t *testing.T) {
 	e.s.todos.activeBySession[[2]string{"mac", "s-parent"}] = id
 	e.s.todos.mu.Unlock()
 
-	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent"}
+	child := proto.Session{SessionID: "s-child", ParentSessionID: "s-parent", MachineID: "worker-box"}
 	child.SetParentMachineID("mac")
-	e.s.foldInventory("mac", []proto.Session{{SessionID: "s-parent"}})
-	e.s.foldInventory("worker-box", []proto.Session{child})
-
-	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-parent", State: proto.StateNeedsYou, PendingInteractions: 1})
+	parent := proto.Session{MachineID: "mac", SessionID: "s-parent", State: proto.StateNeedsYou, PendingInteractions: 1}
+	e.f.setSessions("mac", parent)
+	// Seed the missing parent machine's entries exactly as foldSeedMachine does from its list, then fold the
+	// cross-machine child through the production book so its placement carries the mac parent.
+	seedMac := func(machine string) []fleetinventory.Entry {
+		if machine == "mac" {
+			return fleetinventory.Entries([]proto.Session{parent}, nil)
+		}
+		return nil
+	}
+	e.s.fleet.foldBook.FoldWithRetained("worker-box", []proto.Session{child}, nil, nil, seedMac, nil, foldEffects{s: e.s})
 	e.s.directionTreeSync(ctx)
 
 	var moves uint64

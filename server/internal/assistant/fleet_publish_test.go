@@ -454,10 +454,11 @@ func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
 		checkFold := func(stage string, want bool) {
 			t.Helper()
 			s.pruneRemovedFoldMachines()
-			rootState := s.fleet.foldBook.IndexState(root)
+			meta := s.fleet.foldBook.MetaPresent(root)
+			fold := s.fleet.foldBook.FoldPresent(root)
 			parentEdge, childEdge := s.fleet.foldBook.Edge(root, "mac")
-			if rootState.MetaPresent != want || rootState.FoldPresent != want || childEdge != want || parentEdge != want {
-				t.Fatalf("%s: projected root fold and edges, want present = %t (meta = %t, fold = %t, parentEdge=%v childEdge=%v)", stage, want, rootState.MetaPresent, rootState.FoldPresent, parentEdge, childEdge)
+			if meta != want || fold != want || childEdge != want || parentEdge != want {
+				t.Fatalf("%s: projected root fold and edges, want present = %t (meta = %t, fold = %t, parentEdge=%v childEdge=%v)", stage, want, meta, fold, parentEdge, childEdge)
 			}
 		}
 		isRoot := func(m fleetMachine) bool { return m.ID == root }

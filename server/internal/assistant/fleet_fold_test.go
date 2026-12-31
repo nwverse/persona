@@ -273,7 +273,7 @@ func TestFoldInventoryPrunesRemovedMachine(t *testing.T) {
 		l := rowNamed(ft.lastList("mac"), "lead")
 		return l != nil && l.Children() == (proto.SessionChildren{}) && l.FoldedState() == proto.StateIdle
 	})
-	if ft.s.fleet.foldBook.IndexState("box").MetaPresent {
+	if ft.s.fleet.foldBook.MetaPresent("box") {
 		t.Fatal("removed machine stayed in foldMeta")
 	}
 }

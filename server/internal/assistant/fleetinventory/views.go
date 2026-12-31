@@ -21,26 +21,20 @@ type ViewQuietPrefs interface {
 	) time.Time
 }
 
-// MuteSnapshot is the hub-pushed mutes the list decoration reads (machine/session and machine/space keys).
-type MuteSnapshot struct {
-	Sessions []string
-	Spaces   []string
-	Allowed  []string
-}
-
 // ProtectionFacts are the read-only report and settings facts AssistantProtected decides from. The root reads them
-// under the report lock and passes the values; the decision stays here, with no callback back into the Service.
-type ProtectionFacts struct {
-	Main          string
-	Supervisor    string
-	MainTitle     string
-	Pins          []assistantwire.ConversationPin
-	Profile       *assistantwire.Profile
-	ReportReady   bool // the report snapshot was read and is not a stale partial one
-	SettingsKnown bool
-	Inbox         map[string]bool
-	OriginWork    map[string]proto.WorkState
-	Sessions      map[string]assistantwire.SessionView
+// under the report lock and supplies values through this named port; the decision stays here, with no callback back
+// into the Service re-judging protection.
+type ProtectionFacts interface {
+	ProtectionMain() string
+	ProtectionSupervisor() string
+	ProtectionMainTitle() string
+	ProtectionPins() []assistantwire.ConversationPin
+	ProtectionProfile() *assistantwire.Profile
+	ProtectionReportReady() bool
+	ProtectionSettingsKnown() bool
+	ProtectionInbox() map[string]bool
+	ProtectionOriginWork() map[string]proto.WorkState
+	ProtectionSessions() map[string]assistantwire.SessionView
 }
 
 // AttachViews attaches the view arrays for one machine's list: snooze and quiet-unread projection, supervision and
@@ -53,28 +47,29 @@ func AttachViews(
 	archived bool,
 	now time.Time,
 	cards []proto.Interaction,
-	mutes MuteSnapshot,
+	muteSessions, muteSpaces, muteAllowed []string,
 	prefs ViewQuietPrefs,
 	lastMessage func(id string) (time.Time, bool),
 	facts ProtectionFacts,
 ) time.Time {
 	if archived {
 		views.Attach(list, func(sess *proto.Session) bool {
-			return MutedAs(mutes.Sessions, mutes.Spaces, mutes.Allowed, machine, sess.SessionID, sess.SpaceName)
+			return MutedAs(muteSessions, muteSpaces, muteAllowed, machine, sess.SessionID, sess.SpaceName)
 		}, cards)
 		return time.Time{}
 	}
 	snoozeDue := prefs.ApplySnoozes(machine, list, now)
-	ProjectSupervision(list, facts.OriginWork, facts.Sessions)
+	ProjectSupervision(list, facts.ProtectionOriginWork(), facts.ProtectionSessions())
 	views.Attach(list, func(sess *proto.Session) bool {
-		return MutedAs(mutes.Sessions, mutes.Spaces, mutes.Allowed, machine, sess.SessionID, sess.SpaceName) || sess.IsSnoozedAt(now)
+		return MutedAs(muteSessions, muteSpaces, muteAllowed, machine, sess.SessionID, sess.SpaceName) || sess.IsSnoozedAt(now)
 	}, cards)
 	protected := func(id string) (bool, bool) {
-		v, inBook := facts.Sessions[id]
-		_, ow := facts.OriginWork[id]
+		v, inBook := facts.ProtectionSessions()[id]
+		_, ow := facts.ProtectionOriginWork()[id]
 		return AssistantProtected(
-			id, facts.Main, facts.Supervisor, facts.MainTitle, facts.Pins, facts.Profile,
-			facts.ReportReady, facts.SettingsKnown, inBook, facts.Inbox[id], ow, v,
+			id, facts.ProtectionMain(), facts.ProtectionSupervisor(), facts.ProtectionMainTitle(),
+			facts.ProtectionPins(), facts.ProtectionProfile(), facts.ProtectionReportReady(),
+			facts.ProtectionSettingsKnown(), inBook, facts.ProtectionInbox()[id], ow, v,
 		)
 	}
 	settleDue := prefs.ProjectQuietUnread(machine, list, now, lastMessage, protected)

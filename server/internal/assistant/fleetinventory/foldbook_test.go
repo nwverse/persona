@@ -8,8 +8,8 @@ import (
 
 type foldTestEffects struct{}
 
-func (foldTestEffects) Publish(string)                  {}
-func (foldTestEffects) RefreshCards()                  {}
+func (foldTestEffects) Publish(string) {}
+func (foldTestEffects) RefreshCards()  {}
 func (foldTestEffects) HasPendingCardOn(map[string]bool) bool {
 	return false
 }
