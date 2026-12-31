@@ -71,7 +71,8 @@ type conversation struct {
 	toneConv string
 	toneLast toneStyle
 	// skydive is the call's opt-in co-pilot state; nil for calls that did not negotiate Skydive.
-	skydive atomic.Pointer[skydiveCall]
+	skydive         atomic.Pointer[skydiveCall]
+	skydivePollDone chan struct{}
 	// meeting: a meeting call (meeting.go), set by negotiate before anything else runs; nil for any other. Its fields
 	// are under mu. dictation is an unbound, text-only session (dictation.go): it keeps protocol 1's internal shape so
 	// no target, run, observation, suspension or hold path can run, while ready still negotiates protocol 2's features.
@@ -292,6 +293,12 @@ func (pl *Plugin) converse(ctx context.Context, app *websocket.Conn, role string
 		_ = app.CloseNow()
 		<-loopsDone // the conversation is over once its runs and what it says are (GET /health counts it till then)
 		<-loopsDone
+		c.mu.Lock()
+		pollDone := c.skydivePollDone
+		c.mu.Unlock()
+		if pollDone != nil {
+			<-pollDone
+		}
 	}()
 	if err := c.begin(calls); err != nil {
 		c.logf("start failed after %v: %s", logDur(time.Since(c.log.opened)), failure(err))
@@ -426,6 +433,7 @@ func (c *conversation) begin(calls []string) error {
 				c.handleSkydiveInterrupt(kind)
 			})
 		c.skydive.Store(sk)
+		c.startSkydivePolling(sk)
 	}
 	if c.dictation {
 		if _, ok := w.(liveWire); !ok {
@@ -702,7 +710,7 @@ func (c *conversation) shutdown() {
 	}
 	c.logf("conversation closed %s", c.summary(lines))
 	if sk := c.skydiveCall(); sk != nil {
-		sk.stop()
+		sk.Stop()
 	}
 	if archive != nil {
 		c.pl.startArchive(archive)

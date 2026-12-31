@@ -9,6 +9,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/skydive/voicewire"
 )
 
 func skydiveRealtimePlugin(t *testing.T, hub *fakeHub) (*Plugin, *fakeUpstream) {
@@ -74,8 +75,8 @@ func TestSkydiveRealtimeEndToEndFakeWire(t *testing.T) {
 	a.until(ofType("ready"))
 	waitFor(t, "skydive call negotiated", func() bool { return conv.skydiveCall() != nil })
 	sk := conv.skydiveCall()
-	if sk.capabilities().Provider != skydiveProviderRealtime {
-		t.Fatalf("provider = %q", sk.capabilities().Provider)
+	if sk.Capabilities().Provider != skydiveProviderRealtime {
+		t.Fatalf("provider = %q", sk.Capabilities().Provider)
 	}
 	// The negotiated session.update carried the Skydive options.
 	startFrame := up.next("session.update")
@@ -164,7 +165,7 @@ func TestSkydiveRealtimeEndToEndFakeWire(t *testing.T) {
 		defer hub.mu.Unlock()
 		return hub.skydiveStops == 1
 	})
-	if st := sk.snapshot(); st.Mode != "emergency_stop" || st.Phase != "stopped" || !st.Revoked {
+	if st := sk.Snapshot(); st.Mode != "emergency_stop" || st.Phase != "stopped" || !st.Revoked {
 		t.Fatalf("local state after emergency stop = %+v", st)
 	}
 }
@@ -210,21 +211,21 @@ func TestSkydiveEmergencyStopCancelsInFlightBatch(t *testing.T) {
 func TestSkydiveProtectedAppAndSecretRefusedLocally(t *testing.T) {
 	sk := newSkydiveCall(skydiveCapabilities{Provider: skydiveProviderFake, Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true},
 		true, "autopilot", 5, 2, defaultVideoLimits(), nil)
-	if err := sk.authorizeBatch(5, 2); err != nil {
+	if err := sk.AuthorizeBatch(5, 2); err != nil {
 		t.Fatalf("active lease should authorize: %v", err)
 	}
 	// Protected app refusal.
 	protected := `{"machine_id":"mac-1","app":"System Settings","batch":{"approval_revision":2,"lease_epoch":5,"tree_revision":1,"total_timeout_ms":5000,"steps":[{"kind":"find","query":"Continue"}]}}`
-	if err := validateVoiceBatch("System Settings", protoBatchFromJSON(t, protected)); err == nil {
+	if err := voicewire.ValidateBatch("System Settings", protoBatchFromJSON(t, protected), voiceProtectedApp); err == nil {
 		t.Fatal("protected app batch must be refused")
 	}
 	secret := `{"machine_id":"mac-1","batch":{"approval_revision":2,"lease_epoch":5,"tree_revision":1,"total_timeout_ms":5000,"steps":[{"kind":"find","query":"op://vault/item/password"}]}}`
-	if err := validateVoiceBatch("", protoBatchFromJSON(t, secret)); err == nil {
+	if err := voicewire.ValidateBatch("", protoBatchFromJSON(t, secret), voiceProtectedApp); err == nil {
 		t.Fatal("secret reference batch must be refused")
 	}
 	// Stale lease epoch fails closed.
 	stale := `{"machine_id":"mac-1","batch":{"approval_revision":2,"lease_epoch":4,"tree_revision":1,"total_timeout_ms":5000,"steps":[{"kind":"find","query":"Continue"}]}}`
-	if err := sk.authorizeBatch(protoBatchFromJSON(t, stale).LeaseEpoch, protoBatchFromJSON(t, stale).ApprovalRevision); err == nil {
+	if err := sk.AuthorizeBatch(protoBatchFromJSON(t, stale).LeaseEpoch, protoBatchFromJSON(t, stale).ApprovalRevision); err == nil {
 		t.Fatal("stale lease epoch must fail closed")
 	}
 }

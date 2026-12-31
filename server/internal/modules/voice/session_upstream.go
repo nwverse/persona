@@ -234,9 +234,9 @@ func (c *conversation) startCallSession(ctx context.Context, up upLink, p *Provi
 		if err == nil {
 			if sk := c.skydiveCall(); sk != nil {
 				if started.skydive != nil {
-					sk.updateCaps(*started.skydive)
+					sk.UpdateCapabilities(*started.skydive)
 				}
-				c.sendApp(map[string]any{"type": "skydive_state", "state": sk.snapshot()})
+				c.sendApp(map[string]any{"type": "skydive_state", "state": sk.Snapshot()})
 			}
 			if textOnly && nonTextModalities(started.modalities) {
 				// The service started the session but echoed output modalities other than text-only: close it,
@@ -314,7 +314,7 @@ func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *P
 	}
 	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: instr, Tools: decls, TextOnly: textOnly}
 	if sk := c.skydiveCall(); sk != nil {
-		s.Skydive = sk.options()
+		s.Skydive = sk.Options()
 	}
 	c.avatarToldAt(up, w, in, tools, s.Instructions)
 	if c.meeting != nil {

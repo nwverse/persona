@@ -7,11 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +20,7 @@ import (
 
 const HealthRecordExt = ".md"
 
-var uploadStamp = regexp.MustCompile(`-\d{8}-\d{6}(?:-\d+)?$`)
+var uploadStamp = lazyre.New(`-\d{8}-\d{6}(?:-\d+)?$`)
 
 // reportFiles reads dir's plain files; a part file still uploading (dot-named), a link or a folder is not a report.
 func reportFiles(dir string) (map[string]fs.FileInfo, error) {

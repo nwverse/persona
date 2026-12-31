@@ -14,13 +14,13 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extmgr/computerpersona"
-	"github.com/nwverse/persona/server/internal/extmgr/skydive"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/mcpwait"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 )
 
 const cuaExtensionID = "cua"
@@ -60,8 +60,7 @@ func (s cuaSettings) backend() string {
 }
 
 // awake: a Mac it operates, or whose live screen is open, is kept awake.
-func (s cuaSettings) awake() bool { return s.KeepAwake == nil || *s.KeepAwake }
-
+func (s cuaSettings) awake() bool   { return s.KeepAwake == nil || *s.KeepAwake }
 func (h *Manager) cua() cuaSettings { return h.machineExtension(cuaExtensionID) }
 
 // machineExtension is a built-in plugin that is turned on per Mac (cua, ego): on or not, its Macs, whether to ask first.
@@ -126,13 +125,14 @@ func (h *Manager) keepComputer(m *Machine, c proto.Computer, asked time.Time) bo
 		when = asked
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if when.Before(m.computerAt) {
+		m.mu.Unlock()
 		return false
 	}
 	old := m.computer
 	m.computer, m.computerAt = &c, when
-	h.observeSkydiveStatus(m.cfg.ID, old, &c)
+	m.mu.Unlock()
+	h.observeSkydiveStatus(m.cfg.ID, old, &c) // outside m.mu: the host resolves the machine through machinesNow
 	return old == nil || !sameComputer(*old, c)
 }
 
@@ -251,7 +251,6 @@ func (h *Manager) writeComputerErr(w http.ResponseWriter, r *http.Request, statu
 	body["error"] = i18n.ComputerText(l, i18n.Localize(err, l))
 	writeErrorBody(w, status, body)
 }
-
 func (h *Manager) writeComputerBodyErr(w http.ResponseWriter, r *http.Request, err error) {
 	var large *http.MaxBytesError
 	if errors.As(err, &large) {
@@ -264,7 +263,6 @@ func (h *Manager) writeComputerBodyErr(w http.ResponseWriter, r *http.Request, e
 
 // ---- the assistant's tools ----
 // Tool diagnostics below are model instructions and raw runtime output, not client interface copy.
-
 // computerTools are the assistant's tools while the plugin is on and a configured Mac serves cua.
 func (h *Manager) computerTools() []proto.Tool {
 	if !h.programModuleOn(cuaExtensionID) {
@@ -279,7 +277,6 @@ func (h *Manager) computerTools() []proto.Tool {
 	}
 	return []proto.Tool{mcpTool("computer_state"), mcpTool("computer_run")}
 }
-
 func isComputerTool(name string) bool { return name == "computer_state" || name == "computer_run" }
 
 // computerMost: the most of a tool's JSON the model gets back (a window's tree runs long; it can narrow with query).
@@ -291,7 +288,6 @@ var computerInputGuard = protectedapps.NewInputGuard()
 func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	return h.callComputerToolFrom(ctx, "", sessionID, name, args)
 }
-
 func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	var a struct {
 		Machine     string           `json:"machine"`
@@ -484,7 +480,6 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if !lcu && a.ObserveDiff {
 		callMore = map[string]any{"diff": true}
 	}
-
 	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
 		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
 			reads.newEpoch() // the step before it ran: the screen may have changed
@@ -613,7 +608,6 @@ func (h *Manager) computerState(ctx context.Context, m *Machine, session, conver
 		if !errors.Is(err, errComputerInspectUnsupported) {
 			return proto.TextResult(err.Error(), true)
 		}
-		// Node returned unknown method: seamlessly fall back to legacy multi-hop path below.
 	}
 	visualMore := visualCallOptions(diff, zoomRegion)
 	if app == "" && pid == 0 && windowID == 0 {
@@ -761,14 +755,20 @@ func stepActions(steps json.RawMessage) []string { return computerpersona.StepAc
 func jsString(s string) string { return computerpersona.JSString(s) }
 
 // skydive is the manager's Skydive control plane, created once on first use.
-func (h *Manager) skydive() *skydive.Service {
-	h.skydiveOnce.Do(func() {
-		h.skydiveSvc = skydive.NewManagerService(skydiveManagerHost{h}.SkydiveCapable, skydiveManagerHost{h}.Facts, skydiveManagerHost{h}.Backend, skydiveManagerHost{h}.Batch)
-	})
+func (h *Manager) skydive() *controlplane.Service {
+	h.skydiveOnce.Do(func() { h.skydiveSvc = controlplane.NewService(skydiveManagerHost{h}) })
 	return h.skydiveSvc
 }
 
 type skydiveManagerHost struct{ h *Manager }
+
+func (s skydiveManagerHost) ResolveMachine(machine string) (string, bool) {
+	m := s.machine(machine)
+	if m == nil {
+		return "", false
+	}
+	return m.cfg.ID, true
+}
 
 func (s skydiveManagerHost) SkydiveCapable(machine string) bool {
 	m := s.h.localMachine(machine)
@@ -840,6 +840,6 @@ func (h *Manager) observeSkydiveStatus(machine string, old, cur *proto.Computer)
 		oldEpoch = old.PersonaControl.HumanEpoch
 	}
 	if cur.PersonaControl.HumanEpoch > oldEpoch {
-		h.skydive().HumanPreempted(machine, cur.PersonaControl.HumanEpoch)
+		_, _ = h.skydive().HumanPreempted(machine, cur.PersonaControl.HumanEpoch)
 	}
 }

@@ -7,7 +7,7 @@
     "github.com/nwverse/persona/server/internal/extwire": "extwire github.com/nwverse/persona/sdk/go/wire",
     "github.com/nwverse/persona/server/internal/i18n": "github.com/nwverse/persona-extensions/extensions/voice/internal/i18n",
     "github.com/nwverse/persona/server/internal/lazyre": "github.com/nwverse/persona-extensions/extensions/voice/internal/lazyre",
-    "github.com/nwverse/persona/server/internal/modules/voice/voicetest": "github.com/nwverse/persona-extensions/extensions/voice/internal/voice/voicetest",
+    "github.com/nwverse/persona/server/internal/testkit/voicetest": "github.com/nwverse/persona-extensions/extensions/voice/internal/voice/voicetest",
     "github.com/nwverse/persona/server/internal/nodeproto": "github.com/nwverse/persona-extensions/extensions/voice/internal/nodeproto",
     "github.com/nwverse/persona/server/internal/prompts": "github.com/nwverse/persona-extensions/extensions/voice/internal/prompts",
     "github.com/nwverse/persona/server/internal/proto": "proto github.com/nwverse/persona-extensions/extensions/voice/internal/hubapi",
@@ -540,7 +540,7 @@
       "dst": "internal/voice/upwrite_test.go"
     },
     {
-      "src": "server/internal/modules/voice/voicetest/live.go",
+      "src": "server/internal/testkit/voicetest/live.go",
       "dst": "internal/voice/voicetest/live.go"
     },
     {

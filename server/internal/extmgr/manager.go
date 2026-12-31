@@ -44,7 +44,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
-	"github.com/nwverse/persona/server/internal/extmgr/skydive"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
@@ -57,6 +56,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -402,9 +402,9 @@ type Manager struct {
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
 
-	// skydive is the Skydive control plane (skydive_host.go).
+	// skydive is the Skydive control plane (computer.go).
 	skydiveOnce sync.Once
-	skydiveSvc  *skydive.Service
+	skydiveSvc  *controlplane.Service
 
 	starting atomic.Bool
 	started  chan struct{} // closed once Run started everything

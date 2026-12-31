@@ -1,8 +1,9 @@
-// Package skydive is the extension manager's Skydive control plane: per-machine co-pilot / autopilot / emergency-stop
-// state, the fail-closed ControlBatch authorization gate, and the thin HTTP handlers the hub relays to the manager.
+// Package controlplane is the manager-hosted Skydive control plane: per-machine co-pilot / autopilot /
+// emergency-stop state, the fail-closed ControlBatch authorization gate, and the thin HTTP handlers the hub relays to
+// the manager.
 //
 //persona:layer application
-package skydive
+package controlplane
 
 import (
 	"context"
@@ -25,8 +26,13 @@ type BatchOutcome = skydivecore.BatchOutcome
 // implements it with its existing computerMachine/computerCall path, so this package never imports the module or
 // duplicates approval, lease and protected-app checks.
 type Host interface {
+	// ResolveMachine returns the canonical machine id for an id, name or ssh alias. It must not allocate a controller
+	// entry and must be safe to call while another path holds a per-machine lock.
+	ResolveMachine(machine string) (string, bool)
 	SkydiveCapable(machine string) bool
-	RunControlBatch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) (BatchOutcome, error)
+	Facts(machine string) (bool, string)
+	Backend(machine string) (string, bool, string)
+	Batch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error)
 }
 
 // Service owns one state machine per machine.
@@ -42,8 +48,24 @@ func NewService(host Host) *Service {
 	return &Service{host: host, controllers: map[string]*skydivectl.Controller{}}
 }
 
-// Controller returns the controller for machine, creating it in the safe co-pilot default.
-func (s *Service) Controller(machine string) *skydivectl.Controller {
+func defaultState() skydivecore.State {
+	return skydivecore.State{Mode: skydivecore.ModeCopilot, Phase: skydivecore.PhaseRunning}
+}
+
+func (s *Service) resolveMachine(machine string) (string, error) {
+	if s.host == nil {
+		return "", &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
+	}
+	canonical, ok := s.host.ResolveMachine(machine)
+	if !ok || canonical == "" {
+		return "", &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
+	}
+	return canonical, nil
+}
+
+// controller returns the controller for a canonical machine id, creating it in the safe co-pilot default. Callers must
+// resolve the machine first so unknown ids and aliases never allocate a map entry.
+func (s *Service) controller(machine string) *skydivectl.Controller {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.controllers[machine]
@@ -54,23 +76,32 @@ func (s *Service) Controller(machine string) *skydivectl.Controller {
 	return c
 }
 
-// State returns the machine's state and whether its node advertises the Skydive capability. A read-only call for an
-// unknown machine returns the safe default without creating a controller entry, so repeated reads cannot grow the map.
-func (s *Service) State(machine string) (skydivecore.State, bool) {
-	capable := s.host != nil && s.host.SkydiveCapable(machine)
+// State returns the machine's state and whether its node advertises the Skydive capability. An unknown machine is
+// machine_not_found; a read of a known or incapable machine never creates a controller entry, so repeated reads cannot
+// grow the map.
+func (s *Service) State(machine string) (skydivecore.State, bool, error) {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return defaultState(), false, err
+	}
+	capable := s.host.SkydiveCapable(canonical)
 	s.mu.Lock()
-	c := s.controllers[machine]
+	c := s.controllers[canonical]
 	s.mu.Unlock()
 	if c == nil {
-		return skydivecore.State{Mode: skydivecore.ModeCopilot, Phase: skydivecore.PhaseRunning}, capable
+		return defaultState(), capable, nil
 	}
-	return c.Snapshot(), capable
+	return c.Snapshot(), capable, nil
 }
 
 // SetMode applies an explicit mode change. When leaseEpoch and approvalRevision are positive they bind a new lease
 // before entering autopilot.
 func (s *Service) SetMode(machine string, mode skydivecore.Mode, leaseEpoch, approvalRevision int64, reason string) (skydivecore.Report, error) {
-	c := s.Controller(machine)
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return skydivecore.Report{State: defaultState()}, err
+	}
+	c := s.controller(canonical)
 	if mode == skydivecore.ModeEmergencyStop {
 		return c.EmergencyStop(reason), nil
 	}
@@ -86,31 +117,51 @@ func (s *Service) SetMode(machine string, mode skydivecore.Mode, leaseEpoch, app
 }
 
 // EmergencyStop latches the stopped state, revokes the lease, cancels in-flight batches and drops queued work.
-func (s *Service) EmergencyStop(machine, reason string) skydivecore.Report {
-	return s.Controller(machine).EmergencyStop(reason)
+func (s *Service) EmergencyStop(machine, reason string) (skydivecore.Report, error) {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return skydivecore.Report{State: defaultState()}, err
+	}
+	return s.controller(canonical).EmergencyStop(reason), nil
 }
 
 // HumanPreempted applies the native HID arbiter's physical-input preemption.
-func (s *Service) HumanPreempted(machine string, humanEpoch int64) skydivecore.Report {
-	return s.Controller(machine).HumanPreempted(humanEpoch)
+func (s *Service) HumanPreempted(machine string, humanEpoch int64) (skydivecore.Report, error) {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return skydivecore.Report{State: defaultState()}, err
+	}
+	return s.controller(canonical).HumanPreempted(humanEpoch), nil
 }
 
 // Reset leaves a paused or stopped state on an explicit owner action.
-func (s *Service) Reset(machine string) skydivecore.State {
-	return s.Controller(machine).Reset()
+func (s *Service) Reset(machine string) (skydivecore.State, error) {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return defaultState(), err
+	}
+	return s.controller(canonical).Reset(), nil
 }
 
 // RegisterInFlight registers an in-flight control call or batch cancellation with the machine controller.
-func (s *Service) RegisterInFlight(machine string, cancel func()) func() {
-	return s.Controller(machine).RegisterInFlight(cancel)
+func (s *Service) RegisterInFlight(machine string, cancel func()) (func(), error) {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return func() {}, err
+	}
+	return s.controller(canonical).RegisterInFlight(cancel), nil
 }
 
 // AuthorizeBatch checks that batch bindings match the active lease and that the machine is not stopped or paused.
 func (s *Service) AuthorizeBatch(machine string, batch proto.ControlBatch) error {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
+		return err
+	}
 	if err := batch.Validate(); err != nil {
 		return &skydivecore.Error{Code: skydivecore.CodeBatchInvalid, Message: err.Error()}
 	}
-	return s.Controller(machine).AuthorizeBatch(batch.LeaseEpoch, batch.ApprovalRevision)
+	return s.controller(canonical).AuthorizeBatch(batch.LeaseEpoch, batch.ApprovalRevision)
 }
 
 // ValidateBatch enforces the static DSL, protected-app and secret-plaintext boundaries before a batch reaches the
@@ -158,55 +209,27 @@ func (s *Service) RunBatch(ctx context.Context, machine, session, conversation, 
 	if err := ValidateBatch(app, batch); err != nil {
 		return BatchOutcome{}, err
 	}
-	if err := s.Controller(machine).AuthorizeBatch(batch.LeaseEpoch, batch.ApprovalRevision); err != nil {
+	canonical, err := s.resolveMachine(machine)
+	if err != nil {
 		return BatchOutcome{}, err
 	}
-	if s.host == nil || !s.host.SkydiveCapable(machine) {
+	if err := s.controller(canonical).AuthorizeBatch(batch.LeaseEpoch, batch.ApprovalRevision); err != nil {
+		return BatchOutcome{}, err
+	}
+	if !s.host.SkydiveCapable(canonical) {
 		return BatchOutcome{}, &skydivecore.Error{Code: skydivecore.CodeSkydiveUnavail, Message: "node does not advertise persona_skydive_v1"}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	done := s.RegisterInFlight(machine, cancel)
+	done, err := s.RegisterInFlight(canonical, cancel)
+	if err != nil {
+		return BatchOutcome{}, err
+	}
 	defer done()
 	defer cancel()
-	outcome, err := s.host.RunControlBatch(runCtx, machine, session, conversation, app, batch)
-	if outcome.Code == skydivecore.CodeHumanPreempted {
-		s.HumanPreempted(machine, outcome.HumanEpoch)
-	}
-	if err != nil {
-		return outcome, err
-	}
-	if outcome.Code != "" {
-		return outcome, &skydivecore.Error{Code: outcome.Code, Message: outcome.Reason}
-	}
-	return outcome, nil
-}
-
-// ManagerHost adapts the extmgr root's machine, capability and computer.call facts to Host. The root supplies the
-// callbacks, so this package never imports the manager or duplicates approval, lease and protected-app checks.
-type ManagerHost struct {
-	Capable func(machine string) bool
-	Facts   func(machine string) (ok bool, reason string)
-	Backend func(machine string) (backend string, failClosed bool, reason string)
-	Batch   func(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error)
-}
-
-// NewManagerService returns a Service backed by the extmgr root's callbacks.
-func NewManagerService(capable func(string) bool, facts func(string) (bool, string), backend func(string) (string, bool, string), batch func(context.Context, string, string, string, string, proto.ControlBatch) ([]byte, error)) *Service {
-	return NewService(ManagerHost{Capable: capable, Facts: facts, Backend: backend, Batch: batch})
-}
-
-func (h ManagerHost) SkydiveCapable(machine string) bool {
-	return h.Capable != nil && h.Capable(machine)
-}
-
-// RunControlBatch routes one authorized ControlBatch through the existing computer.call channel with the
-// persona_native backend. Protected apps, missing capabilities, a non-native backend or a node refusal fail closed;
-// nothing falls back to cua/lcu and no secret material crosses this path.
-func (h ManagerHost) RunControlBatch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) (BatchOutcome, error) {
-	if ok, reason := h.Facts(machine); !ok {
+	if ok, reason := s.host.Facts(canonical); !ok {
 		return BatchOutcome{Code: skydivecore.CodeSkydiveUnavail, Reason: reason}, errors.New(reason)
 	}
-	backend, failClosed, reason := h.Backend(machine)
+	backend, failClosed, reason := s.host.Backend(canonical)
 	if failClosed || backend != nodeproto.PersonaControlBackend {
 		if reason == "" {
 			reason = "persona_native batch backend is unavailable"
@@ -216,7 +239,7 @@ func (h ManagerHost) RunControlBatch(ctx context.Context, machine, session, conv
 	if app != "" && (protectedapps.Is(app, app) || protectedapps.IsProtectedOrVaultApp(app, app)) {
 		return BatchOutcome{Code: skydivecore.CodeProtectedApp, Reason: "protected app refused"}, errors.New("protected app refused")
 	}
-	output, err := h.Batch(ctx, machine, session, conversation, app, batch)
+	output, err := s.host.Batch(runCtx, canonical, session, conversation, app, batch)
 	if err != nil {
 		return BatchOutcome{Code: skydivecore.CodeSkydiveUnavail, Reason: err.Error()}, err
 	}
@@ -224,31 +247,24 @@ func (h ManagerHost) RunControlBatch(ctx context.Context, machine, session, conv
 	if len(output) > 0 {
 		_ = json.Unmarshal(output, &out)
 	}
-	outcome := BatchOutcome{
-		Code:       skydivecore.ErrorCode(out.Code),
-		Reason:     out.Reason,
-		HumanEpoch: out.HumanEpoch,
-	}
+	outcome := BatchOutcome{Code: skydivecore.ErrorCode(out.Code), Reason: out.Reason, HumanEpoch: out.HumanEpoch}
 	if out.Batch != nil {
 		outcome.Receipt = *out.Batch
 	} else {
-		outcome.Receipt = proto.ControlBatchReceipt{
-			OK:               out.OK,
-			Code:             out.Code,
-			Reason:           out.Reason,
-			Executed:         out.Accepted,
-			Halted:           !out.OK,
-			LeaseEpoch:       out.LeaseEpoch,
-			HumanEpoch:       out.HumanEpoch,
-			ApprovalRevision: out.ApprovalRevision,
-			TreeRevision:     out.TreeRevision,
-		}
+		outcome.Receipt = proto.ControlBatchReceipt{OK: out.OK, Code: out.Code, Reason: out.Reason, Executed: out.Accepted,
+			Halted: !out.OK, LeaseEpoch: out.LeaseEpoch, HumanEpoch: out.HumanEpoch, ApprovalRevision: out.ApprovalRevision, TreeRevision: out.TreeRevision}
 	}
 	if out.Code == string(skydivecore.CodeHumanPreempted) {
 		outcome.Code = skydivecore.CodeHumanPreempted
 	}
 	if out.Code == string(skydivecore.CodeProtectedApp) {
 		outcome.Code = skydivecore.CodeProtectedApp
+	}
+	if outcome.Code == skydivecore.CodeHumanPreempted {
+		_, _ = s.HumanPreempted(canonical, outcome.HumanEpoch)
+	}
+	if outcome.Code != "" {
+		return outcome, &skydivecore.Error{Code: outcome.Code, Message: outcome.Reason}
 	}
 	return outcome, nil
 }

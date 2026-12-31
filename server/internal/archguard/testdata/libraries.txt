@@ -58,3 +58,5 @@ internal/testkit/fakeexe
 internal/moduleswitch
 internal/node/screenport
 internal/streams
+internal/skydive/voicecall
+internal/testkit/voicetest

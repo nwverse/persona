@@ -4,8 +4,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // serviceToken belongs to this computer, independent of the hub's device credential.
@@ -17,8 +18,8 @@ type serviceToken struct {
 }
 
 var (
-	accessPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]{0,62}$`)
-	accessValue  = regexp.MustCompile(`^[!-~]+$`)
+	accessPrefix = lazyre.New(`^[A-Za-z][A-Za-z0-9-]{0,62}$`)
+	accessValue  = lazyre.New(`^[!-~]+$`)
 )
 
 func accessOrigin(u *url.URL) string {

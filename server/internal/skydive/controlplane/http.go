@@ -1,13 +1,13 @@
-package skydive
+package controlplane
 
 import (
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	skydivecore "github.com/nwverse/persona/server/internal/skydive"
 )
@@ -16,7 +16,7 @@ const maxBodyBytes = 1 << 20
 
 // machinePattern bounds a machine identifier: 1 to 128 characters of letters, digits, dot, underscore, colon, at or
 // dash. Every Skydive route refuses anything else before touching the controller map or the host seam.
-var machinePattern = regexp.MustCompile(`^[A-Za-z0-9._:@-]{1,128}$`)
+var machinePattern = lazyre.New(`^[A-Za-z0-9._:@-]{1,128}$`)
 
 func validMachine(machine string) bool {
 	return machinePattern.MatchString(machine)
@@ -95,7 +95,11 @@ func (s *Service) handleState(w http.ResponseWriter, r *http.Request) {
 	if !machineRequired(w, machine) {
 		return
 	}
-	st, available := s.State(machine)
+	st, available, err := s.State(machine)
+	if err != nil {
+		writeMachineError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, stateResponse{State: st, Available: available})
 }
 
@@ -116,7 +120,7 @@ func (s *Service) handleMode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, errorResponse{Code: string(code), Message: err.Error(), State: &st})
 		return
 	}
-	_, available := s.State(req.Machine)
+	_, available, _ := s.State(req.Machine)
 	writeJSON(w, http.StatusOK, modeResponse{Report: report, Available: available})
 }
 
@@ -130,8 +134,12 @@ func (s *Service) handleEmergencyStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Machine = strings.TrimSpace(req.Machine)
-	report := s.EmergencyStop(req.Machine, req.Reason)
-	_, available := s.State(req.Machine)
+	report, err := s.EmergencyStop(req.Machine, req.Reason)
+	if err != nil {
+		writeMachineError(w, err)
+		return
+	}
+	_, available, _ := s.State(req.Machine)
 	writeJSON(w, http.StatusOK, modeResponse{Report: report, Available: available})
 }
 
@@ -147,8 +155,12 @@ func (s *Service) handleReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Machine = strings.TrimSpace(req.Machine)
-	st := s.Reset(req.Machine)
-	_, available := s.State(req.Machine)
+	st, err := s.Reset(req.Machine)
+	if err != nil {
+		writeMachineError(w, err)
+		return
+	}
+	_, available, _ := s.State(req.Machine)
 	writeJSON(w, http.StatusOK, stateResponse{State: st, Available: available})
 }
 
@@ -163,7 +175,7 @@ func (s *Service) handleBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outcome, err := s.RunBatch(r.Context(), machine, req.Session, req.Conversation, req.App, req.Batch)
-	st := s.Controller(machine).Snapshot()
+	st, _, _ := s.State(machine)
 	if err != nil {
 		code, status := errorCode(err)
 		if outcome.Code != "" {
@@ -193,10 +205,17 @@ func decodeStrict(r *http.Request, out any) error {
 	return nil
 }
 
+func writeMachineError(w http.ResponseWriter, err error) {
+	code, status := errorCode(err)
+	writeJSON(w, status, errorResponse{Code: string(code), Message: err.Error()})
+}
+
 func errorCode(err error) (skydivecore.ErrorCode, int) {
 	var se *skydivecore.Error
 	if errors.As(err, &se) {
 		switch se.Code {
+		case skydivecore.CodeMachineNotFound:
+			return se.Code, http.StatusNotFound
 		case skydivecore.CodeProtectedApp, skydivecore.CodeSecretPlaintext:
 			return se.Code, http.StatusForbidden
 		case skydivecore.CodeStaleLease, skydivecore.CodeStaleApproval, skydivecore.CodePaused, skydivecore.CodeHumanPreempted:

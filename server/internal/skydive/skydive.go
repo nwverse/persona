@@ -4,7 +4,11 @@
 //persona:layer contract
 package skydive
 
-import "github.com/nwverse/persona/server/internal/proto"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 // Mode is the named co-pilot mode a Skydive session runs in.
 type Mode string
@@ -58,6 +62,7 @@ const (
 	CodeSecretPlaintext ErrorCode = "secret_plaintext_refused"
 	CodeBatchInvalid    ErrorCode = "batch_invalid"
 	CodeSkydiveUnavail  ErrorCode = "skydive_unavailable"
+	CodeMachineNotFound ErrorCode = "machine_not_found"
 )
 
 // Error is a typed, fail-closed refusal from the state machine.
@@ -150,3 +155,99 @@ const (
 
 // CallID is a provider function-call identifier.
 type CallID string
+
+// Capabilities is the explicit capability set a voice wire supports and negotiated for Skydive.
+type Capabilities struct {
+	Provider        Provider `json:"provider"`
+	Video           bool     `json:"video"`
+	FunctionCalling bool     `json:"function_calling"`
+	ToolResult      bool     `json:"tool_result"`
+	Interruption    bool     `json:"interruption"`
+	Mode            bool     `json:"mode"`
+}
+
+// Request is what a call asks to negotiate with its voice wire.
+type Request struct {
+	Video           bool
+	FunctionCalling bool
+	ToolResult      bool
+	Interruption    bool
+	Mode            bool
+}
+
+// Options travels in the voice session so a wire's start frame advertises only the negotiated Skydive
+// capabilities. Nil or Enabled=false keeps every start frame byte-for-byte as before.
+type Options struct {
+	Enabled      bool
+	Mode         Mode
+	Video        bool
+	Capabilities Capabilities
+}
+
+// ScreenFrame is one screen frame from the app or the native overlay.
+type ScreenFrame struct {
+	Data   []byte
+	Width  int
+	Height int
+	Format VideoFormat
+	Seq    uint64
+}
+
+// VideoLimits bounds the screen frame channel.
+type VideoLimits struct {
+	MaxWidth  int
+	MaxHeight int
+	MaxBytes  int
+	MaxFPS    int
+	MinFPS    int
+	Queue     int
+}
+
+// VideoWireCaps is what a wire can take on the video input channel.
+type VideoWireCaps struct {
+	MaxWidth  int
+	MaxHeight int
+	MaxBytes  int
+	MaxFPS    int
+	Formats   []VideoFormat
+}
+
+// VideoSubmitResult reports what Submit did with one frame.
+type VideoSubmitResult struct {
+	Status       VideoSubmitStatus
+	DroppedFrame *ScreenFrame
+	CurrentFPS   int
+}
+
+// VideoInputStats is the bounded-channel counter snapshot.
+type VideoInputStats struct {
+	Accepted      int
+	DroppedOldest int
+	RefusedSize   int
+	RefusedFormat int
+	RefusedRate   int
+	CurrentFPS    int
+	Queued        int
+}
+
+// TypedFunctionCall is the strongly typed form of a voice tool call.
+type TypedFunctionCall struct {
+	CallID    CallID `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// TypedToolResult is the strongly typed result sent back on a function call.
+type TypedToolResult struct {
+	CallID CallID `json:"call_id"`
+	Name   string `json:"name,omitempty"`
+	Output string `json:"output"`
+	Final  bool   `json:"final"`
+}
+
+// Interruption is a barge-in, physical HID preemption or emergency stop.
+type Interruption struct {
+	Kind   InterruptKind
+	Reason string
+	At     time.Time
+}
