@@ -31,7 +31,7 @@ func (b *visitorStarts) reservePi(ctx context.Context, h Host, root, id string) 
 		return ErrOwnershipUnavailable
 	}
 	now := time.Now()
-	if reserved, _ := b.isReservedLocked(now, id); reserved || b.NoRetry[id] || b.book[id] != "" {
+	if reserved, _ := b.isReservedLocked(now, id); reserved || b.isNoRetryLocked(id) || b.visitorOwnsIDLocked(id) {
 		return ErrOwnershipUnavailable
 	}
 	if err := b.commitBooksLocked(ctx, h, root, id, now, []string{id}, true, "", ""); err != nil {

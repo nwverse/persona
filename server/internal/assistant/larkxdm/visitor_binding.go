@@ -49,7 +49,7 @@ func (s *Service) beginBinding(ctx context.Context, p map[string]any, agentStart
 		return ErrOwnershipUnavailable
 	}
 	now := time.Now()
-	if reserved, _ := b.isReservedLocked(now, start.given); reserved || b.NoRetry[start.given] {
+	if reserved, _ := b.isReservedLocked(now, start.given); reserved || b.isNoRetryLocked(start.given) || b.activeRawAliasLocked(start.given) != "" {
 		return ErrOwnershipUnavailable
 	}
 	if b.book[start.given] != "" || b.ownerStartingOn(start.machine) {

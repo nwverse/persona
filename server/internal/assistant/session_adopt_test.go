@@ -277,7 +277,6 @@ func TestVisitorKnownBeforeFreshOriginForPrefixedConversation(t *testing.T) {
 			// 1. Fresh origin created by this very start must NOT reject first-time Kiro/OpenCode dispatch.
 			rawID := "fresh-" + rt + "-1"
 			s.origins().Begin(rawID)
-			t.Cleanup(func() { s.origins().Release(context.Background(), rawID) })
 			if err := s.noteOrigin(ctx, rawID, origins.New("box", "lark_dm", "oc_1").HeldBy(true, "root")); err != nil {
 				t.Fatal(err)
 			}
@@ -288,6 +287,35 @@ func TestVisitorKnownBeforeFreshOriginForPrefixedConversation(t *testing.T) {
 			}
 			if dispatchedID != rt+"-"+rawID {
 				t.Fatalf("%s dispatched id = %q, want %q", rt, dispatchedID, rt+"-"+rawID)
+			}
+
+			// 1b. Lost-answer retry (Answered(rawID, false) -> Release keeps persisted origin, Fresh becomes false):
+			// same-root retry under the same raw ID MUST still succeed, while another visitor or cross-launcher
+			// reuse of rawID MUST be rejected.
+			s.origins().Answered(rawID, false)
+			s.origins().Release(ctx, rawID)
+			if s.origins().Fresh(rawID) {
+				t.Fatalf("%s origin %q unexpectedly remained Fresh after Answered(false)+Release", rt, rawID)
+			}
+			dispatchedID = ""
+			s.origins().Begin(rawID)
+			t.Cleanup(func() { s.origins().Release(context.Background(), rawID) })
+			if err := s.call(vctx, "box", DeviceAssistantSend, map[string]any{"launcher": rt, "new_session_id": rawID, "text": "retry"}, &out); err != nil {
+				t.Fatalf("%s lost-answer same-root retry rejected after Answered(false)+Release: %v", rt, err)
+			}
+			if dispatchedID != rt+"-"+rawID {
+				t.Fatalf("%s retry dispatched id = %q, want %q", rt, dispatchedID, rt+"-"+rawID)
+			}
+			// Another visitor root MUST NOT reuse rawID.
+			dispatchedID = ""
+			otherCtx := requestrole.WithVisitor(ctx, "other-root")
+			if err := s.call(otherCtx, "box", DeviceAssistantSend, map[string]any{"launcher": rt, "new_session_id": rawID, "text": "hijack"}, &out); err == nil || dispatchedID != "" {
+				t.Fatalf("%s allowed another visitor root to reuse %q (err=%v dispatched=%q)", rt, rawID, err, dispatchedID)
+			}
+			// Same visitor MUST NOT reuse rawID on a direct (non-prefixed) launcher like claude.
+			dispatchedID = ""
+			if err := s.call(vctx, "box", DeviceAssistantSend, map[string]any{"launcher": "claude", "new_session_id": rawID, "text": "switch"}, &out); err == nil || dispatchedID != "" {
+				t.Fatalf("%s allowed claude to reuse raw alias %q (err=%v dispatched=%q)", rt, rawID, err, dispatchedID)
 			}
 
 			// 2. Non-fresh pre-existing origin (already released / historical) MUST still be rejected.

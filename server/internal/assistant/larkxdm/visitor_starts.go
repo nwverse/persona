@@ -35,12 +35,14 @@ const startsKey = "assistant.larkx_dm_visitor_starts"
 const ownersKey = "assistant.larkx_dm_owner_starts"
 
 type visitorStarts struct {
-	mu          sync.Mutex
-	loaded      bool
-	pending     map[string]*visitorBinding
-	book        map[string]string // the root of the visitor's tree, by session id
-	read        bool              // the owner's book was read (readOwners)
-	ownersDirty bool              // in-memory ownerBook mutations not yet persisted to ownersKey
+	mu            sync.Mutex
+	loaded        bool
+	pending       map[string]*visitorBinding
+	book          map[string]string // the root of the visitor's tree, by session id
+	read          bool              // the owner's book was read (readOwners)
+	ownersDirty   bool              // in-memory ownerBook mutations not yet persisted to ownersKey
+	unsavedOwners map[int]bool      // local in-memory Owners keys not yet confirmed persisted to ownersKey
+	deletedOwners map[int]bool      // Owners keys answered locally not yet confirmed persisted to ownersKey
 	ownerBook
 }
 
@@ -53,31 +55,39 @@ type batchStore interface {
 // them (Given), the owner's starts sent and not answered yet (Owners, keyed up to Next), the sessions stopped as a
 // visitor's start's answer while an owner's start was under way (Stopped), the waiting rows whose first message's
 // answer named the thread it began (Began, by machine/row: a message after it begins none, FirstMessage), visitor
-// session ids committed by launchers that pick their own id (NoRetry, never eligible for same-root idempotent retry),
-// actual caller-raw-id to runtime-prefixed-id mappings established by committed starts (RawAlias), and short-lived
-// per-commit nonces (Commits) used to verify ownership of an ambiguous write-then-error readback.
+// session ids committed by launchers that pick their own id (NoRetry, active only when startsKey holds the session,
+// never eligible for same-root idempotent retry), actual caller-raw-id to runtime-prefixed-id mappings established by
+// committed starts (RawAlias, active only when startsKey holds the mapped session), prefixed conversation ids committed
+// directly without a raw caller id (DirectPrefixed, so a later raw-id call cannot treat them as legacy alias retries),
+// and short-lived per-commit nonces (Commits) used to verify ownership of an ambiguous write-then-error readback.
 type ownerBook struct {
-	Given    map[string]time.Time `json:"given,omitempty"`
-	Owners   map[int]ownerStart   `json:"owners,omitempty"`
-	Next     int                  `json:"next,omitempty"`
-	Stopped  map[string]time.Time `json:"stopped,omitempty"`
-	Began    map[string]time.Time `json:"began,omitempty"`
-	NoRetry  map[string]bool      `json:"no_retry,omitempty"`
-	RawAlias map[string]string    `json:"raw_alias,omitempty"`
-	Commits  map[string]string    `json:"commits,omitempty"`
+	Given          map[string]time.Time `json:"given,omitempty"`
+	Owners         map[int]ownerStart   `json:"owners,omitempty"`
+	Next           int                  `json:"next,omitempty"`
+	Stopped        map[string]time.Time `json:"stopped,omitempty"`
+	Began          map[string]time.Time `json:"began,omitempty"`
+	NoRetry        map[string]bool      `json:"no_retry,omitempty"`
+	RawAlias       map[string]string    `json:"raw_alias,omitempty"`
+	DirectPrefixed map[string]bool      `json:"direct_prefixed,omitempty"`
+	Commits        map[string]string    `json:"commits,omitempty"`
 }
 
 func cloneOwnerBook(src ownerBook) ownerBook {
 	return ownerBook{
-		Given:    maps.Clone(src.Given),
-		Owners:   maps.Clone(src.Owners),
-		Next:     src.Next,
-		Stopped:  maps.Clone(src.Stopped),
-		Began:    maps.Clone(src.Began),
-		NoRetry:  maps.Clone(src.NoRetry),
-		RawAlias: maps.Clone(src.RawAlias),
-		Commits:  maps.Clone(src.Commits),
+		Given:          maps.Clone(src.Given),
+		Owners:         maps.Clone(src.Owners),
+		Next:           src.Next,
+		Stopped:        maps.Clone(src.Stopped),
+		Began:          maps.Clone(src.Began),
+		NoRetry:        maps.Clone(src.NoRetry),
+		RawAlias:       maps.Clone(src.RawAlias),
+		DirectPrefixed: maps.Clone(src.DirectPrefixed),
+		Commits:        maps.Clone(src.Commits),
 	}
+}
+
+func sameOwnerStart(a, b ownerStart) bool {
+	return a.Machine == b.Machine && a.At.Equal(b.At) && a.Hub == b.Hub && a.Ref == b.Ref && a.Lost == b.Lost && a.Row == b.Row
 }
 
 // ownerStart is an owner's start sent to Machine at At: one the hub sends for an app (Hub, under the key it names it by:
@@ -119,13 +129,35 @@ func (b *visitorStarts) readOwners(h Host) error {
 		return err
 	}
 	b.Next = max(b.Next, saved.Next)
+	// Preserve only local unsaved in-memory owner starts (keeping their live keys for in-flight closures),
+	// then merge saved entries without duplicating entries already present or locally answered.
+	merged := map[int]ownerStart{}
+	for k := range b.unsavedOwners {
+		if o, ok := b.Owners[k]; ok {
+			merged[k] = o
+		}
+	}
 	for k, o := range saved.Owners {
-		if _, taken := b.Owners[k]; taken {
+		if b.deletedOwners[k] {
+			continue
+		}
+		dup := false
+		for _, existing := range merged {
+			if sameOwnerStart(existing, o) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if _, taken := merged[k]; taken {
 			b.Next++
 			k = b.Next
 		}
-		made(&b.Owners)[k] = o
+		merged[k] = o
 	}
+	b.Owners = merged
 	for _, m := range [][2]*map[string]time.Time{{&b.Given, &saved.Given}, {&b.Stopped, &saved.Stopped}, {&b.Began, &saved.Began}} {
 		for id, at := range *m[1] {
 			if at.After(made(m[0])[id]) {
@@ -141,6 +173,11 @@ func (b *visitorStarts) readOwners(h Host) error {
 	for raw, eff := range saved.RawAlias {
 		if eff != "" && made(&b.RawAlias)[raw] == "" {
 			b.RawAlias[raw] = eff
+		}
+	}
+	for id, v := range saved.DirectPrefixed {
+		if v {
+			made(&b.DirectPrefixed)[id] = true
 		}
 	}
 	for id, nonce := range saved.Commits {
@@ -163,6 +200,8 @@ func (b *visitorStarts) flushOwnersLocked(ctx context.Context, h Host) error {
 	err := h.Store().PutSetting(context.WithoutCancel(ctx), ownersKey, b.ownerBook)
 	if err == nil {
 		b.ownersDirty = false
+		b.unsavedOwners = nil
+		b.deletedOwners = nil
 	} else {
 		h.Logf("larkx dm: the owner's starts could not be saved: %v", err)
 	}
@@ -244,29 +283,82 @@ func (b *visitorStarts) isReservedLocked(now time.Time, id string) (reserved, st
 	return reserved, stopped
 }
 
+func (b *visitorStarts) isNoRetryLocked(id string) bool {
+	return id != "" && b.NoRetry[id] && b.book[id] != ""
+}
+
+func (b *visitorStarts) activeRawAliasLocked(rawID string) string {
+	if rawID == "" {
+		return ""
+	}
+	if eff := b.RawAlias[rawID]; eff != "" && b.book[eff] != "" {
+		return eff
+	}
+	return ""
+}
+
 // visitorOwnsIDLocked reports whether id (or an actual recorded raw-id alias of a kept visitor session) is already
 // owned by any visitor (b.mu held).
 func (b *visitorStarts) visitorOwnsIDLocked(id string) bool {
 	if id == "" {
 		return false
 	}
-	if b.book[id] != "" {
-		return true
+	return b.book[id] != "" || b.activeRawAliasLocked(id) != ""
+}
+
+// isPrefixedConversationID reports whether session carries a prefixed conversation runtime name (kiro-/opencode-).
+func isPrefixedConversationID(session string) bool {
+	return strings.HasPrefix(session, "kiro-") || strings.HasPrefix(session, "opencode-")
+}
+
+// VisitorAllowsRawRetry reports whether rawID is eligible for a same-root prefixed-conversation retry (Kiro/OpenCode)
+// whose own persisted conversation origin should not be treated as an independent conflict after a lost answer.
+// It fails closed (false) if either book is unreadable or rawID itself is directly owned, stopped, or non-retryable.
+func (s *Service) VisitorAllowsRawRetry(ctx context.Context, root, rawID string) bool {
+	if s == nil || root == "" || rawID == "" || s.host == nil || s.host.Store() == nil {
+		return false
 	}
-	if eff := b.RawAlias[id]; eff != "" && b.book[eff] != "" {
-		return true
+	b := &s.starts
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.load(ctx, s.host) != nil || b.readOwners(s.host) != nil {
+		return false
+	}
+	now := time.Now()
+	if b.book[rawID] != "" || b.isNoRetryLocked(rawID) {
+		return false
+	}
+	if _, rawStopped := b.isReservedLocked(now, rawID); rawStopped {
+		return false
+	}
+	if eff := b.activeRawAliasLocked(rawID); eff != "" {
+		_, effStopped := b.isReservedLocked(now, eff)
+		return b.book[eff] == root && !effStopped && !b.isNoRetryLocked(eff)
+	}
+	// Legacy upgrade compatibility: a prefixed entry committed by an older binary without RawAlias.
+	// Direct prefixed starts from this version record DirectPrefixed[eff] and are never treated as raw retries.
+	for _, rt := range []string{"kiro", "opencode"} {
+		eff := rt + "-" + rawID
+		if b.book[eff] == root && !b.DirectPrefixed[eff] && !b.isNoRetryLocked(eff) {
+			if _, effStopped := b.isReservedLocked(now, eff); !effStopped {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-// commitBooksLocked atomically persists a new visitor reservation in startsKey together with its ownerBook records
-// (Given, optional NoRetry, optional RawAlias, and a unique per-commit Nonce). Callers hold b.mu with both books
-// loaded (b.loaded && b.read).
+// commitBooksLocked persists a new visitor reservation in startsKey together with its ownerBook records
+// (Given, optional NoRetry, optional RawAlias/DirectPrefixed, and a unique per-commit Nonce). Callers hold b.mu
+// with both books loaded (b.loaded && b.read).
 //
-// When the store implements batchStore (*db.DB), both keys commit in one database transaction. For single-key stores,
-// ownersKey is persisted before startsKey so a failure saving NoRetry/RawAlias never leaves startsKey committed.
-// On an ambiguous write error, commitBooksLocked reads back both keys and treats the write as committed ONLY when
-// startsKey holds session -> root AND ownersKey.Commits[session] matches this call's unique random nonce.
+// When the store implements batchStore (*db.DB, platformtest.MemStore), both keys commit atomically in one transaction.
+// For non-transactional single-key stores, commitBooksLocked uses a two-phase protocol without overwriting ownersKey on
+// failure: Phase 1 writes prepare metadata (NoRetry, RawAlias/DirectPrefixed, Commits[session]=nonce) to ownersKey
+// without adding Given; Phase 2 commits startsKey; Phase 3 finalizes Given once startsKey is durable. Because NoRetry
+// and RawAlias take effect only while startsKey holds the session, a Phase 2 failure never burns the ID or clobbers
+// concurrent writers. On any ambiguous write error, readback accepts the commit ONLY when startsKey holds session -> root
+// AND ownersKey.Commits[session] matches this call's unique random nonce.
 func (b *visitorStarts) commitBooksLocked(ctx context.Context, h Host, root, session string, now time.Time, givenIDs []string, noRetry bool, rawAliasRaw, rawAliasEff string) error {
 	prevBookVal, hadBookVal := b.book[session]
 	prevOwners := cloneOwnerBook(b.ownerBook)
@@ -274,17 +366,21 @@ func (b *visitorStarts) commitBooksLocked(ctx context.Context, h Host, root, ses
 
 	nonce := rand.Text()
 	b.book[session] = root
-	for _, id := range givenIDs {
-		if id == "" {
-			continue
-		}
-		b.noteGiven(now, id)
-		if noRetry {
-			made(&b.NoRetry)[id] = true
-		}
+	if noRetry {
+		made(&b.NoRetry)[session] = true
+	} else {
+		delete(b.NoRetry, session)
 	}
 	if rawAliasRaw != "" && rawAliasEff != "" {
 		made(&b.RawAlias)[rawAliasRaw] = rawAliasEff
+		delete(b.DirectPrefixed, session)
+	} else {
+		if len(b.RawAlias) > 0 {
+			maps.DeleteFunc(b.RawAlias, func(_ string, eff string) bool { return eff == session })
+		}
+		if isPrefixedConversationID(session) {
+			made(&b.DirectPrefixed)[session] = true
+		}
 	}
 	made(&b.Commits)[session] = nonce
 	b.ownersDirty = true
@@ -292,27 +388,37 @@ func (b *visitorStarts) commitBooksLocked(ctx context.Context, h Host, root, ses
 	writeCtx := context.WithoutCancel(ctx)
 	var err error
 	if bs, ok := h.Store().(batchStore); ok {
+		for _, id := range givenIDs {
+			if id != "" {
+				b.noteGiven(now, id)
+			}
+		}
 		err = bs.PutSettings(writeCtx, map[string]any{
 			startsKey: b.book,
 			ownersKey: b.ownerBook,
 		})
+		if err == nil {
+			b.ownersDirty = false
+			b.unsavedOwners = nil
+			b.deletedOwners = nil
+			return nil
+		}
 	} else {
-		// Single-key store fallback: persist ownersKey first so a failure saving NoRetry/RawAlias never
-		// leaves startsKey committed without its matching protection records.
+		// Non-transactional two-phase commit: prepare metadata in ownersKey without Given, then commit startsKey.
 		if err = h.Store().PutSetting(writeCtx, ownersKey, b.ownerBook); err == nil {
-			if err = h.Store().PutSetting(writeCtx, startsKey, b.book); err != nil {
-				// Best-effort check before rolling back; fall through to nonce-verified readback below.
+			b.ownersDirty = false
+			b.unsavedOwners = nil
+			b.deletedOwners = nil
+			if err = h.Store().PutSetting(writeCtx, startsKey, b.book); err == nil {
+				b.noteAndSaveGivenLocked(ctx, h, now, givenIDs, false, nil)
+				return nil
 			}
 		}
-	}
-	if err == nil {
-		b.ownersDirty = false
-		return nil
 	}
 
 	// Verify via readback ONLY if our own unique commit nonce landed together with session -> root.
 	// Another manager's concurrent write (e.g. after ErrWriterLeaseLost) has a different random nonce
-	// and can never match.
+	// and can never match. Never overwrite ownersKey with prevOwners on failure.
 	var persistedBook map[string]string
 	var persistedOwners ownerBook
 	_, bookReadErr := h.Store().Setting(writeCtx, startsKey, &persistedBook)
@@ -324,15 +430,12 @@ func (b *visitorStarts) commitBooksLocked(ctx context.Context, h Host, root, ses
 		if persistedBook[session] == root && persistedOwners.Commits[session] == nonce {
 			b.book, b.loaded = persistedBook, true
 			b.ownerBook, b.read, b.ownersDirty = persistedOwners, true, false
-			return nil
-		}
-		// If single-key store wrote ownersKey with our nonce but startsKey did NOT land, restore prevOwners.
-		if persistedBook[session] != root && persistedOwners.Commits[session] == nonce {
-			if restoreErr := h.Store().PutSetting(writeCtx, ownersKey, prevOwners); restoreErr == nil {
-				b.book, b.loaded = persistedBook, true
-				b.ownerBook, b.read, b.ownersDirty = prevOwners, true, prevDirty
-				return err
+			b.unsavedOwners = nil
+			b.deletedOwners = nil
+			if _, ok := h.Store().(batchStore); !ok {
+				b.noteAndSaveGivenLocked(ctx, h, now, givenIDs, false, nil)
 			}
+			return nil
 		}
 	}
 
@@ -361,7 +464,7 @@ func (b *visitorStarts) gave(h Host, id string) (bool, error) {
 // both keys are checked and recorded together with an explicit RawAlias mapping. When allowAgain is true (a runtime
 // that takes the hub's id), a start already kept for root, not stopped since, not originally committed by a self-ID
 // launcher (NoRetry), and whose raw alias matches (when requestedID != id) may proceed again under id; otherwise any
-// prior entry in book, Given, Stopped, NoRetry, or an independent conflict on requestedID refuses it.
+// prior entry in book, Given, Stopped, NoRetry, active RawAlias, or an independent conflict on requestedID refuses it.
 func (b *visitorStarts) reserveStart(ctx context.Context, h Host, root, requestedID, id string, allowAgain, effTaken, rawTaken bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -370,19 +473,22 @@ func (b *visitorStarts) reserveStart(ctx context.Context, h Host, root, requeste
 	}
 	now := time.Now()
 	reserved, stopped := b.isReservedLocked(now, id)
-	noRetry := b.NoRetry[id]
+	noRetry := b.isNoRetryLocked(id)
+	effRawAlias := b.activeRawAliasLocked(id)
 	hasRaw := requestedID != "" && requestedID != id
 	var rawReserved, rawStopped, rawNoRetry bool
 	var rawBook, rawMapped string
 	if hasRaw {
 		rawReserved, rawStopped = b.isReservedLocked(now, requestedID)
-		rawNoRetry = b.NoRetry[requestedID]
+		rawNoRetry = b.isNoRetryLocked(requestedID)
 		rawBook = b.book[requestedID]
-		rawMapped = b.RawAlias[requestedID]
+		rawMapped = b.activeRawAliasLocked(requestedID)
 	}
-	again := allowAgain && b.book[id] == root && !stopped && !noRetry &&
-		(!hasRaw || (!rawTaken && rawMapped == id && !rawStopped && !rawNoRetry && (rawBook == "" || rawBook == root)))
-	if !again && (effTaken || rawTaken || reserved || noRetry || b.book[id] != "" || (hasRaw && (rawReserved || rawNoRetry || rawBook != "" || (rawMapped != "" && rawMapped != id)))) {
+	aliasAgain := rawMapped == id && !rawTaken
+	legacyAgain := rawMapped == "" && !b.DirectPrefixed[id] && !rawReserved && !rawTaken
+	again := allowAgain && b.book[id] == root && !stopped && !noRetry && effRawAlias == "" &&
+		(!hasRaw || ((aliasAgain || legacyAgain) && !rawStopped && !rawNoRetry && (rawBook == "" || rawBook == root)))
+	if !again && (effTaken || rawTaken || reserved || noRetry || b.book[id] != "" || effRawAlias != "" || (hasRaw && (rawReserved || rawNoRetry || rawBook != "" || (rawMapped != "" && rawMapped != id)))) {
 		return unconfirmed("the assigned session is already known")
 	}
 	ids := []string{id}
@@ -397,6 +503,9 @@ func (b *visitorStarts) reserveStart(ctx context.Context, h Host, root, requeste
 		}
 		return nil
 	}
+	if hasRaw && b.RawAlias[requestedID] != id {
+		made(&b.RawAlias)[requestedID] = id
+	}
 	b.noteAndSaveGivenLocked(ctx, h, now, ids, false, nil)
 	return nil
 }
@@ -407,14 +516,15 @@ func (b *visitorStarts) ownerStarting(h Host, o ownerStart) (key int) {
 	return key
 }
 
-// ownerStartingWithID notes an owner's start under b.mu. When id is explicitly supplied, it verifies under the same lock
-// that no visitor already owns id (or a runtime-prefixed form of id) before recording the owner start and marking Given.
+// ownerStartingWithID notes an owner's start under b.mu. When id is explicitly supplied, both books must be readable
+// so we can prove no visitor already owns id (directly or via a committed RawAlias) before recording the owner start
+// and marking Given; when id is empty, owner starts still degrade in memory while ownersKey is unreadable.
 func (b *visitorStarts) ownerStartingWithID(ctx context.Context, h Host, o ownerStart, id string) (key int, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	readErr := b.readOwners(h)
 	if id != "" && h != nil && h.Store() != nil {
-		if b.load(ctx, h) != nil {
+		if readErr != nil || b.load(ctx, h) != nil {
 			return 0, ErrOwnershipUnavailable
 		}
 		if b.visitorOwnsIDLocked(id) {
@@ -426,6 +536,8 @@ func (b *visitorStarts) ownerStartingWithID(ctx context.Context, h Host, o owner
 	b.Next++
 	o.At = now
 	key, b.Owners[b.Next] = b.Next, o
+	made(&b.unsavedOwners)[key] = true
+	delete(b.deletedOwners, key)
 	if id != "" {
 		b.noteGiven(now, id)
 	}
@@ -465,11 +577,16 @@ func (b *visitorStarts) ownerAnswered(h Host, which func(now time.Time) int, id 
 			o.Lost = true
 			if ok {
 				b.Owners[key] = o
+				made(&b.unsavedOwners)[key] = true
 			}
 			return ok || pruned
 		}
 		o, ended := b.Owners[key]
 		delete(b.Owners, key)
+		if ended {
+			delete(b.unsavedOwners, key)
+			made(&b.deletedOwners)[key] = true
+		}
 		maps.DeleteFunc(made(&b.Began), func(_ string, at time.Time) bool { return now.Sub(at) > givenFor })
 		if ended && o.Row != "" && id != "" {
 			b.Began[o.Machine+"/"+o.Row] = now // the row's thread: a message after it begins none
@@ -1263,8 +1380,11 @@ func (s *Service) keepStartWithExplicit(ctx context.Context, root, session strin
 		return ownersErr
 	}
 	reserved, stopped := b.isReservedLocked(now, session)
+	if b.activeRawAliasLocked(session) != "" {
+		return errors.New("session already belongs to a visitor")
+	}
 	if b.book[session] == root {
-		if stopped || b.NoRetry[session] {
+		if stopped || b.isNoRetryLocked(session) {
 			return errors.New("session cannot be reused")
 		}
 		b.noteAndSaveGivenLocked(ctx, s.host, now, []string{session}, false, ownersErr)
@@ -1273,7 +1393,7 @@ func (s *Service) keepStartWithExplicit(ctx context.Context, root, session strin
 	if b.book[session] != "" {
 		return errors.New("session already belongs to a visitor")
 	}
-	if reserved || b.NoRetry[session] {
+	if reserved || b.isNoRetryLocked(session) {
 		return errors.New("session id is already given")
 	}
 	if ownersErr == nil {

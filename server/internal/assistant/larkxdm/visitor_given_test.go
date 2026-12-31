@@ -736,22 +736,49 @@ func TestVisitorStartReadOwnersFailureAndRecovery(t *testing.T) {
 			return s
 		}
 		s := boot()
-		// Owner starts with explicit id while ownersKey is unreadable: kept in memory & marked dirty.
-		if _, finish, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-dirty-id"}, runsFor("codex"), noKnown); err != nil || finish == nil {
-			t.Fatalf("owner start failed during ownersKey outage: %v", err)
+		// Unkeyed owner start while ownersKey is unreadable: kept in memory & marked dirty.
+		if _, finish, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex"}, runsFor("codex"), noKnown); err != nil || finish == nil {
+			t.Fatalf("unkeyed owner start failed during ownersKey outage: %v", err)
 		}
-		// Storage recovers. A visitor hits conflict and returns an error, but recovery must flush dirty ownerBook.
+		// Explicit-id owner start while ownersKey is unreadable must fail closed (cannot verify RawAlias).
+		if _, _, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-explicit-outage"}, runsFor("codex"), noKnown); err == nil {
+			t.Fatal("explicit-id owner start succeeded while ownersKey was unreadable")
+		}
+		// Storage recovers. A visitor check triggers readOwners, flushing dirty ownerBook even if agy is refused.
 		store.down = false
-		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-dirty-id"}, runsFor("codex"), noKnown); err == nil {
-			t.Fatal("visitor reused in-memory owner id after recovery")
+		if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "agy", "session_id": "blocked-before-restart"}, runsFor("agy"), noKnown); err == nil {
+			t.Fatal("agy binding allowed while in-memory owner start on mac was under way")
 		}
-		// Manager restarts before owner answers: persisted Owners and Given must survive.
+		// Manager restarts before owner answers: persisted Owners must survive.
 		restarted := boot()
-		if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": "owner-dirty-id"}, runsFor("codex"), noKnown); err == nil {
-			t.Fatal("visitor reused owner id after restart; dirty ownerBook was not flushed on recovery")
-		}
 		if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "agy", "session_id": "another-fresh"}, runsFor("agy"), noKnown); err == nil {
 			t.Fatal("agy binding allowed while persisted owner start on mac was still under way after restart")
+		}
+	})
+
+	t.Run("owner explicit raw id refused during ownersKey outage after restart", func(t *testing.T) {
+		store := &ownerBookDown{testStore: &testStore{}}
+		boot := func() *Service {
+			h := storeHost{stopHost{testHost: &testHost{store: store.testStore}, stopped: &[]string{}}, store}
+			s := &Service{newID: h.allocSessionID}
+			s.Bind(h, WithWorkspaceHost(h))
+			return s
+		}
+		s := boot()
+		// Visitor commits Kiro conversation with raw caller ID -> persists startsKey["kiro-raw-outage"] and RawAlias["raw-outage"].
+		if _, _, err := s.KeepStart(ctx, "root", "", "mac", assistantwire.DeviceAssistantSend, map[string]any{"launcher": "kiro", "new_session_id": "raw-outage"}, runsFor("kiro"), noKnown); err != nil {
+			t.Fatalf("visitor kiro start failed: %v", err)
+		}
+		// Restart with ONLY ownersKey unreadable: explicit-id owner start for "raw-outage" must fail closed.
+		store.down = true
+		restarted := boot()
+		if _, _, err := restarted.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "claude", "session_id": "raw-outage"}, runsFor("claude"), noKnown); err == nil {
+			t.Fatal("owner explicit raw id bypassed persisted RawAlias while ownersKey was unreadable after restart")
+		}
+		// Once ownersKey recovers, RawAlias explicitly blocks the owner from claiming "raw-outage".
+		store.down = false
+		if _, _, err := restarted.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "claude", "session_id": "raw-outage"}, runsFor("claude"), noKnown); err == nil {
+			t.Fatal("owner explicit raw id bypassed persisted RawAlias after ownersKey recovered")
 		}
 	})
 }
@@ -800,17 +827,28 @@ type atomicTestStore struct {
 	onPutSettings  func(values map[string]any) error
 }
 
-func (a *atomicTestStore) PutSettings(ctx context.Context, values map[string]any) error {
+func (a *atomicTestStore) PutSettings(_ context.Context, values map[string]any) error {
 	if a.onPutSettings != nil {
 		if err := a.onPutSettings(values); err != nil {
 			return err
 		}
 	}
+	encoded := make(map[string]json.RawMessage, len(values))
 	for k, v := range values {
-		if err := a.testStore.PutSetting(ctx, k, v); err != nil {
+		raw, err := json.Marshal(v)
+		if err != nil {
 			return err
 		}
+		encoded[k] = raw
 	}
+	a.testStore.mu.Lock()
+	if a.testStore.settings == nil {
+		a.testStore.settings = map[string]json.RawMessage{}
+	}
+	for k, raw := range encoded {
+		a.testStore.settings[k] = raw
+	}
+	a.testStore.mu.Unlock()
 	if a.errAfterCommit {
 		return errLost
 	}
@@ -1138,5 +1176,168 @@ func TestVisitorStartWriteThenErrorStartsKey(t *testing.T) {
 				t.Fatalf("%s old manager falsely treated new manager's commit of same root as its own", launcher)
 			}
 		})
+	}
+}
+
+// A failed commitBooksLocked resets b.read=false so the next readOwners reloads from disk.
+// That reload MUST NOT duplicate already-persisted in-flight owner starts under a new key;
+// once the owner start answers, zero ghost entries may remain to block Antigravity/visitor starts.
+func TestVisitorStartCommitFailureDoesNotDuplicateInFlightOwners(t *testing.T) {
+	ctx := t.Context()
+	start := assistantwire.DeviceSessionStart
+	noKnown := func(context.Context, string) (func(string) (bool, error), error) {
+		return func(string) (bool, error) { return false, nil }, nil
+	}
+	runsFor := func(launcher string) func(context.Context, string, string) (string, string, bool) {
+		return func(context.Context, string, string) (string, string, bool) {
+			return launcher, "", launcher == "pi"
+		}
+	}
+
+	for _, mode := range []string{"atomic_batch", "single_key"} {
+		t.Run(mode, func(t *testing.T) {
+			base := &testStore{}
+			var st Store
+			var failNext bool
+			if mode == "atomic_batch" {
+				ast := &atomicTestStore{testStore: base}
+				ast.onPutSettings = func(map[string]any) error {
+					if failNext {
+						return errLost
+					}
+					return nil
+				}
+				st = ast
+			} else {
+				fst := &flakyStore{testStore: base}
+				st = fst
+			}
+			h := storeHost{stopHost{testHost: &testHost{store: base}, stopped: &[]string{}}, st}
+			s := &Service{newID: h.allocSessionID}
+			s.Bind(h, WithWorkspaceHost(h))
+
+			// 1. Start an owner session on "mac" (persisted to ownersKey).
+			_, finishOwner, err := s.KeepStart(ctx, "", "", "mac", start, map[string]any{"launcher": "claude"}, runsFor("claude"), noKnown)
+			if err != nil || finishOwner == nil {
+				t.Fatalf("owner start failed: %v", err)
+			}
+
+			// 2. Fail a visitor commitBooksLocked so b.read resets to false.
+			if mode == "atomic_batch" {
+				failNext = true
+			} else {
+				st.(*flakyStore).unsavedKey = startsKey
+			}
+			if _, _, err := s.KeepStart(ctx, "root", "", "other", start, map[string]any{"launcher": "codex", "session_id": "fail-commit-id"}, runsFor("codex"), noKnown); err == nil {
+				t.Fatal("visitor start unexpectedly succeeded during injected write failure")
+			}
+
+			// 3. Recover writes, trigger readOwners reload, then finish the owner start.
+			if mode == "atomic_batch" {
+				failNext = false
+			} else {
+				st.(*flakyStore).unsavedKey = ""
+			}
+			if _, err := s.starts.gave(s.host, "probe"); err != nil {
+				t.Fatalf("readOwners reload failed: %v", err)
+			}
+			_, _ = finishOwner("")
+
+			// 4. Zero ghost owner starts may remain; Antigravity on "mac" must succeed immediately.
+			s.starts.mu.Lock()
+			rem := len(s.starts.Owners)
+			s.starts.mu.Unlock()
+			if rem != 0 {
+				t.Fatalf("left %d ghost in-flight owner starts after commitBooksLocked failure + reload", rem)
+			}
+			p := map[string]any{"launcher": "agy", "session_id": "agy-after-owner-done"}
+			if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, p, runsFor("agy"), noKnown); err != nil {
+				t.Fatalf("agy blocked by ghost owner start after owner finished: %v", err)
+			}
+			s.EndBinding(p)
+		})
+	}
+}
+
+type singleKeyStartsFailStore struct {
+	*testStore
+	failStarts bool
+	onOwners   func()
+}
+
+func (s *singleKeyStartsFailStore) PutSetting(ctx context.Context, key string, v any) error {
+	if s.failStarts && key == startsKey {
+		return errLost
+	}
+	err := s.testStore.PutSetting(ctx, key, v)
+	if err == nil && key == ownersKey && s.onOwners != nil {
+		fn := s.onOwners
+		s.onOwners = nil
+		fn()
+	}
+	return err
+}
+
+// On a non-transactional single-key store, if Phase 1 writes prepare metadata to ownersKey and Phase 2
+// fails writing startsKey, the unsent self-ID start MUST NOT permanently burn the ID in NoRetry (even
+// after restart or when retrying with a retryable launcher like Hermes), AND failure handling MUST NOT
+// overwrite ownersKey with prevOwners and clobber concurrent writes.
+func TestVisitorStartSingleKeyStartsFailureLeavesNoPermanentNoRetryOrClobber(t *testing.T) {
+	ctx := t.Context()
+	start := assistantwire.DeviceSessionStart
+	noKnown := func(context.Context, string) (func(string) (bool, error), error) {
+		return func(string) (bool, error) { return false, nil }, nil
+	}
+	runsFor := func(launcher string) func(context.Context, string, string) (string, string, bool) {
+		return func(context.Context, string, string) (string, string, bool) {
+			return launcher, "", launcher == "pi"
+		}
+	}
+
+	st := &singleKeyStartsFailStore{testStore: &testStore{}, failStarts: true}
+	boot := func() *Service {
+		h := storeHost{stopHost{testHost: &testHost{store: st.testStore}, stopped: &[]string{}}, st}
+		s := &Service{newID: h.allocSessionID}
+		s.Bind(h, WithWorkspaceHost(h))
+		return s
+	}
+
+	// Between Phase 1 (ownersKey write) and Phase 2 (startsKey failure), simulate a concurrent writer
+	// recording an unrelated entry in ownersKey.
+	st.onOwners = func() {
+		var book ownerBook
+		_, _ = st.testStore.Setting(ctx, ownersKey, &book)
+		made(&book.Given)["concurrent-owner-id"] = time.Now()
+		_ = st.testStore.PutSetting(ctx, ownersKey, book)
+	}
+
+	s := boot()
+	const id = "single-key-fail-id"
+	if _, _, err := s.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "codex", "session_id": id}, runsFor("codex"), noKnown); err == nil {
+		t.Fatal("codex succeeded even though startsKey write failed")
+	}
+
+	// 1. Concurrent ownersKey write MUST survive (not clobbered by prevOwners overwrite).
+	var saved ownerBook
+	if _, err := st.testStore.Setting(ctx, ownersKey, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Given["concurrent-owner-id"].IsZero() {
+		t.Fatal("single-key startsKey failure clobbered concurrent ownersKey write")
+	}
+	// Given[id] was not written during Phase 1.
+	if !saved.Given[id].IsZero() {
+		t.Fatal("Phase 1 prematurely wrote Given[id] before startsKey committed")
+	}
+
+	// 2. Recover startsKey and restart: unsent id is NOT burned; switching to Hermes succeeds AND stays retryable.
+	st.failStarts = false
+	restarted := boot()
+	if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "hermes", "session_id": id}, runsFor("hermes"), noKnown); err != nil {
+		t.Fatalf("hermes could not use id after uncommitted single-key codex failure: %v", err)
+	}
+	// Because Hermes cleared orphan NoRetry[id] on commit, same-root Hermes retry succeeds too.
+	if _, _, err := restarted.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "hermes", "session_id": id}, runsFor("hermes"), noKnown); err != nil {
+		t.Fatalf("same-root hermes retry blocked by stale orphan NoRetry after single-key failure: %v", err)
 	}
 }
