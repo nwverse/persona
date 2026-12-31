@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -28,6 +29,8 @@ const (
 
 // Host is what the sources need of the flows around them. Its methods are called under the ledger's hold.
 type Host interface {
+	platform.Base
+
 	// OwnerActive notes that the owner wrote in a chat themselves.
 	OwnerActive(chat string, at, now time.Time)
 	// Claim is the stable id of an event a source tells more than once.

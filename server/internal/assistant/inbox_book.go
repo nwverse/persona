@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -127,7 +128,7 @@ func (b *inboxBook) assemble(host inboxHost) {
 	b.Book = ledger.New(host, host, host, &b.hardBrakes, new(taskapp.MainHandoffTitleState), host, host)
 	b.Book.SetThreadTargets(host)
 	b.externalWake = make(chan struct{}, 1)
-	b.sources = source.NewDesk(b.Book, sourceHost{b}, source.ExtensionRules(func() any { return host.s.ext }))
+	b.sources = source.NewDesk(b.Book, sourceHost{Base: host.s, b: b}, source.ExtensionRules(func() any { return host.s.ext }))
 	b.links = inboxlink.NewLinker(b.Book, b.sources.Rules)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
@@ -136,7 +137,10 @@ func (b *inboxBook) assemble(host inboxHost) {
 func (s *Service) inboxLinks() *inboxlink.Linker { return s.inbox.links }
 
 // sourceHost is what the sources need of the flows here. The ledger's hold guards what it reads.
-type sourceHost struct{ b *inboxBook }
+type sourceHost struct {
+	platform.Base
+	b *inboxBook
+}
 
 func (h sourceHost) OwnerActive(chat string, at, now time.Time) {
 	h.b.activeChats.Record(chat, at, now)

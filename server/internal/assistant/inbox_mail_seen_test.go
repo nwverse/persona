@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -76,7 +77,7 @@ func TestInboxMailReadOnArrivalIsFiled(t *testing.T) {
 		t.Fatalf("first round: items for UIDs %v, want only the unread mail's", keysOf(items))
 	}
 	var kept map[string]uint32
-	if ok, err := st.Setting(context.Background(), inboxMailBaselinesKey, &kept); !ok || err != nil || kept["a1"] != 2 {
+	if ok, err := st.Setting(context.Background(), source.MailBaselinesKey, &kept); !ok || err != nil || kept["a1"] != 2 {
 		t.Fatalf("baseline stored: %v %v %v", kept, ok, err)
 	}
 	asked := len(model.asked())

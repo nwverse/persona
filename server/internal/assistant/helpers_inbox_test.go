@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger/ledgertest"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
@@ -56,7 +57,7 @@ func (b *inboxBook) bare() *source.Pass { return b.sources.At(b.look().Step()) }
 
 // forgetSources gives the inbox a source desk that knows nothing, and what works at that desk.
 func (b *inboxBook) forgetSources() {
-	b.sources = source.NewDesk(b.Book, sourceHost{b}, nil)
+	b.sources = source.NewDesk(b.Book, sourceHost{Base: &platformtest.FakeBase{}, b: b}, nil)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
 }
 

@@ -55,7 +55,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	var changed []ledger.Ref
 	// Mail (the hub's own), then the connectors in the order the hub has them.
 	if r.Mail != nil {
-		changed = append(changed, s.collectMail(ctx, r.Mail)...)
+		changed = append(changed, b.sources.CollectMail(ctx, r.Mail)...)
 	}
 	for _, src := range r.Sources {
 		if src.ReadError != "" && len(src.Things) == 0 {
