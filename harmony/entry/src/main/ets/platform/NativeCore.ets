@@ -10,6 +10,8 @@ import {
 } from '../core/CoreContinuityDriver';
 import type { ContinuityCoreClient } from '../core/CoreContinuityDriver';
 import { PersonaCore } from '../core/PersonaCore';
+import { registerStorageCoreFactory, storageDiagnostic } from '../core/CoreStorageDriver';
+import { NativeStorage, eraseCoreDirectory } from './NativeStorage';
 import {
   attachCoreProjectionTarget,
   clearCoreProjectionCaches,
@@ -223,6 +225,24 @@ export function resetNativeCoreContinuity(): void {
 
 export function nativeCoreContinuityAvailable(): boolean {
   return hasContinuityCoreFactory();
+}
+
+/** Older bindings keep continuity and the relational cache. Erasure must still work without a runtime. */
+export function registerNativeCoreStorage(): boolean {
+  try {
+    if (typeof native.coreConfig === 'function' && typeof native.coreCreate === 'function' &&
+      typeof native.coreDispatch === 'function' && typeof native.coreDrain === 'function' &&
+      typeof native.coreDrainLaunch === 'function' && typeof native.coreFlush === 'function' &&
+      typeof native.coreClose === 'function') {
+      registerStorageCoreFactory((): NativeStorage => new NativeStorage(), eraseCoreDirectory);
+      return true;
+    }
+  } catch (_) {
+    storageDiagnostic('probe');
+  }
+  registerStorageCoreFactory(null, eraseCoreDirectory);
+  storageDiagnostic('unavailable');
+  return false;
 }
 
 // Only the handle and owned command bytes cross isolates. The runtime registry is process-wide.

@@ -71,6 +71,33 @@ The measurement uses 100 warm-ups and 1,000 samples per operation, warm filesyst
 It times a 230-session launch save plus forced sync, launch restore through patch decode, and a 128-item chat open
 through patch decode. It does not measure native JSON view models, physical devices, process startup or first paint.
 
+### Mobile cache adapters (#51976)
+
+HarmonyOS shares one storage handle across windows on the same open database. The sandbox path separates the
+database, group and manager. The chat key hashes the entire canonical target (including row kind), so delimiters
+and long IDs cannot alias. The ability owns the handle; a serial taskpool queue borrows its registry number for
+encoding, draining and waiting. Cache-only opens always close, never subscribe and never share the live reducer.
+The worker gets the verified publication before the relational-store size limit, including its commit watermark.
+The existing bounded TS writer remains in place. The roster travels as a single opaque envelope in `sessions_json`;
+this includes conversations, held receipts and the sanitized sidebar without another JSON round trip.
+
+Cold reads take the file only if SQLite confirms the exact current row. A delayed launch, shorter file window,
+fold-policy change, missing or damaged file, or unavailable binding takes the original TS path. Backgrounding and
+last-handle close flush pending work. Forgetting a hub first fences the old epoch, removes each manager from the
+worker and erases that hub's cache tree, including managers not opened this run.
+
+On Android, opt into comparison in **debug** builds with `-Ppersona.storage=shadow`. Room and `ListSnapshotStore`
+remain authoritative. A bounded FIFO on one background thread compares the committed input against the saved Room
+window and compares `machines`, `sessions` and `interactions` with a worker launch round trip. Cold reads compare
+against the previous file, including the streamed first session window. Different window lengths are distinct from
+row order and content differences: Room may retain explicitly paged history beyond two questions. Diagnostics are
+field codes and counts only. Scope close drains accepted work and removes the scope before directory erasure.
+Release compiles out the calls. `llvm-readelf` checks the production JNI allowlist on both ABIs. The diagnostic
+wire-envelope replay is excluded from Release. Debug retains the device timing methods; among optimized builds,
+only the separately requested attribution test APK includes them.
+There is no storage observer JNI method. See `ShadowStorageAdapterTest`, `StorageReleaseIsolationTest`,
+`harmony/tests/core-host/storage-adapter.test.mjs` and `harmony/tests/domain/storage.test.mjs`.
+
 ## Current boundary evidence (#9236)
 
 This is an inventory of merged code and reproducible tests, not a migration acceptance table. "Host" means a Linux or
@@ -84,7 +111,7 @@ emulator results never fill the physical-device column.
 
 | Domain | cargo test | Host JNI | C ABI | SwiftPM | ArkTS host | Real NAPI | Production iOS / Android / HarmonyOS | Device |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Scoped storage | [Seven window fixtures](../../spec/fixtures/cache-window/README.md), checksums, timing, recovery, LRU and concurrent writes | Full window and restart | Independent C11 restart | Linux C binding restart | Full window, restart and wire samples | Declaration and compile checks only | No native cache switch | Not measured |
+| Scoped storage | [Seven window fixtures](../../spec/fixtures/cache-window/README.md), checksums, timing, recovery, LRU and concurrent writes | Windows, restart and debug comparison | Independent C11 restart | Linux C binding restart | Adapter, SQLite fallback and registry restart | Declaration and compile checks only | Native / Kotlin with optional debug comparison / file reads validated against TS rows | Not measured |
 | `sync` | [11 iOS-derived cases / 124 steps](../../spec/fixtures/sync-driver/README.md): pure driver, worker and Rust C caller (#9783, #40949, #51758) | All 124 steps through generated Kotlin and JNI; DEBUG connection comparisons | All 124 through an independent Linux C11 client | Swift codec and wrapper only; no Swift replay | All 124 through generated ArkTS and the NAPI registry; real driver and controller tests | `coreSync` declared and cross-checked; module not loaded | Swift / Kotlin + opt-in DEBUG shadow / Rust event socket with TypeScript fallback (#51872) | **blocked: no physical device** |
 | `continuity` | 38 cases / 94 steps, including #8227 duplicate-key snapshot restoration | Full runtime corpus | Generic runtime C ABI is linked and exported; fixture replay is through SwiftPM | Full corpus through the real C XCFramework on macOS (#7160, #8972); native Store replay also exists | Full generated-codec / registry replay | Not measured; OHOS feature compiles, no loaded NAPI module | Native / native + DEBUG shadow (#7448) / native; iOS production shadow is unmerged #8970 | Android x86_64 packaged emulator replay passed; contributor-reported arm64 / 4 KiB benchmark exists, not independently rerun; physical 16 KiB acceptance blocked |
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
