@@ -6,6 +6,7 @@ import (
 
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // The exported name is an alias so the domain-layer rule sees an unexported record (the same pattern as
@@ -99,7 +100,7 @@ func (r record) PersonaOnly() bool {
 func ReadOnlyCodexWait(s proto.Session) bool {
 	caps := s.Capabilities
 	return s.SourceKind == "codex_app_server" && strings.HasPrefix(s.SourceInstanceID, "discovered-") &&
-		s.Status == proto.StatusBlocked && s.PendingInteractions == 0 && len(s.Queued) == 0 && s.PaneID == "" &&
+		s.Status == proto.StatusBlocked && s.PendingInteractions == 0 && !proto.HasQueuedInput(s) && s.PaneID == "" &&
 		caps != nil && caps.Read && !caps.Send && !caps.Interrupt && !caps.Approve && !caps.AnswerQuestions &&
 		!caps.Terminal && !caps.Attach && !caps.PluginInput && (caps.Close == nil || !*caps.Close)
 }
@@ -135,9 +136,20 @@ func (r *record) Replaces(old record) {
 	r.Orca = r.Orca || old.OfOrca() && !r.OfOrca()
 	if old.OfBot() && !r.OfBot() {
 		session := r.Session.Expand()
-		session.SetBot(old.Session.Hierarchy.Bot)
+		session.SetBot(keptBot(old.Session.Expand()))
 		r.Session = KeepSession(session)
 	}
+}
+
+// Continues is r, made of machine's row and written under row's own key, as it takes over what the record says that row goes by (RowRecord):
+// that one may be under an id that the conversation went by before. A row that says where it runs has that of itself. Another tool's session
+// that went on from the chat, or was forked from it, is no chat of Orca's or of the bot's.
+func (r record) Continues(machine string, row proto.Session, records map[string]Record) Record {
+	elsewhere := row.SourceKind != "" || row.AgentSurface == transcript.SurfaceDesktop || row.AgentSurface == transcript.SurfaceT3Code
+	if old, ok := RowRecord(machine, &row, records, nil); ok && !elsewhere {
+		r.Replaces(old)
+	}
+	return r
 }
 
 // SplitTail splits keys by their records' Archived flag, preserving key order: restored first, archived second.

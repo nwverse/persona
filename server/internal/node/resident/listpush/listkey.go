@@ -46,6 +46,12 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 		}
 		w.int(s.UpdatedAt.Unix()/10, '|')
 		w.quotes(s.Queued)
+		if n := s.QueuedInternal(); n > 0 {
+			fmt.Fprintf(&w.b, "queued-internal:%d|", n)
+		}
+		if n := s.QueuedInternalUnconfirmed(); n > 0 {
+			fmt.Fprintf(&w.b, "queued-internal-unconfirmed:%d|", n)
+		}
 		if h := s.Hierarchy; h != nil && len(h.QueuedUnconfirmed) > 0 {
 			fmt.Fprintf(&w.b, "unconfirmed:%v", h.QueuedUnconfirmed)
 		}
@@ -125,7 +131,7 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 			w.quote(q.Model, '/')
 			w.quote(q.Effort, '/')
 			w.int(q.At.UnixNano(), '/')
-			w.quote(q.Error, '\n')
+			w.quote(string(q.Error), '\n')
 		}
 		if s.ServiceTier != "" || len(s.ServiceTiers) > 0 {
 			fmt.Fprintf(&w.b, "speed:%q/%v\n", s.ServiceTier, s.ServiceTiers)

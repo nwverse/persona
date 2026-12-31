@@ -1096,8 +1096,8 @@ function lookUpCardSessions(force = false) {
 }
 
 /** The row of a waiting card's chat, read now: what this page has of it, or has asked for, is from before (lib/bot-blocked.ts).
- *  Null when the hub answers that it has none. Undefined when nothing is known: the read failed or was refused, its answer is not about
- *  this chat, or a list said something newer meanwhile. */
+ *  Null when the hub's answer has none, which it also is when the hub could not ask the computer's manager. Undefined when the read failed
+ *  or was refused, its answer is not about this chat, or a list said something newer meanwhile. */
 export function readCardRow(mid: string, sid: string): Promise<Session | null | undefined> {
   const id = cardIdentity(mid, sid);
   cardRowVersions.set(id, (cardRowVersions.get(id) ?? 0) + 1);

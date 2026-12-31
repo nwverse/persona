@@ -27,6 +27,16 @@ func (d blockedDirs) AgentPathBlocked(folder string) bool {
 	return d != "" && (folder == string(d) || strings.HasPrefix(folder, string(d)+"/"))
 }
 
+func noCodex() proto.CodexConfig { return proto.CodexConfig{} }
+
+// threadIn is the id that a computer lists a thread of the Codex home by.
+func threadIn(home, thread, legacy string) string {
+	if home == legacy {
+		return thread
+	}
+	return home + ":" + thread
+}
+
 // Every chat of a bot in a blocked folder is refused, whichever way it is known as the bot's, and no other chat is. The book
 // alone tells: nothing here asks Orca, which may be closed.
 func TestRefuseBlockedBot(t *testing.T) {
@@ -50,7 +60,7 @@ func TestRefuseBlockedBot(t *testing.T) {
 		t.Helper()
 		raw, _ := json.Marshal(params)
 		looked := false
-		err := RefuseBlockedBot(context.Background(), method, raw, func() string { looked = true; return path }, nil, cwd, dirs)
+		err := RefuseBlockedBot(context.Background(), method, raw, NewChats(func() string { looked = true; return path }, noCodex, threadIn), nil, cwd, dirs)
 		if looked && dirs == "" {
 			t.Errorf("%s: the book is looked for while nothing is blocked", method)
 		}
@@ -98,7 +108,7 @@ func TestRefuseBlockedBot(t *testing.T) {
 		t.Error("a start that goes on with its chat is to be refused, and one that names no chat is not")
 	}
 	// A computer without bots goes by its rules as before.
-	if BlockedBotChat("", new(orcahost.BotHomes), "run", cwd, blockedDirs(home).AgentPathBlocked) {
+	if BlockedBotChat(NewChats(func() string { return "" }, noCodex, threadIn), new(orcahost.BotHomes), "run", cwd, blockedDirs(home).AgentPathBlocked) {
 		t.Error("a chat is refused where no bot is known")
 	}
 }
@@ -127,7 +137,7 @@ func TestWhichSessionsAreABotsChats(t *testing.T) {
 	book.Flush(now, true)
 	raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: []wireids.SessionID{id["home"], id["side"], id["homeless"], id["by-name"], id["plain"], id["nobodys"], id["unsaid"], id["in-its-folder"], "unknown", ""}})
 	for _, dirs := range []blockedDirs{"", "/bots/helper"} {
-		answer, err, done := AboutChats(context.Background(), proto.MethodSessionsBots, raw, func() string { return path }, nil, func(string) string { return "" }, dirs)
+		answer, err, done := AboutChats(context.Background(), proto.MethodSessionsBots, raw, NewChats(func() string { return path }, noCodex, threadIn), nil, func(string) string { return "" }, dirs)
 		got, _ := answer.(proto.SessionsBots)
 		if err != nil || !done || len(got.Chats) != 3 {
 			t.Fatalf("%+v, %v, %t", answer, err, done)
@@ -152,10 +162,10 @@ func TestWhichSessionsAreABotsChats(t *testing.T) {
 			}
 		}
 	}
-	if answer, err, done := AboutChats(context.Background(), proto.MethodSessionsBots, json.RawMessage(`{"sessions":[]}`), func() string { return "" }, nil, nil, blockedDirs("")); err != nil || !done || len(answer.(proto.SessionsBots).Chats) != 0 {
+	if answer, err, done := AboutChats(context.Background(), proto.MethodSessionsBots, json.RawMessage(`{"sessions":[]}`), NewChats(func() string { return "" }, noCodex, threadIn), nil, nil, blockedDirs("")); err != nil || !done || len(answer.(proto.SessionsBots).Chats) != 0 {
 		t.Errorf("asked of none: %+v, %v", answer, err)
 	}
-	if _, err, done := AboutChats(context.Background(), "session.info", json.RawMessage(`{"session_id":"x"}`), func() string { return path }, nil, func(string) string { return "" }, blockedDirs("")); err != nil || done {
+	if _, err, done := AboutChats(context.Background(), "session.info", json.RawMessage(`{"session_id":"x"}`), NewChats(func() string { return path }, noCodex, threadIn), nil, func(string) string { return "" }, blockedDirs("")); err != nil || done {
 		t.Errorf("another call: %v, %t", err, done)
 	}
 }
@@ -189,7 +199,7 @@ func TestABlockedBotsChatsListedFromTheirTranscripts(t *testing.T) {
 		listed.SetBot(&proto.BotRef{ID: "b1", Name: "Renamed", Home: true})
 		list = append(list, own, listed)
 		looked := false
-		MarkBots(list, func() string { looked = true; return path }, nil, dirs)
+		MarkBots(list, NewChats(func() string { looked = true; return path }, noCodex, threadIn), nil, dirs)
 		if looked != dirs.BlocksAgents() {
 			t.Errorf("%q: the book was looked at: %t", dirs, looked)
 		}
@@ -218,8 +228,8 @@ func TestABlockedBotsChatsListedFromTheirTranscripts(t *testing.T) {
 			reply.Sessions = append(reply.Sessions, devicewire.SearchSession{SessionID: wireids.SessionID(id)})
 		}
 		page.NextCursor, reply.More = "next", true
-		where := func() string { return path }
-		told, other := Told(page, where, dirs).(historywire.Answer), Told("another answer", func() string { t.Errorf("%q: the book is read for another answer", dirs); return "" }, dirs)
+		where := NewChats(func() string { return path }, noCodex, threadIn)
+		told, other := Told(page, where, dirs).(historywire.Answer), Told("another answer", NewChats(func() string { t.Errorf("%q: the book is read for another answer", dirs); return "" }, noCodex, threadIn), dirs)
 		for _, row := range told.Rows {
 			history = append(history, row.Session.SessionID)
 		}
@@ -251,16 +261,32 @@ func TestABlockedBotsChatsListedFromTheirTranscripts(t *testing.T) {
 			t.Errorf("%s: the history has %q and a search %q, want %q", tc.what, history, found, left)
 		}
 	}
-	// A Codex session of a home of its own has an id made of both. Its thread is the one that the book has.
-	other := []proto.Session{{SessionID: "c0de-1", SourceThreadID: "its-thread"}, {SessionID: "c0de-2", SourceThreadID: "another"}}
-	page := historywire.Answer{Rows: []historywire.Row{{Session: other[0]}, {Session: other[1]}}}
-	MarkBots(other, func() string { return path }, nil, blockedDirs(home))
-	if left := Told(page, func() string { return path }, blockedDirs(home)).(historywire.Answer).Rows; !other[0].IsBot() || other[1].IsBot() || len(left) != 1 || left[0].Session.SessionID != "c0de-2" {
-		t.Errorf("by its thread: %+v, %+v, the history has %+v", other[0].Bot(), other[1].Bot(), left)
+	// A Codex thread is listed by an id of its own in each Codex home but one. The ids are asked for once, and not without a chat of Codex's.
+	asked := 0
+	chats := NewChats(func() string { return path }, func() proto.CodexConfig {
+		asked++
+		return proto.CodexConfig{Homes: []string{"/codex", "/codex-of-work", "/codex-of-play"}, LegacyHome: "/codex"}
+	}, threadIn)
+	work := func(thread string) string { return threadIn("/codex-of-work", thread, "/codex") }
+	play := threadIn("/codex-of-play", "its-thread", "/codex")
+	other := []proto.Session{{SessionID: work("its-thread")}, {SessionID: play}, {SessionID: work("another"), SourceThreadID: "its-thread"}, {SessionID: work(ids[0])}}
+	var page historywire.Answer
+	for _, s := range other {
+		page.Rows = append(page.Rows, historywire.Row{Session: s})
+	}
+	MarkBots(other, chats, nil, blockedDirs(home))
+	if left := Told(page, chats, blockedDirs(home)).(historywire.Answer).Rows; !other[0].IsBot() || !other[1].IsBot() || other[2].IsBot() || other[3].IsBot() || len(left) != 2 || asked != 2 {
+		t.Errorf("in other homes: %+v, the history has %+v; the homes were asked for %d times", other, left, asked)
+	}
+	if got := chatsOfBots(chats, []wireids.SessionID{wireids.SessionID(work("its-thread")), wireids.SessionID(work("another"))}); len(got.Chats) != 1 || got.Chats[0].SessionID.String() != work("its-thread") {
+		t.Errorf("whose it is: %+v", got)
+	}
+	if !BlockedBotChat(chats, new(orcahost.BotHomes), play, func(string) string { return "" }, blockedDirs(home).AgentPathBlocked) {
+		t.Error("a call by such an id is answered")
 	}
 	// A book that is not there, or cannot be read, marks nothing.
 	list := []proto.Session{{SessionID: "side"}}
-	MarkBots(list, func() string { return "" }, nil, blockedDirs(home))
+	MarkBots(list, NewChats(func() string { return "" }, noCodex, threadIn), nil, blockedDirs(home))
 	if list[0].IsBot() {
 		t.Errorf("without a book: %+v", list[0].Bot())
 	}
@@ -275,7 +301,7 @@ func TestWhoseChatsByTheAgentsOwnId(t *testing.T) {
 		book.Note(e, now)
 	}
 	book.Flush(now, true)
-	got := chatsOfBots(path, []wireids.SessionID{"p-side", "p-nobodys", "p-unsaid", "unsaid"})
+	got := chatsOfBots(NewChats(func() string { return path }, noCodex, threadIn), []wireids.SessionID{"p-side", "p-nobodys", "p-unsaid", "unsaid"})
 	if len(got.Chats) != 1 || got.Chats[0].SessionID != "p-side" || got.Chats[0].Bot.ID != "b1" || !slices.Equal(got.Nobodys, []wireids.SessionID{"p-nobodys"}) || !slices.Equal(got.Unknown, []wireids.SessionID{"unsaid", "p-unsaid"}) {
 		t.Errorf("%+v", got)
 	}

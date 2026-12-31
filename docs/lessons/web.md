@@ -2912,6 +2912,10 @@ and for "no idea", so three errors counted as three times none. Return the two a
 late, have nothing and lose answers in every way a read can fail, run some thousand seeds once, and check that the model fails
 when each rule is taken out (`bot-blocked.refused.model.test.ts`).
 
+An answer can carry somebody else's failure (#51864). The hub gives 200 and an empty list when its own question to the manager
+failed, so telling answers from errors on the page was not enough. Before "none" is taken for an answer, follow it to where it is
+made, and see what else ends there.
+
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
 The hover card looked its row up in the whole list of Bots. By account each section reads by itself, so the whole list can

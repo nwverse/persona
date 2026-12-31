@@ -258,8 +258,25 @@ pub unsafe extern "C" fn persona_core_drain(
         .map_or_else(|_| PersonaCoreBytes::empty(), PersonaCoreBytes::from_vec)
 }
 
+/// Send one SyncCommand to the worker and wait for the matching SyncReply. See `persona_core.h`.
 /// # Safety
-/// `bytes` came from `persona_core_drain` and is freed once.
+/// `core` is an opaque runtime ID or null. `command` is valid for `length` bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_sync(
+    core: *mut PersonaCore,
+    command: *const u8,
+    length: usize,
+) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        runtime(core)?.sync(unsafe { slice(command, length) }.to_vec())
+    }))
+    .ok()
+    .flatten()
+    .map_or_else(PersonaCoreBytes::empty, PersonaCoreBytes::from_vec)
+}
+
+/// # Safety
+/// `bytes` came from a PersonaCoreBytes-returning entry point and is freed once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_bytes_free(bytes: PersonaCoreBytes) {
     if !bytes.data.is_null() {
@@ -341,6 +358,21 @@ pub unsafe extern "C" fn persona_core_project_sort(input: *const u8, length: usi
             return PersonaCoreBytes::empty();
         };
         json_output(&persona_core_domain::sort::project(&input))
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Projects one complete Agents snapshot. Same buffer ownership as `persona_core_project_sort`;
+/// a malformed snapshot returns an empty buffer, not a zero count.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_needs_you(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection =
+            json_input(input, length).and_then(|input| persona_core_domain::needs_you::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
     }))
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }

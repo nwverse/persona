@@ -362,16 +362,20 @@ describe("the end of a block, with the row of the chat from before", () => {
   const blocked = { ...card, terminal_only: true, answer_in: "orca", bot: { ...bot, blocked: true } } as Interaction;
   const listed = async () => (await import("./sessions")).directoryVisibleCards(getState().interactions).map((ix) => ix.id);
   const says = () => JSON.stringify(getState().interactions).includes("Which one?");
-  let exact: (sid: string) => Promise<Response>, pending: Interaction[], reads: number, asks: number, list: Session[], gone: string[];
+  let exact: (sid: string) => Promise<Response>, pending: Interaction[], reads: number, asks: number, list: Session[], gone: string[], about: () => Promise<Response>, abouts: number;
+  /** What the computer itself says of a chat it does not have (GET …/info). */
+  const missing = (over: object = {}) => json(404, { error: "Not found.", code: "not_found", reason: "unknown_session", retryable: false, ...over });
   const rowsOf = (...rows: Session[]) => json(200, { sessions: rows, remove: [], has_more: false, total: rows.length, revision: "s1" });
 
   beforeEach(async () => {
     [exact, pending, reads, list, gone] = [async () => rowsOf(old()), [blocked], 0, [], []];
+    [about, abouts] = [async () => missing(), 0];
     answers = (path) => { if (path !== "/interactions") return undefined; asks++; return json(200, { interactions: pending }); };
     const other = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (url, init) => {
       const at = new URL(String(url), "http://demo");
       if (at.searchParams.has("session_id")) { reads++; return exact(at.searchParams.get("session_id")!); }
+      if (/\/sessions\/[^/]+\/[^/]+\/info$/.test(at.pathname)) { abouts++; return about(); }
       return at.pathname.endsWith("/sessions") ? json(200, { sessions: list, remove: at.searchParams.has("since") ? gone : [], added: [], has_more: false, total: list.length, revision: `s${list.length}-${gone.length}` }) : other(url, init);
     });
     reset();
@@ -941,6 +945,19 @@ describe("the end of a block, with the row of the chat from before", () => {
     expect(asks).toBe(before + 1);
   });
 
+  it("asks for the cards once while their answer is on its way, however often the list changes", async () => {
+    const lists = cardsByHand();
+    exact = async () => rowsOf(chat("side"));
+    push({ type: "interaction", interaction: card });
+    await wait();
+    expect(lists).toHaveLength(1);
+    for (let i = 0; i < 3; i++) { botNews({ chats: [chat("side")], change: true }); await wait(); }
+    expect([lists.length, says()]).toEqual([1, false]);
+    lists.splice(0).forEach((answer) => answer());
+    await wait();
+    expect([lists.length, says(), shut("side")]).toEqual([0, true, false]);
+  });
+
   // what a read of one row can come to. Only the hub's own word that it has none counts for the wait of a card
   const none: [string, boolean, () => Promise<Response>][] = [
     ["the hub has no row", true, async () => rowsOf()],
@@ -979,6 +996,47 @@ describe("the end of a block, with the row of the chat from before", () => {
     botNews({ chats: [], change: true });
     await wait();
     expect([question(card.id), shut("side"), sent]).toEqual([card.questions, false, []]);
+  });
+
+  // the hub's answer without a row is the same when it could not ask the computer's manager: what the computer says of the chat tells
+  const said: [string, boolean, () => Promise<Response>][] = [
+    ["has no such chat", true, async () => missing()],
+    ["is sure that it has none", true, async () => missing({ reason: undefined, confirmed_missing: true })],
+    ["has it", false, async () => json(200, { session_id: "side", cwd: "/w" })],
+    ["is away", false, async () => json(503, { error: "away", code: "node_unreachable", retryable: true })],
+    ["is asked by a manager that failed", false, async () => json(502, { error: "failed", code: "internal" })],
+    ["does not answer in time", false, () => Promise.reject(new DOMException("The operation timed out.", "TimeoutError"))],
+    ["keeps the chat to Orca", false, async () => json(403, REFUSED)],
+    ["has it without a transcript", false, async () => missing({ reason: "no_transcript" })],
+    ["is not sure", false, async () => missing({ confirmed_missing: false })],
+    ["is an older one that gives no reason", false, async () => missing({ reason: undefined })],
+  ];
+  for (const [what, counts, answer] of said) it(`${counts ? "goes by" : "says nothing of"} the card of a chat without a row when its computer ${what}`, async () => {
+    exact = async () => rowsOf();
+    about = answer;
+    pending = [card];
+    push({ type: "interaction", interaction: card });
+    await wait();
+    for (let i = 0; i < 2; i++) { expect([abouts, says()]).toEqual([0, false]); botNews({ chats: [], change: true }); await wait(); }
+    expect([abouts, says()]).toEqual([1, false]); // asked once the next change would open the card
+    for (let i = 0; i < 6; i++) {
+      const before = [reads, asks, abouts];
+      botNews({ chats: [], change: true });
+      await wait();
+      expect([reads - before[0] < 3, asks - before[1] < 2, abouts - before[2] < 2]).toEqual([true, true, true]);
+    }
+    const quiet = reads + asks + abouts;
+    push({ type: "interaction", interaction: { ...card } });
+    await refresh();
+    await wait();
+    expect([says(), shut("side"), reads + asks + abouts - quiet < 6]).toEqual([counts, true, true]);
+    if (counts) return;
+    expect((await listed())).toEqual([card.id]);
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/Which one|"A"/);
+    exact = async (sid) => rowsOf(chat(sid));
+    botNews({ chats: [], change: true });
+    await wait();
+    expect([says(), shut("side"), sent]).toEqual([true, false, []]);
   });
 
   it("waits for three answers anew once its chat was refused, for each card of that chat", async () => {

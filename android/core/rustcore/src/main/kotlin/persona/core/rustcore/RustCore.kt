@@ -5,6 +5,8 @@ import persona.core.rustcore.wire.Action
 import persona.core.rustcore.wire.ChatPatch
 import persona.core.rustcore.wire.Config
 import persona.core.rustcore.wire.Effect
+import persona.core.rustcore.wire.SyncCommand
+import persona.core.rustcore.wire.SyncReply
 
 /**
  * The client's side of the shared core. Both calls arrive on the core's worker thread: keep them short and hand work to
@@ -33,6 +35,11 @@ class RustCore(config: Config, host: CoreHost) : AutoCloseable {
     )
 
     fun dispatch(action: Action): Boolean = NativeBridge.dispatch(live(), action.bincodeSerialize())
+
+    /** Start once, then step in order on a serial background executor. Never wait in a worker callback. */
+    fun sync(command: SyncCommand): SyncReply = SyncReply.bincodeDeserialize(
+        checkNotNull(NativeBridge.sync(live(), command.bincodeSerialize())) { "Sync command rejected" },
+    )
 
     /** The chat's changes since the last drain. */
     fun drain(chat: String): ChatPatch = ChatPatch.bincodeDeserialize(
@@ -70,6 +77,8 @@ internal object NativeBridge {
 
     @JvmStatic external fun dispatch(handle: Long, action: ByteArray): Boolean
 
+    @JvmStatic external fun sync(handle: Long, command: ByteArray): ByteArray?
+
     @JvmStatic external fun drain(handle: Long, chat: String): ByteArray?
 
     @JvmStatic external fun flush(handle: Long, timeoutMillis: Int): Boolean
@@ -81,6 +90,9 @@ internal object NativeBridge {
 
     /** Projects the Agents list from a JSON input string. Pure function, no runtime handle needed. */
     @JvmStatic external fun projectSort(input: String): String
+
+    /** Replays a complete Agents Needs You snapshot. No JNI export in Release Android libraries. */
+    @JvmStatic external fun projectNeedsYou(input: String): String
 
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String

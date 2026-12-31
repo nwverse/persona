@@ -30,7 +30,7 @@ func TestWorkspacePortContracts(t *testing.T) {
 		{
 			name: "WorkspaceConfigPort",
 			selected: `Manager Directions Direction CreateDirection RenameDirection EditDirectionNotes EndDirection
-				Profile EditProfile AttentionPrefs SaveAttentionPrefs ProposeDirectionNotes ProposeProfile ProposeAttentionPrefs`,
+				Profile EditProfile AttentionPrefs SaveAttentionPrefs ProposeDirectionNotes ProposeDirectionProject ProposeProfile ProposeAttentionPrefs`,
 			declaredOnly: "CheckTarget WriteError",
 		},
 		{

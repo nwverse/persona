@@ -42,6 +42,12 @@ mod binding {
         registry::dispatch(handle, action.as_ref())
     }
 
+    // Synchronous request/reply: call from a serial background executor, not the UI thread.
+    #[napi(catch_unwind)]
+    pub fn core_sync(handle: i64, command: Uint8ArraySlice<'_>) -> Result<Uint8Array> {
+        registry::sync(handle, command.as_ref()).map(Into::into)
+    }
+
     #[napi(catch_unwind)]
     pub fn core_drain(handle: i64, chat: String) -> Result<Uint8Array> {
         registry::drain(handle, &chat).map(Into::into)
@@ -81,6 +87,13 @@ mod binding {
     pub fn core_project_agent_views(input: String) -> Result<String> {
         let fleet: persona_core::state::LegacyFleet = from_json(&input)?;
         to_json(&serde_json::json!({"views": persona_core::state::legacy_views(&fleet)}))
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_needs_you(input: String) -> Result<String> {
+        let projection =
+            persona_core::needs_you::project(&from_json(&input)?).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
     }
 
     #[napi(catch_unwind)]

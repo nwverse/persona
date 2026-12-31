@@ -262,6 +262,20 @@ func (h convProjectHost) Conversation(ctx context.Context, id string) (string, [
 	return machine, words, h.s.conversationAvailable(ctx, machine, id)
 }
 
+// ProjectChanged synchronizes the direction record for id when one exists (#32649): the conversation-project book is
+// the explicit binding, and direction.Project is its projection for policy/memory reads. A conversation without a
+// direction record is left alone.
+func (h convProjectHost) ProjectChanged(ctx context.Context, id, slug string) {
+	if h.s.directions().Of(id) == nil {
+		return
+	}
+	if _, err := h.s.directions().SetProject(ctx, id, slug); err != nil {
+		h.s.logf("sync direction project for %s: %v", id, err)
+		return
+	}
+	h.s.directionsSoon()
+}
+
 // A space default applies only after an explicit or conversation project.
 // A stale default must not prevent an otherwise valid task from being created.
 func (s *Service) inheritedProject(ctx context.Context, id, given string) string {

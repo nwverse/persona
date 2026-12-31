@@ -86,7 +86,7 @@ func TestAChatThatIsNobodysNoLonger(t *testing.T) {
 			says := func(want string) {
 				t.Helper()
 				waitUntil(t, "the computer to say "+want, func() bool {
-					answer, _, _ := orca.AboutChats(ctx, proto.MethodSessionsBots, raw, func() string { return path }, nil, func(string) string { return "" }, noRule{})
+					answer, _, _ := orca.AboutChats(ctx, proto.MethodSessionsBots, raw, orca.NewChats(func() string { return path }, func() proto.CodexConfig { return proto.CodexConfig{} }, nil), nil, func(string) string { return "" }, noRule{})
 					got := answer.(proto.SessionsBots)
 					bots := []proto.BotID{}
 					for _, c := range got.Chats {

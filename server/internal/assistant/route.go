@@ -187,6 +187,13 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	if err != nil {
 		return nil, err
 	}
+	// Keep the general conversation-project book aligned with the project the owner filed the direction under (#32649).
+	// Bind's write-back synchronizes the record itself; a failure here leaves the record's project authoritative.
+	if project != "" {
+		if _, _, err := s.convProjects.Bind(ctx, convProjectHost{s}, machine, id, project, titleByUser); err != nil {
+			s.logf("bind direction conversation %s to project %q: %v", short(id), project, err)
+		}
+	}
 	view := leaderView{By: record.By, At: record.At}
 	view.ID, view.Project = id, record.Project
 	if added {
@@ -213,7 +220,6 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 
 // endDirection takes leader id out of assistant.leaders and hands its open tasks back to main.
 func (s *Service) endDirection(ctx context.Context, id string) (bool, error) {
-	defer s.moduleRuntime.CommitWrite()() // fence the seat-ending CAS against ownership record commits
 	var ended bool
 	if _, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
 		ended = convpins.End(&v.Leaders, id)

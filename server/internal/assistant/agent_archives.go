@@ -479,7 +479,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 	}
 	next := maps.Clone(b.records)
 	rec, changedAt := idleclose.BuildArchiveRecord(prev, snapshot, s, archived, time.Now().UTC(), archiveSourceFrom(ctx))
-	next[key] = rec
+	next[key] = rec.Continues(s.MachineID, s, b.records)
 	if err := svc.saveAgentArchivesLocked(ctx, next); err != nil {
 		b.unlock()
 		return time.Time{}, err

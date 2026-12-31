@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -392,6 +394,51 @@ func TestFleetWhileTheArchiveCannotBeRead(t *testing.T) {
 		case <-b.told.changed:
 		case <-b.ctx.Done():
 			t.Fatalf("read by now, and told %q", b.told.of("box"))
+		}
+	}
+}
+
+// A session is archived by the record of an id that its conversation went by before. Put back, and archived again, it has a record under its id
+// of now, which goes on saying that the chat was Orca's. Another tool's session that went on from the chat has one that does not. The record
+// of before stays as it was.
+func TestARecordUnderTheIdOfNowSaysWhereTheChatCameFrom(t *testing.T) {
+	devs, b := ruledLookup(t)
+	row := func(id, source, earlier string) proto.Session {
+		s := proto.Session{MachineID: "box", SessionID: id, Agent: "claude", Cwd: "/work/site", Status: proto.StatusOffline, UpdatedAt: time.Now().Add(-2 * time.Hour).UTC()}
+		if source != "" {
+			s.SourceKind, s.SourceInstanceID = proto.SourceRuntime, source
+		}
+		s.SetAliases([]string{earlier})
+		return s
+	}
+	devs.mu.Lock()
+	devs.rows["box"] = []proto.Session{row("now", "", "old-plain"), row("others", "another", "old-site")}
+	devs.mu.Unlock()
+	records := func() map[string]archiveread.Record {
+		t.Helper()
+		kept := map[string]archiveread.Record{}
+		if _, err := b.store.Setting(b.ctx, "sessions.archived", &kept); err != nil {
+			t.Fatal(err)
+		}
+		return kept
+	}
+	before := records()
+	for _, step := range []struct {
+		how      string
+		archived bool
+	}{{"unarchive", false}, {"archive", true}, {"archive?close=1", true}} {
+		for id, orca := range map[string]bool{"now": true, "others": false} {
+			if body := b.read(t, http.MethodPost, "/api/v1/sessions/box/"+id+"/"+step.how, ""); !strings.Contains(body, `"ok":true`) {
+				t.Errorf("%s %s: %s", step.how, id, body)
+			}
+			if rec := records()[archiveread.RuntimeListID("box", id)]; rec.OfOrca() != orca || rec.Archived != step.archived || rec.Session.SessionID != id {
+				t.Errorf("%s %s: %+v", step.how, id, rec)
+			}
+		}
+	}
+	for _, id := range []string{"old-plain", "old-site"} {
+		if key := archiveread.RuntimeListID("box", id); !reflect.DeepEqual(records()[key], before[key]) {
+			t.Errorf("%s was changed", id)
 		}
 	}
 }

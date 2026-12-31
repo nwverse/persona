@@ -44,7 +44,11 @@ type Direction struct {
 	MachineID   string            `json:"machine_id,omitempty"`
 	Outside     *DirectionOutside `json:"-"`
 	Project     string            `json:"project,omitempty"`
-	By          string            `json:"by"`
+	// ProjectExplicit marks Project as chosen through the conversation-project book (owner API, conversation_tags_set
+	// or workspace_directions), including an explicit unbind (Project ""). The hub's task-majority inference then never
+	// refills or overrides it.
+	ProjectExplicit bool   `json:"project_explicit,omitempty"`
+	By              string `json:"by"`
 	At          time.Time         `json:"at"`
 	EndedAt     *time.Time        `json:"ended_at,omitempty"`
 	LastEndedAt *time.Time        `json:"last_ended_at,omitempty"`

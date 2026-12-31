@@ -64,6 +64,42 @@ func (s *Service) infoTagExitBudget(ctx context.Context) time.Duration {
 	return time.Duration(*secs) * time.Second
 }
 
+// defaultInfoTagKBWriteTimeout is the separate built-in budget for tagging text a kb_update/kb_relations write
+// stores (scene 7). Saving a note is non-interactive: unlike a push or send, no outbound message waits on the tag,
+// so the floor is well above the 3s interactive default and above ai.MinNormalTimeoutBudget (10s), where a deadline
+// counts as a normal model failure rather than a best-effort timeout_fallback. The write inspector still fails
+// closed (known=false) when tagging does not finish.
+const defaultInfoTagKBWriteTimeout = 15 * time.Second
+
+// infoTagKBWriteTimeout is the KB-write tagging fallback budget. It is a var so tests can compress it.
+var infoTagKBWriteTimeout = defaultInfoTagKBWriteTimeout
+
+// infoTagKBWriteBudget resolves the synchronous tagging budget for a KB write: the larger of the built-in KB-write
+// floor and an explicit assistant.info_tag_exit_timeout_seconds (carried in the hello) in range. The operator knob is
+// documented for interactive outbound latency, so a configured value can only raise the KB floor, never shrink it.
+// When a test compresses the shared infoTagExitTimeout hook below its 3s production default, the KB path follows it
+// too, keeping the existing fail-closed write tests fast. A nil hub or an out-of-range hello value keeps the floor.
+func (s *Service) infoTagKBWriteBudget(ctx context.Context) time.Duration {
+	budget := infoTagKBWriteTimeout
+	if infoTagExitTimeout < defaultInfoTagExitTimeout {
+		budget = infoTagExitTimeout
+	}
+	if s.hub == nil {
+		return budget
+	}
+	secs := s.hello(ctx).Assistant.InfoTagExitTimeoutSeconds
+	if secs == nil {
+		return budget
+	}
+	if *secs < ownconfig.InfoTagExitTimeoutMinSeconds || *secs > ownconfig.InfoTagExitTimeoutMaxSeconds {
+		return budget
+	}
+	if configured := time.Duration(*secs) * time.Second; configured > budget {
+		return configured
+	}
+	return budget
+}
+
 // infoTagConfig resolves the active ai.Config for info.tag when tagging is enabled and usable.
 func (s *Service) infoTagConfig(ctx context.Context) (ai.Config, bool) {
 	if s.noInfoTag {
@@ -239,14 +275,17 @@ func (s *Service) outboundGate() *outboundonce.Gate {
 	if g := s.outbound.Load(); g != nil {
 		return g
 	}
-	h := outboundHost{s}
+	h := outboundHost{s: s, TaskOriginResolver: s.schedule()}
 	s.outbound.CompareAndSwap(nil, outboundonce.New(h, h, h, h, delegation.New(h, h, h, h, h), h, usageTables))
 	return s.outbound.Load()
 }
 
 // outboundHost is the gate's and the boundary's sessions, readers, spaces, custody ledger, tasks and owner, each method
 // one provider's answer as it is.
-type outboundHost struct{ s *Service }
+type outboundHost struct {
+	s *Service
+	outboundonce.TaskOriginResolver
+}
 
 func (h outboundHost) Manager() string                 { return h.s.id }
 func (h outboundHost) Canonical(machine string) string { return h.s.canonical(machine) }

@@ -337,3 +337,66 @@ func TestAnArchiveThatIsReadLate(t *testing.T) {
 		publish(&late, 1)
 	})
 }
+
+// A record from a version that kept that the bot was blocked says so no more, neither by its own row nor in the record that takes its place:
+// the rules of now say that. The record itself is as it was.
+func TestARecordOfABlockedBotOutlivesTheRule(t *testing.T) {
+	row := proto.Session{MachineID: "mac", SessionID: "chat", SourceKind: proto.SourceRuntime, SourceInstanceID: proto.EngineOrca}
+	row.SetBot(&proto.BotRef{ID: "b1", Name: "Helper", Blocked: true})
+	old := Record{Session: KeepSession(row), Archived: true}
+	before, _ := json.Marshal(old)
+	records := map[string]Record{RuntimeListID("mac", "chat"): old}
+	var p Publication
+	p.Store(&records)
+	own := Row(old)
+	asked, _, _ := p.Row("mac", "chat")
+	next := Record{Session: KeepSession(proto.Session{MachineID: "mac", SessionID: "chat"})}
+	next.Replaces(old)
+	again := Row(next)
+	for what, got := range map[string]*proto.BotRef{"its row": own.Bot(), "who asks whose it is": asked.Bot(), "the next record": next.Session.Hierarchy.Bot, "that one's row": again.Bot()} {
+		if got == nil || *got != (proto.BotRef{ID: "b1", Name: "Helper"}) {
+			t.Errorf("%s: %+v", what, got)
+		}
+	}
+	if after, _ := json.Marshal(old); string(after) != string(before) {
+		t.Errorf("the record changed: %s", after)
+	}
+}
+
+// Activity restores a session by the record of an id that its conversation went by, and writes it under the id of now. It goes on saying that
+// the chat was Orca's and whose it is, where the row does not say where it runs. A session of another tool's that went on from the chat, a
+// fork among them, is that tool's: it takes nothing over. The record under the other id stays.
+func TestARestoreByAnEarlierIdKeepsWhereTheChatCameFrom(t *testing.T) {
+	at := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	was := proto.Session{MachineID: "mac", SessionID: "earlier", SourceKind: proto.SourceRuntime, SourceInstanceID: proto.EngineOrca, UpdatedAt: at}
+	was.SetBot(&proto.BotRef{ID: "b1", Name: "Helper"})
+	old := RuntimeListID("mac", "earlier")
+	records := map[string]Record{old: {Session: KeepSession(was), Archived: true, ChangedAt: at}}
+	now := proto.Session{MachineID: "mac", SessionID: "now", UpdatedAt: at.Add(time.Hour)}
+	now.SetAliases([]string{"earlier"})
+	other, desktop, stranger := now, now, now
+	other.SourceKind, other.SourceInstanceID = proto.SourceRuntime, "another"
+	desktop.AgentSurface = "desktop"
+	stranger.SetAliases([]string{"unheard of"})
+	for what, tc := range map[string]struct {
+		row        proto.Session
+		orca, both bool
+	}{"listed from its transcript": {now, true, true}, "another tool's": {other, false, false}, "the desktop app's": {desktop, false, false}} {
+		next, _ := PlanRestores("mac", []proto.Session{tc.row}, records, map[string]bool{}, 1, func() time.Time { return at.Add(time.Hour) })
+		rec, ok := next[RuntimeListID("mac", "now")]
+		if !ok || rec.Archived || rec.OfOrca() != tc.orca || rec.OfBot() != tc.both || rec.Session.SessionID != "now" {
+			t.Errorf("%s: restored: %+v", what, rec)
+		}
+		if kept := next[old]; !kept.Archived || kept.Orca || kept.Session.SessionID != "earlier" {
+			t.Errorf("%s: the other record is %+v", what, kept)
+		}
+		back := Record{Session: KeepSession(Snapshot(tc.row))}
+		if back = back.Continues("mac", tc.row, records); back.OfOrca() != tc.orca || back.OfBot() != tc.both {
+			t.Errorf("%s: put back: %+v", what, back)
+		}
+	}
+	plain := Record{Session: KeepSession(Snapshot(stranger))}
+	if plain = plain.Continues("mac", stranger, records); plain.OfOrca() || plain.OfBot() {
+		t.Errorf("a session that no record names: %+v", plain)
+	}
+}

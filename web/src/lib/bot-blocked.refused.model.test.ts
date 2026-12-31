@@ -2,7 +2,8 @@
 // A hub that contradicts itself about the chat of a bot (docs/web/web.md "Bots kept to Orca"): its lists, its row and its card say that
 // the chat is open, and what is asked in it is refused, in random orders with new blocks, their ends and answers that are late. What
 // must hold whatever comes: a chat that is shut has a card that is counted and says nothing, unless the hub has answered three times that
-// it has no row of the chat, and no failed read counts for that. A row opens a chat three times in one block at most, a refusal that goes
+// it has no row of the chat and its computer that the chat is gone. No failed read counts for that, nor "no row" alone: the hub also
+// says it when it could not ask. A row opens a chat three times in one block at most, a refusal that goes
 // on comes to an end, and the next real end opens both. The page is the real one from the socket to the store, and only the hub is made
 // up. A failure prints its seed and the shortest order that shows it.
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -15,13 +16,13 @@ import type { Interaction, Session } from "./types";
 
 const MIDS = ["m1", "m2"] as const, ROW_OPENS = 3, EMPTY = 3;
 type Mid = (typeof MIDS)[number];
-const DOES = ["block", "end", "end", "card again", "refusal", "refusal", "refusal", "list", "list without news", "list without news", "list without news", "answer of the cards", "answer of the cards", "answer of a row", "answer of a row", "the cards are lost", "a row is lost", "a row is lost", "a row is lost", "the row goes", "the row comes"] as const;
+const DOES = ["block", "end", "end", "card again", "refusal", "refusal", "refusal", "list", "list without news", "list without news", "list without news", "answer of the cards", "answer of the cards", "answer of a row", "answer of a row", "the cards are lost", "a row is lost", "a row is lost", "a row is lost", "the row goes", "the hub cannot ask", "the row comes"] as const;
 /** What can come while a card only waits: answers, lost ones, and changes of the list that have nothing to do with it. */
-const WAITS = ["list without news", "card again", "answer of a row", "answer of a row", "a row is lost", "answer of the cards", "the cards are lost"] as const;
+const WAITS = ["list without news", "card again", "answer of a row", "answer of a row", "a row is lost", "answer of the cards", "the cards are lost", "the row goes", "the hub cannot ask"] as const;
 interface Action { does: (typeof DOES)[number]; mid: Mid }
-/** What the hub says of the card, whether it has a row of the chat, and since it said last that the card is blocked: how often a row has
- *  opened the chat, and how often the page was answered that there is none. */
-interface Chat { marked: boolean; away: boolean; opens: number; empty: number }
+/** What the hub says of the card, whether it has a row of the chat, whether the chat is gone, and since it said last that the card is
+ *  blocked: how often a row has opened the chat, and how often the page was answered that there is none, and that it is gone. */
+interface Chat { marked: boolean; away: boolean; gone: boolean; opens: number; empty: number; sure: number }
 type State = Record<Mid, Chat>;
 interface Seen { shut: boolean; card: "words" | "neutral" | "gone" }
 interface Page { chats: Record<Mid, Seen>; asks: number; other: string[] }
@@ -40,10 +41,12 @@ class Socket {
 const bot = { id: "b1", name: "Helper" };
 const chat = (mid: string) => ({ machine_id: mid, session_id: "side", title: "Login page", cwd: "/w", status: "idle", state: "idle", bot }) as unknown as Session;
 const card = (mid: Mid, marked: boolean) => ({ id: `i-${mid}`, machine_id: mid, session_id: "side", kind: "question", session_title: "Login page", created_at: "2026-12-31T00:00:00Z", questions: [{ question: "Roll back?", options: [{ label: "Now" }] }], ...(marked && { terminal_only: true, answer_in: "orca" }), bot: { ...bot, ...(marked && { blocked: true }) } }) as unknown as Interaction;
-const START: Chat = { marked: false, away: false, opens: 0, empty: 0 };
+const START: Chat = { marked: false, away: false, gone: false, opens: 0, empty: 0, sure: 0 };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 /** The ways in which an answer is lost, in turn: none of them says anything of the chat. */
 const LOST = [() => json({ error: "away" }, 502), () => Promise.reject(new TypeError("Failed to fetch")), () => Promise.reject(new DOMException("The operation timed out.", "TimeoutError")), () => json({ error: "no", code: "bot_blocked" }, 403), () => json({}), () => json({ sessions: [{ ...chat("m1"), session_id: "home" }] })];
+/** What the computer of a chat says that is not gone, in turn, or that cannot be asked. */
+const THERE = [() => json({ session_id: "side" }), () => json({ error: "away", code: "node_unreachable" }, 503), () => json({ error: "failed", code: "internal" }, 502), () => json({ error: "no", code: "not_found", reason: "no_transcript" }, 404), () => json({ error: "no", code: "not_found" }, 404)];
 const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
 
 let hub: State, asks: number, other: string[], spent = false, waiting = false, lost = 0;
@@ -60,7 +63,7 @@ const push = (mid: Mid) => Socket.last.push({ type: "interaction", interaction: 
 
 async function tell({ does, mid }: Action) {
   switch (does) {
-    case "block": hub = { ...hub, [mid]: { ...hub[mid], marked: true, opens: 0, empty: 0 } }; push(mid); break;
+    case "block": hub = { ...hub, [mid]: { ...hub[mid], marked: true, opens: 0, empty: 0, sure: 0 } }; push(mid); break;
     case "end": if (!hub[mid].marked) return; hub = { ...hub, [mid]: { ...hub[mid], marked: false } }; push(mid); break;
     case "card again": push(mid); break;
     case "refusal": botNews({ refused: `/sessions/${mid}/side/items` }); break;
@@ -70,7 +73,7 @@ async function tell({ does, mid }: Action) {
     case "answer of a row": { const at = rows.findIndex((row) => row.mid === mid); if (at >= 0) rows.splice(at, 1)[0].tell(); break; }
     case "the cards are lost": cards.shift()?.(true); break;
     case "a row is lost": { const at = rows.findIndex((row) => row.mid === mid); if (at >= 0) rows.splice(at, 1)[0].tell(true); break; }
-    case "the row goes": case "the row comes": hub = { ...hub, [mid]: { ...hub[mid], away: does === "the row goes" } }; break;
+    case "the row goes": case "the hub cannot ask": case "the row comes": hub = { ...hub, [mid]: { ...hub[mid], away: does !== "the row comes", gone: does === "the row goes" } }; break;
   }
   await settle();
 }
@@ -114,7 +117,7 @@ const model: AsyncMbtModel<State, Action, Page> = {
     [asks, other] = [0, []];
     return hub;
   },
-  actions: (state) => MIDS.flatMap((mid) => (waiting ? WAITS : DOES).map((does) => ({ does, mid }))).filter(({ does, mid }) => (does === "end" ? state[mid].marked : does === "answer of the cards" || does === "the cards are lost" ? cards.length > 0 : does === "answer of a row" || does === "a row is lost" ? rows.some((row) => row.mid === mid) : does === "the row goes" ? !state[mid].away : does === "the row comes" ? state[mid].away : true)),
+  actions: (state) => MIDS.flatMap((mid) => (waiting ? WAITS : DOES).map((does) => ({ does, mid }))).filter(({ does, mid }) => (does === "end" ? state[mid].marked : does === "answer of the cards" || does === "the cards are lost" ? cards.length > 0 : does === "answer of a row" || does === "a row is lost" ? rows.some((row) => row.mid === mid) : does === "the row goes" ? !state[mid].gone : does === "the hub cannot ask" ? !state[mid].away || state[mid].gone : does === "the row comes" ? state[mid].away : true)),
   step: async (_, action) => {
     const before = page();
     await tell(action);
@@ -127,7 +130,7 @@ const model: AsyncMbtModel<State, Action, Page> = {
     for (const at of MIDS) {
       const now = observed.chats[at];
       if (now.card === "gone") wrong.push(`the card of ${at} is not counted any more`);
-      if (now.shut && now.card === "words" && stateAfter[at].empty < EMPTY) wrong.push(`${at} is shut, and its card says what it asks after ${stateAfter[at].empty} answers that there is no row`);
+      if (now.shut && now.card === "words" && (stateAfter[at].empty < EMPTY || !stateAfter[at].sure)) wrong.push(`${at} is shut, and its card says what it asks after ${stateAfter[at].empty} answers that there is no row and ${stateAfter[at].sure} that it is gone`);
       count("a card that goes by no row", now.shut && now.card === "words");
       if (stateAfter[at].marked && now.card === "words") wrong.push(`the card of ${at} is blocked, and says what it asks`);
       if (stateAfter[at].opens > ROW_OPENS) wrong.push(`rows opened ${at} more than ${ROW_OPENS} times in one block`);
@@ -150,6 +153,17 @@ beforeEach(() => {
     const at = new URL(String(url), "http://demo"), path = at.pathname.replace("/api/v1", ""), had = hub, mid = at.searchParams.get("machine_id") as Mid;
     if ((init.method ?? "GET") !== "GET") other.push(`${init.method} ${path}`);
     if (path === "/interactions") { asks++; return new Promise<Response>((r) => { cards.push((gone) => r(gone ? json({}, 502) : json({ interactions: MIDS.map((m) => card(m, had[m].marked)) }))); }); }
+    const [, about] = /^\/sessions\/(m[12])\/side\/info$/.exec(path) ?? [];
+    if (about) return new Promise<Response>((r) => {
+      const chat = had[about as Mid];
+      rows.push({ mid: about as Mid, tell: (gone) => {
+        if (gone) return r(LOST[lost++ % LOST.length]());
+        if (chat.marked) return r(json({ error: "no", code: "bot_blocked" }, 403));
+        if (!chat.gone) return r(THERE[lost++ % THERE.length]());
+        hub = { ...hub, [about]: { ...hub[about as Mid], sure: hub[about as Mid].sure + 1 } };
+        r(json({ error: "no", code: "not_found", reason: "unknown_session" }, 404));
+      } });
+    });
     if (path !== "/sessions") return json({});
     if (!at.searchParams.has("session_id")) { other.push(path); return json({ sessions: MIDS.map(chat), remove: [], added: [], has_more: false, total: 2, revision: "s1" }); }
     return new Promise<Response>((r) => {
@@ -180,13 +194,21 @@ it("keeps the card of a refused chat closed with it, asks no more than it may, a
     }
     const mid = MIDS[seed % 2], says = (what: string) => `seed ${seed}: ${what}`, at = () => page().chats[mid];
     if (waiting) {
-      // lost answers do not count, however many. The hub answers from here on: the first change can only have it asked again
+      // "no row" alone does not count, however often, while the hub cannot ask. What was answered before a refusal does not either
+      await drain();
+      hub = { ...hub, [mid]: { ...hub[mid], away: true, gone: false } };
+      await tell({ does: "refusal", mid });
+      for (let i = 0; i < 2 * EMPTY; i++) { await drain(); await tell({ does: "list without news", mid }); }
+      await drain();
+      expect(at(), says("the hub cannot ask")).toEqual(closed);
+      // lost answers do not count either. The hub answers from here on: the first change can only have it asked again
+      hub = { ...hub, [mid]: { ...hub[mid], gone: true } };
       for (let i = 0; i <= EMPTY; i++) { await drain(); await tell({ does: "list without news", mid }); }
       await drain();
       expect(at(), says("the hub has no row")).toEqual({ shut: true, card: "words" });
     }
     if (hub[mid].marked) await tell({ does: "end", mid });
-    hub = { ...hub, [mid]: { ...hub[mid], away: false } };
+    hub = { ...hub, [mid]: { ...hub[mid], away: false, gone: false } };
     if (at().shut && at().card === "words") await tell({ does: "refusal", mid }); // it went by no row: the hub has one again
     // refused on, whenever it is drawn: that comes to an end by itself
     expect(await drain([mid]), says("a chat that is refused on is asked for without an end")).toBeLessThan(40); // the answers that were out come one by one
@@ -213,5 +235,5 @@ it("keeps the card of a refused chat closed with it, asks no more than it may, a
     expect([at(), cards.length + rows.length], says("the real end")).toEqual([open, 0]);
     expect(other, says("sent or read by itself")).toEqual([]);
   }
-  for (const [name, least] of Object.entries({ "a card that goes by no row": 25, "a row lost while a card waits": 200, "refused with its card open": 100, "refused while its cards or its row were read": 300, "refused past the three times": 200, "refused until nothing asks any more": 199, "closed with its card open past the three times": 500 })) expect(hits[name] ?? 0, name).toBeGreaterThan(least);
+  for (const [name, least] of Object.entries({ "a card that goes by no row": 10, "a row lost while a card waits": 200, "refused with its card open": 100, "refused while its cards or its row were read": 300, "refused past the three times": 200, "refused until nothing asks any more": 199, "closed with its card open past the three times": 500 })) expect(hits[name] ?? 0, name).toBeGreaterThan(least);
 }, 60_000);

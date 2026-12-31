@@ -247,7 +247,9 @@ type Placement struct {
 	// NodeUpdateHandoffGraceSeconds bounds natural-idle update waits before new headless turns are refused (default 60).
 	NodeUpdateHandoffGraceSeconds *int `json:"node_update_handoff_grace_seconds,omitempty"`
 	// InfoTagExitTimeoutSeconds bounds the synchronous info.tag classification of text on its way out (a push, a
-	// send, a card), in seconds. Nil keeps the built-in default (3). The short-budget threshold is 10s of remaining
+	// send, a card), in seconds. Nil keeps the built-in default (3). KB writes (kb_update/kb_relations) use a
+	// separate 15s floor; an explicit value above it raises the KB budget, while a smaller one does not shrink it.
+	// The short-budget threshold is 10s of remaining
 	// deadline: the default stays under it, so a deadline is a best-effort timeout_fallback exempt from failure and
 	// circuit accounting; raising the budget to around or above 10s moves timeouts onto the normal failure ledger.
 	InfoTagExitTimeoutSeconds *int `json:"info_tag_exit_timeout_seconds,omitempty"`

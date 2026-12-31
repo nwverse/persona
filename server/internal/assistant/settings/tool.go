@@ -41,6 +41,12 @@ func CheckSettingLocation(action, key, machineID, sessionID, mainSession, mainMa
 		}
 		return nil
 	}
+	if targetID, ok := DirectionProjectID(key); ok {
+		if !isMain && (sessionID == "" || sessionID != targetID || isOwnActiveLead == nil || !isOwnActiveLead(targetID)) {
+			return errors.New("only the main conversation or the direction's own active lead may change its direction project")
+		}
+		return nil
+	}
 	if _, ok := DirectionAutoReviewPolicyID(key); ok {
 		if !isMain {
 			return errors.New("only the main conversation may change direction auto-review policies")

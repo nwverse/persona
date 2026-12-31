@@ -34,7 +34,6 @@ func (s *Service) schedule() *schedule.Component {
 	}
 	host := scheduleHost{s, s, s, s, s}
 	c := schedule.NewWithFeatures(host, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine,
-		schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)),
 		schedule.WithWaits(cardWaits{s}, &s.questions, s.fleetOn),
 		schedule.WithConversationWaits(host),
 		schedule.WithDirectionSource(host),
@@ -558,14 +557,17 @@ func (v todoSupervisionView) Parking() schedule.ScheduledParking {
 	return todoParkingView{until: p.Until, nextActor: p.Evidence.NextActor, interaction: p.Evidence.InteractionID}
 }
 
-func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, self, id string) bool {
+func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, machine, self, id string) bool {
 	t, ok := h.s.todoNow(id)
 	if !ok {
 		return false
 	}
 	t = h.s.withBrief(t)
-	return t.Origin == self || t.Supervision.Supervisor == self || h.s.isMain(ctx, self) ||
-		h.s.backgroundSupervises(ctx, self, t) || h.s.mayReviewForLeader(ctx, self, t)
+	if t.Origin == self || t.Supervision.Supervisor == self || h.s.isMain(ctx, self) ||
+		h.s.backgroundSupervises(ctx, self, t) || h.s.mayReviewForLeader(ctx, self, t) {
+		return true
+	}
+	return h.s.outboundGate().ScheduleTaskOwnsTodo(ctx, machine, self, id)
 }
 
 func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {
@@ -574,7 +576,7 @@ func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {
 		return "", ""
 	}
 	t = h.s.withBrief(t)
-	ag := scheduleAgent(t)
+	ag := todobook.ScheduledAgent(t)
 	return ag.MachineID, ag.SessionID
 }
 
