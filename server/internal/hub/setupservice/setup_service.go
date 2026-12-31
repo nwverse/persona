@@ -693,7 +693,7 @@ func (s *setupService) systemdService(ctx context.Context, bin string) error {
 
 // migrateLegacySystemdHub smoothly renames a legacy hub systemd installation (the former service and socket units)
 // to the canonical personad.service + personad.socket, migrating user drop-ins, releasing listening ports cleanly,
-// rolling back on activation failure, and leaving compatibility alias symlinks for external unit ordering.
+// rolling back on activation failure, and updating sibling user units that referenced the former unit/socket names.
 func (s *setupService) migrateLegacySystemdHub(ctx context.Context, dir string, legacy compatibleHubUnits, bin string) error {
 	socketChoice, explicitSocket := identity.LookupEnv("PERSONA_HUB_SOCKET")
 	useSocket := socketChoice != "0"
@@ -815,10 +815,7 @@ func (s *setupService) migrateLegacySystemdHub(ctx context.Context, dir string, 
 	_ = os.Remove(oldServicePath)
 	_ = os.Remove(oldSocketPath)
 	_ = os.RemoveAll(oldDropinDir)
-	_ = os.Symlink("personad.service", oldServicePath)
-	if useSocket {
-		_ = os.Symlink("personad.socket", oldSocketPath)
-	}
+	rewriteSiblingUnits(dir, []string{legacy.service + ".service", "personad.service"}, rewrite)
 	_ = runRaw("daemon-reload")
 
 	sum, _ := BinaryChanged(bin)
@@ -835,6 +832,65 @@ func (s *setupService) migrateLegacySystemdHub(ctx context.Context, dir string, 
 	}
 	s.Report("service", true, detail, next)
 	return nil
+}
+
+// rewriteSiblingUnits updates systemd dependency directives in non-symlink sibling *.service files in dir.
+func rewriteSiblingUnits(dir string, skip []string, rewrite func(string) string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".service") {
+			continue
+		}
+		ignored := false
+		for _, s := range skip {
+			if name == s {
+				ignored = true
+				break
+			}
+		}
+		if ignored {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		linfo, err := os.Lstat(path)
+		if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		updated := rewriteDependencyLines(string(data), rewrite)
+		if updated != string(data) {
+			_ = os.WriteFile(path, []byte(updated), 0o644)
+		}
+	}
+}
+
+func rewriteDependencyLines(text string, rewrite func(string) string) string {
+	lines := strings.Split(text, "\n")
+	changed := false
+	for i, line := range lines {
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "After", "Before", "Wants", "Requires", "BindsTo", "PartOf", "Requisite", "Upholds", "Conflicts", "Service":
+			if next := rewrite(val); next != val {
+				lines[i] = key + "=" + next
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return text
+	}
+	return strings.Join(lines, "\n")
 }
 
 // linger keeps the user's services running after they log out (and starts them at boot): systemd user services stop

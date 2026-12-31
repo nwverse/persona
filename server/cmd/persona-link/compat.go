@@ -184,6 +184,52 @@ func migrateSystemdDropins(oldPath, newPath, oldName, newName string) error {
 	return nil
 }
 
+// rewriteSiblingSystemdUnits updates systemd dependency directives in non-symlink sibling *.service units in dir
+// that reference oldName (for example After=<old>.service) to newName so external unit ordering stays intact without
+// leaving legacy unit symlinks behind.
+func rewriteSiblingSystemdUnits(dir, oldName, newName string) {
+	if oldName == "" || newName == "" || oldName == newName {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".service") || name == oldName || name == newName {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		linfo, err := os.Lstat(path)
+		if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(data), "\n")
+		changed := false
+		for i, line := range lines {
+			key, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			switch strings.TrimSpace(key) {
+			case "After", "Before", "Wants", "Requires", "BindsTo", "PartOf", "Requisite", "Upholds", "Conflicts", "Service":
+				if next := strings.ReplaceAll(val, oldName, newName); next != val {
+					lines[i] = key + "=" + next
+					changed = true
+				}
+			}
+		}
+		if changed {
+			_ = os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
+		}
+	}
+}
+
 // removeAliasSymlinks removes any symlink in dir pointing to target (same file) before target is deleted.
 func removeAliasSymlinks(dir, target string) {
 	tInfo, err := os.Stat(target)

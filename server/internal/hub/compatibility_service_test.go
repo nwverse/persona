@@ -128,9 +128,11 @@ func TestCompatibleHubUnitsMigrateLegacyEnvironmentDropinsAndSocket(t *testing.T
 		t.Fatalf("canonical socket unexpected: %v\n%s", err, string(b))
 	}
 	if units, err := e.compatibleHubUnits(); err != nil || units.Legacy() {
-		t.Fatalf("alias symlink rejected or still legacy: %+v %v", units, err)
+		t.Fatalf("post-migration state still legacy: %+v %v", units, err)
 	}
-	os.Remove(svcPath)
+	if _, err := os.Lstat(svcPath); !os.IsNotExist(err) {
+		t.Fatalf("legacy unit path %s still exists after migration: %v", svcPath, err)
+	}
 	os.WriteFile(svcPath, []byte("independent"), 0o644)
 	if _, err := e.compatibleHubUnits(); err == nil {
 		t.Fatal("independent service families were accepted")

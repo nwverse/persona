@@ -57,7 +57,7 @@ func newMigrationEnv(t *testing.T, goos string, runner *fakeRun) (SetupServiceEn
 	return env, bin
 }
 
-func TestMigrateLegacySystemdHubPreservesDropinsAndCreatesAliases(t *testing.T) {
+func TestMigrateLegacySystemdHubPreservesDropinsAndRewritesSiblingDeps(t *testing.T) {
 	runner := &fakeRun{}
 	env, bin := newMigrationEnv(t, "linux", runner)
 	unitDir := UnitDir(env)
@@ -66,11 +66,15 @@ func TestMigrateLegacySystemdHubPreservesDropinsAndCreatesAliases(t *testing.T) 
 	}
 	svcPath := filepath.Join(unitDir, compat.HubService+".service")
 	sockPath := filepath.Join(unitDir, compat.HubSocket)
+	sibling := filepath.Join(unitDir, "persona-helper.service")
 	service := "[Unit]\nAfter=" + compat.HubSocket + "\n[Service]\nExecStart=" + filepath.Join(env.Root, "bin", compat.DaemonBinary) + " hub\nEnvironmentFile=%h/.config/private/hub.env\n"
 	if err := os.WriteFile(svcPath, []byte(service), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(sockPath, []byte("[Socket]\nListenStream=18662\nService="+compat.HubService+".service\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sibling, []byte("[Unit]\nAfter="+compat.HubService+".service\nWants="+compat.HubSocket+"\n[Service]\nExecStart=/usr/bin/true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(svcPath+".d", 0o755); err != nil {
@@ -86,6 +90,9 @@ func TestMigrateLegacySystemdHubPreservesDropinsAndCreatesAliases(t *testing.T) 
 	}
 	newSvc := filepath.Join(unitDir, "personad.service")
 	newSock := filepath.Join(unitDir, "personad.socket")
+	if _, err := os.Stat(newSock); err != nil {
+		t.Fatalf("canonical socket missing: %v", err)
+	}
 	dropin, err := os.ReadFile(filepath.Join(newSvc+".d", "80-egress-proxy.conf"))
 	if err != nil || !strings.Contains(string(dropin), "HTTP_PROXY=http://127.0.0.1:8080") || !strings.Contains(string(dropin), "After=personad.socket") {
 		t.Fatalf("custom drop-in not migrated cleanly: %v\n%s", err, string(dropin))
@@ -94,16 +101,15 @@ func TestMigrateLegacySystemdHubPreservesDropinsAndCreatesAliases(t *testing.T) 
 	if err != nil || !strings.Contains(string(compatText), bin) {
 		t.Fatalf("compat drop-in missing canonical binary: %v\n%s", err, string(compatText))
 	}
-	for _, pair := range [][2]string{{svcPath, newSvc}, {sockPath, newSock}} {
-		linfo, err := os.Lstat(pair[0])
-		if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("%s is not a symlink alias: %v", pair[0], err)
+	// No legacy symlinks left behind (old lexists-based tools see only canonical units).
+	for _, old := range []string{svcPath, sockPath, svcPath + ".d"} {
+		if _, err := os.Lstat(old); !os.IsNotExist(err) {
+			t.Fatalf("legacy path %s still exists after migration: %v", old, err)
 		}
-		a, _ := os.Stat(pair[0])
-		b, _ := os.Stat(pair[1])
-		if !os.SameFile(a, b) {
-			t.Fatalf("%s does not alias %s", pair[0], pair[1])
-		}
+	}
+	// Sibling unit dependency directives are updated cleanly.
+	if b, err := os.ReadFile(sibling); err != nil || !strings.Contains(string(b), "After=personad.service") || !strings.Contains(string(b), "Wants=personad.socket") {
+		t.Fatalf("sibling unit dependency not updated: %v\n%s", err, string(b))
 	}
 	calls := strings.Join(runner.calls, "\n")
 	if !strings.Contains(calls, "disable --now "+compat.HubSocket+" "+compat.HubService+".service") ||

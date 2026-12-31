@@ -462,11 +462,35 @@ if [ -n "$LEGACY_UNIT" ]; then
   systemctl --user is-active "$UNIT.service" || rollback_legacy_hub
   rm -f "$UNIT_DIR/$LEGACY_UNIT.service" "$UNIT_DIR/$LEGACY_UNIT.socket"
   rm -rf "$UNIT_DIR/$LEGACY_UNIT.service.d"
-  # Keep a compatibility alias symlink so third-party user units with After=<legacy>.service keep ordering cleanly.
-  ln -s "$UNIT.service" "$UNIT_DIR/$LEGACY_UNIT.service"
-  if [ -n "$socket_after" ]; then
-    ln -s "$UNIT.socket" "$UNIT_DIR/$LEGACY_UNIT.socket"
-  fi
+  # After canonical activation succeeds, update any sibling user units in UNIT_DIR that reference the legacy unit/socket
+  # in systemd dependency directives (e.g. After=/Wants=/Requires=) without leaving conflicting alias symlinks behind.
+  _REWRITE_DIR="$UNIT_DIR" _REWRITE_OLD="$LEGACY_UNIT" _REWRITE_NEW="$UNIT" python3 - <<'PY'
+import os, re
+from pathlib import Path
+unit_dir = Path(os.environ['_REWRITE_DIR'])
+old_base, new_base = os.environ['_REWRITE_OLD'], os.environ['_REWRITE_NEW']
+skip = {old_base + '.service', new_base + '.service'}
+dep_key = re.compile(r'^(\s*(?:After|Before|Wants|Requires|BindsTo|PartOf|Requisite|Upholds|Conflicts|Service)\s*=)(.*)$')
+def rewrite_deps(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        m = dep_key.match(line)
+        if m:
+            val = m.group(2).replace(old_base + '.socket', new_base + '.socket').replace(old_base + '.service', new_base + '.service')
+            line = m.group(1) + val + (line[len(m.group(0)):])
+        out.append(line)
+    return ''.join(out)
+for other in sorted(unit_dir.glob('*.service')):
+    if other.name in skip or other.is_symlink():
+        continue
+    try:
+        text = other.read_text()
+    except OSError:
+        continue
+    updated = rewrite_deps(text)
+    if updated != text:
+        other.write_text(updated)
+PY
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   echo "hub: migrated systemd service $LEGACY_UNIT.service -> $UNIT.service"
   exit 0
