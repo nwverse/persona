@@ -413,6 +413,9 @@ func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	if first == "" || first == h.oldID || second != first {
 		t.Fatalf("first=%q second=%q old=%q; want one reused R", first, second, h.oldID)
 	}
+	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain pending mark ok=%v err=%v", ok, err)
+	}
 	h.st.Lock()
 	defer h.st.Unlock()
 	live := 0

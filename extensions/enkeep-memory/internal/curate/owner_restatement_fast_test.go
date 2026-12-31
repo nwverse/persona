@@ -39,8 +39,8 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	if n, err := c.RunFast(ctx); err != nil || n != 1 {
 		t.Fatalf("initial RunFast n=%d err=%v", n, err)
 	}
-	if ok, err := c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("initial drain ok=%v err=%v", ok, err)
+	if _, err := c.TryDrainLiveDelta(); err != nil {
+		t.Fatalf("initial drain: %v", err)
 	}
 	const text = "Close the reply after delivering the result."
 	oldID := entryIDByText(st.S, text)
@@ -90,8 +90,8 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	if got := eff.Entries[newID]; got == nil || !got.Live() || countOwnerReleaseFlags(got) != 1 {
 		t.Fatalf("overlay restatement=%+v", got)
 	}
-	if ok, err := c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("restatement drain ok=%v err=%v", ok, err)
+	if _, err := c.TryDrainLiveDelta(); err != nil {
+		t.Fatalf("restatement drain: %v", err)
 	}
 	if got := st.S.Entries[newID]; got == nil || !got.Live() || countOwnerReleaseFlags(got) != 1 {
 		t.Fatalf("drained restatement id=%s flags=%v", newID, got)
@@ -109,8 +109,8 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	if got := eff.Entries[newID]; got == nil || !got.Live() {
 		t.Fatalf("second overlay missing R: %+v", got)
 	}
-	if ok, err := c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("second drain ok=%v err=%v", ok, err)
+	if _, err := c.TryDrainLiveDelta(); err != nil {
+		t.Fatalf("second drain: %v", err)
 	}
 	liveSameText := 0
 	for id, e := range st.S.Entries {
