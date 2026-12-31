@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -325,6 +326,9 @@ func (h *Manager) switchExtensionCore(ctx context.Context, id string, on, cascad
 		}
 		if cur.Full != nil && len(cur.Full.Items("text_lookup")) > 0 {
 			h.textLookupChanged()
+		}
+		if cur.Full != nil && len(cur.Full.Items(peoplelookup.PointName)) > 0 {
+			h.peopleLookupChanged()
 		}
 		if cur.Full != nil && len(cur.Full.Items(codeIntelPoint)) > 0 {
 			h.codeIntelChanged()

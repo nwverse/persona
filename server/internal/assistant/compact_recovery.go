@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
@@ -272,9 +273,9 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 	if lists == nil {
 		lists = machineSessions{}
 	}
-	refs := map[a2aRef][]string{}
+	refs := map[a2ahop.Ref][]string{}
 	if h.machine != "" && h.sid != "" {
-		refs[a2aRef{h.machine, h.sid}] = []string{h.sid}
+		refs[a2ahop.Ref{h.machine, h.sid}] = []string{h.sid}
 	}
 	cfg := s.settings(ctx)
 	if !s.accept.Ready(ctx) {
@@ -315,7 +316,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		}
 		for _, a := range t.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {
-				ref := a2aRef{a.MachineID, a.SessionID}
+				ref := a2ahop.Ref{a.MachineID, a.SessionID}
 				refs[ref] = append(refs[ref], t.ID)
 			}
 		}
@@ -333,7 +334,7 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return ok && t.DoneAt == nil && t.CancelledAt == nil
 	}
 	for _, a := range askround.SnapshotLines(questions, time.UTC, time.Now(), len(questions), open, func(askTodo) bool { return false }) {
-		related := refs[a2aRef{a.AskerMachine, a.Asker}]
+		related := refs[a2ahop.Ref{a.AskerMachine, a.Asker}]
 		if !h.hidden[a.Asker] && (len(related) > 0 || h.sid == main && h.machine == cfg.mainRouteMachine()) {
 			p.Ask(a.TodoID, related...)
 		}
@@ -359,12 +360,12 @@ func (h waitHost) ReadWaits(ctx context.Context, p *truth.Projection) {
 		return
 	}
 	if batch, ok := s.store().(truth.ParticipantReader); ok {
-		truth.ReadParticipants(ctx, p, batch, refs, func(r a2aRef) db.A2AParticipant {
+		truth.ReadParticipants(ctx, p, batch, refs, func(r a2ahop.Ref) db.A2AParticipant {
 			return db.A2AParticipant{Owner: a2aSessionCaller(r).Owner, Machine: r.Machine, Session: r.Session}
 		})
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		p.Missing("a2a")
 		return

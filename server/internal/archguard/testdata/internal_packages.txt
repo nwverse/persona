@@ -589,7 +589,6 @@ internal/shareproof legacy
 internal/shareproxy legacy
 internal/shellcmd legacy
 internal/shellread legacy
-internal/skydive core-capability approved in PR-51064, PR-51206, PR-51901 for the shared Skydive co-pilot/autopilot/emergency-stop contract, controller and Rung-4 cross-surface safety interlock
 internal/slowlinksoak legacy
 internal/softfail core-capability deterministic progress soft-failure observation (tool-loop, zero-progress, protocol-error) and breakerreg visibility (issue-36095)
 internal/spacedoc legacy

@@ -131,7 +131,7 @@ func (n *Node) resumeAssistants(adopted []*nodeassistant.Process) {
 		}
 		n.deltaOrder.Unlock()
 		if p.Codex() != nil {
-			scheduleTaskSync(p, false)
+			nodeassistant.ScheduleTaskSync(p, false, commitTaskRead)
 		}
 	}
 	if len(adopted) > 0 {
@@ -156,7 +156,7 @@ func (n *Node) takeStoppedTasks() (stopped []recordwire.AssistantLaunch) {
 		return nil
 	}
 	for id, p := range n.seat().TakeStopped() {
-		stopped = append(stopped, launchOf(p, id))
+		stopped = append(stopped, nodeassistant.LaunchOf(p, id))
 	}
 	return stopped
 }

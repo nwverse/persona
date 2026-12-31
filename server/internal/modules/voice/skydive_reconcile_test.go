@@ -5,7 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 )
 
 func skydiveAutopilotCall(t *testing.T, hub *fakeHub) (*app, *conversation, *fakeUpstream) {
@@ -16,13 +17,13 @@ func skydiveAutopilotCall(t *testing.T, hub *fakeHub) (*app, *conversation, *fak
 	}}
 	a, conv := openCallForTest(t, pl, start, false)
 	a.until(ofType("ready"))
-	waitFor(t, "skydive call negotiated", func() bool { return conv.skydiveCall() != nil })
+	waitFor(t, "skydive call negotiated", func() bool { return conv.skydive.Load() != nil })
 	return a, conv, up
 }
 
-func queueOneVideoFrame(t *testing.T, conv *conversation) *skydiveCall {
+func queueOneVideoFrame(t *testing.T, conv *conversation) *skydivectl.Call {
 	t.Helper()
-	sk := conv.skydiveCall()
+	sk := conv.skydive.Load()
 	if sk == nil {
 		t.Fatal("skydive call not negotiated")
 	}
@@ -36,7 +37,7 @@ func queueOneVideoFrame(t *testing.T, conv *conversation) *skydiveCall {
 func TestSkydiveExternalStateStopInterruptsAndDropsVideo(t *testing.T) {
 	hub := newFakeHub(t)
 	a, conv, up := skydiveAutopilotCall(t, hub)
-	sk := conv.skydiveCall()
+	sk := conv.skydive.Load()
 
 	// Announce the call's machine so the active session polls its authoritative hub state.
 	a.send(map[string]any{"type": "skydive_mode", "mode": "autopilot", "lease_epoch": 5, "approval_revision": 2, "machine_id": "mac-1"})
@@ -78,7 +79,7 @@ func TestSkydiveExternalStateStopInterruptsAndDropsVideo(t *testing.T) {
 func TestSkydiveExternalStateHumanPreemptedDowngradesAndInterrupts(t *testing.T) {
 	hub := newFakeHub(t)
 	a, conv, up := skydiveAutopilotCall(t, hub)
-	sk := conv.skydiveCall()
+	sk := conv.skydive.Load()
 	a.send(map[string]any{"type": "skydive_mode", "mode": "autopilot", "lease_epoch": 5, "approval_revision": 2, "machine_id": "mac-1"})
 	waitFor(t, "mode frame applied", func() bool { return sk.Snapshot().Mode == skydivecore.ModeAutopilot })
 	waitFor(t, "hub received mode change", func() bool {
@@ -180,7 +181,7 @@ func TestSkydiveHubHumanPreemptedDowngradesImmediatelyAndInterrupts(t *testing.T
 	}
 }
 
-func skydiveVideoOffCall(t *testing.T, hub *fakeHub) (*app, *conversation, *fakeUpstream, *skydiveCall) {
+func skydiveVideoOffCall(t *testing.T, hub *fakeHub) (*app, *conversation, *fakeUpstream, *skydivectl.Call) {
 	t.Helper()
 	pl, up := skydiveRealtimePlugin(t, hub)
 	start := map[string]any{"type": "start", "skydive": map[string]any{
@@ -188,8 +189,8 @@ func skydiveVideoOffCall(t *testing.T, hub *fakeHub) (*app, *conversation, *fake
 	}}
 	a, conv := openCallForTest(t, pl, start, false)
 	a.until(ofType("ready"))
-	waitFor(t, "skydive call negotiated", func() bool { return conv.skydiveCall() != nil })
-	sk := conv.skydiveCall()
+	waitFor(t, "skydive call negotiated", func() bool { return conv.skydive.Load() != nil })
+	sk := conv.skydive.Load()
 	a.send(map[string]any{"type": "skydive_mode", "mode": "autopilot", "lease_epoch": 5, "approval_revision": 2, "machine_id": "mac-1"})
 	waitFor(t, "hub received mode change", func() bool {
 		hub.mu.Lock()

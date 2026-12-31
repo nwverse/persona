@@ -25,7 +25,7 @@ func TestPersonaBacklogQueueCommitOrdersDeletionAcknowledgement(t *testing.T) {
 	queued, ack := make(chan bool, 1), make(chan error, 1)
 	body, _ := json.Marshal(map[string]any{"type": "items", "machine_id": n.m.cfg.ID, "session_id": id, "items": []any{map[string]string{"text": "private pending backlog"}}})
 	go func() {
-		queued <- n.m.queueConversationBacklog(id, func() {
+		queued <- n.m.conversations.QueueBacklog(id, n.m.conversationDeleted, func() {
 			// The final availability check is complete; the raw frame has not entered the client's queue.
 			close(checked)
 			select {
@@ -61,10 +61,7 @@ func TestPersonaBacklogQueueCommitOrdersDeletionAcknowledgement(t *testing.T) {
 			return true
 		default:
 		}
-		n.m.responseMu.Lock()
-		defer n.m.responseMu.Unlock()
-		f := n.m.responseFences[id]
-		return f != nil && f.users >= 2
+		return n.m.conversations.ResponseContended(id)
 	})
 	resume()
 	select {
@@ -88,10 +85,10 @@ func TestPersonaBacklogQueueCommitOrdersDeletionAcknowledgement(t *testing.T) {
 	if queuedAfterAck.Load() {
 		t.Fatal("raw transcript entered the client queue after deletion acknowledged")
 	}
-	if n.m.queueConversationBacklog(id, func() { t.Error("deleted conversation queued another frame") }) {
+	if n.m.conversations.QueueBacklog(id, n.m.conversationDeleted, func() { t.Error("deleted conversation queued another frame") }) {
 		t.Error("deleted conversation was admitted")
 	}
-	if !n.m.queueConversationBacklog("main-0001", func() { c.queue([]byte(`{"type":"synthetic control"}`)) }) {
+	if !n.m.conversations.QueueBacklog("main-0001", n.m.conversationDeleted, func() { c.queue([]byte(`{"type":"synthetic control"}`)) }) {
 		t.Error("ordinary conversation was blocked")
 	}
 }

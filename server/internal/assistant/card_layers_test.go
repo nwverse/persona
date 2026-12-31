@@ -130,7 +130,7 @@ func TestCardLedgerReportGoesToTheMainConversationWithoutAPush(t *testing.T) {
 	if !kept[0].Internal {
 		t.Error("the card ledger report is not marked internal")
 	}
-	if shown, _ := s.queuedRelays(); len(shown["conv1"]) != 0 {
+	if shown, _ := s.relays.WaitingSenders(context.Background()); len(shown["conv1"]) != 0 {
 		t.Fatalf("the card ledger report is shown above the composer: %v", shown["conv1"])
 	}
 	if !strings.Contains(kept[0].Text, "Card ledger for "+yesterday.Format(time.DateOnly)) ||

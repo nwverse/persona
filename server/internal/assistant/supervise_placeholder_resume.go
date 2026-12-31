@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strconv"
@@ -37,7 +38,7 @@ import (
 // (session.send_once with a deterministic id of the turn, or the guarded resumeAllowed + resumeAndSend path when
 // stopped). Transient delivery failures or busy/unsettled siblings defer without consuming the resume budget;
 // persistent failures or refused stopped-session resumes converge immediately to exhausted escalation. Once the
-// budget is spent (or recovery cannot proceed), the supervisor is woken once with sigInterrupted and the cause.
+// budget is spent (or recovery cannot proceed), the supervisor is woken once with supervisequeue.SigInterrupted and the cause.
 
 // placeholderResumeMost is how many automatic resumes one streak of placeholder turns gets before its supervisor is told.
 var placeholderResumeMost = 2
@@ -77,7 +78,7 @@ func placeholderEligibleTodo(t Todo) bool {
 	default:
 		return false // waiting for review, the owner, user_check, parked, timeout or terminal: do not auto-resume
 	}
-	if p := v.Progress; p != nil && (p.Kind == upReportDone || p.Kind == upReportBlocked || p.Kind == upReportQuestion) {
+	if p := v.Progress; p != nil && (p.Kind == supervisequeue.UpReportDone || p.Kind == supervisequeue.UpReportBlocked || p.Kind == supervisequeue.UpReportQuestion) {
 		return false // the agent handed over or asked already: its quiet stop is that handoff's
 	}
 	if len(v.Criteria) > 0 && !slices.ContainsFunc(v.Criteria, func(c db.TodoCriterion) bool { return c.State != "met" }) {
@@ -154,13 +155,13 @@ func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto
 			target, found = c, true
 			if c.Starting || c.State == proto.StateWorking || c.Status == proto.StatusWorking ||
 				c.State == proto.StateNeedsYou || c.PendingInteractions > 0 ||
-				proto.HasQueuedInput(c) || c.QueuedRelayed > 0 || s.queuedFor(c.SessionID) > 0 || logicalrow.HasPendingInput(&c) {
+				proto.HasQueuedInput(c) || c.QueuedRelayed > 0 || s.relays.QueueCount(c.SessionID) > 0 || logicalrow.HasPendingInput(&c) {
 				return proto.Session{}, placeholderDefer
 			}
 			continue
 		}
 		if !s.taskAgentSettledIn(t, active, c) || c.Starting ||
-			proto.HasQueuedInput(c) || c.QueuedRelayed > 0 || s.queuedFor(c.SessionID) > 0 || logicalrow.HasPendingInput(&c) {
+			proto.HasQueuedInput(c) || c.QueuedRelayed > 0 || s.relays.QueueCount(c.SessionID) > 0 || logicalrow.HasPendingInput(&c) {
 			return proto.Session{}, placeholderDefer
 		}
 	}
@@ -172,7 +173,7 @@ func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto
 
 // placeholderTurnEnded handles a placeholder-only turn of supervised task t (placeholderTurn already returned true).
 // It resumes the agent up to placeholderResumeMost times per consecutive streak, or wakes the supervisor once with
-// sigInterrupted when the budget is spent or recovery cannot proceed.
+// supervisequeue.SigInterrupted when the budget is spent or recovery cannot proceed.
 func (s *Service) placeholderTurnEnded(ctx context.Context, t Todo, last proto.Session, items []proto.Item, end turns.TurnClose, since time.Time) placeholderOutcome {
 	if s.reporterStopped(ctx, t.Origin) {
 		return placeholderFallthrough // /stop silenced reporting for this conversation: do not auto-resume
@@ -335,7 +336,7 @@ func (s *Service) resumeStoppedPlaceholderTarget(ctx context.Context, t Todo, ta
 	return placeholderSendOK, nil
 }
 
-// placeholderStall emits a one-time sigInterrupted signal to the supervisor once the streak's automatic resumes
+// placeholderStall emits a one-time supervisequeue.SigInterrupted signal to the supervisor once the streak's automatic resumes
 // are exhausted or recovery could not proceed.
 func (s *Service) placeholderStall(ctx context.Context, t Todo, e turns.TaskTurn, unresumable bool) {
 	turns := 1
@@ -348,9 +349,9 @@ func (s *Service) placeholderStall(ctx context.Context, t Todo, e turns.TaskTurn
 	}
 	s.logf("task %s: its agent %s/%s stalled on placeholder-only turns (%d): supervisor told",
 		t.ID, e.Machine, short(e.Session), turns)
-	s.signal(superviseSignal{
+	s.signal(supervisequeue.Signal{
 		Todo:    t.ID,
-		Kind:    sigInterrupted,
+		Kind:    supervisequeue.SigInterrupted,
 		Machine: e.Machine,
 		Session: e.Session,
 		Key:     "placeholder@" + e.Key,

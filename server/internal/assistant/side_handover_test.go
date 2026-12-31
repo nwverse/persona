@@ -173,7 +173,7 @@ func handoverNoticeDelivered(f *fakeHub, conv, id string) bool {
 // sideReviewProductionFixture sets up a side-supervised task matching the real production delivery shape:
 // the worker agent has a non-empty last reply (so e.Last drives the deduplication hash) and the initial supervisequeue.SigReview
 // is delivered to side1 without an explicit To or Recipient field.
-func sideReviewProductionFixture(t *testing.T) (*Service, *fakeHub, Todo, superviseSignal) {
+func sideReviewProductionFixture(t *testing.T) (*Service, *fakeHub, Todo, supervisequeue.Signal) {
 	t.Helper()
 	st := &memStore{}
 	s, f := newQuietServiceOn(t, st)
@@ -210,7 +210,7 @@ func sideReviewProductionFixture(t *testing.T) (*Service, *fakeHub, Todo, superv
 		return true
 	})
 	requireSupervisionOK(t, err)
-	initial := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: "All checks passed."}
+	initial := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: "All checks passed."}
 	s.signal(initial)
 	flushSuperviseDigest(t, ctx, s)
 	requireSupervisionEqual(t, reviewsTold(f, "side1", todo.ID), 1, "side1 received %d initial review notice(s), want 1")
@@ -265,20 +265,20 @@ func TestSideHandoverReviewDeliversToMainAfterSideDedup(t *testing.T) {
 			_, sideReceiptKept := s.supervise.dedup[sideDedupKey]
 			s.supervise.dedupMu.Unlock()
 			failSupervisionIf(t, !sideReceiptKept, "handover deleted previous supervisor receipt %q", sideDedupKey)
-			if _, valid := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Recipient: "side1"}, s.webBase(ctx)); valid {
+			if _, valid := s.digestEntry(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Recipient: "side1"}, s.webBase(ctx)); valid {
 				t.Fatal("stale supervisequeue.SigReview addressed to side1 was still admitted after handover")
 			}
 
 			// Duplicate delivery to the same recipient (conv1) is still deduplicated.
 			s.superviseWatch(ctx, time.Now().Add(2*time.Hour))
 			flushSuperviseDigest(t, ctx, s)
-			dup := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review@duplicate-same-recipient", Recipient: "conv1", Detail: "duplicate"}
+			dup := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review@duplicate-same-recipient", Recipient: "conv1", Detail: "duplicate"}
 			s.signal(dup)
 			flushSuperviseDigest(t, ctx, s)
 			requireSupervisionEqual(t, reviewSignalsTold(f, "conv1", todo.ID), 1, "duplicate delivery sent %d supervisequeue.SigReview notice(s) to conv1, want 1")
 			dupEntry, ok := s.digestEntry(ctx, dup, s.webBase(ctx))
 			failSupervisionIf(t, !ok, "digestEntry rejected current supervisor conv1")
-			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{dupEntry}, []superviseSignal{dup}, time.Now()); err != nil || len(out) != 0 {
+			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{dupEntry}, []supervisequeue.Signal{dup}, time.Now()); err != nil || len(out) != 0 {
 				t.Fatalf("reserveSupervision did not deduplicate repeat supervisequeue.SigReview for conv1: len=%d err=%v", len(out), err)
 			}
 		})
@@ -316,7 +316,7 @@ func TestSideHandoverExternalPRSameKeyDeliversOnceToMain(t *testing.T) {
 			flushSuperviseDigest(t, ctx, s)
 			requireSupervisionEqual(t, reviewSignalsTold(f, "side1", todo.ID), 1, "side1 received %d external-PR review notice(s), want 1")
 			origKey := reviewKey(todoNow(s, todo.ID).Supervision)
-			failSupervisionIf(t, !strings.HasPrefix(origKey, externalPRReviewPrefix), "reviewKey = %q, want prefix %q", origKey, externalPRReviewPrefix)
+			failSupervisionIf(t, !strings.HasPrefix(origKey, supervisequeue.ExternalPRReviewPrefix), "reviewKey = %q, want prefix %q", origKey, supervisequeue.ExternalPRReviewPrefix)
 
 			switch mode {
 			case "archived":
@@ -336,10 +336,10 @@ func TestSideHandoverExternalPRSameKeyDeliversOnceToMain(t *testing.T) {
 			// Repeat delivery to conv1 with the same key must stay deduplicated.
 			s.superviseWatch(ctx, now.Add(2*time.Hour))
 			flushSuperviseDigest(t, ctx, s)
-			dup := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: origKey, Recipient: "conv1"}
+			dup := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: origKey, Recipient: "conv1"}
 			dupEntry, ok := s.digestEntry(ctx, dup, s.webBase(ctx))
 			failSupervisionIf(t, !ok, "digestEntry rejected conv1 external-PR review")
-			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{dupEntry}, []superviseSignal{dup}, now.Add(2*time.Hour)); err != nil || len(out) != 0 {
+			if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{dupEntry}, []supervisequeue.Signal{dup}, now.Add(2*time.Hour)); err != nil || len(out) != 0 {
 				t.Fatalf("repeat external-PR supervisequeue.SigReview for conv1 was not deduplicated: len=%d err=%v", len(out), err)
 			}
 			requireSupervisionEqual(t, reviewSignalsTold(f, "conv1", todo.ID), 1, "repeat watches sent %d external-PR supervisequeue.SigReview notice(s) to conv1, want 1")
@@ -372,7 +372,7 @@ func TestRehomeWorkerReviewDeliversAfterLeaderDedup(t *testing.T) {
 		return true
 	})
 	requireSupervisionOK(t, err)
-	s.signal(superviseSignal{Todo: worker.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: "Worker done."})
+	s.signal(supervisequeue.Signal{Todo: worker.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: "Worker done."})
 	flushSuperviseDigest(t, ctx, s)
 	failSupervisionIf(t, len(deliveredTo(f, "s1")) == 0, "task leader did not receive initial worker supervisequeue.SigReview")
 
@@ -383,7 +383,7 @@ func TestRehomeWorkerReviewDeliversAfterLeaderDedup(t *testing.T) {
 	flushSuperviseDigest(t, ctx, s)
 	requireSupervisionEqual(t, reviewSignalsTold(f, "conv1", worker.ID), 1, "after rehoming leaderless worker, conv1 received %d supervisequeue.SigReview notice(s), want 1")
 
-	dup := superviseSignal{Todo: worker.ID, Kind: supervisequeue.SigReview, Key: "review@duplicate-rehome", Recipient: "conv1"}
+	dup := supervisequeue.Signal{Todo: worker.ID, Kind: supervisequeue.SigReview, Key: "review@duplicate-rehome", Recipient: "conv1"}
 	s.signal(dup)
 	flushSuperviseDigest(t, ctx, s)
 	requireSupervisionEqual(t, reviewSignalsTold(f, "conv1", worker.ID), 1, "duplicate rehomed review sent %d supervisequeue.SigReview notice(s) to conv1, want 1")
@@ -409,10 +409,10 @@ func TestSideHandoverSameMicrosecondTurnReceiptDeliversToMain(t *testing.T) {
 	})
 
 	s.supervise.mu.Lock()
-	sentKey := s.supervise.sent[initial.id()]
+	sentKey := s.supervise.sent[initial.ID()]
 	s.supervise.mu.Unlock()
 	if sentKey != origKey {
-		t.Fatalf("supervise.sent[%q] = %q, want %q", initial.id(), sentKey, origKey)
+		t.Fatalf("supervise.sent[%q] = %q, want %q", initial.ID(), sentKey, origKey)
 	}
 
 	// Hand supervision over to conv1 at the exact same timestamp so reviewKey(&v) equals origKey.
@@ -512,10 +512,10 @@ func TestSideHandoverExternalPRSecondaryTransferToLeadDeliversOnce(t *testing.T)
 		})
 	}
 
-	// Unit check: mergeSignals must not inherit an old Recipient when a same-key signal targets a different To.
-	merged := mergeSignals(
-		[]superviseSignal{{Todo: "todo_1", Kind: supervisequeue.SigReview, Key: "external-pr@1", To: "conv1", Recipient: "conv1"}},
-		[]superviseSignal{{Todo: "todo_1", Kind: supervisequeue.SigReview, Key: "external-pr@1", To: "lead1"}},
+	// Unit check: supervisequeue.MergeSignals must not inherit an old Recipient when a same-key signal targets a different To.
+	merged := supervisequeue.MergeSignals(
+		[]supervisequeue.Signal{{Todo: "todo_1", Kind: supervisequeue.SigReview, Key: "external-pr@1", To: "conv1", Recipient: "conv1"}},
+		[]supervisequeue.Signal{{Todo: "todo_1", Kind: supervisequeue.SigReview, Key: "external-pr@1", To: "lead1"}},
 	)
 	failSupervisionIf(t, len(merged) != 1 || merged[0].To != "lead1" || merged[0].Recipient != "", "mergeSignals kept stale Recipient across target change: %+v", merged)
 }
@@ -541,7 +541,7 @@ func TestExternalPRDedupUpgradeCompatibilityPreservesLegacyReceipt(t *testing.T)
 	now := time.Now()
 	s.sweepPRStatuses(ctx, now)
 	origKey := reviewKey(todoNow(s, todo.ID).Supervision)
-	failSupervisionIf(t, !strings.HasPrefix(origKey, externalPRReviewPrefix), "reviewKey = %q, want prefix %q", origKey, externalPRReviewPrefix)
+	failSupervisionIf(t, !strings.HasPrefix(origKey, supervisequeue.ExternalPRReviewPrefix), "reviewKey = %q, want prefix %q", origKey, supervisequeue.ExternalPRReviewPrefix)
 
 	// Simulate a pre-upgrade persistent receipt stored under the legacy 3-element key [todo, "review", "external_pr"]
 	// (no recipient/To element), with an empty in-memory cache as right after an upgrade restart.
@@ -559,13 +559,13 @@ func TestExternalPRDedupUpgradeCompatibilityPreservesLegacyReceipt(t *testing.T)
 	// Clear pending/sent/in-memory dedup and the post-#18543 to-do outbox entry written by sweepPRStatuses above so the
 	// store reflects a true pre-upgrade restart (before the Outbox existed, only superviseDedupKey held the receipt).
 	s.supervise.mu.Lock()
-	s.supervise.pending = map[string]superviseSignal{}
+	s.supervise.pending = map[string]supervisequeue.Signal{}
 	s.supervise.sent = map[string]string{}
 	s.supervise.mu.Unlock()
 	s.supervise.dedupMu.Lock()
 	s.supervise.dedup = nil
 	s.supervise.dedupMu.Unlock()
-	s.ackSupervisePending([]superviseSignal{{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: origKey}})
+	s.ackSupervisePending([]supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: origKey}})
 	var discarded json.RawMessage
 	if removed, err := st.TakeSetting(ctx, "assistant.todo_outbox/"+todo.ID, &discarded); err != nil || !removed {
 		t.Fatalf("clear post-#18543 todo outbox row for pre-upgrade fixture: removed=%v err=%v", removed, err)
@@ -601,7 +601,7 @@ func TestExternalPRDedupUpgradeCompatibilityPreservesLegacyReceipt(t *testing.T)
 	}
 	requireSupervisionOK(t, st.PutSetting(ctx, superviseDedupKey, legacyHistory))
 	s.supervise.mu.Lock()
-	s.supervise.pending = map[string]superviseSignal{}
+	s.supervise.pending = map[string]supervisequeue.Signal{}
 	s.supervise.sent = map[string]string{}
 	s.supervise.mu.Unlock()
 	s.supervise.dedupMu.Lock()

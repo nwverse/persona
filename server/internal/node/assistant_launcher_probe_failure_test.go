@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -240,4 +241,20 @@ func TestAssistantResumeLauncherProbeFailurePreservesSelection(t *testing.T) {
 	if got != "" || switched || err == nil || !strings.Contains(err.Error(), "probe did not answer") {
 		t.Fatalf("failed probe changed launcher: %q, %v, %v", got, switched, err)
 	}
+}
+
+func sendFirst(t *testing.T, f *cliFixture, params map[string]any) string {
+	t.Helper()
+	answer, err := nodeCall(t, f.n, "assistant.send", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(answer, &res); err != nil || res.SessionID == "" {
+		t.Fatalf("send: %s (%v)", answer, err)
+	}
+	f.idle(t, res.SessionID)
+	return res.SessionID
 }

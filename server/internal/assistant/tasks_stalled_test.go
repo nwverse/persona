@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -313,11 +314,11 @@ func TestForegroundStallAlertsOnceWithoutAgentControl(t *testing.T) {
 	s.superviseWatch(ctx, now)
 	waitFor(t, "the foreground stall alert", func() bool { return alerts() == 1 })
 	s.superviseWatch(ctx, now.Add(time.Minute))
-	if seen := supervisionOf(s, f, todo.ID); slices.Contains(seen.pending, sigForegroundStalled) || alerts() != 1 {
+	if seen := supervisionOf(s, f, todo.ID); slices.Contains(seen.pending, supervisequeue.SigForegroundStalled) || alerts() != 1 {
 		t.Fatalf("the same quiet stretch alerted again: %+v", seen)
 	}
 	signals := watchSignals(todo, []proto.Session{agent}, now)
-	if len(signals) != 1 || signals[0].Kind != sigForegroundStalled {
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigForegroundStalled {
 		t.Fatalf("unexpected foreground stall signals: %+v", signals)
 	}
 	agent.ForegroundStalledSince = 0
@@ -507,9 +508,9 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 				t.Fatalf("minute %d: live workflows were stopped: %v", i, calls)
 			}
 			seen := supervisionOf(s, f, todo.ID)
-			if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" ||
-				slices.Contains(seen.pending, sigNoProgress) || seen.told[todo.ID+"|"+sigNoProgress] != "" ||
-				slices.Contains(seen.pending, sigAllStopped) || seen.told[todo.ID+"|"+sigAllStopped] != "" {
+			if slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "" ||
+				slices.Contains(seen.pending, supervisequeue.SigNoProgress) || seen.told[todo.ID+"|"+supervisequeue.SigNoProgress] != "" ||
+				slices.Contains(seen.pending, supervisequeue.SigAllStopped) || seen.told[todo.ID+"|"+supervisequeue.SigAllStopped] != "" {
 				t.Fatalf("minute %d: live workflows raised stall signal: pending=%v told=%v", i, seen.pending, seen.told)
 			}
 		}
@@ -557,7 +558,7 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 				t.Fatalf("minute %d: running workflow was stopped: %v", i, calls)
 			}
 			seen := supervisionOf(s, f, todo.ID)
-			if slices.Contains(seen.pending, sigStalled) || slices.Contains(seen.pending, sigAllStopped) {
+			if slices.Contains(seen.pending, supervisequeue.SigStalled) || slices.Contains(seen.pending, supervisequeue.SigAllStopped) {
 				t.Fatalf("minute %d: advancing workflow raised unexpected signal: pending=%v", i, seen.pending)
 			}
 		}
@@ -587,7 +588,7 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 					t.Fatalf("%s was stopped: %v", tc.name, calls)
 				}
 				seen := supervisionOf(s, f, todo.ID)
-				if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" {
+				if slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "" {
 					t.Fatalf("%s raised stalled: pending=%v told=%v", tc.name, seen.pending, seen.told)
 				}
 			})
@@ -657,13 +658,13 @@ func TestTaskStalledHandledBySupervisorDoesNotTimeOut(t *testing.T) {
 					s.superviseWatch(ctx, now)
 				}
 				waitFor(t, "no_progress supervision digest", func() bool {
-					return len(stalledSignalsFor(f, todo.ID, sigNoProgress)) == 1
+					return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigNoProgress)) == 1
 				})
 			} else {
 				s.superviseWatch(ctx, base)
 				s.superviseWatch(ctx, base.Add(21*time.Minute))
 				waitFor(t, "stalled supervision digest", func() bool {
-					return len(stalledSignalsFor(f, todo.ID, sigStalled)) == 1
+					return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigStalled)) == 1
 				})
 			}
 			if tc.handle != nil {
@@ -705,7 +706,7 @@ func TestTaskStalledHandledBySupervisorDoesNotTimeOut(t *testing.T) {
 			f.setSessions("box", later)
 			s.superviseWatch(ctx, movedAt.Add(21*time.Minute))
 			waitFor(t, "second stalled signal for new stretch", func() bool {
-				return len(stalledSignalsFor(f, todo.ID, sigStalled)) == 2
+				return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigStalled)) == 2
 			})
 			s.superviseWatch(ctx, movedAt.Add(60*time.Minute))
 			if calls := retireCalls(f); len(calls) != 1 || calls[0] != deviceSessionStop+" stop_cause=timeout" {
@@ -724,7 +725,7 @@ func TestTaskStalledHandledSurvivesManagerRestart(t *testing.T) {
 	s.superviseWatch(ctx, base)
 	s.superviseWatch(ctx, base.Add(21*time.Minute))
 	waitFor(t, "stalled digest delivered", func() bool {
-		return len(stalledSignalsFor(f, todo.ID, sigStalled)) == 1
+		return len(stalledSignalsFor(f, todo.ID, supervisequeue.SigStalled)) == 1
 	})
 
 	// Restart 1: before supervision_finish. The persisted hold keeps the stalled reference across restart.
@@ -753,7 +754,7 @@ func TestTaskStalledHandledSurvivesManagerRestart(t *testing.T) {
 		t.Fatalf("handled stall marked timed_out after restart: %+v", got.Supervision)
 	}
 	seen := supervisionOf(restarted2, f2, todo.ID)
-	if slices.Contains(seen.pending, sigStalled) || seen.told[todo.ID+"|"+sigStalled] != "" {
+	if slices.Contains(seen.pending, supervisequeue.SigStalled) || seen.told[todo.ID+"|"+supervisequeue.SigStalled] != "" {
 		t.Fatalf("handled stall re-emitted after restart: pending=%v told=%v", seen.pending, seen.told)
 	}
 }

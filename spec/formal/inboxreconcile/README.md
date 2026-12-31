@@ -274,11 +274,12 @@ other declared invariant:
 
 ## Trace refinement
 
-The default refusal table remains intact. The owner-enabled guard has three additional manager closure cases
-(`override_suggestion`, `override_owner_response`, `override_owed_reply`). The Go trace checks the audit marker
-and follows each exception with an exact-ID undo. It repeats the other refusal calls with the setting enabled,
-mapping them to the same unchanged-state transitions. Owner approval and persistence are integration-tested
-outside the bounded model.
+The default refusal table remains intact. The owner-enabled guard has two additional manager closure cases
+(`override_suggestion`, `override_owner_response`). The Go trace checks the audit marker and follows each
+exception with an exact-ID undo. An outstanding external reply is no longer a refusal: `owed_reply` closes
+with an `allow` result and an `reply_owed=true` audit reminder. It repeats the other refusal calls with the
+setting enabled, mapping them to the same unchanged-state transitions. Owner approval and persistence are
+integration-tested outside the bounded model.
 
 `server/internal/assistant/inboxreconcile/inboxreconcile_formal_trace_test.go`
 drives deterministic scenarios through the real exported functions listed

@@ -107,7 +107,7 @@ func (h *Hub) writeAssistantSearchReply(w http.ResponseWriter, r *http.Request, 
 	body := res.Body
 	func() {
 		for _, key := range keys {
-			defer targets[key].lockConversationResponse(key[1])()
+			defer targets[key].conversations.LockResponse(key[1])()
 		}
 		for _, key := range keys {
 			if targets[key].conversationDeleted(key[1]) {

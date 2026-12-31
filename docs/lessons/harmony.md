@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## Check which badge projection answered (#51905)
+
+A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.
+Replay the registered hook with mixed RFC 3339 offsets from session and card fields, compare the complete ordered
+rows, and assert that the fallback was not called. The hub's `time.RFC3339Nano` writer preserves numeric offsets.
+
 ## Check every Live View publisher
 
 The quick command preview and recording updates can publish independently of the session list. Check the saved

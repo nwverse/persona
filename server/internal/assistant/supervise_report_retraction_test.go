@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -57,13 +59,13 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 			workStart := a.LinkedAt.Add(time.Microsecond)
 			reportAt := a.LinkedAt.Add(2 * time.Microsecond)
 			args, _ := json.Marshal(map[string]any{
-				"kind": upReportBlocked, "text": "Need DB choice before continuing",
+				"kind": supervisequeue.UpReportBlocked, "text": "Need DB choice before continuing",
 				"report_id": "11111111-1111-4111-8111-111111111111", "reported_at": reportAt,
 			})
 			if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args, reportAt); err != nil {
 				t.Fatalf("reportToSupervisor: %v", err)
 			}
-			reportSlot := superviseSignal{Todo: todo.ID, Kind: sigReport, Report: upReportBlocked, Machine: a.MachineID, Session: a.SessionID}.id()
+			reportSlot := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Machine: a.MachineID, Session: a.SessionID}.ID()
 			if got := storedSupervisePending(t, s)[reportSlot]; got.Todo != todo.ID {
 				t.Fatalf("expected pending sigReport before agent_send, got %+v", storedSupervisePending(t, s))
 			}
@@ -77,9 +79,9 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 				t.Fatalf("agent_send (%s) left pending report un-retracted: %+v", sendMode, got)
 			}
 
-			// Late sigIdle for the same turn (work = workStart) arrives after supervisor agent_send.
+			// Late supervisequeue.SigIdle for the same turn (work = workStart) arrives after supervisor agent_send.
 			s.superviseJudged(ctx, todoNow(s, todo.ID), workStart, turns.TaskDoneCheck{Verdict: verdictNotDone, Reason: "stopped short"}, nil)
-			s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: workStart.UTC().Format(time.RFC3339Nano), Detail: "late same-turn idle"})
+			s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: workStart.UTC().Format(time.RFC3339Nano), Detail: "late same-turn idle"})
 
 			s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 			s.sendDigest(ctx)
@@ -98,12 +100,12 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 
 		workStart := a.LinkedAt.Add(time.Microsecond)
 		reportAt := a.LinkedAt.Add(2 * time.Microsecond)
-		args, _ := json.Marshal(map[string]any{"kind": upReportQuestion, "text": "Deploy to staging or prod?"})
+		args, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportQuestion, "text": "Deploy to staging or prod?"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args, reportAt); err != nil {
 			t.Fatalf("reportToSupervisor: %v", err)
 		}
 		s.sendDigest(ctx)
-		if notices := f.noticesTo("conv1"); len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigReport) {
+		if notices := f.noticesTo("conv1"); len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigReport) {
 			t.Fatalf("expected initial report delivery, got %q", notices)
 		}
 
@@ -131,7 +133,7 @@ func TestSuperviseReportAgentSendSuppressesLateIdleSameTurn(t *testing.T) {
 
 		workStart := a.LinkedAt.Add(time.Microsecond)
 		reportAt := a.LinkedAt.Add(2 * time.Microsecond)
-		args, _ := json.Marshal(map[string]any{"kind": upReportBlocked, "text": "Missing API credentials"})
+		args, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportBlocked, "text": "Missing API credentials"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args, reportAt); err != nil {
 			t.Fatalf("reportToSupervisor: %v", err)
 		}
@@ -170,11 +172,11 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 
 			workStart := a.LinkedAt.Add(time.Microsecond)
 			idleAt := a.LinkedAt.Add(2 * time.Microsecond)
-			s.signal(superviseSignal{
-				Todo: todo.ID, Kind: sigIdle, Key: workStart.UTC().Format(time.RFC3339Nano),
+			s.signal(supervisequeue.Signal{
+				Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: workStart.UTC().Format(time.RFC3339Nano),
 				At: idleAt, Detail: "stopped short before directive",
 			})
-			if _, ok := storedSupervisePending(t, s)[todo.ID+"|"+sigIdle]; !ok {
+			if _, ok := storedSupervisePending(t, s)[todo.ID+"|"+supervisequeue.SigIdle]; !ok {
 				t.Fatal("expected pending sigIdle before agent_send")
 			}
 
@@ -187,16 +189,16 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 				t.Fatalf("agent_send (%s) left sigIdle pending: %+v", sendMode, got)
 			}
 
-			// Late sigReport from the same turn (reported before directive) arrives after agent_send.
+			// Late supervisequeue.SigReport from the same turn (reported before directive) arrives after agent_send.
 			lateArgs, _ := json.Marshal(map[string]any{
-				"kind": upReportBlocked, "text": "Old turn blocker",
+				"kind": supervisequeue.UpReportBlocked, "text": "Old turn blocker",
 				"report_id": "22222222-2222-4222-8222-222222222222", "reported_at": idleAt,
 			})
 			if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, lateArgs, idleAt); err != nil {
 				t.Fatalf("late queued report should succeed without ErrReportPending retry loop: %v", err)
 			}
-			s.signal(superviseSignal{
-				Todo: todo.ID, Kind: sigReport, Report: upReportQuestion,
+			s.signal(supervisequeue.Signal{
+				Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion,
 				Key: idleAt.UTC().Format(time.RFC3339Nano), At: idleAt, Detail: "late question",
 			})
 
@@ -216,12 +218,12 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 
 		workStart := a.LinkedAt.Add(time.Microsecond)
 		idleAt := a.LinkedAt.Add(2 * time.Microsecond)
-		s.signal(superviseSignal{
-			Todo: todo.ID, Kind: sigIdle, Key: workStart.UTC().Format(time.RFC3339Nano),
+		s.signal(supervisequeue.Signal{
+			Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: workStart.UTC().Format(time.RFC3339Nano),
 			At: idleAt, Detail: "Turn 1 stopped",
 		})
 		s.sendDigest(ctx)
-		if notices := f.noticesTo("conv1"); len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigIdle) {
+		if notices := f.noticesTo("conv1"); len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigIdle) {
 			t.Fatalf("expected initial idle delivery, got %q", notices)
 		}
 
@@ -233,7 +235,7 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 
 		simulateSupervisionRestart(t, s)
 		s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
-		lateArgs, _ := json.Marshal(map[string]any{"kind": upReportDone, "text": "Late turn 1 report"})
+		lateArgs, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportDone, "text": "Late turn 1 report"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, lateArgs, idleAt); err != nil {
 			t.Fatalf("reportToSupervisor: %v", err)
 		}
@@ -251,8 +253,8 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 
 		workStart := a.LinkedAt.Add(time.Microsecond)
 		idleAt := a.LinkedAt.Add(2 * time.Microsecond)
-		s.signal(superviseSignal{
-			Todo: todo.ID, Kind: sigIdle, Key: workStart.UTC().Format(time.RFC3339Nano),
+		s.signal(supervisequeue.Signal{
+			Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: workStart.UTC().Format(time.RFC3339Nano),
 			At: idleAt, Detail: "Turn 1 stopped",
 		})
 		s.sendDigest(ctx)
@@ -263,7 +265,7 @@ func TestSuperviseIdleAgentSendSuppressesLateReportSameTurn(t *testing.T) {
 		simulateSupervisionRestart(t, s)
 		s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 		lateAt := workStart.Add(500 * time.Nanosecond)
-		lateArgs, _ := json.Marshal(map[string]any{"kind": upReportBlocked, "text": "Same-turn late report"})
+		lateArgs, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportBlocked, "text": "Same-turn late report"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, lateArgs, lateAt); err != nil {
 			t.Fatalf("reportToSupervisor: %v", err)
 		}
@@ -282,10 +284,10 @@ func TestSuperviseNewReportAfterAgentSendDeliveredNextTurn(t *testing.T) {
 		setSuperviseTimings(s, superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond})
 		ctx := t.Context()
 
-		// Turn 1: report delivered, supervisor responds via agent_send, late sigIdle suppressed.
+		// Turn 1: report delivered, supervisor responds via agent_send, late supervisequeue.SigIdle suppressed.
 		turn1Work := a.LinkedAt.Add(time.Microsecond)
 		turn1ReportAt := a.LinkedAt.Add(2 * time.Microsecond)
-		args1, _ := json.Marshal(map[string]any{"kind": upReportBlocked, "text": "Need fresh token"})
+		args1, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportBlocked, "text": "Need fresh token"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args1, turn1ReportAt); err != nil {
 			t.Fatalf("turn 1 report: %v", err)
 		}
@@ -305,9 +307,9 @@ func TestSuperviseNewReportAfterAgentSendDeliveredNextTurn(t *testing.T) {
 			t.Fatalf("late turn 1 idle should be suppressed, got %q", notices)
 		}
 
-		// Turn 2: worker emits a genuinely NEW sigReport AFTER agent_send (even with the same message text).
+		// Turn 2: worker emits a genuinely NEW supervisequeue.SigReport AFTER agent_send (even with the same message text).
 		turn2ReportAt := time.Now().UTC().Add(50 * time.Millisecond)
-		args2, _ := json.Marshal(map[string]any{"kind": upReportBlocked, "text": "Need fresh token"})
+		args2, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportBlocked, "text": "Need fresh token"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args2, turn2ReportAt); err != nil {
 			t.Fatalf("turn 2 report: %v", err)
 		}
@@ -325,7 +327,7 @@ func TestSuperviseNewReportAfterAgentSendDeliveredNextTurn(t *testing.T) {
 		ctx := t.Context()
 
 		turn1Work := a.LinkedAt.Add(time.Microsecond)
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: turn1Work.UTC().Format(time.RFC3339Nano), At: a.LinkedAt.Add(2 * time.Microsecond), Detail: "Turn 1 stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: turn1Work.UTC().Format(time.RFC3339Nano), At: a.LinkedAt.Add(2 * time.Microsecond), Detail: "Turn 1 stopped"})
 		s.sendDigest(ctx)
 		if notices := f.noticesTo("conv1"); len(notices) != 1 {
 			t.Fatalf("expected 1 notice for turn 1 idle, got %d", len(notices))
@@ -339,7 +341,7 @@ func TestSuperviseNewReportAfterAgentSendDeliveredNextTurn(t *testing.T) {
 
 		// Turn 2 emits a new report after agent_send, and delayed supervisedWorking fires before digest.
 		turn2ReportAt := time.Now().UTC().Add(50 * time.Millisecond)
-		args2, _ := json.Marshal(map[string]any{"kind": upReportDone, "text": "Integration suite passed"})
+		args2, _ := json.Marshal(map[string]any{"kind": supervisequeue.UpReportDone, "text": "Integration suite passed"})
 		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args2, turn2ReportAt); err != nil {
 			t.Fatalf("turn 2 report: %v", err)
 		}
@@ -360,29 +362,29 @@ func TestSuperviseWorkingRetractsPendingAndQueuedReportsPreservingSpecialBlocks(
 	ctx := t.Context()
 
 	now := time.Now().UTC()
-	oldReport := superviseSignal{
-		Todo: todo.ID, Kind: sigReport, Report: upReportBlocked,
+	oldReport := supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 		Key: now.Add(-2 * time.Second).Format(time.RFC3339Nano), At: now.Add(-2 * time.Second),
 		Detail: "old turn blocked report",
 	}
-	queuedQuestion := superviseSignal{
-		Todo: todo.ID, Kind: sigReport, Report: upReportQuestion,
+	queuedQuestion := supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion,
 		Key: now.Add(-time.Second).Format(time.RFC3339Nano), At: now.Add(-time.Second),
 		Detail: "old turn queued question",
 	}
-	other := superviseSignal{
-		Todo: todo.ID, Kind: sigStalled, Key: "unrelated-stall", At: now, Detail: "unrelated stall control",
+	other := supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "unrelated-stall", At: now, Detail: "unrelated stall control",
 	}
-	association := superviseSignal{
-		Todo: todo.ID, Kind: sigReport, Report: upReportBlocked,
+	association := supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 		Key: "rejected-association", At: now, DeliveryAssociationPR: artifactPR,
 		Detail: "Association repair still required",
 	}
 
 	s.signal(oldReport)
 	s.signal(association)
-	if !s.queueDigest("conv1", relayMsg{Tool: superviseTool, Text: queuedQuestion.Detail + "; " + other.Detail, At: now},
-		[]superviseSignal{queuedQuestion, other}, now, time.Time{}) {
+	if !s.queueDigest("conv1", relay.Message{Tool: relay.SuperviseTool, Text: queuedQuestion.Detail + "; " + other.Detail, At: now},
+		[]supervisequeue.Signal{queuedQuestion, other}, now, time.Time{}) {
 		t.Fatal("failed to queue mixed digest with old sigReport")
 	}
 
@@ -393,16 +395,16 @@ func TestSuperviseWorkingRetractsPendingAndQueuedReportsPreservingSpecialBlocks(
 		failSupervisionIf(t, strings.Contains(msg.Text, queuedQuestion.Detail), "working left old queued sigReport behind: %+v", msg)
 	}
 	pending := storedSupervisePending(t, s)
-	if _, hasOld := pending[oldReport.id()]; hasOld {
+	if _, hasOld := pending[oldReport.ID()]; hasOld {
 		t.Fatalf("working left old pending sigReport in durable outbox: %+v", pending)
 	}
-	if _, hasQueuedQ := pending[queuedQuestion.id()]; hasQueuedQ {
+	if _, hasQueuedQ := pending[queuedQuestion.ID()]; hasQueuedQ {
 		t.Fatalf("working regathered retracted queued sigReport: %+v", pending)
 	}
-	if got := pending[association.id()]; got.DeliveryAssociationPR != artifactPR {
+	if got := pending[association.ID()]; got.DeliveryAssociationPR != artifactPR {
 		t.Fatalf("working retracted non-turn delivery association sigReport: %+v", pending)
 	}
-	if got := pending[other.id()]; got.Key != other.Key {
+	if got := pending[other.ID()]; got.Key != other.Key {
 		t.Fatalf("working dropped unrelated mixed-digest sibling: %+v", pending)
 	}
 
@@ -424,11 +426,11 @@ func TestSuperviseCrossSignalDedupSameAndSeparateBatches(t *testing.T) {
 		s, _ := newQuietServiceOn(t, &memStore{})
 		workAt := now
 		repAt := now.Add(time.Second)
-		rep := superviseSignal{Todo: "todo_pair", Kind: sigReport, Report: upReportDone, Key: repAt.Format(time.RFC3339Nano), At: repAt}
-		idle := superviseSignal{Todo: "todo_pair", Kind: sigIdle, Key: workAt.Format(time.RFC3339Nano), At: repAt.Add(time.Second)}
+		rep := supervisequeue.Signal{Todo: "todo_pair", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone, Key: repAt.Format(time.RFC3339Nano), At: repAt}
+		idle := supervisequeue.Signal{Todo: "todo_pair", Kind: supervisequeue.SigIdle, Key: workAt.Format(time.RFC3339Nano), At: repAt.Add(time.Second)}
 		out, kept, _, err := s.reserveSupervision(ctx,
-			[]prompts.SuperviseEntry{{ID: rep.Todo, Kind: sigReport, Report: upReportDone}, {ID: idle.Todo, Kind: sigIdle}},
-			[]superviseSignal{rep, idle}, repAt.Add(2*time.Second))
+			[]prompts.SuperviseEntry{{ID: rep.Todo, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportDone}, {ID: idle.Todo, Kind: supervisequeue.SigIdle}},
+			[]supervisequeue.Signal{rep, idle}, repAt.Add(2*time.Second))
 		if err != nil || len(out) != 2 || len(kept) != 2 {
 			t.Fatalf("expected both report and idle in same batch, got len(out)=%d len(kept)=%d err=%v", len(out), len(kept), err)
 		}
@@ -438,30 +440,30 @@ func TestSuperviseCrossSignalDedupSameAndSeparateBatches(t *testing.T) {
 		s, _ := newQuietServiceOn(t, &memStore{})
 		workAt := now
 		repAt := now.Add(time.Second)
-		rep := superviseSignal{Todo: "todo_r2i", Kind: sigReport, Report: upReportBlocked, Key: repAt.Format(time.RFC3339Nano), At: repAt}
-		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: rep.Todo, Kind: sigReport, Report: upReportBlocked, Last: "blocked"}}, []superviseSignal{rep}, repAt); err != nil || len(out) != 1 {
+		rep := supervisequeue.Signal{Todo: "todo_r2i", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: repAt.Format(time.RFC3339Nano), At: repAt}
+		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: rep.Todo, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Last: "blocked"}}, []supervisequeue.Signal{rep}, repAt); err != nil || len(out) != 1 {
 			t.Fatalf("initial report reserve failed: len=%d err=%v", len(out), err)
 		}
-		lateIdle := superviseSignal{Todo: "todo_r2i", Kind: sigIdle, Key: workAt.Format(time.RFC3339Nano), At: repAt.Add(5 * time.Second)}
-		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: lateIdle.Todo, Kind: sigIdle, Last: "stopped"}}, []superviseSignal{lateIdle}, repAt.Add(5*time.Second)); err != nil || len(out) != 0 {
+		lateIdle := supervisequeue.Signal{Todo: "todo_r2i", Kind: supervisequeue.SigIdle, Key: workAt.Format(time.RFC3339Nano), At: repAt.Add(5 * time.Second)}
+		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: lateIdle.Todo, Kind: supervisequeue.SigIdle, Last: "stopped"}}, []supervisequeue.Signal{lateIdle}, repAt.Add(5*time.Second)); err != nil || len(out) != 0 {
 			t.Fatalf("late idle for same turn should be suppressed by prior report: len=%d err=%v", len(out), err)
 		}
 
-		// Reverse order: sigIdle first, then late sigReport for same turn is suppressed, while next-turn sigReport passes.
+		// Reverse order: supervisequeue.SigIdle first, then late supervisequeue.SigReport for same turn is suppressed, while next-turn supervisequeue.SigReport passes.
 		idleWork := now
 		idleEnd := now.Add(2 * time.Second)
-		idle := superviseSignal{Todo: "todo_i2r", Kind: sigIdle, Key: idleWork.Format(time.RFC3339Nano), At: idleEnd}
-		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: idle.Todo, Kind: sigIdle, Last: "stopped"}}, []superviseSignal{idle}, idleEnd); err != nil || len(out) != 1 {
+		idle := supervisequeue.Signal{Todo: "todo_i2r", Kind: supervisequeue.SigIdle, Key: idleWork.Format(time.RFC3339Nano), At: idleEnd}
+		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: idle.Todo, Kind: supervisequeue.SigIdle, Last: "stopped"}}, []supervisequeue.Signal{idle}, idleEnd); err != nil || len(out) != 1 {
 			t.Fatalf("initial idle reserve failed: len=%d err=%v", len(out), err)
 		}
 		lateRepAt := idleWork.Add(time.Second)
-		lateRep := superviseSignal{Todo: "todo_i2r", Kind: sigReport, Report: upReportBlocked, Key: lateRepAt.Format(time.RFC3339Nano), At: lateRepAt}
-		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: lateRep.Todo, Kind: sigReport, Report: upReportBlocked, Last: "old block"}}, []superviseSignal{lateRep}, idleEnd.Add(time.Second)); err != nil || len(out) != 0 {
+		lateRep := supervisequeue.Signal{Todo: "todo_i2r", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: lateRepAt.Format(time.RFC3339Nano), At: lateRepAt}
+		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: lateRep.Todo, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Last: "old block"}}, []supervisequeue.Signal{lateRep}, idleEnd.Add(time.Second)); err != nil || len(out) != 0 {
 			t.Fatalf("late report for same turn should be suppressed by prior idle: len=%d err=%v", len(out), err)
 		}
 		nextRepAt := idleEnd.Add(5 * time.Second)
-		nextRep := superviseSignal{Todo: "todo_i2r", Kind: sigReport, Report: upReportBlocked, Key: nextRepAt.Format(time.RFC3339Nano), At: nextRepAt}
-		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: nextRep.Todo, Kind: sigReport, Report: upReportBlocked, Last: "new block"}}, []superviseSignal{nextRep}, nextRepAt); err != nil || len(out) != 1 {
+		nextRep := supervisequeue.Signal{Todo: "todo_i2r", Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: nextRepAt.Format(time.RFC3339Nano), At: nextRepAt}
+		if out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{ID: nextRep.Todo, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Last: "new block"}}, []supervisequeue.Signal{nextRep}, nextRepAt); err != nil || len(out) != 1 {
 			t.Fatalf("new report after handled idle should pass: len=%d err=%v", len(out), err)
 		}
 	})

@@ -185,7 +185,7 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	ext.setRead(clubRead("waiting", clubMsg{Role: "assistant", At: stretch.Add(time.Minute).Format(time.RFC3339), Text: "Allow running make test?"}))
 	s.pollClubAgentRuns(ctx, time.Now())
 	waiting := todoNow(s, todo.ID)
-	if waiting.ExternalRun.Status != assistantwire.TodoExternalRunStatusWaiting || !clubHasKind(s, todo.ID, sigIdle) {
+	if waiting.ExternalRun.Status != assistantwire.TodoExternalRunStatusWaiting || !clubHasKind(s, todo.ID, supervisequeue.SigIdle) {
 		t.Fatalf("waiting: run=%+v pending=%v", waiting.ExternalRun, pendingKinds(s, todo.ID))
 	}
 	afterWait := pendingCount(s, todo.ID)

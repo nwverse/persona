@@ -84,7 +84,7 @@ func (h *Hub) historySessions(w http.ResponseWriter, r *http.Request, named stri
 // historyMachine applies the caller's visibility rules before paging. Deleted sessions are absent from all history.
 // Extensions and scoped clients cannot see space conversations either (extension_private.go).
 func (h *Hub) historyMachine(m *Machine, manager string, noSpaces bool) historyread.Machine {
-	deleted := h.deletedAt(m.cfg.ID)
+	deleted := h.deletions().For(m.cfg.ID)
 	return historyread.NewMachine(m.cfg.ID, func(ctx context.Context, params map[string]any) (historywire.Answer, error) {
 		ctx, cancel := context.WithTimeout(ctx, historyMachineTimeout)
 		defer cancel()
@@ -93,7 +93,7 @@ func (h *Hub) historyMachine(m *Machine, manager string, noSpaces bool) historyr
 			return historywire.Answer{}, err
 		}
 		ans.Rows = sessioncache.FilterHistoryRows(ans.Rows,
-			func(s proto.Session) bool { return sessionHiddenByDeletion(s, deleted) },
+			func(s proto.Session) bool { return deleted.Hides(s) },
 			noSpaces, manager, spaceSession, transcript.ListTitle)
 		return ans, nil
 	})
@@ -105,7 +105,7 @@ func (h *Hub) decoratedArchivedSession(m *Machine, sid string) (proto.Session, b
 		return proto.Session{}, false
 	}
 	s, ok := h.decoratedSession(m, sid)
-	if !ok || !sessioncache.ArchivedRowVisible(s, func(row proto.Session) bool { return sessionHiddenByDeletion(row, h.deletedAt(m.cfg.ID)) }) {
+	if !ok || !sessioncache.ArchivedRowVisible(s, func(row proto.Session) bool { return h.deletions().For(m.cfg.ID).Hides(row) }) {
 		return proto.Session{}, false
 	}
 	return s, true
@@ -121,7 +121,7 @@ func (h *Hub) exactFallbackRow(r *http.Request, opts sessionlist.Options, sid st
 		Recent: h.listCache.RecentStarts(), Caller: h.managerCaller(owner), Notify: h.notifyBusContext,
 		Archived: func() (proto.Session, bool) { return h.decoratedArchivedSession(m, sid) },
 		Deleted:  func() bool { return m.conversationDeleted(sid) || h.machineOwner(mid) != owner },
-		Hidden:   func(row proto.Session) bool { return sessionHiddenByDeletion(row, h.deletedAt(mid)) },
+		Hidden:   func(row proto.Session) bool { return h.deletions().For(mid).Hides(row) },
 		Listed:   func() bool { _, listed := m.session(sid); return listed },
 		Told:     func(row proto.Session) proto.Session { return h.toldTo(r).Row(mid, row) },
 	})
@@ -130,7 +130,7 @@ func (h *Hub) exactFallbackRow(r *http.Request, opts sessionlist.Options, sid st
 func (h *Hub) rememberRecentStart(mid, manager string, row proto.Session) {
 	if m := h.localMachine(mid); m != nil {
 		_, listed := m.session(row.SessionID)
-		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.machineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || sessionHiddenByDeletion(row, h.deletedAt(m.cfg.ID)), listed)
+		h.listCache.RecentStarts().RecordIfUnlisted(m.cfg.ID, h.machineOwner(m.cfg.ID), manager, row, time.Now(), m.conversationDeleted(row.SessionID) || h.deletions().For(m.cfg.ID).Hides(row), listed)
 	}
 }
 
@@ -149,8 +149,8 @@ func (h *Hub) archivedSearchItems(r *http.Request, manager string, allowedMachin
 			Owner:     h.machineOwner(mid),
 			Rows: func() (archived, kept []proto.Session, hidden func(proto.Session) bool) {
 				list, archived := m.keptWhole()
-				del := h.deletedAt(mid)
-				return archived, list, func(row proto.Session) bool { return sessionHiddenByDeletion(row, del) }
+				del := h.deletions().For(mid)
+				return archived, list, func(row proto.Session) bool { return del.Hides(row) }
 			},
 		})
 	}
@@ -172,7 +172,7 @@ func (h *Hub) sessionInfo(w http.ResponseWriter, r *http.Request, m *Machine) {
 	row, listed := m.session(sid)
 	// The archive overlay and the offline fallback both use the hub row.
 	told := h.toldTo(r)
-	out, err = sessioncache.ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.machineOwner(mid), h.deletedAt(mid))
+	out, err = h.deletions().For(mid).ResolveInfo(out, err, told.Row(mid, row), listed, mid, sid, h.machineOwner(mid))
 	if status, code, msgKey, ok := sessioncache.InfoHTTPError(err); ok {
 		writeErrCode(w, status, code, i18n.Err(msgKey))
 		return

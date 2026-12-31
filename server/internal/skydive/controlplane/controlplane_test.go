@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 func validBatch(lease, approval int64) proto.ControlBatch {

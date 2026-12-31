@@ -685,6 +685,10 @@ pub(crate) fn timestamp_text(nanoseconds: i128) -> Option<String> {
     let days = seconds.div_euclid(86_400);
     let time = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
+    // A valid local date can cross the four-digit RFC 3339 year range in UTC.
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
     let fraction = nanoseconds.rem_euclid(1_000_000_000);
     let mut result = format!(
         "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",

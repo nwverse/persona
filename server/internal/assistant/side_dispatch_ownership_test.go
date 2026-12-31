@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
@@ -186,8 +187,8 @@ func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: time.Now()}
-		msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "Review ready", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), At: time.Now()}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "Review ready", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 		if err := ft.s.deliverRelay(ctx, "mac", "side1", msg); err != nil {
 			t.Fatal(err)
 		}
@@ -213,8 +214,8 @@ func TestSideConversationSupervisionRoundPushesUserLevelOnly(t *testing.T) {
 	t.Run("info-level signal stays unpushed", func(t *testing.T) {
 		ft, todo := setupFleet(t)
 		ctx := context.Background()
-		g := superviseSignal{Todo: todo.ID, Kind: sigParkedSummary, Key: "2026-11-23|dep", To: "side1", At: time.Now()}
-		msg := relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool, Text: "Daily parked summary", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigParkedSummary, Key: "2026-11-23|dep", To: "side1", At: time.Now()}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: "督办", Tool: relay.SuperviseTool, Text: "Daily parked summary", Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 		if err := ft.s.deliverRelay(ctx, "mac", "side1", msg); err != nil {
 			t.Fatal(err)
 		}
@@ -271,7 +272,7 @@ func TestMainChatShowsSideTaskWithOriginAndCannotReviewIt(t *testing.T) {
 	}
 
 	// SuperviseEntry carries origin conversation id, title, and link.
-	entry, ok := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}, "https://hub.example.com")
+	entry, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, todo.ID).Supervision)}, "https://hub.example.com")
 	if !ok {
 		t.Fatal("digestEntry returned ok=false")
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -59,12 +60,12 @@ func taskTerminalForeground(f *fakeHerdr, pid int) {
 func taskTerminalSnapshot(target devicewire.TaskTerminal, cwd, scenario string) map[string]any {
 	a := claudeAgent(target.SessionID, proto.StatusIdle, target.PaneID, target.TabID, target.WorkspaceID, cwd, "")
 	p := shellPane(target.PaneID, target.TabID, target.WorkspaceID, cwd, target.SessionID)
-	p["tokens"] = map[string]any{personaTabToken: target.SessionID, taskTerminalToken: target.Token}
+	p["tokens"] = map[string]any{reclaim.TabToken: target.SessionID, reclaim.TaskToken: target.Token}
 	otherTab := shellPane("w1:p2", "w1:t2", "w1", cwd, "")
 	panes := []any{p, otherTab}
 	switch scenario {
 	case "replacement":
-		p["tokens"] = map[string]any{personaTabToken: target.SessionID}
+		p["tokens"] = map[string]any{reclaim.TabToken: target.SessionID}
 	case "different session":
 		a["agent_session"] = map[string]any{"kind": "id", "value": sidB}
 	case "split":
@@ -90,7 +91,7 @@ func taskTerminalSnapshot(target devicewire.TaskTerminal, cwd, scenario string) 
 
 func askTaskTerminalClose(t *testing.T, n *Node, target devicewire.TaskTerminal) string {
 	t.Helper()
-	return n.closeTaskTerminal(t.Context(), target, func() bool { return true })
+	return n.reclaimer().Automatic(terminalGrace()).CloseTaskTerminal(t.Context(), n, target, func() bool { return true })
 }
 
 // staysBound fails unless sidA's closed terminal kept its binding, its record and grants: only the grace period's close
@@ -208,7 +209,7 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 func TestTaskTerminalCloseChecksAuthorizationAtTheNode(t *testing.T) {
 	n, f, target, _, _ := taskTerminalFixture(t)
 	called := false
-	result := n.closeTaskTerminal(t.Context(), target, func() bool {
+	result := n.reclaimer().Automatic(terminalGrace()).CloseTaskTerminal(t.Context(), n, target, func() bool {
 		called = true
 		return false
 	})
@@ -222,11 +223,11 @@ func TestTaskTerminalReceiptRequiresSpecificNewPane(t *testing.T) {
 	n, _, target, _, _ := taskTerminalFixture(t)
 	s := &proto.Session{SessionID: sidA, PaneID: target.PaneID, TabID: target.TabID, WorkspaceID: target.WorkspaceID, Agent: "claude"}
 	for _, pane := range []string{"", "replacement"} {
-		if n.taskTerminalReceipt(t.Context(), s, taskTerminalStart{token: target.Token, pane: pane}) != nil {
+		if n.reclaimer().TaskReceipt(t.Context(), n, s, pane, target.Token) != nil {
 			t.Fatal("issued a receipt for a pane this start did not create")
 		}
 	}
-	if got := n.taskTerminalReceipt(t.Context(), s, taskTerminalStart{token: target.Token, pane: target.PaneID}); got == nil || *got != target {
+	if got := n.reclaimer().TaskReceipt(t.Context(), n, s, target.PaneID, target.Token); got == nil || *got != target {
 		t.Fatalf("new pane receipt = %+v, want %+v", got, target)
 	}
 }

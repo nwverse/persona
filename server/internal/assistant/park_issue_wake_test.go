@@ -46,7 +46,7 @@ func TestParkOnAnIssueIsWokenWhenItCloses(t *testing.T) {
 	}
 	b := &s.supervise
 	b.mu.Lock()
-	g, ok := b.pending[(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}).ID()]
 	b.mu.Unlock()
 	if !ok || !strings.Contains(g.Detail, "issue this park waits on is closed: "+parkedIssue) {
 		t.Fatalf("review signal = %+v (%v)", g, ok)

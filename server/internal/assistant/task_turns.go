@@ -94,8 +94,8 @@ func (s *Service) newTurnLedger(store func() roundbind.RoundStore) *turns.Ledger
 func (s *Service) replayTurnSignal(todo string, expected turns.TaskTurn) {
 	s.tasks.turns.Replay(todo, expected,
 		func(id, kind, key string) bool { return s.outageHoldCoversTurn(id, kind, key) },
-		func(sig turns.TurnSignal, resultID, to string, unlinked []turns.UnlinkedPane) {
-			g := superviseSignal{Todo: todo, Kind: sig.Kind, Key: sig.Key, Machine: sig.Machine, Session: sig.Session, Recipient: sig.Recipient, Detail: sig.Detail, Handoff: sig.Handoff,
+		func(sig turns.TurnSignal, resultID, to string, unlinked []supervisequeue.UnlinkedPane) {
+			g := supervisequeue.Signal{Todo: todo, Kind: sig.Kind, Key: sig.Key, Machine: sig.Machine, Session: sig.Session, Recipient: sig.Recipient, Detail: sig.Detail, Handoff: sig.Handoff,
 				JudgeDown: sig.JudgeDown, Unfinished: sig.Unfinished, TaskResultID: resultID, To: to}
 			if len(unlinked) > 0 {
 				g.Unlinked = unlinked
@@ -169,18 +169,13 @@ func markClosed(ctx context.Context, s *Service, id string, closed *time.Time) {
 	}
 }
 
-// turnSignalKind: a signal that says how a turn ended, kept on its turn.
-func turnSignalKind(g superviseSignal) bool {
-	return !g.supervisorFollowUp() && !g.externalPRReview() && (g.Kind == supervisequeue.SigReview || g.Kind == sigIdle || g.Kind == supervisequeue.SigUnjudged || g.Kind == sigInterrupted)
-}
-
 // turnsOutdated settles receipts for dropped signals without recording TurnHandled: undealt turn stops are taken back,
 // while signals already covered by a directive or handled sibling (Ledger.SignalNotice) and other kinds are marked told.
-func (s *Service) turnsOutdated(ctx context.Context, moot []superviseSignal) {
-	var told, back []superviseSignal
+func (s *Service) turnsOutdated(ctx context.Context, moot []supervisequeue.Signal) {
+	var told, back []supervisequeue.Signal
 	for _, g := range moot {
-		if isTurnScopedIdle(g) && !g.Handoff && g.Rewound.IsZero() {
-			_, dealt := s.tasks.turns.SignalNotice(ctx, turnSaid(g), g.queuedCopy)
+		if g.TurnScopedIdle() && !g.Handoff && g.Rewound.IsZero() {
+			_, dealt := s.tasks.turns.SignalNotice(ctx, turnSaid(g), g.QueuedCopy)
 			if !dealt {
 				back = append(back, g)
 				continue
@@ -204,7 +199,7 @@ func (s *Service) turnAgain(ctx context.Context, t Todo, e turns.TaskTurn, last 
 	}
 	progKind, progAt, _ := supervisionTimes(current.Supervision)
 	if e.State != turns.Done {
-		if progKind == upReportDone && progAt.After(e.At) && autoDoneSkip(current, since, worked) == "" {
+		if progKind == supervisequeue.UpReportDone && progAt.After(e.At) && autoDoneSkip(current, since, worked) == "" {
 			s.autoFinishTaskMode(ctx, current, since, worked, true, nil)
 		} else if e.State != turns.Interrupted {
 			clearSupervisionResumed(ctx, s, current.ID, since, nil)
@@ -430,7 +425,7 @@ func flushWatchTurnSignals(ctx context.Context, s *Service, t Todo, startUnknown
 		return s.retractStartUnknown(ctx, t.ID)
 	}
 	if tell != nil && t.Supervision.StateOf(t) == todobook.ReviewParked {
-		s.turnsOutdated(ctx, []superviseSignal{{Todo: t.ID, Kind: tell.Signal.Kind, Key: tell.Signal.Key, Machine: tell.Signal.Machine, Session: tell.Signal.Session}})
+		s.turnsOutdated(ctx, []supervisequeue.Signal{{Todo: t.ID, Kind: tell.Signal.Kind, Key: tell.Signal.Key, Machine: tell.Signal.Machine, Session: tell.Signal.Session}})
 	} else if tell != nil {
 		s.replayTurnSignal(t.ID, *tell)
 	}
@@ -635,7 +630,7 @@ func deferUnconfirmedListStart(ctx context.Context, s *Service, t Todo, mid, sid
 		})
 }
 func sessionBlocksResumed(ctx context.Context, s *Service, c proto.Session, now time.Time) bool {
-	return taskapp.SessionBlocksResumedRecovery(c, logicalrow.HasPendingInput(&c) || s.queuedFor(c.SessionID) > 0, limitwait.LimitTakenUp(c, now), models.TransientRateLimited(c), s.endHeld(ctx, c.MachineID, c.SessionID))
+	return taskapp.SessionBlocksResumedRecovery(c, logicalrow.HasPendingInput(&c) || s.relays.QueueCount(c.SessionID) > 0, limitwait.LimitTakenUp(c, now), models.TransientRateLimited(c), s.endHeld(ctx, c.MachineID, c.SessionID))
 }
 func readUnconfirmedTurn(ctx context.Context, s *Service, id string, c proto.Session) (string, bool, bool, bool, bool, bool, bool, []proto.Item) {
 	_, items, err := fetchLastTurns(ctx, s, c.MachineID, c.SessionID, 1)
@@ -735,7 +730,7 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 		len(active), func(i int) (string, string, time.Time) {
 			return active[i].MachineID, active[i].SessionID, active[i].LinkedAt
 		},
-		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.queuedFor,
+		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.relays.QueueCount,
 		func(c proto.Session) bool {
 			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		},
@@ -770,7 +765,7 @@ func reconcileStoppedResumedForAccept(ctx context.Context, s *Service, t Todo, r
 		var gone map[[2]string]bool
 		checkWork := maxTime(maxTime(taskWorkingSince(s, t.ID), resumedAt), checkAt)
 		roundbind.ReconcileStoppedResumed(resumedAt, progKind, progAt, known, e.State == turns.Done, e.State == turns.Interrupted, e.At, heard, settling, timer,
-			slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() && s.queuedFor(a.SessionID) > 0 }), s.tasks.starts.TaskStartOnWay(t.ID), checkCovers, checkAt, t.Supervision.FollowedUpAt, lastRev, extra,
+			slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() && s.relays.QueueCount(a.SessionID) > 0 }), s.tasks.starts.TaskStartOnWay(t.ID), checkCovers, checkAt, t.Supervision.FollowedUpAt, lastRev, extra,
 			func() (bool, bool, bool) {
 				raw, ok := s.taskAgentsReached(ctx, t)
 				gone = todobook.SupersededAgents(t, raw)
@@ -830,7 +825,7 @@ func (s *Service) restoreUnlistedPendingAgents(ctx context.Context, t Todo, cur 
 	checkCovers, checkAt := checkCoversTodo(t, nil)
 	active := activeUnsupersededAgents(t, gone)
 	return roundbind.RestoreUnlistedPending(cur, len(active), func(i int) (string, string, string, time.Time, bool) {
-		return active[i].MachineID, active[i].SessionID, active[i].Agent, active[i].LinkedAt, s.queuedFor(active[i].SessionID) > 0
+		return active[i].MachineID, active[i].SessionID, active[i].Agent, active[i].LinkedAt, s.relays.QueueCount(active[i].SessionID) > 0
 	}, e.Machine, e.Session, e.At, e.Seen, e.Rev, checkCovers, checkAt, func(m, sid string) ([]proto.Item, bool) { return s.lastTurnItems(ctx, m, sid) }, func(c proto.Session, items []proto.Item) bool {
 		end, closed := turnEndOf(items)
 		return closed && !taskapp.TaskTurnAwaitingAnswer(items) && !transcript.HasOpenTurn(items) && e.Of(c, end)

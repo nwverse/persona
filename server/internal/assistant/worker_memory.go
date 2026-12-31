@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -135,7 +136,7 @@ func workerReportText(it proto.Item) string {
 		Kind string `json:"kind"`
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != supervisequeue.UpReportDone {
 		return ""
 	}
 	return strings.TrimSpace(report.Text)
@@ -167,7 +168,7 @@ func workerOutcomeCandidate(items []proto.Item, index int) bool {
 	var report struct {
 		Kind string `json:"kind"`
 	}
-	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
+	if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != supervisequeue.UpReportDone {
 		return false
 	}
 	for _, result := range items[index+1:] {
@@ -759,7 +760,7 @@ func workerReportIndex(items []proto.Item, text string, at time.Time, evidence .
 			Text     string   `json:"text"`
 			Evidence []string `json:"evidence"`
 		}
-		if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != upReportDone {
+		if json.Unmarshal(turnread.SupervisorReport(it), &report) != nil || report.Kind != supervisequeue.UpReportDone {
 			continue
 		}
 		if text != "" && clip(strings.TrimSpace(report.Text), 2000) != text {

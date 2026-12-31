@@ -33,11 +33,11 @@ func (d *receiptRouteDeps) ProbeUnlistedSession(context.Context, string, string,
 
 func receiptTask(waitingSince time.Time) *a2aTask {
 	return &a2aTask{
-		A2ARow: db.A2ARow{ID: "receipt-task", State: a2aComplete, SourceMachine: "mac", SourceSession: "segment-2",
+		A2ARow: db.A2ARow{ID: "receipt-task", State: Complete, SourceMachine: "mac", SourceSession: "segment-2",
 			TargetMachine: "box", TargetSession: "worker"},
 		TaskBody: a2aBody{Events: []a2aEvent{
 			{ID: "m1", Kind: "message", Seq: 1, Delivery: a2aDelivered},
-			{ID: "s2", Kind: "status", State: a2aComplete, Seq: 2, Delivery: a2aQueued, WaitingSince: waitingSince},
+			{ID: "s2", Kind: "status", State: Complete, Seq: 2, Delivery: a2aQueued, WaitingSince: waitingSince},
 		}},
 	}
 }

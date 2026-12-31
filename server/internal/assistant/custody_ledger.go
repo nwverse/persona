@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
@@ -273,7 +274,7 @@ func (s *Service) migrateSupervisors(ctx context.Context) {
 	s.supervisors(ctx).Migrate(ctx, func(slug string, err error) {
 		s.logf("space supervisor migration %q: %v", slug, err)
 		if main := s.settings(ctx).Main; main != "" && errors.Is(err, supervisionstore.ErrAssignment) {
-			s.relayOrQueue(ctx, main, relayMsg{From: "supervisors", FromTitle: "Persona", Tool: taskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
+			s.relayOrQueue(ctx, main, relay.Message{From: "supervisors", FromTitle: "Persona", Tool: relay.TaskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
 		}
 	})
 	s.tracksChanged()

@@ -444,7 +444,7 @@ func TestDeletingAnAgentWithHeldMessagesIsRefused(t *testing.T) {
 			t.Fatalf("%s: delete with held messages: %d %s", lang, w.Code, w.Body)
 		}
 	}
-	if _, gone := h.deletedAt("box")["held-0001"]; gone {
+	if _, gone := h.deletions().For("box").Lookup("held-0001"); gone {
 		t.Fatal("deleted all the same")
 	}
 	for _, sid := range []string{"plain-0002", "other-0003"} {

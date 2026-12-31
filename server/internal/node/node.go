@@ -54,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/fullclient"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
@@ -392,7 +393,7 @@ type Node struct {
 	withdraws       withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
 	cx              codexCards              // Codex questions and approvals listed to the hub (codexask.go)
 	forked          map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
-	// forked background supervision round session id -> base supervisor id (assistant_round.go)
+
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
 	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out
@@ -497,14 +498,8 @@ type Node struct {
 	// codexAbandoned: failed starts whose pane could not be closed; a retry must close it before opening another.
 	codexAbandoned map[string][]codexAbandonedStart
 	// keptStarts: the tabs of failed starts kept open for a while, by pane (shellsettle.go keepStartTab); n.mu.
-	keptStarts map[string]keptStart
-	// finishedSince: when each finished Agent's terminal was first seen at rest, with its screen; agentTerms: the
-	// terminals opened for Agents on engines without marks of their own (finished_close.go); herdrTabMarks: server-scoped
-	// fallback ownership for herdr tabs whose initial persona_tab metadata report failed (personatab.go); n.mu.
-	finishedSince map[string]finishedClock
-	agentTerms    map[string]string       // pane -> the session it was opened for ("agent": not known yet)
-	agentRoots    map[string]bool         // first shells of Agent worktrees on engines without tokens (personatab.go)
-	herdrTabMarks map[string]herdrTabMark // pane -> {serverID, id} when herdr ReportMetadata failed transiently
+	keptStarts keptTabs
+	terminals  reclaim.Book // grace clocks and marks, under mu
 
 	expectedTokens termhost.ExpectedTokens
 
@@ -580,11 +575,11 @@ type Node struct {
 // a bare n.<field> selector. Lock discipline is unchanged (n.mu or the field's
 // own mutex); test-pinned assistant fields stay on Node.
 type assistantState struct {
-	cacheWarm           *nodeassistant.WarmPool              // warm launcher cache pool (assistant_cache_keepalive.go)
+	cacheWarm           *nodeassistant.WarmPool              // warm launcher cache pool
+	mcpMounts           nodeassistant.MCPMountBook           // per-directory assistant.prepare custom MCP mounts
 	skillImports        assistantskills.Importer             // native skill-directory importer
 	settledCompactions  nodeassistant.SettledCompactions     // Compaction=Done rows for conversations with no live process or transcript (#24951)
 	assistantCategories map[string]agentexec.CategoriesState // session id -> last manager-attested categories
-	roundForks          map[string]string                    // forked supervision round id -> base supervisor id
 	recoveries          *nodeassistant.Recoveries            // shared by generations/keeper
 	recoveryClosed      bool                                 // the ending Node halted recovery attempts
 	profileSeedMu       sync.Mutex                           // orders assistant profile hook-seed across starts
@@ -607,6 +602,26 @@ func (n *Node) activeAskTable() *hooks.ActiveAsks {
 // nodeRPC adapts domains that still live on Node. Each connection binds its
 // own receiver, using the same table and name checks as the command's bindings.
 var nodeBindings = map[methodName]func(*Node, *Methods){}
+
+func init() {
+	nodeRPC(assistantwire.DeviceAssistantSpaceMD, func(n *Node, _ context.Context, c assistantwire.SpaceMDCall) (assistantwire.SpaceMD, error) {
+		return nodeassistant.SpaceMDRPC(c, func(dir string) (string, error) { return assistantguest.PreparedDir(n.dir, n.home, dir) }, nodeassistant.NewSpaceMDCodec(
+			func(s string) (string, string) { r := spacedocadapt.Read(s); return r.Digest, r.State },
+			func(old, next string) (string, string) {
+				r := spacedocadapt.ApplyHumanEdit(old, next)
+				return r.Content, r.Refused
+			},
+			func(old, state string) (string, string) {
+				r := spacedocadapt.ApplyStateUpdate(old, state)
+				return r.Content, r.Refused
+			},
+		))
+	})
+	nodeRPC(assistantwire.DeviceAssistantSpaceRecording, func(n *Node, _ context.Context, raw json.RawMessage) (map[string]any, error) {
+		return nodeassistant.SpaceRecordingRPC(raw, func(dir string) (string, error) { return assistantguest.PreparedDir(n.dir, n.home, dir) })
+	})
+	nodeRPC(assistantwire.DeviceAssistantStopBackgroundTasks, (*Node).assistantStopBackgroundTasksRPC)
+}
 
 func nodeRPC[P, R any](name methodName, fn func(*Node, context.Context, P) (R, error)) {
 	name.mustAllow(false, fn != nil)
@@ -763,6 +778,7 @@ func New(version string, args ...any) (*Node, error) {
 	n.syncHerdrHostBlocked()
 	n.resetSignals()
 	n.state = newRecords()
+	n.assistantState.recoveries = nodeassistant.NewRecoveries()
 	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
 		diskindex.ConfigureRoot(cacheDir, diskindex.DefaultMaxBytes)
@@ -971,9 +987,13 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go nodeerrors.Run(ctx, n.peer) // its own error reports, to the manager (nodeerrors.Report)
 	go machineops.WatchPorts(ctx, &n.ports, portSources{n}, n.logger.Printf, n.notifySessions)
 	go n.processes.WatchMarks(ctx, n.recoveryRecords(), n.probeRecoveryModel)
-	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
+	if n.sessionScope == nil {
+		go n.reclaimer().Automatic(terminalGrace()).Run(ctx)
+	}
 	go n.localWorkspace().RunWorktreeCacheSweepLoop(ctx)
-	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
+	go nodeassistant.RunProfileProbeRenewLoop(ctx, func(rctx context.Context) int {
+		return nodeassistant.DefaultProfileProbeCache().RenewHome(rctx, n.home, n.probeFingerprint, n.probeLauncherOrShell)
+	}) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
 	defer n.starts.close()
 	defer n.stopReviews()
@@ -1109,7 +1129,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() })
 	}
 	forgetOfflineScan()
-	n.flushSegmentInputs()
+	n.assistantExec().FlushSegmentInputs(n.state)
 	n.books().Switches().Receive(switchConnection{n}, n.state)
 	n.takeReviews()
 	n.state.ClearStoppedTasks(n.takeStoppedTasks)
@@ -1262,7 +1282,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
-			return n.assistantSegmentTurn(ctx, method, params)
+			return nodeassistant.W122SegmentInterrupt(n.segmentOps().Turns(n.state, runtimeSessionID), ctx, method, params, n.checkLiveAssistantDir)
 		case "assistant.segment.check", "assistant.segment.prepare", "assistant.segment.receipt", "assistant.segment.input", "assistant.segment.retire", "assistant.segment.restore":
 			return n.assistantSegment(ctx, method, params)
 		}
@@ -1333,7 +1353,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		status := n.closeTaskTerminal(ctx, a.Terminal, func() bool {
+		status := n.reclaimer().Automatic(terminalGrace()).CloseTaskTerminal(ctx, n, a.Terminal, func() bool {
 			var out struct {
 				Authorized bool `json:"authorized"`
 			}
@@ -2169,9 +2189,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			sctx = nodekit.WithGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
 		}
-		var round *roundResult
+		var round *nodeassistant.RoundResult
 		if p.SuperviseRound && p.SessionID != "" && p.NewSessionID == "" && p.Guest == nil {
-			sctx, round = withSuperviseRound(sctx)
+			sctx, round = nodeassistant.WithSuperviseRound(sctx)
 		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
@@ -2220,7 +2240,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		send := func() (string, error) {
-			return n.admitAssistant(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), assistantMessage{id: p.SessionID, cwd: p.Cwd, launcher: p.Launcher, text: p.Text, images: p.Images, mode: p.PermissionMode, effort: p.Effort}, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+			return n.admitAssistant(nodeassistant.WithStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), assistantMessage{id: p.SessionID, cwd: p.Cwd, launcher: p.Launcher, text: p.Text, images: p.Images, mode: p.PermissionMode, effort: p.Effort}, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
 		}
 		if p.NewSessionID == "" && p.SessionID == "" && opts.ClientMsgID != "" {
 			// A new conversation's first message with its client_msg_id (one a person's own app opened, the manager's
@@ -2239,9 +2259,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				var err error
 				id, err = send()
 				if err == nil {
-					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 					if id != "" && id != p.SessionID {
-						n.recordSegmentInput(id, opts.ClientMsgID)
+						n.assistantExec().RecordSegmentInput(n.state, id, opts.ClientMsgID)
 					}
 				}
 				return *queued, err
@@ -2250,16 +2270,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if id == "" {
 					id = p.SessionID // the same message asked again: its first send's receipt answers
 				}
-				n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+				n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 				if id != p.SessionID {
-					n.recordSegmentInput(id, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, id, opts.ClientMsgID)
 				}
 			}
-			return round.answer(n.assistantSendResult(id, &cachedQueued)), err
+			return round.Answer(n.assistantSendResult(id, &cachedQueued)), err
 		}
 		if p.NewSessionID == "" || opts.ClientMsgID == "" {
 			id, err := send()
-			return round.answer(n.assistantSendResult(id, queued)), err
+			return round.Answer(n.assistantSendResult(id, queued)), err
 		}
 		// A start under a given id with its first message's client_msg_id (a meeting's room, its follow-up, Just me's
 		// new main chat): sent once, and its transcript item carries the id, as a session.send's (echo.go).
@@ -2423,7 +2443,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into admitAssistant.
 					msgCtx = runtimeextras.WithAgyMigrateAuthMode(compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull), params)
-					_, err := n.admitAssistant(withStoppedBackgroundTasks(localext.WithOwner(cursor.WithNoticeLang(msgCtx, i18n.Lang(p.Lang)), p.SkillOwner), p.StoppedBackgroundTasks), assistantMessage{id: p.SessionID, cwd: assistantCwd, launcher: p.Launcher, text: p.Text, images: p.Images, effort: p.Effort}, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+					_, err := n.admitAssistant(nodeassistant.WithStoppedBackgroundTasks(localext.WithOwner(cursor.WithNoticeLang(msgCtx, i18n.Lang(p.Lang)), p.SkillOwner), p.StoppedBackgroundTasks), assistantMessage{id: p.SessionID, cwd: assistantCwd, launcher: p.Launcher, text: p.Text, images: p.Images, effort: p.Effort}, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
 					return err
 				}
 				if _, err := runtimeextras.AgyNativeMigrateChannel(runtimeextras.WithAgyMigrateAuthMode(ctx, params), false, true, nil); err != nil {
@@ -2450,7 +2470,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if syntheticSegment {
 				err := sendFn()
 				if err == nil {
-					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 				}
 				return err
 			}
@@ -2575,7 +2595,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return n.rewind(ctx, p.SessionID, o)
 	case "session.branches": // read-only Claude JSONL abandoned branch summaries (#18238)
-		branches, err := n.sessionBranches(p.SessionID)
+		branches, err := nodeassistant.SessionBranches(n, p.SessionID)
 		if err != nil {
 			return nil, err
 		}
@@ -2691,7 +2711,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			Preview bool   `json:"preview"`
 		}
 		_ = json.Unmarshal(params, &a)
-		return n.closeFinished(ctx, a.Panes, a.Preview)
+		closed, kept := n.reclaimer().CloseFinished(ctx, a.Panes, a.Preview)
+		return map[string]any{"closed": closed, "kept": kept, "preview": a.Preview}, nil
 	case "panes.close":
 		return ok(n.closePane(ctx, p.Pane))
 	case "panes.split":
@@ -2813,7 +2834,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			// Nothing written yet: an empty chat; else not_found with its reason. A live Claude that has worked for long
 			// with no transcript found is not one that has not written yet (transcript_missing.go).
-			if !p.StrictRead && n.startingSession(p.SessionID) && !n.transcriptOverdue(p.SessionID) {
+			if !p.StrictRead && n.StartingSession(p.SessionID) && !n.transcriptOverdue(p.SessionID) {
 				if p.UserInputs {
 					return proto.UserInputIndex{Inputs: []proto.UserInputPosition{}}, nil
 				}
@@ -3126,9 +3147,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
 			guidedReference: guidedReference, supervisionReference: supervisionReference,
 			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
-			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown,
 			direct: a.Space == nil && a.PromptProfile == nodekit.PromptProfileDirect}
 		n.mu.Unlock()
+		n.assistantState.mcpMounts.Set(dir, a.MCPMounts)
 		var need []string
 		if a.PluginSkills != nil {
 			var err error
@@ -3272,7 +3294,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		defer release()
 		unlock := n.execution().Writes().Take(p.SessionID)
 		defer unlock()
-		return ok(n.close(withCloseTerminalToken(ctx, closeParams.TerminalToken), p.SessionID))
+		return ok(n.close(reclaim.WithCloseTerminalToken(ctx, closeParams.TerminalToken), p.SessionID))
 	case "session.archive_guarded":
 		return nil, refusal("unsupported", "session does not support guarded retirement archive", nil)
 	case "session.archive", "session.unarchive": // the tool's own archive (archive.go); a runtime's answers above

@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 )
 

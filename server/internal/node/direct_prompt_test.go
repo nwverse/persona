@@ -85,7 +85,7 @@ func TestDirectPromptMainBuiltinTools(t *testing.T) {
 			t.Errorf("%s differs: %q / %q", flag, argAfter(standard, flag), argAfter(direct, flag))
 		}
 	}
-	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, roundBuiltinTools) {
+	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools) {
 		t.Errorf("a supervision round got %q", argAfter(round, "--tools"))
 	}
 	recordtest.Put(n.state, "inbox", recordtest.Row{Origin: originInbox, OriginKnown: true})
@@ -123,7 +123,7 @@ func TestDirectPromptKeepsBundledSkills(t *testing.T) {
 
 // claudeAssistantMCPAndToolsWith is claudeAssistantMCPAndTools with the direct prompt profile's built-ins when direct.
 func (n *Node) claudeAssistantMCPAndToolsWith(id, cwd string, toolSet string, direct bool) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, toolSet, n.assistantOrigin(id) == originInbox, n.preparedMCPMounts(cwd), direct)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, toolSet, n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(cwd), direct)
 	return flags
 }
 

@@ -276,8 +276,8 @@ func (s *Service) reconcileStaleBackgroundRungs(ctx context.Context, cfg Setting
 	for _, id := range s.background.OutgrownIDs() {
 		add(id)
 	}
-	// The outgrown retirement reservation (relayBook.replacing[id] > 0) is concrete evidence too.
-	for _, id := range s.relays.replacingRefs().Keys() {
+	// The outgrown retirement reservation is concrete evidence too.
+	for _, id := range s.relays.RetiringKeys() {
 		add(id)
 	}
 	for old := range stale {

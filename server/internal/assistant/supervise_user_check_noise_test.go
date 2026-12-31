@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -63,7 +64,7 @@ func TestTaskStuckSkipsOwnerUserCheck(t *testing.T) {
 }
 
 // TestLeaderReportsUserCheckIsNotStuckForAnyRole drives the real leader report sync: neither an ordinary to-do nor a
-// role=leader to-do in the owner's check may produce a stuck leader report or its sigLeaderStuck branch.
+// role=leader to-do in the owner's check may produce a stuck leader report or its supervisequeue.SigLeaderStuck branch.
 func TestLeaderReportsUserCheckIsNotStuckForAnyRole(t *testing.T) {
 	ctx := context.Background()
 	e := directionEnv(t, &memStore{})
@@ -124,7 +125,7 @@ func TestEstimateDueSignalSkipsOwnerUserCheck(t *testing.T) {
 				t.Fatal("todo vanished")
 			}
 			s.estimateDueSignal(t.Context(), cur, brief.EstimateDueAt.Add(time.Minute))
-			if g, ok := pendingSuperviseSignal(s, todo.ID, sigEstimateDue); ok {
+			if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigEstimateDue); ok {
 				t.Fatalf("estimate_due raised while the owner's check stands: %+v", g)
 			}
 		})
@@ -147,7 +148,7 @@ func TestBriefClockSkipsOverdueInOwnerUserCheck(t *testing.T) {
 				t.Fatal("todo vanished")
 			}
 			s.briefClock(t.Context(), cur, brief.DueAt.Add(time.Minute))
-			if g, ok := pendingSuperviseSignal(s, todo.ID, sigOverdue); ok {
+			if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigOverdue); ok {
 				t.Fatalf("overdue raised while the owner's check stands: %+v", g)
 			}
 			if b, ok := s.tbriefs.OfTodo(s, todo.ID); ok && b.Overdue != nil {

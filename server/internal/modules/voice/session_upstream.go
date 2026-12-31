@@ -232,9 +232,9 @@ func (c *conversation) startCallSession(ctx context.Context, up upLink, p *Provi
 		var started event
 		rate, err := c.startSession(ctx, up, w, p, model, upVoice, in, tools, textOnly, func(e event) { started = e })
 		if err == nil {
-			if sk := c.skydiveCall(); sk != nil {
+			if sk := c.skydive.Load(); sk != nil {
 				if started.skydive != nil {
-					sk.UpdateCapabilities(*started.skydive)
+					sk.UpdateCaps(*started.skydive)
 				}
 				c.sendApp(map[string]any{"type": "skydive_state", "state": sk.Snapshot()})
 			}
@@ -313,7 +313,7 @@ func (c *conversation) startSession(ctx context.Context, up upLink, w wire, p *P
 		}
 	}
 	s := session{Model: model, Voice: voice, InputRate: p.inputRate(), Instructions: instr, Tools: decls, TextOnly: textOnly}
-	if sk := c.skydiveCall(); sk != nil {
+	if sk := c.skydive.Load(); sk != nil {
 		s.Skydive = sk.Options()
 	}
 	c.avatarToldAt(up, w, in, tools, s.Instructions)
@@ -567,7 +567,7 @@ func (c *conversation) toolSet() []string {
 
 // withSkydiveTools adds the co-pilot control tools only when the call negotiated Skydive.
 func withSkydiveTools(c *conversation, tools []string) []string {
-	if c.skydiveCall() == nil || len(tools) == 0 {
+	if c.skydive.Load() == nil || len(tools) == 0 {
 		return tools
 	}
 	return slices.Concat(tools, skydiveTools)

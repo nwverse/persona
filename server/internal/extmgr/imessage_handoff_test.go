@@ -39,6 +39,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -635,19 +636,16 @@ func savedIMessageBuiltin() extension.Record {
 	}
 }
 
-// Run the production Manager over stdio under the real manifest. The synthetic
+// Run the standalone extensions/imessage binary over stdio under its real manifest. The synthetic
 // Darwin node records the launch and answers reader calls over the RPC pipe.
 func standardIMessagePackage(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile("../../extensions/imessage/manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	bin, raw := imessagetest.BuildBinary(t)
 	m, err := extension.Parse(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	self, err := os.Executable()
+	binBytes, err := os.ReadFile(bin)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,8 +656,7 @@ func standardIMessagePackage(t *testing.T) string {
 			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
 				t.Fatal(err)
 			}
-			launcher := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=imessage exec %q \"$@\"\n", self)
-			if err := os.WriteFile(file, []byte(launcher), 0755); err != nil {
+			if err := os.WriteFile(file, binBytes, 0755); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1441,6 +1438,32 @@ func TestIMessageMigrationCommitsChoiceAndEnableTogether(t *testing.T) {
 	h.migrateIMessage(ctx) // already migrated: no second write or enable transition
 	if after := h.imessageRow(); !after.Record.UpdatedAt.Equal(revision) || !after.Record.Enabled {
 		t.Fatalf("a repeated migration rewrote the row: %s -> %s", revision, after.Record.UpdatedAt)
+	}
+}
+
+func TestIMessageMigrationLeavesUninstallStopShellUntouched(t *testing.T) {
+	h, store := imessageMigrationHub(t)
+	ctx := context.Background()
+	h.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
+	if err := store.PutSetting(ctx, "migrations.builtin_stop_shell."+imessagewire.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	before := h.imessageRow().Record
+	h.migrateIMessage(ctx)
+	assertStopped := func(t *testing.T, row *extension.Extension) {
+		t.Helper()
+		if row == nil || row.Record.Enabled || imessageRowPickedMac(row) != "" || !row.Record.UpdatedAt.Equal(before.UpdatedAt) {
+			t.Fatalf("legacy migration reopened the uninstall stop shell: %+v", row)
+		}
+	}
+	assertStopped(t, h.imessageRow())
+	h2 := newTestManager(t)
+	h2.store, h2.cfg.IMessage = store, &imessagewire.Config{Machine: "mac"}
+	_, _ = imessageNode(t, h2, imessageConnectorAnswer)
+	startTestExtensions(t, h2)
+	assertStopped(t, h2.imessageRow())
+	if machine, legacy := h2.imessageSelection(h2.imessageRow()); machine != "" || legacy {
+		t.Fatalf("uninstall stop shell selected legacy Messages: machine=%q legacy=%t", machine, legacy)
 	}
 }
 

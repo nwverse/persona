@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -669,8 +670,8 @@ func TestConversationBranchesQuoteSupersedePreservesAuditPostgres(t *testing.T) 
 	}
 
 	// Keep two quotes in assistant.quotes: one for u1#0 (retained) and one for u2#0 (truncated).
-	s.keepQuote(ctx, "main-chat", relayRequest{BriefRequest: briefs.BriefRequest{Text: "Keep this", At: base, Conversation: "main-chat", MessageID: "u1#0"}})
-	s.keepQuote(ctx, "main-chat", relayRequest{BriefRequest: briefs.BriefRequest{Text: "Old requirement", At: base.Add(2 * time.Second), Conversation: "main-chat", MessageID: "u2#0"}})
+	s.keepQuote(ctx, "main-chat", quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: "Keep this", At: base, Conversation: "main-chat", MessageID: "u1#0"}})
+	s.keepQuote(ctx, "main-chat", quoteverify.Request{BriefRequest: briefs.BriefRequest{Text: "Old requirement", At: base.Add(2 * time.Second), Conversation: "main-chat", MessageID: "u2#0"}})
 	if s.verifiedQuote(ctx, "main-chat", "u2#0") == nil {
 		t.Fatal("expected quote for u2#0 verified before rewind")
 	}
@@ -1392,12 +1393,10 @@ func TestRewindOutOfRefusalWaitsForOwner(t *testing.T) {
 		row := node.sessions["server/main-chat"]
 		row.TurnError = turnError
 		node.sessions["server/main-chat"] = row
-		s.relays.refusals.Resume("main-chat") // clicked before, and no message has gone in on it
+		s.relays.ResumeUpdates("main-chat") // clicked before, and no message has gone in on it
 		look := func(when string) {
-			s.relays.mu.Lock()
-			defer s.relays.mu.Unlock()
-			if hold := s.relays.holdLocked("main-chat", relayMsg{Tool: noticeTool, At: time.Now()}, time.Now(), false); (hold > 0) != waits {
-				t.Errorf("refused=%v, %s: what waits goes in after %s", waits, when, hold)
+			if held := s.relays.OwnerTurnActive("main-chat", time.Now()); held != waits {
+				t.Errorf("refused=%v, %s: what waits is held for the owner: %v", waits, when, held)
 			}
 		}
 		node.onRewind = func() { look("rewound, not answered yet") } // the node may list it before it answers

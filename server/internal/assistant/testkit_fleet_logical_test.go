@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -932,7 +934,7 @@ type spaceA2AStore struct {
 
 func (st *spaceA2AStore) Tracks(context.Context) ([]db.Track, error) { return st.rows, nil }
 
-func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore, space, other, main, peer a2aRef) {
+func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore, space, other, main, peer a2ahop.Ref) {
 	t.Helper()
 	st = &spaceA2AStore{memA2AStore: newMemA2AStore(), rows: []db.Track{
 		{Slug: "qa-notes", Kind: trackKindSpace, Title: "QA notes", Template: trackTemplateSpace, Revision: 1},
@@ -943,8 +945,8 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	h = &a2aTestHub{fakeHub: f}
 	f.hello.Agents.A2A = assistantwire.A2AConfig{}
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "mac", []string{"mac"}
-	space, other, main = a2aRef{"mac", "space-0001"}, a2aRef{"mac", "space-0002"}, a2aRef{"mac", "main-0001"}
-	peer = a2aRef{"box", "runtime.peer-0001"}
+	space, other, main = a2ahop.Ref{"mac", "space-0001"}, a2ahop.Ref{"mac", "space-0002"}, a2ahop.Ref{"mac", "main-0001"}
+	peer = a2ahop.Ref{"box", "runtime.peer-0001"}
 	f.sessions["mac"] = []proto.Session{
 		{SessionID: space.Session, Assistant: true, Space: "qa-notes", Status: proto.StatusIdle, Agent: "claude", PermissionMode: "acceptEdits"},
 		{SessionID: other.Session, Assistant: true, Space: "qa-other", Status: proto.StatusIdle, Agent: "claude"},
@@ -960,7 +962,7 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	return s, h, st, space, other, main, peer
 }
 
-func spaceA2ACall(t *testing.T, s *Service, from a2aRef, tool string, args map[string]any) proto.ToolResult {
+func spaceA2ACall(t *testing.T, s *Service, from a2ahop.Ref, tool string, args map[string]any) proto.ToolResult {
 	t.Helper()
 	raw, err := json.Marshal(args)
 	if err != nil {
@@ -969,29 +971,29 @@ func spaceA2ACall(t *testing.T, s *Service, from a2aRef, tool string, args map[s
 	return s.mcpCall(t.Context(), from.Machine, from.Session, tool, raw, false)
 }
 
-func processMemA2A(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
+func processMemA2A(t *testing.T, s *Service, st *memA2AStore, cfg assistantwire.A2AConfig, id string) *a2ahop.Task {
 	t.Helper()
 	return a2aProcessOne(t, s, st, cfg, id)
 }
 
-func a2aProcessOne(t *testing.T, s *Service, st a2aStore, cfg assistantwire.A2AConfig, id string) *a2aTask {
+func a2aProcessOne(t *testing.T, s *Service, st a2ahop.Store, cfg assistantwire.A2AConfig, id string) *a2ahop.Task {
 	t.Helper()
 	ctx := t.Context()
-	task, err := decodeA2A(st.A2AGet(ctx, id))
+	task, err := a2ahop.DecodeA2A(st.A2AGet(ctx, id))
 	if err != nil || task == nil {
 		t.Fatalf("get task %s: %v %v", id, task, err)
 	}
-	if err := s.a2aProcess(ctx, st, cfg, task); err != nil {
+	if err := s.a2aHop.A2AProcess(ctx, st, cfg, task); err != nil {
 		t.Fatal(err)
 	}
-	task, err = decodeA2A(st.A2AGet(ctx, id))
+	task, err = a2ahop.DecodeA2A(st.A2AGet(ctx, id))
 	if err != nil || task == nil {
 		t.Fatalf("get processed task %s: %v %v", id, task, err)
 	}
 	return task
 }
 
-func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, assistantwire.A2AConfig, a2aCaller, a2aRef) {
+func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, assistantwire.A2AConfig, a2ahop.Caller, a2ahop.Ref) {
 	t.Helper()
 	st := newMemA2AStore()
 	f := newFakeHub()
@@ -999,8 +1001,8 @@ func a2aAssistantWakeFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore,
 	cfg := assistantwire.A2AConfig{Machines: []string{"mac", "box"}, PublicURL: "https://persona.example.com"}
 	f.hello.Agents.A2A = cfg
 	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "mac", []string{"mac"}
-	caller := a2aRef{"box", "agent-0001"}
-	target := a2aRef{"mac", "main-0001"}
+	caller := a2ahop.Ref{"box", "agent-0001"}
+	target := a2ahop.Ref{"mac", "main-0001"}
 	f.sessions[caller.Machine] = []proto.Session{
 		{SessionID: caller.Session, Status: proto.StatusWorking, Agent: "codex"},
 	}
@@ -1236,19 +1238,19 @@ func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
 
 // Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.
 // They live in this untagged testkit file so every shard build can resolve them (TestAssistantShardRefs).
-func pendingAgentSendWakes(s *Service) []superviseSignal {
+func pendingAgentSendWakes(s *Service) []supervisequeue.Signal {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	var wakes []superviseSignal
+	var wakes []supervisequeue.Signal
 	for _, g := range s.supervise.pending {
-		if g.Kind == sigAgentSendReplies {
+		if g.Kind == supervisequeue.SigAgentSendReplies {
 			wakes = append(wakes, g)
 		}
 	}
 	return wakes
 }
 
-func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
+func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) supervisequeue.Signal {
 	t.Helper()
 	wakes := pendingAgentSendWakes(s)
 	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {

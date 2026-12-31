@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -63,7 +64,7 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 		got := askOf(s, todo.ID)
 		return got != nil && got.AgentReply != nil && got.AgentReply.MachineID == a.MachineID && got.AgentReply.SessionID == a.SessionID && !got.DueAt.IsZero()
 	})
-	waitFor(t, "the decision reply signal", func() bool { return signalled(s, f, todo.ID, sigDecisionReply, "task_decided") })
+	waitFor(t, "the decision reply signal", func() bool { return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") })
 	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser || askOf(s, todo.ID).Chosen != "" {
 		t.Fatal("hook guessed an option or ended the pending decision")
 	}
@@ -227,8 +228,8 @@ func TestDecisionAgentReplyIgnoresUntrustedOrStaleEvents(t *testing.T) {
 				s.UserSpoke(context.Background(), SessionRef{MachineID: tc.machine, SessionID: a.SessionID})
 			}
 			if got := askOf(s, todo.ID); got == nil || !got.DueAt.IsZero() || got.AgentReply != nil ||
-				strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply) ||
-				signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+				strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), supervisequeue.SigDecisionReply) ||
+				signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 				t.Fatalf("ignored event changed the decision: ask %+v", got)
 			}
 		})
@@ -305,7 +306,7 @@ func TestDecisionAgentReplyPauseSurvivesReload(t *testing.T) {
 		s.supervise.timer.Stop()
 		s.supervise.timer, s.supervise.timerAt = nil, time.Time{}
 	}
-	s.supervise.pending = map[string]superviseSignal{}
+	s.supervise.pending = map[string]supervisequeue.Signal{}
 	s.supervise.mu.Unlock()
 	s.supervise.digestMu.Unlock()
 	var stored map[string]*acceptance.Ask
@@ -360,8 +361,8 @@ func TestSideConversationHookDoesNotWithdrawDecision(t *testing.T) {
 		got.AcceptedAt.IsZero() == false || got.Chosen != "" {
 		t.Fatalf("the side conversation changed the pending decision: %+v", got)
 	}
-	if strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply) ||
-		signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), supervisequeue.SigDecisionReply) ||
+		signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("the side conversation emitted a decision_reply withdrawal signal")
 	}
 	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
@@ -378,7 +379,7 @@ func TestSideConversationUserSpokeTextDoesNotWithdrawDecision(t *testing.T) {
 	if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.Chosen != "" {
 		t.Fatalf("provenance-marked user_spoke changed the pending decision: %+v", got)
 	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("provenance-marked user_spoke emitted a decision_reply signal")
 	}
 	// A genuine owner message on the same session still pauses and hands back as before.
@@ -400,7 +401,7 @@ func TestRelayMessageDoesNotWithdrawDecision(t *testing.T) {
 		if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.Chosen != "" {
 			t.Fatalf("relay text changed the pending decision: %+v", got)
 		}
-		if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+		if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 			t.Fatal("relay text emitted a decision_reply signal")
 		}
 	})
@@ -420,7 +421,7 @@ func TestRelayMessageDoesNotWithdrawDecision(t *testing.T) {
 		if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || got.Chosen != "" {
 			t.Fatalf("the relay hook changed the pending decision: %+v", got)
 		}
-		if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+		if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 			t.Fatal("the relay hook emitted a decision_reply signal")
 		}
 		if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
@@ -445,7 +446,7 @@ func TestProtectedSideConversationPasteStillCountsAsOwner(t *testing.T) {
 		t.Fatalf("protected paste was treated as a decision choice: %+v", got)
 	}
 	waitFor(t, "the protected owner hand-off", func() bool {
-		return signalled(s, f, todo.ID, sigDecisionReply, "task_decided")
+		return signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided")
 	})
 }
 
@@ -461,7 +462,7 @@ func TestInjectedNoticeDoesNotWithdrawDecision(t *testing.T) {
 	if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.Chosen != "" {
 		t.Fatalf("an injected notice changed the pending decision: %+v", got)
 	}
-	if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") {
+	if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") {
 		t.Fatal("an injected notice emitted a decision_reply signal")
 	}
 	if todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
@@ -497,7 +498,7 @@ func TestAnotherSessionsMessageLeavesTheDecisionToTheOwner(t *testing.T) {
 		if got := askOf(s, todo.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.Chosen != "" {
 			t.Fatalf("another session's message changed the pending decision: %+v", got)
 		}
-		if signalled(s, f, todo.ID, sigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
+		if signalled(s, f, todo.ID, supervisequeue.SigDecisionReply, "task_decided") || todoNow(s, todo.ID).Supervision.State != todobook.ReviewNeedsUser {
 			t.Fatal("another session's message was handed to the supervisor as the owner's reply")
 		}
 		submit()

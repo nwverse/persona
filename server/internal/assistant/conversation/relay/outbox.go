@@ -25,9 +25,6 @@ func NewOutbox[M comparable, R any](mu sync.Locker, queues Queues[M], tries *Att
 	return Outbox[M, R]{mu: mu, queues: queues, tries: tries, record: record}
 }
 
-// Record lends the feature's saved record to an operation that needs it directly (EnqueueNoted).
-func (o Outbox[M, R]) Record() Record[R] { return o.record }
-
 // Queues is every receiver's queue in the saved relay state. A receiver with nothing waiting has none.
 type Queues[M any] interface {
 	// Load reads the state unless it is in memory, and reports whether it is now. Loaded reports only whether it is.
@@ -87,15 +84,15 @@ func (o Outbox[M, R]) exchange(queues map[string][]M, entries map[string]R, save
 
 // entries is a copy of the record to change.
 func (o Outbox[M, R]) entries() map[string]R {
-	if entries := maps.Clone(o.record.Entries()); entries != nil {
+	if entries := o.record.Copy(); entries != nil {
 		return entries
 	}
 	return map[string]R{}
 }
 
-// Read shows look the queues and the entries, and reports whether they could be read. look changes and keeps nothing.
+// Read shows look copies of the queues and the entries, and reports whether they could be read.
 func (o Outbox[M, R]) Read(ctx context.Context, look func(queues map[string][]M, entries map[string]R)) bool {
-	return o.locked(ctx, func() error { look(shown(all(o.queues)), o.record.Entries()); return nil }) == nil
+	return o.locked(ctx, func() error { look(shown(all(o.queues)), o.record.Copy()); return nil }) == nil
 }
 
 // Register saves what change makes of the entries, which reports whether it changed any. When the save fails they are as
@@ -114,7 +111,7 @@ func (o Outbox[M, R]) Commit(ctx context.Context, change func(map[string]R), pub
 			return err
 		}
 		if publish != nil {
-			publish(o.record.Entries())
+			publish(o.record.Copy())
 		}
 		return nil
 	})
@@ -143,7 +140,7 @@ func (o Outbox[M, R]) within(ctx context.Context, apply func() error) error {
 // ReadWithin is Read for a caller that rather comes back than waits for the lock.
 func (o Outbox[M, R]) ReadWithin(ctx context.Context, look func(map[string][]M, map[string]R)) bool {
 	return o.within(ctx, func() error {
-		look(shown(all(o.queues)), o.record.Entries())
+		look(shown(all(o.queues)), o.record.Copy())
 		return nil
 	}) == nil
 }
@@ -280,16 +277,16 @@ func (o Outbox[M, R]) Reassign(ctx context.Context, w Taking[M, R]) (saved map[s
 		for _, to := range emptied {
 			o.queues.Left(to)
 		}
-		saved = maps.Clone(o.record.Entries())
+		saved = o.record.Copy()
 		return nil
 	})
 	return saved, err
 }
 
-// WithRecord stages an additional record in the same save as an outbox
+// withRecord stages an additional record in the same save as an outbox
 // change. The stage sees the final revision, including filtered moves.
 // On failure exchange restores the original queue and primary record.
-func WithRecord[M comparable, R, T any](o Outbox[M, R], record Record[T], stage func(map[string]T)) Outbox[M, R] {
+func withRecord[M comparable, R, T any](o Outbox[M, R], record Record[T], stage func(map[string]T)) Outbox[M, R] {
 	o.queues = notedQueues[M, T]{queueOps: o.queues, record: record, stage: stage}
 	return o
 }
@@ -303,8 +300,7 @@ type notedQueues[M, T any] struct {
 }
 
 func (q notedQueues[M, T]) saveWithRecord(save func() error) error {
-	before := q.record.Entries()
-	next := maps.Clone(before)
+	before, next := q.record.Entries(), q.record.Copy()
 	if next == nil {
 		next = map[string]T{}
 	}

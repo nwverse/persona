@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -29,13 +30,13 @@ func TestApprovalResultRelayMarkerLeavesJournalBodyAndIdentityIntact(t *testing.
 	} {
 		t.Run(tc.wantState, func(t *testing.T) {
 			entry := approvaldurable.JournalEntry{ID: id, Kind: tc.kind, Status: tc.status, Summary: summary, Result: tc.body}
-			old := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool, Text: entry.Result}
+			old := relay.Message{From: relay.ApprovalResultFrom + id, Tool: relay.AskAnswerTool, Text: entry.Result}
 			marked := old
 			marked.ApprovalResultMarker = entry.ResultMarker()
 			if marked.ApprovalResultMarker == "" || strings.Contains(marked.ApprovalResultMarker, summary) {
 				t.Fatalf("invalid display metadata: %q", marked.ApprovalResultMarker)
 			}
-			if relayMsgID("s1", marked) != relayMsgID("s1", old) {
+			if relay.MessageID("s1", marked) != relay.MessageID("s1", old) {
 				t.Fatal("markup changed the delivery identity")
 			}
 			text := relayDeliveryText(marked, quoteWords{})
@@ -49,11 +50,11 @@ func TestApprovalResultRelayMarkerLeavesJournalBodyAndIdentityIntact(t *testing.
 
 func TestApprovalRelayMatchesLegacyAndMarkedTranscript(t *testing.T) {
 	s, f := newQuietService(t)
-	msg := relayMsg{From: approvalResultFrom + "ix_test", Tool: askAnswerTool, Text: approvalResultText("ix_test", "denied", "Nothing ran.")}
+	msg := relay.Message{From: relay.ApprovalResultFrom + "ix_test", Tool: relay.AskAnswerTool, Text: approvalResultText("ix_test", "denied", "Nothing ran.")}
 	marked := msg
 	marked.ApprovalResultMarker = prompts.ApprovalResultMarker("ix_test", "denied", "approval", "")
-	for _, pending := range []relayMsg{msg, marked} {
-		for _, recorded := range []relayMsg{msg, marked} {
+	for _, pending := range []relay.Message{msg, marked} {
+		for _, recorded := range []relay.Message{msg, marked} {
 			f.setItems([]proto.Item{{Role: "user", Kind: proto.KindText, Text: relayDeliveryText(recorded, quoteWords{})}}...)
 			if arrived, err := s.relayArrived("server", "conv1", pending); !arrived || err != nil {
 				t.Fatalf("delivery not detected across marker versions: %v, %v", arrived, err)
@@ -178,7 +179,7 @@ func TestApprovalResultJournalStopsRetryingNotFoundConversation(t *testing.T) {
 	if got := storedApprovalJournal(t, ft); len(got) != 0 {
 		t.Fatalf("permanently undeliverable not_found result was retained: %+v", got)
 	}
-	waitFor(t, "the not_found result to leave the queue", func() bool { return ft.s.queuedFor("unreadable") == 0 })
+	waitFor(t, "the not_found result to leave the queue", func() bool { return ft.s.relays.QueueCount("unreadable") == 0 })
 }
 
 func TestApprovalResultJournalRetainsUncertainOutcomeForDeletedConversation(t *testing.T) {
@@ -257,10 +258,9 @@ func TestApprovalResultJournalKeepsTransientFailureForRetry(t *testing.T) {
 	if got := storedApprovalJournal(t, ft); len(got) != 0 {
 		t.Fatalf("successful durable-queue handoff was not cleaned up: %+v", got)
 	}
-	ft.s.relays.mu.Lock()
-	defer ft.s.relays.mu.Unlock()
-	if !ft.s.relayLocked(context.Background()) || len(queueIn(ft.s.relays.st.Queue, "s1")) != 1 {
-		t.Fatalf("transient result was not preserved for delivery: %+v", queueIn(ft.s.relays.st.Queue, "s1"))
+	rs := relayNow(t, ft.s)
+	if !ft.s.relays.EnsureLoaded(context.Background()) || len(rs.Queue["s1"]) != 1 {
+		t.Fatalf("transient result was not preserved for delivery: %+v", rs.Queue["s1"])
 	}
 }
 

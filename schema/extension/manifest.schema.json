@@ -475,6 +475,7 @@
         "repository_providers": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/RepositoryProviderItem"}},
         "deployment_verifiers": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/DeploymentVerifierItem"}},
         "text_lookup": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/TextLookupItem"}},
+        "people_lookup": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/PeopleLookupItem"}},
         "memory_sources": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/MemorySourceItem"}},
         "disk_offload": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/DiskOffloadItem"}},
         "web_shells": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/WebShellItem"}},
@@ -902,6 +903,30 @@
         "id": {"$ref": "#/$defs/TextLookupContributionID"},
         "name": {"type": "string", "minLength": 1, "maxLength": 80, "description": "What the dictionary is called, in a few words."},
         "languages": {"type": "array", "description": "The languages it looks up. Only \"en\" is accepted for now; omitted means [\"en\"].", "minItems": 1, "maxItems": 1, "items": {"type": "string", "enum": ["en"]}}
+      },
+      "required": ["id"]
+    },
+    "PeopleLookupContributionID": {
+      "type": "string",
+      "x-id": "PeopleLookupContributionID",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "description": "Identifies one people_lookup provider within its extension."
+    },
+    "PeopleLookupItem": {
+      "description": "A provider that resolves exact, unambiguous person identifiers in message text into inline person pills and profile cards (people_lookup.resolve, people_lookup.card; people_lookup.schema.json). Needs the program to speak the protocol.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/PeopleLookupContributionID"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 80, "description": "Short display label for this people source, shown on profile cards."},
+        "prefixes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+          "description": "Optional explicit source prefixes (for example github, lark) matched by persona://person/<prefix>/<id> links."
+        }
       },
       "required": ["id"]
     },

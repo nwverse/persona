@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/proto"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 )
 
@@ -60,7 +61,8 @@ func (s cuaSettings) backend() string {
 }
 
 // awake: a Mac it operates, or whose live screen is open, is kept awake.
-func (s cuaSettings) awake() bool   { return s.KeepAwake == nil || *s.KeepAwake }
+func (s cuaSettings) awake() bool { return s.KeepAwake == nil || *s.KeepAwake }
+
 func (h *Manager) cua() cuaSettings { return h.machineExtension(cuaExtensionID) }
 
 // machineExtension is a built-in plugin that is turned on per Mac (cua, ego): on or not, its Macs, whether to ask first.
@@ -132,7 +134,7 @@ func (h *Manager) keepComputer(m *Machine, c proto.Computer, asked time.Time) bo
 	old := m.computer
 	m.computer, m.computerAt = &c, when
 	m.mu.Unlock()
-	h.observeSkydiveStatus(m.cfg.ID, old, &c) // outside m.mu: the host resolves the machine through machinesNow
+	h.observeSkydiveStatus(m.cfg.ID, old, &c)
 	return old == nil || !sameComputer(*old, c)
 }
 
@@ -251,6 +253,7 @@ func (h *Manager) writeComputerErr(w http.ResponseWriter, r *http.Request, statu
 	body["error"] = i18n.ComputerText(l, i18n.Localize(err, l))
 	writeErrorBody(w, status, body)
 }
+
 func (h *Manager) writeComputerBodyErr(w http.ResponseWriter, r *http.Request, err error) {
 	var large *http.MaxBytesError
 	if errors.As(err, &large) {
@@ -263,6 +266,7 @@ func (h *Manager) writeComputerBodyErr(w http.ResponseWriter, r *http.Request, e
 
 // ---- the assistant's tools ----
 // Tool diagnostics below are model instructions and raw runtime output, not client interface copy.
+
 // computerTools are the assistant's tools while the plugin is on and a configured Mac serves cua.
 func (h *Manager) computerTools() []proto.Tool {
 	if !h.programModuleOn(cuaExtensionID) {
@@ -277,6 +281,7 @@ func (h *Manager) computerTools() []proto.Tool {
 	}
 	return []proto.Tool{mcpTool("computer_state"), mcpTool("computer_run")}
 }
+
 func isComputerTool(name string) bool { return name == "computer_state" || name == "computer_run" }
 
 // computerMost: the most of a tool's JSON the model gets back (a window's tree runs long; it can narrow with query).
@@ -288,6 +293,7 @@ var computerInputGuard = protectedapps.NewInputGuard()
 func (h *Manager) callComputerTool(ctx context.Context, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	return h.callComputerToolFrom(ctx, "", sessionID, name, args)
 }
+
 func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessionID, name string, args json.RawMessage) proto.ToolResult {
 	var a struct {
 		Machine     string           `json:"machine"`
@@ -480,6 +486,7 @@ func (h *Manager) callComputerToolFrom(ctx context.Context, callerMachine, sessi
 	if !lcu && a.ObserveDiff {
 		callMore = map[string]any{"diff": true}
 	}
+
 	if !lcu && tool == "run_steps" && unnamedSteps(a.App, a.Steps) && !lastLook.CanBatch(a.Steps) {
 		oneByOne := func(step json.RawMessage) protectedapps.Verdict {
 			reads.newEpoch() // the step before it ran: the screen may have changed
@@ -608,6 +615,7 @@ func (h *Manager) computerState(ctx context.Context, m *Machine, session, conver
 		if !errors.Is(err, errComputerInspectUnsupported) {
 			return proto.TextResult(err.Error(), true)
 		}
+		// Node returned unknown method: seamlessly fall back to legacy multi-hop path below.
 	}
 	visualMore := visualCallOptions(diff, zoomRegion)
 	if app == "" && pid == 0 && windowID == 0 {
@@ -771,7 +779,7 @@ func (s skydiveManagerHost) ResolveMachine(machine string) (string, bool) {
 }
 
 func (s skydiveManagerHost) SkydiveCapable(machine string) bool {
-	m := s.h.localMachine(machine)
+	m := s.machine(machine)
 	return m != nil && s.h.skydiveCapableMachine(m)
 }
 
@@ -811,6 +819,9 @@ func (s skydiveManagerHost) Backend(machine string) (string, bool, string) {
 
 func (s skydiveManagerHost) Batch(ctx context.Context, machine, session, conversation, app string, batch proto.ControlBatch) ([]byte, error) {
 	m := s.machine(machine)
+	if m == nil {
+		return nil, &skydivecore.Error{Code: skydivecore.CodeMachineNotFound, Message: "machine not found"}
+	}
 	args := map[string]any{"batch": batch}
 	if app != "" {
 		args["app"] = app

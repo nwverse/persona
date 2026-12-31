@@ -50,6 +50,92 @@ func TestSOTAConnectionConfiguredBudgets(t *testing.T) {
 	}
 }
 
+func TestSOTAConnectionCodexClientAndUndeclaredConfiguredBudgets(t *testing.T) {
+	// Codex CLI sends "codex-mcp-client" without declaring persona/toolBudgetBytes.
+	state := &sotaConnection{}
+	state.initializeBudget("codex-mcp-client", 0)
+	if b := state.clientBudget(); b.Client != assistantwire.CapabilityBudgetCodex || b.BudgetBytes != toolfold.MainSOTABudget {
+		t.Fatalf("default codex-mcp-client = %+v, want codex/%d", b, toolfold.MainSOTABudget)
+	}
+	state.initializeBudget("CODEX-MCP-CLIENT", 0)
+	if b := state.clientBudget(); b.Client != assistantwire.CapabilityBudgetCodex {
+		t.Fatalf("case-insensitive codex-mcp-client = %+v, want codex", b)
+	}
+
+	// Raising startup above MainSOTABudget with discovery unset must not be clamped back to 20 KB.
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 28_672})
+	if b := state.clientBudget(); b.Client != assistantwire.CapabilityBudgetCodex || b.BudgetBytes != 28_672 {
+		t.Fatalf("codex-mcp-client with startup 28672 = %+v, want codex/28672", b)
+	}
+	// Order independence: initializeBudget after setBudgets produces the same ceiling.
+	reordered := &sotaConnection{}
+	reordered.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 28_672})
+	reordered.initializeBudget("codex-mcp-client", 0)
+	if b := reordered.clientBudget(); b.Client != assistantwire.CapabilityBudgetCodex || b.BudgetBytes != 28_672 {
+		t.Fatalf("reordered codex-mcp-client with startup 28672 = %+v, want codex/28672", b)
+	}
+
+	// A smaller startup budget must not shrink the undeclared discovery floor below MainSOTABudget.
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 12_000})
+	if b := state.clientBudget(); b.BudgetBytes != toolfold.MainSOTABudget {
+		t.Fatalf("codex-mcp-client with startup 12000 = %+v, want %d", b, toolfold.MainSOTABudget)
+	}
+
+	// Configured discovery supplies the undeclared client's budget and caps a larger startup.
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 28_672, DiscoveryBytes: 40_000})
+	if b := state.clientBudget(); b.BudgetBytes != 40_000 {
+		t.Fatalf("codex-mcp-client with startup 28672, discovery 40000 = %+v, want 40000", b)
+	}
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 50_000, DiscoveryBytes: 30_000})
+	if b := state.clientBudget(); b.BudgetBytes != 30_000 {
+		t.Fatalf("codex-mcp-client with startup 50000, discovery 30000 = %+v, want 30000", b)
+	}
+
+	// Undeclared claude-code with startup > 40 KB and discovery unset honors startup.
+	state.initializeBudget("claude-code", 0)
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 60_000})
+	if b := state.clientBudget(); b.Client != assistantwire.CapabilityBudgetClaudeCode || b.BudgetBytes != 60_000 {
+		t.Fatalf("claude-code with startup 60000 = %+v, want claude_code/60000", b)
+	}
+
+	// Explicit client declaration is never exceeded by a larger saved startup budget.
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 28_672})
+	state.initializeBudget("antigravity-client", 26_000)
+	if b := state.clientBudget(); b.Client != assistantwire.CapabilityBudgetAntigravity || b.BudgetBytes != 26_000 {
+		t.Fatalf("antigravity declared 26000 with startup 28672 = %+v, want 26000", b)
+	}
+}
+
+func TestSOTACatalogUndeclaredClientHonorsRaisedStartupBudget(t *testing.T) {
+	state := &sotaConnection{}
+	state.initializeBudget("codex-mcp-client", 0)
+	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 28_672})
+	ctx := context.WithValue(t.Context(), sotaConnectionKey{}, state)
+	pad := `{"type":"object","properties":{"payload":{"type":"string","description":"` + string(makePad(5500)) + `"}}}`
+	tools := []map[string]any{
+		{"name": "ask_user", "description": "ask", "inputSchema": json.RawMessage(pad)},
+		{"name": "task_list", "description": "list", "inputSchema": json.RawMessage(pad)},
+		{"name": "task_get", "description": "get", "inputSchema": json.RawMessage(pad)},
+		{"name": "agent_read", "description": "read", "inputSchema": json.RawMessage(pad)},
+	}
+	snap := sotaCatalog(ctx, toolSnapshot{ToolLanguage: "en"}, toolfold.SceneMain, tools, nil)
+	var used int
+	for _, tool := range snap.Tools {
+		used += definitionSize(tool)
+	}
+	if used <= toolfold.MainSOTABudget || used > 28_672 {
+		t.Fatalf("advertised %d bytes for codex-mcp-client with startup 28672; want (%d, 28672]", used, toolfold.MainSOTABudget)
+	}
+}
+
+func makePad(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = 'a'
+	}
+	return b
+}
+
 func TestSOTACatalogHonorsConfiguredBudgets(t *testing.T) {
 	state := &sotaConnection{}
 	state.setBudgets(&assistantwire.SOTAToolBudgets{StartupBytes: 2_000, DiscoveryBytes: 60_000})

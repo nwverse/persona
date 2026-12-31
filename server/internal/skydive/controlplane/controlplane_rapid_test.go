@@ -8,7 +8,7 @@ import (
 
 	"pgregory.net/rapid"
 
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // TestRapidMachineGateNeverAllocatesUnknownMachines drives random mixes of canonical ids, name and ssh aliases and

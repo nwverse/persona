@@ -603,10 +603,11 @@ func WeatherExtension() {}`),
 	})
 }
 
-// Use installation IDs, including legacy modules, rather than matching arbitrary
-// prose or payload fields. iPhone and Feishu are existing host-side names.
+// Use installation IDs, including legacy modules and retired built-ins, rather
+// than matching arbitrary prose or payload fields. iPhone, Feishu, and retired
+// built-ins remain tracked so legacy host glue stays frozen.
 func businessIDs(t *testing.T) []string {
-	ids := []string{"iphone", "feishu"}
+	ids := []string{"iphone", "feishu", "github", "imessage"}
 	for _, pattern := range []string{"extensions/*/manifest.json", modulesDir + "/*/module.json"} {
 		files, err := filepath.Glob(filepath.Join(serverDir, pattern))
 		if err != nil {
@@ -615,6 +616,13 @@ func businessIDs(t *testing.T) []string {
 		for _, name := range files {
 			ids = append(ids, filepath.Base(filepath.Dir(name)))
 		}
+	}
+	retired, err := filepath.Glob(filepath.Join(serverDir, modulesDir, "all", "retired_manifests", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range retired {
+		ids = append(ids, strings.TrimSuffix(filepath.Base(name), ".json"))
 	}
 	return ids
 }

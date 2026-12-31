@@ -144,7 +144,7 @@ func (h mainChatHost) Compaction(ref maincompact.Ref) (bool, time.Time, time.Tim
 	return h.s.mainAutoCompact.Activity(ref)
 }
 
-func (h mainChatHost) Queued(id string) int { return h.s.queuedFor(id) }
+func (h mainChatHost) Queued(id string) int { return h.s.relays.QueueCount(id) }
 
 func (h mainChatHost) InMeetingTurn(machine, id string) bool {
 	return h.s.meetingHooks().TurnNow(machine, id)

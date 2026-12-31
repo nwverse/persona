@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,7 +97,7 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 	todo.Supervision = &Supervision{ExpectMinutes: 1}
 	agents := []proto.Session{a}
 	signals := watchSignals(todo, agents, a.UpdatedAt.Add(24*time.Hour))
-	if len(signals) != 1 || signals[0].Kind != sigStalled {
+	if len(signals) != 1 || signals[0].Kind != supervisequeue.SigStalled {
 		t.Fatalf("no watchdog evidence: %+v", signals)
 	}
 	s.projectReviewStall(ctx, signals[0], agents)
@@ -484,7 +485,7 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	still := reviewNewTask(t, s, "alpha", "todo_node_clock_stall", quiet)
 	idle := proto.Session{MachineID: quiet.MachineID, SessionID: quiet.SessionID, UpdatedAt: still.Agents[0].LinkedAt.Add(-time.Minute),
 		Status: proto.StatusWorking}
-	stall := superviseSignal{Todo: still.ID, Kind: sigStalled, Key: "stalled-since-early", Machine: quiet.MachineID, Session: quiet.SessionID}
+	stall := supervisequeue.Signal{Todo: still.ID, Kind: supervisequeue.SigStalled, Key: "stalled-since-early", Machine: quiet.MachineID, Session: quiet.SessionID}
 	s.projectReviewStall(ctx, stall, []proto.Session{idle})
 	for _, want := range [][2]string{{alpha.ID, "fast-first-turn"}, {alpha.ID, "waiting_for_owner"}, {still.ID, "stalled-since-early"}} {
 		next, ok, err := store.NextProjectReview(ctx, string(target))

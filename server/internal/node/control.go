@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -65,7 +66,7 @@ func newUUID() string {
 // herdr pane_not_found resync+recycle recovery and may invoke startOnce a second time on a recovered server.
 func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType string, options ...modelExecution) (started *proto.Session, startErr error) {
 	if id := cmp.Or(resume, newID); id != "" {
-		// Until its process is listed, a read of it is an empty page (startingSession): a Resume keeps the record's
+		// Until its process is listed, a read of it is an empty page (StartingSession): a Resume keeps the record's
 		// first start time, and its transcript may be gone (healClaudeRefusalTranscript) or never written (#11450).
 		drop := n.startsBegun.begin(id, n.startWait())
 		defer func() {
@@ -1138,7 +1139,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	}
 	paneGone := false
 	if cause == proto.StopUser {
-		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
+		if err := n.SaveStopCause(ctx, id, proto.StopUser); err != nil {
 			return err
 		}
 		defer n.state.Stopped(id, proto.StopUser)
@@ -1157,7 +1158,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 			}
 		}
 		if mine {
-			_, err := n.closeAfterExit(ctx, id, st, before)
+			_, err := n.reclaimer().AfterExit(ctx, id, st, before)
 			if err == nil {
 				n.readonlyReports.Make().RevokeSession(id)
 			}
@@ -1175,7 +1176,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	}
 	confirmGone := func() error {
 		paneGone = true
-		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
+		if err := n.reclaimer().ConfirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
 			return err
 		}
 		n.readonlyReports.Make().RevokeSession(id)
@@ -1187,7 +1188,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		}
 	}
 	if ref.Kind == host.Herdr {
-		if err := nodekit.SaveTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id, n.dir, writeFileAtomic); err != nil {
+		if err := reclaim.SaveTerminalTail(ctx, n.hosts.Get(host.Herdr), ref, id, n.dir, writeAtomic); err != nil {
 			if herdr.IsPaneNotFound(err) {
 				return confirmGone()
 			}
@@ -1211,7 +1212,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 func (n *Node) exitAgent(ctx context.Context, id string) error {
 	// Recorded as an exit, not the user's Stop: the session ended (the owner's close-on-end setting, #10355, closes
 	// its terminal; a Stop keeps it). Neither permits a supervisor resume.
-	if err := n.saveStopCause(ctx, id, proto.StopExit); err != nil {
+	if err := n.SaveStopCause(ctx, id, proto.StopExit); err != nil {
 		return err
 	}
 	defer n.state.Stopped(id, proto.StopExit)

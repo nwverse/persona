@@ -87,6 +87,12 @@ func (s *marketRecordingStore) Extensions(context.Context) ([]extension.Record, 
 	return slices.Collect(maps.Values(s.rows)), nil
 }
 
+func (s *marketRecordingStore) HasUninstallStopShell(ctx context.Context, id string) (bool, error) {
+	var stopped bool
+	_, err := s.Setting(ctx, "migrations.builtin_stop_shell."+id, &stopped)
+	return stopped, err
+}
+
 func (s *marketRecordingStore) PutExtension(_ context.Context, r extension.Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

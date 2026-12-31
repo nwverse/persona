@@ -8,7 +8,7 @@ import (
 
 	"pgregory.net/rapid"
 
-	skydive "github.com/nwverse/persona/server/internal/skydive"
+	skydive "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // TestRapidInterleavedTransitionsPreserveSafetyInvariants drives random interleavings of lease grants, mode changes,

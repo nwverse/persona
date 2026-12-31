@@ -73,8 +73,10 @@ ci_run_step() {
                 if expanded:
                     for module in ("screen-share", "phone-extra", "lark"):
                         (modules / module).mkdir()
-                    for extension in ("github", "imessage", "mail", "recording"):
+                    for extension in ("github", "imessage", "recording"):
                         (root / "server/extensions" / extension).mkdir()
+                    (root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
+                    (root / "server/internal/modules/all/mail.go").write_text("package all\n")
                 with self.subTest(expanded=expanded):
                     together = actual_checks(trace("server.sh", "all"))
                     remote = [row for lane in checks for row in trace("server.sh", lane, tests="0")]

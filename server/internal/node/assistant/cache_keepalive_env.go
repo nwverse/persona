@@ -13,6 +13,8 @@ import (
 	"golang.org/x/net/http/httpproxy"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 )
 
 // Wave 12-2 cache-keepalive proxy environment helpers. These functions carry
@@ -122,14 +124,10 @@ type CacheSettingsDoc interface {
 	Marshal() ([]byte, error)
 }
 
-// CacheSettingsPort is the node-side access to launcher settings and the
-// root proxy-list seams.
+// CacheSettingsPort is the node-side access to reading and writing launcher settings files.
 type CacheSettingsPort interface {
-	SettingsArgIndex(argv []string) (path string, index int)
 	ReadSettings(arg string) (CacheSettingsDoc, error)
 	WriteModelSettings(dir, kind string, out []byte) (string, error)
-	AddNoProxy(ours string, lookup func(string) string) (upper, lower string)
-	MergeNoProxy(a, b string) string
 }
 
 type cacheSettingsDoc struct {
@@ -202,7 +200,7 @@ func cacheEnvValue(env []string, k string) string {
 // preserves shell-only NO_PROXY entries for launchers that follow the shell's
 // proxy instead of pinning their own bypass list.
 func ApplyCacheProxyNoProxy(port CacheSettingsPort, argv, env, clear []string, noProxyMerge map[string]string, nodeDir string, lookup func(string) string) ([]string, []string, error) {
-	path, index := port.SettingsArgIndex(argv)
+	path, index := mprobe.SettingsArgIndex(argv)
 	if path == "" || filepath.Dir(path) != filepath.Join(nodeDir, "launcher-settings") {
 		return argv, env, nil
 	}
@@ -213,7 +211,7 @@ func ApplyCacheProxyNoProxy(port CacheSettingsPort, argv, env, clear []string, n
 	if !IsLoopbackBaseURL(settings.BaseURL()) {
 		return argv, env, nil
 	}
-	upper, lower := port.AddNoProxy(CacheProxyLoopbackNoProxy, func(k string) string { return cacheEnvValue(env, k) })
+	upper, lower := modelswitch.AddNoProxy(CacheProxyLoopbackNoProxy, func(k string) string { return cacheEnvValue(env, k) })
 	env = identity.Environment(env, "NO_PROXY="+upper, "no_proxy="+lower)
 
 	inheritsShellNoProxy := noProxyMerge != nil || !slices.Contains(clear, "NO_PROXY")
@@ -244,7 +242,7 @@ func ApplyCacheProxyNoProxy(port CacheSettingsPort, argv, env, clear []string, n
 		if noProxyMerge == nil && cur != "" && cur != CacheProxyLoopbackNoProxy {
 			continue
 		}
-		if next := port.MergeNoProxy(cur, shellVal); next != cur {
+		if next := modelswitch.MergeNoProxy(cur, shellVal); next != cur {
 			settings.SetEnvString(key, next)
 			changed = true
 		}

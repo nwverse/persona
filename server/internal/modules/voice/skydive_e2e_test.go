@@ -9,7 +9,8 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/skydive/voicewire"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 )
 
 func skydiveRealtimePlugin(t *testing.T, hub *fakeHub) (*Plugin, *fakeUpstream) {
@@ -73,9 +74,9 @@ func TestSkydiveRealtimeEndToEndFakeWire(t *testing.T) {
 	}}
 	a, conv := openCallForTest(t, pl, start, false)
 	a.until(ofType("ready"))
-	waitFor(t, "skydive call negotiated", func() bool { return conv.skydiveCall() != nil })
-	sk := conv.skydiveCall()
-	if sk.Capabilities().Provider != skydiveProviderRealtime {
+	waitFor(t, "skydive call negotiated", func() bool { return conv.skydive.Load() != nil })
+	sk := conv.skydive.Load()
+	if sk.Capabilities().Provider != skydivecore.ProviderRealtime {
 		t.Fatalf("provider = %q", sk.Capabilities().Provider)
 	}
 	// The negotiated session.update carried the Skydive options.
@@ -178,7 +179,7 @@ func TestSkydiveEmergencyStopCancelsInFlightBatch(t *testing.T) {
 	}}
 	a, conv := openCallForTest(t, pl, start, false)
 	a.until(ofType("ready"))
-	waitFor(t, "skydive call negotiated", func() bool { return conv.skydiveCall() != nil })
+	waitFor(t, "skydive call negotiated", func() bool { return conv.skydive.Load() != nil })
 
 	hold := make(chan struct{})
 	hub.mu.Lock()
@@ -209,18 +210,18 @@ func TestSkydiveEmergencyStopCancelsInFlightBatch(t *testing.T) {
 }
 
 func TestSkydiveProtectedAppAndSecretRefusedLocally(t *testing.T) {
-	sk := newSkydiveCall(skydiveCapabilities{Provider: skydiveProviderFake, Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true},
-		true, "autopilot", 5, 2, defaultVideoLimits(), nil)
+	sk := skydivectl.NewCall(skydivecore.Capabilities{Provider: skydivecore.ProviderFake, Video: true, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true},
+		true, "autopilot", 5, 2, skydivectl.DefaultVideoLimits(), nil)
 	if err := sk.AuthorizeBatch(5, 2); err != nil {
 		t.Fatalf("active lease should authorize: %v", err)
 	}
 	// Protected app refusal.
 	protected := `{"machine_id":"mac-1","app":"System Settings","batch":{"approval_revision":2,"lease_epoch":5,"tree_revision":1,"total_timeout_ms":5000,"steps":[{"kind":"find","query":"Continue"}]}}`
-	if err := voicewire.ValidateBatch("System Settings", protoBatchFromJSON(t, protected), voiceProtectedApp); err == nil {
+	if err := skydivectl.ValidateBatch("System Settings", protoBatchFromJSON(t, protected)); err == nil {
 		t.Fatal("protected app batch must be refused")
 	}
 	secret := `{"machine_id":"mac-1","batch":{"approval_revision":2,"lease_epoch":5,"tree_revision":1,"total_timeout_ms":5000,"steps":[{"kind":"find","query":"op://vault/item/password"}]}}`
-	if err := voicewire.ValidateBatch("", protoBatchFromJSON(t, secret), voiceProtectedApp); err == nil {
+	if err := skydivectl.ValidateBatch("", protoBatchFromJSON(t, secret)); err == nil {
 		t.Fatal("secret reference batch must be refused")
 	}
 	// Stale lease epoch fails closed.
@@ -232,7 +233,7 @@ func TestSkydiveProtectedAppAndSecretRefusedLocally(t *testing.T) {
 
 func protoBatchFromJSON(t *testing.T, args string) (batch proto.ControlBatch) {
 	t.Helper()
-	var in skydiveControlArgs
+	var in skydivecore.ControlArgs
 	if err := json.Unmarshal([]byte(args), &in); err != nil {
 		t.Fatal(err)
 	}

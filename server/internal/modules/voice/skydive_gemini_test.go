@@ -3,14 +3,17 @@ package voice
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
-	"github.com/nwverse/persona/server/internal/skydive/voicewire"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
-// geminiLiveWire is the incremental Gemini Live adapter hook. It is not yet a user-selectable dialect; it is a
-// test-only wire implementing the Skydive interfaces so a provider can be enabled without a production dialect.
+// ---- Gemini Live (third provider, incremental adapter hook) ----
+
+// geminiLiveWire is the incremental Gemini Live adapter hook. It is not yet a user-selectable dialect; it implements
+// the wire and Skydive interfaces so a provider can be enabled without changing the model-neutral contract.
 type geminiLiveWire struct{}
 
 func (geminiLiveWire) url(base, _ string) (string, error) { return base, nil }
@@ -112,18 +115,66 @@ func (geminiLiveWire) decode(raw []byte) []event {
 	return out
 }
 
-func (geminiLiveWire) SkydiveCapabilities() skydiveCapabilities {
-	return voicewire.GeminiCapabilities()
+func (geminiLiveWire) skydiveCapabilities() skydivecore.Capabilities {
+	return skydivecore.Capabilities{Provider: skydivecore.ProviderGemini, Video: true, FunctionCalling: true,
+		ToolResult: true, Interruption: true, Mode: true}
 }
-func (geminiLiveWire) VideoCapabilities() videoWireCaps      { return voicewire.GeminiVideoCapabilities() }
-func (geminiLiveWire) VideoFrame(f screenFrame) (any, error) { return voicewire.GeminiVideoFrame(f) }
-func (geminiLiveWire) FunctionCall(c typedFunctionCall) (any, error) {
-	return voicewire.GeminiFunctionCall(c)
+
+func (geminiLiveWire) videoCapabilities() skydivecore.VideoWireCaps {
+	return skydivecore.VideoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 2,
+		Formats: []skydivecore.VideoFormat{skydivecore.VideoFormatJPEG}}
 }
-func (geminiLiveWire) ToolResult(r typedToolResult) ([]any, error) {
-	return voicewire.GeminiToolResult(r)
+
+func (geminiLiveWire) videoFrame(f skydivecore.ScreenFrame) (any, error) {
+	if len(f.Data) == 0 || !f.Format.Valid() {
+		return nil, errors.New("invalid video frame")
+	}
+	mime := "image/jpeg"
+	if f.Format == skydivecore.VideoFormatPNG {
+		mime = "image/png"
+	}
+	return map[string]any{"realtimeInput": map[string]any{"mediaChunks": []any{map[string]any{
+		"mimeType": mime, "data": base64.StdEncoding.EncodeToString(f.Data),
+	}}}}, nil
 }
-func (geminiLiveWire) Interrupt(i interruption) []any { return voicewire.GeminiInterrupt(i) }
-func (geminiLiveWire) Mode(m skydivecore.Mode) (any, error) {
-	return voicewire.GeminiMode(m)
+
+func (geminiLiveWire) functionCall(c skydivecore.FunctionCall) (any, error) {
+	if c.CallID == "" || c.Name == "" {
+		return nil, errors.New("function call requires call_id and name")
+	}
+	var args any = map[string]any{}
+	if strings.TrimSpace(c.Arguments) != "" {
+		_ = json.Unmarshal([]byte(c.Arguments), &args)
+	}
+	return map[string]any{"toolCall": map[string]any{"functionCalls": []any{map[string]any{
+		"id": string(c.CallID), "name": c.Name, "args": args,
+	}}}}, nil
+}
+
+func (w geminiLiveWire) toolResult(r skydivecore.ToolResult) ([]any, error) {
+	if r.CallID == "" {
+		return nil, errors.New("tool result requires call_id")
+	}
+	return w.reply(string(r.CallID), r.Output, r.Final, ""), nil
+}
+
+func (geminiLiveWire) interrupt(i skydivecore.Interruption) []any {
+	frames := []any{map[string]any{"realtimeInput": map[string]any{"audioStreamEnd": true}}}
+	if i.Kind == skydivecore.InterruptHumanPreempt || i.Kind == skydivecore.InterruptEmergencyStop {
+		frames = append(frames, map[string]any{"clientContent": map[string]any{
+			"turns":        []any{},
+			"turnComplete": false,
+		}, "metadata": map[string]any{"skydive_interrupt": string(i.Kind)}})
+	}
+	return frames
+}
+
+func (geminiLiveWire) mode(m skydivecore.Mode) (any, error) {
+	if !m.Valid() {
+		return nil, errors.New("invalid skydive mode")
+	}
+	return map[string]any{"clientContent": map[string]any{
+		"turns":        []any{},
+		"turnComplete": false,
+	}, "metadata": map[string]any{"skydive_mode": string(m)}}, nil
 }

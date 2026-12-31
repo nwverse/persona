@@ -27,9 +27,9 @@ state transitions, route scopes, capability negotiation and synchronous cancella
 state machine out would duplicate the invariant or weaken the safety boundary.
 
 Q3 — Does this hardcode one channel, one vendor or one vertical workflow?
-No. The shared state machine and wire types live in domain-neutral contract/controller packages, the voice wire
-is model-neutral with ordered provider adapters, and the hub seam reuses the existing `ControlBatch` channel. The
-core addition is the cross-surface safety interlock, not a vendor-specific integration.
+No. The shared state machine and wire types live in domain-neutral contract and controller packages, the voice
+wire is model-neutral with ordered provider adapters, and the hub seam reuses the existing `ControlBatch` channel.
+The core addition is the cross-surface safety interlock, not a vendor-specific integration.
 
 ## Module isolation and control channel
 
@@ -40,9 +40,9 @@ tools go through the hub HTTP API and the extension manager's thin seam into the
    `tree_revision`.
 2. The voice extension validates the batch locally and posts it to
    `POST /api/v1/machines/{mid}/skydive/batch` (extension scope `agents.control`).
-3. The manager control plane (`server/internal/skydive/controlplane`) checks the state machine bindings, the node capability
-   bits and the protected-app policy, then calls the existing `computer.call` `batch` path on the `persona_native`
-   backend.
+3. The manager control plane (`server/internal/skydive/controlplane`) checks the state machine bindings, the node
+   capability bits and the protected-app policy, then calls the existing `computer.call` `batch` path on the
+   `persona_native` backend.
 4. The node's native control kernel re-checks the lease epoch, approval revision, tree revision, protected apps and
    HID arbiter before every step.
 
@@ -58,9 +58,9 @@ The channel preserves these boundaries fail-closed:
 
 ## Model-neutral wire interfaces
 
-The model-neutral voice wire interfaces and provider helpers live in `server/internal/skydive/voicewire` (a pure
-contract package); the per-call state and bounded video adapter live in `server/internal/skydive/voicecall` (a leaf
-library). The optional interfaces extend the voice module's `quietContextWire`, `heardWire` and `typedWire`:
+The wire types live in `server/internal/skydive/contract`, the per-call state machine and bounded video input live
+in `server/internal/skydive/controller`, and the provider adapters live beside the voice wires. The optional
+interfaces extend the voice module's `quietContextWire`, `heardWire` and `typedWire`:
 
 - `VideoInputWire`: adaptive screen-frame input. `VideoInput` enforces size, dimension, format and rate caps and
   uses a bounded drop-oldest queue; backpressure steps the adaptive frame rate down toward its floor and a quiet
@@ -77,13 +77,14 @@ Provider adapters are added in the agreed order:
    interruption cancellation and mode updates.
 2. **Volcengine Seed Realtime** (`volcWire`): explicit capability negotiation in `session.create` only when the
    call opts in, so ordinary audio sessions keep their exact frame shape.
-3. **Gemini Live** (`geminiLiveWire`, test-only): incremental adapter hook with capability bits; it is not a
-   selectable dialect yet.
+3. **Gemini Live** (`geminiLiveWire`): incremental adapter hook with capability bits; it is not a selectable
+   dialect yet.
 4. **Fake wire** (`fakeWire`): end-to-end tests exercise the full loop without a provider.
 
 ## State machine
 
-The shared state machine lives in `server/internal/skydive` and is safe for concurrent use:
+The shared state machine lives in `server/internal/skydive/controller` (with wire types in
+`server/internal/skydive/contract`) and is safe for concurrent use:
 
 - **Co-pilot** (`running`): assistive mode; the model may propose batches, but no batch executes outside
   Autopilot. The owner stays in the loop.

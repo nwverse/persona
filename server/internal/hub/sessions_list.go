@@ -116,7 +116,7 @@ func (h *Hub) indexSessionsLocked(mid string, list []proto.Session, encoded []se
 func (h *Hub) indexKeptLocked(m *Machine) {
 	kept := m.keptSessions()
 	owner := h.machineOwner(m.cfg.ID)
-	shown := h.shown(m.cfg.ID, kept)
+	shown := h.deletions().Shown(m.cfg.ID, kept)
 	h.indexStampedLocked(m.cfg.ID, shown, true, owner, m.encodeKept(shown, owner, m.rawsFor(kept)))
 }
 
@@ -163,7 +163,7 @@ func (p *shownSessions) lists(h *Hub, mid, sid string) bool {
 	ids, read := (*p)[mid]
 	if !read {
 		if m := h.localMachine(mid); m != nil {
-			shown := h.shown(mid, m.keptSessions())
+			shown := h.deletions().Shown(mid, m.keptSessions())
 			ids = make(map[string]struct{}, len(shown))
 			for i := range shown {
 				ids[shown[i].SessionID] = struct{}{}

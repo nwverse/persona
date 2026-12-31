@@ -105,15 +105,19 @@ SERVER = {
             "title": "Module gate sample recording", "complete": True, "kind": "note",
             "segments": [{"start": 0, "end": 5, "text": "A made-up sample line for the module gate."}]}]],
     },
-    "github": {"connectors": ["github"], "routes": ["/api/v1/connectors/github/auth"]},
-    "imessage": {"extensions": ["imessage"]},
+    # Bundled server/extensions/github was retired (#51770); live GitHub runs through standalone extensions/github.
+    "github": {},
+    # Bundled server/extensions/imessage was retired (#51770); live Messages runs through standalone extensions/imessage.
+    "imessage": {},
     # Lark: its parts are the bot's client (internal/botport), the lark-cli adapter (internal/cliport) and the assistant's
     # Feishu layer (internal/larkhost), none with a route or list entry of its own. The bot's settings
     # (/api/v1/bots/feishu) are the extension host's and answer in every build (binding and starting are what is refused
     # without the module), and the lark-cli connector exists only where lark.cli is configured, which the test hub is not.
     # So what the gate sees of it is its hello flag and the manager's module list. The web app gates nothing on it.
     "lark": {},
-    "mail": {"connectors": ["mail"], "extensions": ["mail"], "routes": ["/api/v1/mail/accounts"]},
+    # Bundled server/extensions/mail was retired (#51770); live Mail runs through the standalone official
+    # extensions/mail package while mailMetadata preserves the module.mail feature flag and Settings target.
+    "mail": {},
     # its sessions run on the computers (internal/modules/all/node): nothing on the manager but its flag
     "screen-share": {},
     # The ego browser program moved into computer-use (W8-2a): the manager contributes only its manifest and hello

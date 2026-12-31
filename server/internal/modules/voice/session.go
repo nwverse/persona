@@ -7,7 +7,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 	"slices"
 	"strings"
 	"sync"
@@ -71,7 +72,8 @@ type conversation struct {
 	toneConv string
 	toneLast toneStyle
 	// skydive is the call's opt-in co-pilot state; nil for calls that did not negotiate Skydive.
-	skydive         atomic.Pointer[skydiveCall]
+	skydive atomic.Pointer[skydivectl.Call]
+	// skydivePollDone is closed when the independent hub-state poll goroutine has exited (under mu).
 	skydivePollDone chan struct{}
 	// meeting: a meeting call (meeting.go), set by negotiate before anything else runs; nil for any other. Its fields
 	// are under mu. dictation is an unbound, text-only session (dictation.go): it keeps protocol 1's internal shape so
@@ -423,15 +425,13 @@ func (c *conversation) begin(calls []string) error {
 	}
 	w := newWire(p.Dialect)
 	if start.Skydive != nil && start.Skydive.Enabled && !c.dictation && c.meeting == nil {
-		req := skydiveRequest{Video: start.Skydive.Video, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true}
+		req := skydivecore.Request{Video: start.Skydive.Video, FunctionCalling: true, ToolResult: true, Interruption: true, Mode: true}
 		caps, err := negotiateSkydive(w, req)
 		if err != nil {
 			return err
 		}
-		sk := newSkydiveCall(caps, req.Video, start.Skydive.Mode, start.Skydive.LeaseEpoch,
-			start.Skydive.ApprovalRevision, defaultVideoLimits(), func(kind skydivecore.InterruptKind) {
-				c.handleSkydiveInterrupt(kind)
-			})
+		sk := skydivectl.NewCall(caps, req.Video, start.Skydive.Mode, start.Skydive.LeaseEpoch,
+			start.Skydive.ApprovalRevision, skydivectl.DefaultVideoLimits(), c.handleSkydiveInterrupt)
 		c.skydive.Store(sk)
 		c.startSkydivePolling(sk)
 	}
@@ -709,7 +709,7 @@ func (c *conversation) shutdown() {
 		c.logf("%s", listened)
 	}
 	c.logf("conversation closed %s", c.summary(lines))
-	if sk := c.skydiveCall(); sk != nil {
+	if sk := c.skydive.Load(); sk != nil {
 		sk.Stop()
 	}
 	if archive != nil {

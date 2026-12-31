@@ -8,13 +8,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Wave 12-2 segment turn and interrupt decisions. The node root keeps process
-// and runtime lookup, lock ordering and the rpc.Error wire construction; these
-// functions own the refusal state machine behind W122InterruptDeps.
+// Turn verification and interrupt confirmation share the same session queues as retirement.
 
 const (
 	W122InterruptConfirmationTTL = 2 * time.Minute
@@ -120,25 +119,29 @@ func (s W122InterruptSettled) MarshalJSON() ([]byte, error) {
 	}{Settled: s.settled, Status: s.status})
 }
 
-// W122InterruptDeps lists the node operations the turn and interrupt flows use. The record reader is the only
-// record port here; interrupts never take a write function or a store lock.
-type W122InterruptDeps interface {
-	SegmentReader
-	W122InterruptProcess(id string) (*Process, bool)
-	W122InterruptRuntimeSessionID(id string) bool
-	W122InputIdle(id string) bool
-	W122RuntimeState(id string) W122SegmentRuntimeState
-	W122ActiveCompaction(id string) bool
-	W122SegmentHasInteraction(id string) bool
-	W122WritesTryTake(id string) (func(), bool)
-	W122LifeTryTake(id string) (func(), bool)
+// SegmentTurns checks both the persisted epoch and the native thread identity.
+type SegmentTurns struct {
+	ops       Segments
+	rows      SegmentReader
+	runtimeID func(string) bool
+}
+
+func (d Segments) Turns(rows SegmentReader, runtimeID func(string) bool) SegmentTurns {
+	return SegmentTurns{d, rows, runtimeID}
+}
+
+// Session reads the process and recovery in the same order as a turn failure.
+func (rs *Recoveries) Session(o *Owner, id string) (*Process, bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return o.Session(id), rs.byID[id] != nil
 }
 
 // W122SegmentTurn computes the interruptibility state for one conversation.
-func W122SegmentTurn(d W122InterruptDeps, id string) (*CodexConn, W122InterruptTurnState) {
+func W122SegmentTurn(d SegmentTurns, id string) (*CodexConn, W122InterruptTurnState) {
 	state := NewW122InterruptTurnState(proto.StatusUnknown, "", nil, W122InterruptTurnUnverified())
 	var conn *CodexConn
-	p, recovering := d.W122InterruptProcess(id)
+	p, recovering := d.ops.recoveries.Session(d.ops.owner, id)
 	switch {
 	case p != nil && p.Attributable():
 		p.mu.Lock()
@@ -177,19 +180,20 @@ func W122SegmentTurn(d W122InterruptDeps, id string) (*CodexConn, W122InterruptT
 			state = w122InterruptNonCodexState(status, p.compacting, p.manual, p.writesHeldLocked())
 		}
 		p.mu.Unlock()
-		if state.Status() != proto.StatusBlocked && !state.Reason().Refused() && !d.W122InputIdle(id) {
+		if state.Status() != proto.StatusBlocked && !state.Reason().Refused() && !d.ops.inputIdle(id) {
 			state = NewW122InterruptTurnState(state.Status(), state.TurnID(), state.ExpiresAt(), W122InterruptBusy())
 		}
 	default:
-		rt := d.W122RuntimeState(id)
+		rt := d.ops.activity.SegmentRuntime(id)
 		if rt.present {
 			row := rt.row
+			_, compacting := d.ops.activity.SegmentPending(id)
 			switch {
 			case row.Status == proto.StatusBlocked:
 				state = NewW122InterruptTurnState(proto.StatusBlocked, "", nil, W122InterruptInteraction())
 			case row.Status == proto.StatusWorking || recovering || rt.turn:
 				state = NewW122InterruptTurnState(proto.StatusWorking, "", nil, W122InterruptTurnUnverified())
-			case row.Starting || proto.HasQueuedInput(row) || d.W122ActiveCompaction(id) || !d.W122InputIdle(id):
+			case row.Starting || proto.HasQueuedInput(row) || compacting || !d.ops.inputIdle(id):
 				state = NewW122InterruptTurnState(cmp.Or(row.Status, proto.StatusUnknown), "", nil, W122InterruptBusy())
 			case len(row.Background) > 0 || W122InterruptRowSubagentRunning(row) || rt.works:
 				state = NewW122InterruptTurnState(cmp.Or(row.Status, proto.StatusIdle), "", nil, W122InterruptBackground())
@@ -204,18 +208,18 @@ func W122SegmentTurn(d W122InterruptDeps, id string) (*CodexConn, W122InterruptT
 				// A local process still registered in the process directory but not attributable (e.g. exiting) fails closed.
 			case recovering:
 				state = NewW122InterruptTurnState(proto.StatusWorking, "", nil, W122InterruptTurnUnverified())
-			case !d.W122InputIdle(id):
+			case !d.ops.inputIdle(id):
 				state = NewW122InterruptTurnState(proto.StatusWorking, "", nil, W122InterruptBusy())
 			default:
-				if !d.W122InterruptRuntimeSessionID(id) {
-					if d.SegmentState(id).Found() {
+				if !d.runtimeID(id) {
+					if d.rows.SegmentState(id).Found() {
 						state = NewW122InterruptTurnState(proto.StatusIdle, "", nil, W122InterruptNoRefusal())
 					}
 				}
 			}
 		}
 	}
-	if state.Status() == proto.StatusBlocked || d.W122SegmentHasInteraction(id) {
+	if pending, _ := d.ops.activity.SegmentPending(id); state.Status() == proto.StatusBlocked || pending {
 		state = NewW122InterruptTurnState(proto.StatusBlocked, state.TurnID(), state.ExpiresAt(), W122InterruptInteraction())
 	}
 	if state.Status() == proto.StatusWorking && state.TurnID() != "" && !state.Reason().Refused() {
@@ -246,7 +250,7 @@ type w122InterruptRequest struct {
 
 // W122SegmentInterrupt performs the assistant.segment.turn/interrupt RPC. live refuses a running
 // process whose directory is not verified as its conversation's.
-func W122SegmentInterrupt(d W122InterruptDeps, ctx context.Context, method string, raw json.RawMessage, live func(Ref) error) (any, error) {
+func W122SegmentInterrupt(d SegmentTurns, ctx context.Context, method string, raw json.RawMessage, live func(Ref) error) (any, error) {
 	var req w122InterruptRequest
 	if json.Unmarshal(raw, &req) != nil || req.SessionID == "" {
 		return nil, errors.New("a segment session ID is required")
@@ -263,20 +267,20 @@ func W122SegmentInterrupt(d W122InterruptDeps, ctx context.Context, method strin
 		_, state := W122SegmentTurn(d, id)
 		return nil, state.refusal(ctx, W122InterruptBusy())
 	}
-	unlock, ok := d.W122WritesTryTake(id)
+	unlock, ok := d.ops.sessions.Execution().Writes().TryTake(id)
 	if !ok {
 		return busy()
 	}
 	defer unlock()
-	life, ok := d.W122LifeTryTake(id)
+	life, ok := d.ops.sessions.Life().TryTake(id)
 	if !ok {
 		return busy()
 	}
 	defer life()
-	if err := W122SegmentEpochRefusal(ctx, d, id, req.Epoch, false); err != nil {
+	if err := W122SegmentEpochRefusal(ctx, d.rows, id, req.Epoch, false); err != nil {
 		return nil, err
 	}
-	if st := d.SegmentState(id); st.Found() && st.Retired() {
+	if st := d.rows.SegmentState(id); st.Found() && st.Retired() {
 		return nil, segmentStaleError(ctx, true)
 	}
 	validate := func(state W122InterruptTurnState, conn *CodexConn) error {
@@ -286,7 +290,7 @@ func W122SegmentInterrupt(d W122InterruptDeps, ctx context.Context, method strin
 			return state.refusal(ctx, W122InterruptConfirmExpired())
 		case state.Reason().Refused():
 			return state.refusal(ctx, state.Reason())
-		case !d.W122InputIdle(id):
+		case !d.ops.inputIdle(id):
 			return state.refusal(ctx, W122InterruptBusy())
 		case conn == nil:
 			return state.refusal(ctx, W122InterruptTurnUnverified())
@@ -334,7 +338,7 @@ func W122SegmentInterrupt(d W122InterruptDeps, ctx context.Context, method strin
 }
 
 // W122WaitSegmentInterrupt polls until the native turn settles.
-func W122WaitSegmentInterrupt(d W122InterruptDeps, ctx context.Context, id string, conn *CodexConn, turnID string) (any, error) {
+func W122WaitSegmentInterrupt(d SegmentTurns, ctx context.Context, id string, conn *CodexConn, turnID string) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, W122InterruptWaitTimeout)
 	defer cancel()
 	tick := time.NewTicker(w122InterruptTick)
@@ -353,4 +357,18 @@ func W122WaitSegmentInterrupt(d W122InterruptDeps, ctx context.Context, id strin
 		case <-tick.C:
 		}
 	}
+}
+
+// CompanionRest accepts a stale unknown status only if no external terminal holds the session.
+func CompanionRest(status string, held func() bool) (string, bool) {
+	if status != proto.StatusUnknown && !steerrest.AtRest(status) {
+		return "", false
+	}
+	if held() {
+		return "", false
+	}
+	if status == proto.StatusUnknown {
+		status = proto.StatusIdle
+	}
+	return status, true
 }

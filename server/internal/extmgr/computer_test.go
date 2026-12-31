@@ -3,45 +3,54 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/mcpwait"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // fakeNoLock and fakeCursor are what each fake Mac (computerMac) was told by computer.nolock and computer.cursor, by
+// machine id.
 var (
 	fakeNoLockMu sync.Mutex
 	fakeNoLock   = map[string][]bool{}
 	fakeCursor   = map[string][]bool{}
 	// fakeWindows and fakeApps answer list_windows and list_apps on a fake Mac when set (#4336): fakeWindows is
+	// given how many run_steps calls that Mac has had, so a window can come up partway through a call.
 	fakeWindows = map[string]func(runs int) string{}
 	fakeApps    = map[string]string{}
 	// fakeScreen answers list_apps and list_windows on a fake Mac when set (computer_reads_test.go), by how many
+	// list_apps and list_windows that Mac was asked before; it comes before fakeWindows and fakeApps.
 	fakeScreen = map[string]func(tool string, reads int) string{}
 	// fakeEnded are the session labels Cua Driver ended on a fake Mac (#7590): every call under one is refused as Cua
+	// Driver refuses it, until start_session.
 	fakeEnded = map[string]map[string]bool{}
+	// fakeStage answers secret.stage on a fake Mac when set (a computer_run fill, computer_secrets_test.go).
 	fakeStage = map[string]func(json.RawMessage) (any, error){}
 )
 
 // computerCall is one computer.call a fake node got.
 type computerCallSeen struct {
-	Session     string                    `json:"session"`
-	Tool        string                    `json:"tool"`
-	Args        map[string]any            `json:"args"`
-	KeepAwake   bool                      `json:"keep_awake"`
-	ClickSound  string                    `json:"click_sound"`
-	CallID      string                    `json:"call_id"`
-	WaitMachine string                    `json:"wait_machine"`
-	Secrets     *proto.ComputerSecretFill `json:"secrets"`
+	Session     string         `json:"session"`
+	Tool        string         `json:"tool"`
+	Args        map[string]any `json:"args"`
+	KeepAwake   bool           `json:"keep_awake"`
+	ClickSound  string         `json:"click_sound"`
+	CallID      string         `json:"call_id"`
+	WaitMachine string         `json:"wait_machine"`
+	// Secrets are a fill's (computer_secrets.go): the ticket and the references, never a value.
+	Secrets *proto.ComputerSecretFill `json:"secrets"`
 }
 
 // computerMac is a Mac whose node answers computer.status and computer.call as a node with Cua Driver set up does, and
+// says which it was asked.
 func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuses int, calls []computerCallSeen)) {
 	t.Helper()
 	builtin := fakeNodesBuiltin
@@ -189,6 +198,7 @@ func computerMac(t *testing.T, h *Manager, id string) (*Machine, func() (statuse
 		return statuses, append([]computerCallSeen(nil), calls...)
 	}
 }
+
 func toolNames(tools []proto.Tool) string {
 	var names []string
 	for _, t := range tools {
@@ -207,6 +217,7 @@ func TestComputerExtensionIsOffUntilTurnedOnForAMachine(t *testing.T) {
 	box := newMachine(h, MachineConfig{ID: "box", Name: "box"})
 	box.online, box.info = true, proto.NodeInfo{OS: "linux"}
 	h.machines, h.byID["box"] = append(h.machines, box), box
+
 	if p := h.extensions.reg.Get(cuaExtensionID); p == nil || p.Record.Enabled {
 		t.Fatalf("the built-in plugin is there and off: %+v", p)
 	}
@@ -220,6 +231,7 @@ func TestComputerExtensionIsOffUntilTurnedOnForAMachine(t *testing.T) {
 	if n, _ := seen(); n != 0 {
 		t.Fatal("the node is not asked while the plugin is off")
 	}
+
 	if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +247,7 @@ func TestComputerExtensionIsOffUntilTurnedOnForAMachine(t *testing.T) {
 	if code, _ := call(t, mux, "PUT", "/api/v1/machines/box/computer", h.cfg.Token, `{"enabled": true}`); code != 404 {
 		t.Fatalf("a Linux machine: %d", code)
 	}
+
 	code, out := call(t, mux, "PUT", "/api/v1/machines/mac/computer", h.cfg.Token, `{"enabled": true}`)
 	if code != 200 || out["enabled"] != true || out["ready"] != true || out["version"] != "0.38.0" {
 		t.Fatalf("turned on for the Mac: %d %v", code, out)
@@ -248,9 +261,11 @@ func TestComputerExtensionIsOffUntilTurnedOnForAMachine(t *testing.T) {
 	if c := shownComputer(t, h, mac); c == nil || !c.Enabled || !c.Ready {
 		t.Fatalf("the machine list says it: %+v", c)
 	}
+
 	if !h.portAllowed(mac, screenPort) || h.portAllowed(box, screenPort) || h.portAllowed(mac, 5901) {
 		t.Fatal("the live screen's port is open for a Mac it is on for, and only that port")
 	}
+
 	code, out = call(t, mux, "PUT", "/api/v1/machines/mac/computer", h.cfg.Token, `{"enabled": false}`)
 	if code != 200 || out["enabled"] != false || h.computerTools() != nil {
 		t.Fatalf("off again: %d %v", code, out)
@@ -267,6 +282,7 @@ func TestComputerExtensionIsOffUntilTurnedOnForAMachine(t *testing.T) {
 }
 
 // computer_state and computer_run reach the node as Cua Driver calls under the conversation's session label; the
+// screenshot comes back as an image beside the JSON.
 func TestComputerToolsCallTheNode(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	ctx := context.Background()
@@ -281,6 +297,7 @@ func TestComputerToolsCallTheNode(t *testing.T) {
 	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines": ["mac"], "app_approval": false}`), "test"); err != nil {
 		t.Fatal(err)
 	}
+
 	res := h.callComputerTool(ctx, "conv1234-5678", "computer_state", json.RawMessage(`{"machine": "mac", "app": "Calculator", "query": "7"}`))
 	if res.IsError || len(res.Content) != 2 || !strings.Contains(res.Content[0].Text, "AXButton (7)") ||
 		res.Content[1].Type != "image" || res.Content[1].MimeType != "image/jpeg" {
@@ -295,6 +312,7 @@ func TestComputerToolsCallTheNode(t *testing.T) {
 	if w := calls[2]; w.Tool != "get_window_state" || w.Args["window_id"] != float64(2318) || w.Args["query"] != "7" || w.Session != "persona-conv1234" {
 		t.Fatalf("then read under the conversation's session: %+v", w)
 	}
+
 	steps := `[{"click": {"app": "Calculator", "role": "button", "name": "6"}}, {"tool": "press_key", "args": {"key": "return"}}]`
 	res = h.callComputerTool(ctx, "conv1234-5678", "computer_run", json.RawMessage(`{"machine": "mac", "app": "Calculator", "steps": `+steps+`}`))
 	if res.IsError || !strings.Contains(res.Content[0].Text, `"executed":1`) {
@@ -336,6 +354,7 @@ func TestComputerToolsCallTheNode(t *testing.T) {
 	if res := h.callComputerTool(ctx, "c", "computer_run", json.RawMessage(`{"machine": "mac"}`)); !res.IsError {
 		t.Fatal("neither script nor steps")
 	}
+
 	// Asking first, when the user set it: unanswered, nothing runs, and the model is not told the user declined it.
 	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines": ["mac"], "confirm": true, "app_approval": false}`), "test"); err != nil {
 		t.Fatal(err)
@@ -355,6 +374,7 @@ func TestComputerToolsCallTheNode(t *testing.T) {
 		}
 	}
 }
+
 func TestMCPWaitComputerTargetCapability(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	m, seen := computerMac(t, h, "mac")
@@ -389,12 +409,14 @@ func TestMCPWaitComputerTargetCapability(t *testing.T) {
 			}
 		}
 	}
+
 	m.mu.Lock()
 	m.info.Protocol, m.info.Capabilities = 0, []string{nodeproto.MCPWait}
 	m.mu.Unlock()
 	if m.mcpWaitCapable() {
 		t.Error("a capability without a handshake protocol must not enable call_id forwarding")
 	}
+
 	m.mu.Lock()
 	m.info.Protocol, m.info.Capabilities = nodeproto.Version, []string{nodeproto.MCPWait}
 	m.mu.Unlock()
@@ -457,6 +479,7 @@ func TestComputerJobs(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 	call(t, mux, "POST", "/api/v1/machines/mac/computer/grant", h.cfg.Token, "")
+	// "Lock" and the app's word that it unlocks it over the live screen (#1507 a-2): the second only goes to the log.
 	if code, out := call(t, mux, "POST", "/api/v1/machines/mac/computer/unlocking", h.cfg.Token, ""); code != 200 || out["enabled"] != true {
 		t.Fatalf("unlocking: %d %v", code, out)
 	}
@@ -507,6 +530,8 @@ func TestKeepComputerKeepsTheNewest(t *testing.T) {
 	if h.keepComputer(m, cancelled, late.Add(time.Second)) {
 		t.Fatal("the same again is no change")
 	}
+
+	// The node's own time decides when it says one: a status asked after an install but answered before it.
 	m2 := newMachine(h, MachineConfig{ID: "mac2", Name: "mac2"})
 	installing := proto.Computer{Job: &proto.ComputerJob{Kind: "install", State: "running"}, Checked: early.Add(2 * time.Second)}
 	before := proto.Computer{Checked: early.Add(time.Second)}
@@ -575,5 +600,14 @@ func TestKeepComputerHumanPreemptedWithViewerDoesNotDeadlock(t *testing.T) {
 	st, _, err := svc.State("MacBook")
 	if err != nil || st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 9 {
 		t.Fatalf("state=%+v err=%v", st, err)
+	}
+}
+
+func TestSkydiveHostBatchUnknownMachineReturnsTypedError(t *testing.T) {
+	h := newTestManager(t)
+	_, err := (skydiveManagerHost{h}).Batch(context.Background(), "missing-machine", "s", "c", "", proto.ControlBatch{})
+	var se *skydivecore.Error
+	if !errors.As(err, &se) || se.Code != skydivecore.CodeMachineNotFound {
+		t.Fatalf("Batch unknown machine error = %v, want machine_not_found", err)
 	}
 }

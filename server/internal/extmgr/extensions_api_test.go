@@ -91,6 +91,13 @@ func (s *extensionStore) Extensions(context.Context) ([]extension.Record, error)
 	}
 	return out, nil
 }
+
+func (s *extensionStore) HasUninstallStopShell(ctx context.Context, id string) (bool, error) {
+	var stopped bool
+	_, err := s.Setting(ctx, "migrations.builtin_stop_shell."+id, &stopped)
+	return stopped, err
+}
+
 func (s *extensionStore) PutExtension(ctx context.Context, r extension.Record) error {
 	return s.PutExtensionPlan(ctx, []extension.Record{r})
 }
