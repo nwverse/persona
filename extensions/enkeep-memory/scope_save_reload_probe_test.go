@@ -19,7 +19,7 @@ func TestScopeSaveReloadProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.S.ForEachEntryEvidence(func(*entry.Entry, []entry.Evidence) {})
+	st.S.ForEachEntryEvidence(nil, func(*entry.Entry, []entry.Evidence) {})
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
