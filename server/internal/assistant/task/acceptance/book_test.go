@@ -590,6 +590,177 @@ func TestRapidBlockedWaitsAndSupersede(t *testing.T) {
 	})
 }
 
+func TestBlockedContinuationAndReplayGuard(t *testing.T) {
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	asked := base.Add(time.Minute)
+	answered := base.Add(2 * time.Minute)
+	relBefore := base.Add(90 * time.Second)
+	relAfter := base.Add(3 * time.Minute)
+	contAt := base.Add(4 * time.Minute)
+	errStale := errors.New("stale")
+	errReleased := errors.New("released")
+
+	mkBlocked := func(probeMid, probeSid string, probeLinkedAt, tempLinkedAt time.Time) Ask {
+		a := decision(asked)
+		a.MachineID, a.SessionID = probeMid, probeSid
+		a.AcceptedAt = answered
+		a.Answer = &agentdelivery.DecisionAnswerReceipt{
+			Delivery:          "blocked",
+			Choice:            "A",
+			Answer:            "A",
+			DecisionAskedAt:   asked,
+			ProbeMachine:      probeMid,
+			ProbeSession:      probeSid,
+			ProbeLinkedAt:     probeLinkedAt,
+			TemporaryLinkedAt: tempLinkedAt,
+		}
+		return a
+	}
+
+	a := mkBlocked("box", "s1", time.Time{}, time.Time{})
+	for _, tc := range []struct {
+		name         string
+		ask          Ask
+		agents       []AgentLink
+		wantWaits    bool
+		wantReleased bool
+		wantErr      error
+	}{
+		{"active_target_retryable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}}, true, false, nil},
+		{"active_target_with_new_helper_still_waits", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
+		{"released_after_answer_no_continuation", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}}, true, true, errReleased},
+		{"hard_unlinked_explicit_target_guards_resend", a, []AgentLink{{MachineID: "box", SessionID: "h1", LinkedAt: base}}, true, true, errReleased},
+		{"released_before_answer_no_continuation_resumable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}}, true, false, nil},
+		{"released_and_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
+		{"released_before_answer_then_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, errStale},
+		{"failed_start_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, StartError: "spawn failed"}}, true, true, errReleased},
+		{"rolled_back_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, ReleasedAt: &contAt}}, true, true, errReleased},
+		{"agy_same_pane_new_generation_clears", mkBlocked("box", "agy-w1-p1", base, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, false, true, errStale},
+		{"agy_temporary_relink_stays_active", mkBlocked("box", "agy-w1-p1", base, contAt), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, true, false, nil},
+		{"unrecorded_target_all_pre_answer_released_plus_continuation", mkBlocked("", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
+		{"unrecorded_target_pre_answer_active_stays_open", mkBlocked("", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := NewTask(nil, nil, "").WithAgents(tc.agents)
+			if got := tc.ask.BlockedWaits(task); got != tc.wantWaits {
+				t.Fatalf("BlockedWaits = %v, want %v", got, tc.wantWaits)
+			}
+			if got := tc.ask.BlockedTargetReleased(task); got != tc.wantReleased {
+				t.Fatalf("BlockedTargetReleased = %v, want %v", got, tc.wantReleased)
+			}
+			if got := tc.ask.BlockedReplayErr(task, true, errStale, errReleased); got != tc.wantErr {
+				t.Fatalf("BlockedReplayErr = %v, want %v", got, tc.wantErr)
+			}
+			if got, want := tc.ask.BlockedGuard(task), tc.wantErr == nil; got != want {
+				t.Fatalf("BlockedGuard = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	asked := base.Add(time.Minute)
+	answered := base.Add(2 * time.Minute)
+	errStale, errReleased, errCompleted := errors.New("stale"), errors.New("released"), errors.New("completed")
+
+	rapid.Check(t, func(rt *rapid.T) {
+		explicitTarget := rapid.Bool().Draw(rt, "explicitTarget")
+		boundAGY := explicitTarget && rapid.Bool().Draw(rt, "boundAGY")
+		tempRelink := boundAGY && rapid.Bool().Draw(rt, "tempRelink")
+
+		targetMid, targetSid := "", ""
+		var probeLinkedAt, tempLinkedAt time.Time
+		if explicitTarget {
+			targetMid = "box"
+			targetSid = "s1"
+			if boundAGY {
+				targetSid = "agy-w1-p1"
+				probeLinkedAt = base
+			}
+		}
+
+		n := rapid.IntRange(0, 4).Draw(rt, "agentCount")
+		agents := make([]AgentLink, 0, n)
+		for i := range n {
+			sid := rapid.SampledFrom([]string{"s1", "s2", "s3", "agy-w1-p1"}).Draw(rt, "sid")
+			delta := rapid.IntRange(-120, 300).Draw(rt, "linkedDeltaSec")
+			linkedAt := answered.Add(time.Duration(delta) * time.Second)
+			if i == 0 && boundAGY && sid == targetSid && rapid.Bool().Draw(rt, "matchGen") {
+				linkedAt = base
+			}
+			var relAt, disAt *time.Time
+			if rapid.Bool().Draw(rt, "released") {
+				r := linkedAt.Add(time.Duration(rapid.IntRange(0, 180).Draw(rt, "releaseDeltaSec")) * time.Second)
+				relAt = &r
+			}
+			if rapid.Bool().Draw(rt, "dismissed") {
+				d := linkedAt.Add(time.Second)
+				disAt = &d
+			}
+			startErr := ""
+			if rapid.Bool().Draw(rt, "startError") {
+				startErr = "spawn failed"
+			}
+			if tempRelink && sid == targetSid && relAt == nil && disAt == nil {
+				tempLinkedAt = linkedAt
+			}
+			agents = append(agents, AgentLink{
+				MachineID: "box", SessionID: sid, LinkedAt: linkedAt,
+				ReleasedAt: relAt, DismissedAt: disAt, StartError: startErr,
+			})
+		}
+
+		ask := decision(asked)
+		ask.MachineID, ask.SessionID, ask.AcceptedAt = targetMid, targetSid, answered
+		ask.Answer = &agentdelivery.DecisionAnswerReceipt{
+			Delivery: "blocked", Choice: "A", Answer: "A", DecisionAskedAt: asked,
+			ProbeMachine: targetMid, ProbeSession: targetSid, ProbeLinkedAt: probeLinkedAt, TemporaryLinkedAt: tempLinkedAt,
+		}
+		task := NewTask(nil, nil, "").WithAgents(agents)
+
+		waits := ask.BlockedWaits(task)
+		released := ask.BlockedTargetReleased(task)
+		replayErr := ask.BlockedReplayErr(task, true, errStale, errReleased)
+		guard := ask.BlockedGuard(task)
+
+		// Invariant 1: Guard and ReplayErr must strictly agree.
+		if guard != (replayErr == nil) {
+			rt.Fatalf("BlockedGuard=%v disagrees with BlockedReplayErr=%v", guard, replayErr)
+		}
+		// Invariant 2: Superseded (!waits) must always yield staleErr, never nil.
+		if !waits && replayErr != errStale {
+			rt.Fatalf("!BlockedWaits yielded replayErr=%v, want staleErr", replayErr)
+		}
+		// Invariant 3: Released target must never allow retry (replayErr != nil, guard == false).
+		if released && (replayErr == nil || guard) {
+			rt.Fatalf("released target allowed retry: replayErr=%v guard=%v", replayErr, guard)
+		}
+		// Invariant 4: BlockedSubmitErr maps early-stop and completedErr to replayErr.
+		if got := ask.BlockedSubmitErr(task, true, nil, true, errCompleted, errStale, errReleased); got != replayErr {
+			rt.Fatalf("BlockedSubmitErr(early)=%v, want %v", got, replayErr)
+		}
+		if got := ask.BlockedSubmitErr(task, true, errCompleted, false, errCompleted, errStale, errReleased); got != replayErr {
+			rt.Fatalf("BlockedSubmitErr(completed)=%v, want %v", got, replayErr)
+		}
+		// Invariant 5: Active matching target always keeps BlockedWaits=true and BlockedTargetReleased=false.
+		for _, ag := range agents {
+			if ag.ReleasedAt != nil || ag.DismissedAt != nil {
+				continue
+			}
+			activeMatch := false
+			if explicitTarget {
+				activeMatch = ag.MachineID == targetMid && ag.SessionID == targetSid && ask.matchesTargetLink(ag.LinkedAt)
+			} else {
+				activeMatch = !ag.LinkedAt.After(answered)
+			}
+			if activeMatch && (!waits || released || replayErr != nil) {
+				rt.Fatalf("active matching target %+v blocked retry: waits=%v released=%v err=%v", ag, waits, released, replayErr)
+			}
+		}
+	})
+}
+
 // A rework is given the whole wait its caller asks for, whatever the caller's own context allows, and still ends when a
 // newer decision takes over.
 func TestStartReworkKeepsTheWholeWait(t *testing.T) {

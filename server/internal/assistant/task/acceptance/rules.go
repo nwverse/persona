@@ -1,6 +1,8 @@
 package acceptance
 
 import (
+	"cmp"
+	"errors"
 	"slices"
 	"time"
 
@@ -14,6 +16,16 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// AgentLink is the membership timeline of one Agent linked to a to-do, as acceptance rules read it.
+type AgentLink struct {
+	MachineID   string
+	SessionID   string
+	LinkedAt    time.Time
+	ReleasedAt  *time.Time
+	DismissedAt *time.Time
+	StartError  string
+}
+
 // Task is what the rounds' rules read of a to-do, as the caller last read it. The zero Task is one that is not known.
 type Task struct {
 	known              bool
@@ -23,11 +35,31 @@ type Task struct {
 	ownerPark          bool
 	returned           bool
 	verifying          bool
+	agents             []AgentLink
 }
 
 // NewTask is a known to-do, closed at doneAt by doneBy (nil: open) and last reopened at reopenedAt.
 func NewTask(doneAt, reopenedAt *time.Time, doneBy string) Task {
 	return Task{known: true, doneAt: doneAt, reopenedAt: reopenedAt, doneBy: doneBy}
+}
+
+// WithAgents returns t with its linked Agent membership timeline.
+func (t Task) WithAgents(agents []AgentLink) Task {
+	t.agents = agents
+	return t
+}
+
+// WithAgentLinks returns t with its Agent membership timeline extracted from agents.
+func WithAgentLinks[T any](t Task, agents []T, extract func(T) AgentLink) Task {
+	if len(agents) == 0 {
+		return t
+	}
+	links := make([]AgentLink, len(agents))
+	for i, ag := range agents {
+		links[i] = extract(ag)
+	}
+	t.agents = links
+	return t
 }
 
 // Reviewed is t with what its supervision says: the review state; when its latest review did not accept the work (zero:
@@ -59,12 +91,139 @@ func (a *Ask) PendingFeedback() *acceptfeedback.Round {
 // Blocked: the recorded answer was refused by the Agent's computer before anything was typed (#25490).
 func (a *Ask) Blocked() bool { return a.Answer != nil && a.Answer.Delivery == "blocked" }
 
+func (a *Ask) blockedTarget() (machine, session string) {
+	if a == nil {
+		return "", ""
+	}
+	if a.Answer != nil && a.Answer.ProbeMachine != "" && a.Answer.ProbeSession != "" {
+		return a.Answer.ProbeMachine, a.Answer.ProbeSession
+	}
+	if a.Answer != nil && a.Answer.SourceMachine != "" && a.Answer.SourceSession != "" {
+		return a.Answer.SourceMachine, a.Answer.SourceSession
+	}
+	if a.MachineID != "" && a.SessionID != "" {
+		return a.MachineID, a.SessionID
+	}
+	return "", ""
+}
+
+func (a *Ask) matchesTargetLink(linkedAt time.Time) bool {
+	if a == nil || a.Answer == nil || a.Answer.ProbeLinkedAt.IsZero() && a.Answer.TemporaryLinkedAt.IsZero() {
+		return true
+	}
+	return a.Answer.MatchesLink(linkedAt)
+}
+
+func (a *Ask) blockedTargetActive(t Task, mid, sid string, answerAt time.Time) bool {
+	if mid != "" && sid != "" {
+		for _, ag := range t.agents {
+			if ag.ReleasedAt == nil && ag.DismissedAt == nil && ag.MachineID == mid && ag.SessionID == sid && a.matchesTargetLink(ag.LinkedAt) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ag := range t.agents {
+		if ag.ReleasedAt == nil && ag.DismissedAt == nil && !ag.LinkedAt.After(answerAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// BlockedSupersededByContinuation reports that a's blocked target session is no longer active on t
+// and a newer active continuation session (linked after the decision was answered, without a start error)
+// has taken over the task (#51106).
+func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
+	if !a.Blocked() || !t.known || len(t.agents) == 0 {
+		return false
+	}
+	answerAt := cmp.Or(a.AcceptedAt, a.AskedAt)
+	if answerAt.IsZero() {
+		return false
+	}
+	mid, sid := a.blockedTarget()
+	if a.blockedTargetActive(t, mid, sid, answerAt) {
+		return false
+	}
+	for _, ag := range t.agents {
+		if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.StartError != "" {
+			continue
+		}
+		if ag.LinkedAt.After(answerAt) && !(mid != "" && ag.MachineID == mid && ag.SessionID == sid && a.matchesTargetLink(ag.LinkedAt)) {
+			return true
+		}
+	}
+	return false
+}
+
+// BlockedTargetReleased reports that a's blocked target session is no longer active on t and cannot safely be retried:
+// either it was dismissed or released at/after the answer, or an explicit target session is no longer present as a
+// pre-answer released link (#51106).
+func (a *Ask) BlockedTargetReleased(t Task) bool {
+	if !a.Blocked() || !t.known {
+		return false
+	}
+	answerAt := cmp.Or(a.AcceptedAt, a.AskedAt)
+	mid, sid := a.blockedTarget()
+	if a.blockedTargetActive(t, mid, sid, answerAt) {
+		return false
+	}
+	if mid != "" && sid != "" {
+		for _, ag := range t.agents {
+			if ag.MachineID == mid && ag.SessionID == sid && ag.DismissedAt == nil && ag.ReleasedAt != nil && !answerAt.IsZero() && ag.ReleasedAt.Before(answerAt) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, ag := range t.agents {
+		if ag.DismissedAt != nil || ag.ReleasedAt != nil && (answerAt.IsZero() || !ag.ReleasedAt.Before(answerAt)) {
+			return true
+		}
+	}
+	return false
+}
+
+// BlockedGuard reports whether an in-flight decision send may still proceed against t.
+func (a *Ask) BlockedGuard(t Task) bool {
+	return t.doneAt == nil && !a.Stale(t) && (!a.Blocked() || a.BlockedWaits(t) && !a.BlockedTargetReleased(t))
+}
+
+// BlockedReplayErr classifies a blocked decision round for replay/retry callers: staleErr once the round no
+// longer waits, releasedErr when its target session was released after the answer, or nil when retryable.
+func (a *Ask) BlockedReplayErr(t Task, exists bool, staleErr, releasedErr error) error {
+	if !a.Blocked() {
+		return nil
+	}
+	if !exists || !a.BlockedWaits(t) {
+		return staleErr
+	}
+	if a.BlockedTargetReleased(t) {
+		return releasedErr
+	}
+	return nil
+}
+
+// BlockedSubmitErr maps a blocked submit's early-stop or guard refusal back to its stale/released error.
+func (a *Ask) BlockedSubmitErr(t Task, exists bool, err error, early bool, completedErr, staleErr, releasedErr error) error {
+	if !a.Blocked() {
+		return nil
+	}
+	if early && err == nil || errors.Is(err, completedErr) {
+		return a.BlockedReplayErr(t, exists, staleErr, releasedErr)
+	}
+	return nil
+}
+
 // BlockedWaits reports that a's recorded answer is still blocked for owner retry and has not been superseded by task
-// completion, reopen, personal verification (user_check), terminal acceptance/cancellation, or a later review round.
+// completion, reopen, personal verification (user_check), terminal acceptance/cancellation, a later review round, or a
+// continuation session taking over after the blocked target session was released (#48833, #51106).
 func (a *Ask) BlockedWaits(t Task) bool {
 	return a.Blocked() && t.doneAt == nil && !a.Stale(t) &&
 		t.state != "user_check" && t.state != "accepted" && t.state != "cancelled" &&
-		!t.refusedAt.After(a.AskedAt)
+		!t.refusedAt.After(a.AskedAt) &&
+		!a.BlockedSupersededByContinuation(t)
 }
 
 // Held: a decision that waits for a briefing to bring it to the owner.

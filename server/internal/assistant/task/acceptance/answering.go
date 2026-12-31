@@ -402,6 +402,65 @@ func (b *Book) ReplyTold(ctx context.Context, task, key string) error {
 
 // ---- a recorded answer and its delivery ----
 
+// StoredDecisionAnswer reads task's recorded decision answer for the round asked at (formatted with layout)
+// and normalizes its receipt for replay.
+func (b *Book) StoredDecisionAnswer(id, asked, layout string, recordedErr func(*Ask) error) (*Ask, error) {
+	at, err := time.Parse(layout, asked)
+	if err != nil {
+		return nil, nil
+	}
+	a, readable, ok := b.Read(id)
+	if !readable {
+		return nil, ErrStore
+	}
+	if !ok || a.Answer == nil || !a.AskedAt.Equal(at) {
+		return nil, nil
+	}
+	a.Answer, err = agentdelivery.PrepareStoredReceipt(a.Answer, at, a.Chosen, a.Recommend, a.TextDelivery == TextAgent, ErrRoundOver, recordedErr(&a))
+	return &a, err
+}
+
+// BlockedDecisionAnswer returns task's blocked decision round if it still waits under the latest task facts.
+func (b *Book) BlockedDecisionAnswer(id, asked, layout string, recordedErr func(*Ask) error, load func() (Task, bool, error)) (*Ask, error) {
+	a, err := b.StoredDecisionAnswer(id, asked, layout, recordedErr)
+	if err != nil || a == nil || !a.Blocked() {
+		return nil, err
+	}
+	t, ok, err := load()
+	if err != nil {
+		return nil, ErrStore
+	}
+	if !ok || !a.BlockedWaits(t) {
+		return nil, nil
+	}
+	return a, nil
+}
+
+// BlockedDecisionReceipt returns the receipt of task's blocked decision round if it still waits.
+func (b *Book) BlockedDecisionReceipt(id, asked, layout string, recordedErr func(*Ask) error, load func() (Task, bool, error)) (*agentdelivery.DecisionAnswerReceipt, error) {
+	a, err := b.BlockedDecisionAnswer(id, asked, layout, recordedErr, load)
+	if err != nil || a == nil {
+		return nil, err
+	}
+	return a.Answer, nil
+}
+
+// ReplayDecisionAsk loads task's stored decision answer and rejects blocked rounds that no longer wait.
+func (b *Book) ReplayDecisionAsk(id, asked, layout string, recordedErr func(*Ask) error, load func() (Task, bool, error)) (*Ask, bool, error) {
+	a, err := b.StoredDecisionAnswer(id, asked, layout, recordedErr)
+	if err != nil || a == nil {
+		return nil, a != nil, err
+	}
+	t, ok, err := load()
+	if err != nil {
+		return nil, true, err
+	}
+	if a.Blocked() && (!ok || !a.BlockedWaits(t)) {
+		return nil, true, ErrRoundOver
+	}
+	return a, true, nil
+}
+
 // RecordAnswer ends the decision asked at with row's answer, its delivery pending in receipt, in one transaction with
 // row in decisions: nobody can replay or receive an answer before it is stored. It returns the round, row as stored and
 // whether it is new there. saveImages stores the images that came with the answer when row's transaction did not take
