@@ -329,7 +329,7 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 		t.Fatalf("RestoreLiveDelta event was not applied: %q", restEv.EventID)
 	}
 	aLive := restoredPrimary != nil && restoredPrimary.Live()
-	successorLive := successor != nil && successor.Live()
+	successorLive = successor != nil && successor.Live()
 	if !aLive && !successorLive {
 		t.Fatalf("RestoreLiveDelta did not persist a live entry for %s: primary=%+v successor=%+v", targetID, restoredPrimary, successor)
 	}
