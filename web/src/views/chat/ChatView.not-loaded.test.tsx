@@ -217,7 +217,7 @@ describe("ChatView: a first page refused as not_loaded", () => {
     expect(skeleton?.querySelectorAll("[data-skeleton-row]")).toHaveLength(2);
     const dot = skeleton?.querySelector("[data-connecting-dot]");
     expect(dot?.className).toContain("bg-status-needs");
-    expect(dot?.className).toContain("motion-reduce:animate-none");
+    expect(dot?.className).toContain("busy-motion");
     expect(loading()).toBe(true);
 
     // After 5s slow-load threshold, embedded panels keep the skeleton visible beneath the timeout retry banner.

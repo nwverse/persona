@@ -6541,11 +6541,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
             {loadingChat && (
               <div role="status" aria-live="polite" data-testid="chat-loading-skeleton" className="flex flex-col gap-3 px-4 py-6">
                 <div data-skeleton-row="" className="flex items-center gap-2">
-                  <span aria-hidden data-connecting-dot="" className="size-2 shrink-0 rounded-full bg-status-needs animate-pulse motion-reduce:animate-none" />
-                  <span aria-hidden className="h-3 w-44 max-w-[60%] rounded-chip bg-field animate-pulse motion-reduce:animate-none" />
+                  <span aria-hidden data-connecting-dot="" className="busy-motion size-2 shrink-0 rounded-full bg-status-needs animate-pulse" />
+                  <span aria-hidden className="busy-motion h-3 w-44 max-w-[60%] rounded-chip bg-field animate-pulse" />
                 </div>
                 <div data-skeleton-row="" className="flex items-center gap-2">
-                  <span aria-hidden className="h-3 w-64 max-w-full rounded-chip bg-field animate-pulse motion-reduce:animate-none" />
+                  <span aria-hidden className="busy-motion h-3 w-64 max-w-full rounded-chip bg-field animate-pulse" />
                 </div>
                 <span className="sr-only">{starting ? t("chat-chatview.preparing") : t("chat-chatview.loading_chat")}</span>
               </div>

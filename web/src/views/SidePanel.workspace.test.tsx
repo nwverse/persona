@@ -936,7 +936,7 @@ it("aligns the right workspace tab header to h-14, slims compact PanelHeader to 
     const dot = picker.querySelector('[data-connecting-dot][data-state="connecting"]');
     expect(dot).not.toBeNull();
     expect(dot?.innerHTML).toContain("bg-status-needs");
-    expect(dot?.innerHTML).toContain("motion-reduce:animate-none");
+    expect(dot?.innerHTML).toContain("busy-motion");
     expect(picker.querySelector('.status-mark[data-state="offline"]')).toBeNull();
 
     // Once loading finishes without a live session, fall back cleanly to the offline status mark.

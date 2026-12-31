@@ -268,7 +268,7 @@ export function SubjectPicker({ agents, shown, fallback, loading, onPick }: { ag
             aria-hidden
             className="flex size-3.5 shrink-0 items-center justify-center"
           >
-            <span className="size-1.5 rounded-full bg-status-needs animate-pulse motion-reduce:animate-none" />
+            <span className="busy-motion size-1.5 rounded-full bg-status-needs animate-pulse" />
           </span>
         ) : (
           shownState && <StatusMark state={shownState} size="sm" label={false} />
