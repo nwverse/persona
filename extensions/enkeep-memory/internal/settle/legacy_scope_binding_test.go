@@ -76,33 +76,28 @@ func TestApplicabilityFromEntryBindsScopeProvenance(t *testing.T) {
 	}
 }
 
-func TestColdMemberClassificationControlsProjectBinding(t *testing.T) {
+func TestColdMemberUsesCarrierClassification(t *testing.T) {
 	group := entry.ClaimGroup{
 		ID: "g1-synthetic",
 		K:  entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "proj-alpha"}}},
 	}
 	cm := &entry.ColdClaimMember{ID: "j-synthetic", Groups: []entry.ClaimGroup{group}}
-	lookup := func(id string) *entry.Entry {
-		return &entry.Entry{Facet: entry.Judgement, MemoryClassV06: entry.ClassOpsRunbook}
-	}
-	ctx := ClaimsContext{ID: "j-parent", KnownProjects: []string{"proj-alpha"}, EntryByID: lookup,
-		ScopeEntry: &entry.Entry{Facet: entry.Judgement, MemoryClassV06: entry.ClassUniversalContract}}
+	ctx := ClaimsContext{ID: "j-parent", KnownProjects: []string{"proj-alpha"},
+		ScopeEntry: &entry.Entry{Facet: entry.Judgement, MemoryClassV06: entry.ClassOpsRunbook, OriginVersion: "daily/18@rules/5"}}
 	groups := readMember(ClaimsMember{ColdSummary: cm}, ctx, ClaimsSupersession)
 	if len(groups) != 1 || groups[0].App.Place.Value != TriLimited {
-		t.Fatalf("ops cold member was widened: %+v", groups)
+		t.Fatalf("ops carrier was widened: %+v", groups)
 	}
-	lookup = func(id string) *entry.Entry {
-		return &entry.Entry{Facet: entry.Judgement, MemoryClassV06: entry.ClassUniversalContract, OriginVersion: "consolidate/2"}
-	}
-	ctx.EntryByID = lookup
+	ctx.ScopeEntry.MemoryClassV06 = entry.ClassUniversalContract
+	ctx.ScopeEntry.OriginVersion = "consolidate/2"
 	groups = readMember(ClaimsMember{ColdSummary: cm}, ctx, ClaimsSupersession)
 	if len(groups) != 1 || groups[0].App.Place.Value == TriLimited {
-		t.Fatalf("universal cold member remained limited: %+v", groups)
+		t.Fatalf("universal carrier remained limited: %+v", groups)
 	}
-	ctx.EntryByID = nil
+	ctx.ScopeEntry = nil
 	groups = readMember(ClaimsMember{ColdSummary: cm}, ctx, ClaimsSupersession)
 	if len(groups) != 1 || groups[0].App.Place.Value != TriLimited {
-		t.Fatalf("missing member classification must preserve binding: %+v", groups)
+		t.Fatalf("missing carrier classification must preserve binding: %+v", groups)
 	}
 	ctx.ID = "lr-synthetic"
 	ctx.ScopeOriginVersion = "extracted"

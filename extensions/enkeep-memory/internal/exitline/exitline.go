@@ -2156,9 +2156,6 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 	if base.EntryEvidenceCount == nil && src != nil && src.EntryEvidenceCount != nil {
 		base.EntryEvidenceCount = src.EntryEvidenceCount
 	}
-	if base.EntryByID == nil && src != nil {
-		base.EntryByID = src.Lookup
-	}
 	if src.EffectiveMode() != ClaimsReadOn {
 		var live []*entry.Entry
 		for _, e := range entries {

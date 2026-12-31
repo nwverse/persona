@@ -90,11 +90,9 @@ type ClaimsContext struct {
 	// EntryEvidenceCount, when non-nil, returns e's complete evidence row count in O(1)
 	// without reading the evidence sidecar on disk (used for cache keying).
 	EntryEvidenceCount func(*entry.Entry) int `json:"-"`
-	// EntryByID resolves a cold member's existing classification metadata.
-	EntryByID          func(string) *entry.Entry `json:"-"`
-	ScopeEntry         *entry.Entry              `json:"-"`
-	ScopeUserOwned     bool                      `json:"-"`
-	ScopeOriginVersion string                    `json:"-"`
+	ScopeEntry         *entry.Entry           `json:"-"`
+	ScopeUserOwned     bool                   `json:"-"`
+	ScopeOriginVersion string                 `json:"-"`
 }
 
 func ctxEntryPersonFact(ctx ClaimsContext, e *entry.Entry) bool {
@@ -1142,61 +1140,18 @@ func collectMembers(
 	return anyCycle, allDesc
 }
 
-func claimsScopeReviewAllowed(ctx ClaimsContext) bool {
-	facet, class := "", ""
-	if ctx.ScopeEntry != nil {
-		facet = string(ctx.ScopeEntry.Facet)
-		class = string(ctx.ScopeEntry.EffectiveMemoryClass())
-	}
-	ledger := strings.HasPrefix(ctx.ID, "lr-") || strings.HasPrefix(ctx.ID, "lg-")
-	return legacyScopeReviewKindAllowed(facet, class, ledger)
-}
-
-func coldMemberMayBindProject(cm *entry.ColdClaimMember) bool {
-	if cm == nil {
-		return false
-	}
-	if cm.Fallback != nil {
-		for _, sc := range cm.Fallback.Scopes {
-			if sc.Kind == entry.ScopeProject {
-				return true
-			}
-		}
-		if cm.Fallback.Reach == entry.ReachProject {
-			return true
-		}
-	}
-	for _, g := range cm.Groups {
-		if g.K.R == entry.ReachProject {
-			return true
-		}
-		for _, sc := range g.K.Sc {
-			if sc.K == entry.ScopeProject {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // readMember reads one member's groups (see ClaimsMember.Entry and ColdSummary).
+// Cold members inherit the top-level carrier classification; a full Entry owner
+// replaces it in readEntryClaimsRaw for multi-entry carriers.
 func readMember(m ClaimsMember, ctx ClaimsContext, supersede bool) []ClaimGroupReading {
 	if m.Entry != nil {
 		return readEntryClaimsRaw(m.Entry, m.Claims, m.Born, ctx, supersede).Groups
 	}
 	if m.ColdSummary != nil {
-		reviewAllowed := claimsScopeReviewAllowed(ctx)
-		ctx.ScopeEntry = nil
-		if reviewAllowed && coldMemberMayBindProject(m.ColdSummary) && ctx.EntryByID != nil {
-			ctx.ScopeEntry = ctx.EntryByID(m.ColdSummary.MemberRefID())
-		}
 		return readColdClaimMember(m.ColdSummary, ctx, supersede, m.ColdSummaryResident)
 	}
 	if m.Claims == nil || m.Claims.Rejected() || m.Claims.V < 1 || m.Claims.V > entry.ClaimsVersion || !m.Claims.GroupsWellFormed() {
 		return nil
-	}
-	if ctx.EntryByID != nil && claimsScopeReviewAllowed(ctx) {
-		ctx.ScopeEntry = ctx.EntryByID(m.ID)
 	}
 	return readClaims(m.Claims, ctx, supersede).Groups
 }
