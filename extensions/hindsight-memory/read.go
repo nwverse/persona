@@ -223,12 +223,22 @@ func (s bankState) observationFilter(a access, tags []string) any {
 	return map[string]any{"or": choices}
 }
 
+// Keep recent input without splitting the first UTF-8 character.
+func recallQuery(query string) string {
+	start := max(0, len(query)-8192)
+	for start < len(query) && !utf8.RuneStart(query[start]) {
+		start++
+	}
+	return query[start:]
+}
+
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
 	result := recallResult{Candidates: []candidate{}}
 	if err := p.access.validate(); err != nil {
 		return result, err
 	}
-	if strings.TrimSpace(p.Query) == "" || len(p.Query) > 8192 || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
+	p.Query = recallQuery(p.Query)
+	if strings.TrimSpace(p.Query) == "" || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
 		return result, invalid("Recall requires a bounded query, result limit, and token budget.")
 	}
 	ctx, cancel := e.deadline(ctx)
@@ -670,7 +680,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	defer cancel()
 	var extra <-chan []labeledEntry
 	deadline, _ := ctx.Deadline()
-	extraCtx, stop := context.WithTimeout(ctx, min(1500*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
+	extraCtx, stop := context.WithTimeout(ctx, min(2400*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
 	defer stop()
 	if spaceID == "main" && e.mu != nil {
 		e.mu.RLock()
@@ -691,10 +701,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
 	if extra != nil {
-		select {
-		case res.response.extra = <-extra:
-		case <-extraCtx.Done():
-		}
+		res.response.extra = <-extra
 	}
 	for _, row := range res.response.extra {
 		entries = append(entries, row.MemoryEntry)

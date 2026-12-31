@@ -86,6 +86,7 @@ func nodeRunner(script string) func(context.Context, conversationInput) ([]label
 			node = "node"
 		}
 		cmd := exec.CommandContext(ctx, node, script)
+		cmd.WaitDelay = 50 * time.Millisecond
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 		if os.Getenv("PERSONA_EXTENSION_SANDBOXED") == "1" {
 			cmd.Env = append(cmd.Env, "HTTP_PROXY="+os.Getenv("HTTP_PROXY"), "HTTPS_PROXY="+os.Getenv("HTTPS_PROXY"), "NODE_USE_ENV_PROXY=1")
@@ -197,7 +198,7 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 		return nil
 	}
 	in := c.input
-	in.Query = p.Query
+	in.Query = recallQuery(p.Query)
 	switch {
 	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space"):
 		if p.AllSharedProjects && validSharedRequest(p) && len(in.Projects) > 0 {
@@ -214,11 +215,18 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 		return nil
 	}
 	ch := make(chan []labeledEntry, 1)
+	// Exactly one side owns the close, even if the runner ignores cancellation.
+	run := c.run
+	stop := context.AfterFunc(ctx, func() { close(ch) })
 	go func() {
-		defer close(ch)
-		if entries, err := c.run(ctx, in); err == nil {
+		entries, err := run(ctx, in)
+		if !stop() {
+			return
+		}
+		if err == nil {
 			ch <- entries
 		}
+		close(ch)
 	}()
 	return ch
 }
