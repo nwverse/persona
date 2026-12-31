@@ -106,12 +106,6 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.
 	}
 }
 
-// InboxTriage is how triage stands for the apps (GET /api/v1/inbox triage).
-type InboxTriage = assist.TriageStatus
-
-// InboxTriageSource is one source's share.
-type InboxTriageSource = assist.TriageSource
-
-func (s *Service) inboxTriage() InboxTriage {
+func (s *Service) inboxTriage() assist.TriageStatus {
 	return s.inbox.sorter.TriageStatus(s.lang(context.Background()))
 }
