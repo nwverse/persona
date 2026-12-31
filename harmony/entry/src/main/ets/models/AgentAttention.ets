@@ -162,15 +162,16 @@ function coreBadge(sessions: ResourceRow[], cards: AgentAttentionCard[], quiet: 
     const count = Wire.number(result, 'badge', -1);
     const homes = Wire.has(result, 'bot_homes') ? Wire.number(result, 'bot_homes', -1) : 0;
     const rows = result['rows'], counted = result['badge_rows'];
-    if (Number.isSafeInteger(count) && count >= 0 && count === Wire.number(result, 'header', -1) &&
-      Number.isSafeInteger(homes) && homes >= 0 && homes <= count &&
-      Array.isArray(rows) && Array.isArray(counted) && counted.length === count && rows.length >= count) {
-      return { count: count, botHomes: homes };
+    if (!Number.isSafeInteger(count) || count < 0 || count !== Wire.number(result, 'header', -1) ||
+      !Number.isSafeInteger(homes) || homes < 0 || homes > count ||
+      !Array.isArray(rows) || !Array.isArray(counted) || counted.length !== count || rows.length < count) {
+      return undefined;
     }
+    return { count: count, botHomes: homes };
   } catch (_) {
     // An incompatible library or rejected snapshot must not be treated as an authoritative zero.
+    return undefined;
   }
-  return undefined;
 }
 
 /**
