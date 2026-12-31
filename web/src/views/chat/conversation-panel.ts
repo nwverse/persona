@@ -3,7 +3,7 @@
 // sidebar already read, so drawing the entry asks nothing and starts no extension; the panel asks once it is opened.
 import { useEffect } from "react";
 import { useLoadedExtensionSlot } from "../../lib/extension-slots";
-import { uIConversationID, uIConversationMachineID, type UIConversationKind } from "../../lib/extension-wire";
+import type { UIConversationKind } from "../../lib/extension-wire";
 import { otherManager } from "../../lib/manager-choice";
 import { dataSaverEnabled } from "../../lib/lazy-page";
 import { isExtensionPanel, preloadSidePanel, toggleExtensionPanel, usePanel } from "../../lib/panel";
@@ -19,12 +19,15 @@ function preload() {
 }
 
 /** `at`: the conversation the header names (`mid` for an Agent session); null when extensions are not told of it (not found, unlisted, Health).
- *  `manager`: whose it is; an Agent session that does not say is its computer's manager's. */
+ *  `manager`: whose it is; an Agent session that does not say is its computer's manager's, and
+ *  nobody's until that computer is read. */
 export function useConversationPanel(at: { kind: UIConversationKind; sid: string; mid?: string } | null, manager?: string) {
-  const { kind, sid = "", mid = "" } = at ?? {};
-  const owner = useStore((s) => manager || s.machines.find((m) => m.id === mid)?.manager);
+  const { sid = "", mid } = at ?? {};
+  const machine = useStore((s) => s.machines.find((m) => m.id === mid));
+  const owner = manager || machine?.manager;
+  const kind = owner || machine || at?.kind === "assistant" ? at?.kind : undefined;
   useEffect(() => {
-    setShownConversation(kind && sid ? { kind, id: uIConversationID(sid), ...(mid ? { machine_id: uIConversationMachineID(mid) } : {}) } : null, owner);
+    setShownConversation(kind ? { kind, sid, mid, owner } : null);
   }, [kind, sid, mid, owner]);
   const other = otherManager(owner);
   const panel = usePanel();

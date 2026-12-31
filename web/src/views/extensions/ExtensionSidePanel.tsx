@@ -9,6 +9,7 @@ import { Suspense, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { useExtensionPlaceLookup } from "../../lib/extension-slots";
+import { uIConversationID, uIConversationMachineID, type UIConversation } from "../../lib/extension-wire";
 import { useKnownDefault } from "../../lib/manager-choice";
 import type { Panel } from "../../lib/panel";
 import { useShownConversation } from "../../lib/shown-conversation";
@@ -26,8 +27,10 @@ export function ExtensionSidePanel({ panel, onClose }: { panel: Extract<Panel, {
   // One without a manager is the default's, named or not.
   const shown = useShownConversation();
   const standard = useKnownDefault();
-  const ours = shown && (shown.manager || standard) === (manager || standard) ? shown.at : undefined;
-  const conversation = ours && place?.conversations?.includes(ours.kind) ? ours : undefined;
+  const ours = shown && (shown.owner || standard) === (manager || standard) && place?.conversations?.includes(shown.kind);
+  const conversation: UIConversation | undefined = ours
+    ? { kind: shown.kind, id: uIConversationID(shown.sid), ...(shown.mid ? { machine_id: uIConversationMachineID(shown.mid) } : {}) }
+    : undefined;
   const title = place?.title || ui;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-extension-side-panel={`${extension}/${ui}`}>
