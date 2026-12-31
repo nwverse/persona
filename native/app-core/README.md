@@ -240,9 +240,10 @@ all 65 complete [fixture results](../../spec/fixtures/inbox/README.md), includin
   with equal, present update instants within each section. Done sorts newest first and waiting cards oldest
   first. Equal instants use ascending ID (`ties.json`'s `expected`, not `ios_expected`), including numeric offsets.
 - Done takes precedence over a known open status, then the tier. Working never folds. Source compares the
-  account, Group includes bots, and item search covers only title, sender, preview and summary. A session mute
-  overrides an explicit allowance, which overrides a space mute. The unfiltered `action_count` excludes cards;
-  the filtered section and bar counts include them.
+  account, Group includes bots, and item search covers only title, sender, preview and summary. Both item
+  and interaction search use single-character case comparisons as in Kotlin, without trimming the query.
+  A session mute overrides an explicit allowance, which overrides a space mute. The unfiltered `action_count`
+  excludes cards; the filtered section and bar counts include them.
 - `inbox_bar` (23) keeps the selected option even when empty. Unfiltered day counts can make Done available
   without a loaded row. All stacks loaded sections and can show Done below a caught-up state.
   `inbox_bar_landing` (7) uses the item's section. `inbox_bar_search` (4) saves the pre-search choice until
@@ -674,7 +675,7 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The entries and session search hooks have no production consumers.
+The entries, session search and Inbox hooks have no production consumers.
 
 ## Release hot paths on a Linux host
 

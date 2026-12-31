@@ -140,8 +140,27 @@ impl Filter {
     }
 }
 
+/// Kotlin's `contains(ignoreCase = true)` compares individual characters. Whole-word
+/// lowercasing makes sigma position-dependent; full folding can expand sharp s into two letters.
+fn search_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.chars()
+        .map(|ch| {
+            let mut upper = ch.to_uppercase();
+            let single = match (upper.next(), upper.next()) {
+                (Some(only), None) => only,
+                _ => ch,
+            };
+            // Simple lowercase of dotted capital I is i, without the combining dot.
+            single.to_lowercase().next().unwrap_or(single)
+        })
+        .collect()
+}
+
 fn matches_text<const N: usize>(query: &str, fields: [Option<&String>; N]) -> bool {
-    query.is_empty() || fields.into_iter().flatten().any(|s| s.to_lowercase().contains(query))
+    query.is_empty() || fields.into_iter().flatten().any(|s| search_key(s).contains(query))
 }
 
 #[derive(Default)]
@@ -177,7 +196,7 @@ impl<S> Snapshot<S> {
             }
         }
         let mut rows = Rows::default();
-        let query = filter.query.to_lowercase();
+        let query = search_key(&filter.query);
         for item in &self.items {
             let section = item.section();
             // Unlike the bar and section headers this count includes filtered items, never cards.

@@ -193,6 +193,15 @@ fn invalid_snapshots_never_become_an_empty_inbox() {
         reject(&request);
     }
     reject(&bar(&json!([]), "unknown", "", "", "", 0));
+    for (field, value) in [
+        ("expanded", json!([])),
+        ("folder", json!("new")),
+        ("expected", json!({})),
+    ] {
+        let mut bad = bar(&json!([]), "action", "", "", "", 0);
+        bad["input"]["settings"][field] = value;
+        reject(&bad);
+    }
     reject(&json!({"operation":"inbox_bar_landing", "input":{"item":item("")}}));
     reject(&json!({"operation":"inbox_item_state", "input":{"items":[],"sessions":[{}]}}));
     reject(&json!({"operation":"hub_inbox_order", "input":{"items":[item("a"),item("a")]}}));
@@ -283,6 +292,30 @@ fn searches_only_the_four_item_fields_and_three_card_fields() {
             {"type":"item","id":"title"}, {"type":"item","id":"sender"}, {"type":"item","id":"preview"}, {"type":"item","id":"summary"}
         ])
     );
+}
+
+#[test]
+fn case_insensitive_substrings_do_not_depend_on_word_boundaries_or_expand_letters() {
+    for (text, query, matches) in [
+        ("ΟΣ", "οσ", true),
+        ("ΟΣΑ", "ος", true),
+        ("İd", "id", true),
+        ("ID", "ıd", true),
+        ("Straße", "STRASSE", false),
+        ("ﬃ", "fi", false),
+    ] {
+        let mut request = list(json!([item("i")]));
+        request["input"]["items"][0]["title"] = json!(text);
+        request["input"]["interactions"] = json!([card("c")]);
+        request["input"]["interactions"][0]["summary"] = json!(text);
+        request["input"]["settings"]["query"] = json!(query);
+        let actual = run(&request);
+        if matches {
+            assert_eq!(actual["groups"][0]["count"], 2, "{text}: {query}");
+        } else {
+            assert_eq!(actual["groups"], json!([]), "{text}: {query}");
+        }
+    }
 }
 
 #[test]
