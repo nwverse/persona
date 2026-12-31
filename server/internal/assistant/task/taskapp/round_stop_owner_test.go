@@ -646,3 +646,31 @@ func TestResumedRoundStopAgyErrorEnd(t *testing.T) {
 		t.Error("a row last heard of before the round ended this round's turn")
 	}
 }
+
+// While the worker's session is compacted, only an end that its runtime names after this round's input finishes the round.
+func TestResumedRoundStopEndDuringCompaction(t *testing.T) {
+	finished := ownerAt(6)
+	during := &proto.Compaction{State: proto.CompactionDone, StartedAt: ownerAt(3), FinishedAt: &finished}
+	compacted := proto.Item{ID: "c", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: ownerAt(4)}
+	for _, tc := range []struct {
+		name, agent, source, input string
+		before                     []proto.Item
+		refuses                    bool
+	}{
+		{"codex, its own end", "codex", "codex_task_complete", "u2", nil, false},
+		{"codex, the compaction's end", "codex", "codex_task_complete", "", []proto.Item{compacted}, true},
+		{"codex, the previous turn's late end", "codex", "codex_task_complete", "u1", nil, true},
+		{"agy, its own end", "antigravity", "agy_turn_end", "u2", nil, false},
+		{"agy, a compaction whose command is not exported", "antigravity", "agy_turn_end", "u2", []proto.Item{compacted}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := ownerEnd("d", tc.input, 5)
+			end.TurnDuration.Source = tc.source
+			items := append([]proto.Item{ownerAsk("u2", 1), ownerReply("a2", 2)}, append(tc.before, end)...)
+			row := &proto.Session{SessionID: "w", Agent: tc.agent, Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: ownerAt(9), Compaction: during}
+			if got := roundStopOf(t, items, row, nil); got.Refuses() != tc.refuses {
+				t.Fatalf("refuses %v (%q), want %v", got.Refuses(), got.reason(), tc.refuses)
+			}
+		})
+	}
+}

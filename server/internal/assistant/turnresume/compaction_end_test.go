@@ -211,3 +211,96 @@ func TestRapidCompactionEndChangesNothing(t *testing.T) {
 		}
 	})
 }
+
+// addNamedEnd adds the end that a runtime of source writes at for the turn of the latest input.
+func (h *resumeHarness) addNamedEnd(source string, at time.Time) {
+	input := ""
+	for _, it := range h.fh.items {
+		if it.Role == "user" && it.ToolUseID == "" {
+			input = it.ID
+		}
+	}
+	h.addEndAt(at)
+	h.fh.items[len(h.fh.items)-1].TurnDuration = &proto.TurnDuration{Source: source, UserItemID: input}
+}
+
+// A turn that ended by itself while its session was compacted is finished, in the owner's own segment and in the
+// current or an earlier continuation, whichever of the scan and the end event comes first.
+func TestNamedEndInsideCompaction(t *testing.T) {
+	for _, source := range []string{"agy_turn_end", "codex_task_complete"} {
+		for _, compaction := range []string{"finished", "start", "finish", "running", "running since nobody knows when"} {
+			for sends, segment := range []string{"owner", "continuation", "earlier continuation"} {
+				for _, endFirst := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/end event first %v", source, compaction, segment, endFirst), func(t *testing.T) {
+						h := newResumeHarness()
+						h.fh.execution.StopCause = proto.StopRestart
+						for range sends {
+							h.restartAfterSteps(t.Context(), false)
+							if h.sends() == 1 || segment == "continuation" {
+								deliveredContinuation(h)
+							}
+						}
+						at := h.compactedAt()
+						c := h.fh.historyRow.Compaction
+						switch compaction {
+						case "start":
+							at = c.StartedAt
+						case "finish":
+							at = *c.FinishedAt
+						case "running":
+							c.State, c.FinishedAt = proto.CompactionRunning, nil
+						case "running since nobody knows when":
+							at, *c = time.Time{}, proto.Compaction{State: proto.CompactionRunning}
+						}
+						h.addDone("notify", "accepted")
+						h.addNamedEnd(source, at)
+						if segment == "earlier continuation" {
+							deliveredContinuation(h)
+							h.addDone("accepted")
+						}
+						if endFirst {
+							h.comp.SettleLedger(t.Context(), "m1", h.fh.historyRow)
+						}
+						h.restartAfterSteps(t.Context(), false)
+						h.settled(t, db.TurnDone, sends, 0)
+					})
+				}
+			}
+		}
+	}
+}
+
+// The ends that these runtimes write for a compaction itself still end nothing.
+func TestCompactionOwnEndByRuntime(t *testing.T) {
+	for _, tc := range []struct {
+		source, notice string
+		named          bool
+	}{
+		{"agy_turn_end", transcript.CompactNotice, false},
+		{"codex_task_complete", transcript.CompactedNotice, false},
+		{"claude_turn_duration", transcript.CompactedNotice, false},
+		{"agy_turn_end", transcript.CompactedNotice, true}, // its export lacks the command
+	} {
+		for _, continued := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/named %v/in a continuation %v", tc.source, tc.named, continued), func(t *testing.T) {
+				h := newResumeHarness()
+				h.fh.execution.StopCause = proto.StopRestart
+				sends := 1
+				if continued {
+					h.restartAfterSteps(t.Context(), false)
+					deliveredContinuation(h)
+					sends = 2
+				}
+				h.addDone("notify", "accepted")
+				seq := h.fh.items[len(h.fh.items)-1].Seq + 1
+				h.fh.items = append(h.fh.items, proto.Item{ID: "compaction", Seq: seq, Role: "system", Kind: proto.KindNotice, Text: tc.notice})
+				h.addNamedEnd(tc.source, h.compactedAt())
+				if !tc.named {
+					h.fh.items[len(h.fh.items)-1].TurnDuration.UserItemID = ""
+				}
+				h.restartAfterSteps(t.Context(), false)
+				h.settled(t, db.TurnResuming, sends, 0)
+			})
+		}
+	}
+}
