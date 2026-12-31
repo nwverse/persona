@@ -276,8 +276,56 @@ internal data class CoreStepAskAuthority(
     val cancelledAt: String? = null,
     val failedStartSuperseded: Boolean? = null,
     val modernObserved: Boolean = false,
+    /**
+     * Whether the channel that produced this authority can attest an omitted `part_of` (#39005). A non-empty
+     * `part_of` is always authoritative. An omitted `part_of` proves no parent only once the current Core list
+     * response from that manager carried `part_of` or Core list `seen_at`, or the manager's direct detail route
+     * carried a non-empty `part_of`; older managers never send either and an older hub's federation merged list drops
+     * them from every row, so a missing `part_of` there proves nothing
+     * (`docs/protocol/rolling-upgrade-compatibility.md`, "When the owner last looked and whose subtask a task is
+     * (#39005)").
+     */
+    val partOfAuthoritative: Boolean = true,
 ) {
     val modern: Boolean get() = modernObserved || needsKind != null || askPending != null
+
+    /**
+     * Whether the step task is an active initial failed start. The server keeps the stored `done_at` on the Core wire
+     * for active failed starts (`server/internal/assistant/task/projection/summary.go:141-153`) and marks them
+     * `failed_start_superseded:false`, so a non-null [doneAt] alone is not terminal. An older hub omits `needs` and
+     * `failed_start_superseded`; a `NeedsYou` row carrying `done_at` from such a hub is still an active failed start
+     * (a closed row carries the `Done`/`Cancelled` phase instead).
+     */
+    fun isActiveFailedStart(): Boolean =
+        phase != CoreTaskPhase.Done && phase != CoreTaskPhase.Cancelled && cancelledAt == null &&
+            failedStartSuperseded != true && (
+                failedStartSuperseded == false ||
+                    (phase == CoreTaskPhase.Idle && idleReason == CoreTaskIdleReason.StartFailed) ||
+                    (phase == CoreTaskPhase.NeedsYou && needsKind == "retry") ||
+                    (phase == CoreTaskPhase.NeedsYou && !modern && doneAt != null)
+                )
+}
+
+private data class StepOwnership(val parentId: String?, val authoritative: Boolean)
+
+/**
+ * Resolves a step authority's parent fields from the row's `part_of`, whether the current channel can attest an
+ * omitted `part_of` (#39005), and the previously known parent. A missing `part_of` on a channel that never observed
+ * #39005 keeps the known/previous parent instead of treating the omission as a promotion or top-level task.
+ */
+private fun resolveStepOwnership(
+    rowPartOf: String?,
+    channelPartOfAuthoritative: Boolean,
+    prior: CoreStepAskAuthority?,
+    known: Todo?,
+): StepOwnership {
+    if (rowPartOf != null) return StepOwnership(rowPartOf, authoritative = true)
+    if (channelPartOfAuthoritative) return StepOwnership(null, authoritative = true)
+    if (prior != null && prior.parentId != null) return StepOwnership(prior.parentId, prior.partOfAuthoritative)
+    if (prior != null && prior.partOfAuthoritative) return StepOwnership(null, authoritative = true)
+    val knownParent = known?.partOf?.trim()?.takeIf { it.isNotEmpty() }
+    if (knownParent != null) return StepOwnership(knownParent, authoritative = true)
+    return StepOwnership(null, authoritative = false)
 }
 
 /** Builds the step authority from a Core summary row of the step task and its previously merged state. */
@@ -285,20 +333,31 @@ internal fun CoreTaskRowWire.stepAskAuthority(
     previous: Todo? = null,
     askedAt: String? = null,
     modernObserved: Boolean = false,
-): CoreStepAskAuthority = CoreStepAskAuthority(
-    parentId = partOf?.trim()?.takeIf { it.isNotEmpty() },
-    phase = phase,
-    needsKind = needs?.kind?.takeIf { it.isNotBlank() },
-    needsSince = needs?.since,
-    askPending = askPending,
-    askedAt = askedAt,
-    idleReason = idle?.reason,
-    idleSince = idle?.since,
-    doneAt = doneAt,
-    cancelledAt = cancelledAt,
-    failedStartSuperseded = failedStartSuperseded,
-    modernObserved = modernObserved || previous?.needs != null || previous?.askPending == true,
-)
+    partOfAuthoritative: Boolean = true,
+    prior: CoreStepAskAuthority? = null,
+): CoreStepAskAuthority {
+    val ownership = resolveStepOwnership(
+        rowPartOf = partOf?.trim()?.takeIf { it.isNotEmpty() },
+        channelPartOfAuthoritative = partOfAuthoritative,
+        prior = prior,
+        known = previous,
+    )
+    return CoreStepAskAuthority(
+        parentId = ownership.parentId,
+        phase = phase,
+        needsKind = needs?.kind?.takeIf { it.isNotBlank() },
+        needsSince = needs?.since,
+        askPending = askPending,
+        askedAt = askedAt,
+        idleReason = idle?.reason,
+        idleSince = idle?.since,
+        doneAt = doneAt,
+        cancelledAt = cancelledAt,
+        failedStartSuperseded = failedStartSuperseded,
+        modernObserved = modernObserved || previous?.needs != null || previous?.askPending == true,
+        partOfAuthoritative = ownership.authoritative,
+    )
+}
 
 /** Builds the step authority from a step task's merged Core row (for detail folds outside the list snapshot). */
 internal fun Todo.stepAskAuthority(
@@ -306,10 +365,18 @@ internal fun Todo.stepAskAuthority(
     idleReason: CoreTaskIdleReason? = null,
     idleSince: String? = null,
     modernObserved: Boolean = false,
+    partOfAuthoritative: Boolean = true,
+    prior: CoreStepAskAuthority? = null,
 ): CoreStepAskAuthority? {
     val corePhase = phase ?: return null
+    val ownership = resolveStepOwnership(
+        rowPartOf = partOf?.trim()?.takeIf { it.isNotEmpty() },
+        channelPartOfAuthoritative = partOfAuthoritative,
+        prior = prior,
+        known = this,
+    )
     return CoreStepAskAuthority(
-        parentId = partOf?.trim()?.takeIf { it.isNotEmpty() },
+        parentId = ownership.parentId,
         phase = corePhase,
         needsKind = needs?.kind?.raw?.takeIf { it.isNotBlank() },
         needsSince = needs?.since,
@@ -321,7 +388,23 @@ internal fun Todo.stepAskAuthority(
         cancelledAt = cancelledAt,
         failedStartSuperseded = failedStartSuperseded,
         modernObserved = modernObserved || needs != null || askPending == true,
+        partOfAuthoritative = ownership.authoritative,
     )
+}
+
+/** Whether this merged Core row is an active failed start (see [CoreStepAskAuthority.isActiveFailedStart]). */
+internal fun Todo.isActiveFailedStartRow(): Boolean {
+    val corePhase = phase ?: return false
+    return CoreStepAskAuthority(
+        parentId = partOf?.trim()?.takeIf { it.isNotEmpty() },
+        phase = corePhase,
+        needsKind = needs?.kind?.raw?.takeIf { it.isNotBlank() },
+        askPending = askPending,
+        doneAt = doneAt,
+        cancelledAt = cancelledAt,
+        failedStartSuperseded = failedStartSuperseded,
+        modernObserved = needs != null || askPending != null,
+    ).isActiveFailedStart()
 }
 
 /** Whether [candidate] is an older revision than [current], matching `HttpTasksApi.isOlderTodoRevision`. */
@@ -381,12 +464,20 @@ internal fun resolveStepAskAuthority(
     version: Long,
     priorVersion: Long,
     modernObserved: Boolean,
+    stepReferenced: Boolean = false,
+    partOfAuthoritative: Boolean = true,
 ): StepAskAuthorityUpdate? {
+    val tracked = prior != null || known?.partOf?.isNotBlank() == true
+    if (row.partOf.isNullOrBlank() && !tracked && !stepReferenced) return null
     if (prior != null && movedSinceSnapshot && priorVersion >= version) return null
+    val rowPartOf = row.partOf?.trim()?.takeIf { it.isNotEmpty() }
+    val channelAuthoritative = partOfAuthoritative || rowPartOf != null
     if (known != null && isOlderTodoTimestamp(row.updatedAt, known.updatedAt)) {
         if (prior != null && priorVersion >= version) return null
         val fromKnown = known.stepAskAuthority(
             modernObserved = modernObserved || prior?.modernObserved == true,
+            partOfAuthoritative = channelAuthoritative,
+            prior = prior,
         ) ?: return null
         return StepAskAuthorityUpdate(
             fromKnown.copy(
@@ -396,7 +487,6 @@ internal fun resolveStepAskAuthority(
             version,
         )
     }
-    if (row.partOf.isNullOrBlank()) return null
     if (!fresh && prior != null) return null
     if (version < priorVersion) return null
     return StepAskAuthorityUpdate(
@@ -404,6 +494,8 @@ internal fun resolveStepAskAuthority(
             previous = known,
             askedAt = carriedStepAskedAt(row, prior),
             modernObserved = modernObserved || prior?.modernObserved == true,
+            partOfAuthoritative = channelAuthoritative,
+            prior = prior,
         ),
         version,
     )
@@ -421,16 +513,25 @@ internal fun selectStepAskStates(
     known: Collection<Todo>,
     knownVersions: Map<String, Long>,
     modernObserved: (String) -> Boolean,
+    partOfAuthoritative: (String) -> Boolean = { true },
 ): Map<String, CoreStepAskAuthority> {
+    // A promoted step row omits `part_of`; keep updating rows that were tracked as steps or are still referenced by a
+    // cached `step:<id>/...` ask so their authority moves to `parentId = null` and the stale parent ask is evicted.
+    val referenced = HashSet<String>(cached.keys)
+    for (row in known) {
+        for (ask in row.view?.asks.orEmpty()) ask.stepAskStepId()?.let { referenced.add(it) }
+    }
     val out = HashMap(cached)
     for (row in known) {
-        if (row.partOf.isNullOrBlank()) continue
+        if (row.partOf.isNullOrBlank() && row.id !in referenced) continue
         val prior = out[row.id]
         val priorVersion = cachedVersions[row.id] ?: -1L
         val rowVersion = knownVersions[row.id] ?: 0L
         if (prior != null && priorVersion >= rowVersion) continue
         val authority = row.stepAskAuthority(
             modernObserved = modernObserved(row.id) || prior?.modernObserved == true,
+            partOfAuthoritative = partOfAuthoritative(row.id),
+            prior = prior,
         ) ?: continue
         out[row.id] = authority.copy(
             idleReason = authority.idleReason ?: prior?.idleReason,
@@ -450,6 +551,9 @@ private fun OwnerAsk.stepAskRef(): StepAskRef? {
     if (stepId.isEmpty()) return null
     return StepAskRef(stepId, if (slash >= 0) rest.substring(slash + 1) else "")
 }
+
+/** The step task id a cached `step:<stepId>/...` ask refers to, or null for a non-step ask. */
+internal fun OwnerAsk.stepAskStepId(): String? = stepAskRef()?.stepId
 
 private val STEP_RUN_ASK_KINDS = setOf("question", "plan", "tool", "secret", "form", "terminal")
 
@@ -474,7 +578,8 @@ private val STEP_RUN_ASK_KINDS = setOf("question", "plan", "tool", "secret", "fo
  */
 private fun stepAskOpen(ask: OwnerAsk, ref: StepAskRef, step: CoreStepAskAuthority): Boolean {
     if (step.phase == CoreTaskPhase.Done || step.phase == CoreTaskPhase.Cancelled ||
-        step.doneAt != null || step.cancelledAt != null || step.failedStartSuperseded == true
+        step.cancelledAt != null || step.failedStartSuperseded == true ||
+        (step.doneAt != null && !step.isActiveFailedStart())
     ) {
         return false
     }
@@ -535,15 +640,22 @@ private fun stepAskOpen(ask: OwnerAsk, ref: StepAskRef, step: CoreStepAskAuthori
 
 /**
  * Whether the cached step ask survives the current authoritative step state. Null when no step authority applies
- * (not a step ask, unknown step, or a step owned by another parent), so callers keep their existing rules.
+ * (not a step ask or unknown step), so callers keep their existing rules. A step owned by another parent (moved)
+ * or by no parent (promoted) withdraws the ask of the parent that still caches it.
  */
-private fun OwnerAsk.keptByStepAuthority(
+internal fun OwnerAsk.keptByStepAuthority(
     stepStates: Map<String, CoreStepAskAuthority>,
     taskId: String?,
 ): Boolean? {
     val ref = stepAskRef() ?: return null
     val step = stepStates[ref.stepId] ?: return null
-    if (step.parentId != null && taskId != null && step.parentId != taskId) return null
+    if (taskId != null) {
+        // A step owned by another parent withdraws this parent's ask. An omitted `part_of` withdraws it only when
+        // the producing channel can attest `part_of` (#39005); an older hub/manager omission proves nothing, so the
+        // step's own open/closed projection decides (rolling-upgrade contract).
+        if (step.parentId != null && step.parentId != taskId) return false
+        if (step.parentId == null && step.partOfAuthoritative) return false
+    }
     return stepAskOpen(this, ref, step)
 }
 
@@ -706,12 +818,14 @@ internal fun CoreTaskRowWire.mergeInto(
     detailAuthoritative: Boolean = false,
     askPendingObserved: Boolean = previous?.askPending != null,
     stepStates: Map<String, CoreStepAskAuthority> = emptyMap(),
+    partOfAuthoritative: Boolean = true,
 ): Todo {
     val phase = phaseValue()
     val direction = effectiveDirectionId?.trim()?.takeIf { it.isNotEmpty() }
     val summaryOrigin = origin?.trim()?.takeIf { it.isNotEmpty() }
     val summarySupervisor = supervisor?.trim()?.takeIf { it.isNotEmpty() }
     val base = previous ?: Todo(id = id)
+    val rowPartOf = partOf?.trim()?.takeIf { it.isNotEmpty() }
     val coreProjection = previous != null && base.isCoreProjectionRow()
     val section = sectionValue(previous)
     val oldView = previous?.view
@@ -927,7 +1041,10 @@ internal fun CoreTaskRowWire.mergeInto(
         rolePipeline = rolePipeline ?: base.rolePipeline,
         manager = owner ?: base.manager,
         itemType = "task",
-        partOf = partOf?.trim()?.takeIf { it.isNotEmpty() } ?: base.partOf,
+        // Core `part_of` is omitted when the task has no parent (`summary.go:40`), but an older manager/hub omits the
+        // field altogether (#39005). Absence clears a stale parent only once this channel can attest `part_of`;
+        // otherwise the previously known parent is retained (rolling-upgrade contract).
+        partOf = if (rowPartOf != null || partOfAuthoritative) rowPartOf else base.partOf,
         ask = nextAsk,
         askPending = nextAskPending,
         phase = this.phase,
@@ -1023,6 +1140,7 @@ internal fun mergeCoreTaskDetail(
     raw: JsonObject,
     owner: String?,
     stepStates: Map<String, CoreStepAskAuthority> = emptyMap(),
+    partOfAuthoritative: Boolean = true,
 ): Todo? {
     val previousCoreProjection = previous != null && previous.isCoreProjectionRow()
     val fields = if (previous == null) {
@@ -1036,6 +1154,9 @@ internal fun mergeCoreTaskDetail(
                 "due_at", "project", "priority", "start_error", "failed_start_superseded", "ask",
                 "ask_pending", "needs", "freshness", "decision_review", "decision_later",
             )) remove(key)
+            // An older manager/hub omits `part_of` altogether (#39005), so only a channel that can attest it may
+            // clear the previously known parent from the detail.
+            if (partOfAuthoritative) remove("part_of")
         }
     }
     fields.remove("idle")
@@ -1123,12 +1244,14 @@ internal fun mergeCoreTaskDetail(
         detailAuthoritative = true,
         askPendingObserved = observedAskPending,
         stepStates = if (raw.containsKey("view")) emptyMap() else stepStates,
+        partOfAuthoritative = partOfAuthoritative,
     ) ?: reconciled.let { row ->
         val asks = reconcileStepAsks(
             taskId = row.id,
             needsYou = row.phase == CoreTaskPhase.NeedsYou,
             terminal = row.phase == CoreTaskPhase.Done || row.phase == CoreTaskPhase.Cancelled ||
-                row.doneAt != null || row.cancelledAt != null || row.failedStartSuperseded == true,
+                (row.doneAt != null && !row.isActiveFailedStartRow()) ||
+                row.cancelledAt != null || row.failedStartSuperseded == true,
             baseAsks = row.view?.asks,
             stepStates = if (raw.containsKey("view")) emptyMap() else stepStates,
         )

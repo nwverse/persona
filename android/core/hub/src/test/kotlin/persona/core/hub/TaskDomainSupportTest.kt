@@ -4145,6 +4145,376 @@ class TaskDomainSupportTest {
         assertEquals(r1, fromRow.authority.needsSince)
     }
 
+    @Test fun activeFailedStartStepKeepsMatchingRetryAskDespiteDoneAtAndEvictsWrongRoundOrSuperseded() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val parent = "todo_parent"
+        val step = "todo_step1"
+        val r1 = "2026-12-31T05:00:00Z"
+        val r0 = "2026-12-31T04:50:00Z"
+        val retryAsk = OwnerAsk(id = "step:$step/todo:retry@$r1", kind = "retry", home = "todo", round = r1, risk = "open")
+        val staleRetryAsk = OwnerAsk(id = "step:$step/todo:retry@$r0", kind = "retry", home = "todo", round = r0, risk = "open")
+        val runAsk = OwnerAsk(id = "step:$step/run:m1/s1@$r1", kind = "question", home = "run")
+        val otherStepAsk = OwnerAsk(id = "step:todo_other/todo:decision@$r1", kind = "decision", home = "todo", round = r1, risk = "open")
+        val row = Todo(
+            id = parent,
+            title = "Parent",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            itemType = "task",
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(retryAsk, staleRetryAsk, runAsk, otherStepAsk),
+            ),
+        )
+        val otherAuthority = CoreStepAskAuthority(
+            parentId = parent,
+            phase = CoreTaskPhase.NeedsYou,
+            needsKind = "decision",
+            needsSince = r1,
+            askPending = true,
+            modernObserved = true,
+        )
+        val detailRaw = raw(
+            """{"id":"$parent","title":"Parent","phase":"needs_you","updated_at":"$updatedAt","origin":"conv_main"}""",
+        )
+        val narrowWire = CoreTaskRowWire(
+            id = parent,
+            title = "Parent",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            origin = "conv_main",
+        )
+        // An initial failed start stays open while carrying done_at, with failed_start_superseded=false.
+        val needsYouActive = mapOf(
+            step to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "retry",
+                needsSince = r1,
+                askPending = false,
+                doneAt = r1,
+                failedStartSuperseded = false,
+                modernObserved = true,
+            ),
+            "todo_other" to otherAuthority,
+        )
+        assertEquals(listOf(retryAsk, otherStepAsk), narrowWire.mergeInto(row, "assistant", stepStates = needsYouActive).view?.asks)
+        assertEquals(
+            listOf(retryAsk, otherStepAsk),
+            requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", needsYouActive)).view?.asks,
+        )
+
+        // Idle start_failed carries the same done_at and failed_start_superseded=false: keep only the matching round.
+        val idleActive = mapOf(
+            step to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.Idle,
+                idleReason = CoreTaskIdleReason.StartFailed,
+                idleSince = r1,
+                doneAt = r1,
+                failedStartSuperseded = false,
+                modernObserved = true,
+            ),
+            "todo_other" to otherAuthority,
+        )
+        assertEquals(listOf(retryAsk, otherStepAsk), narrowWire.mergeInto(row, "assistant", stepStates = idleActive).view?.asks)
+        assertEquals(
+            listOf(retryAsk, otherStepAsk),
+            requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", idleActive)).view?.asks,
+        )
+        val idleWrongRound = idleActive + (step to CoreStepAskAuthority(
+            parentId = parent,
+            phase = CoreTaskPhase.Idle,
+            idleReason = CoreTaskIdleReason.StartFailed,
+            idleSince = "2026-12-31T05:30:00Z",
+            doneAt = "2026-12-31T05:30:00Z",
+            failedStartSuperseded = false,
+            modernObserved = true,
+        ))
+        assertEquals(listOf(otherStepAsk), narrowWire.mergeInto(row, "assistant", stepStates = idleWrongRound).view?.asks)
+        assertEquals(
+            listOf(otherStepAsk),
+            requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", idleWrongRound)).view?.asks,
+        )
+
+        // Superseded, cancelled or closed failed starts withdraw every step ask.
+        val superseded = mapOf(
+            step to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.Done,
+                doneAt = r1,
+                failedStartSuperseded = true,
+                modernObserved = true,
+            ),
+            "todo_other" to otherAuthority,
+        )
+        assertEquals(listOf(otherStepAsk), narrowWire.mergeInto(row, "assistant", stepStates = superseded).view?.asks)
+        assertEquals(
+            listOf(otherStepAsk),
+            requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", superseded)).view?.asks,
+        )
+        val cancelled = mapOf(
+            step to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "retry",
+                needsSince = r1,
+                doneAt = r1,
+                cancelledAt = r1,
+                failedStartSuperseded = false,
+                modernObserved = true,
+            ),
+            "todo_other" to otherAuthority,
+        )
+        assertEquals(listOf(otherStepAsk), narrowWire.mergeInto(row, "assistant", stepStates = cancelled).view?.asks)
+        assertEquals(
+            listOf(otherStepAsk),
+            requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", cancelled)).view?.asks,
+        )
+
+        // An older hub omitting needs/failed_start_superseded keeps Needs-you step asks under the legacy omission rule.
+        val legacyDoneAt = mapOf(
+            step to CoreStepAskAuthority(parentId = parent, phase = CoreTaskPhase.NeedsYou, doneAt = r1),
+            "todo_other" to otherAuthority,
+        )
+        assertEquals(
+            listOf(retryAsk, staleRetryAsk, runAsk, otherStepAsk),
+            narrowWire.mergeInto(row, "assistant", stepStates = legacyDoneAt).view?.asks,
+        )
+
+        // The detail fold without a decodable narrow summary must not treat an active failed-start parent as terminal.
+        val fallbackRaw = raw(
+            """
+            {
+              "id": "$parent", "title": "Parent", "phase": "needs_you", "updated_at": "$updatedAt",
+              "origin": "conv_main", "done_at": "$r1", "failed_start_superseded": false,
+              "needs": {"kind": "retry", "since": "$r1"}, "ask_pending": false, "idle": "not-an-object"
+            }
+            """.trimIndent(),
+        )
+        val legacyParent = Todo(
+            id = parent,
+            title = "Parent",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(retryAsk, staleRetryAsk, otherStepAsk),
+            ),
+        )
+        assertEquals(
+            listOf(retryAsk, otherStepAsk),
+            requireNotNull(mergeCoreTaskDetail(legacyParent, fallbackRaw, "assistant", needsYouActive)).view?.asks,
+        )
+    }
+
+    @Test fun reparentedPromotedOrDeletedStepEvictsFormerParentAskAndClearsStalePartOf() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val parentA = "todo_parent_a"
+        val parentB = "todo_parent_b"
+        val moved = "todo_step_moved"
+        val promoted = "todo_step_promoted"
+        val deleted = "todo_step_deleted"
+        val r1 = "2026-12-31T05:00:00Z"
+        val movedAsk = OwnerAsk(id = "step:$moved/todo:decision@$r1", kind = "decision", home = "todo", round = r1, risk = "open")
+        val promotedAsk = OwnerAsk(id = "step:$promoted/todo:decision@$r1", kind = "decision", home = "todo", round = r1, risk = "open")
+        val deletedAsk = OwnerAsk(id = "step:$deleted/todo:retry@$r1", kind = "retry", home = "todo", round = r1, risk = "open")
+        val openAsk = OwnerAsk(id = "step:todo_step_open/todo:decision@$r1", kind = "decision", home = "todo", round = r1, risk = "open")
+        val row = Todo(
+            id = parentA,
+            title = "Parent A",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            itemType = "task",
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(movedAsk, promotedAsk, deletedAsk, openAsk),
+            ),
+        )
+        val stepStates = mapOf(
+            moved to CoreStepAskAuthority(
+                parentId = parentB,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+            promoted to CoreStepAskAuthority(
+                parentId = null,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+            deleted to CoreStepAskAuthority(parentId = null, phase = CoreTaskPhase.Cancelled, modernObserved = true),
+            "todo_step_open" to CoreStepAskAuthority(
+                parentId = parentA,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+        )
+        val detailRaw = raw(
+            """{"id":"$parentA","title":"Parent A","phase":"needs_you","updated_at":"$updatedAt","origin":"conv_main"}""",
+        )
+        val narrowWire = CoreTaskRowWire(
+            id = parentA,
+            title = "Parent A",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            origin = "conv_main",
+        )
+        assertEquals(listOf(openAsk), narrowWire.mergeInto(row, "assistant", stepStates = stepStates).view?.asks)
+        assertEquals(
+            listOf(openAsk),
+            requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", stepStates)).view?.asks,
+        )
+
+        // The promoted step's own Core row omits part_of: list and detail folds clear the stale parent.
+        val previousStep = Todo(
+            id = promoted,
+            title = "Promoted step",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            itemType = "task",
+            partOf = parentA,
+        )
+        val promotedRow = CoreTaskRowWire(
+            id = promoted,
+            title = "Promoted step",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+        )
+        assertNull(promotedRow.mergeInto(previousStep, "assistant").partOf)
+        val promotedDetailRaw = raw(
+            """{"id":"$promoted","title":"Promoted step","phase":"needs_you","updated_at":"$updatedAt"}""",
+        )
+        assertNull(requireNotNull(mergeCoreTaskDetail(previousStep, promotedDetailRaw, "assistant")).partOf)
+        val update = requireNotNull(
+            resolveStepAskAuthority(
+                row = promotedRow,
+                known = previousStep,
+                prior = CoreStepAskAuthority(parentId = parentA, phase = CoreTaskPhase.NeedsYou, modernObserved = true),
+                fresh = true,
+                movedSinceSnapshot = false,
+                version = 7L,
+                priorVersion = 3L,
+                modernObserved = true,
+            ),
+        )
+        assertNull(update.authority.parentId)
+        assertEquals(true, update.authority.partOfAuthoritative)
+
+        // Rolling-upgrade contract (#39005): an older manager/hub omits `part_of` on every row, so an empty
+        // `part_of` there is unknown, not a promotion. The known parent is retained in list and detail folds, the
+        // step authority records parentId=null with partOfAuthoritative=false, and a live matching ask stays open.
+        assertEquals(parentA, promotedRow.mergeInto(previousStep, "assistant", partOfAuthoritative = false).partOf)
+        assertEquals(
+            parentA,
+            requireNotNull(mergeCoreTaskDetail(previousStep, promotedDetailRaw, "assistant", partOfAuthoritative = false)).partOf,
+        )
+        val livePromotedRow = promotedRow.copy(
+            needs = CoreTaskNeedsWire(kind = "decision", since = r1),
+            askPending = true,
+        )
+        val legacyUpdate = requireNotNull(
+            resolveStepAskAuthority(
+                row = livePromotedRow,
+                known = null,
+                prior = null,
+                fresh = true,
+                movedSinceSnapshot = false,
+                version = 7L,
+                priorVersion = -1L,
+                modernObserved = true,
+                stepReferenced = true,
+                partOfAuthoritative = false,
+            ),
+        )
+        assertNull(legacyUpdate.authority.parentId)
+        assertEquals(false, legacyUpdate.authority.partOfAuthoritative)
+        assertEquals(
+            true,
+            promotedAsk.keptByStepAuthority(mapOf(promoted to legacyUpdate.authority), parentA),
+        )
+        // Once a channel attests `part_of`, the promoted step authority (parentId=null) evicts the former parent ask.
+        assertEquals(
+            false,
+            promotedAsk.keptByStepAuthority(mapOf(promoted to update.authority), parentA),
+        )
+        val legacySelected = selectStepAskStates(
+            cached = emptyMap(),
+            cachedVersions = emptyMap(),
+            known = listOf(
+                Todo(
+                    id = "todo_ref",
+                    title = "Ref",
+                    updatedAt = updatedAt,
+                    phase = CoreTaskPhase.NeedsYou,
+                    itemType = "task",
+                    view = TodoSummary(asks = listOf(promotedAsk)),
+                ),
+                Todo(
+                    id = promoted,
+                    title = "Promoted",
+                    updatedAt = "2026-12-31T06:00:00Z",
+                    phase = CoreTaskPhase.NeedsYou,
+                    itemType = "task",
+                ),
+            ),
+            knownVersions = mapOf("todo_ref" to 1L, promoted to 7L),
+            modernObserved = { true },
+            partOfAuthoritative = { false },
+        )
+        assertNull(legacySelected.getValue(promoted).parentId)
+        assertEquals(false, legacySelected.getValue(promoted).partOfAuthoritative)
+        val selected = selectStepAskStates(
+            cached = mapOf(
+                promoted to CoreStepAskAuthority(parentId = parentA, phase = CoreTaskPhase.NeedsYou, modernObserved = true),
+            ),
+            cachedVersions = mapOf(promoted to 3L),
+            known = listOf(previousStep.copy(partOf = null, updatedAt = "2026-12-31T06:00:00Z")),
+            knownVersions = mapOf(promoted to 7L),
+            modernObserved = { true },
+        )
+        assertNull(selected.getValue(promoted).parentId)
+        // A promoted row never tracked before but referenced by a cached parent ask is still selected.
+        val referencedOnly = selectStepAskStates(
+            cached = emptyMap(),
+            cachedVersions = emptyMap(),
+            known = listOf(
+                Todo(
+                    id = "todo_ref",
+                    title = "Ref",
+                    updatedAt = updatedAt,
+                    phase = CoreTaskPhase.NeedsYou,
+                    itemType = "task",
+                    view = TodoSummary(asks = listOf(promotedAsk)),
+                ),
+                Todo(id = promoted, title = "Promoted", updatedAt = updatedAt, phase = CoreTaskPhase.NeedsYou, itemType = "task"),
+            ),
+            knownVersions = mapOf("todo_ref" to 1L, promoted to 2L),
+            modernObserved = { true },
+        )
+        assertNull(referencedOnly.getValue(promoted).parentId)
+    }
+
     private fun view(
         section: TodoListSection,
         phase: TodoPhase = when (section) {
