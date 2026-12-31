@@ -566,8 +566,7 @@ func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, machine, se
 	}
 	t = h.s.withBrief(t)
 	supervises := func(who string) bool {
-		return t.Origin == who || t.Supervision.Supervisor == who || h.s.isMain(ctx, who) ||
-			h.s.backgroundSupervises(ctx, who, t) || h.s.mayReviewForLeader(ctx, who, t)
+		return t.Origin == who || t.Supervision.Supervisor == who || h.s.isMain(ctx, who) || h.s.backgroundSupervises(ctx, who, t) || h.s.mayReviewForLeader(ctx, who, t)
 	}
 	if supervises(self) {
 		return true
@@ -582,7 +581,7 @@ func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {
 		return "", ""
 	}
 	t = h.s.withBrief(t)
-	ag := scheduleAgent(t)
+	ag := todobook.ScheduledAgent(t)
 	return ag.MachineID, ag.SessionID
 }
 
