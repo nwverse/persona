@@ -421,8 +421,8 @@ class ConcurrencyTests(unittest.TestCase):
                 calls,
                 [
                     'npm run prebuild',
-                    'npm exec -- node scripts/heap.mjs vite build',
-                    'npm exec -- node scripts/build-subapps.mjs',
+                    'npm exec -c node scripts/heap.mjs vite build',
+                    'npm exec -c node scripts/build-subapps.mjs',
                 ],
             )
 
@@ -443,8 +443,8 @@ class ConcurrencyTests(unittest.TestCase):
                 [
                     'npm --prefix web ci --no-audit --no-fund',
                     'npm run prebuild',
-                    'npm exec -- node scripts/heap.mjs vite build',
-                    'npm exec -- node scripts/build-subapps.mjs',
+                    'npm exec -c node scripts/heap.mjs vite build',
+                    'npm exec -c node scripts/build-subapps.mjs',
                 ],
             )
 

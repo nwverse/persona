@@ -21,8 +21,8 @@ ci_run 'Web client bundle for the desktop smoke' 1200 bash -c '
   set -euo pipefail
   cd web
   npm run prebuild
-  npm exec -- node scripts/heap.mjs vite build
-  npm exec -- node scripts/build-subapps.mjs
+  npm exec -c "node scripts/heap.mjs vite build"
+  npm exec -c "node scripts/build-subapps.mjs"
 ' 2>&1 | tee "$log"
 code="${PIPESTATUS[0]}"
 set -e
