@@ -311,11 +311,24 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 		t.Fatalf("ReplayLiveDelta after restore: %v", err)
 	}
 	st.Lock()
-	restoredPrimary := st.S.Entries[targetID].Live()
+	restoredPrimary := st.S.Entries[targetID]
 	restoredApplied := st.S.AppliedLiveDelta[restEv.EventID]
+	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
+	successor := st.S.Entries[successorID]
 	st.Unlock()
-	if !restoredPrimary || restoredApplied == "" {
-		t.Fatalf("RestoreLiveDelta did not persist to primary state: live=%v applied=%q", restoredPrimary, restoredApplied)
+	if restoredApplied == "" {
+		t.Fatalf("RestoreLiveDelta event was not applied: %q", restEv.EventID)
+	}
+	aLive := restoredPrimary != nil && restoredPrimary.Live()
+	successorLive := successor != nil && successor.Live()
+	if !aLive && !successorLive {
+		t.Fatalf("RestoreLiveDelta did not persist a live entry for %s: primary=%+v successor=%+v", targetID, restoredPrimary, successor)
+	}
+	if aLive && successorLive {
+		t.Fatalf("RestoreLiveDelta left both original %s and restatement %s live", targetID, successorID)
+	}
+	if successorLive && (restoredPrimary == nil || restoredPrimary.MergedInto != successorID) {
+		t.Fatalf("original %s was not merged into restatement %s: %+v", targetID, successorID, restoredPrimary)
 	}
 }
 

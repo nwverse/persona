@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -20,20 +21,67 @@ func rootOwnerEvidence(day string, n int, quote string) entry.Evidence {
 
 func rootObserveOwner(t *testing.T, a *app, text, day string, n int, quote string) string {
 	t.Helper()
+	return rootObserveOwnerRows(t, a, text, day, map[int]string{n: quote})
+}
+
+func rootObserveOwnerRows(t *testing.T, a *app, text, day string, rows map[int]string) string {
+	t.Helper()
+	evs := make([]entry.Evidence, 0, len(rows))
+	for n, quote := range rows {
+		evs = append(evs, rootOwnerEvidence(day, n, quote))
+	}
 	in := &entry.Entry{
-		Facet: entry.Interaction, Grain: entry.Action, Text: text, Status: entry.Candidate,
-		Evidence: []entry.Evidence{rootOwnerEvidence(day, n, quote)},
+		Facet: entry.Interaction, Grain: entry.Action, Text: text, Status: entry.Candidate, Domain: "work",
+		Evidence: evs,
 	}
 	a.c.St.Lock()
 	defer a.c.St.Unlock()
 	return a.c.Observe(in, "test-run")
 }
 
+func recallOwnerIDs(t *testing.T, a *app, query string, itemIDs ...string) []string {
+	t.Helper()
+	a.c.St.Lock()
+	a.c.Publish()
+	a.c.St.Unlock()
+	a.rebuildRecallIndexAfterPublish(a.c.Live.Snapshot().State)
+
+	raw, err := json.Marshal(memsrc.RecallRequest{
+		Contribution: memorySourceID, SessionID: "sess-owner-restatement", Trigger: "turn_open",
+		Domain: "work", Query: query, ItemIDs: itemIDs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := a.memory(context.Background(), "recall", raw)
+	if err != nil {
+		t.Fatalf("memory.recall: %v", err)
+	}
+	resp, ok := out.(*memsrc.RecallResponse)
+	if !ok {
+		t.Fatalf("unexpected recall response type %T", out)
+	}
+	ids := make([]string, 0, len(resp.Items))
+	for _, item := range resp.Items {
+		ids = append(ids, item.ID)
+	}
+	return ids
+}
+
+func containsID(ids []string, want string) bool {
+	for _, id := range ids {
+		if id == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestOwnerRestatementListAndRecallThenRemarkBlocksAgain(t *testing.T) {
 	a, _ := newDispositionApp(t, nil)
 	a.c.Loc = time.UTC
 	a.c.Now = func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }
-	text := "Keep deployment notes concise and factual"
+	text := "deployment notes concise factual"
 	oldID := rootObserveOwner(t, a, text, "2026-12-28", 1, text)
 	if oldID == "" {
 		t.Fatal("initial observation rejected")
@@ -144,6 +192,54 @@ func TestOwnerRestatementSharedLedgerTombstoneSameDayAndNextDay(t *testing.T) {
 	}
 }
 
+func TestOwnerRestatementRealRecallSameDayAndNextDay(t *testing.T) {
+	for _, day := range []string{"2026-12-29", "2026-12-30"} {
+		t.Run(day, func(t *testing.T) {
+			a, _ := newDispositionApp(t, nil)
+			a.c.Loc = time.UTC
+			a.c.Now = func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }
+			text := "deployment notes concise factual"
+			oldID := rootObserveOwner(t, a, text, "2026-12-28", 1, text)
+			if oldID == "" {
+				t.Fatal("initial observation rejected")
+			}
+			if _, err := a.c.MarkWrongLiveDelta([]string{oldID}, "user", "synthetic wrong mark"); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
+				t.Fatalf("drain old mark ok=%v err=%v", ok, err)
+			}
+
+			newID := rootObserveOwnerRows(t, a, text, day, map[int]string{
+				2: text + " latest wording",
+				3: text + " another direct wording",
+			})
+			if newID == "" || newID == oldID {
+				t.Fatalf("restatement ID=%q old=%q", newID, oldID)
+			}
+			ids := recallOwnerIDs(t, a, text, newID)
+			if !containsID(ids, newID) {
+				t.Fatalf("real recall omitted released restatement %s: %v", newID, ids)
+			}
+			if containsID(ids, oldID) {
+				t.Fatalf("real recall returned retired original %s: %v", oldID, ids)
+			}
+
+			a.c.Now = func() time.Time { return time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC) }
+			if _, err := a.c.MarkWrongLiveDelta([]string{newID}, "user", "new synthetic wrong mark"); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
+				t.Fatalf("drain remark ok=%v err=%v", ok, err)
+			}
+			ids = recallOwnerIDs(t, a, text, newID)
+			if containsID(ids, newID) || containsID(ids, oldID) {
+				t.Fatalf("real recall returned a blocked lineage after remark: %v", ids)
+			}
+		})
+	}
+}
+
 func TestOwnerRestatementLaterLedgerRejectionBlocksEntry(t *testing.T) {
 	a, _ := newDispositionApp(t, nil)
 	a.c.Loc = time.UTC
@@ -156,7 +252,13 @@ func TestOwnerRestatementLaterLedgerRejectionBlocksEntry(t *testing.T) {
 	if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
 		t.Fatal(err)
 	}
-	newID := rootObserveOwner(t, a, text, "2026-12-30", 2, text+" restated")
+	newID := rootObserveOwnerRows(t, a, text, "2026-12-30", map[int]string{
+		2: text + " restated",
+		3: text + " again",
+	})
+	if ids := recallOwnerIDs(t, a, text, newID); !containsID(ids, newID) {
+		t.Fatalf("real recall omitted released restatement before later ledger rejection: %v", ids)
+	}
 	a.syncLedgerRejection("lr-later", nil, text, "user", "2026-12-31", "later", "op")
 	a.openLedger(a.c.St.Dir)
 	ledgerTS := a.ledgerSnapshot().RejectedLineages
@@ -168,9 +270,9 @@ func TestOwnerRestatementLaterLedgerRejectionBlocksEntry(t *testing.T) {
 	if e == nil {
 		t.Fatal("new entry missing from primary state")
 	}
-	shared := a.sharedRejectedLineages()
-	t.Logf("ledger=%d shared=%d text=%q wrong=%d", len(ledgerTS), len(shared), ledgerTS[len(ledgerTS)-1].TextFingerprint, len(st.WrongLineages))
-	if !entryTombstoned(st, e, excludedContactSet{}, shared) {
-		t.Fatal("later ledger rejection did not block restatement")
+	t.Logf("ledger=%d wrong=%d", len(ledgerTS), len(st.WrongLineages))
+	ids := recallOwnerIDs(t, a, text, newID)
+	if containsID(ids, newID) {
+		t.Fatalf("real recall returned restatement blocked by later ledger rejection: %v", ids)
 	}
 }
