@@ -8,6 +8,13 @@ export interface CoreHost {
   run(effect: Effect): void;
 }
 
+export interface BorrowedCorePort {
+  dispatch(action: Action): boolean;
+  drain(chat: string): ChatPatch | null;
+  drainLaunch(scope: string): LaunchPatch | null;
+  flush(timeoutMillis: number): boolean;
+}
+
 /** The only ArkTS owner of a NAPI runtime handle. Transport remains in the native client. */
 export class PersonaCore {
   private handle: number | null = null;
@@ -22,6 +29,29 @@ export class PersonaCore {
       this.handle = native.coreCreate(bytes, host.changed,
         (bytes: Uint8Array): void => host.run(decodeEffect(bytes)));
     }
+  }
+
+  /** Taskpool passes only a registry number, never the owning object or its NAPI callbacks. */
+  async withWorkerHandle<T>(work: (handle: number) => Promise<T>): Promise<T> {
+    if (this.handle === null) throw new Error('core is closed');
+    return work(this.handle);
+  }
+
+  /** Relinquish ownership once, before scheduling the potentially blocking worker join. */
+  async closeOnWorker(join: (handle: number) => Promise<void>): Promise<void> {
+    const handle = this.handle;
+    if (handle === null) return;
+    this.handle = null;
+    await join(handle);
+  }
+
+  static joinWorker(handle: number): void { native.coreClose(handle); }
+
+  /** The registry leases each call. This borrowed view has no open/close authority. */
+  static workerPort(handle: number): BorrowedCorePort {
+    const view = new PersonaCore();
+    view.handle = handle;
+    return view;
   }
 
   dispatch(action: Action): boolean {
@@ -42,7 +72,7 @@ export class PersonaCore {
     return decodeLaunchPatch(native.coreDrainLaunch(handle, scope));
   }
 
-  /** Tests and shutdown only; never wait for this on the UI thread. */
+  /** Tests, background storage and shutdown only; never wait for this on the UI thread. */
   flush(timeoutMillis: number): boolean {
     const handle = this.handle;
     return handle !== null && native.coreFlush(handle, timeoutMillis);

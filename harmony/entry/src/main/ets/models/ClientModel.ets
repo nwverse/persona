@@ -1173,6 +1173,7 @@ export class ClientModel {
     this.messaging = new ClientMessagingController(this, this.messagingHost());
     this.sessionStore = new ClientSessionStore(this, this.sessionStoreHost());
     this.connection = new ClientConnectionController(this, this.connectionHost(), this.sessionStore);
+    this.registerBackgroundFlush((): Promise<void> => this.local.flushCoreStorage?.() ?? Promise.resolve());
   }
   private context: common.UIAbilityContext | undefined;
   widgetMeetings: Object[] = [];
@@ -3320,7 +3321,8 @@ export class ClientModel {
     const generation = this.generation, scope = this.scope(), target = this.target(row), selection = this.selectionGeneration;
     try {
       const memCached = feedMemoryCacheFor(this.local as Object).get(target);
-      const saved = memCached ? memCached : await this.local.get('transcript:' + target);
+      const mode = transcriptFoldModeKey(this.backgroundFoldEnabled(), this.transcriptTimelineQueryFor(row));
+      const saved = memCached || await (this.local.readCached?.('transcript:' + target, mode) ?? this.local.get('transcript:' + target));
       if (!saved || !this.owns(generation, scope) || selection !== this.selectionGeneration || target !== this.target() || this.transcript) return;
       const reducer = new TranscriptReducer(); reducer.restore(JSON.parse(saved) as TranscriptSnapshot);
       this.publishTranscript(reducer.items, false, reducer.hasMore === false, false, reducer.history || ''); this.hasMoreMessages = false;

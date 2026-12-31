@@ -36,6 +36,7 @@ registerHooks({
    export const nativeMemoryOptimizer={handleMemoryLevel(level,evictFiles,evictModules){if(level>=1 && evictFiles)evictFiles(['libpersona_core_ohos.so','libpersona_ssh.so','libpersona_ssh_core.so']).catch(()=>{});if(level>=2 && evictModules)evictModules(['entry']).catch(()=>{});}};
    export function registerNativeCoreProjections(){s.nativeCoreRegistered=(s.nativeCoreRegistered||0)+1;return [];}
    export function registerNativeCoreContinuity(){s.nativeCoreContinuityRegistered=(s.nativeCoreContinuityRegistered||0)+1;return true;}
+   export function registerNativeCoreStorage(){s.storageRegistered=(s.storageRegistered||0)+1;return true;}
    export function registerNativeScreenVideoDecoder(){s.nativeScreenVideoRegistered=(s.nativeScreenVideoRegistered||0)+1;}
    export function clearNativeCoreCaches(){s.nativeCoreCachesCleared=(s.nativeCoreCachesCleared||0)+1;}
    export const rpc={};
@@ -123,7 +124,9 @@ test('fresh mock Wants replace the window without stale callbacks or paired star
    getOverrideResourceManager(config) { locales.push(config.locale); return this; } };
   const want = (mode, locale) => ({ parameters: { mockHubUrl: 'http://127.0.0.1:18088', mode, locale } });
   const light = want(1, 'en-US');
+  const registrations = state.storageRegistered || 0;
   ability.onCreate(coldMock ? light : {}, {});
+  assert.equal(state.storageRegistered, registrations + 1);
   ability.onWindowStageCreate({ getMainWindowSync() {}, loadContent(page, done) { loads.push(done); } });
   if (!coldMock) ability.onNewWant(light, {});
   ability.onNewWant(want(2, 'zh-CN'), {});

@@ -92,6 +92,7 @@ class SessionItemsCache(
                 dao.clearCursor(scope.path, session.machineId, session.sessionId)
                 ledger.clear()
             }
+            if (StorageAdapters.enabled) StorageAdapters.cleared(this, session)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -205,7 +206,9 @@ class SessionItemsCache(
                 CachedChat(decoded.items)
             } else {
                 CachedChat(decoded.items, cursor?.history, cursor?.covered ?: 0, cursor?.has_more)
-                    .withoutDuplicateUserProjections()
+                    .withoutDuplicateUserProjections().also {
+                        if (StorageAdapters.enabled) StorageAdapters.loaded(this@SessionItemsCache, session, it)
+                    }
             }
         }
     } catch (cancelled: CancellationException) {
@@ -258,7 +261,7 @@ class SessionItemsCache(
         }
         val rows = ordered.drop(start).map { item ->
             // Inline originals belong to the display-sized image cache, not the items database.
-            val cached = publicRefusalItem(item.image?.let { item.copy(image = it.copy(data = "", lazy = true)) } ?: item)
+            val cached = item.forItemsCache()
             ItemRow(scope.path, session.machineId, session.sessionId, item.seq, part(item), item.id, JsonCodec.encodeToString(cached))
         }
         ledgerTransaction {
@@ -287,6 +290,7 @@ class SessionItemsCache(
             // starts) or not known yet. Under budget the full scan evicted nothing either.
             if (ledger.needsScan(session, dao.size(scope.path, session.machineId, session.sessionId), budget)) trim()
         }
+        if (StorageAdapters.enabled) StorageAdapters.saved(this, session, snapshot, ordered, rows)
     }
 
     private fun part(item: Item): Int = item.id.substringAfterLast('#').toIntOrNull() ?: 0
@@ -331,6 +335,9 @@ internal class ItemsLedger {
 
     fun clear() { sessions = null; total = null }
 }
+
+internal fun Item.forItemsCache(): Item =
+    publicRefusalItem(image?.let { copy(image = it.copy(data = "", lazy = true)) } ?: this)
 
 /**
  * A refusal notice as it may be kept (#2528, web `publicRefusalItem`): its text is the refusal's words (else its

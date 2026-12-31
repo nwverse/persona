@@ -1,7 +1,8 @@
 import { common } from '@kit.AbilityKit';
 import { relationalStore } from '@kit.ArkData';
-import { isLegacyShareDraft, legacyShareDestination, matchesHubScopeKey } from '../core/StorageOwnership';
+import { isLegacyShareDraft, legacyShareDestination, matchesHubScopeKey, CoreStorageDriver, storageDiagnostic } from '../core/StorageOwnership';
 import { feedMemoryCacheFor, purgeFeedMemoryCacheForHub } from '../core/FeedCacheSync';
+import type { StorageTail } from '../core/CoreStorageDriver';
 
 export interface UniqueLocalKey {
   prefix:string;
@@ -44,6 +45,26 @@ export class LocalStore {
   private static epochs: Map<string, Map<string, number>> = new Map();
   private static pendingPurges: Map<string, Set<string>> = new Map();
   private static openStores: Map<string, Set<LocalStore>> = new Map();
+  private static caches: Map<string, CoreStorageDriver> = new Map();
+
+  private cache(context: common.Context | undefined = this.context): CoreStorageDriver | undefined {
+    if (!this.persist || !context?.cacheDir) return undefined;
+    let driver = LocalStore.caches.get(this.name);
+    if (!driver) {
+      driver = new CoreStorageDriver(context.cacheDir + '/persona-core/' + this.name);
+      LocalStore.caches.set(this.name, driver);
+    }
+    return driver;
+  }
+
+  supportsCoreStorage(): boolean {
+    return this.persist && !!this.context?.cacheDir && !!this.store && this.cache()?.available === true;
+  }
+
+  async flushCoreStorage(): Promise<void> {
+    await this.pendingWrites();
+    await LocalStore.caches.get(this.name)?.flush();
+  }
   private static profilesRevisions: Map<string, number> = new Map();
   private static pendingProfilesWrites: Map<string, number> = new Map();
   private store: relationalStore.RdbStore | undefined;
@@ -75,7 +96,13 @@ export class LocalStore {
   }
   private pendingWrites(): Promise<void> { return LocalStore.writes.get(this.name) || Promise.resolve(); }
   private queue(action: () => Promise<void>): Promise<void> {
-    const write = this.pendingWrites().then(action); LocalStore.writes.set(this.name, write.catch(() => {})); return write;
+    const write = this.pendingWrites().then(action);
+    const idle = write.catch((): void => { /* The original promise reports the failure to its caller. */ });
+    LocalStore.writes.set(this.name, idle);
+    idle.then((): void => {
+      if (LocalStore.writes.get(this.name) === idle) LocalStore.writes.delete(this.name);
+    });
+    return write;
   }
   private retiredKey(key: string): boolean {
     // Re-pair may be admitted before asynchronous deletion completes (or after it failed).
@@ -168,6 +195,7 @@ export class LocalStore {
           const batch = Array.from(pending);
           for (const hub of batch) {
             await this.cleanupRows(opened, hub);
+            await this.removeCoreHub(hub, context);
             pending.delete(hub);
           }
           if (pending.size === 0) LocalStore.pendingPurges.delete(this.name);
@@ -183,6 +211,27 @@ export class LocalStore {
     if (!this.store || this.retiredKey(key)) return '';
     const epoch = this.keyEpoch(key), result = await this.store.querySql('SELECT value FROM client_state WHERE key = ?', [key]);
     try { return epoch === this.keyEpoch(key) && !this.retiredKey(key) && result.goToFirstRow() ? result.getString(0) : ''; } finally { result.close(); }
+  }
+  /** A throttled file can predate a deletion, a held receipt, a history reset or a wider TS window.
+   * Compare in SQLite so a hit need not return the same row across the RDB boundary a second time. */
+  async readCached(key: string, foldMode?: string): Promise<string> {
+    const store = this.store;
+    if (!store || this.retiredKey(key)) return '';
+    const epoch = this.revision(key);
+    const current = (): boolean => this.store === store && this.accepts(key, epoch);
+    try {
+      const candidate = await this.cache()?.restore(key, foldMode, current);
+      if (candidate && current()) {
+        const check = await store.querySql('SELECT 1 FROM client_state WHERE key = ? AND value = ?', [key, candidate]);
+        try {
+          if (current() && check.goToFirstRow()) return candidate;
+        } finally { check.close(); }
+        storageDiagnostic('stale or different window');
+      }
+    } catch (_) { storageDiagnostic('restore'); }
+    if (!current()) return '';
+    const value = await this.get(key);
+    return current() ? value : '';
   }
   /** Batched read preserving exact per-key epoch & retirement fencing of `get()`. */
   async getMany(keys: ReadonlyArray<string>): Promise<Map<string, string>> {
@@ -252,17 +301,24 @@ export class LocalStore {
     if (!this.store) throw new Error('storage_unavailable');
     return this.readSelection(this.store.querySqlSync(SELECTION_SQL));
   }
-  async put(key: string, value: string, expectedEpoch: number = this.keyEpoch(key)): Promise<void> {
+  async put(key: string, value: string, expectedEpoch: number = this.keyEpoch(key),
+    tail?: StorageTail, committed?: number | null): Promise<void> {
     if (!this.store) throw new Error('storage_unavailable');
     if (key === 'profiles') {
       const values = new Map<string, string>(); values.set(key, value);
       return this.updateRecords(key, expectedEpoch, values, [], (): boolean => true);
     }
     const store = this.store, epoch = expectedEpoch;
+    let stored: Promise<string> | undefined;
     await this.queue(async () => {
-      if (epoch !== this.keyEpoch(key) || this.retiredKey(key)) throw new Error('scope_retired');
+      if (this.store !== store || epoch !== this.keyEpoch(key) || this.retiredKey(key)) throw new Error('scope_retired');
       await store.insert('client_state', { key: key, value: value }, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+      // Queue in commit order (including held receipts and roster pruning). Never hold the DB queue for native IO.
+      if ((tail || key.startsWith('snapshot:')) && this.accepts(key, epoch)) {
+        stored = this.cache()?.save(key, value, tail, committed);
+      }
     });
+    if (stored) await stored;
   }
   /** Commit related records together, optionally requiring the original values to remain unchanged. */
   async updateRecords(mainKey:string,epoch:number,values:Map<string,string>,deletions:string[],current:()=>boolean,
@@ -339,6 +395,7 @@ export class LocalStore {
       return this.updateRecords(key, expectedEpoch, new Map<string, string>(), [key], current || ((): boolean => true), expected);
     }
     const store = this.store, epoch = expectedEpoch;
+    let invalidated: Promise<void> | undefined;
     await this.queue(async () => {
       if (epoch !== this.keyEpoch(key)) {
         if (key.startsWith('transcript:')) {
@@ -349,16 +406,20 @@ export class LocalStore {
       if (current && !current()) return;
       if (expectedValue === undefined) {
         await store.executeSql('DELETE FROM client_state WHERE key = ?', [key]);
+        if (this.accepts(key, epoch) && (key.startsWith('transcript:') || key.startsWith('snapshot:'))) {
+          invalidated = this.cache()?.invalidate(key);
+        }
         if (key.startsWith('transcript:')) {
           feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
         }
       } else if (!this.retiredKey(key)) {
         await store.executeSql('DELETE FROM client_state WHERE key = ? AND value = ?', [key, expectedValue]);
-        if (key.startsWith('transcript:')) {
+        if (key.startsWith('transcript:') || key.startsWith('snapshot:')) {
           const check = await store.querySql('SELECT value FROM client_state WHERE key = ?', [key]);
           try {
             if (!check.goToFirstRow()) {
-              feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
+              if (key.startsWith('transcript:')) feedMemoryCacheFor(this as Object).delete(key.slice('transcript:'.length));
+              if (this.accepts(key, epoch)) invalidated = this.cache()?.invalidate(key);
             }
           } finally {
             check.close();
@@ -366,6 +427,7 @@ export class LocalStore {
         }
       }
     });
+    if (invalidated) await invalidated;
   }
   async keys(prefix?:string, valueContains:string = ''): Promise<string[]> {
     if (!this.store) return [];
@@ -381,6 +443,16 @@ export class LocalStore {
       }
     } finally { result.close(); }
     return keys;
+  }
+  private async removeCoreHub(hub: string, context?: common.Context): Promise<void> {
+    const cache = this.cache(context);
+    if (!cache) return;
+    try { await cache.removeHub(hub); } finally {
+      if (!LocalStore.openStores.has(this.name) && LocalStore.caches.get(this.name) === cache) {
+        LocalStore.caches.delete(this.name);
+        await cache.close();
+      }
+    }
   }
   async purgeHub(hub: string, context: common.Context | undefined = this.context): Promise<void> {
     if (!hub || !hub.trim()) return;
@@ -407,6 +479,7 @@ export class LocalStore {
         try { await this.cleanupRows(temporary, hub); }
         finally { await temporary.close(); }
       }
+      await this.removeCoreHub(hub, context);
       const pending = LocalStore.pendingPurges.get(this.name);
       if (pending) {
         pending.delete(hub);
@@ -415,24 +488,26 @@ export class LocalStore {
     });
   }
   async close(): Promise<void> {
-    await this.pendingWrites();
-    const store = this.store;
-    this.store = undefined;
-    feedMemoryCacheFor(this as Object).clear();
-    const active = LocalStore.openStores.get(this.name);
-    if (active) {
-      active.delete(this);
-      if (active.size === 0) LocalStore.openStores.delete(this.name);
-    }
-    if (!this.persist && !active?.size) {
-      LocalStore.writes.delete(this.name);
-      LocalStore.epochs.delete(this.name);
-      LocalStore.retired.delete(this.name);
-      LocalStore.pendingPurges.delete(this.name);
-      LocalStore.profilesRevisions.delete(this.name);
-      LocalStore.pendingProfilesWrites.delete(this.name);
-    }
-    try { if (store) await store.close(); }
-    catch (error) { throw error as Error; }
+    // Queue the detach itself. A concurrent purge must see either the live driver or an already joined worker.
+    await this.queue(async (): Promise<void> => {
+      const store = this.store;
+      this.store = undefined;
+      feedMemoryCacheFor(this as Object).clear();
+      const active = LocalStore.openStores.get(this.name);
+      if (active?.delete(this) && active.size === 0) {
+        LocalStore.openStores.delete(this.name);
+        const cache = LocalStore.caches.get(this.name);
+        LocalStore.caches.delete(this.name);
+        if (cache) await cache.close();
+      }
+      if (!this.persist && !active?.size) {
+        LocalStore.epochs.delete(this.name);
+        LocalStore.retired.delete(this.name);
+        LocalStore.pendingPurges.delete(this.name);
+        LocalStore.profilesRevisions.delete(this.name);
+        LocalStore.pendingProfilesWrites.delete(this.name);
+      }
+      if (store) await store.close();
+    });
   }
 }

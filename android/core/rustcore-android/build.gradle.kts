@@ -139,6 +139,16 @@ val buildAndroidReleaseCore by tasks.registering(BuildAndroidCore::class) {
     // Same reviewed NDK/toolchain inputs as the debug build; only this feature and output directory differ.
     outputs.cacheIf { true }
 }
+// The optimized instrumentation APK needs counters that must not ship in the release AAR or app.
+val buildAndroidAttributionCore by tasks.registering(BuildAndroidCore::class) {
+    cargoFeatures.set("release-android,android-attribution")
+    cargoProfile.set("release")
+    abis.set(allAbis)
+    cargoTargetDirectory.set(coreWorkspace.file("target/android-attribution").asFile.absolutePath)
+    jniDirectory.set(layout.buildDirectory.dir("native/attributionJni"))
+    symbolsDirectory.set(layout.buildDirectory.dir("native/attributionSymbols"))
+    reportsDirectory.set(layout.buildDirectory.dir("reports/attributionNative"))
+}
 val buildAndroidCore by tasks.registering(BuildAndroidCore::class) {
     description = "Builds stripped and symbol-retaining debug Rust libraries (arm64-v8a and x86_64, or -Ppersona.abis) with the pinned NDK."
     cargoFeatures.set("")
@@ -241,6 +251,7 @@ val prepareCoreLicenses by tasks.registering(PrepareCoreLicenses::class) {
     workingDir(coreWorkspace)
     outputs.cacheIf { true }
 }
+val attributionTest = providers.gradleProperty("persona.coreAttributionTest").orNull == "true"
 androidComponents {
     beforeVariants { variant ->
         if (variant is HasAndroidTestBuilder && variant.name == "release") {
@@ -253,6 +264,12 @@ androidComponents {
         ) { task -> task.jniDirectory }
         variant.sources.assets?.addGeneratedSourceDirectory(prepareCoreLicenses) { it.outputDirectory }
         if (variant is HasAndroidTest) {
+            // Library instrumentation includes the tested AAR. Only the attribution suite supplies its own
+            // instrumented copy; ordinary Release builds and the benchmark above never depend on this task.
+            if (variant.name == "release" && attributionTest) {
+                variant.androidTest?.sources?.jniLibs?.addGeneratedSourceDirectory(buildAndroidAttributionCore) { it.jniDirectory }
+                variant.androidTest?.packaging?.jniLibs?.pickFirsts?.add("**/libpersona_core.so")
+            }
             variant.androidTest?.proguardFiles?.add(layout.projectDirectory.file("proguard-androidTest.pro"))
             variant.androidTest?.sources?.java?.addGeneratedSourceDirectory(prepareDeviceReplay) { it.outputDirectory }
             variant.androidTest?.sources?.assets?.addGeneratedSourceDirectory(prepareContinuityFixtures) { it.outputDirectory }

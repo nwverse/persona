@@ -13,6 +13,8 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
 test-support = ["persona-core-runtime/test-support"]
+# Only the instrumentation APK needs the device timing counters. No host test hooks on Android.
+android-attribution = ["persona-core-runtime/android-attribution"]
 # Exclude debug/test JNI projections and the Assistant entries C replay from Android Release libraries.
 release-android = []
 

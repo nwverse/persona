@@ -1274,6 +1274,7 @@ export class ClientSessionStore {
     try {
       const owner = this.host.heldOwner(), heldRevision = this.host.heldRevision(scope, owner);
       const deletion = this.deletionEpoch;
+      // Both file hits and TS fallbacks pass through the same receipt, deletion and capability fences.
       const snapshot = decodeSessionSnapshot(await new ChatDraftStore(this.host.local()).readSessionSnapshot(scope));
       // An unreadable snapshot (one stored before it was bounded was cut at 8 MiB) is no snapshot; the next sync replaces it.
       if (deletion !== this.deletionEpoch || !this.model.owns(generation, scope) || heldRevision !== this.host.heldRevision(scope, owner) || !snapshot) return;

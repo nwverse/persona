@@ -30,6 +30,7 @@ import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAda
 import {
   clearNativeCoreCaches,
   registerNativeCoreContinuity,
+  registerNativeCoreStorage,
   registerNativeCoreProjections
 } from '../platform/NativeCore';
 import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
@@ -186,6 +187,7 @@ export default class EntryAbility extends UIAbility {
     AgentViewCore.fallback = nativeAgentViews;
     registerNativeCoreProjections();
     registerNativeCoreContinuity();
+    registerNativeCoreStorage();
     registerNativeScreenVideoDecoder();
     TranscriptModel.snapshotPacker = packTranscriptSnapshot;
     ClientModel.registerMemoryTrimHook((_level: number): void => {
