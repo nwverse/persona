@@ -126,16 +126,15 @@ class ReleaseJudgmentTests(unittest.TestCase):
     def test_probe(self):
         good = {"dial": False, "denied": "403", "proxy": "http://127.0.0.1:3128", "hub": "200",
                 "home": "/home/persona/.persona/extensions/data/boxed"}
-        self.assertEqual(ec.probe_problems(good, ec.STATE_ROOTS), [])
-        self.assertEqual(ec.probe_problems({**good, "home": "/home/jarvis/.jarvis/extensions/data/boxed"}, ec.STATE_ROOTS), [])
+        self.assertEqual(ec.probe_problems(good), [])
         for change, needle in [({"dial": True}, "direct dial"), ({"denied": "200"}, "not refused"),
-                               ({"proxy": ""}, "egress proxy"), ({"home": "/home/persona"}, "HOME"),
+                               ({"proxy": ""}, "egress proxy"), ({"home": "/home/persona"}, "HOME"), ({"home": "/home/persona/.persona/extensions/data/other"}, "HOME"),
                                ({"hub": "error"}, "hub API"), ({"hub": "407"}, "hub API")]:
             with self.subTest(change):
-                problems = ec.probe_problems({**good, **change}, ec.STATE_ROOTS)
+                problems = ec.probe_problems({**good, **change})
                 self.assertTrue(any(needle in p for p in problems), problems)
         # A missing report is never isolation.
-        self.assertTrue(ec.probe_problems({}, ec.STATE_ROOTS))
+        self.assertTrue(ec.probe_problems({}))
 
     def test_fail_closed(self):
         refused = {"status": "error", "sandbox": {"enabled": True, "active": False,
