@@ -193,8 +193,9 @@ def build_packages(work, env, update_url):
 
     def pack_full():
         binaries = sorted(full.iterdir())
+        gzip_level = os.environ.get("PERSONA_CI_GZIP_LEVEL", "-1")
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(binaries)) as gz_pool:
-            list(gz_pool.map(lambda binary: must(["gzip", "-n", "-9", "-k", str(binary)], 300, "gzip"), binaries))
+            list(gz_pool.map(lambda binary: must(["gzip", "-n", gzip_level, "-k", str(binary)], 300, "gzip"), binaries))
         host = str(full / f"personad-{PLAT}")
         # Informal CI install harness (v0.0.0-ci-* packages), not a release path:
         # it does not run `personad release policy-check` or publish.sh's gates.
@@ -213,8 +214,10 @@ def build_packages(work, env, update_url):
         pack_future.result()
         core_future.result()
 
+    # Use fast gzip compression inside this disposable local-loopback CI harness (default release packing keeps -9).
+    pack_env = dict(env, PERSONA_CORE_GZIP_LEVEL=os.environ.get("PERSONA_CI_GZIP_LEVEL", "-1"))
     must([str(ROOT / "scripts/release/core_edition.sh"), "pack", str(core), version, build, commit, "release", str(full)],
-         600, "pack the core edition", cwd=ROOT, env=env)
+         600, "pack the core edition", cwd=ROOT, env=pack_env)
     # One flat directory, as the site serves it.
     site = work / "site"
     (site / "dl").mkdir(parents=True)
